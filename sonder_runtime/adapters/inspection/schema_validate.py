@@ -39,6 +39,8 @@ from typing import Any
 import sonder_runtime.adapters.filesystem.file_ops as file_ops
 from sonder_runtime.adapters.inspection.regex_lab import detect_redos_hazards
 from sonder_runtime.adapters.inspection.regex_worker import (
+    MAX_BATCH_CHARS,
+    MAX_BATCH_TEXTS,
     RegexExecWorker,
     RegexTimeout,
     RegexWorkerError,
@@ -95,6 +97,17 @@ class _PatternMatcher:
     never finished cannot pass. Also memoises the static ReDoS screen per
     distinct pattern so it runs once per call rather than once per validated
     node.
+
+    ``prefetch`` answers many values of one pattern in a few worker round trips
+    (one per ``MAX_BATCH_TEXTS`` / ``MAX_BATCH_CHARS`` batch) and keeps the
+    answers for ``search`` to hand back, so an array of hundreds of thousands
+    of strings does not pay one pipe round trip per string. A batch is bounded
+    exactly like single matches: the worker enforces the per-match limit for
+    every text (and names the one that broke it), the batch's measured regex
+    time is charged to the same budget, and the batch as a whole waits no
+    longer than the regex budget left (plus the allowance) or the wall time
+    left. A failed batch is remembered and raised by the next ``search`` that
+    has no stored answer, so a catastrophic value cannot pass.
     """
 
     def __init__(self) -> None:
@@ -103,6 +116,8 @@ class _PatternMatcher:
         self._regex_spent = 0.0
         self._matches = 0
         self._screens: dict[str, list[dict[str, str]]] = {}
+        self._answers: dict[tuple[str, str], bool] = {}
+        self._failure: SchemaValidateError | None = None
 
     def screen(self, pattern: str) -> list[dict[str, str]]:
         """Return the (cached) medium-hazard list for ``pattern``; see ``_screen_pattern``."""
@@ -118,52 +133,43 @@ class _PatternMatcher:
             "per-call regex time budget (likely ReDoS / catastrophic backtracking)"
         )
 
-    def _wall_error(self) -> SchemaValidateError:
+    def _wall_error(self, *, running: bool) -> SchemaValidateError:
+        """The wall ceiling was reached; ``running`` says a match was still in flight."""
+        if running:
+            return SchemaValidateError(
+                f"schema regex pattern matching exceeded the {PATTERN_MATCH_WALL_SECONDS:.1f}s "
+                f"per-call wall-clock limit while a pattern match was still running "
+                f"({self._matches} matches had completed)"
+            )
         return SchemaValidateError(
             f"schema regex pattern matching exceeded the {PATTERN_MATCH_WALL_SECONDS:.1f}s "
             f"per-call wall-clock limit after {self._matches} matches "
             "(too many pattern-checked values)"
         )
 
-    def search(self, pattern: str, value: str) -> bool:
-        bound = "match"
-        try:
-            if self._worker is None:
-                self._worker = RegexExecWorker()
-            now = time.monotonic()
-            if self._wall_deadline is None:
-                self._wall_deadline = now + PATTERN_MATCH_WALL_SECONDS
-            wall_left = self._wall_deadline - now
-            if wall_left <= 0:
-                raise self._wall_error()
-            regex_left = PATTERN_MATCH_BUDGET_SECONDS - self._regex_spent
-            if regex_left <= 0:
-                raise self._budget_error()
-            wait = PATTERN_MATCH_TIMEOUT_SECONDS
-            if regex_left + _ROUND_TRIP_ALLOWANCE_SECONDS < wait:
-                wait, bound = regex_left + _ROUND_TRIP_ALLOWANCE_SECONDS, "budget"
-            if wall_left < wait:
-                wait, bound = wall_left, "wall"
-            # perf_counter, not monotonic: on Windows monotonic ticks every
-            # ~15.6ms, which would round most round trips (and so, through the
-            # cap below, most charges) down to zero.
-            sent = time.perf_counter()
-            reply = self._worker.execute(
-                {"pattern": pattern, "flags": 0, "mode": "test", "text": value}, wait,
-            )
-            round_trip = time.perf_counter() - sent
-        except RegexTimeout as exc:
-            if bound == "budget":
-                raise self._budget_error() from exc
-            if bound == "wall":
-                raise self._wall_error() from exc
-            raise SchemaValidateError(
-                f"schema regex pattern match exceeded the {PATTERN_MATCH_TIMEOUT_SECONDS:.1f}s "
-                "time limit (likely ReDoS / catastrophic backtracking)"
-            ) from exc
-        except RegexWorkerError as exc:
-            raise SchemaValidateError(f"schema regex pattern could not be evaluated: {exc}") from exc
-        self._matches += 1
+    @staticmethod
+    def _match_error(where: str = "") -> SchemaValidateError:
+        return SchemaValidateError(
+            f"schema regex pattern match{where} exceeded the {PATTERN_MATCH_TIMEOUT_SECONDS:.1f}s "
+            "time limit (likely ReDoS / catastrophic backtracking)"
+        )
+
+    def _start(self) -> tuple[RegexExecWorker, float, float]:
+        """Return the worker plus the regex budget and wall time left, raising when either is spent."""
+        if self._worker is None:
+            self._worker = RegexExecWorker(track_progress=True)
+        now = time.monotonic()
+        if self._wall_deadline is None:
+            self._wall_deadline = now + PATTERN_MATCH_WALL_SECONDS
+        wall_left = self._wall_deadline - now
+        if wall_left <= 0:
+            raise self._wall_error(running=False)
+        regex_left = PATTERN_MATCH_BUDGET_SECONDS - self._regex_spent
+        if regex_left <= 0:
+            raise self._budget_error()
+        return self._worker, regex_left, wall_left
+
+    def _charge(self, reply: dict[str, Any], round_trip: float) -> None:
         measured = reply.get("regex_seconds")
         if (
             isinstance(measured, (int, float)) and not isinstance(measured, bool)
@@ -174,7 +180,99 @@ class _PatternMatcher:
             self._regex_spent += min(float(measured), round_trip)
         else:
             self._regex_spent += round_trip
+
+    def search(self, pattern: str, value: str) -> bool:
+        answer = self._answers.get((pattern, value))
+        if answer is not None:
+            return answer
+        if self._failure is not None:
+            raise self._failure
+        bound = "match"
+        try:
+            worker, regex_left, wall_left = self._start()
+            wait = PATTERN_MATCH_TIMEOUT_SECONDS
+            if regex_left + _ROUND_TRIP_ALLOWANCE_SECONDS < wait:
+                wait, bound = regex_left + _ROUND_TRIP_ALLOWANCE_SECONDS, "budget"
+            if wall_left < wait:
+                wait, bound = wall_left, "wall"
+            # perf_counter, not monotonic: on Windows monotonic ticks every
+            # ~15.6ms, which would round most round trips (and so, through the
+            # cap in ``_charge``) down to zero.
+            sent = time.perf_counter()
+            reply = worker.execute(
+                {"pattern": pattern, "flags": 0, "mode": "test", "text": value}, wait,
+            )
+            round_trip = time.perf_counter() - sent
+        except RegexTimeout as exc:
+            if bound == "budget":
+                raise self._budget_error() from exc
+            if bound == "wall":
+                raise self._wall_error(running=True) from exc
+            raise self._match_error() from exc
+        except RegexWorkerError as exc:
+            raise SchemaValidateError(f"schema regex pattern could not be evaluated: {exc}") from exc
+        self._matches += 1
+        self._charge(reply, round_trip)
         return bool(reply.get("matched"))
+
+    def prefetch(self, pattern: str, entries: list[tuple[str, str]]) -> None:
+        """Answer ``(pointer, value)`` entries for ``pattern`` ahead of ``search``.
+
+        Never raises for a failed match: the error is kept and raised by the
+        next ``search`` without a stored answer (see the class docstring).
+        """
+        if self._failure is not None or not entries:
+            return
+        if len(self._answers) > 2 * MAX_BATCH_TEXTS:
+            self._answers.clear()
+        position = 0
+        while position < len(entries):
+            stop = position
+            chars = 0
+            while (
+                stop < len(entries) and stop - position < MAX_BATCH_TEXTS
+                and (stop == position or chars + len(entries[stop][1]) <= MAX_BATCH_CHARS)
+            ):
+                chars += len(entries[stop][1])
+                stop += 1
+            batch = entries[position:stop]
+            try:
+                results = self._run_batch(pattern, batch)
+            except SchemaValidateError as exc:
+                self._failure = exc
+                return
+            for (_pointer, text), result in zip(batch, results, strict=True):
+                self._answers[(pattern, text)] = result
+            position = stop
+
+    def _run_batch(self, pattern: str, batch: list[tuple[str, str]]) -> list[bool]:
+        deadline_bound = ""
+        try:
+            worker, regex_left, wall_left = self._start()
+            wait = regex_left + _ROUND_TRIP_ALLOWANCE_SECONDS
+            deadline_bound = "budget"
+            if wall_left < wait:
+                wait, deadline_bound = wall_left, "wall"
+            sent = time.perf_counter()
+            reply = worker.execute_batch(
+                pattern, 0, [text for _pointer, text in batch],
+                per_match_limit=PATTERN_MATCH_TIMEOUT_SECONDS, timeout=wait,
+            )
+            round_trip = time.perf_counter() - sent
+        except RegexTimeout as exc:
+            if exc.per_match:
+                where = ""
+                if exc.index is not None and 0 <= exc.index < len(batch):
+                    where = f" at {batch[exc.index][0]}"
+                raise self._match_error(where) from exc
+            if deadline_bound == "wall":
+                raise self._wall_error(running=True) from exc
+            raise self._budget_error() from exc
+        except RegexWorkerError as exc:
+            raise SchemaValidateError(f"schema regex pattern could not be evaluated: {exc}") from exc
+        self._matches += len(batch)
+        self._charge(reply, round_trip)
+        return list(reply["results"])
 
     def close(self) -> None:
         if self._worker is not None:
@@ -373,6 +471,41 @@ def _prescreen_schema_patterns(root_schema: dict[str, Any]) -> None:
                 stack.extend((sub, depth + 1) for sub in subs.values())
 
 
+# Array items checked per ``prefetch`` call: bounds the work a batch can waste
+# when validation stops early (MAX_ERRORS) and the memory the answers hold.
+_PREFETCH_WINDOW = 4_096
+
+
+def _prefetch_item_patterns(
+    item_schema: Any,
+    items: list[Any],
+    start: int,
+    pointer: str,
+    matcher: _PatternMatcher,
+) -> None:
+    """Batch-match the ``pattern`` of ``item_schema`` for ``items[start:start + window]``.
+
+    Only values ``_validate_node`` would itself hand to ``matcher.search`` for
+    that node are sent: strings passing the node's ``type`` and within the
+    node's input cap (an over-long value is left for the node to refuse).
+    """
+    if not isinstance(item_schema, dict) or "pattern" not in item_schema:
+        return
+    pat = str(item_schema["pattern"])
+    expected = item_schema.get("type")
+    types = [expected] if isinstance(expected, str) else list(expected) if isinstance(expected, list) else []
+    if types and not any(_matches_type("", t) for t in types):
+        return  # every string fails the node's ``type`` before reaching ``pattern``
+    cap = MAX_MEDIUM_PATTERN_INPUT_CHARS if matcher.screen(pat) else MAX_PATTERN_INPUT_CHARS
+    entries: list[tuple[str, str]] = []
+    for idx in range(start, min(start + _PREFETCH_WINDOW, len(items))):
+        item = items[idx]
+        if not isinstance(item, str) or len(item) > cap:
+            continue
+        entries.append((f"{pointer}[{idx}]", item))
+    matcher.prefetch(pat, entries)
+
+
 def _validate_node(
     value: Any,
     schema: Any,
@@ -480,6 +613,8 @@ def _validate_node(
             for idx, item in enumerate(value):
                 if len(errors) >= MAX_ERRORS:
                     break
+                if idx % _PREFETCH_WINDOW == 0:
+                    _prefetch_item_patterns(item_schema, value, idx, pointer, matcher)
                 _validate_node(item, item_schema, root_schema, f"{pointer}[{idx}]", errors, depth + 1, active_refs, matcher)
 
     if isinstance(value, dict):

@@ -17,10 +17,13 @@ the round trip.
 from __future__ import annotations
 
 import json
+import mmap
 import os
 import queue
+import struct
 import subprocess
 import sys
+import tempfile
 import threading
 import time
 from collections.abc import Callable
@@ -38,25 +41,68 @@ DEFAULT_STARTUP_TIMEOUT_SECONDS = 10.0
 # the child's own wall-clock time for compiling (when not cached) and running
 # the request, excluding the pipe round trip. Any failure answers
 # {"error": "..."}.
+#
+# Mode "test_batch" (pattern, flags, texts, limit) runs one ``search`` per text
+# and answers {"results": "0101..."} (one "1"/"0" per text) or, when a text took
+# longer than ``limit`` seconds, {"timed_out_index": i, "results": ...} for the
+# first such text. ``re`` cannot be interrupted from inside the child, so a
+# text that never finishes is caught by the parent: when the child was started
+# with a progress file (argv[1], an 8-byte memory map) it stores "index + 1"
+# of the text it is about to run there, and 0 when idle, so the parent can see
+# which text a stuck batch is on.
 _WORKER_SOURCE = r"""
-import json, re, sys, time
+import json, re, struct, sys, time
 source = sys.stdin.buffer
 sink = sys.stdout.buffer
 cache = {}
+progress = None
+if len(sys.argv) > 1:
+    import mmap
+    with open(sys.argv[1], "r+b") as handle:
+        progress = mmap.mmap(handle.fileno(), 8)
 
-def describe(m):
-    return {"match": m.group(0), "span": [m.start(), m.end()],
-            "groups": list(m.groups()), "named_groups": m.groupdict()}
-
-def answer(request):
+def compile_cached(request):
     key = (request["pattern"], int(request["flags"]))
     compiled = cache.get(key)
     if compiled is None:
         if len(cache) >= 8:
             cache.clear()
         compiled = cache[key] = re.compile(key[0], key[1])
-    text = request["text"]
+    return compiled
+
+def answer_batch(request):
+    compiled = compile_cached(request)
+    search = compiled.search
+    limit = float(request["limit"])
+    clock = time.perf_counter
+    flags = []
+    reply = {}
+    try:
+        for index, text in enumerate(request["texts"]):
+            if progress is not None:
+                struct.pack_into("<I", progress, 0, index + 1)
+            began = clock()
+            found = search(text) is not None
+            if clock() - began > limit:
+                reply["timed_out_index"] = index
+                break
+            flags.append("1" if found else "0")
+    finally:
+        if progress is not None:
+            struct.pack_into("<I", progress, 0, 0)
+    reply["results"] = "".join(flags)
+    return reply
+
+def describe(m):
+    return {"match": m.group(0), "span": [m.start(), m.end()],
+            "groups": list(m.groups()), "named_groups": m.groupdict()}
+
+def answer(request):
     mode = request["mode"]
+    if mode == "test_batch":
+        return answer_batch(request)
+    compiled = compile_cached(request)
+    text = request["text"]
     if mode == "test":
         return {"matched": compiled.search(text) is not None}
     limit = int(request["limit"])
@@ -100,13 +146,30 @@ while True:
 
 _ALLOWED_MODES = frozenset({"test", "search", "match", "fullmatch", "findall"})
 
+# How often a waiting batch looks at the child's progress word.
+_PROGRESS_POLL_SECONDS = 0.02
+# Ceilings on one batch request, so a request line stays small and a failed
+# batch wastes bounded work.
+MAX_BATCH_TEXTS = 4096
+MAX_BATCH_CHARS = 1_000_000
+
 
 class RegexWorkerError(RuntimeError):
     """The regex child could not be started, died, or was stopped earlier."""
 
 
 class RegexTimeout(Exception):
-    """A request outlived its deadline; the child has been killed."""
+    """A request outlived its deadline; the child has been killed.
+
+    For batch requests ``index`` is the position of the text the child was on
+    (``None`` when unknown) and ``per_match`` is true when that single text,
+    rather than the batch deadline, ran past the per-match limit.
+    """
+
+    def __init__(self, message: str = "", *, index: int | None = None, per_match: bool = False) -> None:
+        super().__init__(message)
+        self.index = index
+        self.per_match = per_match
 
 
 class RegexExecWorker:
@@ -119,16 +182,28 @@ class RegexExecWorker:
     which every further ``execute`` raises ``RegexWorkerError``.
     """
 
-    def __init__(self, *, startup_timeout: float = DEFAULT_STARTUP_TIMEOUT_SECONDS) -> None:
+    def __init__(
+        self,
+        *,
+        startup_timeout: float = DEFAULT_STARTUP_TIMEOUT_SECONDS,
+        track_progress: bool = False,
+    ) -> None:
         creationflags = 0
         if os.name == "nt":
             creationflags = getattr(subprocess, "CREATE_NO_WINDOW", 0)
         self._replies: queue.Queue[bytes | None] = queue.Queue()
         self._reader: threading.Thread | None = None
         self._stopped = False
+        self._progress: mmap.mmap | None = None
+        self._progress_path: str | None = None
+        argv = [sys.executable, "-I", "-S", "-c", _WORKER_SOURCE]
+        if track_progress:
+            self._open_progress_file()
+            assert self._progress_path is not None
+            argv.append(self._progress_path)
         try:
             self._proc = subprocess.Popen(
-                [sys.executable, "-I", "-S", "-c", _WORKER_SOURCE],
+                argv,
                 stdin=subprocess.PIPE,
                 stdout=subprocess.PIPE,
                 stderr=subprocess.DEVNULL,
@@ -136,6 +211,7 @@ class RegexExecWorker:
                 creationflags=creationflags,
             )
         except (OSError, ValueError) as exc:
+            self._release_progress_file()
             raise RegexWorkerError(f"could not start regex worker: {exc}") from exc
         try:
             # ``owned_runtime_thread`` is unannotated in its module; both of its
@@ -156,6 +232,37 @@ class RegexExecWorker:
         if ready is None:
             self.close()
             raise RegexWorkerError("regex worker exited during startup")
+
+    def _open_progress_file(self) -> None:
+        """Create the 8-byte file the child's progress word is memory-mapped from."""
+        try:
+            fd, path = tempfile.mkstemp(prefix="sonder-regex-progress-")
+        except OSError as exc:
+            raise RegexWorkerError(f"could not create regex progress file: {exc}") from exc
+        self._progress_path = path
+        try:
+            try:
+                os.write(fd, b"\0" * 8)
+                self._progress = mmap.mmap(fd, 8)
+            finally:
+                os.close(fd)
+        except (OSError, ValueError) as exc:
+            self._release_progress_file()
+            raise RegexWorkerError(f"could not map regex progress file: {exc}") from exc
+
+    def _release_progress_file(self) -> None:
+        mapped, self._progress = self._progress, None
+        path, self._progress_path = self._progress_path, None
+        try:
+            if mapped is not None:
+                mapped.close()
+        except (OSError, ValueError, BufferError):
+            pass
+        if path is not None:
+            try:
+                os.unlink(path)
+            except OSError:
+                pass
 
     def __enter__(self) -> Self:
         return self
@@ -209,6 +316,9 @@ class RegexExecWorker:
         if reply is None:
             self._stop()
             raise RegexWorkerError("regex worker stopped unexpectedly")
+        return self._decode(reply)
+
+    def _decode(self, reply: bytes) -> dict[str, Any]:
         try:
             decoded = json.loads(reply)
         except ValueError as exc:
@@ -220,6 +330,114 @@ class RegexExecWorker:
         if "error" in decoded:
             raise RegexWorkerError(f"regex worker failed: {decoded['error']}")
         return decoded
+
+    def _progress_word(self) -> int:
+        """The child's progress word: 0 when idle, else 1 + the index being matched."""
+        mapped = self._progress
+        if mapped is None:
+            return 0
+        try:
+            return int(struct.unpack_from("<I", mapped, 0)[0])
+        except (ValueError, struct.error):
+            return 0
+
+    def execute_batch(
+        self,
+        pattern: str,
+        flags: int,
+        texts: list[str],
+        *,
+        per_match_limit: float,
+        timeout: float,
+    ) -> dict[str, Any]:
+        """Run ``pattern.search`` over ``texts`` in one round trip.
+
+        Needs ``track_progress=True``. Returns ``{"results": [bool, ...],
+        "regex_seconds": float}`` with one entry per text, in order. Waits at
+        most ``timeout`` seconds in total and kills the child when a single text
+        stays running for ``per_match_limit`` seconds (watched through the
+        child's progress word, so it fires even if the text never ends) or when
+        the child itself reports a text that took longer than that. Raises
+        ``RegexTimeout`` for either, with ``index`` naming the text and
+        ``per_match`` true for the per-text limit, and ``RegexWorkerError`` when
+        the child is gone, replies badly, or the request exceeds
+        ``MAX_BATCH_TEXTS`` / ``MAX_BATCH_CHARS``.
+        """
+        if self._stopped:
+            raise RegexWorkerError("regex worker already stopped")
+        if self._progress is None:
+            raise RegexWorkerError("regex worker was started without progress tracking")
+        if not texts:
+            return {"results": [], "regex_seconds": 0.0}
+        if len(texts) > MAX_BATCH_TEXTS or sum(len(t) for t in texts) > MAX_BATCH_CHARS:
+            raise RegexWorkerError("regex batch exceeds its size ceiling")
+        deadline = time.monotonic() + float(timeout)
+        if timeout <= 0:
+            self._stop()
+            raise RegexTimeout("regex time budget exhausted")
+        payload = json.dumps({
+            "mode": "test_batch", "pattern": pattern, "flags": flags,
+            "texts": texts, "limit": float(per_match_limit),
+        }).encode("ascii") + b"\n"
+        stdin = self._proc.stdin
+        try:
+            if stdin is None:
+                raise ValueError("worker stdin unavailable")
+            stdin.write(payload)
+            stdin.flush()
+        except (OSError, ValueError) as exc:
+            self._stop()
+            raise RegexWorkerError("regex worker stopped unexpectedly") from exc
+        watched = 0
+        since = time.monotonic()
+        while True:
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                word = self._progress_word()
+                self._stop()
+                raise RegexTimeout(
+                    f"regex execution exceeded {float(timeout):.1f}s",
+                    index=word - 1 if word > 0 else None,
+                )
+            try:
+                reply = self._replies.get(timeout=min(_PROGRESS_POLL_SECONDS, remaining))
+                break
+            except queue.Empty:
+                pass
+            now = time.monotonic()
+            word = self._progress_word()
+            if word != watched:
+                watched, since = word, now
+            elif word > 0 and now - since >= per_match_limit:
+                self._stop()
+                raise RegexTimeout(
+                    f"regex match exceeded {float(per_match_limit):.1f}s",
+                    index=word - 1,
+                    per_match=True,
+                )
+        if reply is None:
+            self._stop()
+            raise RegexWorkerError("regex worker stopped unexpectedly")
+        decoded = self._decode(reply)
+        flags_text = decoded.get("results")
+        if not isinstance(flags_text, str) or any(c not in "01" for c in flags_text):
+            self._stop()
+            raise RegexWorkerError("regex worker sent an unreadable reply")
+        timed_out = decoded.get("timed_out_index")
+        if timed_out is not None:
+            self._stop()
+            raise RegexTimeout(
+                f"regex match exceeded {float(per_match_limit):.1f}s",
+                index=timed_out if isinstance(timed_out, int) and not isinstance(timed_out, bool) else None,
+                per_match=True,
+            )
+        if len(flags_text) != len(texts):
+            self._stop()
+            raise RegexWorkerError("regex worker sent an unreadable reply")
+        return {
+            "results": [c == "1" for c in flags_text],
+            "regex_seconds": decoded.get("regex_seconds"),
+        }
 
     def _stop(self) -> None:
         self._stopped = True
@@ -252,6 +470,9 @@ class RegexExecWorker:
                     proc.stdout.close()
             except (OSError, ValueError):
                 pass
+        # The child is dead (or being waited out above), so its mapping of the
+        # progress file is gone and the file can be removed.
+        self._release_progress_file()
 
 
-__all__ = ["RegexExecWorker", "RegexTimeout", "RegexWorkerError"]
+__all__ = ["MAX_BATCH_CHARS", "MAX_BATCH_TEXTS", "RegexExecWorker", "RegexTimeout", "RegexWorkerError"]
