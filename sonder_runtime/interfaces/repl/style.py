@@ -642,17 +642,22 @@ class StreamWrap:
 
     A streamed answer reaches the terminal one delta at a time, so it cannot
     be wrapped as a whole.  ``feed(piece)`` returns what to write now, with
-    line breaks inserted so no line is wider than ``width`` cells; a word is
+    line breaks inserted so no line is wider than ``width`` cells.  A word is
     held back until the space or newline that ends it, because only then is
-    it known whether it still fits.  ``flush()`` releases a held word (at the
-    end of the stream, or before something else is written on the line).
+    it known whether it still fits; a word already wider than a whole line
+    cannot fit anywhere, so it is written in full-width chunks as it arrives.
+    ``flush()`` releases what is held (at the end of the stream, or before
+    something else is written on the line).
 
     The rules follow :func:`wrap`: words break at spaces, a leading indent is
     kept on continuation lines when it is at most half the width, a word
     wider than the line is split, and fenced code, indented lines and
-    pipe-table rows pass through unchanged.  Input must already be inert
-    (:func:`safe_text`); escapes are not measured.  Pure: no I/O.  One
-    instance belongs to one output stream and is not thread-safe.
+    pipe-table rows pass through unchanged.  The start of a line is held
+    until its kind is known: blank so far, a possible fence (one or two
+    backticks or tildes), or a ``|`` row still waiting for its second ``|``.
+    Input must already be inert (:func:`safe_text`); escapes are not
+    measured.  Pure: no I/O.  One instance belongs to one output stream and
+    is not thread-safe.
     """
 
     def __init__(self, width: int) -> None:
@@ -663,30 +668,34 @@ class StreamWrap:
         self._mode = "start"   # "start" (undecided), "prose" or "verbatim"
         self._head = ""        # line-start text held while undecided
         self._word = ""
+        self._word_cells = 0
         self._space = ""
+        self._spill = False    # writing an over-long word as it arrives
         self._fenced = False
 
     def feed(self, text: str) -> str:
         out: list = []
         for ch in str(text or ""):
             if self._mode == "start":
-                self._start_char(ch, out)
-            elif self._mode == "verbatim":
+                if ch != "\n":
+                    self._head += ch
+                    self._decide(out, final=False)
+                    continue
+                # The line ends undecided: settle it from what it holds
+                # (a lone "``" is text, not a fence), then end it below.
+                if self._head and not self._head.isspace():
+                    self._decide(out, final=True)
+                if self._mode == "start":
+                    # Blank or all-whitespace: printed empty, as wrap() does.
+                    out.append("\n")
+                    self._new_line()
+                    continue
+            if self._mode == "verbatim":
                 out.append(ch)
                 if ch == "\n":
                     self._new_line()
-            elif ch == "\n":
-                self._place(out)
-                if self._space and self._col + cell_width(self._space) <= self.width:
-                    out.append(self._space)
-                self._space = ""
-                out.append("\n")
-                self._new_line()
-            elif ch == " ":
-                self._place(out)
-                self._space += ch
             else:
-                self._word += ch
+                self._prose_char(ch, out)
         return "".join(out)
 
     def flush(self) -> str:
@@ -705,80 +714,97 @@ class StreamWrap:
         self._hang = ""
         self._mode = "start"
         self._head = self._word = self._space = ""
-
-    def _start_char(self, ch: str, out: list) -> None:
-        if ch == "\n":
-            # A blank (or all-space) line prints empty, as wrap() does.
-            out.append("\n")
-            self._new_line()
-            return
-        self._head += ch
-        self._decide(out, final=False)
+        self._word_cells = 0
+        self._spill = False
 
     def _decide(self, out: list, *, final: bool) -> None:
+        """Classify the held line start once it is known (or must be, ``final``)."""
         head = self._head
-        body = head.lstrip(" ")
-        lead = head[:len(head) - len(body)]
-        if head.startswith("\t") or len(lead) >= 4:
-            verbatim = True
-        elif not body:
-            if not final:
-                return
-            verbatim = self._fenced
-        elif body[0] in "`~":
-            fence = _FENCE.match(head)
-            if fence:
-                self._fenced = not self._fenced
-                verbatim = True
-            elif len(body) < 3 and body == body[0] * len(body) and not final:
+        stripped = head.strip()
+        if not stripped and not final:
+            return  # only whitespace so far; a fence may still follow it
+        if stripped and stripped[0] in "`~" and not final:
+            if len(stripped) < 3 and stripped == stripped[0] * len(stripped):
                 return  # could still become a fence
-            else:
-                verbatim = self._fenced
+        if stripped.startswith("|") and stripped.count("|") < 2 and not final:
+            return  # a table row needs a second "|"
+        if _FENCE.match(head):
+            # wrap() tests the fence before anything else, at any indent.
+            self._fenced = not self._fenced
+            verbatim = True
         else:
-            verbatim = self._fenced or body[0] == "|"
+            verbatim = self._fenced or _verbatim(head)
         self._head = ""
         if verbatim:
             self._mode = "verbatim"
             out.append(head)
             return
+        body = head.lstrip(" ")
+        lead = head[:len(head) - len(body)]
         self._mode = "prose"
         out.append(lead)
         self._col = self._start = len(lead)
         self._hang = lead if len(lead) <= self.width // 2 else ""
         for ch in body:
-            if ch == " ":
-                self._place(out)
-                self._space += ch
-            else:
-                self._word += ch
+            self._prose_char(ch, out)
+
+    def _prose_char(self, ch: str, out: list) -> None:
+        if ch == "\n":
+            self._place(out)
+            if self._space and self._col + cell_width(self._space) <= self.width:
+                out.append(self._space)
+            out.append("\n")
+            self._new_line()
+        elif ch == " ":
+            self._place(out)
+            self._space += ch
+        elif self._spill:
+            self._spill_char(ch, out)
+        else:
+            self._word += ch
+            self._word_cells += _char_cells(ch)
+            if self._word_cells > self.width - cell_width(self._hang):
+                # Wider than a whole line: it fits nowhere, so wrap() would
+                # break the line and split it.  Write it as it arrives.
+                word = self._word
+                self._word, self._word_cells = "", 0
+                if self._col > self._start:
+                    self._break(out)
+                self._space = ""
+                self._spill = True
+                for piece in word:
+                    self._spill_char(piece, out)
 
     def _break(self, out: list) -> None:
         out.append("\n" + self._hang)
         self._col = self._start = cell_width(self._hang)
 
+    def _spill_char(self, ch: str, out: list) -> None:
+        cells = _char_cells(ch)
+        if cells and self._col + cells > self.width and self._col > self._start:
+            self._break(out)
+        out.append(ch)
+        self._col += cells
+
     def _place(self, out: list) -> None:
+        """End the current word: place a held one, or close a spilled one."""
+        if self._spill:
+            self._spill = False
+            return
         word = self._word
         if not word:
             return
-        size = cell_width(word)
+        size = self._word_cells
         gap = self._space if self._col > self._start else ""
-        self._word = self._space = ""
+        self._word, self._word_cells, self._space = "", 0, ""
         if self._col + cell_width(gap) + size <= self.width:
             out.append(gap + word)
             self._col += cell_width(gap) + size
             return
         if self._col > self._start:
             self._break(out)
-        if self._col + size <= self.width:
-            out.append(word)
-            self._col += size
-            return
         for ch in word:
-            cells = _char_cells(ch)
-            if cells and self._col + cells > self.width and self._col > self._start:
-                self._break(out)
-            out.append(ch)
-            self._col += cells
+            self._spill_char(ch, out)
 
 
 def table(rows: Sequence[Sequence[Any]], cols: Sequence[Any], width: int,
