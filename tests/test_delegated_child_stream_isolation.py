@@ -78,16 +78,16 @@ def test_the_parent_stream_still_streams_after_a_child_ran():
 
 
 def test_claim_is_atomic_across_threads():
+    def contend(stream, gate, wins):
+        gate.wait()
+        wins.append(stream.claim())
+
     for _ in range(50):
         stream = stream_sink.LiveTurnStream(lambda _t: True)
         gate = threading.Barrier(8)
         wins: list[bool] = []
-
-        def contend():
-            gate.wait()
-            wins.append(stream.claim())
-
-        threads = [threading.Thread(target=contend) for _ in range(8)]
+        threads = [threading.Thread(target=contend, args=(stream, gate, wins))
+                   for _ in range(8)]
         for t in threads:
             t.start()
         for t in threads:
