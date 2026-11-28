@@ -18,6 +18,7 @@ from __future__ import annotations
 import io
 import json
 import os
+import shutil
 import site
 import subprocess
 import sys
@@ -519,3 +520,98 @@ def test_verify_tree_does_not_require_path_is_junction(tmp_path, monkeypatch):
     monkeypatch.delattr(Path, "is_junction", raising=False)
     assert not hasattr(Path, "is_junction")
     assert manifest.verify_tree(staged) == []
+
+
+def _make_junction(link: Path, target: Path) -> None:
+    done = subprocess.run(
+        ["cmd", "/c", "mklink", "/J", str(link), str(target)],
+        capture_output=True, text=True, check=False,
+    )
+    if done.returncode != 0 or not link.exists():
+        pytest.skip(f"cannot create a junction here: {done.stdout}{done.stderr}")
+
+
+_needs_junctions = pytest.mark.skipif(os.name != "nt", reason="NTFS junctions are Windows-only")
+
+
+@_needs_junctions
+@pytest.mark.parametrize("has_is_junction", [False, True], ids=["no-is_junction", "is_junction"])
+def test_verify_tree_reports_unlisted_junction(tmp_path, monkeypatch, has_is_junction):
+    """A junction inside the staged tree is an unlisted link, with or without Path.is_junction."""
+    manifest, staged = _staged_tree(tmp_path)
+    outside = tmp_path / "outside"
+    outside.mkdir()
+    (outside / "payload.py").write_text("raise SystemExit('owned')\n", encoding="utf-8")
+    _make_junction(staged / "jx", outside)
+    if not has_is_junction:
+        monkeypatch.delattr(Path, "is_junction", raising=False)
+        assert not hasattr(Path, "is_junction")
+    problems = manifest.verify_tree(staged)
+    assert "unlisted link jx" in problems, problems
+    assert not any("payload.py" in p for p in problems), f"walk descended into the junction: {problems}"
+
+
+@_needs_junctions
+@pytest.mark.parametrize("has_is_junction", [False, True], ids=["no-is_junction", "is_junction"])
+def test_verify_tree_reports_listed_directory_replaced_by_junction(tmp_path, monkeypatch, has_is_junction):
+    """A listed directory swapped for a junction to identical files outside the tree is refused."""
+    manifest, staged = _staged_tree(tmp_path)
+    outside = tmp_path / "outside_pkg"
+    package = staged / "sonder_runtime"
+    shutil.copytree(package, outside)
+    shutil.rmtree(package)
+    _make_junction(package, outside)
+    if not has_is_junction:
+        monkeypatch.delattr(Path, "is_junction", raising=False)
+        assert not hasattr(Path, "is_junction")
+    problems = manifest.verify_tree(staged)
+    assert "unlisted link sonder_runtime" in problems, problems
+
+
+def test_is_link_or_junction_plain_entries_are_not_links(tmp_path):
+    from sonder_runtime.adapters.filesystem.links import is_link_or_junction
+
+    (tmp_path / "plain").mkdir()
+    (tmp_path / "file.txt").write_text("x", encoding="utf-8")
+    assert is_link_or_junction(tmp_path / "plain") is False
+    assert is_link_or_junction(tmp_path / "file.txt") is False
+
+
+@_needs_junctions
+@pytest.mark.parametrize("has_is_junction", [False, True], ids=["no-is_junction", "is_junction"])
+def test_is_link_or_junction_detects_junction(tmp_path, monkeypatch, has_is_junction):
+    from sonder_runtime.adapters.filesystem.links import is_link_or_junction
+
+    target = tmp_path / "target"
+    target.mkdir()
+    _make_junction(tmp_path / "jx", target)
+    if not has_is_junction:
+        monkeypatch.delattr(Path, "is_junction", raising=False)
+    assert is_link_or_junction(tmp_path / "jx") is True
+    assert is_link_or_junction(str(tmp_path / "jx")) is True
+
+
+def test_is_link_or_junction_detects_symlink(tmp_path):
+    from sonder_runtime.adapters.filesystem.links import is_link_or_junction
+
+    target = tmp_path / "target"
+    target.mkdir()
+    try:
+        (tmp_path / "sl").symlink_to(target, target_is_directory=True)
+    except (OSError, NotImplementedError) as error:
+        pytest.skip(f"cannot create a symlink here: {error}")
+    assert is_link_or_junction(tmp_path / "sl") is True
+
+
+def test_is_link_or_junction_fails_closed_on_oserror(tmp_path, monkeypatch):
+    import sonder_runtime.adapters.filesystem.links as links
+
+    assert links.is_link_or_junction(tmp_path / "missing") is True
+
+    (tmp_path / "plain").mkdir()
+
+    def _denied(path, *args, **kwargs):
+        raise PermissionError(13, "denied", str(path))
+
+    monkeypatch.setattr(links.os, "lstat", _denied)
+    assert links.is_link_or_junction(tmp_path / "plain") is True
