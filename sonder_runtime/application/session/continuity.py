@@ -8,6 +8,7 @@ markers; the source history is never updated or deleted.
 """
 from __future__ import annotations
 
+import hashlib
 import json
 from dataclasses import dataclass
 from datetime import datetime
@@ -36,11 +37,11 @@ class RetentionExecution:
 
     ``applied`` lists exactly the candidates written into ``markers`` by this
     run. ``marker`` is the last marker written (``None`` when nothing was
-    written). ``incomplete`` is True when expired events remain unmarked after
-    the run: either the service's ``max_markers_per_run`` stopped it (a later run
-    picks those up), or a target was too large to fit any marker and is listed in
-    ``skipped`` (it stays unmarked on every later run until the bound changes).
-    ``skipped`` never overlaps ``applied``.
+    written). ``incomplete`` is True only when the service's
+    ``max_markers_per_run`` stopped the run with expired events still unmarked;
+    a rerun is guaranteed to make progress, so ``while result.incomplete`` loops
+    terminate.  Every expired event is marked: a target whose full entry would
+    not fit a marker is written as a bounded entry (see ``_bounded_target``).
     """
 
     session_id: str
@@ -48,12 +49,29 @@ class RetentionExecution:
     marker: SessionEvent | None
     incomplete: bool = False
     markers: tuple[SessionEvent, ...] = ()
-    skipped: tuple[RetentionCandidate, ...] = ()
 
 
 def _encoded_size(value: object) -> int:
     """UTF-8 size of the canonical JSON encoding session repositories store."""
     return len(json.dumps(value, ensure_ascii=False, sort_keys=True, separators=(",", ":")).encode("utf-8"))
+
+
+def _event_id_digest(event_id: str) -> str:
+    """Fixed-length stand-in for an ``event_id`` too long to store in a marker."""
+    return "sha256:" + hashlib.sha256(event_id.encode("utf-8")).hexdigest()
+
+
+def _bounded_target(item: RetentionCandidate) -> dict[str, object]:
+    """Marker entry of bounded size: ``event_id`` becomes its digest.
+
+    Consumers redact by ``sequence`` + ``privacy_class`` only; ``event_id`` is
+    just the dedup key, which ``execute_retention`` matches by digest as well.
+    ``expires_at_utc`` is dropped because it is not bounded either.
+    """
+    return {
+        "event_id": _event_id_digest(item.event_id), "sequence": item.sequence,
+        "privacy_class": item.privacy_class.value,
+    }
 
 
 def _domain_events(events: Iterable[SessionEvent]) -> tuple[DomainEvent, ...]:
@@ -124,21 +142,23 @@ class SessionContinuityService:
 
     def _marker_chunks(
         self, pending: tuple[RetentionCandidate, ...],
-    ) -> tuple[list[list[tuple[RetentionCandidate, dict[str, object]]]], list[RetentionCandidate]]:
+    ) -> list[list[tuple[RetentionCandidate, dict[str, object]]]]:
         """Pack targets into markers bounded by target count and payload bytes.
 
         The size of a packed payload is exact: a JSON list encodes as its items
-        joined by commas inside the envelope's ``[]``.  A target that cannot fit
-        a marker on its own (for example an ``event_id`` so long that the target
-        alone exceeds the budget; the adapter does not bound ``event_id`` length)
-        is returned in the second list and left out of every chunk.
+        joined by commas inside the envelope's ``[]``.  A target whose full entry
+        cannot fit a marker on its own (for example an ``event_id`` so long that
+        it alone exceeds the budget; the adapter does not bound ``event_id``
+        length) is written as a bounded entry instead, so the event is still
+        redacted.  If even that does not fit, the budget is smaller than one
+        marker entry, so no marker can ever be written: that is a configuration
+        error and raises IntegrityFailure before anything is written.
         """
         budget = self._marker_payload_budget()
         envelope = _encoded_size(self._marker_payload([]))
         chunks: list[list[tuple[RetentionCandidate, dict[str, object]]]] = []
         current: list[tuple[RetentionCandidate, dict[str, object]]] = []
         current_size = envelope
-        skipped: list[RetentionCandidate] = []
         for item in pending:
             target: dict[str, object] = {
                 "event_id": item.event_id, "sequence": item.sequence,
@@ -147,8 +167,10 @@ class SessionContinuityService:
             }
             size = _encoded_size(target)
             if envelope + size > budget:
-                skipped.append(item)
-                continue
+                target = _bounded_target(item)
+                size = _encoded_size(target)
+                if envelope + size > budget:
+                    raise IntegrityFailure("retention marker payload bound is smaller than one bounded entry")
             added = size + 1 if current else size
             if current and (len(current) >= self._max_targets_per_marker or current_size + added > budget):
                 chunks.append(current)
@@ -157,7 +179,7 @@ class SessionContinuityService:
             current_size += added
         if current:
             chunks.append(current)
-        return chunks, skipped
+        return chunks
 
     def _retention_markers(self, session_id: str) -> tuple[SessionEvent, ...]:
         """Load every retention marker of the session via search + keyset fallback."""
@@ -265,14 +287,14 @@ class SessionContinuityService:
         built with ``max_markers_per_run`` and the backlog needs more markers,
         the run stops after that many, returns ``incomplete=True`` and lists in
         ``applied`` only the targets actually marked; a later call continues
-        (already-marked targets are skipped).  A target too large to fit any
-        marker is not written: it is reported in ``skipped`` with
-        ``incomplete=True`` while every other target is still marked.  If an append fails part-way, the
+        (already-marked targets are skipped).  A target too large for a full
+        entry is marked with a bounded entry (digest ``event_id``).  If an append fails part-way, the
         markers already written stay and a rerun skips their targets.
         """
         if context is None or context.principal_id != LOCAL_OWNER or context.expired:
             raise PermissionError("local owner authority is required for retention execution")
         candidates = self.retention_candidates(session_id, now_utc=now_utc, limit=limit)
+        # Keys are (event_id or its digest, sequence): a rerun recognises both entry forms.
         applied_ids: set[tuple[object, object]] = set()
         for event in self._retention_markers(session_id):
             targets = event.payload.get("targets")
@@ -285,13 +307,12 @@ class SessionContinuityService:
         pending = tuple(
             candidate for candidate in candidates
             if (candidate.event_id, candidate.sequence) not in applied_ids
+            and (_event_id_digest(candidate.event_id), candidate.sequence) not in applied_ids
         )
         if not pending:
             return RetentionExecution(session_id, (), None)
-        chunks, skipped = self._marker_chunks(pending)
+        chunks = self._marker_chunks(pending)
         run = chunks if self._max_markers_per_run is None else chunks[:self._max_markers_per_run]
-        if not chunks:
-            return RetentionExecution(session_id, (), None, True, (), tuple(skipped))
         markers: list[SessionEvent] = []
         done: list[RetentionCandidate] = []
         for chunk in run:
@@ -302,8 +323,7 @@ class SessionContinuityService:
             ))
             done.extend(item for item, _ in chunk)
         return RetentionExecution(
-            session_id, tuple(done), markers[-1],
-            len(chunks) > len(run) or bool(skipped), tuple(markers), tuple(skipped),
+            session_id, tuple(done), markers[-1], len(chunks) > len(run), tuple(markers),
         )
 
 

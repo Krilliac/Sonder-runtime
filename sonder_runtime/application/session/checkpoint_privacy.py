@@ -127,7 +127,10 @@ class SessionCheckpointPrivacyService:
     def retention_candidates(self, session_id: str, *, now_utc: datetime | None = None,
                              limit: int | None = None,
                              start_sequence: int = 1) -> tuple[RetentionCandidate, ...]:
-        """Return every expired, not-yet-redacted event from ``start_sequence`` on.
+        """Return every expired event from ``start_sequence`` on, marked or not.
+
+        Filtering out events already covered by a retention marker is the
+        caller's job (``SessionContinuityService.execute_retention`` does it).
 
         ``limit`` is a page size for the underlying reads (bounded by the adapter's
         read limit); it is not a cap on the number of results, and the scan always
