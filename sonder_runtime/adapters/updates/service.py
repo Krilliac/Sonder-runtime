@@ -24,13 +24,14 @@ import os
 import platform as _platform
 import shutil
 import sqlite3
+import stat
 import sys
 import tarfile
 import time
 import unicodedata
 import uuid
 from dataclasses import dataclass
-from pathlib import Path, PurePosixPath, PureWindowsPath
+from pathlib import Path, PurePath, PurePosixPath, PureWindowsPath
 
 import sonder_runtime.adapters.persistence.migrations as sonder_migrations
 from sonder_runtime.application.security.bounded_archives import (
@@ -56,10 +57,13 @@ TRANSITIONS: dict[str, frozenset[str]] = {
     "planned": frozenset({"checking", "cancelled"}),
     "checking": frozenset({"available", "blocked"}),
     "available": frozenset({"downloading", "cancelled"}),
+    # Every pre-activation phase can fail terminally: an exception while
+    # verifying, staging or preflighting must never strand the plan in a
+    # non-terminal state that blocks a retry of the same bundle.
     "downloading": frozenset({"verified", "failed", "cancelled"}),
-    "verified": frozenset({"staged", "cancelled"}),
-    "staged": frozenset({"preflight", "cancelled"}),
-    "preflight": frozenset({"blocked", "backing_up"}),
+    "verified": frozenset({"staged", "failed", "cancelled"}),
+    "staged": frozenset({"preflight", "failed", "cancelled"}),
+    "preflight": frozenset({"blocked", "backing_up", "failed"}),
     "backing_up": frozenset({"draining", "failed"}),
     "draining": frozenset({"installing", "failed"}),
     "installing": frozenset({"migrating", "rolling_back"}),
@@ -199,15 +203,29 @@ class BundleManifest:
         return hashlib.sha256(canonical).hexdigest()
 
     def verify_tree(self, root: str | os.PathLike) -> list[str]:
-        """Verify every manifest file's presence, length, hash, and mode."""
+        """Verify the tree holds exactly the manifest's files.
+
+        Every listed file must be a regular file with the declared length,
+        hash and (on POSIX, where exec bits exist) mode, and the tree must
+        hold nothing else: an unlisted file, link or other non-directory
+        entry is a problem, because anything in a staged release is
+        importable by the code that runs from it.
+        """
         problems: list[str] = []
         base = Path(root)
+        listed: set[str] = set()
         for entry in self.raw["files"]:
+            listed.add(PurePath(entry["path"]).as_posix())
             member = base / entry["path"]
-            if not member.is_file():
+            try:
+                info = member.lstat()
+            except OSError:
                 problems.append(f"missing file {entry['path']}")
                 continue
-            size = member.stat().st_size
+            if not stat.S_ISREG(info.st_mode):
+                problems.append(f"not a regular file {entry['path']}")
+                continue
+            size = info.st_size
             if size != entry["length"]:
                 problems.append(
                     f"length mismatch {entry['path']}: {size} != {entry['length']}"
@@ -215,7 +233,69 @@ class BundleManifest:
                 continue
             if _sha256_file(member) != entry["sha256"]:
                 problems.append(f"hash mismatch {entry['path']}")
+                continue
+            mode_problem = _mode_problem(entry, info.st_mode)
+            if mode_problem:
+                problems.append(mode_problem)
+        problems.extend(_unlisted_entries(base, listed))
         return problems
+
+
+def _mode_problem(entry: dict, st_mode: int) -> str | None:
+    """Compare a file's mode with the manifest's declared ``mode``.
+
+    Bundles carry one bit of mode information (executable or not, as
+    ``0755``/``0644``) and extraction writes exactly that, so the owner exec
+    bit and the setuid/setgid/sticky bits must match.  Windows has no exec
+    bits in ``st_mode``, so only the declaration's syntax is checked there.
+    Manifests that predate the field carry no ``mode`` and are not judged.
+    """
+    declared = entry.get("mode")
+    if declared is None:
+        return None
+    if (
+        not isinstance(declared, str)
+        or not 3 <= len(declared) <= 4
+        or any(char not in "01234567" for char in declared)
+    ):
+        return f"invalid mode {declared!r} for {entry['path']}"
+    if os.name != "posix":
+        return None
+    wanted = int(declared, 8)
+    actual = stat.S_IMODE(st_mode)
+    if (actual & 0o100) != (wanted & 0o100) or (actual & 0o7000) != (wanted & 0o7000):
+        return f"mode mismatch {entry['path']}: {actual:04o} != {declared}"
+    return None
+
+
+def _unlisted_entries(base: Path, listed: set[str]) -> list[str]:
+    """Every non-directory entry under ``base`` the manifest does not list.
+
+    Directory links (symlinks, NTFS junctions) are reported and never
+    descended.  A directory that cannot be read is a problem too: a walk
+    that silently skipped it would report a clean tree it never inspected.
+    """
+    problems: list[str] = []
+    if not base.is_dir():
+        return problems
+
+    def _unreadable(error: OSError) -> None:
+        problems.append(f"cannot inspect {error.filename}: {type(error).__name__}")
+
+    for dirpath, dirnames, filenames in os.walk(base, onerror=_unreadable):
+        here = Path(dirpath)
+        for name in list(dirnames):
+            candidate = here / name
+            if candidate.is_symlink() or candidate.is_junction():
+                dirnames.remove(name)
+                problems.append(
+                    f"unlisted link {candidate.relative_to(base).as_posix()}"
+                )
+        for name in filenames:
+            relative = (here / name).relative_to(base).as_posix()
+            if relative not in listed:
+                problems.append(f"unlisted file {relative}")
+    return problems
 
 
 def _sha256_file(path: Path) -> str:
@@ -1469,6 +1549,20 @@ class UpdateRepository:
             "manifest_sha256",
         )
         return dict(zip(keys, row))
+
+    def list_releases(self) -> list[dict]:
+        """Every recorded release's id, install path and status."""
+        conn = self._connect()
+        try:
+            rows = conn.execute(
+                "SELECT release_id, install_path, status FROM installed_release"
+            ).fetchall()
+        finally:
+            conn.close()
+        return [
+            {"release_id": row[0], "install_path": row[1], "status": row[2]}
+            for row in rows
+        ]
 
     def accepted_versions(self) -> tuple[str, ...]:
         """Installed releases remain the monotonic floor after rollback."""

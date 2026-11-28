@@ -13,8 +13,10 @@ import logging
 import os
 import re
 import shutil
+import stat
 import subprocess
 import sys
+import tempfile
 from pathlib import Path
 
 from ..filesystem.durable_locks import exclusive_file_lock
@@ -48,6 +50,71 @@ def default_releases_dir() -> Path:
 def default_current_link() -> Path:
     override = os.environ.get("SONDER_CURRENT_LINK", "").strip()
     return Path(override).expanduser() if override else sonder_paths.default_machine_home() / "current"
+
+
+# Per-file and aggregate ceilings for the TUF metadata snapshot.  python-tuf's
+# own defaults cap root at 512 KB and targets at 5 MB, so these only stop an
+# operator-supplied directory from turning the snapshot into an unbounded copy.
+_MAX_METADATA_FILE_BYTES = 16 * 1024 * 1024
+_MAX_METADATA_TOTAL_BYTES = 64 * 1024 * 1024
+
+# Runs inside ``python -I -S`` for migrate and health checks.  -I ignores every
+# PYTHON* variable (PYTHONPATH, PYTHONSTARTUP, ...), the user site and the
+# working directory; -S stops ``site`` from importing ``sitecustomize`` or
+# ``usercustomize`` from anywhere on the path.  The launcher then rebuilds the
+# path explicitly: stdlib, the release's own directories, and last the running
+# interpreter's site-packages (its .pth files are the interpreter's, not the
+# release's).  Only ``-m module``, ``-c code`` and ``script`` invocations are
+# accepted; anything else exits 2.
+_RELEASE_LAUNCHER = """\
+import os, runpy, site, sys, sysconfig
+release = sys.argv[1]
+args = sys.argv[2:]
+sys.path.extend([release, os.path.join(release, "runtime"), os.path.join(release, "scripts")])
+for _dir in dict.fromkeys(filter(None, (sysconfig.get_path("purelib"), sysconfig.get_path("platlib")))):
+    site.addsitedir(_dir)
+if len(args) >= 2 and args[0] == "-m":
+    sys.argv = [args[1], *args[2:]]
+    runpy.run_module(args[1], run_name="__main__", alter_sys=True)
+elif len(args) >= 2 and args[0] == "-c":
+    sys.argv = ["-c", *args[2:]]
+    exec(compile(args[1], "<string>", "exec"), {"__name__": "__main__", "__builtins__": __builtins__})
+elif args and not args[0].startswith("-"):
+    sys.argv = list(args)
+    runpy.run_path(os.path.join(release, args[0]), run_name="__main__")
+else:
+    sys.stderr.write("release launcher: unsupported interpreter arguments\\n")
+    raise SystemExit(2)
+"""
+
+
+def _copy_regular_file(source: Path, destination: Path, *, limit: int) -> int:
+    """Copy ``source`` into a new ``destination``; return the bytes copied.
+
+    The source is opened once and judged by ``fstat`` on that descriptor, so
+    a FIFO, device or directory is refused without reading it (O_NONBLOCK
+    keeps a POSIX FIFO open from blocking), and a source that grows past
+    ``limit`` bytes is refused instead of filling the disk.
+    """
+    flags = os.O_RDONLY | getattr(os, "O_BINARY", 0) | getattr(os, "O_NONBLOCK", 0)
+    descriptor = os.open(source, flags)
+    with open(descriptor, "rb") as reader:
+        if not stat.S_ISREG(os.fstat(reader.fileno()).st_mode):
+            raise TrustError(f"bundle entry {source.name!r} is not a regular file")
+        copied = 0
+        with open(destination, "xb") as writer:
+            for chunk in iter(lambda: reader.read(1 << 20), b""):
+                copied += len(chunk)
+                if copied > limit:
+                    raise TrustError(
+                        f"bundle entry {source.name!r} exceeds its {limit} byte bound"
+                    )
+                writer.write(chunk)
+    return copied
+
+
+def _same_path(left: str | os.PathLike, right: str | os.PathLike) -> bool:
+    return os.path.normcase(os.path.abspath(left)) == os.path.normcase(os.path.abspath(right))
 
 
 def confirm_nonce_for(plan: dict) -> str:
@@ -332,6 +399,85 @@ class UpdateManager:
             )
         return manifest, bundle
 
+    def _snapshot_bundle(
+        self, bundle: Path, plan: dict, private: Path
+    ) -> tuple[BundleManifest, Path]:
+        """Copy the operator's bundle into ``private`` exactly once.
+
+        Trust, hash and extraction then all read this private snapshot, so
+        a bundle directory changed after any of those checks cannot change
+        what is installed (the operator path is never re-read).  Copied:
+        ``manifest.json``, the regular files of ``metadata/`` (TUF), and the
+        archive as ``targets/<name>``.  The snapshot's manifest must still
+        be the one the plan verified at import.
+        """
+        _copy_regular_file(
+            bundle / "manifest.json", private / "manifest.json",
+            limit=_MAX_METADATA_FILE_BYTES,
+        )
+        manifest = BundleManifest.load(private / "manifest.json")
+        if manifest.sha256() != plan["target_manifest_sha256"]:
+            raise TrustError("bundle manifest changed since the plan was verified")
+        metadata = bundle / "metadata"
+        if metadata.is_dir():
+            (private / "metadata").mkdir()
+            total = 0
+            with os.scandir(metadata) as entries:
+                for entry in entries:
+                    if not entry.is_file(follow_symlinks=False):
+                        continue
+                    total += _copy_regular_file(
+                        Path(entry.path), private / "metadata" / entry.name,
+                        limit=_MAX_METADATA_FILE_BYTES,
+                    )
+                    if total > _MAX_METADATA_TOTAL_BYTES:
+                        raise TrustError("bundle metadata exceeds its size bound")
+        archive_info = manifest.get("archive") or {}
+        length = archive_info.get("length")
+        if type(length) is not int or length < 0:
+            raise TrustError("manifest lacks a valid archive length")
+        source = self._locate_archive(bundle, archive_info)
+        (private / "targets").mkdir()
+        archive = private / "targets" / source.name
+        _copy_regular_file(source, archive, limit=length)
+        return manifest, archive
+
+    def _replaceable_failed_release(self, path: Path) -> bool:
+        """True when ``path`` holds only a failed (rolled-back) release.
+
+        Such a directory is retained evidence (R-M11), not something any
+        pointer, rollback or recovery path may use: no record other than
+        ``failed`` names it and ``current`` does not point at it.
+        """
+        pointer = sonder_updates._read_pointer(self.current_link)
+        if pointer and _same_path(pointer, path):
+            return False
+        records = [
+            record for record in self.repository.list_releases()
+            if record["install_path"] and _same_path(record["install_path"], path)
+        ]
+        return bool(records) and all(record["status"] == "failed" for record in records)
+
+    def _release_dir_for(self, manifest: BundleManifest, plan: dict) -> Path:
+        """Pick a fresh release directory for this install.
+
+        A retry of a bundle whose earlier install rolled back finds that
+        attempt's directory still present.  It is kept as evidence and never
+        reused (it may hold whatever the failed migrate wrote); the retry gets
+        its own directory instead.  Any other existing directory is refused.
+        """
+        version = manifest["version"]
+        sha8 = manifest["commit_sha"][:8] if manifest["commit_sha"] != "unknown" else plan["update_id"][-8:]
+        canonical = self.releases_dir / f"{version}-{sha8}"
+        if not os.path.lexists(canonical):
+            return canonical
+        if not self._replaceable_failed_release(canonical):
+            raise UpdateError(f"release directory {canonical} already exists")
+        retry = self.releases_dir / f"{version}-{sha8}-{plan['update_id'][-8:]}"
+        if os.path.lexists(retry):
+            raise UpdateError(f"release directory {retry} already exists")
+        return retry
+
     # -- install -----------------------------------------------------------
 
     def install(
@@ -377,35 +523,35 @@ class UpdateManager:
             )
         step = 0
         staging: Path | None = None
+        private: Path | None = None
         final_dir: Path | None = None
         activation_begun = False
         try:
             # downloading/verified/staged: offline bundles are already local;
-            # the states still advance so the journal is uniform.
+            # the "download" is one copy into a private snapshot that trust,
+            # hash and extraction all read (the operator path is not re-read).
             plan = self.repository.advance(plan, "downloading")
-            archive = self._locate_archive(bundle, manifest.get("archive") or {})
+            private = Path(tempfile.mkdtemp(
+                prefix=f".bundle-{plan['update_id']}-", dir=self.releases_dir
+            ))
+            manifest, archive = self._snapshot_bundle(bundle, plan, private)
             step += 1
             self.repository.record_step(
                 update_id, step, "revalidate-trust", "ok",
                 evidence={"archive": archive.name},
             )
             verify_bundle_trust(
-                bundle, manifest, allow_unverified=allow_unverified
+                private, manifest, allow_unverified=allow_unverified
             )
-            if _sha256_file(archive) != (manifest.get("archive") or {}).get(
-                "sha256"
-            ):
+            archive_info = manifest.get("archive") or {}
+            if _sha256_file(archive) != archive_info.get("sha256"):
                 raise TrustError("archive hash changed since import")
+            if archive.stat().st_size != archive_info.get("length"):
+                raise TrustError("archive length changed since import")
             plan = self.repository.advance(plan, "verified")
 
             # Stage: extract into a fresh directory, never in place (R-M8).
-            version = manifest["version"]
-            sha8 = manifest["commit_sha"][:8] if manifest["commit_sha"] != "unknown" else plan["update_id"][-8:]
-            final_dir = self.releases_dir / f"{version}-{sha8}"
-            if final_dir.exists():
-                raise UpdateError(
-                    f"release directory {final_dir} already exists"
-                )
+            final_dir = self._release_dir_for(manifest, plan)
             staging = self.releases_dir / f".staging-{plan['update_id']}"
             shutil.rmtree(staging, ignore_errors=True)
             budget = max(
@@ -655,6 +801,8 @@ class UpdateManager:
         finally:
             if staging is not None:
                 shutil.rmtree(staging, ignore_errors=True)
+            if private is not None:
+                shutil.rmtree(private, ignore_errors=True)
             if ops is not None:
                 ops.release_maintenance_lock("update", owner_id=owner)
 
@@ -668,7 +816,26 @@ class UpdateManager:
             plan = self.repository.get_plan(update_id)
             status = plan["status"]
             detail = type(exc).__name__
-            if status in {"installing", "migrating", "health_check"} and final_dir is not None:
+            early = {
+                "downloading": "DOWNLOAD_FAILED",
+                "verified": "STAGE_FAILED",
+                "staged": "STAGE_FAILED",
+                "preflight": "PREFLIGHT_FAILED",
+                "backing_up": "BACKUP_FAILED",
+            }
+            if status in early:
+                # Nothing was published yet: the staging directory is removed
+                # by the caller, so failing the plan is the whole settlement
+                # and the same bundle can be imported and installed again.
+                code = "TRUST_FAILED" if isinstance(exc, TrustError) else early[status]
+                self.repository.record_step(
+                    update_id, step + 1, f"{status}-exception", "failed",
+                    error_code=code, evidence={"error": detail},
+                )
+                self.repository.advance(
+                    plan, "failed", error_code=code, error_detail=detail,
+                )
+            elif status in {"installing", "migrating", "health_check"} and final_dir is not None:
                 code = {
                     "installing": "INSTALL_FAILED",
                     "migrating": "MIGRATION_FAILED",
@@ -754,18 +921,28 @@ class UpdateManager:
     def _run_in_release(
         self, release_dir: Path, args: list[str], *, timeout: float
     ) -> subprocess.CompletedProcess:
-        env = dict(os.environ)
-        env["PYTHONPATH"] = os.pathsep.join([
-            str(release_dir),
-            str(release_dir / "runtime"),
-            str(release_dir / "scripts"),
-        ])
+        """Run ``python <args>`` against ``release_dir``'s code, isolated.
+
+        ``-I -S`` plus ``_RELEASE_LAUNCHER`` replace the old PYTHONPATH
+        injection, which put the release first on the path while ``site``
+        was still enabled, so a release-level ``sitecustomize.py`` or ``.pth``
+        ran before the requested command.  The environment is inherited
+        unchanged for the SONDER_* settings the commands read; -I makes the
+        child ignore PYTHON* variables, so ``-X utf8`` pins the stdout
+        encoding the parent decodes.  ``-B`` keeps the run from writing
+        ``__pycache__`` into the release, so the published tree stays exactly
+        the verified manifest tree.
+        """
         return subprocess.run(
-            [sys.executable, *args],
+            [
+                sys.executable, "-I", "-S", "-B", "-X", "utf8",
+                "-c", _RELEASE_LAUNCHER, str(release_dir), *args,
+            ],
             cwd=release_dir,
-            env=env,
             capture_output=True,
             text=True,
+            encoding="utf-8",
+            errors="replace",
             timeout=timeout,
         )
 
