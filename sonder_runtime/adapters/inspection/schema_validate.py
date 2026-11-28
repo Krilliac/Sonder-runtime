@@ -16,7 +16,9 @@ Security invariants:
 - Both data and schema files pass ``file_ops.require_read_access``, reparse-point
   refusal, sensitive-directory refusal, and byte ceilings.
 - External/HTTP ``$ref`` URIs are always refused (local fragment refs only).
-- Regex ``pattern`` length is bounded and evaluated without spawning processes.
+- Regex ``pattern`` length is bounded, statically screened for ReDoS, and every
+  match runs in a killable child process under a per-match wall-clock limit
+  (``regex_worker``); a match that outlives it fails validation with an error.
 """
 from __future__ import annotations
 
@@ -29,6 +31,11 @@ from typing import Any
 
 import sonder_runtime.adapters.filesystem.file_ops as file_ops
 from sonder_runtime.adapters.inspection.regex_lab import detect_redos_hazards
+from sonder_runtime.adapters.inspection.regex_worker import (
+    RegexExecWorker,
+    RegexTimeout,
+    RegexWorkerError,
+)
 
 
 MAX_DATA_BYTES = 16 * 1024 * 1024
@@ -39,10 +46,47 @@ MAX_PATTERN_CHARS = 512
 MAX_PATTERN_INPUT_CHARS = 65_536
 MAX_MEDIUM_PATTERN_INPUT_CHARS = 4_096
 MAX_JSONL_RECORDS = 10_000
+# Wall-clock limit for a single ``pattern`` match.
+PATTERN_MATCH_TIMEOUT_SECONDS = 2.0
 
 
 class SchemaValidateError(ValueError):
     """Stable rejection from bounded schema validation."""
+
+
+class _PatternMatcher:
+    """Runs ``pattern`` keyword matches for one ``validate_schema`` call.
+
+    Ownership: created and closed by ``validate_schema``, used from that call's
+    thread only. Starts one ``RegexExecWorker`` child lazily on the first match
+    and reuses it; ``close()`` stops it. A timeout or worker failure raises
+    ``SchemaValidateError`` so a match that never finished cannot pass.
+    """
+
+    def __init__(self) -> None:
+        self._worker: RegexExecWorker | None = None
+
+    def search(self, pattern: str, value: str) -> bool:
+        try:
+            if self._worker is None:
+                self._worker = RegexExecWorker()
+            reply = self._worker.execute(
+                {"pattern": pattern, "flags": 0, "mode": "test", "text": value},
+                PATTERN_MATCH_TIMEOUT_SECONDS,
+            )
+        except RegexTimeout as exc:
+            raise SchemaValidateError(
+                f"schema regex pattern match exceeded the {PATTERN_MATCH_TIMEOUT_SECONDS:.1f}s "
+                "time limit (likely ReDoS / catastrophic backtracking)"
+            ) from exc
+        except RegexWorkerError as exc:
+            raise SchemaValidateError(f"schema regex pattern could not be evaluated: {exc}") from exc
+        return bool(reply.get("matched"))
+
+    def close(self) -> None:
+        if self._worker is not None:
+            self._worker.close()
+            self._worker = None
 
 
 def _resolve_file(
@@ -178,6 +222,7 @@ def _validate_node(
     errors: list[dict[str, Any]],
     depth: int,
     active_refs: frozenset[str],
+    matcher: _PatternMatcher,
 ) -> None:
     if len(errors) >= MAX_ERRORS:
         return
@@ -196,7 +241,7 @@ def _validate_node(
         if ref in active_refs:
             raise SchemaValidateError("cyclic $ref detected: %s" % ref)
         target = _resolve_local_ref(root_schema, ref)
-        _validate_node(value, target, root_schema, pointer, errors, depth + 1, active_refs | {ref})
+        _validate_node(value, target, root_schema, pointer, errors, depth + 1, active_refs | {ref}, matcher)
 
     if "type" in schema:
         expected = schema["type"]
@@ -232,7 +277,7 @@ def _validate_node(
             if len(pat) > MAX_PATTERN_CHARS:
                 raise SchemaValidateError("schema pattern exceeds length ceiling")
             try:
-                compiled = re.compile(pat)
+                re.compile(pat)
             except re.error as exc:
                 raise SchemaValidateError("invalid schema regex pattern: %s" % exc) from exc
             hazards = detect_redos_hazards(pat)
@@ -246,7 +291,7 @@ def _validate_node(
                 raise SchemaValidateError(
                     "string exceeds regex validation length ceiling (%d > %d chars)" % (len(value), input_cap)
                 )
-            if compiled.search(value) is None:
+            if not matcher.search(pat, value):
                 errors.append({"path": pointer, "message": "string does not match pattern %r" % pat})
 
     if isinstance(value, (int, float)) and not isinstance(value, bool):
@@ -287,7 +332,7 @@ def _validate_node(
             for idx, item in enumerate(value):
                 if len(errors) >= MAX_ERRORS:
                     break
-                _validate_node(item, item_schema, root_schema, f"{pointer}[{idx}]", errors, depth + 1, active_refs)
+                _validate_node(item, item_schema, root_schema, f"{pointer}[{idx}]", errors, depth + 1, active_refs, matcher)
 
     if isinstance(value, dict):
         if "minProperties" in schema and len(value) < int(schema["minProperties"]):
@@ -304,21 +349,21 @@ def _validate_node(
                 break
             child_ptr = f"{pointer}.{k}"
             if k in props:
-                _validate_node(v, props[k], root_schema, child_ptr, errors, depth + 1, active_refs)
+                _validate_node(v, props[k], root_schema, child_ptr, errors, depth + 1, active_refs, matcher)
             elif additional is False:
                 errors.append({"path": child_ptr, "message": "unexpected additional property %r" % k})
             elif isinstance(additional, dict):
-                _validate_node(v, additional, root_schema, child_ptr, errors, depth + 1, active_refs)
+                _validate_node(v, additional, root_schema, child_ptr, errors, depth + 1, active_refs, matcher)
 
     if "allOf" in schema and isinstance(schema["allOf"], list):
         for sub in schema["allOf"]:
-            _validate_node(value, sub, root_schema, pointer, errors, depth + 1, active_refs)
+            _validate_node(value, sub, root_schema, pointer, errors, depth + 1, active_refs, matcher)
 
     if "anyOf" in schema and isinstance(schema["anyOf"], list):
         matched = False
         for sub in schema["anyOf"]:
             probe: list[dict[str, Any]] = []
-            _validate_node(value, sub, root_schema, pointer, probe, depth + 1, active_refs)
+            _validate_node(value, sub, root_schema, pointer, probe, depth + 1, active_refs, matcher)
             if not probe:
                 matched = True
                 break
@@ -329,7 +374,7 @@ def _validate_node(
         matches = 0
         for sub in schema["oneOf"]:
             probe = []
-            _validate_node(value, sub, root_schema, pointer, probe, depth + 1, active_refs)
+            _validate_node(value, sub, root_schema, pointer, probe, depth + 1, active_refs, matcher)
             if not probe:
                 matches += 1
         if matches != 1:
@@ -337,7 +382,7 @@ def _validate_node(
 
     if "not" in schema:
         probe = []
-        _validate_node(value, schema["not"], root_schema, pointer, probe, depth + 1, active_refs)
+        _validate_node(value, schema["not"], root_schema, pointer, probe, depth + 1, active_refs, matcher)
         if not probe:
             errors.append({"path": pointer, "message": "value matched disallowed 'not' schema"})
 
@@ -382,15 +427,19 @@ def validate_schema(
 
     data_format, payload = _load_data(data_target)
     errors: list[dict[str, Any]] = []
-    if data_format == "jsonl":
-        for idx, rec in enumerate(payload):
-            if len(errors) >= MAX_ERRORS:
-                break
-            _validate_node(rec, schema, schema, f"$[{idx}]", errors, 0, frozenset())
-        records_checked = len(payload)
-    else:
-        _validate_node(payload, schema, schema, "$", errors, 0, frozenset())
-        records_checked = 1
+    matcher = _PatternMatcher()
+    try:
+        if data_format == "jsonl":
+            for idx, rec in enumerate(payload):
+                if len(errors) >= MAX_ERRORS:
+                    break
+                _validate_node(rec, schema, schema, f"$[{idx}]", errors, 0, frozenset(), matcher)
+            records_checked = len(payload)
+        else:
+            _validate_node(payload, schema, schema, "$", errors, 0, frozenset(), matcher)
+            records_checked = 1
+    finally:
+        matcher.close()
 
     return {
         "ok": True,
