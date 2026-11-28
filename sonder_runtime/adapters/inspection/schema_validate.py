@@ -20,10 +20,11 @@ Security invariants:
   any data file is resolved or read (inline schemas: before any filesystem
   access), so a hazardous schema is refused at static-check speed; every
   match runs in a killable child process (``regex_worker``) under a per-match
-  wall-clock limit and one shared wall-clock budget for the whole
-  ``validate_schema`` call, so many near-limit matches across records or
-  array items cannot add up to an unbounded run; a match that outlives
-  either limit fails validation with an error.
+  wall-clock limit, one regex-time budget shared by every match of the
+  ``validate_schema`` call (so many near-limit matches across records or
+  array items cannot add up to an unbounded run) and a wall-clock ceiling on
+  the whole matching phase (so sheer volume of cheap matches is bounded too);
+  a match that outlives any of them fails validation with an error.
 """
 from __future__ import annotations
 
@@ -54,11 +55,25 @@ MAX_MEDIUM_PATTERN_INPUT_CHARS = 4_096
 MAX_JSONL_RECORDS = 10_000
 # Wall-clock limit for a single ``pattern`` match.
 PATTERN_MATCH_TIMEOUT_SECONDS = 2.0
-# Wall-clock budget shared by every ``pattern`` match of one
-# ``validate_schema`` call, counted from the first match. Sized so benign
-# validation of a full-size JSONL file (10,000 records x a few pattern fields,
-# each match one worker round trip) fits.
-PATTERN_MATCH_BUDGET_SECONDS = 10.0
+# Regex execution time shared by every ``pattern`` match of one
+# ``validate_schema`` call, as timed by the worker around each request (the
+# pipe round trip is not counted). Same figure as ``regex_lab``'s per-call
+# budget. Benign patterns run in microseconds, so the largest JSONL file
+# (10,000 records x 3 pattern fields) spends a few hundredths of a second of
+# it; near-limit backtracking matches (0.1-2s each) spend it within a few
+# records, so such a call does at most this much regex work (plus one
+# round-trip allowance).
+PATTERN_MATCH_BUDGET_SECONDS = 3.0
+# Wall-clock ceiling on the matching phase of one call, counted from the first
+# match. Bounds what the regex budget does not count -- one worker round trip
+# (measured 0.05-0.3ms, load dependent) per match -- so an array of millions
+# of short strings cannot run for many minutes. The largest JSONL file with 3
+# pattern fields took 2.6-10s of it on a 12-core desktop under varying load:
+# a 6x margin or more.
+PATTERN_MATCH_WALL_SECONDS = 60.0
+# Wait allowed per match beyond the regex budget left, for the round trip
+# itself; without it a near-empty budget would time out a benign match.
+_ROUND_TRIP_ALLOWANCE_SECONDS = 0.25
 
 
 class SchemaValidateError(ValueError):
@@ -70,18 +85,23 @@ class _PatternMatcher:
 
     Ownership: created and closed by ``validate_schema``, used from that call's
     thread only. Starts one ``RegexExecWorker`` child lazily on the first match
-    and reuses it; ``close()`` stops it. The first match starts one wall-clock
-    deadline (``PATTERN_MATCH_BUDGET_SECONDS``) that every later match shares;
-    each match waits at most the smaller of the per-match limit and what is
-    left of that budget. A timeout, a spent budget or a worker failure raises
-    ``SchemaValidateError`` so a match that never finished cannot pass.
-    Also memoises the static ReDoS screen per distinct pattern so it runs once
-    per call rather than once per validated node.
+    and reuses it; ``close()`` stops it. Each match's regex time (the worker's
+    own ``regex_seconds``, capped at the measured round trip) is charged to one
+    ``PATTERN_MATCH_BUDGET_SECONDS`` budget; the first match also starts a
+    ``PATTERN_MATCH_WALL_SECONDS`` deadline. Each match waits at most the
+    smallest of the per-match limit, the regex budget left (plus a round-trip
+    allowance) and the wall-clock time left. A timeout, a spent budget or
+    ceiling, or a worker failure raises ``SchemaValidateError`` so a match that
+    never finished cannot pass. Also memoises the static ReDoS screen per
+    distinct pattern so it runs once per call rather than once per validated
+    node.
     """
 
     def __init__(self) -> None:
         self._worker: RegexExecWorker | None = None
-        self._deadline: float | None = None
+        self._wall_deadline: float | None = None
+        self._regex_spent = 0.0
+        self._matches = 0
         self._screens: dict[str, list[dict[str, str]]] = {}
 
     def screen(self, pattern: str) -> list[dict[str, str]]:
@@ -95,33 +115,65 @@ class _PatternMatcher:
     def _budget_error() -> SchemaValidateError:
         return SchemaValidateError(
             f"schema regex pattern matching exceeded the {PATTERN_MATCH_BUDGET_SECONDS:.1f}s "
-            "per-call time budget (likely ReDoS / catastrophic backtracking)"
+            "per-call regex time budget (likely ReDoS / catastrophic backtracking)"
+        )
+
+    def _wall_error(self) -> SchemaValidateError:
+        return SchemaValidateError(
+            f"schema regex pattern matching exceeded the {PATTERN_MATCH_WALL_SECONDS:.1f}s "
+            f"per-call wall-clock limit after {self._matches} matches "
+            "(too many pattern-checked values)"
         )
 
     def search(self, pattern: str, value: str) -> bool:
-        budget_bound = False
+        bound = "match"
         try:
             if self._worker is None:
                 self._worker = RegexExecWorker()
-            if self._deadline is None:
-                self._deadline = time.monotonic() + PATTERN_MATCH_BUDGET_SECONDS
-            remaining = self._deadline - time.monotonic()
-            if remaining <= 0:
+            now = time.monotonic()
+            if self._wall_deadline is None:
+                self._wall_deadline = now + PATTERN_MATCH_WALL_SECONDS
+            wall_left = self._wall_deadline - now
+            if wall_left <= 0:
+                raise self._wall_error()
+            regex_left = PATTERN_MATCH_BUDGET_SECONDS - self._regex_spent
+            if regex_left <= 0:
                 raise self._budget_error()
-            budget_bound = remaining < PATTERN_MATCH_TIMEOUT_SECONDS
+            wait = PATTERN_MATCH_TIMEOUT_SECONDS
+            if regex_left + _ROUND_TRIP_ALLOWANCE_SECONDS < wait:
+                wait, bound = regex_left + _ROUND_TRIP_ALLOWANCE_SECONDS, "budget"
+            if wall_left < wait:
+                wait, bound = wall_left, "wall"
+            # perf_counter, not monotonic: on Windows monotonic ticks every
+            # ~15.6ms, which would round most round trips (and so, through the
+            # cap below, most charges) down to zero.
+            sent = time.perf_counter()
             reply = self._worker.execute(
-                {"pattern": pattern, "flags": 0, "mode": "test", "text": value},
-                remaining if budget_bound else PATTERN_MATCH_TIMEOUT_SECONDS,
+                {"pattern": pattern, "flags": 0, "mode": "test", "text": value}, wait,
             )
+            round_trip = time.perf_counter() - sent
         except RegexTimeout as exc:
-            if budget_bound:
+            if bound == "budget":
                 raise self._budget_error() from exc
+            if bound == "wall":
+                raise self._wall_error() from exc
             raise SchemaValidateError(
                 f"schema regex pattern match exceeded the {PATTERN_MATCH_TIMEOUT_SECONDS:.1f}s "
                 "time limit (likely ReDoS / catastrophic backtracking)"
             ) from exc
         except RegexWorkerError as exc:
             raise SchemaValidateError(f"schema regex pattern could not be evaluated: {exc}") from exc
+        self._matches += 1
+        measured = reply.get("regex_seconds")
+        if (
+            isinstance(measured, (int, float)) and not isinstance(measured, bool)
+            and math.isfinite(measured) and measured >= 0
+        ):
+            # The child's figure excludes the pipe round trip; it can never
+            # exceed the round trip it is part of.
+            self._regex_spent += min(float(measured), round_trip)
+        else:
+            self._regex_spent += round_trip
         return bool(reply.get("matched"))
 
     def close(self) -> None:

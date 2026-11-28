@@ -34,9 +34,12 @@ DEFAULT_STARTUP_TIMEOUT_SECONDS = 10.0
 # "match", "fullmatch" or "findall"), text, and for the non-"test" modes
 # limit plus an optional replacement. "test" answers {"matched": bool}; the
 # other modes answer {"matches": [...]} plus substitution keys when a
-# replacement is given. Any failure answers {"error": "..."}.
+# replacement is given. Every successful reply also carries "regex_seconds":
+# the child's own wall-clock time for compiling (when not cached) and running
+# the request, excluding the pipe round trip. Any failure answers
+# {"error": "..."}.
 _WORKER_SOURCE = r"""
-import json, re, sys
+import json, re, sys, time
 source = sys.stdin.buffer
 sink = sys.stdout.buffer
 cache = {}
@@ -85,7 +88,10 @@ while True:
     if not line:
         break
     try:
-        reply = answer(json.loads(line))
+        request = json.loads(line)
+        started = time.perf_counter()
+        reply = answer(request)
+        reply["regex_seconds"] = time.perf_counter() - started
     except Exception as exc:
         reply = {"error": "%s: %s" % (type(exc).__name__, exc)}
     sink.write(json.dumps(reply).encode("ascii") + b"\n")

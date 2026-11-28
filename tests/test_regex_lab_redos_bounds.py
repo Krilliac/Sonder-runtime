@@ -229,13 +229,22 @@ NEAR_LIMIT_COUNT = 2_000
 NEAR_LIMIT_SCHEMA = {"type": "string", "not": {"pattern": NEAR_LIMIT_PATTERN}}
 
 
-def _schema_budget_child(tmp_path: Path, data_name: str, data_text: str, schema: dict) -> dict:
+def _schema_budget_child(
+    tmp_path: Path,
+    data_name: str,
+    data_text: str,
+    schema: dict,
+    overrides: dict[str, float] | None = None,
+) -> dict:
+    """Run one ``validate_schema`` call in a child; ``overrides`` sets module limits first."""
     data_file = tmp_path / data_name
     data_file.write_text(data_text, encoding="utf-8")
     return _run_child(
         f"""
         import json, time
         from sonder_runtime.adapters.inspection import schema_validate as sv
+        for name, value in {dict(overrides or {})!r}.items():
+            setattr(sv, name, value)
         started = time.monotonic()
         try:
             res = sv.validate_schema({str(data_file)!r}, schema_json={json.dumps(schema)!r})
@@ -252,7 +261,7 @@ def _schema_budget_child(tmp_path: Path, data_name: str, data_text: str, schema:
 
 def _assert_budget_stopped(out: dict) -> None:
     assert out["raised"] is True, out
-    assert "budget" in out["message"].lower(), out
+    assert "regex time budget" in out["message"].lower(), out
     assert out["budget"] is not None, out
     # The whole call is bounded by one budget plus slack for worker start-up
     # and the in-process tree walk -- not by count x per-match limit.
@@ -290,3 +299,84 @@ def test_schema_validate_many_benign_records_fit_the_budget(tmp_path):
     }
     out = _schema_budget_child(tmp_path, "benign.jsonl", data, schema)
     assert out["raised"] is False and out["valid"] is True and out["error_count"] == 0, out
+
+
+# Cheap, unhazarded patterns: each match is microseconds of regex work and one
+# worker pipe round trip (measured 0.05-0.3ms, load dependent), so 3,000
+# records x 3 fields spend roughly 0.5-3s of wall clock almost entirely on
+# round trips and only milliseconds on regex work.
+BENIGN_RECORDS = 3_000
+BENIGN_SCHEMA = {
+    "type": "object",
+    "properties": {
+        "id": {"type": "string", "pattern": r"^rec_\d+$"},
+        "tag": {"type": "string", "pattern": r"^t\d!$"},
+        "email": {"type": "string", "pattern": r"^[a-z0-9]+@[a-z]+\.com$"},
+    },
+}
+
+
+def _benign_records_text() -> str:
+    return "\n".join(
+        json.dumps({"id": f"rec_{i}", "tag": f"t{i % 7}!", "email": f"u{i}@ex.com"})
+        for i in range(BENIGN_RECORDS)
+    )
+
+
+def test_schema_validate_round_trips_do_not_spend_the_regex_budget(tmp_path):
+    # The budget counts regex execution, not pipe round trips: with it cut to
+    # 0.25s, a benign file whose 9,000 matches take 0.5s or more of wall clock
+    # (round trips) but only milliseconds of regex work must still validate.
+    # (A wall-clock budget measured from the first match fails here -- and at
+    # 10s it left the largest JSONL file, 10,000 records x 3 fields, which
+    # took up to 9.8s on a loaded machine, with no headroom.)
+    out = _schema_budget_child(
+        tmp_path, "benign3.jsonl", _benign_records_text(), BENIGN_SCHEMA,
+        {"PATTERN_MATCH_BUDGET_SECONDS": 0.25},
+    )
+    assert out["raised"] is False and out["valid"] is True and out["error_count"] == 0, out
+
+
+def test_schema_validate_wall_clock_ceiling_bounds_many_cheap_matches(tmp_path):
+    # What the regex budget does not count (one round trip per match, i.e.
+    # sheer volume of pattern-checked values) is bounded by a separate
+    # wall-clock ceiling on the matching phase. 0.05s is well under what 9,000
+    # round trips take even on an idle machine.
+    out = _schema_budget_child(
+        tmp_path, "benign3w.jsonl", _benign_records_text(), BENIGN_SCHEMA,
+        {"PATTERN_MATCH_WALL_SECONDS": 0.05},
+    )
+    assert out["raised"] is True, out
+    assert "wall-clock" in out["message"].lower(), out
+    assert out["elapsed"] < 0.05 + 8.0, out
+
+
+def test_pattern_matcher_charges_each_match_its_worker_regex_time():
+    # Every match must be charged the worker's own regex time. Measuring the
+    # round trip that caps the charge with a coarse clock (time.monotonic
+    # ticks every ~15.6ms on Windows) rounds most short matches down to a free
+    # zero, so many short-but-slow matches would never spend the budget.
+    # In-process is safe here: the regex itself only ever runs in the worker.
+    from sonder_runtime.adapters.inspection import schema_validate as sv
+    from sonder_runtime.adapters.inspection.regex_worker import RegexExecWorker
+
+    matcher = sv._PatternMatcher()
+    worker = RegexExecWorker()
+    reported: list[float] = []
+    real_execute = worker.execute
+
+    def recording_execute(request, timeout):
+        reply = real_execute(request, timeout)
+        reported.append(reply["regex_seconds"])
+        return reply
+
+    worker.execute = recording_execute  # type: ignore[method-assign]
+    matcher._worker = worker
+    try:
+        for i in range(300):
+            assert matcher.search(r"^rec_\d+$", f"rec_{i}") is True
+    finally:
+        matcher.close()
+    assert len(reported) == 300
+    assert sum(reported) > 0
+    assert matcher._regex_spent == pytest.approx(sum(reported), rel=1e-6)
