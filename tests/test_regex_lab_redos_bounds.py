@@ -211,3 +211,82 @@ def test_schema_validate_benign_pattern_still_validates(tmp_path):
     assert out == {"raised": False, "valid": True, "errors": []}
     out = _schema_child(tmp_path, r"^\w+!$", "abc")
     assert out["raised"] is False and out["valid"] is False
+
+
+# --- schema_validate: one time budget per call ------------------------------
+
+# Rated medium (not refused), so each match runs. Matching is cubic in the
+# length here: on 600 chars one match takes roughly 0.1-0.5s (machine and load
+# dependent), safely under the 2s per-match limit, so only a per-call budget
+# stops it; without one the total grows with the number of records / array
+# items (2,000 x 0.1s is already far past the budget and the child timeout).
+NEAR_LIMIT_PATTERN = r"\w*\w*!"
+NEAR_LIMIT_VALUE = "a" * 600
+NEAR_LIMIT_COUNT = 2_000
+# Wrapped in ``not`` so each failed match is a pass of the outer schema: no
+# validation error is recorded, so MAX_ERRORS never ends the run early and
+# every record / item pays for its match.
+NEAR_LIMIT_SCHEMA = {"type": "string", "not": {"pattern": NEAR_LIMIT_PATTERN}}
+
+
+def _schema_budget_child(tmp_path: Path, data_name: str, data_text: str, schema: dict) -> dict:
+    data_file = tmp_path / data_name
+    data_file.write_text(data_text, encoding="utf-8")
+    return _run_child(
+        f"""
+        import json, time
+        from sonder_runtime.adapters.inspection import schema_validate as sv
+        started = time.monotonic()
+        try:
+            res = sv.validate_schema({str(data_file)!r}, schema_json={json.dumps(schema)!r})
+            out = {{"raised": False, "valid": res["valid"], "error_count": res["error_count"]}}
+        except sv.SchemaValidateError as exc:
+            out = {{"raised": True, "message": str(exc)}}
+        out["elapsed"] = time.monotonic() - started
+        out["budget"] = getattr(sv, "PATTERN_MATCH_BUDGET_SECONDS", None)
+        print(json.dumps(out))
+        """,
+        {"SONDER_FILE_ROOTS": str(tmp_path)},
+    )
+
+
+def _assert_budget_stopped(out: dict) -> None:
+    assert out["raised"] is True, out
+    assert "budget" in out["message"].lower(), out
+    assert out["budget"] is not None, out
+    # The whole call is bounded by one budget plus slack for worker start-up
+    # and the in-process tree walk -- not by count x per-match limit.
+    assert out["elapsed"] < out["budget"] + 8.0, out
+
+
+def test_near_limit_pattern_is_rated_medium_not_refused():
+    hazards = rl_mod.detect_redos_hazards(NEAR_LIMIT_PATTERN)
+    assert hazards, hazards
+    assert not any(h.get("severity") == "high" for h in hazards), hazards
+
+
+def test_schema_validate_many_near_limit_jsonl_records_share_one_budget(tmp_path):
+    data = "\n".join(json.dumps({"v": NEAR_LIMIT_VALUE}) for _ in range(NEAR_LIMIT_COUNT))
+    schema = {"type": "object", "properties": {"v": NEAR_LIMIT_SCHEMA}}
+    _assert_budget_stopped(_schema_budget_child(tmp_path, "records.jsonl", data, schema))
+
+
+def test_schema_validate_many_near_limit_array_items_share_one_budget(tmp_path):
+    data = json.dumps([NEAR_LIMIT_VALUE] * NEAR_LIMIT_COUNT)
+    schema = {"type": "array", "items": NEAR_LIMIT_SCHEMA}
+    _assert_budget_stopped(_schema_budget_child(tmp_path, "items.json", data, schema))
+
+
+def test_schema_validate_many_benign_records_fit_the_budget(tmp_path):
+    data = "\n".join(
+        json.dumps({"id": f"rec_{i}", "tag": f"t{i % 7}!"}) for i in range(5_000)
+    )
+    schema = {
+        "type": "object",
+        "properties": {
+            "id": {"type": "string", "pattern": r"^rec_\d+$"},
+            "tag": {"type": "string", "pattern": r"^t\d!$"},
+        },
+    }
+    out = _schema_budget_child(tmp_path, "benign.jsonl", data, schema)
+    assert out["raised"] is False and out["valid"] is True and out["error_count"] == 0, out

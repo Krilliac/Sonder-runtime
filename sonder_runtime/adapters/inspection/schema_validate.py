@@ -19,8 +19,11 @@ Security invariants:
 - Regex ``pattern`` length is bounded and statically screened for ReDoS before
   any data file is resolved or read (inline schemas: before any filesystem
   access), so a hazardous schema is refused at static-check speed; every
-  match runs in a killable child process under a per-match wall-clock limit
-  (``regex_worker``); a match that outlives it fails validation with an error.
+  match runs in a killable child process (``regex_worker``) under a per-match
+  wall-clock limit and one shared wall-clock budget for the whole
+  ``validate_schema`` call, so many near-limit matches across records or
+  array items cannot add up to an unbounded run; a match that outlives
+  either limit fails validation with an error.
 """
 from __future__ import annotations
 
@@ -28,6 +31,7 @@ import json
 import math
 from pathlib import Path
 import re
+import time
 import tomllib
 from typing import Any
 
@@ -50,6 +54,11 @@ MAX_MEDIUM_PATTERN_INPUT_CHARS = 4_096
 MAX_JSONL_RECORDS = 10_000
 # Wall-clock limit for a single ``pattern`` match.
 PATTERN_MATCH_TIMEOUT_SECONDS = 2.0
+# Wall-clock budget shared by every ``pattern`` match of one
+# ``validate_schema`` call, counted from the first match. Sized so benign
+# validation of a full-size JSONL file (10,000 records x a few pattern fields,
+# each match one worker round trip) fits.
+PATTERN_MATCH_BUDGET_SECONDS = 10.0
 
 
 class SchemaValidateError(ValueError):
@@ -61,22 +70,52 @@ class _PatternMatcher:
 
     Ownership: created and closed by ``validate_schema``, used from that call's
     thread only. Starts one ``RegexExecWorker`` child lazily on the first match
-    and reuses it; ``close()`` stops it. A timeout or worker failure raises
+    and reuses it; ``close()`` stops it. The first match starts one wall-clock
+    deadline (``PATTERN_MATCH_BUDGET_SECONDS``) that every later match shares;
+    each match waits at most the smaller of the per-match limit and what is
+    left of that budget. A timeout, a spent budget or a worker failure raises
     ``SchemaValidateError`` so a match that never finished cannot pass.
+    Also memoises the static ReDoS screen per distinct pattern so it runs once
+    per call rather than once per validated node.
     """
 
     def __init__(self) -> None:
         self._worker: RegexExecWorker | None = None
+        self._deadline: float | None = None
+        self._screens: dict[str, list[dict[str, str]]] = {}
+
+    def screen(self, pattern: str) -> list[dict[str, str]]:
+        """Return the (cached) medium-hazard list for ``pattern``; see ``_screen_pattern``."""
+        cached = self._screens.get(pattern)
+        if cached is None:
+            cached = self._screens[pattern] = _screen_pattern(pattern)
+        return cached
+
+    @staticmethod
+    def _budget_error() -> SchemaValidateError:
+        return SchemaValidateError(
+            f"schema regex pattern matching exceeded the {PATTERN_MATCH_BUDGET_SECONDS:.1f}s "
+            "per-call time budget (likely ReDoS / catastrophic backtracking)"
+        )
 
     def search(self, pattern: str, value: str) -> bool:
+        budget_bound = False
         try:
             if self._worker is None:
                 self._worker = RegexExecWorker()
+            if self._deadline is None:
+                self._deadline = time.monotonic() + PATTERN_MATCH_BUDGET_SECONDS
+            remaining = self._deadline - time.monotonic()
+            if remaining <= 0:
+                raise self._budget_error()
+            budget_bound = remaining < PATTERN_MATCH_TIMEOUT_SECONDS
             reply = self._worker.execute(
                 {"pattern": pattern, "flags": 0, "mode": "test", "text": value},
-                PATTERN_MATCH_TIMEOUT_SECONDS,
+                remaining if budget_bound else PATTERN_MATCH_TIMEOUT_SECONDS,
             )
         except RegexTimeout as exc:
+            if budget_bound:
+                raise self._budget_error() from exc
             raise SchemaValidateError(
                 f"schema regex pattern match exceeded the {PATTERN_MATCH_TIMEOUT_SECONDS:.1f}s "
                 "time limit (likely ReDoS / catastrophic backtracking)"
@@ -342,7 +381,7 @@ def _validate_node(
             errors.append({"path": pointer, "message": "string length %d > maxLength %d" % (len(value), int(schema["maxLength"]))})
         if "pattern" in schema:
             pat = str(schema["pattern"])
-            hazards = _screen_pattern(pat)
+            hazards = matcher.screen(pat)
             input_cap = MAX_MEDIUM_PATTERN_INPUT_CHARS if hazards else MAX_PATTERN_INPUT_CHARS
             if len(value) > input_cap:
                 raise SchemaValidateError(
