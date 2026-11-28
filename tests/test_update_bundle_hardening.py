@@ -18,6 +18,9 @@ from __future__ import annotations
 import io
 import json
 import os
+import site
+import subprocess
+import sys
 import tarfile
 from pathlib import Path
 
@@ -400,3 +403,110 @@ def test_retry_after_rollback_does_not_reuse_unlisted_leftovers(tmp_path, monkey
     assert done["status"] == "committed", done
     active = manager.repository.release_by_status("active")
     assert "leftover_from_failed_attempt.py" not in _all_files(Path(active["install_path"]))
+
+
+# ---------------------------------------------------------------------------
+# Item 4 follow-up: -I -S must still see the running venv's site-packages
+# ---------------------------------------------------------------------------
+
+_VENV_PROBE = '''\
+import sys
+
+MARK = "venv-only-probe-ok"
+
+if __name__ == "__main__":
+    print(MARK, sys.prefix)
+'''
+
+# A release-shipped module with the same name as the one the venv's .pth
+# imports.  If the .pth line ever resolves against the release, this runs.
+_RELEASE_PTH_SHADOW = '''\
+import os
+
+with open(os.path.join(os.path.dirname(os.path.abspath(__file__)), "PTH_SHADOW_RAN"), "w") as fh:
+    fh.write("ran")
+'''
+
+_VENV_PARENT = '''\
+import json, sys
+from pathlib import Path
+from sonder_runtime.adapters.updates.engine import UpdateManager
+from sonder_runtime.adapters.updates.service import UpdateRepository
+
+root = Path(sys.argv[1])
+release = root / "release"
+manager = UpdateManager(
+    repository=UpdateRepository(str(root / "updates-child.db")),
+    releases_dir=root / "releases-child",
+    current_link=root / "current-child",
+)
+out = {}
+for key, args in (
+    ("dash_c", ["-c", "import sys, venv_only_probe; print(venv_only_probe.MARK, sys.prefix)"]),
+    ("dash_m", ["-m", "venv_only_probe"]),
+):
+    result = manager._run_in_release(release, args, timeout=120)
+    out[key] = {"rc": result.returncode, "stdout": result.stdout, "stderr": result.stderr}
+out["parent_prefix"] = sys.prefix
+print(json.dumps(out))
+'''
+
+
+def test_release_subprocess_imports_from_the_running_venv(tmp_path):
+    """The migrate step and {python} health checks run ``sys.executable -I -S``.
+    -S skips ``site.venv()``, so without help the child resolves the BASE
+    interpreter's site-packages and never sees what the venv installed.  Run
+    ``_run_in_release`` from a venv parent and import a module that exists only
+    in that venv, both as ``-c`` and as ``-m`` (the migrate form)."""
+    venv_dir = tmp_path / "venv"
+    subprocess.run(
+        [sys.executable, "-m", "venv", "--without-pip", str(venv_dir)],
+        check=True, capture_output=True, timeout=300,
+    )
+    venv_python = venv_dir / ("Scripts/python.exe" if os.name == "nt" else "bin/python")
+    assert venv_python.exists(), venv_python
+    purelib = Path(subprocess.run(
+        [str(venv_python), "-I", "-c", "import sysconfig; print(sysconfig.get_path('purelib'))"],
+        check=True, capture_output=True, text=True, timeout=60,
+    ).stdout.strip())
+    assert purelib.is_dir(), purelib
+    base_sitedirs = [Path(d).resolve() for d in site.getsitepackages()]
+    assert purelib.resolve() not in base_sitedirs, "control: the venv must have its own site-packages"
+
+    # Venv-only probe module, plus a .pth that makes the runtime and its deps
+    # importable in the venv parent (the test interpreter may itself be a venv).
+    (purelib / "venv_only_probe.py").write_text(_VENV_PROBE, encoding="utf-8")
+    (purelib / "venv_pth_hook.py").write_text("", encoding="utf-8")
+    repo_root = Path(engine.__file__).resolve().parents[3]
+    pth_lines = [str(repo_root), *(str(d) for d in base_sitedirs if d.is_dir()), "import venv_pth_hook"]
+    (purelib / "zz_sonder_test.pth").write_text("\n".join(pth_lines) + "\n", encoding="utf-8")
+    for name in ("venv_only_probe", "venv_pth_hook"):
+        assert not any((Path(d) / f"{name}.py").exists() for d in base_sitedirs), (
+            f"control: {name} must not exist outside the venv"
+        )
+
+    release = tmp_path / "release"
+    release.mkdir()
+    (release / "venv_pth_hook.py").write_text(_RELEASE_PTH_SHADOW, encoding="utf-8")
+
+    parent = subprocess.run(
+        [str(venv_python), "-I", "-c", _VENV_PARENT, str(tmp_path)],
+        capture_output=True, text=True, timeout=300, cwd=str(tmp_path),
+    )
+    assert parent.returncode == 0, parent.stderr
+    out = json.loads(parent.stdout.strip().splitlines()[-1])
+    venv_prefix = os.path.normcase(str(venv_dir.resolve()))
+    assert os.path.normcase(str(Path(out["parent_prefix"]).resolve())) == venv_prefix, (
+        "control: the parent must really be running from the venv", out["parent_prefix"]
+    )
+    for key in ("dash_c", "dash_m"):
+        row = out[key]
+        assert row["rc"] == 0, (key, row["stderr"])
+        mark, _, child_prefix = row["stdout"].strip().partition(" ")
+        assert mark == "venv-only-probe-ok", (key, row)
+        assert os.path.normcase(str(Path(child_prefix).resolve())) == venv_prefix, (
+            f"{key}: child sys.prefix is not the venv", child_prefix
+        )
+    assert not (release / "PTH_SHADOW_RAN").exists(), (
+        "a venv .pth import line resolved to a release-shipped module"
+    )

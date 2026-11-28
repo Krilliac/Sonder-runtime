@@ -61,18 +61,30 @@ _MAX_METADATA_TOTAL_BYTES = 64 * 1024 * 1024
 # Runs inside ``python -I -S`` for migrate and health checks.  -I ignores every
 # PYTHON* variable (PYTHONPATH, PYTHONSTARTUP, ...), the user site and the
 # working directory; -S stops ``site`` from importing ``sitecustomize`` or
-# ``usercustomize`` from anywhere on the path.  The launcher then rebuilds the
-# path explicitly: stdlib, the release's own directories, and last the running
-# interpreter's site-packages (its .pth files are the interpreter's, not the
-# release's).  Only ``-m module``, ``-c code`` and ``script`` invocations are
+# ``usercustomize`` from anywhere on the path.
+#
+# -S also skips ``site.venv()``, so in the child ``sys.prefix`` stays at the
+# base interpreter and ``sysconfig`` names the base install's site-packages,
+# not the venv's.  The parent, which did run ``site``, therefore passes its own
+# prefixes and site directories as a JSON argument (``_release_site_layout``).
+# The launcher restores ``sys.prefix``/``sys.exec_prefix`` as ``site.venv()``
+# would and adds exactly those directories.  They are added while the release
+# is not yet on the path, so the interpreter's .pth import lines resolve
+# against the stdlib and installed packages only; the release directories are
+# then inserted ahead of site-packages, so release code wins every later
+# import.  Only ``-m module``, ``-c code`` and ``script`` invocations are
 # accepted; anything else exits 2.
 _RELEASE_LAUNCHER = """\
-import os, runpy, site, sys, sysconfig
+import json, os, runpy, site, sys
 release = sys.argv[1]
-args = sys.argv[2:]
-sys.path.extend([release, os.path.join(release, "runtime"), os.path.join(release, "scripts")])
-for _dir in dict.fromkeys(filter(None, (sysconfig.get_path("purelib"), sysconfig.get_path("platlib")))):
+layout = json.loads(sys.argv[2])
+args = sys.argv[3:]
+sys.prefix = layout["prefix"]
+sys.exec_prefix = layout["exec_prefix"]
+_split = len(sys.path)
+for _dir in layout["sitedirs"]:
     site.addsitedir(_dir)
+sys.path[_split:_split] = [release, os.path.join(release, "runtime"), os.path.join(release, "scripts")]
 if len(args) >= 2 and args[0] == "-m":
     sys.argv = [args[1], *args[2:]]
     runpy.run_module(args[1], run_name="__main__", alter_sys=True)
@@ -86,6 +98,24 @@ else:
     sys.stderr.write("release launcher: unsupported interpreter arguments\\n")
     raise SystemExit(2)
 """
+
+
+def _release_site_layout() -> str:
+    """This interpreter's prefixes and site directories, as launcher JSON.
+
+    Computed in the parent, which ran ``site`` and so ``site.venv()``: when
+    running from a venv, ``sys.prefix`` is the venv and
+    ``site.getsitepackages()`` lists the venv's site-packages (plus the base
+    install's only if the venv enables system site packages).  The user site
+    is left out, as ``-I`` would.  Pure function of interpreter state; no I/O
+    beyond ``isdir`` checks.
+    """
+    import site as _site
+
+    sitedirs = [d for d in dict.fromkeys(_site.getsitepackages()) if os.path.isdir(d)]
+    return json.dumps(
+        {"prefix": sys.prefix, "exec_prefix": sys.exec_prefix, "sitedirs": sitedirs}
+    )
 
 
 def _copy_regular_file(source: Path, destination: Path, *, limit: int) -> int:
@@ -926,7 +956,10 @@ class UpdateManager:
         ``-I -S`` plus ``_RELEASE_LAUNCHER`` replace the old PYTHONPATH
         injection, which put the release first on the path while ``site``
         was still enabled, so a release-level ``sitecustomize.py`` or ``.pth``
-        ran before the requested command.  The environment is inherited
+        ran before the requested command.  Because -S skips ``site.venv()``,
+        this process's prefixes and site directories travel as a launcher
+        argument, so the child imports from the same (venv) site-packages
+        this interpreter uses.  The environment is inherited
         unchanged for the SONDER_* settings the commands read; -I makes the
         child ignore PYTHON* variables, so ``-X utf8`` pins the stdout
         encoding the parent decodes.  ``-B`` keeps the run from writing
@@ -936,7 +969,7 @@ class UpdateManager:
         return subprocess.run(
             [
                 sys.executable, "-I", "-S", "-B", "-X", "utf8",
-                "-c", _RELEASE_LAUNCHER, str(release_dir), *args,
+                "-c", _RELEASE_LAUNCHER, str(release_dir), _release_site_layout(), *args,
             ],
             cwd=release_dir,
             capture_output=True,
