@@ -40,11 +40,28 @@ def test_execute_retention_marks_all_expired_beyond_limit(tmp_path):
     assert result.marker is not None
 
 
-def test_execute_retention_reports_incomplete_if_not_all_handled(tmp_path):
+def test_execute_retention_chunks_markers_and_is_complete(tmp_path):
     repo = _seed(tmp_path)
-    svc = SessionContinuityService(repo, SessionCheckpointPrivacyService(repo))
-    ctx = local_owner_context(correlation_id="ret-incomplete", source="system")
+    svc = SessionContinuityService(repo, SessionCheckpointPrivacyService(repo),
+                                   max_targets_per_marker=2)
+    ctx = local_owner_context(correlation_id="ret-chunk", source="system")
     result = svc.execute_retention("s1", now_utc=NOW, limit=LIMIT, context=ctx)
-    handled = {c.sequence for c in result.applied}
-    # Never report success while expired events remain unmarked.
-    assert handled == {4, 5, 6, 7, 8, 9} or getattr(result, "incomplete", False) is True
+    assert result.incomplete is False
+    assert len(result.markers) == 3
+    assert all(len(m.payload["targets"]) <= 2 for m in result.markers)
+    assert sorted(c.sequence for c in result.applied) == [4, 5, 6, 7, 8, 9]
+
+
+def test_execute_retention_reports_incomplete_when_run_cap_hit(tmp_path):
+    repo = _seed(tmp_path)
+    svc = SessionContinuityService(repo, SessionCheckpointPrivacyService(repo),
+                                   max_targets_per_marker=2, max_markers_per_run=2)
+    ctx = local_owner_context(correlation_id="ret-cap", source="system")
+    first = svc.execute_retention("s1", now_utc=NOW, limit=LIMIT, context=ctx)
+    assert first.incomplete is True
+    assert sorted(c.sequence for c in first.applied) == [4, 5, 6, 7]
+    second = svc.execute_retention("s1", now_utc=NOW, limit=LIMIT, context=ctx)
+    assert second.incomplete is False
+    assert sorted(c.sequence for c in second.applied) == [8, 9]
+    third = svc.execute_retention("s1", now_utc=NOW, limit=LIMIT, context=ctx)
+    assert third.applied == () and third.marker is None and third.incomplete is False

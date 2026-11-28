@@ -145,9 +145,8 @@ class SessionCheckpointPrivacyService:
         result: list[RetentionCandidate] = []
         next_sequence = start_sequence
         while True:
-            batch_limit = page_limit
             batch = self._repository.read_range(
-                session_id, start_sequence=next_sequence, limit=batch_limit,
+                session_id, start_sequence=next_sequence, limit=page_limit,
             )
             if not batch:
                 break
@@ -164,7 +163,7 @@ class SessionCheckpointPrivacyService:
                 if expires <= now:
                     result.append(RetentionCandidate(event.session_id, event.sequence, event.event_id,
                         privacy_class, expires.isoformat().replace("+00:00", "Z")))
-            if len(batch) < batch_limit:
+            if len(batch) < page_limit:
                 break
             next_sequence = batch[-1].sequence + 1
         return tuple(result)

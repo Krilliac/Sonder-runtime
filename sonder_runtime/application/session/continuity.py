@@ -30,6 +30,7 @@ class RetentionExecution:
     applied: tuple[RetentionCandidate, ...]
     marker: SessionEvent | None
     incomplete: bool = False
+    markers: tuple[SessionEvent, ...] = ()
 
 
 def _domain_events(events: Iterable[SessionEvent]) -> tuple[DomainEvent, ...]:
@@ -58,9 +59,17 @@ class SessionContinuityService:
         checkpoint_privacy: SessionCheckpointPrivacyService | None = None,
         *,
         max_events: int = 10_000,
+        max_targets_per_marker: int = 1_000,
+        max_markers_per_run: int = 100,
     ) -> None:
         if isinstance(max_events, bool) or not isinstance(max_events, int) or not 1 <= max_events <= 100_000:
             raise ValueError("max_events must be between 1 and 100000")
+        for name, value in (("max_targets_per_marker", max_targets_per_marker),
+                            ("max_markers_per_run", max_markers_per_run)):
+            if isinstance(value, bool) or not isinstance(value, int) or value < 1:
+                raise ValueError(f"{name} must be a positive integer")
+        self._max_targets_per_marker = max_targets_per_marker
+        self._max_markers_per_run = max_markers_per_run
         self._repository = repository
         self._checkpoint_privacy = checkpoint_privacy or SessionCheckpointPrivacyService(repository)
         self._max_events = max_events
@@ -168,7 +177,14 @@ class SessionContinuityService:
         self, session_id: str, *, now_utc: datetime | None = None, limit: int | None = None,
         context: OperationContext | None = None,
     ) -> RetentionExecution:
-        """Append bounded privacy markers; never mutate or delete history."""
+        """Append privacy markers in bounded chunks; never mutate or delete history.
+
+        Each marker carries at most ``max_targets_per_marker`` targets and one run
+        writes at most ``max_markers_per_run`` markers. If expired events remain
+        after that cap, the result has ``incomplete=True`` and ``applied`` lists
+        only the targets actually marked; a later call continues (already-marked
+        targets are skipped).
+        """
         if context is None or context.principal_id != LOCAL_OWNER or context.expired:
             raise PermissionError("local owner authority is required for retention execution")
         candidates = self.retention_candidates(session_id, now_utc=now_utc, limit=limit)
@@ -181,27 +197,36 @@ class SessionContinuityService:
                 if not isinstance(target, dict):
                     raise IntegrityFailure("retention marker target is invalid")
                 applied_ids.add((target.get("event_id"), target.get("sequence")))
-        applied = tuple(
+        pending = tuple(
             candidate for candidate in candidates
             if (candidate.event_id, candidate.sequence) not in applied_ids
         )
-        if not applied:
+        if not pending:
             return RetentionExecution(session_id, (), None)
-        marker = self._repository.append(
-            session_id,
-            self.RETENTION_MARKER_EVENT,
-            {
-                "privacy_class": EventPrivacyClass.PUBLIC_METADATA.value,
-                "action": "redact_or_expire",
-                "targets": [
-                    {"event_id": item.event_id, "sequence": item.sequence,
-                     "privacy_class": item.privacy_class.value,
-                     "expires_at_utc": item.expires_at_utc}
-                    for item in applied
-                ],
-            },
+        size = self._max_targets_per_marker
+        chunks = [pending[i:i + size] for i in range(0, len(pending), size)]
+        run = chunks[:self._max_markers_per_run]
+        markers: list[SessionEvent] = []
+        done: list[RetentionCandidate] = []
+        for chunk in run:
+            markers.append(self._repository.append(
+                session_id,
+                self.RETENTION_MARKER_EVENT,
+                {
+                    "privacy_class": EventPrivacyClass.PUBLIC_METADATA.value,
+                    "action": "redact_or_expire",
+                    "targets": [
+                        {"event_id": item.event_id, "sequence": item.sequence,
+                         "privacy_class": item.privacy_class.value,
+                         "expires_at_utc": item.expires_at_utc}
+                        for item in chunk
+                    ],
+                },
+            ))
+            done.extend(chunk)
+        return RetentionExecution(
+            session_id, tuple(done), markers[-1], len(chunks) > len(run), tuple(markers),
         )
-        return RetentionExecution(session_id, applied, marker)
 
 
 __all__ = ["RetentionExecution", "SessionContinuityService"]
