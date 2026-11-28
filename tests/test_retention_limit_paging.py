@@ -11,7 +11,6 @@ from sonder_runtime.application.context import local_owner_context
 from sonder_runtime.application.session import SessionContinuityService
 from sonder_runtime.application.session.checkpoint_privacy import SessionCheckpointPrivacyService
 from sonder_runtime.application.session.query_export import SessionQueryEngine
-from sonder_runtime.domain.common.errors import IntegrityFailure
 
 NOW = datetime(2026, 1, 1, tzinfo=timezone.utc)
 OLD = "2020-01-01T00:00:00Z"
@@ -114,13 +113,72 @@ def test_execute_retention_splits_backlog_larger_than_one_marker_payload(tmp_pat
     assert _marked_sequences(repo) == expected
 
 
-def test_execute_retention_rejects_target_that_cannot_fit_any_marker(tmp_path, monkeypatch):
+def _seed_with_oversized_target(tmp_path, bound: int = 2048):
+    """Expired events 4 and 6 are normal; event 5 has an event_id that alone exceeds the marker bound."""
+    repo = SQLiteSessionRepository(tmp_path / "sessions.db", max_read_limit=100)
+    for _ in range(LIMIT):
+        repo.append("s1", "message.received", {"privacy_class": "content_reference", "content": "visible"},
+                    occurred_at_utc=FRESH)
+    kwargs = {"occurred_at_utc": OLD}
+    payload = {"privacy_class": "content_reference", "content": SECRET}
+    repo.append("s1", "message.received", payload, **kwargs)
+    repo.append("s1", "message.received", payload, event_id="sev_" + "x" * (bound * 2), **kwargs)
+    repo.append("s1", "message.received", payload, **kwargs)
+    return repo
+
+
+def test_execute_retention_marks_fitting_targets_and_skips_oversized_one(tmp_path, monkeypatch):
+    monkeypatch.setattr(session_repository_module, "_MAX_EVENT_PAYLOAD_BYTES", 2048)
+    repo = _seed_with_oversized_target(tmp_path)
+    svc = SessionContinuityService(repo, SessionCheckpointPrivacyService(repo))
+    result = svc.execute_retention("s1", now_utc=NOW, limit=LIMIT, context=_ctx("ret-oversize"))
+    assert sorted(c.sequence for c in result.applied) == [4, 6]
+    assert [c.sequence for c in result.skipped] == [5]
+    assert result.incomplete is True
+    assert _marked_sequences(repo) == [4, 6]
+    # A rerun does not re-mark, still reports the skipped target.
+    again = svc.execute_retention("s1", now_utc=NOW, limit=LIMIT, context=_ctx("ret-oversize-2"))
+    assert again.applied == () and again.markers == ()
+    assert [c.sequence for c in again.skipped] == [5]
+    assert again.incomplete is True
+
+
+def test_execute_retention_all_targets_oversized_writes_nothing_and_is_incomplete(tmp_path, monkeypatch):
     repo = _seed(tmp_path)
     monkeypatch.setattr(session_repository_module, "_MAX_EVENT_PAYLOAD_BYTES", 64)
     svc = SessionContinuityService(repo, SessionCheckpointPrivacyService(repo))
-    with pytest.raises(IntegrityFailure):
-        svc.execute_retention("s1", now_utc=NOW, limit=LIMIT, context=_ctx("ret-oversize"))
+    result = svc.execute_retention("s1", now_utc=NOW, limit=LIMIT, context=_ctx("ret-all-oversize"))
+    assert result.applied == () and result.marker is None and result.markers == ()
+    assert sorted(c.sequence for c in result.skipped) == [4, 5, 6, 7, 8, 9]
+    assert result.incomplete is True
     assert _marked_sequences(repo) == []
+
+
+def test_execute_retention_partial_append_failure_keeps_written_markers_and_resumes(tmp_path):
+    repo = _seed(tmp_path)
+    svc = SessionContinuityService(repo, SessionCheckpointPrivacyService(repo),
+                                   max_targets_per_marker=1)
+    real_append = repo.append
+    calls = {"markers": 0}
+
+    def flaky_append(session_id, event_type, payload, **kwargs):
+        if event_type == MARKER:
+            calls["markers"] += 1
+            if calls["markers"] == 3:
+                raise RuntimeError("disk full")
+        return real_append(session_id, event_type, payload, **kwargs)
+
+    repo.append = flaky_append
+    with pytest.raises(RuntimeError):
+        svc.execute_retention("s1", now_utc=NOW, limit=LIMIT, context=_ctx("ret-fail"))
+    # Two markers were durably written before the failure and stay.
+    assert _marked_sequences(repo) == [4, 5]
+
+    repo.append = real_append
+    rerun = svc.execute_retention("s1", now_utc=NOW, limit=LIMIT, context=_ctx("ret-fail-2"))
+    assert sorted(c.sequence for c in rerun.applied) == [6, 7, 8, 9]
+    assert rerun.incomplete is False
+    assert _marked_sequences(repo) == [4, 5, 6, 7, 8, 9]
 
 
 def test_export_redacts_targets_from_every_marker_of_a_chunked_run(tmp_path):

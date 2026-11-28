@@ -36,9 +36,11 @@ class RetentionExecution:
 
     ``applied`` lists exactly the candidates written into ``markers`` by this
     run. ``marker`` is the last marker written (``None`` when nothing was
-    written). ``incomplete`` is True only when the service's
-    ``max_markers_per_run`` stopped the run with expired events still unmarked;
-    those events are not in ``applied`` and a later run picks them up.
+    written). ``incomplete`` is True when expired events remain unmarked after
+    the run: either the service's ``max_markers_per_run`` stopped it (a later run
+    picks those up), or a target was too large to fit any marker and is listed in
+    ``skipped`` (it stays unmarked on every later run until the bound changes).
+    ``skipped`` never overlaps ``applied``.
     """
 
     session_id: str
@@ -46,6 +48,7 @@ class RetentionExecution:
     marker: SessionEvent | None
     incomplete: bool = False
     markers: tuple[SessionEvent, ...] = ()
+    skipped: tuple[RetentionCandidate, ...] = ()
 
 
 def _encoded_size(value: object) -> int:
@@ -84,12 +87,14 @@ class SessionContinuityService:
     ) -> None:
         if isinstance(max_events, bool) or not isinstance(max_events, int) or not 1 <= max_events <= 100_000:
             raise ValueError("max_events must be between 1 and 100000")
-        for name, value in (("max_targets_per_marker", max_targets_per_marker),
-                            ("max_markers_per_run", max_markers_per_run)):
-            if value is None and name == "max_markers_per_run":
-                continue
-            if isinstance(value, bool) or not isinstance(value, int) or value < 1:
-                raise ValueError(f"{name} must be a positive integer")
+        if (isinstance(max_targets_per_marker, bool) or not isinstance(max_targets_per_marker, int)
+                or max_targets_per_marker < 1):
+            raise ValueError("max_targets_per_marker must be a positive integer")
+        if max_markers_per_run is not None and (
+            isinstance(max_markers_per_run, bool) or not isinstance(max_markers_per_run, int)
+            or max_markers_per_run < 1
+        ):
+            raise ValueError("max_markers_per_run must be a positive integer")
         self._max_targets_per_marker = max_targets_per_marker
         self._max_markers_per_run = max_markers_per_run
         self._repository = repository
@@ -119,18 +124,21 @@ class SessionContinuityService:
 
     def _marker_chunks(
         self, pending: tuple[RetentionCandidate, ...],
-    ) -> list[list[tuple[RetentionCandidate, dict[str, object]]]]:
+    ) -> tuple[list[list[tuple[RetentionCandidate, dict[str, object]]]], list[RetentionCandidate]]:
         """Pack targets into markers bounded by target count and payload bytes.
 
         The size of a packed payload is exact: a JSON list encodes as its items
         joined by commas inside the envelope's ``[]``.  A target that cannot fit
-        a marker on its own is refused before anything is written.
+        a marker on its own (for example an ``event_id`` so long that the target
+        alone exceeds the budget; the adapter does not bound ``event_id`` length)
+        is returned in the second list and left out of every chunk.
         """
         budget = self._marker_payload_budget()
         envelope = _encoded_size(self._marker_payload([]))
         chunks: list[list[tuple[RetentionCandidate, dict[str, object]]]] = []
         current: list[tuple[RetentionCandidate, dict[str, object]]] = []
         current_size = envelope
+        skipped: list[RetentionCandidate] = []
         for item in pending:
             target: dict[str, object] = {
                 "event_id": item.event_id, "sequence": item.sequence,
@@ -139,7 +147,8 @@ class SessionContinuityService:
             }
             size = _encoded_size(target)
             if envelope + size > budget:
-                raise IntegrityFailure("retention target exceeds the marker payload bound")
+                skipped.append(item)
+                continue
             added = size + 1 if current else size
             if current and (len(current) >= self._max_targets_per_marker or current_size + added > budget):
                 chunks.append(current)
@@ -148,7 +157,7 @@ class SessionContinuityService:
             current_size += added
         if current:
             chunks.append(current)
-        return chunks
+        return chunks, skipped
 
     def _retention_markers(self, session_id: str) -> tuple[SessionEvent, ...]:
         """Load every retention marker of the session via search + keyset fallback."""
@@ -256,7 +265,9 @@ class SessionContinuityService:
         built with ``max_markers_per_run`` and the backlog needs more markers,
         the run stops after that many, returns ``incomplete=True`` and lists in
         ``applied`` only the targets actually marked; a later call continues
-        (already-marked targets are skipped).  If an append fails part-way, the
+        (already-marked targets are skipped).  A target too large to fit any
+        marker is not written: it is reported in ``skipped`` with
+        ``incomplete=True`` while every other target is still marked.  If an append fails part-way, the
         markers already written stay and a rerun skips their targets.
         """
         if context is None or context.principal_id != LOCAL_OWNER or context.expired:
@@ -277,8 +288,10 @@ class SessionContinuityService:
         )
         if not pending:
             return RetentionExecution(session_id, (), None)
-        chunks = self._marker_chunks(pending)
+        chunks, skipped = self._marker_chunks(pending)
         run = chunks if self._max_markers_per_run is None else chunks[:self._max_markers_per_run]
+        if not chunks:
+            return RetentionExecution(session_id, (), None, True, (), tuple(skipped))
         markers: list[SessionEvent] = []
         done: list[RetentionCandidate] = []
         for chunk in run:
@@ -289,7 +302,8 @@ class SessionContinuityService:
             ))
             done.extend(item for item, _ in chunk)
         return RetentionExecution(
-            session_id, tuple(done), markers[-1], len(chunks) > len(run), tuple(markers),
+            session_id, tuple(done), markers[-1],
+            len(chunks) > len(run) or bool(skipped), tuple(markers), tuple(skipped),
         )
 
 
