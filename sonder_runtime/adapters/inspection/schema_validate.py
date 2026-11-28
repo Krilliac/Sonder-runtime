@@ -16,7 +16,9 @@ Security invariants:
 - Both data and schema files pass ``file_ops.require_read_access``, reparse-point
   refusal, sensitive-directory refusal, and byte ceilings.
 - External/HTTP ``$ref`` URIs are always refused (local fragment refs only).
-- Regex ``pattern`` length is bounded, statically screened for ReDoS, and every
+- Regex ``pattern`` length is bounded and statically screened for ReDoS before
+  any data file is resolved or read (inline schemas: before any filesystem
+  access), so a hazardous schema is refused at static-check speed; every
   match runs in a killable child process under a per-match wall-clock limit
   (``regex_worker``); a match that outlives it fails validation with an error.
 """
@@ -214,6 +216,72 @@ def _resolve_local_ref(root_schema: dict[str, Any], ref: str) -> dict[str, Any]:
     return current
 
 
+def _screen_pattern(pat: str) -> list[dict[str, str]]:
+    """Bound, compile and ReDoS-screen one ``pattern`` value; return its non-high hazards.
+
+    Raises ``SchemaValidateError`` for an overlong or invalid pattern or any
+    high-severity ReDoS hazard. Pure and in-process: never executes the regex.
+    """
+    if len(pat) > MAX_PATTERN_CHARS:
+        raise SchemaValidateError("schema pattern exceeds length ceiling")
+    try:
+        re.compile(pat)
+    except re.error as exc:
+        raise SchemaValidateError("invalid schema regex pattern: %s" % exc) from exc
+    hazards = detect_redos_hazards(pat)
+    high_hazards = [h["kind"] for h in hazards if h.get("severity") == "high"]
+    if high_hazards:
+        raise SchemaValidateError(
+            "schema regex pattern rejected due to ReDoS hazard (%s)" % ", ".join(high_hazards)
+        )
+    return hazards
+
+
+_SUBSCHEMA_KEYWORDS = ("additionalProperties", "items", "not")
+_SUBSCHEMA_LIST_KEYWORDS = ("allOf", "anyOf", "oneOf")
+_SUBSCHEMA_MAP_KEYWORDS = ("properties", "$defs", "definitions")
+
+
+def _prescreen_schema_patterns(root_schema: dict[str, Any]) -> None:
+    """Screen every ``pattern`` reachable through schema keywords before any data I/O.
+
+    Walks the subschema keywords ``_validate_node`` follows (plus ``$defs`` /
+    ``definitions``) and local ``$ref`` targets, visiting each schema object
+    once (cycles terminate) and stopping at ``MAX_DEPTH``. Unresolvable refs and
+    non-object nodes are skipped here: the validation pass reports them with
+    its own messages. The per-node check in ``_validate_node`` stays the
+    authoritative one; this pass only makes static rejection independent of
+    filesystem latency.
+    """
+    seen: set[int] = set()
+    stack: list[tuple[Any, int]] = [(root_schema, 0)]
+    while stack:
+        node, depth = stack.pop()
+        if not isinstance(node, dict) or depth > MAX_DEPTH or id(node) in seen:
+            continue
+        seen.add(id(node))
+        pat = node.get("pattern")
+        if isinstance(pat, str):
+            _screen_pattern(pat)
+        ref = node.get("$ref")
+        if isinstance(ref, str):
+            try:
+                stack.append((_resolve_local_ref(root_schema, ref), depth + 1))
+            except SchemaValidateError:
+                pass
+        for key in _SUBSCHEMA_KEYWORDS:
+            if key in node:
+                stack.append((node[key], depth + 1))
+        for key in _SUBSCHEMA_LIST_KEYWORDS:
+            subs = node.get(key)
+            if isinstance(subs, list):
+                stack.extend((sub, depth + 1) for sub in subs)
+        for key in _SUBSCHEMA_MAP_KEYWORDS:
+            subs = node.get(key)
+            if isinstance(subs, dict):
+                stack.extend((sub, depth + 1) for sub in subs.values())
+
+
 def _validate_node(
     value: Any,
     schema: Any,
@@ -274,18 +342,7 @@ def _validate_node(
             errors.append({"path": pointer, "message": "string length %d > maxLength %d" % (len(value), int(schema["maxLength"]))})
         if "pattern" in schema:
             pat = str(schema["pattern"])
-            if len(pat) > MAX_PATTERN_CHARS:
-                raise SchemaValidateError("schema pattern exceeds length ceiling")
-            try:
-                re.compile(pat)
-            except re.error as exc:
-                raise SchemaValidateError("invalid schema regex pattern: %s" % exc) from exc
-            hazards = detect_redos_hazards(pat)
-            high_hazards = [h["kind"] for h in hazards if h.get("severity") == "high"]
-            if high_hazards:
-                raise SchemaValidateError(
-                    "schema regex pattern rejected due to ReDoS hazard (%s)" % ", ".join(high_hazards)
-                )
+            hazards = _screen_pattern(pat)
             input_cap = MAX_MEDIUM_PATTERN_INPUT_CHARS if hazards else MAX_PATTERN_INPUT_CHARS
             if len(value) > input_cap:
                 raise SchemaValidateError(
@@ -399,6 +456,20 @@ def validate_schema(
     """Validate a guarded JSON, JSONL, or TOML file against a JSON Schema."""
     if bool(schema_path) == bool(schema_json):
         raise SchemaValidateError("provide exactly one of schema_path or schema_json")
+    schema: Any = None
+    if not schema_path:
+        # Inline schemas are parsed and statically screened before any
+        # filesystem access, so a hazardous pattern is refused at once.
+        if len(str(schema_json).encode("utf-8")) > MAX_SCHEMA_BYTES:
+            raise SchemaValidateError("inline schema_json exceeds size ceiling")
+        try:
+            schema = json.loads(schema_json)
+        except json.JSONDecodeError as exc:
+            raise SchemaValidateError("invalid inline schema_json: %s" % exc) from exc
+        if not isinstance(schema, dict):
+            raise SchemaValidateError("root JSON schema must be an object")
+        _prescreen_schema_patterns(schema)
+        schema_source = "inline"
     data_target = _resolve_file(
         path, "data path", MAX_DATA_BYTES,
         extra_roots=extra_roots, bypass=bypass, developer_authorized=developer_authorized,
@@ -413,17 +484,9 @@ def validate_schema(
         except json.JSONDecodeError as exc:
             raise SchemaValidateError("invalid JSON schema file: %s" % exc) from exc
         schema_source = str(s_target)
-    else:
-        if len(str(schema_json).encode("utf-8")) > MAX_SCHEMA_BYTES:
-            raise SchemaValidateError("inline schema_json exceeds size ceiling")
-        try:
-            schema = json.loads(schema_json)
-        except json.JSONDecodeError as exc:
-            raise SchemaValidateError("invalid inline schema_json: %s" % exc) from exc
-        schema_source = "inline"
-
-    if not isinstance(schema, dict):
-        raise SchemaValidateError("root JSON schema must be an object")
+        if not isinstance(schema, dict):
+            raise SchemaValidateError("root JSON schema must be an object")
+        _prescreen_schema_patterns(schema)
 
     data_format, payload = _load_data(data_target)
     errors: list[dict[str, Any]] = []
