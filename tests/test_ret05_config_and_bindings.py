@@ -334,3 +334,27 @@ def test_cli_endpoint_binding_warns_only_for_a_configured_ollama_url(caplog):
         assert [r for r in caplog.records if "[ollama].url (http://127.0.0.1:11434)" in r.getMessage()]
     finally:
         ollama_endpoint.configure_typed_endpoint(None)
+
+
+@pytest.mark.parametrize("ollama_url, warned", [
+    (sonder_config.OllamaConfig.url, False),
+    ("http://127.0.0.1:11434", True),
+])
+def test_bootstrap_warns_only_for_a_configured_ollama_url(tmp_path, caplog, ollama_url, warned):
+    """build_application's [ollama].url check (the REPL's startup-notice source)."""
+    from sonder_runtime.bootstrap.app import build_application
+
+    config = sonder_config.SonderConfig(
+        state=sonder_config.StateConfig(home=str(tmp_path)),
+        inference=sonder_config.InferenceConfig(url="http://127.0.0.1:23456"),
+        ollama=sonder_config.OllamaConfig(url=ollama_url),
+    )
+    with caplog.at_level("WARNING", logger="sonder_runtime.bootstrap.app"):
+        build_application(config=config)
+    hits = [
+        r for r in caplog.records
+        if r.name == "sonder_runtime.bootstrap.app" and "[ollama].url" in r.getMessage()
+    ]
+    assert bool(hits) is warned, [r.getMessage() for r in hits]
+    if warned:
+        assert "(http://127.0.0.1:11434)" in hits[0].getMessage()

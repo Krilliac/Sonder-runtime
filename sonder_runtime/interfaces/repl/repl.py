@@ -2491,6 +2491,25 @@ def _live_flush(state):
         sys.stdout.flush()
 
 
+def _live_release(live_stream):
+    """Flush a live turn that ends without ``_print_chat_result`` (Ctrl-C, an exception).
+
+    Best effort: the caller is already unwinding, so a failing write must not
+    replace the exception that ended the turn.
+    """
+    state = getattr(live_stream, "_repl_state", None) if live_stream is not None else None
+    if not state:
+        return
+    try:
+        _live_flush(state)
+    except Exception as exc:
+        import logging
+
+        logging.getLogger(__name__).debug(
+            "live stream flush failed while the turn unwound: %s", type(exc).__name__,
+        )
+
+
 def _make_repl_live_stream(indicator, *, expose_reasoning=False):
     """Build a terminal LiveTurnStream for interactive TTY chat turns, or None.
 
@@ -5413,6 +5432,9 @@ def main(*, machine_output=False):
                 except BaseException:
                     if indicator is not None:
                         indicator.stop()
+                    # A cancelled (Ctrl-C) or failed turn still shows the
+                    # word its live stream was holding back.
+                    _live_release(repl_live)
                     raise
                 last_turn_metrics = _latest_repl_turn_metrics(session_id)
                 if _is_repl_error(out):
