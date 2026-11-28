@@ -34,6 +34,7 @@ from dataclasses import dataclass
 from pathlib import Path, PurePath, PurePosixPath, PureWindowsPath
 
 import sonder_runtime.adapters.persistence.migrations as sonder_migrations
+from sonder_runtime.adapters.backup import _is_link_or_junction
 from sonder_runtime.application.security.bounded_archives import (
     TarMetadataLimitError,
     open_bounded,
@@ -286,7 +287,7 @@ def _unlisted_entries(base: Path, listed: set[str]) -> list[str]:
         here = Path(dirpath)
         for name in list(dirnames):
             candidate = here / name
-            if candidate.is_symlink() or candidate.is_junction():
+            if _is_link_or_junction(candidate):
                 dirnames.remove(name)
                 problems.append(
                     f"unlisted link {candidate.relative_to(base).as_posix()}"

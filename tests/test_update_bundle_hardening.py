@@ -510,3 +510,12 @@ def test_release_subprocess_imports_from_the_running_venv(tmp_path):
     assert not (release / "PTH_SHADOW_RAN").exists(), (
         "a venv .pth import line resolved to a release-shipped module"
     )
+
+
+def test_verify_tree_does_not_require_path_is_junction(tmp_path, monkeypatch):
+    """Path.is_junction is Python 3.12+; the supported floor is 3.11."""
+    manifest, staged = _staged_tree(tmp_path)
+    (staged / "sub" / "dir").mkdir(parents=True)
+    monkeypatch.delattr(Path, "is_junction", raising=False)
+    assert not hasattr(Path, "is_junction")
+    assert manifest.verify_tree(staged) == []
