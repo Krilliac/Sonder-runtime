@@ -778,6 +778,84 @@ def test_stream_wrap_matches_wrap_for_any_chunking():
         assert got == [line.rstrip() for line in S.wrap(text, width)], (width, text)
 
 
+def _stream_all(text, width, step=3):
+    wrapper = S.StreamWrap(width)
+    out = [wrapper.feed(text[pos:pos + step]) for pos in range(0, len(text), step)]
+    out.append(wrapper.flush())
+    return "".join(out).split("\n")
+
+
+@pytest.mark.parametrize("text, width, expected", [
+    # A line that fits keeps its runs of spaces, as wrap() does.
+    ("aa  bb", 10, ["aa  bb"]),
+    # A run that would not fit but a single space would is written as one
+    # space (wrap() collapses it): "aa  bb" + "  cc" is 10 > 9.
+    ("aa  bb  cc  dd", 9, ["aa  bb cc", "dd"]),
+    # The gap at a break is dropped and, once the logical line has wrapped,
+    # every later run is one space -- as wrap() joins an overflowing line.
+    ("alpha  beta  gamma  delta  eps", 14, ["alpha  beta", "gamma delta", "eps"]),
+    ("aa   bb   cc   dd   ee   ff", 12, ["aa   bb   cc", "dd ee ff"]),
+    # The documented limit: runs already written on the first physical line
+    # are not taken back, so a break can fall one word earlier than wrap()'s
+    # ("aa bb cc dd" fits 11 cells, "aa  bb  cc  dd" does not).
+    ("aa  bb  cc  dd", 11, ["aa  bb  cc", "dd"]),
+])
+def test_stream_wrap_multi_space_contract(text, width, expected):
+    for step in (1, 2, 3, 5, len(text)):
+        assert _stream_all(text, width, step) == expected, step
+
+
+def test_stream_wrap_multi_space_text_never_overflows_and_keeps_every_word():
+    """Over random multi-space text: width holds, words stay in order, wrapped lines are single-spaced."""
+    words = ("a the RAII C++ constructor destructor cleanup, automatically. "
+             "中文字 **bold** `code` - 1.").split()
+    rng = random.Random(20261129)
+    for _ in range(400):
+        gaps = (" ", "  ", "   ", "     ")
+        body = "".join(rng.choice(words) + rng.choice(gaps)
+                       for _ in range(rng.randint(1, 40))).rstrip()
+        width = rng.choice((19, 29, 49))
+        whole = None
+        for step in (1, 4, 11, len(body)):
+            got = _stream_all(body, width, step)
+            whole = got if whole is None else whole
+            assert got == whole, (width, step, body)  # chunking never matters
+        assert all(S.cell_width(line) <= width for line in whole), (width, body)
+        assert " ".join(" ".join(whole).split()) == " ".join(body.split())
+        if len(whole) > 1:
+            # Only the first physical line may keep a run of spaces.
+            assert all("  " not in line for line in whole[1:]), (width, body)
+
+
+def test_stream_wrap_matches_wrap_for_single_spaced_text_that_overflows():
+    """With single spaces nothing is collapsed, so the two agree exactly."""
+    text = " ".join(["alpha", "beta", "gamma", "delta", "epsilon"] * 6)
+    for width in (11, 17, 23, 40):
+        assert _stream_all(text, width, 2) == S.wrap(text, width)
+
+
+def test_stream_wrap_long_held_line_start_is_linear():
+    """A very long line that stays undecided at its start must not be rescanned per character.
+
+    Each of these lines holds its whole text while the line kind is open:
+    a row with one ``|`` waiting for a second, a backtick followed by
+    spaces (a fence that never completes).  Rescanning cost ~0.3 s per 50K
+    characters and quadratic growth; a pass is now well under a second.
+    """
+    import time
+
+    size = 200_000
+    for head in ("|", "`", "~~"):
+        filler = "a" if head == "|" else " "
+        started = time.perf_counter()
+        wrapper = S.StreamWrap(80)
+        wrapper.feed(head)
+        for _ in range(size // 1000):
+            wrapper.feed(filler * 1000)
+        wrapper.flush()
+        assert time.perf_counter() - started < 1.5, head
+
+
 def test_stream_wrap_holds_a_word_until_it_ends():
     wrapper = S.StreamWrap(12)
     assert wrapper.feed("hello wor") == "hello"

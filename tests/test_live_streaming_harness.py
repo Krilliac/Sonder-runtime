@@ -6,6 +6,8 @@ import json
 import threading
 import types
 
+import pytest
+
 from sonder_runtime.adapters.inference import sse_stream
 from sonder_runtime.application.chat import stream_sink
 from sonder_runtime.interfaces.http import live_stream
@@ -244,3 +246,117 @@ def test_repl_live_stream_releases_the_held_word_when_a_turn_is_cancelled(monkey
     repl._live_release(live)
     assert capsys.readouterr().out == " answ"
     repl._live_release(None)  # a turn without a live stream is a no-op
+
+
+def _drive_main_with_failing_turn(monkeypatch, exc, cols=30):
+    """Run ``repl.main`` for one chat line whose turn streams a partial word, then raises."""
+    import server
+
+    _narrow_terminal(monkeypatch, cols)
+    monkeypatch.setattr(repl, "_legacy_runtime", None)
+    repl.configure_legacy_runtime(server)
+    lines = iter(("tell me about RAII", "/exit"))
+    monkeypatch.setattr(repl, "_read_input", lambda *a, **k: next(lines, "/exit"))
+    monkeypatch.setattr(repl, "_startup_banner", lambda *a: "")
+    monkeypatch.setattr(repl, "_maybe_live_reload", lambda: None)
+    monkeypatch.setattr(repl, "_named_command_gate", lambda *a: (True, ""))
+    monkeypatch.setattr(repl, "_begin_chat_turn", lambda: None)
+    monkeypatch.setattr(repl.command_router, "resolve", lambda _line: None)
+    monkeypatch.setattr(repl.intents, "classify_work", lambda _line: False)
+    monkeypatch.setattr(
+        repl, "_print_chat_result",
+        lambda *a, **k: pytest.fail("a failed turn must not reach the result screen"),
+    )
+
+    def failing_turn(*_a, **_k):
+        live = stream_sink.turn_stream()
+        assert live is not None
+        assert live.emit("partial answ") is True
+        raise exc
+
+    monkeypatch.setattr(server, "sonder", failing_turn)
+    repl.main()
+
+
+def test_repl_main_releases_the_held_word_when_the_turn_raises(monkeypatch, capsys):
+    """The ``_live_release`` call in main's except block shows the word the wrapper held.
+
+    Delete that call and the held ``answ`` never reaches the terminal.
+    """
+    with pytest.raises(RuntimeError, match="provider exploded"):
+        _drive_main_with_failing_turn(monkeypatch, RuntimeError("provider exploded"))
+    out = repl.S.strip_ansi(capsys.readouterr().out)
+    assert "partial answ" in out
+
+
+def test_repl_main_releases_the_held_word_when_the_turn_is_interrupted(monkeypatch, capsys):
+    _drive_main_with_failing_turn(monkeypatch, KeyboardInterrupt())
+    out = repl.S.strip_ansi(capsys.readouterr().out)
+    assert "partial answ" in out
+
+
+def test_approval_prompt_never_overtakes_the_held_word(monkeypatch, capsys):
+    """_confirm releases the word a live turn holds and starts its question on a fresh line.
+
+    A tool that runs without a streamed tool-call delta leaves the last word
+    of the text in the wrapper; the approval lines used to print first.
+    """
+    import builtins
+
+    _narrow_terminal(monkeypatch, 60)
+    monkeypatch.setattr(repl, "_legacy_runtime", None)
+    import server
+
+    repl.configure_legacy_runtime(server)
+    monkeypatch.setattr(repl, "_flush_typeahead", lambda: None)
+    monkeypatch.setattr(builtins, "input", lambda prompt="": "n")
+    live = repl._make_repl_live_stream(_StoppedIndicator())
+    with stream_sink.armed(live):
+        assert live.emit("I will list the files in the folder") is True
+        question = repl._Approval("/ls", "ask", "lists a folder", "manual mode asks")
+        assert repl._confirm(question) is False
+    out = repl.S.strip_ansi(capsys.readouterr().out)
+    assert "the folder\n" in out, out
+    assert out.index("the folder") < out.index("approve")
+    # The wrapper starts its next line clean: no stale column, no stray break.
+    assert repl._live_release(live) is None
+    assert capsys.readouterr().out == ""
+
+
+def test_live_release_waits_for_a_worker_that_is_still_writing(monkeypatch):
+    """A delegated child (copy_context thread) may feed the wrapper while the main thread releases it.
+
+    The worker's write blocks inside the wrapper's lock; the release must wait
+    for it rather than flush a half-updated wrapper.
+    """
+    _narrow_terminal(monkeypatch, 40)
+    inside, go = threading.Event(), threading.Event()
+    written: list[str] = []
+
+    class _BlockingStdout:
+        def write(self, text):
+            written.append(text)
+            if threading.current_thread().name == "child":
+                inside.set()
+                assert go.wait(5)
+            return len(text)
+
+        def flush(self):
+            return None
+
+        def isatty(self):
+            return True
+
+    monkeypatch.setattr(repl.sys, "stdout", _BlockingStdout())
+    live = repl._make_repl_live_stream(_StoppedIndicator())
+    child = threading.Thread(target=lambda: live.emit("alpha beta gamma "), name="child")
+    child.start()
+    assert inside.wait(5)
+    releaser = threading.Thread(target=repl._live_release, args=(live,), name="main-release")
+    releaser.start()
+    releaser.join(0.3)
+    assert releaser.is_alive(), "release ran while the worker was mid-write"
+    go.set()
+    child.join(5)
+    releaser.join(5)
+    assert not child.is_alive() and not releaser.is_alive()
