@@ -668,7 +668,7 @@ class StreamWrap:
     :func:`wrap` (which would have collapsed those runs) would.
     Input must already be inert (:func:`safe_text`); escapes are not
     measured.  Pure: no I/O.  One instance belongs to one output stream and
-    is not thread-safe.
+    is not thread-safe: the caller serialises ``feed``/``flush``/``interrupt``.
     """
 
     def __init__(self, width: int) -> None:
@@ -681,7 +681,7 @@ class StreamWrap:
         self._reset_head()
         self._word = ""
         self._word_cells = 0
-        self._space = ""
+        self._spaces = 0       # pending spaces between words (a count: O(1) per space)
         self._spill = False    # writing an over-long word as it arrives
         self._fenced = False
         self._wrapped = False  # this logical line has already broken
@@ -742,6 +742,25 @@ class StreamWrap:
             self._place(out)
         return "".join(out)
 
+    def interrupt(self) -> str:
+        """Release a held word so something else can print, keeping the line state sound.
+
+        Unlike :meth:`flush` this never forces the decision about an undecided
+        line start: a held two-backtick, ``~~`` or ``| a`` start stays held (nothing
+        is written for it) and is decided by the text that follows, so a real
+        fence is still a fence after the interruption.  In prose the held word
+        is written and the wrapper carries on as if the terminal were at the
+        start of a fresh line (the caller ends the written line); the text
+        that follows is not a line start, so it can never open a fence.
+        """
+        out: list = []
+        if self._mode == "prose":
+            self._place(out)
+            self._spaces = 0
+            self._col = self._start = 0
+            self._wrapped = True
+        return "".join(out)
+
     # -- internals ---------------------------------------------------------
 
     def _new_line(self) -> None:
@@ -749,7 +768,8 @@ class StreamWrap:
         self._hang = ""
         self._mode = "start"
         self._reset_head()
-        self._word = self._space = ""
+        self._word = ""
+        self._spaces = 0
         self._word_cells = 0
         self._spill = False
         self._wrapped = False
@@ -789,13 +809,13 @@ class StreamWrap:
     def _prose_char(self, ch: str, out: list) -> None:
         if ch == "\n":
             self._place(out)
-            if self._space and self._col + cell_width(self._space) <= self.width:
-                out.append(self._space)
+            if self._spaces and self._col + self._spaces <= self.width:
+                out.append(" " * self._spaces)
             out.append("\n")
             self._new_line()
         elif ch == " ":
             self._place(out)
-            self._space += ch
+            self._spaces += 1
         elif self._spill:
             self._spill_char(ch, out)
         else:
@@ -808,7 +828,7 @@ class StreamWrap:
                 self._word, self._word_cells = "", 0
                 if self._col > self._start:
                     self._break(out)
-                self._space = ""
+                self._spaces = 0
                 self._spill = True
                 for piece in word:
                     self._spill_char(piece, out)
@@ -834,14 +854,13 @@ class StreamWrap:
         if not word:
             return
         size = self._word_cells
-        gap = self._space if self._col > self._start else ""
-        self._word, self._word_cells, self._space = "", 0, ""
-        if len(gap) > 1 and (self._wrapped
-                             or self._col + len(gap) + size > self.width):
-            gap = " "  # wrap() joins words of an overflowing line with one
-        if self._col + cell_width(gap) + size <= self.width:
-            out.append(gap + word)
-            self._col += cell_width(gap) + size
+        gap = self._spaces if self._col > self._start else 0
+        self._word, self._word_cells, self._spaces = "", 0, 0
+        if gap > 1 and (self._wrapped or self._col + gap + size > self.width):
+            gap = 1  # wrap() joins words of an overflowing line with one
+        if self._col + gap + size <= self.width:
+            out.append(" " * gap + word)
+            self._col += gap + size
             return
         if self._col > self._start:
             self._break(out)

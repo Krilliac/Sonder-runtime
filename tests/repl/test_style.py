@@ -834,26 +834,65 @@ def test_stream_wrap_matches_wrap_for_single_spaced_text_that_overflows():
         assert _stream_all(text, width, 2) == S.wrap(text, width)
 
 
-def test_stream_wrap_long_held_line_start_is_linear():
-    """A very long line that stays undecided at its start must not be rescanned per character.
-
-    Each of these lines holds its whole text while the line kind is open:
-    a row with one ``|`` waiting for a second, a backtick followed by
-    spaces (a fence that never completes).  Rescanning cost ~0.3 s per 50K
-    characters and quadratic growth; a pass is now well under a second.
-    """
+def _feed_in_blocks(head, filler, size, tail=""):
     import time
 
-    size = 200_000
-    for head in ("|", "`", "~~"):
-        filler = "a" if head == "|" else " "
-        started = time.perf_counter()
-        wrapper = S.StreamWrap(80)
-        wrapper.feed(head)
-        for _ in range(size // 1000):
-            wrapper.feed(filler * 1000)
-        wrapper.flush()
-        assert time.perf_counter() - started < 1.5, head
+    started = time.perf_counter()
+    wrapper = S.StreamWrap(80)
+    wrapper.feed(head)
+    for _ in range(size // 1000):
+        wrapper.feed(filler * 1000)
+    wrapper.feed(tail)
+    wrapper.flush()
+    return time.perf_counter() - started
+
+
+@pytest.mark.parametrize("head, filler, tail", [
+    ("|", "a", ""),         # a row waiting for its second "|"
+    ("`", " ", ""),         # a fence that never completes
+    ("~~", " ", ""),
+    ("a", " ", "b"),        # plain prose: a very long run of spaces between words
+    ("   ", " ", "x y"),    # an indent that never ends before the first word
+])
+def test_stream_wrap_long_runs_are_linear(head, filler, tail):
+    """A long undecided line start or space run must not be rescanned per character.
+
+    The quadratic versions took 8-16 s at 200K characters; linear is about a
+    quarter of a second.  Both guards are loose on purpose: an absolute bound
+    far above a slow CI machine, and the growth from N to 4N (about 4 when
+    linear, about 16 when quadratic) with a floor so a tiny N is not noise.
+    """
+    small = _feed_in_blocks(head, filler, 100_000, tail)
+    large = _feed_in_blocks(head, filler, 400_000, tail)
+    assert large < 4.0, (head, large)
+    assert large < max(small, 0.05) * 9, (head, small, large)
+
+
+def test_stream_wrap_interrupt_keeps_a_held_fence_start_undecided():
+    """Pausing for a prompt while "``" is held must not turn it into prose."""
+    wrapper = S.StreamWrap(30)
+    out = [wrapper.feed("intro\n``")]
+    assert wrapper.interrupt() == ""  # nothing forced, nothing written
+    out.append(wrapper.feed("`py\nx  =  1\n```\nafter  it"))
+    out.append(wrapper.flush())
+    assert "".join(out).split("\n") == ["intro", "```py", "x  =  1", "```", "after  it"]
+    # A held table start is not forced either.
+    wrapper = S.StreamWrap(30)
+    wrapper.feed("| a")
+    assert wrapper.interrupt() == ""
+    assert wrapper.feed(" | b |\n") + wrapper.flush() == "| a | b |\n"
+
+
+def test_stream_wrap_interrupt_in_prose_releases_the_word_and_never_opens_a_fence():
+    wrapper = S.StreamWrap(20)
+    shown = wrapper.feed("see the mid")
+    shown += wrapper.interrupt()
+    assert shown == "see the mid"
+    # The text after the pause is a continuation, not a line start: a
+    # leading "``" is inline code, so the long line below still wraps.
+    rest = wrapper.feed("``x`` " + "word " * 8 + "\nnext\n") + wrapper.flush()
+    assert all(S.cell_width(line) <= 20 for line in rest.split("\n")), rest
+    assert len(rest.split("\n")) > 3
 
 
 def test_stream_wrap_holds_a_word_until_it_ends():
