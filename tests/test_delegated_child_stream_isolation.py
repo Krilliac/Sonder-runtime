@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import contextvars
 import threading
+import time
 from types import SimpleNamespace
 
 from sonder_runtime.application.agents import delegation_runtime as rt
@@ -77,19 +78,41 @@ def test_the_parent_stream_still_streams_after_a_child_ran():
     assert seen == ["PARENT TEXT"]
 
 
+class _SlowClaimRead(stream_sink.LiveTurnStream):
+    """Widens the check-then-set window: reading ``_claimed`` yields for 20 ms.
+
+    Without the lock in ``claim()`` every contender reads False inside that
+    window and more than one wins, so this test fails on a lockless claim.
+    """
+
+    def __init__(self, *args, **kwargs):
+        self._claimed_value = False
+        super().__init__(*args, **kwargs)
+
+    @property
+    def _claimed(self):
+        value = self._claimed_value
+        time.sleep(0.02)
+        return value
+
+    @_claimed.setter
+    def _claimed(self, value):
+        self._claimed_value = value
+
+
 def test_claim_is_atomic_across_threads():
-    def contend(stream, gate, wins):
+    stream = _SlowClaimRead(lambda _t: True)
+    gate = threading.Barrier(8)
+    wins: list[bool] = []
+
+    def contend():
         gate.wait()
         wins.append(stream.claim())
 
-    for _ in range(50):
-        stream = stream_sink.LiveTurnStream(lambda _t: True)
-        gate = threading.Barrier(8)
-        wins: list[bool] = []
-        threads = [threading.Thread(target=contend, args=(stream, gate, wins))
-                   for _ in range(8)]
-        for t in threads:
-            t.start()
-        for t in threads:
-            t.join(10)
-        assert wins.count(True) == 1, wins
+    threads = [threading.Thread(target=contend) for _ in range(8)]
+    for t in threads:
+        t.start()
+    for t in threads:
+        t.join(10)
+    assert len(wins) == 8
+    assert wins.count(True) == 1, wins

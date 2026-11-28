@@ -857,15 +857,13 @@ def _feed_in_blocks(head, filler, size, tail=""):
 def test_stream_wrap_long_runs_are_linear(head, filler, tail):
     """A long undecided line start or space run must not be rescanned per character.
 
-    The quadratic versions took 8-16 s at 200K characters; linear is about a
-    quarter of a second.  Both guards are loose on purpose: an absolute bound
-    far above a slow CI machine, and the growth from N to 4N (about 4 when
-    linear, about 16 when quadratic) with a floor so a tiny N is not noise.
+    The quadratic versions took 8-16 s at 200K characters and tens of seconds
+    at 400K; linear takes well under a second at 400K.  One absolute bound far
+    above a slow, loaded CI machine catches that.  A growth-ratio check was
+    dropped: under full CPU load (pytest -n auto) it flaked about 0.7% per case.
     """
-    small = _feed_in_blocks(head, filler, 100_000, tail)
-    large = _feed_in_blocks(head, filler, 400_000, tail)
-    assert large < 4.0, (head, large)
-    assert large < max(small, 0.05) * 9, (head, small, large)
+    elapsed = _feed_in_blocks(head, filler, 400_000, tail)
+    assert elapsed < 4.0, (head, elapsed)
 
 
 def test_stream_wrap_interrupt_keeps_a_held_fence_start_undecided():
