@@ -136,16 +136,16 @@ class SessionCheckpointPrivacyService:
         if isinstance(adapter_limit, bool) or not isinstance(adapter_limit, int) or adapter_limit < 1:
             adapter_limit = self._max_scan
         page_limit = min(self._max_scan, adapter_limit)
+        if limit is not None:
+            # `limit` is the page size; it must never cap how far the scan goes.
+            page_limit = min(page_limit, limit)
         now = now_utc or datetime.now(timezone.utc)
         if now.tzinfo is None:
             raise InvalidInput("now_utc must be timezone-aware")
         result: list[RetentionCandidate] = []
-        scanned = 0
         next_sequence = start_sequence
         while True:
-            batch_limit = page_limit if limit is None else min(page_limit, limit - scanned)
-            if batch_limit < 1:
-                break
+            batch_limit = page_limit
             batch = self._repository.read_range(
                 session_id, start_sequence=next_sequence, limit=batch_limit,
             )
@@ -164,8 +164,7 @@ class SessionCheckpointPrivacyService:
                 if expires <= now:
                     result.append(RetentionCandidate(event.session_id, event.sequence, event.event_id,
                         privacy_class, expires.isoformat().replace("+00:00", "Z")))
-            scanned += len(batch)
-            if len(batch) < batch_limit or (limit is not None and scanned >= limit):
+            if len(batch) < batch_limit:
                 break
             next_sequence = batch[-1].sequence + 1
         return tuple(result)

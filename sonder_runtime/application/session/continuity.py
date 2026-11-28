@@ -29,6 +29,7 @@ class RetentionExecution:
     session_id: str
     applied: tuple[RetentionCandidate, ...]
     marker: SessionEvent | None
+    incomplete: bool = False
 
 
 def _domain_events(events: Iterable[SessionEvent]) -> tuple[DomainEvent, ...]:
