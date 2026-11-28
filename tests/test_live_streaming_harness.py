@@ -319,7 +319,7 @@ def test_approval_prompt_never_overtakes_the_held_word(monkeypatch, capsys):
     assert "the folder\n" in out, out
     assert out.index("the folder") < out.index("approve")
     # The wrapper starts its next line clean: no stale column, no stray break.
-    assert repl._live_release(live) is None
+    repl._live_release(live)
     assert capsys.readouterr().out == ""
 
 
@@ -360,3 +360,27 @@ def test_live_release_waits_for_a_worker_that_is_still_writing(monkeypatch):
     child.join(5)
     releaser.join(5)
     assert not child.is_alive() and not releaser.is_alive()
+
+
+def test_approval_prompt_mid_fence_start_keeps_the_fence(monkeypatch, capsys):
+    """A pause while the line start "``" is held must not turn the fence into prose."""
+    import builtins
+    import server
+
+    _narrow_terminal(monkeypatch, 40)
+    monkeypatch.setattr(repl, "_legacy_runtime", None)
+    repl.configure_legacy_runtime(server)
+    monkeypatch.setattr(repl, "_flush_typeahead", lambda: None)
+    monkeypatch.setattr(builtins, "input", lambda prompt="": "n")
+    live = repl._make_repl_live_stream(_StoppedIndicator())
+    with stream_sink.armed(live):
+        assert live.emit("intro\n``") is True
+        assert repl._confirm(repl._Approval("/ls", "ask", "lists", "asks")) is False
+        assert live.emit("`py\nx  =  1  # " + "long " * 12 + "\n```\nafter  it\n") is True
+    repl._live_release(live)
+    out = repl.S.strip_ansi(capsys.readouterr().out)
+    assert out.index("approve") < out.index("```py")
+    lines = out.split("\n")
+    # Fenced code passes through unwrapped; the closing fence still closes it.
+    assert ("x  =  1  # " + "long " * 12).rstrip() in [line.rstrip() for line in lines]
+    assert "after  it" in lines

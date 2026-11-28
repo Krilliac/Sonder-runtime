@@ -2511,9 +2511,15 @@ def _live_pause():
 
     An approval question can arrive while the wrapper still holds the last
     word of the streamed text (a tool call that was not streamed as a delta
-    releases nothing).  Release it, end the partly written line, and tell
-    the wrapper the line is over, so the prompt neither overtakes the word
-    nor lands on the same line.  A turn that is not streaming does nothing.
+    releases nothing).  Release that word and end the partly written line,
+    so the prompt neither overtakes the word nor lands on the same line.
+    A held line start that is still undecided (a possible fence or table
+    row) is not forced: it stays held and is written, decided, by the text
+    that follows the prompt.  A turn that is not streaming does nothing.
+
+    The promise is against the calling thread only: a delegated child's
+    worker thread that is still streaming can write between the pause and
+    the prompt (the lock keeps each write whole, not the prompt exclusive).
     """
     from sonder_runtime.application.chat import stream_sink as _stream_sink
 
@@ -2522,14 +2528,13 @@ def _live_pause():
     if not state or not state.get("started"):
         return
     with _live_lock(state):
-        _live_flush(state)
         wrapper = state.get("wrap")
         if wrapper is not None:
-            wrapper.feed("\n")  # the output is dropped; only the line state resets
+            _live_write(wrapper.interrupt(), state.get("role"))
         if not state.get("ended_with_newline", True):
             sys.stdout.write("\n")
-            sys.stdout.flush()
             state["ended_with_newline"] = True
+        sys.stdout.flush()
 
 
 def _live_release(live_stream):
