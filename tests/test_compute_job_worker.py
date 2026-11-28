@@ -1454,8 +1454,11 @@ def test_worker_refuses_a_fifo_artifact_without_blocking(tmp_path: Path) -> None
     )
     started = worker.submit(_envelope())
 
-    with pytest.raises(InvalidInput, match="regular file"):
-        _call_with_fifo_watchdog(fifo, lambda: worker.status(started.remote_job_id))
+    # A terminal job keeps its state; the refused FIFO is reported, not raised.
+    degraded = _call_with_fifo_watchdog(fifo, lambda: worker.status(started.remote_job_id))
+    assert degraded.state == "succeeded"
+    assert re.search("regular file", degraded.artifact_error)
+    assert degraded.artifacts == ()
 
 
 @pytest.mark.skipif(not hasattr(os, "mkfifo"), reason="FIFOs are POSIX-only")
