@@ -7,7 +7,9 @@ takes. ``RegexExecWorker`` runs each match in a child interpreter instead and
 waits for the answer no longer than the caller's deadline, killing the child
 when it passes. The same approach backs ``text_search``'s regex mode
 (``workbench._RegexSearchWorker``); this variant answers single-text requests
-in the shapes ``regex_lab`` and ``schema_validate`` need.
+(``execute``, used by ``regex_lab`` and by ``schema_validate`` for lone values)
+and batched ``test`` requests (``execute_batch``: one pattern, many texts, one
+round trip, used by ``schema_validate`` for arrays) with a per-text time limit.
 
 Protocol: the child writes one ``{"ready": true}`` line once it is up, then
 answers each JSON request line with one JSON reply line. Requests and replies
@@ -20,6 +22,7 @@ import json
 import mmap
 import os
 import queue
+import secrets
 import struct
 import subprocess
 import sys
@@ -47,9 +50,11 @@ DEFAULT_STARTUP_TIMEOUT_SECONDS = 10.0
 # longer than ``limit`` seconds, {"timed_out_index": i, "results": ...} for the
 # first such text. ``re`` cannot be interrupted from inside the child, so a
 # text that never finishes is caught by the parent: when the child was started
-# with a progress file (argv[1], an 8-byte memory map) it stores "index + 1"
-# of the text it is about to run there, and 0 when idle, so the parent can see
-# which text a stuck batch is on.
+# with an 8-byte shared memory word (argv[1]: "fd:N", an inherited descriptor
+# of an already unlinked file, on POSIX; "tag:NAME", an unguessable named
+# mapping, on Windows -- no path either way, so nothing is left behind if the
+# parent dies) it stores "index + 1" of the text it is about to run there, and
+# 0 when idle, so the parent can see which text a stuck batch is on.
 _WORKER_SOURCE = r"""
 import json, re, struct, sys, time
 source = sys.stdin.buffer
@@ -58,8 +63,11 @@ cache = {}
 progress = None
 if len(sys.argv) > 1:
     import mmap
-    with open(sys.argv[1], "r+b") as handle:
-        progress = mmap.mmap(handle.fileno(), 8)
+    kind, _, ref = sys.argv[1].partition(":")
+    if kind == "fd":
+        progress = mmap.mmap(int(ref), 8)
+    else:
+        progress = mmap.mmap(-1, 8, tagname=ref)
 
 def compile_cached(request):
     key = (request["pattern"], int(request["flags"]))
@@ -195,12 +203,12 @@ class RegexExecWorker:
         self._reader: threading.Thread | None = None
         self._stopped = False
         self._progress: mmap.mmap | None = None
-        self._progress_path: str | None = None
         argv = [sys.executable, "-I", "-S", "-c", _WORKER_SOURCE]
+        inherited: list[int] = []
+        backing: Any = None
         if track_progress:
-            self._open_progress_file()
-            assert self._progress_path is not None
-            argv.append(self._progress_path)
+            handoff, inherited, backing = self._open_progress()
+            argv.append(handoff)
         try:
             self._proc = subprocess.Popen(
                 argv,
@@ -209,10 +217,14 @@ class RegexExecWorker:
                 stderr=subprocess.DEVNULL,
                 shell=False,
                 creationflags=creationflags,
+                pass_fds=inherited,
             )
         except (OSError, ValueError) as exc:
-            self._release_progress_file()
+            self._release_progress()
             raise RegexWorkerError(f"could not start regex worker: {exc}") from exc
+        finally:
+            if backing is not None:
+                backing.close()
         try:
             # ``owned_runtime_thread`` is unannotated in its module; both of its
             # paths return a ``threading.Thread``.
@@ -233,36 +245,37 @@ class RegexExecWorker:
             self.close()
             raise RegexWorkerError("regex worker exited during startup")
 
-    def _open_progress_file(self) -> None:
-        """Create the 8-byte file the child's progress word is memory-mapped from."""
-        try:
-            fd, path = tempfile.mkstemp(prefix="sonder-regex-progress-")
-        except OSError as exc:
-            raise RegexWorkerError(f"could not create regex progress file: {exc}") from exc
-        self._progress_path = path
-        try:
-            try:
-                os.write(fd, b"\0" * 8)
-                self._progress = mmap.mmap(fd, 8)
-            finally:
-                os.close(fd)
-        except (OSError, ValueError) as exc:
-            self._release_progress_file()
-            raise RegexWorkerError(f"could not map regex progress file: {exc}") from exc
+    def _open_progress(self) -> tuple[str, list[int], Any]:
+        """Create the shared progress word; return the child's argv entry, the fds to inherit and the file to close.
 
-    def _release_progress_file(self) -> None:
+        POSIX: an unlinked temporary file whose descriptor the child inherits.
+        Windows: a named mapping with an unguessable name. Neither has a path
+        that could outlive the processes.
+        """
+        try:
+            if os.name == "nt":
+                tag = "sonder-regex-" + secrets.token_hex(16)
+                self._progress = mmap.mmap(-1, 8, tagname=tag)
+                return "tag:" + tag, [], None
+            backing = tempfile.TemporaryFile()
+            try:
+                backing.write(bytes(8))
+                backing.flush()
+                self._progress = mmap.mmap(backing.fileno(), 8)
+            except BaseException:
+                backing.close()
+                raise
+            return f"fd:{backing.fileno()}", [backing.fileno()], backing
+        except (OSError, ValueError) as exc:
+            raise RegexWorkerError(f"could not create regex progress word: {exc}") from exc
+
+    def _release_progress(self) -> None:
         mapped, self._progress = self._progress, None
-        path, self._progress_path = self._progress_path, None
         try:
             if mapped is not None:
                 mapped.close()
         except (OSError, ValueError, BufferError):
             pass
-        if path is not None:
-            try:
-                os.unlink(path)
-            except OSError:
-                pass
 
     def __enter__(self) -> Self:
         return self
@@ -470,9 +483,7 @@ class RegexExecWorker:
                     proc.stdout.close()
             except (OSError, ValueError):
                 pass
-        # The child is dead (or being waited out above), so its mapping of the
-        # progress file is gone and the file can be removed.
-        self._release_progress_file()
+        self._release_progress()
 
 
 __all__ = ["MAX_BATCH_CHARS", "MAX_BATCH_TEXTS", "RegexExecWorker", "RegexTimeout", "RegexWorkerError"]

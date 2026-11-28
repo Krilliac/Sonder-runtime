@@ -25,6 +25,12 @@ Security invariants:
   array items cannot add up to an unbounded run) and a wall-clock ceiling on
   the whole matching phase (so sheer volume of cheap matches is bounded too);
   a match that outlives any of them fails validation with an error.
+- Strings under an array ``items`` schema with a ``pattern`` are matched in
+  batches (one worker round trip per up to 100 values -- the room left under
+  ``MAX_ERRORS`` -- so a failing value cannot be run past where the item loop
+  would have stopped, unless values add several errors each) under the same
+  per-match limit, budget and wall ceiling; a batch that fails is raised by the
+  next match that has no stored answer.
 """
 from __future__ import annotations
 
@@ -112,6 +118,12 @@ class _PatternMatcher:
 
     def __init__(self) -> None:
         self._worker: RegexExecWorker | None = None
+        # Whether ``_worker`` was started with batch progress tracking (the
+        # shared word is only created once a batch is wanted), and whether
+        # batching is still possible (it is not if that could not be set up;
+        # matching then simply stays one value at a time).
+        self._worker_tracked = False
+        self._batching = True
         self._wall_deadline: float | None = None
         self._regex_spent = 0.0
         self._matches = 0
@@ -157,7 +169,8 @@ class _PatternMatcher:
     def _start(self) -> tuple[RegexExecWorker, float, float]:
         """Return the worker plus the regex budget and wall time left, raising when either is spent."""
         if self._worker is None:
-            self._worker = RegexExecWorker(track_progress=True)
+            self._worker = RegexExecWorker()
+            self._worker_tracked = False
         now = time.monotonic()
         if self._wall_deadline is None:
             self._wall_deadline = now + PATTERN_MATCH_WALL_SECONDS
@@ -215,13 +228,30 @@ class _PatternMatcher:
         self._charge(reply, round_trip)
         return bool(reply.get("matched"))
 
+    def _batch_worker_ready(self) -> bool:
+        """Make sure the worker can run batches, replacing an untracked one; False if it cannot."""
+        if not self._batching:
+            return False
+        if self._worker is not None and self._worker_tracked:
+            return True
+        old, self._worker = self._worker, None
+        if old is not None:
+            old.close()
+        try:
+            self._worker = RegexExecWorker(track_progress=True)
+        except RegexWorkerError:
+            self._batching = False
+            return False
+        self._worker_tracked = True
+        return True
+
     def prefetch(self, pattern: str, entries: list[tuple[str, str]]) -> None:
         """Answer ``(pointer, value)`` entries for ``pattern`` ahead of ``search``.
 
         Never raises for a failed match: the error is kept and raised by the
         next ``search`` without a stored answer (see the class docstring).
         """
-        if self._failure is not None or not entries:
+        if self._failure is not None or not entries or not self._batch_worker_ready():
             return
         if len(self._answers) > 2 * MAX_BATCH_TEXTS:
             self._answers.clear()
@@ -278,6 +308,7 @@ class _PatternMatcher:
         if self._worker is not None:
             self._worker.close()
             self._worker = None
+            self._worker_tracked = False
 
 
 def _resolve_file(
@@ -471,8 +502,9 @@ def _prescreen_schema_patterns(root_schema: dict[str, Any]) -> None:
                 stack.extend((sub, depth + 1) for sub in subs.values())
 
 
-# Array items checked per ``prefetch`` call: bounds the work a batch can waste
-# when validation stops early (MAX_ERRORS) and the memory the answers hold.
+# Most array items checked per ``prefetch`` call; also bounded by the room left
+# under MAX_ERRORS (see ``_validate_node``), so prefetching does not run values
+# the item loop would stop before.
 _PREFETCH_WINDOW = 4_096
 
 
@@ -480,30 +512,36 @@ def _prefetch_item_patterns(
     item_schema: Any,
     items: list[Any],
     start: int,
+    window: int,
     pointer: str,
     matcher: _PatternMatcher,
-) -> None:
+) -> int:
     """Batch-match the ``pattern`` of ``item_schema`` for ``items[start:start + window]``.
+
+    Returns the index the window ends at (``len(items)`` when this node has
+    nothing to prefetch, so the caller does not ask again).
 
     Only values ``_validate_node`` would itself hand to ``matcher.search`` for
     that node are sent: strings passing the node's ``type`` and within the
     node's input cap (an over-long value is left for the node to refuse).
     """
     if not isinstance(item_schema, dict) or "pattern" not in item_schema:
-        return
+        return len(items)
     pat = str(item_schema["pattern"])
     expected = item_schema.get("type")
     types = [expected] if isinstance(expected, str) else list(expected) if isinstance(expected, list) else []
     if types and not any(_matches_type("", t) for t in types):
-        return  # every string fails the node's ``type`` before reaching ``pattern``
+        return len(items)  # every string fails the node's ``type`` before reaching ``pattern``
     cap = MAX_MEDIUM_PATTERN_INPUT_CHARS if matcher.screen(pat) else MAX_PATTERN_INPUT_CHARS
     entries: list[tuple[str, str]] = []
-    for idx in range(start, min(start + _PREFETCH_WINDOW, len(items))):
+    stop = min(start + window, len(items))
+    for idx in range(start, stop):
         item = items[idx]
         if not isinstance(item, str) or len(item) > cap:
             continue
         entries.append((f"{pointer}[{idx}]", item))
     matcher.prefetch(pat, entries)
+    return stop
 
 
 def _validate_node(
@@ -610,11 +648,21 @@ def _validate_node(
                 seen_encoded.add(key)
         if "items" in schema:
             item_schema = schema["items"]
+            prefetched_to = 0
             for idx, item in enumerate(value):
                 if len(errors) >= MAX_ERRORS:
                     break
-                if idx % _PREFETCH_WINDOW == 0:
-                    _prefetch_item_patterns(item_schema, value, idx, pointer, matcher)
+                if idx >= prefetched_to:
+                    # The window is the room left under MAX_ERRORS: every item
+                    # that fails its pattern adds an error, so unless items add
+                    # several errors each the loop reaches the whole window
+                    # (an item adding several can make the window run a few
+                    # values past where the loop would have stopped).
+                    prefetched_to = _prefetch_item_patterns(
+                        item_schema, value, idx,
+                        max(1, min(_PREFETCH_WINDOW, MAX_ERRORS - len(errors))),
+                        pointer, matcher,
+                    )
                 _validate_node(item, item_schema, root_schema, f"{pointer}[{idx}]", errors, depth + 1, active_refs, matcher)
 
     if isinstance(value, dict):
