@@ -280,6 +280,25 @@ class OllamaConfig:
     ca_bundle: str = ""
 
 
+def ignored_ollama_url(ollama_url: object, inference_url: object) -> str:
+    """The ``[ollama].url`` an operator set that ``[inference].url`` overrides, or ``""``.
+
+    ``[ollama].url`` (and ``OLLAMA_HOST``, which feeds it) is a retired alias:
+    the runtime always dials ``[inference].url``.  Only a value someone set
+    is worth the "ignored" warning.  The untouched default is no choice, and
+    warning about it gave every user who pointed only
+    ``SONDER_INFERENCE_BASE_URL`` elsewhere a startup notice for a setting
+    they never made.
+    """
+    ollama = str(ollama_url or "")
+    inference = str(inference_url or "")
+    if not ollama or not inference or ollama == inference:
+        return ""
+    if ollama == OllamaConfig.url:
+        return ""
+    return ollama
+
+
 @dataclass(frozen=True)
 class MembershipEndpointPolicy:
     member_id: str = ""

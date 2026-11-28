@@ -395,12 +395,12 @@ def _configure_typed_inference_endpoint(config, *, bind_ca_bundle: bool = True) 
     inf = getattr(config, "inference", None)
     oll = getattr(config, "ollama", None)
     inf_url = getattr(inf, "url", "")
-    oll_url = getattr(oll, "url", "")
-    if oll_url and inf_url and oll_url != inf_url:
+    ignored_url = sonder_config.ignored_ollama_url(getattr(oll, "url", ""), inf_url)
+    if ignored_url:
         import logging
         logging.getLogger("sonder.cli").warning(
             "Ignoring deprecated [ollama].url (%s); using [inference].url (%s)",
-            oll_url,
+            ignored_url,
             inf_url,
         )
     if inf_url:

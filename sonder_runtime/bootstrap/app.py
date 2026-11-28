@@ -554,10 +554,12 @@ def build_application(
             # any lazy persistence factory can resolve a database path, and
             # must not be translated through the mutable process environment.
             runtime_paths.configure_home(config.state.home)
-        if config.ollama.url and config.ollama.url != config.inference.url:
+        from ..platform.config import ignored_ollama_url
+        ignored_url = ignored_ollama_url(config.ollama.url, config.inference.url)
+        if ignored_url:
             logger.warning(
                 "Ignoring deprecated [ollama].url (%s); using [inference].url (%s)",
-                config.ollama.url,
+                ignored_url,
                 config.inference.url,
             )
         ollama_endpoint.configure_typed_endpoint(config.inference.url)

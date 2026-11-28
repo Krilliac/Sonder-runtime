@@ -278,3 +278,59 @@ def test_remote_opt_in_unified_and_legacy_aliases_restored(caplog):
     assert normalize_provider("llamacpp") == "openai_compatible"
     assert normalize_provider("distributed-rpc") == "openai_compatible"
     assert normalize_provider("rpc-sharded") == "openai_compatible"
+
+
+def test_untouched_ollama_url_default_is_never_reported_as_ignored(tmp_path):
+    """Pointing only SONDER_INFERENCE_BASE_URL elsewhere must not warn about [ollama].url.
+
+    The REPL counts startup WARNING records as notices, so warning about the
+    untouched [ollama].url default gave every such user "! 1 startup notice".
+    """
+    toml_path = tmp_path / "sonder.toml"
+    toml_path.write_text("", encoding="utf-8")
+    loaded = sonder_config.load_config(
+        toml_path, env={"SONDER_INFERENCE_BASE_URL": "http://127.0.0.1:23456"},
+    )
+    assert loaded.inference.url == "http://127.0.0.1:23456"
+    assert loaded.ollama.url == sonder_config.OllamaConfig.url
+    assert sonder_config.ignored_ollama_url(loaded.ollama.url, loaded.inference.url) == ""
+
+    # A value the operator did set (OLLAMA_HOST feeds [ollama].url) is still reported.
+    legacy = sonder_config.load_config(
+        toml_path,
+        env={
+            "SONDER_INFERENCE_BASE_URL": "http://127.0.0.1:23456",
+            "OLLAMA_HOST": "http://127.0.0.1:11434",
+        },
+    )
+    assert sonder_config.ignored_ollama_url(
+        legacy.ollama.url, legacy.inference.url,
+    ) == "http://127.0.0.1:11434"
+    # Equal to [inference].url, or absent: nothing is being ignored.
+    assert sonder_config.ignored_ollama_url("http://127.0.0.1:23456", "http://127.0.0.1:23456") == ""
+    assert sonder_config.ignored_ollama_url("", "http://127.0.0.1:23456") == ""
+
+
+def test_cli_endpoint_binding_warns_only_for_a_configured_ollama_url(caplog):
+    from sonder_runtime import __main__ as cli
+    from sonder_runtime.adapters.inference import ollama_endpoint
+
+    default_ollama = SimpleNamespace(url=sonder_config.OllamaConfig.url, ca_bundle="")
+    inference = SimpleNamespace(url="http://127.0.0.1:23456", ca_bundle="")
+    try:
+        with caplog.at_level("WARNING", logger="sonder.cli"):
+            cli._configure_typed_inference_endpoint(
+                SimpleNamespace(inference=inference, ollama=default_ollama),
+                bind_ca_bundle=False,
+            )
+        assert not [r for r in caplog.records if "[ollama].url" in r.getMessage()]
+
+        legacy_ollama = SimpleNamespace(url="http://127.0.0.1:11434", ca_bundle="")
+        with caplog.at_level("WARNING", logger="sonder.cli"):
+            cli._configure_typed_inference_endpoint(
+                SimpleNamespace(inference=inference, ollama=legacy_ollama),
+                bind_ca_bundle=False,
+            )
+        assert [r for r in caplog.records if "[ollama].url (http://127.0.0.1:11434)" in r.getMessage()]
+    finally:
+        ollama_endpoint.configure_typed_endpoint(None)
