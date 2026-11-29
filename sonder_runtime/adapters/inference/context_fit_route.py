@@ -9,8 +9,11 @@ Cost on the normal path: a turn whose estimated prompt is at or below
 ``context_fit.PROBE_FLOOR_TOKENS`` does no lookup at all.  Above it, a Sonder
 Inference tier reads the TTL-cached ``/v1/models`` catalog (at most one bounded
 GET per TTL per endpoint), and an Ollama tier reads the same ``/api/show``
-metadata the turn's automatic window reads next (cached by ``server``).
-Nothing here may fail a turn except the one deliberate refusal: a request
+metadata the turn's automatic window reads next (cached by ``server``).  A
+Sonder Inference tier whose window the estimate is within 0.5x-2x of also makes
+one bounded ``POST /v1/tokenize`` (2 s, result cached by text hash) to replace
+characters / 4 with the model's own count; any failure keeps the estimate.
+``SONDER_SI_TOKENIZE=0`` turns that off.  Nothing here may fail a turn except the one deliberate refusal: a request
 known not to fit any configured tier.
 
 Thread affinity: none.  Every function reads the host's live state on the
@@ -42,6 +45,17 @@ import sonder_runtime.adapters.inference.launch_profile_cache as launch_profile_
 _ELIGIBLE_REROUTE = frozenset(_rules.LOCAL_TIERS) | {"sonder"}
 PROVIDER_OLLAMA = "ollama"
 PROVIDER_INFERENCE = "sonder_inference"
+
+# ``/v1/tokenize`` counts the raw text only.  The chat template adds role
+# markers around every message (about 4 tokens each in ChatML-style
+# templates) and primes the reply (about 3 tokens).  These are deliberately
+# round figures: they keep the exact count from under-reading, not a model of
+# any one template.
+MESSAGE_OVERHEAD_TOKENS = 4
+REPLY_PRIMING_TOKENS = 3
+# The exact count is requested only when the estimate is between 0.5x and 2x
+# of the start tier's window.
+REFINE_BAND = (0.5, 2.0)
 
 
 def _record_activity(kind: str, **fields: object) -> None:
@@ -173,6 +187,55 @@ def _evidence_failure(target: _fit.TierWindow) -> str:
     return ""
 
 
+def _tokenize_gateway() -> Any:
+    """The gateway the tokenize call goes through (the configured Inference)."""
+    from .sonder_inference_gateway import SonderInferenceGateway
+
+    return SonderInferenceGateway()
+
+
+def _prompt_text(prompt: str, history: Any) -> tuple[str, int]:
+    """``(text, message count)`` of the fields ``estimate_prompt_tokens`` reads."""
+    parts: list[str] = []
+    for message in history or ():
+        if isinstance(message, Mapping):
+            parts.append(_overflow._message_text(message.get("content")))
+    parts.append(prompt)
+    return "\n".join(parts), len(parts)
+
+
+def _refined_estimate(
+    estimated: int, window: _fit.TierWindow, tier: str, prompt: str, history: Any,
+) -> int:
+    """The Sonder Inference tokenizer's count for the turn, else ``estimated``.
+
+    Only a turn whose estimate is within ``REFINE_BAND`` of the window is
+    refined: further away, characters / 4 cannot change the verdict.  The
+    model is the one the tier's request names.  Any failure keeps the
+    estimate (``si_tokenize.count_tokens`` never raises).
+    """
+    from .si_tokenize import count_tokens, enabled
+
+    context_tokens = window.context_tokens
+    if not context_tokens or not enabled():
+        return estimated
+    low, high = REFINE_BAND
+    if not context_tokens * low <= estimated <= context_tokens * high:
+        return estimated
+    try:
+        from .sonder_inference_gateway import config_from_env
+
+        settings = config_from_env(None)
+        model = str(settings.tier_models.get(tier, settings.model))
+        text, messages = _prompt_text(prompt, history)
+        exact = count_tokens(_tokenize_gateway(), model, text)
+    except Exception:
+        return estimated
+    if exact is None:
+        return estimated
+    return exact + MESSAGE_OVERHEAD_TOKENS * messages + REPLY_PRIMING_TOKENS
+
+
 def plan(
     host: Any, prompt: str, history: Any, escalation_plan: tier_escalation.Plan,
     *, pinned: bool = False,
@@ -189,6 +252,10 @@ def plan(
         window = tier_window(
             host, str(start.tier or ""), str(start.model or ""), provider, pinned=pinned,
         )
+        if provider == PROVIDER_INFERENCE:
+            estimated = _refined_estimate(
+                estimated, window, str(start.tier or ""), prompt, history,
+            )
         policy = host._RUNTIME_POLICY or host._refresh_runtime_policy(create=True)
         long_tier = str(_rules.effective_long_context_tier(policy, os.environ)["tier"])
         if str(start.tier or "").strip().lower() not in _ELIGIBLE_REROUTE:

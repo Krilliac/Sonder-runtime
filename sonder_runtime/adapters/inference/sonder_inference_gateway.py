@@ -2451,6 +2451,34 @@ class SonderInferenceGateway(OpenAICompatibleGateway):
         """``{provider: {tier: model}}`` from configuration alone (no I/O)."""
         return {PROVIDER_ID: self._tier_models(self.settings())}
 
+    # -- exact token count (/v1/tokenize) ------------------------------------
+
+    def post_tokenize(self, model: str, text: str, *, timeout: float) -> dict:
+        """POST ``/v1/tokenize`` for ``text`` and return the response object.
+
+        The call carries the prompt, so it follows the same consent rule as a
+        generation (a non-loopback endpoint needs ``cloud_allowed`` on the
+        ambient operation context; with none, a local-only owner context is
+        used) and sends the same credentials and correlation headers.  Raises
+        the mapped domain error on any failure; the HTTP status stays as
+        ``__cause__.code``.  Callers (``si_tokenize``) treat every failure as
+        "no exact count".
+        """
+        settings = self.settings()
+        context = current_operation_context() or local_owner_context(
+            correlation_id="context-fit-tokenize", source="http",
+        )
+        cfg = OpenAICompatibleConfig(
+            base_url=settings.base_url, api_key=settings.api_key, model=model,
+        )
+        self._enforce_consent(cfg, context)
+        self._call.settings = settings
+        with trust_scope(settings.ca_bundle):
+            return self._post(
+                "/v1/tokenize", {"model": model, "content": text}, cfg, timeout,
+                context=context,
+            )
+
     # -- launch-profile metadata (/v1/models) --------------------------------
 
     def _fetch_profile_catalog(self, settings: SonderInferenceConfig) -> LaunchProfileCatalog:
