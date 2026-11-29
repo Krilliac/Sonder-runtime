@@ -5,8 +5,8 @@
 Moved provider-specific inference telemetry normalization into the canonical
 `sonder_runtime.adapters.inference.telemetry` package boundary. The Ollama and
 OpenAI-compatible gateways now import that package-owned implementation, while
-`sonder_runtime.adapters.inference_telemetry` (a compatibility export, removed 2026-11-28 as unused)
-for existing callers. No server surface or slice-159 model-retry boundary was
+`sonder_runtime.adapters.inference_telemetry` re-exported it for existing
+callers (that compatibility export was removed 2026-11-28 as unused). No server surface or slice-159 model-retry boundary was
 changed.
 
 ## Verification
