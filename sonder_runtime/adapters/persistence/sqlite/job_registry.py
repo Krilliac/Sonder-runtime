@@ -8,6 +8,7 @@ from datetime import datetime, timedelta, timezone
 import errno
 import hashlib
 import json
+import logging
 from pathlib import Path
 import sqlite3
 from threading import Lock
@@ -18,8 +19,8 @@ from sonder_runtime.application.execution.world_control import (
     BoundedOutputBuffer, OutputPage, OutputStream, OutputWatermark, SpillReference,
 )
 from sonder_runtime.application.jobs.durable_registry import (
-    DurableJobView, JobRecoveryReport, OutputAppend, ProcessTreeCleanupContract,
-    ProcessTreeCleanupReceipt, ProcessTreeCleanupRequest, _bind_cancel_request_metadata,
+    CleanupDisposition, DurableJobView, JobRecoveryReport, OutputAppend, ProcessTreeCleanupContract,
+    ProcessTreeCleanupReceipt, ProcessTreeCleanupRequest, RootState, _bind_cancel_request_metadata,
     validated_output_batch,
 )
 from sonder_runtime.application.operations.startup_reconciliation import (
@@ -28,7 +29,7 @@ from sonder_runtime.application.operations.startup_reconciliation import (
 )
 from sonder_runtime.application.ports.jobs import (
     JobClaim, JobCompletionReceipt, JobIdentity, JobReconciliationReport,
-    JobRecord, JobStatus, MAX_JOB_ATTEMPTS, TERMINAL_JOB_STATUSES,
+    JobRecord, JobStatus, MAX_JOB_ATTEMPTS, PROCESS_TREE_NOT_CONTAINED, TERMINAL_JOB_STATUSES,
 )
 from sonder_runtime.domain.common.errors import (
     CapacityExceeded,
@@ -41,6 +42,8 @@ from sonder_runtime.domain.common.errors import (
 
 from .worker_capacity import SQLiteWorkerCapacity, initialize_capacity_schema
 
+
+_LOG = logging.getLogger(__name__)
 
 _DDL = """
 CREATE TABLE IF NOT EXISTS durable_process_cleanup (
@@ -1027,19 +1030,17 @@ class SQLiteDurableJobRegistry(SQLiteWorkerCapacity):
                 elif not record.is_terminal:
                     self.transition(intent.record_id, JobStatus.INTERRUPTED, error="orphan process tree cleaned")
                     interrupted.append(intent.record_id)
-            elif (
-                not receipt.requested
-                and receipt.refusal is not None
-                and receipt.refusal.is_deterministic
+                continue
+            disposition = receipt.disposition
+            if disposition is CleanupDisposition.ROOT_GONE or (
+                disposition is CleanupDisposition.UNCONTAINABLE
+                and receipt.root_state is RootState.NOT_PROBED
             ):
-                # The supervisor sent no signal for a deterministic reason (no
-                # recorded identity, the pid now belongs to another process,
-                # no process group, unsupported platform).  Repeating the same
+                # No signal was sent and none can be: the root is proven gone
+                # (probed dead, or the pid now belongs to another process), or
+                # there is no recorded identity to probe.  Repeating the same
                 # request on every restart cannot change that, so settle the
                 # orphan as interrupted with an explicit not-contained error.
-                # A PROBE_UNKNOWN refusal or an unclassified unrequested
-                # receipt is not settled: the tree may still be alive, so the
-                # job stays active and the next pass plans cleanup again.
                 record = self.poll(intent.record_id)
                 if (
                     not record.is_terminal
@@ -1049,11 +1050,25 @@ class SQLiteDurableJobRegistry(SQLiteWorkerCapacity):
                     detail = (receipt.detail or "process-tree cleanup refused")[:200]
                     settled = self.transition(
                         intent.record_id, JobStatus.INTERRUPTED,
-                        error=f"orphan process tree not contained: {detail}",
+                        error=f"orphan {PROCESS_TREE_NOT_CONTAINED}: {detail}",
                         expected_status=record.status,
                     )
                     if settled.status is JobStatus.INTERRUPTED:
                         uncontained.append(intent.record_id)
+            elif disposition is CleanupDisposition.UNCONTAINABLE:
+                # The probe confirmed the recorded root alive but its tree
+                # cannot be contained (no process group, unsupported
+                # platform).  It is not gone, so it is not settled: the job
+                # stays active and unlisted and the next pass plans again.
+                _LOG.warning(
+                    "orphan process tree is alive but cannot be contained; "
+                    "leaving the job active: job_id=%r refusal=%s",
+                    intent.record_id,
+                    receipt.refusal.value if receipt.refusal is not None else None,
+                )
+            # A RETRY disposition (PROBE_UNKNOWN, an unclassified unrequested
+            # receipt, a signal without proof) leaves the job active so the
+            # next pass plans cleanup again.
         return JobRecoveryReport(
             plan, tuple(receipts), tuple(interrupted), tuple(uncontained),
         )

@@ -6,9 +6,10 @@ A ``ProcessTreeCleanupRequest`` therefore requires the recorded
 asserts ``live_handle=True`` because it holds the ``Popen`` it launched.  Every
 request rebuilt from durable records (restart reconciliation, graceful drain,
 the in-memory and SQLite registries, a cancel of a restored job) carries the
-identity and no live handle.  Unsignalled receipts carry a typed
-``CleanupRefusal``: deterministic refusals settle the job as not contained,
-``PROBE_UNKNOWN`` leaves it active so the next pass retries.
+identity and no live handle.  Every receipt carries a ``RootState`` and
+unsignalled ones a typed ``CleanupRefusal``; callers act on its
+``disposition``: a root that may be alive parks the job, a root proven gone
+settles it as not contained, and ``RETRY`` leaves it active.
 
 Every OS touch point is a fake: the supervisor receives injected ``os``,
 ``subprocess`` and probe objects, so no real pid is ever probed or signalled.
@@ -29,13 +30,15 @@ from sonder_runtime.adapters.process_liveness import (
 )
 from sonder_runtime.adapters.process_termination import ProcessTreeSupervisor
 from sonder_runtime.adapters.web.lifecycle import DurableJobObservationSource
-from sonder_runtime.application.capabilities.jobs import JobRegistryService
+from sonder_runtime.application.capabilities.jobs import JobRegistryService, _not_contained_error
 from sonder_runtime.application.execution.process_jobs import ProcessJobRequest
 from sonder_runtime.application.jobs.durable_registry import (
+    CleanupDisposition,
     CleanupRefusal,
     DurableJobRegistry,
     ProcessTreeCleanupReceipt,
     ProcessTreeCleanupRequest,
+    RootState,
 )
 from sonder_runtime.application.operations.graceful_drain import (
     DrainStage,
@@ -49,7 +52,9 @@ from sonder_runtime.application.operations.startup_reconciliation import (
     recorded_process_identity,
 )
 from sonder_runtime.domain.common.errors import InvalidInput
-from sonder_runtime.application.ports.jobs import JobIdentity, JobStatus
+from sonder_runtime.application.ports.jobs import (
+    PROCESS_TREE_NOT_CONTAINED, JobIdentity, JobStatus, process_tree_not_contained,
+)
 
 
 # Real fingerprint formats from ``adapters.process_liveness``:
@@ -66,15 +71,22 @@ _FOREIGN_FOR = {"posix": FOREIGN, "nt": WIN_FOREIGN}
 
 
 class FakeOs:
-    """Records every ``killpg``; never reaches the real ``os`` module."""
+    """Records every ``killpg``; never reaches the real ``os`` module.
+
+    ``group_absent=True`` makes the signal-0 existence check report the
+    process group gone (``ProcessLookupError``).
+    """
 
     name = "posix"
 
-    def __init__(self) -> None:
+    def __init__(self, *, group_absent: bool = False) -> None:
         self.killpg_calls: list[tuple[int, int]] = []
+        self.group_absent = group_absent
 
     def killpg(self, group: int, sig: int) -> None:
         self.killpg_calls.append((group, sig))
+        if sig == 0 and self.group_absent:
+            raise ProcessLookupError(group)
 
 
 class FakeSubprocess:
@@ -125,8 +137,8 @@ class FakeTimer:
         self.function(*self.args)
 
 
-def _supervisor(platform: str, probe: FakeProbe | None = None):
-    fake_os, fake_subprocess = FakeOs(), FakeSubprocess()
+def _supervisor(platform: str, probe: FakeProbe | None = None, *, group_absent: bool = False):
+    fake_os, fake_subprocess = FakeOs(group_absent=group_absent), FakeSubprocess()
     probe = probe or FakeProbe(observed=_RECORDED_FOR[platform])
     supervisor = ProcessTreeSupervisor(
         os_module=fake_os,
@@ -167,6 +179,53 @@ def test_request_defaults_to_no_live_handle():
 
 def test_only_probe_unknown_refusal_is_retryable():
     assert {r for r in CleanupRefusal if not r.is_deterministic} == {CleanupRefusal.PROBE_UNKNOWN}
+
+
+def test_live_handle_cannot_be_passed_positionally():
+    # Test 17: a positional True must not silently assert a live handle.
+    with pytest.raises(TypeError):
+        ProcessTreeCleanupRequest(  # type: ignore[misc]
+            "job", 1, None, 64, "reason", None, False, True,
+        )
+
+
+def test_receipt_root_state_is_typed():
+    with pytest.raises(ValueError, match="RootState"):
+        ProcessTreeCleanupReceipt("job", False, root_state="dead")  # type: ignore[arg-type]
+
+
+_GONE = CleanupDisposition.ROOT_GONE
+_PARK = CleanupDisposition.UNCONTAINABLE
+_RETRY = CleanupDisposition.RETRY
+
+
+@pytest.mark.parametrize(("receipt", "expected"), [
+    (ProcessTreeCleanupReceipt("j", True, complete=True), CleanupDisposition.COMPLETE),
+    (ProcessTreeCleanupReceipt("j", False, refusal=CleanupRefusal.NO_IDENTITY,
+                               root_state=RootState.NOT_PROBED), _PARK),
+    (ProcessTreeCleanupReceipt("j", False, refusal=CleanupRefusal.NO_PGID,
+                               root_state=RootState.ALIVE), _PARK),
+    (ProcessTreeCleanupReceipt("j", False, refusal=CleanupRefusal.UNSUPPORTED_PLATFORM,
+                               root_state=RootState.ALIVE), _PARK),
+    (ProcessTreeCleanupReceipt("j", False, refusal=CleanupRefusal.IDENTITY_FOREIGN,
+                               root_state=RootState.FOREIGN), _GONE),
+    (ProcessTreeCleanupReceipt("j", False, refusal=CleanupRefusal.ROOT_GONE,
+                               root_state=RootState.DEAD), _GONE),
+    (ProcessTreeCleanupReceipt("j", False, refusal=CleanupRefusal.NO_PGID,
+                               root_state=RootState.DEAD), _GONE),
+    (ProcessTreeCleanupReceipt("j", False, refusal=CleanupRefusal.NO_IDENTITY,
+                               root_state=RootState.DEAD), _GONE),
+    (ProcessTreeCleanupReceipt("j", False, refusal=CleanupRefusal.PROBE_UNKNOWN,
+                               root_state=RootState.UNKNOWN), _RETRY),
+    (ProcessTreeCleanupReceipt("j", False, root_state=RootState.ALIVE), _RETRY),
+    (ProcessTreeCleanupReceipt("j", True, complete=False, root_state=RootState.DEAD), _RETRY),
+    # A deterministic refusal whose root state is unknown is still retried.
+    (ProcessTreeCleanupReceipt("j", False, refusal=CleanupRefusal.NO_PGID,
+                               root_state=RootState.UNKNOWN), _RETRY),
+])
+def test_disposition_table(receipt, expected):
+    # Test 1: every row of the outcome model.
+    assert receipt.disposition is expected
 
 
 def test_receipt_refusal_is_typed_and_only_on_unrequested_receipts():
@@ -278,6 +337,98 @@ def test_request_with_matching_identity_is_cleaned_as_before_windows():
     assert receipt.requested and not receipt.complete
 
 
+def _site_cases():
+    """(platform, request kwargs, probe, refusal, root_state) per supervisor site."""
+    cases = []
+    for platform in ("posix", "nt"):
+        recorded, foreign = _RECORDED_FOR[platform], _FOREIGN_FOR[platform]
+        cases += [
+            pytest.param(platform, {}, FakeProbe(PROCESS_ALIVE, recorded),
+                         CleanupRefusal.NO_IDENTITY, RootState.NOT_PROBED,
+                         id=f"{platform}-up-front-refusal"),
+            pytest.param(platform, {"process_identity": recorded}, FakeProbe(PROCESS_DEAD, foreign),
+                         CleanupRefusal.IDENTITY_FOREIGN, RootState.FOREIGN,
+                         id=f"{platform}-foreign"),
+            pytest.param(platform, {"process_identity": recorded}, FakeProbe(PROCESS_UNKNOWN, None),
+                         CleanupRefusal.PROBE_UNKNOWN, RootState.UNKNOWN,
+                         id=f"{platform}-unknown"),
+            pytest.param(platform, {"process_identity": recorded}, FakeProbe(PROCESS_ALIVE, None),
+                         CleanupRefusal.PROBE_UNKNOWN, RootState.UNKNOWN,
+                         id=f"{platform}-alive-unreadable"),
+            pytest.param(platform, {"live_handle": True}, FakeProbe(PROCESS_ALIVE, recorded),
+                         None, RootState.NOT_PROBED,
+                         id=f"{platform}-live-handle-not-probed"),
+            pytest.param(platform, {"process_identity": recorded}, FakeProbe(PROCESS_ALIVE, recorded),
+                         None, RootState.ALIVE,
+                         id=f"{platform}-probed-alive-signalled"),
+        ]
+    cases += [
+        pytest.param("nt", {"process_identity": WIN_RECORDED}, FakeProbe(PROCESS_DEAD, None),
+                     CleanupRefusal.ROOT_GONE, RootState.DEAD, id="nt-probe-dead"),
+        pytest.param("nt", {"process_identity": WIN_RECORDED}, FakeProbe(PROCESS_DEAD, WIN_RECORDED),
+                     CleanupRefusal.ROOT_GONE, RootState.DEAD, id="nt-probe-dead-same-identity"),
+        pytest.param("posix", {"process_identity": RECORDED, "group": None},
+                     FakeProbe(PROCESS_ALIVE, RECORDED),
+                     CleanupRefusal.NO_PGID, RootState.ALIVE, id="posix-no-pgid-after-alive"),
+        pytest.param("other", {"process_identity": RECORDED}, FakeProbe(PROCESS_ALIVE, RECORDED),
+                     CleanupRefusal.UNSUPPORTED_PLATFORM, RootState.ALIVE,
+                     id="unsupported-after-alive"),
+        pytest.param("posix", {"process_identity": RECORDED}, FakeProbe(PROCESS_DEAD, None),
+                     None, RootState.DEAD, id="posix-probe-dead-confirm-group"),
+        pytest.param("posix", {"process_identity": RECORDED, "root_exited": True, "live_handle": True},
+                     FakeProbe(PROCESS_ALIVE, RECORDED),
+                     None, RootState.ALIVE, id="posix-root-exited-but-alive-fallthrough"),
+        pytest.param("posix", {"root_exited": True, "live_handle": True, "group": 77},
+                     FakeProbe(PROCESS_ALIVE, RECORDED),
+                     CleanupRefusal.NO_PGID, RootState.DEAD, id="posix-exited-group-not-root-owned"),
+    ]
+    return cases
+
+
+@pytest.mark.parametrize(("platform", "kwargs", "probe", "refusal", "root_state"), _site_cases())
+def test_supervisor_sets_root_state_at_every_site(platform, kwargs, probe, refusal, root_state):
+    # Test 2: the root_state and refusal each supervisor site reports.
+    kwargs = dict(kwargs)
+    group = kwargs.pop("group", FAKE_PID)
+    supervisor, fake_os, fake_subprocess, probe = _supervisor(
+        "posix" if platform == "other" else platform, probe,
+    )
+    supervisor._platform = platform
+    receipt = supervisor.cleanup(ProcessTreeCleanupRequest(
+        "job-s", FAKE_PID, group, reason="restart", **kwargs,
+    ))
+    assert receipt.refusal is refusal
+    assert receipt.root_state is root_state
+
+
+def test_windows_exited_root_with_live_handle_is_never_signalled():
+    # Test 3: the root was reaped; on Windows there is no group to check, and
+    # the pid may already be reused, so neither taskkill nor a probe runs.
+    supervisor, fake_os, fake_subprocess, probe = _supervisor("nt")
+    receipt = supervisor.cleanup(ProcessTreeCleanupRequest(
+        "job-x", FAKE_PID, None, reason="root exited", root_exited=True, live_handle=True,
+    ))
+    assert fake_subprocess.runs == [] and fake_os.killpg_calls == []
+    assert probe.calls == []
+    assert receipt.requested is False
+    assert receipt.refusal is CleanupRefusal.ROOT_GONE
+    assert receipt.root_state is RootState.DEAD
+    assert receipt.disposition is CleanupDisposition.ROOT_GONE
+
+
+def test_posix_exited_root_without_identity_only_checks_the_group():
+    # Test 4: the group is still alive but no identity proves it is ours.
+    supervisor, fake_os, fake_subprocess, probe = _supervisor("posix")
+    receipt = supervisor.cleanup(ProcessTreeCleanupRequest(
+        "job-y", FAKE_PID, FAKE_PID, reason="root exited", root_exited=True, live_handle=True,
+    ))
+    assert fake_os.killpg_calls == [(FAKE_PID, 0)]
+    assert fake_subprocess.runs == [] and probe.calls == []
+    assert receipt.refusal is CleanupRefusal.NO_IDENTITY
+    assert receipt.root_state is RootState.DEAD
+    assert receipt.disposition is CleanupDisposition.ROOT_GONE
+
+
 @pytest.mark.parametrize("platform", ["posix", "nt"])
 def test_live_handle_request_without_identity_keeps_existing_behaviour(platform):
     # A caller holding the Popen it launched cannot have had its pid
@@ -299,10 +450,16 @@ def test_live_handle_request_without_identity_keeps_existing_behaviour(platform)
 
 # -- cancel of a restored job (JobRegistryService.cancel_with_cleanup) ---------
 
-def _service_with_job(tmp_path, metadata, probe: FakeProbe | None = None):
+def _service_with_job(
+    tmp_path, metadata, probe: FakeProbe | None = None, *,
+    platform: str = "posix", group: int | None = FAKE_PID,
+):
     registry = SQLiteDurableJobRegistry(tmp_path / "jobs.db")
-    _running_job(registry, "restored", metadata)
-    supervisor, fake_os, fake_subprocess, probe = _supervisor("posix", probe)
+    _running_job(registry, "restored", metadata, group=group)
+    supervisor, fake_os, fake_subprocess, probe = _supervisor(
+        "posix" if platform == "other" else platform, probe,
+    )
+    supervisor._platform = platform
     return registry, JobRegistryService(registry, process_cleanup=supervisor), fake_os, fake_subprocess, probe
 
 
@@ -320,9 +477,13 @@ def test_service_cancel_of_restored_job_without_identity_sends_no_signal(tmp_pat
     assert probe.calls == []
     assert "ValueError" not in result.detail
     assert result.cleanup_completed is False
+    assert result.uncontained is True
     assert result.cleanup_receipts[0].refusal is CleanupRefusal.NO_IDENTITY
     assert result.detail.startswith("process tree not contained")
-    assert registry.poll("restored").status is JobStatus.CANCELLED
+    # The root may still be alive: parked, not cancelled.
+    record = registry.poll("restored")
+    assert record.status is JobStatus.CANCELLATION_REQUESTED
+    assert process_tree_not_contained(record)
 
 
 def test_service_cancel_of_restored_job_with_foreign_identity_sends_no_signal(tmp_path):
@@ -337,6 +498,105 @@ def test_service_cancel_of_restored_job_with_foreign_identity_sends_no_signal(tm
     assert result.cleanup_completed is False
     assert result.cleanup_receipts[0].refusal is CleanupRefusal.IDENTITY_FOREIGN
     assert registry.poll("restored").status is JobStatus.CANCELLED
+
+
+_PARKED_CASES = [
+    pytest.param({"process_instance_identity": RECORDED}, FakeProbe(PROCESS_ALIVE, RECORDED),
+                 "posix", None, CleanupRefusal.NO_PGID, id="alive-matching-no-pgid"),
+    pytest.param({"process_instance_identity": RECORDED}, FakeProbe(PROCESS_ALIVE, RECORDED),
+                 "other", FAKE_PID, CleanupRefusal.UNSUPPORTED_PLATFORM, id="unsupported-platform"),
+    pytest.param({"launch_state": "attached"}, FakeProbe(),
+                 "posix", FAKE_PID, CleanupRefusal.NO_IDENTITY, id="no-identity"),
+]
+
+
+@pytest.mark.parametrize(("metadata", "probe", "platform", "group", "refusal"), _PARKED_CASES)
+def test_service_cancel_parks_a_root_that_may_be_alive(tmp_path, metadata, probe, platform, group, refusal):
+    # Tests 5 and 6: no signal, the job stays cancellation-requested with the
+    # marker, it cannot be claimed, and a repeat cancel changes nothing.
+    registry, service, fake_os, fake_subprocess, probe = _service_with_job(
+        tmp_path, metadata, probe, platform=platform, group=group,
+    )
+
+    result = service.cancel_with_cleanup("restored", "operator")
+
+    assert _signals(fake_os, fake_subprocess) == []
+    assert result.cleanup_completed is False
+    assert result.uncontained is True
+    assert result.cleanup_receipts[0].refusal is refusal
+    record = registry.poll("restored")
+    assert record.status is JobStatus.CANCELLATION_REQUESTED
+    assert record.error == f"operator; {PROCESS_TREE_NOT_CONTAINED}: restored: {refusal.value}"
+    assert registry.claim("restored", "worker") is None
+
+    again = service.cancel_with_cleanup("restored", record.error)
+    assert again.uncontained is True
+    after = registry.poll("restored")
+    assert after.revision == record.revision
+    assert after.error == record.error
+    assert _signals(fake_os, fake_subprocess) == []
+
+
+@pytest.mark.parametrize(("platform", "probe"), [
+    pytest.param("posix", FakeProbe(PROCESS_DEAD, FOREIGN), id="posix-foreign"),
+    pytest.param("nt", FakeProbe(PROCESS_DEAD, WIN_FOREIGN), id="nt-foreign"),
+    pytest.param("nt", FakeProbe(PROCESS_DEAD, None), id="nt-dead"),
+])
+def test_service_cancel_settles_a_root_proven_gone(tmp_path, platform, probe):
+    # Test 7: the root is gone, so the job is cancelled, but its tree is not
+    # proven contained.
+    registry, service, fake_os, fake_subprocess, probe = _service_with_job(
+        tmp_path, {"process_instance_identity": _RECORDED_FOR[platform]}, probe,
+        platform=platform,
+    )
+
+    result = service.cancel_with_cleanup("restored", "operator")
+
+    assert _signals(fake_os, fake_subprocess) == []
+    assert result.cleanup_completed is False
+    assert result.uncontained is True
+    record = registry.poll("restored")
+    assert record.status is JobStatus.CANCELLED
+    assert process_tree_not_contained(record)
+    assert record.error.startswith(f"operator; {PROCESS_TREE_NOT_CONTAINED}: restored: ")
+
+
+@pytest.mark.parametrize("receipt_kwargs", [
+    pytest.param({"refusal": CleanupRefusal.NO_IDENTITY, "root_state": RootState.DEAD}, id="root-gone"),
+    pytest.param({"refusal": CleanupRefusal.NO_PGID, "root_state": RootState.ALIVE}, id="uncontainable"),
+])
+def test_service_cancel_with_live_handle_always_retries_an_incomplete_receipt(tmp_path, receipt_kwargs):
+    registry = SQLiteDurableJobRegistry(tmp_path / "jobs.db")
+    _running_job(registry, "held", {"launch_state": "attached"})
+
+    class Refusing:
+        def cleanup(self, request):
+            return ProcessTreeCleanupReceipt(request.job_id, False, **receipt_kwargs)
+
+    service = JobRegistryService(registry, process_cleanup=Refusing())
+    result = service.cancel_with_cleanup("held", "operator", live_handle_job_ids=("held",))
+
+    assert result.uncontained is False and result.cleanup_completed is False
+    record = registry.poll("held")
+    assert record.status is JobStatus.CANCELLATION_REQUESTED
+    assert not process_tree_not_contained(record)
+
+
+def test_not_contained_error_strips_marker_and_clips_only_the_reason():
+    # Retries pass the stored error back as the reason.
+    long_reason = "r" * 500 + f"; {PROCESS_TREE_NOT_CONTAINED}: earlier: no_identity"
+
+    error = _not_contained_error(long_reason, ["restored: no_identity", "child: no_pgid"])
+
+    assert error == (
+        "r" * 200 + f"; {PROCESS_TREE_NOT_CONTAINED}: restored: no_identity; child: no_pgid"
+    )
+    assert error.count(PROCESS_TREE_NOT_CONTAINED) == 1
+
+    short = _not_contained_error(
+        f"operator; {PROCESS_TREE_NOT_CONTAINED}: earlier: no_identity", ["restored: no_pgid"],
+    )
+    assert short == f"operator; {PROCESS_TREE_NOT_CONTAINED}: restored: no_pgid"
 
 
 def test_service_cancel_of_restored_job_with_matching_identity_signals(tmp_path):
@@ -386,16 +646,41 @@ def test_service_cancel_marks_only_named_jobs_as_live(tmp_path):
 # -- cancel through SubprocessJobProvider (the production path) ----------------
 
 class _Process:
+    """Popen double with an explicit ``returncode`` (None until reaped)."""
+
     pid = FAKE_PID
 
+    def __init__(self, returncode: int | None = None) -> None:
+        self.returncode = returncode
+
+    def poll(self):
+        return self.returncode
+
     def wait(self, timeout=None):
-        return 0
+        if self.returncode is None:
+            self.returncode = 0
+        return self.returncode
 
     def kill(self):
         pass
 
 
-def _restored_provider(tmp_path, recorded: str | None, probe: FakeProbe):
+def _reopen(database, supervisor, scheduled: list) -> SubprocessJobProvider:
+    """A provider over an existing database, as after a restart."""
+    return SubprocessJobProvider(
+        SQLiteDurableJobRegistry(database),
+        process_cleanup=supervisor,
+        launcher=lambda _argv, **_kwargs: pytest.fail("no launch after restart"),
+        platform_name="posix",
+        memory_limiter=SimpleNamespace(apply=lambda *_a: None),
+        timer_factory=lambda *a, **k: FakeTimer(scheduled, *a, **k),
+    )
+
+
+def _restored_provider(
+    tmp_path, recorded: str | None, probe: FakeProbe, *,
+    deadline_seconds: int | None = None, returncode: int | None = None,
+):
     """Start a job in one provider, then reopen it in a fresh one (a restart)."""
     database = tmp_path / "jobs.db"
     first_cleanup = SimpleNamespace(
@@ -404,7 +689,7 @@ def _restored_provider(tmp_path, recorded: str | None, probe: FakeProbe):
     first = SubprocessJobProvider(
         SQLiteDurableJobRegistry(database),
         process_cleanup=first_cleanup,
-        launcher=lambda _argv, **_kwargs: _Process(),
+        launcher=lambda _argv, **_kwargs: _Process(returncode),
         platform_name="posix",
         process_identity_resolver=lambda _pid: recorded,
         memory_limiter=SimpleNamespace(apply=lambda *_a: None),
@@ -413,20 +698,13 @@ def _restored_provider(tmp_path, recorded: str | None, probe: FakeProbe):
     first.start(ProcessJobRequest(
         JobIdentity("restored", "process", "execute", "idem-restored"),
         ("python", "-c", "pass"),
+        deadline_seconds=deadline_seconds,
     ))
 
-    reopened = SQLiteDurableJobRegistry(database)
     supervisor, fake_os, fake_subprocess, probe = _supervisor("posix", probe)
     scheduled: list[FakeTimer] = []
-    second = SubprocessJobProvider(
-        reopened,
-        process_cleanup=supervisor,
-        launcher=lambda _argv, **_kwargs: pytest.fail("no launch after restart"),
-        platform_name="posix",
-        memory_limiter=SimpleNamespace(apply=lambda *_a: None),
-        timer_factory=lambda *a, **k: FakeTimer(scheduled, *a, **k),
-    )
-    return reopened, second, fake_os, fake_subprocess, probe, scheduled
+    second = _reopen(database, supervisor, scheduled)
+    return second._registry, second, fake_os, fake_subprocess, probe, scheduled
 
 
 def test_provider_cancel_of_restored_job_without_identity_sends_no_signal_and_settles(tmp_path):
@@ -439,13 +717,11 @@ def test_provider_cancel_of_restored_job_without_identity_sends_no_signal_and_se
     assert _signals(fake_os, fake_subprocess) == []
     assert probe.calls == []
     assert result.cleanup_completed is False
+    assert result.uncontained is True
     assert result.cleanup_receipts[0].refusal is CleanupRefusal.NO_IDENTITY
-    assert registry.poll("restored").status is JobStatus.CANCELLED
-    # The scheduled retry finds a settled job and stops; nothing loops.
-    assert len(scheduled) == 1
-    scheduled[0].fire()
-    assert len(scheduled) == 1
-    assert _signals(fake_os, fake_subprocess) == []
+    # Parked: the root may be alive, so no retry timer loops on it.
+    assert registry.poll("restored").status is JobStatus.CANCELLATION_REQUESTED
+    assert scheduled == []
 
 
 def test_provider_cancel_of_restored_job_with_foreign_identity_sends_no_signal(tmp_path):
@@ -512,7 +788,8 @@ def test_provider_cancel_with_stored_empty_identity_raises_no_value_error(tmp_pa
     assert "ValueError" not in result.detail
     assert result.cleanup_receipts[0].refusal is CleanupRefusal.NO_IDENTITY
     assert _signals(fake_os, fake_subprocess) == [] and probe.calls == []
-    assert registry.poll("fp-empty").status is JobStatus.CANCELLED
+    assert registry.poll("fp-empty").status is JobStatus.CANCELLATION_REQUESTED
+    assert result.uncontained is True and scheduled == []
 
 
 def test_provider_cancel_with_live_handle_keeps_identity_optional_cleanup():
@@ -540,6 +817,150 @@ def test_provider_cancel_with_live_handle_keeps_identity_optional_cleanup():
 
     assert result.cleanup_completed is True
     assert seen[0].live_handle is True and seen[0].process_identity is None
+
+
+class _Recording:
+    """Delegates to a fake-driven supervisor and keeps every request."""
+
+    def __init__(self, supervisor) -> None:
+        self.supervisor = supervisor
+        self.requests: list[ProcessTreeCleanupRequest] = []
+
+    def cleanup(self, request):
+        self.requests.append(request)
+        return self.supervisor.cleanup(request)
+
+
+def _owning_provider(
+    tmp_path, *, platform: str = "posix", returncode: int | None = 0,
+    group_absent: bool = False, deadline_seconds: int | None = None,
+):
+    """A provider holding the handle of the job it launched (no identity)."""
+    supervisor, fake_os, fake_subprocess, probe = _supervisor(
+        platform, group_absent=group_absent,
+    )
+    recording = _Recording(supervisor)
+    scheduled: list[FakeTimer] = []
+    registry = SQLiteDurableJobRegistry(tmp_path / "jobs.db")
+    provider = SubprocessJobProvider(
+        registry,
+        process_cleanup=recording,
+        launcher=lambda _argv, **_kwargs: _Process(returncode),
+        platform_name=platform,
+        process_identity_resolver=lambda _pid: None,
+        memory_limiter=SimpleNamespace(apply=lambda *_a: None),
+        timer_factory=lambda *a, **k: FakeTimer(scheduled, *a, **k),
+    )
+    provider.start(ProcessJobRequest(
+        JobIdentity("owned", "process", "execute", "idem-owned"),
+        ("python", "-c", "pass"),
+        deadline_seconds=deadline_seconds,
+    ))
+    return registry, provider, recording, fake_os, fake_subprocess, probe, scheduled
+
+
+def test_provider_cancel_with_unreaped_handle_asserts_a_live_handle(tmp_path):
+    # Test 10.
+    registry, provider, recording, *_rest = _owning_provider(tmp_path, returncode=None)
+
+    provider.cancel("owned", "operator stop")
+
+    assert recording.requests[0].live_handle is True
+    assert recording.requests[0].root_exited is False
+
+
+def test_provider_cancel_with_reaped_handle_and_absent_group_completes(tmp_path):
+    # Test 11.
+    registry, provider, recording, fake_os, fake_subprocess, probe, scheduled = _owning_provider(
+        tmp_path, group_absent=True,
+    )
+
+    result = provider.cancel("owned", "operator stop")
+
+    assert recording.requests[0].root_exited is True
+    assert recording.requests[0].live_handle is True
+    assert fake_os.killpg_calls == [(FAKE_PID, 0)]
+    assert result.cleanup_completed is True
+    assert registry.poll("owned").status is JobStatus.CANCELLED
+    assert "owned" not in provider._processes
+
+
+def test_provider_cancel_with_reaped_handle_and_live_group_settles_without_signal(tmp_path):
+    # Test 12: the root is reaped, its group is still alive and no identity
+    # proves the group is ours, so it is never SIGKILLed.
+    registry, provider, recording, fake_os, fake_subprocess, probe, scheduled = _owning_provider(
+        tmp_path, deadline_seconds=60,
+    )
+    assert len(scheduled) == 1  # the hard-deadline timer from start
+    stale = scheduled[0]
+
+    result = provider.cancel("owned", "operator stop")
+
+    assert fake_os.killpg_calls == [(FAKE_PID, 0)]
+    assert fake_subprocess.runs == []
+    record = registry.poll("owned")
+    assert record.status is JobStatus.CANCELLED
+    assert process_tree_not_contained(record)
+    assert result.cleanup_completed is False and result.uncontained is True
+    assert provider._owns_cleanup_resources("owned") is False
+    assert len(scheduled) == 1 and stale.cancelled
+    stale.fire()
+    assert len(scheduled) == 1
+    assert fake_os.killpg_calls == [(FAKE_PID, 0)]
+
+
+def test_provider_cancel_with_reaped_handle_on_windows_settles_without_taskkill(tmp_path):
+    # Test 13.
+    registry, provider, recording, fake_os, fake_subprocess, probe, scheduled = _owning_provider(
+        tmp_path, platform="nt",
+    )
+
+    result = provider.cancel("owned", "operator stop")
+
+    assert recording.requests[0].root_exited is True
+    assert fake_subprocess.runs == [] and fake_os.killpg_calls == [] and probe.calls == []
+    assert registry.poll("owned").status is JobStatus.CANCELLED
+    assert result.uncontained is True
+    assert provider._owns_cleanup_resources("owned") is False
+    assert scheduled == []
+
+
+def test_parked_restored_job_stays_requested_across_another_restart(tmp_path):
+    # Test 14: an exited-before-fingerprint job (identity "") with a deadline.
+    registry, provider, fake_os, fake_subprocess, probe, scheduled = _restored_provider(
+        tmp_path, None, FakeProbe(), deadline_seconds=60, returncode=0,
+    )
+    assert registry.view("restored").metadata.get("hard_deadline_at")
+
+    result = provider.cancel("restored", "operator stop")
+
+    assert result.uncontained is True
+    assert registry.poll("restored").status is JobStatus.CANCELLATION_REQUESTED
+    assert scheduled == []
+
+    again: list[FakeTimer] = []
+    fresh = _reopen(tmp_path / "jobs.db", _supervisor("posix")[0], again)
+    record = fresh._registry.poll("restored")
+    assert record.status is JobStatus.CANCELLATION_REQUESTED
+    assert process_tree_not_contained(record)
+    assert again == []
+    assert _signals(fake_os, fake_subprocess) == []
+
+
+def test_wait_on_settled_job_with_reaped_handle_and_live_group_schedules_nothing(tmp_path):
+    # Test 15.
+    registry, provider, recording, fake_os, fake_subprocess, probe, scheduled = _owning_provider(
+        tmp_path,
+    )
+    registry.request_cancellation("owned", reason="operator")
+    registry.cancel("owned", reason="operator")
+
+    waited = provider.wait("owned", timeout=0)
+
+    assert waited.record.status is JobStatus.CANCELLED
+    assert fake_os.killpg_calls == [(FAKE_PID, 0)]
+    assert scheduled == []
+    assert "owned" not in provider._processes
 
 
 # -- startup reconciliation over the SQLite registry -------------------------
@@ -614,19 +1035,46 @@ def test_startup_reconciliation_with_unclassified_refusal_keeps_job_active(tmp_p
     assert registry.poll("unclassified").status is JobStatus.RUNNING
 
 
-def test_startup_reconciliation_without_process_group_settles_not_contained(tmp_path):
+def test_startup_reconciliation_with_alive_root_and_no_process_group_stays_active(tmp_path, caplog):
+    # Test 8: the probe confirmed the root alive, so it is not settled as gone.
     registry = SQLiteDurableJobRegistry(tmp_path / "jobs.db")
     _running_job(registry, "no-pgid", {"process_instance_identity": RECORDED}, group=None)
     supervisor, fake_os, fake_subprocess, probe = _supervisor("posix")
+
+    with caplog.at_level("WARNING", logger="sonder_runtime.adapters.persistence.sqlite.job_registry"):
+        report = registry.reconcile_with_cleanup(
+            supervisor, owner_instance_id="old", owner_alive=False,
+        )
+
+    assert _signals(fake_os, fake_subprocess) == []
+    assert report.cleanup_receipts[0].refusal is CleanupRefusal.NO_PGID
+    assert report.cleanup_receipts[0].root_state is RootState.ALIVE
+    assert report.uncontained_job_ids == () and report.interrupted_job_ids == ()
+    assert registry.poll("no-pgid").status is JobStatus.RUNNING
+    assert "no-pgid" in " ".join(record.getMessage() for record in caplog.records)
+
+    again = registry.reconcile_with_cleanup(
+        supervisor, owner_instance_id="old", owner_alive=False,
+    )
+    assert [intent.record_id for intent in again.plan.cleanup_intents] == ["no-pgid"]
+    assert _signals(fake_os, fake_subprocess) == []
+
+
+def test_startup_reconciliation_with_windows_dead_root_settles_not_contained(tmp_path):
+    # Test 9.
+    registry = SQLiteDurableJobRegistry(tmp_path / "jobs.db")
+    _running_job(registry, "nt-dead", {"process_instance_identity": WIN_RECORDED}, group=None)
+    supervisor, fake_os, fake_subprocess, probe = _supervisor("nt", FakeProbe(PROCESS_DEAD, None))
 
     report = registry.reconcile_with_cleanup(
         supervisor, owner_instance_id="old", owner_alive=False,
     )
 
     assert _signals(fake_os, fake_subprocess) == []
-    assert report.cleanup_receipts[0].refusal is CleanupRefusal.NO_PGID
-    assert report.uncontained_job_ids == ("no-pgid",)
-    assert registry.poll("no-pgid").status is JobStatus.INTERRUPTED
+    assert report.uncontained_job_ids == ("nt-dead",)
+    record = registry.poll("nt-dead")
+    assert record.status is JobStatus.INTERRUPTED
+    assert process_tree_not_contained(record)
 
 
 def test_startup_reconciliation_with_matching_identity_is_cleaned_as_before(tmp_path):
@@ -833,35 +1281,75 @@ def test_startup_observation_rejects_empty_identity():
 
 # -- call-site guard ------------------------------------------------------------
 
-# Every ``ProcessTreeCleanupRequest`` construction (and every call passing
-# ``live_handle``) in sonder_runtime, keyed by file and enclosing function.
-#   "live":    asserts ``live_handle=True``; the caller holds the Popen it launched.
-#   "durable": no live handle; the supervisor requires and probes the identity.
-#   "per-job": ``live_handle`` is computed per job from handles the caller holds.
-# A new or moved site fails here until someone reviews and classifies it.
+# Every ``ProcessTreeCleanupRequest`` construction, and every call passing
+# ``live_handle`` or ``root_exited``, in sonder_runtime, keyed by file and
+# enclosing function.  Each such call contributes one kind for ``live_handle``
+# and one for ``root_exited``, classified the same way:
+#   "live":    the keyword is the constant True (for ``live_handle``: the
+#              caller holds the Popen it launched);
+#   "durable": the keyword is absent or the constant False (for
+#              ``live_handle``: the supervisor requires and probes the
+#              identity);
+#   "per-job": the value is computed per job from handles the caller holds.
+# The value is the sorted tuple of every kind found under the key.  A new or
+# moved site fails here until someone reviews and classifies it.
 REVIEWED_CLEANUP_REQUEST_SITES = {
     ("sonder_runtime/adapters/execution/process_jobs.py",
-     "SubprocessJobProvider._quiesce_exited_group"): "live",
+     "SubprocessJobProvider._exited_group_outcome"): ("live", "live"),
     ("sonder_runtime/adapters/mcp_subprocess.py",
-     "McpSubprocessProvider._terminate_and_join"): "live",
+     "McpSubprocessProvider._terminate_and_join"): ("durable", "live"),
     ("sonder_runtime/adapters/mcp_subprocess.py",
-     "McpSubprocessProvider._terminate"): "live",
+     "McpSubprocessProvider._terminate"): ("durable", "live"),
     ("sonder_runtime/adapters/persistence/sqlite/job_registry.py",
-     "SQLiteDurableJobRegistry.reconcile_with_cleanup"): "durable",
+     "SQLiteDurableJobRegistry.reconcile_with_cleanup"): ("durable", "durable"),
     ("sonder_runtime/application/capabilities/jobs.py",
-     "JobRegistryService.cancel_with_cleanup"): "per-job",
+     "JobRegistryService.cancel_with_cleanup"): ("per-job", "per-job"),
     ("sonder_runtime/application/jobs/durable_registry.py",
-     "DurableJobRegistry.cleanup_request"): "durable",
+     "DurableJobRegistry.cleanup_request"): ("durable", "durable"),
     ("sonder_runtime/application/operations/graceful_drain.py",
-     "_cleanup_request"): "durable",
+     "_cleanup_request"): ("durable", "durable"),
 }
+
+_CLASSIFIED_KEYWORDS = ("live_handle", "root_exited")
+_REQUEST = "ProcessTreeCleanupRequest"
+
+
+def _keyword_kind(value) -> str:
+    if value is None or (isinstance(value, ast.Constant) and value.value is False):
+        return "durable"
+    if isinstance(value, ast.Constant) and value.value is True:
+        return "live"
+    return "per-job"
+
+
+def _annotation_nodes(tree: ast.AST) -> set[int]:
+    """ids of every node inside a type annotation or a typing subscript."""
+    roots: list[ast.AST] = []
+    for node in ast.walk(tree):
+        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
+            roots.extend(a.annotation for a in (
+                *node.args.posonlyargs, *node.args.args, *node.args.kwonlyargs,
+                *(x for x in (node.args.vararg, node.args.kwarg) if x is not None),
+            ) if a.annotation is not None)
+            if node.returns is not None:
+                roots.append(node.returns)
+        elif isinstance(node, ast.AnnAssign):
+            roots.append(node.annotation)
+        elif isinstance(node, ast.Subscript):
+            roots.append(node.slice)
+    return {id(child) for root in roots for child in ast.walk(root)}
 
 
 class _CleanupRequestSites(ast.NodeVisitor):
-    def __init__(self) -> None:
+    def __init__(self, tree: ast.AST) -> None:
         self.scope: list[str] = []
         self.sites: list[tuple[str, str]] = []
         self.aliases: list[str] = []
+        self.violations: list[str] = []
+        self._allowed: set[int] = _annotation_nodes(tree)
+
+    def _where(self, node) -> str:
+        return f"{'.'.join(self.scope) or '<module>'}:{getattr(node, 'lineno', '?')}"
 
     def _visit_scope(self, node) -> None:
         self.scope.append(node.name)
@@ -872,41 +1360,88 @@ class _CleanupRequestSites(ast.NodeVisitor):
 
     def visit_ImportFrom(self, node: ast.ImportFrom) -> None:
         for alias in node.names:
-            if alias.name == "ProcessTreeCleanupRequest" and alias.asname not in (None, alias.name):
+            if alias.name == _REQUEST and alias.asname not in (None, alias.name):
                 self.aliases.append(alias.asname)
         self.generic_visit(node)
 
     def visit_Call(self, node: ast.Call) -> None:
         func = node.func
         name = func.id if isinstance(func, ast.Name) else func.attr if isinstance(func, ast.Attribute) else ""
-        live = next((kw.value for kw in node.keywords if kw.arg == "live_handle"), None)
-        if name == "ProcessTreeCleanupRequest" or live is not None:
-            if live is None or (isinstance(live, ast.Constant) and live.value is False):
-                kind = "durable"
-            elif isinstance(live, ast.Constant) and live.value is True:
-                kind = "live"
-            else:
-                kind = "per-job"
-            self.sites.append((".".join(self.scope), kind))
+        keywords = {kw.arg: kw.value for kw in node.keywords if kw.arg in _CLASSIFIED_KEYWORDS}
+        if name == _REQUEST or keywords:
+            if any(kw.arg is None for kw in node.keywords):
+                self.violations.append(f"** keywords hide the classification at {self._where(node)}")
+            for keyword in _CLASSIFIED_KEYWORDS:
+                self.sites.append((".".join(self.scope), _keyword_kind(keywords.get(keyword))))
+        if name == _REQUEST:
+            self._allowed.add(id(func))
+        if isinstance(func, ast.Name) and func.id == "isinstance" and len(node.args) == 2:
+            self._allowed.update(id(child) for child in ast.walk(node.args[1]))
         self.generic_visit(node)
+
+    def _reference(self, node, name: str) -> None:
+        if name == _REQUEST and id(node) not in self._allowed:
+            self.violations.append(f"{_REQUEST} referenced outside a call at {self._where(node)}")
+
+    def visit_Name(self, node: ast.Name) -> None:
+        self._reference(node, node.id)
+        self.generic_visit(node)
+
+    def visit_Attribute(self, node: ast.Attribute) -> None:
+        self._reference(node, node.attr)
+        self.generic_visit(node)
+
+
+def _scan_cleanup_request_sites(source: str, filename: str = "<test>"):
+    tree = ast.parse(source, filename=filename)
+    visitor = _CleanupRequestSites(tree)
+    visitor.visit(tree)
+    found: dict[str, list[str]] = {}
+    for scope, kind in visitor.sites:
+        found.setdefault(scope, []).append(kind)
+    return {scope: tuple(sorted(kinds)) for scope, kinds in found.items()}, visitor.aliases, visitor.violations
 
 
 def test_every_cleanup_request_construction_is_reviewed():
     repo = Path(__file__).resolve().parents[1]
-    found: dict[tuple[str, str], str] = {}
+    found: dict[tuple[str, str], tuple[str, ...]] = {}
     aliases: list[str] = []
+    violations: list[str] = []
     for path in sorted((repo / "sonder_runtime").rglob("*.py")):
         source = path.read_text(encoding="utf-8")
-        if "ProcessTreeCleanupRequest" not in source and "live_handle" not in source:
+        if not any(token in source for token in (_REQUEST, *_CLASSIFIED_KEYWORDS)):
             continue
-        visitor = _CleanupRequestSites()
-        visitor.visit(ast.parse(source, filename=str(path)))
         relative = path.relative_to(repo).as_posix()
-        aliases.extend(f"{relative}: {alias}" for alias in visitor.aliases)
-        for scope, kind in visitor.sites:
-            key = (relative, scope)
-            assert key not in found or found[key] == kind, key
-            found[key] = kind
+        sites, file_aliases, file_violations = _scan_cleanup_request_sites(source, str(path))
+        aliases.extend(f"{relative}: {alias}" for alias in file_aliases)
+        violations.extend(f"{relative}: {item}" for item in file_violations)
+        for scope, kinds in sites.items():
+            found[(relative, scope)] = kinds
 
     assert aliases == [], "aliased ProcessTreeCleanupRequest imports hide call sites"
+    assert violations == []
     assert found == REVIEWED_CLEANUP_REQUEST_SITES
+
+
+@pytest.mark.parametrize(("source", "problem"), [
+    ("ProcessTreeCleanupRequest('j', 1, None, **options)\n", "** keywords"),
+    ("factory = ProcessTreeCleanupRequest\n", "referenced outside a call"),
+    ("partial(ProcessTreeCleanupRequest, live_handle=True)\n", "referenced outside a call"),
+    ("replace(request, **changes, root_exited=True)\n", "** keywords"),
+])
+def test_cleanup_request_guard_rejects_hidden_sites(source, problem):
+    _sites, _aliases, violations = _scan_cleanup_request_sites(source)
+    assert any(problem in item for item in violations), violations
+
+
+def test_cleanup_request_guard_accepts_calls_imports_isinstance_and_annotations():
+    source = (
+        "from x import ProcessTreeCleanupRequest\n"
+        "Factory = Callable[[str], ProcessTreeCleanupRequest | None]\n"
+        "def f(request: ProcessTreeCleanupRequest) -> ProcessTreeCleanupRequest:\n"
+        "    assert isinstance(request, ProcessTreeCleanupRequest)\n"
+        "    return ProcessTreeCleanupRequest('j', 1, None, root_exited=flag)\n"
+    )
+    sites, _aliases, violations = _scan_cleanup_request_sites(source)
+    assert violations == []
+    assert sites == {"f": ("durable", "per-job")}

@@ -15,6 +15,7 @@ from ..application.jobs.durable_registry import (
     CleanupRefusal,
     ProcessTreeCleanupReceipt,
     ProcessTreeCleanupRequest,
+    RootState,
 )
 
 
@@ -36,7 +37,11 @@ class ProcessTreeSupervisor:
     probe confirms that exact instance; without an identity it is refused
     before any probe or signal.  Only a caller holding a live in-process
     handle may omit the identity.  Every unsignalled receipt carries a typed
-    ``CleanupRefusal`` so callers never branch on ``detail`` text.
+    ``CleanupRefusal`` and every receipt a ``RootState``, so callers act on
+    ``receipt.disposition`` and never branch on ``detail`` text.  A request
+    whose root already exited is never signalled outside POSIX: without a
+    process group there is nothing left to address but a pid that may have
+    been reused.
     """
 
     def __init__(
@@ -77,6 +82,17 @@ class ProcessTreeSupervisor:
                     "not signalled"
                 ),
                 refusal=CleanupRefusal.NO_IDENTITY,
+                root_state=RootState.NOT_PROBED,
+            )
+        if request.root_exited and self._platform != "posix":
+            return ProcessTreeCleanupReceipt(
+                request.job_id, False, complete=False,
+                detail=(
+                    "root process already exited; its pid was not signalled and "
+                    "tree absence is unproven on this platform"
+                ),
+                refusal=CleanupRefusal.ROOT_GONE,
+                root_state=RootState.DEAD,
             )
         if request.root_exited and self._platform == "posix":
             if request.process_identity is not None:
@@ -101,14 +117,20 @@ class ProcessTreeSupervisor:
                 return self._confirm_exited_group(request)
             if state != PROCESS_ALIVE or observed_identity != request.process_identity:
                 return self._identity_refusal(request, state, observed_identity)
+        # Reaching here with an identity means the probe confirmed it alive.
+        root_state = (
+            RootState.ALIVE if request.process_identity is not None
+            else RootState.NOT_PROBED
+        )
         if self._platform == "nt":
-            return self._windows_cleanup(request)
+            return self._windows_cleanup(request, root_state)
         if self._platform == "posix":
-            return self._posix_cleanup(request)
+            return self._posix_cleanup(request, root_state)
         return ProcessTreeCleanupReceipt(
             request.job_id, False, complete=False,
             detail="unsupported platform; full process-tree cleanup is unproven",
             refusal=CleanupRefusal.UNSUPPORTED_PLATFORM,
+            root_state=root_state,
         )
 
     def _identity_refusal(
@@ -120,11 +142,13 @@ class ProcessTreeSupervisor:
         """Classify a probe result that does not permit a signal.
 
         A different observed identity is deterministic: the recorded pid now
-        belongs to another process.  A probe that could not read the state or
-        the identity is not; the job's tree may still be alive, so the refusal
-        is ``PROBE_UNKNOWN`` and the caller must retry.  Any other mismatch
-        (for example a root reported alive when the caller said it exited) is
-        left unclassified, which callers also treat as retryable.
+        belongs to another process (``FOREIGN``).  A probe that could not read
+        the state or the identity is not; the job's tree may still be alive,
+        so the refusal is ``PROBE_UNKNOWN`` and the caller must retry.  A root
+        probed dead where no process group can be checked is ``ROOT_GONE``.
+        Any other mismatch (for example a root reported alive when the caller
+        said it exited) is left unclassified, which callers treat as
+        retryable.
         """
         if observed_identity is not None and observed_identity != request.process_identity:
             _LOG.warning(
@@ -139,6 +163,7 @@ class ProcessTreeSupervisor:
                     "a different process and was not signalled"
                 ),
                 refusal=CleanupRefusal.IDENTITY_FOREIGN,
+                root_state=RootState.FOREIGN,
             )
         if state == PROCESS_UNKNOWN or (state == PROCESS_ALIVE and observed_identity is None):
             return ProcessTreeCleanupReceipt(
@@ -148,10 +173,22 @@ class ProcessTreeSupervisor:
                     "signalled and cleanup must be retried"
                 ),
                 refusal=CleanupRefusal.PROBE_UNKNOWN,
+                root_state=RootState.UNKNOWN,
+            )
+        if state == PROCESS_DEAD:
+            return ProcessTreeCleanupReceipt(
+                request.job_id, False, complete=False,
+                detail=(
+                    "recorded root process has exited; its pid was not signalled "
+                    "and tree absence is unproven"
+                ),
+                refusal=CleanupRefusal.ROOT_GONE,
+                root_state=RootState.DEAD,
             )
         return ProcessTreeCleanupReceipt(
             request.job_id, False, complete=False,
             detail="process identity is no longer owned by this job",
+            root_state=RootState.ALIVE,
         )
 
     def _confirm_exited_group(
@@ -163,6 +200,7 @@ class ProcessTreeSupervisor:
                 request.job_id, False, complete=False,
                 detail="recorded root-owned process group is unavailable",
                 refusal=CleanupRefusal.NO_PGID,
+                root_state=RootState.DEAD,
             )
         try:
             self._os.killpg(request.process_group_id, 0)
@@ -170,17 +208,20 @@ class ProcessTreeSupervisor:
             return ProcessTreeCleanupReceipt(
                 request.job_id, True, complete=True,
                 detail="recorded process group is absent after root exit",
+                root_state=RootState.DEAD,
             )
         except OSError:
             return ProcessTreeCleanupReceipt(
                 request.job_id, False, complete=False,
                 detail="root exited but process-group absence is unproven",
+                root_state=RootState.DEAD,
             )
         if request.process_identity is None:
             return ProcessTreeCleanupReceipt(
                 request.job_id, False, complete=False,
                 detail="root identity is unavailable; live group cannot be signalled safely",
                 refusal=CleanupRefusal.NO_IDENTITY,
+                root_state=RootState.DEAD,
             )
         try:
             self._os.killpg(request.process_group_id, self._signal.SIGKILL)
@@ -190,13 +231,17 @@ class ProcessTreeSupervisor:
             return ProcessTreeCleanupReceipt(
                 request.job_id, True, complete=False,
                 detail=f"process-group termination failed: {type(exc).__name__}",
+                root_state=RootState.DEAD,
             )
         return ProcessTreeCleanupReceipt(
             request.job_id, True, complete=False,
             detail="surviving process group was signalled; absence awaits proof",
+            root_state=RootState.DEAD,
         )
 
-    def _windows_cleanup(self, request: ProcessTreeCleanupRequest) -> ProcessTreeCleanupReceipt:
+    def _windows_cleanup(
+        self, request: ProcessTreeCleanupRequest, root_state: RootState,
+    ) -> ProcessTreeCleanupReceipt:
         try:
             result = self._subprocess.run(
                 ["taskkill", "/PID", str(request.process_id), "/T", "/F"],
@@ -211,6 +256,7 @@ class ProcessTreeSupervisor:
             return ProcessTreeCleanupReceipt(
                 request.job_id, True, complete=False,
                 detail=f"taskkill failed: {type(exc).__name__}",
+                root_state=root_state,
             )
         # taskkill has no retained containment handle or descendant census.
         # Native Job Object owners provide their proof outside this fallback.
@@ -221,14 +267,18 @@ class ProcessTreeSupervisor:
                 if getattr(result, "returncode", 1) == 0
                 else "taskkill did not confirm tree termination"
             ),
+            root_state=root_state,
         )
 
-    def _posix_cleanup(self, request: ProcessTreeCleanupRequest) -> ProcessTreeCleanupReceipt:
+    def _posix_cleanup(
+        self, request: ProcessTreeCleanupRequest, root_state: RootState,
+    ) -> ProcessTreeCleanupReceipt:
         if request.process_group_id is None:
             return ProcessTreeCleanupReceipt(
                 request.job_id, False, complete=False,
                 detail="process_group_id is required to prove descendant cleanup",
                 refusal=CleanupRefusal.NO_PGID,
+                root_state=root_state,
             )
         try:
             self._os.killpg(request.process_group_id, self._signal.SIGKILL)
@@ -236,15 +286,18 @@ class ProcessTreeSupervisor:
             return ProcessTreeCleanupReceipt(
                 request.job_id, True, complete=True,
                 detail="process group already exited",
+                root_state=root_state,
             )
         except OSError as exc:
             return ProcessTreeCleanupReceipt(
                 request.job_id, True, complete=False,
                 detail=f"process-group termination failed: {type(exc).__name__}",
+                root_state=root_state,
             )
         return ProcessTreeCleanupReceipt(
             request.job_id, True, complete=True,
             detail="process group termination requested",
+            root_state=root_state,
         )
 
 

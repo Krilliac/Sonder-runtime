@@ -19,7 +19,7 @@ from ...application.execution.effect_journal import (
 )
 from ...application.execution.worker_bindings import AuthenticatedWorkerBinding, journaled_effect, _digest
 from ...application.jobs.durable_registry import (
-    DurableJobRegistry, OutputAppend, ProcessTreeCleanupContract,
+    CleanupDisposition, DurableJobRegistry, OutputAppend, ProcessTreeCleanupContract,
     ProcessTreeCleanupRequest, ProcessTreeCleanupReceipt,
 )
 from ...application.jobs.session_lifecycle import JobRegistryLifecycleAdapter
@@ -556,13 +556,22 @@ class SubprocessJobProvider:
             # Only a containment token consumes the grace; skip the registry read otherwise.
             exit_grace=self._root_exit_grace(job_id) if job_id in self._memory_tokens else 0.0,
         )
+        exited_disposition: CleanupDisposition | None = None
         if containment is None and self._platform == "posix":
             view = self._registry.view(job_id)
-            containment = self._quiesce_exited_group(
+            containment, exited_disposition = self._exited_group_outcome(
                 job_id, view.process_id, view.process_group_id,
                 (view.metadata or {}).get("process_instance_identity") or None,
             )
         if containment is not None and not containment.complete:
+            if exited_disposition is CleanupDisposition.ROOT_GONE:
+                settled = self._registry.poll(job_id)
+                if settled.is_terminal:
+                    # The job is already settled and the root is reaped; the
+                    # surviving group cannot be signalled safely and no retry
+                    # can change that.  Release the handle, schedule nothing.
+                    self._forget_local_job(job_id)
+                    return ProcessJobWait(settled, exit_code)
             records = self._jobs.request_cancellation(
                 job_id,
                 containment.detail or "process containment cleanup is incomplete",
@@ -766,18 +775,18 @@ class SubprocessJobProvider:
                 detail=containment.detail,
             )
         else:
-            # Only a Popen this provider launched in this process, and has not
-            # yet reaped, is a live handle: once reaped its pid may be reused.
-            # A job restored after a restart has no handle, so its persisted
-            # pid is cleaned only through the recorded-identity probe.
+            # Only a Popen this provider launched in this process is a handle.
+            # Unreaped, it is a live handle.  Reaped, it proves the root
+            # exited, and the supervisor only checks the root-owned group.  A
+            # job restored after a restart has no handle, so its persisted pid
+            # is cleaned only through the recorded-identity probe.
             with self._timer_lock:
                 handle = self._processes.get(job_id)
-            holds_handle = (
-                handle is not None and getattr(handle, "returncode", None) is None
-            )
+            reaped = handle is not None and getattr(handle, "returncode", None) is not None
             result = self._jobs.cancel_with_cleanup(
                 job_id, reason, max_descendants=limit,
-                live_handle_job_ids=(job_id,) if holds_handle else (),
+                live_handle_job_ids=(job_id,) if handle is not None and not reaped else (),
+                exited_root_job_ids=(job_id,) if reaped else (),
             )
         if self._jobs._lifecycle is not None:
             self._jobs._lifecycle.record_many(result.records)
@@ -809,6 +818,17 @@ class SubprocessJobProvider:
             except Exception:
                 self._schedule_deadline(job_id, self._cleanup_retry_seconds)
                 raise
+        elif result.uncontained:
+            # Final: parked (the root may be alive and no retry can contain
+            # it) or settled (the root is gone).  No retry timer; a settled
+            # job's local resources are released, with no cleanup proof.
+            self._discard_deadline(job_id)
+            if all(record.is_terminal for record in result.records):
+                try:
+                    self._forget_local_job(job_id)
+                except Exception:
+                    self._schedule_deadline(job_id, self._cleanup_retry_seconds)
+                    raise
         else:
             self._schedule_deadline(job_id, self._cleanup_retry_seconds)
         return result
@@ -1134,10 +1154,13 @@ class SubprocessJobProvider:
                 continue
             process_identity_value = metadata.get("process_instance_identity")
             if not isinstance(process_identity_value, str) or not process_identity_value:
-                self._mark_interrupted(
-                    record.identity.job_id,
-                    "persisted process identity is unavailable after restart",
-                )
+                # A cancellation parked because its tree could not be
+                # contained stays cancellation-requested across restarts.
+                if record.status is not JobStatus.CANCELLATION_REQUESTED:
+                    self._mark_interrupted(
+                        record.identity.job_id,
+                        "persisted process identity is unavailable after restart",
+                    )
                 continue
             self._schedule_deadline_at(record.identity.job_id, raw_deadline)
 
@@ -1189,9 +1212,27 @@ class SubprocessJobProvider:
         self, job_id: str, process_id: int, process_group_id: int | None,
         process_identity: str | None,
     ) -> ProcessContainmentResult:
+        return self._exited_group_outcome(
+            job_id, process_id, process_group_id, process_identity,
+        )[0]
+
+    def _exited_group_outcome(
+        self, job_id: str, process_id: int, process_group_id: int | None,
+        process_identity: str | None,
+    ) -> tuple[ProcessContainmentResult, CleanupDisposition | None]:
+        """Check the root-owned group after the root was reaped.
+
+        The disposition is ``None`` when the supervisor raised or returned
+        invalid proof.
+        """
         try:
-            # Both callers pass the pid of a Popen this provider launched and
-            # still holds (failed-launch paths), so a live handle is asserted.
+            # Three callers: the failed-launch path in ``_start_reserved``,
+            # ``wait`` and the failed-launch path in ``_cancel_owned``.  Each
+            # has already reaped the root.  ``live_handle`` only exempts the
+            # request from the supervisor's up-front no-identity refusal.  On
+            # this path the supervisor sends signal 0 to the group, and kills
+            # it only when a recorded identity was probed dead
+            # (``ProcessTreeSupervisor._confirm_exited_group``).
             receipt = self._process_cleanup.cleanup(ProcessTreeCleanupRequest(
                 job_id, process_id, process_group_id,
                 max_descendants=self._limits.get(job_id, 64),
@@ -1202,12 +1243,15 @@ class SubprocessJobProvider:
         except Exception as exc:
             return ProcessContainmentResult(
                 False, detail=f"process-group cleanup failed: {type(exc).__name__}",
-            )
+            ), None
         if not isinstance(receipt, ProcessTreeCleanupReceipt) or receipt.job_id != job_id:
             return ProcessContainmentResult(
                 False, detail="process-group cleanup returned invalid proof",
-            )
-        return ProcessContainmentResult(receipt.complete, detail=receipt.detail)
+            ), None
+        return (
+            ProcessContainmentResult(receipt.complete, detail=receipt.detail),
+            receipt.disposition,
+        )
 
     def _restore_scope_owner(self, job_id: str, metadata: dict[str, Any]) -> bool:
         if job_id in self._memory_tokens:

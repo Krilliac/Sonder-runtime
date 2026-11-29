@@ -9,7 +9,7 @@ requests but never claims to terminate an operating-system process itself.
 """
 from __future__ import annotations
 
-from dataclasses import dataclass, replace
+from dataclasses import dataclass, field, replace
 from datetime import datetime, timezone
 from enum import Enum
 from threading import RLock
@@ -76,12 +76,14 @@ def validated_output_batch(entries: Iterable[OutputAppend]) -> tuple[OutputAppen
 class CleanupRefusal(str, Enum):
     """Typed reason a supervisor sent no signal for a cleanup request.
 
-    Callers decide what to do with a refused request from this value, never
-    from the receipt's free-text ``detail``.  Every reason except
-    ``PROBE_UNKNOWN`` is deterministic: repeating the same request against the
-    same record cannot produce a different outcome.  ``PROBE_UNKNOWN`` means
-    the process identity could not be checked (a transient or permission
-    failure), so the tree may still be alive and the request must be retried.
+    Callers decide what to do with a refused request from the receipt's
+    ``disposition``, never from this value alone and never from the free-text
+    ``detail``.  ``is_deterministic`` answers only "can a retry of the
+    identical request change the outcome"; it does not say whether the tree is
+    gone (``NO_PGID`` and ``UNSUPPORTED_PLATFORM`` follow a probe that found
+    the root alive).  ``PROBE_UNKNOWN`` means the process identity could not
+    be checked, so the request must be retried.  ``ROOT_GONE`` means the root
+    was proven gone before any signal could be sent.
     """
 
     NO_IDENTITY = "no_identity"
@@ -89,11 +91,45 @@ class CleanupRefusal(str, Enum):
     PROBE_UNKNOWN = "probe_unknown"
     NO_PGID = "no_pgid"
     UNSUPPORTED_PLATFORM = "unsupported_platform"
+    ROOT_GONE = "root_gone"
 
     @property
     def is_deterministic(self) -> bool:
         """True when retrying the identical request cannot change the outcome."""
         return self is not CleanupRefusal.PROBE_UNKNOWN
+
+
+class RootState(str, Enum):
+    """What the supervisor knew about the recorded root when it answered.
+
+    ``NOT_PROBED``: no identity probe ran.  ``ALIVE``: the probe confirmed the
+    recorded instance is running.  ``DEAD``: the root is proven exited (probe
+    or an in-process reaped handle).  ``FOREIGN``: the recorded pid now
+    belongs to another process, so the original root is gone.  ``UNKNOWN``:
+    the probe could not tell.
+    """
+
+    NOT_PROBED = "not_probed"
+    ALIVE = "alive"
+    DEAD = "dead"
+    FOREIGN = "foreign"
+    UNKNOWN = "unknown"
+
+
+class CleanupDisposition(str, Enum):
+    """What a caller must do with a cleanup receipt.
+
+    ``COMPLETE``: the tree is proven gone.  ``RETRY``: the outcome may change,
+    keep the job active and ask again.  ``ROOT_GONE``: the root is proven gone
+    but its tree is not proven contained; settle the job as not contained.
+    ``UNCONTAINABLE``: the root may still be alive and no retry of the same
+    request can contain it; park the job without a signal.
+    """
+
+    COMPLETE = "complete"
+    RETRY = "retry"
+    ROOT_GONE = "root_gone"
+    UNCONTAINABLE = "uncontainable"
 
 
 @dataclass(frozen=True, slots=True)
@@ -104,11 +140,11 @@ class ProcessTreeCleanupRequest:
     recycled since it was recorded (restart reconciliation, graceful drain,
     a cancel of a restored job): a supervisor must refuse to signal it unless
     ``process_identity`` is present and the probe confirms that exact process
-    instance.  ``live_handle=True`` is an assertion by the caller that it holds
-    a live, in-process handle to the process (for example the ``Popen`` it
-    launched), so the pid cannot have been reused; only then may the request
-    omit ``process_identity``.  Every construction site is classified in
-    ``tests/test_durable_cleanup_identity.py``.
+    instance.  ``live_handle=True`` (keyword-only) is an assertion by the
+    caller that it holds a live, in-process handle to the process (for
+    example the ``Popen`` it launched), so the pid cannot have been reused;
+    only then may the request omit ``process_identity``.  Every construction
+    site is classified in ``tests/test_durable_cleanup_identity.py``.
     """
 
     job_id: str
@@ -118,7 +154,7 @@ class ProcessTreeCleanupRequest:
     reason: str = "job cancelled"
     process_identity: str | None = None
     root_exited: bool = False
-    live_handle: bool = False
+    live_handle: bool = field(default=False, kw_only=True)
 
     def __post_init__(self) -> None:
         if not self.job_id.strip() or self.process_id <= 0:
@@ -143,7 +179,8 @@ class ProcessTreeCleanupReceipt:
 
     ``refusal`` is set only when no signal was sent and says why; ``None`` on
     an unrequested receipt means the reason is not classified, which callers
-    must treat as retryable.
+    must treat as retryable.  ``root_state`` records what the supervisor knew
+    about the recorded root.  Callers act on ``disposition``.
     """
 
     job_id: str
@@ -153,8 +190,11 @@ class ProcessTreeCleanupReceipt:
     complete: bool = False
     detail: str = ""
     refusal: CleanupRefusal | None = None
+    root_state: RootState = RootState.NOT_PROBED
 
     def __post_init__(self) -> None:
+        if not isinstance(self.root_state, RootState):
+            raise ValueError("root_state must be a RootState")
         if self.refusal is not None:
             if not isinstance(self.refusal, CleanupRefusal):
                 raise ValueError("refusal must be a CleanupRefusal")
@@ -168,6 +208,19 @@ class ProcessTreeCleanupReceipt:
             raise ValueError("complete cleanup requires a requested cleanup")
         if self.complete and self.descendants_terminated != self.descendants_seen:
             raise ValueError("complete cleanup requires every seen descendant terminated")
+
+    @property
+    def disposition(self) -> CleanupDisposition:
+        """Classify this receipt for cancel, reconcile and drain callers."""
+        if self.complete:
+            return CleanupDisposition.COMPLETE
+        if self.requested or self.refusal is None or not self.refusal.is_deterministic:
+            return CleanupDisposition.RETRY
+        if self.root_state in (RootState.DEAD, RootState.FOREIGN):
+            return CleanupDisposition.ROOT_GONE
+        if self.root_state in (RootState.ALIVE, RootState.NOT_PROBED):
+            return CleanupDisposition.UNCONTAINABLE
+        return CleanupDisposition.RETRY
 
 
 @dataclass(frozen=True, slots=True)
@@ -634,10 +687,11 @@ class DurableJobRegistry:
 
 
 __all__ = [
-    "CANCEL_REQUEST_BOUND_STATES", "CANCEL_REQUEST_DIGESTS", "CleanupRefusal", "DurableJobRegistry", "DurableJobView", "JobRecoveryReport",
+    "CANCEL_REQUEST_BOUND_STATES", "CANCEL_REQUEST_DIGESTS", "CleanupDisposition", "CleanupRefusal",
+    "DurableJobRegistry", "DurableJobView", "JobRecoveryReport",
     "MAX_CANCEL_REQUEST_BINDINGS", "MAX_OUTPUT_APPEND_BATCH", "OutputAppend",
     "ProcessTreeCleanupContract",
-    "ProcessTreeCleanupReceipt", "ProcessTreeCleanupRequest", "validated_output_batch",
+    "ProcessTreeCleanupReceipt", "ProcessTreeCleanupRequest", "RootState", "validated_output_batch",
 ]
 
 
