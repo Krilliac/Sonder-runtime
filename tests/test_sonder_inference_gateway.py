@@ -2334,3 +2334,15 @@ def test_embeddings_capability_gated_post_and_index_alignment():
     ]
     assert "embeddings" in gw.capabilities
     assert "embeddings" in gw.provider_status()["sonder_inference"]["capabilities"]
+
+
+def test_top_k_option_reaches_the_wire_body_only_when_set():
+    fake = FakeInference()
+    gateway = _gateway(fake, model="default")
+    gateway.generate(ModelRequest(prompt="hi", tier="general", options={"top_k": 25}), _ctx())
+    gateway.generate(ModelRequest(prompt="hi", tier="general", options={"top_k": None}), _ctx())
+    gateway.generate(ModelRequest(prompt="hi", tier="general", options={}), _ctx())
+    bodies = [post[1] for post in fake.posts]
+    assert bodies[0]["top_k"] == 25 and type(bodies[0]["top_k"]) is int
+    assert "top_k" not in bodies[1]
+    assert "top_k" not in bodies[2]

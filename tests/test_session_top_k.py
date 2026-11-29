@@ -340,3 +340,42 @@ def test_session_top_k_without_a_session_is_a_400(monkeypatch):
         status, payload = _chat(port, model="sonder", session_top_k=20)
     assert status == 400
     assert answers == []
+
+
+# --- ASCII digits only, and the plain-language rules --------------------------
+
+
+@pytest.mark.parametrize("text", ["4_0", "+40", "٤٠", "４０", "4 0"])
+def test_parse_setting_accepts_only_ascii_digits(text):
+    with pytest.raises(InvalidInput, match="whole number from 1 to 200"):
+        parse_top_k_setting(text)
+
+
+@pytest.mark.parametrize(
+    ("prompt", "expected"),
+    [
+        ("set top k to 40", "/topk 40"),
+        ("set top-k to 40", "/topk 40"),
+        ("please set my sampling top-k to 5", "/topk 5"),
+        ("set top-k to auto", "/topk auto"),
+        ("set top k to default", "/topk auto"),
+        ("reset top-k", "/topk auto"),
+        ("clear the top k to auto", "/topk auto"),
+        ("show my top-k", "/topk"),
+        ("what is the current top k?", "/topk"),
+    ],
+)
+def test_repl_router_maps_plain_language_top_k(prompt, expected):
+    from sonder_runtime.interfaces.repl import command_router
+
+    assert command_router.resolve(prompt) == expected
+
+
+@pytest.mark.parametrize(
+    "prompt", ["set top k to 0", "set top-k to 201", "set top-k to 4.5", "set top k to ٤٠",
+               "set top-k to many", "how do I pick the top k results in SQL?"],
+)
+def test_repl_router_leaves_bad_top_k_to_the_model(prompt):
+    from sonder_runtime.interfaces.repl import command_router
+
+    assert command_router.resolve(prompt) is None

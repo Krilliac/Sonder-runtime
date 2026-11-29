@@ -20,6 +20,12 @@ def resolve_turn_top_k(*, session: object = None) -> int | None:
     return STORE.get(session)
 
 
+def top_k_kwargs(*, session: object = None) -> dict[str, int]:
+    """``{"top_k": k}`` when the session set one, else ``{}`` (call shape unchanged)."""
+    value = STORE.get(session)
+    return {} if value is None else {"top_k": value}
+
+
 def session_field(raw: object, session: object) -> tuple[bool, int | None]:
     """Check a chat body's ``session_top_k`` (the GUI slider).
 
@@ -66,4 +72,5 @@ __all__ = [
     "slash_topk",
     "store_session_field",
     "top_k_command",
+    "top_k_kwargs",
 ]

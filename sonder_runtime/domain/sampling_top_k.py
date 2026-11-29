@@ -46,13 +46,12 @@ def parse_top_k_setting(text: object) -> int | None:
         raise InvalidInput("say a top-k from %d to %d, or auto" % (TOP_K_MIN, TOP_K_MAX))
     if raw.lower() in AUTO_WORDS:
         return None
-    try:
-        number = int(raw)
-    except ValueError:
+    # ASCII digits only: int() would also take "4_0", "+40" and non-ASCII digits.
+    if not (raw.isascii() and raw.isdigit()):
         raise InvalidInput(
             "top_k must be a whole number from %d to %d, got %s" % (TOP_K_MIN, TOP_K_MAX, _shown(raw))
-        ) from None
-    return check_top_k(number)
+        )
+    return check_top_k(int(raw))
 
 
 def format_top_k(value: int | None) -> str:
