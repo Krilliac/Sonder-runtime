@@ -414,3 +414,46 @@ def test_delete_needs_only_search_permission_on_intermediate_directories():
         if dropbox.exists():
             os.chmod(dropbox, 0o700)
         shutil.rmtree(base)
+
+
+def _deep_file(workspace: Path, directories: int) -> Path:
+    deep = workspace.joinpath(*["d"] * directories)
+    deep.mkdir(parents=True)
+    target = deep / "target.txt"
+    target.write_text("deep", encoding="utf-8")
+    return target
+
+
+def test_delete_path_runs_the_destructive_target_check(monkeypatch, workspace):
+    target = workspace / "plain.txt"
+    target.write_text("x", encoding="utf-8")
+    seen = []
+    original = file_ops.check_destructive_targets
+
+    def spy(targets, roots, *args, **kwargs):
+        seen.append([Path(item) for item in targets])
+        return original(targets, roots, *args, **kwargs)
+
+    monkeypatch.setattr(file_ops, "check_destructive_targets", spy)
+    _confirmed_delete(target)
+
+    assert seen == [[target]]
+    assert not target.exists()
+
+
+def test_target_at_the_depth_bound_is_still_deleted(workspace):
+    # 255 directories plus the file name is exactly MAX_TREE_DEPTH components.
+    target = _deep_file(workspace, intent_executor.MAX_TREE_DEPTH - 1)
+    _confirmed_delete(target)
+    assert not target.exists()
+
+
+def test_target_deeper_than_the_bound_is_refused_and_kept(workspace):
+    target = _deep_file(workspace, intent_executor.MAX_TREE_DEPTH)
+    preview = file_ops.delete_path(str(target))
+    with pytest.raises(PermissionError, match="depth") as caught:
+        file_ops.delete_path(
+            str(target), dry_run=False, confirm=preview["required_confirm"]
+        )
+    assert isinstance(caught.value.__cause__, RaceResistanceError)
+    assert target.exists()

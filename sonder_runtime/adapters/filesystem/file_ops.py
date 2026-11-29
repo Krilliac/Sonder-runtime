@@ -38,13 +38,16 @@ from sonder_runtime.platform.policy_roots import (
 )
 from sonder_runtime.adapters.security.control_plane_paths import live_control_plane_inventory
 from sonder_runtime.adapters.filesystem.intent_executor import (
+    MAX_TREE_DEPTH as _MAX_DELETE_DEPTH,
     execute_delete as _execute_delete_intent,
     same_identity as _same_identity,
 )
 from sonder_runtime.application.security.race_resistant_paths import (
+    DestructiveTargetLimits,
     PlatformCapabilityError,
     RaceResistanceError,
     build_open_intent,
+    check_destructive_targets,
 )
 
 # Preserve the packaged filesystem adapter's historical attribute shape while
@@ -2116,11 +2119,14 @@ def _delete_through_intent(
     """
     try:
         expected = os.lstat(target)
-        intent = build_open_intent(
-            target,
-            _delete_intent_roots(target, extra_roots=extra_roots, bypass=bypass),
-            "delete",
+        roots = _delete_intent_roots(target, extra_roots=extra_roots, bypass=bypass)
+        # Bound the target before an intent is built: it must sit under an
+        # authorized root, not be the root, and be no deeper than the
+        # executor's own tree bound.
+        check_destructive_targets(
+            [target], roots, DestructiveTargetLimits(max_depth=_MAX_DELETE_DEPTH),
         )
+        intent = build_open_intent(target, roots, "delete")
         _execute_delete_intent(
             intent,
             recursive=recursive,

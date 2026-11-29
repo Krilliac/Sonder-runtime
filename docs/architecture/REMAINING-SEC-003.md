@@ -53,7 +53,9 @@ host where `open`, `stat`, `unlink` or `rmdir` is missing from
 Consumer: `file_ops.delete_path` (the `file_delete` tool). After its unchanged
 pathname preflight (roots, reparse components, protected and control-plane
 paths, the recursive-tree scan, and the `DELETE <path>` confirmation), the
-non-developer branch on POSIX builds `build_open_intent(path, roots,
+non-developer branch on POSIX first runs `check_destructive_targets([path], roots)`
+(root deletion, outside-root and over-deep targets, depth bound equal to the
+executor's 256), then builds `build_open_intent(path, roots,
 "delete")` and runs the executor, re-checking protected and control-plane
 names for every descendant through an entry guard. Refusals surface as
 `PermissionError` with the `OSError`/`RaceResistanceError` as the cause; an
