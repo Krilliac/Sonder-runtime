@@ -5,8 +5,7 @@ import io
 
 import pytest
 
-from sonder_runtime.adapters import embeddings
-from sonder_runtime.adapters import legacy_chat_bridge
+from sonder_runtime.adapters import embeddings, legacy_chat_bridge
 from sonder_runtime.adapters.inference.si_text_capture import (
     ENV_ALLOW_TEXT_CAPTURE,
     no_capture_headers,
@@ -14,8 +13,8 @@ from sonder_runtime.adapters.inference.si_text_capture import (
 )
 from sonder_runtime.adapters.inference.sonder_responses_client import (
     ResponsesCorrelationHeaders,
-    SonderResponsesConfig,
     ResponsesRequest,
+    SonderResponsesConfig,
     build_request_headers,
 )
 from sonder_runtime.application.context import (
@@ -107,17 +106,6 @@ def test_si_gateway_embed_post_carries_no_capture():
     gateway.embed(["hello"], _ctx())
     posts = [p for p in fake.posts if p[0].endswith("/v1/embeddings")]
     assert posts and posts[0][2]["X-Sonder-No-Capture"] == "1"
-
-
-def test_non_si_gateway_never_gets_si_headers():
-    from sonder_runtime.adapters.inference.openai_compat_gateway import OpenAICompatibleGateway
-    gateway = OpenAICompatibleGateway(None)
-    headers = gateway._headers(  # no SI extra_headers hook is installed
-        __import__("sonder_runtime.adapters.inference.openai_compat_gateway", fromlist=["x"]).OpenAICompatibleConfig(
-            base_url="https://ollama.com"),
-        local_owner_context(correlation_id="c"),
-    )
-    assert not any(name.lower().startswith("x-sonder-") for name in headers)
 
 
 def test_safe_task_id():

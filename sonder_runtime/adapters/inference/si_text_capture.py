@@ -27,3 +27,18 @@ def text_capture_opted_in(env: Mapping[str, str] | None = None) -> bool:
 def no_capture_headers(env: Mapping[str, str] | None = None) -> dict[str, str]:
     """``{"X-Sonder-No-Capture": "1"}`` unless capture was opted in, else empty."""
     return {} if text_capture_opted_in(env) else {NO_CAPTURE_HEADER: "1"}
+
+
+def si_correlation_headers(env: Mapping[str, str] | None = None) -> dict[str, str]:
+    """No-capture plus the bound task id, for callers with no ``OperationContext``.
+
+    The task id comes from the enclosing task executor's binding
+    (``bind_task_id``); it is omitted when nothing is bound.
+    """
+    from sonder_runtime.application.context import current_task_id
+
+    headers = no_capture_headers(env)
+    task = current_task_id()
+    if task:
+        headers["X-Sonder-Task-Id"] = task
+    return headers

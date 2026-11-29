@@ -5374,8 +5374,8 @@ def _post(
             remaining = deadline - time.monotonic()
             if remaining <= 0:
                 raise TimeoutError("Sonder Inference worker pool request timeout expired")
-            from sonder_runtime.adapters.inference.sonder_inference_gateway import si_auth_headers
-            headers = {"Content-Type": "application/json", **si_auth_headers(origin)}
+            from sonder_runtime.adapters.inference.si_pool_headers import si_pool_headers
+            headers = si_pool_headers(origin)
             if local_only or (is_inference_path and not cloud_consented):
                 headers["X-Sonder-Local-Only"] = "1"
             req = urllib.request.Request(f"{origin}{path}", data=wire_bytes, headers=headers)
