@@ -51,7 +51,6 @@ def test_all_spec5_application_services_importable():
         "sonder_runtime.application.automation.automation_service",
         "sonder_runtime.application.selfmod.selfmod_service",
         "sonder_runtime.application.training.training_service",
-        "sonder_runtime.application.updates.update_service",
     ]
     for name in modules:
         mod = importlib.import_module(name)

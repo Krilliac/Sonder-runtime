@@ -566,7 +566,6 @@ sonder_runtime/application/updates/__init__.py
 sonder_runtime/application/updates/activation.py
 sonder_runtime/application/updates/durable_activation.py
 sonder_runtime/application/updates/release_evidence.py
-sonder_runtime/application/updates/update_service.py
 sonder_runtime/application/vision/__init__.py
 sonder_runtime/application/vision/use_cases.py
 sonder_runtime/application/worker_registry/__init__.py
