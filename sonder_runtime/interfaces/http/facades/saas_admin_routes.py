@@ -24,7 +24,7 @@ def _snapshot(conn: Any, admin_auth: Any) -> dict[str, Any]:
         "ok": True,
         "features": dict(config.features),
         "tier_limits": dict(config.tier_limits),
-        "api_key_ttl_seconds": int(admin_auth.api_key_ttl(conn)),
+        "api_key_ttl_seconds": int(admin_auth.issued_ttl_seconds(conn)),
     }
 
 
