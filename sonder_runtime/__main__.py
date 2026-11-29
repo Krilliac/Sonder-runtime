@@ -653,7 +653,20 @@ def cmd_migrate(args) -> int:
                     as_json=args.json,
                 )
                 return 0
-            receipt = run_bridge_migration(home, version="spec5-bridge-cli")
+            from sonder_runtime.application.persistence.migration_safety import (
+                MigrationSafetyError,
+            )
+
+            try:
+                receipt = run_bridge_migration(home, version="spec5-bridge-cli")
+            except MigrationSafetyError as exc:
+                if args.json:
+                    _emit(
+                        {"error": type(exc).__name__, "message": str(exc)},
+                        as_json=True,
+                    )
+                print(f"migration refused: {exc}", file=sys.stderr)
+                return 1
             cleanup = check_epoch2_cleanup(home)
             if not cleanup.allowed:
                 print(

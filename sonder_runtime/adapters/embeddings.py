@@ -14,6 +14,7 @@ import urllib.request
 import urllib.parse
 import sonder_runtime.adapters.embedding_cache as embed_cache
 from sonder_runtime.adapters.inference import gpu_admission, ollama_endpoint
+from sonder_runtime.adapters.inference.si_text_capture import no_capture_headers
 
 # A dedicated embedding endpoint lets the embedder live on another inference host
 # (for example a LAN node) while chat stays on the local primary. Without it,
@@ -511,6 +512,7 @@ def _admitted_embeddings_response(body, base, timeout):
             "Content-Type": "application/json",
             "X-Sonder-Local-Only": "1",
         }
+        headers.update(no_capture_headers())
         headers.update(_si_auth_headers(base))
         req = urllib.request.Request(
             "%s/v1/embeddings" % base.rstrip("/"),
