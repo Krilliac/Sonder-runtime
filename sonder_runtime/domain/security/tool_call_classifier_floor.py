@@ -62,8 +62,9 @@ Where each rule reads:
   ``posix=True`` and with ``posix=False`` (``_shlex_words``), its quotes
   then stripped as the client strips them.  The desktop client
   (``app/lib/local_manager_native.dart``) runs ``command`` itself: each
-  text is also read as it splits it (``_dart_words``: Dart's ``trim`` and
-  ``_splitCommand``, words cut at a NUL), and ``cwd``, ``run_code``'s
+  text is also read as it splits it (``_dart_words`` on each platform and
+  ``_lenient_dart_words``: Dart's ``trim`` and ``_splitCommand``, words cut at a NUL;
+  an open quote is refused, ``_dart_refused``), and ``cwd``, ``run_code``'s
   ``language`` and ``file_delete``'s ``path`` are also read Dart-trimmed.
   ``program`` is read stripped
   too, with ``args`` and with ``args_json`` each alone, as the workbench
@@ -114,7 +115,7 @@ Where each rule reads:
 Every scan is one left-to-right pass over the text, linear in its length
 (up to seven passes when it has parameter expansions, one per reading,
 after at most ``6 * _MAX_FOLDS`` linear folding passes, and up to four
-linear ``shlex`` readings and two ``_dart_words`` readings of each shell key).  A tracked directory is kept
+linear ``shlex`` readings and three Dart readings of each shell key: ``_dart_words`` on each platform and ``_lenient_dart_words``).  A tracked directory is kept
 bounded (``_Place``), so ``cd`` floods and a long ``cwd`` stay linear too.
 
 It fails closed: ``blocks`` is True on a fault while reading a call that
@@ -255,6 +256,11 @@ _SHLEX_DQ_ESCAPE = re.compile(r"\\([\s\S]?)")
 _DART_BLANKS = ("\t\n\x0b\x0c\r \x85\xa0\u1680\u2000\u2001\u2002\u2003\u2004\u2005\u2006"
                 "\u2007\u2008\u2009\u200a\u2028\u2029\u202f\u205f\u3000\ufeff")
 _DART_CLASS = "".join(re.escape(char) for char in _DART_BLANKS)
+# The pre-#893 reading of ``_splitCommand``, kept as an extra reading (``_lenient_dart_words``):
+# no escape character, a quote left open runs to the end of the text.
+_LENIENT_WORD = re.compile(rf"(?:[^{_DART_CLASS}'\"]+|\"[^\"]*(?:\"|\Z)|'[^']*(?:'|\Z))+")
+# The pieces of one such word, its quotes removed.
+_LENIENT_PIECE = re.compile(r"\"([^\"]*)(?:\"|\Z)|'([^']*)(?:'|\Z)|([^\"']+)")
 # A piece is a delete verb by its last characters only (``remove-item.exe``,
 # ``x.rmtree``): ``_runs_delete`` reads this many of a word.
 _VERB_TAIL = 32
@@ -625,6 +631,26 @@ def _dart_refused(text: str) -> bool:
     return _dart_split(trimmed, False)[1] or _dart_split(trimmed, True)[1]
 
 
+def _lenient_dart_words(text: str) -> list[str]:
+    """``text`` split at ``_DART_BLANKS`` with no escape character and no empty words, an open quote running to the end.
+
+    This was the classifier's model of ``_splitCommand`` before the client
+    refused an open quote and honoured a backslash before a quote or a backslash
+    inside double quotes.  It stays as one more reading of every shell key, so the readings
+    are a superset of what they were: a runner that does not honour those
+    escapes (or a client older than that change) splits the text this way,
+    and a call that blocked under it must still block.  A NUL cuts a word.
+    """
+    words: list[str] = []
+    for match in _LENIENT_WORD.finditer(text.strip(_DART_BLANKS)):
+        word = match.group()
+        if "'" in word or '"' in word:
+            word = "".join(piece for found in _LENIENT_PIECE.finditer(word) for piece in found.groups() if piece)
+        if word:
+            words.append(word.split("\x00", 1)[0])
+    return words
+
+
 def _argv_readings(name: str, arguments: Mapping[str, Any]) -> list[list[str]]:
     """Every argv the call may run with no shell.
 
@@ -633,7 +659,8 @@ def _argv_readings(name: str, arguments: Mapping[str, Any]) -> list[list[str]]:
     text of every shell key (but ``run_code``'s ``stdin``, its language's
     input) split as the client splits ``run_program``'s ``command``: as given
     and stripped (``_client_texts``), each both ways (once where both ways
-    split alike), and as the desktop client splits it on each platform (``_dart_words``).
+    split alike), and as the desktop client splits it on each platform (``_dart_words``) and
+    as it once did (``_lenient_dart_words``).
     """
     main = _main_argv(arguments)
     # A program reading equal to the main one (one list, no padding) is not read twice.
@@ -651,8 +678,7 @@ def _argv_readings(name: str, arguments: Mapping[str, Any]) -> list[list[str]]:
                     argv = _client_argv(_shlex_words(reading, posix))
                     if argv not in key_readings:
                         key_readings.append(argv)
-            for windows in (False, True):
-                dart = _dart_words(text, windows)
+            for dart in (_dart_words(text, False), _dart_words(text, True), _lenient_dart_words(text)):
                 if dart not in key_readings:
                     key_readings.append(dart)
             readings.extend(key_readings)

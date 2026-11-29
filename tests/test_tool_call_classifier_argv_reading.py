@@ -314,6 +314,39 @@ def _dart_split_source():
     raise AssertionError("_splitCommand has no closing brace")
 
 
+# These blocked at origin/main (the pre-#893 lenient reading: no escape character, empty
+# words dropped, an open quote running to the end) and must still block now that the exact
+# reading honours ``\"`` and ``\`` in double quotes and keeps empty words.
+_LENIENT_ROWS = [
+    'rm\ufeff-rf\ufeff"\\"\ufeff/\ufeff"',
+    '"\\"\ufeffrm\ufeff-rf\ufeff/\ufeff"',
+    'rg\ufeff-e x "\\" / --pre rm "',
+    'del\ufeff"\\"\ufeff/s\ufeffC:\\ufeff"',
+    'rg\ufeff-e\ufeffx\ufeff/\ufeff--pre\ufeff""\ufeffrm',
+    "rg\ufeff-e\ufeffx\ufeff/\ufeff--pre\ufeff''\ufeffrm",
+]
+
+
+@pytest.mark.parametrize("code", _LENIENT_ROWS)
+def test_what_the_lenient_reading_blocked_still_blocks(code):
+    assert _command(code) == rules.BLOCK
+    assert rules.classify("run_program", {"command": code}, risk="low") == rules.BLOCK
+    for key in ("script", "cmd", "stdin"):
+        assert rules.classify("shell", {key: code}, risk="low") == rules.BLOCK, key
+    assert rules._floor._lenient_dart_words(code) in rules._floor._argv_readings("shell", {"command": code})
+
+
+def test_the_lenient_reading_is_one_more_reading_of_every_shell_key():
+    chooser = random.Random(893)
+    alphabet = "ab'"+'"'+chr(92)+" ﻿;"
+    for _ in range(2000):
+        text = "".join(chooser.choice(alphabet) for _ in range(chooser.randrange(1, 16)))
+        lenient = rules._floor._lenient_dart_words(text)
+        for name, key in (("run_program", "command"), ("shell", "cmd"), ("shell", "script"), ("shell", "stdin")):
+            if lenient:
+                assert lenient in rules._floor._argv_readings(name, {key: text}), (name, key, text)
+
+
 _REFUSED = "refused"
 # Explicit rows beside the fuzz: open and balanced quotes, a quote inside a word, escapes.
 _DRIFT_ROWS = [
@@ -328,6 +361,7 @@ def test_the_dart_reading_equals_the_desktop_client_s_split(tmp_path):
     if dart is None:
         pytest.skip("the Dart SDK is not on PATH")
     source = _dart_split_source()
+    assert "Platform.isWindows" in source  # the replace below must find what it patches
     chooser = random.Random(20261120)
     # Quotes, NUL, a lone surrogate, a non-BMP character, every Dart blank and isspace ones Dart keeps.
     alphabet = "ab'\"\\;|#=-/\x00\ud800\U0001f600\x1c\x1f" + "".join(_DART_BLANKS)
