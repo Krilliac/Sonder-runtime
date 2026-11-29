@@ -60,8 +60,10 @@ from sonder_runtime.application.agents.lane_context_tools import (
     CONTEXT_RECALL,
     ContextToolError,
     compact_range,
+    compaction_admission,
     context_tool_schemas,
     recall,
+    replacement_content,
 )
 from sonder_runtime.application.compaction import (
     SessionCompactionError,
@@ -178,7 +180,12 @@ def seed_session(repo: SQLiteSessionRepository, task: Task, history_tokens: int)
 
 
 def _render(service: SessionCompactionService, events, budget_bytes: int):
-    """Provider history: archive pass, validated summaries, oldest-first trim."""
+    """Provider history: archive pass, validated summaries, oldest-first trim.
+
+    A replica of ``AgentLaneService._history``, not the lane itself: the lane's
+    history budget is a fixed 32 KiB, so the per-budget comparison renders
+    here. Summaries use the lane's own ``replacement_content``.
+    """
     archived = service.archive_verified_context(SESSION, events, budget_bytes=budget_bytes)
     placeholders = {
         reference.source_event_id: placeholder
@@ -193,14 +200,10 @@ def _render(service: SessionCompactionService, events, budget_bytes: int):
         start, end = source["start_sequence"], source["end_sequence"]
         sources = [by_sequence[sequence] for sequence in range(start, end + 1)]
         summary = service.validate_persisted_event(event, sources)
-        lines = [f"[seq {start}-{end}] Compacted history:"]
-        if summary.narrative:
-            lines.append(summary.narrative)
-        lines.extend(
-            json.dumps(dict(item.payload), sort_keys=True, default=str)
-            for item in summary.modalities
+        # The lane's own replacement rendering (narrative as one-line data).
+        covered[start] = (
+            end, f"[seq {start}-{end}] " + replacement_content(summary, start, end),
         )
-        covered[start] = (end, "\n".join(lines))
     messages = []
     skip_until = 0
     retained = {event.event_id for event in archived.retained_events}
@@ -231,6 +234,22 @@ def _render(service: SessionCompactionService, events, budget_bytes: int):
         dropped = messages.pop(0)
         used -= len(dropped["content"].encode("utf-8"))
     return messages, used, fill, overflow
+
+
+def _shown_summaries(service: SessionCompactionService, events) -> dict[int, str]:
+    """Start sequence -> rendered content of every validated summary."""
+    by_sequence = {event.sequence: event for event in events}
+    shown = {}
+    for event in events:
+        if event.event_type != "compaction.completed":
+            continue
+        source = event.payload["source_range"]
+        start, end = source["start_sequence"], source["end_sequence"]
+        summary = service.validate_persisted_event(
+            event, [by_sequence[sequence] for sequence in range(start, end + 1)],
+        )
+        shown[start] = replacement_content(summary, start, end)
+    return shown
 
 
 def _system(condition: str) -> str:
@@ -343,7 +362,14 @@ def run_task(endpoint: Endpoint, model: str, task: Task, budget_tokens: int,
                 try:
                     if name == CONTEXT_COMPACT:
                         outcome.compact_calls += 1
-                        output = compact_range(service, SESSION, events, arguments)
+                        # The lane's write-time size policy, at this run's budget.
+                        output = compact_range(
+                            service, SESSION, events, arguments,
+                            admission=compaction_admission(
+                                events, _shown_summaries(service, events),
+                                budget_bytes=budget_bytes,
+                            ),
+                        )
                         if outcome.first_compaction_turn is None:
                             outcome.first_compaction_turn = turn
                             outcome.first_compaction_fill = fill

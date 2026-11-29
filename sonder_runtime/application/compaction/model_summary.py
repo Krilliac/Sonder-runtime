@@ -54,6 +54,19 @@ MODEL_SUMMARY_AUTHOR = "model"
 MAX_MODEL_SUMMARY_BYTES = 8 * 1024
 """Upper bound on the UTF-8 size of one model-written narrative."""
 
+LANE_PROTECTED_HISTORY_TYPES = frozenset({
+    "lane.message", "goal.created", "goal.updated", "goal.completed",
+    "model.failed", "tool.failed", "lane.control",
+})
+"""Session event types an interactive lane always shows (its protected history).
+
+``AgentLaneService`` imports this set as its own ``_PROTECTED_HISTORY_TYPES``,
+so the lane's protection and the model-summary rule below cannot drift apart:
+an operator or parent instruction (``lane.message``), a goal, a lane control
+or a failure is never replaced by model text. A model summary must keep every
+such event of its range verbatim (``keep_sequences``), and replay re-checks it.
+"""
+
 _CRITICAL_PREFIX = "critical history missing from summary: "
 
 
@@ -73,6 +86,18 @@ def _structured(request: CompactionRequest) -> CompactionSummary:
 
 def _projection(item: SessionHistoryEvent) -> tuple[object, ...]:
     return (item.event_id, item.event_type, item.modality, _plain(item.payload))
+
+
+def protected_event_problems(
+    events: Iterable[SessionHistoryEvent], summary: CompactionSummary,
+) -> tuple[str, ...]:
+    """Every lane-protected source event the summary does not keep."""
+    kept = {item.event_id for item in summary.modalities}
+    return tuple(
+        f"{event.event_id}: protected lane event omitted"
+        for event in events
+        if event.event_type in LANE_PROTECTED_HISTORY_TYPES and event.event_id not in kept
+    )
 
 
 def model_summary_problems(
@@ -123,6 +148,7 @@ def model_summary_problems(
         if _projection(item) != _projection(projected):
             problems.append(f"{item.event_id}: kept event differs from its source event")
     problems.extend(critical_retention_problems(events, summary))
+    problems.extend(protected_event_problems(events, summary))
     return tuple(dict.fromkeys(problems))
 
 
@@ -156,6 +182,8 @@ class ModelSummaryCompactionEngine:
         keep_sequences: Iterable[int] = (),
         event_id_factory: Callable[[], str] | None = None,
         max_narrative_bytes: int = MAX_MODEL_SUMMARY_BYTES,
+        admission: Callable[[CompactionRequest, CompactionSummary], Iterable[str]]
+        | None = None,
     ) -> None:
         if not isinstance(narrative, str):
             raise CompactionValidationError("model summary narrative must be text")
@@ -169,6 +197,10 @@ class ModelSummaryCompactionEngine:
         self._keep = frozenset(keep)
         self._event_id_factory = event_id_factory or (lambda: f"compaction-{uuid4().hex}")
         self._max_narrative_bytes = max_narrative_bytes
+        # Write-time policy of the caller (for example the lane's size and
+        # protected-budget limits). Its problems refuse the summary before
+        # anything is appended; replay does not depend on it.
+        self._admission = admission
 
     def compact(self, request: CompactionRequest) -> CompactionResult:
         events = _source_events(request)
@@ -212,6 +244,8 @@ class ModelSummaryCompactionEngine:
         problems = model_summary_problems(
             request, summary, max_narrative_bytes=self._max_narrative_bytes,
         )
+        if self._admission is not None and not problems:
+            problems = tuple(self._admission(request, summary))
         expected = tuple(dict.fromkeys(
             fact for event in _source_events(request)
             for fact in _strings(event.payload.get("facts"))
@@ -219,7 +253,11 @@ class ModelSummaryCompactionEngine:
         retained = tuple(fact for fact in expected if fact in summary.facts)
         missing = tuple(fact for fact in expected if fact not in summary.facts)
         if problems:
-            critical = critical_retention_problems(_source_events(request), summary)
+            events = _source_events(request)
+            critical = (
+                critical_retention_problems(events, summary)
+                + protected_event_problems(events, summary)
+            )
             return CompactionValidation(
                 False, retained, missing, describe_problems(problems, critical),
             )
@@ -237,6 +275,7 @@ def _strings(value: object) -> tuple[str, ...]:
 
 
 __all__ = [
+    "LANE_PROTECTED_HISTORY_TYPES",
     "MAX_MODEL_SUMMARY_BYTES", "MODEL_SUMMARY_AUTHOR", "ModelSummaryCompactionEngine",
     "describe_problems", "model_summary_problems",
 ]

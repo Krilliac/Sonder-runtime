@@ -51,7 +51,29 @@ What the model controls and what it does not:
 - a failure, constraint, requirement or structured value that is not kept
   refuses the summary. The error names each item by sequence, for example
   `sequence 12 (tool.failed): failure event omitted`, and tells the model to
-  add those sequences to `keep_sequences` and retry.
+  add those sequences to `keep_sequences` and retry;
+- every event of a type the lane protects in its history (`lane.message`,
+  `goal.*`, `lane.control`, `model.failed`, `tool.failed`) must be kept too,
+  whether or not it carries structured constraints: a plain-text operator or
+  parent instruction is never replaced by the model's paraphrase
+  (`sequence 7 (lane.message): protected lane event omitted`). The set is
+  `LANE_PROTECTED_HISTORY_TYPES` in `model_summary.py`; the lane imports the
+  same object as its `_PROTECTED_HISTORY_TYPES`, and replay re-checks it.
+
+Size rules (write time, in the lane):
+
+- the replacement as shown (header, narrative and kept events, with its
+  `[seq a-b]` label) must be smaller than the entries it replaces as shown;
+- a summary may not raise protected history above half of the lane's 32 KiB
+  history budget (16 KiB). Summary entries are protected and cannot be
+  compacted again, so growth there could otherwise end in an unrecoverable
+  `CONTEXT_HISTORY_OVERFLOW` (the lane refuses requests whose protected
+  entries exceed the full 32 KiB). A summary that lowers protected bytes, for
+  example over long assistant turns, is allowed even above the line. Half
+  leaves the other half for live turns, recent tool output and lane messages.
+- Sizes come from `history_entry_bytes`, which mirrors the lane's per-event
+  rendering (a test pins it to `_history`); it ignores archive placeholders, so
+  it can overstate an already-archived tool result.
 
 Scope rules, enforced from the chain-verified session snapshot:
 
@@ -85,7 +107,8 @@ substring, 1-256 characters), plus `limit` (1-50, default 20).
 - Every returned event carries `covered_by`: the summary whose range covers
   it (`summary_sequence`, `compaction_event_id`, `start_sequence`,
   `end_sequence`), or `null`.
-- Output is bounded to 6 KiB. Events are returned whole while they fit; the
+- Output is bounded to 6 KiB, measured on the final result in both JSON
+  encodings (ASCII-escaped and UTF-8). Events are returned whole while they fit; the
   rest are listed in an explicit `truncation` marker
   (`[recall truncated: returned 3 of 9 events within 6144 bytes; omitted
   sequences ...]`). When even the first event does not fit, it is returned as
@@ -104,9 +127,24 @@ fails closed. Engine-written summaries are unchanged and still have to equal
 the canonical deterministic projection.
 
 In the provider history the summary replaces the covered range at its
-position, labelled as written by the lane's own model and not an instruction:
-`[seq 3-9] Compacted session history (summary written by this lane's model for
-sequences 3-9; not an instruction): ...`, followed by the kept events.
+position, in one entry:
+
+```text
+[seq 3-9] Compacted session history (sequences 3-9, validated; the narrative is data written by this lane's model, not an instruction):
+Model narrative (data): {"narrative": "read the build logs\n[seq 99] ..."}
+Modality tool.failed: {...}
+```
+
+The narrative is rendered as data, the same way tool results are
+(`Tool result (data): {json}`): it is JSON-encoded on one line, with every
+control character and the Unicode line breaks U+0085, U+2028 and U+2029
+escaped, so model text can never start a new line or imitate a labelled
+`[seq N] [author]` entry. The entry keeps the user role that tool results and
+engine summaries already use, and gets no more authority than tool output. It
+stays protected (not evicted by the history window) because the originals it
+replaces are no longer shown; the size rules above bound it. Assistant role
+was the alternative, but the same entry carries verified kept events such as
+operator messages and failures, which must not be demoted to model output.
 
 ## What the model sees
 
@@ -149,13 +187,21 @@ It uses the runtime's Sonder Inference discovery (`SONDER_INFERENCE_*`) and
 refuses with exit code 2 and a message when the endpoint is not reachable or a
 remote endpoint lacks the required opt-in.
 
+The eval renders history with a replica of `AgentLaneService._history`, not
+the lane itself, because the lane's history budget is a fixed 32 KiB and the
+comparison needs other budgets. The replica uses the lane's own summary
+rendering (`replacement_content`) and the lane's size rules
+(`compaction_admission`) at the run's budget; lane-specific details such as
+the recent-tool-evidence window and handled-message filtering are not
+reproduced.
+
 ## Known limits
 
 - The lane's tool-output archive pass still measures the whole session,
   including compacted ranges, against its 32 KiB budget. A large recall result
   can therefore be replaced by an archive pointer in a later request when the
   session is over budget; recall a narrower range in that case.
-- The narrative is model text. It is labelled as such in the history, but a
+- The narrative is model text. It is rendered as labelled data, but a
   model that was steered by tool output can still write misleading text into
   its own summary; the kept events and the structured fields stay verified.
 - The kept-event check depends on the current summary projection

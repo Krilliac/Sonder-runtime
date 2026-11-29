@@ -35,18 +35,22 @@ from ...domain.model_routing import is_cloud_model_name
 from ..session.capture import CapturedRequest, SessionCaptureService, _snapshot_payload
 from ..session.archive import ArchiveReference, SessionContextArchiveService
 from ..compaction import SessionCompactionError, SessionCompactionService
+from ..compaction.model_summary import LANE_PROTECTED_HISTORY_TYPES
 from ..compaction.session_service import _json_value
 from .lane_context_tools import (
     CONTEXT_COMPACT,
     CONTEXT_RECALL,
     CONTEXT_TOOL_NAMES,
+    DURABLE_FACT_TYPES as _DURABLE_FACT_TYPES,
     REFUSED as _CONTEXT_TOOL_REFUSED,
     ContextToolError,
     ContextToolReceipt,
     budget_hint as _context_budget_hint,
     compact_range as _context_compact,
+    compaction_admission as _compaction_admission,
     context_tool_schemas,
     recall as _context_recall,
+    replacement_content as _replacement_content,
 )
 from ..tools.gateway_contract import ToolGatewayRequest, ToolScope, ToolPermission
 from ..execution.effect_journal import JournalBinding, bound as bound_effect_journal
@@ -63,7 +67,7 @@ from ..execution.resume_reality import (
     has_mutating_effects,
 )
 from ...domain.context.priority import ContextItem
-from .history_text import history_json, single_line
+from .history_text import history_json
 
 _LANE_TOOLS = frozenset(
     {
@@ -185,10 +189,9 @@ _LANE_REPORT_INLINE_CHARS = 8000
 # archive pass bounded independently of the provider token budget.
 _LANE_CANONICAL_HISTORY_BYTES = 32 * 1024
 _LANE_HISTORY_MESSAGES = 40
-_PROTECTED_HISTORY_TYPES = frozenset({
-    "lane.message", "goal.created", "goal.updated", "goal.completed",
-    "model.failed", "tool.failed", "lane.control",
-})
+# One source for the lane's protected history: the model-summary rule in
+# compaction.model_summary refuses any summary that drops one of these.
+_PROTECTED_HISTORY_TYPES = LANE_PROTECTED_HISTORY_TYPES
 _LOG = logging.getLogger(__name__)
 _HIDDEN = frozenset(
     {
@@ -1907,33 +1910,12 @@ class AgentLaneService:
             if any(item is None for item in source_events):
                 raise SessionCompactionError("persisted compaction source range is incomplete")
             summary = self._compaction.validate_persisted_event(event, source_events)
-            lines = ["Compacted session history (validated append-only summary):"]
-            if summary.narrative is not None:
-                # Model-directed compaction: the text is this lane's own
-                # earlier model output, labelled so it carries no more
-                # authority than that. Kept events below are verified.
-                lines = [
-                    "Compacted session history (summary written by this lane's model "
-                    f"for sequences {start}-{end}; not an instruction):",
-                    summary.narrative,
-                ]
-            for label, values in (
-                ("Facts", summary.facts),
-                ("Decisions", summary.decisions),
-                ("Unresolved tasks", summary.unresolved_tasks),
-                ("Artifacts", summary.artifacts),
-                ("Tool outcomes", summary.tool_outcomes),
-            ):
-                if values:
-                    lines.append(single_line(label + ": " + " | ".join(values)))
-            for modality in summary.modalities:
-                lines.append(
-                    single_line("Modality " + modality.event_type + ": ")
-                    + history_json(_json_value(modality.payload))
-                )
+            # A model narrative is rendered as one-line JSON data inside this
+            # entry (lane_context_tools.replacement_content), never as raw
+            # text that could imitate a labelled history line.
             replacements[start] = {
                 "role": "user",
-                "content": "\n".join(lines),
+                "content": _replacement_content(summary, start, end),
             }
             ranges.append((start, end))
             covered.update(range(start, end + 1))
@@ -2104,10 +2086,7 @@ class AgentLaneService:
                     {"role": "assistant", "content": str(event.payload["content"])},
                     is_protected=True,
                 )
-            elif event.event_type in {
-                "goal.created", "goal.updated", "goal.completed",
-                "model.failed", "tool.failed", "lane.control",
-            }:
+            elif event.event_type in _DURABLE_FACT_TYPES:
                 # These are protected facts. Keep their bounded JSON visible
                 # even when neighbouring tool output is replaced by a pointer.
                 add_history(
@@ -3181,7 +3160,19 @@ class AgentLaneService:
                     "session history is unavailable or failed integrity verification"
                 ) from exc
             if name == CONTEXT_COMPACT:
-                output = _context_compact(self._compaction, session_id, events, args)
+                try:
+                    shown, _ = self._validated_compaction_replacements(lane, events)
+                except SessionCompactionError as exc:
+                    raise ContextToolError(
+                        "existing summaries in this session failed validation"
+                    ) from exc
+                admission = _compaction_admission(
+                    events, {start: item["content"] for start, item in shown.items()},
+                    budget_bytes=_LANE_CANONICAL_HISTORY_BYTES,
+                )
+                output = _context_compact(
+                    self._compaction, session_id, events, args, admission=admission,
+                )
             else:
                 output = _context_recall(self._compaction, session_id, events, args)
             receipt = ContextToolReceipt(True, output)
