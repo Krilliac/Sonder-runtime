@@ -19,6 +19,7 @@ from ...application.protocol.mcp_compatibility import (
 )
 from ...application.protocol.mcp_tasks import McpTaskInvalidInput, McpTaskNotFound
 from ...application.tools.generated_catalogs import GeneratedCatalogs
+from ...application.ports.runtime_threads import Thread as owned_runtime_thread
 from ...application.ports.tool_registry import ToolDescriptor
 
 
@@ -326,7 +327,7 @@ class StdioMcpTransport:
     def _ensure_writer(self) -> None:
         with self._writer_lock:
             if self._writer is None and not self._closed:
-                self._writer = threading.Thread(
+                self._writer = owned_runtime_thread(
                     target=self._drain_outbox, daemon=True,
                     name=f"mcp-notify-{self._connection_id}",
                 )
