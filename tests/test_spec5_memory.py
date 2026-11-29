@@ -13,10 +13,6 @@ from sonder_runtime.domain.memory.rules import (
     reward_is_good,
     reward_score,
 )
-from sonder_runtime.application.memory.recall_service import (
-    RecallService,
-    _cosine_similarity,
-)
 from sonder_runtime.application.memory.outcome_service import (
     OutcomeService,
 )
@@ -86,7 +82,9 @@ class TestSimilarityFloor:
 
 class TestMMRDeterministic:
     def _sim(self, a, b):
-        return _cosine_similarity(a, b)
+        dot = sum(x * y for x, y in zip(a, b))
+        norm = (sum(x * x for x in a) ** 0.5) * (sum(y * y for y in b) ** 0.5)
+        return dot / norm if norm else 0.0
 
     def test_mmr_same_input_same_output(self):
         query = [1.0, 0.0, 0.0]
@@ -119,91 +117,6 @@ class TestMMRDeterministic:
     def test_mmr_null_query(self):
         result = mmr_select([], [("a", [1.0]), ("b", [0.5])], k=2, sim_fn=self._sim)
         assert result == ["a", "b"]
-
-
-# ---------------------------------------------------------------------------
-# Application: RecallService
-# ---------------------------------------------------------------------------
-
-class _FakeRecallStore:
-    def __init__(self, lexical=None, semantic=None):
-        self._lexical = lexical or []
-        self._semantic = semantic or []
-
-    def lexical_search(self, query, *, k, project, exclude_session):
-        return self._lexical[:k]
-
-    def semantic_candidates(self, *, k, project, exclude_session,
-                            embedding_model, embedding_revision):
-        return self._semantic[:k]
-
-
-class _FakeEmbed:
-    def embed(self, text):
-        return [1.0, 0.0, 0.0]
-
-
-class TestRecallService:
-    def test_lexical_only_when_no_embedder(self):
-        store = _FakeRecallStore(
-            lexical=[{"text": "lesson A"}, {"text": "lesson B"}],
-        )
-        svc = RecallService(store, embed=None)
-        result = svc.recall("test query", k=2)
-        assert result == ["lesson A", "lesson B"]
-
-    def test_semantic_recall_with_mmr(self):
-        store = _FakeRecallStore(
-            lexical=[],
-            semantic=[
-                {"id": "s1", "text": "semantic hit 1", "embedding": [1.0, 0.1, 0.0]},
-                {"id": "s2", "text": "semantic hit 2", "embedding": [0.5, 0.87, 0.0]},
-            ],
-        )
-        svc = RecallService(store, embed=_FakeEmbed())
-        result = svc.recall("test", k=2, min_sim=0.0)
-        assert len(result) <= 2
-        assert all(isinstance(r, str) for r in result)
-
-    def test_falls_back_to_lexical_on_no_semantic(self):
-        store = _FakeRecallStore(
-            lexical=[{"text": "fallback"}],
-            semantic=[],
-        )
-        svc = RecallService(store, embed=_FakeEmbed())
-        result = svc.recall("test", k=1, min_sim=0.0)
-        assert result == ["fallback"]
-
-
-class TestRecallEmbeddingCompatibility:
-    def _run(self, semantic, **kw):
-        store = _FakeRecallStore(lexical=[{"text": "lexical"}], semantic=semantic)
-        return RecallService(store, embed=_FakeEmbed()).recall("q", k=1, min_sim=0.0, **kw)
-
-    def test_dimension_mismatch_candidate_skipped(self):
-        assert self._run([{"id": "a", "text": "sem", "embedding": [1.0]}]) == ["lexical"]
-
-    def test_nonfinite_candidate_skipped(self):
-        nan = float("nan")
-        assert self._run([{"id": "a", "text": "sem", "embedding": [nan, 0.0, 0.0]}]) == ["lexical"]
-
-    def test_zero_vector_candidate_never_ranks(self):
-        assert self._run([{"id": "a", "text": "sem", "embedding": [0.0, 0.0, 0.0]}]) == ["lexical"]
-
-    def test_wrong_model_or_revision_skipped(self):
-        row = {"id": "a", "text": "sem", "embedding": [1.0, 0.0, 0.0],
-               "embedding_model": "m1", "embedding_revision": "r1"}
-        assert self._run([row], embedding_model="m2") == ["lexical"]
-        assert self._run([row], embedding_model="m1", embedding_revision="r2") == ["lexical"]
-        assert self._run([row], embedding_model="m1", embedding_revision="r1") == ["sem"]
-
-    def test_invalid_query_vector_falls_back(self):
-        class Bad:
-            def embed(self, text):
-                return [float("inf"), 0.0, 0.0]
-        store = _FakeRecallStore(lexical=[{"text": "lexical"}],
-                                 semantic=[{"id": "a", "text": "sem", "embedding": [1.0, 0.0, 0.0]}])
-        assert RecallService(store, embed=Bad()).recall("q", k=1, min_sim=0.0) == ["lexical"]
 
 
 # ---------------------------------------------------------------------------
@@ -274,30 +187,3 @@ class TestOutcomeService:
         svc = OutcomeService(store)
         with pytest.raises(InvalidInput, match="not found"):
             svc.record("missing", "used")
-
-
-# ---------------------------------------------------------------------------
-# Cosine similarity
-# ---------------------------------------------------------------------------
-
-class TestCosineSimilarity:
-    def test_identical_vectors(self):
-        assert _cosine_similarity([1, 0, 0], [1, 0, 0]) == pytest.approx(1.0)
-
-    def test_orthogonal_vectors(self):
-        assert _cosine_similarity([1, 0], [0, 1]) == pytest.approx(0.0)
-
-    def test_opposite_vectors(self):
-        assert _cosine_similarity([1, 0], [-1, 0]) == pytest.approx(-1.0)
-
-    def test_zero_vector(self):
-        assert _cosine_similarity([0, 0], [1, 1]) == pytest.approx(0.0)
-
-    def test_dimension_mismatch_is_zero(self):
-        assert _cosine_similarity([1, 0], [1]) == 0.0
-        assert _cosine_similarity([3, 4, 99], [3, 4]) == 0.0
-
-    def test_nonfinite_or_empty_is_zero(self):
-        assert _cosine_similarity([float("nan"), 1], [1, 1]) == 0.0
-        assert _cosine_similarity([float("inf"), 1], [1, 1]) == 0.0
-        assert _cosine_similarity([], []) == 0.0

@@ -46,7 +46,6 @@ def test_all_spec5_application_services_importable():
     modules = [
         "sonder_runtime.application.context",
         "sonder_runtime.application.errors",
-        "sonder_runtime.application.memory.recall_service",
         "sonder_runtime.application.memory.outcome_service",
         "sonder_runtime.application.execution.tool_service",
         "sonder_runtime.application.automation.automation_service",

@@ -59,7 +59,6 @@ Enforced by `scripts/check_architecture.py`.
 
 ## New Application Services
 
-- `application/memory/recall_service.py` -- Lexical + semantic + MMR recall
 - `application/memory/outcome_service.py` -- Atomic outcome recording with outbox
 - `application/execution/tool_service.py` -- Descriptor->policy->execute pipeline
 - `application/automation/automation_service.py` -- CAS-based claim/lease protocol

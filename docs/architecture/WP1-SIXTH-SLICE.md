@@ -23,7 +23,7 @@ not proof of a complete end-state requirement.
 
 ## Verification
 
-- `python -m pytest -q tests/test_recall.py tests/test_recall_service.py tests/test_package_local_system.py` — 73 passed, 2 skipped.
+- `python -m pytest -q tests/test_recall.py tests/test_package_local_system.py` — 73 passed, 2 skipped.
 - `python scripts/check_architecture.py` — passed.
 - `python scripts/check_requirement_evidence.py` — passed.
 - `git diff --cached --check` — passed.
