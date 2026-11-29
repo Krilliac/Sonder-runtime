@@ -13,8 +13,11 @@ blocks on I/O; the sink behind it is a bounded in-memory ring.
 """
 from __future__ import annotations
 
+import hashlib
+import hmac
 import math
 import re
+import secrets
 import threading
 import time
 import uuid
@@ -111,6 +114,19 @@ def sanitize_correlation_id(value: object) -> str | None:
     return None
 
 
+# Per-process key: equal inputs hash equal within this process (so Observatory
+# can tell that two workers hold the same work, or a tool repeats the same
+# call) but the digest cannot be matched against a dictionary of guessed
+# prompts or arguments, and means nothing in another process.
+_DIGEST_KEY = secrets.token_bytes(32)
+_DIGEST_HEX = re.compile(r"[0-9a-f]{32}")
+
+
+def salted_digest(value: str) -> str:
+    """A 32-hex keyed digest of ``value``; the input is never recoverable."""
+    return hmac.new(_DIGEST_KEY, value.encode("utf-8", "replace"), hashlib.sha256).hexdigest()[:32]
+
+
 def turn_id(message_id: object, http_correlation: object) -> str:
     """The one turn id R used for telemetry and ``context.correlation_id``.
 
@@ -169,6 +185,63 @@ def _bounded_float(
     if not math.isfinite(numeric) or numeric < minimum or numeric > maximum:
         return None
     return round(numeric, ndigits)
+
+
+_RETRY_SCOPES = frozenset({"provider", "model_call", "tool"})
+_TURN_CODE = re.compile(r"[A-Za-z0-9_.:-]{1,64}")
+
+
+def _safe_label(value: object) -> str | None:
+    label = bounded_label(value)
+    return None if label is None or label == _UNSAFE_LABEL else label
+
+
+def _turn_code(value: object) -> str | None:
+    return value if isinstance(value, str) and _TURN_CODE.fullmatch(value) else None
+
+
+def _retry_scope(value: object) -> str | None:
+    return value if isinstance(value, str) and value in _RETRY_SCOPES else None
+
+
+def _retry_provider(value: object) -> str | None:
+    """The exported provider id for a dispatch label; None when absent or unsafe."""
+    if not isinstance(value, str) or not value.strip():
+        return None
+    return _safe_label(provider_id(value))
+
+
+def _digest_hex(value: object) -> str | None:
+    return value if isinstance(value, str) and _DIGEST_HEX.fullmatch(value) else None
+
+
+def _duration_ms(value: object) -> float | None:
+    return _bounded_float(value, maximum=_MAX_DURATION_MS)
+
+
+# Orchestration facts Observatory's detectors read.  Every event type and
+# attribute is listed here; anything else a caller passes is dropped, so free
+# text, paths and arguments cannot ride out on these events.
+_TURN_EVENT_FIELDS: Mapping[str, Mapping[str, Callable[[object], object]]] = {
+    "retry.scheduled": {
+        "scope": _retry_scope, "attempt": _positive_int, "provider": _retry_provider,
+        "reason_code": _turn_code, "tool": _safe_label, "delay_ms": _duration_ms,
+    },
+    "guard.no_progress": {
+        "tool": _safe_label, "repeats": _positive_int, "args_hash": _digest_hex,
+    },
+    "context.compaction.started": {
+        "compaction_id": sanitize_correlation_id, "reason_code": _turn_code,
+    },
+    "context.compaction.completed": {
+        "compaction_id": sanitize_correlation_id, "reason_code": _turn_code,
+        "chars_saved": _non_negative_int,
+    },
+    "context.compaction.failed": {
+        "compaction_id": sanitize_correlation_id, "reason_code": _turn_code,
+    },
+}
+TURN_EVENT_TYPES = frozenset(_TURN_EVENT_FIELDS)
 
 
 def _bounded_label_list(values: object, *, limit: int = _MAX_LIST_ITEMS) -> list[str]:
@@ -847,6 +920,31 @@ class RuntimeTelemetry:
             route_fields.update(_export_timing_attributes(clean_timings))
         target._emit("route.selected", route_fields, **ids)
 
+    def turn_event(self, event_type: str, fields: Mapping[str, object] | None = None) -> bool:
+        """Emit one whitelisted orchestration event on the active turn.
+
+        Only event types and attributes in ``_TURN_EVENT_FIELDS`` are accepted,
+        each validated to a bounded identifier, count or keyed digest.  Outside
+        a turn nothing is emitted and False is returned.
+        """
+        turn = _CURRENT_TURN.get()
+        spec = _TURN_EVENT_FIELDS.get(str(event_type))
+        if spec is None or turn is None or turn.finished:
+            return False
+        source = fields if isinstance(fields, Mapping) else {}
+        clean: dict[str, object] = {}
+        for key, validate in spec.items():
+            value = validate(source.get(key))
+            if value is not None:
+                clean[key] = value
+        target = turn.owner if isinstance(turn.owner, RuntimeTelemetry) else self
+        target._emit(
+            str(event_type), clean,
+            request_id=turn.turn_id, run_id=turn.turn_id, session_id=turn.session_id,
+            level="WARNING" if event_type == "guard.no_progress" else "INFO",
+        )
+        return True
+
     def provider_fallback(self, from_provider: str, to_provider: str, reason_code: str) -> None:
         """Emit ``route.changed`` for a pre-send fallback that never reached a send.
 
@@ -1192,11 +1290,13 @@ __all__ = [
     "RUNTIME_EVENT_VOCABULARY_MAJOR",
     "RuntimeTelemetry",
     "SURFACES",
+    "TURN_EVENT_TYPES",
     "TelemetryTurn",
     "WORKLOAD_BY_SOURCE",
     "bounded_label",
     "current_turn",
     "provider_id",
+    "salted_digest",
     "sanitize_correlation_id",
     "sanitize_execution_route",
     "turn_id",

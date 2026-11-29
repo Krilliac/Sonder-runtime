@@ -737,6 +737,7 @@ def _confirm(question):
     if not _console_has_operator():
         return False
     danger = bool(getattr(question, "danger", False))
+    _live_pause()
     if isinstance(question, _Approval):
         for line in question.lines(_cols()):
             print(line)
@@ -2466,28 +2467,73 @@ def _live_write(out, role):
     sys.stdout.write(out)
 
 
+def _live_lock(state):
+    """The lock that serialises one live turn's writes (a no-op without one).
+
+    Provider streaming reaches the turn's ``LiveTurnStream`` through a
+    ``ContextVar``, and delegated children (``bootstrap/delegation_wiring.py``)
+    run in threads started from ``copy_context()``, so a worker can still be
+    feeding the wrapper while the main thread releases or pauses it.
+    """
+    lock = state.get("lock") if state else None
+    return lock if lock is not None else nullcontext()
+
+
 def _live_emit(state, text, role=None):
     """Write streamed text through the turn's soft-wrapper (``S.StreamWrap``).
 
     A held word belongs to the style it arrived in, so it is released before
     text of another style continues the line.
     """
-    wrapper = state.get("wrap") if state else None
-    if wrapper is None:
-        _live_write(text, role)
-    else:
-        if role != state.get("role"):
-            _live_write(wrapper.flush(), state.get("role"))
-            state["role"] = role
-        _live_write(wrapper.feed(text), role)
-    sys.stdout.flush()
+    with _live_lock(state):
+        wrapper = state.get("wrap") if state else None
+        if wrapper is None:
+            _live_write(text, role)
+        else:
+            if role != state.get("role"):
+                _live_write(wrapper.flush(), state.get("role"))
+                state["role"] = role
+            _live_write(wrapper.feed(text), role)
+        sys.stdout.flush()
 
 
 def _live_flush(state):
     """Release the word the soft-wrapper still holds, before anything else prints."""
-    wrapper = state.get("wrap") if state else None
-    if wrapper is not None:
-        _live_write(wrapper.flush(), state.get("role"))
+    with _live_lock(state):
+        wrapper = state.get("wrap") if state else None
+        if wrapper is not None:
+            _live_write(wrapper.flush(), state.get("role"))
+            sys.stdout.flush()
+
+
+def _live_pause():
+    """Make room for a prompt in the middle of a live turn.
+
+    An approval question can arrive while the wrapper still holds the last
+    word of the streamed text (a tool call that was not streamed as a delta
+    releases nothing).  Release that word and end the partly written line,
+    so the prompt neither overtakes the word nor lands on the same line.
+    A held line start that is still undecided (a possible fence or table
+    row) is not forced: it stays held and is written, decided, by the text
+    that follows the prompt.  A turn that is not streaming does nothing.
+
+    The promise is against the calling thread only: a delegated child's
+    worker thread that is still streaming can write between the pause and
+    the prompt (the lock keeps each write whole, not the prompt exclusive).
+    """
+    from sonder_runtime.application.chat import stream_sink as _stream_sink
+
+    live = _stream_sink.turn_stream()
+    state = getattr(live, "_repl_state", None) if live is not None else None
+    if not state or not state.get("started"):
+        return
+    with _live_lock(state):
+        wrapper = state.get("wrap")
+        if wrapper is not None:
+            _live_write(wrapper.interrupt(), state.get("role"))
+        if not state.get("ended_with_newline", True):
+            sys.stdout.write("\n")
+            state["ended_with_newline"] = True
         sys.stdout.flush()
 
 
@@ -2530,6 +2576,8 @@ def _make_repl_live_stream(indicator, *, expose_reasoning=False):
         "seen_tools": set(),
         "wrap": S.StreamWrap(_cols() - 1),
         "role": None,
+        # Re-entrant: the callbacks below take it, and so do _live_emit/_live_flush.
+        "lock": threading.RLock(),
     }
 
     def _ensure_header():
@@ -2546,25 +2594,27 @@ def _make_repl_live_stream(indicator, *, expose_reasoning=False):
         safe = S.safe_text(piece)
         if not safe:
             return True
-        _ensure_header()
-        if state["in_reasoning"]:
-            _live_emit(state, ("" if state["ended_with_newline"] else "\n") + "\n")
-            state["in_reasoning"] = False
-            state["ended_with_newline"] = True
-        _live_emit(state, safe)
-        state["ended_with_newline"] = safe.endswith("\n")
+        with state["lock"]:
+            _ensure_header()
+            if state["in_reasoning"]:
+                _live_emit(state, ("" if state["ended_with_newline"] else "\n") + "\n")
+                state["in_reasoning"] = False
+                state["ended_with_newline"] = True
+            _live_emit(state, safe)
+            state["ended_with_newline"] = safe.endswith("\n")
         return True
 
     def _write_reasoning(piece):
         safe = S.safe_text(piece)
         if not safe:
             return True
-        _ensure_header()
-        if not state["in_reasoning"]:
-            _live_emit(state, "thinking: ", "muted")
-            state["in_reasoning"] = True
-        _live_emit(state, safe, "muted")
-        state["ended_with_newline"] = safe.endswith("\n")
+        with state["lock"]:
+            _ensure_header()
+            if not state["in_reasoning"]:
+                _live_emit(state, "thinking: ", "muted")
+                state["in_reasoning"] = True
+            _live_emit(state, safe, "muted")
+            state["ended_with_newline"] = safe.endswith("\n")
         return True
 
     def _write_tool_call(delta):
@@ -2572,17 +2622,18 @@ def _make_repl_live_stream(indicator, *, expose_reasoning=False):
         name = fn.get("name") if isinstance(fn, dict) else None
         if isinstance(name, str) and name.strip():
             key = (delta.get("index", 0), name.strip())
-            if key not in state["seen_tools"]:
-                state["seen_tools"].add(key)
-                _ensure_header()
-                _live_emit(
-                    state,
-                    ("" if state["ended_with_newline"] else "\n")
-                    + "▸ calling %s\n" % S.safe_text(name.strip()),
-                    "muted",
-                )
-                state["in_reasoning"] = False
-                state["ended_with_newline"] = True
+            with state["lock"]:
+                if key not in state["seen_tools"]:
+                    state["seen_tools"].add(key)
+                    _ensure_header()
+                    _live_emit(
+                        state,
+                        ("" if state["ended_with_newline"] else "\n")
+                        + "▸ calling %s\n" % S.safe_text(name.strip()),
+                        "muted",
+                    )
+                    state["in_reasoning"] = False
+                    state["ended_with_newline"] = True
         return True
 
     live = _stream_sink.LiveTurnStream(

@@ -42,9 +42,10 @@ from sonder_runtime.adapters.filesystem.intent_executor import (
     same_identity as _same_identity,
 )
 from sonder_runtime.application.security.race_resistant_paths import (
+    DestructiveTargetLimits,
     PlatformCapabilityError,
     RaceResistanceError,
-    build_open_intent,
+    check_destructive_targets,
 )
 
 # Preserve the packaged filesystem adapter's historical attribute shape while
@@ -2086,6 +2087,12 @@ def _delete_tree_developer(root: Path) -> None:
             raise PermissionError("could not safely delete tree entry: %s" % child) from exc
 
 
+# A delete target may sit at most this many components below its authorized
+# root.  This bounds the target's distance from the root; the executor's own
+# MAX_TREE_DEPTH separately bounds how deep it walks below the target.
+_MAX_DELETE_TARGET_DEPTH = 256
+
+
 def _delete_intent_roots(target: Path, *, extra_roots: str, bypass: bool) -> list[Path]:
     """Authorized roots a descriptor-relative delete may walk from.
 
@@ -2116,13 +2123,16 @@ def _delete_through_intent(
     """
     try:
         expected = os.lstat(target)
-        intent = build_open_intent(
-            target,
-            _delete_intent_roots(target, extra_roots=extra_roots, bypass=bypass),
-            "delete",
+        roots = _delete_intent_roots(target, extra_roots=extra_roots, bypass=bypass)
+        # Resolve the target once: it must sit under an authorized root, not
+        # be the root, and be at most _MAX_DELETE_TARGET_DEPTH components
+        # below it.  The checked target goes straight to the executor.
+        (checked,) = check_destructive_targets(
+            [target], roots,
+            DestructiveTargetLimits(max_depth=_MAX_DELETE_TARGET_DEPTH),
         )
         _execute_delete_intent(
-            intent,
+            checked,
             recursive=recursive,
             expected=expected,
             entry_guard=_guard_delete_entry,

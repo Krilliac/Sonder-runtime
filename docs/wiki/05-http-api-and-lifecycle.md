@@ -41,6 +41,8 @@ for chat, plus a production lifecycle and admission layer
 | `POST /v1/client/reconnect` | any authorized caller | API-007 reconnect plan for a `{"type":"reconnect","version":1,...}` body: a stale or missing `schema_digest` returns `refresh_schema` (a malformed one is a 400), a known stream resumes from its watermark in batches of at most `batch_limit` with `has_more`, and an unknown stream or out-of-range watermark is `rejected`. The only stream is the in-memory `control.<instance>` stream of `control.snapshot` permission-mode events. It gets a new id and restarts at sequence 1 with the process, so a cursor from before a restart is `rejected` as an unknown stream and the client refetches the schema for the new id. A malformed body is a 400. |
 | `GET /.well-known/sonder-telemetry` | admin | Observatory discovery document (`sonder.telemetry.producer/1`): producer identity, stream URLs, resume window, auth. |
 | `GET /v1/observability/events` | admin | Content-free live telemetry stream: SSE by default, NDJSON with `?format=ndjson` or `Accept: application/x-ndjson`; resumes from `Last-Event-ID`. |
+| `GET /v1/observability/trace` | admin | Trace projection of the already-redacted in-memory event sink: `?limit=` (1-256) with optional `correlation_id`, `category` and `severity` filters. |
+| `GET /v1/observability/operations-events` | admin | Durable operations event log, newest first, redacted on read: `?limit=` (1-200, default 50) and an opaque `?cursor=` from `next_cursor`; a bad cursor is a 400. |
 | `GET /v1/sonder/ecosystem` | admin | `sonder.runtime.ecosystem/1`: provider bindings, per-provider status, Observatory stream URLs and connect URLs. |
 
 With `SONDER_OBSERVATORY_EXPORT=0` discovery and the event stream answer

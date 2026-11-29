@@ -38,7 +38,7 @@
   ],
   "layers": [
     {
-      "file_count": 540,
+      "file_count": 545,
       "name": "adapters",
       "python_files": [
         "sonder_runtime/adapters/__init__.py",
@@ -180,6 +180,7 @@
         "sonder_runtime/adapters/filesystem/file_ops.py",
         "sonder_runtime/adapters/filesystem/intent_executor.py",
         "sonder_runtime/adapters/filesystem/json_patch.py",
+        "sonder_runtime/adapters/filesystem/links.py",
         "sonder_runtime/adapters/filesystem/operator_only_paths.py",
         "sonder_runtime/adapters/filesystem/path_aliases.py",
         "sonder_runtime/adapters/filesystem/read_only_root_gate.py",
@@ -264,7 +265,9 @@
         "sonder_runtime/adapters/inference/runner_footprint.py",
         "sonder_runtime/adapters/inference/served_tier_models.py",
         "sonder_runtime/adapters/inference/si_chat_codec.py",
+        "sonder_runtime/adapters/inference/si_pool_headers.py",
         "sonder_runtime/adapters/inference/si_response_meta.py",
+        "sonder_runtime/adapters/inference/si_text_capture.py",
         "sonder_runtime/adapters/inference/sonder_inference_gateway.py",
         "sonder_runtime/adapters/inference/sonder_inference_probe.py",
         "sonder_runtime/adapters/inference/sonder_responses_client.py",
@@ -381,6 +384,7 @@
         "sonder_runtime/adapters/ollama_lifecycle.py",
         "sonder_runtime/adapters/openai_compat/__init__.py",
         "sonder_runtime/adapters/operations_event_sink.py",
+        "sonder_runtime/adapters/operations_events_reader.py",
         "sonder_runtime/adapters/operator_attendance.py",
         "sonder_runtime/adapters/optional_slash_menu.py",
         "sonder_runtime/adapters/optional_slash_menu_impl.py",
@@ -528,6 +532,7 @@
         "sonder_runtime/adapters/security_eval/repo_reader.py",
         "sonder_runtime/adapters/selfmod/__init__.py",
         "sonder_runtime/adapters/selfmod/backup_restore.py",
+        "sonder_runtime/adapters/selfmod/store_guard.py",
         "sonder_runtime/adapters/selfmod/verification.py",
         "sonder_runtime/adapters/selfmod/workspace.py",
         "sonder_runtime/adapters/semantic_tier.py",
@@ -584,7 +589,7 @@
       ]
     },
     {
-      "file_count": 462,
+      "file_count": 464,
       "name": "application",
       "python_files": [
         "sonder_runtime/application/__init__.py",
@@ -598,6 +603,7 @@
         "sonder_runtime/application/agents/delegation_service.py",
         "sonder_runtime/application/agents/durable_lineage.py",
         "sonder_runtime/application/agents/fleet_breadth.py",
+        "sonder_runtime/application/agents/history_text.py",
         "sonder_runtime/application/agents/host_turns.py",
         "sonder_runtime/application/agents/interactive_lanes.py",
         "sonder_runtime/application/agents/lane_continuation.py",
@@ -772,6 +778,7 @@
         "sonder_runtime/application/memory/retrieval_evaluation.py",
         "sonder_runtime/application/memory/scratchpad_context.py",
         "sonder_runtime/application/memory/strategy_memory.py",
+        "sonder_runtime/application/memory/write_gate.py",
         "sonder_runtime/application/meshgen/__init__.py",
         "sonder_runtime/application/meshgen/loop.py",
         "sonder_runtime/application/model3d_generation.py",
@@ -1052,7 +1059,7 @@
       ]
     },
     {
-      "file_count": 93,
+      "file_count": 95,
       "name": "bootstrap",
       "python_files": [
         "sonder_runtime/bootstrap/__init__.py",
@@ -1105,6 +1112,7 @@
         "sonder_runtime/bootstrap/host_tools.py",
         "sonder_runtime/bootstrap/http_command_narration.py",
         "sonder_runtime/bootstrap/http_work_narration.py",
+        "sonder_runtime/bootstrap/job_startup_recovery.py",
         "sonder_runtime/bootstrap/lane_tests.py",
         "sonder_runtime/bootstrap/legacy_interfaces.py",
         "sonder_runtime/bootstrap/legacy_mcp.py",
@@ -1121,6 +1129,7 @@
         "sonder_runtime/bootstrap/managed_runtime_owner.py",
         "sonder_runtime/bootstrap/managed_standalone.py",
         "sonder_runtime/bootstrap/managed_terminal_eligibility.py",
+        "sonder_runtime/bootstrap/mcp_lane_notifications.py",
         "sonder_runtime/bootstrap/memory_replication.py",
         "sonder_runtime/bootstrap/mesh_agent_tools.py",
         "sonder_runtime/bootstrap/model_gateways.py",
@@ -1506,7 +1515,7 @@
       ]
     },
     {
-      "file_count": 97,
+      "file_count": 98,
       "name": "interfaces",
       "python_files": [
         "sonder_runtime/interfaces/__init__.py",
@@ -1563,6 +1572,7 @@
         "sonder_runtime/interfaces/http/facades/observability.py",
         "sonder_runtime/interfaces/http/facades/observability_stream.py",
         "sonder_runtime/interfaces/http/facades/observatory_routes.py",
+        "sonder_runtime/interfaces/http/facades/operations_events.py",
         "sonder_runtime/interfaces/http/facades/permission_mode_post.py",
         "sonder_runtime/interfaces/http/facades/read_routes.py",
         "sonder_runtime/interfaces/http/facades/request_security.py",
