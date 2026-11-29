@@ -281,8 +281,31 @@ def check_project_scope_paths(
     return ""
 
 
-def argv_value_outside_root(raw: str, base: Path, root: Path) -> bool:
-    """Return whether one argv value names a path outside ``root``."""
+def argv_value_outside_root(
+    raw: str, base: Path, root: Path, *, switch_body: bool = False,
+) -> bool:
+    """Return whether one argv value names a path outside ``root``.
+
+    ``switch_body`` marks ``raw`` as the argv token minus its leading ``-``
+    (or Windows ``/``), one of the glued-option readings of a switch.
+    """
+    if (
+        os.name == "nt"
+        and re.match(r"[A-Za-z]:(?![\\/])", raw)
+        and not (switch_body and "=" in raw)
+    ):
+        # A drive letter and colon with no separator after it (`C:`,
+        # `C:secret`, `C:secret::$DATA`, `D:x:stream`, `C:a=b`) is
+        # drive-relative: Windows resolves it against that drive's
+        # per-process current directory, not `base`, and pathlib's join
+        # would fold it into `base` when both are on the same drive.  It is
+        # never admitted.  A one-letter name with a stream (`a:stream`) is
+        # read by Windows as drive A: and is refused the same way.  The one
+        # exception is a switch of the `/p:Name=Value` shape: its body
+        # `p:Name=Value` is a property assignment the program receives with
+        # its prefix, and every value after `=` is checked as its own
+        # candidate.
+        return True
     drive_match = re.search(r"[A-Za-z]:[\\/]", raw)
     if drive_match:
         raw = raw[drive_match.start():]
@@ -300,10 +323,8 @@ def argv_value_outside_root(raw: str, base: Path, root: Path) -> bool:
         )
     ):
         return False
-    drive_relative = os.name == "nt" and bool(re.fullmatch(r"[A-Za-z]:[^:=]+", raw))
     path_like = (
-        drive_relative
-        or os.path.isabs(raw)
+        os.path.isabs(raw)
         or raw.startswith((".", "~"))
         or "/" in raw
         or "\\" in raw
@@ -489,8 +510,15 @@ def check_project_execution_arguments(
                 "agent project execution rejected: an argv path uses a %s"
                 % _network_spelling.REFUSAL
             )
+        # The token as expand_argv_path_candidates reads it, minus a switch prefix.
+        token = str(raw_item or "").strip().strip("\"'").lstrip("@=,;")
+        is_switch = token.startswith("-") or (is_windows and token.startswith("/"))
+        body = token[1:] if is_switch else ""
         if root is not None and any(
-            argv_value_outside_root(value, base, root) for value in candidates
+            argv_value_outside_root(
+                value, base, root, switch_body=bool(body) and value == body,
+            )
+            for value in candidates
         ):
             return (
                 "agent project execution rejected: argv path is outside "

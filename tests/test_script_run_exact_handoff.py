@@ -319,3 +319,42 @@ def test_native_run_script_reports_risk_under_report_policy(root, monkeypatch):
     assert result.output.strip() == "ran"
     assert "exact_handoff" not in result.evidence
     assert result.evidence["artifact_risk"]["policy"] == "report"
+
+
+@pytest.fixture()
+def fresh_seal_probe():
+    artifact_risk._kernel_seals_memfd.cache_clear()
+    yield
+    artifact_risk._kernel_seals_memfd.cache_clear()
+
+
+def test_exact_handoff_survives_fcntl_without_seal_names(root, monkeypatch, fresh_seal_probe):
+    # uv's python-build-standalone interpreters omit fcntl.F_ADD_SEALS and the
+    # F_SEAL_* names (built against older glibc headers) although the kernel
+    # seals memfds; the handoff must fall back to the kernel ABI values.
+    import fcntl
+
+    for name in artifact_risk._LINUX_SEAL_ABI:
+        monkeypatch.delattr(fcntl, name, raising=False)
+    assert artifact_risk.exact_handoff_available(".py") is True
+
+    script = root / "job.py"
+    script.write_text("print('sealed-run')\n", encoding="utf-8")
+    output = server.script_run(str(script))
+
+    assert '"exact_handoff":"linux-memfd-sealed"' in output
+    assert "execution allowed by effective policy deny-high" in output
+    assert "sealed-run" in output
+
+
+def test_kernel_without_working_seals_is_reported_unavailable(root, monkeypatch):
+    monkeypatch.setattr(artifact_risk, "_kernel_seals_memfd", lambda: False)
+    calls = []
+    monkeypatch.setattr(server.workbench, "run_script", lambda *a, **k: calls.append((a, k)))
+    script = root / "job.py"
+    script.write_text("print('never')\n", encoding="utf-8")
+
+    output = server.script_run(str(script))
+
+    assert artifact_risk.EXACT_HANDOFF_UNAVAILABLE in output
+    assert calls == []
