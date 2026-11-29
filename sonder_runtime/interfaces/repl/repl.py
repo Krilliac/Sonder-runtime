@@ -63,6 +63,7 @@ from sonder_runtime.adapters.repl_services import (
 from sonder_runtime.adapters import reference_lookup_multi as _reference_lookup_multi
 from sonder_runtime.adapters import chat_effort as _chat_effort
 from sonder_runtime.adapters import chat_temperature as _chat_temperature
+from sonder_runtime.adapters import chat_top_k as _chat_top_k
 from sonder_runtime.interfaces.repl import command_router
 from sonder_runtime.application.command_surface.command_text import slash_head as _slash_head
 from sonder_runtime.interfaces.repl import style as S
@@ -1785,6 +1786,7 @@ HELP = """commands (slash forms are optional -- plain language works too, e.g.
   /trace [on|off]    toggle trace mode (bare = on); shows retrieval + prompt
   /strict [on|off]   toggle strict mode (bare = on); pins to the sonder alias
   /temp [0-2|auto]   show/set this session's sampling temperature (auto = model preset)
+  /topk [1-200|auto]  show/set this session's top-k sampling (auto = model default)
   /effort [off|minimal|low|medium|high|xhigh|auto]  show/set this session's reasoning effort
   /persona [name|auto|off]  show/set active persona (auto = route by tier/prompt)
   /model [name|tier] list installed models and tiers; switch either one
@@ -4778,6 +4780,9 @@ def main(*, machine_output=False):
                     elif cmd == "/temp":
                         # Kept with this session id; the next turn reads it.
                         _emit(_chat_temperature.temp_command(arg, session_id))
+                    elif cmd == "/topk":
+                        # Kept with this session id; the next turn reads it.
+                        _emit(_chat_top_k.top_k_command(arg, session_id))
                     elif cmd == "/effort":
                         # Kept with this session id; the next turn reads it.
                         _emit(_chat_effort.effort_command(arg, session_id, lane=_chat_effort.lane_default_effort()))

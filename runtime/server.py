@@ -179,7 +179,7 @@ import sonder_runtime.adapters.model_tool_policy as _model_tool_policy
 from sonder_runtime.adapters import model_list_consumers as _model_list_consumers, model_lists_editor as _model_lists_editor
 import sonder_runtime.adapters.runtime_policy as runtime_policy
 from sonder_runtime.adapters import tool_lane_guard as _tool_lane_guard, model_tool_grants as _model_tool_grants, model_tool_policy_editor as _model_tool_policy_editor, restricted_tool_lane as _restricted_tool_lane
-from sonder_runtime.adapters import chat_effort as _chat_effort, chat_observers as _chat_observers, chat_temperature as _chat_temperature, chat_tool_manifest as _chat_tool_manifest, reference_lookup_lanes as _reference_lookup_lanes, reference_lookup_multi as _reference_lookup_multi
+from sonder_runtime.adapters import chat_effort as _chat_effort, chat_observers as _chat_observers, chat_temperature as _chat_temperature, chat_top_k as _chat_top_k, chat_tool_manifest as _chat_tool_manifest, reference_lookup_lanes as _reference_lookup_lanes, reference_lookup_multi as _reference_lookup_multi
 import sonder_runtime.adapters.accelerators.npu.contract as npu_contract
 import sonder_runtime.adapters.accelerators.npu.service as npu_service
 import calibration
@@ -1113,7 +1113,7 @@ def _redact_code_gate_text(text: str) -> str:
 
 
 def _gate_answer_code(response, *, iid, prompt, history, model, system,
-                      temperature, num_predict, num_ctx, cloud, tier_label):
+                      temperature, num_predict, num_ctx, cloud, tier_label, top_k=None):
     """Run the code gate on one chat answer with a repair bound to its model."""
     from sonder_runtime.application.chat import tool_loop as _chat_tool_loop
     active_turn = _chat_tool_loop.current_turn()
@@ -1129,6 +1129,7 @@ def _gate_answer_code(response, *, iid, prompt, history, model, system,
         gen = _make_generate(
             model, system, temperature, num_predict, num_ctx, cloud=cloud,
             allow_cloud_fallback=_allow_cloud_fallback_for_target(tier_label),
+            top_k=top_k,
         )
         repair_history = list(history or []) + [
             {"role": "user", "content": prompt},
@@ -1902,7 +1903,7 @@ def _make_generate(
     cancel_check=None, accept_native_tool_calls=False,
     compact_cloud_reasoning=False, schema=None, allow_cloud_fallback=True,
     think=None, reasoning_continuation=False, reasoning_total_tokens=None,
-    single_send=False, text_only=False,
+    single_send=False, text_only=False, top_k=None,
 ):
     """Build a generate(prompt, history) closure for `model`.
 
@@ -1918,6 +1919,7 @@ def _make_generate(
     `_require_schema_match`, which callers apply to the returned text.
     """
     validate_request_temperature(temperature)
+    top_k = _chat_top_k.check_top_k(top_k)  # None: send none, the model default applies
     cloud = bool(cloud or (_provider_bridge.active_rung() is None and _is_cloud_model_name(model)))
     if think is not None and not isinstance(think, bool):
         raise ValueError("think must be a boolean when supplied")
@@ -1979,7 +1981,7 @@ def _make_generate(
                 remote=not ollama_endpoint.is_loopback(target_origin),
             )
         payload = {"model": model, "messages": messages, "stream": False,
-                   "options": options}
+                   "options": options if top_k is None else {**options, "top_k": top_k}}
         if think is not None:
             payload["think"] = think
         if schema is not None:
@@ -3505,6 +3507,8 @@ def control_command(prompt: str, history=None, session="", project="",
         return activity_status()
     if cmd == "/temp":
         return _chat_temperature.temp_command(arg, session, lane=temperature_lane)  # lane: the serve route's default
+    if cmd == "/topk":
+        return _chat_top_k.top_k_command(arg, session)
     if cmd == "/effort":
         return _chat_effort.effort_command(arg, session, lane=_chat_effort.lane_default_effort())
     if cmd in ("/autopilot", "/auto"):
@@ -3919,7 +3923,7 @@ def _capture_preferences(conn, text, source_interaction=None, scope="global"):
 def _answer(conn, prompt, model, effective_system, temperature, num_predict,
             num_ctx, session_id, project, history, trace=False,
             tier="sonder", cloud=False, augment=True,
-            allow_cloud_fallback=True):
+            allow_cloud_fallback=True, top_k=None):
     """Core answer path shared by the tool and serve: (optionally) augment
     (facts/lessons/recall), generate with `history`, capture. Returns
     (response, interaction_id, trace_ctx).
@@ -3935,7 +3939,7 @@ def _answer(conn, prompt, model, effective_system, temperature, num_predict,
         chat_request=_chat_request, model=model, cloud=cloud, temperature=temperature,
         num_predict=num_predict, num_ctx=num_ctx, keep_alive=_keep_alive_for(model),
         local_options_fn=lambda t, np, nc: _platform_local_model_options(t, np, nc, native_context=context_policy.native, environ=os.environ),
-        system=effective_system, prompt=prompt, history=history,
+        system=effective_system, prompt=prompt, history=history, top_k=top_k,
     )
     if handled:
         return tool_reply, None, None
@@ -3944,7 +3948,7 @@ def _answer(conn, prompt, model, effective_system, temperature, num_predict,
     ))
     gen = _reference_lookup_lanes.chat_generate(  # passages frame the user turn; the stored task stays raw
         _make_generate, prompt, model, effective_system, temperature, num_predict, num_ctx,
-        cloud=cloud, allow_cloud_fallback=allow_cloud_fallback, text_only=True,
+        cloud=cloud, allow_cloud_fallback=allow_cloud_fallback, text_only=True, top_k=top_k,
     )
     qv = embeddings.embed(prompt)
     if not embeddings.valid_vector(qv):
@@ -6586,6 +6590,7 @@ def _sonder_impl_serialized(
 
     session_id = _resolve_session(session)
     temperature = (resolved_temperature := _chat_temperature.resolve_turn_temperature(request=temperature, session=session)).value
+    top_k = _chat_top_k.resolve_turn_top_k(session=session)
     project_id = _resolve_project(project)
     explicit_context = bool(str(context_size or "").strip()) or int(num_ctx or 0) > 0 or _SESSION_NUM_CTX_PINNED
     if explicit_context:
@@ -6649,6 +6654,7 @@ def _sonder_impl_serialized(
                     num_ctx_eff, session_id, project_id, history, trace=trace,
                     tier=tier_label, cloud=cloud, augment=augment,
                     allow_cloud_fallback=_allow_cloud_fallback_for_target(tier_label),
+                    top_k=top_k,
                 )
             except ModelCallError as error:
                 reason = (
@@ -6680,6 +6686,7 @@ def _sonder_impl_serialized(
                             model=tgt_model, system=effective_system,
                             temperature=_chat_temperature.repair_temperature(temperature), num_predict=num_predict,
                             num_ctx=num_ctx_eff, cloud=cloud, tier_label=tier_label,
+                            top_k=top_k,
                         )
                     )
                     reason = (
@@ -6981,6 +6988,7 @@ def _answer_with_history_impl(
         sys.modules[__name__], prompt, history, escalation_plan, context_size=context_size)
     overflow_failure = ""
     temperature = (resolved_temperature := _chat_temperature.resolve_turn_temperature(request=_serve_temperature_request(), session=session, lane=_serve_lane_temperature())).value
+    top_k = _chat_top_k.resolve_turn_top_k(session=session)
     pinned_ctx = (
         _platform_requested_context(context_size, default_value=SESSION_NUM_CTX)
         if str(context_size or "").strip()
@@ -7049,7 +7057,7 @@ def _answer_with_history_impl(
                     chat_request=_chat_request, model=model, cloud=cloud, temperature=temperature,
                     num_predict=reply_num_predict, num_ctx=req_ctx, keep_alive=_keep_alive_for(model),
                     local_options_fn=lambda t, np, nc: _platform_local_model_options(t, np, nc, native_context=context_policy.native, environ=os.environ),
-                    system=effective_system, prompt=prompt, history=history,
+                    system=effective_system, prompt=prompt, history=history, top_k=top_k,
                 )
                 if _handled_tools:
                     response, iid, trace_ctx = _tool_resp, None, None
@@ -7068,6 +7076,7 @@ def _answer_with_history_impl(
                         tier=tier_label, cloud=cloud,
                         augment=bool(augment and model_augment),
                         allow_cloud_fallback=_allow_cloud_fallback_for_target(tier_label),
+                        top_k=top_k,
                     )
                     _capture_turn(model, tier_label, trace_ctx, prompt, response, iid)
                     if iid is not None:
@@ -7121,7 +7130,7 @@ def _answer_with_history_impl(
                             effective_system = thinking_turn.resolve_deferred()
                         gen = _reference_lookup_lanes.chat_generate(
                             _make_generate, prompt, model, effective_system, temperature, reply_num_predict, req_ctx,
-                            cloud=cloud, text_only=True,
+                            cloud=cloud, text_only=True, top_k=top_k,
                             allow_cloud_fallback=_allow_cloud_fallback_for_target(tier_label),
                         )
                         response = gen(prompt, history or None)
@@ -7159,6 +7168,7 @@ def _answer_with_history_impl(
                             model=model, system=effective_system,
                             temperature=_chat_temperature.repair_temperature(temperature), num_predict=reply_num_predict,
                             num_ctx=req_ctx, cloud=cloud, tier_label=tier_label,
+                            top_k=top_k,
                         )
                     )
                     reason = (

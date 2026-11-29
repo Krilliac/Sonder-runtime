@@ -2167,6 +2167,12 @@
       "summary": "run the fixed local version probe for a discovered tool"
     },
     {
+      "category": "diagnostics",
+      "name": "/topk",
+      "risk": "safe",
+      "summary": "show/set this session's top-k sampling (auto = model default)"
+    },
+    {
       "category": "runtime",
       "name": "/trace",
       "risk": "safe",

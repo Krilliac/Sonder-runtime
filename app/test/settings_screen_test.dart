@@ -9,7 +9,9 @@ import 'package:shared_preferences/shared_preferences.dart';
 import 'package:sonder_runtime/api.dart';
 import 'package:sonder_runtime/settings.dart';
 import 'package:sonder_runtime/settings/context_size.dart';
+import 'package:sonder_runtime/chat/commands.dart';
 import 'package:sonder_runtime/settings/temperature.dart';
+import 'package:sonder_runtime/settings/top_k.dart';
 import 'package:sonder_runtime/settings_screen.dart';
 import 'package:sonder_runtime/theme.dart';
 import 'package:sonder_runtime/ui/kit.dart';
@@ -357,8 +359,7 @@ void main() {
     expect(find.textContaining('Lowered to'), findsOneWidget);
 
     await enterAndLeave('1.5');
-    expect(find.textContaining('Use a whole number of tokens'),
-        findsOneWidget);
+    expect(find.textContaining('Use a whole number of tokens'), findsOneWidget);
     await tester.tap(find.byKey(const Key('settings-save')));
     await tester.pumpAndSettle();
     expect(find.textContaining('Context size: Use a whole number'),
@@ -373,8 +374,8 @@ void main() {
   });
 
   group('temperature', () {
-    Switch autoSwitch(WidgetTester tester) =>
-        tester.widget<Switch>(find.byKey(const Key('settings-temperature-auto')));
+    Switch autoSwitch(WidgetTester tester) => tester
+        .widget<Switch>(find.byKey(const Key('settings-temperature-auto')));
     Slider slider(WidgetTester tester) => tester
         .widget<Slider>(find.byKey(const Key('settings-temperature-slider')));
 
@@ -399,7 +400,11 @@ void main() {
           connection: FakeConnection(), category: SettingsCategory.general);
       expect(autoSwitch(tester).value, isTrue);
       expect(slider(tester).onChanged, isNull);
-      expect(find.text('auto'), findsOneWidget);
+      expect(
+          tester
+              .widget<Text>(find.byKey(const Key('settings-temperature-value')))
+              .data,
+          'auto');
       expect(find.byKey(const Key('settings-save')), findsNothing);
     });
 
@@ -442,6 +447,94 @@ void main() {
     });
   });
 
+  group('top-k', () {
+    Switch autoSwitch(WidgetTester tester) =>
+        tester.widget<Switch>(find.byKey(const Key('settings-top-k-auto')));
+    Slider slider(WidgetTester tester) =>
+        tester.widget<Slider>(find.byKey(const Key('settings-top-k-slider')));
+
+    test('normalizes to 1..200; garbled is Auto', () {
+      expect(normalizeTopK(40), 40);
+      expect(normalizeTopK(0), 1);
+      expect(normalizeTopK(-5), 1);
+      expect(normalizeTopK(500), 200);
+      expect(normalizeTopK(null), isNull);
+      expect(parseTopK('20'), 20);
+      expect(parseTopK(' 20 '), 20);
+      expect(parseTopK('999'), 200);
+      expect(parseTopK('0'), 1);
+      expect(parseTopK('40.5'), isNull);
+      expect(parseTopK('many'), isNull);
+      expect(parseTopK(null), isNull);
+      expect(topKLabel(40), '40');
+      expect(topKLabel(null), 'auto');
+    });
+
+    test('the /topk command is in the offline palette', () {
+      expect(quickCommands['/topk'], contains('1-200'));
+    });
+
+    testWidgets('Auto is on by default with the slider disabled',
+        (tester) async {
+      await pumpSettings(tester,
+          connection: FakeConnection(), category: SettingsCategory.general);
+      expect(autoSwitch(tester).value, isTrue);
+      expect(slider(tester).onChanged, isNull);
+      expect(find.byKey(const Key('settings-top-k-value')), findsOneWidget);
+      expect(
+          tester
+              .widget<Text>(find.byKey(const Key('settings-top-k-value')))
+              .data,
+          'auto');
+      expect(find.byKey(const Key('settings-save')), findsNothing);
+    });
+
+    testWidgets('Auto off enables the slider; the value saves; Auto saves null',
+        (tester) async {
+      await pumpSettings(tester,
+          connection: FakeConnection(), category: SettingsCategory.general);
+      await tester.tap(find.byKey(const Key('settings-top-k-auto')));
+      await tester.pumpAndSettle();
+      expect(autoSwitch(tester).value, isFalse);
+      expect(slider(tester).onChanged, isNotNull);
+      expect(slider(tester).value, topKStart.toDouble());
+
+      slider(tester).onChanged!(25);
+      await tester.pumpAndSettle();
+      expect(
+          tester
+              .widget<Text>(find.byKey(const Key('settings-top-k-value')))
+              .data,
+          '25');
+      await saveSettings(tester);
+      final preferences = await SharedPreferences.getInstance();
+      expect(preferences.getString('sonder_top_k'), '25');
+
+      await tester.tap(find.byKey(const Key('settings-top-k-auto')));
+      await tester.pumpAndSettle();
+      expect(slider(tester).onChanged, isNull);
+      await saveSettings(tester);
+      expect(preferences.containsKey('sonder_top_k'), isFalse);
+      expect((await Settings.load()).topK, isNull);
+    });
+
+    testWidgets('a saved value loads into the slider', (tester) async {
+      SharedPreferences.setMockInitialValues({'sonder_top_k': '30'});
+      final saved = await Settings.load();
+      expect(saved.topK, 30);
+      await pumpSettings(tester,
+          connection: FakeConnection(),
+          settings: saved,
+          category: SettingsCategory.general);
+      expect(autoSwitch(tester).value, isFalse);
+      expect(
+          tester
+              .widget<Text>(find.byKey(const Key('settings-top-k-value')))
+              .data,
+          '30');
+    });
+  });
+
   testWidgets('the model picker lists /v1/models, filters and picks',
       (tester) async {
     final connection = FakeConnection()
@@ -459,16 +552,16 @@ void main() {
     await tester.tap(find.byKey(const Key('settings-model')));
     await tester.pumpAndSettle();
     expect(find.text('Routes'), findsOneWidget);
-    expect(find.byKey(const Key('settings-model-option-sonder')),
-        findsOneWidget);
+    expect(
+        find.byKey(const Key('settings-model-option-sonder')), findsOneWidget);
     expect(find.byKey(const Key('settings-model-option-qwen3:14b')),
         findsOneWidget);
 
     await tester.enterText(
         find.byKey(const Key('settings-model-search')), 'llama');
     await tester.pumpAndSettle();
-    expect(find.byKey(const Key('settings-model-option-qwen3:14b')),
-        findsNothing);
+    expect(
+        find.byKey(const Key('settings-model-option-qwen3:14b')), findsNothing);
     expect(find.byKey(const Key('settings-model-free-text')), findsOneWidget);
     await tester.tap(find.byKey(const Key('settings-model-option-llama3:8b')));
     await tester.pumpAndSettle();
@@ -552,8 +645,7 @@ void main() {
     expect(opened, 1);
   });
 
-  testWidgets('an app shell can run the unsaved-changes guard',
-      (tester) async {
+  testWidgets('an app shell can run the unsaved-changes guard', (tester) async {
     _surface(tester, const Size(1200, 900));
     Future<bool> Function()? guard;
     await tester.pumpWidget(MaterialApp(

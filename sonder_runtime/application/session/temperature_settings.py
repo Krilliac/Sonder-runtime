@@ -36,7 +36,14 @@ def _owner_key(owner: object) -> str:
 
 
 class SessionTemperatureStore:
-    """Thread-safe, bounded map of session id -> temperature (owner-fair LRU)."""
+    """Thread-safe, bounded map of session id -> temperature (owner-fair LRU).
+
+    A subclass swaps ``_check`` (the value validator) and ``_noun`` (the word
+    in the no-session refusal) to store another per-session sampling value.
+    """
+
+    _check = staticmethod(check_temperature)
+    _noun = "temperature"
 
     def __init__(
         self,
@@ -90,8 +97,8 @@ class SessionTemperatureStore:
         """Store ``value`` (``None`` clears it); return what is now stored."""
         key = session_key(session)
         if key is None:
-            raise InvalidInput("a temperature needs a conversation session; this turn has none")
-        checked = check_temperature(value)
+            raise InvalidInput("a %s needs a conversation session; this turn has none" % self._noun)
+        checked = self._check(value)
         owner_key = _owner_key(owner)
         with self._lock:
             if checked is None:

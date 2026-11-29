@@ -114,6 +114,10 @@ class TurnRequest {
   /// leave the session's value alone (see [SessionTemperatureSync]).
   final Object? sessionTemperature;
 
+  /// The `session_top_k` to send: an integer 1..200, `'auto'`, or null to
+  /// leave the session's value alone (see [SessionTopKSync]).
+  final Object? sessionTopK;
+
   /// The `session_reasoning_effort` to send: `off`..`xhigh`, `'auto'`, or null
   /// to leave the session's value alone (see [SessionEffortSync]).
   final Object? sessionReasoningEffort;
@@ -143,6 +147,7 @@ class TurnRequest {
     this.project = '',
     this.allowApproximateLocation = false,
     this.sessionTemperature,
+    this.sessionTopK,
     this.sessionReasoningEffort,
     this.persona,
     this.executionMode,
@@ -570,6 +575,7 @@ class _ApiTurn implements ChatTurn {
         project: r.project,
         allowApproximateLocation: r.allowApproximateLocation,
         sessionTemperature: r.sessionTemperature,
+        sessionTopK: r.sessionTopK,
         sessionReasoningEffort: r.sessionReasoningEffort,
         persona: r.persona,
         executionMode: r.executionMode,

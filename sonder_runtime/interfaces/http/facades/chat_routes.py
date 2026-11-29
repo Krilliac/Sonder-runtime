@@ -62,6 +62,7 @@ class ChatTurnDeps:
     lifecycle_mod: Any
     context_policy_parse_strict: Callable[[Any], Any]
     chat_temperature_mod: Any
+    chat_top_k_mod: Any
     chat_effort_mod: Any
     personas_mod: Any
     image_generation_mod: Any
@@ -497,6 +498,24 @@ def handle_chat_completions(
         )
         return
     try:
+        apply_session_top_k, session_top_k = (
+            deps.chat_top_k_mod.session_field(
+                req.get("session_top_k"), storage_session,
+            )
+        )
+    except invalid_input_cls as error:
+        record_early_chat_metric("invalid_session_top_k")
+        handler._send_json_payload(
+            {
+                "error": {
+                    "message": "session_top_k: %s" % error,
+                    "type": "invalid_request",
+                }
+            },
+            status=400,
+        )
+        return
+    try:
         request_reasoning_effort = (
             deps.chat_effort_mod.check_effort(req.get("reasoning_effort"))
             if req.get("reasoning_effort") is not None
@@ -702,6 +721,13 @@ def handle_chat_completions(
             deps.chat_temperature_mod.store_session_field(
                 apply_session_temperature,
                 session_temperature,
+                storage_session,
+                context,
+                serve_mod._state_principal,
+            )
+            deps.chat_top_k_mod.store_session_field(
+                apply_session_top_k,
+                session_top_k,
                 storage_session,
                 context,
                 serve_mod._state_principal,

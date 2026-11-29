@@ -19,6 +19,7 @@ import 'permission_rules.dart';
 import 'session_effort.dart';
 import 'session_persona.dart';
 import 'session_temperature.dart';
+import 'session_top_k.dart';
 
 /// One transcript row: a stored [message] plus client-only facts that are
 /// never persisted or sent (a stable id for keys, whether Retry applies,
@@ -361,6 +362,7 @@ class ChatController extends ChangeNotifier {
     _backend = next;
     if (identityChanged) {
       _temperatureSync.reset();
+      _topKSync.reset();
       _effortSync.reset();
       _personaSync.reset();
       // A turn still running against the old server must not confirm its
@@ -535,6 +537,7 @@ class ChatController extends ChangeNotifier {
     // Back from offline: the server may have restarted and lost sessions.
     if (wasOffline && !next.isOffline) {
       _temperatureSync.reset();
+      _topKSync.reset();
       _effortSync.reset();
       _personaSync.reset();
     }
@@ -1263,6 +1266,8 @@ class ChatController extends ChangeNotifier {
     final tempSession = sessionFor(_currentThreadId);
     final tempSent = _temperatureSync.pending(tempSession, temperature);
     _tempInFlight = tempSent == null ? null : (tempSession, tempSent);
+    final topKSent = _topKSync.pending(tempSession, topK);
+    _topKInFlight = topKSent == null ? null : (tempSession, topKSent);
     final effortSent = _effortSync.pending(tempSession, reasoningEffort);
     _effortInFlight = effortSent == null ? null : (tempSession, effortSent);
     final personaSent = _personaSync.pending(tempSession, persona);
@@ -1275,6 +1280,7 @@ class ChatController extends ChangeNotifier {
       project: _project,
       allowApproximateLocation: allowApproximateLocation,
       sessionTemperature: tempSent,
+      sessionTopK: topKSent,
       sessionReasoningEffort: effortSent,
       persona: personaSent,
       executionMode: normalizeExecutionMode(executionMode),
@@ -1783,6 +1789,12 @@ class ChatController extends ChangeNotifier {
   /// confirmed when the turn succeeds and forgotten when it does not.
   (String, Object)? _tempInFlight;
 
+  /// Top-k (1..200; null is Auto). Sent as `session_top_k` under the same
+  /// rules as [temperature].
+  int? topK;
+  final SessionTopKSync _topKSync = SessionTopKSync();
+  (String, Object)? _topKInFlight;
+
   /// Reasoning effort (`off`, `minimal`, `low`, `medium`, `high`, `xhigh`),
   /// or null for Auto (server/model default).
   String? reasoningEffort;
@@ -1897,6 +1909,9 @@ class ChatController extends ChangeNotifier {
     final unconfirmed = _tempInFlight;
     _tempInFlight = null;
     if (unconfirmed != null) _temperatureSync.forget(unconfirmed.$1);
+    final unconfirmedTopK = _topKInFlight;
+    _topKInFlight = null;
+    if (unconfirmedTopK != null) _topKSync.forget(unconfirmedTopK.$1);
     final unconfirmedEffort = _effortInFlight;
     _effortInFlight = null;
     if (unconfirmedEffort != null) _effortSync.forget(unconfirmedEffort.$1);
@@ -1952,6 +1967,9 @@ class ChatController extends ChangeNotifier {
     final sent = _tempInFlight;
     if (sent != null) _temperatureSync.confirm(sent.$1, sent.$2);
     _tempInFlight = null;
+    final sentTopK = _topKInFlight;
+    if (sentTopK != null) _topKSync.confirm(sentTopK.$1, sentTopK.$2);
+    _topKInFlight = null;
     final sentEffort = _effortInFlight;
     if (sentEffort != null) _effortSync.confirm(sentEffort.$1, sentEffort.$2);
     _effortInFlight = null;
@@ -2095,6 +2113,7 @@ class ChatController extends ChangeNotifier {
     // A transport failure says nothing about what the server kept.
     if (e is! SonderException || e.httpStatus == null) {
       _temperatureSync.reset();
+      _topKSync.reset();
       _effortSync.reset();
       _personaSync.reset();
     }

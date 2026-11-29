@@ -8,6 +8,7 @@ import 'settings/persona_choice.dart' show normalizePersona, parsePersona;
 import 'settings/reasoning_effort.dart' show normalizeEffort, parseEffort;
 import 'settings/temperature.dart'
     show normalizeTemperature, parseTemperature;
+import 'settings/top_k.dart' show normalizeTopK, parseTopK;
 import 'package:flutter/foundation.dart';
 import 'package:flutter_secure_storage/flutter_secure_storage.dart';
 import 'package:shared_preferences/shared_preferences.dart';
@@ -84,6 +85,7 @@ class Settings {
   static const _kAllowHosted = 'sonder_allow_hosted';
   static const _kContextSize = 'sonder_context_size';
   static const _kTemperature = 'sonder_temperature';
+  static const _kTopK = 'sonder_top_k';
   static const _kReasoningEffort = 'sonder_reasoning_effort';
   static const _kPersona = 'sonder_persona';
   static const _kExecutionMode = 'sonder_execution_mode';
@@ -165,6 +167,10 @@ class Settings {
   /// null is Auto (the model's own preset applies).
   double? temperature;
 
+  /// Top-k sampling for new chat requests, an integer 1 to 200; null is
+  /// Auto (the model/backend default applies).
+  int? topK;
+
   /// Reasoning effort for chat requests (`off`, `minimal`, `low`, `medium`,
   /// `high`, `xhigh`); null is Auto (the server/model default applies).
   String? reasoningEffort;
@@ -227,6 +233,7 @@ class Settings {
     this.allowHosted = false,
     this.contextSize = '8192',
     double? temperature,
+    int? topK,
     String? reasoningEffort,
     String? persona,
     String? executionMode,
@@ -244,6 +251,7 @@ class Settings {
     this.clientAgentToken = '',
   })  : clientExecEnabled = clientExecEnabled ?? defaultClientExecEnabled,
         temperature = normalizeTemperature(temperature),
+        topK = normalizeTopK(topK),
         reasoningEffort = normalizeEffort(reasoningEffort),
         _persona = normalizePersona(persona),
         _executionMode = normalizeExecutionMode(executionMode),
@@ -264,6 +272,8 @@ class Settings {
     String? contextSize,
     double? temperature,
     bool autoTemperature = false,
+    int? topK,
+    bool autoTopK = false,
     String? reasoningEffort,
     bool autoReasoningEffort = false,
     String? persona,
@@ -295,6 +305,7 @@ class Settings {
         contextSize: contextSize ?? this.contextSize,
         temperature:
             autoTemperature ? null : temperature ?? this.temperature,
+        topK: autoTopK ? null : topK ?? this.topK,
         reasoningEffort: autoReasoningEffort
             ? null
             : reasoningEffort ?? this.reasoningEffort,
@@ -440,6 +451,7 @@ class Settings {
       allowHosted: p.getBool(_kAllowHosted) ?? false,
       contextSize: p.getString(_kContextSize) ?? '8192',
       temperature: _temperatureFrom(p),
+      topK: _topKFrom(p),
       reasoningEffort: _reasoningEffortFrom(p),
       persona: _personaFrom(p),
       executionMode: _executionModeFrom(p),
@@ -464,6 +476,15 @@ class Settings {
   static double? _temperatureFrom(SharedPreferences p) {
     try {
       return parseTemperature(p.getString(_kTemperature));
+    } catch (_) {
+      return null;
+    }
+  }
+
+  /// The stored top-k; a missing or garbled value is Auto (null).
+  static int? _topKFrom(SharedPreferences p) {
+    try {
+      return parseTopK(p.getString(_kTopK));
     } catch (_) {
       return null;
     }
@@ -607,6 +628,12 @@ class Settings {
       await p.remove(_kTemperature);
     } else {
       await p.setString(_kTemperature, '$stagedTemperature');
+    }
+    final stagedTopK = topK;
+    if (stagedTopK == null) {
+      await p.remove(_kTopK);
+    } else {
+      await p.setString(_kTopK, '$stagedTopK');
     }
     final stagedEffort = reasoningEffort;
     if (stagedEffort == null) {
