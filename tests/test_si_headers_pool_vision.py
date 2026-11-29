@@ -116,3 +116,28 @@ def test_non_si_gateway_without_hook_sends_no_sonder_headers_and_deadline_follow
     )
     hooked._post("/v1/chat/completions", {"model": "m", "messages": []}, config, 5.0, context=context)
     assert sent[1]["X-Sonder-Deadline-Ms"] == "2"
+
+
+def test_pool_post_sends_deadline_header(pool_wire):
+    server._post("/v1/chat/completions", {"model": "m", "messages": []}, 30)
+    assert 1 <= int(pool_wire[0]["x-sonder-deadline-ms"]) <= 30000
+
+
+@pytest.mark.parametrize("opt_in", [False, True])
+def test_vision_openai_compatible_no_capture(monkeypatch, opt_in):
+    if opt_in:
+        monkeypatch.setenv(ENV_ALLOW_TEXT_CAPTURE, "1")
+    else:
+        monkeypatch.delenv(ENV_ALLOW_TEXT_CAPTURE, raising=False)
+    monkeypatch.setenv("SONDER_VISION_BASE_URL", "http://127.0.0.1:11437")
+    seen: dict[str, str] = {}
+
+    class _Opener:
+        def open(self, request, timeout=None):
+            seen.update({name.lower(): value for name, value in request.header_items()})
+            return io.BytesIO(b'{"choices":[{"message":{"content":"seen"}}]}')
+
+    monkeypatch.setattr(server.urllib.request, "build_opener", lambda *_a, **_k: _Opener())
+    out = server._vision_openai_compatible(model="m", question="q", encoded="AAAA", mime="image/png", timeout=10)
+    assert out == "seen"
+    assert ("x-sonder-no-capture" in seen) is (not opt_in)
