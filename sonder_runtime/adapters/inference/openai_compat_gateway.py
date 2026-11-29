@@ -2468,6 +2468,8 @@ class OpenAICompatibleGateway:
                     left = self._check_liveness(context, phase="after local admission")
                     if left is not None:
                         timeout = left if timeout is None else min(timeout, left)
+                    # Recompute per-call headers (the deadline header) from what is left now.
+                    headers.update(self._headers(cfg, context))
                 if path == "/v1/chat/completions":
                     data = dispatch_provider(
                         self._provider_label, path, payload,

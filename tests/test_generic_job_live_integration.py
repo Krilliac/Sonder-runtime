@@ -67,10 +67,11 @@ def test_live_composition_recovery_cleans_orphan_and_persists_interrupted_state(
         service = application.job_service()
         supervisor = _Supervisor()
         service._process_cleanup = supervisor
-        service.start(
+        application.job_registry().start(
             JobIdentity("generic-orphan", "generic", "op-recover", "idem-recover"),
             process_id=4242,
             process_group_id=4242,
+            metadata={"process_instance_identity": "recorded-identity"},
         )
         application.job_registry().transition("generic-orphan", JobStatus.RUNNING)
 
