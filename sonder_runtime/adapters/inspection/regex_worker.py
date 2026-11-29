@@ -20,7 +20,6 @@ from __future__ import annotations
 
 import json
 import mmap
-import os
 import queue
 import secrets
 import struct
@@ -197,7 +196,7 @@ class RegexExecWorker:
         track_progress: bool = False,
     ) -> None:
         creationflags = 0
-        if os.name == "nt":
+        if sys.platform == "win32":
             creationflags = getattr(subprocess, "CREATE_NO_WINDOW", 0)
         self._replies: queue.Queue[bytes | None] = queue.Queue()
         self._reader: threading.Thread | None = None
@@ -253,7 +252,7 @@ class RegexExecWorker:
         that could outlive the processes.
         """
         try:
-            if os.name == "nt":
+            if sys.platform == "win32":
                 # CPython's mmap does not expose ERROR_ALREADY_EXISTS, so a name
                 # collision cannot be detected; safety rests on the 128-bit random
                 # name being unguessable. A same-user process that did find the
