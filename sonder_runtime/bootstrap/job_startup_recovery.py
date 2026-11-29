@@ -1,11 +1,13 @@
 """Run durable-job recovery once at server startup.
 
 Safety does not rest on the instance lock.  Each process job records its
-creator (``owner_pid`` plus a process-instance identity) and the registry
-reaps a record only when that exact creator is provably gone; records with a
-live owner, an unexpired lease, or no owner metadata (older builds, REPL and
-MCP-created jobs of a live process) are left untouched, and cleanup is bound
-to the recorded process identity so a recycled pid is never signalled.
+creator (``owner_pid``, a process-instance identity, host and pid namespace)
+and the registry acts on a record only when that exact creator is provably
+gone from this host; the record's own launch facts, not its status, decide
+what happens.  Records with a live or unprovable owner, an unexpired lease,
+or no owner metadata (older builds, REPL and MCP-created jobs of a live
+process) are left untouched, and cleanup is bound to the recorded process
+identity so a recycled pid is never signalled.
 
 The exclusive lock taken here only stops two servers from running recovery at
 once.  It is held for the life of the server (the caller closes the supplied
@@ -60,8 +62,9 @@ def recover_jobs_at_startup(
     try:
         report = recover()
         logger.info(
-            "job recovery completed: records=%d cleanup_requested=%d cleanup_complete=%d "
+            "job recovery completed: scanned=%d records=%d cleanup_requested=%d cleanup_complete=%d "
             "interrupted=%d deferred=%d truncated=%s",
+            report.scanned_records,
             len(report.plan.results),
             len(report.cleanup_receipts),
             sum(1 for receipt in report.cleanup_receipts if receipt.complete),

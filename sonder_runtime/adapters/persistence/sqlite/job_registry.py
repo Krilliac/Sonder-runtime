@@ -4,10 +4,13 @@ from __future__ import annotations
 from sonder_runtime.adapters.persistence.owned_sqlite import connect as owned_sqlite_connect
 
 from contextlib import closing, contextmanager
+from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 import errno
 import hashlib
 import json
+import logging
+import os
 from pathlib import Path
 import sqlite3
 from threading import Lock
@@ -24,7 +27,8 @@ from sonder_runtime.application.jobs.durable_registry import (
     validated_output_batch,
 )
 from sonder_runtime.application.operations.startup_reconciliation import (
-    DrainAction, DrainPlan, RecordKind, StartupObservation, build_drain_plan,
+    DrainAction, DrainPlan, ProcessTreeCleanupIntent, ReconciliationClass, ReconciliationResult,
+    RecordKind, StartupObservation, build_drain_plan, reconcile_observation,
 )
 from sonder_runtime.application.ports.jobs import (
     JobClaim, JobCompletionReceipt, JobIdentity, JobReconciliationReport,
@@ -39,8 +43,13 @@ from sonder_runtime.domain.common.errors import (
 )
 
 
-from sonder_runtime.adapters.process_liveness import PROCESS_ALIVE, PROCESS_DEAD, probe_process
+from sonder_runtime.adapters.process_liveness import (
+    PROCESS_ALIVE, PROCESS_DEAD, probe_process, recorded_owner_state,
+)
 from .worker_capacity import SQLiteWorkerCapacity, initialize_capacity_schema
+
+
+logger = logging.getLogger(__name__)
 
 
 _DDL = """
@@ -122,6 +131,114 @@ def _storage_failure(exc: BaseException) -> SonderError:
     }:
         return CapacityExceeded("durable job storage has no free capacity")
     return DependencyUnavailable("durable job storage is unavailable")
+
+
+_ProcessProbe = Callable[[object, str | None], tuple[str, str | None]]
+
+# Startup recovery settlement texts (proof mode).  Tests assert them exactly.
+RECOVERY_NEVER_RECORDED = "owner process exited before a process was recorded"
+RECOVERY_TREE_GONE = "owner process exited; process tree already gone"
+RECOVERY_TREE_CLEANED = "owner process exited; orphan process tree cleaned"
+RECOVERY_ROOT_ONLY = (
+    "owner process exited; root process is gone, descendant absence is unproven on this platform"
+)
+RECOVERY_ROOT_TERMINATED = (
+    "owner process exited; orphan process tree terminated, "
+    "descendant absence is unproven on this platform"
+)
+_EXHAUSTED_REASON = "cleanup attempts exhausted; process still alive"
+
+_CHILD_NEVER_RECORDED = "never_recorded"
+_CHILD_GONE = "gone"
+_CHILD_ALIVE = "alive"
+_CHILD_UNKNOWN = "unknown"
+_PROOF_PROCESS_GROUP = "process-group"
+_PROOF_PID_REUSED = "pid-reused"
+_PROOF_JOB_OBJECT = "job-object-kill-on-close"
+_PROOF_ROOT_ONLY = "root-only"
+_FULL_TREE_PROOFS = frozenset({_PROOF_PROCESS_GROUP, _PROOF_PID_REUSED, _PROOF_JOB_OBJECT})
+_WINDOWS_JOB_PREFIX = "Local\\SonderProcess-"
+_SETTLE_TO_INTERRUPTED = frozenset({
+    JobStatus.PENDING, JobStatus.CLAIMED, JobStatus.RUNNING, JobStatus.PAUSED,
+})
+_OWNER_KEYS = ("owner_pid", "owner_identity", "owner_host", "owner_pidns")
+_MAX_CLEANUP_ATTEMPTS = 3
+_SCAN_PAGE = 256
+_ROOT_EXIT_POLL_SECONDS = 2.0
+_ROOT_EXIT_POLL_INTERVAL = 0.05
+
+
+@dataclass(frozen=True, slots=True)
+class _ScanRow:
+    """One non-terminal record as read by the proof-mode scan (immutable)."""
+
+    rowid: int
+    job_id: str
+    status: JobStatus
+    revision: int
+    error: str
+    process_id: int | None
+    process_group_id: int | None
+    metadata: dict[str, Any]
+    lease_until: str | None
+
+
+@dataclass(frozen=True, slots=True)
+class _CleanupTarget:
+    """A dead owner's record that needs the supervisor."""
+
+    row: _ScanRow
+    identity: str | None
+    root_exited: bool  # True: only confirm an exited root's process group
+    attempts: int
+    reason: str
+
+
+@dataclass(frozen=True, slots=True)
+class _ProofScan:
+    plan: DrainPlan
+    targets: tuple[_CleanupTarget, ...]
+    interrupted: tuple[str, ...]
+    scanned: int
+    max_descendants: int
+
+
+def _cleanup_attempts(metadata: Mapping[str, Any]) -> int:
+    value = metadata.get("recovery_cleanup_attempts")
+    if isinstance(value, bool) or not isinstance(value, int) or value < 0:
+        return 0
+    return value
+
+
+def _child_identity(row: _ScanRow) -> str | None:
+    identity = row.metadata.get("process_instance_identity")
+    return identity if isinstance(identity, str) and identity.strip() else None
+
+
+def _observation(row: _ScanRow, label: str, alive: bool | None) -> StartupObservation:
+    return StartupObservation(
+        RecordKind.JOB, row.job_id, row.status.value,
+        owner_instance_id=label, owner_alive=alive,
+        checkpoint_available=row.status in {JobStatus.PAUSED, JobStatus.INTERRUPTED},
+        retryable=row.status in {JobStatus.PENDING, JobStatus.PAUSED, JobStatus.INTERRUPTED},
+        process_id=row.process_id, process_group_id=row.process_group_id,
+    )
+
+
+def _settled_result(
+    observation: StartupObservation, row: _ScanRow, written: JobStatus | None, reason: str,
+) -> ReconciliationResult:
+    if written is JobStatus.INTERRUPTED and row.status is not JobStatus.INTERRUPTED:
+        return ReconciliationResult(
+            observation, ReconciliationClass.ORPHANED, True, DrainAction.MARK_INTERRUPTED, reason,
+        )
+    if written is JobStatus.CANCELLED:
+        return ReconciliationResult(
+            observation, ReconciliationClass.TERMINAL, False, DrainAction.SKIP, reason,
+        )
+    return ReconciliationResult(
+        observation, ReconciliationClass.ORPHANED, False, DrainAction.KEEP, reason,
+    )
 
 
 class SQLiteDurableJobRegistry(SQLiteWorkerCapacity):
@@ -984,69 +1101,90 @@ class SQLiteDurableJobRegistry(SQLiteWorkerCapacity):
             ).fetchall()
         return frozenset(str(row[0]) for row in rows)
 
-    def record_cleanup_attempt(self, job_id: str, *, process_identity: str) -> None:
-        """Remember that recovery already issued cleanup for this process identity.
+    def _update_metadata(self, job_id: str, mutate: Callable[[dict[str, Any]], Any]) -> Any:
+        """Merge into one record's metadata without bumping its revision.
 
-        Metadata only: the record revision is unchanged, so revision-bound
-        cleanup evidence stays valid.
+        Revision-bound cleanup evidence and compare-and-set callers stay valid.
+        Returns whatever *mutate* returns.
         """
-        if not process_identity.strip():
-            raise ValueError("process_identity is required")
         with self._lock, self._connect() as connection:
             connection.execute("BEGIN IMMEDIATE")
             row = self._row(connection, job_id)
             if row is None:
                 raise KeyError(f"unknown job {job_id!r}")
-            updated = {} if row[21] is None else json.loads(row[21])
-            updated["recovery_cleanup_identity"] = process_identity
+            metadata = {} if row[21] is None else json.loads(row[21])
+            if not isinstance(metadata, dict):
+                metadata = {}
+            result = mutate(metadata)
             connection.execute(
                 "UPDATE durable_job SET metadata_json=? WHERE job_id=?",
-                (_json(updated), job_id),
+                (_json(metadata), job_id),
             )
+        return result
+
+    def _record_recovery_metadata(self, job_id: str, updates: Mapping[str, Any]) -> None:
+        """Record recovery evidence in metadata; the record revision is unchanged."""
+        self._update_metadata(job_id, lambda metadata: metadata.update(updates))
+
+    def record_cleanup_attempt(self, job_id: str, *, process_identity: str) -> None:
+        """Remember that recovery already issued cleanup for this process identity.
+
+        Blanket-mode marker.  Metadata only: the record revision is unchanged,
+        so revision-bound cleanup evidence stays valid.
+        """
+        if not process_identity.strip():
+            raise ValueError("process_identity is required")
+        self._record_recovery_metadata(job_id, {"recovery_cleanup_identity": process_identity})
+
+    def _bump_cleanup_attempts(self, job_id: str) -> int:
+        """Atomically count one more recovery cleanup for this record."""
+        def bump(metadata: dict[str, Any]) -> int:
+            attempts = _cleanup_attempts(metadata) + 1
+            metadata["recovery_cleanup_attempts"] = attempts
+            return attempts
+
+        return int(self._update_metadata(job_id, bump))
 
     @staticmethod
     def _recorded_owner(
-        job_id: str, metadata: Mapping[str, Any], leased: frozenset[str],
-        owner_instance_id: str, owner_alive: bool | None,
-        process_probe: Callable[[object, str | None], tuple[str, str | None]],
-    ) -> tuple[str, bool | None]:
-        """Return ``(owner label, liveness)``; death is proven, never assumed.
-
-        ``False`` only when the recorded creator pid is gone or now belongs to a
-        different process instance.  Unexpired leases, live owners, unknown
-        probes and records with no owner metadata (older builds) are never
-        ``False``, so they are left untouched.
-        """
+        job_id: str, leased: frozenset[str], owner_instance_id: str, owner_alive: bool,
+    ) -> tuple[str, bool]:
+        """Blanket mode: the caller asserts owner state for every unleased record."""
         if job_id in leased:
             return "lease-holder", True
-        if owner_alive is not None:
-            return owner_instance_id, owner_alive
-        pid, identity = metadata.get("owner_pid"), metadata.get("owner_identity")
-        if isinstance(pid, int) and not isinstance(pid, bool) and isinstance(identity, str) and identity:
-            state, _observed = process_probe(pid, identity)
-            if state == PROCESS_DEAD:
-                return f"pid:{pid}", False
-            return f"pid:{pid}", True if state == PROCESS_ALIVE else None
-        return owner_instance_id or "unrecorded-owner", None
+        return owner_instance_id, owner_alive
 
     def reconcile_recovery(self, *, owner_instance_id: str = "", owner_alive: bool | None = None,
                            max_records: int = 100, max_process_descendants: int = 64,
                            now: str | None = None,
-                           process_probe: Callable[[object, str | None], tuple[str, str | None]] = probe_process,
+                           process_probe: _ProcessProbe = probe_process,
+                           deadline: float | None = None,
+                           max_scan_records: int = 20000,
                            ) -> DrainPlan:
         """Build the bounded process-tree recovery plan for startup.
 
-        With ``owner_alive=None`` (the default) each record's own recorded
-        creator is probed; an explicit value overrides that for every record
-        without a live lease.
+        Proof mode (``owner_alive=None``, the production path): each record's
+        durable launch facts decide, never its status.  Only a record whose
+        recorded owner is provably dead is settled; the scan runs newest first
+        and stops at ``deadline`` (a ``time.monotonic()`` value) or after
+        ``max_scan_records``.  ``max_records`` caps only ``plan.results``.
+        Cleanup of live orphans needs a supervisor (``reconcile_with_cleanup``).
+
+        Blanket mode (an explicit ``owner_alive``): the caller asserts owner
+        state for every record without a live lease; status-based, unchanged.
         """
+        if owner_alive is None:
+            return self._proof_scan(
+                max_records=max_records, max_process_descendants=max_process_descendants,
+                now=now, process_probe=process_probe, deadline=deadline,
+                max_scan_records=max_scan_records,
+            ).plan
         leased = self._unexpired_lease_ids(self._clock() if now is None else now)
         observations = []
         for record in self.list(include_terminal=False, limit=max_records + 1):
             view = self.view(record.identity.job_id)
             label, alive = self._recorded_owner(
-                record.identity.job_id, view.metadata or {}, leased,
-                owner_instance_id, owner_alive, process_probe,
+                record.identity.job_id, leased, owner_instance_id, owner_alive,
             )
             observations.append(StartupObservation(
                 RecordKind.JOB, record.identity.job_id, record.status.value,
@@ -1068,12 +1206,344 @@ class SQLiteDurableJobRegistry(SQLiteWorkerCapacity):
                     self.transition(record.identity.job_id, JobStatus.INTERRUPTED)
         return plan
 
+    # -- proof mode ---------------------------------------------------------
+
+    def _scan_unsettled(self) -> Iterator[_ScanRow]:
+        """Yield every non-terminal record, newest first, one page per connection.
+
+        Each page is fetched and its connection closed before rows are yielded,
+        so settling a row never runs inside a scan transaction.
+        """
+        before: int | None = None
+        terminal = tuple(status.value for status in TERMINAL_JOB_STATUSES)
+        while True:
+            clause, args = ("", ()) if before is None else (" AND rowid<?", (before,))
+            with self._connect() as connection:
+                rows = connection.execute(
+                    "SELECT rowid,job_id,status,revision,error,process_id,process_group_id,"
+                    "metadata_json,lease_until FROM durable_job "
+                    "WHERE status NOT IN (?,?,?)" + clause + " ORDER BY rowid DESC LIMIT ?",
+                    (*terminal, *args, _SCAN_PAGE),
+                ).fetchall()
+            for rowid, job_id, status, revision, error, pid, pgid, raw, lease in rows:
+                before = int(rowid)
+                try:
+                    metadata = {} if raw is None else json.loads(raw)
+                except ValueError:
+                    metadata = {}
+                yield _ScanRow(
+                    int(rowid), str(job_id), JobStatus(status), int(revision), str(error or ""),
+                    None if pid is None else int(pid), None if pgid is None else int(pgid),
+                    metadata if isinstance(metadata, dict) else {}, lease,
+                )
+            if len(rows) < _SCAN_PAGE:
+                return
+
+    def _row_leased(self, row: _ScanRow, now: str) -> bool:
+        """An unexpired (or unreadable) worker lease: the owner counts as live."""
+        if row.status not in (JobStatus.CLAIMED, JobStatus.RUNNING) or not row.lease_until:
+            return False
+        try:
+            return self._lease_active(row.lease_until, now)
+        except (TypeError, ValueError):
+            return True  # an unreadable lease is never proof of death
+
+    def _owner_state(
+        self, row: _ScanRow, now: str, process_probe: _ProcessProbe, cache: dict[str, str],
+    ) -> str:
+        if self._row_leased(row, now):
+            return PROCESS_ALIVE
+        key = repr(tuple(row.metadata.get(name) for name in _OWNER_KEYS))
+        state = cache.get(key)
+        if state is None:
+            state = recorded_owner_state(row.metadata, probe=process_probe)
+            cache[key] = state
+        return state
+
+    @staticmethod
+    def _child_state(row: _ScanRow, process_probe: _ProcessProbe) -> tuple[str, bool]:
+        """Return ``(child state, pid reused)`` for a record whose owner is dead."""
+        if row.process_id is None:
+            return _CHILD_NEVER_RECORDED, False
+        if row.metadata.get("process_exited_before_fingerprint") == "1":
+            return _CHILD_GONE, False
+        identity = _child_identity(row)
+        if identity is not None:
+            state, observed = process_probe(row.process_id, identity)
+            if state == PROCESS_DEAD:
+                return _CHILD_GONE, observed is not None
+            return (_CHILD_ALIVE if state == PROCESS_ALIVE else _CHILD_UNKNOWN), False
+        state, _observed = process_probe(row.process_id, None)
+        return (_CHILD_GONE if state == PROCESS_DEAD else _CHILD_UNKNOWN), False
+
+    @staticmethod
+    def _tree_proof(row: _ScanRow, reused: bool) -> str | None:
+        """Proof that the exited root's whole tree is gone; ``None`` when the
+        POSIX process group must still be confirmed through the supervisor."""
+        containment = row.metadata.get("containment_identity")
+        if isinstance(containment, str) and containment.startswith(_WINDOWS_JOB_PREFIX):
+            # Kill-on-close job whose only handle the dead owner held.
+            return _PROOF_JOB_OBJECT
+        if (
+            os.name == "posix" and row.process_group_id is not None
+            and row.process_group_id == row.process_id
+        ):
+            # A pid is never reallocated while a process group with that id exists.
+            return _PROOF_PID_REUSED if reused else None
+        return _PROOF_ROOT_ONLY
+
+    def _settle_dead_owner(
+        self, row: _ScanRow, *, root: str, tree_proof: str | None, cleanup_issued: bool,
+    ) -> tuple[JobStatus | None, str]:
+        """Apply the owner-dead settlement table to one scanned record.
+
+        Returns ``(status written, reason)``: the new status for a transition,
+        ``row.status`` for a marker-only outcome, or ``None`` when the record
+        changed under recovery (it is left for the next start).
+        """
+        full_proof = root == _CHILD_NEVER_RECORDED or tree_proof in _FULL_TREE_PROOFS
+        if root == _CHILD_NEVER_RECORDED:
+            text = RECOVERY_NEVER_RECORDED
+        elif tree_proof in _FULL_TREE_PROOFS:
+            text = RECOVERY_TREE_CLEANED if cleanup_issued else RECOVERY_TREE_GONE
+        else:
+            text = RECOVERY_ROOT_TERMINATED if cleanup_issued else RECOVERY_ROOT_ONLY
+        target: JobStatus | None = None
+        if row.status in _SETTLE_TO_INTERRUPTED:
+            target = JobStatus.INTERRUPTED
+        elif row.status is JobStatus.CANCELLATION_REQUESTED and full_proof:
+            target = JobStatus.CANCELLED
+        revision = row.revision
+        written = row.status
+        if target is not None:
+            record = self.transition(
+                row.job_id, target,
+                error=(row.error or text) if target is JobStatus.CANCELLED else text,
+                expected_revision=row.revision, expected_status=row.status,
+            )
+            if record.status is not target or record.revision != row.revision + 1:
+                return None, "record changed during recovery; left for the next start"
+            revision, written = record.revision, target
+        self._record_recovery_metadata(row.job_id, {"recovery_outcome": {
+            "owner": "dead", "root": root, "tree_proof": tree_proof,
+            "cleanup_issued": cleanup_issued, "revision": revision,
+        }})
+        return written, text
+
+    def _proof_scan(
+        self, *, max_records: int, max_process_descendants: int, now: str | None,
+        process_probe: _ProcessProbe, deadline: float | None, max_scan_records: int,
+    ) -> _ProofScan:
+        if isinstance(max_records, bool) or not isinstance(max_records, int) or max_records <= 0:
+            raise ValueError("max_records must be positive")
+        if (isinstance(max_process_descendants, bool) or not isinstance(max_process_descendants, int)
+                or max_process_descendants <= 0):
+            raise ValueError("max_process_descendants must be positive")
+        if (isinstance(max_scan_records, bool) or not isinstance(max_scan_records, int)
+                or max_scan_records <= 0):
+            raise ValueError("max_scan_records must be positive")
+        current_time = self._clock() if now is None else now
+        owner_cache: dict[str, str] = {}
+        actionable: list[ReconciliationResult] = []
+        passive: list[ReconciliationResult] = []
+        targets: list[_CleanupTarget] = []
+        interrupted: list[str] = []
+        scanned = 0
+        stopped = False
+        for row in self._scan_unsettled():
+            if scanned >= max_scan_records or (deadline is not None and time.monotonic() >= deadline):
+                stopped = True
+                break
+            scanned += 1
+            marker = row.metadata.get("recovery_outcome")
+            if isinstance(marker, dict) and type(marker.get("revision")) is int \
+                    and marker["revision"] == row.revision:
+                continue  # already settled or examined at this revision
+            owner_pid = row.metadata.get("owner_pid")
+            if isinstance(owner_pid, bool) or not isinstance(owner_pid, int):
+                # No recorded owner (older builds, REPL/MCP jobs of a live
+                # process): classified for the report, never acted on.
+                leased = self._row_leased(row, current_time)
+                passive.append(reconcile_observation(_observation(
+                    row, "lease-holder" if leased else "unrecorded-owner", True if leased else None,
+                )))
+                continue
+            label = f"pid:{owner_pid}"
+            owner = self._owner_state(row, current_time, process_probe, owner_cache)
+            if owner != PROCESS_DEAD:
+                alive = owner == PROCESS_ALIVE
+                passive.append(ReconciliationResult(
+                    _observation(row, label, True if alive else None),
+                    ReconciliationClass.HEALTHY, False, DrainAction.KEEP,
+                    "recorded owner is alive" if alive else "recorded owner liveness is unproven; kept",
+                ))
+                continue
+            child, reused = self._child_state(row, process_probe)
+            observation = _observation(row, label, False)
+            if child == _CHILD_UNKNOWN:
+                passive.append(ReconciliationResult(
+                    observation, ReconciliationClass.ORPHANED, False, DrainAction.KEEP,
+                    "owner process exited; root process state is unproven; kept",
+                ))
+                continue
+            attempts = _cleanup_attempts(row.metadata)
+            if child == _CHILD_ALIVE:
+                if attempts >= _MAX_CLEANUP_ATTEMPTS:
+                    logger.warning(
+                        "job recovery: %s still alive after %d cleanup attempts; leaving it",
+                        row.job_id, attempts,
+                    )
+                    passive.append(ReconciliationResult(
+                        observation, ReconciliationClass.ORPHANED, False, DrainAction.KEEP,
+                        _EXHAUSTED_REASON,
+                    ))
+                    continue
+                reason = "owner process exited; orphan process tree is still alive"
+                targets.append(_CleanupTarget(row, _child_identity(row), False, attempts, reason))
+                actionable.append(ReconciliationResult(
+                    observation, ReconciliationClass.ORPHANED, True,
+                    DrainAction.CLEANUP_PROCESS_TREE, reason,
+                ))
+                continue
+            proof = None if child == _CHILD_NEVER_RECORDED else self._tree_proof(row, reused)
+            if child == _CHILD_GONE and proof is None:
+                reason = "owner process exited; confirming the exited root's process group"
+                targets.append(_CleanupTarget(row, _child_identity(row), True, attempts, reason))
+                actionable.append(ReconciliationResult(
+                    observation, ReconciliationClass.ORPHANED, True,
+                    DrainAction.CLEANUP_PROCESS_TREE, reason,
+                ))
+                continue
+            written, reason = self._settle_dead_owner(
+                row, root=child, tree_proof=proof, cleanup_issued=attempts > 0,
+            )
+            if written is JobStatus.INTERRUPTED and row.status is not JobStatus.INTERRUPTED:
+                interrupted.append(row.job_id)
+            actionable.append(_settled_result(observation, row, written, reason))
+        results = actionable + passive
+        intents = []
+        for target in targets:
+            assert target.row.process_id is not None  # targets always have a recorded root
+            intents.append(ProcessTreeCleanupIntent(
+                target.row.job_id, target.row.process_id, target.row.process_group_id,
+                max_process_descendants, target.reason,
+            ))
+        plan = DrainPlan(
+            False, False, tuple(results[:max_records]), tuple(intents),
+            truncated=stopped or len(results) > max_records,
+        )
+        return _ProofScan(plan, tuple(targets), tuple(interrupted), scanned, max_process_descendants)
+
+    @staticmethod
+    def _await_root_exit(
+        process_id: int, identity: str | None, deadline: float, process_probe: _ProcessProbe,
+    ) -> bool:
+        """Poll the root every 50 ms for up to ``min(2 s, time left)``."""
+        window_end = time.monotonic() + min(_ROOT_EXIT_POLL_SECONDS, max(0.0, deadline - time.monotonic()))
+        while True:
+            state, _observed = process_probe(process_id, identity)
+            if state == PROCESS_DEAD:
+                return True
+            current = time.monotonic()
+            if current >= window_end:
+                return False
+            time.sleep(min(_ROOT_EXIT_POLL_INTERVAL, window_end - current))
+
+    def _proof_cleanup(
+        self, supervisor: ProcessTreeCleanupContract, scan: _ProofScan, *, deadline: float,
+        cleanup_budget_seconds: float, process_probe: _ProcessProbe,
+    ) -> JobRecoveryReport:
+        receipts: list[ProcessTreeCleanupReceipt] = []
+        interrupted = list(scan.interrupted)
+        deferred = 0
+
+        def settle(target: _CleanupTarget, tree_proof: str, cleanup_issued: bool) -> None:
+            written, _reason = self._settle_dead_owner(
+                target.row, root=_CHILD_GONE, tree_proof=tree_proof, cleanup_issued=cleanup_issued,
+            )
+            if written is JobStatus.INTERRUPTED and target.row.status is not JobStatus.INTERRUPTED:
+                interrupted.append(target.row.job_id)
+
+        for target in sorted(scan.targets, key=lambda item: (item.attempts, -item.row.rowid)):
+            if deadline - time.monotonic() < cleanup_budget_seconds:
+                deferred += 1
+                continue
+            row = target.row
+            assert row.process_id is not None
+            request = ProcessTreeCleanupRequest(
+                row.job_id, row.process_id, row.process_group_id, scan.max_descendants,
+                target.reason, process_identity=target.identity, root_exited=target.root_exited,
+            )
+            receipt = supervisor.cleanup(request)
+            if not isinstance(receipt, ProcessTreeCleanupReceipt):
+                raise TypeError("process supervisor returned an invalid receipt")
+            if receipt.job_id != row.job_id:
+                raise ValueError("process supervisor returned a receipt for the wrong job")
+            receipts.append(receipt)
+            if target.root_exited:
+                if receipt.complete:
+                    settle(target, _PROOF_PROCESS_GROUP, target.attempts > 0)
+                elif receipt.requested:
+                    self._bump_cleanup_attempts(row.job_id)  # survivors were signalled
+                continue
+            self._bump_cleanup_attempts(row.job_id)
+            if receipt.complete:
+                settle(target, _PROOF_PROCESS_GROUP, True)
+                continue
+            if not self._await_root_exit(row.process_id, target.identity, deadline, process_probe):
+                continue  # still alive: the next start tries again
+            proof = self._tree_proof(row, reused=False)
+            if proof is not None:  # a POSIX group is confirmed by the next start
+                settle(target, proof, True)
+        return JobRecoveryReport(scan.plan, tuple(receipts), tuple(interrupted), deferred, scan.scanned)
+
     def reconcile_with_cleanup(
         self, supervisor: ProcessTreeCleanupContract, *, max_seconds: float = 30.0,
-        process_probe: Callable[[object, str | None], tuple[str, str | None]] = probe_process,
+        cleanup_budget_seconds: float = 6.0, max_scan_records: int = 20000,
+        process_probe: _ProcessProbe = probe_process,
         **kwargs: Any,
     ) -> JobRecoveryReport:
-        """Reap only owner-dead records, bound to their recorded process identity.
+        """Settle records whose recorded owner is provably dead; reap live orphans.
+
+        Proof mode (no ``owner_alive``): ``max_seconds`` bounds the scan and
+        the cleanups together.  No cleanup starts with less than
+        ``cleanup_budget_seconds`` left (the supervisor's 5 s ``taskkill``
+        timeout plus margin); those are counted as deferred.  Live orphans are
+        cleaned fewest attempts first, newest first, at most three times each,
+        and always bound to the recorded process identity.
+
+        Blanket mode (an explicit ``owner_alive``) keeps the earlier
+        status-based behaviour.
+        """
+        if isinstance(max_seconds, bool) or not max_seconds >= 0:
+            raise ValueError("max_seconds must be non-negative")
+        if isinstance(cleanup_budget_seconds, bool) or not cleanup_budget_seconds >= 0:
+            raise ValueError("cleanup_budget_seconds must be non-negative")
+        if kwargs.get("owner_alive") is not None:
+            return self._blanket_cleanup(
+                supervisor, max_seconds=max_seconds, process_probe=process_probe, **kwargs,
+            )
+        deadline = time.monotonic() + max_seconds
+        kwargs.pop("owner_alive", None)
+        kwargs.pop("owner_instance_id", None)
+        scan = self._proof_scan(
+            max_records=kwargs.pop("max_records", 100),
+            max_process_descendants=kwargs.pop("max_process_descendants", 64),
+            now=kwargs.pop("now", None), process_probe=process_probe, deadline=deadline,
+            max_scan_records=max_scan_records,
+        )
+        if kwargs:
+            raise TypeError(f"unexpected recovery arguments: {sorted(kwargs)}")
+        return self._proof_cleanup(
+            supervisor, scan, deadline=deadline,
+            cleanup_budget_seconds=float(cleanup_budget_seconds), process_probe=process_probe,
+        )
+
+    def _blanket_cleanup(
+        self, supervisor: ProcessTreeCleanupContract, *, max_seconds: float,
+        process_probe: _ProcessProbe, **kwargs: Any,
+    ) -> JobRecoveryReport:
+        """Blanket mode: the caller asserted owner state; status-based.
 
         A record with no recorded process identity is never signalled.  Cleanup
         is issued at most once per identity unless that exact process instance
