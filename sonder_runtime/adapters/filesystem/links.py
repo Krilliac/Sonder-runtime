@@ -21,7 +21,7 @@ REPARSE_TAG_NAME_SURROGATE = 0x20000000
 _FILE_ATTRIBUTE_REPARSE_POINT = getattr(stat, "FILE_ATTRIBUTE_REPARSE_POINT", 0x400)
 
 
-def is_link_or_junction(path: str | os.PathLike) -> bool:
+def is_link_or_junction(path: str | os.PathLike[str]) -> bool:
     """Whether ``path`` itself is a symlink, a junction or another name surrogate.
 
     The entry is ``lstat``-ed, never followed.  A symlink (``S_ISLNK``) is a
