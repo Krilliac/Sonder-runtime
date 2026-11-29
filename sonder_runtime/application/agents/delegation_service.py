@@ -4,6 +4,8 @@ from __future__ import annotations
 import hashlib
 import json
 import logging
+import threading
+from collections import OrderedDict
 from collections.abc import Callable, Iterable, Mapping
 from dataclasses import asdict, dataclass, replace
 from pathlib import Path
@@ -91,6 +93,9 @@ class DelegatedResult:
     evidence: ResultEvidence
 
 
+_TELEMETRY_MEMORY = 4096
+
+
 class DelegationService:
     """Translate validated agent envelopes to and from ``SubagentProvider``."""
 
@@ -110,6 +115,31 @@ class DelegationService:
         self._worker_registry = worker_registry
         self._host_root_budget = host_root_budget
         self._register_host_root = register_host_root
+        # Bounded bookkeeping for telemetry only: the request id a delegation
+        # was accepted under, and which delegations already reported terminal.
+        self._telemetry_lock = threading.Lock()
+        self._correlations: OrderedDict[str, str | None] = OrderedDict()
+        self._terminal_reported: OrderedDict[str, None] = OrderedDict()
+
+    def _remember_correlation(self, delegation_id: str, correlation_id: str | None) -> None:
+        with self._telemetry_lock:
+            self._correlations[delegation_id] = correlation_id
+            while len(self._correlations) > _TELEMETRY_MEMORY:
+                self._correlations.popitem(last=False)
+
+    def _correlation_for(self, delegation_id: str) -> str | None:
+        with self._telemetry_lock:
+            return self._correlations.get(delegation_id)
+
+    def _first_terminal(self, delegation_id: str) -> bool:
+        """True once per delegation, so re-integrating one result emits one terminal event."""
+        with self._telemetry_lock:
+            if delegation_id in self._terminal_reported:
+                return False
+            self._terminal_reported[delegation_id] = None
+            while len(self._terminal_reported) > _TELEMETRY_MEMORY:
+                self._terminal_reported.popitem(last=False)
+            return True
 
     @staticmethod
     def root_id_for_context(context: OperationContext) -> str:
@@ -316,11 +346,16 @@ class DelegationService:
                     "child_id": handle.child_id,
                     "parent_id": request.lineage.parent_id,
                     "role": request.preset.role.value,
-                    "work_digest": hashlib.sha256(request.prompt.encode("utf-8", "replace")).hexdigest(),
+                    # Role is part of the identity: deliberate parallel workers with
+                    # different roles on one prompt are not duplicates.
+                    "work_digest": hashlib.sha256(
+                        f"{request.preset.role.value}:{request.prompt}".encode("utf-8", "replace")
+                    ).hexdigest(),
                 },
                 correlation_id=context.correlation_id,
                 operation_id=request.delegation_id,
             )
+            self._remember_correlation(request.delegation_id, context.correlation_id)
         return handle
 
     @staticmethod
@@ -749,7 +784,7 @@ class DelegationService:
             if persisted is None:
                 raise IntegrationError("worker registry verification compare-and-set failed")
         logger.info(f"delegation integrated: delegation_id={request.delegation_id!r}, status={evidence.status.value!r}, child_id={result.child_id!r}, usage_steps={evidence.usage_steps}")
-        if self._events:
+        if self._events and self._first_terminal(request.delegation_id):
             self._events.emit(
                 "agent.delegation.terminal",
                 summary="delegated child reached a terminal status",
@@ -762,6 +797,7 @@ class DelegationService:
                     "steps": result.usage.steps,
                 },
                 severity="INFO" if succeeded else "WARNING",
+                correlation_id=self._correlation_for(request.delegation_id),
                 operation_id=request.delegation_id,
             )
         logger.debug(f"DelegationService.integrate: evidence_status={evidence.status.value!r}, usage_steps={evidence.usage_steps}")

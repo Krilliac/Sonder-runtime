@@ -296,3 +296,86 @@ def test_tool_loop_exports_context_compaction_pair(telemetry):
     assert started["compaction_id"] == completed["compaction_id"]
     assert completed["chars_saved"] > 0 and completed["reason_code"] == "context_overflow"
     assert "tokens_before" not in completed
+
+
+# -- review fixes: exported tool names and single-owner retries -------------------
+
+def _dispatch(fail=None):
+    def send():
+        if fail is not None:
+            raise fail
+        return {"model": "m", "message": {"role": "assistant", "content": "done"}}
+    return attempts.dispatch_provider("ollama", "/api/chat", {"model": "m"}, send)
+
+
+def test_no_progress_never_exports_an_unadmitted_model_written_tool_name(telemetry):
+    runtime, sink = telemetry
+    hostile = "C:/Users/someone/secret-project/main.py"
+    bad = {"message": {"role": "assistant", "content": "", "tool_calls": [
+        {"function": {"name": hostile, "arguments": "{}"}}]}}
+    replies = [bad] * 4 + [{"message": {"role": "assistant", "content": "done"}}]
+    turn = runtime.begin_turn(turn_id="req-bad", surface="http.chat_completions",
+                              stream=False, requested_model="sonder")
+    with runtime.activate(turn):
+        _turn().run(lambda _m, _t: replies.pop(0), system="sys", prompt="hi")
+    guards = [e for e in sink.events if e.event_code == "guard.no_progress"]
+    assert len(guards) == 1 and dict(guards[0].fields)["tool"] == "unknown"
+    assert "secret-project" not in _dump(sink.events)
+
+
+def test_tool_loop_retry_through_dispatch_provider_is_one_retry_event(telemetry):
+    runtime, sink = telemetry
+    calls = {"n": 0}
+
+    def step(_messages, _tools):
+        calls["n"] += 1
+        return _dispatch(TimeoutError("slow") if calls["n"] == 1 else None)
+
+    turn = runtime.begin_turn(turn_id="req-one", surface="http.chat_completions",
+                              stream=False, requested_model="sonder")
+    with runtime.activate(turn):
+        _turn().run(step, system="sys", prompt="hi")
+    retries = [dict(e.fields) for e in sink.events if e.event_code == "retry.scheduled"]
+    assert len(retries) == 1 and retries[0]["scope"] == "model_call"
+
+
+def test_compaction_resend_through_dispatch_provider_is_not_a_retry(telemetry):
+    runtime, sink = telemetry
+    calls = {"n": 0}
+
+    def step(_messages, _tools):
+        calls["n"] += 1
+        if calls["n"] == 1:
+            return _call("a.py")
+        return _dispatch(RuntimeError("context length exceeded") if calls["n"] == 2 else None)
+
+    turn = runtime.begin_turn(turn_id="req-cmp", surface="http.chat_completions",
+                              stream=False, requested_model="sonder")
+    with runtime.activate(turn):
+        _turn(_Backend("x" * 6000)).run(step, system="sys", prompt="hi")
+    assert "retry.scheduled" not in sink.types()
+    assert "context.compaction.completed" in sink.types()
+
+
+def test_concurrent_sends_sharing_a_turn_are_not_retries(telemetry):
+    import contextvars
+    import threading
+
+    runtime, sink = telemetry
+    turn = runtime.begin_turn(turn_id="req-par", surface="http.chat_completions",
+                              stream=False, requested_model="sonder")
+
+    def failing():
+        with pytest.raises(TimeoutError):
+            _dispatch(TimeoutError("slow"))
+
+    def succeeding():
+        _dispatch()
+
+    with runtime.activate(turn):
+        for work in (failing, succeeding):
+            context = contextvars.copy_context()
+            worker = threading.Thread(target=context.run, args=(work,))
+            worker.start()
+            worker.join()
+    assert "retry.scheduled" not in sink.types()

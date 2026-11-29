@@ -22,7 +22,7 @@ from typing import Any
 from sonder_runtime.application.agents import delegation_runtime as _delegation
 from sonder_runtime.application.chat.honesty import guard_chat_turn_hallucinations
 from sonder_runtime.application.chat.tool_manifest import CallableTool, TurnToolManifest
-from sonder_runtime.application.observability.runtime_telemetry import salted_digest
+from sonder_runtime.application.observability.runtime_telemetry import RESEND_NOT_A_RETRY, salted_digest
 from sonder_runtime.application.session.provider_attempts import report_turn_event
 from sonder_runtime.domain.agents.delegation import (
     DELEGATION_TOOLS,
@@ -387,6 +387,10 @@ class ChatToolTurn:
             lines.append(f"  - [{f['severity'].upper()} {f['rule_id']}]: {f['message']} Fix: {f['remediation']}")
         return "\n".join(lines)
 
+    def _exportable_tool(self, name: str) -> str:
+        """The tool name for telemetry: only an admitted name, never model-written text."""
+        return name if name in self._admitted_tool_names() else "unknown"
+
     def _admitted_tool_names(self) -> tuple[str, ...]:
         base = [t.name for t in self.manifest.tools if t.name]
         if not self._dynamic_admitted:
@@ -721,7 +725,7 @@ class ChatToolTurn:
                     and any(tok in str(exec_result.output or "").lower() for tok in ("database is locked", "temporarily unavailable", "timed out"))
                 ):
                     GLOBAL_TELEMETRY.record("readonly_tool_retry", tool=name)
-                    report_turn_event("retry.scheduled", {"scope": "tool", "tool": name, "attempt": 2, "reason_code": "transient_tool_error"})
+                    report_turn_event("retry.scheduled", {"scope": "tool", "tool": self._exportable_tool(name), "attempt": 2, "reason_code": "transient_tool_error"})
                     if not self._sleep_interruptible(0.1, started=started):
                         if self._is_aborted():
                             cancelled_mid_exec = True
@@ -735,7 +739,7 @@ class ChatToolTurn:
                     break
                 if attempt == 0 and is_safe_retryable and not self._wall_exceeded(started):
                     GLOBAL_TELEMETRY.record("readonly_tool_retry", tool=name, detail=str(exc)[:120])
-                    report_turn_event("retry.scheduled", {"scope": "tool", "tool": name, "attempt": 2, "reason_code": "transient_tool_error"})
+                    report_turn_event("retry.scheduled", {"scope": "tool", "tool": self._exportable_tool(name), "attempt": 2, "reason_code": "transient_tool_error"})
                     if not self._sleep_interruptible(0.1, started=started):
                         if self._is_aborted():
                             cancelled_mid_exec = True
@@ -881,6 +885,7 @@ class ChatToolTurn:
                         {"compaction_id": compaction_id, "reason_code": "context_overflow", "chars_saved": max(saved, 0)},
                     )
                     if saved > 0:
+                        report_turn_event(RESEND_NOT_A_RETRY, {})
                         compacted = True
                         cur_messages = new_msgs
                         GLOBAL_TELEMETRY.record("context_compaction_retry", detail=f"saved={saved}")
@@ -888,6 +893,7 @@ class ChatToolTurn:
                 if err_class == "tools_unsupported" and cur_tools is not None:
                     cur_tools = None
                     tools_disabled = True
+                    report_turn_event(RESEND_NOT_A_RETRY, {})
                     GLOBAL_TELEMETRY.record("tools_unsupported_fallback")
                     continue
                 if err_class == "transient" and attempt < max_attempts - 1:
@@ -1171,7 +1177,7 @@ class ChatToolTurn:
                             stopped_early = True
                         if not aborted and call_signatures[sig_key] == _NO_PROGRESS_EXPORT_REPEATS:
                             report_turn_event("guard.no_progress", {
-                                "tool": tool_label,
+                                "tool": tool_label if tool_label in admitted_names else "unknown",
                                 "repeats": call_signatures[sig_key],
                                 "args_hash": salted_digest(sig_key),
                             })

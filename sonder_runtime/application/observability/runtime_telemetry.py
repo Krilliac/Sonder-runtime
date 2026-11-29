@@ -235,6 +235,7 @@ _TURN_EVENT_FIELDS: Mapping[str, Mapping[str, Callable[[object], object]]] = {
     },
 }
 TURN_EVENT_TYPES = frozenset(_TURN_EVENT_FIELDS)
+RESEND_NOT_A_RETRY = "resend.fallback"
 
 
 def _bounded_label_list(values: object, *, limit: int = _MAX_LIST_ITEMS) -> list[str]:
@@ -466,6 +467,7 @@ class _Attempt:
     error_code: str | None = None
     finished: bool = False
     timings: dict[str, object] = field(default_factory=dict)
+    thread_id: int = 0
 
 
 @dataclass
@@ -483,12 +485,17 @@ class TelemetryTurn:
     # even if another instance is the installed provider observer.
     owner: object | None = field(default=None, repr=False)
     announced_change: str | None = None
+    # Set when the tool loop already announced the coming provider send (a
+    # model-call retry, or a compaction / tools-disabled re-send): that one
+    # send must not also be exported as a provider-level retry.
+    resend_announced: bool = False
     execution_route: dict[str, object] | None = None
     _lock: threading.Lock = field(default_factory=threading.Lock, repr=False)
 
     def _begin_attempt(self, provider: str, requested_model: str | None) -> _Attempt:
         with self._lock:
-            attempt = _Attempt(len(self.attempts) + 1, provider, requested_model)
+            attempt = _Attempt(len(self.attempts) + 1, provider, requested_model,
+                               thread_id=threading.get_ident())
             self.attempts.append(attempt)
             return attempt
 
@@ -863,6 +870,29 @@ class RuntimeTelemetry:
         if turn is None or turn.finished:
             return None
         attempt = turn._begin_attempt(provider_id(provider_label), bounded_label(model))
+        with turn._lock:
+            announced = turn.resend_announced
+            turn.resend_announced = False
+            previous = turn.attempts[attempt.number - 2] if attempt.number >= 2 else None
+        # A retry is the same provider sent to again, on the same thread, after
+        # the previous send finished with an error.  A concurrent sibling send
+        # (parallel batch members share the turn) is not a retry, and a send
+        # the tool loop already announced is not announced twice.
+        if (
+            not announced
+            and previous is not None
+            and previous.finished
+            and previous.error_code
+            and previous.provider == attempt.provider
+            and previous.thread_id == attempt.thread_id
+        ):
+            target = turn.owner if isinstance(turn.owner, RuntimeTelemetry) else self
+            target._emit("retry.scheduled", {
+                "scope": "provider",
+                "attempt": attempt.number,
+                "provider": attempt.provider,
+                "reason_code": previous.error_code,
+            }, request_id=turn.turn_id, run_id=turn.turn_id, session_id=turn.session_id)
         return turn, attempt, str(operation or "")
 
     def provider_send_finished(
@@ -887,15 +917,6 @@ class RuntimeTelemetry:
         target = turn.owner if isinstance(turn.owner, RuntimeTelemetry) else self
         ids = {"request_id": turn.turn_id, "run_id": turn.turn_id,
                "session_id": turn.session_id}
-        if previous is not None and previous.error_code and previous.provider == attempt.provider:
-            # Same provider again after a failure is a retry (a provider switch
-            # is already announced as route.changed).
-            target._emit("retry.scheduled", {
-                "scope": "provider",
-                "attempt": attempt.number,
-                "provider": attempt.provider,
-                "reason_code": previous.error_code,
-            }, **ids)
         with turn._lock:
             announced = turn.announced_change == attempt.provider
             if announced:
@@ -926,10 +947,19 @@ class RuntimeTelemetry:
         each validated to a bounded identifier, count or keyed digest.  Outside
         a turn nothing is emitted and False is returned.
         """
-        spec = _TURN_EVENT_FIELDS.get(str(event_type))
         turn = _CURRENT_TURN.get()
+        if event_type == RESEND_NOT_A_RETRY and turn is not None and not turn.finished:
+            # Internal marker, never exported: the next provider send is a
+            # fallback re-send (compaction, tools disabled), not a retry.
+            with turn._lock:
+                turn.resend_announced = True
+            return True
+        spec = _TURN_EVENT_FIELDS.get(str(event_type))
         if spec is None or turn is None or turn.finished:
             return False
+        if event_type == "retry.scheduled" and fields is not None and fields.get("scope") == "model_call":
+            with turn._lock:
+                turn.resend_announced = True
         source = fields if isinstance(fields, Mapping) else {}
         clean: dict[str, object] = {}
         for key, validate in spec.items():
@@ -1289,6 +1319,7 @@ __all__ = [
     "RUNTIME_EVENT_VOCABULARY_MAJOR",
     "RuntimeTelemetry",
     "SURFACES",
+    "RESEND_NOT_A_RETRY",
     "TURN_EVENT_TYPES",
     "TelemetryTurn",
     "WORKLOAD_BY_SOURCE",

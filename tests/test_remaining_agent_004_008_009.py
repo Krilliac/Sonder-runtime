@@ -125,7 +125,7 @@ def test_delegation_service_publishes_spawn_digest_and_terminal_facts(tmp_path):
     assert code == "agent.delegation.accepted"
     detail = kwargs["detail"]
     assert detail["parent_id"] == "parent-1" and detail["role"] == "explorer"
-    assert detail["work_digest"] == hashlib.sha256(b"research the change").hexdigest()
+    assert detail["work_digest"] == hashlib.sha256(b"explorer:research the change").hexdigest()
     assert "research the change" not in repr(kwargs)
 
     result = SubagentResult(
@@ -134,7 +134,11 @@ def test_delegation_service_publishes_spawn_digest_and_terminal_facts(tmp_path):
         usage=SubagentUsage(steps=2),
     )
     service.integrate(request, result)
+    service.integrate(request, result)  # re-integrating must not report terminal twice
+    terminals = [row for row in events.rows if row[0] == "agent.delegation.terminal"]
+    assert len(terminals) == 1
     code, kwargs = events.rows[-1]
+    assert kwargs["correlation_id"] == "corr-3"
     assert code == "agent.delegation.terminal"
     assert kwargs["detail"] == {
         "delegation_id": "delegation-1", "child_id": "child-1", "parent_id": "parent-1",
