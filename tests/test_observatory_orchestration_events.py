@@ -8,7 +8,11 @@ path or secret rides along.
 """
 from __future__ import annotations
 
+import contextvars
+import inspect
 import json
+import threading
+from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timezone
 from types import SimpleNamespace
 
@@ -160,23 +164,35 @@ def test_internal_codes_stay_internal():
 
 # -- turn-scoped facts: retry, no-progress, compaction -------------------------
 
-def test_retry_scheduled_emitted_when_a_failed_attempt_is_followed_by_another(telemetry):
+def test_provider_retry_is_reported_once_by_the_retrying_frame(telemetry):
     runtime, sink = telemetry
     turn = runtime.begin_turn(turn_id="req-retry", surface="http.chat_completions",
                               stream=False, requested_model="sonder")
+
+    def slow():
+        raise TimeoutError("slow")
+
     with runtime.activate(turn):
-        with pytest.raises(TimeoutError):
-            attempts.dispatch_provider("ollama", "/api/chat", {"model": "m"},
-                                       lambda: (_ for _ in ()).throw(TimeoutError("slow")))
-        attempts.dispatch_provider("ollama", "/api/chat", {"model": "m"},
-                                   lambda: {"model": "m", "message": {"content": "x"}})
+        last = None
+        for attempt in range(1, 4):
+            if last is not None:
+                attempts.report_provider_retry("ollama", attempt=attempt, error=last)
+            send = slow if attempt < 3 else (lambda: {"model": "m", "message": {"content": "x"}})
+            try:
+                attempts.dispatch_provider("ollama", "/api/chat", {"model": "m"}, send)
+                break
+            except TimeoutError as error:
+                last = error
+    order = [(e.event_code, dict(e.fields)["attempt"]) for e in sink.events
+             if e.event_code in ("route.selected", "retry.scheduled")]
+    assert order == [("route.selected", 1), ("retry.scheduled", 2), ("route.selected", 2),
+                     ("retry.scheduled", 3), ("route.selected", 3)]
     retries = [e for e in sink.events if e.event_code == "retry.scheduled"]
-    assert len(retries) == 1
     assert retries[0].correlation_id == "req-retry"
     fields = dict(retries[0].fields)
-    assert fields["attempt"] == 2 and fields["provider"] == "ollama"
-    assert fields["reason_code"] == "DEADLINE_EXCEEDED"
-    assert fields["scope"] == "provider"
+    assert fields == {"scope": "provider", "attempt": 2, "provider": "ollama",
+                      "reason_code": "DEADLINE_EXCEEDED"}
+    assert list(fields) == ["scope", "attempt", "provider", "reason_code"]
 
 
 def test_report_turn_event_whitelists_events_and_fields(telemetry):
@@ -379,3 +395,247 @@ def test_concurrent_sends_sharing_a_turn_are_not_retries(telemetry):
             worker.start()
             worker.join()
     assert "retry.scheduled" not in sink.types()
+
+
+# -- retries are reported only by the frame that re-sends -------------------------
+
+def _retries(sink):
+    return [dict(e.fields) for e in sink.events if e.event_code == "retry.scheduled"]
+
+
+def _swallow(fail):
+    try:
+        _dispatch(fail)
+    except TimeoutError:
+        pass
+
+
+def _begin(runtime, turn_id):
+    return runtime.begin_turn(turn_id=turn_id, surface="http.chat_completions",
+                              stream=False, requested_model="sonder")
+
+
+def test_children_run_one_after_another_on_one_thread_are_not_retries(telemetry):
+    runtime, sink = telemetry
+    idents = []
+
+    def work(fail):
+        idents.append(threading.get_ident())
+        _swallow(fail)
+
+    with runtime.activate(_begin(runtime, "req-seq")):
+        for fail in (TimeoutError("x"), None):
+            contextvars.copy_context().run(work, fail)
+    # Same thread id, two different logical requests: the condition the
+    # send-history inference mistook for a retry really held here.
+    assert len(idents) == 2 and len(set(idents)) == 1
+    assert sink.types().count("route.selected") == 2
+    assert _retries(sink) == []
+
+
+def test_single_worker_pool_siblings_are_not_retries(telemetry):
+    runtime, sink = telemetry
+    idents = []
+
+    def work(fail):
+        idents.append(threading.get_ident())
+        _swallow(fail)
+
+    with runtime.activate(_begin(runtime, "req-pool")):
+        with ThreadPoolExecutor(max_workers=1) as pool:
+            for fail in (TimeoutError("x"), None):
+                pool.submit(contextvars.copy_context().run, work, fail).result()
+    assert len(idents) == 2 and idents[0] == idents[1]
+    assert sink.types().count("route.selected") == 2
+    assert _retries(sink) == []
+
+
+def test_failed_then_ok_sends_without_a_retry_site_are_not_a_retry(telemetry):
+    runtime, sink = telemetry
+    with runtime.activate(_begin(runtime, "req-raw")):
+        _swallow(TimeoutError("x"))
+        _dispatch()
+    assert sink.types().count("route.selected") == 2
+    assert _retries(sink) == []
+
+
+def test_interleaved_siblings_do_not_hide_a_real_retry(telemetry):
+    runtime, sink = telemetry
+    a_failed, b_sent = threading.Event(), threading.Event()
+    waited = []
+
+    def child_a():
+        _swallow(TimeoutError("x"))
+        a_failed.set()
+        waited.append(b_sent.wait(10))
+        attempts.report_provider_retry("ollama", attempt=2, reason_code="DEADLINE_EXCEEDED")
+        _dispatch()
+
+    def child_b():
+        waited.append(a_failed.wait(10))
+        _dispatch()
+        b_sent.set()
+
+    with runtime.activate(_begin(runtime, "req-inter")):
+        workers = [threading.Thread(target=contextvars.copy_context().run, args=(work,))
+                   for work in (child_a, child_b)]
+        for worker in workers:
+            worker.start()
+        for worker in workers:
+            worker.join(30)
+    assert waited == [True, True]
+    assert sink.types().count("route.selected") == 3
+    assert _retries(sink) == [{"scope": "provider", "attempt": 2, "provider": "ollama",
+                               "reason_code": "DEADLINE_EXCEEDED"}]
+
+
+def test_cancelled_model_call_retry_emits_nothing_and_leaks_nothing(telemetry):
+    runtime, sink = telemetry
+    calls = {"n": 0}
+
+    def step(_messages, _tools):
+        calls["n"] += 1
+        return _dispatch(TimeoutError("slow"))
+
+    loop = _turn()
+    loop._sleep_interruptible = lambda seconds, *, started=None: False
+    with runtime.activate(_begin(runtime, "req-cancel")):
+        with pytest.raises(TimeoutError):
+            loop.run(step, system="sys", prompt="hi")
+        # A later unrelated send in the same turn inherits nothing.
+        _dispatch()
+    assert calls["n"] == 1
+    assert _retries(sink) == []
+
+
+class _ScriptedBackend(_Backend):
+    def __init__(self, results):
+        super().__init__()
+        self.results = list(results)
+        self.executions = 0
+
+    def execute(self, name, args):
+        self.executions += 1
+        ok, output = self.results.pop(0)
+        return ToolExecutionResult(ok=ok, output=output, backend="workspace",
+                                   duration_ms=1, exit_code=0, stdout_preview="",
+                                   stderr_preview="", reason="")
+
+
+@pytest.mark.parametrize("cancel_backoff", [False, True])
+def test_tool_retry_reported_only_when_re_executed(telemetry, cancel_backoff):
+    runtime, sink = telemetry
+    backend = _ScriptedBackend([(False, "database is locked"), (True, "ok")])
+    replies = [_call("a.py"), {"message": {"role": "assistant", "content": "done"}}]
+    loop = _turn(backend)
+    if cancel_backoff:
+        loop._sleep_interruptible = lambda seconds, *, started=None: False
+    with runtime.activate(_begin(runtime, "req-tool")):
+        loop.run(lambda _m, _t: replies.pop(0), system="sys", prompt="hi")
+    if cancel_backoff:
+        assert backend.executions == 1
+        assert _retries(sink) == []
+    else:
+        assert backend.executions == 2
+        assert _retries(sink) == [{"scope": "tool", "attempt": 2,
+                                   "reason_code": "transient_tool_error", "tool": "file_read"}]
+
+
+def test_pool_failover_resend_is_one_provider_retry(telemetry):
+    runtime, sink = telemetry
+    sends = {"n": 0}
+
+    def send():
+        sends["n"] += 1
+        if sends["n"] == 1:
+            raise TimeoutError("worker timed out")
+        return {"model": "m", "message": {"role": "assistant", "content": "done"}}
+
+    def resend(failed):
+        return attempts.dispatch_resendable(attempts.dispatch_provider, failed, "sonder-inference",
+                                            "/v1/chat/completions", {"model": "m"}, send)
+
+    with runtime.activate(_begin(runtime, "req-failover")):
+        failed = []
+        with pytest.raises(TimeoutError):
+            resend(failed)
+        assert failed == ["DEADLINE_EXCEEDED"]
+        resend(failed)
+    assert _retries(sink) == [{"scope": "provider", "attempt": 2, "provider": "sonder_inference",
+                               "reason_code": "DEADLINE_EXCEEDED"}]
+
+    # A fresh per-request list: the first send of another request is no retry.
+    before = len(sink.events)
+    with runtime.activate(_begin(runtime, "req-fresh")):
+        resend([])
+    fresh = sink.events[before:]
+    assert "route.selected" in [e.event_code for e in fresh]
+    assert "retry.scheduled" not in [e.event_code for e in fresh]
+
+
+def test_retry_reason_code_maps_classified_http_status():
+    from sonder_runtime.adapters.model_transport import ModelCallError
+
+    assert attempts._retry_reason_code(ModelCallError("http", "x", status=429)) == "CAPACITY_EXCEEDED"
+    assert attempts._retry_reason_code(ModelCallError("http", "x", status=503)) == "DEPENDENCY_UNAVAILABLE"
+    assert attempts._retry_reason_code(ModelCallError("http", "x", status=504)) == "DEADLINE_EXCEEDED"
+    assert attempts._retry_reason_code(ModelCallError("http", "x", status=400)) == "INVALID_INPUT"
+    assert attempts._retry_reason_code(ModelCallError("timeout", "x")) == "DEADLINE_EXCEEDED"
+    assert attempts._retry_reason_code(TimeoutError()) == "DEADLINE_EXCEEDED"
+
+
+def test_retry_detection_keeps_no_send_history():
+    assert "get_ident" not in inspect.getsource(rt)
+    assert not hasattr(rt.TelemetryTurn, "resend_announced")
+    assert not hasattr(rt, "RESEND_NOT_A_RETRY")
+
+
+# -- server: the _post_model local retry loop --------------------------------------
+
+def _post_model_once_failing(monkeypatch, *, cancel_after_failure=False):
+    import urllib.error
+
+    import server
+    from sonder_runtime.adapters import model_request_admission
+
+    monkeypatch.setattr(server, "_HOST_MODEL_REQUEST_ADMISSION",
+                        model_request_admission.HostModelRequestAdmission.from_environ({}))
+    monkeypatch.setattr(server, "_require_ollama_endpoint", lambda **_: None)
+    monkeypatch.setenv("SONDER_LOCAL_RETRIES", "1")
+    monkeypatch.setenv("SONDER_LOCAL_RETRY_DELAY_MS", "0")
+    calls = []
+
+    def provider(_path, _payload, **_kwargs):
+        calls.append(1)
+        if len(calls) == 1:
+            raise urllib.error.URLError(TimeoutError("slow"))
+        return {"message": {"content": "ok"}, "done": True}
+
+    monkeypatch.setattr(server, "_post", provider)
+    cancel_check = (lambda: bool(calls)) if cancel_after_failure else None
+    return server, calls, cancel_check
+
+
+def test_server_local_model_retry_is_one_provider_retry(telemetry, monkeypatch):
+    runtime, sink = telemetry
+    server, calls, cancel_check = _post_model_once_failing(monkeypatch)
+    with runtime.activate(_begin(runtime, "req-server")):
+        _result, attempt = server._post_model("/api/chat", {}, model="sonder:latest", timeout=5,
+                                              cancel_check=cancel_check)
+    assert attempt == 2 and len(calls) == 2
+    assert _retries(sink) == [{"scope": "provider", "attempt": 2, "provider": "sonder_inference",
+                               "reason_code": "DEADLINE_EXCEEDED"}]
+
+
+def test_server_local_model_retry_cancelled_before_resend_emits_nothing(telemetry, monkeypatch):
+    from sonder_runtime.adapters.model_transport import ModelCallError
+
+    runtime, sink = telemetry
+    server, calls, cancel_check = _post_model_once_failing(monkeypatch, cancel_after_failure=True)
+    with runtime.activate(_begin(runtime, "req-server-cancel")):
+        with pytest.raises(ModelCallError) as caught:
+            server._post_model("/api/chat", {}, model="sonder:latest", timeout=5,
+                               cancel_check=cancel_check)
+    assert caught.value.kind == "cancelled"
+    assert len(calls) == 1
+    assert _retries(sink) == []

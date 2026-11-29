@@ -22,7 +22,7 @@ from typing import Any
 from sonder_runtime.application.agents import delegation_runtime as _delegation
 from sonder_runtime.application.chat.honesty import guard_chat_turn_hallucinations
 from sonder_runtime.application.chat.tool_manifest import CallableTool, TurnToolManifest
-from sonder_runtime.application.observability.runtime_telemetry import RESEND_NOT_A_RETRY, salted_digest
+from sonder_runtime.application.observability.runtime_telemetry import salted_digest
 from sonder_runtime.application.session.provider_attempts import report_turn_event
 from sonder_runtime.domain.agents.delegation import (
     DELEGATION_TOOLS,
@@ -712,6 +712,10 @@ class ChatToolTurn:
                 break
             if attempt > 0 and self._wall_exceeded(started):
                 break
+            if attempt > 0:
+                # Reported where the second execution starts: a retry cancelled
+                # during its back-off is never sent, so it is never exported.
+                report_turn_event("retry.scheduled", {"scope": "tool", "tool": self._exportable_tool(name), "attempt": 2, "reason_code": "transient_tool_error"})
             try:
                 with preapproved_ctx:
                     exec_result = self.backend.execute(name, args)
@@ -725,7 +729,6 @@ class ChatToolTurn:
                     and any(tok in str(exec_result.output or "").lower() for tok in ("database is locked", "temporarily unavailable", "timed out"))
                 ):
                     GLOBAL_TELEMETRY.record("readonly_tool_retry", tool=name)
-                    report_turn_event("retry.scheduled", {"scope": "tool", "tool": self._exportable_tool(name), "attempt": 2, "reason_code": "transient_tool_error"})
                     if not self._sleep_interruptible(0.1, started=started):
                         if self._is_aborted():
                             cancelled_mid_exec = True
@@ -739,7 +742,6 @@ class ChatToolTurn:
                     break
                 if attempt == 0 and is_safe_retryable and not self._wall_exceeded(started):
                     GLOBAL_TELEMETRY.record("readonly_tool_retry", tool=name, detail=str(exc)[:120])
-                    report_turn_event("retry.scheduled", {"scope": "tool", "tool": self._exportable_tool(name), "attempt": 2, "reason_code": "transient_tool_error"})
                     if not self._sleep_interruptible(0.1, started=started):
                         if self._is_aborted():
                             cancelled_mid_exec = True
@@ -857,12 +859,19 @@ class ChatToolTurn:
         compacted = False
         max_attempts = 3
         last_exc: Exception | None = None
+        # The upcoming attempt of a due transient retry, reported where the
+        # re-send starts; compaction and tools-disabled re-sends change the
+        # payload, are not retries, and leave it None.
+        retry_attempt: int | None = None
 
         for attempt in range(max_attempts):
             if self._is_aborted():
                 return None, cur_messages, tools_disabled, None
             if self._wall_exceeded(started):
                 return None, cur_messages, tools_disabled, last_exc
+            if retry_attempt is not None:
+                report_turn_event("retry.scheduled", {"scope": "model_call", "attempt": retry_attempt, "reason_code": "transient"})
+                retry_attempt = None
             try:
                 step = generate_step(cur_messages, cur_tools)
                 if attempt > 0:
@@ -885,7 +894,6 @@ class ChatToolTurn:
                         {"compaction_id": compaction_id, "reason_code": "context_overflow", "chars_saved": max(saved, 0)},
                     )
                     if saved > 0:
-                        report_turn_event(RESEND_NOT_A_RETRY, {})
                         compacted = True
                         cur_messages = new_msgs
                         GLOBAL_TELEMETRY.record("context_compaction_retry", detail=f"saved={saved}")
@@ -893,12 +901,11 @@ class ChatToolTurn:
                 if err_class == "tools_unsupported" and cur_tools is not None:
                     cur_tools = None
                     tools_disabled = True
-                    report_turn_event(RESEND_NOT_A_RETRY, {})
                     GLOBAL_TELEMETRY.record("tools_unsupported_fallback")
                     continue
                 if err_class == "transient" and attempt < max_attempts - 1:
                     GLOBAL_TELEMETRY.record("transient_model_retry", detail=f"attempt={attempt + 1}")
-                    report_turn_event("retry.scheduled", {"scope": "model_call", "attempt": attempt + 2, "reason_code": "transient"})
+                    retry_attempt = attempt + 2
                     if not self._sleep_interruptible(min(0.35, 0.15 * (attempt + 1)), started=started):
                         if self._is_aborted():
                             return None, cur_messages, tools_disabled, None

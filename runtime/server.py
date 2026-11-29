@@ -199,7 +199,7 @@ import fanout_prompt_vault
 from sonder_runtime.adapters.model_transport import ModelCallError
 from sonder_runtime.adapters.model_request_admission import host_model_request_admission
 from sonder_runtime.application.session.provider_attempts import (
-    complete_scoped_provider_request, deferred_provider_request_scope, dispatch_provider,
+    complete_scoped_provider_request, deferred_provider_request_scope, dispatch_provider, report_provider_retry, dispatch_resendable,
 )
 from sonder_runtime.application.session.model_steps import (
     run_model_step, wrap_model_generator,
@@ -955,9 +955,6 @@ def _remember_unsupported_think_option(model) -> None:
         return
     with _THINKING_CAPABILITY_LOCK:
         _THINK_OPTION_UNSUPPORTED_CACHE.add(name)
-
-
-
 
 
 def _cloud_extra_usage_fallback(model, error):
@@ -4689,6 +4686,7 @@ def _post_model(
     # retry, so that recovery cannot eat the ordinary transient retry budget.
     compaction_spent = False
     think_option_fallback_spent = False
+    retry_notice = None  # a due transient retry; reported where it is sent
     attempt_index = 0
     while attempt_index < max_attempts:
         attempt = attempt_index + 1
@@ -4721,6 +4719,9 @@ def _post_model(
                 retry_after_seconds=admission.retry_after,
             )
         attempt_index = attempt
+        if retry_notice is not None:
+            report_provider_retry("sonder-inference", attempt=attempt, **retry_notice)
+            retry_notice = None
         failure = None
         embedded_detail = ""
         # Passed only when set: callers/tests that replace `_post` with a
@@ -4879,6 +4880,7 @@ def _post_model(
             ),
             delay_ms=int(delay * 1000),
         )
+        retry_notice = {"error": failure, "delay_ms": int(delay * 1000)}
         if delay:
             time.sleep(delay)
 
@@ -5313,14 +5315,11 @@ def _chat_request(
     return out, content
 
 
-
-
 def _format_model_call_error(error: ModelCallError) -> str:
     return _format_runtime_model_call_error_policy(
         error,
         **_ollama_error_endpoint(),
     )
-
 
 
 def _post(
@@ -5351,6 +5350,7 @@ def _post(
         )
     )
 
+    failed_sends = []  # reason codes of this request's failed sends: a later send is a pool failover
     def send(origin):
         effective_payload, stripped = _pool_wiring.strip_default_num_thread_for_remote(
             payload, origin=origin, is_loopback_fn=ollama_endpoint.is_loopback, env_int_fn=_env_int_option,
@@ -5394,7 +5394,7 @@ def _post(
                     return parsed
 
             if path in {"/v1/chat/completions", "/v1/completions"}:  # metadata probes are not inference
-                return dispatch_provider("sonder-inference", path, wire_obj, transport)
+                return dispatch_resendable(dispatch_provider, failed_sends, "sonder-inference", path, wire_obj, transport)
             return transport()
 
     if local_only and not ollama_endpoint.is_loopback(BASE):
