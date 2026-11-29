@@ -103,7 +103,7 @@ def evaluate(
 
 
 def enabled(feature: str, *, environ: Mapping[str, str] | None = None) -> bool:
-    """Return whether ``feature`` is allowed; absent means allowed."""
+    """Return whether ``feature`` is allowed (absent variable: see :func:`evaluate`)."""
     return evaluate(feature, environ=environ)[0]
 
 
@@ -137,14 +137,27 @@ def _file_value(feature: str) -> tuple[bool, str | None]:
             _warn_once(path, problem)
             return False, problem
         return True, None
-    except (OSError, tomllib.TOMLDecodeError) as exc:
+    except (OSError, UnicodeDecodeError, tomllib.TOMLDecodeError) as exc:
+        # UnicodeDecodeError: tomllib decodes before parsing, so a UTF-16 file
+        # (Windows PowerShell 5.1 `>` / Out-File) lands here, not in TOMLDecodeError.
         problem = "cannot read [features] from %s: %s: %s" % (path, type(exc).__name__, exc)
         _warn_once(path, problem)
         return False, problem
-    table: dict[str, object] = section if isinstance(section, dict) else {}
-    value = table.get(feature, True)
-    allowed = value if isinstance(value, bool) else str(value).strip().lower() not in _OFF_VALUES
-    return allowed, None
+    if section is None:
+        return True, None
+    # The server's typed loader rejects a non-table [features] and non-bool
+    # switches, so the fallback refuses them too rather than guessing.
+    if not isinstance(section, dict):
+        problem = f"[features] in {path} is not a table"
+        _warn_once(path, problem)
+        return False, problem
+    value = section.get(feature, True)
+    if not isinstance(value, bool):
+        shown = value if isinstance(value, (int, float)) else type(value).__name__
+        problem = f"[features].{feature} in {path} must be true or false, got {shown!r}"
+        _warn_once(path, problem)
+        return False, problem
+    return value, None
 
 
 def effective_npu_note() -> str:

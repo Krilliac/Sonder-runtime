@@ -173,6 +173,42 @@ def test_env_beats_toml_and_corrupt_file(toml_features, monkeypatch):
     assert not feature_gates.enabled("training")
 
 
+def test_non_utf8_file_refuses_instead_of_raising(toml_features):
+    path = toml_features(ALL_FALSE)
+    # Windows PowerShell 5.1 `>` / Out-File writes UTF-16LE with a BOM.
+    path.write_bytes(ALL_FALSE.replace("false", "true").encode("utf-16"))
+    message = feature_gates.refusal("training", "training start")
+    assert message is not None
+    assert f"cannot read [features] from {path}: UnicodeDecodeError" in message
+    with pytest.raises(feature_gates.FeatureDisabled) as caught:
+        feature_gates.require("training", "training start")
+    assert "UnicodeDecodeError" in str(caught.value)
+    with pytest.raises(feature_refusal.SourceModificationDisabled) as caught:
+        feature_refusal.require_source_modification("self-modification deploy")
+    assert str(path) in str(caught.value) and "is false" not in str(caught.value)
+
+
+@pytest.mark.parametrize(
+    "body, fragment",
+    [
+        ("features = 1\n", "is not a table"),
+        ("[features]\ntraining = 1\n", "must be true or false, got 1"),
+        ("[features]\ntraining = \"maybe\"\n", "must be true or false, got 'str'"),
+        ("[features]\ntraining = \"true\"\n", "must be true or false, got 'str'"),
+    ],
+)
+def test_malformed_switch_refuses_like_the_server_loader(toml_features, body, fragment):
+    path = toml_features(body)
+    message = feature_gates.refusal("training", "training start")
+    assert message is not None and fragment in message and str(path) in message
+    assert "is false" not in message
+
+
+def test_file_without_features_table_allows(toml_features):
+    toml_features("[inference]\nengine = \"si\"\n")
+    assert feature_gates.enabled("training") and feature_gates.enabled("npu")
+
+
 def test_adaptive_training_start_refused_by_toml(toml_features):
     toml_features(ALL_FALSE)
     plan = adaptive_training.build_plan(_profile())
