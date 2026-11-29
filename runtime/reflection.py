@@ -5,6 +5,10 @@ import contribute
 import sonder_runtime.adapters.embeddings as embeddings
 import sonder_runtime.adapters.memory_store as memory_store
 from sonder_runtime.adapters import prompt_store as _prompts
+from sonder_runtime.application.memory.write_gate import (
+    MemoryWriteRefused,
+    admit_memory_write,
+)
 
 DUP_THRESHOLD = 0.92
 # Former constant name -> editable prompt (prompts/<name>.md).
@@ -388,6 +392,21 @@ def prepare_lesson_candidate(
     return _prepare_candidate_text(text, embed_fn, id_fn)
 
 
+def _admit_lesson(text, interaction_id):
+    """Ask the memory policy to admit a lesson distilled from one interaction.
+
+    A lesson is episodic memory: its provenance is the source interaction and
+    its evidence is the outcome that triggered distillation.  No estimate of
+    confidence exists on this path, so the class floor is declared.
+    """
+    return admit_memory_write(
+        "episodic",
+        content=text,
+        provenance=(str(interaction_id or ""),),
+        evidence_count=1,
+    )
+
+
 def store_prepared_lesson(conn, interaction_id, candidate):
     """Deduplicate and store a prepared candidate inside an active transaction.
 
@@ -455,6 +474,13 @@ def store_prepared_lesson(conn, interaction_id, candidate):
             "result": "rejected_value",
         }
 
+    try:
+        _admit_lesson(text, interaction_id)
+    except MemoryWriteRefused:
+        return {
+            "terminal_state": memory_store.DISTILLATION_NO_LESSON,
+            "result": "memory_policy_refused",
+        }
     memory_store.insert_lesson_in_transaction(
         conn,
         lesson_id,
@@ -503,6 +529,7 @@ def maybe_add_lesson(conn, interaction_id, task, response, signal, offload_fn,
     ):
         return None
     lesson_id = candidate["lesson_id"]
+    _admit_lesson(text, interaction_id)
     memory_store.add_lesson(
         conn, lesson_id, text, candidate["embedding_blob"], interaction_id,
         embedding_model=candidate["embedding_model"],
