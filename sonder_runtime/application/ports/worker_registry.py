@@ -2,7 +2,7 @@
 from __future__ import annotations
 
 import os
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from enum import Enum
 from pathlib import Path
 from types import MappingProxyType
@@ -329,8 +329,8 @@ class WorkerLaunch:
 class WorkerRecord:
     launch: WorkerLaunch
     status: WorkerStatus
-    progress: Mapping[str, Any] = MappingProxyType({})
-    terminal_verification: Mapping[str, Any] = MappingProxyType({})
+    progress: Mapping[str, Any] = field(default_factory=lambda: MappingProxyType({}))
+    terminal_verification: Mapping[str, Any] = field(default_factory=lambda: MappingProxyType({}))
     error: str = ""
     revision: int = 0
     attempt_count: int = 0

@@ -45,6 +45,7 @@ _APP_CONTROL_CONFIG = None
 from sonder_runtime.interfaces.http.app_control import handle_app_control, is_app_control_route
 from sonder_runtime.interfaces.http.work_runs import WorkRunner
 from sonder_runtime.bootstrap.http_work_narration import WORK_RUN_OUTCOMES, classify_work_output, deferred_post as _deferred_post, enrich_work_record as _enrich_work_record, run_scoped as _run_work_scoped, work_ack as _work_ack, start_work as _start_narrated_work, admission_result as _work_admission_result
+from sonder_runtime.bootstrap.job_startup_recovery import recover_jobs_at_startup
 from sonder_runtime.bootstrap.work_narration import enrich_status as _narrated_status, cancel_linked_work as _cancel_linked_work
 from sonder_runtime.bootstrap.http_command_narration import dispatch as _dispatch_narrated_command
 
@@ -3285,7 +3286,6 @@ class Handler(BaseHTTPRequestHandler):
 
         def facade():
             from sonder_runtime.bootstrap.app import default_app
-
             return _debug_tools_http_facade(default_app())
 
         return debug_tools.serve_request(
@@ -3596,7 +3596,7 @@ def main(
     port = None
     startup_completed = False
     cloud_refresh_stop = threading.Event()  # managed children join owned threads at stop
-    cleanup_errors = []
+    cleanup_errors, job_recovery_guard = [], contextlib.ExitStack()  # guard holds the instance lock
 
     def cleanup(name, callback):
         try:
@@ -3631,13 +3631,11 @@ def main(
 
         if _SESSION_FACADE is None:
             from sonder_runtime.bootstrap.app import default_app
-
             application = default_app(config=config)
             configure_session_facade(application.session_http_facade())
             session_facade = _SESSION_FACADE
         if _CONTROL_PLANE_SERVICE is None:
             from sonder_runtime.bootstrap.app import default_app
-
             if application is None:
                 application = default_app(config=config)
             configure_control_plane_service(application.control_plane_snapshot_service)
@@ -3708,6 +3706,7 @@ def main(
                 target=httpd.shutdown, daemon=True, name="sonder-httpd-shutdown"
             ).start()
         )
+        recover_jobs_at_startup(application, guard=job_recovery_guard, logger=_serve_logger)
         try:
             _WORK_RUNNER.reconcile()
         except Exception:
@@ -3802,6 +3801,7 @@ def main(
             )
         if memory_service is not None and memory_service is not graph_memory:
             cleanup("memory-replication", memory_service.close)
+        cleanup("job-recovery-guard", job_recovery_guard.close)  # last: the lock outlives drain and close
         _serve_logger.info("HTTP server stopped")
     if cleanup_errors:
         raise RuntimeError("HTTP server cleanup is incomplete: " + ", ".join(cleanup_errors))

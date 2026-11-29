@@ -33,7 +33,7 @@ def _main() -> None:
         compatibility=McpCompatibility(
             server_version="2.0",
             supported_versions=SUPPORTED_MCP_PROTOCOL_VERSIONS,
-            capabilities=("tools",),
+            capabilities=("tools", "notifications") if notifications else ("tools",),
         ),
         tool_catalog=tuple(catalog), tool_handler=handle, notifications=router,
         connection_id="external-fixture",

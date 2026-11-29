@@ -33,11 +33,13 @@ from ..application.ports.tool_registry import (
 from ..application.protocol.mcp_compatibility import (
     SUPPORTED_MCP_PROTOCOL_VERSIONS,
     McpCompatibility,
+    SubscriptionNotificationRouter,
 )
 from ..application.protocol.mcp_tasks import McpTaskHandler
 from ..domain.tools.descriptors import ExecutionClass, ToolEffect
 from ..interfaces.mcp.transport import McpTransportError, StdioMcpTransport
 from ..platform.version import runtime_version
+from .mcp_lane_notifications import LaneNotificationPolicy
 
 _PATH = {"type": "string", "minLength": 1}
 _ROOT = {"type": "string"}
@@ -1761,6 +1763,22 @@ def run_native_mcp(application, *, input_stream: TextIO | None = None,
 
     logger.info(f"native MCP server serving, tool_count={len(registry.list_all())}, capabilities={capabilities!r}")
     logger.debug("starting stdio MCP transport")
+    notification_router = SubscriptionNotificationRouter()
+
+    def _verify_lane_parent(parent: str, token: str) -> None:
+        from ..interfaces.agent_lane_entrypoint import lane_service
+        lane_service(application).verify_model_parent(parent, token, local_owner_context(
+            correlation_id=uuid.uuid4().hex, source="mcp", workspace_roots=roots,
+            timeout_seconds=60.0,
+        ))
+
+    def _lane_store():
+        from ..interfaces.agent_lane_entrypoint import lane_service
+        return lane_service(application).store
+
+    lane_notifications = LaneNotificationPolicy(
+        notification_router, verify_parent=_verify_lane_parent, store_provider=_lane_store,
+    )
     transport = StdioMcpTransport(
         input_stream or sys.stdin,
         output_stream or sys.stdout,
@@ -1772,11 +1790,14 @@ def run_native_mcp(application, *, input_stream: TextIO | None = None,
         tool_catalog=discovery_tools if discovery is not None else registry,
         tool_handler=_restoring_failed_approvals(execute),
         task_handler=task_handler,
+        notifications=notification_router,
+        subscription_policy=lane_notifications,
         server_info_version=runtime_version(),
     )
     try:
         return transport.serve()
     finally:
+        lane_notifications.close()
         if close_compute_on_exit:
             try:
                 close_delegation = getattr(application, "close_delegation", None)
