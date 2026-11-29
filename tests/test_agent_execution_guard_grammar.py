@@ -835,6 +835,59 @@ def test_workspace_run_refuses_wave2_path_escapes(project, program, args):
     assert OUTSIDE in _guard(project, program, args)
 
 
+# On Windows any argv value that starts with a drive letter and a colon but no
+# separator is drive-relative: it resolves against that drive's per-process
+# current directory, not ``cwd``.  A bare drive, an NTFS stream suffix (a second
+# colon) and an ``=`` in the rest are all still drive-relative.
+@pytest.mark.skipif(os.name != "nt", reason="Windows drive-relative path")
+@pytest.mark.parametrize("value", [
+    "C:",
+    "D:",
+    "C:secret::$DATA",
+    "D:secret::$DATA",
+    "D:x:stream",
+    "C:a=b",
+])
+def test_workspace_run_refuses_every_windows_drive_relative_argv(project, value):
+    assert OUTSIDE in _guard(project, "type", [value])
+
+
+# A switch's glued body is still read drive-relative, and so is every value after
+# its `=`, except the `/p:Name=Value` property shape itself.
+@pytest.mark.skipif(os.name != "nt", reason="Windows drive-relative path")
+@pytest.mark.parametrize("value", [
+    "-C:secret.txt",
+    "/p:x=C:secret",
+    "-p:x=D:secret::$DATA",
+])
+def test_workspace_run_refuses_drive_relative_switch_values(project, value):
+    assert OUTSIDE in _guard(project, "msbuild", [value])
+
+
+# Controls: a stream on a multi-letter name, a plain relative path and an
+# msbuild property switch stay admitted.
+@pytest.mark.skipif(os.name != "nt", reason="Windows drive-relative path")
+@pytest.mark.parametrize("value", [
+    "file:stream",
+    "a.txt:stream",
+    "src/a.txt",
+    "/p:Configuration=Release",
+    "-p:Configuration=Release",
+])
+def test_workspace_run_admits_windows_stream_and_relative_argv(project, value):
+    assert _guard(project, "type", [value]) == ""
+
+
+# An absolute path (a drive, a colon and a separator) inside the root is not
+# drive-relative and stays admitted, with either separator.
+@pytest.mark.skipif(os.name != "nt", reason="Windows drive-absolute path")
+def test_workspace_run_admits_windows_absolute_argv_inside_root(project):
+    inside = str((project / "src" / "run.py").resolve())
+    assert _guard(project, "type", [inside]) == ""
+    assert _guard(project, "type", [inside.replace("\\", "/")]) == ""
+    assert OUTSIDE in _guard(project, "type", [str(project.parent.resolve() / "other.txt")])
+
+
 def test_ensemble_codegen_build_loop_is_guarded(project):
     err = server._agent_project_execution_argument_error(
         "ensemble_codegen_build_loop",

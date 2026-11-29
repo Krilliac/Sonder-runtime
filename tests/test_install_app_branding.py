@@ -15,6 +15,7 @@ import pytest
 from scripts import configure_flutter_networking as networking
 from scripts import install_app_branding as branding
 from scripts import release_artifacts
+from tests.support.toolchains import runnable_tool
 
 ROOT = Path(__file__).resolve().parents[1]
 BRAND = branding.BRAND_DIR
@@ -30,14 +31,11 @@ def _png_header(path: Path) -> tuple[int, int, int]:
     return width, height, data[25]
 
 
-def _flutter() -> str | None:
-    found = shutil.which("flutter")
-    if found:
-        return found
+def _flutter() -> tuple[str | None, str]:
+    # A flutter that only resolves is not enough: under WSL the Windows SDK
+    # leaks onto PATH and its CRLF scripts cannot run.
     root = os.environ.get("FLUTTER_ROOT")
-    if root and (Path(root) / "bin" / "flutter").is_file():
-        return str(Path(root) / "bin" / "flutter")
-    return None
+    return runnable_tool("flutter", str(Path(root) / "bin" / "flutter") if root else "")
 
 
 # -- the committed renders ---------------------------------------------------
@@ -114,9 +112,9 @@ def test_android_adaptive_icon_declares_all_three_layers():
 
 @pytest.fixture(scope="module")
 def created_app(tmp_path_factory):
-    flutter = _flutter()
+    flutter, why = _flutter()
     if flutter is None:
-        pytest.skip("needs the Flutter SDK (flutter on PATH or FLUTTER_ROOT)")
+        pytest.skip(f"needs a runnable Flutter SDK (flutter on PATH or FLUTTER_ROOT): {why}")
     app = tmp_path_factory.mktemp("flutter_app")
     # The Flutter tool generates every platform's template on any host; the
     # windows/macos/ios trees are the same files CI's native runners get.
