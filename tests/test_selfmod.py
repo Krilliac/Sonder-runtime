@@ -1172,3 +1172,31 @@ def test_review_rejects_bytes_changed_after_testing_began(isolated):
     result = selfmod.review(run["id"])
     assert result["phase"] in {"rejected", "restored"}
     assert "changed after testing began" in result["last_error"]
+
+
+def test_database_path_refuses_epoch2_bridge_store(isolated, monkeypatch):
+    home = isolated / "bridge-home"
+    selfmod.sonder_paths.configure_home(home)
+    bridge = home / "selfmod.db"
+    monkeypatch.setenv("SONDER_SELFMOD_DB", str(bridge))
+    with pytest.raises(RuntimeError) as excinfo:
+        selfmod.database_path()
+    message = str(excinfo.value)
+    assert "SONDER_SELFMOD_DB" in message and str(bridge) in message
+    assert str(selfmod.state_root() / "selfmod.db") in message
+    # A differently-cased spelling of the same file is refused on Windows.
+    if os.name == "nt":
+        monkeypatch.setenv("SONDER_SELFMOD_DB", str(bridge).upper())
+        with pytest.raises(RuntimeError):
+            selfmod.database_path()
+
+
+def test_database_path_allows_custom_and_default(isolated, monkeypatch):
+    home = isolated / "bridge-home"
+    selfmod.sonder_paths.configure_home(home)
+    custom = isolated / "elsewhere" / "ledger.db"
+    monkeypatch.setenv("SONDER_SELFMOD_DB", str(custom))
+    assert selfmod.database_path() == custom
+    monkeypatch.delenv("SONDER_SELFMOD_DB")
+    assert selfmod.database_path() == selfmod.state_root() / "selfmod.db"
+    assert selfmod.database_path() != home / "selfmod.db"
