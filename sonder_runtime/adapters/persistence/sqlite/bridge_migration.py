@@ -32,6 +32,8 @@ from .updates import add_outbox_to_updates_db, add_epoch_marker as updates_epoch
 
 from ..migrations import migration_lock
 from ....application.persistence.migration_safety import (
+    BackupVerificationError,
+    MigrationSafetyError,
     refuse_future_schema,
     verify_backup_before_migration,
 )
@@ -126,7 +128,9 @@ def _backup_db(db_path: Path, backup_dir: Path) -> Path | None:
             source.backup(target)
             target.commit()
             if target.execute("PRAGMA integrity_check").fetchone()[0] != "ok":
-                raise RuntimeError(f"Backup verification failed for {db_path}")
+                raise BackupVerificationError(
+                    f"backup copy failed integrity check: {db_path.name}"
+                )
         finally:
             target.close()
     finally:
@@ -136,6 +140,19 @@ def _backup_db(db_path: Path, backup_dir: Path) -> Path | None:
 
 # Every store the bridge writes or stamps: refuse a future epoch in any of them.
 _BRIDGE_STORES = EPOCH2_DATABASES + ("updates.db",)
+
+
+def _bridge_epochs(sonder_home: Path) -> dict[str, int | None]:
+    """Read each bridge store's epoch; an unreadable store is a refusal."""
+    epochs: dict[str, int | None] = {}
+    for name in _BRIDGE_STORES:
+        try:
+            epochs[name] = check_epoch(sonder_home / name)
+        except sqlite3.DatabaseError as exc:
+            raise MigrationSafetyError(
+                f"{name} is not a readable SQLite database: {exc}"
+            ) from exc
+    return epochs
 
 
 class _BackupCopyVerifier:
@@ -306,13 +323,14 @@ def run_bridge_migration(
                 raise
 
     # 0. Refuse state from a newer schema epoch before anything is written.
-    refuse_future_schema(
-        {name: check_epoch(sonder_home / name) for name in _BRIDGE_STORES}
-    )
+    refuse_future_schema(_bridge_epochs(sonder_home))
 
     # 1. Backup all existing databases
+    # automation/selfmod/training are written below; on a resumed run they
+    # already exist and are backed up too.
     db_names = ["memory.db", "autopilot.db", "fleet.db",
-                "operations.db", "updates.db"]
+                "operations.db", "updates.db",
+                "automation.db", "selfmod.db", "training.db"]
     for name in db_names:
         _backup_db(sonder_home / name, backup_dir)
     backed_up = tuple(n for n in db_names if (sonder_home / n).exists())

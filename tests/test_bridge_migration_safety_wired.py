@@ -14,6 +14,7 @@ from sonder_runtime.adapters.persistence.sqlite import bridge_migration
 from sonder_runtime.application.persistence.migration_safety import (
     BackupVerificationError,
     FutureSchemaError,
+    MigrationSafetyError,
 )
 
 
@@ -141,3 +142,96 @@ def test_symlinked_database_is_not_refused(tmp_path):
     except OSError:
         pytest.skip("symlinks unavailable")
     assert bridge_migration.run_bridge_migration(home).epoch == 2
+
+
+def _corrupting_backup(mode):
+    real = bridge_migration._backup_db
+
+    def wrapped(db_path, backup_dir):
+        dest = real(db_path, backup_dir)
+        if dest is not None and dest.name == "memory.db":
+            if mode == "delete":
+                dest.unlink()
+            else:
+                dest.write_bytes(b"not sqlite" * 200)
+        return dest
+
+    return wrapped
+
+
+@pytest.mark.parametrize("mode", ["delete", "garbage"])
+def test_real_verifier_stops_migration_when_copy_is_bad(tmp_path, monkeypatch, mode):
+    home = _legacy_home(tmp_path)
+    monkeypatch.setattr(bridge_migration, "_backup_db", _corrupting_backup(mode))
+    with pytest.raises(BackupVerificationError, match="memory.db"):
+        bridge_migration.run_bridge_migration(home)
+    assert not (home / "automation.db").exists()
+    assert not (home / "epoch2_adoption_receipt.json").exists()
+
+
+class _BadIntegrityConnection(sqlite3.Connection):
+    def execute(self, sql, *args):
+        if sql.strip().upper().startswith("PRAGMA INTEGRITY_CHECK"):
+            return super().execute("SELECT '*** in database main ***'")
+        return super().execute(sql, *args)
+
+
+def _bad_integrity_connect(path, *args, **kwargs):
+    uri = bool(kwargs.get("uri"))
+    if str(path).endswith("?mode=ro"):
+        return sqlite3.connect(path, *args, **kwargs)
+    return sqlite3.connect(path, factory=_BadIntegrityConnection, uri=uri)
+
+
+def test_failed_integrity_check_is_a_backup_verification_error(tmp_path, monkeypatch):
+    home = _legacy_home(tmp_path)
+    monkeypatch.setattr(bridge_migration, "owned_sqlite_connect", _bad_integrity_connect)
+    with pytest.raises(BackupVerificationError, match="integrity"):
+        bridge_migration._backup_db(home / "memory.db", tmp_path / "bk")
+
+
+def test_cli_refuses_failed_integrity_check_cleanly(tmp_path, monkeypatch, capsys):
+    home = _legacy_home(tmp_path)
+    monkeypatch.setattr(bridge_migration, "owned_sqlite_connect", _bad_integrity_connect)
+    try:
+        assert main(["migrate", "--adopt-epoch2", "--json",
+                     "--set", f"state.home={home}"]) == 1
+    finally:
+        runtime_paths.reset_home()
+    out, err = capsys.readouterr()
+    assert "migration refused:" in err
+    assert "integrity" in err
+    assert json.loads(out)["error"] == "BackupVerificationError"
+    assert not (home / "automation.db").exists()
+
+
+def test_cli_refuses_failed_backup_cleanly(tmp_path, monkeypatch, capsys):
+    home = _legacy_home(tmp_path)
+    monkeypatch.setattr(bridge_migration, "_backup_db", _corrupting_backup("garbage"))
+    try:
+        assert main(["migrate", "--adopt-epoch2", "--json",
+                     "--set", f"state.home={home}"]) == 1
+    finally:
+        runtime_paths.reset_home()
+    out, err = capsys.readouterr()
+    assert "migration refused:" in err
+    assert json.loads(out)["error"] == "BackupVerificationError"
+    assert not (home / "automation.db").exists()
+
+
+def test_corrupt_store_is_refused_not_traceback(tmp_path):
+    home = _legacy_home(tmp_path)
+    (home / "updates.db").write_bytes(b"not sqlite at all" * 100)
+    with pytest.raises(MigrationSafetyError, match="updates.db"):
+        bridge_migration.run_bridge_migration(home)
+    assert not (home / "backups").exists()
+
+
+def test_existing_automation_db_is_backed_up_on_resume(tmp_path):
+    home = _legacy_home(tmp_path)
+    conn = sqlite3.connect(home / "automation.db")
+    conn.execute("CREATE TABLE marker (x)")
+    conn.commit()
+    conn.close()
+    receipt = bridge_migration.run_bridge_migration(home)
+    assert (Path(receipt.backup_path) / "automation.db").is_file()
