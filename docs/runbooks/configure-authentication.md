@@ -258,10 +258,14 @@ empty/omitted leaves it unchanged). Equivalents without HTTP: MCP
 
 SaaS metering and the lifetime of new API keys are set with the same kind of
 admin-session call (an empty body reads the current settings; one setting per
-call; `400` for an unknown feature or an unusable value):
+call; `400` for an unknown field, a body with more than one setting, an unknown feature or an unusable value; the key lifetime is capped at 10 years):
 
 ```bash
-curl -s -X POST http://127.0.0.1:11435/v1/sonder/admin/saas     -H "Content-Type: application/json"     -H "Authorization: Bearer $SONDER_API_KEY"     -H "X-Sonder-Account-Token: $ADMIN_TOKEN"     -d '{"feature":"usage_metering_enabled","enabled":true}'
+curl -s -X POST http://127.0.0.1:11435/v1/sonder/admin/saas \
+    -H "Content-Type: application/json" \
+    -H "Authorization: Bearer $SONDER_API_KEY" \
+    -H "X-Sonder-Account-Token: $ADMIN_TOKEN" \
+    -d '{"feature":"usage_metering_enabled","enabled":true}'
 # also: {"tier":"free","limit":50000}  {"api_key_ttl_seconds":3600}
 ```
 

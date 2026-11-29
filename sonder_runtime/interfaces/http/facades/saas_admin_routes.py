@@ -4,10 +4,18 @@ The settings live in the accounts database's ``saas_settings`` table and are
 read live by metering and key minting; this route is their only writer short
 of editing SQLite.  An empty body reads; ``{"feature", "enabled"}``,
 ``{"tier", "limit"}`` and ``{"api_key_ttl_seconds"}`` write one setting each.
+A body naming more than one setting, or any other key, is refused before
+anything is written.
 """
 from __future__ import annotations
 
 from typing import Any
+
+_GROUPS: tuple[frozenset[str], ...] = (
+    frozenset({"feature", "enabled"}),
+    frozenset({"tier", "limit"}),
+    frozenset({"api_key_ttl_seconds"}),
+)
 
 
 def _snapshot(conn: Any, admin_auth: Any) -> dict[str, Any]:
@@ -16,26 +24,41 @@ def _snapshot(conn: Any, admin_auth: Any) -> dict[str, Any]:
         "ok": True,
         "features": dict(config.features),
         "tier_limits": dict(config.tier_limits),
-        "api_key_ttl_seconds": int(admin_auth._api_key_ttl(conn)),
+        "api_key_ttl_seconds": int(admin_auth.api_key_ttl(conn)),
     }
 
 
+def _plan(req: dict[str, Any]) -> frozenset[str]:
+    """The one setting group ``req`` names (empty for a read); ``ValueError`` otherwise."""
+    keys = frozenset(req)
+    known = frozenset().union(*_GROUPS)
+    if keys - known:
+        raise ValueError("unknown field: " + ", ".join(sorted(str(k) for k in keys - known)))
+    touched = [group for group in _GROUPS if keys & group]
+    if len(touched) > 1:
+        raise ValueError("send one setting per request")
+    if touched and keys != touched[0]:
+        raise ValueError("missing field: " + ", ".join(sorted(touched[0] - keys)))
+    return touched[0] if touched else frozenset()
+
+
 def _apply(conn: Any, admin_auth: Any, req: dict[str, Any]) -> None:
-    if "feature" in req or "enabled" in req:
-        enabled = req.get("enabled")
+    group = _plan(req)
+    if "feature" in group:
+        enabled = req["enabled"]
         if not isinstance(enabled, bool):
             raise ValueError("enabled must be true or false")
-        admin_auth.set_saas_feature(conn, req.get("feature"), enabled)
-    if "tier" in req or "limit" in req:
-        admin_auth.set_saas_tier_limit(conn, req.get("tier"), req.get("limit"))
-    if "api_key_ttl_seconds" in req:
+        admin_auth.set_saas_feature(conn, req["feature"], enabled)
+    elif "tier" in group:
+        admin_auth.set_saas_tier_limit(conn, req["tier"], req["limit"])
+    elif group:
         admin_auth.set_api_key_ttl(conn, req["api_key_ttl_seconds"])
 
 
 def handle_saas_admin(
     handler: Any, serve_mod: Any, req: dict[str, Any], context: dict[str, Any],
 ) -> None:
-    """Admin-only read/write of the SaaS settings; ``400`` for an unusable value."""
+    """Admin-only read/write of the SaaS settings; ``400`` for an unusable body."""
     if not context["authorized"]:
         handler._send_auth_error()
         return

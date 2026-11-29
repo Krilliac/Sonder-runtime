@@ -6,6 +6,7 @@ import json
 import pytest
 
 import admin_auth
+import sonder_runtime.interfaces.http.serve as ts
 from sonder_runtime.application.config.saas_config import FEATURES
 from tests import test_api_key_http_auth as _keys
 from tests import test_app_control_http as _wire
@@ -23,6 +24,8 @@ _with_db = _keys._with_db
 pytestmark = pytest.mark.unit
 
 ROUTE = "/v1/sonder/admin/saas"
+EXPECT_KEY_STATUS = 403
+EXPECT_BARE_STATUS = 401
 TOKENS = admin_auth.CHAT_REQUEST_TOKEN_ESTIMATE
 
 
@@ -102,14 +105,14 @@ def test_an_admin_accounts_api_key_is_refused(served):
     port, admin_token, open_db, _ = served
     key = _control(port, "api-keys/generate", admin_token)[1]["key"]
     status, _ = _saas(port, _both_mode(key), {"feature": "usage_metering_enabled", "enabled": True})
-    assert status in (401, 403)
+    assert status == EXPECT_KEY_STATUS
     assert _with_db(open_db, lambda c: admin_auth.saas_config(c).is_feature_enabled(
         "usage_metering_enabled")) is False
 
 
 def test_the_bare_deployment_key_is_refused(served):
     port, _, _, _ = served
-    assert _saas(port, {"Authorization": "Bearer " + DEPLOYMENT_KEY})[0] in (401, 403)
+    assert _saas(port, {"Authorization": "Bearer " + DEPLOYMENT_KEY})[0] == EXPECT_BARE_STATUS
 
 
 @pytest.mark.parametrize("payload", [
@@ -120,8 +123,46 @@ def test_the_bare_deployment_key_is_refused(served):
     {"tier": "bad tier", "limit": 5},
     {"api_key_ttl_seconds": -5},
     {"api_key_ttl_seconds": "3600"},
+    {"api_key_ttl_seconds": 10**19},
+    {"api_key_ttl_seconds": admin_auth.MAX_API_KEY_TTL_SECONDS + 1},
+    {"api_key_ttl": 5},
+    {"feature": "usage_metering_enabled"},
+    {"tier": "free"},
 ], ids=repr)
 def test_unusable_values_are_a_400(served, payload):
     port, admin_token, _, _ = served
     status, body = _saas(port, _both_mode(admin_token), payload)
     assert status == 400 and body["error"]["type"] == "invalid_request"
+
+
+def test_the_largest_allowed_ttl_still_mints_keys(served):
+    port, admin_token, open_db, _ = served
+    cap = admin_auth.MAX_API_KEY_TTL_SECONDS
+    status, body = _saas(port, _both_mode(admin_token), {"api_key_ttl_seconds": cap})
+    assert status == 200 and body["api_key_ttl_seconds"] == cap
+    assert _control(port, "api-keys/generate", admin_token)[0] == 200
+
+
+@pytest.mark.parametrize("payload", [
+    {"feature": "usage_metering_enabled", "enabled": True, "tier": "bad tier", "limit": 5},
+    {"feature": "usage_metering_enabled", "enabled": True, "api_key_ttl_seconds": -1},
+    {"tier": "free", "limit": 7, "api_key_ttl_seconds": 10**19},
+    {"feature": "usage_metering_enabled", "enabled": True, "api_key_ttl": 5},
+], ids=repr)
+def test_a_mixed_body_is_a_400_and_nothing_changes(served, payload):
+    port, admin_token, open_db, _ = served
+    status, _ = _saas(port, _both_mode(admin_token), payload)
+    assert status == 400
+    status, body = _saas(port, _both_mode(admin_token))
+    assert body["features"] == {"usage_metering_enabled": False}
+    assert body["tier_limits"]["free"] == 50000 and body["api_key_ttl_seconds"] == 0
+
+
+def test_local_open_has_no_admin_authority(served, monkeypatch):
+    port, _, open_db, _ = served
+    monkeypatch.setattr(ts, "API_KEY", "")
+    monkeypatch.setattr(ts, "AUTH_MODE", "local-open")
+    status, body = _saas(port, {}, {"feature": "usage_metering_enabled", "enabled": True})
+    assert status == 403, body
+    assert _with_db(open_db, lambda c: admin_auth.saas_config(c).is_feature_enabled(
+        "usage_metering_enabled")) is False
