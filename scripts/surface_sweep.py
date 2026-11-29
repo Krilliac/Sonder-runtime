@@ -749,7 +749,8 @@ class Sweep:
                 "/v1/commands", "/v1/commands/help?name=/stats", "/v1/commands/complete?q=/st",
                 "/v1/permission-mode", "/v1/models", "/v1/sonder/status", "/v1/jobs",
                 "/v1/extensions", "/v1/fanout", "/v1/compute/snapshot",
-                "/v1/observability/trace", "/v1/admin/updates/status",
+                "/v1/observability/trace", "/v1/observability/operations-events",
+                "/v1/admin/updates/status",
                 "/v1/local/server-log", "/v1/sessions/", "/v1/sonder/feed",
             ):
                 def get(path=path):
