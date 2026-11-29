@@ -545,6 +545,7 @@ from sonder_runtime.domain.cancellation_policy import (
     cancellation_requested as _cancel_requested,
 )
 from sonder_runtime.application import foreground_turns as _foreground_turns
+from sonder_runtime.application.context import bind_task_id as _bind_task_id
 from sonder_runtime.domain.code_gate_policy import (
     check_python_static_errors as _code_gate_static_errors,
     code_gate_compile_only_target as _code_gate_compile_only_policy,
@@ -5378,8 +5379,8 @@ def _post(
             remaining = deadline - time.monotonic()
             if remaining <= 0:
                 raise TimeoutError("Sonder Inference worker pool request timeout expired")
-            from sonder_runtime.adapters.inference.sonder_inference_gateway import si_auth_headers
-            headers = {"Content-Type": "application/json", **si_auth_headers(origin)}
+            from sonder_runtime.adapters.inference.si_pool_headers import si_pool_headers
+            headers = si_pool_headers(origin, remaining=remaining)
             if local_only or (is_inference_path and not cloud_consented):
                 headers["X-Sonder-Local-Only"] = "1"
             req = urllib.request.Request(f"{origin}{path}", data=wire_bytes, headers=headers)
@@ -14116,7 +14117,7 @@ def _vision_openai_compatible(
     *, model: str, question: str, encoded: str, mime: str, timeout: int,
 ) -> str:
     """Send a local guarded multimodal vision prompt to a loopback OpenAI-compatible VLM."""
-    import urllib.request
+    from sonder_runtime.adapters.inference.si_text_capture import no_capture_headers
 
     base_url = (
         os.environ.get("SONDER_VISION_BASE_URL", "").strip()
@@ -14165,7 +14166,7 @@ def _vision_openai_compatible(
         "max_tokens": 1024,
         "chat_template_kwargs": {"enable_thinking": False},
     }
-    headers = {"Content-Type": "application/json", "Accept": "application/json"}
+    headers = {"Content-Type": "application/json", "Accept": "application/json", **no_capture_headers()}
     api_key = os.environ.get("SONDER_OPENAI_API_KEY", "").strip()
     if api_key:
         headers["Authorization"] = f"Bearer {api_key}"
@@ -19968,7 +19969,7 @@ def _autopilot_work_model(
     # expired or was taken over mid-task stops changing anything at the next
     # tool call instead of at the next checkpoint.
     fence = effect_fence.autopilot_fence(run.get("id", ""), run.get("owner_id", ""))
-    with effect_fence.held(fence), _tier_generation.local_only():
+    with effect_fence.held(fence), _tier_generation.local_only(), _bind_task_id(task.get("id")):
         output = _agent_impl(
             prompt,
             tier=run.get("tier", "code"),
