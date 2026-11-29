@@ -13,8 +13,7 @@ Wiring (owned by the REPL lane, docs/architecture/CPP-BUILD-FIX.md):
   and the permission-gate map can read them); each branch runs
   ``BuildReplFacade.dispatch`` after the console's gate answered, and renders
   the returned ``BuildOutcome`` (``summary_rows``/``list_sections``) with the
-  console's notice/table/footer components. ``register_build_commands``
-  installs the same handlers for a host that registers commands instead;
+  console's notice/table/footer components;
 * ``command_catalog.py`` maps each command to the typed tools it fronts
   (``BUILD_COMMAND_SPECS.tools``), which grade its risk, and narrows the read
   forms (``/build model``, ``/build status``, ``/fix-build status``) to the
@@ -209,11 +208,6 @@ def parse_fix(arg: str) -> tuple[str, dict]:
     return "build_fix", {**options, "target": positional[0]}
 
 
-def parse_restore(arg: str) -> tuple[str, dict]:
-    """``<build-fix-id> [file...]`` -> ``("build_fix_restore", arguments)``."""
-    return _restore_call(split_words(arg))
-
-
 def _restore_call(words: list[str]) -> tuple[str, dict]:
     if not words or not _FIX_ID.fullmatch(words[0]) or len(words) > 7:
         raise UsageError("/fix-build restore <build-fix-id> [file...]")
@@ -340,9 +334,6 @@ class BuildReplFacade:
     def __init__(self, execute_tool: Callable[[str, dict], Mapping[str, Any]] | None) -> None:
         self._execute_tool = execute_tool
 
-    def _run(self, parser: Callable[[str], tuple[str, dict]], usage: str, arg: str) -> str:
-        return self._outcome(parser, usage, arg).text
-
     def _outcome(self, parser: Callable[[str], tuple[str, dict]], usage: str,
                  arg: str) -> BuildOutcome:
         if self._execute_tool is None:
@@ -364,15 +355,6 @@ class BuildReplFacade:
         parser, usage = entry
         return self._outcome(parser, usage, arg)
 
-    def build(self, arg: str) -> str:
-        return self._run(parse_build, BUILD_USAGE, arg)
-
-    def fix_build(self, arg: str) -> str:
-        return self._run(parse_fix, FIX_USAGE, arg)
-
-    def fix_build_restore(self, arg: str) -> str:
-        return self._run(parse_restore, RESTORE_USAGE, arg)
-
 
 def usage_error(command: str, arg: str) -> str:
     """The usage text ``command`` answers for ``arg`` without any tool call, or "".
@@ -392,25 +374,9 @@ def usage_error(command: str, arg: str) -> str:
     return ""
 
 
-def register_build_commands(register: Callable[[str, Callable[[str], str], BuildCommandSpec], Any],
-                            *, facade_getter: Callable[[], BuildReplFacade | None]) -> None:
-    """Install the commands; the facade is resolved per call."""
-    def handler(method: str) -> Callable[[str], str]:
-        def run(arg: str = "") -> str:
-            facade = facade_getter()
-            if facade is None:
-                return NOT_COMPOSED
-            return getattr(facade, method)(arg)
-        return run
-
-    methods = {"/build": "build", "/fix-build": "fix_build"}
-    for spec in BUILD_COMMAND_SPECS:
-        register(spec.name, handler(methods[spec.name]), spec)
-
-
 __all__ = [
     "BUILD_COMMAND_SPECS", "BUILD_USAGE", "BuildCommandSpec", "BuildOutcome", "BuildReplFacade",
     "FIX_USAGE", "NOT_COMPOSED", "RESTORE_USAGE", "UsageError", "list_sections", "parse_build",
-    "parse_fix", "parse_restore", "refusal", "register_build_commands", "render_result",
+    "parse_fix", "refusal", "render_result",
     "result_head", "split_words", "summary_rows", "usage_error",
 ]
