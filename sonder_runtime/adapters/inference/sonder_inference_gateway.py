@@ -3448,10 +3448,10 @@ class SonderInferenceGateway(OpenAICompatibleGateway):
                     # Display labels only: the raw keys are full URLs (remote
                     # paths included) and this decision reaches status,
                     # response_meta and receipts.
-                    "degraded_skipped": [
+                    "degraded_skipped": tuple(
                         shown_urls.get(raw_key) or _display_endpoint_key(raw_key)
                         for raw_key in degraded_skipped
-                    ],
+                    ),
                     "degraded_fallback": degraded_fallback,
                 }
                 self._last_routing_decision = decision

@@ -848,7 +848,7 @@ def test_gateway_routes_away_after_sustained_throughput_drop_via_real_generate_r
     assert WORKER not in blob and "/sonder-inference" not in blob
     assert TOKEN not in blob and ca_bundle not in blob
     assert gw.provider_status()["sonder_inference"]["prefix_locality"][
-        "last_decision"]["degraded_skipped"] == ["https://192.0.2.2:8443"]
+        "last_decision"]["degraded_skipped"] == ("https://192.0.2.2:8443",)
 
 
 def test_gateway_constructor_ignores_malformed_baselines_env_instead_of_crashing(
