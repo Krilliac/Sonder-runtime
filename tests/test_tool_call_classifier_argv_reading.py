@@ -321,7 +321,7 @@ _LENIENT_ROWS = [
     'rm\ufeff-rf\ufeff"\\"\ufeff/\ufeff"',
     '"\\"\ufeffrm\ufeff-rf\ufeff/\ufeff"',
     'rg\ufeff-e x "\\" / --pre rm "',
-    'del\ufeff"\\"\ufeff/s\ufeffC:\\ufeff"',
+    'del\ufeff"\\"\ufeff/s\ufeffC:\\\ufeff"',
     'rg\ufeff-e\ufeffx\ufeff/\ufeff--pre\ufeff""\ufeffrm',
     "rg\ufeff-e\ufeffx\ufeff/\ufeff--pre\ufeff''\ufeffrm",
 ]
@@ -338,7 +338,7 @@ def test_what_the_lenient_reading_blocked_still_blocks(code):
 
 def test_the_lenient_reading_is_one_more_reading_of_every_shell_key():
     chooser = random.Random(893)
-    alphabet = "ab'"+'"'+chr(92)+" ﻿;"
+    alphabet = "ab'"+'"'+chr(92)+" \ufeff;"
     for _ in range(2000):
         text = "".join(chooser.choice(alphabet) for _ in range(chooser.randrange(1, 16)))
         lenient = rules._floor._lenient_dart_words(text)
