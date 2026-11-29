@@ -461,7 +461,8 @@ def test_adversarial_command_text_classifies_in_bounded_time(shape, size, limit)
 
 # A space str.strip() drops but shlex keeps (\xa0) at each end: the command is read as
 # given and stripped, each split both ways (``_client_texts``), and as the desktop client
-# splits it (``_dart_words``): up to five linear readings (deduplicated per text).
+# splits it (``_dart_words``, its POSIX and Windows variants): up to six linear readings
+# (deduplicated per text).
 @pytest.mark.parametrize("shape", sorted(_ADVERSARIAL))
 def test_padded_command_text_classifies_in_bounded_time(shape):
     _language, unit, head, tail = _ADVERSARIAL[shape]
