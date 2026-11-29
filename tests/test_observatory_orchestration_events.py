@@ -639,3 +639,77 @@ def test_server_local_model_retry_cancelled_before_resend_emits_nothing(telemetr
     assert caught.value.kind == "cancelled"
     assert len(calls) == 1
     assert _retries(sink) == []
+
+
+def test_server_local_model_retry_reports_its_backoff(telemetry, monkeypatch):
+    runtime, sink = telemetry
+    server, calls, cancel_check = _post_model_once_failing(monkeypatch)
+    monkeypatch.setenv("SONDER_LOCAL_RETRY_DELAY_MS", "20")
+    with runtime.activate(_begin(runtime, "req-server-delay")):
+        _result, attempt = server._post_model("/api/chat", {}, model="sonder:latest", timeout=5,
+                                              cancel_check=cancel_check)
+    assert attempt == 2 and len(calls) == 2
+    assert _retries(sink) == [{"scope": "provider", "attempt": 2, "provider": "sonder_inference",
+                               "reason_code": "DEADLINE_EXCEEDED", "delay_ms": 20.0}]
+
+
+# -- server: _post's worker-pool failover ------------------------------------------
+
+def _two_worker_pool_post(monkeypatch):
+    import contextlib
+    import io
+    import urllib.error
+
+    import server
+    from sonder_runtime.adapters.inference.ollama_pool import OllamaWorkerPool
+
+    primary, peer = "http://127.0.0.1:11437", "http://127.0.0.2:11434"
+    pool = OllamaWorkerPool(primary, (peer,), admission_timeout_seconds=1,
+                            capability_prober=lambda origin: {"models": ["qwen3.6:35b"]})
+    pool.refresh_capabilities()
+    opened = []
+
+    @contextlib.contextmanager
+    def open_url(request, *, timeout, allow_remote=None):
+        opened.append(request.full_url)
+        if len(opened) == 1:
+            # Refused before any response: provably never executed there.
+            raise urllib.error.URLError(ConnectionRefusedError("refused"))
+        yield io.BytesIO(b'{"done": true}')
+
+    monkeypatch.setattr(pool, "open_url", open_url)
+    monkeypatch.setattr(server, "OLLAMA_POOL", pool)
+    monkeypatch.setattr(server, "BASE", primary)
+    monkeypatch.setattr(server, "_record_residency_dispatch", lambda *_a, **_k: None)
+    return server, opened
+
+
+def test_server_pool_failover_resend_is_one_provider_retry(telemetry, monkeypatch):
+    runtime, sink = telemetry
+    server, opened = _two_worker_pool_post(monkeypatch)
+    with runtime.activate(_begin(runtime, "req-pool-failover")):
+        result = server._post("/v1/completions", {"model": "qwen3.6:35b", "prompt": "hi"},
+                              timeout=10, idempotent=True)
+    assert result == {"done": True}
+    assert len(opened) == 2 and opened[0] != opened[1]
+    observed = [(e.event_code, dict(e.fields)) for e in sink.events
+                if e.event_code in ("route.selected", "retry.scheduled")]
+    assert [(code, fields["attempt"]) for code, fields in observed] == [
+        ("route.selected", 1), ("retry.scheduled", 2), ("route.selected", 2)]
+    assert observed[0][1]["status"] == "error" and observed[2][1]["status"] == "ok"
+    assert observed[1][1] == {"scope": "provider", "attempt": 2, "provider": "sonder_inference",
+                              "reason_code": "DEPENDENCY_UNAVAILABLE"}
+
+
+def test_server_pool_without_failover_reports_no_retry(telemetry, monkeypatch):
+    import urllib.error
+
+    runtime, sink = telemetry
+    server, opened = _two_worker_pool_post(monkeypatch)
+    with runtime.activate(_begin(runtime, "req-pool-once")):
+        with pytest.raises(urllib.error.URLError):
+            server._post("/v1/completions", {"model": "qwen3.6:35b", "prompt": "hi"},
+                         timeout=10, idempotent=False)
+    assert len(opened) == 1
+    assert sink.types().count("route.selected") == 1
+    assert _retries(sink) == []

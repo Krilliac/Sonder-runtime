@@ -3548,6 +3548,11 @@ class SonderInferenceGateway(OpenAICompatibleGateway):
                     "sonder-inference placed request on %s (%s)",
                     endpoint.display_base_url, "private worker" if endpoint.private_worker else "primary",
                 )
+                if last_error is not None:
+                    # The same request, never executed on the excluded
+                    # endpoints, re-sent here: one provider retry per re-send.
+                    report_provider_retry(self._provider_label, attempt=len(excluded) + 1,
+                                          reason_code=last_error.code)
                 response = gateway._generate_here(request, context)
             except (SonderInferenceUnreachable, SonderInferenceOverloaded) as exc:
                 # Provably never executed there: another endpoint may take it.
