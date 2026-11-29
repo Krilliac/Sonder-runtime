@@ -1003,6 +1003,26 @@ class SonderApi implements SonderApiPort {
     );
   }
 
+  /// `POST /v1/agent-lanes/delegate`: the route behind chat's `/delegate`.
+  /// Starts one agent on [task]. With no [project] the server makes a private
+  /// creation folder, which only an owner or administrator may do (403
+  /// otherwise). [commandId] makes a retry the same request.
+  Future<AgentReceipt> agentDelegate(
+    String task, {
+    required String commandId,
+    String project = '',
+  }) async =>
+      AgentReceipt.fromJson(
+        await _agentRequest(
+          '/delegate',
+          body: {
+            'task': task,
+            'command_id': commandId,
+            if (project.trim().isNotEmpty) 'project': project.trim(),
+          },
+        ),
+      );
+
   Future<AgentReportPage> agentReports(
     String parentSessionId, {
     int cursor = 0,

@@ -733,6 +733,112 @@ class _AgentScreenState extends State<AgentScreen> with WidgetsBindingObserver {
     }
   }
 
+  /// "New agent": asks for the task (and an optional project folder), then
+  /// starts it with `POST /v1/agent-lanes/delegate` and opens the new lane.
+  Future<void> _newAgent() async {
+    final task = TextEditingController();
+    final project = TextEditingController(text: widget.initialProject.trim());
+    final commandId = newAgentCommandId();
+    String? error;
+    var sending = false;
+    final started = await showDialog<AgentReceipt>(
+      context: context,
+      builder: (dialogContext) => StatefulBuilder(
+        builder: (context, setDialog) => AlertDialog(
+          title: const Text('New agent'),
+          content: SizedBox(
+            width: 420,
+            child: Column(
+              mainAxisSize: MainAxisSize.min,
+              crossAxisAlignment: CrossAxisAlignment.start,
+              children: [
+                TextField(
+                  key: const Key('new-agent-task'),
+                  controller: task,
+                  autofocus: true,
+                  minLines: 3,
+                  maxLines: 8,
+                  maxLength: 12000,
+                  decoration: const InputDecoration(
+                    labelText: 'Task',
+                    hintText: 'What should this agent do?',
+                  ),
+                  onChanged: (_) => setDialog(() {}),
+                ),
+                TextField(
+                  key: const Key('new-agent-project'),
+                  controller: project,
+                  decoration: const InputDecoration(
+                    labelText: 'Project folder (optional)',
+                    helperText: 'Empty starts the agent in a new private folder '
+                        '(owner or administrator).',
+                  ),
+                ),
+                if (error != null)
+                  Padding(
+                    padding: const EdgeInsets.only(top: SonderSpace.sm),
+                    child: Text(error!,
+                        key: const Key('new-agent-error'),
+                        style: TextStyle(
+                            color: Theme.of(context).colorScheme.error)),
+                  ),
+              ],
+            ),
+          ),
+          actions: [
+            TextButton(
+              onPressed:
+                  sending ? null : () => Navigator.pop(dialogContext),
+              child: const Text('Cancel'),
+            ),
+            FilledButton(
+              key: const Key('new-agent-start'),
+              onPressed: sending || task.text.trim().isEmpty
+                  ? null
+                  : () async {
+                      setDialog(() {
+                        sending = true;
+                        error = null;
+                      });
+                      try {
+                        final receipt = await widget.api.agentDelegate(
+                          task.text.trim(),
+                          commandId: commandId,
+                          project: project.text,
+                        );
+                        if (dialogContext.mounted) {
+                          Navigator.pop(dialogContext, receipt);
+                        }
+                      } catch (e) {
+                        if (!dialogContext.mounted) return;
+                        setDialog(() {
+                          sending = false;
+                          error = e is SonderException
+                              ? e.message
+                              : 'Could not start the agent. Try again.';
+                        });
+                      }
+                    },
+              child: Text(sending ? 'Starting...' : 'Start agent'),
+            ),
+          ],
+        ),
+      ),
+    );
+    // The controllers are left to the garbage collector: the dialog is still
+    // animating out when this resumes, and disposing now would break it.
+    if (started == null || !mounted) return;
+    final lane = started.lane;
+    if (lane != null) {
+      setState(() {
+        _mergeLane(lane);
+        _filter = AgentFilter.all;
+      });
+      _select(lane.id);
+    }
+    unawaited(_loadLanes(manual: true));
+  }
+
   Future<void> _control(String id, String action) async {
     if (!await _command(id, action)) throw const _NotConfirmed();
   }
@@ -1192,16 +1298,28 @@ class _AgentScreenState extends State<AgentScreen> with WidgetsBindingObserver {
           constraints: const BoxConstraints(maxWidth: 480),
           child: EmptyState(
             icon: Icons.account_tree_outlined,
-            title: 'Agents start from Chat with /delegate',
-            message: 'Ask Sonder to delegate a task, or type /delegate <task> '
-                'in Chat. Each agent gets its own conversation here, and it '
-                'stays available after the work finishes.',
-            action: _canNavigate || Navigator.of(context).canPop()
-                ? FilledButton.tonalIcon(
-                    onPressed: () => _navigate(WorkspaceDestination.chat),
-                    icon: const Icon(Icons.chat_bubble_outline, size: 18),
-                    label: const Text('Go to Chat'))
-                : null,
+            title: 'No agents yet',
+            message: 'Start one here with New agent, or ask Sonder in Chat '
+                '(or type /delegate <task>). Each agent gets its own '
+                'conversation here, and it stays available after the work '
+                'finishes.',
+            action: Wrap(
+              spacing: SonderSpace.sm,
+              runSpacing: SonderSpace.sm,
+              alignment: WrapAlignment.center,
+              children: [
+                FilledButton.icon(
+                    key: const Key('agents-empty-new'),
+                    onPressed: _newAgent,
+                    icon: const Icon(Icons.add, size: 18),
+                    label: const Text('New agent')),
+                if (_canNavigate || Navigator.of(context).canPop())
+                  FilledButton.tonalIcon(
+                      onPressed: () => _navigate(WorkspaceDestination.chat),
+                      icon: const Icon(Icons.chat_bubble_outline, size: 18),
+                      label: const Text('Go to Chat')),
+              ],
+            ),
           ),
         ),
       );
@@ -1347,6 +1465,12 @@ class _AgentScreenState extends State<AgentScreen> with WidgetsBindingObserver {
                 onPressed: () =>
                     setState(() => _groupByParent = !_groupByParent),
                 icon: const Icon(Icons.account_tree_outlined, size: 18)),
+          IconButton(
+            key: const Key('agents-new'),
+            tooltip: 'New agent',
+            onPressed: _newAgent,
+            icon: const Icon(Icons.add, size: 18),
+          ),
           _refreshButton(),
         ],
       ),
@@ -1371,7 +1495,7 @@ class _AgentScreenState extends State<AgentScreen> with WidgetsBindingObserver {
           padding: const EdgeInsets.fromLTRB(
               SonderSpace.xl, SonderSpace.xs, SonderSpace.md, SonderSpace.md),
           child: Text(
-              'No agent conversations yet. Start one from Chat with /delegate.',
+              'No agent conversations yet. Use New agent to start one.',
               style: text.bodySmall?.copyWith(color: tokens.muted)),
         ));
       }
@@ -1553,6 +1677,16 @@ class _AgentScreenState extends State<AgentScreen> with WidgetsBindingObserver {
             confirm: () => _confirmCancel(lane),
             onPressed: idle ? () => _control(lane.id, 'cancel') : null,
           ),
+        if (lane.canArchive)
+          AsyncActionButton(
+            key: const Key('lane-archive'),
+            label: 'Archive',
+            icon: Icons.archive_outlined,
+            style: ActionButtonStyle.text,
+            doneLabel: null,
+            onError: quiet,
+            onPressed: idle ? () => _control(lane.id, 'archive') : null,
+          ),
       ],
     );
   }
@@ -1677,16 +1811,6 @@ class _AgentScreenState extends State<AgentScreen> with WidgetsBindingObserver {
                                     : () => _select(lane.id),
                                 child: Text(
                                     _detailFailure?.settingsRequired == true &&
-        if (lane.canArchive)
-          AsyncActionButton(
-            key: const Key('lane-archive'),
-            label: 'Archive',
-            icon: Icons.archive_outlined,
-            style: ActionButtonStyle.text,
-            doneLabel: null,
-            onError: quiet,
-            onPressed: idle ? () => _control(lane.id, 'archive') : null,
-          ),
                                             _canNavigate
                                         ? 'Open Settings'
                                         : 'Retry')),
