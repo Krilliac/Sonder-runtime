@@ -473,6 +473,10 @@ def cmd_doctor(args) -> int:
         ]
     report = sonder_doctor.run_doctor(checks)
     if args.json:
+        if not (args.skip_inference or args.skip_ollama):
+            node_report = sonder_doctor.inference_node_payload()
+            if node_report is not None:
+                report = {**report, "inference_node": node_report}
         _emit(report, as_json=True)
     else:
         print(render_report(report))

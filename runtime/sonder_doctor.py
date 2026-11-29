@@ -819,6 +819,21 @@ def sonder_inference_node_report(*, env=None, gateway=None, refresh: bool = Fals
     }
 
 
+def inference_node_payload(*, env=None, gateway=None) -> dict | None:
+    """``inference_node`` payload for ``doctor --json``, or None when not applicable.
+
+    None when no tier is bound to Sonder Inference or the probe fails: the
+    structured report is optional diagnostics and never breaks doctor.
+    """
+    try:
+        bindings, failure = _inference_binding(env)
+        if failure is not None or "sonder_inference" not in bindings.tier_providers.values():
+            return None
+        return sonder_inference_node_report(env=env, gateway=gateway)
+    except Exception:  # noqa: BLE001 - optional diagnostics never break doctor
+        return None
+
+
 def _check_sonder_inference(*, env=None, gateway=None) -> dict:
     """Probe the Sonder Inference provider when any binding uses it.
 

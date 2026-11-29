@@ -893,3 +893,45 @@ def test_parse_node_health_baselines_fails_closed_on_malformed_input() -> None:
         parse_node_health_baselines(json.dumps({PRIMARY: {"spec_bandwidth_gbps": -10}}))
     with pytest.raises(InvalidInput):
         parse_node_health_baselines(json.dumps({PRIMARY: {"unknown_field": 1}}))
+
+
+def test_provider_status_exposes_node_health_keyed_by_display_url(ca_bundle: str) -> None:
+    """node_health and prefix_locality reach provider_status; remote paths and tokens never do."""
+    hosts = _DualHost(
+        health={
+            PRIMARY: _health_doc(gpus=[_nat08_gpu_json(name="NVIDIA GeForce RTX 5070 Ti")]),
+            WORKER: _health_doc(gpus=[_nat08_gpu_json(name="AMD Radeon RX 9060 XT")]),
+        },
+    )
+    gw = SonderInferenceGateway(
+        transport=hosts.post,
+        get_transport=hosts.get,
+        env=_gateway_env(ca_bundle),
+        wall_clock=lambda: datetime(2026, 11, 27, tzinfo=timezone.utc),
+    )
+    ctx = local_owner_context(correlation_id="fed03-status", source="mcp", timeout_seconds=30.0)
+    for prompt in ("a", "b", "c"):
+        gw.generate(ModelRequest(prompt=prompt, tier="fast"), ctx)
+
+    raw = gw.node_health_status()
+    assert WORKER in raw  # the raw gate is still keyed by the full URL
+
+    entry = gw.provider_status()["sonder_inference"]
+    health = entry["node_health"]
+    assert set(health) == {PRIMARY, "https://192.0.2.2:8443"}
+    for key, verdict in health.items():
+        assert verdict["endpoint"] == key
+        assert verdict["state"] in {
+            NODE_STATE_HEALTHY, NODE_STATE_DEGRADED, NODE_STATE_PROBATION, NODE_STATE_UNKNOWN,
+        }
+    locality = entry["prefix_locality"]
+    assert set(locality) == {"summary", "last_decision"}
+    assert locality["last_decision"]["selected_endpoint"] in set(health)
+
+    blob = json.dumps(entry, default=str).lower()
+    assert "sonder-inference/" not in blob and WORKER.lower() not in blob
+    assert TOKEN not in blob
+    routing = json.dumps({k: entry[k] for k in ("node_health", "prefix_locality")}).lower()
+    assert "bearer" not in routing and "secret" not in routing and "node1_token" not in blob
+    assert "authorization" not in blob and "ca_bundle" not in blob
+    assert ca_bundle.lower() not in blob
