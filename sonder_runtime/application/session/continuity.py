@@ -8,6 +8,7 @@ markers; the source history is never updated or deleted.
 """
 from __future__ import annotations
 
+import json
 from dataclasses import dataclass
 from datetime import datetime
 from typing import Iterable
@@ -24,11 +25,32 @@ from .fork import ForkBoundary, SessionFork, fork_session
 from .repair import SessionRepairPlan, plan_session_resume
 
 
+# Upper bound for one retention marker's canonical payload when the repository
+# does not declare a lower ``max_event_payload_bytes``.
+_DEFAULT_MARKER_PAYLOAD_BYTES = 1024 * 1024
+
+
 @dataclass(frozen=True, slots=True)
 class RetentionExecution:
+    """Outcome of one retention run.
+
+    ``applied`` lists exactly the candidates written into ``markers`` by this
+    run. ``marker`` is the last marker written (``None`` when nothing was
+    written). ``incomplete`` is True only when the service's
+    ``max_markers_per_run`` stopped the run with expired events still unmarked;
+    those events are not in ``applied`` and a later run picks them up.
+    """
+
     session_id: str
     applied: tuple[RetentionCandidate, ...]
     marker: SessionEvent | None
+    incomplete: bool = False
+    markers: tuple[SessionEvent, ...] = ()
+
+
+def _encoded_size(value: object) -> int:
+    """UTF-8 size of the canonical JSON encoding session repositories store."""
+    return len(json.dumps(value, ensure_ascii=False, sort_keys=True, separators=(",", ":")).encode("utf-8"))
 
 
 def _domain_events(events: Iterable[SessionEvent]) -> tuple[DomainEvent, ...]:
@@ -57,9 +79,19 @@ class SessionContinuityService:
         checkpoint_privacy: SessionCheckpointPrivacyService | None = None,
         *,
         max_events: int = 10_000,
+        max_targets_per_marker: int = 1_000,
+        max_markers_per_run: int | None = None,
     ) -> None:
         if isinstance(max_events, bool) or not isinstance(max_events, int) or not 1 <= max_events <= 100_000:
             raise ValueError("max_events must be between 1 and 100000")
+        for name, value in (("max_targets_per_marker", max_targets_per_marker),
+                            ("max_markers_per_run", max_markers_per_run)):
+            if value is None and name == "max_markers_per_run":
+                continue
+            if isinstance(value, bool) or not isinstance(value, int) or value < 1:
+                raise ValueError(f"{name} must be a positive integer")
+        self._max_targets_per_marker = max_targets_per_marker
+        self._max_markers_per_run = max_markers_per_run
         self._repository = repository
         self._checkpoint_privacy = checkpoint_privacy or SessionCheckpointPrivacyService(repository)
         self._max_events = max_events
@@ -69,6 +101,54 @@ class SessionContinuityService:
         if isinstance(adapter_limit, bool) or not isinstance(adapter_limit, int) or adapter_limit < 1:
             adapter_limit = self._max_events
         return min(self._max_events, adapter_limit)
+
+    def _marker_payload_budget(self) -> int:
+        """Largest canonical marker payload: the default, lowered to the adapter's bound."""
+        bound = getattr(self._repository, "max_event_payload_bytes", None)
+        if isinstance(bound, bool) or not isinstance(bound, int) or bound < 1:
+            return _DEFAULT_MARKER_PAYLOAD_BYTES
+        return min(_DEFAULT_MARKER_PAYLOAD_BYTES, bound)
+
+    @staticmethod
+    def _marker_payload(targets: list[dict[str, object]]) -> dict[str, object]:
+        return {
+            "privacy_class": EventPrivacyClass.PUBLIC_METADATA.value,
+            "action": "redact_or_expire",
+            "targets": targets,
+        }
+
+    def _marker_chunks(
+        self, pending: tuple[RetentionCandidate, ...],
+    ) -> list[list[tuple[RetentionCandidate, dict[str, object]]]]:
+        """Pack targets into markers bounded by target count and payload bytes.
+
+        The size of a packed payload is exact: a JSON list encodes as its items
+        joined by commas inside the envelope's ``[]``.  A target that cannot fit
+        a marker on its own is refused before anything is written.
+        """
+        budget = self._marker_payload_budget()
+        envelope = _encoded_size(self._marker_payload([]))
+        chunks: list[list[tuple[RetentionCandidate, dict[str, object]]]] = []
+        current: list[tuple[RetentionCandidate, dict[str, object]]] = []
+        current_size = envelope
+        for item in pending:
+            target: dict[str, object] = {
+                "event_id": item.event_id, "sequence": item.sequence,
+                "privacy_class": item.privacy_class.value,
+                "expires_at_utc": item.expires_at_utc,
+            }
+            size = _encoded_size(target)
+            if envelope + size > budget:
+                raise IntegrityFailure("retention target exceeds the marker payload bound")
+            added = size + 1 if current else size
+            if current and (len(current) >= self._max_targets_per_marker or current_size + added > budget):
+                chunks.append(current)
+                current, current_size, added = [], envelope, size
+            current.append((item, target))
+            current_size += added
+        if current:
+            chunks.append(current)
+        return chunks
 
     def _retention_markers(self, session_id: str) -> tuple[SessionEvent, ...]:
         """Load every retention marker of the session via search + keyset fallback."""
@@ -167,7 +247,18 @@ class SessionContinuityService:
         self, session_id: str, *, now_utc: datetime | None = None, limit: int | None = None,
         context: OperationContext | None = None,
     ) -> RetentionExecution:
-        """Append bounded privacy markers; never mutate or delete history."""
+        """Append privacy markers in bounded chunks; never mutate or delete history.
+
+        Every expired, not-yet-marked event is written, split over as many
+        markers as needed: each carries at most ``max_targets_per_marker``
+        targets and stays under the marker payload byte budget (the repository's
+        ``max_event_payload_bytes`` when it declares one).  When the service was
+        built with ``max_markers_per_run`` and the backlog needs more markers,
+        the run stops after that many, returns ``incomplete=True`` and lists in
+        ``applied`` only the targets actually marked; a later call continues
+        (already-marked targets are skipped).  If an append fails part-way, the
+        markers already written stay and a rerun skips their targets.
+        """
         if context is None or context.principal_id != LOCAL_OWNER or context.expired:
             raise PermissionError("local owner authority is required for retention execution")
         candidates = self.retention_candidates(session_id, now_utc=now_utc, limit=limit)
@@ -180,27 +271,26 @@ class SessionContinuityService:
                 if not isinstance(target, dict):
                     raise IntegrityFailure("retention marker target is invalid")
                 applied_ids.add((target.get("event_id"), target.get("sequence")))
-        applied = tuple(
+        pending = tuple(
             candidate for candidate in candidates
             if (candidate.event_id, candidate.sequence) not in applied_ids
         )
-        if not applied:
+        if not pending:
             return RetentionExecution(session_id, (), None)
-        marker = self._repository.append(
-            session_id,
-            self.RETENTION_MARKER_EVENT,
-            {
-                "privacy_class": EventPrivacyClass.PUBLIC_METADATA.value,
-                "action": "redact_or_expire",
-                "targets": [
-                    {"event_id": item.event_id, "sequence": item.sequence,
-                     "privacy_class": item.privacy_class.value,
-                     "expires_at_utc": item.expires_at_utc}
-                    for item in applied
-                ],
-            },
+        chunks = self._marker_chunks(pending)
+        run = chunks if self._max_markers_per_run is None else chunks[:self._max_markers_per_run]
+        markers: list[SessionEvent] = []
+        done: list[RetentionCandidate] = []
+        for chunk in run:
+            markers.append(self._repository.append(
+                session_id,
+                self.RETENTION_MARKER_EVENT,
+                self._marker_payload([target for _, target in chunk]),
+            ))
+            done.extend(item for item, _ in chunk)
+        return RetentionExecution(
+            session_id, tuple(done), markers[-1], len(chunks) > len(run), tuple(markers),
         )
-        return RetentionExecution(session_id, applied, marker)
 
 
 __all__ = ["RetentionExecution", "SessionContinuityService"]
