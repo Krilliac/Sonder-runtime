@@ -13,7 +13,6 @@ from __future__ import annotations
 import json
 import random
 import shlex
-import shutil
 import struct
 import subprocess
 import sys
@@ -23,6 +22,7 @@ import pytest
 
 from sonder_runtime.adapters import restricted_tool_lane as rtl
 from sonder_runtime.domain.security import tool_call_classifier as rules
+from tests.support.toolchains import runnable_tool
 
 pytestmark = pytest.mark.unit
 
@@ -233,8 +233,10 @@ def test_bom_and_dart_blanks_split_the_command_as_the_desktop_client_does(code):
     assert _command(code) == rules.BLOCK
 
 
-# A quote left open still runs: its text to the end is the last word.  Each row also has
-# a blank (U+FEFF, U+00A0) that, of the argv readings, only the desktop client's
+# A quote left open: the desktop client refuses it (``_splitCommand`` throws a
+# ``FormatException``) and runs nothing, but the classifier does not rely on that and
+# reads the open quote's text to the end as the last word.  Each row also has a blank
+# (U+FEFF, U+00A0) that, of the argv readings, only the desktop client's
 # (``_dart_words``) splits at, so only it sees the root or the run flag, and it must keep
 # the open quote's text to see ``rm``.
 @pytest.mark.parametrize("code", [
@@ -243,8 +245,25 @@ def test_bom_and_dart_blanks_split_the_command_as_the_desktop_client_does(code):
     'git grep -e x\ufeff/ -O "rm',
     'rg -e x\xa0"/" --pre r"m',
 ])
-def test_an_unterminated_quote_still_runs_on_the_desktop_client(code):
+def test_an_unterminated_quote_is_still_read_to_the_end(code):
     assert _command(code) == rules.BLOCK
+
+
+def test_only_the_windows_dart_reading_sees_a_delete_after_a_mid_word_apostrophe(monkeypatch):
+    """On Windows the client opens a ``'`` only at the start of a word, so ``'''`` is an
+    empty quote then a literal ``'`` and ``del`` and ``/`` are words of their own; every
+    other reading folds them into one quoted word.  Without the Windows reading the call
+    is not blocked."""
+    from sonder_runtime.domain.security import tool_call_classifier_floor as floor
+
+    code = "\t''' del '/ "
+    assert floor._dart_words(code, windows=True) == ["'", "del", "/"]
+    assert floor._dart_words(code, windows=False) == [" del /"]
+    assert _command(code) == rules.BLOCK
+
+    posix_only = floor._dart_words
+    monkeypatch.setattr(floor, "_dart_words", lambda text, windows=False: posix_only(text, False))
+    assert _command(code) != rules.BLOCK
 
 
 @pytest.mark.parametrize("code", [
@@ -280,15 +299,22 @@ def _dart_split_source():
 
 
 def test_the_dart_reading_equals_the_desktop_client_s_split(tmp_path):
-    dart = shutil.which("dart")
+    dart, why = runnable_tool("dart")
     if dart is None:
-        pytest.skip("the Dart SDK is not on PATH")
+        pytest.skip(f"needs a runnable Dart SDK: {why}")
     script = tmp_path / "split.dart"
     script.write_text(
         "import 'dart:convert';\nimport 'dart:io';\n\n" + _dart_split_source() + "\n\n"
         "void main(List<String> args) {\n"
         "  final inputs = (jsonDecode(File(args[0]).readAsStringSync()) as List).cast<String>();\n"
-        "  final out = [for (final s in inputs) [for (final t in _splitCommand(s.trim())) t.codeUnits]];\n"
+        "  List<List<int>>? split(String s) {\n"
+        "    try {\n"
+        "      return [for (final t in _splitCommand(s.trim())) t.codeUnits];\n"
+        "    } on FormatException {\n"
+        "      return null; // the client refuses an unclosed quote and runs nothing\n"
+        "    }\n"
+        "  }\n"
+        "  final out = [for (final s in inputs) split(s)];\n"
         "  File(args[1]).writeAsStringSync(jsonEncode(out));\n"
         "}\n", encoding="utf-8")
     chooser = random.Random(20261120)
@@ -300,13 +326,19 @@ def test_the_dart_reading_equals_the_desktop_client_s_split(tmp_path):
     subprocess.run([dart, "run", str(script), str(inputs), str(outputs)], check=True, timeout=300,
                    capture_output=True)
     results = json.loads(outputs.read_text(encoding="utf-8"))
+    windows = sys.platform == "win32"  # the client reads a mid-word quote by its own platform
     assert len(results) == len(texts)
     for text, words in zip(texts, results, strict=True):
+        if words is None:
+            # The client refuses an unclosed quote outright; the classifier still reads it (to the
+            # end of the text) and must not fault on it.
+            assert isinstance(rules._floor._dart_words(text, windows), list), repr(text)
+            continue
         dart_words = [struct.pack(f"<{len(units)}H", *units).decode("utf-16-le", "surrogatepass")
                       for units in words]
         # Dart's Process.start passes each word up to its first NUL (measured on Windows).
         expected = [word.split("\x00", 1)[0] for word in dart_words]
-        assert rules._floor._dart_words(text) == expected, repr(text)
+        assert rules._floor._dart_words(text, windows) == expected, repr(text)
         if expected:
             assert expected in rules._floor._argv_readings("run_program", {"command": text}), repr(text)
 
