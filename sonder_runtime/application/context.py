@@ -8,6 +8,8 @@ REPL calls imply.
 """
 from __future__ import annotations
 
+import hashlib
+import re
 import time
 from contextlib import contextmanager
 from contextvars import ContextVar
@@ -145,6 +147,46 @@ def bind_operation_context(context: OperationContext) -> Iterator[OperationConte
 def current_operation_context() -> OperationContext | None:
     """Return the ambient operation context bound by the enclosing surface."""
     return _AMBIENT_OPERATION_CONTEXT.get()
+
+
+_TASK_ID_VALUE = re.compile(r"[A-Za-z0-9._:-]{1,128}\Z")
+_ACTIVE_TASK_ID: ContextVar[str | None] = ContextVar("sonder_active_task_id", default=None)
+
+
+def safe_task_id(raw: object) -> str | None:
+    """A wire-safe task id for ``raw``: itself if it fits, else a stable hash.
+
+    Sonder Inference accepts ``[A-Za-z0-9._:-]{1,128}`` for X-Sonder-Task-Id.
+    An id outside that alphabet (spaces, non-ASCII, CR/LF, too long) is mapped
+    to ``task-`` plus 16 hex digits of its SHA-256, so the same task always
+    gets the same id and no raw text reaches a header.  Empty or non-string
+    input gives ``None``.
+    """
+    if not isinstance(raw, str) or not raw.strip():
+        return None
+    if _TASK_ID_VALUE.fullmatch(raw):
+        return raw
+    return "task-" + hashlib.sha256(raw.encode("utf-8", "replace")).hexdigest()[:16]
+
+
+@contextmanager
+def bind_task_id(task_id: object) -> Iterator[str | None]:
+    """Mark the enclosed block as running on behalf of one task, job or lane.
+
+    Model calls built inside the block carry the (made-safe) id as
+    ``task_id``.  A ContextVar keeps concurrent task threads isolated.
+    """
+    safe = safe_task_id(task_id)
+    token = _ACTIVE_TASK_ID.set(safe)
+    try:
+        yield safe
+    finally:
+        _ACTIVE_TASK_ID.reset(token)
+
+
+def current_task_id() -> str | None:
+    """The task id bound by the enclosing task executor, if any."""
+    return _ACTIVE_TASK_ID.get()
 
 
 def narrow_private_node(

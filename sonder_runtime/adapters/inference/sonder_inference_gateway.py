@@ -77,6 +77,7 @@ from ...application.ports.model_gateway import (
 )
 from ...application.ports.model_gateway_contract import Capability, CapabilityHealth
 from .log_safe import redact_url, urlsplit_or_none
+from .si_text_capture import ENV_ALLOW_TEXT_CAPTURE, no_capture_headers
 from ...domain.common.errors import (
     Cancelled,
     CapacityExceeded,
@@ -194,7 +195,6 @@ ENV_FALLBACK = "SONDER_INFERENCE_FALLBACK"
 ENV_PRIVATE_WORKERS = "SONDER_INFERENCE_PRIVATE_WORKERS"
 ENV_MAX_INFLIGHT = "SONDER_INFERENCE_MAX_INFLIGHT"
 ENV_NATIVE_TOOLS = "SONDER_INFERENCE_NATIVE_TOOLS"
-ENV_ALLOW_TEXT_CAPTURE = "SONDER_INFERENCE_ALLOW_TEXT_CAPTURE"
 ENV_NODE_HEALTH_BASELINES = "SONDER_NODE_HEALTH_BASELINES"
 _NODE_BASELINE_KEYS = frozenset({
     "spec_bandwidth_gbps",
@@ -1525,13 +1525,6 @@ def _conversation_key(context: OperationContext) -> str | None:
     return None
 
 
-def _text_capture_opted_in(env: Mapping[str, str] | None) -> bool:
-    """True only for an explicit opt-in; any other value keeps capture off."""
-    source = os.environ if env is None else env
-    raw = str(source.get(ENV_ALLOW_TEXT_CAPTURE, "") or "").strip().lower()
-    return raw in _TOOL_FLAG_ON
-
-
 def _deadline_header_ms(context: OperationContext) -> int | None:
     """Relative milliseconds left on the operation, in Inference's 1..2**31-1 range."""
     remaining = context.remaining_seconds
@@ -1549,9 +1542,7 @@ def correlation_headers(
     ``SONDER_INFERENCE_ALLOW_TEXT_CAPTURE`` to an on value: Inference's
     telemetry text capture is an opt-in the runtime never granted by default.
     """
-    headers: dict[str, str] = {}
-    if not _text_capture_opted_in(env):
-        headers["X-Sonder-No-Capture"] = "1"
+    headers: dict[str, str] = dict(no_capture_headers(env))
     task = context.task_id
     if isinstance(task, str) and CORRELATION_VALUE.fullmatch(task):
         headers["X-Sonder-Task-Id"] = task
