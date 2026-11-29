@@ -260,7 +260,7 @@ STATUS_KEYS = (
     "provider", "state", "healthy", "checked_at", "detail", "capabilities",
     "base_url", "version", "api_version", "models", "synthetic", "identity",
     "telemetry", "fallback", "fallback_count", "tier_models",
-    "busy", "workers", "tier_context",
+    "busy", "workers", "tier_context", "node_health", "prefix_locality",
 )
 
 _BIND_ADDRESS_REWRITES = {"0.0.0.0": "127.0.0.1", "::": "::1"}
@@ -1082,7 +1082,8 @@ def _display_endpoint_key(raw: object) -> str:
         port = parts.port
     except ValueError:
         return "(unparsable endpoint)"
-    if not parts.scheme or not host:
+    if not parts.scheme or not host or "%" in host:
+        # No host, or a percent-encoded host (a unix-socket path), is never shown.
         return "(unparsable endpoint)"
     shown = "[%s]" % host if ":" in host else host
     if port is not None:
@@ -3371,6 +3372,7 @@ class SonderInferenceGateway(OpenAICompatibleGateway):
                     )
                 )
                 routable_set = set(routable_keys)
+                shown_urls = {item[0]: item[2].display_base_url for item in open_}
                 filtered_open = [item for item in open_ if item[0] in routable_set]
                 ready = [item for item in filtered_open
                          if self._inflight.get(item[0], 0) < item[2].max_inflight]
@@ -3443,7 +3445,13 @@ class SonderInferenceGateway(OpenAICompatibleGateway):
                     "expected_decode_work_ms": chosen_est.expected_decode_work_ms,
                     "locality_bonus_ms": chosen_est.locality_bonus_ms,
                     "total_cost_ms": chosen_est.total_cost_ms,
-                    "degraded_skipped": degraded_skipped,
+                    # Display labels only: the raw keys are full URLs (remote
+                    # paths included) and this decision reaches status,
+                    # response_meta and receipts.
+                    "degraded_skipped": [
+                        shown_urls.get(raw_key) or _display_endpoint_key(raw_key)
+                        for raw_key in degraded_skipped
+                    ],
                     "degraded_fallback": degraded_fallback,
                 }
                 self._last_routing_decision = decision

@@ -333,13 +333,18 @@ for the request carry `run_id = R` and `attributes.parent_request_id = R`.
   model each tier bound to it is served with (additive). It also carries
   `node_health` (per-endpoint health-gate verdicts) and `prefix_locality`
   (cache-locality summary and last routing decision), both content-free;
-  `node_health` is keyed by display URL (loopback URL, or scheme and host
-  only for a remote endpoint), never by the raw URL.
+  `node_health` keys, each verdict's `endpoint`, and
+  `prefix_locality.last_decision.selected_endpoint` / `degraded_skipped` are
+  display URLs (loopback URL, or scheme and host only for a remote endpoint);
+  raw remote paths never appear. Both fields are `null` when the provider's
+  settings or health read fails (the entry then carries only `detail`).
 - A metered OpenAI-compatible provider (remote endpoint with a spend ledger)
   reports `daily_cap_usd`, `spent_today_usd`, `day_utc`, `calls_today`,
   `key_slot_calls_today` and `cap_reached`, the same keys as the Anthropic
   provider. Loopback or unmetered gateways omit them; a ledger fault leaves
-  them out and never fails the status.
+  them out and never fails the status. Reading the ledger takes a
+  cross-process file lock (5 s timeout), so a contended lock can delay the
+  status response by up to about 5-10 s in the worst case.
 - `observatory.stats.emit_failures` counts telemetry-sink exceptions that
   `RuntimeTelemetry` swallowed. It is not `dropped_events` (producer buffer
   overflow); the two are separate and must not be summed.

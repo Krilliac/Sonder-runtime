@@ -838,7 +838,17 @@ def test_gateway_routes_away_after_sustained_throughput_drop_via_real_generate_r
     assert hosts.posts == [PRIMARY, PRIMARY, PRIMARY, PRIMARY]
     decision = gw._last_routing_decision
     assert isinstance(decision, dict)
-    assert WORKER in decision.get("degraded_skipped", ())
+    # Display label only: the raw worker URL carries a path.
+    assert "https://192.0.2.2:8443" in decision.get("degraded_skipped", ())
+    assert WORKER not in decision.get("degraded_skipped", ())
+    assert "sonder-inference/" not in json.dumps(decision)
+    meta = gw.last_response_meta
+    assert "sonder-inference/" not in json.dumps(meta, default=str)
+    blob = json.dumps(gw.provider_status(), default=str)
+    assert WORKER not in blob and "/sonder-inference" not in blob
+    assert TOKEN not in blob and ca_bundle not in blob
+    assert gw.provider_status()["sonder_inference"]["prefix_locality"][
+        "last_decision"]["degraded_skipped"] == ["https://192.0.2.2:8443"]
 
 
 def test_gateway_constructor_ignores_malformed_baselines_env_instead_of_crashing(
@@ -935,3 +945,30 @@ def test_provider_status_exposes_node_health_keyed_by_display_url(ca_bundle: str
     assert "bearer" not in routing and "secret" not in routing and "node1_token" not in blob
     assert "authorization" not in blob and "ca_bundle" not in blob
     assert ca_bundle.lower() not in blob
+
+
+@pytest.mark.parametrize(
+    "raw, expected",
+    [
+        ("https://user:pass@node.example:8443/sonder-inference?k=v", "https://node.example:8443"),
+        ("https://[2001:db8::1]:8443/secret/path", "https://[2001:db8::1]:8443"),
+        ("node.example:8443/path", "(unparsable endpoint)"),
+        ("node.example", "(unparsable endpoint)"),
+        ("unix:///run/sonder/infer.sock", "(unparsable endpoint)"),
+        ("http+unix://%2Frun%2Fsock/x", "(unparsable endpoint)"),
+        ("https://node.example:99999/x", "(unparsable endpoint)"),
+        ("https://node.example:notaport/x", "(unparsable endpoint)"),
+        ("http://127.0.0.1:11437/v1/", "http://127.0.0.1:11437/v1"),
+        ("http://user:pw@127.0.0.1:11437", "http://127.0.0.1:11437"),
+        ("https://remote.example/path?token=abc#frag", "https://remote.example"),
+        ("", "(unparsable endpoint)"),
+        (None, "(unparsable endpoint)"),
+    ],
+)
+def test_display_endpoint_key_never_leaks_credentials_paths_or_queries(raw, expected) -> None:
+    from sonder_runtime.adapters.inference.sonder_inference_gateway import _display_endpoint_key
+
+    shown = _display_endpoint_key(raw)
+    assert shown == expected
+    for secret in ("pass", "pw@", "token=abc", "secret", "k=v", "frag", "sonder-inference"):
+        assert secret not in shown

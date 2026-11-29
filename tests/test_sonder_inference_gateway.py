@@ -639,6 +639,9 @@ def test_provider_status_keys_and_types_when_ready():
     assert list(status) == ["sonder_inference"]
     entry = status["sonder_inference"]
     assert tuple(entry) == STATUS_KEYS
+    # Routing status: present (null only when settings/health fail), content-free.
+    assert entry.pop("node_health") == {}
+    assert set(entry.pop("prefix_locality")) == {"summary", "last_decision"}
     assert entry == {
         "provider": "sonder_inference",
         "state": "ready",
