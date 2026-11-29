@@ -13,6 +13,7 @@ from sonder_runtime.application.extensions.provenance_inventory import (
 from sonder_runtime.application.extensions.registry import (
     ExtensionAlreadyInstalledError,
     ExtensionHealthState,
+    ExtensionNotFoundError,
     ExtensionRegistry,
     ExtensionRegistryError,
     ExtensionScope,
@@ -33,13 +34,17 @@ def _manifest(name: str = "search", version: str = "1.2.3", *, crash_limit: int 
     )
 
 
-def _inventory(manifest: ExtensionManifest) -> ProvenanceInventory:
+def _inventory(manifest: ExtensionManifest, artifact_digest: str | None = None) -> ProvenanceInventory:
     digest = manifest.digest()
     return ProvenanceInventory.build([ExtensionProvenance(
-        manifest.extension_id, manifest.version, "signed-registry", _hash("artifact"), digest,
+        manifest.extension_id, manifest.version, "signed-registry", artifact_digest or _hash("artifact"), digest,
         SignatureRecord("release-key", "ed25519", "signature", digest),
         TrustRecord("signed-registry", TrustLevel.TRUSTED, "operator-approved"),
     )])
+
+
+def _receipt(digest: str | None = None) -> ExtensionArtifactReceipt:
+    return ExtensionArtifactReceipt("C:/staging/search.pkg", digest or _hash("artifact"), 8)
 
 
 def _registry(manifest: ExtensionManifest) -> ExtensionRegistry:
@@ -49,8 +54,10 @@ def _registry(manifest: ExtensionManifest) -> ExtensionRegistry:
 def test_project_and_global_slots_are_typed_and_snapshot_sorted():
     manifest = _manifest()
     registry = _registry(manifest)
-    global_record = registry.install(manifest, scope="global")
-    project_record = registry.install(manifest, scope=ExtensionScope.PROJECT, project_id="project-b")
+    global_record = registry.install(manifest, scope="global", artifact=_receipt())
+    project_record = registry.install(
+        manifest, scope=ExtensionScope.PROJECT, project_id="project-b", artifact=_receipt(),
+    )
 
     assert global_record.enabled and global_record.healthy
     assert project_record.project_id == "project-b"
@@ -101,7 +108,7 @@ def test_verified_artifact_admission_binds_digest_and_rejects_tampering():
 def test_disable_enable_and_quarantine_from_repeated_crash():
     manifest = _manifest(crash_limit=2)
     registry = _registry(manifest)
-    registry.install(manifest, scope="global")
+    registry.install(manifest, scope="global", artifact=_receipt())
     assert not registry.disable("sonder.search", scope="global").enabled
     assert registry.enable("sonder.search", scope="global").enabled
     assert not registry.record_crash("sonder.search", scope="global").health_state is ExtensionHealthState.QUARANTINED
@@ -167,7 +174,7 @@ def test_registry_without_provenance_rejects_unbound_artifact():
 def test_registry_without_provenance_downgrades_persisted_healthy_record():
     manifest = _manifest()
     trusted = _registry(manifest)
-    healthy = trusted.install(manifest, scope="global")
+    healthy = trusted.install(manifest, scope="global", artifact=_receipt())
     assert healthy.healthy and healthy.enabled
     repository = _MemoryRepository([healthy])
 
@@ -206,7 +213,9 @@ def test_verifier_receives_the_provenance_signing_material_and_signature():
         calls.append((material, signature))
         return True
 
-    record = ExtensionRegistry(provenance=inventory, signature_verifier=verifier).install(manifest, scope="global")
+    record = ExtensionRegistry(provenance=inventory, signature_verifier=verifier).install(
+        manifest, scope="global", artifact=_receipt(),
+    )
     provenance = inventory.record(manifest.extension_id)
     assert record.healthy and record.enabled
     assert calls == [(provenance.signing_material(), provenance.signature)]
@@ -244,7 +253,7 @@ def test_non_callable_verifier_is_rejected():
 
 def test_evaluate_health_uses_the_injected_verifier():
     manifest = _manifest()
-    record = _registry(manifest).install(manifest, scope="global")
+    record = _registry(manifest).install(manifest, scope="global", artifact=_receipt())
     repository = _MemoryRepository([record])
     unverified = ExtensionRegistry(provenance=_inventory(manifest), repository=repository)
     assert unverified.get(manifest.extension_id, scope="global").health_state is ExtensionHealthState.UNVERIFIED
@@ -256,3 +265,41 @@ def test_evaluate_health_uses_the_injected_verifier():
     repaired = verified.evaluate_health(manifest.extension_id, scope="global")
     assert repaired.healthy and repaired.enabled is False
     assert verified.enable(manifest.extension_id, scope="global").enabled is True
+
+
+def test_healthy_requires_an_artifact_receipt_bound_by_provenance():
+    manifest = _manifest()
+    missing = _registry(manifest).install(manifest, scope="global")
+    assert missing.health_state is ExtensionHealthState.UNVERIFIED
+    assert missing.health_reasons == ("artifact-missing",)
+    assert missing.enabled is False
+    bound = _registry(manifest).install(manifest, scope="global", artifact=_receipt())
+    assert bound.healthy and bound.enabled
+
+
+def test_update_cannot_create_an_installation():
+    manifest = _manifest()
+    registry = _registry(manifest)
+    with pytest.raises(ExtensionNotFoundError):
+        registry.update(manifest, scope="global", artifact=_receipt())
+    with pytest.raises(ExtensionNotFoundError):
+        registry.update(manifest, scope="project", project_id="alpha", artifact=_receipt())
+    assert len(registry.snapshot()) == 0
+
+
+def test_update_does_not_carry_a_stale_receipt_to_a_new_build():
+    first = _manifest()
+    second = _manifest(version="1.2.4")
+    old = _registry(first).install(first, scope="global", artifact=_receipt())
+    assert old.healthy
+    registry = ExtensionRegistry(
+        provenance=_inventory(second, _hash("artifact-2")), repository=_MemoryRepository([old]),
+        signature_verifier=accept_all_signatures_for_tests,
+    )
+    stale = registry.update(second, scope="global")
+    assert stale.health_state is ExtensionHealthState.UNVERIFIED
+    assert stale.health_reasons == ("artifact-digest-mismatch",)
+    assert stale.enabled is False
+    assert stale.artifact == old.artifact
+    fresh = registry.update(second, scope="global", artifact=_receipt(_hash("artifact-2")))
+    assert fresh.healthy and fresh.enabled

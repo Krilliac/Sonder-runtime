@@ -24,6 +24,7 @@ from sonder_runtime.application.extensions.provenance_inventory import (
 )
 from sonder_runtime.domain.extensions.manifest import ExtensionHealth, ExtensionIdentity, ExtensionManifest
 from sonder_runtime.domain.extensions.manifest import ExtensionResources
+from sonder_runtime.domain.extensions.artifact import ExtensionArtifactReceipt
 from sonder_runtime.interfaces.cli.extensions import ExtensionCommand
 from sonder_runtime.interfaces.http.facades.extensions import dispatch_extension_route
 from tests.extension_signature_fixtures import accept_all_signatures_for_tests
@@ -60,7 +61,10 @@ def _trusted_facade():
         TrustRecord("signed-registry", TrustLevel.TRUSTED, "operator-approved"),
     )])
     registry = ExtensionRegistry(provenance=inventory, signature_verifier=accept_all_signatures_for_tests)
-    registry.install(manifest, scope="global")
+    registry.install(
+        manifest, scope="global",
+        artifact=ExtensionArtifactReceipt("C:/staging/installed.pkg", sha256(b"artifact").hexdigest(), 8),
+    )
     facade, manager = _facade()
     facade._registry = registry
     return facade, manager
@@ -206,6 +210,10 @@ def test_define_installed_requires_healthy_persisted_record_and_reuses_budget():
 def test_http_registry_update_preserves_declared_resource_budget():
     facade, manager = _facade()
     authority = _authority("update", "registry_health")
+    # Update replaces an existing slot; it never creates one.
+    facade._registry.install(
+        ExtensionManifest(ExtensionIdentity("limited", "sonder"), "1.0.0", "extension-v1"), scope="global",
+    )
     try:
         updated = dispatch_extension_route(
             facade, "POST", "/v1/extensions/registry/update",
@@ -278,5 +286,19 @@ def test_facade_install_verified_does_not_assert_signature_verification():
         assert record.health_state.value == "unverified"
         assert record.health_reasons == ("provenance-unverified",)
         assert record.enabled is False
+    finally:
+        manager.close()
+
+
+def test_http_registry_update_cannot_create_an_installation():
+    facade, manager = _facade()
+    try:
+        result = dispatch_extension_route(
+            facade, "POST", "/v1/extensions/registry/update",
+            {"manifest": {"extension_id": "sonder.absent", "version": "1.0.0", "protocol": "extension-v1"}},
+            _authority("update"),
+        )
+        assert result is not None and result.status_code == 400
+        assert facade.registry_health(_authority("registry_health")).snapshot.records == ()
     finally:
         manager.close()

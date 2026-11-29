@@ -233,8 +233,15 @@ class ExtensionRegistry:
             raise ExtensionAlreadyInstalledError(f"extension already installed: {manifest.extension_id}")
         if key not in self._records and len(self._records) >= self._max_records:
             raise ExtensionRegistryError("extension registry capacity exhausted")
+        # A replacement without a fresh receipt keeps the old one; it only
+        # admits HEALTHY if its digest is the one provenance binds for the
+        # new manifest (see ``_evaluate``).
+        effective_artifact = artifact if artifact is not None else (
+            self._records[key].artifact if key in self._records else None
+        )
         health, quarantine = self._evaluate(
             manifest,
+            artifact=effective_artifact,
             protocol=protocol or manifest.protocol,
             available_dependencies=set(available_dependencies),
             granted_permissions=set(granted_permissions),
@@ -243,14 +250,22 @@ class ExtensionRegistry:
             manifest, normalized_scope, normalized_project, health, quarantine,
             enabled=health.state is ExtensionHealthState.HEALTHY,
             crash_count=self._records[key].crash_count if key in self._records else 0,
-            artifact=artifact if artifact is not None else (self._records[key].artifact if key in self._records else None),
+            artifact=effective_artifact,
         )
         self._records[key] = record
         self._persist()
         return record
 
     def update(self, manifest: ExtensionManifest, **kwargs: object) -> ExtensionInstallRecord:
-        """Replace an existing installation record after re-evaluating it."""
+        """Replace an existing installation record after re-evaluating it.
+
+        Update never creates an installation: the slot must already exist.
+        """
+        scope = kwargs.get("scope")
+        project_id = kwargs.get("project_id")
+        if not isinstance(scope, (str, ExtensionScope)) or (project_id is not None and not isinstance(project_id, str)):
+            raise ExtensionRegistryError("update requires a scope and an optional text project_id")
+        self._get(manifest.extension_id, scope, project_id)
         kwargs["replace"] = True
         return self.install(manifest, **kwargs)  # type: ignore[arg-type]
 
@@ -290,6 +305,7 @@ class ExtensionRegistry:
         record = self._get(extension_id, scope, project_id)
         health, quarantine = self._evaluate(
             record.manifest,
+            artifact=record.artifact,
             protocol=protocol or record.manifest.protocol,
             available_dependencies=set(available_dependencies),
             granted_permissions=set(granted_permissions),
@@ -394,6 +410,7 @@ class ExtensionRegistry:
         manifest = record.manifest
         health, quarantine = self._evaluate(
             manifest,
+            artifact=record.artifact,
             protocol=manifest.protocol,
             available_dependencies={dependency.name for dependency in manifest.dependencies},
             granted_permissions=set(manifest.permissions),
@@ -431,7 +448,7 @@ class ExtensionRegistry:
             )
             return False
 
-    def _evaluate(self, manifest: ExtensionManifest, *, protocol: str, available_dependencies: set[str], granted_permissions: set[str]) -> tuple[ProvenanceHealth, QuarantineDecision | None]:
+    def _evaluate(self, manifest: ExtensionManifest, *, artifact: ExtensionArtifactReceipt | None, protocol: str, available_dependencies: set[str], granted_permissions: set[str]) -> tuple[ProvenanceHealth, QuarantineDecision | None]:
         try:
             health = self._admission.evaluate(
                 manifest, protocol=protocol, available_dependencies=available_dependencies,
@@ -439,6 +456,17 @@ class ExtensionRegistry:
             )
         except KeyError:
             health = ProvenanceHealth(manifest.extension_id, ExtensionHealthState.UNVERIFIED, ("provenance-missing",))
+        if health.state is ExtensionHealthState.HEALTHY:
+            # HEALTHY also requires the installed bytes to be the build that
+            # provenance binds.  Admission only returns HEALTHY for the
+            # provenance record of this manifest's id and version.
+            bound_digest = self._admission.inventory.record(manifest.extension_id).artifact_digest
+            if artifact is None:
+                health = ProvenanceHealth(manifest.extension_id, ExtensionHealthState.UNVERIFIED, ("artifact-missing",))
+            elif artifact.artifact_digest != bound_digest:
+                health = ProvenanceHealth(
+                    manifest.extension_id, ExtensionHealthState.UNVERIFIED, ("artifact-digest-mismatch",),
+                )
         return health, health.quarantine
 
     @staticmethod

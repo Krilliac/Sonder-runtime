@@ -29,13 +29,17 @@ def _manifest(version="1.0.0", crash_limit=2):
                              health=ExtensionHealth(crash_limit=crash_limit))
 
 
-def _trusted(manifest):
+def _trusted(manifest, artifact=b"artifact"):
     digest = manifest.digest()
     return ProvenanceInventory.build([ExtensionProvenance(
-        manifest.extension_id, manifest.version, "signed-registry", sha256(b"artifact").hexdigest(), digest,
+        manifest.extension_id, manifest.version, "signed-registry", sha256(artifact).hexdigest(), digest,
         SignatureRecord("release", "ed25519", "sig", digest),
         TrustRecord("signed-registry", TrustLevel.TRUSTED, "operator-approved"),
     )])
+
+
+def _receipt():
+    return ExtensionArtifactReceipt("C:/staging/worker.pkg", sha256(b"artifact").hexdigest(), 8)
 
 
 def test_sqlite_registry_state_survives_reconstruction_and_retains_quarantine(tmp_path):
@@ -61,8 +65,8 @@ def test_sqlite_registry_keeps_project_crash_budgets_independent(tmp_path):
     registry = ExtensionRegistry(
         provenance=_trusted(manifest), repository=repository, signature_verifier=accept_all_signatures_for_tests,
     )
-    registry.install(manifest, scope="project", project_id="alpha")
-    registry.install(manifest, scope="project", project_id="beta")
+    registry.install(manifest, scope="project", project_id="alpha", artifact=_receipt())
+    registry.install(manifest, scope="project", project_id="beta", artifact=_receipt())
 
     registry.record_crash(manifest.extension_id, scope="project", project_id="alpha")
     beta = registry.record_crash(manifest.extension_id, scope="project", project_id="beta")
@@ -78,7 +82,7 @@ def test_sqlite_registry_persists_operator_disable(tmp_path):
     registry = ExtensionRegistry(
         provenance=_trusted(manifest), repository=repository, signature_verifier=accept_all_signatures_for_tests,
     )
-    registry.install(manifest, scope="global")
+    registry.install(manifest, scope="global", artifact=_receipt())
 
     registry.disable(manifest.extension_id, scope="global")
 
@@ -275,7 +279,7 @@ def test_verified_record_stays_runnable_across_restart_with_a_verifier(tmp_path)
         provenance=_trusted(manifest), repository=SQLiteExtensionStateRepository(db_path),
         signature_verifier=accept_all_signatures_for_tests,
     )
-    registry.install(manifest, scope="global")
+    registry.install(manifest, scope="global", artifact=_receipt())
     before = registry.snapshot().digest
 
     restored = ExtensionRegistry(
@@ -293,7 +297,7 @@ def test_downgraded_record_is_recoverable_once_a_verifier_admits_it(tmp_path):
     ExtensionRegistry(
         provenance=_trusted(manifest), repository=SQLiteExtensionStateRepository(db_path),
         signature_verifier=accept_all_signatures_for_tests,
-    ).install(manifest, scope="global")
+    ).install(manifest, scope="global", artifact=_receipt())
     downgraded = ExtensionRegistry(provenance=_trusted(manifest), repository=SQLiteExtensionStateRepository(db_path))
     assert downgraded.get(manifest.extension_id, scope="global").enabled is False
 
@@ -305,3 +309,25 @@ def test_downgraded_record_is_recoverable_once_a_verifier_admits_it(tmp_path):
     assert repaired.healthy and repaired.enabled is False
     assert REVALIDATED_ON_LOAD not in repaired.health_reasons
     assert verified.enable(manifest.extension_id, scope="global").enabled is True
+
+
+def test_revoked_build_is_downgraded_after_restart(tmp_path):
+    manifest = _manifest()
+    db_path = tmp_path / "extensions.db"
+    receipt = ExtensionArtifactReceipt("C:/staging/worker.pkg", sha256(b"artifact").hexdigest(), 8)
+    installed = ExtensionRegistry(
+        provenance=_trusted(manifest), repository=SQLiteExtensionStateRepository(db_path),
+        signature_verifier=accept_all_signatures_for_tests,
+    ).install_verified(manifest, receipt, scope="global")
+    assert installed.healthy and installed.enabled
+
+    restored = ExtensionRegistry(
+        provenance=_trusted(manifest, artifact=b"rebuilt"), repository=SQLiteExtensionStateRepository(db_path),
+        signature_verifier=accept_all_signatures_for_tests,
+    )
+    record = restored.get(manifest.extension_id, scope="global")
+    assert record.health_state is ExtensionHealthState.UNVERIFIED
+    assert record.health_reasons == ("artifact-digest-mismatch", REVALIDATED_ON_LOAD)
+    assert record.enabled is False
+    assert record.artifact == receipt
+    assert SQLiteExtensionStateRepository(db_path).load()[0].enabled is False

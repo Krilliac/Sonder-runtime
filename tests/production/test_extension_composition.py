@@ -20,6 +20,7 @@ from sonder_runtime.application.extensions.provenance_inventory import (
 )
 from sonder_runtime.application.extensions.facade import ExtensionApplicationFacade
 from sonder_runtime.domain.extensions.manifest import ExtensionIdentity, ExtensionManifest, ExtensionResources
+from sonder_runtime.domain.extensions.artifact import ExtensionArtifactReceipt
 from sonder_runtime.bootstrap import app as bootstrap_app
 from sonder_runtime.application.extensions.facade import ExtensionAuthority
 from sonder_runtime.interfaces.cli.extensions import ExtensionCommand
@@ -208,7 +209,10 @@ def test_persisted_healthy_installation_reaches_native_experiment_host(tmp_path,
         "operator", frozenset({"define_installed", "start", "stop"})
     )
     try:
-        application.extension_registry().install(manifest, scope="global")
+        application.extension_registry().install(
+            manifest, scope="global",
+            artifact=ExtensionArtifactReceipt("C:/staging/installed.pkg", sha256(b"artifact").hexdigest(), 8),
+        )
         defined = application.extension_facade().define_installed(
             "persisted-run", "sonder.installed", _server(),
             scope="global", project_id=None, authority=authority,
