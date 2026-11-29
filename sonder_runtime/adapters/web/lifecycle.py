@@ -61,6 +61,7 @@ from sonder_runtime.application.operations.startup_reconciliation import (
     RecordKind,
     StartupObservation,
     build_drain_plan,
+    recorded_process_identity,
 )
 from sonder_runtime.platform.metrics import MetricsRegistry
 from sonder_runtime.platform.service_state import (
@@ -245,6 +246,7 @@ class DurableJobObservationSource:
                 retryable=record.status.value in {"pending", "paused", "interrupted"},
                 process_id=view.process_id,
                 process_group_id=view.process_group_id,
+                process_identity=recorded_process_identity(view.metadata),
             ))
         return tuple(observations)
 

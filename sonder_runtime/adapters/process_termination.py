@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 from collections.abc import Callable
+import logging
 import os
 import signal
 import subprocess
@@ -16,6 +17,9 @@ from ..application.jobs.durable_registry import (
 )
 
 
+_LOG = logging.getLogger(__name__)
+
+
 class ProcessTreeSupervisor:
     """Execute bounded, truthful process-tree cleanup requests.
 
@@ -24,6 +28,13 @@ class ProcessTreeSupervisor:
     descendants alive and therefore cannot satisfy the cleanup contract.
     Dependencies are injectable so the adapter can be tested without creating
     or killing real processes.
+
+    A request rebuilt from durable state (``from_durable_state=True``) names a
+    pid recorded before a restart that may since belong to an unrelated
+    process.  Such a request is only signalled when it carries the recorded
+    process identity and the probe confirms that exact instance is still
+    running; without an identity it is refused before any probe or signal.
+    Live in-process requests keep the identity-optional behaviour.
     """
 
     def __init__(
@@ -50,6 +61,19 @@ class ProcessTreeSupervisor:
     def cleanup(self, request: ProcessTreeCleanupRequest) -> ProcessTreeCleanupReceipt:
         if not isinstance(request, ProcessTreeCleanupRequest):
             raise TypeError("request must be a ProcessTreeCleanupRequest")
+        if request.from_durable_state and request.process_identity is None:
+            _LOG.warning(
+                "refusing durable process-tree cleanup without a recorded "
+                "process identity: job_id=%r pid=%d",
+                request.job_id, request.process_id,
+            )
+            return ProcessTreeCleanupReceipt(
+                request.job_id, False, complete=False,
+                detail=(
+                    "refused: durable cleanup request has no recorded process "
+                    "identity; the pid may have been reused, so it was not signalled"
+                ),
+            )
         if request.root_exited and self._platform == "posix":
             if request.process_identity is not None:
                 state, observed_identity = self._process_probe(
@@ -75,6 +99,23 @@ class ProcessTreeSupervisor:
             ):
                 return self._confirm_exited_group(request)
             if state != PROCESS_ALIVE or observed_identity != request.process_identity:
+                if (
+                    request.from_durable_state
+                    and observed_identity is not None
+                    and observed_identity != request.process_identity
+                ):
+                    _LOG.warning(
+                        "refusing durable process-tree cleanup: recorded pid now "
+                        "belongs to a different process: job_id=%r pid=%d",
+                        request.job_id, request.process_id,
+                    )
+                    return ProcessTreeCleanupReceipt(
+                        request.job_id, False, complete=False,
+                        detail=(
+                            "original process is gone; the recorded pid now "
+                            "belongs to a different process and was not signalled"
+                        ),
+                    )
                 return ProcessTreeCleanupReceipt(
                     request.job_id,
                     False,

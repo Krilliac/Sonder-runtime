@@ -29,6 +29,7 @@ from ..operations.startup_reconciliation import (
     RecordKind,
     StartupObservation,
     build_drain_plan,
+    recorded_process_identity,
 )
 from ..ports.jobs import (
     JobIdentity, JobRecord, JobStatus, MAX_JOB_ATTEMPTS, TERMINAL_JOB_STATUSES,
@@ -73,7 +74,14 @@ def validated_output_batch(entries: Iterable[OutputAppend]) -> tuple[OutputAppen
 
 @dataclass(frozen=True, slots=True)
 class ProcessTreeCleanupRequest:
-    """Bounded request handed to a platform process supervisor."""
+    """Bounded request handed to a platform process supervisor.
+
+    ``from_durable_state`` marks a request rebuilt from a persisted record
+    (restart reconciliation, graceful drain) rather than from a live,
+    in-process handle.  Its pid may have been recycled since it was recorded,
+    so a supervisor must refuse to signal such a request unless
+    ``process_identity`` is present and still matches the running process.
+    """
 
     job_id: str
     process_id: int
@@ -82,6 +90,7 @@ class ProcessTreeCleanupRequest:
     reason: str = "job cancelled"
     process_identity: str | None = None
     root_exited: bool = False
+    from_durable_state: bool = False
 
     def __post_init__(self) -> None:
         if not self.job_id.strip() or self.process_id <= 0:
@@ -96,6 +105,8 @@ class ProcessTreeCleanupRequest:
             raise ValueError("process identity must be non-empty when provided")
         if type(self.root_exited) is not bool:
             raise ValueError("root_exited must be a Boolean")
+        if type(self.from_durable_state) is not bool:
+            raise ValueError("from_durable_state must be a Boolean")
 
 
 @dataclass(frozen=True, slots=True)
@@ -122,11 +133,19 @@ class ProcessTreeCleanupReceipt:
 
 @dataclass(frozen=True, slots=True)
 class JobRecoveryReport:
-    """Typed result of bounded restart reconciliation and cleanup."""
+    """Typed result of bounded restart reconciliation and cleanup.
+
+    ``interrupted_job_ids`` lists jobs whose orphan tree cleanup was proven
+    complete.  ``uncontained_job_ids`` lists jobs that were settled as
+    interrupted although no signal was sent (for example, no recorded process
+    identity, or the recorded pid now belongs to another process); their
+    process tree is not proven contained.
+    """
 
     plan: DrainPlan
     cleanup_receipts: tuple[ProcessTreeCleanupReceipt, ...]
     interrupted_job_ids: tuple[str, ...]
+    uncontained_job_ids: tuple[str, ...] = ()
 
 
 class ProcessTreeCleanupContract(Protocol):
@@ -543,6 +562,9 @@ class DurableJobRegistry:
                     retryable=record.status in {JobStatus.PENDING, JobStatus.PAUSED, JobStatus.INTERRUPTED},
                     process_id=process[0] if process else None,
                     process_group_id=process[1] if process else None,
+                    process_identity=recorded_process_identity(
+                        self._metadata.get(record.identity.job_id)
+                    ),
                 ))
             plan = build_drain_plan(observations, max_records=max_records, max_process_descendants=max_process_descendants)
             for result in plan.results:
@@ -565,6 +587,8 @@ class DurableJobRegistry:
         return ProcessTreeCleanupRequest(
             intent.record_id, intent.process_id, intent.process_group_id,
             intent.max_descendants, intent.reason,
+            process_identity=intent.process_identity,
+            from_durable_state=True,
         )
 
 
