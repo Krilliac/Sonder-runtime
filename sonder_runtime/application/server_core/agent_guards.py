@@ -301,9 +301,13 @@ def argv_value_outside_root(raw: str, base: Path, root: Path) -> bool:
     ):
         return False
     drive_relative = os.name == "nt" and bool(re.fullmatch(r"[A-Za-z]:[^:=]+", raw))
+    if drive_relative:
+        # `C:secret` resolves against the process's per-drive current
+        # directory, not `base`; pathlib's join would fold it into `base`
+        # when both are on the same drive, so it is never admitted.
+        return True
     path_like = (
-        drive_relative
-        or os.path.isabs(raw)
+        os.path.isabs(raw)
         or raw.startswith((".", "~"))
         or "/" in raw
         or "\\" in raw
