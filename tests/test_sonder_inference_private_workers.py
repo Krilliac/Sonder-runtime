@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import json
 import threading
+from contextlib import contextmanager
 from datetime import datetime, timezone
 
 import pytest
@@ -634,6 +635,91 @@ def test_overloaded_endpoint_fails_over_when_peer_has_free_capacity(ca_bundle):
     response = gateway.generate(ModelRequest(prompt="x", tier="fast"), _ctx())
     assert response.text == "ok"
     assert response.endpoint == WORKER.rsplit("/", 1)[0]
+
+class _RetrySink:
+    def __init__(self):
+        self.events = []
+
+    def emit(self, event):
+        self.events.append(event)
+
+    def observed(self):
+        return [(e.event_code, dict(e.fields)) for e in self.events
+                if e.event_code in ("route.selected", "retry.scheduled")]
+
+
+@contextmanager
+def _telemetry_turn():
+    from sonder_runtime.application.observability import runtime_telemetry
+    from sonder_runtime.application.session import provider_attempts
+
+    sink = _RetrySink()
+    runtime = runtime_telemetry.RuntimeTelemetry(
+        sink, session_id="rts-0123456789ab", version="0.9.0",
+        clock=lambda: datetime(2026, 11, 28, tzinfo=timezone.utc),
+    )
+    provider_attempts.install_provider_attempt_observer(runtime)
+    try:
+        turn = runtime.begin_turn(turn_id="req-failover", surface="http.chat_completions",
+                                  stream=False, requested_model="sonder")
+        with runtime.activate(turn):
+            yield sink
+    finally:
+        provider_attempts.clear_provider_attempt_observer(runtime)
+
+
+def _overloaded(payload):
+    import io
+    from urllib.error import HTTPError
+
+    return HTTPError(PRIMARY, 503, "overloaded", {}, io.BytesIO(b'{"error":{"code":"overloaded"}}'))
+
+
+@pytest.mark.parametrize("failure,reason_code", [
+    (_overloaded, "CAPACITY_EXCEEDED"),
+    (ConnectionRefusedError(), "DEPENDENCY_UNAVAILABLE"),
+])
+def test_endpoint_failover_resend_is_one_provider_retry(ca_bundle, failure, reason_code):
+    hosts = Hosts(chat={PRIMARY: failure})
+    gateway = _gateway(hosts, _env(ca_bundle))
+    with _telemetry_turn() as sink:
+        response = gateway.generate(ModelRequest(prompt="x", tier="fast"), _ctx())
+    assert response.text == "ok"
+    assert [b for b, _h, _ca in hosts.posts] == [PRIMARY, WORKER]
+    observed = sink.observed()
+    assert [(code, fields.get("attempt")) for code, fields in observed] == [
+        ("route.selected", 1), ("retry.scheduled", 2), ("route.selected", 2)]
+    assert observed[0][1]["status"] == "error" and observed[2][1]["status"] == "ok"
+    assert observed[1][1] == {"scope": "provider", "attempt": 2, "provider": "sonder_inference",
+                              "reason_code": reason_code}
+
+
+def test_refused_failover_onto_a_saturated_endpoint_is_not_a_retry(ca_bundle):
+    worker_entered = threading.Event()
+    release_worker = threading.Event()
+
+    def block_worker(payload):
+        worker_entered.set()
+        release_worker.wait(5)
+        return _chat(payload["model"])
+
+    hosts = Hosts(chat={WORKER: block_worker, PRIMARY: _overloaded})
+    gateway = _gateway(hosts, _env(ca_bundle))
+    gateway.provider_status()  # warm both health caches
+    occupant = threading.Thread(
+        target=lambda: gateway.generate(ModelRequest(prompt="occupy", tier="fast"), _ctx())
+    )
+    occupant.start()
+    try:
+        assert worker_entered.wait(5)
+        with _telemetry_turn() as sink:
+            with pytest.raises(CapacityExceeded):
+                gateway.generate(ModelRequest(prompt="second", tier="fast"), _ctx())
+    finally:
+        release_worker.set()
+        occupant.join(5)
+    assert [(code, fields.get("status")) for code, fields in sink.observed()] == [
+        ("route.selected", "error")]
 
 
 def test_cancelled_caller_exits_host_slot_queue_cleanly(ca_bundle):

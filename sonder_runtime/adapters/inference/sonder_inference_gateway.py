@@ -76,6 +76,7 @@ from ...application.ports.model_gateway import (
     require_model_text,
 )
 from ...application.ports.model_gateway_contract import Capability, CapabilityHealth
+from ...application.session.provider_attempts import report_provider_retry
 from .log_safe import redact_url, urlsplit_or_none
 from .si_text_capture import ENV_ALLOW_TEXT_CAPTURE, no_capture_headers
 from ...domain.common.errors import (
@@ -2826,10 +2827,16 @@ class SonderInferenceGateway(OpenAICompatibleGateway):
         # Both attempts and the backoff share one transport budget. Only an
         # HTTP error before SSE content can reach this classifier in production.
         deadline = time.monotonic() + self._call_timeout(settings, context)
+        # The due retry's reason code and back-off, reported where it is sent:
+        # after the wait, the liveness check and the budget check.
+        retry: tuple[str, float] | None = None
         for attempt in range(2):
             timeout = min(self._call_timeout(settings, context), deadline - time.monotonic())
             if timeout <= 0:
                 raise DeadlineExceeded("sonder-inference retry budget exhausted")
+            if retry is not None:
+                report_provider_retry(self._provider_label, attempt=attempt + 1,
+                                      reason_code=retry[0], delay_ms=int(retry[1] * 1000))
             try:
                 with trust_scope(settings.ca_bundle), stall_limits(
                     settings.stream_idle_seconds, settings.stream_first_content_seconds,
@@ -2842,6 +2849,7 @@ class SonderInferenceGateway(OpenAICompatibleGateway):
                 delay = self._retry_delay(exc)
                 if deadline - time.monotonic() <= delay:
                     raise
+                retry = (exc.code, delay)
                 if context.cancellation is not None:
                     context.cancellation.wait(delay)
                 else:
@@ -3563,6 +3571,11 @@ class SonderInferenceGateway(OpenAICompatibleGateway):
                     "sonder-inference placed request on %s (%s)",
                     endpoint.display_base_url, "private worker" if endpoint.private_worker else "primary",
                 )
+                if last_error is not None:
+                    # The same request, never executed on the excluded
+                    # endpoints, re-sent here: one provider retry per re-send.
+                    report_provider_retry(self._provider_label, attempt=len(excluded) + 1,
+                                          reason_code=last_error.code)
                 response = gateway._generate_here(request, context)
             except (SonderInferenceUnreachable, SonderInferenceOverloaded) as exc:
                 # Provably never executed there: another endpoint may take it.
