@@ -58,6 +58,8 @@ def dispatch_operations_events_route(
         return _error("operations events are unavailable", "server_error", 503)
     try:
         page = reader(limit=limit, cursor=cursor)
+        events = page["events"]
+        next_cursor = page.get("next_cursor")
     except ValueError:
         return _error("cursor is invalid", "invalid_request", 400)
     except Exception:
@@ -66,8 +68,8 @@ def dispatch_operations_events_route(
     return OperationsEventsResult(
         {
             "object": "operations_events",
-            "events": page["events"],
-            "next_cursor": page.get("next_cursor"),
+            "events": events,
+            "next_cursor": next_cursor,
             "limit": limit,
         }
     )

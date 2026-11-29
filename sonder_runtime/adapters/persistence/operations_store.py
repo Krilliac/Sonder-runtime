@@ -182,6 +182,9 @@ class OperationsStore:
         malformed token raises ``ValueError``.  Rows written under an older
         redaction version are passed through the current redactor again so
         the read surface never depends on what the writer once knew.
+
+        The 1000-row cap is the storage-level ceiling for any caller; the HTTP
+        route enforces its own tighter limit of 200 per page.
         """
         bounded = max(1, min(limit, 1000))
         sql = (

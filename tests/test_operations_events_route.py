@@ -35,15 +35,39 @@ def _record(store, count):
         )
 
 
+def _insert_raw(store, rows):
+    with sqlite3.connect(store._db_path) as conn:
+        for event_id, occurred in rows:
+            conn.execute(
+                "INSERT INTO operation_event (event_id, occurred_at_utc, component,"
+                " event_code, severity, summary, detail_json, redaction_version)"
+                " VALUES (?, ?, 'c', 'x', 'INFO', 's', '{}', 1)",
+                (event_id, occurred),
+            )
+
+
+FIXED_ROWS = [
+    ("evt_d", "2024-01-01T00:00:03Z"),
+    ("evt_b", "2024-01-01T00:00:02Z"),
+    ("evt_a", "2024-01-01T00:00:02Z"),
+    ("evt_c", "2024-01-01T00:00:02Z"),
+    ("evt_e", "2024-01-01T00:00:01Z"),
+]
+EXPECTED_ORDER = ["evt_d", "evt_a", "evt_b", "evt_c", "evt_e"]
+
+
 def test_store_pages_newest_first_without_overlap(store):
-    _record(store, 5)
-    first, cursor = store.list_events(2)
-    assert len(first) == 2 and cursor is not None
-    second, cursor2 = store.list_events(2, cursor)
-    third, cursor3 = store.list_events(2, cursor2)
-    ids = [e.event_id for e in first + second + third]
-    assert len(ids) == 5 and len(set(ids)) == 5
-    assert cursor3 is None
+    _insert_raw(store, FIXED_ROWS)
+    everything, none_left = store.list_events(10)
+    assert [e.event_id for e in everything] == EXPECTED_ORDER and none_left is None
+    seen = []
+    cursor = None
+    while True:
+        page, cursor = store.list_events(2, cursor)
+        seen.extend(e.event_id for e in page)
+        if cursor is None:
+            break
+    assert seen == EXPECTED_ORDER
     with pytest.raises(ValueError):
         store.list_events(2, "garbage")
 
@@ -70,6 +94,11 @@ def test_facade_limit_method_and_unavailable():
 
     ok = dispatch_operations_events_route(reader, "GET", ROUTE, {"limit": ["7"], "cursor": ["a|b"]})
     assert ok.status_code == 200 and ok.body["limit"] == 7 and seen == [(7, "a|b")]
+
+    def misshapen(*, limit, cursor):
+        return {"not_events": []}
+
+    assert dispatch_operations_events_route(misshapen, "GET", ROUTE).status_code == 500
     assert dispatch_operations_events_route(reader, "POST", ROUTE).status_code == 405
     for bad in ("0", "201", "x"):
         assert dispatch_operations_events_route(reader, "GET", ROUTE, {"limit": [bad]}).status_code == 400
@@ -136,3 +165,39 @@ def test_route_returns_recorded_events_and_respects_limit(served, store):
     status, body = _get(served, ROUTE + "?limit=2&cursor=" + limited["next_cursor"].replace("|", "%7C"), AUTH)
     assert len(json.loads(body)["events"]) == 2
     assert _get(served, ROUTE + "?limit=0", AUTH)[0] == 400
+
+
+def test_route_orders_newest_first_with_id_ascending_ties(served, store):
+    _insert_raw(store, FIXED_ROWS)
+    status, body = _get(served, ROUTE, AUTH)
+    assert status == 200
+    assert [e["event_id"] for e in json.loads(body)["events"]] == EXPECTED_ORDER
+    status, body = _get(served, ROUTE + "?limit=2", AUTH)
+    first = json.loads(body)
+    cursor = first["next_cursor"].replace("|", "%7C")
+    status, body = _get(served, ROUTE + "?limit=3&cursor=" + cursor, AUTH)
+    assert [e["event_id"] for e in first["events"]] == EXPECTED_ORDER[:2]
+    assert [e["event_id"] for e in json.loads(body)["events"]] == EXPECTED_ORDER[2:]
+
+
+def test_route_rejects_malformed_and_oversized_cursor(served, store):
+    _record(store, 2)
+    assert _get(served, ROUTE + "?cursor=garbage", AUTH)[0] == 400
+    assert _get(served, ROUTE + "?cursor=" + "a" * 129, AUTH)[0] == 400
+
+
+def test_route_forbids_authenticated_non_admin(served, store, monkeypatch):
+    _record(store, 1)
+    context = {"mode": "account", "authorized": True, "api_key": False,
+               "account": {"username": "reader", "role": "user"}}
+    monkeypatch.setattr(ts.Handler, "_request_auth_context", lambda self: context)
+    status, body = _get(served, ROUTE, AUTH)
+    assert status == 403
+    assert b"hunter2" not in body and b"event_code" not in body
+
+
+def test_route_in_both_mode_needs_an_account_besides_the_key(served, store, monkeypatch):
+    _record(store, 1)
+    monkeypatch.setattr(ts, "AUTH_MODE", "both")
+    status, _ = _get(served, ROUTE, AUTH)
+    assert status == 401
