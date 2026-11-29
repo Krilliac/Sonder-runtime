@@ -11,6 +11,7 @@ import json
 from pathlib import Path
 import sqlite3
 from threading import Lock
+import time
 from typing import Any, Callable, Iterable, Iterator, Mapping
 from uuid import uuid4
 
@@ -38,6 +39,7 @@ from sonder_runtime.domain.common.errors import (
 )
 
 
+from sonder_runtime.adapters.process_liveness import PROCESS_ALIVE, PROCESS_DEAD, probe_process
 from .worker_capacity import SQLiteWorkerCapacity, initialize_capacity_schema
 
 
@@ -972,15 +974,83 @@ class SQLiteDurableJobRegistry(SQLiteWorkerCapacity):
         """Compatibility projection of bounded stale-lease reconciliation."""
         return self.reconcile_stale(now=now, max_records=max_records).interrupted
 
+    def _unexpired_lease_ids(self, now: str) -> frozenset[str]:
+        """Active jobs whose worker lease is still valid: their owner is live."""
+        with self._connect() as connection:
+            rows = connection.execute(
+                "SELECT job_id FROM durable_job WHERE status IN (?,?) "
+                "AND lease_until IS NOT NULL AND lease_until>?",
+                (JobStatus.CLAIMED.value, JobStatus.RUNNING.value, now),
+            ).fetchall()
+        return frozenset(str(row[0]) for row in rows)
+
+    def record_cleanup_attempt(self, job_id: str, *, process_identity: str) -> None:
+        """Remember that recovery already issued cleanup for this process identity.
+
+        Metadata only: the record revision is unchanged, so revision-bound
+        cleanup evidence stays valid.
+        """
+        if not process_identity.strip():
+            raise ValueError("process_identity is required")
+        with self._lock, self._connect() as connection:
+            connection.execute("BEGIN IMMEDIATE")
+            row = self._row(connection, job_id)
+            if row is None:
+                raise KeyError(f"unknown job {job_id!r}")
+            updated = {} if row[21] is None else json.loads(row[21])
+            updated["recovery_cleanup_identity"] = process_identity
+            connection.execute(
+                "UPDATE durable_job SET metadata_json=? WHERE job_id=?",
+                (_json(updated), job_id),
+            )
+
+    @staticmethod
+    def _recorded_owner(
+        job_id: str, metadata: Mapping[str, Any], leased: frozenset[str],
+        owner_instance_id: str, owner_alive: bool | None,
+        process_probe: Callable[[object, str | None], tuple[str, str | None]],
+    ) -> tuple[str, bool | None]:
+        """Return ``(owner label, liveness)``; death is proven, never assumed.
+
+        ``False`` only when the recorded creator pid is gone or now belongs to a
+        different process instance.  Unexpired leases, live owners, unknown
+        probes and records with no owner metadata (older builds) are never
+        ``False``, so they are left untouched.
+        """
+        if job_id in leased:
+            return "lease-holder", True
+        if owner_alive is not None:
+            return owner_instance_id, owner_alive
+        pid, identity = metadata.get("owner_pid"), metadata.get("owner_identity")
+        if isinstance(pid, int) and not isinstance(pid, bool) and isinstance(identity, str) and identity:
+            state, _observed = process_probe(pid, identity)
+            if state == PROCESS_DEAD:
+                return f"pid:{pid}", False
+            return f"pid:{pid}", True if state == PROCESS_ALIVE else None
+        return owner_instance_id or "unrecorded-owner", None
+
     def reconcile_recovery(self, *, owner_instance_id: str = "", owner_alive: bool | None = None,
-                           max_records: int = 100, max_process_descendants: int = 64) -> DrainPlan:
-        """Build the bounded process-tree recovery plan for startup."""
+                           max_records: int = 100, max_process_descendants: int = 64,
+                           now: str | None = None,
+                           process_probe: Callable[[object, str | None], tuple[str, str | None]] = probe_process,
+                           ) -> DrainPlan:
+        """Build the bounded process-tree recovery plan for startup.
+
+        With ``owner_alive=None`` (the default) each record's own recorded
+        creator is probed; an explicit value overrides that for every record
+        without a live lease.
+        """
+        leased = self._unexpired_lease_ids(self._clock() if now is None else now)
         observations = []
         for record in self.list(include_terminal=False, limit=max_records + 1):
             view = self.view(record.identity.job_id)
+            label, alive = self._recorded_owner(
+                record.identity.job_id, view.metadata or {}, leased,
+                owner_instance_id, owner_alive, process_probe,
+            )
             observations.append(StartupObservation(
                 RecordKind.JOB, record.identity.job_id, record.status.value,
-                owner_instance_id=owner_instance_id, owner_alive=owner_alive,
+                owner_instance_id=label, owner_alive=alive,
                 checkpoint_available=record.status in {JobStatus.PAUSED, JobStatus.INTERRUPTED},
                 retryable=record.status in {JobStatus.PENDING, JobStatus.PAUSED, JobStatus.INTERRUPTED},
                 process_id=view.process_id, process_group_id=view.process_group_id,
@@ -998,19 +1068,45 @@ class SQLiteDurableJobRegistry(SQLiteWorkerCapacity):
                     self.transition(record.identity.job_id, JobStatus.INTERRUPTED)
         return plan
 
-    def reconcile_with_cleanup(self, supervisor: ProcessTreeCleanupContract, **kwargs: Any) -> JobRecoveryReport:
-        plan = self.reconcile_recovery(**kwargs)
+    def reconcile_with_cleanup(
+        self, supervisor: ProcessTreeCleanupContract, *, max_seconds: float = 30.0,
+        process_probe: Callable[[object, str | None], tuple[str, str | None]] = probe_process,
+        **kwargs: Any,
+    ) -> JobRecoveryReport:
+        """Reap only owner-dead records, bound to their recorded process identity.
+
+        A record with no recorded process identity is never signalled.  Cleanup
+        is issued at most once per identity unless that exact process instance
+        is still alive; the supervisor re-probes the identity before signalling.
+        Intents left when ``max_seconds`` elapses stay for the next start.
+        """
+        plan = self.reconcile_recovery(process_probe=process_probe, **kwargs)
+        deadline = time.monotonic() + max_seconds
         receipts: list[ProcessTreeCleanupReceipt] = []
         interrupted: list[str] = []
+        deferred = 0
         for intent in plan.cleanup_intents:
+            if time.monotonic() >= deadline:
+                deferred += 1
+                continue
+            metadata = self.view(intent.record_id).metadata or {}
+            identity = metadata.get("process_instance_identity")
+            if not isinstance(identity, str) or not identity:
+                continue
+            if metadata.get("recovery_cleanup_identity") == identity:
+                state, _observed = process_probe(intent.process_id, identity)
+                if state != PROCESS_ALIVE:
+                    continue
             request = ProcessTreeCleanupRequest(intent.record_id, intent.process_id,
-                                                intent.process_group_id, intent.max_descendants, intent.reason)
+                                                intent.process_group_id, intent.max_descendants, intent.reason,
+                                                process_identity=identity)
             receipt = supervisor.cleanup(request)
             if not isinstance(receipt, ProcessTreeCleanupReceipt):
                 raise TypeError("process supervisor returned an invalid receipt")
             if receipt.job_id != intent.record_id:
                 raise ValueError("process supervisor returned a receipt for the wrong job")
             receipts.append(receipt)
+            self.record_cleanup_attempt(intent.record_id, process_identity=identity)
             if receipt.complete:
                 record = self.poll(intent.record_id)
                 if record.status is JobStatus.CANCELLATION_REQUESTED:
@@ -1018,7 +1114,7 @@ class SQLiteDurableJobRegistry(SQLiteWorkerCapacity):
                 elif not record.is_terminal:
                     self.transition(intent.record_id, JobStatus.INTERRUPTED, error="orphan process tree cleaned")
                     interrupted.append(intent.record_id)
-        return JobRecoveryReport(plan, tuple(receipts), tuple(interrupted))
+        return JobRecoveryReport(plan, tuple(receipts), tuple(interrupted), deferred)
 
 
 def initialize_schema(connection: sqlite3.Connection) -> None:

@@ -3761,7 +3761,6 @@ def main(
     finally:
         _serve_logger.info("HTTP server shutting down")
         cloud_refresh_stop.set()
-        cleanup("job-recovery-guard", job_recovery_guard.close)
         if startup_completed and lifecycle is not None:
             coordinator = getattr(lifecycle, "coordinator", None)
             if not getattr(coordinator, "draining", False):
@@ -3802,6 +3801,7 @@ def main(
             )
         if memory_service is not None and memory_service is not graph_memory:
             cleanup("memory-replication", memory_service.close)
+        cleanup("job-recovery-guard", job_recovery_guard.close)  # last: the lock outlives drain and close
         _serve_logger.info("HTTP server stopped")
     if cleanup_errors:
         raise RuntimeError("HTTP server cleanup is incomplete: " + ", ".join(cleanup_errors))

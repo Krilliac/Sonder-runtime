@@ -1,4 +1,5 @@
 from sonder_runtime.adapters.persistence.sqlite.job_registry import SQLiteDurableJobRegistry
+from sonder_runtime.adapters.process_liveness import PROCESS_DEAD
 from sonder_runtime.application.jobs.durable_registry import DurableJobRegistry
 from sonder_runtime.application.ports.jobs import JobIdentity, JobStatus
 
@@ -29,9 +30,9 @@ def test_sqlite_recovery_sees_live_jobs_beyond_old_history(tmp_path):
     for i in range(6):
         registry.create(_identity(f"old{i}"))
         registry.transition(f"old{i}", JobStatus.SUCCEEDED)
-    registry.create(_identity("live"))
+    registry.start(_identity("live"), metadata={"owner_pid": 7, "owner_identity": "gone-owner"})
     registry.transition("live", JobStatus.RUNNING)
-    plan = registry.reconcile_recovery(max_records=2)
+    plan = registry.reconcile_recovery(max_records=2, process_probe=lambda _pid, _identity: (PROCESS_DEAD, None))
     assert [r.observation.record_id for r in plan.results] == ["live"]
     assert registry.poll("live").status is JobStatus.INTERRUPTED
 

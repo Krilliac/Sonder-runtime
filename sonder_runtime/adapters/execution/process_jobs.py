@@ -226,6 +226,13 @@ class SubprocessJobProvider:
             self._effect_binding.recover_before_restart()
         self._restore_deadlines()
 
+    def _owner_identity(self) -> str:
+        """This process's instance identity, or "" when it cannot be read."""
+        try:
+            return self._process_identity_resolver(os.getpid()) or ""
+        except Exception:
+            return ""
+
     def start(self, request: ProcessJobRequest) -> ProcessJobStart:
         if not isinstance(request, ProcessJobRequest):
             raise TypeError("request must be a ProcessJobRequest")
@@ -337,6 +344,10 @@ class SubprocessJobProvider:
             "memory_limit_bytes": request.memory_limit_bytes,
             "launch_state": "reserved",
             "require_job_scope": "1" if request.require_job_scope else "0",
+            # Who created this job: startup recovery reaps only when this exact
+            # process instance is provably gone.
+            "owner_pid": os.getpid(),
+            "owner_identity": self._owner_identity(),
         })
         if prepared_scope is not None:
             persisted_metadata.update(dict(prepared_scope.metadata))

@@ -1,11 +1,15 @@
-"""Run durable-job recovery once at server startup, under an instance guard.
+"""Run durable-job recovery once at server startup.
 
-``reconcile_with_cleanup`` kills orphaned process trees when told the recorded
-owner is dead.  Nothing in the job store names an owner, so "the owner is dead"
-is only provable while this process holds an exclusive OS lock that every
-earlier owner must have released by dying.  The lock is held for the life of
-the server (the caller closes the supplied ``ExitStack``); a second live
-instance cannot take it and therefore never reaps the first one's jobs.
+Safety does not rest on the instance lock.  Each process job records its
+creator (``owner_pid`` plus a process-instance identity) and the registry
+reaps a record only when that exact creator is provably gone; records with a
+live owner, an unexpired lease, or no owner metadata (older builds, REPL and
+MCP-created jobs of a live process) are left untouched, and cleanup is bound
+to the recorded process identity so a recycled pid is never signalled.
+
+The exclusive lock taken here only stops two servers from running recovery at
+once.  It is held for the life of the server (the caller closes the supplied
+``ExitStack`` last) and is not proof that any owner is dead.
 
 Failures are logged and swallowed: recovery must not stop the server starting.
 """
@@ -43,7 +47,7 @@ def recover_jobs_at_startup(
     """
     recover: Callable[..., JobRecoveryReport] | None = getattr(application, "job_recovery", None)
     if not callable(recover):
-        logger.debug("job recovery skipped: no application graph")
+        logger.info("job recovery skipped: no application graph with job recovery")
         return None
     try:
         guard.enter_context(exclusive_file_lock(lock_path or default_lock_path(), timeout=0, purpose="runtime-instance"))
@@ -54,14 +58,15 @@ def recover_jobs_at_startup(
         logger.warning("job recovery skipped: instance lock unavailable", exc_info=True)
         return None
     try:
-        report = recover(owner_alive=False)
+        report = recover()
         logger.info(
             "job recovery completed: records=%d cleanup_requested=%d cleanup_complete=%d "
-            "interrupted=%d truncated=%s",
+            "interrupted=%d deferred=%d truncated=%s",
             len(report.plan.results),
             len(report.cleanup_receipts),
             sum(1 for receipt in report.cleanup_receipts if receipt.complete),
             len(report.interrupted_job_ids),
+            report.deferred_cleanups,
             report.plan.truncated,
         )
     except Exception:

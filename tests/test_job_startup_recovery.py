@@ -1,9 +1,10 @@
-"""Startup job recovery: orphan reaping, owner safety, idempotency, serve wiring."""
+"""Startup job recovery: per-record owner proof, pid-reuse safety, serve wiring."""
 from __future__ import annotations
 
 import contextlib
 import logging
 import os
+import subprocess
 import sys
 import time
 from pathlib import Path
@@ -12,193 +13,335 @@ from types import SimpleNamespace
 import pytest
 
 import sonder_runtime.interfaces.http.serve as ts
-from sonder_runtime.adapters.execution.process_jobs import SubprocessJobProvider
-from sonder_runtime.adapters.filesystem.durable_locks import exclusive_file_lock
+from sonder_runtime.adapters.filesystem.durable_locks import LockTimeout, exclusive_file_lock
 from sonder_runtime.adapters.persistence.sqlite.job_registry import SQLiteDurableJobRegistry
 from sonder_runtime.adapters.process_liveness import PROCESS_DEAD, probe_process
 from sonder_runtime.adapters.process_termination import ProcessTreeSupervisor
-from sonder_runtime.application.execution.process_jobs import ProcessJobRequest
 from sonder_runtime.application.jobs.durable_registry import JobRecoveryReport
 from sonder_runtime.application.operations.startup_reconciliation import DrainPlan
 from sonder_runtime.application.ports.jobs import JobIdentity, JobStatus
 from sonder_runtime.bootstrap.job_startup_recovery import recover_jobs_at_startup
 
 _LOG = logging.getLogger("test.job_startup_recovery")
+_REPO = Path(__file__).resolve().parents[1]
 
-# Parent starts a grandchild, records its pid, then sleeps: a two-level tree.
-_TREE_SCRIPT = (
-    "import subprocess, sys, time\n"
-    "child = subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(60)'])\n"
-    "open(sys.argv[1], 'w').write(str(child.pid))\n"
-    "time.sleep(60)\n"
+# A REPL-style owner: a separate process that creates a real process job through
+# the provider (never taking the server's instance lock), then stays alive.
+_OWNER_SCRIPT = """
+import os, subprocess, sys, time
+from pathlib import Path
+from sonder_runtime.adapters.execution.process_jobs import SubprocessJobProvider
+from sonder_runtime.adapters.persistence.sqlite.job_registry import SQLiteDurableJobRegistry
+from sonder_runtime.adapters.process_termination import ProcessTreeSupervisor
+from sonder_runtime.application.execution.process_jobs import ProcessJobRequest
+from sonder_runtime.application.ports.jobs import JobIdentity, JobStatus
+
+database, job_id, workdir = sys.argv[1], sys.argv[2], Path(sys.argv[3])
+tree = (
+    "import subprocess, sys, time\\n"
+    "child = subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(120)'])\\n"
+    "open(sys.argv[1], 'w').write(str(child.pid))\\n"
+    "time.sleep(120)\\n"
 )
+registry = SQLiteDurableJobRegistry(database)
+provider = SubprocessJobProvider(
+    registry, process_cleanup=ProcessTreeSupervisor(platform_name=os.name),
+    platform_name=os.name,
+)
+provider.start(ProcessJobRequest(
+    JobIdentity(job_id, "mcp-provider", "op-owner", "idem-" + job_id),
+    (sys.executable, "-c", tree, str(workdir / "grandchild.pid")),
+    cwd=workdir, max_descendants=4,
+))
+registry.transition(job_id, JobStatus.RUNNING)
+while not (workdir / "grandchild.pid").exists():
+    time.sleep(0.05)
+(workdir / "ready").write_text("1")
+time.sleep(120)
+"""
 
 
 def _dead(pid: int) -> bool:
     return probe_process(pid)[0] == PROCESS_DEAD
 
 
-def _wait_for_file(path: Path) -> int:
-    deadline = time.monotonic() + 15
+def _wait_until(predicate, what: str, seconds: float = 20.0) -> None:
+    deadline = time.monotonic() + seconds
     while time.monotonic() < deadline:
-        if path.exists() and path.read_text().strip():
-            return int(path.read_text())
+        if predicate():
+            return
         time.sleep(0.05)
-    raise AssertionError("grandchild pid was never recorded")
+    raise AssertionError(what)
 
 
-def _application(database: Path, cleanup: ProcessTreeSupervisor) -> SimpleNamespace:
-    """Mirror bootstrap.app.recover_jobs over a freshly reopened registry."""
-    reopened = SQLiteDurableJobRegistry(database)
-    return SimpleNamespace(
-        job_recovery=lambda **kwargs: reopened.reconcile_with_cleanup(cleanup, **kwargs),
-        registry=reopened,
+class _CountingSupervisor:
+    """The real supervisor, recording every cleanup request it is asked to run."""
+
+    def __init__(self) -> None:
+        self.inner = ProcessTreeSupervisor(platform_name=os.name, timeout_seconds=5)
+        self.requests: list = []
+
+    def cleanup(self, request):
+        self.requests.append(request)
+        return self.inner.cleanup(request)
+
+
+def _recover(database: Path, supervisor, tmp_path: Path, guard=None):
+    registry = SQLiteDurableJobRegistry(database)
+    application = SimpleNamespace(
+        job_recovery=lambda **kwargs: registry.reconcile_with_cleanup(supervisor, **kwargs),
     )
-
-
-def _start_tree_job(tmp_path: Path, job_id: str):
-    database = tmp_path / "jobs.db"
-    cleanup = ProcessTreeSupervisor(platform_name=os.name, timeout_seconds=5)
-    first = SQLiteDurableJobRegistry(database)
-    provider = SubprocessJobProvider(first, process_cleanup=cleanup, platform_name=os.name)
-    pid_file = tmp_path / "grandchild.pid"
-    provider.start(ProcessJobRequest(
-        JobIdentity(job_id, "mcp-provider", "op-startup", f"idem-{job_id}"),
-        (sys.executable, "-c", _TREE_SCRIPT, str(pid_file)),
-        cwd=tmp_path,
-        max_descendants=4,
-    ))
-    first.transition(job_id, JobStatus.RUNNING)
-    return database, cleanup, provider, _wait_for_file(pid_file)
-
-
-def _kill_leftovers(provider: SubprocessJobProvider, job_id: str, grandchild: int) -> None:
-    process = provider._processes.get(job_id)
-    if process is not None:
-        if process.poll() is None:
-            process.kill()
-        process.wait(timeout=3)
-    if not _dead(grandchild):
-        with contextlib.suppress(OSError):
-            os.kill(grandchild, 9)
-
-
-def test_startup_recovery_reaps_orphan_tree_after_owner_dies(tmp_path):
-    job_id = "startup-orphan"
-    database, cleanup, provider, grandchild = _start_tree_job(tmp_path, job_id)
-    root_pid = provider._processes[job_id].pid
-    guard = contextlib.ExitStack()
-    try:
-        # The owning runtime "dies": its in-memory registry/provider are
-        # abandoned without cleanup; only the durable record and the live
-        # processes remain.
-        application = _application(database, cleanup)
+    with contextlib.ExitStack() as stack:
         report = recover_jobs_at_startup(
             application, lock_path=str(tmp_path / "jobs.db.instance.lock"),
-            guard=guard, logger=_LOG,
+            guard=stack if guard is None else guard, logger=_LOG,
         )
+    return report, registry
+
+
+class _Owner:
+    """A live owning process plus the job tree it created."""
+
+    def __init__(self, tmp_path: Path, job_id: str) -> None:
+        self.job_id = job_id
+        self.database = tmp_path / "jobs.db"
+        script = tmp_path / "owner.py"
+        script.write_text(_OWNER_SCRIPT)
+        env = dict(os.environ, PYTHONPATH=str(_REPO))
+        self.process = subprocess.Popen(
+            [sys.executable, str(script), str(self.database), job_id, str(tmp_path)],
+            cwd=str(_REPO), env=env,
+        )
+        _wait_until(lambda: (tmp_path / "ready").exists(), "owner never became ready", 60)
+        self.grandchild = int((tmp_path / "grandchild.pid").read_text())
+        view = SQLiteDurableJobRegistry(self.database).view(job_id)
+        self.root = int(view.process_id)
+
+    def die(self) -> None:
+        """The owning runtime dies without cleanup; its tree stays behind."""
+        self.process.kill()
+        self.process.wait(timeout=10)
+
+    def close(self) -> None:
+        self.die()
+        for pid in (self.root, self.grandchild):
+            if not _dead(pid):
+                with contextlib.suppress(OSError):
+                    os.kill(pid, 9)
+
+
+@pytest.fixture
+def owner(tmp_path):
+    created = _Owner(tmp_path, "startup-orphan")
+    try:
+        yield created
+    finally:
+        created.close()
+
+
+def test_live_non_server_owner_is_not_reaped(owner, tmp_path):
+    supervisor = _CountingSupervisor()
+    report, registry = _recover(owner.database, supervisor, tmp_path)
+    assert report is not None
+    assert supervisor.requests == []
+    assert report.interrupted_job_ids == ()
+    assert registry.poll(owner.job_id).status is JobStatus.RUNNING
+    assert not _dead(owner.root)
+    assert not _dead(owner.grandchild)
+
+
+def test_dead_owner_record_is_reaped_with_its_identity(owner, tmp_path):
+    owner.die()
+    supervisor = _CountingSupervisor()
+    report, registry = _recover(owner.database, supervisor, tmp_path)
+    assert report is not None
+    assert len(supervisor.requests) == 1
+    assert supervisor.requests[0].process_identity  # bound to the recorded process instance
+    _wait_until(lambda: _dead(owner.root) and _dead(owner.grandchild), "tree was not reaped")
+    if os.name == "nt":
+        # taskkill /T reaps the tree, but without a retained Job Object the
+        # receipt is incomplete, so the record must not claim cleanup.
+        assert report.cleanup_receipts[0].complete is False
+        assert report.interrupted_job_ids == ()
+        assert registry.poll(owner.job_id).status is JobStatus.RUNNING
+    else:
+        assert report.cleanup_receipts[0].complete is True
+        assert report.interrupted_job_ids == (owner.job_id,)
+        assert registry.poll(owner.job_id).status is JobStatus.INTERRUPTED
+
+
+def test_second_start_does_not_reissue_cleanup(owner, tmp_path):
+    """Runs on Windows too, where the record stays RUNNING after the first pass."""
+    owner.die()
+    supervisor = _CountingSupervisor()
+    first, _ = _recover(owner.database, supervisor, tmp_path)
+    assert first is not None and len(supervisor.requests) == 1
+    _wait_until(lambda: _dead(owner.root), "root was not reaped")
+    second, registry = _recover(owner.database, supervisor, tmp_path)
+    assert second is not None
+    assert len(supervisor.requests) == 1, "cleanup was re-issued for a dead identity"
+    assert second.cleanup_receipts == ()
+    metadata = registry.view(owner.job_id).metadata
+    assert metadata["recovery_cleanup_identity"] == supervisor.requests[0].process_identity
+
+
+def _attach_foreign_process(tmp_path: Path, metadata: dict, job_id: str):
+    """A RUNNING record bound to a live, unrelated process (a reused pid)."""
+    database = tmp_path / "jobs.db"
+    registry = SQLiteDurableJobRegistry(database)
+    bystander = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(120)"])
+    registry.start(JobIdentity(job_id, "mcp-provider", "op-foreign", "idem-" + job_id))
+    registry.attach_process(
+        job_id, process_id=bystander.pid,
+        process_group_id=bystander.pid if os.name == "posix" else None, metadata=metadata,
+    )
+    registry.transition(job_id, JobStatus.RUNNING)
+    return database, bystander
+
+
+def _dead_pid() -> int:
+    finished = subprocess.Popen([sys.executable, "-c", "pass"])
+    finished.wait(timeout=30)
+    return finished.pid
+
+
+def test_identity_mismatch_never_kills_the_process_now_using_the_pid(tmp_path):
+    database, bystander = _attach_foreign_process(tmp_path, {
+        "owner_pid": _dead_pid(), "owner_identity": "gone-owner",
+        "process_instance_identity": "identity-of-the-old-job-process",
+    }, "reused-pid")
+    try:
+        supervisor = _CountingSupervisor()
+        report, registry = _recover(database, supervisor, tmp_path)
         assert report is not None
-        assert len(report.cleanup_receipts) == 1
-        assert report.cleanup_receipts[0].requested is True
-        provider._processes[job_id].wait(timeout=5)
-        deadline = time.monotonic() + 5
-        while time.monotonic() < deadline and not _dead(grandchild):
-            time.sleep(0.05)
-        assert _dead(root_pid)
-        assert _dead(grandchild)
-        if os.name == "nt":
-            # taskkill /T reaps the tree, but without a retained Job Object the
-            # receipt stays incomplete, so the record must not claim cleanup.
-            assert report.cleanup_receipts[0].complete is False
-            assert report.interrupted_job_ids == ()
-            assert application.registry.poll(job_id).status is JobStatus.RUNNING
-        else:
-            assert report.cleanup_receipts[0].complete is True
-            assert report.interrupted_job_ids == (job_id,)
-            assert application.registry.poll(job_id).status is JobStatus.INTERRUPTED
+        assert len(supervisor.requests) == 1
+        assert supervisor.requests[0].process_identity == "identity-of-the-old-job-process"
+        assert report.cleanup_receipts[0].requested is False
+        assert report.cleanup_receipts[0].complete is False
+        assert bystander.poll() is None
+        assert registry.poll("reused-pid").status is JobStatus.RUNNING
     finally:
-        guard.close()
-        _kill_leftovers(provider, job_id, grandchild)
+        bystander.kill()
+        bystander.wait(timeout=10)
 
 
-@pytest.mark.skipif(
-    os.name == "nt",
-    reason="Windows receipts stay incomplete, so a second pass re-runs taskkill; "
-    "idempotence is asserted against the POSIX process-group proof",
-)
-def test_startup_recovery_is_idempotent(tmp_path):
-    job_id = "startup-idem"
-    database, cleanup, provider, grandchild = _start_tree_job(tmp_path, job_id)
+def test_record_without_process_identity_is_never_signalled(tmp_path):
+    database, bystander = _attach_foreign_process(tmp_path, {
+        "owner_pid": _dead_pid(), "owner_identity": "gone-owner",
+    }, "no-identity")
     try:
-        lock = str(tmp_path / "jobs.db.instance.lock")
-        application = _application(database, cleanup)
-        first = recover_jobs_at_startup(
-            application, lock_path=lock, guard=contextlib.ExitStack(), logger=_LOG)
-        assert first is not None and first.interrupted_job_ids == (job_id,)
-        second = recover_jobs_at_startup(
-            application, lock_path=lock, guard=contextlib.ExitStack(), logger=_LOG)
-        assert second is not None
-        assert second.cleanup_receipts == ()
-        assert second.interrupted_job_ids == ()
-        assert application.registry.poll(job_id).status is JobStatus.INTERRUPTED
+        supervisor = _CountingSupervisor()
+        report, _ = _recover(database, supervisor, tmp_path)
+        assert report is not None
+        assert supervisor.requests == []
+        assert bystander.poll() is None
     finally:
-        _kill_leftovers(provider, job_id, grandchild)
+        bystander.kill()
+        bystander.wait(timeout=10)
 
 
-def test_recovery_leaves_jobs_alone_while_another_instance_holds_the_lock(tmp_path):
-    job_id = "startup-live-owner"
-    database, cleanup, provider, grandchild = _start_tree_job(tmp_path, job_id)
+def test_record_without_owner_metadata_is_left_untouched(tmp_path):
+    """Older-build records name no owner: unknown is never treated as dead."""
+    database, bystander = _attach_foreign_process(tmp_path, {
+        "process_instance_identity": "recorded-identity",
+    }, "legacy-record")
+    try:
+        supervisor = _CountingSupervisor()
+        report, registry = _recover(database, supervisor, tmp_path)
+        assert report is not None
+        assert supervisor.requests == []
+        assert report.interrupted_job_ids == ()
+        assert registry.poll("legacy-record").status is JobStatus.RUNNING
+        assert bystander.poll() is None
+    finally:
+        bystander.kill()
+        bystander.wait(timeout=10)
+
+
+def test_unexpired_lease_protects_a_record_whose_recorded_owner_is_gone(tmp_path):
+    database, bystander = _attach_foreign_process(tmp_path, {
+        "owner_pid": _dead_pid(), "owner_identity": "gone-owner",
+        "process_instance_identity": "recorded-identity",
+    }, "leased")
+    try:
+        import sqlite3
+
+        with contextlib.closing(sqlite3.connect(database)) as connection, connection:
+            connection.execute(
+                "UPDATE durable_job SET lease_until=? WHERE job_id=?",
+                ("9999-01-01T00:00:00+00:00", "leased"),
+            )
+        supervisor = _CountingSupervisor()
+        report, registry = _recover(database, supervisor, tmp_path)
+        assert report is not None
+        assert supervisor.requests == []
+        assert registry.poll("leased").status is JobStatus.RUNNING
+        assert bystander.poll() is None
+    finally:
+        bystander.kill()
+        bystander.wait(timeout=10)
+
+
+def test_cleanup_deadline_defers_remaining_intents(tmp_path):
+    database, bystander = _attach_foreign_process(tmp_path, {
+        "owner_pid": _dead_pid(), "owner_identity": "gone-owner",
+        "process_instance_identity": "recorded-identity",
+    }, "deferred")
+    try:
+        supervisor = _CountingSupervisor()
+        registry = SQLiteDurableJobRegistry(database)
+        report = registry.reconcile_with_cleanup(supervisor, max_seconds=0.0)
+        assert report.deferred_cleanups == 1
+        assert supervisor.requests == []
+        assert bystander.poll() is None
+    finally:
+        bystander.kill()
+        bystander.wait(timeout=10)
+
+
+def test_second_instance_skips_recovery_while_the_lock_is_held(tmp_path):
     lock = str(tmp_path / "jobs.db.instance.lock")
-    guard = contextlib.ExitStack()
-    try:
-        application = _application(database, cleanup)
-        with exclusive_file_lock(lock, timeout=1, purpose="other-live-instance"):
-            report = recover_jobs_at_startup(application, lock_path=lock, guard=guard, logger=_LOG)
-        assert report is None
-        assert provider._processes[job_id].poll() is None
-        assert not _dead(grandchild)
-        assert application.registry.poll(job_id).status is JobStatus.RUNNING
-    finally:
-        guard.close()
-        _kill_leftovers(provider, job_id, grandchild)
-
-
-def test_registry_keeps_records_whose_owner_is_declared_alive(tmp_path):
-    job_id = "startup-declared-alive"
-    database, cleanup, provider, grandchild = _start_tree_job(tmp_path, job_id)
-    try:
-        report = SQLiteDurableJobRegistry(database).reconcile_with_cleanup(
-            cleanup, owner_instance_id="live-instance", owner_alive=True,
+    calls = []
+    with exclusive_file_lock(lock, timeout=1, purpose="other-server"), contextlib.ExitStack() as guard:
+        report = recover_jobs_at_startup(
+            SimpleNamespace(job_recovery=lambda **kw: calls.append(kw)),
+            lock_path=lock, guard=guard, logger=_LOG,
         )
-        assert report.cleanup_receipts == ()
-        assert provider._processes[job_id].poll() is None
-        assert not _dead(grandchild)
-        assert SQLiteDurableJobRegistry(database).poll(job_id).status is JobStatus.RUNNING
-    finally:
-        _kill_leftovers(provider, job_id, grandchild)
+    assert report is None and calls == []
 
 
 def test_recovery_failure_is_logged_and_does_not_raise(tmp_path, caplog):
     def explode(**_kwargs):
         raise RuntimeError("boom")
 
-    with caplog.at_level(logging.ERROR, logger=_LOG.name):
+    with caplog.at_level(logging.ERROR, logger=_LOG.name), contextlib.ExitStack() as guard:
         report = recover_jobs_at_startup(
             SimpleNamespace(job_recovery=explode),
-            lock_path=str(tmp_path / "x.lock"), guard=contextlib.ExitStack(), logger=_LOG,
+            lock_path=str(tmp_path / "x.lock"), guard=guard, logger=_LOG,
         )
     assert report is None
     assert "job recovery failed" in caplog.text
 
 
-def _run_serve_main(monkeypatch, tmp_path, application):
+def test_missing_application_is_logged_at_info(caplog):
+    with caplog.at_level(logging.INFO, logger=_LOG.name), contextlib.ExitStack() as guard:
+        assert recover_jobs_at_startup(None, guard=guard, logger=_LOG) is None
+    assert any(r.levelno == logging.INFO and "skipped" in r.getMessage() for r in caplog.records)
+
+
+def _run_serve_main(monkeypatch, tmp_path, application, *, during_shutdown=None):
     """Run serve.main to the listener with every heavy collaborator replaced."""
+    def drain(_reason):
+        if during_shutdown is not None:
+            during_shutdown("drain")
+        return True
+
     lifecycle = SimpleNamespace(
         startup=lambda **_kwargs: None,
         begin_ollama_probe=lambda: None,
         stop_probe=lambda: None,
         coordinator=SimpleNamespace(add_flush_hook=lambda _hook: None, draining=False),
-        drain=lambda _reason: True,
+        drain=drain,
     )
 
     class _Listener:
@@ -209,7 +352,8 @@ def _run_serve_main(monkeypatch, tmp_path, application):
             return None
 
         def server_close(self):
-            return None
+            if during_shutdown is not None:
+                during_shutdown("listener-close")
 
     import sonder_runtime.bootstrap.app as bootstrap_app
 
@@ -248,20 +392,21 @@ def _recording_application(job_recovery):
     )
 
 
+_EMPTY_REPORT = JobRecoveryReport(DrainPlan(False, False, (), ()), (), ())
+
+
 def test_serve_main_runs_job_recovery_exactly_once(monkeypatch, tmp_path):
     calls = []
-    empty = JobRecoveryReport(DrainPlan(False, False, (), ()), (), ())
 
     def recover(**kwargs):
         calls.append(kwargs)
-        return empty
+        return _EMPTY_REPORT
 
-    application = _recording_application(recover)
-    _run_serve_main(monkeypatch, tmp_path, application)
-    assert calls == [{"owner_alive": False}]
-    # main() closed its guard, so the instance lock is free again.
+    _run_serve_main(monkeypatch, tmp_path, _recording_application(recover))
+    # No blanket owner_alive: liveness is proven per record by the registry.
+    assert calls == [{}]
     with exclusive_file_lock(str(tmp_path / "jobs.db.instance.lock"), timeout=1):
-        pass
+        pass  # main() released it on the way out
 
 
 def test_serve_main_still_starts_when_recovery_raises(monkeypatch, tmp_path):
@@ -273,3 +418,19 @@ def test_serve_main_still_starts_when_recovery_raises(monkeypatch, tmp_path):
 
     _run_serve_main(monkeypatch, tmp_path, _recording_application(explode))
     assert len(calls) == 1
+
+
+def test_instance_lock_is_held_through_drain_and_listener_close(monkeypatch, tmp_path):
+    lock = str(tmp_path / "jobs.db.instance.lock")
+    held = {}
+
+    def probe(stage):
+        try:
+            with exclusive_file_lock(lock, timeout=0):
+                held[stage] = False
+        except LockTimeout:
+            held[stage] = True
+
+    _run_serve_main(monkeypatch, tmp_path, _recording_application(lambda **_k: _EMPTY_REPORT),
+                    during_shutdown=probe)
+    assert held == {"drain": True, "listener-close": True}

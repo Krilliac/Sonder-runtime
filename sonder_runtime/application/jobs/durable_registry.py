@@ -127,6 +127,7 @@ class JobRecoveryReport:
     plan: DrainPlan
     cleanup_receipts: tuple[ProcessTreeCleanupReceipt, ...]
     interrupted_job_ids: tuple[str, ...]
+    deferred_cleanups: int = 0
 
 
 class ProcessTreeCleanupContract(Protocol):
