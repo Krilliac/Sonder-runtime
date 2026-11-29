@@ -5,6 +5,7 @@ import shutil
 import subprocess
 import sys
 import time
+import types
 from pathlib import Path
 
 import pytest
@@ -1174,29 +1175,74 @@ def test_review_rejects_bytes_changed_after_testing_began(isolated):
     assert "changed after testing began" in result["last_error"]
 
 
-def test_database_path_refuses_epoch2_bridge_store(isolated, monkeypatch):
+@pytest.fixture
+def unconfigured_home(isolated, monkeypatch):
+    """No process-local home: only the environment decides the paths."""
+    monkeypatch.setattr(selfmod.sonder_paths, "_HOME_OVERRIDE", None)
     home = isolated / "bridge-home"
-    selfmod.sonder_paths.configure_home(home)
-    bridge = home / "selfmod.db"
+    monkeypatch.delenv("SONDER_STATE_HOME", raising=False)
+    monkeypatch.setenv("SONDER_HOME", str(home))
+    monkeypatch.delenv("SONDER_SELFMOD_DB", raising=False)
+    monkeypatch.setenv("SONDER_SELFMOD_HOME", str(home / "selfmod"))
+    return home
+
+
+def test_database_path_refuses_bridge_store_via_db_variable(unconfigured_home, monkeypatch):
+    bridge = unconfigured_home / "selfmod.db"
     monkeypatch.setenv("SONDER_SELFMOD_DB", str(bridge))
-    with pytest.raises(RuntimeError) as excinfo:
+    with pytest.raises(selfmod._store_guard.SelfmodStoreCollision) as excinfo:
         selfmod.database_path()
     message = str(excinfo.value)
     assert "SONDER_SELFMOD_DB" in message and str(bridge) in message
-    assert str(selfmod.state_root() / "selfmod.db") in message
-    # A differently-cased spelling of the same file is refused on Windows.
-    if os.name == "nt":
+    if os.name == "nt":  # case-insensitive filesystem
         monkeypatch.setenv("SONDER_SELFMOD_DB", str(bridge).upper())
         with pytest.raises(RuntimeError):
             selfmod.database_path()
 
 
-def test_database_path_allows_custom_and_default(isolated, monkeypatch):
-    home = isolated / "bridge-home"
-    selfmod.sonder_paths.configure_home(home)
-    custom = isolated / "elsewhere" / "ledger.db"
+def test_database_path_refuses_bridge_store_via_selfmod_home(unconfigured_home, monkeypatch):
+    monkeypatch.setenv("SONDER_SELFMOD_HOME", str(unconfigured_home))
+    with pytest.raises(selfmod._store_guard.SelfmodStoreCollision) as excinfo:
+        selfmod.database_path()
+    assert "SONDER_SELFMOD_HOME" in str(excinfo.value)
+    assert "SONDER_SELFMOD_DB" in str(excinfo.value)
+
+
+def test_database_path_refuses_hard_linked_bridge_store(unconfigured_home, monkeypatch):
+    bridge = unconfigured_home / "selfmod.db"
+    bridge.parent.mkdir(parents=True)
+    bridge.write_bytes(b"")
+    alias = unconfigured_home.parent / "alias.db"
+    try:
+        os.link(bridge, alias)
+    except OSError:
+        pytest.skip("hard links unavailable")
+    monkeypatch.setenv("SONDER_SELFMOD_DB", str(alias))
+    with pytest.raises(selfmod._store_guard.SelfmodStoreCollision):
+        selfmod.database_path()
+
+
+def test_database_path_allows_custom_and_default(unconfigured_home, monkeypatch):
+    assert selfmod.database_path() == unconfigured_home / "selfmod" / "selfmod.db"
+    custom = unconfigured_home.parent / "elsewhere" / "ledger.db"
     monkeypatch.setenv("SONDER_SELFMOD_DB", str(custom))
     assert selfmod.database_path() == custom
-    monkeypatch.delenv("SONDER_SELFMOD_DB")
-    assert selfmod.database_path() == selfmod.state_root() / "selfmod.db"
-    assert selfmod.database_path() != home / "selfmod.db"
+
+
+def test_status_reports_refusal_instead_of_raising(unconfigured_home, monkeypatch):
+    monkeypatch.setenv("SONDER_SELFMOD_HOME", str(unconfigured_home))
+    data = selfmod.status_data()
+    assert data["database_refused"] and data["runs"] == []
+    text = selfmod.format_status()
+    assert "UNAVAILABLE" in text and "bridge selfmod store" in text
+    assert not (unconfigured_home / "selfmod.db").exists()
+
+
+def test_nightly_prints_one_message_instead_of_traceback(unconfigured_home, monkeypatch, capsys):
+    from scripts import nightly_selfmod
+
+    monkeypatch.setenv("SONDER_SELFMOD_HOME", str(unconfigured_home))
+    monkeypatch.setitem(sys.modules, "server", types.SimpleNamespace())
+    assert nightly_selfmod.main() == 2
+    err = capsys.readouterr().err
+    assert err.count(chr(10)) == 1 and "selfmod nightly refused" in err and "bridge" in err

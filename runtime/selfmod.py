@@ -28,9 +28,7 @@ from sonder_runtime.adapters.selfmod import (
     verification as _verification,
     workspace as _workspace,
 )
-from sonder_runtime.adapters.selfmod.backup_restore import (
-    ROLLBACK_RECEIPT_PREFIX,
-)
+from sonder_runtime.adapters.selfmod.backup_restore import ROLLBACK_RECEIPT_PREFIX
 from sonder_runtime.adapters.selfmod.verification import (
     SMOKE_PROBE as _SMOKE_PROBE,
     SMOKE_RECEIPT_PREFIX,
@@ -41,9 +39,7 @@ from sonder_runtime.adapters.selfmod.workspace import (
     INVENTORY_EXCLUDED as _INVENTORY_EXCLUDED,
     UNISOLATED_FLAG,
 )
-from sonder_runtime.application.selfmod.candidate_isolation import (
-    ISOLATION_KINDS,
-)
+from sonder_runtime.application.selfmod.candidate_isolation import ISOLATION_KINDS
 from sonder_runtime.application.selfmod.stage_refusal import (
     SelfmodStageNotApplied,
 )
@@ -152,7 +148,7 @@ def state_root() -> Path:
 
 
 def database_path() -> Path:
-    return _store_guard.resolve(state_root(), sonder_paths.state_path("selfmod.db"))
+    return _store_guard.resolve(state_root())
 
 
 def backups_root() -> Path:
@@ -1240,6 +1236,8 @@ def run_totals():
 
 
 def status_data():
+    if refused := _store_guard.refused_status(database_path, backups_root):
+        return refused
     reconcile_interrupted()
     reconcile_stale_deployment()
     runs = list_runs(20)
