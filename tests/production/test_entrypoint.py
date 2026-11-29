@@ -184,19 +184,19 @@ def test_the_environment_snapshot_actually_restores_what_the_export_changed():
     import sonder_config
     from sonder_runtime.__main__ import _export_runtime_environment
 
-    sentinel = "127.0.0.1:1"
-    os.environ["OLLAMA_HOST"] = sentinel
+    sentinel = "http://127.0.0.1:1"
+    os.environ["SONDER_INFERENCE_BASE_URL"] = sentinel
     before = dict(os.environ)
     try:
         _export_runtime_environment(sonder_config.SonderConfig())
-        assert os.environ["OLLAMA_HOST"] != sentinel, (
-            "the export no longer touches OLLAMA_HOST; this test can no longer "
+        assert os.environ["SONDER_INFERENCE_BASE_URL"] != sentinel, (
+            "the export no longer touches SONDER_INFERENCE_BASE_URL; this test can no longer "
             "detect a leak and needs a variable the export does write"
         )
     finally:
         os.environ.clear()
         os.environ.update(before)
-    assert os.environ["OLLAMA_HOST"] == sentinel
+    assert os.environ["SONDER_INFERENCE_BASE_URL"] == sentinel
 
 
 def test_entrypoint_redactor_covers_config_file_secrets_before_export(tmp_path):
@@ -650,7 +650,7 @@ def test_serve_exports_validated_config_before_migrations(
             "serve", "--skip-preflight",
             "--set", f"state.home={configured_home}",
             "--set", f"state.workspace_roots={workspace}",
-            "--set", "ollama.url=http://127.0.0.1:11500",
+            "--set", "inference.url=http://127.0.0.1:11500",
             "--set", "features.web=true",
             "--set", "server.tls_terminated_by_proxy=true",
         ]
@@ -872,3 +872,22 @@ def test_migrate_store_rejects_unknown_store(isolated_home, capsys):
         main(["migrate", "--store", "not-a-real-store"])
     assert exc_info.value.code == 2
     assert "invalid choice" in capsys.readouterr().err
+
+
+def test_exported_state_home_wins_over_inherited_state_home_override(
+    restored_process_environment, tmp_path, monkeypatch,
+):
+    """The path resolver prefers SONDER_STATE_HOME over SONDER_HOME, so the
+    validated config home must be what it resolves even when the process
+    inherited a different SONDER_STATE_HOME."""
+    from sonder_runtime.__main__ import _export_runtime_environment
+    from sonder_runtime.platform import paths as sonder_paths
+    from sonder_runtime.platform.config import SonderConfig, StateConfig
+
+    inherited = tmp_path / "inherited"
+    configured = tmp_path / "configured"
+    monkeypatch.setenv("SONDER_STATE_HOME", str(inherited))
+    monkeypatch.setenv("SONDER_HOME", str(inherited))
+    _export_runtime_environment(SonderConfig(state=StateConfig(home=str(configured))))
+    assert sonder_paths.env_home_override() == str(configured)
+    assert sonder_paths.default_home() == configured
