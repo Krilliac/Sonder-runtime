@@ -1048,8 +1048,8 @@ def _http_server(monkeypatch):
         thread.join(timeout=5)
 
 
-def _request(port, method, path, body=None, headers=None):
-    conn = http.client.HTTPConnection("127.0.0.1", port, timeout=5)
+def _request(port, method, path, body=None, headers=None, timeout=5):
+    conn = http.client.HTTPConnection("127.0.0.1", port, timeout=timeout)
     conn.request(method, path, body=body, headers=headers or {})
     response = conn.getresponse()
     payload = response.read()
