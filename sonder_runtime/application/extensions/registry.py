@@ -386,12 +386,13 @@ class ExtensionRegistry:
 
         A stored row is never trusted to be runnable on its own say-so: a
         HEALTHY row is re-evaluated against the current provenance inventory
-        and kept only if it is still HEALTHY.  Compatibility was decided at
-        install time from context that is not persisted (granted permissions,
-        available dependencies), so the manifest's own declared requirements
-        are treated as satisfied here; this re-check is about provenance.
-        Signatures are checked with the injected verifier, so without one
-        (the production default) they count as unverified.
+        and kept only if it is still HEALTHY, including the artifact receipt
+        against the digest provenance binds today (a revoked build is
+        downgraded).  Compatibility is evaluated with no granted permissions
+        and no available dependencies, the same context the application
+        facade installs with.  Signatures are checked with the injected
+        verifier, so without one (the production default) they count as
+        unverified.
 
         The record itself is always kept (manifest, artifact receipt, crash
         count), so a downgrade is recoverable with ``evaluate_health`` and
@@ -412,8 +413,8 @@ class ExtensionRegistry:
             manifest,
             artifact=record.artifact,
             protocol=manifest.protocol,
-            available_dependencies={dependency.name for dependency in manifest.dependencies},
-            granted_permissions=set(manifest.permissions),
+            available_dependencies=set(),
+            granted_permissions=set(),
         )
         if health.state is ExtensionHealthState.HEALTHY:
             return record

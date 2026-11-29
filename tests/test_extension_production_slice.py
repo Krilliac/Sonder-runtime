@@ -331,3 +331,29 @@ def test_revoked_build_is_downgraded_after_restart(tmp_path):
     assert record.enabled is False
     assert record.artifact == receipt
     assert SQLiteExtensionStateRepository(db_path).load()[0].enabled is False
+
+
+def test_reload_evaluates_with_no_granted_permissions_like_the_facade(tmp_path):
+    manifest = ExtensionManifest(
+        ExtensionIdentity("worker", "sonder"), "1.0.0", "extension-v1", permissions=("filesystem.read",),
+    )
+    db_path = tmp_path / "extensions.db"
+    receipt = ExtensionArtifactReceipt("C:/staging/worker.pkg", sha256(b"artifact").hexdigest(), 8)
+    installed = ExtensionRegistry(
+        provenance=_trusted(manifest), repository=SQLiteExtensionStateRepository(db_path),
+        signature_verifier=accept_all_signatures_for_tests,
+    ).install_verified(manifest, receipt, scope="global", granted_permissions={"filesystem.read"})
+    assert installed.healthy and installed.enabled
+
+    restored = ExtensionRegistry(
+        provenance=_trusted(manifest), repository=SQLiteExtensionStateRepository(db_path),
+        signature_verifier=accept_all_signatures_for_tests,
+    )
+    record = restored.get(manifest.extension_id, scope="global")
+    assert record.health_state is ExtensionHealthState.QUARANTINED
+    assert record.health_reasons == ("permission-denied:filesystem.read", REVALIDATED_ON_LOAD)
+    assert record.enabled is False
+    repaired = restored.evaluate_health(
+        manifest.extension_id, scope="global", granted_permissions={"filesystem.read"},
+    )
+    assert repaired.healthy
