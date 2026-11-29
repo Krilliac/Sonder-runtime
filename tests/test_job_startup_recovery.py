@@ -227,6 +227,11 @@ class _Owner:
         self.grandchild = int((tmp_path / "grandchild.pid").read_text())
         view = SQLiteDurableJobRegistry(self.database).view(job_id)
         self.root = int(view.process_id)
+        # Fingerprints taken while the tree is alive: close() only ever kills
+        # a process that still matches, never a reused pid.
+        self.identities = {
+            pid: process_identity(pid) for pid in (self.root, self.grandchild)
+        }
 
     def die(self) -> None:
         """The owning runtime dies without cleanup; its tree stays behind."""
@@ -235,8 +240,11 @@ class _Owner:
 
     def close(self) -> None:
         self.die()
-        for pid in (self.root, self.grandchild):
-            if pid is not None and not _dead(pid):
+        for pid, identity in getattr(self, "identities", {}).items():
+            if identity is None:
+                continue  # never fingerprinted: not provably ours, so never signalled
+            state, observed = probe_process(pid, identity)
+            if state == PROCESS_ALIVE and observed == identity:
                 with contextlib.suppress(OSError):
                     os.kill(pid, 9)
 
@@ -557,6 +565,118 @@ def test_cancellation_requested_root_only_stays_requested_with_marker(tmp_path):
     assert view.metadata["recovery_outcome"]["tree_proof"] == "root-only"
     assert view.metadata["recovery_outcome"]["revision"] == revision
     assert supervisor.requests == []
+
+
+class _DecliningSupervisor:
+    """Signals nothing and says so; ``on_cleanup`` simulates the root exiting by itself."""
+
+    def __init__(self, on_cleanup=None) -> None:
+        self.on_cleanup = on_cleanup
+        self.requests: list = []
+
+    def cleanup(self, request):
+        self.requests.append(request)
+        if self.on_cleanup is not None:
+            self.on_cleanup()
+        return ProcessTreeCleanupReceipt(request.job_id, False, complete=False, detail="declined")
+
+
+def test_unrequested_cleanup_is_neither_counted_nor_claimed(tmp_path):
+    registry = SQLiteDurableJobRegistry(tmp_path / "jobs.db")
+    bystander = _bystander()
+    try:
+        _wait_until(lambda: process_identity(bystander.pid) is not None, "bystander has no identity")
+        registry.start(_identity("declined"), metadata=_dead_owner())
+        _attach(registry, "declined", process_id=bystander.pid,
+                process_instance_identity=process_identity(bystander.pid))
+        supervisor = _DecliningSupervisor(on_cleanup=lambda: _stop(bystander))
+        registry.reconcile_with_cleanup(supervisor)
+        assert len(supervisor.requests) == 1
+        view = registry.view("declined")
+        assert "recovery_cleanup_attempts" not in view.metadata
+        assert view.record.status is JobStatus.INTERRUPTED
+        # Nothing was signalled, so the text must not claim termination.
+        assert view.record.error == E3
+        assert view.metadata["recovery_outcome"]["cleanup_issued"] is False
+    finally:
+        _stop(bystander)
+
+
+def test_unexpected_kwargs_are_rejected_before_any_record_is_touched(tmp_path):
+    registry = SQLiteDurableJobRegistry(tmp_path / "jobs.db")
+    registry.start(_identity("untouched"), metadata=_dead_owner(launch_state="reserved"))
+    revision = registry.poll("untouched").revision
+    with pytest.raises(TypeError, match="unexpected recovery arguments"):
+        registry.reconcile_with_cleanup(_RecordingSupervisor(), bogus=1)
+    view = registry.view("untouched")
+    assert view.record.status is JobStatus.PENDING
+    assert view.record.revision == revision
+    assert _recovery_keys(view.metadata) == []
+
+
+def test_unrecognised_status_row_is_skipped_with_one_warning(tmp_path, caplog):
+    database = tmp_path / "jobs.db"
+    registry = SQLiteDurableJobRegistry(database)
+    registry.start(_identity("odd"), metadata=_dead_owner(launch_state="reserved"))
+    registry.start(_identity("fine"), metadata=_dead_owner(launch_state="reserved"))
+    with contextlib.closing(sqlite3.connect(database)) as connection, connection:
+        connection.execute("UPDATE durable_job SET status='from-the-future' WHERE job_id='odd'")
+    with caplog.at_level(logging.WARNING, logger=job_registry_module.logger.name):
+        registry.reconcile_with_cleanup(_RecordingSupervisor())
+    assert registry.poll("fine").status is JobStatus.INTERRUPTED
+    with contextlib.closing(sqlite3.connect(database)) as connection:
+        row = connection.execute(
+            "SELECT status, metadata_json FROM durable_job WHERE job_id='odd'").fetchone()
+    assert row[0] == "from-the-future" and "recovery_outcome" not in (row[1] or "")
+    warnings = [r for r in caplog.records if "unrecognised status" in r.getMessage()]
+    assert len(warnings) == 1 and "odd" in warnings[0].getMessage()
+
+
+@pytest.mark.skipif(os.name != "posix", reason="process groups are POSIX-only")
+def test_startup_never_signals_a_group_whose_root_is_gone(tmp_path, monkeypatch):
+    database = tmp_path / "jobs.db"
+    registry = SQLiteDurableJobRegistry(database)
+    registry.start(_identity("group-alive"), metadata=_dead_owner())
+    # A group leader that exited while a member keeps the group alive.
+    leader = subprocess.Popen(
+        [sys.executable, "-c",
+         "import subprocess, sys\n"
+         "c = subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(120)'])\n"
+         "print(c.pid, flush=True)"],
+        stdout=subprocess.PIPE, text=True, start_new_session=True,
+    )
+    real_killpg = os.killpg
+    calls: list = []
+    try:
+        member = int(leader.stdout.readline())
+        leader.wait(timeout=30)
+        leader.stdout.close()
+        assert _dead(leader.pid)
+        real_killpg(leader.pid, 0)  # the group is alive without its root
+        _attach(registry, "group-alive", process_id=leader.pid, process_group_id=leader.pid,
+                process_instance_identity=_stale_identity())
+
+        def recording_killpg(group, sig):
+            calls.append((group, sig))
+            return real_killpg(group, sig) if sig == 0 else None
+
+        monkeypatch.setattr(os, "killpg", recording_killpg)
+        supervisor = _CountingSupervisor()
+        report, registry = _recover(database, supervisor, tmp_path)
+        assert report is not None
+        assert len(supervisor.requests) == 1 and supervisor.requests[0].root_exited is True
+        assert [call for call in calls if call[1] != 0] == [], "a group with a gone root was signalled"
+        real_killpg(leader.pid, 0)  # still alive: nothing was sent to it
+        record = registry.poll("group-alive")
+        assert record.status is JobStatus.INTERRUPTED
+        assert record.error == E3
+        outcome = registry.view("group-alive").metadata["recovery_outcome"]
+        assert outcome["tree_proof"] == "root-only" and outcome["cleanup_issued"] is False
+        assert "recovery_cleanup_attempts" not in registry.view("group-alive").metadata
+        assert member > 0
+    finally:
+        with contextlib.suppress(OSError):
+            real_killpg(leader.pid, 9)
 
 
 # 13

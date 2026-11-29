@@ -62,7 +62,7 @@ class ProcessTreeSupervisor:
                         request.job_id, False, complete=False,
                         detail="root process identity is no longer owned by this job",
                     )
-            return self._confirm_exited_group(request)
+            return self._confirm_exited_group(request, signal=request.signal_survivors)
         if request.process_identity is not None:
             state, observed_identity = self._process_probe(
                 request.process_id,
@@ -91,9 +91,14 @@ class ProcessTreeSupervisor:
         )
 
     def _confirm_exited_group(
-        self, request: ProcessTreeCleanupRequest
+        self, request: ProcessTreeCleanupRequest, *, signal: bool = True,
     ) -> ProcessTreeCleanupReceipt:
-        """Prove absence after root reaping; kill surviving group members."""
+        """Prove absence after root reaping; kill surviving group members.
+
+        With ``signal=False`` a surviving group is only reported (nothing is
+        sent): the caller cannot bound how long ago the root exited, so the
+        group id may now belong to an unrelated leader.
+        """
         if request.process_group_id != request.process_id:
             return ProcessTreeCleanupReceipt(
                 request.job_id, False, complete=False,
@@ -110,6 +115,11 @@ class ProcessTreeSupervisor:
             return ProcessTreeCleanupReceipt(
                 request.job_id, False, complete=False,
                 detail="root exited but process-group absence is unproven",
+            )
+        if not signal:
+            return ProcessTreeCleanupReceipt(
+                request.job_id, False, complete=False,
+                detail="root exited but its process group still exists; not signalled",
             )
         if request.process_identity is None:
             return ProcessTreeCleanupReceipt(

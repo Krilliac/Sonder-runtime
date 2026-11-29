@@ -1216,13 +1216,14 @@ class SQLiteDurableJobRegistry(SQLiteWorkerCapacity):
         """
         before: int | None = None
         terminal = tuple(status.value for status in TERMINAL_JOB_STATUSES)
+        marks = ",".join("?" * len(terminal))
         while True:
             clause, args = ("", ()) if before is None else (" AND rowid<?", (before,))
             with self._connect() as connection:
                 rows = connection.execute(
                     "SELECT rowid,job_id,status,revision,error,process_id,process_group_id,"
                     "metadata_json,lease_until FROM durable_job "
-                    "WHERE status NOT IN (?,?,?)" + clause + " ORDER BY rowid DESC LIMIT ?",
+                    "WHERE status NOT IN (" + marks + ")" + clause + " ORDER BY rowid DESC LIMIT ?",
                     (*terminal, *args, _SCAN_PAGE),
                 ).fetchall()
             for rowid, job_id, status, revision, error, pid, pgid, raw, lease in rows:
@@ -1231,8 +1232,15 @@ class SQLiteDurableJobRegistry(SQLiteWorkerCapacity):
                     metadata = {} if raw is None else json.loads(raw)
                 except ValueError:
                     metadata = {}
+                try:
+                    job_status = JobStatus(status)
+                except ValueError:
+                    logger.warning(
+                        "job recovery: skipping %s with unrecognised status %r", job_id, status,
+                    )
+                    continue
                 yield _ScanRow(
-                    int(rowid), str(job_id), JobStatus(status), int(revision), str(error or ""),
+                    int(rowid), str(job_id), job_status, int(revision), str(error or ""),
                     None if pid is None else int(pid), None if pgid is None else int(pgid),
                     metadata if isinstance(metadata, dict) else {}, lease,
                 )
@@ -1279,7 +1287,8 @@ class SQLiteDurableJobRegistry(SQLiteWorkerCapacity):
     @staticmethod
     def _tree_proof(row: _ScanRow, reused: bool) -> str | None:
         """Proof that the exited root's whole tree is gone; ``None`` when the
-        POSIX process group must still be confirmed through the supervisor."""
+        POSIX process group must still be confirmed through the supervisor, which
+        only probes it at startup: a group whose root is gone is never signalled."""
         containment = row.metadata.get("containment_identity")
         if isinstance(containment, str) and containment.startswith(_WINDOWS_JOB_PREFIX):
             # Kill-on-close job whose only handle the dead owner held.
@@ -1470,9 +1479,12 @@ class SQLiteDurableJobRegistry(SQLiteWorkerCapacity):
                 continue
             row = target.row
             assert row.process_id is not None
+            # Startup never signals the group of a root that is already gone: the
+            # window since the job ran is unbounded and the pid may be reused.
             request = ProcessTreeCleanupRequest(
                 row.job_id, row.process_id, row.process_group_id, scan.max_descendants,
                 target.reason, process_identity=target.identity, root_exited=target.root_exited,
+                signal_survivors=not target.root_exited,
             )
             receipt = supervisor.cleanup(request)
             if not isinstance(receipt, ProcessTreeCleanupReceipt):
@@ -1483,10 +1495,13 @@ class SQLiteDurableJobRegistry(SQLiteWorkerCapacity):
             if target.root_exited:
                 if receipt.complete:
                     settle(target, _PROOF_PROCESS_GROUP, target.attempts > 0)
-                elif receipt.requested:
-                    self._bump_cleanup_attempts(row.job_id)  # survivors were signalled
+                elif not receipt.requested:
+                    # Group not proven absent and never signalled: the conservative
+                    # "could not prove or clean" outcome, root gone only.
+                    settle(target, _PROOF_ROOT_ONLY, False)
                 continue
-            self._bump_cleanup_attempts(row.job_id)
+            if receipt.requested:
+                self._bump_cleanup_attempts(row.job_id)
             if receipt.complete:
                 settle(target, _PROOF_PROCESS_GROUP, True)
                 continue
@@ -1494,7 +1509,7 @@ class SQLiteDurableJobRegistry(SQLiteWorkerCapacity):
                 continue  # still alive: the next start tries again
             proof = self._tree_proof(row, reused=False)
             if proof is not None:  # a POSIX group is confirmed by the next start
-                settle(target, proof, True)
+                settle(target, proof, receipt.requested)
         return JobRecoveryReport(scan.plan, tuple(receipts), tuple(interrupted), deferred, scan.scanned)
 
     def reconcile_with_cleanup(
@@ -1523,17 +1538,19 @@ class SQLiteDurableJobRegistry(SQLiteWorkerCapacity):
             return self._blanket_cleanup(
                 supervisor, max_seconds=max_seconds, process_probe=process_probe, **kwargs,
             )
-        deadline = time.monotonic() + max_seconds
         kwargs.pop("owner_alive", None)
         kwargs.pop("owner_instance_id", None)
+        max_records = kwargs.pop("max_records", 100)
+        max_process_descendants = kwargs.pop("max_process_descendants", 64)
+        now = kwargs.pop("now", None)
+        if kwargs:  # before any scan: a bad call must leave every record untouched
+            raise TypeError(f"unexpected recovery arguments: {sorted(kwargs)}")
+        deadline = time.monotonic() + max_seconds
         scan = self._proof_scan(
-            max_records=kwargs.pop("max_records", 100),
-            max_process_descendants=kwargs.pop("max_process_descendants", 64),
-            now=kwargs.pop("now", None), process_probe=process_probe, deadline=deadline,
+            max_records=max_records, max_process_descendants=max_process_descendants,
+            now=now, process_probe=process_probe, deadline=deadline,
             max_scan_records=max_scan_records,
         )
-        if kwargs:
-            raise TypeError(f"unexpected recovery arguments: {sorted(kwargs)}")
         return self._proof_cleanup(
             supervisor, scan, deadline=deadline,
             cleanup_budget_seconds=float(cleanup_budget_seconds), process_probe=process_probe,
