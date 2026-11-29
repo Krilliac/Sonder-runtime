@@ -1,4 +1,5 @@
 import 'dart:convert';
+import 'context_defaults.dart';
 import 'account_session.dart';
 import 'api/transport.dart' show CleartextKeyPolicy;
 import 'local_manager.dart';
@@ -8,6 +9,13 @@ import 'settings/persona_choice.dart' show normalizePersona, parsePersona;
 import 'settings/reasoning_effort.dart' show normalizeEffort, parseEffort;
 import 'settings/temperature.dart'
     show normalizeTemperature, parseTemperature;
+import 'settings/timeouts.dart'
+    show
+        chatTimeoutDefaultSeconds,
+        normalizeChatTimeoutSeconds,
+        normalizeStreamStallSeconds,
+        parseSeconds,
+        streamStallDefaultSeconds;
 import 'settings/top_k.dart' show normalizeTopK, parseTopK;
 import 'package:flutter/foundation.dart';
 import 'package:flutter_secure_storage/flutter_secure_storage.dart';
@@ -86,6 +94,8 @@ class Settings {
   static const _kContextSize = 'sonder_context_size';
   static const _kTemperature = 'sonder_temperature';
   static const _kTopK = 'sonder_top_k';
+  static const _kChatTimeout = 'sonder_chat_timeout_seconds';
+  static const _kStreamStall = 'sonder_stream_stall_seconds';
   static const _kReasoningEffort = 'sonder_reasoning_effort';
   static const _kPersona = 'sonder_persona';
   static const _kExecutionMode = 'sonder_execution_mode';
@@ -171,6 +181,14 @@ class Settings {
   /// Auto (the model/backend default applies).
   int? topK;
 
+  /// The most one chat turn may take, in seconds (and the wait for a
+  /// streamed turn's first bytes). Clamped to 30..3600; 300 by default.
+  int chatTimeoutSeconds;
+
+  /// How long a streamed turn may send nothing before it is abandoned, in
+  /// seconds. Clamped to 10..600; 45 by default.
+  int streamStallSeconds;
+
   /// Reasoning effort for chat requests (`off`, `minimal`, `low`, `medium`,
   /// `high`, `xhigh`); null is Auto (the server/model default applies).
   String? reasoningEffort;
@@ -231,9 +249,11 @@ class Settings {
     this.themeMode = defaultThemeMode,
     this.model = defaultModel,
     this.allowHosted = false,
-    this.contextSize = '8192',
+    this.contextSize = contextSizeDefault,
     double? temperature,
     int? topK,
+    int? chatTimeoutSeconds,
+    int? streamStallSeconds,
     String? reasoningEffort,
     String? persona,
     String? executionMode,
@@ -252,6 +272,8 @@ class Settings {
   })  : clientExecEnabled = clientExecEnabled ?? defaultClientExecEnabled,
         temperature = normalizeTemperature(temperature),
         topK = normalizeTopK(topK),
+        chatTimeoutSeconds = normalizeChatTimeoutSeconds(chatTimeoutSeconds),
+        streamStallSeconds = normalizeStreamStallSeconds(streamStallSeconds),
         reasoningEffort = normalizeEffort(reasoningEffort),
         _persona = normalizePersona(persona),
         _executionMode = normalizeExecutionMode(executionMode),
@@ -274,6 +296,8 @@ class Settings {
     bool autoTemperature = false,
     int? topK,
     bool autoTopK = false,
+    int? chatTimeoutSeconds,
+    int? streamStallSeconds,
     String? reasoningEffort,
     bool autoReasoningEffort = false,
     String? persona,
@@ -306,6 +330,8 @@ class Settings {
         temperature:
             autoTemperature ? null : temperature ?? this.temperature,
         topK: autoTopK ? null : topK ?? this.topK,
+        chatTimeoutSeconds: chatTimeoutSeconds ?? this.chatTimeoutSeconds,
+        streamStallSeconds: streamStallSeconds ?? this.streamStallSeconds,
         reasoningEffort: autoReasoningEffort
             ? null
             : reasoningEffort ?? this.reasoningEffort,
@@ -449,9 +475,11 @@ class Settings {
       themeMode: _themeModeFrom(p),
       model: p.getString(_kModel) ?? defaultModel,
       allowHosted: p.getBool(_kAllowHosted) ?? false,
-      contextSize: p.getString(_kContextSize) ?? '8192',
+      contextSize: p.getString(_kContextSize) ?? contextSizeDefault,
       temperature: _temperatureFrom(p),
       topK: _topKFrom(p),
+      chatTimeoutSeconds: _secondsFrom(p, _kChatTimeout),
+      streamStallSeconds: _secondsFrom(p, _kStreamStall),
       reasoningEffort: _reasoningEffortFrom(p),
       persona: _personaFrom(p),
       executionMode: _executionModeFrom(p),
@@ -476,6 +504,16 @@ class Settings {
   static double? _temperatureFrom(SharedPreferences p) {
     try {
       return parseTemperature(p.getString(_kTemperature));
+    } catch (_) {
+      return null;
+    }
+  }
+
+  /// A stored timeout in seconds; a missing or garbled value is the default
+  /// (null, which the constructor turns into it).
+  static int? _secondsFrom(SharedPreferences p, String key) {
+    try {
+      return parseSeconds(p.getString(key));
     } catch (_) {
       return null;
     }
@@ -621,7 +659,7 @@ class Settings {
     await p.setBool(_kAllowHosted, allowHosted);
     await p.setString(
       _kContextSize,
-      contextSize.trim().isEmpty ? '8192' : contextSize.trim(),
+      contextSize.trim().isEmpty ? contextSizeDefault : contextSize.trim(),
     );
     final stagedTemperature = temperature;
     if (stagedTemperature == null) {
@@ -634,6 +672,16 @@ class Settings {
       await p.remove(_kTopK);
     } else {
       await p.setString(_kTopK, '$stagedTopK');
+    }
+    if (chatTimeoutSeconds == chatTimeoutDefaultSeconds) {
+      await p.remove(_kChatTimeout);
+    } else {
+      await p.setString(_kChatTimeout, '$chatTimeoutSeconds');
+    }
+    if (streamStallSeconds == streamStallDefaultSeconds) {
+      await p.remove(_kStreamStall);
+    } else {
+      await p.setString(_kStreamStall, '$streamStallSeconds');
     }
     final stagedEffort = reasoningEffort;
     if (stagedEffort == null) {

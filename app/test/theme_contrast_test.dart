@@ -198,4 +198,11 @@ void main() {
     expect(pages.transitionDuration, SonderMotion.slow);
     expect(pages.reverseTransitionDuration, SonderMotion.medium);
   });
+
+  test('both themes pad tap targets to 48 px app-wide', () {
+    expect(SonderTheme.dark.materialTapTargetSize,
+        MaterialTapTargetSize.padded);
+    expect(SonderTheme.light.materialTapTargetSize,
+        MaterialTapTargetSize.padded);
+  });
 }

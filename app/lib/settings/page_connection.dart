@@ -182,6 +182,72 @@ extension _ConnectionPage on _SettingsScreenState {
             ),
           ],
         ),
+        _advancedSection(context),
+      ],
+    );
+  }
+
+  /// Chat timeouts: the whole-turn limit and the silence limit, in seconds.
+  Widget _advancedSection(BuildContext context) {
+    final totalError = chatTimeoutError(_chatTimeout.text);
+    final stallError = streamStallError(_streamStall.text);
+    Widget seconds({
+      required String label,
+      required String description,
+      required Key fieldKey,
+      required TextEditingController controller,
+      required bool modified,
+      required String hint,
+      required String? error,
+    }) =>
+        SettingsFieldRow(
+          label: label,
+          description: description,
+          modified: modified,
+          field: LabeledTextField(
+            fieldKey: fieldKey,
+            label: label,
+            controller: controller,
+            mono: true,
+            hint: hint,
+            textAlign: TextAlign.end,
+            suffixText: ' seconds',
+            keyboardType: TextInputType.number,
+            inputFormatters: [
+              FilteringTextInputFormatter.digitsOnly,
+              LengthLimitingTextInputFormatter(7),
+            ],
+          ),
+          below: error == null ? null : FieldNote(StatusKind.warn, error),
+        );
+    return SettingsSection(
+      key: const Key('settings-advanced-section'),
+      title: 'Advanced',
+      description: 'How long a chat turn may take before the app gives up. '
+          'Blank uses the default.',
+      children: [
+        seconds(
+          label: 'Chat timeout',
+          description: 'The most one turn may take in total, and the wait for '
+              'a streamed turn to start. $chatTimeoutMinSeconds to '
+              '$chatTimeoutMaxSeconds seconds.',
+          fieldKey: const Key('settings-chat-timeout'),
+          controller: _chatTimeout,
+          modified: _chatTimeoutChanged,
+          hint: '$chatTimeoutDefaultSeconds',
+          error: totalError,
+        ),
+        seconds(
+          label: 'Stream stall timeout',
+          description: 'How long a streaming reply may send nothing, '
+              'keep-alives included, before it is abandoned. '
+              '$streamStallMinSeconds to $streamStallMaxSeconds seconds.',
+          fieldKey: const Key('settings-stream-stall'),
+          controller: _streamStall,
+          modified: _streamStallChanged,
+          hint: '$streamStallDefaultSeconds',
+          error: stallError,
+        ),
       ],
     );
   }

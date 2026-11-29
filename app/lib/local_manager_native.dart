@@ -4,6 +4,7 @@ import 'dart:io';
 import 'dart:typed_data' show BytesBuilder;
 import 'package:flutter/foundation.dart' show visibleForTesting;
 
+import 'context_defaults.dart';
 import 'launcher_health.dart';
 
 import 'local_manager_models.dart';
@@ -177,14 +178,14 @@ class LocalManager {
 
   static Map<String, String> processEnvironment({
     bool allowHosted = false,
-    String contextSize = '8192',
+    String contextSize = contextSizeDefault,
   }) {
     return {
       ...Platform.environment,
       'SONDER_HOME': sharedHomePath(),
       'SONDER_ALLOW_CLOUD': allowHosted ? '1' : '0',
       'SONDER_CONTEXT_SIZE':
-          contextSize.trim().isEmpty ? '8192' : contextSize.trim(),
+          contextSize.trim().isEmpty ? contextSizeDefault : contextSize.trim(),
     };
   }
 
@@ -332,7 +333,7 @@ class LocalManager {
 
   static Future<LocalActionResult> setupEngine({
     bool allowHosted = false,
-    String contextSize = '8192',
+    String contextSize = contextSizeDefault,
   }) async {
     if (!canRunLocalTools) {
       return const LocalActionResult(
@@ -388,7 +389,7 @@ class LocalManager {
 
   static Future<LocalActionResult> startServer({
     bool allowHosted = false,
-    String contextSize = '8192',
+    String contextSize = contextSizeDefault,
     bool persistOnAppClose = false,
     Duration readyTimeout = _serverReadyTimeout,
     Future<bool> Function()? managedReachabilityProbe,
@@ -596,7 +597,7 @@ class LocalManager {
     final args = <String>[
       'start',
       '--context-size',
-      contextSize.trim().isEmpty ? '8192' : contextSize.trim(),
+      contextSize.trim().isEmpty ? contextSizeDefault : contextSize.trim(),
     ];
     if (Platform.isWindows) {
       final script = File(

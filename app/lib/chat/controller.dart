@@ -3,6 +3,7 @@ import 'dart:async';
 import 'package:flutter/foundation.dart';
 import 'package:flutter/widgets.dart' show AppLifecycleState;
 
+import '../context_defaults.dart';
 import '../api.dart';
 import '../chat_store.dart';
 import '../local_manager.dart';
@@ -278,6 +279,22 @@ class ChatController extends ChangeNotifier {
     }
     final infoFeatures = status.value?.allowedFeatures;
     if (infoFeatures != null) return infoFeatures.hostAdmin;
+    return true;
+  }
+
+  /// Whether this sign-in may use agent execution mode. The server refuses
+  /// `execution_mode: agent` unless the caller is a developer or an
+  /// administrator (`host_tools`); with nothing known yet, assume yes and
+  /// let the server decide.
+  bool get agentModeAllowed {
+    final who = _whoami;
+    if (who != null) return who.allowedFeatures.hostTools;
+    final caps = _capabilities;
+    if (caps != null && caps.role.isNotEmpty) {
+      return caps.allowedFeatures.hostTools;
+    }
+    final infoFeatures = status.value?.allowedFeatures;
+    if (infoFeatures != null) return infoFeatures.hostTools;
     return true;
   }
 
@@ -1773,7 +1790,7 @@ class ChatController extends ChangeNotifier {
   }
 
   /// Chat request settings the shell keeps in sync from [Settings].
-  String contextSize = '8192';
+  String contextSize = contextSizeDefault;
   bool allowApproximateLocation = false;
 
   /// Sampling temperature (null is Auto). Sent as `session_temperature` on

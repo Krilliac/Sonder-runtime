@@ -32,6 +32,27 @@ Color riskColor(ColorScheme scheme, String risk) {
   }
 }
 
+/// One word for a command risk band, to sit beside its colour dot so the
+/// meaning never rests on colour alone. [riskLabel] is the long form.
+String riskWord(String risk) {
+  switch (risk) {
+    case 'safe':
+      return 'Safe';
+    case 'ask':
+      return 'Ask';
+    case 'mutation':
+      return 'Changes';
+    case 'execution':
+      return 'Runs';
+    case 'dangerous':
+      return 'Dangerous';
+    case 'unclassified':
+      return 'Unclassified';
+    default:
+      return 'Unknown';
+  }
+}
+
 /// Human wording for a command risk band, suitable for tooltips and semantics.
 String riskLabel(String risk) {
   switch (risk) {

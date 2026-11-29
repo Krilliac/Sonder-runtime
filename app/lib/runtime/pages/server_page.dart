@@ -17,22 +17,60 @@ class _ServerPage extends StatelessWidget {
       if (!canRunLocal)
         Padding(
           padding: const EdgeInsets.only(bottom: SonderSpace.lg),
-          child: WorkspaceNotice(
-            key: const Key('runtime-web-only'),
-            kind: StatusKind.note,
-            title: 'This client cannot inspect local files or start local '
-                'processes.',
-            detail: settings.usesHostLauncher
-                ? 'Start, Stop and Restart control the configured host.'
-                : 'Use the desktop app for local setup, or configure a host '
-                    'launcher in Settings.',
-          ),
+          child: LocalStartupUnavailableNotice(
+              usesHostLauncher: settings.usesHostLauncher),
         ),
       _LocalServerSection(s),
       _HostLauncherSection(s),
       if (localInfo != null && canRunLocal) _InstallSection(s, localInfo),
       if (info != null) _ServerStateSection(info),
     ]);
+  }
+}
+
+/// Why this client cannot start a server, and where to set one up: Settings
+/// holds the host launcher URL; the repository README covers the desktop app.
+class LocalStartupUnavailableNotice extends StatelessWidget {
+  final bool usesHostLauncher;
+  const LocalStartupUnavailableNotice(
+      {super.key, required this.usesHostLauncher});
+
+  static final Uri docsUrl =
+      Uri.parse('https://github.com/Krilliac/Sonder-runtime#readme');
+
+  @override
+  Widget build(BuildContext context) {
+    final shell = ShellScope.maybeOf(context);
+    return WorkspaceNotice(
+      key: const Key('runtime-web-only'),
+      kind: StatusKind.note,
+      title: 'This client cannot inspect local files or start local '
+          'processes.',
+      detail: usesHostLauncher
+          ? 'Start, Stop and Restart control the configured host.'
+          : 'Use the desktop app for local setup, or configure a host '
+              'launcher in Settings.',
+      actions: [
+        if (shell != null)
+          OutlinedButton(
+            key: const Key('runtime-web-only-settings'),
+            onPressed: () {
+              final open = shell.openSection;
+              if (open != null) {
+                open(WorkspaceDestination.settings, 'connection');
+              } else {
+                shell.navigate(WorkspaceDestination.settings);
+              }
+            },
+            child: const Text('Open launcher settings'),
+          ),
+        TextButton(
+          key: const Key('runtime-web-only-docs'),
+          onPressed: () => unawaited(externalLinkOpener(docsUrl)),
+          child: const Text('Setup docs'),
+        ),
+      ],
+    );
   }
 }
 

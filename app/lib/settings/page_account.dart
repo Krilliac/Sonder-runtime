@@ -189,13 +189,14 @@ extension _AccountPage on _SettingsScreenState {
     try {
       final reply = await call(_accountApi);
       if (!mounted) return;
-      _update(() => _apiOutcome = ActionOutcome.ok(
+      _update(() => _swarmOutcome = ActionOutcome.ok(
             title,
             output: const JsonEncoder.withIndent('  ').convert(reply),
           ));
     } on SonderException catch (e) {
       if (!mounted) return;
-      _update(() => _apiOutcome = ActionOutcome.failed(title, detail: e.message));
+      _update(
+          () => _swarmOutcome = ActionOutcome.failed(title, detail: e.message));
     }
   }
 
@@ -204,15 +205,48 @@ extension _AccountPage on _SettingsScreenState {
       title: 'Swarm Status',
       description: 'Active swarm agent monitoring. Needs an admin session.',
       children: [
-        AsyncActionButton(
-          label: 'Refresh Swarm Status',
-          icon: Icons.refresh,
-          onPressed: () =>
-              _runAccountCall('Swarm status', (api) => api.getSwarmStatus()),
+        _ActionRow(
+          outcome: _swarmOutcome,
+          onDismiss: () => _update(() => _swarmOutcome = null),
+          buttons: [
+            AsyncActionButton(
+              label: 'Refresh Swarm Status',
+              icon: Icons.refresh,
+              onPressed: () =>
+                  _runAccountCall('Swarm Status', (api) => api.getSwarmStatus()),
+            ),
+          ],
         ),
       ],
     );
   }
+
+  /// Asks before a key is revoked: it cannot be undone, and anything using
+  /// the key stops working.
+  Future<bool> _confirmRevokeKey(BuildContext context, String id) async =>
+      await showDialog<bool>(
+        context: context,
+        builder: (context) => AlertDialog(
+          key: const Key('settings-revoke-key-confirm'),
+          title: Text('Revoke API key $id?'),
+          content: const Text(
+              'Anything using this key stops working. This cannot be undone.'),
+          actions: [
+            TextButton(
+              key: const Key('settings-revoke-key-cancel'),
+              autofocus: true,
+              onPressed: () => Navigator.pop(context, false),
+              child: const Text('Cancel'),
+            ),
+            FilledButton(
+              key: const Key('settings-revoke-key-confirm-button'),
+              onPressed: () => Navigator.pop(context, true),
+              child: const Text('Revoke key'),
+            ),
+          ],
+        ),
+      ) ??
+      false;
 
   /// Runs one key call and records what the server answered; a refusal is
   /// shown as a failure.
@@ -297,8 +331,11 @@ extension _AccountPage on _SettingsScreenState {
                   key: const Key('settings-new-api-key-copy'),
                   tooltip: 'Copy key',
                   icon: const Icon(Icons.copy),
-                  onPressed: () =>
-                      Clipboard.setData(ClipboardData(text: newKey)),
+                  onPressed: () async {
+                    await Clipboard.setData(ClipboardData(text: newKey));
+                    if (!context.mounted) return;
+                    showSonderToast(context, 'API key copied');
+                  },
                 ),
                 TextButton(
                   key: const Key('settings-new-api-key-hide'),
@@ -321,12 +358,16 @@ extension _AccountPage on _SettingsScreenState {
                     buttonKey: Key('settings-revoke-key-$id'),
                     label: 'Revoke $id',
                     icon: Icons.delete_forever,
-                    onPressed: () => _runKeyCall(
-                      'Revoke API key',
-                      (api) => api.revokeApiKey(id),
-                      (_) => _apiKeyIds =
-                          _apiKeyIds.where((k) => k != id).toList(growable: false),
-                    ),
+                    onPressed: () async {
+                      if (!await _confirmRevokeKey(context, id)) return;
+                      await _runKeyCall(
+                        'Revoke API key',
+                        (api) => api.revokeApiKey(id),
+                        (_) => _apiKeyIds = _apiKeyIds
+                            .where((k) => k != id)
+                            .toList(growable: false),
+                      );
+                    },
                   ),
               ],
             ),

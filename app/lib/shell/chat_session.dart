@@ -115,6 +115,8 @@ class ChatSession {
         baseUrl: s.serverUrl,
         apiKey: s.apiKey,
         accountSession: s.accountSession,
+        chatTimeout: Duration(seconds: s.chatTimeoutSeconds),
+        streamStallTimeout: Duration(seconds: s.streamStallSeconds),
       );
 
   ChatBackend _backendFor(Settings s) =>
@@ -156,6 +158,11 @@ class ChatSession {
       api = _apiFor(next);
       _identityGeneration++;
     }
+    // Timeouts are not identity: the same instance takes them for its next
+    // turn, and a turn in flight keeps the ones it started with.
+    api
+      ..chatTimeout = Duration(seconds: next.chatTimeoutSeconds)
+      ..streamStallTimeout = Duration(seconds: next.streamStallSeconds);
     chat.updateBackend(_backendFor(next), identityChanged: changed);
     chat.syncModel(next.model);
     chat.syncPersona(next.persona);

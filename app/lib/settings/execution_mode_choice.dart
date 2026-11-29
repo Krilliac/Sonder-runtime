@@ -7,11 +7,17 @@ import 'package:flutter/material.dart';
 
 import '../theme.dart';
 
-/// Canonical non-default execution modes offered in the UI.
+/// The mode that lets the agent change files and run commands. The server
+/// accepts it only for a developer or administrator, and the UI asks first
+/// ([confirmAgentExecutionMode]).
+const String agentExecutionMode = 'agent';
+
+/// Canonical non-default execution modes the app recognizes.
 const List<String> executionModes = <String>[
   'single',
   'ensemble',
   'fanout',
+  agentExecutionMode,
 ];
 
 /// All selectable execution-mode values including `null` (Auto / default).
@@ -21,6 +27,13 @@ const List<String?> executionModeOptions = <String?>[
   'ensemble',
   'fanout',
 ];
+
+/// The pickable values: [executionModeOptions], plus `agent` when
+/// [agentAllowed] (the server would refuse it for anyone else).
+List<String?> executionModeOptionsFor({required bool agentAllowed}) =>
+    agentAllowed
+        ? <String?>[...executionModeOptions, agentExecutionMode]
+        : executionModeOptions;
 
 const Map<String, String> _executionModeAliases = <String, String>{
   'fan-out': 'fanout',
@@ -67,6 +80,7 @@ String executionModeShortLabel(String? value) =>
       'single' => 'Single',
       'ensemble' => 'Ensemble',
       'fanout' => 'Fanout',
+      'agent' => 'Agent',
       _ => 'Auto',
     };
 
@@ -77,8 +91,39 @@ String executionModeDescription(String? value) =>
       'single' => 'Force a single model tier for this turn',
       'ensemble' => 'Run multiple tiers in parallel and synthesize',
       'fanout' => 'Bounded multi-model local fan-out',
+      'agent' => 'Autonomous agent: can change files and run commands',
       _ => 'Difficulty router chooses Single, Ensemble, or Fanout',
     };
+
+/// Asks before agent mode is switched on: it lets the agent change files and
+/// run commands. True only when the person accepts; Cancel (the default
+/// focus), Escape and a tap outside all leave the mode as it was.
+Future<bool> confirmAgentExecutionMode(BuildContext context) async =>
+    await showDialog<bool>(
+      context: context,
+      builder: (ctx) => AlertDialog(
+        key: const Key('agent-mode-confirm'),
+        title: const Text('Turn on agent mode?'),
+        content: const Text(
+            'Agent mode lets the agent change files and run commands on the '
+            'machine running the server. You can switch back to Auto at any '
+            'time.'),
+        actions: [
+          TextButton(
+            key: const Key('agent-mode-confirm-cancel'),
+            autofocus: true,
+            onPressed: () => Navigator.of(ctx).pop(false),
+            child: const Text('Cancel'),
+          ),
+          FilledButton(
+            key: const Key('agent-mode-confirm-accept'),
+            onPressed: () => Navigator.of(ctx).pop(true),
+            child: const Text('Turn on agent mode'),
+          ),
+        ],
+      ),
+    ) ??
+    false;
 
 /// Compact composer pill for switching execution mode (`Auto`, `Single`,
 /// `Ensemble`, `Fanout`).
@@ -87,11 +132,15 @@ class ExecutionModePickerButton extends StatelessWidget {
   final ValueChanged<String?> onSelected;
   final bool dense;
 
+  /// Lists `agent` too. Choosing it still goes through the caller's confirm.
+  final bool agentAllowed;
+
   const ExecutionModePickerButton({
     super.key,
     required this.value,
     required this.onSelected,
     this.dense = false,
+    this.agentAllowed = false,
   });
 
   @override
@@ -106,6 +155,7 @@ class ExecutionModePickerButton extends StatelessWidget {
     final icon = switch (normalized) {
       'ensemble' => Icons.hub_outlined,
       'fanout' => Icons.call_split_rounded,
+      'agent' => Icons.smart_toy_outlined,
       'single' => Icons.bolt_outlined,
       _ => Icons.alt_route_rounded,
     };
@@ -121,7 +171,7 @@ class ExecutionModePickerButton extends StatelessWidget {
           picked == 'auto' ? null : normalizeExecutionMode(picked),
         ),
         itemBuilder: (context) => [
-          for (final opt in executionModeOptions)
+          for (final opt in executionModeOptionsFor(agentAllowed: agentAllowed))
             PopupMenuItem<String>(
               key: Key('execution-mode-option-${opt ?? 'auto'}'),
               value: opt ?? 'auto',
@@ -207,10 +257,14 @@ class ExecutionModeSelector extends StatelessWidget {
   final String? value;
   final ValueChanged<String?> onChanged;
 
+  /// Lists `agent` too. Choosing it still goes through the caller's confirm.
+  final bool agentAllowed;
+
   const ExecutionModeSelector({
     super.key,
     required this.value,
     required this.onChanged,
+    this.agentAllowed = false,
   });
 
   @override
@@ -222,7 +276,7 @@ class ExecutionModeSelector extends StatelessWidget {
       spacing: SonderSpace.xs,
       runSpacing: SonderSpace.xs,
       children: [
-        for (final opt in executionModeOptions)
+        for (final opt in executionModeOptionsFor(agentAllowed: agentAllowed))
           ChoiceChip(
             key: Key('settings-execution-mode-${opt ?? 'auto'}'),
             tooltip: executionModeDescription(opt),

@@ -290,6 +290,10 @@ class ChatComposer extends StatelessWidget {
   final int paletteSelected;
   final bool paletteGrouped;
   final Map<String, String> paletteCategories;
+
+  /// True while the palette is the built-in fallback, not the server's
+  /// catalog; the palette then says so.
+  final bool paletteOffline;
   final ValueChanged<String> onPalettePick;
   final KeyEventResult Function(KeyEvent) onKey;
   final VoidCallback onOpenCommands;
@@ -305,6 +309,11 @@ class ChatComposer extends StatelessWidget {
   final String model;
   final ModelRouting routing;
   final ValueChanged<String>? onModelChanged;
+
+  /// The model list could not be read, so the picker shows the fallback.
+  /// With [onRetryModels] set, a Retry control sits beside the picker.
+  final bool modelsOffline;
+  final VoidCallback? onRetryModels;
 
   /// Reasoning effort (`off`..`xhigh`, or null for Auto). Shown beside the
   /// model picker when [onReasoningEffortChanged] is set.
@@ -324,6 +333,9 @@ class ChatComposer extends StatelessWidget {
   final ValueChanged<String?>? onExecutionModeChanged;
   final bool alwaysShowExecutionMode;
 
+  /// Lists agent mode in the execution-mode picker (developer or admin).
+  final bool executionModeAgentAllowed;
+
   /// The status poll, for the context ring; null leaves the ring out.
   final ValueListenable<SystemInfo?>? status;
 
@@ -338,6 +350,7 @@ class ChatComposer extends StatelessWidget {
     required this.paletteSelected,
     required this.paletteGrouped,
     required this.paletteCategories,
+    this.paletteOffline = false,
     required this.onPalettePick,
     required this.onKey,
     required this.onOpenCommands,
@@ -348,6 +361,8 @@ class ChatComposer extends StatelessWidget {
     this.model = '',
     this.routing = const ModelRouting(),
     this.onModelChanged,
+    this.modelsOffline = false,
+    this.onRetryModels,
     this.reasoningEffort,
     this.onReasoningEffortChanged,
     this.persona,
@@ -355,6 +370,7 @@ class ChatComposer extends StatelessWidget {
     this.executionMode,
     this.onExecutionModeChanged,
     this.alwaysShowExecutionMode = false,
+    this.executionModeAgentAllowed = false,
     this.status,
   });
 
@@ -379,6 +395,7 @@ class ChatComposer extends StatelessWidget {
                     selected: paletteSelected,
                     grouped: paletteGrouped,
                     categories: paletteCategories,
+                    offline: paletteOffline,
                     onPick: onPalettePick,
                     onBrowse: onOpenCommands,
                   ),
@@ -549,13 +566,33 @@ class _ControlStrip extends StatelessWidget {
             if (onModelChanged != null && c.models.isNotEmpty)
               LayoutId(
                 id: _StripSlot.model,
-                child: ModelPickerButton(
-                  models: c.models,
-                  current: c.model,
-                  routing: c.routing,
-                  onSelected: onModelChanged,
-                  dense: !c.desktop,
-                ),
+                child: c.modelsOffline && c.onRetryModels != null
+                    ? Row(mainAxisSize: MainAxisSize.min, children: [
+                        Flexible(
+                          child: ModelPickerButton(
+                            models: c.models,
+                            current: c.model,
+                            routing: c.routing,
+                            onSelected: onModelChanged,
+                            dense: !c.desktop,
+                          ),
+                        ),
+                        IconButton(
+                          key: const Key('composer-models-retry'),
+                          tooltip: 'Models offline: showing the built-in '
+                              'list. Retry',
+                          icon: const Icon(Icons.refresh, size: 18),
+                          visualDensity: VisualDensity.compact,
+                          onPressed: c.onRetryModels,
+                        ),
+                      ])
+                    : ModelPickerButton(
+                        models: c.models,
+                        current: c.model,
+                        routing: c.routing,
+                        onSelected: onModelChanged,
+                        dense: !c.desktop,
+                      ),
               ),
             if (showEffort)
               LayoutId(
@@ -582,6 +619,7 @@ class _ControlStrip extends StatelessWidget {
                   value: c.executionMode,
                   onSelected: c.onExecutionModeChanged!,
                   dense: densePills,
+                  agentAllowed: c.executionModeAgentAllowed,
                 ),
               ),
             if (status != null)
@@ -954,23 +992,32 @@ class _RiskDot extends StatelessWidget {
   @override
   Widget build(BuildContext context) {
     final cs = Theme.of(context).colorScheme;
+    final tokens = SonderTokens.of(context);
     final label = riskLabel(risk);
     return Tooltip(
       message: label,
       child: Semantics(
         label: 'Risk: $label',
         container: true,
-        child: SizedBox(
-          width: 24,
-          height: 24,
-          child: Center(
-            child: Container(
-              width: SonderSpace.sm,
-              height: SonderSpace.sm,
-              decoration: BoxDecoration(
-                  color: riskColor(cs, risk), shape: BoxShape.circle),
+        excludeSemantics: true,
+        child: Row(
+          mainAxisSize: MainAxisSize.min,
+          children: [
+            SizedBox(
+              width: 24,
+              height: 24,
+              child: Center(
+                child: Container(
+                  width: SonderSpace.sm,
+                  height: SonderSpace.sm,
+                  decoration: BoxDecoration(
+                      color: riskColor(cs, risk), shape: BoxShape.circle),
+                ),
+              ),
             ),
-          ),
+            // The word beside the dot: colour is never the only signal.
+            Text(riskWord(risk), style: tokens.mono(11, color: tokens.text2)),
+          ],
         ),
       ),
     );
@@ -1203,6 +1250,9 @@ class CommandPalette extends StatelessWidget {
   /// Opens the full command browser; null leaves the footer out.
   final VoidCallback? onBrowse;
 
+  /// The server's catalog is not loaded: these are the built-in commands.
+  final bool offline;
+
   const CommandPalette({
     super.key,
     required this.matches,
@@ -1211,6 +1261,7 @@ class CommandPalette extends StatelessWidget {
     required this.categories,
     required this.onPick,
     this.onBrowse,
+    this.offline = false,
   });
 
   List<_PaletteRow> get _rows {
@@ -1247,6 +1298,17 @@ class CommandPalette extends StatelessWidget {
         mainAxisSize: MainAxisSize.min,
         crossAxisAlignment: CrossAxisAlignment.stretch,
         children: [
+          if (offline)
+            Padding(
+              key: const Key('command-palette-offline'),
+              padding: const EdgeInsets.fromLTRB(SonderSpace.md,
+                  SonderSpace.sm, SonderSpace.md, SonderSpace.xs),
+              child: Text(
+                'Offline — built-in commands only. The server catalog is '
+                'not loaded.',
+                style: text.bodySmall?.copyWith(color: tokens.muted),
+              ),
+            ),
           Flexible(child: _list(rows, text)),
           if (onBrowse != null) ...[
             Divider(height: 1, color: tokens.hairline),

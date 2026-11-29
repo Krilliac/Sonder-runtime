@@ -91,6 +91,8 @@ abstract final class SonderTheme {
       canvasColor: tokens.canvas,
       splashFactory: InkSparkle.splashFactory,
       visualDensity: VisualDensity.standard,
+      // 48 px hit areas on every button, switch and checkbox.
+      materialTapTargetSize: MaterialTapTargetSize.padded,
       extensions: <ThemeExtension<dynamic>>[tokens],
       pageTransitionsTheme: const PageTransitionsTheme(builders: {
         TargetPlatform.android: SonderPageTransitionsBuilder(),

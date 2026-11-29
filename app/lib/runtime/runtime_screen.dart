@@ -14,6 +14,7 @@ import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 
 import '../api.dart';
+import '../chat/links.dart' show externalLinkOpener;
 import '../local_manager.dart';
 import '../models.dart';
 import '../settings.dart';
