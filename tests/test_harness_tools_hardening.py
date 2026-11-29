@@ -147,9 +147,11 @@ def test_gofmt_check_without_path_walks_the_root_not_stdin(tmp_path, captured, b
     assert captured == [["gofmt", "-l", "."]]
 
 
-def test_clang_format_check_without_path_is_refused(tmp_path, no_child):
+def test_clang_format_check_without_path_is_refused(tmp_path, no_child, bare_tools):
     # ``clang-format --dry-run --Werror`` with no file reads the empty stdin
-    # and exits 0, and it has no directory mode to fall back on.
+    # and exits 0, and it has no directory mode to fall back on.  The refusal
+    # needs no clang-format binary (``bare_tools``): a host without one would
+    # otherwise stop at the PATH lookup before the path rule is reached.
     result = harness_tools.format_code(root=str(tmp_path), tool="clang-format", check_only=True)
     assert result["ok"] is False
     assert "path required" in result["error"]
