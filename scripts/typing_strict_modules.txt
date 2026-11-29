@@ -325,7 +325,6 @@ sonder_runtime/application/config/saas_config.py
 sonder_runtime/application/context.py
 sonder_runtime/application/context_health.py
 sonder_runtime/application/context_integration.py
-sonder_runtime/application/context_manifest.py
 sonder_runtime/application/context_overflow_recovery.py
 sonder_runtime/application/context_planner.py
 sonder_runtime/application/context_priority.py
@@ -413,7 +412,6 @@ sonder_runtime/application/persistence/domain_ownership.py
 sonder_runtime/application/persistence/facade.py
 sonder_runtime/application/persistence/migration_safety.py
 sonder_runtime/application/persistence/outbox_cas.py
-sonder_runtime/application/plugin_manifest.py
 sonder_runtime/application/ports/__init__.py
 sonder_runtime/application/ports/artifact_store.py
 sonder_runtime/application/ports/batch_jobs.py

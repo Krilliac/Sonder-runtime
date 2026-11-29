@@ -1391,9 +1391,9 @@
     },
     {
       "checked": false,
-      "claim": "Skill refresh is explicitly composed with plugin manifest updates.",
+      "claim": "Skill refresh decisions are digest- and trust-bound.",
       "requirement_id": "SKILL-003",
-      "revision": 2,
+      "revision": 3,
       "status": "implemented_unverified"
     },
     {
@@ -1567,7 +1567,7 @@
   ],
   "schema": "sonder-requirement-status-v1",
   "source": {
-    "ledger_sha256": "88f61bacc280cffe89b54a2d252c0cc60f9b1e722b71c71ddd4bb23eab51db47",
+    "ledger_sha256": "8f738864e80a3c7f7a4a571e3b5e1d674c2151ee8b9497148a298d045d38fe6e",
     "spec_sha256": "1d7da49c5910bcf0bd5099ef1858312a8491a0429a4df33895d8088942278e33"
   }
 }
