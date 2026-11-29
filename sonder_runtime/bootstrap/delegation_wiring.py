@@ -23,6 +23,7 @@ from sonder_runtime.adapters.inference.pool_model_catalog import (
 from sonder_runtime.adapters.observability import activity_tracker
 from sonder_runtime.adapters.security.permission_policy import PermissionPolicyProvider
 from sonder_runtime.application.agents import delegation_runtime as _rt
+from sonder_runtime.application.chat import stream_sink
 from sonder_runtime.domain.agents.delegation import (
     DEFAULT_AGENT_PERSONAS,
     MAX_DELEGATED_TASKS,
@@ -534,6 +535,9 @@ def _run_one_child(
             origin=origin_info["origin"],
         ),
         route_ctx,
+        # A child inherits the turn's live stream through copy_context(); its
+        # text is not the turn's answer, so nothing it generates may claim it.
+        stream_sink.armed(None),
     ):
         try:
             call_kwargs: dict[str, Any] = {

@@ -655,9 +655,20 @@ class StreamWrap:
     pipe-table rows pass through unchanged.  The start of a line is held
     until its kind is known: blank so far, a possible fence (one or two
     backticks or tildes), or a ``|`` row still waiting for its second ``|``.
+    Runs of spaces: :func:`wrap` collapses a run of two or more spaces to one
+    in a line that overflows, but keeps them in a line that already fits.  A
+    streamer cannot know in advance whether the line will overflow, so it
+    matches :func:`wrap` as far as it can: the gap at a break is dropped, a
+    run is written as one space once the logical line has wrapped, and a run
+    that would not fit but a single space would is written as a single
+    space.  What it cannot do is take back spaces it already wrote: on the
+    first physical line of a logical line, runs of spaces that fit are kept
+    as typed (so a line that fits matches :func:`wrap` exactly), and a line
+    that overflows only later may then break one word earlier than
+    :func:`wrap` (which would have collapsed those runs) would.
     Input must already be inert (:func:`safe_text`); escapes are not
     measured.  Pure: no I/O.  One instance belongs to one output stream and
-    is not thread-safe.
+    is not thread-safe: the caller serialises ``feed``/``flush``/``interrupt``.
     """
 
     def __init__(self, width: int) -> None:
@@ -666,24 +677,48 @@ class StreamWrap:
         self._start = 0        # cells of the indent that began this line
         self._hang = ""        # indent for continuation lines
         self._mode = "start"   # "start" (undecided), "prose" or "verbatim"
-        self._head = ""        # line-start text held while undecided
+        self._parts: list = []  # line-start text held while undecided
+        self._reset_head()
         self._word = ""
         self._word_cells = 0
-        self._space = ""
+        self._spaces = 0       # pending spaces between words (a count: O(1) per space)
         self._spill = False    # writing an over-long word as it arrives
         self._fenced = False
+        self._wrapped = False  # this logical line has already broken
+
+    def _reset_head(self) -> None:
+        self._parts = []
+        self._nonspace = 0     # non-whitespace characters held
+        self._pipes = 0
+        self._first = ""       # first non-whitespace character held
+        self._gap = False      # whitespace seen after the first non-space
+        self._uniform = True   # stripped head is one character repeated
+
+    def _hold(self, ch: str) -> None:
+        self._parts.append(ch)
+        if ch.isspace():
+            if self._nonspace:
+                self._gap = True
+            return
+        if not self._nonspace:
+            self._first = ch
+        elif self._gap or ch != self._first:
+            self._uniform = False
+        self._nonspace += 1
+        if ch == "|":
+            self._pipes += 1
 
     def feed(self, text: str) -> str:
         out: list = []
         for ch in str(text or ""):
             if self._mode == "start":
                 if ch != "\n":
-                    self._head += ch
+                    self._hold(ch)
                     self._decide(out, final=False)
                     continue
                 # The line ends undecided: settle it from what it holds
                 # (a lone "``" is text, not a fence), then end it below.
-                if self._head and not self._head.isspace():
+                if self._nonspace:
                     self._decide(out, final=True)
                 if self._mode == "start":
                     # Blank or all-whitespace: printed empty, as wrap() does.
@@ -701,10 +736,29 @@ class StreamWrap:
     def flush(self) -> str:
         """Write a held word or line start; pending spaces stay pending."""
         out: list = []
-        if self._mode == "start" and self._head:
+        if self._mode == "start" and self._parts:
             self._decide(out, final=True)
         if self._mode == "prose":
             self._place(out)
+        return "".join(out)
+
+    def interrupt(self) -> str:
+        """Release a held word so something else can print, keeping the line state sound.
+
+        Unlike :meth:`flush` this never forces the decision about an undecided
+        line start: a held two-backtick, ``~~`` or ``| a`` start stays held (nothing
+        is written for it) and is decided by the text that follows, so a real
+        fence is still a fence after the interruption.  In prose the held word
+        is written and the wrapper carries on as if the terminal were at the
+        start of a fresh line (the caller ends the written line); the text
+        that follows is not a line start, so it can never open a fence.
+        """
+        out: list = []
+        if self._mode == "prose":
+            self._place(out)
+            self._spaces = 0
+            self._col = self._start = 0
+            self._wrapped = True
         return "".join(out)
 
     # -- internals ---------------------------------------------------------
@@ -713,28 +767,32 @@ class StreamWrap:
         self._col = self._start = 0
         self._hang = ""
         self._mode = "start"
-        self._head = self._word = self._space = ""
+        self._reset_head()
+        self._word = ""
+        self._spaces = 0
         self._word_cells = 0
         self._spill = False
+        self._wrapped = False
 
     def _decide(self, out: list, *, final: bool) -> None:
         """Classify the held line start once it is known (or must be, ``final``)."""
-        head = self._head
-        stripped = head.strip()
-        if not stripped and not final:
-            return  # only whitespace so far; a fence may still follow it
-        if stripped and stripped[0] in "`~" and not final:
-            if len(stripped) < 3 and stripped == stripped[0] * len(stripped):
+        # Linear in the line: the checks below read counters kept by _hold,
+        # not the held text, so a long undecided line is not rescanned.
+        if not final:
+            if not self._nonspace:
+                return  # only whitespace so far; a fence may still follow it
+            if self._first in "`~" and self._uniform and self._nonspace < 3:
                 return  # could still become a fence
-        if stripped.startswith("|") and stripped.count("|") < 2 and not final:
-            return  # a table row needs a second "|"
+            if self._first == "|" and self._pipes < 2:
+                return  # a table row needs a second "|"
+        head = "".join(self._parts)
         if _FENCE.match(head):
             # wrap() tests the fence before anything else, at any indent.
             self._fenced = not self._fenced
             verbatim = True
         else:
             verbatim = self._fenced or _verbatim(head)
-        self._head = ""
+        self._reset_head()
         if verbatim:
             self._mode = "verbatim"
             out.append(head)
@@ -751,13 +809,13 @@ class StreamWrap:
     def _prose_char(self, ch: str, out: list) -> None:
         if ch == "\n":
             self._place(out)
-            if self._space and self._col + cell_width(self._space) <= self.width:
-                out.append(self._space)
+            if self._spaces and self._col + self._spaces <= self.width:
+                out.append(" " * self._spaces)
             out.append("\n")
             self._new_line()
         elif ch == " ":
             self._place(out)
-            self._space += ch
+            self._spaces += 1
         elif self._spill:
             self._spill_char(ch, out)
         else:
@@ -770,12 +828,13 @@ class StreamWrap:
                 self._word, self._word_cells = "", 0
                 if self._col > self._start:
                     self._break(out)
-                self._space = ""
+                self._spaces = 0
                 self._spill = True
                 for piece in word:
                     self._spill_char(piece, out)
 
     def _break(self, out: list) -> None:
+        self._wrapped = True
         out.append("\n" + self._hang)
         self._col = self._start = cell_width(self._hang)
 
@@ -795,11 +854,13 @@ class StreamWrap:
         if not word:
             return
         size = self._word_cells
-        gap = self._space if self._col > self._start else ""
-        self._word, self._word_cells, self._space = "", 0, ""
-        if self._col + cell_width(gap) + size <= self.width:
-            out.append(gap + word)
-            self._col += cell_width(gap) + size
+        gap = self._spaces if self._col > self._start else 0
+        self._word, self._word_cells, self._spaces = "", 0, 0
+        if gap > 1 and (self._wrapped or self._col + gap + size > self.width):
+            gap = 1  # wrap() joins words of an overflowing line with one
+        if self._col + gap + size <= self.width:
+            out.append(" " * gap + word)
+            self._col += gap + size
             return
         if self._col > self._start:
             self._break(out)

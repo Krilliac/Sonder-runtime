@@ -4233,6 +4233,7 @@ def _record_outcome_and_maybe_distill(interaction_id, signal, *, source):
                 claim_token,
                 lambda transaction: reflection.store_prepared_lesson(
                     transaction, interaction_id, candidate,
+                    policy=reflection.lesson_policy(_application()),
                 ),
             )
             claim_may_exist = False
@@ -4406,9 +4407,10 @@ def _record_failure_pitfall(interaction_id, task, response, error):
     the callers, which only pass model-attributable failures.
 
     Returns ``(lesson_id, note)``. ``note`` is empty whenever the pipeline ran
-    to completion - including when the gates deliberately refused a weak
-    lesson - and carries a short diagnostic when distillation raised. The two
-    are reported apart because a refusal and a crash both used to return "",
+    to completion - including when the quality gates deliberately refused a
+    weak lesson - and carries a short diagnostic when distillation raised or
+    the memory policy refused the write. The cases are reported apart because
+    a policy refusal and a crash both used to return "",
     which makes a pitfall path that breaks during an unattended run look
     exactly like one that had nothing worth learning. Staying best-effort
     still matters more than the note: a broken distiller must never fail the
@@ -4435,9 +4437,12 @@ def _record_failure_pitfall(interaction_id, task, response, error):
                 conn.execute("BEGIN IMMEDIATE")
                 stored = reflection.store_prepared_lesson(
                     conn, interaction_id, candidate,
+                    policy=reflection.lesson_policy(_application()),
                 )
         finally:
             conn.close()
+        if stored.get("result") == "memory_policy_refused":
+            return "", "pitfall lesson refused by the memory policy"
         return str(stored.get("lesson_id") or ""), ""
     except Exception as exc:
         return "", "pitfall distillation failed: %s: %s" % (
@@ -14368,7 +14373,11 @@ def sonder_remember_fact(
     # SPEC-3: fact persistence routes through the UnitOfWork-owned
     # MemoryRepository; passing _DB_PATH keeps the tool on the server's
     # database (tests repoint it), with the same connection semantics.
-    with _application().unit_of_work(db_path=_DB_PATH) as uow:
+    from sonder_runtime.application.memory.write_gate import admit_asserted_fact
+
+    application = _application()
+    admit_asserted_fact(getattr(application, "memory", None), text)
+    with application.unit_of_work(db_path=_DB_PATH) as uow:
         # Facts are injected into EVERY project-scoped prompt, so storing the
         # same assertion twice spends prompt budget on a repeat forever. The
         # match is scoped to this one project: a fact another project already
