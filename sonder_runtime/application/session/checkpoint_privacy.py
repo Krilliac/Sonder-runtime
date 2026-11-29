@@ -127,6 +127,15 @@ class SessionCheckpointPrivacyService:
     def retention_candidates(self, session_id: str, *, now_utc: datetime | None = None,
                              limit: int | None = None,
                              start_sequence: int = 1) -> tuple[RetentionCandidate, ...]:
+        """Return every expired event from ``start_sequence`` on, marked or not.
+
+        Filtering out events already covered by a retention marker is the
+        caller's job (``SessionContinuityService.execute_retention`` does it).
+
+        ``limit`` is a page size for the underlying reads (bounded by the adapter's
+        read limit); it is not a cap on the number of results, and the scan always
+        continues until the session history is exhausted.
+        """
         if isinstance(start_sequence, bool) or not isinstance(start_sequence, int) or start_sequence < 1:
             raise InvalidInput("start_sequence must be positive")
         if limit is not None:
