@@ -2,10 +2,12 @@
 
 from __future__ import annotations
 
+from collections.abc import Callable, Mapping
 import errno
 import operator
 import os
 from pathlib import Path
+import platform
 import subprocess
 import sys
 from typing import SupportsIndex
@@ -107,6 +109,90 @@ def pid_alive(pid: object) -> bool:
     """
     state, _identity = probe_process(pid)
     return state != PROCESS_DEAD
+
+
+_OwnerStamp = dict[str, int | str]
+# (pid that computed it, stamp).  Keyed by pid so a forked child recomputes.
+_OWNER_STAMP: tuple[int, _OwnerStamp] | None = None
+
+
+def _own_pid_namespace() -> str:
+    """Our PID-namespace link on Linux (``pid:[inode]``), else ``""``."""
+    if not sys.platform.startswith("linux"):
+        return ""
+    try:
+        return os.readlink("/proc/self/ns/pid")
+    except OSError:
+        return ""
+
+
+def current_process_owner() -> dict[str, int | str]:
+    """Return the owner stamp a durable job records for this process.
+
+    Keys: ``owner_pid``, ``owner_identity`` (this instance's fingerprint, or
+    ``""`` when it cannot be read), ``owner_host`` and ``owner_pidns``.  The
+    stamp is cached per ``os.getpid()`` so a forked child computes its own; an
+    empty identity is not cached, so a transient probe failure is retried.
+    Thread-safe: concurrent first calls compute the same value and the cache
+    is replaced by a single reference assignment.  Returns a fresh copy.
+    """
+    global _OWNER_STAMP
+    pid = os.getpid()
+    cached = _OWNER_STAMP
+    if cached is not None and cached[0] == pid:
+        return dict(cached[1])
+    identity = process_identity(pid) or ""
+    stamp: _OwnerStamp = {
+        "owner_pid": pid,
+        "owner_identity": identity,
+        "owner_host": platform.node(),
+        "owner_pidns": _own_pid_namespace(),
+    }
+    if identity:
+        _OWNER_STAMP = (pid, stamp)
+    return dict(stamp)
+
+
+def _identity_family(identity: str) -> str:
+    return identity.split(":", 1)[0]
+
+
+def recorded_owner_state(
+    metadata: Mapping[str, object],
+    *,
+    probe: Callable[[object, str | None], tuple[str, str | None]] = probe_process,
+) -> str:
+    """Return whether the owner recorded in *metadata* is alive, dead or unknown.
+
+    ``PROCESS_DEAD`` is returned only when the recorded owner is provably gone
+    from this host and PID namespace: its pid no longer exists, or it now
+    belongs to a different process instance of the same identity format.
+    Anything recorded elsewhere, or that cannot be compared, is
+    ``PROCESS_UNKNOWN``; callers must never act on it.
+    """
+    pid = metadata.get("owner_pid")
+    if isinstance(pid, bool) or not isinstance(pid, int) or pid <= 0:
+        return PROCESS_UNKNOWN
+    own = current_process_owner()
+    host = metadata.get("owner_host")
+    if not isinstance(host, str) or not host or host != own["owner_host"]:
+        return PROCESS_UNKNOWN
+    if metadata.get("owner_pidns") != own["owner_pidns"]:
+        return PROCESS_UNKNOWN
+    identity = metadata.get("owner_identity")
+    if not isinstance(identity, str):
+        return PROCESS_UNKNOWN
+    if identity:
+        own_identity = own["owner_identity"]
+        if (
+            not isinstance(own_identity, str) or not own_identity
+            or _identity_family(identity) != _identity_family(own_identity)
+        ):
+            return PROCESS_UNKNOWN
+        state, _observed = probe(pid, identity)
+        return state if state in (PROCESS_ALIVE, PROCESS_DEAD) else PROCESS_UNKNOWN
+    state, _observed = probe(pid, None)
+    return PROCESS_DEAD if state == PROCESS_DEAD else PROCESS_UNKNOWN
 
 
 def _windows_native_process_probe(pid: int) -> tuple[str, int | None]:
