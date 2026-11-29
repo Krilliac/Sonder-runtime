@@ -33,11 +33,13 @@ from ..application.ports.tool_registry import (
 from ..application.protocol.mcp_compatibility import (
     SUPPORTED_MCP_PROTOCOL_VERSIONS,
     McpCompatibility,
+    SubscriptionNotificationRouter,
 )
 from ..application.protocol.mcp_tasks import McpTaskHandler
 from ..domain.tools.descriptors import ExecutionClass, ToolEffect
 from ..interfaces.mcp.transport import McpTransportError, StdioMcpTransport
 from ..platform.version import runtime_version
+from .mcp_event_bridge import attach_event_bridge
 
 _PATH = {"type": "string", "minLength": 1}
 _ROOT = {"type": "string"}
@@ -1761,6 +1763,7 @@ def run_native_mcp(application, *, input_stream: TextIO | None = None,
 
     logger.info(f"native MCP server serving, tool_count={len(registry.list_all())}, capabilities={capabilities!r}")
     logger.debug("starting stdio MCP transport")
+    notification_router = SubscriptionNotificationRouter()
     transport = StdioMcpTransport(
         input_stream or sys.stdin,
         output_stream or sys.stdout,
@@ -1772,11 +1775,14 @@ def run_native_mcp(application, *, input_stream: TextIO | None = None,
         tool_catalog=discovery_tools if discovery is not None else registry,
         tool_handler=_restoring_failed_approvals(execute),
         task_handler=task_handler,
+        notifications=notification_router,
         server_info_version=runtime_version(),
     )
+    detach_event_bridge = attach_event_bridge(notification_router)
     try:
         return transport.serve()
     finally:
+        detach_event_bridge()
         if close_compute_on_exit:
             try:
                 close_delegation = getattr(application, "close_delegation", None)

@@ -1051,7 +1051,7 @@
       ]
     },
     {
-      "file_count": 93,
+      "file_count": 94,
       "name": "bootstrap",
       "python_files": [
         "sonder_runtime/bootstrap/__init__.py",
@@ -1120,6 +1120,7 @@
         "sonder_runtime/bootstrap/managed_runtime_owner.py",
         "sonder_runtime/bootstrap/managed_standalone.py",
         "sonder_runtime/bootstrap/managed_terminal_eligibility.py",
+        "sonder_runtime/bootstrap/mcp_event_bridge.py",
         "sonder_runtime/bootstrap/memory_replication.py",
         "sonder_runtime/bootstrap/mesh_agent_tools.py",
         "sonder_runtime/bootstrap/model_gateways.py",
