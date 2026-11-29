@@ -111,3 +111,45 @@ def test_rerank_timeout_env_is_bounded(monkeypatch):
     assert r._neural_rerank_timeout() == r.NEURAL_RERANK_DEFAULT_TIMEOUT
     monkeypatch.setenv("SONDER_NEURAL_RERANK_TIMEOUT", "-1")
     assert r._neural_rerank_timeout() == r.NEURAL_RERANK_DEFAULT_TIMEOUT
+
+
+class BadIndexReranker:
+    def __init__(self, indexes):
+        self.indexes = indexes
+        self.calls = 0
+
+    def rerank(self, query, documents, context=None, *, model=None, top_n=None):
+        self.calls += 1
+        return tuple(
+            RerankScore(index=i, relevance_score=float(10 - n), model="fake-rerank")
+            for n, i in enumerate(self.indexes)
+        )
+
+
+@pytest.mark.parametrize("indexes", [[7, 0], [1, 1]])
+def test_malformed_rerank_output_falls_back_to_mmr(conn, monkeypatch, indexes):
+    monkeypatch.setenv("SONDER_NEURAL_RERANK", "1")
+    fake = BadIndexReranker(indexes)
+    assert _ids(conn, reranker=fake) == ["a", "b", "g"]
+    assert fake.calls == 1
+
+
+def test_pool_larger_than_gateway_cap_reranks_head_and_tops_up(conn, monkeypatch):
+    import sonder_runtime.adapters.inference.sonder_inference_gateway as gw
+
+    monkeypatch.setenv("SONDER_NEURAL_RERANK", "1")
+    monkeypatch.setattr(gw, "MAX_RERANK_DOCUMENTS", 2)
+    fake = FakeReranker(order=["beta lesson text", "alpha lesson text"])
+    # Only the two most similar candidates (alpha, beta) are sent; gamma is
+    # not lost: it is topped up from the MMR order.
+    assert _ids(conn, reranker=fake) == ["b", "a", "g"]
+    assert sorted(fake.calls[0]["documents"]) == ["alpha lesson text", "beta lesson text"]
+
+
+def test_fallback_logs_without_memory_text(conn, monkeypatch, caplog):
+    monkeypatch.setenv("SONDER_NEURAL_RERANK", "1")
+    with caplog.at_level("INFO", logger="retriever"):
+        _ids(conn, reranker=FakeReranker(error=RuntimeError("boom")))
+    msgs = [m.getMessage() for m in caplog.records]
+    assert any("neural rerank failed" in m for m in msgs)
+    assert not any("lesson text" in m for m in msgs)

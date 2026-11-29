@@ -1,5 +1,6 @@
 """Hybrid lexical+semantic retrieval over distilled lessons. RRF fusion."""
 import hashlib
+import logging
 import math
 import os
 import re
@@ -7,6 +8,8 @@ from datetime import datetime, timedelta, timezone
 
 import sonder_runtime.adapters.embeddings as embeddings
 from sonder_runtime.adapters import memory_rerank, memory_store
+
+logger = logging.getLogger(__name__)
 
 # Recalibrated 2026-07-06 against the 557-lesson corpus via tune_min_sim.py
 # (nomic-embed-text). Over 22 natural-language coding intents vs 15 off-domain
@@ -620,16 +623,24 @@ def _neural_select(task, pool, data, mmr_selected, k, qv, reranker):
     response never drops candidates that MMR would have returned.
     """
     try:
+        from sonder_runtime.adapters.inference.sonder_inference_gateway import (
+            MAX_RERANK_DOCUMENTS,
+        )
         from sonder_runtime.application.context import local_owner_context
 
         reranker = reranker if reranker is not None else _default_neural_reranker()
         if reranker is None:
+            logger.info("neural rerank skipped: gateway unavailable; using MMR")
             return mmr_selected
+        # The pool is in retrieval-similarity order; rerank only the head the
+        # gateway accepts and top the rest up from the MMR order below.
+        pool = list(pool)[:MAX_RERANK_DOCUMENTS]
         texts = []
         for lid, _vec in pool:
             row = data.get(lid)
             texts.append(row["text"] if row else None)
         if not pool or any(not isinstance(t, str) or not t for t in texts):
+            logger.info("neural rerank skipped: candidate text missing; using MMR")
             return mmr_selected
         context = local_owner_context(
             correlation_id="retriever-neural-rerank",
@@ -640,10 +651,12 @@ def _neural_select(task, pool, data, mmr_selected, k, qv, reranker):
             query_text=task, candidate_texts=texts,
             reranker=reranker, context=context,
         )
-    except Exception:  # noqa: BLE001 - any rerank failure falls back to MMR
+    except Exception as exc:  # noqa: BLE001 - any rerank failure falls back to MMR
+        logger.info("neural rerank failed (%s); using MMR", type(exc).__name__)
         return mmr_selected
     ranked = list(ranked)
     if not ranked:
+        logger.info("neural rerank returned no candidates; using MMR")
         return mmr_selected
     seen = set(ranked)
     ranked.extend(lid for lid in mmr_selected if lid not in seen)

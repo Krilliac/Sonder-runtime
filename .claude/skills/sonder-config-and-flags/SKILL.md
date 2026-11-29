@@ -196,7 +196,7 @@ its own clamp or fallback).
 | `SONDER_HOSTED_OVERFLOW_RETRY` | off | hosted/remote overflow retry needs this opt-in AND an idempotent request | `platform/model_retry_policy.py:8-27` |
 | `SONDER_DISTILLATION_TIMEOUT` | `20` s | clamped 1..live server ceiling | `domain/distillation_policy.py:18-21` |
 | `SONDER_MIN_SIM` | `0.62` (`DEFAULT_MIN_SIM`) | retrieval relevance floor override | `retriever.py:18`, `564` |
-| `SONDER_NEURAL_RERANK` | off | `1/on/true/yes` reranks the lesson pool via the SI gateway `/v1/rerank`; any error or timeout falls back to MMR (needs a live rerank model) | `retriever.py` `_neural_rerank_enabled` |
+| `SONDER_NEURAL_RERANK` | off | `1/on/true/yes` reranks the lesson pool via the SI gateway `/v1/rerank`; the top k then follows cross-encoder order and MMR diversity is not applied; any error or timeout falls back to MMR (needs a live rerank model) | `retriever.py` `_neural_rerank_enabled` |
 | `SONDER_NEURAL_RERANK_TIMEOUT` | `3` s | per-call rerank budget, bounded to (0, 30]; invalid values use the default | `retriever.py` `_neural_rerank_timeout` |
 | `SONDER_RUNTIME_POLICY` | `<home>/runtime_policy.json` | policy file path override | `adapters/runtime_policy.py:57-61` |
 | `SONDER_MAX_WORKER_CAP` | `64` (`ABSOLUTE_MAX_WORKERS`) | operator fleet ceiling; invalid values fail safe to 16 (`STANDARD_MAX_WORKERS`) with a warning | `master_orchestrator.py:60-61`, `426-434` |
