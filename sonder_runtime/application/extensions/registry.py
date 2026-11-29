@@ -462,7 +462,8 @@ class ExtensionRegistry:
             # provenance binds.  Admission only returns HEALTHY for the
             # provenance record of this manifest's id and version.
             bound_digest = self._admission.inventory.record(manifest.extension_id).artifact_digest
-            if artifact is None:
+            if artifact is None or not artifact.verified:
+                # A repository may hand back any receipt; only a verified one counts.
                 health = ProvenanceHealth(manifest.extension_id, ExtensionHealthState.UNVERIFIED, ("artifact-missing",))
             elif artifact.artifact_digest != bound_digest:
                 health = ProvenanceHealth(
