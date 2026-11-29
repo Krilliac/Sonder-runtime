@@ -577,9 +577,82 @@ def _env_min_sim():
     return DEFAULT_MIN_SIM if math.isnan(value) else value
 
 
+NEURAL_RERANK_DEFAULT_TIMEOUT = 3.0
+NEURAL_RERANK_MAX_TIMEOUT = 30.0
+
+
+def _neural_rerank_enabled():
+    """SONDER_NEURAL_RERANK opt-in (default off): cross-encoder rerank of the
+    relevant pool through the Sonder Inference gateway, MMR as the fallback."""
+    value = os.environ.get("SONDER_NEURAL_RERANK", "").strip().lower()
+    return value in ("1", "on", "true", "yes")
+
+
+def _neural_rerank_timeout():
+    """Per-call rerank budget in seconds, bounded to (0, MAX]; bad values use
+    the default so a typo cannot disable the bound."""
+    try:
+        value = float(os.environ.get(
+            "SONDER_NEURAL_RERANK_TIMEOUT", str(NEURAL_RERANK_DEFAULT_TIMEOUT),
+        ))
+    except ValueError:
+        return NEURAL_RERANK_DEFAULT_TIMEOUT
+    if not math.isfinite(value) or value <= 0:
+        return NEURAL_RERANK_DEFAULT_TIMEOUT
+    return min(value, NEURAL_RERANK_MAX_TIMEOUT)
+
+
+def _default_neural_reranker():
+    """The Sonder Inference gateway, or None when it cannot be constructed."""
+    try:
+        from sonder_runtime.adapters.inference.sonder_inference_gateway import (
+            SonderInferenceGateway,
+        )
+        return SonderInferenceGateway()
+    except Exception:  # noqa: BLE001 - optional capability; MMR stays the result
+        return None
+
+
+def _neural_select(task, pool, data, mmr_selected, k, qv, reranker):
+    """Neural-rerank `pool`; on any failure return `mmr_selected` unchanged.
+
+    The reranked head is topped up from the MMR order so a short rerank
+    response never drops candidates that MMR would have returned.
+    """
+    try:
+        from sonder_runtime.application.context import local_owner_context
+
+        reranker = reranker if reranker is not None else _default_neural_reranker()
+        if reranker is None:
+            return mmr_selected
+        texts = []
+        for lid, _vec in pool:
+            row = data.get(lid)
+            texts.append(row["text"] if row else None)
+        if not pool or any(not isinstance(t, str) or not t for t in texts):
+            return mmr_selected
+        context = local_owner_context(
+            correlation_id="retriever-neural-rerank",
+            timeout_seconds=_neural_rerank_timeout(),
+        )
+        ranked = memory_rerank.rerank_candidates(
+            qv, pool, k=k, lambda_mult=_mmr_lambda(),
+            query_text=task, candidate_texts=texts,
+            reranker=reranker, context=context,
+        )
+    except Exception:  # noqa: BLE001 - any rerank failure falls back to MMR
+        return mmr_selected
+    ranked = list(ranked)
+    if not ranked:
+        return mmr_selected
+    seen = set(ranked)
+    ranked.extend(lid for lid in mmr_selected if lid not in seen)
+    return ranked[:k]
+
+
 def retrieve_with_ids(
     conn, task, k=5, embed_fn=None, min_sim=None,
-    embedding_model=None, embedding_revision=None,
+    embedding_model=None, embedding_revision=None, reranker=None,
 ):
     if min_sim is None:
         min_sim = _env_min_sim()
@@ -659,12 +732,15 @@ def retrieve_with_ids(
     # truncation stacks near-duplicate restatements of the strongest lesson
     # and crowds out genuinely different ones. lambda=1 restores pure
     # relevance order (the pre-MMR behavior).
-    relevant = memory_rerank.mmr_rerank(
-        qv,
-        [(lid, relevant_vectors[lid]) for lid in relevant],
-        k=k,
-        lambda_mult=_mmr_lambda(),
+    pool = [(lid, relevant_vectors[lid]) for lid in relevant]
+    mmr_selected = memory_rerank.mmr_rerank(
+        qv, pool, k=k, lambda_mult=_mmr_lambda(),
     )
+    relevant = mmr_selected
+    if _neural_rerank_enabled():
+        relevant = _neural_select(
+            task, pool, data, mmr_selected, k, qv, reranker,
+        )
     rows = []
     for lid in relevant:
         row = data.get(lid)
