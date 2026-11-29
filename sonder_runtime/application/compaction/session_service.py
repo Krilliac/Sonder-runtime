@@ -10,6 +10,11 @@ from typing import Any
 from uuid import uuid4
 
 from .legacy import CompactionApplicationService, canonical_summary
+from .model_summary import (
+    MODEL_SUMMARY_AUTHOR,
+    describe_problems,
+    model_summary_problems,
+)
 from ..compaction_retention import (
     REFERENCE_KEYS,
     SUMMARY_SCHEMA_VERSION,
@@ -174,7 +179,17 @@ class SessionCompactionService:
         start_sequence: int,
         end_sequence: int,
         max_summary_tokens: int | None = None,
+        engine: CompactionEngine | None = None,
     ) -> SessionEvent:
+        """Compact one contiguous range and append ``compaction.completed``.
+
+        ``engine`` overrides the service engine for this call only (for
+        example a ``ModelSummaryCompactionEngine`` carrying a model-written
+        summary). Every check below runs for every engine: range
+        contiguity, engine validation, the independent critical-retention
+        gate and, for a model-written narrative, the same validation replay
+        will apply. Nothing is appended unless all of them pass.
+        """
         if not session_id.strip():
             raise SessionCompactionError("session_id is required")
         if (
@@ -212,9 +227,10 @@ class SessionCompactionService:
             source,
             max_summary_tokens=max_summary_tokens,
         )
+        active_engine = self._engine if engine is None else engine
         try:
-            result = self._engine.compact(request)
-            validation = self._engine.validate(request, result)
+            result = active_engine.compact(request)
+            validation = active_engine.validate(request, result)
         except CompactionValidationError as exc:
             raise SessionCompactionError(str(exc)) from exc
         if not validation.valid:
@@ -228,6 +244,15 @@ class SessionCompactionService:
             raise SessionCompactionError(
                 "compaction summary omits critical history: " + "; ".join(problems[:8])
             )
+        if summary.narrative is not None:
+            # A model-written summary must pass exactly what replay checks;
+            # an engine cannot vouch for it.
+            try:
+                model_problems = model_summary_problems(request, summary)
+            except CompactionValidationError as exc:
+                raise SessionCompactionError(str(exc)) from exc
+            if model_problems:
+                raise SessionCompactionError(describe_problems(model_problems, problems))
         payload = {
             "summary_schema": SUMMARY_SCHEMA_VERSION,
             "source_range": {
@@ -255,6 +280,9 @@ class SessionCompactionService:
                 ],
             },
         }
+        if summary.narrative is not None:
+            payload["summary_author"] = MODEL_SUMMARY_AUTHOR
+            payload["summary"]["narrative"] = summary.narrative
         return self._repository.append(
             session_id,
             "compaction.completed",
@@ -313,6 +341,12 @@ class SessionCompactionService:
                 "facts", "decisions", "unresolved_tasks", "artifacts",
                 "tool_outcomes", "confidence", "modalities",
             }
+            author = payload.get("summary_author")
+            model_authored = "summary_author" in payload
+            if model_authored:
+                if author != MODEL_SUMMARY_AUTHOR:
+                    raise SessionCompactionError("persisted compaction author is unsupported")
+                required_summary = required_summary | {"narrative"}
             if set(raw_summary) != required_summary:
                 raise SessionCompactionError("persisted compaction summary is incomplete")
             raw_modalities = raw_summary["modalities"]
@@ -343,6 +377,7 @@ class SessionCompactionService:
                 tool_outcomes=raw_summary["tool_outcomes"],
                 modalities=tuple(modalities),
                 confidence=raw_summary["confidence"],
+                narrative=raw_summary["narrative"] if model_authored else None,
             )
             source_range = SourceRange(
                 event.session_id, start, end,
@@ -353,6 +388,21 @@ class SessionCompactionService:
                 tuple(self._history_event(item) for item in values),
                 source_range,
             )
+            if model_authored:
+                # The narrative is model text; everything else is re-derived
+                # from the source events and must match exactly. This does
+                # not depend on the service engine.
+                if payload.get("summary_schema") != SUMMARY_SCHEMA_VERSION:
+                    raise SessionCompactionError(
+                        "persisted model compaction summary schema is unsupported"
+                    )
+                problems = model_summary_problems(request, summary)
+                if problems:
+                    raise SessionCompactionError(
+                        "persisted model compaction summary is invalid: "
+                        + "; ".join(problems[:8])
+                    )
+                return summary
             if type(self._engine) is not CompactionApplicationService:
                 raise SessionCompactionError(
                     "persisted compaction requires the deterministic engine"

@@ -1,0 +1,242 @@
+"""Model-written compaction summaries for model-directed compaction.
+
+An interactive lane may let its own model replace a range of its session
+history with a summary the model writes (``context_compact``).  The model
+text itself cannot be verified, so everything else about the summary is:
+
+* the structured fields (facts, decisions, unresolved tasks, artifacts, tool
+  outcomes, confidence) are exactly the deterministic projection of the
+  source range -- the engine copies them, the model never edits them;
+* every retained event is exactly the current deterministic projection of
+  one source event of the range (verbatim, or a digest-bound reference for
+  bulky tool output), in source order, without duplicates -- the model only
+  chooses *which* events to keep (``keep_sequences``), never their content;
+* :func:`critical_retention_problems` passes: a failure, constraint,
+  requirement or structured value the model did not keep refuses the
+  summary, naming the event, so the model can retry with it kept;
+* the narrative is non-empty and bounded by ``MAX_MODEL_SUMMARY_BYTES``.
+
+The same checks run when the summary is produced, again in
+``SessionCompactionService.compact`` independently of the engine, and again
+on every replay (``validate_persisted_event``), so a stored event that was
+edited out of band fails closed instead of reaching the provider.
+
+Thread-safety: the engine holds only immutable configuration and is safe to
+share; :func:`model_summary_problems` is pure.
+"""
+from __future__ import annotations
+
+from collections.abc import Callable, Iterable
+from dataclasses import replace
+from uuid import uuid4
+
+from ..compaction_retention import (
+    STRUCTURED_FIELDS,
+    _plain,
+    critical_retention_problems,
+    summarized_modality,
+)
+from ..ports.compaction import (
+    CompactionEvent,
+    CompactionRequest,
+    CompactionResult,
+    CompactionSummary,
+    CompactionValidation,
+    CompactionValidationError,
+    SessionHistoryEvent,
+    validate_compaction_result,
+)
+from .engine import canonical_summary
+
+MODEL_SUMMARY_AUTHOR = "model"
+"""Top-level ``summary_author`` of a persisted model-written summary."""
+
+MAX_MODEL_SUMMARY_BYTES = 8 * 1024
+"""Upper bound on the UTF-8 size of one model-written narrative."""
+
+_CRITICAL_PREFIX = "critical history missing from summary: "
+
+
+def _source_events(request: CompactionRequest) -> tuple[SessionHistoryEvent, ...]:
+    source = request.source_range
+    return tuple(
+        event for event in request.history
+        if source.start_sequence <= event.sequence <= source.end_sequence
+    )
+
+
+def _structured(request: CompactionRequest) -> CompactionSummary:
+    # The narrative replaces prose, never the token budget of the structured
+    # projection; ``max_summary_tokens`` bounds the deterministic engine only.
+    return canonical_summary(replace(request, max_summary_tokens=None))
+
+
+def _projection(item: SessionHistoryEvent) -> tuple[object, ...]:
+    return (item.event_id, item.event_type, item.modality, _plain(item.payload))
+
+
+def model_summary_problems(
+    request: CompactionRequest,
+    summary: CompactionSummary,
+    *,
+    max_narrative_bytes: int = MAX_MODEL_SUMMARY_BYTES,
+) -> tuple[str, ...]:
+    """Every reason ``summary`` may not replace ``request``'s source range.
+
+    Pure and deterministic. An empty tuple means the summary is acceptable.
+    Critical-retention problems are reported verbatim (``<event_id>: ...``)
+    so a caller can map them back to sequences for the model.
+    """
+    problems: list[str] = []
+    narrative = summary.narrative
+    if not isinstance(narrative, str) or not narrative.strip():
+        problems.append("model summary narrative is required")
+    elif len(narrative.encode("utf-8")) > max_narrative_bytes:
+        problems.append(
+            f"model summary narrative exceeds {max_narrative_bytes} bytes"
+        )
+    events = _source_events(request)
+    canonical = _structured(request)
+    for field in STRUCTURED_FIELDS:
+        if tuple(getattr(summary, field)) != tuple(getattr(canonical, field)):
+            problems.append(f"summary {field} differ from the source range")
+    if summary.confidence != canonical.confidence:
+        problems.append("summary confidence differs from the source range")
+    expected: dict[str, tuple[int, SessionHistoryEvent]] = {}
+    for index, event in enumerate(events):
+        projected = summarized_modality(event)
+        if projected is not None:
+            expected[event.event_id] = (index, projected)
+    last_index = -1
+    seen: set[str] = set()
+    for item in summary.modalities:
+        found = expected.get(item.event_id)
+        if found is None:
+            problems.append(f"{item.event_id}: kept event is not a source event of the range")
+            continue
+        index, projected = found
+        if item.event_id in seen or index <= last_index:
+            problems.append(f"{item.event_id}: kept events must be unique and in source order")
+            continue
+        seen.add(item.event_id)
+        last_index = index
+        if _projection(item) != _projection(projected):
+            problems.append(f"{item.event_id}: kept event differs from its source event")
+    problems.extend(critical_retention_problems(events, summary))
+    return tuple(dict.fromkeys(problems))
+
+
+def describe_problems(problems: Iterable[str], critical: Iterable[str] = ()) -> str:
+    """One bounded error text; critical omissions come first, with the shared prefix."""
+    values = tuple(problems)
+    critical_set = frozenset(critical)
+    critical_values = tuple(item for item in values if item in critical_set)
+    other = tuple(item for item in values if item not in critical_values)
+    parts = []
+    if critical_values:
+        parts.append(_CRITICAL_PREFIX + "; ".join(critical_values[:8]))
+    if other:
+        parts.append("model summary refused: " + "; ".join(other[:8]))
+    return " | ".join(parts)
+
+
+class ModelSummaryCompactionEngine:
+    """``CompactionEngine`` that uses a model-written narrative.
+
+    ``keep_sequences`` names the source events retained verbatim (through
+    the same projection as the deterministic engine, so bulky tool output
+    becomes a digest-bound reference).  Ownership: the engine copies its
+    arguments; one instance may serve several requests.
+    """
+
+    def __init__(
+        self,
+        narrative: str,
+        *,
+        keep_sequences: Iterable[int] = (),
+        event_id_factory: Callable[[], str] | None = None,
+        max_narrative_bytes: int = MAX_MODEL_SUMMARY_BYTES,
+    ) -> None:
+        if not isinstance(narrative, str):
+            raise CompactionValidationError("model summary narrative must be text")
+        keep = tuple(keep_sequences)
+        if any(isinstance(item, bool) or not isinstance(item, int) for item in keep):
+            raise CompactionValidationError("keep_sequences must be integers")
+        if isinstance(max_narrative_bytes, bool) or not isinstance(max_narrative_bytes, int) \
+                or max_narrative_bytes < 1:
+            raise ValueError("max_narrative_bytes must be positive")
+        self._narrative = narrative
+        self._keep = frozenset(keep)
+        self._event_id_factory = event_id_factory or (lambda: f"compaction-{uuid4().hex}")
+        self._max_narrative_bytes = max_narrative_bytes
+
+    def compact(self, request: CompactionRequest) -> CompactionResult:
+        events = _source_events(request)
+        outside = sorted(self._keep - {event.sequence for event in events})
+        if outside:
+            raise CompactionValidationError(
+                "keep_sequences outside the source range: "
+                + ", ".join(str(item) for item in outside[:16])
+            )
+        canonical = _structured(request)
+        modalities = tuple(
+            projected for event in events
+            if event.sequence in self._keep
+            and (projected := summarized_modality(event)) is not None
+        )
+        if not self._narrative.strip():
+            raise CompactionValidationError("model summary narrative is required")
+        summary = CompactionSummary(
+            facts=canonical.facts, decisions=canonical.decisions,
+            unresolved_tasks=canonical.unresolved_tasks, artifacts=canonical.artifacts,
+            tool_outcomes=canonical.tool_outcomes, modalities=modalities,
+            confidence=canonical.confidence, narrative=self._narrative,
+        )
+        event = CompactionEvent(
+            self._event_id_factory(), request.session_id, request.source_range, summary,
+        )
+        result = CompactionResult(
+            request.session_id, request.source_range, summary, event,
+            self._evaluate(request, summary),
+        )
+        validate_compaction_result(request, result)
+        return result
+
+    def validate(self, request: CompactionRequest, result: CompactionResult) -> CompactionValidation:
+        validate_compaction_result(request, result)
+        return self._evaluate(request, result.summary)
+
+    def _evaluate(
+        self, request: CompactionRequest, summary: CompactionSummary,
+    ) -> CompactionValidation:
+        problems = model_summary_problems(
+            request, summary, max_narrative_bytes=self._max_narrative_bytes,
+        )
+        expected = tuple(dict.fromkeys(
+            fact for event in _source_events(request)
+            for fact in _strings(event.payload.get("facts"))
+        ))
+        retained = tuple(fact for fact in expected if fact in summary.facts)
+        missing = tuple(fact for fact in expected if fact not in summary.facts)
+        if problems:
+            critical = critical_retention_problems(_source_events(request), summary)
+            return CompactionValidation(
+                False, retained, missing, describe_problems(problems, critical),
+            )
+        return CompactionValidation(
+            True, retained, missing, "model summary and critical history retained",
+        )
+
+
+def _strings(value: object) -> tuple[str, ...]:
+    if isinstance(value, str):
+        return (value.strip(),) if value.strip() else ()
+    if isinstance(value, (list, tuple)):
+        return tuple(item.strip() for item in value if isinstance(item, str) and item.strip())
+    return ()
+
+
+__all__ = [
+    "MAX_MODEL_SUMMARY_BYTES", "MODEL_SUMMARY_AUTHOR", "ModelSummaryCompactionEngine",
+    "describe_problems", "model_summary_problems",
+]
