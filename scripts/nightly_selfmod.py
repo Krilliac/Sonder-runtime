@@ -122,6 +122,7 @@ import selfmod
 from scripts import selfmod_host_grader
 from scripts import selfmod_linux_isolation
 from scripts import selfmod_oracle
+from sonder_runtime.adapters.selfmod import feature_refusal as _feature_refusal
 from sonder_runtime.application.selfmod import independent_oracle
 from sonder_runtime.application.selfmod.candidate_isolation import accepted_probe_attestation
 
@@ -1834,6 +1835,11 @@ def run(server, log, *, test_timeout=1800, branch=True, model="", num_ctx=0,
     mode = settings.get("mode") or "propose"
     if mode == "observe":
         return "mode=observe (observation only, no candidate created)"
+
+    # Consent switch first: no model call, run or workspace for a refused lane.
+    gate = _feature_refusal.refusal("unattended self-modification run")
+    if gate:
+        return gate
 
     # The model that would write the candidate is checked before anything
     # else: a blocked one must not start a run, a backup or a workspace.

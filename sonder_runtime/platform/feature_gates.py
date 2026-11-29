@@ -6,14 +6,23 @@
 :func:`require` (or :func:`refusal`) at the moment of action, so the answer
 always reflects the environment the process is running under.
 
-A missing variable means the feature is allowed: that is the behaviour before
-these switches were read, and it keeps embedded and test use working.
+A variable that is absent falls back to ``[features]`` in the same
+``sonder.toml`` the server would load (``SONDER_CONFIG``, else
+``<state home>/sonder.toml``). That covers the entry points that never run
+``sonder_runtime.__main__`` (``scripts/selfmod_forever.py``,
+``scripts/nightly_*.py``, ``runtime/adaptive_training.py``). With no variable
+and no file the feature is allowed, which keeps embedded and test use working.
+A file that exists but cannot be parsed refuses (fail closed). A variable that
+is set always wins over the file.
 """
 
 from __future__ import annotations
 
+import logging
 import os
+import tomllib
 from collections.abc import Mapping
+from pathlib import Path
 
 SOURCE_MODIFICATION = "source_modification"
 TRAINING = "training"
@@ -26,6 +35,14 @@ _ENV_VARS: dict[str, str] = {
 }
 _OFF_VALUES = frozenset({"0", "false", "no", "off"})
 ERROR_CODE = "feature_disabled"
+
+_BLOCKS: dict[str, str] = {
+    SOURCE_MODIFICATION: "self-modification plan, candidate edit and deploy",
+    TRAINING: "adaptive training start",
+    NPU: "NPU acceleration (effective mode is forced off)",
+}
+_LOG = logging.getLogger(__name__)
+_file_cache: dict[str, tuple[int, dict[str, object] | None]] = {}
 
 
 class FeatureDisabled(PermissionError):
@@ -58,7 +75,71 @@ def enabled(feature: str, *, environ: Mapping[str, str] | None = None) -> bool:
     except KeyError:
         raise ValueError("unknown gated feature: %r" % (feature,)) from None
     values = os.environ if environ is None else environ
-    return values.get(name, "").strip().lower() not in _OFF_VALUES
+    raw = values.get(name)
+    if raw is None or not raw.strip():
+        if environ is not None:
+            return True
+        return _file_value(feature)
+    return raw.strip().lower() not in _OFF_VALUES
+
+
+def _config_path(env: Mapping[str, str]) -> Path | None:
+    raw = env.get("SONDER_CONFIG", "").strip()
+    if raw:
+        return Path(raw).expanduser()
+    from sonder_runtime.platform.paths import default_home
+
+    return default_home() / "sonder.toml"
+
+
+def _file_value(feature: str) -> bool:
+    """Read ``[features].<feature>`` from the config file; absent means allowed."""
+    try:
+        path = _config_path(os.environ)
+        if path is None or not path.is_file():
+            return True
+        stamp = path.stat().st_mtime_ns
+        cached = _file_cache.get(str(path))
+        if cached is None or cached[0] != stamp:
+            try:
+                with path.open("rb") as handle:
+                    section = tomllib.load(handle).get("features")
+                parsed: dict[str, object] | None = section if isinstance(section, dict) else {}
+            except (OSError, tomllib.TOMLDecodeError):
+                parsed = None
+            cached = (stamp, parsed)
+            _file_cache[str(path)] = cached
+        if cached[1] is None:
+            return False
+        value = cached[1].get(feature, True)
+        return value if isinstance(value, bool) else str(value).strip().lower() not in _OFF_VALUES
+    except OSError:
+        return True
+
+
+def effective_npu_note() -> str:
+    """Short reason string for status output when the npu gate forces it off."""
+    return "forced off by [features].npu"
+
+
+def warn_disabled(features: object, log: logging.Logger | None = None) -> tuple[str, ...]:
+    """Log one warning per switch that is false; return the switch names.
+
+    ``features`` is the loaded ``FeaturesConfig``. Installs that shipped the
+    old ``sonder.toml.example`` (all three false) lose these features after
+    upgrading, so the startup log names each key and what it blocks.
+    """
+    logger = log or _LOG
+    off = []
+    for feature in (SOURCE_MODIFICATION, TRAINING, NPU):
+        if getattr(features, feature, True) is False:
+            off.append(feature)
+            logger.warning(
+                "[features].%s = false: this blocks %s; set %s = true in "
+                "sonder.toml and restart to allow it",
+                feature, _BLOCKS[feature], feature,
+            )
+    return tuple(off)
 
 
 def require(feature: str, action: str, *, environ: Mapping[str, str] | None = None) -> None:

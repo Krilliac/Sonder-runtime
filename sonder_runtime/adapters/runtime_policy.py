@@ -469,14 +469,15 @@ def format_policy(policy=None) -> str:
             lane, tier, policy["local_models"][tier],
         ))
     npu = policy.get("npu") or DEFAULT_NPU
-    lines.append(
-        "  npu accelerator: mode=%s (routing=%s, embeddings=%s)"
-        % (
-            npu.get("mode", "off"),
-            npu.get("routing") or "-",
-            npu.get("embeddings") or "-",
+    if feature_gates.enabled(feature_gates.NPU):
+        npu_text = "mode=%s (routing=%s, embeddings=%s)" % (
+            npu.get("mode", "off"), npu.get("routing") or "-", npu.get("embeddings") or "-",
         )
-    )
+    else:
+        npu_text = "mode=off (%s; stored mode=%s)" % (
+            feature_gates.effective_npu_note(), npu.get("mode", "off"),
+        )
+    lines.append("  npu accelerator: " + npu_text)
     lines.append("  " + format_long_context_overflow(policy))
     for provider, tiers in sorted((policy.get("provider_models") or {}).items()):
         lines.append("  %s tier models (used only where that provider is bound): %s" % (

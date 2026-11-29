@@ -38,7 +38,7 @@
   ],
   "layers": [
     {
-      "file_count": 539,
+      "file_count": 540,
       "name": "adapters",
       "python_files": [
         "sonder_runtime/adapters/__init__.py",
@@ -527,6 +527,7 @@
         "sonder_runtime/adapters/security_eval/repo_reader.py",
         "sonder_runtime/adapters/selfmod/__init__.py",
         "sonder_runtime/adapters/selfmod/backup_restore.py",
+        "sonder_runtime/adapters/selfmod/feature_refusal.py",
         "sonder_runtime/adapters/selfmod/verification.py",
         "sonder_runtime/adapters/selfmod/workspace.py",
         "sonder_runtime/adapters/semantic_tier.py",
