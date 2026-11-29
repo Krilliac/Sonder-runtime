@@ -159,8 +159,10 @@ class ExtensionRegistry:
         if admission is not None and provenance is not None:
             raise ExtensionRegistryError("provide admission or provenance, not both")
         self._quarantine = quarantine or QuarantineRegistry()
-        self._admission = admission or (
-            ExtensionProvenanceAdmission(provenance, self._quarantine) if provenance is not None else None
+        # No provenance means an empty inventory, never open admission: every
+        # install is then UNVERIFIED with "provenance-missing".
+        self._admission = admission or ExtensionProvenanceAdmission(
+            provenance if provenance is not None else ProvenanceInventory.build(()), self._quarantine,
         )
         self._max_records = max_records
         self._repository = repository
@@ -210,7 +212,7 @@ class ExtensionRegistry:
             raise ExtensionRegistryError("artifact must be an ExtensionArtifactReceipt")
         if artifact is not None and not artifact.verified:
             raise ExtensionRegistryError("unverified artifact cannot be installed")
-        if artifact is not None and self._admission is not None:
+        if artifact is not None:
             matching = tuple(
                 item for item in self._admission.inventory.records
                 if item.extension_id == manifest.extension_id and item.version == manifest.version
@@ -265,8 +267,6 @@ class ExtensionRegistry:
     @property
     def provenance_inventory(self) -> ProvenanceInventory:
         """Return configured trust records, or an explicit empty inventory."""
-        if self._admission is None:
-            return ProvenanceInventory.build(())
         return self._admission.inventory
 
     def evaluate_health(
@@ -404,22 +404,14 @@ class ExtensionRegistry:
         )
 
     def _evaluate(self, manifest: ExtensionManifest, *, protocol: str, available_dependencies: set[str], granted_permissions: set[str], signatures_verified: bool) -> tuple[ProvenanceHealth, QuarantineDecision | None]:
-        if self._admission is not None:
-            try:
-                health = self._admission.evaluate(
-                    manifest, protocol=protocol, available_dependencies=available_dependencies,
-                    granted_permissions=granted_permissions, signatures_verified=signatures_verified,
-                )
-            except KeyError:
-                health = ProvenanceHealth(manifest.extension_id, ExtensionHealthState.UNVERIFIED, ("provenance-missing",))
-            return health, health.quarantine
-        decision = self._quarantine.evaluate(
-            manifest, protocol=protocol, available_dependencies=available_dependencies,
-            granted_permissions=granted_permissions,
-        )
-        state = ExtensionHealthState.QUARANTINED if decision.quarantined else ExtensionHealthState.HEALTHY
-        health = ProvenanceHealth(manifest.extension_id, state, decision.reasons, decision)
-        return health, decision
+        try:
+            health = self._admission.evaluate(
+                manifest, protocol=protocol, available_dependencies=available_dependencies,
+                granted_permissions=granted_permissions, signatures_verified=signatures_verified,
+            )
+        except KeyError:
+            health = ProvenanceHealth(manifest.extension_id, ExtensionHealthState.UNVERIFIED, ("provenance-missing",))
+        return health, health.quarantine
 
     @staticmethod
     def _make_record(manifest: ExtensionManifest, scope: ExtensionScope, project_id: str | None, health: ProvenanceHealth, quarantine: QuarantineDecision | None, *, enabled: bool, crash_count: int, artifact: ExtensionArtifactReceipt | None = None) -> ExtensionInstallRecord:

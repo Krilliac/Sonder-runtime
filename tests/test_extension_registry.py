@@ -130,3 +130,45 @@ def test_registry_does_not_mutate_external_manifest_or_provenance_state():
     assert record.manifest is manifest
     assert inventory.digest == before
     assert registry.snapshot().records[0].manifest_digest == manifest.digest()
+
+
+class _MemoryRepository:
+    def __init__(self, records=()):
+        self.records = tuple(records)
+
+    def load(self):
+        return self.records
+
+    def save(self, records):
+        self.records = tuple(records)
+
+
+def test_registry_without_provenance_fails_closed():
+    registry = ExtensionRegistry()
+    record = registry.install(_manifest(), scope="global", signatures_verified=True)
+    assert record.health_state is ExtensionHealthState.UNVERIFIED
+    assert record.health_reasons == ("provenance-missing",)
+    assert not record.enabled
+    assert registry.enable("sonder.search", scope="global").enabled is False
+    assert registry.evaluate_health("sonder.search", scope="global", signatures_verified=True).healthy is False
+    assert registry.repair_diagnostics()[0].recommended_action == "review-provenance"
+    assert registry.provenance_inventory.records == ()
+
+
+def test_registry_without_provenance_rejects_unbound_artifact():
+    receipt = ExtensionArtifactReceipt("C:/staging/search.pkg", _hash("artifact"), 8)
+    with pytest.raises(ExtensionRegistryError, match="artifact digest"):
+        ExtensionRegistry().install_verified(_manifest(), receipt, scope="global", signatures_verified=True)
+
+
+def test_registry_without_provenance_downgrades_persisted_healthy_record():
+    manifest = _manifest()
+    trusted = _registry(manifest)
+    healthy = trusted.install(manifest, scope="global", signatures_verified=True)
+    assert healthy.healthy and healthy.enabled
+    repository = _MemoryRepository([healthy])
+
+    restored = ExtensionRegistry(repository=repository).get("sonder.search", scope="global")
+    assert restored.health_state is ExtensionHealthState.UNVERIFIED
+    assert restored.enabled is False
+    assert repository.records[0].enabled is False
