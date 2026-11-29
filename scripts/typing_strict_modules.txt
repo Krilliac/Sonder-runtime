@@ -58,6 +58,7 @@ sonder_runtime/adapters/fanout_execution.py
 sonder_runtime/adapters/fanout_synthesis.py
 sonder_runtime/adapters/filesystem/__init__.py
 sonder_runtime/adapters/filesystem/atomic_json.py
+sonder_runtime/adapters/filesystem/links.py
 sonder_runtime/adapters/filesystem/operator_only_paths.py
 sonder_runtime/adapters/filesystem/path_aliases.py
 sonder_runtime/adapters/filesystem/read_only_root_gate.py
