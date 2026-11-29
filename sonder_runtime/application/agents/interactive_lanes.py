@@ -36,6 +36,7 @@ from ..session.capture import CapturedRequest, SessionCaptureService, _snapshot_
 from ..session.archive import ArchiveReference, SessionContextArchiveService
 from ..compaction import SessionCompactionError, SessionCompactionService
 from ..compaction.session_service import _json_value
+from .history_text import history_json, single_line
 from ..tools.gateway_contract import ToolGatewayRequest, ToolScope, ToolPermission
 from ..execution.effect_journal import JournalBinding, bound as bound_effect_journal
 from ..ports.tool_registry import ToolSchemaSelection
@@ -1886,11 +1887,11 @@ class AgentLaneService:
                 ("Tool outcomes", summary.tool_outcomes),
             ):
                 if values:
-                    lines.append(label + ": " + " | ".join(values))
+                    lines.append(single_line(label + ": " + " | ".join(values)))
             for modality in summary.modalities:
                 lines.append(
-                    "Modality " + modality.event_type + ": "
-                    + json.dumps(_json_value(modality.payload), ensure_ascii=False, sort_keys=True)
+                    single_line("Modality " + modality.event_type + ": ")
+                    + history_json(_json_value(modality.payload))
                 )
             replacements[start] = {
                 "role": "user",
@@ -1926,7 +1927,7 @@ class AgentLaneService:
                     },
                 ))
                 continue
-            encoded = json.dumps(event["payload"], ensure_ascii=False, sort_keys=True)
+            encoded = history_json(event["payload"])
             if len(encoded.encode("utf-8")) <= _LANE_INLINE_TOOL_RESULT_BYTES:
                 recent_tool_context.append((
                     event["sequence"],
@@ -2056,7 +2057,7 @@ class AgentLaneService:
                     {
                         "role": "user",
                         "content": "Durable session fact (" + event.event_type + "): "
-                        + json.dumps(event.payload, ensure_ascii=False, sort_keys=True),
+                        + history_json(event.payload),
                     },
                     is_protected=True,
                 )
@@ -2068,10 +2069,7 @@ class AgentLaneService:
                 if placeholder is not None:
                     content = str(placeholder["content"])
                 else:
-                    encoded = json.dumps(
-                        event.payload, ensure_ascii=False, sort_keys=True,
-                    )
-                    content = "Tool result (data): " + encoded
+                    content = "Tool result (data): " + history_json(event.payload)
                 add_history(event.sequence, {"role": "user", "content": content})
             elif (event.event_type in {"tool.completed", "tool.failed"}
                   or (event.event_type == "tool.requested"
