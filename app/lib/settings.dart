@@ -181,7 +181,7 @@ class Settings {
 
   /// How long to wait for a chat reply to start, in seconds: the response
   /// headers of a streamed turn, the whole reply of a non-streamed one. A
-  /// streamed reply may then run up to its own 30 minute limit. Clamped to
+  /// streamed turn stops at 30 minutes in total, this wait included. Clamped to
   /// 30..1800; 300 by default. (Stored under `sonder_chat_timeout_seconds`,
   /// a name that predates this wording.)
   int chatTimeoutSeconds;

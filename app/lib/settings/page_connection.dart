@@ -228,7 +228,7 @@ extension _ConnectionPage on _SettingsScreenState {
         seconds(
           label: 'Wait for a reply to start',
           description: 'How long to wait for the first response before giving '
-              'up. A streamed reply can then run up to 30 minutes. '
+              'up. A streamed turn stops at 30 minutes in total, wait included. '
               '$chatTimeoutMinSeconds to $chatTimeoutMaxSeconds seconds.',
           fieldKey: const Key('settings-chat-timeout'),
           controller: _chatTimeout,

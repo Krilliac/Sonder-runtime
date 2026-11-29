@@ -160,7 +160,8 @@ void main() {
           category: SettingsCategory.connection,
           onChanged: (s) => saved = s);
       expect(find.text('Wait for a reply to start'), findsWidgets);
-      expect(find.textContaining('up to 30 minutes'), findsOneWidget);
+      expect(find.textContaining('30 minutes in total, wait included'),
+          findsOneWidget);
       await tester.enterText(settingsField('chat-timeout'), '1801');
       await tester.pumpAndSettle();
       await tester.tap(find.byKey(const Key('settings-save')));
