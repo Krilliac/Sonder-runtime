@@ -70,6 +70,7 @@ def test_subscription_router_emits_notification_and_request_ids_are_preserved():
     transport._write(transport._dispatch({"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {"protocolVersion": "2.0", "capabilities": {"notifications": {}}}}))
     transport._write(transport._dispatch({"jsonrpc": "2.0", "id": 2, "method": "sonder/subscribe", "params": {"event": "job.updated"}}))
     router.publish("job.updated", {"id": "j1"})
+    transport.close()  # notifications are written by the writer thread; close flushes it
     messages = [json.loads(line) for line in output.getvalue().splitlines()]
     assert messages[1]["id"] == 2 and messages[1]["result"] == {"subscribed": "job.updated"}
     assert messages[2]["method"] == "notifications/event"

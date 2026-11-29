@@ -34,6 +34,14 @@ from ...application.compute_fabric.artifact_spool import PrivateDirectoryAnchor
 from .membership_high_water import _identity
 
 
+# Headers open_worker_url forwards to a pinned worker, keyed by lowercase name.
+FORWARDED_SONDER_HEADERS = MappingProxyType({
+    name.lower(): name for name in (
+        "X-Sonder-No-Capture", "X-Sonder-Task-Id", "X-Sonder-Local-Only", "X-Sonder-Deadline-Ms",
+    )
+})
+
+
 class MembershipSourceError(RuntimeError):
     pass
 
@@ -251,7 +259,7 @@ class _PinnedTransport:
             raise ValueError
         return answers
 
-    def retrieve(self, policy, *, path, timeout, max_bytes, method="GET", data=None):
+    def retrieve(self, policy, *, path, timeout, max_bytes, method="GET", data=None, headers=None):
         channel = response = reader = None
         version_not_found = False
         try:
@@ -296,8 +304,14 @@ class _PinnedTransport:
             if data is not None and (type(data) is not bytes or len(data) > 1048576):
                 raise ValueError
             body = data or b""
+            extra = ""
+            for name, value in (headers or {}).items():
+                if (name not in FORWARDED_SONDER_HEADERS.values() or type(value) is not str or not value
+                        or len(value) > 256 or not value.isascii() or "\r" in value or "\n" in value):
+                    raise ValueError
+                extra += f"{name}: {value}\r\n"
             headers = (f"{method} {path} HTTP/1.1\r\nHost: {parsed.netloc}\r\nConnection: close\r\n"
-                       f"Accept: application/json\r\nContent-Type: application/json\r\nContent-Length: {len(body)}\r\n\r\n").encode("ascii")
+                       f"Accept: application/json\r\nContent-Type: application/json\r\nContent-Length: {len(body)}\r\n{extra}\r\n").encode("ascii")
             channel.settimeout(_remaining(deadline))
             channel.sendall(headers + body)
             reader = _ResponseReader(channel.makefile("rb"), channel, deadline)
@@ -429,8 +443,11 @@ class ExternalMembershipSource:
             policy = self._origins.get(origin)
             if policy is None or parsed.query or parsed.fragment:
                 raise ValueError
+            forwarded = {FORWARDED_SONDER_HEADERS[name.lower()]: value for name, value in request.header_items()
+                         if name.lower() in FORWARDED_SONDER_HEADERS}
+            extra = {"headers": forwarded} if forwarded else {}
             raw = self._transport.retrieve(policy, path=parsed.path, timeout=min(timeout, 300),
-                max_bytes=1048576, method=request.get_method(), data=request.data)
+                max_bytes=1048576, method=request.get_method(), data=request.data, **extra)
             return io.BytesIO(raw)
         except (MembershipSourceError, ModelCallError, HTTPError):
             raise

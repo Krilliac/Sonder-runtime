@@ -1566,6 +1566,7 @@ procedure: [runbook](../runbooks/sonder-inference.md)):
 | `SONDER_INFERENCE_HEALTH_TTL_SECONDS` | `5` | health-cache lifetime |
 | `SONDER_NODE_HEALTH_BASELINES` | unset | Optional JSON object mapping inference endpoint URLs to per-node health-gate baselines (`baseline_tg_tps`, `baseline_pp_tps`, `expected_pcie_width`, `expected_pcie_gen`, `spec_bandwidth_gbps`, `max_baseline_context_tokens`) for `SonderInferenceGateway`'s per-node health gate (FED-03). Malformed JSON or invalid fields log a warning and are ignored at gateway construction. |
 | `SONDER_INFERENCE_FALLBACK` | `none` | `ollama` sends requests Inference never received to local Ollama once, and serves schema/tool/image chat steps (which Inference v1 cannot carry) on local Ollama |
+| `SONDER_INFERENCE_ALLOW_TEXT_CAPTURE` | unset (off) | The runtime sends `X-Sonder-No-Capture: 1` on every Sonder Inference call so Inference does not capture request text. Set `1`, `true`, `on` or `yes` to stop sending it and let Inference's own `--text-capture` policy apply; any other value keeps capture off. The runtime also sends `X-Sonder-Task-Id` when the operation carries a valid task id and `X-Sonder-Deadline-Ms` (relative milliseconds left on the operation, 1 to 2147483647) when it has a deadline. |
 
 Provider bindings apply to every model call that selects a tier. This includes
 interactive agents and workbench turns, autopilot planning, task execution,

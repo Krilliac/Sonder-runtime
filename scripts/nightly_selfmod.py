@@ -122,6 +122,7 @@ import selfmod
 from scripts import selfmod_host_grader
 from scripts import selfmod_linux_isolation
 from scripts import selfmod_oracle
+from sonder_runtime.adapters.selfmod import store_guard
 from sonder_runtime.application.selfmod import independent_oracle
 from sonder_runtime.application.selfmod.candidate_isolation import accepted_probe_attestation
 
@@ -2163,7 +2164,11 @@ def main() -> int:
     from sonder_runtime.domain.security.redaction import redact_text
     def log(message):
         print(redact_text(message), flush=True)
-    log(json.dumps(selfmod.settings()))
+    try:
+        log(json.dumps(selfmod.settings()))
+    except store_guard.SelfmodStoreCollision as exc:
+        print(f"selfmod nightly refused: {exc}", file=sys.stderr, flush=True)
+        return 2
     log(run(server, log))
     return 0
 
