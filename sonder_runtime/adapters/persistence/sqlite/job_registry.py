@@ -8,8 +8,10 @@ from datetime import datetime, timedelta, timezone
 import errno
 import hashlib
 import json
+import logging
 from pathlib import Path
 import sqlite3
+import time
 from threading import Lock
 from typing import Any, Callable, Iterable, Iterator, Mapping
 from uuid import uuid4
@@ -96,6 +98,8 @@ def _now() -> str:
 # turn ordinary contention into an error.
 _BUSY_TIMEOUT_SECONDS = 15.0
 
+_logger = logging.getLogger(__name__)
+
 
 def _storage_failure(exc: BaseException) -> SonderError:
     """Map SQLite/OS failures without leaking paths or driver vocabulary."""
@@ -153,14 +157,33 @@ class SQLiteDurableJobRegistry(SQLiteWorkerCapacity):
             raise TypeError("connect_factory must be callable")
         self._connect_factory = connect_factory or owned_sqlite_connect
         self._lock = Lock()
-        with self._connect() as connection:
-            # WAL lets readers proceed while a writer commits (rollback-journal
-            # mode blocks every reader for the writer's whole fsync-bound
-            # commit).  The mode is stored in the file; sidecars are covered by
-            # the owned-connection private-mode pass.
-            connection.execute("PRAGMA journal_mode=WAL")
-            initialize_schema(connection)
-            initialize_capacity_schema(connection)
+        # ``journal_mode=WAL`` on an existing rollback-mode jobs.db needs an
+        # exclusive database lock.  Two processes opening a pre-WAL registry
+        # can race for it, so retry that transient conflict (as the fanout
+        # store does) instead of failing a concurrent upgrade at startup.
+        deadline = time.monotonic() + _BUSY_TIMEOUT_SECONDS
+        while True:
+            try:
+                with self._connect() as connection:
+                    # WAL lets readers proceed while a writer commits
+                    # (rollback-journal mode blocks every reader for the
+                    # writer's whole fsync-bound commit).  The mode is stored
+                    # in the file; sidecars are covered by the owned-connection
+                    # private-mode pass.
+                    mode = connection.execute("PRAGMA journal_mode=WAL").fetchone()
+                    if mode is None or str(mode[0]).lower() != "wal":
+                        _logger.warning(
+                            "job registry could not enable WAL (journal_mode=%s); "
+                            "continuing in that mode",
+                            None if mode is None else mode[0],
+                        )
+                    initialize_schema(connection)
+                    initialize_capacity_schema(connection)
+                break
+            except ConcurrencyConflict:
+                if time.monotonic() >= deadline:
+                    raise
+                time.sleep(0.05)
 
     @contextmanager
     def _connect(self) -> Iterator[sqlite3.Connection]:

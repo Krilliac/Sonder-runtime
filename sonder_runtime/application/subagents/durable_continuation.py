@@ -12,6 +12,7 @@ from sonder_runtime.application.ports.runtime_threads import Thread as owned_run
 
 from collections.abc import Callable, Mapping
 from dataclasses import replace
+import logging
 from threading import Event, Lock, Thread
 from time import monotonic, sleep
 import os
@@ -34,7 +35,7 @@ from ..execution.resume_reality import (
 from ..ports.workspace_reality import WorkspaceRealityPort, scope_intersects
 from ..ports.subagents import (
     InvalidSubagentRequest, SubagentBudget, SubagentError, SubagentHandle,
-    SubagentRequest, SubagentResult, SubagentSnapshot, SubagentStatus,
+    SubagentProtocolError, SubagentRequest, SubagentResult, SubagentSnapshot, SubagentStatus,
     SubagentUsage, TERMINAL_SUBAGENT_STATUSES,
 )
 from .continuable import (
@@ -48,6 +49,8 @@ from sonder_runtime.application.owner_process import recorded_owner_is_dead
 
 
 from ..ports.continuation_records import ChildSessionLineage, DurableChildSession
+
+_logger = logging.getLogger(__name__)
 
 
 class DurableContinuationRepository(Protocol):
@@ -117,6 +120,15 @@ class DurableCancellation:
 
     def wait(self, timeout: float | None = None) -> bool:
         return self._event.wait(timeout) or self.cancelled
+
+
+class _CheckpointConflict(RuntimeError):
+    """Checkpoint compare-and-set lost; raised only by ``save`` in ``_run_body``."""
+
+
+# Sonder's own integrity failures: a recorded cancellation never explains
+# these away, so they keep their FAILED settlement.
+_INTEGRITY_FAILURES = (CheckpointProvenanceError, SubagentProtocolError, _CheckpointConflict)
 
 
 def _error_text(exc: BaseException) -> str:
@@ -656,13 +668,23 @@ class DurableContinuationService:
                 control._event.set()
                 raise
             if saved is None:
-                raise RuntimeError("checkpoint compare-and-set conflict")
+                raise _CheckpointConflict("checkpoint compare-and-set conflict")
             fresh = self._require(child_id)
             expected, state = candidate.sequence, dict(candidate.state)
             return fresh.checkpoint  # type: ignore[return-value]
 
-        def settle_cancelled(text: str) -> None:
-            elapsed = usage()
+        def settle_cancelled(text: str, failure: BaseException | None = None,
+                             produced: str | None = None) -> None:
+            if failure is not None:
+                # The cancel wins the outcome, but the runner's failure is
+                # diagnostic evidence: log it and carry it in the error text.
+                detail = f"{type(failure).__name__}: {_error_text(failure)}"[:300]
+                _logger.warning(
+                    "child %s (parent %s) settled CANCELLED; runner also raised %s",
+                    child_id, record.request.parent_id, detail,
+                )
+                text = f"{text}; runner then raised {detail}"
+            elapsed = usage(produced)
             result = SubagentResult(child_id, record.request.parent_id, SubagentStatus.CANCELLED,
                                     error=SubagentError("cancelled", text), usage=elapsed)
             self._write(
@@ -720,6 +742,11 @@ class DurableContinuationService:
             control._event.set()
         except _Cancelled as exc:
             settle_cancelled(_error_text(exc))
+        except _INTEGRITY_FAILURES as exc:
+            result = SubagentResult(child_id, record.request.parent_id, SubagentStatus.FAILED,
+                                    error=SubagentError("runner_failed", _error_text(exc), True),
+                                    usage=usage())
+            self._write("update", child_id, status=result.status, usage=result.usage, result=result, recovery_required=True)
         except InvalidSubagentRequest as exc:
             # A recorded cancellation wins over a runner that then failed (an
             # interrupted tool, an expired wait): the success path already
@@ -727,7 +754,7 @@ class DurableContinuationService:
             # runner raised before or after it noticed the cancel.
             cancelled_reason = recorded_cancellation()
             if cancelled_reason is not None:
-                settle_cancelled(cancelled_reason)
+                settle_cancelled(cancelled_reason, exc, output)
                 return
             if output is None:
                 status, code, recoverable = SubagentStatus.FAILED, "runner_failed", True
@@ -740,7 +767,7 @@ class DurableContinuationService:
         except TimeoutError as exc:
             cancelled_reason = recorded_cancellation()
             if cancelled_reason is not None:
-                settle_cancelled(cancelled_reason)
+                settle_cancelled(cancelled_reason, exc)
                 return
             result = SubagentResult(child_id, record.request.parent_id, SubagentStatus.TIMED_OUT,
                                     error=SubagentError("deadline_exceeded", _error_text(exc), True),
@@ -749,7 +776,7 @@ class DurableContinuationService:
         except Exception as exc:
             cancelled_reason = recorded_cancellation()
             if cancelled_reason is not None:
-                settle_cancelled(cancelled_reason)
+                settle_cancelled(cancelled_reason, exc)
                 return
             result = SubagentResult(child_id, record.request.parent_id, SubagentStatus.FAILED,
                                     error=SubagentError("runner_failed", _error_text(exc), True),
