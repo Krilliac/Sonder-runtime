@@ -850,3 +850,21 @@ def test_prune_keeps_child_runs_of_a_running_job_and_removes_unowned_old_runs():
     assert pruned["runs"] == 1
     assert store.get_run(kept["id"]) is not None
     assert store.get_run(plain["id"]) is None
+
+
+def test_reads_survive_a_busy_reconcile_but_other_faults_still_raise(monkeypatch):
+    run = store.create_run("prompt", ["local"], request_owner="user")
+
+    def busy(now=None):
+        raise sqlite3.OperationalError("database is locked")
+
+    monkeypatch.setattr(store, "reconcile_stale_runs", busy)
+    assert store.get_run(run["id"])["id"] == run["id"]
+    assert run["id"] in [row["id"] for row in store.list_runs(limit=5)]
+
+    def broken(now=None):
+        raise sqlite3.OperationalError("disk I/O error")
+
+    monkeypatch.setattr(store, "reconcile_stale_runs", broken)
+    with pytest.raises(sqlite3.OperationalError):
+        store.get_run(run["id"])
