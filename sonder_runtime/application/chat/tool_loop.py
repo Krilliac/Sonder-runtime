@@ -13,6 +13,7 @@ import json
 import math
 import re
 import time
+import uuid
 from collections.abc import Callable, Iterator, Mapping, Sequence
 from contextlib import contextmanager, nullcontext
 from dataclasses import dataclass, field
@@ -21,6 +22,8 @@ from typing import Any
 from sonder_runtime.application.agents import delegation_runtime as _delegation
 from sonder_runtime.application.chat.honesty import guard_chat_turn_hallucinations
 from sonder_runtime.application.chat.tool_manifest import CallableTool, TurnToolManifest
+from sonder_runtime.application.observability.runtime_telemetry import salted_digest
+from sonder_runtime.application.session.provider_attempts import report_turn_event
 from sonder_runtime.domain.agents.delegation import (
     DELEGATION_TOOLS,
     compact_text,
@@ -220,6 +223,11 @@ def _normalize_tool_call_entry(
     if call_id:
         normalized["id"] = call_id
     return normalized, call_id, raw_name
+
+
+# The same tool with identical arguments this many times in one turn is
+# exported once as ``guard.no_progress`` (the in-loop hint fires from the 2nd).
+_NO_PROGRESS_EXPORT_REPEATS = 3
 
 
 def _safe_signature_key(tool_name: str, args: Mapping[str, Any]) -> str:
@@ -713,6 +721,7 @@ class ChatToolTurn:
                     and any(tok in str(exec_result.output or "").lower() for tok in ("database is locked", "temporarily unavailable", "timed out"))
                 ):
                     GLOBAL_TELEMETRY.record("readonly_tool_retry", tool=name)
+                    report_turn_event("retry.scheduled", {"scope": "tool", "tool": name, "attempt": 2, "reason_code": "transient_tool_error"})
                     if not self._sleep_interruptible(0.1, started=started):
                         if self._is_aborted():
                             cancelled_mid_exec = True
@@ -726,6 +735,7 @@ class ChatToolTurn:
                     break
                 if attempt == 0 and is_safe_retryable and not self._wall_exceeded(started):
                     GLOBAL_TELEMETRY.record("readonly_tool_retry", tool=name, detail=str(exc)[:120])
+                    report_turn_event("retry.scheduled", {"scope": "tool", "tool": name, "attempt": 2, "reason_code": "transient_tool_error"})
                     if not self._sleep_interruptible(0.1, started=started):
                         if self._is_aborted():
                             cancelled_mid_exec = True
@@ -863,7 +873,13 @@ class ChatToolTurn:
                 if err_class == "non_retryable":
                     raise
                 if err_class == "context_overflow" and not compacted:
+                    compaction_id = "cmp-" + uuid.uuid4().hex[:12]
+                    report_turn_event("context.compaction.started", {"compaction_id": compaction_id, "reason_code": "context_overflow"})
                     new_msgs, saved = compact_messages_for_retry(cur_messages)
+                    report_turn_event(
+                        "context.compaction.completed" if saved > 0 else "context.compaction.failed",
+                        {"compaction_id": compaction_id, "reason_code": "context_overflow", "chars_saved": max(saved, 0)},
+                    )
                     if saved > 0:
                         compacted = True
                         cur_messages = new_msgs
@@ -876,6 +892,7 @@ class ChatToolTurn:
                     continue
                 if err_class == "transient" and attempt < max_attempts - 1:
                     GLOBAL_TELEMETRY.record("transient_model_retry", detail=f"attempt={attempt + 1}")
+                    report_turn_event("retry.scheduled", {"scope": "model_call", "attempt": attempt + 2, "reason_code": "transient"})
                     if not self._sleep_interruptible(min(0.35, 0.15 * (attempt + 1)), started=started):
                         if self._is_aborted():
                             return None, cur_messages, tools_disabled, None
@@ -1152,6 +1169,12 @@ class ChatToolTurn:
                         if latest_rec is not None and latest_rec.status == "aborted":
                             aborted = True
                             stopped_early = True
+                        if not aborted and call_signatures[sig_key] == _NO_PROGRESS_EXPORT_REPEATS:
+                            report_turn_event("guard.no_progress", {
+                                "tool": tool_label,
+                                "repeats": call_signatures[sig_key],
+                                "args_hash": salted_digest(sig_key),
+                            })
                         if not aborted and call_signatures[sig_key] >= 2 and "[RECOVERY HINT]" not in obs:
                             GLOBAL_TELEMETRY.record("repeated_tool_loop_hint", tool=tool_label)
                             obs = obs + format_fallback_hint(

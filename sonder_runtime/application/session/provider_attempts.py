@@ -112,6 +112,24 @@ def report_fanout_event(
         pass
 
 
+def report_turn_event(
+    event_type: str,
+    fields: Mapping[str, object] | None = None,
+) -> None:
+    """Tell the observer one whitelisted orchestration fact (retry, no-progress, compaction).
+
+    Observers without ``turn_event`` ignore it, as does a call outside a turn;
+    it never raises.
+    """
+    hook = getattr(_attempt_observer, "turn_event", None)
+    if not callable(hook):
+        return
+    try:
+        hook(str(event_type), dict(fields or {}))
+    except Exception:
+        pass
+
+
 def report_ensemble_event(
     phase: str,
     fields: Mapping[str, object] | None = None,

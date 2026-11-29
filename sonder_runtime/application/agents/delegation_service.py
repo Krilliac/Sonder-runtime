@@ -311,7 +311,13 @@ class DelegationService:
             self._events.emit(
                 "agent.delegation.accepted",
                 summary="delegated child accepted",
-                detail={"delegation_id": request.delegation_id, "child_id": handle.child_id},
+                detail={
+                    "delegation_id": request.delegation_id,
+                    "child_id": handle.child_id,
+                    "parent_id": request.lineage.parent_id,
+                    "role": request.preset.role.value,
+                    "work_digest": hashlib.sha256(request.prompt.encode("utf-8", "replace")).hexdigest(),
+                },
                 correlation_id=context.correlation_id,
                 operation_id=request.delegation_id,
             )
@@ -743,6 +749,21 @@ class DelegationService:
             if persisted is None:
                 raise IntegrationError("worker registry verification compare-and-set failed")
         logger.info(f"delegation integrated: delegation_id={request.delegation_id!r}, status={evidence.status.value!r}, child_id={result.child_id!r}, usage_steps={evidence.usage_steps}")
+        if self._events:
+            self._events.emit(
+                "agent.delegation.terminal",
+                summary="delegated child reached a terminal status",
+                detail={
+                    "delegation_id": request.delegation_id,
+                    "child_id": result.child_id,
+                    "parent_id": result.parent_id,
+                    "status": result.status.value,
+                    "error_code": result.error.code if result.error else "",
+                    "steps": result.usage.steps,
+                },
+                severity="INFO" if succeeded else "WARNING",
+                operation_id=request.delegation_id,
+            )
         logger.debug(f"DelegationService.integrate: evidence_status={evidence.status.value!r}, usage_steps={evidence.usage_steps}")
         return DelegatedResult(delegation_digest(request), result, evidence)
 

@@ -246,6 +246,11 @@ is replaced with `[unsafe-label]`.
 | `route.changed` | `from_provider`, `to_provider`, `reason_code`, `attempt`; for a long-context overflow also `from_model`, `to_model`, `estimated_tokens`, `threshold` and `to_worker_id?` (the pool's opaque worker id; the receipt notice names the worker by `host:port`) | attempt k's provider differs from attempt k-1's, a fallback wrapper reports a pre-send fallback, or the long-context overflow moves the first attempt to its model (`reason_code: "context_over_threshold"`) |
 | `request.completed` \| `request.failed` \| `request.cancelled` | `outcome`, `total_ms`, `http_status`, `provider`, `model`, `attempts`, `prompt_tokens?`, `completion_tokens?`, `error_code?` | exactly once per started turn |
 | `request.failed` (`rejected: true`) | `outcome: "failed"`, `rejected: true`, `surface`, `kind: "chat"`, `http_status`, `error_code` (the HTTP metric label, e.g. `invalid_model`), `requested_model?`, `attempts: 0`, `total_ms` | a chat request from an authenticated caller refused before `request.started` (unknown model, invalid body, multimodal content, forbidden command, rate limit, drain); no `request.started` precedes it, so it never opens a request span |
+| `retry.scheduled` | `scope: "provider" \| "model_call" \| "tool"`, `attempt` (the upcoming attempt number), `reason_code`, `provider?`, `tool?` | the same provider is sent to again after a failed send, or the tool loop retries a transient model call or a read-only tool (a provider switch is `route.changed`, not a retry) |
+| `guard.no_progress` | `tool`, `repeats`, `args_hash` (32-hex keyed digest, per process) | once, when one tool call with identical arguments is made the third time in a turn |
+| `context.compaction.started` \| `.completed` \| `.failed` | `compaction_id`, `reason_code: "context_overflow"`, `chars_saved` (completed only; characters, not tokens) | the tool loop compacts earlier tool observations after a context-overflow model error |
+| `agent.spawned` | `delegation_id`, `parent`, `role` (a closed `AgentRole` value), `task_hash` (32-hex keyed digest of the delegated work, per process); envelope `agent_id` = child id | a delegated child is accepted (bridged from `agent.delegation.accepted`) |
+| `agent.completed` \| `agent.failed` \| `agent.cancelled` | `terminal_status` (`succeeded`, `failed`, `timed_out`, `cancelled`), `steps`, `delegation_id`, `error_code?` (failed only); envelope `agent_id` = child id | the parent integrates the child's terminal result (bridged from `agent.delegation.terminal`; `timed_out` is `agent.failed`) |
 | `telemetry.dropped` | `dropped_events` (cumulative), `emitted_events`, `queue_capacity`, `final` | producer drops |
 
 A pre-send fallback (`SONDER_INFERENCE_FALLBACK=ollama` after a refusal from
@@ -288,7 +293,10 @@ the metric label, never the body, the error message or the credentials.
 
 Bridged EventSink events: only `model.escalation.decided`,
 `model.escalation.outcome` and `agent.delegation.accepted` cross into the
-stream. `summary` is dropped; `detail` is cleaned with the
+stream as themselves; `agent.delegation.accepted` and
+`agent.delegation.terminal` additionally become the `agent.*` events above,
+built from validated identifiers, a closed status map and a keyed digest
+(never copied through). Runtime `subagent.*` session events remain internal. `summary` is dropped; `detail` is cleaned with the
 `LocalObservabilitySink` field rules (`sanitize_event_detail`);
 `correlation_id` becomes `request_id` and `operation_id` becomes `run_id`.
 Authentication failures and permission receipts never leave the host.
