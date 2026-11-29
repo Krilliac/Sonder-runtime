@@ -106,6 +106,15 @@ def test_inbound_valid_traceparent_reaches_si_as_child_span(monkeypatch):
     assert re.fullmatch(r"[0-9a-f]{16}", span) and span != SPAN
 
 
+@pytest.mark.usefixtures("local_open")
+def test_unknown_trace_flags_are_zeroed_on_the_si_request(monkeypatch):
+    # W3C Trace Context: only the sampled bit is defined; others go out as 0.
+    sent = _chat_to_si(monkeypatch, "00-%s-%s-ff" % (TRACE, SPAN))
+    assert sent["traceparent"].split("-")[3] == "01"
+    sent = _chat_to_si(monkeypatch, "00-%s-%s-fe" % (TRACE, SPAN))
+    assert sent["traceparent"].split("-")[3] == "00"
+
+
 @pytest.mark.parametrize("inbound", [
     "garbage", "00-%s-%s-01" % (TRACE.upper(), SPAN), "00-%s-%s-01" % ("0" * 32, SPAN),
     "ff-%s-%s-01" % (TRACE, SPAN),

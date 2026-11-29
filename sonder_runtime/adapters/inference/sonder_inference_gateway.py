@@ -1567,7 +1567,10 @@ def _traceparent_header(context: OperationContext) -> str | None:
         # Validate the caller's context first (child_context ignores its parent
         # id), then send a fresh span under the same trace id per request.
         format_traceparent(parent)
-        return format_traceparent(child_context(parent, secrets.token_hex(8)))
+        child = child_context(parent, secrets.token_hex(8))
+        # W3C Trace Context: unknown trace-flags are zeroed on outgoing
+        # requests; only the sampled bit (0x01) is defined at level 1.
+        return format_traceparent(replace(child, flags=child.flags & 0x01))
     except (TypeError, ValueError, AttributeError):
         return None
 
