@@ -469,8 +469,6 @@
   "tests/test_wp1_http_runtime_injection.py::B018": 1,
   "tests/test_wp1_repl_runtime_injection.py::B018": 2,
   "tests/test_wp3_seam010_jobs.py::F401": 4,
-  "tests/test_wp5_continuable_subagents.py::F401": 1,
-  "tests/test_wp5_continuable_subagents.py::F841": 1,
   "tests/test_wp9_reconciliation.py::B011": 2,
   "tools/tuf_repo.py::F401": 1
  },
