@@ -8,6 +8,7 @@ projection failure never loses an accepted command and is retried before work.
 from __future__ import annotations
 
 from sonder_runtime.adapters.persistence.owned_sqlite import connect as owned_sqlite_connect
+from collections import namedtuple
 from contextlib import contextmanager
 from datetime import datetime, timezone
 import hashlib
@@ -95,9 +96,19 @@ def _report_ref(event_payload):
     return {"report_ref": dict(ref)} if isinstance(ref, dict) else {}
 
 
+# Content-free fact about one committed lane event: identifiers and the event
+# type only, never the payload, so listeners cannot leak task or result text.
+LaneFact = namedtuple(
+    "LaneFact",
+    ("event_type", "lane_id", "parent_session_id", "parent_lane_id", "sequence"),
+)
+
+
 class LaneTransaction:
-    def __init__(self, conn):
+    def __init__(self, conn, track_facts=False):
         self.conn = conn
+        self._track_facts = track_facts
+        self.facts = []
 
     def link_terminal_projection(self, continuation_id, principal, sealed):
         """Private persistence primitive; caller must authorize the bound link.
@@ -487,6 +498,14 @@ class LaneTransaction:
                 datetime.now(timezone.utc).isoformat(),
             ),
         )
+        if self._track_facts:
+            self.facts.append(LaneFact(
+                event_type,
+                lane["id"],
+                lane.get("parent_session_id"),
+                lane.get("parent_lane_id"),
+                cursor.lastrowid,
+            ))
         return cursor.lastrowid
 
     def store_artifact(self, lane, kind, source_id, media_type, payload):
@@ -873,6 +892,8 @@ class SQLiteAgentLaneStore:
         self.path = str(Path(path).resolve())
         self.sessions = sessions
         self._projection_lock = threading.RLock()
+        self._fact_listeners = ()
+        self._fact_lock = threading.Lock()
         _ensure_fleet_schema(self.path)
         with self._connection_scope() as conn:
             conn.executescript(_SCHEMA)
@@ -907,18 +928,41 @@ class SQLiteAgentLaneStore:
         finally:
             conn.close()
 
+    def add_fact_listener(self, listener):
+        """Register ``listener(LaneFact)``, called after each commit that emitted."""
+        with self._fact_lock:
+            self._fact_listeners = self._fact_listeners + (listener,)
+
+    def remove_fact_listener(self, listener):
+        with self._fact_lock:
+            self._fact_listeners = tuple(
+                item for item in self._fact_listeners if item is not listener
+            )
+
     @contextmanager
     def transaction(self):
         conn = self.connect()
+        listeners = self._fact_listeners
+        facts = ()
         try:
             conn.execute("BEGIN IMMEDIATE")
-            yield LaneTransaction(conn)
+            tx = LaneTransaction(conn, track_facts=bool(listeners))
+            yield tx
             conn.commit()
+            facts = tuple(tx.facts)
         except BaseException:
             conn.rollback()
             raise
         finally:
             conn.close()
+        # Only a committed transaction reaches here; a listener failure must
+        # never undo or fail the durable write.
+        for fact in facts:
+            for listener in listeners:
+                try:
+                    listener(fact)
+                except Exception:
+                    pass
 
     def flush(self):
         """Replay outbox exactly once into canonical history, before execution.
