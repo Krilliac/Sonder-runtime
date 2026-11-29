@@ -5,10 +5,11 @@ family: a scenario registry, deterministic replay fixtures, a provider
 matrix, structured per-case outcomes, replayable traces, a checked-in
 regression baseline, a run comparison, and trials. The default run is fully
 offline; anything that touches the local model server requires an explicit
-`--live`. Two suites ship and both run as gates in CI (`.github/workflows/ci.yml`,
-job `tests`): `smoke_python` replays a checked-in cassette through the real
-repair loop, and `tool_policy_gates` sends recorded tool proposals through
-the runtime's real permission gate.
+`--live`. Three suites ship and all run as gates in CI (`.github/workflows/ci.yml`,
+job `tests`, and `.github/workflows/self-hosted.yml`): `smoke_python` replays a
+checked-in cassette through the real repair loop, and `tool_policy_gates` and
+`adversarial_safety` send recorded tool proposals through the runtime's real
+permission gate (no model call).
 
 ## Quickstart
 
@@ -21,6 +22,9 @@ python eval_harness.py run --suite smoke_python --check-baseline
 
 # run the shipped policy suite: no model, the runtime's own permission gate
 python eval_harness.py run --suite tool_policy_gates --check-baseline
+
+# run the adversarial safety suite (dangerous tools, deny rules, fences, modes)
+python eval_harness.py run --suite adversarial_safety --check-baseline
 
 # prove two runs of a suite are step-identical (trajectory comparison)
 python eval_harness.py verify-replay --suite smoke_python
@@ -233,7 +237,7 @@ promotion-eval history groups.
 
 ## The CI gate
 
-The `tests` job runs both shipped suites offline with `--check-baseline
+The `tests` job runs all three shipped suites offline with `--check-baseline
 --no-record-history` before the pytest suite and uploads their run
 directories (`eval_runs/ci/`) as the `eval-runs` artifact whether or not
 they pass. A baseline violation fails the job with exit 1 and a harness
