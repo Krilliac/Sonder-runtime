@@ -7,11 +7,9 @@ extension _ConnectionPage on _SettingsScreenState {
     final diagnosis = _connection;
     final refused = diagnosis?.state == ServerReachability.refused;
     final account = _account;
-    final sessionElsewhere =
-        account != null && !account.matches(_server.text);
-    final hosts = ({..._saved.cleartextKeyHosts, ..._cleartextKeyHosts}
-            .toList())
-      ..sort();
+    final sessionElsewhere = account != null && !account.matches(_server.text);
+    final hosts =
+        ({..._saved.cleartextKeyHosts, ..._cleartextKeyHosts}.toList())..sort();
     final launcherOutcome = _launcherOutcome;
     final runtimeLink = _runtimeLink('Open Runtime');
     return Column(
@@ -130,64 +128,65 @@ extension _ConnectionPage on _SettingsScreenState {
           SettingsSection(
             title: 'Host launcher',
             description: 'Start, stop and restart Sonder on another device.',
-          trailing: runtimeLink,
-          children: [
-            SettingsFieldRow(
-              label: 'Host launcher URL (optional)',
-              description:
-                  'An HTTPS control endpoint, never derived from the server '
-                  'URL.',
-              modified: _launcherUrlChanged,
-              field: LabeledTextField(
-                fieldKey: const Key('settings-launcher-url'),
+            trailing: runtimeLink,
+            children: [
+              SettingsFieldRow(
                 label: 'Host launcher URL (optional)',
-                controller: _launcherUrl,
-                hint: 'https://your-host:11436',
-                mono: true,
-                keyboardType: TextInputType.url,
+                description:
+                    'An HTTPS control endpoint, never derived from the server '
+                    'URL.',
+                modified: _launcherUrlChanged,
+                field: LabeledTextField(
+                  fieldKey: const Key('settings-launcher-url'),
+                  label: 'Host launcher URL (optional)',
+                  controller: _launcherUrl,
+                  hint: 'https://your-host:11436',
+                  mono: true,
+                  keyboardType: TextInputType.url,
+                ),
               ),
-            ),
-            SettingsFieldRow(
-              label: 'Host launcher token',
-              description: 'Separate from the API key; required off this '
-                  'device.',
-              modified: _launcherTokenChanged,
-              field: LabeledTextField(
-                fieldKey: const Key('settings-launcher-token'),
+              SettingsFieldRow(
                 label: 'Host launcher token',
-                controller: _launcherToken,
-                obscureText: _obscureLauncherToken,
-                mono: true,
-                suffix: VisibilityToggle(
-                  obscured: _obscureLauncherToken,
-                  what: 'launcher token',
-                  onPressed: () => _update(
-                      () => _obscureLauncherToken = !_obscureLauncherToken),
+                description: 'Separate from the API key; required off this '
+                    'device.',
+                modified: _launcherTokenChanged,
+                field: LabeledTextField(
+                  fieldKey: const Key('settings-launcher-token'),
+                  label: 'Host launcher token',
+                  controller: _launcherToken,
+                  obscureText: _obscureLauncherToken,
+                  mono: true,
+                  suffix: VisibilityToggle(
+                    obscured: _obscureLauncherToken,
+                    what: 'launcher token',
+                    onPressed: () => _update(
+                        () => _obscureLauncherToken = !_obscureLauncherToken),
+                  ),
                 ),
               ),
-            ),
-            _ActionRow(
-              buttons: [
-                AsyncActionButton(
-                  buttonKey: const Key('settings-test-launcher'),
-                  label: 'Test host control',
-                  busyLabel: 'Testing…',
-                  doneLabel: null,
-                  icon: Icons.power_settings_new_outlined,
-                  onPressed: _testLauncher,
-                ),
-              ],
-              outcome: launcherOutcome,
-              onDismiss: () => _update(() => _launcherOutcome = null),
-            ),
-          ],
-        ),
+              _ActionRow(
+                buttons: [
+                  AsyncActionButton(
+                    buttonKey: const Key('settings-test-launcher'),
+                    label: 'Test host control',
+                    busyLabel: 'Testing…',
+                    doneLabel: null,
+                    icon: Icons.power_settings_new_outlined,
+                    onPressed: _testLauncher,
+                  ),
+                ],
+                outcome: launcherOutcome,
+                onDismiss: () => _update(() => _launcherOutcome = null),
+              ),
+            ],
+          ),
         _advancedSection(context),
       ],
     );
   }
 
-  /// Chat timeouts: the whole-turn limit and the silence limit, in seconds.
+  /// Chat timeouts: the wait for a reply to start and the silence limit, in
+  /// seconds.
   Widget _advancedSection(BuildContext context) {
     final totalError = chatTimeoutError(_chatTimeout.text);
     final stallError = streamStallError(_streamStall.text);
@@ -223,14 +222,14 @@ extension _ConnectionPage on _SettingsScreenState {
     return SettingsSection(
       key: const Key('settings-advanced-section'),
       title: 'Advanced',
-      description: 'How long a chat turn may take before the app gives up. '
+      description: 'How long the app waits on a chat turn before giving up. '
           'Blank uses the default.',
       children: [
         seconds(
-          label: 'Chat timeout',
-          description: 'The most one turn may take in total, and the wait for '
-              'a streamed turn to start. $chatTimeoutMinSeconds to '
-              '$chatTimeoutMaxSeconds seconds.',
+          label: 'Wait for a reply to start',
+          description: 'How long to wait for the first response before giving '
+              'up. A streamed reply can then run up to 30 minutes. '
+              '$chatTimeoutMinSeconds to $chatTimeoutMaxSeconds seconds.',
           fieldKey: const Key('settings-chat-timeout'),
           controller: _chatTimeout,
           modified: _chatTimeoutChanged,
@@ -358,7 +357,9 @@ class _DiagnosisView extends StatelessWidget {
         return Row(
           crossAxisAlignment: CrossAxisAlignment.start,
           children: [
-            Padding(padding: const EdgeInsets.only(top: SonderSpace.xxs), child: mark),
+            Padding(
+                padding: const EdgeInsets.only(top: SonderSpace.xxs),
+                child: mark),
             const SizedBox(width: SonderSpace.md),
             Expanded(child: body),
           ],

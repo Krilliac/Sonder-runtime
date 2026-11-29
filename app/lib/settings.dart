@@ -7,8 +7,7 @@ import 'settings/execution_mode_choice.dart'
     show normalizeExecutionMode, parseExecutionMode;
 import 'settings/persona_choice.dart' show normalizePersona, parsePersona;
 import 'settings/reasoning_effort.dart' show normalizeEffort, parseEffort;
-import 'settings/temperature.dart'
-    show normalizeTemperature, parseTemperature;
+import 'settings/temperature.dart' show normalizeTemperature, parseTemperature;
 import 'settings/timeouts.dart'
     show
         chatTimeoutDefaultSeconds,
@@ -157,8 +156,7 @@ class Settings {
 
   /// The server a fresh install talks to: the page origin in a browser, the
   /// local runtime on loopback elsewhere.
-  static String get defaultServerUrl =>
-      pageOrigin ?? 'http://127.0.0.1:11435';
+  static String get defaultServerUrl => pageOrigin ?? 'http://127.0.0.1:11435';
 
   String serverUrl;
   String apiKey;
@@ -181,12 +179,15 @@ class Settings {
   /// Auto (the model/backend default applies).
   int? topK;
 
-  /// The most one chat turn may take, in seconds (and the wait for a
-  /// streamed turn's first bytes). Clamped to 30..3600; 300 by default.
+  /// How long to wait for a chat reply to start, in seconds: the response
+  /// headers of a streamed turn, the whole reply of a non-streamed one. A
+  /// streamed reply may then run up to its own 30 minute limit. Clamped to
+  /// 30..1800; 300 by default. (Stored under `sonder_chat_timeout_seconds`,
+  /// a name that predates this wording.)
   int chatTimeoutSeconds;
 
   /// How long a streamed turn may send nothing before it is abandoned, in
-  /// seconds. Clamped to 10..600; 45 by default.
+  /// seconds. Clamped to 20..600; 45 by default.
   int streamStallSeconds;
 
   /// Reasoning effort for chat requests (`off`, `minimal`, `low`, `medium`,
@@ -327,8 +328,7 @@ class Settings {
         model: model ?? this.model,
         allowHosted: allowHosted ?? this.allowHosted,
         contextSize: contextSize ?? this.contextSize,
-        temperature:
-            autoTemperature ? null : temperature ?? this.temperature,
+        temperature: autoTemperature ? null : temperature ?? this.temperature,
         topK: autoTopK ? null : topK ?? this.topK,
         chatTimeoutSeconds: chatTimeoutSeconds ?? this.chatTimeoutSeconds,
         streamStallSeconds: streamStallSeconds ?? this.streamStallSeconds,
@@ -336,9 +336,8 @@ class Settings {
             ? null
             : reasoningEffort ?? this.reasoningEffort,
         persona: autoPersona ? null : persona ?? this.persona,
-        executionMode: autoExecutionMode
-            ? null
-            : executionMode ?? this.executionMode,
+        executionMode:
+            autoExecutionMode ? null : executionMode ?? this.executionMode,
         keepServerRunning: keepServerRunning ?? this.keepServerRunning,
         allowApproximateLocation:
             allowApproximateLocation ?? this.allowApproximateLocation,
@@ -491,11 +490,9 @@ class Settings {
       observatoryWebUrl: p.getString(_kObservatoryWebUrl) ?? '',
       clientExecEnabled:
           p.getBool(_kClientExecEnabled) ?? defaultClientExecEnabled,
-      clientPermissionMode:
-          p.getString(_kClientPermissionMode) ?? 'manual',
+      clientPermissionMode: p.getString(_kClientPermissionMode) ?? 'manual',
       clientWorkspaceRoot: p.getString(_kClientWorkspaceRoot) ?? '',
-      clientAgentUrl:
-          p.getString(_kClientAgentUrl) ?? defaultClientAgentUrl,
+      clientAgentUrl: p.getString(_kClientAgentUrl) ?? defaultClientAgentUrl,
       clientAgentToken: clientAgentToken,
     );
   }
@@ -729,8 +726,7 @@ class Settings {
   /// Persists only the theme. Appearance applies at once and carries no
   /// credentials, so it never writes (or waits for) staged settings.
   static Future<void> saveThemeMode(String themeMode) async {
-    final mode =
-        themeModes.contains(themeMode) ? themeMode : defaultThemeMode;
+    final mode = themeModes.contains(themeMode) ? themeMode : defaultThemeMode;
     final p = await SharedPreferences.getInstance();
     await p.setString(_kThemeMode, mode);
     // Kept for builds that still read the boolean.

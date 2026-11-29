@@ -65,7 +65,8 @@ class PersonaIntercept extends ComposerIntercept {
   const PersonaIntercept({this.hasValue = false, this.target, this.invalidArg});
 }
 
-/// `/exec_mode` / `/execution_mode [auto|single|ensemble|fanout]`: updates the
+/// `/exec_mode` / `/execution_mode [auto|single|ensemble|fanout|agent]` (agent
+/// needs a developer or administrator sign-in): updates the
 /// execution-mode override sent on `/v1/chat/completions` when non-default.
 class ExecutionModeIntercept extends ComposerIntercept {
   final bool hasValue;
@@ -185,8 +186,8 @@ ComposerIntercept? _classifyNaturalControlIntercept(String trimmed) {
     final enable = tVerb.group(1)!.toLowerCase() == 'enable';
     return EffortIntercept(hasValue: true, target: enable ? 'medium' : 'off');
   }
-  final eSet =
-      _nlEffortSetRe.firstMatch(trimmed) ?? _nlThinkingLevelRe.firstMatch(trimmed);
+  final eSet = _nlEffortSetRe.firstMatch(trimmed) ??
+      _nlThinkingLevelRe.firstMatch(trimmed);
   if (eSet != null) {
     final (ok, parsed) = parseEffortInput(eSet.group(1));
     if (ok) return EffortIntercept(hasValue: true, target: parsed);
@@ -325,7 +326,8 @@ class ChatComposer extends StatelessWidget {
   final String? persona;
   final ValueChanged<String?>? onPersonaChanged;
 
-  /// Execution mode override (`single`, `ensemble`, `fanout`), or null for
+  /// Execution mode override (`single`, `ensemble`, `fanout`, or `agent` for
+  /// a developer/administrator sign-in), or null for
   /// Auto (default). Shown inline when a non-default override is active (or
   /// when [alwaysShowExecutionMode] is true) and accessible from the composer
   /// actions menu.
@@ -433,8 +435,8 @@ class ChatComposer extends StatelessWidget {
                       // The bar sits inside the frame's rounded corners:
                       // the first control and Send keep the same inset.
                       Padding(
-                        padding: const EdgeInsets.fromLTRB(SonderSpace.sm, 0,
-                            SonderSpace.sm, SonderSpace.xs),
+                        padding: const EdgeInsets.fromLTRB(
+                            SonderSpace.sm, 0, SonderSpace.sm, SonderSpace.xs),
                         child: _ControlStrip(composer: this),
                       ),
                     ],
@@ -717,8 +719,7 @@ class _StripLayout extends MultiChildLayoutDelegate {
       final max = (room - ringWidth - reserve).clamp(0.0, 260.0);
       final picker = layout(_StripSlot.model, max);
       positionChild(_StripSlot.model, Offset(left, centre(picker)));
-      final sep =
-          (hasEffort || hasPersona || hasExecutionMode) ? _gap : 0.0;
+      final sep = (hasEffort || hasPersona || hasExecutionMode) ? _gap : 0.0;
       left += picker.width + sep;
       room -= picker.width + sep;
     }
@@ -1139,14 +1140,14 @@ class CommandRow extends StatelessWidget {
                               ),
                             if (opens != null)
                               Padding(
-                                padding: const EdgeInsets.only(
-                                    top: SonderSpace.xxs),
+                                padding:
+                                    const EdgeInsets.only(top: SonderSpace.xxs),
                                 child: Text(opens, style: meta, softWrap: true),
                               ),
                             if (usage != command.displayName)
                               Padding(
-                                padding: const EdgeInsets.only(
-                                    top: SonderSpace.xxs),
+                                padding:
+                                    const EdgeInsets.only(top: SonderSpace.xxs),
                                 child: Text(usage, style: meta, softWrap: true),
                               ),
                             if (aliases.isNotEmpty)
@@ -1301,8 +1302,8 @@ class CommandPalette extends StatelessWidget {
           if (offline)
             Padding(
               key: const Key('command-palette-offline'),
-              padding: const EdgeInsets.fromLTRB(SonderSpace.md,
-                  SonderSpace.sm, SonderSpace.md, SonderSpace.xs),
+              padding: const EdgeInsets.fromLTRB(SonderSpace.md, SonderSpace.sm,
+                  SonderSpace.md, SonderSpace.xs),
               child: Text(
                 'Offline — built-in commands only. The server catalog is '
                 'not loaded.',
@@ -1345,9 +1346,8 @@ class CommandPalette extends StatelessWidget {
           final key = row.heading ?? '';
           final blurb = categories[key] ?? '';
           // Catalog categories arrive lower-case; headings read as words.
-          final title = key.isEmpty
-              ? key
-              : '${key[0].toUpperCase()}${key.substring(1)}';
+          final title =
+              key.isEmpty ? key : '${key[0].toUpperCase()}${key.substring(1)}';
           return Padding(
             padding: const EdgeInsets.fromLTRB(SonderSpace.md, SonderSpace.sm,
                 SonderSpace.md, SonderSpace.xxs),

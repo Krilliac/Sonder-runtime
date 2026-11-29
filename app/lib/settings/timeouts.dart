@@ -1,18 +1,21 @@
 /// The two chat timeouts Settings > Connection > Advanced edits, in whole
-/// seconds: how long one chat turn may take in total (time-to-headers for a
-/// streamed turn), and how long a streamed turn may go silent. Today's
-/// values are the defaults.
+/// seconds: how long to wait for a reply to start (the response headers of a
+/// streamed turn, the whole reply of a non-streamed one), and how long a
+/// streamed turn may go silent. A streamed turn as a whole is bounded by
+/// `ChatStreamRequest.maxDuration` (30 minutes), which is why the first limit
+/// tops out at the same 30 minutes. Today's values are the defaults.
 library;
 
-/// The longest a turn may run, and the longest wait for its first bytes.
+/// The longest wait for a reply to start (30 minutes: past that the stream's
+/// own overall limit would end the turn anyway).
 const chatTimeoutDefaultSeconds = 300;
 const chatTimeoutMinSeconds = 30;
-const chatTimeoutMaxSeconds = 3600;
+const chatTimeoutMaxSeconds = 1800;
 
 /// How long a streamed turn may send nothing (keep-alives reset it; the
-/// server sends one about every 15 s).
+/// server sends one about every 15 s, so the minimum leaves room for one).
 const streamStallDefaultSeconds = 45;
-const streamStallMinSeconds = 10;
+const streamStallMinSeconds = 20;
 const streamStallMaxSeconds = 600;
 
 /// [seconds] within the chat-timeout bounds; null is the default.

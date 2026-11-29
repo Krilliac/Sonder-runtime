@@ -5,6 +5,7 @@ library;
 
 import 'package:flutter/material.dart';
 
+import '../models.dart' show AllowedFeatures, ServerCapabilities, WhoamiInfo;
 import '../theme.dart';
 
 /// The mode that lets the agent change files and run commands. The server
@@ -35,13 +36,34 @@ List<String?> executionModeOptionsFor({required bool agentAllowed}) =>
         ? <String?>[...executionModeOptions, agentExecutionMode]
         : executionModeOptions;
 
+/// Whether this sign-in may use agent mode. The server refuses
+/// `execution_mode: agent` unless the caller is a developer or an
+/// administrator (`host_tools`). The most specific answer wins: `whoami`, then
+/// the capabilities (once they name a role or say the server is publicly
+/// hosted, where they are authoritative), then the status feature flags. With
+/// nothing known yet the answer is yes, and the server decides.
+bool agentModeAllowedFor({
+  WhoamiInfo? whoami,
+  ServerCapabilities? capabilities,
+  AllowedFeatures? statusFeatures,
+}) {
+  if (whoami != null) return whoami.allowedFeatures.hostTools;
+  if (capabilities != null &&
+      (capabilities.role.isNotEmpty || capabilities.publicHosting)) {
+    return capabilities.allowedFeatures.hostTools;
+  }
+  if (statusFeatures != null) return statusFeatures.hostTools;
+  return true;
+}
+
 const Map<String, String> _executionModeAliases = <String, String>{
   'fan-out': 'fanout',
   'fan_out': 'fanout',
 };
 
-/// Canonical non-default execution mode (`single`, `ensemble`, `fanout`), or
-/// null for Auto (default). Unknown values normalize to null.
+/// Canonical non-default execution mode (`single`, `ensemble`, `fanout`, or
+/// `agent`, which needs a developer or administrator sign-in), or null for
+/// Auto (default). Unknown values normalize to null.
 String? normalizeExecutionMode(String? value) {
   if (value == null) return null;
   final text = value.trim().toLowerCase();
@@ -126,7 +148,7 @@ Future<bool> confirmAgentExecutionMode(BuildContext context) async =>
     false;
 
 /// Compact composer pill for switching execution mode (`Auto`, `Single`,
-/// `Ensemble`, `Fanout`).
+/// `Ensemble`, `Fanout`, and `Agent` for a developer or administrator).
 class ExecutionModePickerButton extends StatelessWidget {
   final String? value;
   final ValueChanged<String?> onSelected;

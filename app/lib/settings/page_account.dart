@@ -55,7 +55,8 @@ extension _AccountPage on _SettingsScreenState {
         if (_needsBootstrap && !publicHosting)
           SettingsFieldRow(
             label: 'Bootstrap secret',
-            description: 'The SONDER_BOOTSTRAP_SECRET value configured on the server. '
+            description:
+                'The SONDER_BOOTSTRAP_SECRET value configured on the server. '
                 'Used once, never saved.',
             field: LabeledTextField(
               fieldKey: const Key('settings-bootstrap-secret'),
@@ -202,6 +203,7 @@ extension _AccountPage on _SettingsScreenState {
 
   Widget _swarmStatusSection(BuildContext context) {
     return SettingsSection(
+      key: const Key('settings-swarm-status-section'),
       title: 'Swarm Status',
       description: 'Active swarm agent monitoring. Needs an admin session.',
       children: [
@@ -212,8 +214,8 @@ extension _AccountPage on _SettingsScreenState {
             AsyncActionButton(
               label: 'Refresh Swarm Status',
               icon: Icons.refresh,
-              onPressed: () =>
-                  _runAccountCall('Swarm Status', (api) => api.getSwarmStatus()),
+              onPressed: () => _runAccountCall(
+                  'Swarm Status', (api) => api.getSwarmStatus()),
             ),
           ],
         ),
@@ -265,7 +267,8 @@ extension _AccountPage on _SettingsScreenState {
       });
     } on SonderException catch (e) {
       if (!mounted) return;
-      _update(() => _apiOutcome = ActionOutcome.failed(title, detail: e.message));
+      _update(
+          () => _apiOutcome = ActionOutcome.failed(title, detail: e.message));
     }
   }
 

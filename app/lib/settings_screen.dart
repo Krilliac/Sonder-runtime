@@ -757,15 +757,10 @@ class _SettingsScreenState extends State<SettingsScreen> {
 
   /// Whether agent mode is offered: the server takes it from a developer or
   /// administrator only (`host_tools`). Unknown means offered.
-  bool get _agentModeAllowed {
-    final who = _whoami;
-    if (who != null) return who.allowedFeatures.hostTools;
-    final caps = _capabilities;
-    if (caps != null && (caps.role.isNotEmpty || caps.publicHosting)) {
-      return caps.allowedFeatures.hostTools;
-    }
-    return true;
-  }
+  bool get _agentModeAllowed => agentModeAllowedFor(
+        whoami: _whoami,
+        capabilities: _capabilities,
+      );
 
   bool get _isHostAdminFalse {
     final who = _whoami;

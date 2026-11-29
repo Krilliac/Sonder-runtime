@@ -3,9 +3,12 @@
 // the `host_tools` feature).
 import 'package:flutter/material.dart';
 import 'package:flutter_test/flutter_test.dart';
+import 'package:shared_preferences/shared_preferences.dart';
 import 'package:sonder_runtime/models.dart';
+import 'package:sonder_runtime/settings.dart';
 import 'package:sonder_runtime/settings/execution_mode_choice.dart';
 import 'package:sonder_runtime/settings_screen.dart';
+import 'package:sonder_runtime/shell/chat_session.dart';
 import 'package:sonder_runtime/theme.dart';
 
 import 'chat_fakes.dart';
@@ -30,6 +33,109 @@ Future<void> _submit(WidgetTester tester, String text) async {
 }
 
 void main() {
+  group('one rule for "agent allowed"', () {
+    const denied = AllowedFeatures(hostTools: false, hostAdmin: false);
+    test('the most specific answer wins; unknown means yes', () {
+      expect(agentModeAllowedFor(), isTrue);
+      expect(agentModeAllowedFor(statusFeatures: denied), isFalse);
+      expect(
+          agentModeAllowedFor(statusFeatures: const AllowedFeatures()), isTrue);
+      // Capabilities with no role and not public say nothing yet.
+      expect(
+          agentModeAllowedFor(
+              capabilities: const ServerCapabilities(allowedFeatures: denied),
+              statusFeatures: const AllowedFeatures()),
+          isTrue);
+      expect(
+          agentModeAllowedFor(
+              capabilities: const ServerCapabilities(
+                  role: 'user', allowedFeatures: denied)),
+          isFalse);
+      // A publicly hosted server is authoritative before any role is known.
+      expect(
+          agentModeAllowedFor(
+              capabilities: const ServerCapabilities(
+                  publicHosting: true, allowedFeatures: denied),
+              statusFeatures: const AllowedFeatures()),
+          isFalse);
+      expect(
+          agentModeAllowedFor(
+              whoami: const WhoamiInfo(allowedFeatures: denied),
+              capabilities: const ServerCapabilities(
+                  role: 'admin', allowedFeatures: AllowedFeatures())),
+          isFalse);
+      expect(
+          agentModeAllowedFor(
+              whoami: const WhoamiInfo(),
+              capabilities: const ServerCapabilities(
+                  role: 'user', allowedFeatures: denied)),
+          isTrue);
+    });
+  });
+
+  group('a saved agent mode does not outlive its permission', () {
+    test('losing host_tools drops Agent to Auto and persists it', () async {
+      SharedPreferences.setMockInitialValues({});
+      final settings =
+          Settings(serverUrl: 'http://x.test', executionMode: 'agent');
+      final backend = FakeChatBackend();
+      final session =
+          ChatSession(settings: settings, backendFactory: (_) => backend);
+      addTearDown(session.dispose);
+      expect(session.chat.executionMode, 'agent');
+
+      backend.whoami = const WhoamiInfo(
+          role: 'user',
+          allowedFeatures: AllowedFeatures(hostTools: false, hostAdmin: false));
+      await session.chat.refreshWhoami();
+      expect(session.chat.agentModeAllowed, isFalse);
+      expect(session.chat.executionMode, isNull);
+      expect(settings.executionMode, isNull);
+      await pumpEventQueue();
+      final p = await SharedPreferences.getInstance();
+      expect(p.getString('sonder_execution_mode'), isNull);
+    });
+
+    test('an allowed sign-in keeps Agent', () async {
+      SharedPreferences.setMockInitialValues({});
+      final settings =
+          Settings(serverUrl: 'http://x.test', executionMode: 'agent');
+      final backend = FakeChatBackend()
+        ..whoami = const WhoamiInfo(role: 'admin');
+      final session =
+          ChatSession(settings: settings, backendFactory: (_) => backend);
+      addTearDown(session.dispose);
+      await session.chat.refreshWhoami();
+      expect(session.chat.executionMode, 'agent');
+      expect(settings.executionMode, 'agent');
+    });
+
+    test('a different sign-in never inherits Agent', () async {
+      SharedPreferences.setMockInitialValues({});
+      final settings = Settings(
+          serverUrl: 'http://x.test', apiKey: 'a', executionMode: 'agent');
+      final session = ChatSession(
+          settings: settings, backendFactory: (_) => FakeChatBackend());
+      addTearDown(session.dispose);
+      expect(session.chat.executionMode, 'agent');
+
+      session.syncSettings(settings.copyWith(apiKey: 'b'));
+      expect(session.chat.executionMode, isNull);
+      expect(session.settings.executionMode, isNull);
+    });
+
+    test('an unchanged identity keeps Agent through a settings sync', () {
+      SharedPreferences.setMockInitialValues({});
+      final settings =
+          Settings(serverUrl: 'http://x.test', executionMode: 'agent');
+      final session = ChatSession(
+          settings: settings, backendFactory: (_) => FakeChatBackend());
+      addTearDown(session.dispose);
+      session.syncSettings(settings.copyWith(temperature: 0.5));
+      expect(session.chat.executionMode, 'agent');
+    });
+  });
+
   group('choices', () {
     test('agent is recognized, labelled and only listed when allowed', () {
       expect(normalizeExecutionMode('agent'), 'agent');

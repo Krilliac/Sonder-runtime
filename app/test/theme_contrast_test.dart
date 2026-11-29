@@ -1,4 +1,6 @@
 import 'package:flutter/material.dart';
+import 'package:flutter/foundation.dart'
+    show TargetPlatform, debugDefaultTargetPlatformOverride;
 import 'package:flutter_test/flutter_test.dart';
 import 'package:sonder_runtime/theme.dart';
 import 'package:sonder_runtime/ui/sheet.dart';
@@ -200,9 +202,16 @@ void main() {
   });
 
   test('both themes pad tap targets to 48 px app-wide', () {
-    expect(SonderTheme.dark.materialTapTargetSize,
-        MaterialTapTargetSize.padded);
-    expect(SonderTheme.light.materialTapTargetSize,
-        MaterialTapTargetSize.padded);
+    // Flutter's own default is `shrinkWrap` on desktop and `padded` on
+    // Android (the test host's platform), so build under a desktop platform:
+    // the check then fails if the theme stops setting it.
+    debugDefaultTargetPlatformOverride = TargetPlatform.windows;
+    addTearDown(() => debugDefaultTargetPlatformOverride = null);
+    expect(ThemeData().materialTapTargetSize, MaterialTapTargetSize.shrinkWrap,
+        reason: 'the desktop default the theme must override');
+    expect(
+        SonderTheme.dark.materialTapTargetSize, MaterialTapTargetSize.padded);
+    expect(
+        SonderTheme.light.materialTapTargetSize, MaterialTapTargetSize.padded);
   });
 }

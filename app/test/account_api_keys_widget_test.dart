@@ -40,8 +40,7 @@ void main() {
     await http.runWithClient(() async {
       await tester.pumpWidget(MaterialApp(
           home: SettingsScreen(
-              settings:
-                  Settings(serverUrl: 'https://host.test', apiKey: 'dep'),
+              settings: Settings(serverUrl: 'https://host.test', apiKey: 'dep'),
               onChanged: (_) {})));
       await tester.pumpAndSettle();
       await tester
@@ -70,8 +69,8 @@ void main() {
       // The button spins while the dialog is open, so pump, not settle.
       await tester.pump(const Duration(milliseconds: 500));
       // Cancel: nothing is sent and the key stays listed.
-      expect(find.byKey(const Key('settings-revoke-key-confirm')),
-          findsOneWidget);
+      expect(
+          find.byKey(const Key('settings-revoke-key-confirm')), findsOneWidget);
       await tester.tap(find.byKey(const Key('settings-revoke-key-cancel')));
       await tester.pumpAndSettle();
       expect(revokeBodies, isEmpty);
@@ -124,8 +123,7 @@ void main() {
     await http.runWithClient(() async {
       await tester.pumpWidget(MaterialApp(
           home: SettingsScreen(
-              settings:
-                  Settings(serverUrl: 'https://host.test', apiKey: 'dep'),
+              settings: Settings(serverUrl: 'https://host.test', apiKey: 'dep'),
               onChanged: (_) {})));
       await tester.pumpAndSettle();
       await tester
@@ -143,6 +141,16 @@ void main() {
       expect(find.textContaining('Swarm Status'), findsWidgets);
       expect(find.textContaining('Swarm status'), findsNothing);
       expect(find.textContaining('"agents"'), findsOneWidget);
+      // The outcome sits under the Swarm Status section, not another one.
+      final swarm = find.byKey(const Key('settings-swarm-status-section'));
+      expect(swarm, findsOneWidget);
+      expect(
+          find.descendant(of: swarm, matching: find.textContaining('"agents"')),
+          findsOneWidget);
+      expect(
+          find.descendant(
+              of: swarm, matching: find.textContaining('Swarm Status')),
+          findsWidgets);
     },
         () => MockClient((r) async {
               if (r.url.path.endsWith('/login')) {

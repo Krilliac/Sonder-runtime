@@ -38,6 +38,22 @@ class LocalStartupUnavailableNotice extends StatelessWidget {
   static final Uri docsUrl =
       Uri.parse('https://github.com/Krilliac/Sonder-runtime#readme');
 
+  /// Open [docsUrl]; when the system cannot, say so and show the address.
+  static Future<void> _openDocs(BuildContext context) async {
+    final messenger = ScaffoldMessenger.maybeOf(context);
+    var opened = false;
+    try {
+      opened = await externalLinkOpener(docsUrl);
+    } catch (_) {
+      opened = false;
+    }
+    if (opened) return;
+    messenger?.showSnackBar(SnackBar(
+      key: const Key('runtime-web-only-docs-failed'),
+      content: Text('Could not open the setup docs. Address: $docsUrl'),
+    ));
+  }
+
   @override
   Widget build(BuildContext context) {
     final shell = ShellScope.maybeOf(context);
@@ -66,7 +82,7 @@ class LocalStartupUnavailableNotice extends StatelessWidget {
           ),
         TextButton(
           key: const Key('runtime-web-only-docs'),
-          onPressed: () => unawaited(externalLinkOpener(docsUrl)),
+          onPressed: () => unawaited(_openDocs(context)),
           child: const Text('Setup docs'),
         ),
       ],

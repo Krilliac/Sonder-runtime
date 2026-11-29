@@ -7,6 +7,7 @@ import '../app_control.dart';
 import '../chat/backend.dart';
 import '../chat/controller.dart';
 import '../settings.dart';
+import '../settings/execution_mode_choice.dart' show agentExecutionMode;
 
 /// Builds the server seam for a settings snapshot. Tests pass a double.
 typedef ChatBackendFactory = ChatBackend Function(Settings settings);
@@ -157,6 +158,11 @@ class ChatSession {
     if (changed) {
       api = _apiFor(next);
       _identityGeneration++;
+      // A new sign-in never inherits agent mode: it has to be confirmed again.
+      if (next.executionMode == agentExecutionMode) {
+        next.executionMode = null;
+        unawaited(next.save());
+      }
     }
     // Timeouts are not identity: the same instance takes them for its next
     // turn, and a turn in flight keeps the ones it started with.

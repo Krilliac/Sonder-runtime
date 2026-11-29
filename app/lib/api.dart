@@ -861,8 +861,8 @@ class SonderApi implements SonderApiPort {
   /// only from the session token (`X-Sonder-Account-Token`), never from the
   /// request body. An assigned API key cannot use this route: the server
   /// refuses it, and the bearer here must be the deployment key.
-  Future<Map<String, dynamic>> listApiKeys() =>
-      _appControlPost('/v1/app-control/api-keys/list', 'Could not list API keys.');
+  Future<Map<String, dynamic>> listApiKeys() => _appControlPost(
+      '/v1/app-control/api-keys/list', 'Could not list API keys.');
 
   /// Generates a new API key for the signed-in session's account. The reply
   /// carries the key once (`key`) with its `key_id`; the server keeps only a
@@ -1036,8 +1036,9 @@ class SonderApi implements SonderApiPort {
   final String apiKey; // empty when the server has auth disabled
   final String localFallbackUrl;
 
-  /// Upper bound on a non-streamed turn (and on time-to-headers for a
-  /// streamed one). On expiry the request's client is closed. Mutable so a
+  /// Upper bound on a non-streamed turn and on time-to-headers for a streamed
+  /// one. A streamed turn's overall length is `ChatStreamRequest.maxDuration`
+  /// (30 minutes), not this. On expiry the request's client is closed. Mutable so a
   /// saved Settings change applies to the next turn without replacing the
   /// instance (which would orphan Stop for a turn in flight).
   Duration chatTimeout;
@@ -1363,7 +1364,8 @@ class SonderApi implements SonderApiPort {
   }) async {
     final cid = callId.trim().toLowerCase();
     if (!RegExp(r'^[0-9a-f]{8,64}$').hasMatch(cid)) {
-      throw ArgumentError.value(callId, 'callId', 'invalid client tool call id');
+      throw ArgumentError.value(
+          callId, 'callId', 'invalid client tool call id');
     }
     final cleanSession = session.trim();
     final boundedOutput =
@@ -1873,6 +1875,9 @@ class SonderApi implements SonderApiPort {
     bool clientExec = true,
     Duration? timeout,
   }) async {
+    // Read once: a Settings save while this turn runs must not change the
+    // limit its localhost fallback uses.
+    final turnTimeout = timeout ?? chatTimeout;
     final body = await _chatBody(
       messages,
       model: model,
@@ -1901,7 +1906,7 @@ class SonderApi implements SonderApiPort {
         _uri('/v1/chat/completions'),
         headers: chatHeaders,
         body: body,
-        timeout: timeout ?? chatTimeout,
+        timeout: turnTimeout,
         cancel: cancel,
       );
     } on SonderException {
@@ -1918,7 +1923,7 @@ class SonderApi implements SonderApiPort {
             'X-Sonder-Client-Exec': clientExec ? '1' : '0',
           },
           body: body,
-          timeout: timeout ?? chatTimeout,
+          timeout: turnTimeout,
           cancel: cancel,
         );
         warning = _fallbackWarning('chat', e);
@@ -1987,6 +1992,10 @@ class SonderApi implements SonderApiPort {
   }) async* {
     final token = cancel ?? CancelToken();
     _activeTurns.add(token);
+    // Read once: a Settings save while this turn runs must not change the
+    // limits its localhost fallback uses.
+    final headerTimeout = chatTimeout;
+    final stallTimeout = streamStallTimeout;
     try {
       final body = await _chatBody(
         messages,
@@ -2013,8 +2022,8 @@ class SonderApi implements SonderApiPort {
           },
           body: body,
           cancel: token,
-          headerTimeout: chatTimeout,
-          stallTimeout: streamStallTimeout,
+          headerTimeout: headerTimeout,
+          stallTimeout: stallTimeout,
         ),
         onConnectError: (error) {
           if (!_canFallback || !isPreRequestConnectFailure(error)) return null;
@@ -2027,8 +2036,8 @@ class SonderApi implements SonderApiPort {
             },
             body: body,
             cancel: token,
-            headerTimeout: chatTimeout,
-            stallTimeout: streamStallTimeout,
+            headerTimeout: headerTimeout,
+            stallTimeout: stallTimeout,
           );
         },
       );

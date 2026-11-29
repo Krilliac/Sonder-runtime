@@ -18,11 +18,12 @@ const quickCommands = <String, String>{
   '/3d': 'Generate a 3D model (.glb) via local Hunyuan3D-2 with studio preview',
   '/temp': "Show or set this session's temperature (0-2, or auto)",
   '/topk': "Show or set this session's top-k (1-200, or auto)",
-  '/effort': "Show or set this session's reasoning effort (off|minimal|low|medium|high|xhigh|auto)",
+  '/effort':
+      "Show or set this session's reasoning effort (off|minimal|low|medium|high|xhigh|auto)",
   '/persona':
       "Show or set this session's persona (auto|off|architect|coder|concise|creative|explainer|mathematician|reviewer|security|teacher)",
   '/exec_mode':
-      'Show or set execution mode override (auto|single|ensemble|fanout)',
+      'Show or set execution mode override (auto|single|ensemble|fanout, or agent for a developer/admin sign-in)',
   '/compact': 'Preview context compaction',
   '/commands': 'List command registry',
   '/activity': 'Show live tool/file activity',

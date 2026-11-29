@@ -36,13 +36,13 @@ void main() {
       expect(api.streamStallTimeout, const Duration(seconds: 45));
     });
 
-    test('values clamp into 30 s to 60 min and 10 s to 10 min', () {
+    test('values clamp into 30 s to 30 min and 20 s to 10 min', () {
       expect(normalizeChatTimeoutSeconds(null), 300);
       expect(normalizeChatTimeoutSeconds(1), 30);
       expect(normalizeChatTimeoutSeconds(90), 90);
-      expect(normalizeChatTimeoutSeconds(99999), 3600);
+      expect(normalizeChatTimeoutSeconds(99999), 1800);
       expect(normalizeStreamStallSeconds(null), 45);
-      expect(normalizeStreamStallSeconds(1), 10);
+      expect(normalizeStreamStallSeconds(1), 20);
       expect(normalizeStreamStallSeconds(120), 120);
       expect(normalizeStreamStallSeconds(99999), 600);
       final s = Settings(
@@ -56,15 +56,15 @@ void main() {
     test('typed text is checked and blank means the default', () {
       expect(chatTimeoutError(''), isNull);
       expect(chatTimeoutError('30'), isNull);
-      expect(chatTimeoutError('3600'), isNull);
+      expect(chatTimeoutError('1800'), isNull);
       expect(chatTimeoutError('29'), isNotNull);
-      expect(chatTimeoutError('3601'), isNotNull);
+      expect(chatTimeoutError('1801'), isNotNull);
       expect(chatTimeoutError('12s'), isNotNull);
       expect(chatTimeoutError('-5'), isNotNull);
       expect(streamStallError(''), isNull);
-      expect(streamStallError('10'), isNull);
+      expect(streamStallError('20'), isNull);
       expect(streamStallError('600'), isNull);
-      expect(streamStallError('9'), isNotNull);
+      expect(streamStallError('19'), isNotNull);
       expect(streamStallError('601'), isNotNull);
       expect(parseSeconds(' 45 '), 45);
       expect(parseSeconds('4.5'), isNull);
@@ -101,7 +101,7 @@ void main() {
       });
       final loaded = await Settings.load();
       expect(loaded.chatTimeoutSeconds, 300);
-      expect(loaded.streamStallSeconds, 10);
+      expect(loaded.streamStallSeconds, 20);
     });
   });
 
@@ -143,13 +143,33 @@ void main() {
           onChanged: (s) => saved = s);
       await tester.enterText(settingsField('chat-timeout'), '5');
       await tester.pumpAndSettle();
-      expect(find.textContaining('from 30 to 3600'), findsWidgets);
+      expect(find.textContaining('from 30 to 1800'), findsWidgets);
       await tester.tap(find.byKey(const Key('settings-save')));
       await tester.pumpAndSettle();
       expect(saved, isNull);
       expect(find.textContaining('Chat timeout:'), findsOneWidget);
       final p = await SharedPreferences.getInstance();
       expect(p.containsKey('sonder_chat_timeout_seconds'), isFalse);
+    });
+
+    testWidgets('1801 is refused on save; 1800 is saved', (tester) async {
+      SharedPreferences.setMockInitialValues({});
+      Settings? saved;
+      await pumpSettings(tester,
+          connection: FakeConnection(),
+          category: SettingsCategory.connection,
+          onChanged: (s) => saved = s);
+      expect(find.text('Wait for a reply to start'), findsWidgets);
+      expect(find.textContaining('up to 30 minutes'), findsOneWidget);
+      await tester.enterText(settingsField('chat-timeout'), '1801');
+      await tester.pumpAndSettle();
+      await tester.tap(find.byKey(const Key('settings-save')));
+      await tester.pumpAndSettle();
+      expect(saved, isNull);
+      await tester.enterText(settingsField('chat-timeout'), '1800');
+      await tester.pumpAndSettle();
+      await saveSettings(tester);
+      expect(saved?.chatTimeoutSeconds, 1800);
     });
 
     testWidgets('Discard restores the saved values; blank is the default',
