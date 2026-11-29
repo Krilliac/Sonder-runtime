@@ -125,6 +125,11 @@ class SQLiteSessionRepository:
                 self._connections.wait(remaining)
             return True
 
+    @property
+    def max_event_payload_bytes(self) -> int:
+        """Largest canonical payload, in UTF-8 bytes, that ``append`` accepts."""
+        return _MAX_EVENT_PAYLOAD_BYTES
+
     @staticmethod
     def _canonical_payload(payload: Mapping[str, object]) -> str:
         if not isinstance(payload, Mapping):

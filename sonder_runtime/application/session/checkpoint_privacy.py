@@ -127,6 +127,15 @@ class SessionCheckpointPrivacyService:
     def retention_candidates(self, session_id: str, *, now_utc: datetime | None = None,
                              limit: int | None = None,
                              start_sequence: int = 1) -> tuple[RetentionCandidate, ...]:
+        """Return every expired event from ``start_sequence`` on, marked or not.
+
+        Filtering out events already covered by a retention marker is the
+        caller's job (``SessionContinuityService.execute_retention`` does it).
+
+        ``limit`` is a page size for the underlying reads (bounded by the adapter's
+        read limit); it is not a cap on the number of results, and the scan always
+        continues until the session history is exhausted.
+        """
         if isinstance(start_sequence, bool) or not isinstance(start_sequence, int) or start_sequence < 1:
             raise InvalidInput("start_sequence must be positive")
         if limit is not None:
@@ -136,18 +145,17 @@ class SessionCheckpointPrivacyService:
         if isinstance(adapter_limit, bool) or not isinstance(adapter_limit, int) or adapter_limit < 1:
             adapter_limit = self._max_scan
         page_limit = min(self._max_scan, adapter_limit)
+        if limit is not None:
+            # `limit` is the page size; it must never cap how far the scan goes.
+            page_limit = min(page_limit, limit)
         now = now_utc or datetime.now(timezone.utc)
         if now.tzinfo is None:
             raise InvalidInput("now_utc must be timezone-aware")
         result: list[RetentionCandidate] = []
-        scanned = 0
         next_sequence = start_sequence
         while True:
-            batch_limit = page_limit if limit is None else min(page_limit, limit - scanned)
-            if batch_limit < 1:
-                break
             batch = self._repository.read_range(
-                session_id, start_sequence=next_sequence, limit=batch_limit,
+                session_id, start_sequence=next_sequence, limit=page_limit,
             )
             if not batch:
                 break
@@ -164,8 +172,7 @@ class SessionCheckpointPrivacyService:
                 if expires <= now:
                     result.append(RetentionCandidate(event.session_id, event.sequence, event.event_id,
                         privacy_class, expires.isoformat().replace("+00:00", "Z")))
-            scanned += len(batch)
-            if len(batch) < batch_limit or (limit is not None and scanned >= limit):
+            if len(batch) < page_limit:
                 break
             next_sequence = batch[-1].sequence + 1
         return tuple(result)
