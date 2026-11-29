@@ -47,6 +47,7 @@ import math
 import numbers
 import os
 import re
+import secrets
 import socket
 import ssl  # noqa: F401  (tests patch ssl through this module)
 import sys
@@ -67,7 +68,7 @@ from urllib.parse import quote, urlsplit, urlunsplit
 from ...application.chat import stream_sink
 from ...application.chat.provider_bridge import UnsupportedProviderFeature
 from ...application.context import OperationContext, current_operation_context, local_owner_context
-from ...application.observability.trace_context import format_traceparent
+from ...application.observability.trace_context import child_context, format_traceparent
 from ...application.ports.model_gateway import (
     Embedding,
     ModelRequest,
@@ -1563,7 +1564,10 @@ def _traceparent_header(context: OperationContext) -> str | None:
     if parent is None:
         return None
     try:
-        return format_traceparent(parent)
+        # Validate the caller's context first (child_context ignores its parent
+        # id), then send a fresh span under the same trace id per request.
+        format_traceparent(parent)
+        return format_traceparent(child_context(parent, secrets.token_hex(8)))
     except (TypeError, ValueError, AttributeError):
         return None
 

@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import dataclasses
+import json
 import re
 
 import pytest
@@ -12,6 +13,10 @@ from sonder_runtime.application.context import local_owner_context
 from sonder_runtime.application.observability.trace_context import TraceParent
 from sonder_runtime.application.ports.model_gateway import ModelRequest
 
+from sonder_runtime.application.context import current_operation_context
+from tests.test_observatory_http_routes import (
+    _application, _open_chat, _request, _serve, local_open,  # noqa: F401
+)
 from tests.test_sonder_inference_gateway import FakeInference, _gateway
 
 TRACE = "4bf92f3577b34da6a3ce929d0e0e4736"
@@ -32,7 +37,10 @@ def test_si_request_carries_well_formed_traceparent_with_context():
     _gateway(fake).generate(ModelRequest(prompt="x", tier="fast"), ctx)
     value = fake.posts[0][2]["traceparent"]
     assert WELL_FORMED.fullmatch(value)
-    assert value == "00-%s-%s-01" % (TRACE, SPAN)
+    assert value.startswith("00-%s-" % TRACE) and value.endswith("-01")
+    assert value.split("-")[2] != SPAN  # a child span, not the caller's id
+    again = correlation_headers(ctx)["traceparent"]
+    assert again.split("-")[1] == TRACE and again != value  # fresh span per request
 
 
 def test_no_context_means_no_header():
@@ -66,3 +74,47 @@ def test_third_party_provider_never_gets_traceparent():
     assert "traceparent" not in {
         name.lower() for name in gateway._attribution_headers(ctx)
     }
+
+
+def _chat_to_si(monkeypatch, inbound):
+    """POST a chat turn with ``inbound`` traceparent; return the SI POST headers."""
+    fake = FakeInference()
+
+    def fake_answer(prompt, history, **kwargs):
+        _gateway(fake).generate(
+            ModelRequest(prompt="x", tier="fast"), current_operation_context(),
+        )
+        return "ok"
+
+    _open_chat(monkeypatch, fake_answer)
+    body = json.dumps({"model": "sonder", "messages": [{"role": "user", "content": "hi"}]})
+    headers = {"Content-Type": "application/json"}
+    if inbound is not None:
+        headers["traceparent"] = inbound
+    with _serve(monkeypatch, _application()) as port:
+        status, _, payload = _request(port, "POST", "/v1/chat/completions",
+                                      body=body, headers=headers)
+    assert status == 200, payload
+    return fake.posts[0][2]
+
+
+@pytest.mark.usefixtures("local_open")
+def test_inbound_valid_traceparent_reaches_si_as_child_span(monkeypatch):
+    sent = _chat_to_si(monkeypatch, "00-%s-%s-01" % (TRACE, SPAN))
+    version, trace, span, flags = sent["traceparent"].split("-")
+    assert (version, trace, flags) == ("00", TRACE, "01")
+    assert re.fullmatch(r"[0-9a-f]{16}", span) and span != SPAN
+
+
+@pytest.mark.parametrize("inbound", [
+    "garbage", "00-%s-%s-01" % (TRACE.upper(), SPAN), "00-%s-%s-01" % ("0" * 32, SPAN),
+    "ff-%s-%s-01" % (TRACE, SPAN),
+])
+@pytest.mark.usefixtures("local_open")
+def test_inbound_malformed_traceparent_sends_nothing_to_si(monkeypatch, inbound):
+    assert "traceparent" not in _chat_to_si(monkeypatch, inbound)
+
+
+@pytest.mark.usefixtures("local_open")
+def test_no_inbound_traceparent_is_never_minted(monkeypatch):
+    assert "traceparent" not in _chat_to_si(monkeypatch, None)

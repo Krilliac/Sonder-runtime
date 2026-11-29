@@ -13,7 +13,7 @@ from contextlib import contextmanager
 from contextvars import ContextVar
 from dataclasses import dataclass
 from pathlib import Path
-from typing import TYPE_CHECKING, Iterator, Literal, Protocol
+from typing import TYPE_CHECKING, Iterator, Mapping, Literal, Protocol
 
 if TYPE_CHECKING:
     from .observability.trace_context import TraceParent
@@ -123,6 +123,17 @@ def local_owner_context(
         session_id=session_id,
         trace_parent=trace_parent,
     )
+
+
+def inbound_trace_kwargs(headers: Mapping[str, str]) -> dict[str, TraceParent]:
+    """``{"trace_parent": ctx}`` for a valid inbound ``traceparent``, else ``{}``.
+
+    Never mints a context: absent or malformed input yields no keyword at all.
+    """
+    from .observability.trace_context import parse_traceparent
+
+    parsed = parse_traceparent(headers.get("traceparent"))
+    return {} if parsed is None else {"trace_parent": parsed}
 
 
 # The ambient context is the one a surface (HTTP chat, A2A) already built for
