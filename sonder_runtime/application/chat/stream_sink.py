@@ -27,6 +27,7 @@ writer; the provider adapter reads :func:`call_stream`.
 """
 from __future__ import annotations
 
+import threading
 import time
 from contextlib import contextmanager
 from contextvars import ContextVar
@@ -66,6 +67,7 @@ class LiveTurnStream:
         self._hold_marker = hold_marker or None
         self._clock = clock
         self._claimed = False
+        self._claim_lock = threading.Lock()
         self._held = False
         self._gone = False
         self.started_at = clock()
@@ -105,10 +107,12 @@ class LiveTurnStream:
 
     def claim(self) -> bool:
         """Claim the stream for one generation; ``False`` if already claimed."""
-        if self._claimed:
-            return False
-        self._claimed = True
-        return True
+        # Atomic: delegated children run in threads that inherit the stream.
+        with self._claim_lock:
+            if self._claimed:
+                return False
+            self._claimed = True
+            return True
 
     def _safe_end(self, text: str) -> int:
         """End of the forwardable prefix of ``text`` under the hold rule."""

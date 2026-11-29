@@ -319,7 +319,9 @@ listener's `Host` check, these routes on a loopback bind also refuse a `Host`
 that is not `127.0.0.1`, `localhost` or `[::1]` (403 `forbidden_host`) unless
 a TLS-terminating proxy is declared. The event ring and the subscriber count
 are bounded (429 beyond the cap), and `SONDER_OBSERVATORY_EXPORT=0` removes
-the telemetry routes. See [the telemetry reference](docs/architecture/observatory-telemetry.md).
+the telemetry routes. `GET /v1/observability/operations-events` is admin-only
+too and returns redacted summaries of the durable operations event log; in
+local-open mode every loopback caller is an administrator there. See [the telemetry reference](docs/architecture/observatory-telemetry.md).
 
 ## Supported versions
 
