@@ -98,6 +98,17 @@ start because Inference is down.
   inference requires ...` for a non-loopback base URL; the list names what is
   missing. See the failure table under Remote Inference.
 - `incompatible sonder-inference API version` after upgrading one side only.
+- `DependencyUnavailable: ... preempted ...` (kind `preempted`): higher-priority work took the
+  request's slot. Inference answers HTTP 503 `preempted` with `Retry-After: 1` before any
+  output, or an error event on a stream that has started. The runtime re-sends the same request
+  up to 3 times, waiting `Retry-After` clamped to 0.25-5 s (1 s when absent), only while no
+  delta has been forwarded to the caller and the call deadline allows the wait; each re-send
+  raises an integer `X-Sonder-Priority` by 1 (maximum 16; class names such as `interactive`
+  are sent unchanged). It is not an outage: the health cache is not marked unavailable, no
+  circuit opens and there is no fallback to Ollama. Seeing the error means three retries lost
+  again (`retries=3`) or the stream had already produced output (`mid_stream=True`, never
+  replayed). Frequent occurrences mean the server is oversubscribed: check its KV pressure and
+  the load of interactive callers. `backend_unavailable` and `not_ready` are unchanged.
 
 ## Diagnosis
 
