@@ -48,14 +48,14 @@ def _confirmed_delete(path: Path, **kwargs):
 
 
 def _swap_after_intent(monkeypatch, swap):
-    """Run ``swap`` after the delete intent is built, before it executes."""
+    """Run ``swap`` after the target is resolved and checked, before it executes."""
 
-    def build_then_swap(*args, **kwargs):
-        intent = build_open_intent(*args, **kwargs)
+    def check_then_swap(*args, **kwargs):
+        checked = check_destructive_targets(*args, **kwargs)
         swap()
-        return intent
+        return checked
 
-    monkeypatch.setattr(file_ops, "build_open_intent", build_then_swap)
+    monkeypatch.setattr(file_ops, "check_destructive_targets", check_then_swap)
 
 
 def test_intermediate_symlink_swap_after_preflight_is_refused(

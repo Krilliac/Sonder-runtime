@@ -392,7 +392,12 @@ def prepare_lesson_candidate(
     return _prepare_candidate_text(text, embed_fn, id_fn)
 
 
-def _admit_lesson(text, interaction_id):
+def lesson_policy(application):
+    """The composed application's memory policy, or None for the default matrix."""
+    return getattr(getattr(application, "memory", None), "policy", None)
+
+
+def _admit_lesson(text, interaction_id, policy=None):
     """Ask the memory policy to admit a lesson distilled from one interaction.
 
     A lesson is episodic memory: its provenance is the source interaction and
@@ -404,10 +409,11 @@ def _admit_lesson(text, interaction_id):
         content=text,
         provenance=(str(interaction_id or ""),),
         evidence_count=1,
+        policy=policy,
     )
 
 
-def store_prepared_lesson(conn, interaction_id, candidate):
+def store_prepared_lesson(conn, interaction_id, candidate, *, policy=None):
     """Deduplicate and store a prepared candidate inside an active transaction.
 
     The returned mapping is the callback contract accepted by
@@ -475,7 +481,7 @@ def store_prepared_lesson(conn, interaction_id, candidate):
         }
 
     try:
-        _admit_lesson(text, interaction_id)
+        _admit_lesson(text, interaction_id, policy)
     except MemoryWriteRefused:
         return {
             "terminal_state": memory_store.DISTILLATION_NO_LESSON,

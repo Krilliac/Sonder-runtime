@@ -9,6 +9,8 @@ import server
 from runtime import reflection
 from sonder_runtime.adapters import embeddings, memory_store as ms
 from sonder_runtime.application.memory.memory_policy import (
+    MemoryClass,
+    MemoryPolicy,
     RetrievalDisposition,
     WriteDecision,
 )
@@ -96,5 +98,42 @@ def test_fact_write_refused_by_the_application_policy_surfaces_and_stores_nothin
     conn = ms.connect(str(legacy_surface))
     try:
         assert ms.facts_for_project(conn, "default") == []
+    finally:
+        conn.close()
+
+
+class _RefusingPolicy(MemoryPolicy):
+    def write(self, memory_class, **kwargs):
+        return WriteDecision(
+            RetrievalDisposition.EXCLUDE, MemoryClass(memory_class), ("test refusal",),
+        )
+
+
+def test_store_prepared_lesson_honours_an_injected_policy():
+    conn = ms.connect(":memory:")
+    conn.execute("BEGIN IMMEDIATE")
+    result = reflection.store_prepared_lesson(
+        conn, "source-id", _candidate(), policy=_RefusingPolicy(),
+    )
+    conn.commit()
+    assert result["result"] == "memory_policy_refused"
+    assert conn.execute("SELECT COUNT(*) FROM lessons").fetchone()[0] == 0
+
+
+def test_lesson_refused_by_the_application_policy_stores_nothing(
+    legacy_surface, monkeypatch,
+):
+    monkeypatch.setattr(server._application().memory, "policy", _RefusingPolicy())
+    monkeypatch.setattr(
+        server.reflection, "prepare_pitfall_candidate", lambda *a, **k: _candidate(),
+    )
+    lesson_id, note = server._record_failure_pitfall(
+        "source-id", "task", "response", "boom",
+    )
+    assert lesson_id == ""
+    assert note == "pitfall lesson refused by the memory policy"
+    conn = ms.connect(str(legacy_surface))
+    try:
+        assert conn.execute("SELECT COUNT(*) FROM lessons").fetchone()[0] == 0
     finally:
         conn.close()

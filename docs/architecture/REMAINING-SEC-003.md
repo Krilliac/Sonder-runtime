@@ -54,9 +54,10 @@ Consumer: `file_ops.delete_path` (the `file_delete` tool). After its unchanged
 pathname preflight (roots, reparse components, protected and control-plane
 paths, the recursive-tree scan, and the `DELETE <path>` confirmation), the
 non-developer branch on POSIX first runs `check_destructive_targets([path], roots)`
-(root deletion, outside-root and over-deep targets, depth bound equal to the
-executor's 256), then builds `build_open_intent(path, roots,
-"delete")` and runs the executor, re-checking protected and control-plane
+(root deletion, outside-root and over-deep targets: at most 256 components below
+the root, a bound on the target's distance from the root and separate from the
+executor's own `MAX_TREE_DEPTH`, which limits depth below the target), then
+passes the checked target straight to the executor, re-checking protected and control-plane
 names for every descendant through an entry guard. Refusals surface as
 `PermissionError` with the `OSError`/`RaceResistanceError` as the cause; an
 unsupported POSIX host raises `PlatformCapabilityError` instead of falling
