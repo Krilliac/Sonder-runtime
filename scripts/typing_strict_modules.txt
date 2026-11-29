@@ -131,6 +131,7 @@ sonder_runtime/adapters/inspection/plan_fallback.py
 sonder_runtime/adapters/inspection/prompt_shield.py
 sonder_runtime/adapters/inspection/reasoning_board.py
 sonder_runtime/adapters/inspection/regex_lab.py
+sonder_runtime/adapters/inspection/regex_worker.py
 sonder_runtime/adapters/inspection/runtime_resilience.py
 sonder_runtime/adapters/inspection/schema_validate.py
 sonder_runtime/adapters/inspection/symbol_verify.py
