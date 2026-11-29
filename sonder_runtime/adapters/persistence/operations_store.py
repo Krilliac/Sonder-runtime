@@ -173,6 +173,73 @@ class OperationsStore:
             for row in rows
         ]
 
+    def list_events(
+        self, limit: int = 50, cursor: str | None = None
+    ) -> tuple[list[OperationEvent], str | None]:
+        """Newest-first keyset page of events, re-redacted on the way out.
+
+        ``cursor`` is the opaque token returned by the previous page; a
+        malformed token raises ``ValueError``.  Rows written under an older
+        redaction version are passed through the current redactor again so
+        the read surface never depends on what the writer once knew.
+        """
+        bounded = max(1, min(limit, 1000))
+        sql = (
+            "SELECT event_id, occurred_at_utc, component, event_code,"
+            " severity, correlation_id, principal_id, operation_id,"
+            " summary, detail_json FROM operation_event"
+        )
+        params: list[object] = []
+        if cursor is not None:
+            occurred, sep, event_id = cursor.partition("|")
+            if not sep or not occurred or not event_id:
+                raise ValueError("malformed events cursor")
+            sql += (
+                " WHERE occurred_at_utc < ?"
+                " OR (occurred_at_utc = ? AND event_id > ?)"
+            )
+            params.extend((occurred, occurred, event_id))
+        sql += " ORDER BY occurred_at_utc DESC, event_id LIMIT ?"
+        params.append(bounded + 1)
+        conn = self._connect()
+        try:
+            rows = conn.execute(sql, params).fetchall()
+        finally:
+            conn.close()
+        has_more = len(rows) > bounded
+        rows = rows[:bounded]
+        events = [
+            OperationEvent(
+                event_id=row[0],
+                occurred_at_utc=row[1],
+                component=row[2],
+                event_code=row[3],
+                severity=row[4],
+                correlation_id=row[5],
+                principal_id=row[6],
+                operation_id=row[7],
+                summary=self._redactor.redact(row[8]),
+                detail=self._redact_detail(row[9]),
+            )
+            for row in rows
+        ]
+        next_cursor = (
+            f"{events[-1].occurred_at_utc}|{events[-1].event_id}"
+            if has_more and events
+            else None
+        )
+        return events, next_cursor
+
+    def _redact_detail(self, detail_json: str) -> dict:
+        redacted = self._redactor.redact(detail_json)
+        if redacted == REDACTION_FAILED:
+            return {"detail": REDACTION_FAILED}
+        try:
+            value = json.loads(redacted)
+        except ValueError:
+            return {"detail": REDACTION_FAILED}
+        return value if isinstance(value, dict) else {"detail": REDACTION_FAILED}
+
     def prune_events(self, retention_days: int) -> int:
         cutoff = time.strftime(
             "%Y-%m-%dT%H:%M:%SZ",

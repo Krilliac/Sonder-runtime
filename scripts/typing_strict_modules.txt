@@ -181,6 +181,7 @@ sonder_runtime/adapters/ollama/__init__.py
 sonder_runtime/adapters/ollama/gateway.py
 sonder_runtime/adapters/ollama_cloud_catalog.py
 sonder_runtime/adapters/openai_compat/__init__.py
+sonder_runtime/adapters/operations_events_reader.py
 sonder_runtime/adapters/operator_attendance.py
 sonder_runtime/adapters/optional_slash_menu.py
 sonder_runtime/adapters/persistence/__init__.py
@@ -850,6 +851,7 @@ sonder_runtime/interfaces/http/facades/health_status.py
 sonder_runtime/interfaces/http/facades/local_open_authority.py
 sonder_runtime/interfaces/http/facades/model_request.py
 sonder_runtime/interfaces/http/facades/observability_stream.py
+sonder_runtime/interfaces/http/facades/operations_events.py
 sonder_runtime/interfaces/http/facades/permission_mode_post.py
 sonder_runtime/interfaces/http/facades/read_routes.py
 sonder_runtime/interfaces/http/facades/request_security.py
