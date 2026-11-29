@@ -44,10 +44,8 @@ def test_service_dispatcher_accepts_every_advertised_action(env, action):
         dispatch_agent_lane_tool(
             service, action, {}, context, "parent", bound_parent_session_id="parent"
         )
-    except ValueError as exc:
+    except (ValueError, PermissionError, KeyError, TypeError) as exc:
         assert "unknown agent lane action" not in str(exc)
-    except Exception:
-        pass
     assert action in ENTRYPOINT_ACTIONS
 
 
