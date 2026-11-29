@@ -66,6 +66,9 @@ class OperationContext:
     # is optional for one-shot calls, but long-running coding runs bind it so
     # subprocess jobs can be replayed with the same conversation.
     session_id: str | None = None
+    # The task, job or lane this call serves, when the caller knows one.
+    # Sent to Sonder Inference as X-Sonder-Task-Id only if it is a valid id.
+    task_id: str | None = None
 
     @property
     def remaining_seconds(self) -> float | None:

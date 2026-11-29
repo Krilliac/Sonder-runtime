@@ -194,6 +194,7 @@ ENV_FALLBACK = "SONDER_INFERENCE_FALLBACK"
 ENV_PRIVATE_WORKERS = "SONDER_INFERENCE_PRIVATE_WORKERS"
 ENV_MAX_INFLIGHT = "SONDER_INFERENCE_MAX_INFLIGHT"
 ENV_NATIVE_TOOLS = "SONDER_INFERENCE_NATIVE_TOOLS"
+ENV_ALLOW_TEXT_CAPTURE = "SONDER_INFERENCE_ALLOW_TEXT_CAPTURE"
 ENV_NODE_HEALTH_BASELINES = "SONDER_NODE_HEALTH_BASELINES"
 _NODE_BASELINE_KEYS = frozenset({
     "spec_bandwidth_gbps",
@@ -236,6 +237,7 @@ NATIVE_TOOLS_REFUSAL = (
 )
 _TOOL_NAME_RE = re.compile(r"[A-Za-z0-9_.-]{1,128}\Z")
 _TOOL_FLAG_ON = frozenset({"1", "on", "true", "yes"})
+_MAX_DEADLINE_MS = 2**31 - 1  # Inference rejects larger X-Sonder-Deadline-Ms values
 _TOOL_FLAG_OFF = frozenset({"0", "off", "false", "no"})
 _TOKEN_ENV_NAME = re.compile(r"[A-Z_][A-Z0-9_]{0,127}\Z")
 _WORKER_KEYS = frozenset({"url", "ca_bundle", "token_env", "max_inflight"})
@@ -1523,9 +1525,39 @@ def _conversation_key(context: OperationContext) -> str | None:
     return None
 
 
-def correlation_headers(context: OperationContext) -> dict[str, str]:
-    """Correlation headers for one call (contract section 3.4)."""
+def _text_capture_opted_in(env: Mapping[str, str] | None) -> bool:
+    """True only for an explicit opt-in; any other value keeps capture off."""
+    source = os.environ if env is None else env
+    raw = str(source.get(ENV_ALLOW_TEXT_CAPTURE, "") or "").strip().lower()
+    return raw in _TOOL_FLAG_ON
+
+
+def _deadline_header_ms(context: OperationContext) -> int | None:
+    """Relative milliseconds left on the operation, in Inference's 1..2**31-1 range."""
+    remaining = context.remaining_seconds
+    if remaining is None or not math.isfinite(remaining) or remaining <= 0.0:
+        return None
+    return min(max(1, math.ceil(remaining * 1000.0)), _MAX_DEADLINE_MS)
+
+
+def correlation_headers(
+    context: OperationContext, env: Mapping[str, str] | None = None,
+) -> dict[str, str]:
+    """Correlation headers for one call (contract section 3.4).
+
+    ``X-Sonder-No-Capture: 1`` is sent on every call unless the operator set
+    ``SONDER_INFERENCE_ALLOW_TEXT_CAPTURE`` to an on value: Inference's
+    telemetry text capture is an opt-in the runtime never granted by default.
+    """
     headers: dict[str, str] = {}
+    if not _text_capture_opted_in(env):
+        headers["X-Sonder-No-Capture"] = "1"
+    task = context.task_id
+    if isinstance(task, str) and CORRELATION_VALUE.fullmatch(task):
+        headers["X-Sonder-Task-Id"] = task
+    deadline_ms = _deadline_header_ms(context)
+    if deadline_ms is not None:
+        headers["X-Sonder-Deadline-Ms"] = str(deadline_ms)
     correlation = context.correlation_id
     if isinstance(correlation, str) and CORRELATION_VALUE.fullmatch(correlation):
         headers["X-Sonder-Parent-Request-Id"] = correlation
@@ -1681,7 +1713,7 @@ class SonderInferenceGateway(OpenAICompatibleGateway):
             transport=transport or direct_post_transport,
             request_admission=request_admission,
             provider_label=PROVIDER_LABEL,
-            extra_headers=correlation_headers,
+            extra_headers=lambda context: correlation_headers(context, self._env),
             http_error_classifier=self._classify_http_error,
             connect_error_classifier=self._classify_connect_error,
             get_transport=get_transport or direct_get_transport,
@@ -4222,6 +4254,7 @@ __all__ = [
     "DEFAULT_BASE_URL",
     "DEFAULT_RERANK_BATCH_SIZE",
     "EMBEDDING_MARKERS",
+    "ENV_ALLOW_TEXT_CAPTURE",
     "ENV_EMBED_MODEL",
     "ENV_NATIVE_TOOLS",
     "ENV_NODE_HEALTH_BASELINES",
