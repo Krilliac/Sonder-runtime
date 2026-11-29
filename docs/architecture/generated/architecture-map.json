@@ -38,7 +38,7 @@
   ],
   "layers": [
     {
-      "file_count": 538,
+      "file_count": 540,
       "name": "adapters",
       "python_files": [
         "sonder_runtime/adapters/__init__.py",
@@ -180,6 +180,7 @@
         "sonder_runtime/adapters/filesystem/file_ops.py",
         "sonder_runtime/adapters/filesystem/intent_executor.py",
         "sonder_runtime/adapters/filesystem/json_patch.py",
+        "sonder_runtime/adapters/filesystem/links.py",
         "sonder_runtime/adapters/filesystem/operator_only_paths.py",
         "sonder_runtime/adapters/filesystem/path_aliases.py",
         "sonder_runtime/adapters/filesystem/read_only_root_gate.py",
@@ -298,6 +299,7 @@
         "sonder_runtime/adapters/inspection/prompt_shield.py",
         "sonder_runtime/adapters/inspection/reasoning_board.py",
         "sonder_runtime/adapters/inspection/regex_lab.py",
+        "sonder_runtime/adapters/inspection/regex_worker.py",
         "sonder_runtime/adapters/inspection/runtime_resilience.py",
         "sonder_runtime/adapters/inspection/schema_validate.py",
         "sonder_runtime/adapters/inspection/symbol_verify.py",

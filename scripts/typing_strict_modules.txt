@@ -58,6 +58,7 @@ sonder_runtime/adapters/fanout_execution.py
 sonder_runtime/adapters/fanout_synthesis.py
 sonder_runtime/adapters/filesystem/__init__.py
 sonder_runtime/adapters/filesystem/atomic_json.py
+sonder_runtime/adapters/filesystem/links.py
 sonder_runtime/adapters/filesystem/operator_only_paths.py
 sonder_runtime/adapters/filesystem/path_aliases.py
 sonder_runtime/adapters/filesystem/read_only_root_gate.py
@@ -131,6 +132,7 @@ sonder_runtime/adapters/inspection/plan_fallback.py
 sonder_runtime/adapters/inspection/prompt_shield.py
 sonder_runtime/adapters/inspection/reasoning_board.py
 sonder_runtime/adapters/inspection/regex_lab.py
+sonder_runtime/adapters/inspection/regex_worker.py
 sonder_runtime/adapters/inspection/runtime_resilience.py
 sonder_runtime/adapters/inspection/schema_validate.py
 sonder_runtime/adapters/inspection/symbol_verify.py

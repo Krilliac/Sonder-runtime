@@ -95,6 +95,11 @@ def _multi_account_http_server(monkeypatch: pytest.MonkeyPatch):
     )
     monkeypatch.setattr(ts._legacy_runtime(), "chat_web_response", lambda *a, **k: None)
     monkeypatch.setattr(ts._legacy_runtime(), "answer_with_history", lambda *a, **k: "answer")
+    # The autouse fixture retires the legacy application graph before every
+    # test, so the first POST would compose it (and probe the local Ollama
+    # endpoint) inside the handler: 1-3 s idle, many times that under load.
+    # Compose it before the client starts its clock.
+    ts._legacy_runtime()._application()
     httpd = ts.ThreadingHTTPServer(("127.0.0.1", 0), ts.Handler)
     thread = threading.Thread(target=httpd.serve_forever, daemon=True)
     thread.start()
@@ -108,7 +113,7 @@ def _multi_account_http_server(monkeypatch: pytest.MonkeyPatch):
 
 def _post_chat_as(port: int, token: str, **fields: object) -> tuple[int, dict]:
     body = json.dumps({"messages": [{"role": "user", "content": "hello"}], **fields})
-    conn = http.client.HTTPConnection("127.0.0.1", port, timeout=10)
+    conn = http.client.HTTPConnection("127.0.0.1", port, timeout=60)
     try:
         conn.request(
             "POST",
