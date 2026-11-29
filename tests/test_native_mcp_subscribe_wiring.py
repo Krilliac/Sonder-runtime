@@ -190,7 +190,7 @@ def test_real_lane_events_are_scoped_to_the_parent_and_content_free(env):
     assert ("agent.lane.completed", seen["mine"]) in kinds
     assert not [k for k in kinds if k[1] == seen["other"]]
     for note in notes:
-        assert set(note["params"]["payload"]) <= {"lane_id", "sequence"}
+        assert set(note["params"]["payload"]) <= {"lane_id"}
     for secret in (TASK_TEXT, RESULT_TEXT, mine["parent_token"], other["parent_token"],
                    mine["parent_session_id"], other["parent_session_id"]):
         assert secret not in text
@@ -223,7 +223,7 @@ def test_projection_strips_free_text_fields():
         "lane_id": "lane-1", "sequence": 7, "parent_session_id": "p",
         "task": TASK_TEXT, "result": RESULT_TEXT, "error": "boom", "summary": "s",
     })
-    assert payload == {"lane_id": "lane-1", "sequence": 7}
+    assert payload == {"lane_id": "lane-1"}
 
 
 def test_stalled_client_cannot_block_the_emitting_thread():

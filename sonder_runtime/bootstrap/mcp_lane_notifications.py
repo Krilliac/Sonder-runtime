@@ -27,7 +27,9 @@ LANE_EVENT_KINDS: Mapping[str, str] = {
 }
 EXPORTED_KINDS = frozenset(LANE_EVENT_KINDS.values())
 # Fields a subscriber may receive. Everything else is dropped at projection.
-EXPORTED_FIELDS = ("lane_id", "sequence")
+# Not the store sequence: it is a fleet-wide rowid and would reveal other
+# parents' lane activity to a subscriber.
+EXPORTED_FIELDS = ("lane_id",)
 
 
 def publish_lane_fact(router: SubscriptionNotificationRouter, fact: Any) -> None:
@@ -37,7 +39,6 @@ def publish_lane_fact(router: SubscriptionNotificationRouter, fact: Any) -> None
         return
     router.publish(kind, {
         "lane_id": fact.lane_id,
-        "sequence": fact.sequence,
         "parent_session_id": fact.parent_session_id,
     })
 
