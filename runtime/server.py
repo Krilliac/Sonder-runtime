@@ -14369,21 +14369,9 @@ def sonder_remember_fact(
     # SPEC-3: fact persistence routes through the UnitOfWork-owned
     # MemoryRepository; passing _DB_PATH keeps the tool on the server's
     # database (tests repoint it), with the same connection semantics.
-    # A fact is asserted directly by the caller, which is the explicit
-    # confirmation the semantic class requires.
-    # The composed facade's policy governs; a graph without one falls back to
-    # the default matrix rather than skipping the gate.
-    from sonder_runtime.application.memory.write_gate import evaluate_default_write
+    from sonder_runtime.application.memory.write_gate import admit_asserted_fact
 
-    evaluate = getattr(
-        getattr(_application(), "memory", None), "evaluate_write", None,
-    ) or evaluate_default_write
-    admission = evaluate(
-        "semantic", confidence=1.0, content=text,
-        provenance=("tool:sonder_remember_fact",), explicit_confirmation=True,
-    )
-    if not admission.allowed:
-        raise InvalidInput("memory write refused: " + "; ".join(admission.reasons))
+    admit_asserted_fact(getattr(_application(), "memory", None), text)
     with _application().unit_of_work(db_path=_DB_PATH) as uow:
         # Facts are injected into EVERY project-scoped prompt, so storing the
         # same assertion twice spends prompt budget on a repeat forever. The

@@ -13,6 +13,7 @@ from __future__ import annotations
 
 from typing import Any, Sequence
 
+from ...domain.common.errors import InvalidInput
 from .memory_policy import (
     MemoryClass,
     MemoryPolicy,
@@ -38,6 +39,26 @@ class MemoryWriteRefused(ValueError):
 def evaluate_default_write(memory_class: MemoryClass | str, **kwargs: Any) -> WriteDecision:
     """Evaluate a write against the default matrix (no injected facade)."""
     return _DEFAULT_POLICY.write(memory_class, **kwargs)
+
+
+def admit_asserted_fact(memory_facade: Any, text: str) -> None:
+    """Gate a fact the caller asserted directly (``sonder_remember_fact``).
+
+    A direct assertion is the explicit confirmation the semantic class
+    requires.  The composed facade's policy governs; a graph without one
+    falls back to the default matrix instead of skipping the gate.  A refusal
+    raises ``InvalidInput`` so the tool boundary reports it.
+    """
+    evaluate = getattr(memory_facade, "evaluate_write", None) or evaluate_default_write
+    decision = evaluate(
+        "semantic",
+        confidence=1.0,
+        content=text,
+        provenance=("tool:sonder_remember_fact",),
+        explicit_confirmation=True,
+    )
+    if not decision.allowed:
+        raise InvalidInput("memory write refused: " + "; ".join(decision.reasons))
 
 
 def admit_memory_write(
@@ -73,4 +94,4 @@ def admit_memory_write(
     return decision
 
 
-__all__ = ["MemoryWriteRefused", "admit_memory_write", "evaluate_default_write"]
+__all__ = ["MemoryWriteRefused", "admit_asserted_fact", "admit_memory_write", "evaluate_default_write"]
