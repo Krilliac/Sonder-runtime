@@ -263,7 +263,7 @@ STATUS_KEYS = (
     "provider", "state", "healthy", "checked_at", "detail", "capabilities",
     "base_url", "version", "api_version", "models", "synthetic", "identity",
     "telemetry", "fallback", "fallback_count", "tier_models",
-    "busy", "workers", "tier_context",
+    "busy", "workers", "tier_context", "node_health", "prefix_locality",
 )
 
 _BIND_ADDRESS_REWRITES = {"0.0.0.0": "127.0.0.1", "::": "::1"}
@@ -1073,6 +1073,29 @@ def is_loopback_url(base_url: str) -> bool:
         return False
 
 
+def _display_endpoint_key(raw: object) -> str:
+    """Status-safe label for a raw endpoint URL (never userinfo, path or query).
+
+    Loopback endpoints keep ``host:port``; a remote endpoint keeps scheme and
+    host only, matching ``SonderInferenceSettings.display_base_url``.
+    """
+    try:
+        parts = urlsplit(str(raw))
+        host = parts.hostname
+        port = parts.port
+    except ValueError:
+        return "(unparsable endpoint)"
+    if not parts.scheme or not host or "%" in host:
+        # No host, or a percent-encoded host (a unix-socket path), is never shown.
+        return "(unparsable endpoint)"
+    shown = "[%s]" % host if ":" in host else host
+    if port is not None:
+        shown = "%s:%d" % (shown, port)
+    if is_loopback_url(str(raw)):
+        return urlunsplit((parts.scheme, shown, parts.path.rstrip("/"), "", ""))
+    return urlunsplit((parts.scheme, shown, "", "", ""))
+
+
 def _parse_tier_models(raw: str) -> dict[str, str]:
     result: dict[str, str] = {}
     for item in (part.strip() for part in raw.split(",")):
@@ -1777,6 +1800,21 @@ class SonderInferenceGateway(OpenAICompatibleGateway):
     def node_health_status(self) -> dict[str, dict[str, object]]:
         """Content-free per-endpoint health gate status (NAT-08 + pp/tg baselines)."""
         return self._node_health_gate.status(now=self._monotonic())
+
+    def _display_node_health(self) -> dict[str, dict[str, object]]:
+        """``node_health_status`` re-keyed by display URL (no remote paths)."""
+        shown: dict[str, dict[str, object]] = {}
+        for raw_key, verdict in self.node_health_status().items():
+            label = _display_endpoint_key(raw_key)
+            if label in shown:
+                n = 2
+                while "%s#%d" % (label, n) in shown:
+                    n += 1
+                label = "%s#%d" % (label, n)
+            row = dict(verdict)
+            row["endpoint"] = label
+            shown[label] = row
+        return shown
 
     def _observe_health_device_telemetry(
         self,
@@ -2644,6 +2682,13 @@ class SonderInferenceGateway(OpenAICompatibleGateway):
                 logger.info("sonder-inference profile metadata unavailable: %s", _bounded(
                     exc if isinstance(exc, SonderError) else type(exc).__name__,
                 ))
+        try:
+            entry["node_health"] = self._display_node_health()
+            entry["prefix_locality"] = self.prefix_locality_status()
+        except Exception as exc:  # noqa: BLE001 - status reports, never raises
+            logger.info("routing status unavailable: %s", _bounded(
+                exc if isinstance(exc, SonderError) else type(exc).__name__,
+            ))
         pool = self._ollama_pool
         if pool is not None:
             # Reuse the worker rows read above: one health call per worker.
@@ -3358,6 +3403,7 @@ class SonderInferenceGateway(OpenAICompatibleGateway):
                     )
                 )
                 routable_set = set(routable_keys)
+                shown_urls = {item[0]: item[2].display_base_url for item in open_}
                 filtered_open = [item for item in open_ if item[0] in routable_set]
                 ready = [item for item in filtered_open
                          if self._inflight.get(item[0], 0) < item[2].max_inflight]
@@ -3430,7 +3476,13 @@ class SonderInferenceGateway(OpenAICompatibleGateway):
                     "expected_decode_work_ms": chosen_est.expected_decode_work_ms,
                     "locality_bonus_ms": chosen_est.locality_bonus_ms,
                     "total_cost_ms": chosen_est.total_cost_ms,
-                    "degraded_skipped": degraded_skipped,
+                    # Display labels only: the raw keys are full URLs (remote
+                    # paths included) and this decision reaches status,
+                    # response_meta and receipts.
+                    "degraded_skipped": tuple(
+                        shown_urls.get(raw_key) or _display_endpoint_key(raw_key)
+                        for raw_key in degraded_skipped
+                    ),
                     "degraded_fallback": degraded_fallback,
                 }
                 self._last_routing_decision = decision

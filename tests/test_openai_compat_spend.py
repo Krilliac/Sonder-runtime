@@ -720,3 +720,51 @@ def test_probe_style_chat_post_unpriced_is_refused_before_sending(tmp_path):
         gw._post_chat_accounted(_cfg(price=None), {"model": "m", "messages": []}, 5.0,
                                 context=_ctx(), num_predict=128)
     assert rec.payloads == [] and ledger.today_usd() == 0
+
+
+def test_provider_status_reports_spend_with_the_anthropic_key_names(tmp_path):
+    gw, _ledger_ = _gw(tmp_path, _cfg(daily_usd=Decimal("5")), _Recorder())
+    gw.generate(_req(), _ctx())
+    entry = gw.provider_status()["openai_compatible"]
+    assert entry["daily_cap_usd"] == "5"
+    assert entry["calls_today"] == 1
+    assert entry["day_utc"] == "2023-11-14"
+    assert set(entry["key_slot_calls_today"]) == {"1", "2"}
+    assert Decimal(entry["spent_today_usd"]) == Decimal(_gw_spent(gw))
+    assert entry["cap_reached"] is False
+    assert SECRET_KEY not in json.dumps(entry, default=str)
+
+
+def _gw_spent(gw):
+    return gw.spend_snapshot()["usd"]
+
+
+def test_provider_status_flags_cap_reached(tmp_path):
+    gw, ledger = _gw(tmp_path, _cfg(daily_usd=Decimal("0.000001")), _Recorder())
+    ledger.record(usd=Decimal("1"), slot=1, input_tokens=1, output_tokens=1)
+    assert gw.provider_status()["openai_compatible"]["cap_reached"] is True
+
+
+def test_provider_status_skips_the_ledger_when_unmetered(tmp_path, monkeypatch):
+    def _exploding(self):
+        raise AssertionError("an unmetered gateway must not read the ledger")
+
+    monkeypatch.setattr(SpendLedger, "snapshot", _exploding)
+    ledger = _ledger(tmp_path)
+
+    loopback = OpenAICompatibleGateway(
+        OpenAICompatibleConfig(base_url="http://127.0.0.1:8080", model="m"),
+        transport=_Recorder(), spend_ledger=ledger,
+    )
+    entry = loopback.provider_status()["openai_compatible"]
+    assert "spent_today_usd" not in entry
+    no_ledger = OpenAICompatibleGateway(_cfg(), transport=_Recorder(), spend_ledger=None)
+    assert "spent_today_usd" not in no_ledger.provider_status()["openai_compatible"]
+
+
+def test_provider_status_survives_an_unreadable_ledger(tmp_path):
+    gw, ledger = _gw(tmp_path, _cfg(daily_usd=Decimal("5")), _Recorder())
+    ledger.path.write_text("{not json", encoding="utf-8")
+    entry = gw.provider_status()["openai_compatible"]
+    assert entry["state"] == "unknown"
+    assert "spent_today_usd" not in entry

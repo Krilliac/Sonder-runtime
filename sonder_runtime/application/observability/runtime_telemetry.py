@@ -679,6 +679,11 @@ class RuntimeTelemetry:
 
     @property
     def emit_failures(self) -> int:
+        """Sink exceptions swallowed by ``_emit``.
+
+        Not the producer's ``dropped_events`` (ring-buffer overflow); the two
+        measure different failures and must not be summed or merged.
+        """
         with self._failure_lock:
             return self._failures
 
@@ -728,6 +733,7 @@ class RuntimeTelemetry:
         self._emit("session.ended", {
             "emitted_events": int(emitted_events),
             "dropped_events": int(dropped_events),
+            "emit_failures": self.emit_failures,
         })
 
     # -- turns -----------------------------------------------------------------
