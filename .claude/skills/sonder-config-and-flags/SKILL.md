@@ -164,7 +164,10 @@ booleans are parsed at startup and immutable afterwards.
 
 TOML-only feature booleans (no env mapping in `_apply_environment`):
 `source_modification`, `host_control`, `training`, `npu`
-(`config.py:114-117`).
+(`config.py:114-117`). `source_modification`, `training` and `npu` default to
+true and are enforced at the point of action by
+`sonder_runtime/platform/feature_gates.py` (selfmod plan/edit/deploy, training
+start, NPU effective mode and policy enable); a missing env var means allowed.
 
 ## Catalog: secrets
 

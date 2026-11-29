@@ -1608,7 +1608,7 @@
       ]
     },
     {
-      "file_count": 61,
+      "file_count": 62,
       "name": "platform",
       "python_files": [
         "sonder_runtime/platform/__init__.py",
@@ -1632,6 +1632,7 @@
         "sonder_runtime/platform/deployment_auth.py",
         "sonder_runtime/platform/environment_options.py",
         "sonder_runtime/platform/environment_probe.py",
+        "sonder_runtime/platform/feature_gates.py",
         "sonder_runtime/platform/gpu_admission_config.py",
         "sonder_runtime/platform/hardware_identity.py",
         "sonder_runtime/platform/hardware_probe.py",

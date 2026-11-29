@@ -21,15 +21,14 @@ from pathlib import Path
 
 import sonder_paths
 import sonder_logging
+from sonder_runtime.platform import feature_gates as _feature_gates
 from sonder_runtime.adapters.process_liveness import pid_alive as _process_pid_alive
 from sonder_runtime.adapters.selfmod import (
     backup_restore as _backup_restore,
     verification as _verification,
     workspace as _workspace,
 )
-from sonder_runtime.adapters.selfmod.backup_restore import (
-    ROLLBACK_RECEIPT_PREFIX,
-)
+from sonder_runtime.adapters.selfmod.backup_restore import ROLLBACK_RECEIPT_PREFIX
 from sonder_runtime.adapters.selfmod.verification import (
     SMOKE_PROBE as _SMOKE_PROBE,
     SMOKE_RECEIPT_PREFIX,
@@ -40,12 +39,8 @@ from sonder_runtime.adapters.selfmod.workspace import (
     INVENTORY_EXCLUDED as _INVENTORY_EXCLUDED,
     UNISOLATED_FLAG,
 )
-from sonder_runtime.application.selfmod.candidate_isolation import (
-    ISOLATION_KINDS,
-)
-from sonder_runtime.application.selfmod.stage_refusal import (
-    SelfmodStageNotApplied,
-)
+from sonder_runtime.application.selfmod.candidate_isolation import ISOLATION_KINDS
+from sonder_runtime.application.selfmod.stage_refusal import SelfmodStageNotApplied
 from sonder_runtime.application.selfmod.governance import (
     SENSITIVE_PARTS,
     SENSITIVE_PREFIXES,
@@ -363,6 +358,7 @@ def create_plan(
     criteria=None, risk="", expected_benefit="", rollback_plan="",
     maintenance_authorized=False, budgets=None, created_by="",
 ):
+    _feature_gates.require(_feature_gates.SOURCE_MODIFICATION, "self-modification plan")
     config = settings()
     if not config["enabled"]:
         raise PermissionError("self-modification is disabled")
@@ -524,6 +520,7 @@ def candidate_path(run_id):
 
 
 def apply_candidate_changes(run_id, changes):
+    _feature_gates.require(_feature_gates.SOURCE_MODIFICATION, "self-modification candidate edit")
     return _workspace.apply_candidate_changes(
         run_id,
         changes,
@@ -1030,6 +1027,7 @@ def _digest_mismatches(workspace: Path, changed_files, expected_digests) -> list
 
 def deploy(run_id, *, health_command=None, commit=True, expected_digests=None):
     """Install an approved single-file candidate."""
+    _feature_gates.require(_feature_gates.SOURCE_MODIFICATION, "self-modification deploy")
     hooks = _backup_restore.DeployHooks(
         get_run=get_run,
         deployment_lock=deployment_lock,

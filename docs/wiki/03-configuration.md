@@ -302,8 +302,13 @@ probe_timeout_ms = 2000
 [features]
 cloud = false                       # hosted-model consent gate
 web = false                         # web tools consent gate
-training = false
-npu = false
+training = true                     # false refuses starting a training run (not dry runs)
+npu = true                          # false forces NPU accelerator mode off and refuses enabling it
+source_modification = true          # false refuses self-mod plan, candidate edit and deploy
+# training, npu and source_modification default to true (today's behaviour).
+# They are checked at the point of action and refused with a `feature_disabled`
+# error naming the key; rollback, restore, cancel, training deploy/rollback and
+# status stay available. Changing them needs a restart.
 
 [capacity]
 http_requests = 4

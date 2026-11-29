@@ -13,7 +13,7 @@ Authority: `docs/architecture/SONDER-MASTER-IMPLEMENTATION-SPEC.md`
 | `bootstrap` | 93 |
 | `domain` | 349 |
 | `interfaces` | 97 |
-| `platform` | 61 |
+| `platform` | 62 |
 
 ## Composition roots
 

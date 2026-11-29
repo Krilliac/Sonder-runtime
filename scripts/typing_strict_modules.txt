@@ -875,6 +875,7 @@ sonder_runtime/platform/batch_jobs_config.py
 sonder_runtime/platform/child_environment_policy.py
 sonder_runtime/platform/claim_check_config.py
 sonder_runtime/platform/config_environment.py
+sonder_runtime/platform/feature_gates.py
 sonder_runtime/platform/gpu_admission_config.py
 sonder_runtime/platform/hardware_identity.py
 sonder_runtime/platform/health_alerts_config.py
