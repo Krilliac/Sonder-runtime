@@ -16,12 +16,18 @@ SCAN_DIRS = ("sonder_runtime", "runtime", "scripts")
 UNHASHABLE_CALLS = {
     "MappingProxyType", "types.MappingProxyType",
     "dict", "list", "set", "bytearray", "defaultdict", "collections.defaultdict",
-    "deque", "collections.deque",
+    "deque", "collections.deque", "OrderedDict", "collections.OrderedDict",
+    "Counter", "collections.Counter",
 }
 
 
 def _is_dataclass(node: ast.ClassDef) -> bool:
     return any("dataclass" in ast.unparse(d) for d in node.decorator_list)
+
+
+def _is_classvar(annotation: ast.expr) -> bool:
+    # dataclasses ignore ClassVar attributes, so their defaults are not fields.
+    return "ClassVar" in ast.unparse(annotation)
 
 
 def _unhashable_default(value: ast.expr) -> bool:
@@ -42,7 +48,10 @@ def find_unhashable_defaults(root: Path = ROOT) -> list[str]:
                 if not isinstance(node, ast.ClassDef) or not _is_dataclass(node):
                     continue
                 for stmt in node.body:
-                    if isinstance(stmt, ast.AnnAssign) and stmt.value is not None and _unhashable_default(stmt.value):
+                    if (
+                        isinstance(stmt, ast.AnnAssign) and stmt.value is not None
+                        and not _is_classvar(stmt.annotation) and _unhashable_default(stmt.value)
+                    ):
                         found.append(f"{path.relative_to(root).as_posix()}:{stmt.lineno}: {ast.unparse(stmt)}")
     return found
 
