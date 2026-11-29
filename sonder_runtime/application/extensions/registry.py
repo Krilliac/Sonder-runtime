@@ -18,6 +18,7 @@ from sonder_runtime.application.extensions.provenance_inventory import (
     ExtensionHealthState,
     ExtensionProvenanceAdmission,
     ProvenanceInventory,
+    SignatureVerifier,
 )
 from sonder_runtime.application.extensions.quarantine import (
     QuarantineDecision,
@@ -153,11 +154,20 @@ class ExtensionRegistry:
         admission: ExtensionProvenanceAdmission | None = None,
         repository: object | None = None,
         max_records: int = 256,
+        signature_verifier: SignatureVerifier | None = None,
     ) -> None:
+        """Create a registry; ``signature_verifier`` is the only source of "verified".
+
+        Without a verifier (the production default today) every provenance
+        signature counts as unverified, so no installation can become HEALTHY.
+        """
         if max_records < 1 or max_records > 4096:
             raise ExtensionRegistryError("max_records must be between 1 and 4096")
         if admission is not None and provenance is not None:
             raise ExtensionRegistryError("provide admission or provenance, not both")
+        if signature_verifier is not None and not callable(signature_verifier):
+            raise TypeError("signature_verifier must be callable")
+        self._signature_verifier = signature_verifier
         self._quarantine = quarantine or QuarantineRegistry()
         # No provenance means an empty inventory, never open admission: every
         # install is then UNVERIFIED with "provenance-missing".
@@ -202,7 +212,6 @@ class ExtensionRegistry:
         protocol: str | None = None,
         available_dependencies: Iterable[str] = (),
         granted_permissions: Iterable[str] = (),
-        signatures_verified: bool = False,
         replace: bool = False,
         artifact: ExtensionArtifactReceipt | None = None,
     ) -> ExtensionInstallRecord:
@@ -229,7 +238,6 @@ class ExtensionRegistry:
             protocol=protocol or manifest.protocol,
             available_dependencies=set(available_dependencies),
             granted_permissions=set(granted_permissions),
-            signatures_verified=signatures_verified,
         )
         record = self._make_record(
             manifest, normalized_scope, normalized_project, health, quarantine,
@@ -278,7 +286,6 @@ class ExtensionRegistry:
         protocol: str | None = None,
         available_dependencies: Iterable[str] = (),
         granted_permissions: Iterable[str] = (),
-        signatures_verified: bool = False,
     ) -> ExtensionInstallRecord:
         record = self._get(extension_id, scope, project_id)
         health, quarantine = self._evaluate(
@@ -286,7 +293,6 @@ class ExtensionRegistry:
             protocol=protocol or record.manifest.protocol,
             available_dependencies=set(available_dependencies),
             granted_permissions=set(granted_permissions),
-            signatures_verified=signatures_verified,
         )
         updated = self._make_record(
             record.manifest, record.scope, record.project_id, health, quarantine,
@@ -368,7 +374,8 @@ class ExtensionRegistry:
         install time from context that is not persisted (granted permissions,
         available dependencies), so the manifest's own declared requirements
         are treated as satisfied here; this re-check is about provenance.
-        Signatures count as unverified because no verifier exists.
+        Signatures are checked with the injected verifier, so without one
+        (the production default) they count as unverified.
 
         The record itself is always kept (manifest, artifact receipt, crash
         count), so a downgrade is recoverable with ``evaluate_health`` and
@@ -390,7 +397,6 @@ class ExtensionRegistry:
             protocol=manifest.protocol,
             available_dependencies={dependency.name for dependency in manifest.dependencies},
             granted_permissions=set(manifest.permissions),
-            signatures_verified=False,
         )
         if health.state is ExtensionHealthState.HEALTHY:
             return record
@@ -403,11 +409,33 @@ class ExtensionRegistry:
             enabled=False, crash_count=record.crash_count, artifact=record.artifact,
         )
 
-    def _evaluate(self, manifest: ExtensionManifest, *, protocol: str, available_dependencies: set[str], granted_permissions: set[str], signatures_verified: bool) -> tuple[ProvenanceHealth, QuarantineDecision | None]:
+    def _signatures_verified(self, manifest: ExtensionManifest) -> bool:
+        """Ask the injected verifier about this manifest's provenance record.
+
+        Fails closed: no verifier, no provenance record, a verifier error, or
+        any return value other than ``True`` all mean "not verified".
+        """
+        verifier = self._signature_verifier
+        if verifier is None:
+            return False
+        try:
+            provenance = self._admission.inventory.record(manifest.extension_id)
+        except KeyError:
+            return False
+        try:
+            return verifier(provenance.signing_material(), provenance.signature) is True
+        except Exception as error:  # a third-party verifier must not fail open
+            logger.warning(
+                f"extension signature verifier raised, treating as unverified, "
+                f"extension_id={manifest.extension_id!r}, error={type(error).__name__}: {error}"
+            )
+            return False
+
+    def _evaluate(self, manifest: ExtensionManifest, *, protocol: str, available_dependencies: set[str], granted_permissions: set[str]) -> tuple[ProvenanceHealth, QuarantineDecision | None]:
         try:
             health = self._admission.evaluate(
                 manifest, protocol=protocol, available_dependencies=available_dependencies,
-                granted_permissions=granted_permissions, signatures_verified=signatures_verified,
+                granted_permissions=granted_permissions, signatures_verified=self._signatures_verified(manifest),
             )
         except KeyError:
             health = ProvenanceHealth(manifest.extension_id, ExtensionHealthState.UNVERIFIED, ("provenance-missing",))

@@ -24,6 +24,7 @@ from sonder_runtime.bootstrap import app as bootstrap_app
 from sonder_runtime.application.extensions.facade import ExtensionAuthority
 from sonder_runtime.interfaces.cli.extensions import ExtensionCommand
 from sonder_runtime.interfaces.http.facades.extensions import dispatch_extension_route
+from tests.extension_signature_fixtures import accept_all_signatures_for_tests
 
 
 pytestmark = pytest.mark.integration
@@ -200,15 +201,14 @@ def test_persisted_healthy_installation_reaches_native_experiment_host(tmp_path,
     bootstrap_app.reset_for_tests()
     application = bootstrap_app.build_application(
         extension_provenance=inventory,
+        extension_signature_verifier=accept_all_signatures_for_tests,
         extension_startup_authority=lambda _definition: True,
     )
     authority = ExtensionAuthority(
         "operator", frozenset({"define_installed", "start", "stop"})
     )
     try:
-        application.extension_registry().install(
-            manifest, scope="global", signatures_verified=True,
-        )
+        application.extension_registry().install(manifest, scope="global")
         defined = application.extension_facade().define_installed(
             "persisted-run", "sonder.installed", _server(),
             scope="global", project_id=None, authority=authority,
@@ -216,6 +216,35 @@ def test_persisted_healthy_installation_reaches_native_experiment_host(tmp_path,
         assert defined.state == ExperimentState.DEFINED
         assert application.extension_facade().start("persisted-run", authority).state == ExperimentState.RUNNING
         assert application.extension_facade().stop("persisted-run", authority).state == ExperimentState.STOPPED
+    finally:
+        application.experiment_manager().close()
+        bootstrap_app.reset_for_tests()
+
+
+def test_production_registry_without_a_verifier_never_admits_healthy(tmp_path, monkeypatch):
+    monkeypatch.setenv("SONDER_HOME", str(tmp_path))
+    manifest = ExtensionManifest(ExtensionIdentity("installed", "sonder"), "1.0.0", "extension-v1")
+    digest = manifest.digest()
+    inventory = ProvenanceInventory.build([ExtensionProvenance(
+        manifest.extension_id, manifest.version, "signed-registry",
+        sha256(b"artifact").hexdigest(), digest,
+        SignatureRecord("release", "ed25519", "signature", digest),
+        TrustRecord("signed-registry", TrustLevel.TRUSTED, "operator-approved"),
+    )])
+    bootstrap_app.reset_for_tests()
+    application = bootstrap_app.build_application(
+        extension_provenance=inventory,
+        extension_startup_authority=lambda _definition: True,
+    )
+    try:
+        record = application.extension_registry().install(manifest, scope="global")
+        assert record.health_state.value == "unverified"
+        assert record.enabled is False
+        with pytest.raises(ValueError, match="not runnable"):
+            application.extension_facade().define_installed(
+                "unverified-run", "sonder.installed", _server(), scope="global", project_id=None,
+                authority=ExtensionAuthority("operator", frozenset({"define_installed"})),
+            )
     finally:
         application.experiment_manager().close()
         bootstrap_app.reset_for_tests()

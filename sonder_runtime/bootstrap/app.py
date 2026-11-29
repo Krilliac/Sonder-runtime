@@ -105,7 +105,7 @@ from ..application.extensions.experiments import (
     StartupAuthority,
 )
 from ..application.extensions.facade import ExtensionApplicationFacade
-from ..application.extensions.provenance_inventory import ProvenanceInventory
+from ..application.extensions.provenance_inventory import ProvenanceInventory, SignatureVerifier
 from ..application.extensions.registry import ExtensionRegistry
 from ..application.inspection import InspectionService
 from ..application.jobs.durable_registry import JobRecoveryReport
@@ -511,6 +511,7 @@ def build_application(
     training_backend=None,
     update_activator=None,
     extension_provenance: ProvenanceInventory | None = None,
+    extension_signature_verifier: SignatureVerifier | None = None,
     control_plane_snapshot_service: ControlPlaneSnapshotService | None = None,
     child_repository_factory=None,
     responses_client: object | None = None,
@@ -1629,6 +1630,7 @@ def build_application(
             extension_registry = ExtensionRegistry(
                 provenance=extension_provenance or ProvenanceInventory.build([]),
                 repository=SQLiteExtensionStateRepository(state_path("extensions.db", "SONDER_EXTENSIONS_DB")),
+                signature_verifier=extension_signature_verifier,
             )
         return extension_registry
 
