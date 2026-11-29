@@ -382,3 +382,25 @@ def test_cancellation_wins_process_completion_race(tmp_path):
     assert result.exit_code == 0
     assert result.record.status is JobStatus.CANCELLED
     assert result.record.error == "operator stop"
+
+
+def test_job_registry_read_is_not_blocked_by_a_writer_holding_the_database(tmp_path):
+    """A writer stalled mid-commit (slow fsync on a loaded host) must not fail a read.
+
+    The registry runs in WAL mode, so a held write transaction does not stop
+    readers; in rollback-journal mode this read waited out the busy timeout and
+    surfaced ``ConcurrencyConflict``.
+    """
+    database = tmp_path / "jobs.db"
+    registry = SQLiteDurableJobRegistry(database)
+    registry.start(JobIdentity("held-read", "compute-test", "op", "held-read"))
+    writer = sqlite3.connect(database, isolation_level=None)
+    try:
+        writer.execute("BEGIN EXCLUSIVE")
+        record = registry.get("held-read")
+        assert record is not None and record.status is JobStatus.PENDING
+        assert registry.get("missing") is None
+    finally:
+        writer.execute("ROLLBACK")
+        writer.close()
+    assert registry.get("held-read") is not None

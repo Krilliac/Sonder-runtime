@@ -43,6 +43,11 @@ from sonder_runtime.application.worker_registry.continuation import (
     ContinuationWorkerRegistry,
 )
 
+# Synchronisation here is by Event; this only bounds a hung test.  It is
+# deliberately far above any loaded-runner scheduling stall.
+_BACKSTOP_SECONDS = 60
+
+
 
 def _digest(value):
     return hashlib.sha256(value.encode()).hexdigest()
@@ -309,6 +314,35 @@ def test_fan_in_preserves_failed_hypothesis_diagnostics_and_valid_sibling(
                and item.failure_code == "runner_failed" and item.evidence_refs for item in failed)
 
 
+def test_a_runner_that_fails_after_a_recorded_cancel_settles_as_cancelled(tmp_path):
+    """A cancel recorded before the runner raised wins over the runner's failure."""
+    _, _, registry, delegation, request, context, _ = _setup(tmp_path)
+    parent = _parent(delegation, request, context)
+    original_factory = delegation._provider._runner_factory
+    started, cancel_recorded = Event(), Event()
+
+    def fail_after_cancel(child_request, child_context):
+        if child_request.child_id == "hyp-2":
+            def interrupted(*_):
+                started.set()
+                assert cancel_recorded.wait(timeout=_BACKSTOP_SECONDS)
+                raise RuntimeError("tool interrupted by cancellation")
+            return interrupted
+        return original_factory(child_request, child_context)
+
+    delegation._provider._runner_factory = fail_after_cancel
+    proposal = _proposal(parent, request.workspace)
+    dispatched = delegation.dispatch_proposal(request, parent, proposal, context=context)
+    try:
+        assert started.wait(timeout=_BACKSTOP_SECONDS)
+        assert dispatched[1].handle.cancel(reason="hypothesis abandoned")
+    finally:
+        cancel_recorded.set()
+    result = dispatched[1].handle.result(timeout=_BACKSTOP_SECONDS)
+    assert result.status is SubagentStatus.CANCELLED
+    assert result.error.code == "cancelled" and result.error.message == "hypothesis abandoned"
+
+
 def test_abandoned_hypothesis_retains_cancellation_evidence_at_fan_in(tmp_path):
     _, _, registry, delegation, request, context, _ = _setup(tmp_path)
     parent = _parent(delegation, request, context)
@@ -319,7 +353,7 @@ def test_abandoned_hypothesis_retains_cancellation_evidence_at_fan_in(tmp_path):
         if child_request.child_id == "hyp-2":
             def abandoned(*_):
                 started.set()
-                assert release.wait(timeout=3)
+                assert release.wait(timeout=_BACKSTOP_SECONDS)
                 return "should not be integrated as success"
             return abandoned
         return original_factory(child_request, child_context)
@@ -328,12 +362,12 @@ def test_abandoned_hypothesis_retains_cancellation_evidence_at_fan_in(tmp_path):
     proposal = _proposal(parent, request.workspace)
     dispatched = delegation.dispatch_proposal(request, parent, proposal, context=context)
     try:
-        assert started.wait(timeout=2)
+        assert started.wait(timeout=_BACKSTOP_SECONDS)
         assert dispatched[1].handle.cancel(reason="hypothesis abandoned")
     finally:
         release.set()
     for child in dispatched:
-        delegation.integrate(child.request, child.handle.result(timeout=3))
+        delegation.integrate(child.request, child.handle.result(timeout=_BACKSTOP_SECONDS))
     verified = _verified_readiness(proposal, dispatched[:1], registry)
     decision = delegation.fan_in_hypotheses(
         proposal, dispatched, artifact_readiness=verified, verify_artifact=_host_verifier,

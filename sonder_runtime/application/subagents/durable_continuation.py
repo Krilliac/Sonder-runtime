@@ -661,6 +661,32 @@ class DurableContinuationService:
             expected, state = candidate.sequence, dict(candidate.state)
             return fresh.checkpoint  # type: ignore[return-value]
 
+        def settle_cancelled(text: str) -> None:
+            elapsed = usage()
+            result = SubagentResult(child_id, record.request.parent_id, SubagentStatus.CANCELLED,
+                                    error=SubagentError("cancelled", text), usage=elapsed)
+            self._write(
+                "update",
+                child_id,
+                status=result.status,
+                usage=elapsed,
+                result=result,
+                _settlement_timeout=_CANCELLATION_SETTLEMENT_GRACE_SECONDS,
+            )
+
+        def recorded_cancellation() -> str | None:
+            # Only a durably recorded request counts: its reason is the
+            # evidence, and a storage failure keeps its own fail-closed path.
+            if child_id in self._storage_failures:
+                return None
+            try:
+                current = self._require(child_id)
+            except Exception:
+                return None
+            if not current.cancellation_requested:
+                return None
+            return current.cancellation_reason or "cancellation requested"
+
         output: str | None = None
         try:
             if context.expired:
@@ -693,18 +719,16 @@ class DurableContinuationService:
             self._storage_failures[child_id] = error
             control._event.set()
         except _Cancelled as exc:
-            elapsed = usage()
-            result = SubagentResult(child_id, record.request.parent_id, SubagentStatus.CANCELLED,
-                                    error=SubagentError("cancelled", _error_text(exc)), usage=elapsed)
-            self._write(
-                "update",
-                child_id,
-                status=result.status,
-                usage=elapsed,
-                result=result,
-                _settlement_timeout=_CANCELLATION_SETTLEMENT_GRACE_SECONDS,
-            )
+            settle_cancelled(_error_text(exc))
         except InvalidSubagentRequest as exc:
+            # A recorded cancellation wins over a runner that then failed (an
+            # interrupted tool, an expired wait): the success path already
+            # applies this rule, so the outcome must not depend on whether the
+            # runner raised before or after it noticed the cancel.
+            cancelled_reason = recorded_cancellation()
+            if cancelled_reason is not None:
+                settle_cancelled(cancelled_reason)
+                return
             if output is None:
                 status, code, recoverable = SubagentStatus.FAILED, "runner_failed", True
             else:
@@ -714,11 +738,19 @@ class DurableContinuationService:
             self._write("update", child_id, status=status, usage=result.usage,
                         result=result, recovery_required=recoverable)
         except TimeoutError as exc:
+            cancelled_reason = recorded_cancellation()
+            if cancelled_reason is not None:
+                settle_cancelled(cancelled_reason)
+                return
             result = SubagentResult(child_id, record.request.parent_id, SubagentStatus.TIMED_OUT,
                                     error=SubagentError("deadline_exceeded", _error_text(exc), True),
                                     usage=usage())
             self._write("update", child_id, status=result.status, usage=result.usage, result=result, recovery_required=True)
         except Exception as exc:
+            cancelled_reason = recorded_cancellation()
+            if cancelled_reason is not None:
+                settle_cancelled(cancelled_reason)
+                return
             result = SubagentResult(child_id, record.request.parent_id, SubagentStatus.FAILED,
                                     error=SubagentError("runner_failed", _error_text(exc), True),
                                     usage=usage())

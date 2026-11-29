@@ -90,6 +90,13 @@ def _now() -> str:
     return datetime.now(timezone.utc).isoformat()
 
 
+# How long one registry operation waits for a competing writer before it is
+# reported as ``ConcurrencyConflict``.  A writer's commit can stall on fsync
+# for seconds on a loaded host; the bound exists to fail a wedged store, not to
+# turn ordinary contention into an error.
+_BUSY_TIMEOUT_SECONDS = 15.0
+
+
 def _storage_failure(exc: BaseException) -> SonderError:
     """Map SQLite/OS failures without leaking paths or driver vocabulary."""
     message = str(exc).casefold()
@@ -147,6 +154,11 @@ class SQLiteDurableJobRegistry(SQLiteWorkerCapacity):
         self._connect_factory = connect_factory or owned_sqlite_connect
         self._lock = Lock()
         with self._connect() as connection:
+            # WAL lets readers proceed while a writer commits (rollback-journal
+            # mode blocks every reader for the writer's whole fsync-bound
+            # commit).  The mode is stored in the file; sidecars are covered by
+            # the owned-connection private-mode pass.
+            connection.execute("PRAGMA journal_mode=WAL")
             initialize_schema(connection)
             initialize_capacity_schema(connection)
 
@@ -159,9 +171,9 @@ class SQLiteDurableJobRegistry(SQLiteWorkerCapacity):
         sleeps, filesystem quotas, or touching an operator database.
         """
         try:
-            connection = self._connect_factory(str(self._path), timeout=5.0)
+            connection = self._connect_factory(str(self._path), timeout=_BUSY_TIMEOUT_SECONDS)
             with closing(connection):
-                connection.execute("PRAGMA busy_timeout=5000")
+                connection.execute(f"PRAGMA busy_timeout={int(_BUSY_TIMEOUT_SECONDS * 1000)}")
                 connection.execute("PRAGMA foreign_keys=ON")
                 with connection:
                     yield connection
