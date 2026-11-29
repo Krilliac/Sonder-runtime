@@ -1,10 +1,11 @@
 """Single-line rendering for untrusted text written into lane history.
 
-Lane history entries are plain text, and downstream readers (prompt
-renderers, log viewers, ``str.splitlines``) split them on line boundaries.
-Tool output, durable facts and summary values are model- or tool-controlled,
-so a raw line break inside them could forge a new history line such as
-``[operator] ...`` or a fake ``Tool result (data):`` header.
+Lane history entries are plain text rendered into role/content messages.
+Providers receive structured messages, so the risk is what the model
+perceives: tool output, durable facts, summary values and host observations
+are model- or tool-controlled, and a raw line break inside them could make
+a forged line such as ``[operator] ...`` or a fake ``Tool result (data):``
+header look like a genuine history line.
 
 ``single_line`` escapes every character that ``str.splitlines`` treats as a
 line boundary. ``history_json`` is the JSON form used for structured

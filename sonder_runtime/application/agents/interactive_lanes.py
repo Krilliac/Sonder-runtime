@@ -36,7 +36,6 @@ from ..session.capture import CapturedRequest, SessionCaptureService, _snapshot_
 from ..session.archive import ArchiveReference, SessionContextArchiveService
 from ..compaction import SessionCompactionError, SessionCompactionService
 from ..compaction.session_service import _json_value
-from .history_text import history_json, single_line
 from ..tools.gateway_contract import ToolGatewayRequest, ToolScope, ToolPermission
 from ..execution.effect_journal import JournalBinding, bound as bound_effect_journal
 from ..ports.tool_registry import ToolSchemaSelection
@@ -52,6 +51,7 @@ from ..execution.resume_reality import (
     has_mutating_effects,
 )
 from ...domain.context.priority import ContextItem
+from .history_text import history_json, single_line
 
 _LANE_TOOLS = frozenset(
     {
@@ -2415,7 +2415,7 @@ class AgentLaneService:
                 "before planning. Mutating tools stay disabled until you read "
                 "the affected files; when requires_replan is true, then reply "
                 "with a turn that begins 'Plan:' and states the revised plan): "
-                + json.dumps(resume_delta, ensure_ascii=False, sort_keys=True)
+                + history_json(resume_delta)
             )
             barrier = current_resume_barrier()
             if barrier is not None:
