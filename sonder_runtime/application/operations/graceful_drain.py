@@ -267,7 +267,8 @@ def _cleanup_request(intent: ProcessTreeCleanupIntent) -> ProcessTreeCleanupRequ
     if intent.process_id is None or intent.process_id <= 0:
         raise ValueError("cleanup intent must contain a positive process id")
     # Drain intents come from durable observations, never from a live handle:
-    # carry the recorded process identity so a recycled pid is not signalled.
+    # carry the recorded process identity (no ``live_handle``) so the
+    # supervisor probes it and a recycled pid is not signalled.
     return ProcessTreeCleanupRequest(
         intent.record_id,
         intent.process_id,
@@ -275,7 +276,6 @@ def _cleanup_request(intent: ProcessTreeCleanupIntent) -> ProcessTreeCleanupRequ
         intent.max_descendants,
         intent.reason,
         process_identity=intent.process_identity,
-        from_durable_state=True,
     )
 
 

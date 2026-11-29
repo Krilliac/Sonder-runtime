@@ -8,10 +8,11 @@ import signal
 import subprocess
 from typing import Any
 
-from .process_liveness import PROCESS_ALIVE, PROCESS_DEAD, probe_process
+from .process_liveness import PROCESS_ALIVE, PROCESS_DEAD, PROCESS_UNKNOWN, probe_process
 from .process_tree import is_real_popen, terminate_tree
 
 from ..application.jobs.durable_registry import (
+    CleanupRefusal,
     ProcessTreeCleanupReceipt,
     ProcessTreeCleanupRequest,
 )
@@ -29,12 +30,13 @@ class ProcessTreeSupervisor:
     Dependencies are injectable so the adapter can be tested without creating
     or killing real processes.
 
-    A request rebuilt from durable state (``from_durable_state=True``) names a
-    pid recorded before a restart that may since belong to an unrelated
-    process.  Such a request is only signalled when it carries the recorded
-    process identity and the probe confirms that exact instance is still
-    running; without an identity it is refused before any probe or signal.
-    Live in-process requests keep the identity-optional behaviour.
+    A request without ``live_handle=True`` names a pid that may since belong
+    to an unrelated process (for example one recorded before a restart).  It
+    is only signalled when it carries the recorded process identity and the
+    probe confirms that exact instance; without an identity it is refused
+    before any probe or signal.  Only a caller holding a live in-process
+    handle may omit the identity.  Every unsignalled receipt carries a typed
+    ``CleanupRefusal`` so callers never branch on ``detail`` text.
     """
 
     def __init__(
@@ -61,18 +63,20 @@ class ProcessTreeSupervisor:
     def cleanup(self, request: ProcessTreeCleanupRequest) -> ProcessTreeCleanupReceipt:
         if not isinstance(request, ProcessTreeCleanupRequest):
             raise TypeError("request must be a ProcessTreeCleanupRequest")
-        if request.from_durable_state and request.process_identity is None:
+        if not request.live_handle and request.process_identity is None:
             _LOG.warning(
-                "refusing durable process-tree cleanup without a recorded "
-                "process identity: job_id=%r pid=%d",
+                "refusing process-tree cleanup without a live handle or a "
+                "recorded process identity: job_id=%r pid=%d",
                 request.job_id, request.process_id,
             )
             return ProcessTreeCleanupReceipt(
                 request.job_id, False, complete=False,
                 detail=(
-                    "refused: durable cleanup request has no recorded process "
-                    "identity; the pid may have been reused, so it was not signalled"
+                    "refused: cleanup request has no live handle and no recorded "
+                    "process identity; the pid may have been reused, so it was "
+                    "not signalled"
                 ),
+                refusal=CleanupRefusal.NO_IDENTITY,
             )
         if request.root_exited and self._platform == "posix":
             if request.process_identity is not None:
@@ -82,10 +86,7 @@ class ProcessTreeSupervisor:
                 if state != PROCESS_DEAD or observed_identity not in (
                     None, request.process_identity,
                 ):
-                    return ProcessTreeCleanupReceipt(
-                        request.job_id, False, complete=False,
-                        detail="root process identity is no longer owned by this job",
-                    )
+                    return self._identity_refusal(request, state, observed_identity)
             return self._confirm_exited_group(request)
         if request.process_identity is not None:
             state, observed_identity = self._process_probe(
@@ -99,29 +100,7 @@ class ProcessTreeSupervisor:
             ):
                 return self._confirm_exited_group(request)
             if state != PROCESS_ALIVE or observed_identity != request.process_identity:
-                if (
-                    request.from_durable_state
-                    and observed_identity is not None
-                    and observed_identity != request.process_identity
-                ):
-                    _LOG.warning(
-                        "refusing durable process-tree cleanup: recorded pid now "
-                        "belongs to a different process: job_id=%r pid=%d",
-                        request.job_id, request.process_id,
-                    )
-                    return ProcessTreeCleanupReceipt(
-                        request.job_id, False, complete=False,
-                        detail=(
-                            "original process is gone; the recorded pid now "
-                            "belongs to a different process and was not signalled"
-                        ),
-                    )
-                return ProcessTreeCleanupReceipt(
-                    request.job_id,
-                    False,
-                    complete=False,
-                    detail="process identity is no longer owned by this job",
-                )
+                return self._identity_refusal(request, state, observed_identity)
         if self._platform == "nt":
             return self._windows_cleanup(request)
         if self._platform == "posix":
@@ -129,6 +108,50 @@ class ProcessTreeSupervisor:
         return ProcessTreeCleanupReceipt(
             request.job_id, False, complete=False,
             detail="unsupported platform; full process-tree cleanup is unproven",
+            refusal=CleanupRefusal.UNSUPPORTED_PLATFORM,
+        )
+
+    def _identity_refusal(
+        self,
+        request: ProcessTreeCleanupRequest,
+        state: str,
+        observed_identity: str | None,
+    ) -> ProcessTreeCleanupReceipt:
+        """Classify a probe result that does not permit a signal.
+
+        A different observed identity is deterministic: the recorded pid now
+        belongs to another process.  A probe that could not read the state or
+        the identity is not; the job's tree may still be alive, so the refusal
+        is ``PROBE_UNKNOWN`` and the caller must retry.  Any other mismatch
+        (for example a root reported alive when the caller said it exited) is
+        left unclassified, which callers also treat as retryable.
+        """
+        if observed_identity is not None and observed_identity != request.process_identity:
+            _LOG.warning(
+                "refusing process-tree cleanup: recorded pid now belongs to a "
+                "different process: job_id=%r pid=%d",
+                request.job_id, request.process_id,
+            )
+            return ProcessTreeCleanupReceipt(
+                request.job_id, False, complete=False,
+                detail=(
+                    "original process is gone; the recorded pid now belongs to "
+                    "a different process and was not signalled"
+                ),
+                refusal=CleanupRefusal.IDENTITY_FOREIGN,
+            )
+        if state == PROCESS_UNKNOWN or (state == PROCESS_ALIVE and observed_identity is None):
+            return ProcessTreeCleanupReceipt(
+                request.job_id, False, complete=False,
+                detail=(
+                    "process identity could not be checked; the pid was not "
+                    "signalled and cleanup must be retried"
+                ),
+                refusal=CleanupRefusal.PROBE_UNKNOWN,
+            )
+        return ProcessTreeCleanupReceipt(
+            request.job_id, False, complete=False,
+            detail="process identity is no longer owned by this job",
         )
 
     def _confirm_exited_group(
@@ -139,6 +162,7 @@ class ProcessTreeSupervisor:
             return ProcessTreeCleanupReceipt(
                 request.job_id, False, complete=False,
                 detail="recorded root-owned process group is unavailable",
+                refusal=CleanupRefusal.NO_PGID,
             )
         try:
             self._os.killpg(request.process_group_id, 0)
@@ -156,6 +180,7 @@ class ProcessTreeSupervisor:
             return ProcessTreeCleanupReceipt(
                 request.job_id, False, complete=False,
                 detail="root identity is unavailable; live group cannot be signalled safely",
+                refusal=CleanupRefusal.NO_IDENTITY,
             )
         try:
             self._os.killpg(request.process_group_id, self._signal.SIGKILL)
@@ -203,6 +228,7 @@ class ProcessTreeSupervisor:
             return ProcessTreeCleanupReceipt(
                 request.job_id, False, complete=False,
                 detail="process_group_id is required to prove descendant cleanup",
+                refusal=CleanupRefusal.NO_PGID,
             )
         try:
             self._os.killpg(request.process_group_id, self._signal.SIGKILL)

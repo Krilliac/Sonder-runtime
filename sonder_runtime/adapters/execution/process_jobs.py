@@ -766,7 +766,19 @@ class SubprocessJobProvider:
                 detail=containment.detail,
             )
         else:
-            result = self._jobs.cancel_with_cleanup(job_id, reason, max_descendants=limit)
+            # Only a Popen this provider launched in this process, and has not
+            # yet reaped, is a live handle: once reaped its pid may be reused.
+            # A job restored after a restart has no handle, so its persisted
+            # pid is cleaned only through the recorded-identity probe.
+            with self._timer_lock:
+                handle = self._processes.get(job_id)
+            holds_handle = (
+                handle is not None and getattr(handle, "returncode", None) is None
+            )
+            result = self._jobs.cancel_with_cleanup(
+                job_id, reason, max_descendants=limit,
+                live_handle_job_ids=(job_id,) if holds_handle else (),
+            )
         if self._jobs._lifecycle is not None:
             self._jobs._lifecycle.record_many(result.records)
         if result.cleanup_completed:
@@ -1178,11 +1190,14 @@ class SubprocessJobProvider:
         process_identity: str | None,
     ) -> ProcessContainmentResult:
         try:
+            # Both callers pass the pid of a Popen this provider launched and
+            # still holds (failed-launch paths), so a live handle is asserted.
             receipt = self._process_cleanup.cleanup(ProcessTreeCleanupRequest(
                 job_id, process_id, process_group_id,
                 max_descendants=self._limits.get(job_id, 64),
                 reason="root process exited", root_exited=True,
                 process_identity=process_identity or None,
+                live_handle=True,
             ))
         except Exception as exc:
             return ProcessContainmentResult(

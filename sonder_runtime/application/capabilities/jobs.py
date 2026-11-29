@@ -5,6 +5,7 @@ They intentionally do not know about existing persistence stores.
 """
 from __future__ import annotations
 
+from collections.abc import Iterable
 from dataclasses import dataclass
 from typing import Any
 
@@ -21,6 +22,7 @@ from ..ports.jobs import (
     WorkflowCheckpoint, WorkflowDefinition, WorkflowRepository, WorkflowResume,
 )
 from ..jobs.session_lifecycle import JobRegistryLifecycleAdapter
+from ..operations.startup_reconciliation import recorded_process_identity
 
 
 @dataclass(frozen=True, slots=True)
@@ -194,6 +196,7 @@ class JobRegistryService:
         *,
         process_cleanup: ProcessTreeCleanupContract | None = None,
         max_descendants: int = 64,
+        live_handle_job_ids: Iterable[str] = (),
     ) -> JobCancellationResult:
         """Cancel descendants and request bounded cleanup for known processes.
 
@@ -201,9 +204,25 @@ class JobRegistryService:
         opt-in application capability: when no supervisor or process metadata
         is available, the result explicitly remains incomplete rather than
         claiming that an operating-system process tree was cleaned.
+
+        The pid read from the registry may have been recorded before a
+        restart and since reused.  Each request therefore carries the recorded
+        process identity and asserts no live handle, so the supervisor probes
+        that identity or refuses, unless the caller names the job in
+        ``live_handle_job_ids`` because it holds a live in-process handle to
+        that job's process.  A deterministic refusal for a job without a live
+        handle (no recorded identity, the pid now belongs to another process,
+        no process group, unsupported platform) cannot change on retry: the
+        cancellation is then finalized and reported with
+        ``cleanup_completed=False`` and a not-contained detail.  Any other
+        incomplete receipt, including ``PROBE_UNKNOWN``, leaves the job
+        cancellation-requested so the caller retries.
         """
         if isinstance(max_descendants, bool) or max_descendants < 1:
             raise InvalidInput("max_descendants must be positive")
+        if isinstance(live_handle_job_ids, (str, bytes)):
+            raise InvalidInput("live_handle_job_ids must be a collection of job ids")
+        live_handles = frozenset(live_handle_job_ids)
         records = self.request_cancellation(
             job_id,
             reason,
@@ -218,6 +237,7 @@ class JobRegistryService:
             return JobCancellationResult(records, detail="job process metadata is not available")
 
         receipts: list[ProcessTreeCleanupReceipt] = []
+        uncontained: list[str] = []
         for record in records:
             try:
                 metadata = view(record.identity.job_id)
@@ -227,15 +247,17 @@ class JobRegistryService:
                         records, tuple(receipts), False,
                         "job process metadata does not contain a process id",
                     )
+                live_handle = record.identity.job_id in live_handles
                 receipt = supervisor.cleanup(ProcessTreeCleanupRequest(
                     record.identity.job_id,
                     process_id,
                     getattr(metadata, "process_group_id", None),
                     max_descendants,
                     reason,
-                    (getattr(metadata, "metadata", None) or {}).get(
-                        "process_instance_identity"
-                    ),
+                    # ``""`` (exited before it could be fingerprinted), a
+                    # missing key and malformed values all read as None.
+                    recorded_process_identity(getattr(metadata, "metadata", None)),
+                    live_handle=live_handle,
                 ))
                 if not isinstance(receipt, ProcessTreeCleanupReceipt):
                     return JobCancellationResult(
@@ -249,6 +271,17 @@ class JobRegistryService:
                     )
                 receipts.append(receipt)
                 if not receipt.complete:
+                    if (
+                        not live_handle
+                        and not receipt.requested
+                        and receipt.refusal is not None
+                        and receipt.refusal.is_deterministic
+                    ):
+                        uncontained.append(
+                            f"{record.identity.job_id}: "
+                            f"{receipt.detail or receipt.refusal.value}"
+                        )
+                        continue
                     return JobCancellationResult(
                         records, tuple(receipts), False,
                         receipt.detail or "process-tree cleanup is incomplete",
@@ -263,6 +296,11 @@ class JobRegistryService:
             reason,
             max_descendants=max_descendants,
         )
+        if uncontained:
+            return JobCancellationResult(
+                cancelled, tuple(receipts), False,
+                "process tree not contained (no signal sent): " + "; ".join(uncontained),
+            )
         return JobCancellationResult(cancelled, tuple(receipts), True)
 
     def claim(self, job_id: str, worker_id: str, *, lease_seconds: int = 300) -> JobClaim:

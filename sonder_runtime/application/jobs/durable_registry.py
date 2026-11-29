@@ -11,6 +11,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass, replace
 from datetime import datetime, timezone
+from enum import Enum
 from threading import RLock
 from collections.abc import Callable, Iterable, Iterator, Mapping
 from typing import Any, Protocol
@@ -72,15 +73,42 @@ def validated_output_batch(entries: Iterable[OutputAppend]) -> tuple[OutputAppen
     return batch
 
 
+class CleanupRefusal(str, Enum):
+    """Typed reason a supervisor sent no signal for a cleanup request.
+
+    Callers decide what to do with a refused request from this value, never
+    from the receipt's free-text ``detail``.  Every reason except
+    ``PROBE_UNKNOWN`` is deterministic: repeating the same request against the
+    same record cannot produce a different outcome.  ``PROBE_UNKNOWN`` means
+    the process identity could not be checked (a transient or permission
+    failure), so the tree may still be alive and the request must be retried.
+    """
+
+    NO_IDENTITY = "no_identity"
+    IDENTITY_FOREIGN = "identity_foreign"
+    PROBE_UNKNOWN = "probe_unknown"
+    NO_PGID = "no_pgid"
+    UNSUPPORTED_PLATFORM = "unsupported_platform"
+
+    @property
+    def is_deterministic(self) -> bool:
+        """True when retrying the identical request cannot change the outcome."""
+        return self is not CleanupRefusal.PROBE_UNKNOWN
+
+
 @dataclass(frozen=True, slots=True)
 class ProcessTreeCleanupRequest:
     """Bounded request handed to a platform process supervisor.
 
-    ``from_durable_state`` marks a request rebuilt from a persisted record
-    (restart reconciliation, graceful drain) rather than from a live,
-    in-process handle.  Its pid may have been recycled since it was recorded,
-    so a supervisor must refuse to signal such a request unless
-    ``process_identity`` is present and still matches the running process.
+    By default a request is treated as naming a pid that may have been
+    recycled since it was recorded (restart reconciliation, graceful drain,
+    a cancel of a restored job): a supervisor must refuse to signal it unless
+    ``process_identity`` is present and the probe confirms that exact process
+    instance.  ``live_handle=True`` is an assertion by the caller that it holds
+    a live, in-process handle to the process (for example the ``Popen`` it
+    launched), so the pid cannot have been reused; only then may the request
+    omit ``process_identity``.  Every construction site is classified in
+    ``tests/test_durable_cleanup_identity.py``.
     """
 
     job_id: str
@@ -90,7 +118,7 @@ class ProcessTreeCleanupRequest:
     reason: str = "job cancelled"
     process_identity: str | None = None
     root_exited: bool = False
-    from_durable_state: bool = False
+    live_handle: bool = False
 
     def __post_init__(self) -> None:
         if not self.job_id.strip() or self.process_id <= 0:
@@ -105,13 +133,18 @@ class ProcessTreeCleanupRequest:
             raise ValueError("process identity must be non-empty when provided")
         if type(self.root_exited) is not bool:
             raise ValueError("root_exited must be a Boolean")
-        if type(self.from_durable_state) is not bool:
-            raise ValueError("from_durable_state must be a Boolean")
+        if type(self.live_handle) is not bool:
+            raise ValueError("live_handle must be a Boolean")
 
 
 @dataclass(frozen=True, slots=True)
 class ProcessTreeCleanupReceipt:
-    """Truthful result returned by a platform cleanup adapter."""
+    """Truthful result returned by a platform cleanup adapter.
+
+    ``refusal`` is set only when no signal was sent and says why; ``None`` on
+    an unrequested receipt means the reason is not classified, which callers
+    must treat as retryable.
+    """
 
     job_id: str
     requested: bool
@@ -119,8 +152,14 @@ class ProcessTreeCleanupReceipt:
     descendants_terminated: int = 0
     complete: bool = False
     detail: str = ""
+    refusal: CleanupRefusal | None = None
 
     def __post_init__(self) -> None:
+        if self.refusal is not None:
+            if not isinstance(self.refusal, CleanupRefusal):
+                raise ValueError("refusal must be a CleanupRefusal")
+            if self.requested:
+                raise ValueError("a refused cleanup cannot also be requested")
         if self.descendants_seen < 0 or self.descendants_terminated < 0:
             raise ValueError("cleanup counts cannot be negative")
         if self.descendants_terminated > self.descendants_seen:
@@ -137,9 +176,12 @@ class JobRecoveryReport:
 
     ``interrupted_job_ids`` lists jobs whose orphan tree cleanup was proven
     complete.  ``uncontained_job_ids`` lists jobs that were settled as
-    interrupted although no signal was sent (for example, no recorded process
-    identity, or the recorded pid now belongs to another process); their
-    process tree is not proven contained.
+    interrupted although no signal was sent because the supervisor returned a
+    deterministic ``CleanupRefusal`` (no recorded identity, the recorded pid
+    now belongs to another process, no process group, unsupported platform);
+    their process tree is not proven contained.  A ``PROBE_UNKNOWN`` refusal
+    or an unclassified unrequested receipt leaves the job active so the next
+    pass retries it.
     """
 
     plan: DrainPlan
@@ -588,12 +630,11 @@ class DurableJobRegistry:
             intent.record_id, intent.process_id, intent.process_group_id,
             intent.max_descendants, intent.reason,
             process_identity=intent.process_identity,
-            from_durable_state=True,
         )
 
 
 __all__ = [
-    "CANCEL_REQUEST_BOUND_STATES", "CANCEL_REQUEST_DIGESTS", "DurableJobRegistry", "DurableJobView", "JobRecoveryReport",
+    "CANCEL_REQUEST_BOUND_STATES", "CANCEL_REQUEST_DIGESTS", "CleanupRefusal", "DurableJobRegistry", "DurableJobView", "JobRecoveryReport",
     "MAX_CANCEL_REQUEST_BINDINGS", "MAX_OUTPUT_APPEND_BATCH", "OutputAppend",
     "ProcessTreeCleanupContract",
     "ProcessTreeCleanupReceipt", "ProcessTreeCleanupRequest", "validated_output_batch",

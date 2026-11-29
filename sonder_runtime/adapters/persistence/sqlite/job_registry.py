@@ -1007,13 +1007,12 @@ class SQLiteDurableJobRegistry(SQLiteWorkerCapacity):
         uncontained: list[str] = []
         for intent in plan.cleanup_intents:
             # Rebuilt from the durable record: the pid may have been recycled
-            # since it was recorded, so the supervisor needs the recorded
-            # process identity and must know this is not a live handle.
+            # since it was recorded.  No live handle is asserted, so the
+            # supervisor requires the recorded identity and probes it.
             request = ProcessTreeCleanupRequest(
                 intent.record_id, intent.process_id, intent.process_group_id,
                 intent.max_descendants, intent.reason,
                 process_identity=intent.process_identity,
-                from_durable_state=True,
             )
             receipt = supervisor.cleanup(request)
             if not isinstance(receipt, ProcessTreeCleanupReceipt):
@@ -1028,12 +1027,19 @@ class SQLiteDurableJobRegistry(SQLiteWorkerCapacity):
                 elif not record.is_terminal:
                     self.transition(intent.record_id, JobStatus.INTERRUPTED, error="orphan process tree cleaned")
                     interrupted.append(intent.record_id)
-            elif not receipt.requested:
-                # The supervisor sent no signal (no recorded identity, the pid
-                # now belongs to another process, or the tree cannot be
-                # addressed).  Repeating the same request on every restart
-                # cannot change that, so settle the orphan as interrupted with
-                # an explicit not-contained error instead of leaving it active.
+            elif (
+                not receipt.requested
+                and receipt.refusal is not None
+                and receipt.refusal.is_deterministic
+            ):
+                # The supervisor sent no signal for a deterministic reason (no
+                # recorded identity, the pid now belongs to another process,
+                # no process group, unsupported platform).  Repeating the same
+                # request on every restart cannot change that, so settle the
+                # orphan as interrupted with an explicit not-contained error.
+                # A PROBE_UNKNOWN refusal or an unclassified unrequested
+                # receipt is not settled: the tree may still be alive, so the
+                # job stays active and the next pass plans cleanup again.
                 record = self.poll(intent.record_id)
                 if (
                     not record.is_terminal

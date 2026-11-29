@@ -10,9 +10,9 @@ from sonder_runtime.adapters.process_termination import ProcessTreeSupervisor
 from sonder_runtime.application.jobs.durable_registry import ProcessTreeCleanupRequest
 
 
-def _request(*, identity="owner", group=42):
+def _request(*, identity="owner", group=42, live_handle=False):
     return ProcessTreeCleanupRequest(
-        "group-job", 42, group, process_identity=identity,
+        "group-job", 42, group, process_identity=identity, live_handle=live_handle,
     )
 
 
@@ -148,6 +148,9 @@ def test_identity_none_preserves_legacy_request_shape_only():
         os_module=SimpleNamespace(name="posix", killpg=lambda *args: calls.append(args)),
         signal_module=SimpleNamespace(SIGKILL=9), platform_name="posix",
     )
-    receipt = supervisor.cleanup(_request(identity=None))
+    # Identity-optional signalling is reserved for a caller holding a live
+    # handle; without one the request is refused (see
+    # tests/test_durable_cleanup_identity.py).
+    receipt = supervisor.cleanup(_request(identity=None, live_handle=True))
     assert receipt.requested is True
     assert calls == [(42, 9)]
