@@ -22,7 +22,6 @@ from sonder_runtime.adapters.inference.sonder_inference_gateway import (
     SonderInferenceGateway,
     SonderInferencePreempted,
     SonderInferenceUnreachable,
-    _bumped_priority,
     _error_document_fields,
 )
 from sonder_runtime.application.chat import provider_bridge as bridge
@@ -143,13 +142,13 @@ class Clock:
         return 1000.0
 
 
-def _gateway(url, sleeps):
+def _gateway(url, sleeps, rand=0.0):
     """Waits are recorded in ``sleeps`` whether they go through the call's
     cancellation token (the normal case, a context always has one) or the
     injected ``sleep`` (a context without one)."""
     gateway = SonderInferenceGateway(
         SonderInferenceConfig(base_url=url, model="default"), env={},
-        monotonic=Clock(), sleep=sleeps.append,
+        monotonic=Clock(), sleep=sleeps.append, random=lambda: rand,
     )
     gateway._test_sleeps = sleeps
     return gateway
@@ -236,7 +235,7 @@ def test_every_attempt_preempted_raises_typed_error_after_three_retries():
         with pytest.raises(SonderInferencePreempted) as info:
             _generate(_gateway(url, sleeps))
     assert len(fake.requests) == 4
-    assert sleeps == [1.0, 1.0, 1.0]
+    assert sleeps == [1.0, 2.0, 4.0]
     error = info.value
     assert error.kind == "preempted" and error.retries == 3
     assert error.mid_stream is False and error.retry_after == 1.0
@@ -403,50 +402,49 @@ def test_stream_error_event_carries_code_message_and_mid_stream_flag():
     assert bare.value.code == "" and "(error)" in str(bare.value)
 
 
-# -- X-Sonder-Priority bump --------------------------------------------------
+# -- backoff, jitter and minimum budget ----------------------------------------
 
 
-@pytest.mark.parametrize("original,expected", [
-    ("3", ["3", "4", "5", "6"]),
-    ("15", ["15", "16", "16", "16"]),
-    ("-2", ["-2", "-1", "0", "1"]),
-    ("16", ["16", "16", "16", "16"]),
+@pytest.mark.parametrize("rand,expected", [
+    (0.0, [1.0, 2.0, 4.0]),
+    (0.5, [1.125, 2.25, 4.5]),
+    (1.0, [1.25, 2.5, 5.0]),
 ])
-def test_each_retry_raises_an_integer_priority_by_one_capped_at_the_maximum(
-        monkeypatch, original, expected):
-    monkeypatch.setattr(gateway_module, "correlation_headers",
-                        lambda context: {"X-Sonder-Priority": original})
+def test_delay_doubles_per_retry_with_injected_jitter(rand, expected):
     fake = FakeServer(fail(503, "preempted", "1"))
+    sleeps: list[float] = []
     with serving(fake) as url:
         with pytest.raises(SonderInferencePreempted):
-            _generate(_gateway(url, []))
-    assert [h["x-sonder-priority"] for h in fake.headers] == expected
+            _generate(_gateway(url, sleeps, rand))
+    assert sleeps == expected
 
 
-def test_class_name_priority_is_sent_unchanged_on_every_attempt():
-    fake = FakeServer(fail(503, "preempted", "1"))
+def test_doubled_delay_is_capped_at_five_seconds_before_jitter():
+    fake = FakeServer(fail(503, "preempted", "3"))
+    sleeps: list[float] = []
     with serving(fake) as url:
         with pytest.raises(SonderInferencePreempted):
-            _generate(_gateway(url, []))
-    assert [h["x-sonder-priority"] for h in fake.headers] == ["interactive"] * 4
+            _generate(_gateway(url, sleeps, 0.4), timeout=60.0)
+    assert sleeps == pytest.approx([3.3, 5.5, 5.5])
 
 
-def test_the_bump_does_not_leak_into_the_next_call(monkeypatch):
-    monkeypatch.setattr(gateway_module, "correlation_headers",
-                        lambda context: {"X-Sonder-Priority": "3"})
-    fake = FakeServer(fail(503, "preempted", "1"), good_json(), good_json())
+def test_retry_is_skipped_when_less_than_the_minimum_budget_would_remain():
+    fake = FakeServer(fail(503, "preempted", "1"), good_json())
+    sleeps: list[float] = []
+    token = Token()
     with serving(fake) as url:
-        gateway = _gateway(url, [])
-        _generate(gateway)
-        _generate(gateway)
-    assert [h["x-sonder-priority"] for h in fake.headers] == ["3", "4", "3"]
+        with pytest.raises(SonderInferencePreempted):
+            _generate(_gateway(url, sleeps), timeout=1.5, cancellation=token)
+    assert len(fake.requests) == 1
+    assert sleeps == [] and token.waits == []
 
 
-def test_bumped_priority_helper():
-    assert _bumped_priority("0", 0) == "0"
-    assert _bumped_priority("+4", 2) == "6"
-    assert _bumped_priority("subagent", 3) == "subagent"
-    assert _bumped_priority("background", 1) == "background"
+def test_retry_proceeds_when_more_than_the_minimum_budget_remains():
+    fake = FakeServer(fail(503, "preempted", "1"), good_json("ok"))
+    sleeps: list[float] = []
+    with serving(fake) as url:
+        response = _generate(_gateway(url, sleeps), timeout=2.5)
+    assert response.text == "ok" and sleeps == [1.0]
 
 
 # -- Responses client classifier ----------------------------------------------

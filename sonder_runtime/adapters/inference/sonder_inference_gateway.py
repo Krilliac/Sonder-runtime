@@ -38,7 +38,6 @@ taxonomy -- and adds what that generic peer cannot know:
 """
 from __future__ import annotations
 
-import contextvars
 import http.client
 import io
 import ipaddress
@@ -47,6 +46,7 @@ import logging
 import math
 import numbers
 import os
+import random as random_module
 import re
 import socket
 import ssl  # noqa: F401  (tests patch ssl through this module)
@@ -177,8 +177,11 @@ PREEMPT_MAX_RETRIES = 3
 PREEMPT_RETRY_MIN_SECONDS = 0.25
 PREEMPT_RETRY_MAX_SECONDS = 5.0
 PREEMPT_RETRY_DEFAULT_SECONDS = 1.0
-# ``X-Sonder-Priority`` accepts an integer in [-16, 16] or a class name.
-MAX_PRIORITY_INT = 16
+# Fraction of the clamped delay added at most as jitter, so victims preempted
+# together do not all re-send at the same instant.
+PREEMPT_RETRY_JITTER_FRACTION = 0.25
+# A re-send needs at least this much deadline left after the wait.
+PREEMPT_RETRY_MIN_BUDGET_SECONDS = 1.0
 READY_FILE_LIMIT = 65_536
 # The only host names Inference's Host check accepts on a loopback bind
 # (contract 2.3); any other loopback alias would be refused with 403.
@@ -339,8 +342,9 @@ class SonderInferencePreempted(DependencyUnavailable):
     up) and never ``SonderInferenceOverloaded`` (placement would move the
     request away from its prefix cache).  ``retry_after`` is the endpoint's
     ``Retry-After`` in seconds when it sent a usable one; ``mid_stream`` is
-    true when the stream had already delivered deltas, so replaying would
-    duplicate output; ``retries`` is how many re-sends were made before this
+    true when the error arrived on an already-accepted stream (chat path: only
+    after a delta was delivered; Responses client: every in-stream error frame),
+    so replaying could duplicate output; ``retries`` is how many re-sends were made before this
     error was raised.
     """
 
@@ -1578,36 +1582,6 @@ def correlation_headers(context: OperationContext) -> dict[str, str]:
     return headers
 
 
-# Per-attempt X-Sonder-Priority bump, set only around one POST by the retry
-# loop (same thread: ``_headers`` runs inside ``_post``).
-_PRIORITY_BUMP: contextvars.ContextVar[int] = contextvars.ContextVar(
-    "sonder_inference_priority_bump", default=0,
-)
-_NUMERIC_PRIORITY = re.compile(r"[+-]?[0-9]{1,2}")
-
-
-def _bumped_priority(value: str, bump: int) -> str:
-    """``value`` raised by ``bump`` when it is an integer, capped at the maximum.
-
-    A class name (``interactive`` / ``subagent`` / ``background``) is returned
-    unchanged: Inference reads a numeric value as "interactive class with this
-    scheduler integer", so replacing a class name with a number would change
-    the request's admission class rather than its rank.
-    """
-    if bump <= 0 or _NUMERIC_PRIORITY.fullmatch(value) is None:
-        return value
-    return str(min(MAX_PRIORITY_INT, int(value) + bump))
-
-
-def _request_headers(context: OperationContext) -> dict[str, str]:
-    headers = correlation_headers(context)
-    bump = _PRIORITY_BUMP.get()
-    priority = headers.get("X-Sonder-Priority")
-    if bump and priority is not None:
-        headers["X-Sonder-Priority"] = _bumped_priority(priority, bump)
-    return headers
-
-
 def _rfc3339(moment: datetime) -> str:
     return moment.astimezone(timezone.utc).strftime("%Y-%m-%dT%H:%M:%S.") + (
         "%03dZ" % (moment.microsecond // 1000)
@@ -1731,6 +1705,7 @@ class SonderInferenceGateway(OpenAICompatibleGateway):
         monotonic: Callable[[], float] = time.monotonic,
         wall_clock: Callable[[], datetime] | None = None,
         sleep: Callable[[float], None] = time.sleep,
+        random: Callable[[], float] = random_module.random,
         ollama_pool=None,
         profile_cache: launch_profile_cache.ProfileCache | None = None,
         residency_probe: ResidencyProbe | None = None,
@@ -1743,7 +1718,7 @@ class SonderInferenceGateway(OpenAICompatibleGateway):
             transport=transport or direct_post_transport,
             request_admission=request_admission,
             provider_label=PROVIDER_LABEL,
-            extra_headers=_request_headers,
+            extra_headers=correlation_headers,
             http_error_classifier=self._classify_http_error,
             connect_error_classifier=self._classify_connect_error,
             get_transport=get_transport or direct_get_transport,
@@ -1755,6 +1730,7 @@ class SonderInferenceGateway(OpenAICompatibleGateway):
         self._env = env
         self._monotonic = monotonic
         self._sleep = sleep
+        self._random = random
         self._wall_clock = wall_clock or (lambda: datetime.now(timezone.utc))
         self._ollama_pool = ollama_pool
         self._lock = threading.Lock()
@@ -2885,12 +2861,16 @@ class SonderInferenceGateway(OpenAICompatibleGateway):
             return None
         return value
 
-    @staticmethod
-    def _preempt_delay(error: SonderInferencePreempted) -> float:
+    def _preempt_delay(self, error: SonderInferencePreempted, attempt: int) -> float:
+        """Wait before re-send ``attempt`` (0-based): the clamped ``Retry-After``
+        doubled per attempt, re-clamped, plus 0-25% jitter."""
         delay = error.retry_after
         if delay is None:
             delay = PREEMPT_RETRY_DEFAULT_SECONDS
-        return min(PREEMPT_RETRY_MAX_SECONDS, max(PREEMPT_RETRY_MIN_SECONDS, delay))
+        delay = min(PREEMPT_RETRY_MAX_SECONDS, max(PREEMPT_RETRY_MIN_SECONDS, delay))
+        delay = min(PREEMPT_RETRY_MAX_SECONDS, delay * (2 ** attempt))
+        jitter = min(1.0, max(0.0, float(self._random())))
+        return delay * (1.0 + PREEMPT_RETRY_JITTER_FRACTION * jitter)
 
     @staticmethod
     def _nothing_delivered(live) -> bool:
@@ -2907,8 +2887,8 @@ class SonderInferenceGateway(OpenAICompatibleGateway):
 
     def _post_with_transient_retry(self, payload, cfg, settings, context, live) -> dict:
         # All attempts and the backoffs share one transport budget. ``busy_timeout``
-        # gets one retry; ``preempted`` up to PREEMPT_MAX_RETRIES, each raising
-        # X-Sonder-Priority by one. Only an HTTP error before SSE content, or an
+        # gets one retry; ``preempted`` up to PREEMPT_MAX_RETRIES with a doubling,
+        # jittered wait (same priority class). Only an HTTP error before SSE content, or an
         # error event before any delta, is ever replayed.
         deadline = self._monotonic() + self._call_timeout(settings, context)
         busy_retried = False
@@ -2917,7 +2897,6 @@ class SonderInferenceGateway(OpenAICompatibleGateway):
             timeout = min(self._call_timeout(settings, context), deadline - self._monotonic())
             if timeout <= 0:
                 raise DeadlineExceeded("sonder-inference retry budget exhausted")
-            bump_token = _PRIORITY_BUMP.set(preempt_retries)
             failure: SonderInferenceBusyTimeout | SonderInferencePreempted
             try:
                 with trust_scope(settings.ca_bundle), stall_limits(
@@ -2934,8 +2913,6 @@ class SonderInferenceGateway(OpenAICompatibleGateway):
                     raise
                 failure = SonderInferencePreempted(str(exc), mid_stream=exc.mid_stream)
                 failure.__cause__ = exc
-            finally:
-                _PRIORITY_BUMP.reset(bump_token)
             if isinstance(failure, SonderInferenceBusyTimeout):
                 if busy_retried or not self._nothing_delivered(live):
                     raise failure
@@ -2946,8 +2923,8 @@ class SonderInferenceGateway(OpenAICompatibleGateway):
                 if (failure.mid_stream or preempt_retries >= PREEMPT_MAX_RETRIES
                         or not self._nothing_delivered(live)):
                     raise failure
-                delay = self._preempt_delay(failure)
-            if deadline - self._monotonic() <= delay:
+                delay = self._preempt_delay(failure, preempt_retries)
+            if deadline - self._monotonic() - delay < PREEMPT_RETRY_MIN_BUDGET_SECONDS:
                 raise failure
             if context.cancellation is not None:
                 context.cancellation.wait(delay)
@@ -3019,6 +2996,7 @@ class SonderInferenceGateway(OpenAICompatibleGateway):
             worker, transport=transport, get_transport=get_transport,
             request_admission=self._request_admission, env=self._env,
             monotonic=self._monotonic, wall_clock=self._wall_clock,
+            sleep=self._sleep, random=self._random,
             residency_probe=self._residency_probe,
         )
         with self._lock:
