@@ -197,12 +197,22 @@ class ExtensionApplicationFacade:
         project_id: str | None,
         authority: ExtensionAuthority,
     ) -> ExtensionInstallRecord:
-        """Admit an artifact only from an accepted artifact-fetch result."""
+        """Admit an artifact only from an accepted artifact-fetch result.
+
+        The fetch result proves a digest, a size and a file type, which the
+        registry binds to the configured provenance record.  It does not
+        verify the provenance signature: no extension signature verifier
+        exists (an Authenticode ``signature_verified`` flag in the fetch
+        result signs the file, not the manifest digest, and is not trusted
+        here).  Signatures are therefore reported unverified, so provenance
+        admission records the install as ``unverified``: disabled and not
+        runnable until a real verifier is composed.
+        """
         authority.require("install")
         receipt = ExtensionArtifactReceipt.from_verification(verification)
         return self._registry.install_verified(
             manifest, receipt, scope=scope, project_id=project_id,
-            signatures_verified=True,
+            signatures_verified=False,
         )
 
     def inspect(self, experiment_id: str, authority: ExtensionAuthority) -> ExperimentSnapshot:

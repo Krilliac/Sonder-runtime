@@ -36,6 +36,7 @@ from ..adapters.inspection_executor import InspectionExecutorAdapter
 from ..adapters.local_observability import LocalObservabilitySink
 from ..adapters.model_gateway_factory import build_model_gateway
 from ..adapters.operations_event_sink import OperationsEventSink
+from ..adapters.operations_events_reader import operations_events_reader as _operations_events_reader
 from ..adapters.observability.event_bridge import TeeEventSink
 from ..adapters.persistence.autopilot_repository import AutopilotRepository
 from ..adapters.persistence.durable_continuation import (
@@ -1989,6 +1990,7 @@ def build_application(
     live_telemetry = _compose_live_telemetry(
         config, runtime_redactor, provider_bindings,
     )
+    operations_events_page = _operations_events_reader(runtime_redactor)
     # The export bridge is a sibling of the durable sink inside the local
     # inspection decorator: LocalObservabilitySink itself still has no
     # exporter, and operations.db still receives every event first.
@@ -2183,6 +2185,7 @@ def build_application(
         compute_job_worker=get_compute_job_worker,
         compute_service=get_compute_service,
         compute_inventory_page=compute_inventory_page,
+        operations_events_page=operations_events_page,
         compute_refresh_page=compute_refresh_page,
         close_compute=close_compute,
         close_delegation=close_delegation,
