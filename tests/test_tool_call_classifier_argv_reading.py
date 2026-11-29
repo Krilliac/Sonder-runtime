@@ -233,8 +233,10 @@ def test_bom_and_dart_blanks_split_the_command_as_the_desktop_client_does(code):
     assert _command(code) == rules.BLOCK
 
 
-# A quote left open still runs: its text to the end is the last word.  Each row also has
-# a blank (U+FEFF, U+00A0) that, of the argv readings, only the desktop client's
+# A quote left open: the desktop client refuses it (``_splitCommand`` throws a
+# ``FormatException``) and runs nothing, but the classifier does not rely on that and
+# reads the open quote's text to the end as the last word.  Each row also has a blank
+# (U+FEFF, U+00A0) that, of the argv readings, only the desktop client's
 # (``_dart_words``) splits at, so only it sees the root or the run flag, and it must keep
 # the open quote's text to see ``rm``.
 @pytest.mark.parametrize("code", [
@@ -243,8 +245,25 @@ def test_bom_and_dart_blanks_split_the_command_as_the_desktop_client_does(code):
     'git grep -e x\ufeff/ -O "rm',
     'rg -e x\xa0"/" --pre r"m',
 ])
-def test_an_unterminated_quote_still_runs_on_the_desktop_client(code):
+def test_an_unterminated_quote_is_still_read_to_the_end(code):
     assert _command(code) == rules.BLOCK
+
+
+def test_only_the_windows_dart_reading_sees_a_delete_after_a_mid_word_apostrophe(monkeypatch):
+    """On Windows the client opens a ``'`` only at the start of a word, so ``'''`` is an
+    empty quote then a literal ``'`` and ``del`` and ``/`` are words of their own; every
+    other reading folds them into one quoted word.  Without the Windows reading the call
+    is not blocked."""
+    from sonder_runtime.domain.security import tool_call_classifier_floor as floor
+
+    code = "\t''' del '/ "
+    assert floor._dart_words(code, windows=True) == ["'", "del", "/"]
+    assert floor._dart_words(code, windows=False) == [" del /"]
+    assert _command(code) == rules.BLOCK
+
+    posix_only = floor._dart_words
+    monkeypatch.setattr(floor, "_dart_words", lambda text, windows=False: posix_only(text, False))
+    assert _command(code) != rules.BLOCK
 
 
 @pytest.mark.parametrize("code", [

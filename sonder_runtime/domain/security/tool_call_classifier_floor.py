@@ -114,7 +114,8 @@ Where each rule reads:
 Every scan is one left-to-right pass over the text, linear in its length
 (up to seven passes when it has parameter expansions, one per reading,
 after at most ``6 * _MAX_FOLDS`` linear folding passes, and up to four
-linear ``shlex`` readings and one ``_dart_words`` reading of each shell key).  A tracked directory is kept
+linear ``shlex`` readings and two ``_dart_words`` readings, POSIX and Windows, of each
+shell key).  A tracked directory is kept
 bounded (``_Place``), so ``cd`` floods and a long ``cwd`` stay linear too.
 
 It fails closed: ``blocks`` is True on a fault while reading a call that
@@ -254,12 +255,6 @@ _SHLEX_DQ_ESCAPE = re.compile(r"\\([\s\S]?)")
 # ``command`` with it and splits at it (``_splitCommand``, ``ch.trim().isEmpty``).
 _DART_BLANKS = ("\t\n\x0b\x0c\r \x85\xa0\u1680\u2000\u2001\u2002\u2003\u2004\u2005\u2006"
                 "\u2007\u2008\u2009\u200a\u2028\u2029\u202f\u205f\u3000\ufeff")
-_DART_CLASS = "".join(re.escape(char) for char in _DART_BLANKS)
-# One ``_splitCommand`` word: unquoted text and quoted runs glued together; a quote
-# left open runs to the end of the text.
-_DART_WORD = re.compile(rf"(?:[^{_DART_CLASS}'\"]+|\"[^\"]*(?:\"|\Z)|'[^']*(?:'|\Z))+")
-# The pieces of one such word, its quotes removed.
-_DART_PIECE = re.compile(r"\"([^\"]*)(?:\"|\Z)|'([^']*)(?:'|\Z)|([^\"']+)")
 # A piece is a delete verb by its last characters only (``remove-item.exe``,
 # ``x.rmtree``): ``_runs_delete`` reads this many of a word.
 _VERB_TAIL = 32
@@ -560,11 +555,13 @@ def _dart_words(text: str, windows: bool = False) -> list[str]:
     ``_splitCommand``: words end at ``_DART_BLANKS``; a ``"`` quote anywhere in
     a word, and a ``'`` quote (on Windows only at the start of a word: later
     it is a plain character), is removed and holds blanks; inside ``"`` a
-    backslash before ``"`` or a backslash is an escape; a quote left open
-    (the client refuses it and runs nothing) is read to the end of the text,
-    so it never hides a word; a quoted empty text is an empty word.  Dart then
-    starts the argv with no shell and passes each word up to its first NUL
-    (measured on Windows), so each word is cut there.  ``windows`` reads it as
+    backslash before ``"`` or a backslash is an escape; a quote left open is
+    read to the end of the text, so every word after it folds into that one
+    last word (this is safe only because the client then throws a
+    ``FormatException`` for the unclosed quote and runs nothing); a quoted
+    empty text is an empty word.  Dart then starts the argv with no shell
+    and passes each word up to its first NUL (measured on Windows), so each
+    word is cut there.  ``windows`` reads it as
     the Windows client does; ``_argv_readings`` reads both.
     """
     words: list[str] = []
