@@ -171,10 +171,10 @@ def test_session_field_needs_a_session():
         chat_top_k.session_field(20, "none")
 
 
-def test_resolve_turn_top_k_reads_the_session():
-    assert chat_top_k.resolve_turn_top_k(session="s-r") is None
+def test_top_k_kwargs_reads_the_session():
+    assert chat_top_k.top_k_kwargs(session="s-r") == {}
     top_k_settings.STORE.set("s-r", 33)
-    assert chat_top_k.resolve_turn_top_k(session="s-r") == 33
+    assert chat_top_k.top_k_kwargs(session="s-r") == {"top_k": 33}
 
 
 # --- the value reaches the model call -------------------------------------------

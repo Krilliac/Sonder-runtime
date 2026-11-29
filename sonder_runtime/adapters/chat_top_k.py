@@ -15,11 +15,6 @@ from ..domain.sampling_top_k import check_top_k, parse_top_k_setting
 from .chat_temperature import http_temperature_owner
 
 
-def resolve_turn_top_k(*, session: object = None) -> int | None:
-    """The session's top-k, or ``None`` (none sent)."""
-    return STORE.get(session)
-
-
 def top_k_kwargs(*, session: object = None) -> dict[str, int]:
     """``{"top_k": k}`` when the session set one, else ``{}`` (call shape unchanged)."""
     value = STORE.get(session)
@@ -67,7 +62,6 @@ def slash_topk(
 
 __all__ = [
     "check_top_k",
-    "resolve_turn_top_k",
     "session_field",
     "slash_topk",
     "store_session_field",
