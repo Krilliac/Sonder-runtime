@@ -158,19 +158,16 @@ class _FanoutListState extends State<FanoutList> {
             ].join(' · ')),
             actions: [
               if (_running(run))
+                // The Tooltip's message is the button's semantic tooltip; the
+                // TextButton keeps its own tap action and enabled state.
                 Tooltip(
                   message: 'Cancel fanout run ${run.id}',
-                  child: Semantics(
-                    label: 'Cancel fanout run ${run.id}',
-                    excludeSemantics: true,
-                    button: true,
-                    child: TextButton(
-                      key: Key('fanout-cancel-${run.id}'),
-                      onPressed: _cancelling.contains(run.id)
-                          ? null
-                          : () => unawaited(_cancel(run)),
-                      child: const Text('Cancel'),
-                    ),
+                  child: TextButton(
+                    key: Key('fanout-cancel-${run.id}'),
+                    onPressed: _cancelling.contains(run.id)
+                        ? null
+                        : () => unawaited(_cancel(run)),
+                    child: const Text('Cancel'),
                   ),
                 ),
             ],

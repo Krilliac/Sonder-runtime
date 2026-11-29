@@ -86,17 +86,11 @@ class SessionExport {
   final String fileName;
   final String json;
 
-  const SessionExport({required this.fileName, required this.json});
-
   /// Whether the server cut the export at its event cap (`truncated: true`).
-  bool get truncated {
-    try {
-      final decoded = jsonDecode(json);
-      return decoded is Map && decoded['truncated'] == true;
-    } catch (_) {
-      return false;
-    }
-  }
+  final bool truncated;
+
+  const SessionExport(
+      {required this.fileName, required this.json, this.truncated = false});
 }
 
 /// One row of `GET /v1/sessions` (server S7).
@@ -184,7 +178,10 @@ class SessionsApi {
         await _get(endpoint.uri('/v1/sessions/${_id(sessionId)}/export'));
     if (body == null) return null;
     final safe = sessionId.trim().replaceAll(RegExp(r'[^A-Za-z0-9._-]'), '_');
-    return SessionExport(fileName: 'sonder-session-$safe.json', json: text);
+    return SessionExport(
+        fileName: 'sonder-session-$safe.json',
+        json: text,
+        truncated: body['truncated'] == true);
   }
 
   /// List sessions (server S7). Null when the server has no list route.

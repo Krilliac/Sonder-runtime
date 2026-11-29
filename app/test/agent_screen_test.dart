@@ -131,6 +131,7 @@ class RejectingArchive extends FakeAgents {
 class DelegatingAgents extends EmptyAgents {
   final delegated = <String>[];
   Object? failure;
+  Completer<void>? gate;
   final failures = <Object>[];
   bool created = false;
   @override
@@ -144,6 +145,7 @@ class DelegatingAgents extends EmptyAgents {
   Future<AgentReceipt> agentDelegate(String task,
       {required String commandId, String project = ''}) async {
     if (failure != null) throw failure!;
+    await gate?.future;
     delegated.add('$task|$commandId|$project');
     if (failures.isNotEmpty) throw failures.removeAt(0);
     created = true;
@@ -1176,6 +1178,32 @@ void main() {
   }
 
   String idOf(String call) => call.split('|')[1];
+
+  testWidgets('New agent cannot be dismissed while the request is pending',
+      (tester) async {
+    final api = DelegatingAgents()..gate = Completer<void>();
+    await openNewAgent(tester, api);
+    await tester.enterText(find.byKey(const Key('new-agent-task')), 'Do it');
+    await tester.pump();
+    await tester.tap(find.byKey(const Key('new-agent-start')));
+    await tester.pump();
+    // Barrier tap and Escape both ask the route to pop.
+    await tester.tapAt(const Offset(5, 5));
+    await tester.pumpAndSettle();
+    expect(find.byKey(const Key('new-agent-task')), findsOneWidget);
+    await tester.sendKeyEvent(LogicalKeyboardKey.escape);
+    await tester.pumpAndSettle();
+    expect(find.byKey(const Key('new-agent-task')), findsOneWidget);
+    expect(find.byType(AgentScreen), findsOneWidget);
+    api.gate!.complete();
+    await tester.pumpAndSettle();
+    expect(find.byKey(const Key('new-agent-task')), findsNothing);
+    expect(find.byType(AgentScreen), findsOneWidget);
+    expect(api.delegated, hasLength(1));
+    await tester.pumpWidget(const SizedBox());
+    tester.view.resetPhysicalSize();
+    tester.view.resetDevicePixelRatio();
+  });
 
   testWidgets('a retry after an uncertain failure reuses the command id',
       (tester) async {

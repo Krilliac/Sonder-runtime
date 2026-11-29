@@ -883,7 +883,7 @@ void main() {
       final backend = FakeChatBackend()
         ..serverSessions = const SessionPage(
             sessions: [SessionSummary(id: 'c', title: 'Server chat')])
-        ..exportJson = '{"truncated":true}';
+        ..exportTruncated = true;
       await pumpShell(tester, backend,
           size: _phone, prefs: _seed(), clock: _clock);
       await _settle(tester);

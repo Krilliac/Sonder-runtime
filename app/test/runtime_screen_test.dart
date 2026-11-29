@@ -2,6 +2,7 @@ import 'dart:async';
 import 'dart:convert';
 
 import 'package:flutter/material.dart';
+import 'package:flutter/semantics.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:http/http.dart' as http;
 import 'package:http/testing.dart';
@@ -475,6 +476,34 @@ void main() {
     expect(data.fanoutCancelled, ['fan-run']);
     // The list reads again after the cancel.
     expect(data.fanoutReads, 2);
+  });
+
+  testWidgets('fanout Cancel keeps its tap action and enabled state',
+      (tester) async {
+    final handle = tester.ensureSemantics();
+    final data = FakeRuntimeData(
+      fanoutList: const [
+        FanoutSummary(
+            id: 'fan-run', status: 'running', selected: 3, running: 2),
+      ],
+    );
+    await pumpRuntime(tester,
+        info: healthySystemInfo(), data: data, category: 'models');
+    await tester.ensureVisible(find.byKey(const Key('fanout-details')));
+    await tester.pumpAndSettle();
+    await tester.tap(find.text('Recent fanout runs'));
+    await tester.pumpAndSettle();
+    final cancel = find.byKey(const Key('fanout-cancel-fan-run'));
+    await tester.ensureVisible(cancel);
+    await tester.pumpAndSettle();
+    final node = tester.getSemantics(cancel);
+    final data0 = node.getSemanticsData();
+    expect(data0.hasAction(SemanticsAction.tap), isTrue);
+    expect(data0.flagsCollection.isEnabled.toString(), contains('isTrue'));
+    // The tooltip is exposed on the node that wraps the button.
+    expect(node.parent!.getSemanticsData().tooltip,
+        'Cancel fanout run fan-run');
+    handle.dispose();
   });
 
   testWidgets('a failed fanout cancel shows the server message',

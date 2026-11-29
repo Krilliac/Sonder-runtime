@@ -88,6 +88,15 @@ class _NewAgentDialogState extends State<_NewAgentDialog> {
   bool _sending = false;
   String? _error;
 
+  /// The buttons stay live while the dialog animates out; close once.
+  bool _closed = false;
+
+  void _close([AgentReceipt? receipt]) {
+    if (_closed) return;
+    _closed = true;
+    Navigator.of(context).pop(receipt);
+  }
+
   @override
   void dispose() {
     _task.dispose();
@@ -110,7 +119,7 @@ class _NewAgentDialogState extends State<_NewAgentDialog> {
     try {
       final receipt = await widget.api
           .agentDelegate(task, commandId: _commandId, project: project);
-      if (mounted) Navigator.of(context).pop(receipt);
+      if (mounted) _close(receipt);
     } catch (e) {
       if (!mounted) return;
       final definite = e is SonderException &&
@@ -130,60 +139,65 @@ class _NewAgentDialogState extends State<_NewAgentDialog> {
 
   @override
   Widget build(BuildContext context) {
-    return AlertDialog(
-      title: const Text('New agent'),
-      content: SizedBox(
-        width: 420,
-        child: Column(
-          mainAxisSize: MainAxisSize.min,
-          crossAxisAlignment: CrossAxisAlignment.start,
-          children: [
-            TextField(
-              key: const Key('new-agent-task'),
-              controller: _task,
-              autofocus: true,
-              minLines: 3,
-              maxLines: 8,
-              maxLength: 12000,
-              decoration: const InputDecoration(
-                labelText: 'Task',
-                hintText: 'What should this agent do?',
-              ),
-              onChanged: (_) => setState(() {}),
+    // While the request is in flight neither the barrier nor Escape may
+    // dismiss the form: the agent could start with nobody watching the result.
+    return PopScope(
+        canPop: !_sending,
+        child: AlertDialog(
+          title: const Text('New agent'),
+          content: SizedBox(
+            width: 420,
+            child: Column(
+              mainAxisSize: MainAxisSize.min,
+              crossAxisAlignment: CrossAxisAlignment.start,
+              children: [
+                TextField(
+                  key: const Key('new-agent-task'),
+                  controller: _task,
+                  autofocus: true,
+                  minLines: 3,
+                  maxLines: 8,
+                  maxLength: 12000,
+                  decoration: const InputDecoration(
+                    labelText: 'Task',
+                    hintText: 'What should this agent do?',
+                  ),
+                  onChanged: (_) => setState(() {}),
+                ),
+                TextField(
+                  key: const Key('new-agent-project'),
+                  controller: _project,
+                  decoration: const InputDecoration(
+                    labelText: 'Project folder (optional)',
+                    helperText:
+                        'Empty starts the agent in a new private folder '
+                        '(owner or administrator).',
+                  ),
+                ),
+                if (_error != null)
+                  Padding(
+                    padding: const EdgeInsets.only(top: SonderSpace.sm),
+                    child: Text(_error!,
+                        key: const Key('new-agent-error'),
+                        style: TextStyle(
+                            color: Theme.of(context).colorScheme.error)),
+                  ),
+              ],
             ),
-            TextField(
-              key: const Key('new-agent-project'),
-              controller: _project,
-              decoration: const InputDecoration(
-                labelText: 'Project folder (optional)',
-                helperText: 'Empty starts the agent in a new private folder '
-                    '(owner or administrator).',
-              ),
+          ),
+          actions: [
+            TextButton(
+              onPressed: _sending ? null : _close,
+              child: const Text('Cancel'),
             ),
-            if (_error != null)
-              Padding(
-                padding: const EdgeInsets.only(top: SonderSpace.sm),
-                child: Text(_error!,
-                    key: const Key('new-agent-error'),
-                    style:
-                        TextStyle(color: Theme.of(context).colorScheme.error)),
-              ),
+            FilledButton(
+              key: const Key('new-agent-start'),
+              onPressed:
+                  _sending || _task.text.trim().isEmpty ? null : () => _start(),
+              child: Text(_sending ? 'Starting...' : 'Start agent'),
+            ),
           ],
-        ),
-      ),
-      actions: [
-        TextButton(
-          onPressed: _sending ? null : () => Navigator.of(context).pop(),
-          child: const Text('Cancel'),
-        ),
-        FilledButton(
-          key: const Key('new-agent-start'),
-          onPressed:
-              _sending || _task.text.trim().isEmpty ? null : () => _start(),
-          child: Text(_sending ? 'Starting...' : 'Start agent'),
-        ),
-      ],
-    );
+        ));
   }
 }
 
@@ -884,9 +898,9 @@ class _AgentScreenState extends State<AgentScreen> with WidgetsBindingObserver {
       builder: (context) => AlertDialog(
         title: Text('Archive ${lane.displayTitle}?'),
         content: const Text(
-          'Archiving is permanent and cannot be undone. It removes this '
-          'agent’s queued instructions and report messages. The transcript '
-          'stays available.',
+          'Archiving is permanent and cannot be undone. It deletes this '
+          'agent’s delivered messages and acknowledged reports. The server '
+          'only allows it once nothing is queued or unread.',
         ),
         actions: [
           TextButton(
@@ -1560,8 +1574,7 @@ class _AgentScreenState extends State<AgentScreen> with WidgetsBindingObserver {
         rows.add(Padding(
           padding: const EdgeInsets.fromLTRB(
               SonderSpace.xl, SonderSpace.xs, SonderSpace.md, SonderSpace.md),
-          child: Text(
-              'No agent conversations yet. Use New agent to start one.',
+          child: Text('No agent conversations yet. Use New agent to start one.',
               style: text.bodySmall?.copyWith(color: tokens.muted)),
         ));
       }

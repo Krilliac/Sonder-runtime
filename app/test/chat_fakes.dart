@@ -129,6 +129,7 @@ class FakeChatBackend implements ChatBackend {
   final List<String> exportServerSessionCalls = <String>[];
   Object? exportServerSessionError;
   String? exportJson;
+  bool exportTruncated = false;
   ApprovalOutcome approvalOutcome =
       const ApprovalOutcome(ApprovalStatus.approved, nonce: 'n_c41a');
   ApprovalOutcome denialOutcome =
@@ -169,7 +170,8 @@ class FakeChatBackend implements ChatBackend {
     exportServerSessionCalls.add(sessionId);
     if (exportServerSessionError != null) throw exportServerSessionError!;
     return SessionExport(
-        fileName: 'sonder-session-$sessionId.json', json: exportJson ?? '{"id":"$sessionId"}');
+        fileName: 'sonder-session-$sessionId.json', json: exportJson ?? '{"id":"$sessionId"}',
+        truncated: exportTruncated);
   }
 
   @override
