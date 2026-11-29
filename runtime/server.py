@@ -199,7 +199,7 @@ import fanout_prompt_vault
 from sonder_runtime.adapters.model_transport import ModelCallError
 from sonder_runtime.adapters.model_request_admission import host_model_request_admission
 from sonder_runtime.application.session.provider_attempts import (
-    complete_scoped_provider_request, deferred_provider_request_scope, dispatch_provider,
+    complete_scoped_provider_request, deferred_provider_request_scope, dispatch_provider, report_provider_retry, dispatch_resendable,
 )
 from sonder_runtime.application.session.model_steps import (
     run_model_step, wrap_model_generator,
@@ -545,6 +545,7 @@ from sonder_runtime.domain.cancellation_policy import (
     cancellation_requested as _cancel_requested,
 )
 from sonder_runtime.application import foreground_turns as _foreground_turns
+from sonder_runtime.application.context import bind_task_id as _bind_task_id
 from sonder_runtime.domain.code_gate_policy import (
     check_python_static_errors as _code_gate_static_errors,
     code_gate_compile_only_target as _code_gate_compile_only_policy,
@@ -955,9 +956,6 @@ def _remember_unsupported_think_option(model) -> None:
         return
     with _THINKING_CAPABILITY_LOCK:
         _THINK_OPTION_UNSUPPORTED_CACHE.add(name)
-
-
-
 
 
 def _cloud_extra_usage_fallback(model, error):
@@ -4232,6 +4230,7 @@ def _record_outcome_and_maybe_distill(interaction_id, signal, *, source):
                 claim_token,
                 lambda transaction: reflection.store_prepared_lesson(
                     transaction, interaction_id, candidate,
+                    policy=reflection.lesson_policy(_application()),
                 ),
             )
             claim_may_exist = False
@@ -4405,9 +4404,10 @@ def _record_failure_pitfall(interaction_id, task, response, error):
     the callers, which only pass model-attributable failures.
 
     Returns ``(lesson_id, note)``. ``note`` is empty whenever the pipeline ran
-    to completion - including when the gates deliberately refused a weak
-    lesson - and carries a short diagnostic when distillation raised. The two
-    are reported apart because a refusal and a crash both used to return "",
+    to completion - including when the quality gates deliberately refused a
+    weak lesson - and carries a short diagnostic when distillation raised or
+    the memory policy refused the write. The cases are reported apart because
+    a policy refusal and a crash both used to return "",
     which makes a pitfall path that breaks during an unattended run look
     exactly like one that had nothing worth learning. Staying best-effort
     still matters more than the note: a broken distiller must never fail the
@@ -4434,9 +4434,12 @@ def _record_failure_pitfall(interaction_id, task, response, error):
                 conn.execute("BEGIN IMMEDIATE")
                 stored = reflection.store_prepared_lesson(
                     conn, interaction_id, candidate,
+                    policy=reflection.lesson_policy(_application()),
                 )
         finally:
             conn.close()
+        if stored.get("result") == "memory_policy_refused":
+            return "", "pitfall lesson refused by the memory policy"
         return str(stored.get("lesson_id") or ""), ""
     except Exception as exc:
         return "", "pitfall distillation failed: %s: %s" % (
@@ -4689,6 +4692,7 @@ def _post_model(
     # retry, so that recovery cannot eat the ordinary transient retry budget.
     compaction_spent = False
     think_option_fallback_spent = False
+    retry_notice = None  # a due transient retry; reported where it is sent
     attempt_index = 0
     while attempt_index < max_attempts:
         attempt = attempt_index + 1
@@ -4721,6 +4725,9 @@ def _post_model(
                 retry_after_seconds=admission.retry_after,
             )
         attempt_index = attempt
+        if retry_notice is not None:
+            report_provider_retry("sonder-inference", attempt=attempt, **retry_notice)
+            retry_notice = None
         failure = None
         embedded_detail = ""
         # Passed only when set: callers/tests that replace `_post` with a
@@ -4879,6 +4886,7 @@ def _post_model(
             ),
             delay_ms=int(delay * 1000),
         )
+        retry_notice = {"error": failure, "delay_ms": int(delay * 1000)}
         if delay:
             time.sleep(delay)
 
@@ -5313,14 +5321,11 @@ def _chat_request(
     return out, content
 
 
-
-
 def _format_model_call_error(error: ModelCallError) -> str:
     return _format_runtime_model_call_error_policy(
         error,
         **_ollama_error_endpoint(),
     )
-
 
 
 def _post(
@@ -5351,6 +5356,7 @@ def _post(
         )
     )
 
+    failed_sends = []  # reason codes of this request's failed sends: a later send is a pool failover
     def send(origin):
         effective_payload, stripped = _pool_wiring.strip_default_num_thread_for_remote(
             payload, origin=origin, is_loopback_fn=ollama_endpoint.is_loopback, env_int_fn=_env_int_option,
@@ -5373,8 +5379,8 @@ def _post(
             remaining = deadline - time.monotonic()
             if remaining <= 0:
                 raise TimeoutError("Sonder Inference worker pool request timeout expired")
-            from sonder_runtime.adapters.inference.sonder_inference_gateway import si_auth_headers
-            headers = {"Content-Type": "application/json", **si_auth_headers(origin)}
+            from sonder_runtime.adapters.inference.si_pool_headers import si_pool_headers
+            headers = si_pool_headers(origin, remaining=remaining)
             if local_only or (is_inference_path and not cloud_consented):
                 headers["X-Sonder-Local-Only"] = "1"
             req = urllib.request.Request(f"{origin}{path}", data=wire_bytes, headers=headers)
@@ -5394,7 +5400,7 @@ def _post(
                     return parsed
 
             if path in {"/v1/chat/completions", "/v1/completions"}:  # metadata probes are not inference
-                return dispatch_provider("sonder-inference", path, wire_obj, transport)
+                return dispatch_resendable(dispatch_provider, failed_sends, "sonder-inference", path, wire_obj, transport)
             return transport()
 
     if local_only and not ollama_endpoint.is_loopback(BASE):
@@ -14111,7 +14117,7 @@ def _vision_openai_compatible(
     *, model: str, question: str, encoded: str, mime: str, timeout: int,
 ) -> str:
     """Send a local guarded multimodal vision prompt to a loopback OpenAI-compatible VLM."""
-    import urllib.request
+    from sonder_runtime.adapters.inference.si_text_capture import no_capture_headers
 
     base_url = (
         os.environ.get("SONDER_VISION_BASE_URL", "").strip()
@@ -14160,7 +14166,7 @@ def _vision_openai_compatible(
         "max_tokens": 1024,
         "chat_template_kwargs": {"enable_thinking": False},
     }
-    headers = {"Content-Type": "application/json", "Accept": "application/json"}
+    headers = {"Content-Type": "application/json", "Accept": "application/json", **no_capture_headers()}
     api_key = os.environ.get("SONDER_OPENAI_API_KEY", "").strip()
     if api_key:
         headers["Authorization"] = f"Bearer {api_key}"
@@ -14367,7 +14373,11 @@ def sonder_remember_fact(
     # SPEC-3: fact persistence routes through the UnitOfWork-owned
     # MemoryRepository; passing _DB_PATH keeps the tool on the server's
     # database (tests repoint it), with the same connection semantics.
-    with _application().unit_of_work(db_path=_DB_PATH) as uow:
+    from sonder_runtime.application.memory.write_gate import admit_asserted_fact
+
+    application = _application()
+    admit_asserted_fact(getattr(application, "memory", None), text)
+    with application.unit_of_work(db_path=_DB_PATH) as uow:
         # Facts are injected into EVERY project-scoped prompt, so storing the
         # same assertion twice spends prompt budget on a repeat forever. The
         # match is scoped to this one project: a fact another project already
@@ -19959,7 +19969,7 @@ def _autopilot_work_model(
     # expired or was taken over mid-task stops changing anything at the next
     # tool call instead of at the next checkpoint.
     fence = effect_fence.autopilot_fence(run.get("id", ""), run.get("owner_id", ""))
-    with effect_fence.held(fence), _tier_generation.local_only():
+    with effect_fence.held(fence), _tier_generation.local_only(), _bind_task_id(task.get("id")):
         output = _agent_impl(
             prompt,
             tier=run.get("tier", "code"),

@@ -124,6 +124,8 @@ def _record(monkeypatch, tmp_path, *, linux_result=None, low_result=None, config
         return run
 
     monkeypatch.setattr(linux.sys, "platform", "linux")
+    # Windows has no os.geteuid; the attestation needs a supervisor uid != candidate.
+    monkeypatch.setattr(os, "geteuid", lambda: 0, raising=False)
     if configured:
         monkeypatch.setenv(linux.CANDIDATE_UID_ENV, "210000")
     else:
@@ -260,6 +262,7 @@ def test_host_grade_binds_to_a_linux_uid_probe(monkeypatch, tmp_path):
     monkeypatch.setenv("SONDER_SELFMOD_DB", str(state / "selfmod.db"))
     monkeypatch.delenv("SONDER_SELFMOD_ACTIVE", raising=False)
     monkeypatch.setattr(linux.sys, "platform", "linux")
+    monkeypatch.setattr(os, "geteuid", lambda: 0, raising=False)
     monkeypatch.setenv(linux.CANDIDATE_UID_ENV, "210000")
     monkeypatch.setattr(linux, "run_isolated", lambda *_args, **_kwargs: {
         "exit_code": 0, "output": "candidate output", "passed": True,

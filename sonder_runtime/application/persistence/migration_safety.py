@@ -195,6 +195,17 @@ def prove_restore(
     return RestoreProof(proof.backup_path, str(destination), _utc_now(), restored)
 
 
+def refuse_future_schema(epochs: Mapping[str, int | None]) -> None:
+    """Raise ``FutureSchemaError`` if any named store is from a newer epoch."""
+    future = sorted(name for name, epoch in epochs.items()
+                    if epoch is not None and epoch > SUPPORTED_SCHEMA_EPOCH)
+    if future:
+        raise FutureSchemaError(
+            f"schema epoch is newer than supported epoch {SUPPORTED_SCHEMA_EPOCH}: "
+            + ", ".join(future)
+        )
+
+
 def adopt_schema_epoch(
     *,
     source_epoch: int | None,
@@ -250,5 +261,6 @@ __all__ = [
     "BackupProof", "BackupVerificationError", "BackupVerifier", "BridgeCleanupDecision",
     "EpochAdoption", "FutureSchemaError", "MigrationSafetyError", "RestoreProof",
     "RestoreVerificationError", "SUPPORTED_SCHEMA_EPOCH", "adopt_schema_epoch",
-    "decide_bridge_cleanup", "prove_restore", "verify_backup_before_migration",
+    "decide_bridge_cleanup", "prove_restore", "refuse_future_schema",
+    "verify_backup_before_migration",
 ]

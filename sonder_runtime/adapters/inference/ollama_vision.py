@@ -16,6 +16,7 @@ from ...domain.common.errors import (
 from ..provider_bindings import provider_bindings_from_env
 from . import gpu_admission, ollama_endpoint
 from .log_safe import redact_url, safe_origin, urlsplit_or_none
+from .si_text_capture import no_capture_headers
 
 logger = logging.getLogger(__name__)
 
@@ -155,6 +156,7 @@ class OllamaVisionGateway:
             headers = {
                 "Content-Type": "application/json",
                 "X-Sonder-Local-Only": "1",
+                **no_capture_headers(),
                 **si_auth_headers(origin),
             }
             with gpu_admission.process_service().admit(
