@@ -35,6 +35,7 @@ Security invariants:
 from __future__ import annotations
 
 import json
+import logging
 import math
 from pathlib import Path
 import re
@@ -52,6 +53,8 @@ from sonder_runtime.adapters.inspection.regex_worker import (
     RegexWorkerError,
 )
 
+
+_LOG = logging.getLogger(__name__)
 
 MAX_DATA_BYTES = 16 * 1024 * 1024
 MAX_SCHEMA_BYTES = 2 * 1024 * 1024
@@ -239,8 +242,11 @@ class _PatternMatcher:
             old.close()
         try:
             self._worker = RegexExecWorker(track_progress=True)
-        except RegexWorkerError:
+        except RegexWorkerError as exc:
             self._batching = False
+            # Once per matcher (``_batching`` stays False). Class only: the
+            # message could carry paths, and the pattern/text are never logged.
+            _LOG.debug("regex batching unavailable (%s); matching one value at a time", type(exc).__name__)
             return False
         self._worker_tracked = True
         return True

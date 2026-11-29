@@ -254,6 +254,12 @@ class RegexExecWorker:
         """
         try:
             if os.name == "nt":
+                # CPython's mmap does not expose ERROR_ALREADY_EXISTS, so a name
+                # collision cannot be detected; safety rests on the 128-bit random
+                # name being unguessable. A same-user process that did find the
+                # mapping could only freeze or advance the word, which disables
+                # the per-match watch; the batch deadline and the child's own
+                # per-text check still bound the run.
                 tag = "sonder-regex-" + secrets.token_hex(16)
                 self._progress = mmap.mmap(-1, 8, tagname=tag)
                 return "tag:" + tag, [], None
