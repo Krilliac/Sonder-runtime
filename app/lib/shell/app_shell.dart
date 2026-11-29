@@ -532,7 +532,14 @@ class _AppShellState extends State<AppShell>
       return;
     }
     if (mounted) {
-      showSonderToast(context, 'Copied ${export.fileName} to the clipboard');
+      showSonderToast(
+        context,
+        export.truncated
+            ? 'Copied a partial ${export.fileName} (the server cut it at its '
+                'event limit)'
+            : 'Copied ${export.fileName} to the clipboard',
+        kind: export.truncated ? StatusKind.warn : StatusKind.ok,
+      );
     }
   }
 

@@ -473,6 +473,33 @@ void main() {
     await tester.tap(find.byKey(const Key('fanout-cancel-confirm')));
     await tester.pumpAndSettle();
     expect(data.fanoutCancelled, ['fan-run']);
+    // The list reads again after the cancel.
+    expect(data.fanoutReads, 2);
+  });
+
+  testWidgets('a failed fanout cancel shows the server message',
+      (tester) async {
+    final data = FakeRuntimeData(
+      fanoutList: const [
+        FanoutSummary(
+            id: 'fan-run', status: 'running', selected: 3, running: 2),
+      ],
+    )..fanoutCancelError = SonderException('Not your run', httpStatus: 403);
+    await pumpRuntime(tester,
+        info: healthySystemInfo(), data: data, category: 'models');
+    await tester.ensureVisible(find.byKey(const Key('fanout-details')));
+    await tester.pumpAndSettle();
+    await tester.tap(find.text('Recent fanout runs'));
+    await tester.pumpAndSettle();
+    final cancel = find.byKey(const Key('fanout-cancel-fan-run'));
+    expect(find.byTooltip('Cancel fanout run fan-run'), findsOneWidget);
+    await tester.ensureVisible(cancel);
+    await tester.tap(cancel);
+    await tester.pumpAndSettle();
+    await tester.tap(find.byKey(const Key('fanout-cancel-confirm')));
+    await tester.pumpAndSettle();
+    expect(data.fanoutCancelled, ['fan-run']);
+    expect(find.text('Not your run'), findsOneWidget);
   });
 
   testWidgets('Observatory page opens the Observatory; Models shows providers',
@@ -1058,6 +1085,26 @@ void main() {
   });
 
   group('HttpRuntimeDataSource', () {
+    test('cancelFanout POSTs an empty object to the run cancel route',
+        () async {
+      final seen = <http.Request>[];
+      await http.runWithClient(() async {
+        const source = HttpRuntimeDataSource(
+            baseUrl: 'http://pc.test:11435/', apiKey: 'k');
+        await source.cancelFanout('fan-1');
+        expect(() => source.cancelFanout('a/b'), throwsArgumentError);
+        expect(() => source.cancelFanout(' '), throwsArgumentError);
+      },
+          () => MockClient((request) async {
+                seen.add(request);
+                return http.Response('{"cancelled":true}', 200);
+              }));
+      expect(seen, hasLength(1));
+      expect(seen.single.method, 'POST');
+      expect(seen.single.url.path, '/v1/fanout/fan-1/cancel');
+      expect(seen.single.body, '{}');
+    });
+
     test('reads work runs with auth and no redirects; 404 approvals is n/a',
         () async {
       final seen = <String>[];

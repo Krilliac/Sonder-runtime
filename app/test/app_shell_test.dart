@@ -855,6 +855,48 @@ void main() {
       await unmountChat(tester);
     });
 
+    testWidgets('a refused export shows the administrator message',
+        (tester) async {
+      final backend = FakeChatBackend()
+        ..serverSessions = const SessionPage(
+            sessions: [SessionSummary(id: 'c', title: 'Server chat')])
+        ..exportServerSessionError =
+            SonderException('forbidden', httpStatus: 403);
+      await pumpShell(tester, backend,
+          size: _phone, prefs: _seed(), clock: _clock);
+      await _settle(tester);
+      await tester.tap(find.byKey(const Key('shell-menu')));
+      await _settle(tester);
+      await tester.longPress(find.byKey(const ValueKey('c')));
+      await _settle(tester);
+      await tester.tap(find.byKey(const Key('thread-menu-export')));
+      await _settle(tester);
+      expect(find.textContaining('needs an administrator'), findsOneWidget);
+      await unmountChat(tester);
+    });
+
+    testWidgets('a truncated export says the copy is partial', (tester) async {
+      tester.binding.defaultBinaryMessenger.setMockMethodCallHandler(
+          SystemChannels.platform, (call) async => null);
+      addTearDown(() => tester.binding.defaultBinaryMessenger
+          .setMockMethodCallHandler(SystemChannels.platform, null));
+      final backend = FakeChatBackend()
+        ..serverSessions = const SessionPage(
+            sessions: [SessionSummary(id: 'c', title: 'Server chat')])
+        ..exportJson = '{"truncated":true}';
+      await pumpShell(tester, backend,
+          size: _phone, prefs: _seed(), clock: _clock);
+      await _settle(tester);
+      await tester.tap(find.byKey(const Key('shell-menu')));
+      await _settle(tester);
+      await tester.longPress(find.byKey(const ValueKey('c')));
+      await _settle(tester);
+      await tester.tap(find.byKey(const Key('thread-menu-export')));
+      await _settle(tester);
+      expect(find.textContaining('partial'), findsWidgets);
+      await unmountChat(tester);
+    });
+
     testWidgets('without listed server sessions there is no Export',
         (tester) async {
       await pumpShell(tester, FakeChatBackend(),

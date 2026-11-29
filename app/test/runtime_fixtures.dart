@@ -222,8 +222,12 @@ class FakeRuntimeData implements RuntimeDataSource {
   }
 
   @override
-  Future<List<FanoutSummary>> fanoutRuns() async => fanoutList;
+  Future<List<FanoutSummary>> fanoutRuns() async {
+    fanoutReads++;
+    return fanoutList;
+  }
 
+  int fanoutReads = 0;
   final List<String> fanoutCancelled = [];
   Object? fanoutCancelError;
 

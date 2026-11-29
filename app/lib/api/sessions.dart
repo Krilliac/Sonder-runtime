@@ -87,6 +87,16 @@ class SessionExport {
   final String json;
 
   const SessionExport({required this.fileName, required this.json});
+
+  /// Whether the server cut the export at its event cap (`truncated: true`).
+  bool get truncated {
+    try {
+      final decoded = jsonDecode(json);
+      return decoded is Map && decoded['truncated'] == true;
+    } catch (_) {
+      return false;
+    }
+  }
 }
 
 /// One row of `GET /v1/sessions` (server S7).

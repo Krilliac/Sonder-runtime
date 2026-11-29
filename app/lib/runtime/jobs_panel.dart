@@ -158,12 +158,20 @@ class _FanoutListState extends State<FanoutList> {
             ].join(' · ')),
             actions: [
               if (_running(run))
-                TextButton(
-                  key: Key('fanout-cancel-${run.id}'),
-                  onPressed: _cancelling.contains(run.id)
-                      ? null
-                      : () => unawaited(_cancel(run)),
-                  child: const Text('Cancel'),
+                Tooltip(
+                  message: 'Cancel fanout run ${run.id}',
+                  child: Semantics(
+                    label: 'Cancel fanout run ${run.id}',
+                    excludeSemantics: true,
+                    button: true,
+                    child: TextButton(
+                      key: Key('fanout-cancel-${run.id}'),
+                      onPressed: _cancelling.contains(run.id)
+                          ? null
+                          : () => unawaited(_cancel(run)),
+                      child: const Text('Cancel'),
+                    ),
+                  ),
                 ),
             ],
           ),

@@ -64,6 +64,129 @@ class _PendingCommand {
   _PendingCommand(this.action, this.content) : id = newAgentCommandId();
 }
 
+/// The New agent form. It owns its controllers (the fields are still on
+/// screen while the dialog animates out) and the request's command id: a
+/// retry of identical input after an uncertain failure reuses the id, while
+/// edited input or a definite refusal gets a fresh one (the server rejects a
+/// reused id with different input).
+class _NewAgentDialog extends StatefulWidget {
+  final SonderApi api;
+  final String initialProject;
+  const _NewAgentDialog({required this.api, required this.initialProject});
+
+  @override
+  State<_NewAgentDialog> createState() => _NewAgentDialogState();
+}
+
+class _NewAgentDialogState extends State<_NewAgentDialog> {
+  late final TextEditingController _task = TextEditingController();
+  late final TextEditingController _project =
+      TextEditingController(text: widget.initialProject);
+  String _commandId = newAgentCommandId();
+  String? _sentInput;
+  bool _keepId = false;
+  bool _sending = false;
+  String? _error;
+
+  @override
+  void dispose() {
+    _task.dispose();
+    _project.dispose();
+    super.dispose();
+  }
+
+  Future<void> _start() async {
+    final task = _task.text.trim();
+    final project = _project.text.trim();
+    final input = '$task\u0000$project';
+    if (_sentInput != null && (!_keepId || _sentInput != input)) {
+      _commandId = newAgentCommandId();
+    }
+    _sentInput = input;
+    setState(() {
+      _sending = true;
+      _error = null;
+    });
+    try {
+      final receipt = await widget.api
+          .agentDelegate(task, commandId: _commandId, project: project);
+      if (mounted) Navigator.of(context).pop(receipt);
+    } catch (e) {
+      if (!mounted) return;
+      final definite = e is SonderException &&
+          e.httpStatus != null &&
+          e.httpStatus! >= 400 &&
+          e.httpStatus! < 500 &&
+          !e.retryable;
+      setState(() {
+        _sending = false;
+        _keepId = !definite;
+        _error = e is SonderException
+            ? e.message
+            : 'Could not start the agent. Try again.';
+      });
+    }
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    return AlertDialog(
+      title: const Text('New agent'),
+      content: SizedBox(
+        width: 420,
+        child: Column(
+          mainAxisSize: MainAxisSize.min,
+          crossAxisAlignment: CrossAxisAlignment.start,
+          children: [
+            TextField(
+              key: const Key('new-agent-task'),
+              controller: _task,
+              autofocus: true,
+              minLines: 3,
+              maxLines: 8,
+              maxLength: 12000,
+              decoration: const InputDecoration(
+                labelText: 'Task',
+                hintText: 'What should this agent do?',
+              ),
+              onChanged: (_) => setState(() {}),
+            ),
+            TextField(
+              key: const Key('new-agent-project'),
+              controller: _project,
+              decoration: const InputDecoration(
+                labelText: 'Project folder (optional)',
+                helperText: 'Empty starts the agent in a new private folder '
+                    '(owner or administrator).',
+              ),
+            ),
+            if (_error != null)
+              Padding(
+                padding: const EdgeInsets.only(top: SonderSpace.sm),
+                child: Text(_error!,
+                    key: const Key('new-agent-error'),
+                    style:
+                        TextStyle(color: Theme.of(context).colorScheme.error)),
+              ),
+          ],
+        ),
+      ),
+      actions: [
+        TextButton(
+          onPressed: _sending ? null : () => Navigator.of(context).pop(),
+          child: const Text('Cancel'),
+        ),
+        FilledButton(
+          key: const Key('new-agent-start'),
+          onPressed:
+              _sending || _task.text.trim().isEmpty ? null : () => _start(),
+          child: Text(_sending ? 'Starting...' : 'Start agent'),
+        ),
+      ],
+    );
+  }
+}
+
 /// A control command the server did not confirm; its notice explains.
 class _NotConfirmed implements Exception {
   const _NotConfirmed();
@@ -736,97 +859,13 @@ class _AgentScreenState extends State<AgentScreen> with WidgetsBindingObserver {
   /// "New agent": asks for the task (and an optional project folder), then
   /// starts it with `POST /v1/agent-lanes/delegate` and opens the new lane.
   Future<void> _newAgent() async {
-    final task = TextEditingController();
-    final project = TextEditingController(text: widget.initialProject.trim());
-    final commandId = newAgentCommandId();
-    String? error;
-    var sending = false;
     final started = await showDialog<AgentReceipt>(
       context: context,
-      builder: (dialogContext) => StatefulBuilder(
-        builder: (context, setDialog) => AlertDialog(
-          title: const Text('New agent'),
-          content: SizedBox(
-            width: 420,
-            child: Column(
-              mainAxisSize: MainAxisSize.min,
-              crossAxisAlignment: CrossAxisAlignment.start,
-              children: [
-                TextField(
-                  key: const Key('new-agent-task'),
-                  controller: task,
-                  autofocus: true,
-                  minLines: 3,
-                  maxLines: 8,
-                  maxLength: 12000,
-                  decoration: const InputDecoration(
-                    labelText: 'Task',
-                    hintText: 'What should this agent do?',
-                  ),
-                  onChanged: (_) => setDialog(() {}),
-                ),
-                TextField(
-                  key: const Key('new-agent-project'),
-                  controller: project,
-                  decoration: const InputDecoration(
-                    labelText: 'Project folder (optional)',
-                    helperText: 'Empty starts the agent in a new private folder '
-                        '(owner or administrator).',
-                  ),
-                ),
-                if (error != null)
-                  Padding(
-                    padding: const EdgeInsets.only(top: SonderSpace.sm),
-                    child: Text(error!,
-                        key: const Key('new-agent-error'),
-                        style: TextStyle(
-                            color: Theme.of(context).colorScheme.error)),
-                  ),
-              ],
-            ),
-          ),
-          actions: [
-            TextButton(
-              onPressed:
-                  sending ? null : () => Navigator.pop(dialogContext),
-              child: const Text('Cancel'),
-            ),
-            FilledButton(
-              key: const Key('new-agent-start'),
-              onPressed: sending || task.text.trim().isEmpty
-                  ? null
-                  : () async {
-                      setDialog(() {
-                        sending = true;
-                        error = null;
-                      });
-                      try {
-                        final receipt = await widget.api.agentDelegate(
-                          task.text.trim(),
-                          commandId: commandId,
-                          project: project.text,
-                        );
-                        if (dialogContext.mounted) {
-                          Navigator.pop(dialogContext, receipt);
-                        }
-                      } catch (e) {
-                        if (!dialogContext.mounted) return;
-                        setDialog(() {
-                          sending = false;
-                          error = e is SonderException
-                              ? e.message
-                              : 'Could not start the agent. Try again.';
-                        });
-                      }
-                    },
-              child: Text(sending ? 'Starting...' : 'Start agent'),
-            ),
-          ],
-        ),
+      builder: (context) => _NewAgentDialog(
+        api: widget.api,
+        initialProject: widget.initialProject.trim(),
       ),
     );
-    // The controllers are left to the garbage collector: the dialog is still
-    // animating out when this resumes, and disposing now would break it.
     if (started == null || !mounted) return;
     final lane = started.lane;
     if (lane != null) {
@@ -837,6 +876,33 @@ class _AgentScreenState extends State<AgentScreen> with WidgetsBindingObserver {
       _select(lane.id);
     }
     unawaited(_loadLanes(manual: true));
+  }
+
+  Future<bool> _confirmArchive(AgentLane lane) async {
+    final confirmed = await showDialog<bool>(
+      context: context,
+      builder: (context) => AlertDialog(
+        title: Text('Archive ${lane.displayTitle}?'),
+        content: const Text(
+          'Archiving is permanent and cannot be undone. It removes this '
+          'agent’s queued instructions and report messages. The transcript '
+          'stays available.',
+        ),
+        actions: [
+          TextButton(
+            autofocus: true,
+            onPressed: () => Navigator.pop(context, false),
+            child: const Text('Keep'),
+          ),
+          TextButton(
+            key: const Key('lane-archive-confirm'),
+            onPressed: () => Navigator.pop(context, true),
+            child: const Text('Archive permanently'),
+          ),
+        ],
+      ),
+    );
+    return confirmed == true && mounted;
   }
 
   Future<void> _control(String id, String action) async {
@@ -1685,6 +1751,7 @@ class _AgentScreenState extends State<AgentScreen> with WidgetsBindingObserver {
             style: ActionButtonStyle.text,
             doneLabel: null,
             onError: quiet,
+            confirm: () => _confirmArchive(lane),
             onPressed: idle ? () => _control(lane.id, 'archive') : null,
           ),
       ],

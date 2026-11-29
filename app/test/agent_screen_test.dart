@@ -121,7 +121,7 @@ class RejectingArchive extends FakeAgents {
       {required String commandId, String? content}) async {
     if (action == 'archive') {
       throw SonderException('acknowledge reports and drain messages',
-          httpStatus: 409);
+          httpStatus: 400, code: 'INVALID_INPUT');
     }
     return super.agentCommand(id, action,
         commandId: commandId, content: content);
@@ -131,6 +131,7 @@ class RejectingArchive extends FakeAgents {
 class DelegatingAgents extends EmptyAgents {
   final delegated = <String>[];
   Object? failure;
+  final failures = <Object>[];
   bool created = false;
   @override
   Future<AgentLanePage> agentLanes(
@@ -144,6 +145,7 @@ class DelegatingAgents extends EmptyAgents {
       {required String commandId, String project = ''}) async {
     if (failure != null) throw failure!;
     delegated.add('$task|$commandId|$project');
+    if (failures.isNotEmpty) throw failures.removeAt(0);
     created = true;
     return AgentReceipt.fromJson({'command_id': commandId, 'lane': lane('a')});
   }
@@ -1158,6 +1160,63 @@ void main() {
     tester.view.resetDevicePixelRatio();
   });
 
+  Future<void> openNewAgent(WidgetTester tester, DelegatingAgents api) async {
+    tester.view.physicalSize = const Size(1200, 800);
+    tester.view.devicePixelRatio = 1;
+    await tester.pumpWidget(MaterialApp(
+        theme: SonderTheme.dark, home: AgentScreen(api: api)));
+    await tester.pumpAndSettle();
+    await tester.tap(find.byKey(const Key('agents-empty-new')));
+    await tester.pumpAndSettle();
+  }
+
+  Future<void> startAgent(WidgetTester tester) async {
+    await tester.tap(find.byKey(const Key('new-agent-start')));
+    await tester.pumpAndSettle();
+  }
+
+  String idOf(String call) => call.split('|')[1];
+
+  testWidgets('a retry after an uncertain failure reuses the command id',
+      (tester) async {
+    final api = DelegatingAgents()..failures.add(TimeoutException('lost'));
+    await openNewAgent(tester, api);
+    await tester.enterText(find.byKey(const Key('new-agent-task')), 'Do it');
+    await tester.pump();
+    await startAgent(tester);
+    expect(find.byKey(const Key('new-agent-error')), findsOneWidget);
+    await startAgent(tester);
+    expect(api.delegated, hasLength(2));
+    expect(idOf(api.delegated[0]), idOf(api.delegated[1]));
+    await tester.pumpWidget(const SizedBox());
+    tester.view.resetPhysicalSize();
+    tester.view.resetDevicePixelRatio();
+  });
+
+  testWidgets('edited input or a definite refusal gets a new command id',
+      (tester) async {
+    final api = DelegatingAgents()
+      ..failures.addAll([
+        TimeoutException('lost'),
+        SonderException('bad', httpStatus: 400),
+      ]);
+    await openNewAgent(tester, api);
+    await tester.enterText(find.byKey(const Key('new-agent-task')), 'Do it');
+    await tester.pump();
+    await startAgent(tester);
+    await tester.enterText(find.byKey(const Key('new-agent-task')), 'Do it v2');
+    await tester.pump();
+    await startAgent(tester);
+    // Identical input after a definite 4xx must not reuse the id either.
+    await startAgent(tester);
+    expect(api.delegated, hasLength(3));
+    expect(idOf(api.delegated[0]), isNot(idOf(api.delegated[1])));
+    expect(idOf(api.delegated[1]), isNot(idOf(api.delegated[2])));
+    await tester.pumpWidget(const SizedBox());
+    tester.view.resetPhysicalSize();
+    tester.view.resetDevicePixelRatio();
+  });
+
   testWidgets('Archive appears for finished lanes and sends the archive command',
       (tester) async {
     final api = FakeAgents()..status = 'completed';
@@ -1165,6 +1224,14 @@ void main() {
     await tester.tap(find.text('Parser agent'));
     await tester.pumpAndSettle();
     await tester.tap(find.byKey(const Key('lane-archive')));
+    await tester.pumpAndSettle();
+    expect(find.textContaining('cannot be undone'), findsOneWidget);
+    await tester.tap(find.text('Keep'));
+    await tester.pumpAndSettle();
+    expect(api.calls, isEmpty);
+    await tester.tap(find.byKey(const Key('lane-archive')));
+    await tester.pumpAndSettle();
+    await tester.tap(find.byKey(const Key('lane-archive-confirm')));
     await tester.pumpAndSettle();
     expect(api.calls.single, matches(r'^a/archive/ui-[0-9a-f]{32}$'));
     await tester.pumpWidget(const SizedBox());
@@ -1189,6 +1256,8 @@ void main() {
     await tester.tap(find.text('Parser agent'));
     await tester.pumpAndSettle();
     await tester.tap(find.byKey(const Key('lane-archive')));
+    await tester.pumpAndSettle();
+    await tester.tap(find.byKey(const Key('lane-archive-confirm')));
     await tester.pumpAndSettle();
     expect(find.textContaining('acknowledge reports'), findsWidgets);
     await tester.pumpWidget(const SizedBox());

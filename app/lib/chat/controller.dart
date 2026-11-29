@@ -369,6 +369,9 @@ class ChatController extends ChangeNotifier {
       _effortInFlight = null;
       _personaInFlight = null;
       _lastSessionSync = null;
+      // The listing belongs to the old identity; a non-admin must not keep
+      // server-only actions.
+      _serverSessionIds = const {};
       _discardActiveTurn();
       _backendGeneration++;
       _pollInFlight = false;
@@ -878,7 +881,14 @@ class ChatController extends ChangeNotifier {
       final page = await _backend.listServerSessions(limit: 50);
       if (_disposed || generation != _backendGeneration) return;
       _lastSessionSync = DateTime.now();
-      if (page == null || page.sessions.isEmpty) return;
+      if (page == null || page.sessions.isEmpty) {
+        // A 403 (non-admin) or an empty listing: nothing is exportable.
+        if (_serverSessionIds.isNotEmpty) {
+          _serverSessionIds = const {};
+          _notify();
+        }
+        return;
+      }
 
       final updatedThreads = List<ChatThread>.of(_threads);
       var changed = false;

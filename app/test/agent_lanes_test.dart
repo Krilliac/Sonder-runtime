@@ -334,6 +334,7 @@ void main() {
       () async {
     final client = MockClient((request) async {
       expect(request.url.path, '/v1/agent-lanes/a/archive');
+      expect(jsonDecode(request.body), {'command_id': 'c'});
       return http.Response(jsonEncode({'command_id': 'c'}), 202);
     });
     await http.runWithClient(
