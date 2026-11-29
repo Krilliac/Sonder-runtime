@@ -114,7 +114,7 @@ Where each rule reads:
 Every scan is one left-to-right pass over the text, linear in its length
 (up to seven passes when it has parameter expansions, one per reading,
 after at most ``6 * _MAX_FOLDS`` linear folding passes, and up to four
-linear ``shlex`` readings and one ``_dart_words`` reading of each shell key).  A tracked directory is kept
+linear ``shlex`` readings and two ``_dart_words`` readings of each shell key).  A tracked directory is kept
 bounded (``_Place``), so ``cd`` floods and a long ``cwd`` stay linear too.
 
 It fails closed: ``blocks`` is True on a fault while reading a call that
@@ -255,11 +255,6 @@ _SHLEX_DQ_ESCAPE = re.compile(r"\\([\s\S]?)")
 _DART_BLANKS = ("\t\n\x0b\x0c\r \x85\xa0\u1680\u2000\u2001\u2002\u2003\u2004\u2005\u2006"
                 "\u2007\u2008\u2009\u200a\u2028\u2029\u202f\u205f\u3000\ufeff")
 _DART_CLASS = "".join(re.escape(char) for char in _DART_BLANKS)
-# One ``_splitCommand`` word: unquoted text and quoted runs glued together; a quote
-# left open runs to the end of the text.
-_DART_WORD = re.compile(rf"(?:[^{_DART_CLASS}'\"]+|\"[^\"]*(?:\"|\Z)|'[^']*(?:'|\Z))+")
-# The pieces of one such word, its quotes removed.
-_DART_PIECE = re.compile(r"\"([^\"]*)(?:\"|\Z)|'([^']*)(?:'|\Z)|([^\"']+)")
 # A piece is a delete verb by its last characters only (``remove-item.exe``,
 # ``x.rmtree``): ``_runs_delete`` reads this many of a word.
 _VERB_TAIL = 32
@@ -552,25 +547,82 @@ def _client_argv(words: list[str]) -> list[str]:
     return [word[1:-1] if len(word) >= 2 and word[0] == word[-1] and word[0] in "'\"" else word for word in words]
 
 
-def _dart_words(text: str) -> list[str]:
-    """``text`` as the desktop client runs ``run_program``'s ``command``, in one linear pass.
+def _dart_split(text: str, windows: bool) -> tuple[list[str], bool]:
+    """``text`` split as the desktop client's ``_splitCommand`` does, and whether a quote is left open.
 
-    ``app/lib/local_manager_native.dart`` ``executeClientTool`` trims it with
-    Dart's ``String.trim`` (``_DART_BLANKS``) and splits it with
-    ``_splitCommand``: words end at ``_DART_BLANKS``, a ``'`` or ``"`` quote
-    anywhere in a word is removed and holds blanks, there is no escape
-    character, a quote left open runs to the end, and a word with no text
-    (``""``) is no word.  Dart then starts the argv with no shell and passes
-    each word up to its first NUL (measured on Windows), so each word is cut there.
+    ``app/lib/local_manager_native.dart`` ``_splitCommand``, character by
+    character: words end at ``_DART_BLANKS``; a ``"`` opens a double quote
+    anywhere in a word; a ``'`` opens a single quote anywhere in a word, but on
+    Windows (``windows``) only where the word has no text yet (``x'y`` keeps
+    its quote); inside a double quote a backslash before a ``"`` or a
+    backslash is dropped and the next character kept, and nothing else is an
+    escape; a quote closes at its own character and removes itself; a word
+    that is only quotes (``""``) is a word with no text and still a word.  A
+    quote left open is not a split: the client throws ``FormatException``
+    ('Unclosed quote in command.') and runs nothing.  The words returned then
+    are what a lenient reader would have run (the open quote's text to the
+    end), kept only as a stricter extra reading of the keys the client does not
+    split.  Dart then starts the argv with no shell and passes each word up to
+    its first NUL (measured on Windows), so each word is cut there.  The caller
+    trims ``text`` first (``_DART_BLANKS``).
     """
     words: list[str] = []
-    for match in _DART_WORD.finditer(text.strip(_DART_BLANKS)):
-        word = match.group()
-        if "'" in word or '"' in word:
-            word = "".join(piece for found in _DART_PIECE.finditer(word) for piece in found.groups() if piece)
-        if word:
-            words.append(word.split("\x00", 1)[0])
-    return words
+    buf: list[str] = []
+    quote = ""
+    has_token = False
+    size = len(text)
+    index = 0
+    while index < size:
+        char = text[index]
+        if quote:
+            if quote == '"' and char == "\\" and index + 1 < size and text[index + 1] in '"\\':
+                buf.append(text[index + 1])
+                index += 2
+                continue
+            if char == quote:
+                quote = ""
+            else:
+                buf.append(char)
+        elif char == '"':
+            quote, has_token = '"', True
+        elif char == "'" and not (windows and has_token):
+            quote, has_token = "'", True
+        elif char in _DART_BLANKS:
+            if has_token:
+                words.append("".join(buf).split("\x00", 1)[0])
+                buf.clear()
+                has_token = False
+        else:
+            buf.append(char)
+            has_token = True
+        index += 1
+    if has_token:
+        words.append("".join(buf).split("\x00", 1)[0])
+    return words, bool(quote)
+
+
+def _dart_words(text: str, windows: bool = False) -> list[str]:
+    """``text`` as the desktop client runs ``run_program``'s ``command``, in one linear pass.
+
+    ``executeClientTool`` trims it with Dart's ``String.trim``
+    (``_DART_BLANKS``) and splits it with ``_splitCommand`` (``_dart_split``).
+    A text with a quote left open is not run at all (``_dart_refused``); its
+    words here are the lenient reading, an extra reading only.
+    """
+    return _dart_split(text.strip(_DART_BLANKS), windows)[0]
+
+
+def _dart_refused(text: str) -> bool:
+    """Whether the desktop client refuses ``text`` as ``run_program``'s ``command``: a quote left open.
+
+    ``_splitCommand`` throws ``FormatException('Unclosed quote in command.')``
+    and the client runs nothing.  Which quote is open depends on the platform
+    (a ``'`` inside a word is a quote off Windows only), and the classifier
+    does not know the platform: the text is refused when either reading leaves
+    a quote open.
+    """
+    trimmed = text.strip(_DART_BLANKS)
+    return _dart_split(trimmed, False)[1] or _dart_split(trimmed, True)[1]
 
 
 def _argv_readings(name: str, arguments: Mapping[str, Any]) -> list[list[str]]:
@@ -581,7 +633,7 @@ def _argv_readings(name: str, arguments: Mapping[str, Any]) -> list[list[str]]:
     text of every shell key (but ``run_code``'s ``stdin``, its language's
     input) split as the client splits ``run_program``'s ``command``: as given
     and stripped (``_client_texts``), each both ways (once where both ways
-    split alike), and as the desktop client splits it (``_dart_words``).
+    split alike), and as the desktop client splits it on each platform (``_dart_words``).
     """
     main = _main_argv(arguments)
     # A program reading equal to the main one (one list, no padding) is not read twice.
@@ -599,9 +651,10 @@ def _argv_readings(name: str, arguments: Mapping[str, Any]) -> list[list[str]]:
                     argv = _client_argv(_shlex_words(reading, posix))
                     if argv not in key_readings:
                         key_readings.append(argv)
-            dart = _dart_words(text)
-            if dart not in key_readings:
-                key_readings.append(dart)
+            for windows in (False, True):
+                dart = _dart_words(text, windows)
+                if dart not in key_readings:
+                    key_readings.append(dart)
             readings.extend(key_readings)
     return readings
 
@@ -2182,6 +2235,10 @@ def _blocks(tool_name: str, arguments: Any) -> bool:
         places += _places(dart_cwd)  # the desktop client trims ``cwd`` with Dart's ``String.trim``
     parts = [(text.lower(), shell, ticks) for text, shell, ticks in parts]
     if parts and _blocked(parts, places):
+        return True
+    # The client refuses a ``command`` with a quote left open and runs nothing: not a call
+    # to let through unread (``_dart_refused``).
+    if name == "run_program" and any(_dart_refused(text) for text in _strings(arguments.get("command"))):
         return True
     # An argv has no shell: each element is one word (``["-rf", "#", "/"]`` deletes ``/``),
     # and the client runs ``command`` as one (``rg -e x / ; echo --pre=rm``).

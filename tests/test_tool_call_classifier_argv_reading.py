@@ -233,18 +233,53 @@ def test_bom_and_dart_blanks_split_the_command_as_the_desktop_client_does(code):
     assert _command(code) == rules.BLOCK
 
 
-# A quote left open still runs: its text to the end is the last word.  Each row also has
-# a blank (U+FEFF, U+00A0) that, of the argv readings, only the desktop client's
-# (``_dart_words``) splits at, so only it sees the root or the run flag, and it must keep
-# the open quote's text to see ``rm``.
+# A quote left open is a call the desktop client refuses (``_splitCommand`` throws
+# ``FormatException('Unclosed quote in command.')`` and runs nothing): the classifier blocks
+# it, with no Dart needed.  The first rows would be blocked calls were their quote closed.
 @pytest.mark.parametrize("code", [
     'rg\ufeff-e x / --pre "rm',
     "rg -e x\ufeff/ --pre 'rm",
     'git grep -e x\ufeff/ -O "rm',
     'rg -e x\xa0"/" --pre r"m',
+    "'abc",
+    'a "b c',
+    '"',
+    "x'y",
+    "echo hello 'world",
+    'echo "a\\"',
 ])
-def test_an_unterminated_quote_still_runs_on_the_desktop_client(code):
+def test_an_unclosed_quote_is_a_call_the_desktop_client_refuses(code):
+    assert rules._floor._dart_refused(code)
     assert _command(code) == rules.BLOCK
+    assert rules.classify("run_program", {"command": code}, risk="low") == rules.BLOCK
+
+
+@pytest.mark.parametrize("code", [
+    "echo hello",
+    "echo 'a b'",
+    'echo "a b"',
+    "echo 'a\"b' \"c'd\"",
+    'echo "a\\"b"',
+    'echo ""',
+    "echo ''",
+])
+def test_balanced_quotes_are_not_refused_by_the_desktop_client_reading(code):
+    assert not rules._floor._dart_refused(code)
+    assert not rules._floor.blocks("run_program", {"command": code})
+
+
+def test_only_run_program_command_is_refused_for_an_open_quote():
+    assert rules._floor.blocks("run_program", {"command": "echo 'it"})
+    assert not rules._floor.blocks("web_search", {"query": "it's"})
+
+
+def test_the_windows_reading_keeps_a_quote_inside_a_word():
+    # x'y: off Windows a quote opens (and stays open); on Windows it is a character.
+    assert rules._floor._dart_split("x'y", False) == (["xy"], True)
+    assert rules._floor._dart_split("x'y", True) == (["x'y"], False)
+    # a'b "c d': on Windows the double quote is the open one.
+    assert rules._floor._dart_refused("a'b \"c d'")
+    assert rules._floor._dart_split("'a b' c", True) == (["a b", "c"], False)
 
 
 @pytest.mark.parametrize("code", [
@@ -279,36 +314,74 @@ def _dart_split_source():
     raise AssertionError("_splitCommand has no closing brace")
 
 
+_REFUSED = "refused"
+# Explicit rows beside the fuzz: open and balanced quotes, a quote inside a word, escapes.
+_DRIFT_ROWS = [
+    "'abc", 'a "b c', '"', "x'y", "'", "a'b c'd", "a'b \"c d'", "'a b' c", '"a b" c', "a 'b c' \"d e\"",
+    "''", '""', "a '' b", 'a "" b', 'a"b"c', "a'b'c", '"a\\"b"', '"a\\\\" b', '"a\n"', "'a\\'", '"\\',
+    "x\x00y 'z", "  ", "",
+]
+
+
 def test_the_dart_reading_equals_the_desktop_client_s_split(tmp_path):
     dart = shutil.which("dart")
     if dart is None:
         pytest.skip("the Dart SDK is not on PATH")
-    script = tmp_path / "split.dart"
-    script.write_text(
-        "import 'dart:convert';\nimport 'dart:io';\n\n" + _dart_split_source() + "\n\n"
-        "void main(List<String> args) {\n"
-        "  final inputs = (jsonDecode(File(args[0]).readAsStringSync()) as List).cast<String>();\n"
-        "  final out = [for (final s in inputs) [for (final t in _splitCommand(s.trim())) t.codeUnits]];\n"
-        "  File(args[1]).writeAsStringSync(jsonEncode(out));\n"
-        "}\n", encoding="utf-8")
+    source = _dart_split_source()
     chooser = random.Random(20261120)
     # Quotes, NUL, a lone surrogate, a non-BMP character, every Dart blank and isspace ones Dart keeps.
     alphabet = "ab'\"\\;|#=-/\x00\ud800\U0001f600\x1c\x1f" + "".join(_DART_BLANKS)
-    texts = ["".join(chooser.choice(alphabet) for _ in range(chooser.randrange(0, 24))) for _ in range(5000)]
-    inputs, outputs = tmp_path / "in.json", tmp_path / "out.json"
+    texts = _DRIFT_ROWS + [
+        "".join(chooser.choice(alphabet) for _ in range(chooser.randrange(0, 24))) for _ in range(5000)]
+    inputs = tmp_path / "in.json"
     inputs.write_text(json.dumps(texts), encoding="ascii")
-    subprocess.run([dart, "run", str(script), str(inputs), str(outputs)], check=True, timeout=300,
-                   capture_output=True)
-    results = json.loads(outputs.read_text(encoding="utf-8"))
-    assert len(results) == len(texts)
-    for text, words in zip(texts, results, strict=True):
-        dart_words = [struct.pack(f"<{len(units)}H", *units).decode("utf-16-le", "surrogatepass")
-                      for units in words]
-        # Dart's Process.start passes each word up to its first NUL (measured on Windows).
-        expected = [word.split("\x00", 1)[0] for word in dart_words]
-        assert rules._floor._dart_words(text) == expected, repr(text)
-        if expected:
-            assert expected in rules._floor._argv_readings("run_program", {"command": text}), repr(text)
+    # ``_splitCommand`` reads ``'`` by the platform: run it as on each; the model has both.
+    results = {}
+    for windows in (False, True):
+        script = tmp_path / f"split_{windows}.dart"
+        script.write_text(
+            "import 'dart:convert';\nimport 'dart:io';\n\n"
+            + source.replace("Platform.isWindows", "true" if windows else "false") + "\n\n"
+            "void main(List<String> args) {\n"
+            "  final inputs = (jsonDecode(File(args[0]).readAsStringSync()) as List).cast<String>();\n"
+            "  final out = <Object>[];\n"
+            "  for (final s in inputs) {\n"
+            "    try {\n"
+            "      out.add([for (final t in _splitCommand(s.trim())) t.codeUnits]);\n"
+            "    } on FormatException {\n"
+            f"      out.add('{_REFUSED}');\n"
+            "    }\n"
+            "  }\n"
+            "  File(args[1]).writeAsStringSync(jsonEncode(out));\n"
+            "}\n", encoding="utf-8")
+        outputs = tmp_path / f"out_{windows}.json"
+        subprocess.run([dart, "run", str(script), str(inputs), str(outputs)], check=True, timeout=300,
+                       capture_output=True)
+        results[windows] = json.loads(outputs.read_text(encoding="utf-8"))
+        assert len(results[windows]) == len(texts)
+        refused = 0
+        for text, words in zip(texts, results[windows], strict=True):
+            split, open_quote = rules._floor._dart_split(text.strip(rules._floor._DART_BLANKS), windows)
+            if words == _REFUSED:
+                refused += 1
+                assert open_quote, (windows, repr(text))
+                continue
+            assert not open_quote, (windows, repr(text))
+            dart_words = [struct.pack(f"<{len(units)}H", *units).decode("utf-16-le", "surrogatepass")
+                          for units in words]
+            # Dart's Process.start passes each word up to its first NUL (measured on Windows).
+            expected = [word.split("\x00", 1)[0] for word in dart_words]
+            assert split == expected, (windows, repr(text))
+            assert rules._floor._dart_words(text, windows) == expected, (windows, repr(text))
+            if expected:
+                assert expected in rules._floor._argv_readings("run_program", {"command": text}), repr(text)
+        assert refused > 100
+    # The classifier refuses exactly what the client refuses on either platform.
+    for position, text in enumerate(texts):
+        client_refuses = any(results[windows][position] == _REFUSED for windows in (False, True))
+        assert rules._floor._dart_refused(text) == client_refuses, repr(text)
+        if client_refuses:
+            assert rules._floor.blocks("run_program", {"command": text}), repr(text)
 
 
 # find and fd delete (``-delete``) or run a command (find's ``-exec``/``-execdir``/``-ok``/
