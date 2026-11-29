@@ -13,8 +13,11 @@ from sonder_runtime.adapters.persistence.sqlite.extensions import SQLiteExtensio
 from sonder_runtime.application.extensions.provenance_inventory import (
     ExtensionProvenance, ProvenanceInventory, SignatureRecord, TrustLevel, TrustRecord,
 )
-from sonder_runtime.application.extensions.registry import ExtensionHealthState, ExtensionRegistry
-from sonder_runtime.application.extensions.facade import ExtensionAuthority
+from sonder_runtime.application.extensions.registry import (
+    REVALIDATED_ON_LOAD, ExtensionHealthState, ExtensionRegistry, ExtensionRegistryError,
+)
+from sonder_runtime.application.extensions.experiments import EphemeralExperimentManager
+from sonder_runtime.application.extensions.facade import ExtensionApplicationFacade, ExtensionAuthority
 from sonder_runtime.bootstrap import app as bootstrap_app
 from sonder_runtime.domain.extensions.manifest import ExtensionHealth, ExtensionIdentity, ExtensionManifest
 from sonder_runtime.domain.extensions.artifact import ExtensionArtifactReceipt
@@ -146,3 +149,97 @@ def test_sqlite_registry_rejects_tampered_duplicated_record_fields(tmp_path):
         )
     with pytest.raises(ValueError, match="version mismatch"):
         SQLiteExtensionStateRepository(tmp_path / "extensions.db").load()
+
+
+def _edit_row(db_path, **changes):
+    with sqlite3.connect(str(db_path)) as connection:
+        slot, record_json = connection.execute("SELECT slot, record_json FROM extension_registry_state").fetchone()
+        payload = json.loads(record_json)
+        payload.update(changes)
+        connection.execute(
+            "UPDATE extension_registry_state SET record_json = ? WHERE slot = ?",
+            (json.dumps(payload), slot),
+        )
+
+
+def test_persisted_healthy_record_is_revalidated_and_downgraded_on_load(tmp_path):
+    manifest = _manifest()
+    db_path = tmp_path / "extensions.db"
+    receipt = ExtensionArtifactReceipt("C:/staging/worker.pkg", sha256(b"artifact").hexdigest(), 8)
+    registry = ExtensionRegistry(provenance=_trusted(manifest), repository=SQLiteExtensionStateRepository(db_path))
+    registry.install_verified(manifest, receipt, scope="global", signatures_verified=True)
+    registry.record_crash(manifest.extension_id, scope="global")
+    stored = registry.get(manifest.extension_id, scope="global")
+    assert stored.healthy and stored.enabled
+
+    restored = ExtensionRegistry(provenance=_trusted(manifest), repository=SQLiteExtensionStateRepository(db_path))
+    record = restored.get(manifest.extension_id, scope="global")
+    assert record.health_state is ExtensionHealthState.UNVERIFIED
+    assert record.enabled is False
+    assert record.health_reasons == ("provenance-unverified", REVALIDATED_ON_LOAD)
+    # The record is kept, not wiped: manifest, artifact and crash evidence survive.
+    assert record.manifest == manifest
+    assert record.artifact == receipt
+    assert record.crash_count == 1
+    diagnostic = restored.repair_diagnostics()[0]
+    assert REVALIDATED_ON_LOAD in diagnostic.codes
+    assert diagnostic.recommended_action == "review-provenance"
+    # The downgrade is persisted, not only applied in memory.
+    persisted = SQLiteExtensionStateRepository(db_path).load()[0]
+    assert persisted.health_state is ExtensionHealthState.UNVERIFIED
+    assert persisted.enabled is False
+
+
+def test_hand_edited_healthy_row_is_not_runnable_after_load(tmp_path):
+    manifest = _manifest()
+    db_path = tmp_path / "extensions.db"
+    registry = ExtensionRegistry(provenance=_trusted(manifest), repository=SQLiteExtensionStateRepository(db_path))
+    assert registry.install(manifest, scope="global").enabled is False
+    _edit_row(db_path, enabled=True, health_state="healthy", health_reasons=[])
+
+    restored = ExtensionRegistry(provenance=_trusted(manifest), repository=SQLiteExtensionStateRepository(db_path))
+    manager = EphemeralExperimentManager(
+        lambda _definition: True, host_factory=lambda _definition, _directory: None, temp_root=tmp_path,
+    )
+    try:
+        facade = ExtensionApplicationFacade(restored, manager)
+        with pytest.raises(ExtensionRegistryError, match="not runnable"):
+            facade.define_installed(
+                "tampered", manifest.extension_id, [sys.executable, "-c", "pass"],
+                scope="global", project_id=None,
+                authority=ExtensionAuthority("test", frozenset({"define_installed"})),
+            )
+    finally:
+        manager.close()
+    record = restored.get(manifest.extension_id, scope="global")
+    assert record.health_state is ExtensionHealthState.UNVERIFIED
+    assert restored.enable(manifest.extension_id, scope="global").enabled is False
+
+
+def test_enabled_unhealthy_row_keeps_its_state_and_loses_enabled_on_load(tmp_path):
+    manifest = _manifest(crash_limit=1)
+    db_path = tmp_path / "extensions.db"
+    registry = ExtensionRegistry(provenance=_trusted(manifest), repository=SQLiteExtensionStateRepository(db_path))
+    registry.install(manifest, scope="global", signatures_verified=True)
+    registry.record_crash(manifest.extension_id, scope="global")
+    _edit_row(db_path, enabled=True)
+
+    restored = ExtensionRegistry(provenance=_trusted(manifest), repository=SQLiteExtensionStateRepository(db_path))
+    record = restored.get(manifest.extension_id, scope="global")
+    assert record.health_state is ExtensionHealthState.QUARANTINED
+    assert record.quarantine is not None and record.quarantine.quarantined
+    assert record.enabled is False
+    assert record.health_reasons == ("repeated-crash", REVALIDATED_ON_LOAD)
+    assert SQLiteExtensionStateRepository(db_path).load()[0].enabled is False
+
+
+def test_already_unrunnable_row_is_loaded_unchanged(tmp_path):
+    manifest = _manifest()
+    db_path = tmp_path / "extensions.db"
+    registry = ExtensionRegistry(provenance=_trusted(manifest), repository=SQLiteExtensionStateRepository(db_path))
+    registry.install(manifest, scope="global")
+    before = registry.snapshot().digest
+
+    restored = ExtensionRegistry(provenance=_trusted(manifest), repository=SQLiteExtensionStateRepository(db_path))
+    assert restored.snapshot().digest == before
+    assert REVALIDATED_ON_LOAD not in restored.get(manifest.extension_id, scope="global").health_reasons

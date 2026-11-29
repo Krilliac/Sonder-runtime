@@ -10,6 +10,7 @@ from dataclasses import dataclass
 from enum import StrEnum
 from hashlib import sha256
 import json
+import logging
 from typing import Iterable, Mapping
 
 from sonder_runtime.application.extensions.provenance_inventory import (
@@ -24,6 +25,13 @@ from sonder_runtime.application.extensions.quarantine import (
 )
 from sonder_runtime.domain.extensions.manifest import ExtensionManifest
 from sonder_runtime.domain.extensions.artifact import ExtensionArtifactReceipt
+
+
+logger = logging.getLogger(__name__)
+
+# Health reason appended when a persisted record is downgraded because it no
+# longer passes admission against the current provenance inventory.
+REVALIDATED_ON_LOAD = "revalidated-on-load"
 
 
 class ExtensionRegistryError(ValueError):
@@ -165,11 +173,23 @@ class ExtensionRegistry:
             loaded = tuple(loader())
             if len(loaded) > max_records:
                 raise ExtensionRegistryError("persisted extension state exceeds capacity")
+            downgraded = 0
             for record in loaded:
                 if not isinstance(record, ExtensionInstallRecord):
                     raise ExtensionRegistryError("persisted extension state is invalid")
-                self._records[record.key] = record
+                revalidated = self._revalidate_persisted(record)
+                if revalidated is not record:
+                    downgraded += 1
+                    logger.warning(
+                        f"persisted extension state downgraded on load, extension_id={record.extension_id!r}, "
+                        f"scope={record.scope.value!r}, project_id={record.project_id!r}, "
+                        f"stored_state={record.health_state.value!r}, stored_enabled={record.enabled}, "
+                        f"state={revalidated.health_state.value!r}, reasons={revalidated.health_reasons!r}"
+                    )
+                self._records[revalidated.key] = revalidated
                 self._quarantine.restore_crash_count(record.extension_id, record.crash_count, installation_key=record.key)
+            if downgraded:
+                self._persist()
 
     def install(
         self,
@@ -339,6 +359,50 @@ class ExtensionRegistry:
             ))
         return tuple(diagnostics)
 
+    def _revalidate_persisted(self, record: ExtensionInstallRecord) -> ExtensionInstallRecord:
+        """Re-run admission for a stored record; only ever downgrade it.
+
+        A stored row is never trusted to be runnable on its own say-so: a
+        HEALTHY row is re-evaluated against the current provenance inventory
+        and kept only if it is still HEALTHY.  Compatibility was decided at
+        install time from context that is not persisted (granted permissions,
+        available dependencies), so the manifest's own declared requirements
+        are treated as satisfied here; this re-check is about provenance.
+        Signatures count as unverified because no verifier exists.
+
+        The record itself is always kept (manifest, artifact receipt, crash
+        count), so a downgrade is recoverable with ``evaluate_health`` and
+        ``enable`` once provenance admits it again.  Rows that are already
+        not runnable are returned unchanged, preserving quarantine evidence.
+        """
+        if not record.healthy:
+            if not record.enabled:
+                return record
+            return ExtensionInstallRecord(
+                record.extension_id, record.scope, record.project_id, record.version,
+                record.manifest_digest, record.manifest, False, record.health_state,
+                tuple(dict.fromkeys((*record.health_reasons, REVALIDATED_ON_LOAD))),
+                record.quarantine, record.crash_count, record.artifact,
+            )
+        manifest = record.manifest
+        health, quarantine = self._evaluate(
+            manifest,
+            protocol=manifest.protocol,
+            available_dependencies={dependency.name for dependency in manifest.dependencies},
+            granted_permissions=set(manifest.permissions),
+            signatures_verified=False,
+        )
+        if health.state is ExtensionHealthState.HEALTHY:
+            return record
+        downgraded = ProvenanceHealth(
+            health.extension_id, health.state,
+            tuple(dict.fromkeys((*health.reasons, REVALIDATED_ON_LOAD))), health.quarantine,
+        )
+        return self._make_record(
+            manifest, record.scope, record.project_id, downgraded, quarantine,
+            enabled=False, crash_count=record.crash_count, artifact=record.artifact,
+        )
+
     def _evaluate(self, manifest: ExtensionManifest, *, protocol: str, available_dependencies: set[str], granted_permissions: set[str], signatures_verified: bool) -> tuple[ProvenanceHealth, QuarantineDecision | None]:
         if self._admission is not None:
             try:
@@ -400,5 +464,5 @@ class ExtensionRegistry:
 __all__ = [
     "ExtensionAlreadyInstalledError", "ExtensionInstallRecord", "ExtensionNotFoundError",
     "ExtensionRegistry", "ExtensionRegistryError", "ExtensionRegistrySnapshot", "ExtensionRepairDiagnostic",
-    "ExtensionScope",
+    "ExtensionScope", "REVALIDATED_ON_LOAD",
 ]
