@@ -163,6 +163,9 @@ abstract interface class RuntimeDataSource {
   Future<WorkRun?> cancelWorkRun(String id);
   Future<List<JobSummary>> jobs();
   Future<List<FanoutSummary>> fanoutRuns();
+
+  /// `POST /v1/fanout/<runId>/cancel` (owner or admin, idempotent).
+  Future<void> cancelFanout(String runId);
   Future<List<ComputeNode>> computeNodes();
 
   /// `GET /v1/approvals`. The approve flow reads it again ([limit] 200)
@@ -332,6 +335,18 @@ class HttpRuntimeDataSource implements RuntimeDataSource {
           'runs')
       .map(FanoutSummary.fromJson)
       .toList();
+
+  @override
+  Future<void> cancelFanout(String runId) async {
+    final id = runId.trim();
+    if (id.isEmpty || id.length > 80 || id.contains('/')) {
+      throw ArgumentError.value(runId, 'runId', 'not a fanout run id');
+    }
+    await _send(
+        'POST',
+        _uri('/v1/fanout/${Uri.encodeComponent(id)}/cancel'),
+        'Could not cancel the fanout run');
+  }
 
   @override
   Future<List<ComputeNode>> computeNodes() async => _rows(

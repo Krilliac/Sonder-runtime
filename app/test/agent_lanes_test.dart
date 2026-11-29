@@ -207,6 +207,24 @@ void main() {
     );
   });
 
+  test('only terminal lanes can be archived', () {
+    bool can(String status) =>
+        AgentLane.fromJson({'id': 'a', 'status': status}).canArchive;
+    for (final s in ['completed', 'failed', 'cancelled', 'interrupted']) {
+      expect(can(s), isTrue, reason: s);
+    }
+    for (final s in [
+      'queued',
+      'running',
+      'interrupt_requested',
+      'cancel_requested',
+      'awaiting_input',
+      'archived',
+    ]) {
+      expect(can(s), isFalse, reason: s);
+    }
+  });
+
   test('execution summary uses only server-owned public lane fields', () {
     final lane = AgentLane.fromJson({
       'id': 'a',

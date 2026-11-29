@@ -988,7 +988,8 @@ class SonderApi implements SonderApiPort {
     required String commandId,
     String? content,
   }) async {
-    if (!const {'messages', 'interrupt', 'resume', 'cancel'}.contains(action)) {
+    if (!const {'messages', 'interrupt', 'resume', 'cancel', 'archive'}
+        .contains(action)) {
       throw ArgumentError.value(action);
     }
     return AgentReceipt.fromJson(

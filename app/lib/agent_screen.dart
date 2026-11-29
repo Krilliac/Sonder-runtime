@@ -1677,6 +1677,16 @@ class _AgentScreenState extends State<AgentScreen> with WidgetsBindingObserver {
                                     : () => _select(lane.id),
                                 child: Text(
                                     _detailFailure?.settingsRequired == true &&
+        if (lane.canArchive)
+          AsyncActionButton(
+            key: const Key('lane-archive'),
+            label: 'Archive',
+            icon: Icons.archive_outlined,
+            style: ActionButtonStyle.text,
+            doneLabel: null,
+            onError: quiet,
+            onPressed: idle ? () => _control(lane.id, 'archive') : null,
+          ),
                                             _canNavigate
                                         ? 'Open Settings'
                                         : 'Retry')),

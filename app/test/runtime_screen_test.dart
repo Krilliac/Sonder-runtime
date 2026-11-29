@@ -444,6 +444,37 @@ void main() {
     expect(find.text('Needs an administrator account.'), findsOneWidget);
   });
 
+  testWidgets('running fanout rows offer a confirmed Cancel', (tester) async {
+    final data = FakeRuntimeData(
+      fanoutList: const [
+        FanoutSummary(
+            id: 'fan-run', status: 'running', selected: 3, running: 2),
+        FanoutSummary(
+            id: 'fan-done', status: 'completed', selected: 3, answered: 3),
+      ],
+    );
+    await pumpRuntime(tester,
+        info: healthySystemInfo(), data: data, category: 'models');
+    final fanout = find.byKey(const Key('fanout-details'));
+    await tester.ensureVisible(fanout);
+    await tester.pumpAndSettle();
+    await tester.tap(find.text('Recent fanout runs'));
+    await tester.pumpAndSettle();
+    expect(find.byKey(const Key('fanout-cancel-fan-done')), findsNothing);
+    final cancel = find.byKey(const Key('fanout-cancel-fan-run'));
+    await tester.ensureVisible(cancel);
+    await tester.tap(cancel);
+    await tester.pumpAndSettle();
+    await tester.tap(find.text('Keep running'));
+    await tester.pumpAndSettle();
+    expect(data.fanoutCancelled, isEmpty);
+    await tester.tap(cancel);
+    await tester.pumpAndSettle();
+    await tester.tap(find.byKey(const Key('fanout-cancel-confirm')));
+    await tester.pumpAndSettle();
+    expect(data.fanoutCancelled, ['fan-run']);
+  });
+
   testWidgets('Observatory page opens the Observatory; Models shows providers',
       (tester) async {
     final data = FakeRuntimeData(

@@ -843,6 +843,15 @@ class ChatController extends ChangeNotifier {
   }
 
   bool _syncingSessions = false;
+
+  /// Session ids the server listed (`GET /v1/sessions`, admin). Empty when the
+  /// caller may not list sessions, which is what hides server-only actions.
+  Set<String> _serverSessionIds = const {};
+
+  /// Whether [threadId]'s server session was listed by the server.
+  bool isServerSession(String threadId) =>
+      _serverSessionIds.contains(threadId) ||
+      _serverSessionIds.contains(sessionFor(threadId));
   Future<void>? _syncSessionsFuture;
   DateTime? _lastSessionSync;
 
@@ -874,6 +883,14 @@ class ChatController extends ChangeNotifier {
       final updatedThreads = List<ChatThread>.of(_threads);
       var changed = false;
       var shouldReplayCurrent = false;
+      final listed = {
+        for (final summary in page.sessions)
+          if (summary.id.isNotEmpty) summary.id,
+      };
+      if (!setEquals(listed, _serverSessionIds)) {
+        _serverSessionIds = listed;
+        changed = true;
+      }
 
       for (final summary in page.sessions) {
         if (summary.id.isEmpty) continue;

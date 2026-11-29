@@ -817,6 +817,58 @@ void main() {
       await unmountChat(tester);
     });
 
+    testWidgets(
+        'Export is offered only on listed server sessions and copies the JSON',
+        (tester) async {
+      String? clipboard;
+      tester.binding.defaultBinaryMessenger.setMockMethodCallHandler(
+          SystemChannels.platform, (call) async {
+        if (call.method == 'Clipboard.setData') {
+          clipboard = (call.arguments as Map)['text'] as String?;
+        }
+        return null;
+      });
+      addTearDown(() => tester.binding.defaultBinaryMessenger
+          .setMockMethodCallHandler(SystemChannels.platform, null));
+      final backend = FakeChatBackend()
+        ..serverSessions = const SessionPage(
+            sessions: [SessionSummary(id: 'c', title: 'Server chat')]);
+      await pumpShell(tester, backend,
+          size: _phone, prefs: _seed(), clock: _clock);
+      await _settle(tester);
+      await tester.tap(find.byKey(const Key('shell-menu')));
+      await _settle(tester);
+
+      await tester.longPress(find.byKey(const ValueKey('a')));
+      await _settle(tester);
+      expect(find.byKey(const Key('thread-menu-export')), findsNothing);
+      await tester.tapAt(const Offset(2, 2));
+      await _settle(tester);
+
+      await tester.longPress(find.byKey(const ValueKey('c')));
+      await _settle(tester);
+      await tester.tap(find.byKey(const Key('thread-menu-export')));
+      await _settle(tester);
+      expect(backend.exportServerSessionCalls, ['c']);
+      expect(clipboard, '{"id":"c"}');
+      expect(find.textContaining('sonder-session-c.json'), findsOneWidget);
+      await unmountChat(tester);
+    });
+
+    testWidgets('without listed server sessions there is no Export',
+        (tester) async {
+      await pumpShell(tester, FakeChatBackend(),
+          size: _phone, prefs: _seed(), clock: _clock);
+      await _settle(tester);
+      await tester.tap(find.byKey(const Key('shell-menu')));
+      await _settle(tester);
+      await tester.longPress(find.byKey(const ValueKey('c')));
+      await _settle(tester);
+      expect(find.text('Copy link'), findsOneWidget);
+      expect(find.byKey(const Key('thread-menu-export')), findsNothing);
+      await unmountChat(tester);
+    });
+
     testWidgets('a conversation picked in the drawer opens and closes it',
         (tester) async {
       await pumpShell(tester, FakeChatBackend(),
