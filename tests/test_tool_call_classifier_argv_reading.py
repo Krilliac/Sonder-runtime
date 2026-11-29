@@ -13,7 +13,6 @@ from __future__ import annotations
 import json
 import random
 import shlex
-import shutil
 import struct
 import subprocess
 import sys
@@ -23,6 +22,7 @@ import pytest
 
 from sonder_runtime.adapters import restricted_tool_lane as rtl
 from sonder_runtime.domain.security import tool_call_classifier as rules
+from tests.support.toolchains import runnable_tool
 
 pytestmark = pytest.mark.unit
 
@@ -299,9 +299,9 @@ def _dart_split_source():
 
 
 def test_the_dart_reading_equals_the_desktop_client_s_split(tmp_path):
-    dart = shutil.which("dart")
+    dart, why = runnable_tool("dart")
     if dart is None:
-        pytest.skip("the Dart SDK is not on PATH")
+        pytest.skip(f"needs a runnable Dart SDK: {why}")
     script = tmp_path / "split.dart"
     script.write_text(
         "import 'dart:convert';\nimport 'dart:io';\n\n" + _dart_split_source() + "\n\n"

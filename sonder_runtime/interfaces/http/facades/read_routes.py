@@ -33,6 +33,7 @@ from .config_wiring import HTTPRequestError
 from .extensions import dispatch_extension_route
 from .host_tools import dispatch_tool_inventory
 from .observability import dispatch_trace_route
+from .operations_events import dispatch_operations_events_route
 from .session import dispatch_session_route
 
 
@@ -479,6 +480,26 @@ def dispatch_authenticated_get(
             handler._send_not_found()
             return
         handler._send_json_payload(trace_result.body, status=trace_result.status_code)
+        return
+
+    if path == "/v1/observability/operations-events":
+        context = handler._request_auth_context()
+        if not context["authorized"]:
+            handler._send_auth_error()
+            return
+        if not serve_mod._admin_authorized(context):
+            _send_admin_forbidden(handler)
+            return
+        ops_result = dispatch_operations_events_route(
+            default_app_fn().operations_events_page, "GET", path, parse_query(handler.path),
+        )
+        if ops_result is None:
+            handler._send_not_found()
+            return
+        handler._send_json_payload(
+            ops_result.body, status=ops_result.status_code,
+            headers={"Cache-Control": "no-store"},
+        )
         return
 
     if path in serve_mod._TELEMETRY_ROUTES:

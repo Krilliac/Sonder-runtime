@@ -38,7 +38,7 @@
   ],
   "layers": [
     {
-      "file_count": 540,
+      "file_count": 541,
       "name": "adapters",
       "python_files": [
         "sonder_runtime/adapters/__init__.py",
@@ -381,6 +381,7 @@
         "sonder_runtime/adapters/ollama_lifecycle.py",
         "sonder_runtime/adapters/openai_compat/__init__.py",
         "sonder_runtime/adapters/operations_event_sink.py",
+        "sonder_runtime/adapters/operations_events_reader.py",
         "sonder_runtime/adapters/operator_attendance.py",
         "sonder_runtime/adapters/optional_slash_menu.py",
         "sonder_runtime/adapters/optional_slash_menu_impl.py",
@@ -1506,7 +1507,7 @@
       ]
     },
     {
-      "file_count": 97,
+      "file_count": 98,
       "name": "interfaces",
       "python_files": [
         "sonder_runtime/interfaces/__init__.py",
@@ -1563,6 +1564,7 @@
         "sonder_runtime/interfaces/http/facades/observability.py",
         "sonder_runtime/interfaces/http/facades/observability_stream.py",
         "sonder_runtime/interfaces/http/facades/observatory_routes.py",
+        "sonder_runtime/interfaces/http/facades/operations_events.py",
         "sonder_runtime/interfaces/http/facades/permission_mode_post.py",
         "sonder_runtime/interfaces/http/facades/read_routes.py",
         "sonder_runtime/interfaces/http/facades/request_security.py",

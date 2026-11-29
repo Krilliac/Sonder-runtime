@@ -132,6 +132,7 @@ class Application:
     container_world_provider: Any | None = None
     remote_world_provider: Any | None = None
     compute_inventory_page: Callable[..., dict] | None = None
+    operations_events_page: Callable[..., dict] | None = None
     compute_refresh_page: Callable[..., dict] | None = None
     close_compute: Callable[..., None] | None = None
     close_delegation: Callable[..., None] | None = None
