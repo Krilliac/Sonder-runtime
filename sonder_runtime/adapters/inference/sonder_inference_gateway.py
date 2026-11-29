@@ -181,7 +181,7 @@ PREEMPT_RETRY_DEFAULT_SECONDS = 1.0
 # together do not all re-send at the same instant.
 PREEMPT_RETRY_JITTER_FRACTION = 0.25
 # A re-send needs at least this much deadline left after the wait.
-PREEMPT_RETRY_MIN_BUDGET_SECONDS = 1.0
+RETRY_MIN_BUDGET_SECONDS = 1.0
 READY_FILE_LIMIT = 65_536
 # The only host names Inference's Host check accepts on a loopback bind
 # (contract 2.3); any other loopback alias would be refused with 403.
@@ -2924,7 +2924,7 @@ class SonderInferenceGateway(OpenAICompatibleGateway):
                         or not self._nothing_delivered(live)):
                     raise failure
                 delay = self._preempt_delay(failure, preempt_retries)
-            if deadline - self._monotonic() - delay < PREEMPT_RETRY_MIN_BUDGET_SECONDS:
+            if deadline - self._monotonic() - delay < RETRY_MIN_BUDGET_SECONDS:
                 raise failure
             if context.cancellation is not None:
                 context.cancellation.wait(delay)
