@@ -19,8 +19,9 @@ class SourceModificationDisabled(feature_gates.FeatureDisabled, SelfmodStageNotA
 
 def require_source_modification(action: str) -> None:
     """Raise :class:`SourceModificationDisabled` when the switch is off."""
-    if not feature_gates.enabled(feature_gates.SOURCE_MODIFICATION):
-        raise SourceModificationDisabled(feature_gates.SOURCE_MODIFICATION, action)
+    allowed, problem = feature_gates.evaluate(feature_gates.SOURCE_MODIFICATION)
+    if not allowed:
+        raise SourceModificationDisabled(feature_gates.SOURCE_MODIFICATION, action, problem)
 
 
 def refusal(action: str) -> str | None:

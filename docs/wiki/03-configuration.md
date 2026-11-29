@@ -311,7 +311,8 @@ source_modification = true          # false refuses self-mod plan, candidate edi
 # selfmod_forever.py, nightly_*.py or adaptive_training.py run directly) the same sonder.toml is read.
 # They are checked at the point of action and refused with a `feature_disabled`
 # error naming the key; rollback, restore, cancel, training deploy/rollback and
-# status stay available. Changing them needs a restart.
+# status stay available. Changing them needs a restart of the server; standalone
+# lanes (selfmod_forever, nightly_*, adaptive_training) re-read the file on every check.
 
 [capacity]
 http_requests = 4

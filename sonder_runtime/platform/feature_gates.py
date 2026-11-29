@@ -12,7 +12,9 @@ A variable that is absent falls back to ``[features]`` in the same
 ``sonder_runtime.__main__`` (``scripts/selfmod_forever.py``,
 ``scripts/nightly_*.py``, ``runtime/adaptive_training.py``). With no variable
 and no file the feature is allowed, which keeps embedded and test use working.
-A file that exists but cannot be parsed refuses (fail closed). A variable that
+A file that exists but cannot be read or parsed refuses (fail closed) with a
+reason naming the path and error, as does an explicit ``SONDER_CONFIG`` that
+names a missing file. The file is re-read on every call (it is tiny). A variable that
 is set always wins over the file.
 """
 
@@ -42,7 +44,7 @@ _BLOCKS: dict[str, str] = {
     NPU: "NPU acceleration (effective mode is forced off)",
 }
 _LOG = logging.getLogger(__name__)
-_file_cache: dict[str, tuple[int, dict[str, object] | None]] = {}
+_warned: set[tuple[str, str]] = set()
 
 
 class FeatureDisabled(PermissionError):
@@ -50,14 +52,24 @@ class FeatureDisabled(PermissionError):
 
     code = ERROR_CODE
 
-    def __init__(self, feature: str, action: str) -> None:
+    def __init__(self, feature: str, action: str, problem: str | None = None) -> None:
         self.feature = feature
         self.action = action
-        super().__init__(
-            "%s: %s refused because [features].%s is false; set %s = true "
-            "in sonder.toml and restart to allow it"
-            % (ERROR_CODE, action, feature, feature)
-        )
+        self.problem = problem
+        if problem:
+            text = "%s: %s refused: %s; fix the file or set %s" % (
+                ERROR_CODE, action, problem, _ENV_VARS[feature]
+            )
+        else:
+            text = (
+                "%s: %s refused because [features].%s is false; set %s = true "
+                "in sonder.toml and restart to allow it"
+                % (ERROR_CODE, action, feature, feature)
+            )
+        super().__init__(text)
+
+    def __reduce__(self) -> tuple[object, ...]:
+        return (type(self), (self.feature, self.action, self.problem))
 
     def to_dict(self) -> dict[str, str]:
         return {
@@ -68,8 +80,15 @@ class FeatureDisabled(PermissionError):
         }
 
 
-def enabled(feature: str, *, environ: Mapping[str, str] | None = None) -> bool:
-    """Return whether ``feature`` is allowed; absent means allowed."""
+def evaluate(
+    feature: str, *, environ: Mapping[str, str] | None = None
+) -> tuple[bool, str | None]:
+    """Return ``(allowed, problem)``.
+
+    ``problem`` is set only when the switch could not be read (corrupt or
+    unreadable config, or an explicit ``SONDER_CONFIG`` that does not exist);
+    the answer is then ``False`` (fail closed) and ``problem`` is the reason.
+    """
     try:
         name = _ENV_VARS[feature]
     except KeyError:
@@ -78,43 +97,54 @@ def enabled(feature: str, *, environ: Mapping[str, str] | None = None) -> bool:
     raw = values.get(name)
     if raw is None or not raw.strip():
         if environ is not None:
-            return True
+            return True, None
         return _file_value(feature)
-    return raw.strip().lower() not in _OFF_VALUES
+    return raw.strip().lower() not in _OFF_VALUES, None
 
 
-def _config_path(env: Mapping[str, str]) -> Path | None:
+def enabled(feature: str, *, environ: Mapping[str, str] | None = None) -> bool:
+    """Return whether ``feature`` is allowed; absent means allowed."""
+    return evaluate(feature, environ=environ)[0]
+
+
+def _config_path(env: Mapping[str, str]) -> tuple[Path, bool]:
+    """Return the config path and whether it was named explicitly."""
     raw = env.get("SONDER_CONFIG", "").strip()
     if raw:
-        return Path(raw).expanduser()
+        return Path(raw).expanduser(), True
     from sonder_runtime.platform.paths import default_home
 
-    return default_home() / "sonder.toml"
+    return default_home() / "sonder.toml", False
 
 
-def _file_value(feature: str) -> bool:
-    """Read ``[features].<feature>`` from the config file; absent means allowed."""
+def _warn_once(path: Path, problem: str) -> None:
+    key = (str(path), problem)
+    if key in _warned:
+        return
+    _warned.add(key)
+    _LOG.warning("%s", problem)
+
+
+def _file_value(feature: str) -> tuple[bool, str | None]:
+    """Read ``[features].<feature>`` from the config file (never cached)."""
+    path, explicit = _config_path(os.environ)
     try:
-        path = _config_path(os.environ)
-        if path is None or not path.is_file():
-            return True
-        stamp = path.stat().st_mtime_ns
-        cached = _file_cache.get(str(path))
-        if cached is None or cached[0] != stamp:
-            try:
-                with path.open("rb") as handle:
-                    section = tomllib.load(handle).get("features")
-                parsed: dict[str, object] | None = section if isinstance(section, dict) else {}
-            except (OSError, tomllib.TOMLDecodeError):
-                parsed = None
-            cached = (stamp, parsed)
-            _file_cache[str(path)] = cached
-        if cached[1] is None:
-            return False
-        value = cached[1].get(feature, True)
-        return value if isinstance(value, bool) else str(value).strip().lower() not in _OFF_VALUES
-    except OSError:
-        return True
+        with path.open("rb") as handle:
+            section = tomllib.load(handle).get("features")
+    except FileNotFoundError:
+        if explicit:
+            problem = "SONDER_CONFIG points to %s, which does not exist" % path
+            _warn_once(path, problem)
+            return False, problem
+        return True, None
+    except (OSError, tomllib.TOMLDecodeError) as exc:
+        problem = "cannot read [features] from %s: %s: %s" % (path, type(exc).__name__, exc)
+        _warn_once(path, problem)
+        return False, problem
+    table: dict[str, object] = section if isinstance(section, dict) else {}
+    value = table.get(feature, True)
+    allowed = value if isinstance(value, bool) else str(value).strip().lower() not in _OFF_VALUES
+    return allowed, None
 
 
 def effective_npu_note() -> str:
@@ -144,12 +174,14 @@ def warn_disabled(features: object, log: logging.Logger | None = None) -> tuple[
 
 def require(feature: str, action: str, *, environ: Mapping[str, str] | None = None) -> None:
     """Raise :class:`FeatureDisabled` when ``feature`` is off."""
-    if not enabled(feature, environ=environ):
-        raise FeatureDisabled(feature, action)
+    allowed, problem = evaluate(feature, environ=environ)
+    if not allowed:
+        raise FeatureDisabled(feature, action, problem)
 
 
 def refusal(feature: str, action: str, *, environ: Mapping[str, str] | None = None) -> str | None:
     """Return the structured refusal message when off, else ``None``."""
-    if enabled(feature, environ=environ):
+    allowed, problem = evaluate(feature, environ=environ)
+    if allowed:
         return None
-    return str(FeatureDisabled(feature, action))
+    return str(FeatureDisabled(feature, action, problem))

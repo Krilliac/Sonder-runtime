@@ -167,7 +167,10 @@ TOML-only feature booleans (no env mapping in `_apply_environment`):
 (`config.py:114-117`). `source_modification`, `training` and `npu` default to
 true and are enforced at the point of action by
 `sonder_runtime/platform/feature_gates.py` (selfmod plan/edit/deploy, training
-start, NPU effective mode and policy enable); a missing env var means allowed.
+start, NPU effective mode and policy enable); a missing env var falls back to
+`[features]` in the same sonder.toml (`SONDER_CONFIG`, else the state-home file), re-read each
+check; no var and no default file means allowed, and a corrupt/unreadable file or a missing
+explicit `SONDER_CONFIG` refuses with a reason naming the path.
 
 ## Catalog: secrets
 

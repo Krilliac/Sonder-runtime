@@ -105,7 +105,7 @@ def main() -> int:
                 log("stopping: the tree must be clean for a run to be committable")
                 break
             if result.startswith("feature_disabled"):
-                log("stopping: [features].source_modification is false, so every pass would be refused")
+                log("stopping: every pass would be refused (%s)" % result[:300])
                 break
             if result.startswith("model refused"):
                 log("stopping: the selected model may not write code (tool-lane deny list)")

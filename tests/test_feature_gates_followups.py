@@ -1,5 +1,6 @@
 """Follow-ups to the [features] gates: journal settling, config fallback, warnings."""
 import logging
+import os
 import sys
 
 import pytest
@@ -74,20 +75,100 @@ def test_source_modification_refusal_is_both_types():
 
 
 def test_absent_env_falls_back_to_the_toml(toml_features):
-    toml_features(ALL_FALSE)
+    path = toml_features(ALL_FALSE)
     for feature in ("training", "npu", "source_modification"):
         assert not feature_gates.enabled(feature)
-    toml_features("[features]\ntraining = true\n")
-    assert feature_gates.enabled("training") and feature_gates.enabled("npu")
+    # Deterministic rewrite: same mtime and same size, so only a cache could
+    # return the old answer.
+    before = path.stat()
+    path.write_text(ALL_FALSE.replace("training = false", "training = true "), encoding="utf-8")
+    os.utime(path, ns=(before.st_atime_ns, before.st_mtime_ns))
+    assert path.stat().st_mtime_ns == before.st_mtime_ns
+    assert path.stat().st_size == before.st_size
+    assert feature_gates.enabled("training")
+    assert not feature_gates.enabled("npu")
 
 
-def test_env_beats_toml_and_missing_or_corrupt_file(toml_features, monkeypatch, tmp_path):
+def test_corrupt_file_refuses_with_path_and_error_not_a_false_switch(toml_features, caplog):
+    path = toml_features("[features]\ntraining = true\nbroken = \n")
+    with caplog.at_level(logging.WARNING):
+        message = feature_gates.refusal("training", "training start")
+        feature_gates.refusal("training", "training start")
+    assert message is not None
+    assert str(path) in message and "TOMLDecodeError" in message
+    assert "cannot read [features] from" in message and "SONDER_TRAINING" in message
+    assert "is false" not in message
+    assert len([r for r in caplog.records if "cannot read [features]" in r.getMessage()]) == 1
+    with pytest.raises(feature_gates.FeatureDisabled) as caught:
+        feature_gates.require("training", "training start")
+    assert caught.value.problem and str(path) in str(caught.value)
+    with pytest.raises(feature_refusal.SourceModificationDisabled) as caught:
+        feature_refusal.require_source_modification("self-modification deploy")
+    assert str(path) in str(caught.value) and "is false" not in str(caught.value)
+    assert "cannot read [features]" in (feature_refusal.refusal("x") or "")
+
+
+def test_oserror_is_not_cached(toml_features, monkeypatch):
+    path = toml_features(ALL_FALSE.replace("false", "true"))
+    real_open = type(path).open
+    calls = {"n": 0}
+
+    def flaky(self, *args, **kwargs):
+        if self == path and calls["n"] == 0:
+            calls["n"] += 1
+            raise PermissionError(13, "locked by another process")
+        return real_open(self, *args, **kwargs)
+
+    monkeypatch.setattr(type(path), "open", flaky)
+    message = feature_gates.refusal("training", "training start")
+    assert message is not None and "PermissionError" in message and str(path) in message
+    assert feature_gates.enabled("training")
+
+
+def test_explicit_missing_config_refuses_but_missing_default_allows(toml_features, monkeypatch, tmp_path):
+    toml_features(ALL_FALSE)
+    missing = tmp_path / "absent.toml"
+    monkeypatch.setenv("SONDER_CONFIG", str(missing))
+    message = feature_gates.refusal("training", "training start")
+    assert message is not None
+    assert "SONDER_CONFIG points to %s, which does not exist" % missing in message
+    monkeypatch.delenv("SONDER_CONFIG")
+    import sonder_runtime.platform.paths as paths
+
+    monkeypatch.setattr(paths, "default_home", lambda: tmp_path / "nohome")
+    assert feature_gates.enabled("training")
+
+
+def test_refusals_pickle_round_trip():
+    import pickle
+
+    for exc in (
+        feature_gates.FeatureDisabled("training", "training start"),
+        feature_gates.FeatureDisabled("npu", "x", "cannot read [features] from p: E: m"),
+        feature_refusal.SourceModificationDisabled("source_modification", "deploy"),
+    ):
+        clone = pickle.loads(pickle.dumps(exc))
+        assert type(clone) is type(exc)
+        assert str(clone) == str(exc)
+        assert (clone.feature, clone.action, clone.problem) == (exc.feature, exc.action, exc.problem)
+        assert clone.to_dict() == exc.to_dict()
+
+
+def test_real_selfmod_stages_raise_not_applied_when_off(monkeypatch, selfmod_home):  # noqa: F811
+    selfmod.set_enabled(True)
+    root = _repo(selfmod_home)
+    monkeypatch.setenv("SONDER_SOURCE_MODIFICATION", "0")
+    with pytest.raises(SelfmodStageNotApplied):
+        selfmod.create_plan("fix add", root, files=["calc.py"])
+    with pytest.raises(SelfmodStageNotApplied):
+        selfmod.deploy("does-not-matter")
+
+
+def test_env_beats_toml_and_corrupt_file(toml_features, monkeypatch):
     toml_features(ALL_FALSE)
     monkeypatch.setenv("SONDER_TRAINING", "1")
     assert feature_gates.enabled("training") and not feature_gates.enabled("npu")
     monkeypatch.delenv("SONDER_TRAINING")
-    monkeypatch.setenv("SONDER_CONFIG", str(tmp_path / "absent.toml"))
-    assert feature_gates.enabled("training")
     toml_features("[features\n")
     assert not feature_gates.enabled("training")
 
