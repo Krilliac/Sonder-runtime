@@ -210,6 +210,11 @@ def _cleanup_attempts(metadata: Mapping[str, Any]) -> int:
     return value
 
 
+def _cleanup_signalled(metadata: Mapping[str, Any]) -> bool:
+    """Whether an earlier recovery cleanup actually requested a signal."""
+    return metadata.get("recovery_cleanup_signalled") is True
+
+
 def _child_identity(row: _ScanRow) -> str | None:
     identity = row.metadata.get("process_instance_identity")
     return identity if isinstance(identity, str) and identity.strip() else None
@@ -1136,11 +1141,19 @@ class SQLiteDurableJobRegistry(SQLiteWorkerCapacity):
             raise ValueError("process_identity is required")
         self._record_recovery_metadata(job_id, {"recovery_cleanup_identity": process_identity})
 
-    def _bump_cleanup_attempts(self, job_id: str) -> int:
-        """Atomically count one more recovery cleanup for this record."""
+    def _bump_cleanup_attempts(self, job_id: str, *, signalled: bool) -> int:
+        """Atomically count one more recovery cleanup try for this record.
+
+        Every try counts toward ``_MAX_CLEANUP_ATTEMPTS``, so a record whose
+        cleanup is never requested still stops being retried.  Whether a
+        signal was ever requested is kept separately, so outcome text never
+        claims a cleanup that did not happen.
+        """
         def bump(metadata: dict[str, Any]) -> int:
             attempts = _cleanup_attempts(metadata) + 1
             metadata["recovery_cleanup_attempts"] = attempts
+            if signalled:
+                metadata["recovery_cleanup_signalled"] = True
             return attempts
 
         return int(self._update_metadata(job_id, bump))
@@ -1424,7 +1437,7 @@ class SQLiteDurableJobRegistry(SQLiteWorkerCapacity):
                 ))
                 continue
             written, reason = self._settle_dead_owner(
-                row, root=child, tree_proof=proof, cleanup_issued=attempts > 0,
+                row, root=child, tree_proof=proof, cleanup_issued=_cleanup_signalled(row.metadata),
             )
             if written is JobStatus.INTERRUPTED and row.status is not JobStatus.INTERRUPTED:
                 interrupted.append(row.job_id)
@@ -1494,14 +1507,13 @@ class SQLiteDurableJobRegistry(SQLiteWorkerCapacity):
             receipts.append(receipt)
             if target.root_exited:
                 if receipt.complete:
-                    settle(target, _PROOF_PROCESS_GROUP, target.attempts > 0)
+                    settle(target, _PROOF_PROCESS_GROUP, _cleanup_signalled(row.metadata))
                 elif not receipt.requested:
                     # Group not proven absent and never signalled: the conservative
                     # "could not prove or clean" outcome, root gone only.
-                    settle(target, _PROOF_ROOT_ONLY, False)
+                    settle(target, _PROOF_ROOT_ONLY, _cleanup_signalled(row.metadata))
                 continue
-            if receipt.requested:
-                self._bump_cleanup_attempts(row.job_id)
+            self._bump_cleanup_attempts(row.job_id, signalled=receipt.requested)
             if receipt.complete:
                 settle(target, _PROOF_PROCESS_GROUP, True)
                 continue

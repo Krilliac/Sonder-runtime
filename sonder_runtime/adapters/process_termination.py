@@ -73,7 +73,7 @@ class ProcessTreeSupervisor:
                 and observed_identity in (None, request.process_identity)
                 and self._platform == "posix"
             ):
-                return self._confirm_exited_group(request)
+                return self._confirm_exited_group(request, signal=request.signal_survivors)
             if state != PROCESS_ALIVE or observed_identity != request.process_identity:
                 return ProcessTreeCleanupReceipt(
                     request.job_id,

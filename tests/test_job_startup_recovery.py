@@ -581,7 +581,7 @@ class _DecliningSupervisor:
         return ProcessTreeCleanupReceipt(request.job_id, False, complete=False, detail="declined")
 
 
-def test_unrequested_cleanup_is_neither_counted_nor_claimed(tmp_path):
+def test_unrequested_cleanup_counts_toward_the_cap_but_is_not_claimed(tmp_path):
     registry = SQLiteDurableJobRegistry(tmp_path / "jobs.db")
     bystander = _bystander()
     try:
@@ -593,11 +593,35 @@ def test_unrequested_cleanup_is_neither_counted_nor_claimed(tmp_path):
         registry.reconcile_with_cleanup(supervisor)
         assert len(supervisor.requests) == 1
         view = registry.view("declined")
-        assert "recovery_cleanup_attempts" not in view.metadata
+        # The try counts toward the retry cap; no signal is recorded.
+        assert view.metadata["recovery_cleanup_attempts"] == 1
+        assert "recovery_cleanup_signalled" not in view.metadata
         assert view.record.status is JobStatus.INTERRUPTED
         # Nothing was signalled, so the text must not claim termination.
         assert view.record.error == E3
         assert view.metadata["recovery_outcome"]["cleanup_issued"] is False
+    finally:
+        _stop(bystander)
+
+
+def test_never_requested_cleanup_stops_after_the_cap(tmp_path):
+    # A live root whose cleanup is declined every time (e.g. no recorded group)
+    # must not be retried on every start forever.
+    registry = SQLiteDurableJobRegistry(tmp_path / "jobs.db")
+    bystander = _bystander()
+    try:
+        _wait_until(lambda: process_identity(bystander.pid) is not None, "bystander has no identity")
+        registry.start(_identity("stuck"), metadata=_dead_owner())
+        _attach(registry, "stuck", process_id=bystander.pid,
+                process_instance_identity=process_identity(bystander.pid))
+        supervisor = _DecliningSupervisor()
+        for _ in range(4):
+            registry.reconcile_with_cleanup(supervisor, max_seconds=30.0, cleanup_budget_seconds=0.0)
+        assert len(supervisor.requests) == 3
+        view = registry.view("stuck")
+        assert view.metadata["recovery_cleanup_attempts"] == 3
+        assert "recovery_cleanup_signalled" not in view.metadata
+        assert view.record.status is not JobStatus.INTERRUPTED
     finally:
         _stop(bystander)
 
