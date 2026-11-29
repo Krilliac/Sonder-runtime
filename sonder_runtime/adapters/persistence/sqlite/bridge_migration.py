@@ -134,8 +134,18 @@ def _backup_db(db_path: Path, backup_dir: Path) -> Path | None:
     return dest
 
 
+# Every store the bridge writes or stamps: refuse a future epoch in any of them.
+_BRIDGE_STORES = EPOCH2_DATABASES + ("updates.db",)
+
+
 class _BackupCopyVerifier:
-    """Port adapter: every source database has an intact copy in the backup."""
+    """Port adapter: every source database has a readable copy in the backup.
+
+    ``_backup_db`` already ran a full ``PRAGMA integrity_check`` on each copy,
+    so this only proves the copy exists and is an openable SQLite database
+    (a cheap header/schema read, not a second full scan).  The connection is
+    ``immutable`` so no ``-shm``/``-wal`` sidecars appear in the backup.
+    """
 
     def __init__(self, names: tuple[str, ...]) -> None:
         self._names = names
@@ -147,12 +157,16 @@ class _BackupCopyVerifier:
             if not copy.is_file():
                 problems.append(f"missing backup copy: {name}")
                 continue
-            conn = owned_sqlite_connect(copy.as_uri() + "?mode=ro", uri=True, timeout=5)
             try:
-                if conn.execute("PRAGMA integrity_check").fetchone()[0] != "ok":
-                    problems.append(f"backup copy failed integrity check: {name}")
-            finally:
-                conn.close()
+                conn = owned_sqlite_connect(
+                    copy.as_uri() + "?mode=ro&immutable=1", uri=True, timeout=5,
+                )
+                try:
+                    conn.execute("SELECT count(*) FROM sqlite_master").fetchone()
+                finally:
+                    conn.close()
+            except sqlite3.Error:
+                problems.append(f"backup copy is not a readable database: {name}")
         return problems
 
 
@@ -293,7 +307,7 @@ def run_bridge_migration(
 
     # 0. Refuse state from a newer schema epoch before anything is written.
     refuse_future_schema(
-        {name: check_epoch(sonder_home / name) for name in EPOCH2_DATABASES}
+        {name: check_epoch(sonder_home / name) for name in _BRIDGE_STORES}
     )
 
     # 1. Backup all existing databases
@@ -303,9 +317,11 @@ def run_bridge_migration(
         _backup_db(sonder_home / name, backup_dir)
     backed_up = tuple(n for n in db_names if (sonder_home / n).exists())
     if backed_up:
+        # No source digests are requested: hashing every live database would
+        # roughly double adopt time on large homes and the proof is not used.
+        # Backup copies are what is verified, via the port above.
         verify_backup_before_migration(
-            backup_dir, {n: sonder_home / n for n in backed_up},
-            _BackupCopyVerifier(backed_up),
+            backup_dir, {}, _BackupCopyVerifier(backed_up),
         )
     checkpoint("after_backup")
 
