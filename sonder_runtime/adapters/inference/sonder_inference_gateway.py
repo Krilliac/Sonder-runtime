@@ -3739,7 +3739,9 @@ class SonderInferenceGateway(OpenAICompatibleGateway):
                                       context=context)
                 self._check_liveness(context, phase="during model call")
                 served = served_model(data)
-                si_meta = parse_si_meta(data) or si_meta
+                # The answer now comes from the retry; never label it with the
+                # first reply's request id or counts flag.
+                si_meta = parse_si_meta(data)
                 self._si_warnings.report(si_meta)
                 tool_calls = _extract_response_tool_calls(
                     data, tools=tools, tool_choice=tool_choice,
