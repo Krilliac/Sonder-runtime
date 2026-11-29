@@ -604,6 +604,7 @@ sonder_runtime/bootstrap/legacy_model.py
 sonder_runtime/bootstrap/legacy_seams.py
 sonder_runtime/bootstrap/main.py
 sonder_runtime/bootstrap/managed_http.py
+sonder_runtime/bootstrap/mcp_lane_notifications.py
 sonder_runtime/bootstrap/model_gateways.py
 sonder_runtime/bootstrap/pool_wiring.py
 sonder_runtime/bootstrap/provider_bindings.py
