@@ -729,6 +729,89 @@ def test_wrap_is_ansi_and_cell_aware():
         assert S.cell_width(line) <= 14
 
 
+def _stream_through(text, width, rng):
+    wrapper = S.StreamWrap(width)
+    out, pos = [], 0
+    while pos < len(text):
+        step = rng.randint(1, 12)
+        out.append(wrapper.feed(text[pos:pos + step]))
+        pos += step
+    out.append(wrapper.flush())
+    return "".join(out)
+
+
+def test_stream_wrap_matches_wrap_for_any_chunking():
+    """A streamed answer wraps exactly like the finished answer would.
+
+    The REPL forwards live model deltas through StreamWrap; before it, a
+    streamed answer relied on the terminal's hard wrap and split words.
+    """
+    words = ("a the RAII C++ constructor destructor cleanup, automatically. "
+             "中文字 **bold** `code` - 1. | "
+             "https://example.com/" + "p" * 70).split()
+    # Lines that stay undecided at the line start (could still become a
+    # fence or a table row) or that wrap() classifies by their whole text.
+    odd = ("``", "~", "~~", " `", "`", "   ``", "  ~~", "   ", "    ```",
+           "\t```", "    ~~~ x", "| one pipe only", "|a|b|", "  | x |", "``x", "~a")
+    rng = random.Random(20261128)
+    for _ in range(600):
+        lines = []
+        for _ in range(rng.randint(1, 6)):
+            body = " ".join(rng.choice(words) for _ in range(rng.randint(0, 30)))
+            roll = rng.random()
+            if roll < 0.1:
+                lines.append("")
+            elif roll < 0.2:
+                lines.append("  - " + body)
+            elif roll < 0.3:
+                lines.extend(["```py", "x = " + body, rng.choice(odd),
+                              "    " + body, "```"])
+            elif roll < 0.35:
+                lines.append("| a | b | " + body)
+            elif roll < 0.5:
+                lines.append(rng.choice(odd) + rng.choice(("", " " + body)))
+            else:
+                lines.append(body)
+        text = "\n".join(lines)
+        width = rng.choice((19, 29, 49, 59, 79))
+        got = [line.rstrip() for line in _stream_through(text, width, rng).split("\n")]
+        assert got == [line.rstrip() for line in S.wrap(text, width)], (width, text)
+
+
+def test_stream_wrap_holds_a_word_until_it_ends():
+    wrapper = S.StreamWrap(12)
+    assert wrapper.feed("hello wor") == "hello"
+    assert wrapper.feed("ld again") == " world"
+    assert wrapper.flush() == "\nagain"
+    assert wrapper.feed(" and\n") == " and\n"
+
+
+@pytest.mark.parametrize("text", [
+    "before\n``\nafter", "a\n~\nb", "a\n `\nb", "a\n`\nb",
+    "```\ncode\n``\n~\nmore\n```\nafter",
+])
+def test_stream_wrap_never_drops_a_line_that_could_have_been_a_fence(text):
+    """A short backtick/tilde line is held at the line start; a newline must release it."""
+    for step in (1, 2, 5, len(text)):
+        wrapper = S.StreamWrap(30)
+        out = "".join(wrapper.feed(text[pos:pos + step])
+                      for pos in range(0, len(text), step)) + wrapper.flush()
+        assert out.split("\n") == S.wrap(text, 30), (step, out)
+
+
+def test_stream_wrap_streams_an_overlong_word_without_waiting_for_its_end():
+    """A long URL or hash is written in full-width chunks as it arrives, as wrap() splits it."""
+    wrapper = S.StreamWrap(30)
+    assert wrapper.feed("y" * 30) == ""  # could still fit a fresh line whole
+    out = wrapper.feed("y" * 470)
+    assert out.split("\n") == ["y" * 30] * 16 + ["y" * 20]
+    out += wrapper.feed(" z") + wrapper.flush()
+    assert out.split("\n") == S.wrap("y" * 500 + " z", 30)
+    after_text = S.StreamWrap(30)
+    shown = after_text.feed("see " + "h" * 40)
+    assert shown == "see\n" + "h" * 30 + "\n" + "h" * 10
+
+
 def test_table_elides_flexible_column():
     c = _caps("none", "unknown", "unicode")
     lines = S.table([("a", "b" * 50, "[runs]")], [(1, 5, "<"), (1, None, "<"), (0, 8, ">")], 30, c=c)
