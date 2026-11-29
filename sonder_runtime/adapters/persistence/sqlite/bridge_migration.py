@@ -31,6 +31,10 @@ from .training import init_training_db
 from .updates import add_outbox_to_updates_db, add_epoch_marker as updates_epoch
 
 from ..migrations import migration_lock
+from ....application.persistence.migration_safety import (
+    refuse_future_schema,
+    verify_backup_before_migration,
+)
 from ....domain.common.errors import MigrationRequired
 
 
@@ -128,6 +132,28 @@ def _backup_db(db_path: Path, backup_dir: Path) -> Path | None:
     finally:
         source.close()
     return dest
+
+
+class _BackupCopyVerifier:
+    """Port adapter: every source database has an intact copy in the backup."""
+
+    def __init__(self, names: tuple[str, ...]) -> None:
+        self._names = names
+
+    def verify(self, backup_path: str | Path) -> list[str]:
+        problems: list[str] = []
+        for name in self._names:
+            copy = Path(backup_path) / name
+            if not copy.is_file():
+                problems.append(f"missing backup copy: {name}")
+                continue
+            conn = owned_sqlite_connect(copy.as_uri() + "?mode=ro", uri=True, timeout=5)
+            try:
+                if conn.execute("PRAGMA integrity_check").fetchone()[0] != "ok":
+                    problems.append(f"backup copy failed integrity check: {name}")
+            finally:
+                conn.close()
+        return problems
 
 
 def _count_rows(conn: sqlite3.Connection, table: str) -> int:
@@ -265,11 +291,22 @@ def run_bridge_migration(
                         pass
                 raise
 
+    # 0. Refuse state from a newer schema epoch before anything is written.
+    refuse_future_schema(
+        {name: check_epoch(sonder_home / name) for name in EPOCH2_DATABASES}
+    )
+
     # 1. Backup all existing databases
     db_names = ["memory.db", "autopilot.db", "fleet.db",
                 "operations.db", "updates.db"]
     for name in db_names:
         _backup_db(sonder_home / name, backup_dir)
+    backed_up = tuple(n for n in db_names if (sonder_home / n).exists())
+    if backed_up:
+        verify_backup_before_migration(
+            backup_dir, {n: sonder_home / n for n in backed_up},
+            _BackupCopyVerifier(backed_up),
+        )
     checkpoint("after_backup")
 
     try:
