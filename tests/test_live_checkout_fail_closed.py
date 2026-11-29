@@ -56,6 +56,17 @@ def _out(cwd, *args):
     return result.stdout.decode("utf-8").strip()
 
 
+def _git_version():
+    """``git --version`` as a tuple of ints, e.g. ``(2, 43, 0)``."""
+    out = subprocess.run(["git", "--version"], capture_output=True, text=True, env=_GIT_ENV, check=True).stdout
+    version = []
+    for part in out.split()[2].split("."):
+        if not part.isdigit():
+            break
+        version.append(int(part))
+    return tuple(version)
+
+
 def _git_dir(folder):
     return Path(_out(folder, "rev-parse", "--path-format=absolute", "--git-dir"))
 
@@ -485,6 +496,12 @@ class TestRegisteredWorktrees:
         assert not live_checkout.is_live(worktree / "sub" / "missing")
 
     def test_a_registered_worktree_with_relative_links_on_its_own_branch_is_not_live(self, checkout, tmp_path):
+        # Git before 2.48 ignores worktree.useRelativePaths (an unknown key) and
+        # writes absolute links, so there is no relative worktree to test.
+        version = _git_version()
+        if version < (2, 48):
+            shown = ".".join(map(str, version))
+            pytest.skip(f"relative worktree links need git 2.48 or later; this git is {shown}")
         worktree = tmp_path / "relative"
         made = _git(checkout.repo, "-c", "worktree.useRelativePaths=true", "worktree", "add", "-q", "-b", "rel",
                     str(worktree))

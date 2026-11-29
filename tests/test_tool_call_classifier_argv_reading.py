@@ -13,7 +13,6 @@ from __future__ import annotations
 import json
 import random
 import shlex
-import shutil
 import struct
 import subprocess
 import sys
@@ -23,6 +22,7 @@ import pytest
 
 from sonder_runtime.adapters import restricted_tool_lane as rtl
 from sonder_runtime.domain.security import tool_call_classifier as rules
+from tests.support.toolchains import runnable_tool
 
 pytestmark = pytest.mark.unit
 
@@ -282,6 +282,26 @@ def test_the_windows_reading_keeps_a_quote_inside_a_word():
     assert rules._floor._dart_split("'a b' c", True) == (["a b", "c"], False)
 
 
+def test_only_the_windows_dart_reading_sees_a_delete_after_a_mid_word_apostrophe(monkeypatch):
+    """On Windows the client opens a ``'`` only at the start of a word, so ``'''`` is an
+    empty quote then a literal ``'`` and ``del`` and ``/`` are words of their own; every
+    other reading folds them into one quoted word.  Without the Windows reading the call
+    is not blocked."""
+    from sonder_runtime.domain.security import tool_call_classifier_floor as floor
+
+    code = "\t''' del '/ "
+    assert floor._dart_words(code, windows=True) == ["'", "del", "/"]
+    assert floor._dart_words(code, windows=False) == [" del /"]
+    assert _command(code) == rules.BLOCK
+
+    # The Windows reading leaves the last ``'`` open, so ``_dart_refused`` also blocks this call;
+    # switch that off to show the Windows ``_dart_words`` reading alone is what sees the delete.
+    posix_only = floor._dart_words
+    monkeypatch.setattr(floor, "_dart_refused", lambda text: False)
+    monkeypatch.setattr(floor, "_dart_words", lambda text, windows=False: posix_only(text, False))
+    assert _command(code) != rules.BLOCK
+
+
 @pytest.mark.parametrize("code", [
     "rg -e x / --pre rm\x00z",
     "rg -e x /\x00junk --pre rm",
@@ -357,9 +377,9 @@ _DRIFT_ROWS = [
 
 
 def test_the_dart_reading_equals_the_desktop_client_s_split(tmp_path):
-    dart = shutil.which("dart")
+    dart, why = runnable_tool("dart")
     if dart is None:
-        pytest.skip("the Dart SDK is not on PATH")
+        pytest.skip(f"needs a runnable Dart SDK: {why}")
     source = _dart_split_source()
     assert "Platform.isWindows" in source  # the replace below must find what it patches
     chooser = random.Random(20261120)

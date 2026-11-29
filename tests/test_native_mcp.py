@@ -8,6 +8,7 @@ from types import SimpleNamespace
 
 from sonder_runtime.platform.config import SonderConfig
 from sonder_runtime.bootstrap.native_mcp import native_tool_registry, run_native_mcp
+from sonder_runtime.bootstrap.mcp_lane_notifications import EXPORTED_KINDS
 from sonder_runtime.application.protocol.mcp_compatibility import SubscriptionNotificationRouter
 from sonder_runtime.interfaces.mcp.transport import StdioMcpTransport
 from sonder_runtime.application.ports.jobs import JobIdentity, JobRecord, JobStatus
@@ -540,6 +541,7 @@ def test_packaged_native_mcp_2x_stream_negotiates_lists_calls_and_delivers_subsc
     class _RoutedTransport(StdioMcpTransport):
         def __init__(self, *args, **kwargs):
             kwargs["notifications"] = router
+            kwargs["subscription_policy"] = None  # generic router, no lane allowlist
             kwargs["connection_id"] = "api-003-client"
             super().__init__(*args, **kwargs)
             captured.append(self)
@@ -601,7 +603,9 @@ def test_native_mcp_composes_durable_tasks_when_job_service_is_available():
         output_stream=output,
     )
     rows = [json.loads(line) for line in output.getvalue().splitlines()]
-    assert rows[0]["result"]["capabilities"] == {"tools": {}, "notifications": {}, "tasks": {}}
+    assert rows[0]["result"]["capabilities"] == {
+        "tools": {}, "notifications": {"events": sorted(EXPORTED_KINDS)}, "tasks": {},
+    }
     assert rows[1]["result"]["taskId"] == "job-1"
     assert rows[1]["result"]["contentRedacted"] is True
 
@@ -632,7 +636,9 @@ def test_native_initialize_advertises_server_capabilities_and_build_version():
     )
     rows = [json.loads(line) for line in output.getvalue().splitlines()]
     result = rows[0]["result"]
-    assert result["capabilities"] == {"tools": {}, "notifications": {}}
+    assert result["capabilities"] == {
+        "tools": {}, "notifications": {"events": sorted(EXPORTED_KINDS)},
+    }
     assert result["serverInfo"] == {"name": "sonder-runtime", "version": runtime_version()}
     # Tasks need the client's opt-in, so they are neither advertised nor
     # served to a client that did not advertise ``tasks``: initialize never

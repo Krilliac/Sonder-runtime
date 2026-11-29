@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import contextlib
+import functools
 import hashlib
 import math
 import os
@@ -483,6 +484,63 @@ class SealedScript:
     mechanism: str = EXACT_HANDOFF_MECHANISM
 
 
+# Linux file-sealing ABI (include/uapi/linux/fcntl.h, the same on every
+# architecture).  CPython exports these names from ``fcntl`` only when the
+# C headers it was compiled against define them, and the python-build-standalone
+# interpreters that uv installs are built against glibc headers that predate
+# them -- so on those interpreters ``fcntl.F_ADD_SEALS`` is missing although
+# the kernel seals memfds fine.  The kernel's own values are the fallback, and
+# ``_kernel_seals_memfd`` proves the kernel honours them before any handoff.
+_LINUX_SEAL_ABI = {
+    "F_ADD_SEALS": 1033,
+    "F_GET_SEALS": 1034,
+    "F_SEAL_SEAL": 0x0001,
+    "F_SEAL_SHRINK": 0x0002,
+    "F_SEAL_GROW": 0x0004,
+    "F_SEAL_WRITE": 0x0008,
+}
+
+
+def _seal_abi():
+    """``(fcntl, constants)`` for memfd sealing, preferring the module's names."""
+    import fcntl
+
+    return fcntl, {
+        name: getattr(fcntl, name, value) for name, value in _LINUX_SEAL_ABI.items()
+    }
+
+
+def _required_seals(abi):
+    return (
+        abi["F_SEAL_SHRINK"] | abi["F_SEAL_GROW"] | abi["F_SEAL_WRITE"] | abi["F_SEAL_SEAL"]
+    )
+
+
+@functools.lru_cache(maxsize=1)
+def _kernel_seals_memfd():
+    """Prove once that this kernel seals a memfd and then refuses writes to it."""
+    try:
+        fcntl, abi = _seal_abi()
+        fd = os.memfd_create("sonder-seal-probe", os.MFD_CLOEXEC | os.MFD_ALLOW_SEALING)
+    except (ImportError, AttributeError, OSError):
+        return False
+    try:
+        os.write(fd, b"x")
+        required = _required_seals(abi)
+        fcntl.fcntl(fd, abi["F_ADD_SEALS"], required)
+        if fcntl.fcntl(fd, abi["F_GET_SEALS"]) & required != required:
+            return False
+        try:
+            os.write(fd, b"y")
+        except PermissionError:
+            return True
+        return False
+    except OSError:
+        return False
+    finally:
+        os.close(fd)
+
+
 def exact_handoff_available(suffix):
     """Whether this host can execute the inspected bytes of ``suffix`` exactly."""
     if not sys.platform.startswith("linux"):
@@ -491,14 +549,7 @@ def exact_handoff_available(suffix):
         return False
     if not hasattr(os, "memfd_create"):
         return False
-    try:
-        import fcntl
-    except ImportError:
-        return False
-    return all(
-        hasattr(fcntl, name)
-        for name in ("F_ADD_SEALS", "F_SEAL_SEAL", "F_SEAL_SHRINK", "F_SEAL_GROW", "F_SEAL_WRITE")
-    )
+    return _kernel_seals_memfd()
 
 
 def _refuse_path_handoff(path, requested, extra_roots):
@@ -509,7 +560,8 @@ def _refuse_path_handoff(path, requested, extra_roots):
 
 
 def _seal_copy(source_bytes):
-    import fcntl
+    fcntl, abi = _seal_abi()
+    required = _required_seals(abi)
 
     fd = os.memfd_create(
         "sonder-sealed-script", os.MFD_CLOEXEC | os.MFD_ALLOW_SEALING,
@@ -519,10 +571,9 @@ def _seal_copy(source_bytes):
         while view:
             written = os.write(fd, view)
             view = view[written:]
-        fcntl.fcntl(
-            fd, fcntl.F_ADD_SEALS,
-            fcntl.F_SEAL_SHRINK | fcntl.F_SEAL_GROW | fcntl.F_SEAL_WRITE | fcntl.F_SEAL_SEAL,
-        )
+        fcntl.fcntl(fd, abi["F_ADD_SEALS"], required)
+        if fcntl.fcntl(fd, abi["F_GET_SEALS"]) & required != required:
+            raise PermissionError("the sealed script copy did not keep every seal")
         os.lseek(fd, 0, os.SEEK_SET)
     except BaseException:
         os.close(fd)

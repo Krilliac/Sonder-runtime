@@ -80,6 +80,7 @@ from .exchange_transport import (
     trust_scope,
 )
 from .log_safe import UNSENDABLE_URL_CHARS, redact_url, urlsplit_or_none
+from .si_text_capture import no_capture_headers
 
 API_VERSION = 1
 DEFAULT_BASE_URL = "http://127.0.0.1:11437"
@@ -866,6 +867,12 @@ class ResponsesCorrelationHeaders:
             run_id=run_id,
             parent_request_id=parent_id,
             agent_id=agent_id,
+            task_id=(
+                context.task_id
+                if isinstance(context.task_id, str)
+                and _CORRELATION_VALUE.fullmatch(context.task_id)
+                else None
+            ),
             workload=workload,
             priority=priority,
         )
@@ -1374,6 +1381,7 @@ def build_request_headers(
         ),
     )
     headers.update(merged.to_headers())
+    headers.update(no_capture_headers())
     return headers
 
 
