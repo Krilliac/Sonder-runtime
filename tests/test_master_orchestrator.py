@@ -1163,12 +1163,16 @@ def test_start_delegated_returns_before_background_workers_finish(monkeypatch):
             worker_fn=worker,
             audit_fn=lambda prompt: "audited result",
             agents=2,
+            # The durable ledger write is real disk I/O: the production 5 s
+            # startup deadline is a contract of its own, not what this test
+            # measures, and a loaded Windows CI host can outlast it.
+            startup_timeout=60.0,
         )
 
         assert result["background"] is True
         assert result["output"] == "RUNNING"
         assert len(result["agents"]) == 2
-        assert started.wait(10)
+        assert started.wait(60)
         assert not release.is_set()
         assert worker_outputs == []
         assert master_orchestrator.snapshot(include_finished=False)["active_agents"] > 0
