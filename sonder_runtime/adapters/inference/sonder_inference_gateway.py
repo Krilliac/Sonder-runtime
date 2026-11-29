@@ -54,7 +54,7 @@ import threading
 import time
 import urllib.error
 import urllib.request
-from collections.abc import Callable, Mapping
+from collections.abc import Callable, Collection, Mapping
 from contextlib import contextmanager
 from dataclasses import dataclass, field, replace
 from datetime import datetime, timezone
@@ -268,6 +268,51 @@ STATUS_KEYS = (
 
 _BIND_ADDRESS_REWRITES = {"0.0.0.0": "127.0.0.1", "::": "::1"}
 _MODEL_ID = re.compile(r"[^\s]{1,128}\Z")
+_LATEST_SUFFIX = ":latest"
+_FALLBACK_STABLE_ALIAS = "sonder:latest"
+
+
+def _strip_latest(name: str) -> str:
+    """``name`` without one trailing ``:latest`` (any case), original case kept."""
+    if name.casefold().endswith(_LATEST_SUFFIX):
+        return name[: -len(_LATEST_SUFFIX)]
+    return name
+
+
+def configured_stable_alias() -> str:
+    """The runtime's Ollama-only stable alias (model lists ``stable_alias``)."""
+    try:
+        from .. import model_lists
+
+        alias = str(model_lists.load().values["stable_alias"] or "").strip()
+    except Exception:
+        alias = ""
+    return alias or _FALLBACK_STABLE_ALIAS
+
+
+def is_stable_alias(model: object, alias: str | None = None) -> bool:
+    """True when ``model`` is the stable alias, with or without ``:latest``."""
+    if not isinstance(model, str):
+        return False
+    wanted = _strip_latest((alias or configured_stable_alias()).strip()).casefold()
+    return bool(wanted) and _strip_latest(model.strip()).casefold() == wanted
+
+
+def si_wire_model_id(model: str, served_ids: Collection[str] | None = None) -> str:
+    """Id to send Sonder Inference for ``model``.
+
+    SI serves a model under the exact id it was started with and does not strip
+    Ollama's ``:latest``. An id that SI lists verbatim is kept; otherwise one
+    trailing ``:latest`` is dropped (SI ids never carry Ollama tags).
+    """
+    name = model.strip()
+    if not name.casefold().endswith(_LATEST_SUFFIX):
+        return name
+    if served_ids and name in served_ids:
+        return name
+    return _strip_latest(name)
+
+
 # Ollama option name -> OpenAI/Sonder request field.  Only options that the
 # caller actually set are forwarded; Inference applies its own defaults.
 _FORWARDED_OPTIONS = {
@@ -1991,10 +2036,12 @@ class SonderInferenceGateway(OpenAICompatibleGateway):
     def select_model(self, request: ModelRequest, settings: SonderInferenceConfig) -> str:
         """Explicit option, else the tier map, else the configured default."""
         explicit = (request.options or {}).get("model")
-        if explicit is not None:
+        # The stable alias is Ollama-only: SI does not serve it, so it falls
+        # through to the tier map exactly like an absent model.
+        if explicit is not None and not is_stable_alias(explicit):
             if not isinstance(explicit, str) or not _MODEL_ID.fullmatch(explicit.strip()):
                 raise InvalidInput("model option must be a 1-128 character model id")
-            return explicit.strip()
+            return si_wire_model_id(explicit, self._served_ids(self._peek_health(settings)))
         return settings.tier_models.get(request.tier or "", settings.model)
 
     @staticmethod
@@ -2977,6 +3024,19 @@ class SonderInferenceGateway(OpenAICompatibleGateway):
         return cached
 
     @staticmethod
+    def _served_ids(snapshot: HealthSnapshot | None) -> frozenset[str] | None:
+        """Ids in the health snapshot's model list, or None when it has none."""
+        if snapshot is None or snapshot.document is None:
+            return None
+        models = snapshot.document.get("models")
+        if not isinstance(models, list):
+            return None
+        return frozenset(
+            item["id"] for item in models
+            if isinstance(item, dict) and isinstance(item.get("id"), str)
+        )
+
+    @staticmethod
     def _serves(snapshot: HealthSnapshot | None, model: str) -> bool:
         """False only when fresh health lists models and ``model`` is absent."""
         if snapshot is None or snapshot.document is None or model == DEFAULT_MODEL:
@@ -3907,7 +3967,7 @@ class SonderInferenceGateway(OpenAICompatibleGateway):
                 raise InvalidInput(
                     "sonder-inference %s model must be a non-empty string" % operation
                 )
-            return explicit_model.strip()
+            return si_wire_model_id(explicit_model)
         tier_candidate = str(settings.tier_models.get(tier, "") or "").strip()
         if tier_candidate:
             return tier_candidate
@@ -4097,7 +4157,8 @@ class SonderInferenceGateway(OpenAICompatibleGateway):
             model=target_model,
             predicate=lambda doc: embeddings_supported(doc, model=target_model),
             runner=lambda gateway: gateway._embed_here(
-                items, context, settings=gateway.settings(), model=target_model, explicit_model=model,
+                items, context, settings=gateway.settings(), model=target_model,
+                explicit_model=None if model is None else target_model,
             ),
         )
 
@@ -4296,7 +4357,7 @@ class SonderInferenceGateway(OpenAICompatibleGateway):
                 resolved_context,
                 settings=gateway.settings(),
                 model=target_model,
-                explicit_model=model,
+                explicit_model=None if model is None else target_model,
                 top_n=top_n,
                 chunk_size=chunk_size,
                 return_documents=return_documents,
