@@ -192,3 +192,55 @@ def test_repl_live_stream_streams_and_reconciles_without_duplication(monkeypatch
     assert "checking " in out
     assert "Hello world" in out
     assert out.count("Hello ") == 1
+
+
+_RAII = (
+    "RAII stands for Resource Acquisition Is Initialization, a C++ technique "
+    "where a resource is acquired in a constructor and released in the "
+    "destructor, so cleanup happens automatically"
+)
+
+
+def _narrow_terminal(monkeypatch, cols):
+    monkeypatch.setattr(repl, "_console_has_operator", lambda: True)
+    monkeypatch.setattr(repl, "_stdout_is_interactive", lambda: True)
+    monkeypatch.setattr(repl, "_cols", lambda: cols)
+    monkeypatch.delenv("SONDER_REPL_NDJSON", raising=False)
+
+
+class _StoppedIndicator:
+    def stop(self) -> None:
+        return None
+
+
+def test_repl_live_stream_wraps_streamed_answer_to_the_terminal(monkeypatch, capsys):
+    """Live deltas are soft-wrapped like a finished answer, held word included.
+
+    Off Linux the pty screen tests skip, so this is the guard that fails when
+    the REPL writes streamed deltas raw (no ``_live_emit``) or forgets the
+    word the wrapper still holds at the end of the turn (no ``_live_flush``).
+    """
+    _narrow_terminal(monkeypatch, 30)
+    live = repl._make_repl_live_stream(_StoppedIndicator())
+    assert live is not None
+    for pos in range(0, len(_RAII), 7):
+        assert live.emit(_RAII[pos:pos + 7]) is True
+
+    repl._print_chat_result(_RAII, 0.0, indicator=_StoppedIndicator(), live_stream=live)
+    lines = [repl.S.strip_ansi(line) for line in capsys.readouterr().out.split("\n")]
+    assert all(repl.S.cell_width(line) <= 29 for line in lines), lines
+    expected = repl.S.wrap(_RAII, 29)
+    assert len(expected) > 3
+    start = lines.index(expected[0])
+    assert lines[start:start + len(expected)] == expected
+
+
+def test_repl_live_stream_releases_the_held_word_when_a_turn_is_cancelled(monkeypatch, capsys):
+    """Ctrl-C or an exception skips _print_chat_result; the held word must still show."""
+    _narrow_terminal(monkeypatch, 30)
+    live = repl._make_repl_live_stream(_StoppedIndicator())
+    assert live.emit("partial answ") is True
+    assert not capsys.readouterr().out.endswith("answ")  # still held
+    repl._live_release(live)
+    assert capsys.readouterr().out == " answ"
+    repl._live_release(None)  # a turn without a live stream is a no-op
