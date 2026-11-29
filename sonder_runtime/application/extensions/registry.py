@@ -445,7 +445,7 @@ class ExtensionRegistry:
         except Exception as error:  # a third-party verifier must not fail open
             logger.warning(
                 f"extension signature verifier raised, treating as unverified, "
-                f"extension_id={manifest.extension_id!r}, error={type(error).__name__}: {error}"
+                f"extension_id={manifest.extension_id!r}, error_type={type(error).__name__}"
             )
             return False
 

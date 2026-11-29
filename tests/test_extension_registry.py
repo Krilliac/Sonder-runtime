@@ -1,4 +1,5 @@
 from hashlib import sha256
+import logging
 
 import pytest
 
@@ -303,3 +304,16 @@ def test_update_does_not_carry_a_stale_receipt_to_a_new_build():
     assert stale.artifact == old.artifact
     fresh = registry.update(second, scope="global", artifact=_receipt(_hash("artifact-2")))
     assert fresh.healthy and fresh.enabled
+
+
+def test_verifier_error_details_are_not_logged(caplog):
+    def verifier(_material, _signature):
+        raise RuntimeError("token=do-not-log-this")
+
+    manifest = _manifest()
+    with caplog.at_level(logging.WARNING, logger="sonder_runtime.application.extensions.registry"):
+        ExtensionRegistry(provenance=_inventory(manifest), signature_verifier=verifier).install(
+            manifest, scope="global", artifact=_receipt(),
+        )
+    assert "RuntimeError" in caplog.text
+    assert "do-not-log-this" not in caplog.text
