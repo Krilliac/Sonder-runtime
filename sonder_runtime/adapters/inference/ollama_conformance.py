@@ -16,6 +16,7 @@ from urllib.parse import urlsplit
 
 import sonder_runtime.adapters.inference.gpu_admission as gpu_admission
 from sonder_runtime.adapters.inference.ollama_endpoint import open_url
+from sonder_runtime.adapters.inference.si_text_capture import no_capture_headers
 from sonder_runtime.domain.gpu_admission import CtxPolicy
 from sonder_runtime.application.routing.backend_conformance import (
     PROTOCOL_CASES,
@@ -91,6 +92,7 @@ class OllamaConformanceProbe:
             headers.update(si_auth_headers(self.base_url))
             if is_chat:
                 headers["X-Sonder-Local-Only"] = "1"
+                headers.update(no_capture_headers())
             request = urllib.request.Request(
                 self.base_url + path, data=body,
                 headers=headers,

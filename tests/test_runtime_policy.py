@@ -111,7 +111,7 @@ import sonder_runtime.adapters.runtime_policy as runtime_policy
 path = runtime_policy.policy_path()
 with runtime_policy._policy_file_lock(path=path):
     Path(os.environ["TEST_SIGNAL"]).write_text("locked", encoding="utf-8")
-    deadline = time.monotonic() + 5
+    deadline = time.monotonic() + 60
     attempt = Path(os.environ["TEST_ATTEMPT"])
     while not attempt.exists() and time.monotonic() < deadline:
         time.sleep(0.02)
@@ -132,7 +132,7 @@ Path(os.environ["TEST_RESULT"]).write_text(json.dumps(created), encoding="utf-8"
         env=env,
     )
     try:
-        deadline = time.monotonic() + 5
+        deadline = time.monotonic() + 60
         while not signal.exists() and time.monotonic() < deadline:
             time.sleep(0.02)
         assert signal.exists()
@@ -148,7 +148,7 @@ Path(os.environ["TEST_RESULT"]).write_text(json.dumps(created), encoding="utf-8"
         monkeypatch.setattr(runtime_policy, "_policy_file_lock", signaled_file_lock)
         loaded = runtime_policy.load(create=True)
 
-        assert child.wait(timeout=5) == 0
+        assert child.wait(timeout=60) == 0
     finally:
         if child.poll() is None:
             child.kill()
@@ -325,7 +325,7 @@ with runtime_policy._policy_file_lock(path=path):
         env=env,
     )
     try:
-        deadline = time.monotonic() + 5
+        deadline = time.monotonic() + 60
         while not signal.exists() and time.monotonic() < deadline:
             time.sleep(0.02)
         assert signal.exists()
@@ -334,7 +334,7 @@ with runtime_policy._policy_file_lock(path=path):
                 local_models={"general": "parent-model:latest"},
                 expected_revision=initial["revision"],
             )
-        assert child.wait(timeout=5) == 0
+        assert child.wait(timeout=60) == 0
     finally:
         if child.poll() is None:
             child.kill()

@@ -31,6 +31,12 @@ from .training import init_training_db
 from .updates import add_outbox_to_updates_db, add_epoch_marker as updates_epoch
 
 from ..migrations import migration_lock
+from ....application.persistence.migration_safety import (
+    BackupVerificationError,
+    MigrationSafetyError,
+    refuse_future_schema,
+    verify_backup_before_migration,
+)
 from ....domain.common.errors import MigrationRequired
 
 
@@ -122,12 +128,63 @@ def _backup_db(db_path: Path, backup_dir: Path) -> Path | None:
             source.backup(target)
             target.commit()
             if target.execute("PRAGMA integrity_check").fetchone()[0] != "ok":
-                raise RuntimeError(f"Backup verification failed for {db_path}")
+                raise BackupVerificationError(
+                    f"backup copy failed integrity check: {db_path.name}"
+                )
         finally:
             target.close()
     finally:
         source.close()
     return dest
+
+
+# Every store the bridge writes or stamps: refuse a future epoch in any of them.
+_BRIDGE_STORES = EPOCH2_DATABASES + ("updates.db",)
+
+
+def _bridge_epochs(sonder_home: Path) -> dict[str, int | None]:
+    """Read each bridge store's epoch; an unreadable store is a refusal."""
+    epochs: dict[str, int | None] = {}
+    for name in _BRIDGE_STORES:
+        try:
+            epochs[name] = check_epoch(sonder_home / name)
+        except sqlite3.DatabaseError as exc:
+            raise MigrationSafetyError(
+                f"{name} is not a readable SQLite database: {exc}"
+            ) from exc
+    return epochs
+
+
+class _BackupCopyVerifier:
+    """Port adapter: every source database has a readable copy in the backup.
+
+    ``_backup_db`` already ran a full ``PRAGMA integrity_check`` on each copy,
+    so this only proves the copy exists and is an openable SQLite database
+    (a cheap header/schema read, not a second full scan).  The connection is
+    ``immutable`` so no ``-shm``/``-wal`` sidecars appear in the backup.
+    """
+
+    def __init__(self, names: tuple[str, ...]) -> None:
+        self._names = names
+
+    def verify(self, backup_path: str | Path) -> list[str]:
+        problems: list[str] = []
+        for name in self._names:
+            copy = Path(backup_path) / name
+            if not copy.is_file():
+                problems.append(f"missing backup copy: {name}")
+                continue
+            try:
+                conn = owned_sqlite_connect(
+                    copy.as_uri() + "?mode=ro&immutable=1", uri=True, timeout=5,
+                )
+                try:
+                    conn.execute("SELECT count(*) FROM sqlite_master").fetchone()
+                finally:
+                    conn.close()
+            except sqlite3.Error:
+                problems.append(f"backup copy is not a readable database: {name}")
+        return problems
 
 
 def _count_rows(conn: sqlite3.Connection, table: str) -> int:
@@ -265,11 +322,25 @@ def run_bridge_migration(
                         pass
                 raise
 
+    # 0. Refuse state from a newer schema epoch before anything is written.
+    refuse_future_schema(_bridge_epochs(sonder_home))
+
     # 1. Backup all existing databases
+    # automation/selfmod/training are written below; on a resumed run they
+    # already exist and are backed up too.
     db_names = ["memory.db", "autopilot.db", "fleet.db",
-                "operations.db", "updates.db"]
+                "operations.db", "updates.db",
+                "automation.db", "selfmod.db", "training.db"]
     for name in db_names:
         _backup_db(sonder_home / name, backup_dir)
+    backed_up = tuple(n for n in db_names if (sonder_home / n).exists())
+    if backed_up:
+        # No source digests are requested: hashing every live database would
+        # roughly double adopt time on large homes and the proof is not used.
+        # Backup copies are what is verified, via the port above.
+        verify_backup_before_migration(
+            backup_dir, {}, _BackupCopyVerifier(backed_up),
+        )
     checkpoint("after_backup")
 
     try:

@@ -229,12 +229,19 @@ def test_http_chat_completions_routes_desktop_turns_before_work_and_chat(monkeyp
     monkeypatch.setattr(server, "prewarm_model", lambda *a, **k: None)
     monkeypatch.setattr(server, "answer_with_history", lambda *a, **k: pytest.fail("plain chat intercepted desktop turn"))
     monkeypatch.setattr(serve, "_handle_work_intent", lambda *a, **k: pytest.fail("workspace intercepted desktop turn"))
+    # The autouse fixture retires the legacy application graph before every
+    # test, so the first request would compose it (and probe the local Ollama
+    # endpoint) inside the handler: 1-3 s idle, many times that under load.
+    # Compose it before the client starts its clock.
+    server._application()
     with _http_server(monkeypatch) as port:
         for text in _CHAT_PHRASES:
+            # Generous deadline: a hung server still fails, a loaded host does not.
             status, _, body = _request(
                 port, "POST", "/v1/chat/completions",
                 body=json.dumps({"model": "sonder", "messages": [{"role": "user", "content": text}]}),
                 headers={"Content-Type": "application/json"},
+                timeout=60,
             )
             assert status == 200, body
             assert json.loads(body)["choices"][0]["message"]["content"] == "DESKTOP ROUTED"
