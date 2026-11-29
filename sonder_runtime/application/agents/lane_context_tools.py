@@ -24,11 +24,18 @@ Scope rules, all enforced here from the chain-verified session snapshot:
   request whose response is being executed.  A range must end before it, so
   the current turn (its request, response, tool intent and this tool's own
   receipt) is never compacted or recalled;
-* a compaction range may not contain a ``compaction.completed`` event or
-  overlap any existing summary range: live replay rejects overlapping
-  summaries (and the service rejects a source range that contains a
-  summary), so nesting is refused up front instead of breaking later
-  requests;
+* a compaction range either stays outside every active summary or covers
+  it completely; covered summaries are superseded (merged) by the new one,
+  and their kept events are kept again. A partial overlap, or a range
+  strictly inside an earlier summary, is refused. The rule is
+  ``resolve_active_summaries``, the same one replay and
+  ``SessionCompactionService.compact`` apply, so the tool never writes a
+  summary that later requests would reject;
+* model summaries are their own pinned class with a fixed budget: at most
+  ``max_summaries`` shown and ``budget_bytes // PROTECTED_SUMMARY_SHARE``
+  bytes (:func:`compaction_admission`). They are not counted as protected
+  history, so no sequence of compactions can overflow the lane's protected
+  budget; at the cap only a merge is admitted;
 * a compaction range may not split one tool call (``call_id``) across its
   edge, otherwise the uncovered half would re-attach the covered output.
 
@@ -48,10 +55,14 @@ from ..compaction.model_summary import (
     LANE_PROTECTED_HISTORY_TYPES,
     MAX_MODEL_SUMMARY_BYTES,
     ModelSummaryCompactionEngine,
+    SummaryRange,
+    resolve_active_summaries,
+    summary_range_of,
 )
 from ..compaction.session_service import _json_value
-from ..ports.compaction import CompactionRequest, CompactionSummary
+from ..ports.compaction import CompactionRequest, CompactionSummary, CompactionValidationError
 from ..ports.session_repository import SessionEvent
+from .history_text import history_json, single_line
 
 CONTEXT_COMPACT = "context_compact"
 CONTEXT_RECALL = "context_recall"
@@ -75,12 +86,26 @@ REFUSED = "CONTEXT_TOOL_REFUSED"
 DURABLE_FACT_TYPES = LANE_PROTECTED_HISTORY_TYPES - {"lane.message"}
 """Protected types the lane shows as ``Durable session fact (...)`` entries."""
 PROTECTED_SUMMARY_SHARE = 2
-"""Model summaries may not push protected history past 1/2 of the lane byte budget."""
-_LINE_BREAKS = {"\u2028": "\\u2028", "\u2029": "\\u2029", "\x85": "\\u0085"}
+"""Shown model summaries may use at most 1/2 of the lane byte budget, as their own budget."""
+SUMMARY_ENTRY_SHARE = 4
+"""Shown model summaries may use at most 1/4 of the lane's history entries."""
 
 
 class ContextToolError(ValueError):
     """A refusal reported to the model as a failed tool result."""
+
+
+@dataclass(frozen=True, slots=True)
+class ShownSummary:
+    """One active summary as the lane shows it (immutable value).
+
+    ``content`` is the replacement text without its ``[seq a-b]`` label.
+    """
+
+    start: int
+    end: int
+    content: str
+    model_authored: bool
 
 
 @dataclass(frozen=True, slots=True)
@@ -151,26 +176,23 @@ def context_tool_schemas() -> tuple[dict[str, Any], ...]:
 
 
 def budget_hint(history: Sequence[Mapping[str, Any]], *, budget_bytes: int,
-                max_entries: int) -> str:
+                max_entries: int, summaries: int = 0, max_summaries: int = 0) -> str:
     """Neutral per-turn budget line (dynamic: never in the stable prefix)."""
     used = sum(len(str(item.get("content", "")).encode("utf-8")) for item in history)
+    shown = f"; model summaries {summaries} of {max_summaries}" if max_summaries else ""
     return (
         f"\n[context: history uses about {used} of {budget_bytes} bytes and "
-        f"{len(history)} of {max_entries} entries]"
+        f"{len(history)} of {max_entries} entries{shown}]"
     )
 
 
 def narrative_data(narrative: str) -> str:
-    """The narrative as one JSON value on one line.
+    """The narrative as one JSON value on one line (``history_json``).
 
-    ``json.dumps`` escapes every control character; the remaining Unicode
-    line breaks (U+0085, U+2028, U+2029) are escaped too, so model text can
-    never start a new history line or imitate a ``[seq N] [author]`` entry.
+    Every line-boundary character is escaped, so model text can never start
+    a new history line or imitate a ``[seq N] [author]`` entry.
     """
-    text = json.dumps({"narrative": narrative}, ensure_ascii=False)
-    for raw, escaped in _LINE_BREAKS.items():
-        text = text.replace(raw, escaped)
-    return text
+    return history_json({"narrative": narrative})
 
 
 def replacement_content(summary: CompactionSummary, start: int, end: int) -> str:
@@ -178,7 +200,9 @@ def replacement_content(summary: CompactionSummary, start: int, end: int) -> str
 
     Engine-written summaries keep their established rendering byte for byte.
     A model-written narrative is rendered as data (JSON, one line), like a
-    tool result, and labelled as the lane model's own text.
+    tool result, and labelled as the lane model's own text. Every line goes
+    through ``single_line`` and every kept payload through ``history_json``,
+    so no value (a fact, a kept event) can add a line of its own.
     """
     lines = ["Compacted session history (validated append-only summary):"]
     if summary.narrative is not None:
@@ -201,13 +225,9 @@ def replacement_content(summary: CompactionSummary, start: int, end: int) -> str
     for modality in summary.modalities:
         lines.append(
             "Modality " + modality.event_type + ": "
-            + json.dumps(_json_value(modality.payload), ensure_ascii=False, sort_keys=True)
+            + history_json(_json_value(modality.payload))
         )
-    return "\n".join(lines)
-
-
-def _is_protected_entry(event: SessionEvent) -> bool:
-    return event.event_type in LANE_PROTECTED_HISTORY_TYPES or event.event_type == "model.response"
+    return "\n".join(single_line(line) for line in lines)
 
 
 def history_entry_bytes(event: SessionEvent) -> int:
@@ -226,14 +246,9 @@ def history_entry_bytes(event: SessionEvent) -> int:
     if kind == "lane.message":
         text = "[" + str(payload.get("author")) + "] " + str(payload.get("content"))
     elif kind in DURABLE_FACT_TYPES:
-        text = (
-            "Durable session fact (" + kind + "): "
-            + json.dumps(_json_value(payload), ensure_ascii=False, sort_keys=True)
-        )
+        text = "Durable session fact (" + kind + "): " + history_json(_json_value(payload))
     elif kind == "tool.result":
-        text = "Tool result (data): " + json.dumps(
-            _json_value(payload), ensure_ascii=False, sort_keys=True,
-        )
+        text = "Tool result (data): " + history_json(_json_value(payload))
     else:
         return 0
     return len(f"[seq {event.sequence}] {text}".encode())
@@ -241,49 +256,64 @@ def history_entry_bytes(event: SessionEvent) -> int:
 
 def compaction_admission(
     events: Sequence[SessionEvent],
-    shown_replacements: Mapping[int, str],
+    shown: Sequence[ShownSummary],
     *,
     budget_bytes: int,
+    max_summaries: int,
 ) -> Callable[[CompactionRequest, CompactionSummary], Iterable[str]]:
     """Write-time size policy for one model summary over ``events``.
 
-    ``shown_replacements`` maps each existing summary's start sequence to the
-    content it is shown with. A summary is refused when its labelled
-    replacement is not smaller than the entries it covers, or when it would
-    raise protected history above ``budget_bytes // PROTECTED_SUMMARY_SHARE``
-    (replacements are protected and cannot be re-compacted, so growth there
-    could end in an unrecoverable history overflow).
+    ``shown`` is every active summary as the lane shows it. Model summaries
+    are a pinned class with their own budget, outside protected history: at
+    most ``max_summaries`` shown and ``budget_bytes // PROTECTED_SUMMARY_SHARE``
+    shown bytes. A summary is refused when its labelled replacement is not
+    smaller than what it replaces (the summaries it absorbs plus the
+    uncovered entries of its range), or when it would take the model
+    summaries over either budget. A merge that does not grow the count or
+    the bytes is always admissible, so logs written under older rules can
+    still be merged down.
     """
-    ranges = {start: end for _, start, end, _ in _summary_ranges(events)}
-    covered = {sequence for start, end in ranges.items() for sequence in range(start, end + 1)}
-    protected_now = sum(
-        len(f"[seq {start}-{ranges.get(start, start)}] {content}".encode())
-        for start, content in shown_replacements.items()
-    ) + sum(
-        history_entry_bytes(event) for event in events
-        if event.sequence not in covered and _is_protected_entry(event)
-    )
-    limit = budget_bytes // PROTECTED_SUMMARY_SHARE
+    covered = {
+        sequence for item in shown for sequence in range(item.start, item.end + 1)
+    }
+
+    def size(item: ShownSummary) -> int:
+        return len(f"[seq {item.start}-{item.end}] {item.content}".encode())
+
+    model_shown = [item for item in shown if item.model_authored]
+    count_now = len(model_shown)
+    bytes_now = sum(size(item) for item in model_shown)
+    byte_limit = budget_bytes // PROTECTED_SUMMARY_SHARE
 
     def admit(request: CompactionRequest, summary: CompactionSummary) -> list[str]:
         start = request.source_range.start_sequence
         end = request.source_range.end_sequence
-        shown = len(f"[seq {start}-{end}] {replacement_content(summary, start, end)}".encode())
-        in_range = [event for event in events if start <= event.sequence <= end]
-        replaced = sum(history_entry_bytes(event) for event in in_range)
+        new = len(f"[seq {start}-{end}] {replacement_content(summary, start, end)}".encode())
+        absorbed = [item for item in shown if start <= item.start and item.end <= end]
+        absorbed_model = [item for item in absorbed if item.model_authored]
+        replaced = sum(size(item) for item in absorbed) + sum(
+            history_entry_bytes(event) for event in events
+            if start <= event.sequence <= end and event.sequence not in covered
+        )
         problems = []
-        if shown >= replaced:
+        if new >= replaced:
             problems.append(
-                f"summary as shown ({shown} bytes) is not smaller than the range it "
+                f"summary as shown ({new} bytes) is not smaller than the range it "
                 f"replaces ({replaced} bytes); shorten it or keep fewer events"
             )
-        after = protected_now + shown - sum(
-            history_entry_bytes(event) for event in in_range if _is_protected_entry(event)
-        )
-        if after > limit and after > protected_now:
+        count_after = count_now - len(absorbed_model) + 1
+        if count_after > max_summaries and count_after > count_now:
             problems.append(
-                f"protected history would grow to {after} bytes, over the {limit}-byte "
-                "limit for model summaries; write a shorter summary or compact more at once"
+                f"this lane already shows {count_now} model summaries (limit "
+                f"{max_summaries}); choose a range that completely covers one or more "
+                "earlier summaries to merge them"
+            )
+        bytes_after = bytes_now - sum(size(item) for item in absorbed_model) + new
+        if bytes_after > byte_limit and bytes_after > bytes_now:
+            problems.append(
+                f"model summaries would use {bytes_after} bytes, over their "
+                f"{byte_limit}-byte budget; write a shorter summary, or cover earlier "
+                "summaries completely to merge them"
             )
         return problems
 
@@ -343,6 +373,18 @@ def _summary_ranges(events: Sequence[SessionEvent]) -> tuple[tuple[int, int, int
         if type(start) is int and type(end) is int:
             ranges.append((event.sequence, start, end, event.event_id))
     return tuple(sorted(ranges, reverse=True))
+
+
+def active_summary_ranges(events: Sequence[SessionEvent]) -> tuple[SummaryRange, ...]:
+    """The active summaries of ``events`` (``resolve_active_summaries``).
+
+    Raises ``CompactionValidationError`` when a summary range is malformed or
+    the summaries overlap in a way replay rejects.
+    """
+    return resolve_active_summaries(
+        summary_range_of(event) for event in events
+        if event.event_type == "compaction.completed"
+    )
 
 
 def _covering(
@@ -416,18 +458,38 @@ def compact_range(
     selected = [event for event in found if event is not None]
     if len(selected) != len(found):
         raise ContextToolError("range is not available in this lane's session history")
-    for event in selected:
-        if event.event_type == "compaction.completed":
+    for sequence in keep:
+        if by_sequence[sequence].event_type == "compaction.completed":
             raise ContextToolError(
-                f"range contains an earlier summary (sequence {event.sequence}); "
-                "summaries cannot be nested"
+                f"keep_sequences names sequence {sequence}, an earlier summary; a "
+                "summary event cannot be kept (cover its range to merge it)"
             )
-    for summary_sequence, prior_start, prior_end, _ in _summary_ranges(events):
-        if start <= prior_end and end >= prior_start:
-            raise ContextToolError(
-                f"range overlaps the summary at sequence {summary_sequence} "
-                f"(covering {prior_start}-{prior_end}); summaries cannot overlap"
-            )
+    try:
+        active = active_summary_ranges(events)
+    except CompactionValidationError as exc:
+        raise ContextToolError("existing summaries in this session overlap") from exc
+    absorbed: list[SummaryRange] = []
+    for prior in active:
+        if prior.end < start or end < prior.start:
+            continue
+        if start <= prior.start and prior.end <= end:
+            absorbed.append(prior)
+            continue
+        raise ContextToolError(
+            f"range partially overlaps the summary at sequence {prior.summary_sequence} "
+            f"(covering {prior.start}-{prior.end}); cover that summary completely or "
+            "stay outside it"
+        )
+    # A merge keeps what the summaries it absorbs kept: their Modality lines
+    # carry no sequences the model could name, so it could not repeat them.
+    range_sequences = {event.event_id: event.sequence for event in selected}
+    inherited = [
+        range_sequences[item["event_id"]]
+        for prior in absorbed
+        for item in _kept_modalities(by_sequence[prior.summary_sequence])
+        if item.get("event_id") in range_sequences
+    ]
+    keep = tuple(dict.fromkeys((*keep, *inherited)))
     calls = {
         event.payload.get("call_id") for event in selected
         if event.event_type in _CALL_TYPES and isinstance(event.payload.get("call_id"), str)
@@ -462,7 +524,16 @@ def compact_range(
         "kept_sequences": sorted(keep),
         "summary_sequence": appended.sequence,
         "compaction_event_id": appended.event_id,
+        "superseded_summaries": [prior.summary_sequence for prior in absorbed],
     }
+
+
+def _kept_modalities(event: SessionEvent) -> list[Mapping[str, Any]]:
+    summary = event.payload.get("summary")
+    modalities = summary.get("modalities") if isinstance(summary, Mapping) else None
+    if not isinstance(modalities, (list, tuple)):
+        return []
+    return [item for item in modalities if isinstance(item, Mapping)]
 
 
 def _canonical(value: object) -> bytes:
@@ -558,7 +629,8 @@ def recall(
         in_flight = sum(1 for event in events if event.sequence >= boundary)
         try:
             matches = compaction.search_compacted(
-                session_id, query, limit=min(limit + in_flight + 1, 1_000),
+                session_id, query,
+                limit=min(limit + in_flight + 1, 1_000, compaction.max_events),
             )
         except SessionCompactionError as exc:
             raise ContextToolError(str(exc)) from exc
@@ -632,9 +704,13 @@ __all__ = [
     "MAX_RECALL_LIMIT",
     "MAX_RECALL_OUTPUT_BYTES",
     "MAX_RECALL_RANGE_EVENTS",
+    "PROTECTED_SUMMARY_SHARE",
     "REFUSED",
+    "SUMMARY_ENTRY_SHARE",
     "ContextToolError",
     "ContextToolReceipt",
+    "ShownSummary",
+    "active_summary_ranges",
     "budget_hint",
     "compact_range",
     "compaction_admission",

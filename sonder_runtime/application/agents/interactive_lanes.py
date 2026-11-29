@@ -35,7 +35,12 @@ from ...domain.model_routing import is_cloud_model_name
 from ..session.capture import CapturedRequest, SessionCaptureService, _snapshot_payload
 from ..session.archive import ArchiveReference, SessionContextArchiveService
 from ..compaction import SessionCompactionError, SessionCompactionService
-from ..compaction.model_summary import LANE_PROTECTED_HISTORY_TYPES
+from ..compaction.model_summary import (
+    LANE_PROTECTED_HISTORY_TYPES,
+    resolve_active_summaries,
+    summary_range_of,
+)
+from ..ports.compaction import CompactionValidationError
 from ..compaction.session_service import _json_value
 from .lane_context_tools import (
     CONTEXT_COMPACT,
@@ -43,8 +48,10 @@ from .lane_context_tools import (
     CONTEXT_TOOL_NAMES,
     DURABLE_FACT_TYPES as _DURABLE_FACT_TYPES,
     REFUSED as _CONTEXT_TOOL_REFUSED,
+    SUMMARY_ENTRY_SHARE as _SUMMARY_ENTRY_SHARE,
     ContextToolError,
     ContextToolReceipt,
+    ShownSummary as _ShownSummary,
     budget_hint as _context_budget_hint,
     compact_range as _context_compact,
     compaction_admission as _compaction_admission,
@@ -1880,17 +1887,23 @@ class AgentLaneService:
         )
 
     def _validated_compaction_replacements(self, lane, events):
-        """Return validated summary views and the exact covered sequences."""
+        """Return validated summary views, the covered sequences, and ranges.
+
+        Every persisted summary is validated against its raw source events;
+        ``resolve_active_summaries`` (the rule the compaction service and the
+        lane tool also apply) then picks the active ones: a model summary
+        that completely covers earlier summaries supersedes them. Only active
+        summaries are shown. The third value maps each shown start sequence
+        to its ``SummaryRange``.
+        """
         candidates = [
             event for event in events
             if event.event_type == "compaction.completed"
         ]
         if not candidates:
-            return {}, set()
+            return {}, set(), {}
         by_sequence = {event.sequence: event for event in events}
-        replacements = {}
-        covered = set()
-        ranges = []
+        validated = []
         for event in candidates:
             payload = event.payload
             source = payload.get("source_range")
@@ -1904,24 +1917,41 @@ class AgentLaneService:
                 or start < events[0].sequence or end > events[-1].sequence
             ):
                 raise SessionCompactionError("persisted compaction range is outside the live tail")
-            if any(start <= prior_end and end >= prior_start for prior_start, prior_end in ranges):
-                raise SessionCompactionError("persisted compaction ranges overlap")
             source_events = tuple(by_sequence.get(sequence) for sequence in range(start, end + 1))
             if any(item is None for item in source_events):
                 raise SessionCompactionError("persisted compaction source range is incomplete")
             summary = self._compaction.validate_persisted_event(event, source_events)
+            try:
+                validated.append((summary_range_of(event), summary))
+            except CompactionValidationError as exc:
+                raise SessionCompactionError(str(exc)) from exc
+        try:
+            active = resolve_active_summaries(item for item, _ in validated)
+        except CompactionValidationError as exc:
+            raise SessionCompactionError("persisted compaction ranges overlap") from exc
+        summaries = {item.summary_sequence: summary for item, summary in validated}
+        replacements = {}
+        covered = set()
+        shown = {}
+        for item in active:
             # A model narrative is rendered as one-line JSON data inside this
             # entry (lane_context_tools.replacement_content), never as raw
             # text that could imitate a labelled history line.
-            replacements[start] = {
+            replacements[item.start] = {
                 "role": "user",
-                "content": _replacement_content(summary, start, end),
+                "content": _replacement_content(
+                    summaries[item.summary_sequence], item.start, item.end,
+                ),
             }
-            ranges.append((start, end))
-            covered.update(range(start, end + 1))
-        return replacements, covered
+            shown[item.start] = item
+            covered.update(range(item.start, item.end + 1))
+        return replacements, covered, shown
 
     def _history(self, lane):
+        return self._history_view(lane)[0]
+
+    def _history_view(self, lane):
+        """Provider history plus the number of model summaries shown in it."""
         events = self.store.tail_events(lane["id"], limit=256)
         recent_tool_context = []
         for event in events:
@@ -2006,8 +2036,8 @@ class AgentLaneService:
         canonical_events = (
             archived.retained_events if archived is not None else tuple(events)
         )
-        replacements, covered_sequences = self._validated_compaction_replacements(
-            lane, events,
+        replacements, covered_sequences, summary_ranges = (
+            self._validated_compaction_replacements(lane, events)
         )
         canonical_events = tuple(
             event for event in canonical_events
@@ -2042,22 +2072,36 @@ class AgentLaneService:
         }
         timeline = []
         protected = []
+        protected_sizes = []
+        summary_items = []
 
-        def add_history(sequence, item, *, is_protected=False, label=True):
+        def add_history(sequence, item, *, is_protected=False, label=True, summary=False):
+            if is_protected:
+                # Measured before the [seq N] label, so the protected budget
+                # is the same rule with the context tools on or off.
+                protected_sizes.append(len(str(item.get("content", "")).encode("utf-8")))
             if labelled and label and item.get("role") != "assistant":
                 # Model-directed compaction addresses history by sequence.
-                item = dict(item, content=f"[seq {sequence}] {item['content']}")
+                name = sequence if label is True else label
+                item = dict(item, content=f"[seq {name}] {item['content']}")
             if is_protected:
                 protected.append(item)
-            timeline.append((sequence, len(timeline), item, is_protected))
+            if summary:
+                summary_items.append(item)
+            timeline.append((sequence, len(timeline), item, is_protected or summary))
 
         for sequence, item in replacements.items():
-            if labelled:
-                end = sequence
-                while end + 1 in covered_sequences and end + 1 not in replacements:
-                    end += 1
-                item = dict(item, content=f"[seq {sequence}-{end}] {item['content']}")
-            add_history(sequence, item, is_protected=True, label=False)
+            summary_range = summary_ranges[sequence]
+            # Model-written summaries are pinned (never window-evicted) but
+            # are their own class with a fixed budget enforced when they are
+            # written (lane_context_tools.compaction_admission), so they are
+            # not protected history and cannot cause the overflow below.
+            add_history(
+                sequence, item,
+                is_protected=not summary_range.model_authored,
+                label=f"{sequence}-{summary_range.end}",
+                summary=summary_range.model_authored,
+            )
 
         matched_tool_context = set()
         completed_calls = {
@@ -2145,9 +2189,7 @@ class AgentLaneService:
                 item, label=False,
             )
 
-        protected_bytes = sum(
-            len(str(item.get("content", "")).encode("utf-8")) for item in protected
-        )
+        protected_bytes = sum(protected_sizes)
         if len(protected) > _LANE_HISTORY_MESSAGES:
             raise ContextHistoryOverflowError(
                 "protected session history exceeds the live message budget; "
@@ -2163,13 +2205,13 @@ class AgentLaneService:
             # of four. This leaves headroom for several turns before the next
             # head mutation, instead of shifting the window every turn.
             selected_ordinary, _ = _retain_history_with_hysteresis(
-                timeline, len(protected),
+                timeline, len(protected) + len(summary_items),
             )
             selected = [entry for entry in timeline if entry[3]] + selected_ordinary
             timeline = sorted(selected, key=lambda entry: (entry[0], entry[1]))
         else:
             timeline.sort(key=lambda entry: (entry[0], entry[1]))
-        return tuple(item for _, _, item, _ in timeline)
+        return tuple(item for _, _, item, _ in timeline), len(summary_items)
 
     def retrieve_archived_tool(self, lane_id, archive_id, context):
         """Resolve a lane archive pointer through the existing lane surface."""
@@ -2479,12 +2521,14 @@ class AgentLaneService:
         request_options = {
             "num_predict": max(1, lane["max_output_tokens"] - lane["used_tokens"])
         }
-        history = self._history(lane)
+        history, summary_count = self._history_view(lane)
         if self._context_tools_enabled(lane):
             # Dynamic, so it follows the stable prefix like the selection id.
             prompt += _context_budget_hint(
                 history, budget_bytes=_LANE_CANONICAL_HISTORY_BYTES,
                 max_entries=_LANE_HISTORY_MESSAGES,
+                summaries=summary_count,
+                max_summaries=_LANE_HISTORY_MESSAGES // _SUMMARY_ENTRY_SHARE,
             )
         return ModelRequest(
             prompt,
@@ -3161,14 +3205,24 @@ class AgentLaneService:
                 ) from exc
             if name == CONTEXT_COMPACT:
                 try:
-                    shown, _ = self._validated_compaction_replacements(lane, events)
+                    shown, _, shown_ranges = self._validated_compaction_replacements(
+                        lane, events,
+                    )
                 except SessionCompactionError as exc:
                     raise ContextToolError(
                         "existing summaries in this session failed validation"
                     ) from exc
                 admission = _compaction_admission(
-                    events, {start: item["content"] for start, item in shown.items()},
+                    events,
+                    [
+                        _ShownSummary(
+                            start, shown_ranges[start].end, item["content"],
+                            shown_ranges[start].model_authored,
+                        )
+                        for start, item in shown.items()
+                    ],
                     budget_bytes=_LANE_CANONICAL_HISTORY_BYTES,
+                    max_summaries=_LANE_HISTORY_MESSAGES // _SUMMARY_ENTRY_SHARE,
                 )
                 output = _context_compact(
                     self._compaction, session_id, events, args, admission=admission,

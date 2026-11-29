@@ -55,10 +55,14 @@ from sonder_runtime.adapters.inference.sonder_inference_gateway import (
 from sonder_runtime.adapters.persistence.session_repository import (
     SQLiteSessionRepository,
 )
+from sonder_runtime.application.agents.interactive_lanes import _LANE_HISTORY_MESSAGES
 from sonder_runtime.application.agents.lane_context_tools import (
     CONTEXT_COMPACT,
     CONTEXT_RECALL,
+    SUMMARY_ENTRY_SHARE,
     ContextToolError,
+    ShownSummary,
+    active_summary_ranges,
     compact_range,
     compaction_admission,
     context_tool_schemas,
@@ -191,19 +195,10 @@ def _render(service: SessionCompactionService, events, budget_bytes: int):
         reference.source_event_id: placeholder
         for reference, placeholder in zip(archived.references, archived.placeholders, strict=False)
     }
-    by_sequence = {event.sequence: event for event in events}
-    covered: dict[int, tuple[int, str]] = {}
-    for event in events:
-        if event.event_type != "compaction.completed":
-            continue
-        source = event.payload["source_range"]
-        start, end = source["start_sequence"], source["end_sequence"]
-        sources = [by_sequence[sequence] for sequence in range(start, end + 1)]
-        summary = service.validate_persisted_event(event, sources)
-        # The lane's own replacement rendering (narrative as one-line data).
-        covered[start] = (
-            end, f"[seq {start}-{end}] " + replacement_content(summary, start, end),
-        )
+    covered: dict[int, tuple[int, str]] = {
+        item.start: (item.end, f"[seq {item.start}-{item.end}] " + item.content)
+        for item in _shown_summaries(service, events)
+    }
     messages = []
     skip_until = 0
     retained = {event.event_id for event in archived.retained_events}
@@ -236,20 +231,31 @@ def _render(service: SessionCompactionService, events, budget_bytes: int):
     return messages, used, fill, overflow
 
 
-def _shown_summaries(service: SessionCompactionService, events) -> dict[int, str]:
-    """Start sequence -> rendered content of every validated summary."""
+def _shown_summaries(service: SessionCompactionService, events) -> list[ShownSummary]:
+    """Every active summary (superseded ones are not shown), validated.
+
+    Like the lane: every persisted summary is validated against its raw
+    range, then only the active set (``active_summary_ranges``) is rendered
+    with the lane's own ``replacement_content`` (narrative as one-line data).
+    """
     by_sequence = {event.sequence: event for event in events}
-    shown = {}
+    validated = {}
     for event in events:
         if event.event_type != "compaction.completed":
             continue
         source = event.payload["source_range"]
         start, end = source["start_sequence"], source["end_sequence"]
-        summary = service.validate_persisted_event(
+        validated[event.sequence] = service.validate_persisted_event(
             event, [by_sequence[sequence] for sequence in range(start, end + 1)],
         )
-        shown[start] = replacement_content(summary, start, end)
-    return shown
+    return [
+        ShownSummary(
+            item.start, item.end,
+            replacement_content(validated[item.summary_sequence], item.start, item.end),
+            item.model_authored,
+        )
+        for item in active_summary_ranges(events)
+    ]
 
 
 def _system(condition: str) -> str:
@@ -368,6 +374,9 @@ def run_task(endpoint: Endpoint, model: str, task: Task, budget_tokens: int,
                             admission=compaction_admission(
                                 events, _shown_summaries(service, events),
                                 budget_bytes=budget_bytes,
+                                # The lane's entry cap; the eval varies
+                                # only the byte budget.
+                                max_summaries=_LANE_HISTORY_MESSAGES // SUMMARY_ENTRY_SHARE,
                             ),
                         )
                         if outcome.first_compaction_turn is None:

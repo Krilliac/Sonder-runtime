@@ -21,13 +21,20 @@ The same checks run when the summary is produced, again in
 on every replay (``validate_persisted_event``), so a stored event that was
 edited out of band fails closed instead of reaching the provider.
 
+Which summaries are *active* (shown instead of their ranges) is decided by
+one rule, :func:`resolve_active_summaries`, used by live replay, by
+``SessionCompactionService.compact`` before it appends, and by the lane tool:
+a later model summary whose range completely covers earlier active summaries
+supersedes them; any other overlap is refused. The rule reads the ordered log
+only, so it gives the same answer after a restart.
+
 Thread-safety: the engine holds only immutable configuration and is safe to
 share; :func:`model_summary_problems` is pure.
 """
 from __future__ import annotations
 
-from collections.abc import Callable, Iterable
-from dataclasses import replace
+from collections.abc import Callable, Iterable, Mapping
+from dataclasses import dataclass, replace
 from uuid import uuid4
 
 from ..compaction_retention import (
@@ -46,6 +53,7 @@ from ..ports.compaction import (
     SessionHistoryEvent,
     validate_compaction_result,
 )
+from ..ports.session_repository import SessionEvent
 from .engine import canonical_summary
 
 MODEL_SUMMARY_AUTHOR = "model"
@@ -266,6 +274,71 @@ class ModelSummaryCompactionEngine:
         )
 
 
+@dataclass(frozen=True, slots=True)
+class SummaryRange:
+    """The range one persisted ``compaction.completed`` event replaces.
+
+    Immutable value; ``summary_sequence`` is the sequence of the summary
+    event itself (its position in the ordered log), ``start``/``end`` the
+    inclusive source range, ``model_authored`` whether the payload carries
+    ``summary_author``.
+    """
+
+    summary_sequence: int
+    start: int
+    end: int
+    event_id: str
+    model_authored: bool
+
+
+def summary_range_of(event: SessionEvent) -> SummaryRange:
+    """The :class:`SummaryRange` of one ``compaction.completed`` event.
+
+    Reads only the source range and author marker; the summary itself is
+    validated separately (``validate_persisted_event``). Raises
+    ``CompactionValidationError`` when the range is missing or malformed.
+    """
+    source = event.payload.get("source_range")
+    if not isinstance(source, Mapping):
+        raise CompactionValidationError("persisted compaction source range is malformed")
+    start, end = source.get("start_sequence"), source.get("end_sequence")
+    if type(start) is not int or type(end) is not int or start < 1 or end < start:
+        raise CompactionValidationError("persisted compaction source range is invalid")
+    return SummaryRange(
+        event.sequence, start, end, event.event_id, "summary_author" in event.payload,
+    )
+
+
+def resolve_active_summaries(ranges: Iterable[SummaryRange]) -> tuple[SummaryRange, ...]:
+    """The summaries shown in place of their ranges, ordered by ``start``.
+
+    Summaries are applied in log order (``summary_sequence``). A summary that
+    overlaps no active summary becomes active. A model-authored summary whose
+    range completely contains every active summary it overlaps supersedes
+    them (they stop being shown; their events stay in the log). Any other
+    overlap -- a partial overlap, a range strictly inside an active one, or an
+    engine-written summary over an active one -- raises
+    ``CompactionValidationError``.
+
+    Pure and deterministic: the result depends only on the set of ranges, not
+    on the order they are passed in. Cost is O(n * active) for n summaries.
+    """
+    active: list[SummaryRange] = []
+    for item in sorted(ranges, key=lambda value: value.summary_sequence):
+        hit = [
+            prior for prior in active
+            if prior.start <= item.end and item.start <= prior.end
+        ]
+        if hit and (
+            not item.model_authored
+            or any(not (item.start <= prior.start and prior.end <= item.end) for prior in hit)
+        ):
+            raise CompactionValidationError("compaction ranges overlap")
+        active = [prior for prior in active if prior not in hit]
+        active.append(item)
+    return tuple(sorted(active, key=lambda value: value.start))
+
+
 def _strings(value: object) -> tuple[str, ...]:
     if isinstance(value, str):
         return (value.strip(),) if value.strip() else ()
@@ -277,5 +350,6 @@ def _strings(value: object) -> tuple[str, ...]:
 __all__ = [
     "LANE_PROTECTED_HISTORY_TYPES",
     "MAX_MODEL_SUMMARY_BYTES", "MODEL_SUMMARY_AUTHOR", "ModelSummaryCompactionEngine",
-    "describe_problems", "model_summary_problems",
+    "SummaryRange", "describe_problems", "model_summary_problems",
+    "resolve_active_summaries", "summary_range_of",
 ]

@@ -12,8 +12,11 @@ from uuid import uuid4
 from .legacy import CompactionApplicationService, canonical_summary
 from .model_summary import (
     MODEL_SUMMARY_AUTHOR,
+    SummaryRange,
     describe_problems,
     model_summary_problems,
+    resolve_active_summaries,
+    summary_range_of,
 )
 from ..compaction_retention import (
     REFERENCE_KEYS,
@@ -91,6 +94,11 @@ class SessionCompactionService:
         self._event_id_factory = event_id_factory or (lambda: f"compaction-{uuid4().hex}")
         self._max_events = max_events
         self._archive = archive_service or SessionContextArchiveService(repository)
+
+    @property
+    def max_events(self) -> int:
+        """Bound on one source range and on one search page (read-only)."""
+        return self._max_events
 
     def archive_context(
         self,
@@ -188,7 +196,10 @@ class SessionCompactionService:
         summary). Every check below runs for every engine: range
         contiguity, engine validation, the independent critical-retention
         gate and, for a model-written narrative, the same validation replay
-        will apply. Nothing is appended unless all of them pass.
+        will apply, including :func:`resolve_active_summaries` over the
+        existing summaries plus the new one (a range that completely covers
+        earlier summaries supersedes them; any other overlap is refused).
+        Nothing is appended unless all of them pass.
         """
         if not session_id.strip():
             raise SessionCompactionError("session_id is required")
@@ -253,6 +264,29 @@ class SessionCompactionService:
                 raise SessionCompactionError(str(exc)) from exc
             if model_problems:
                 raise SessionCompactionError(describe_problems(model_problems, problems))
+            # The rule replay applies to the set of summaries: the new one
+            # may supersede earlier summaries it completely covers, never
+            # partially overlap one.
+            try:
+                existing = [
+                    summary_range_of(item)
+                    for item in self._summaries(session_id, self._verified_snapshot(session_id))
+                ]
+            except CompactionValidationError as exc:
+                raise SessionCompactionError(str(exc)) from exc
+            newest = max(
+                (item.summary_sequence for item in existing), default=end_sequence,
+            )
+            candidate = SummaryRange(
+                max(newest, end_sequence) + 1, start_sequence, end_sequence,
+                result.appended_event.event_id, True,
+            )
+            try:
+                resolve_active_summaries([*existing, candidate])
+            except CompactionValidationError as exc:
+                raise SessionCompactionError(
+                    "source range partially overlaps an existing summary"
+                ) from exc
         payload = {
             "summary_schema": SUMMARY_SCHEMA_VERSION,
             "source_range": {
@@ -328,21 +362,26 @@ class SessionCompactionService:
                 raise SessionCompactionError("persisted compaction source range is invalid")
             values = tuple(source_events)
             expected = tuple(range(start, end + 1))
+            author = payload.get("summary_author")
+            model_authored = "summary_author" in payload
             if (
                 len(values) != len(expected)
                 or tuple(item.sequence for item in values) != expected
                 or values[0].event_id != source["start_event_id"]
                 or values[-1].event_id != source["end_event_id"]
                 or any(item.session_id != event.session_id for item in values)
-                or any(item.event_type == "compaction.completed" for item in values)
+                # A model summary may supersede earlier summaries, so its raw
+                # range may contain their events (and every compact turn has
+                # one); engine summaries stay flat as before.
+                or (not model_authored and any(
+                    item.event_type == "compaction.completed" for item in values
+                ))
             ):
                 raise SessionCompactionError("persisted compaction source range is incomplete")
             required_summary = {
                 "facts", "decisions", "unresolved_tasks", "artifacts",
                 "tool_outcomes", "confidence", "modalities",
             }
-            author = payload.get("summary_author")
-            model_authored = "summary_author" in payload
             if model_authored:
                 if author != MODEL_SUMMARY_AUTHOR:
                     raise SessionCompactionError("persisted compaction author is unsupported")

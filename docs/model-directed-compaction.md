@@ -36,8 +36,11 @@ The range is compacted through `SessionCompactionService.compact` with a
 Every existing check runs before `compaction.completed` is appended: range
 contiguity and the service's `max_events`, the engine's `validate`, and the
 independent `critical_retention_problems` gate. For a model-written summary
-the service also re-runs the replay validation itself, so it can never append
-an event that replay would reject.
+the service also re-runs the replay validation itself and applies the same
+rule replay uses to decide which summaries are active
+(`resolve_active_summaries`, see "Merging summaries" below) to the existing
+summaries plus the new one, so it never appends a model summary that replay
+would reject.
 
 What the model controls and what it does not:
 
@@ -60,20 +63,33 @@ What the model controls and what it does not:
   `LANE_PROTECTED_HISTORY_TYPES` in `model_summary.py`; the lane imports the
   same object as its `_PROTECTED_HISTORY_TYPES`, and replay re-checks it.
 
-Size rules (write time, in the lane):
+Size rules (write time, in the lane, `compaction_admission`):
 
 - the replacement as shown (header, narrative and kept events, with its
-  `[seq a-b]` label) must be smaller than the entries it replaces as shown;
-- a summary may not raise protected history above half of the lane's 32 KiB
-  history budget (16 KiB). Summary entries are protected and cannot be
-  compacted again, so growth there could otherwise end in an unrecoverable
-  `CONTEXT_HISTORY_OVERFLOW` (the lane refuses requests whose protected
-  entries exceed the full 32 KiB). A summary that lowers protected bytes, for
-  example over long assistant turns, is allowed even above the line. Half
-  leaves the other half for live turns, recent tool output and lane messages.
+  `[seq a-b]` label) must be smaller than what it replaces as shown: the
+  earlier summaries it absorbs plus the uncovered entries of its range;
+- model summaries are their own class with a fixed budget: at most 10 shown
+  (a quarter of the lane's 40 history entries) and at most 16 KiB shown (half
+  of the lane's 32 KiB history budget). They are pinned (the history window
+  never evicts them) but are **not** protected history, so they never count
+  toward the protected-history overflow: the lane raises
+  `CONTEXT_HISTORY_OVERFLOW` only when the other protected entries (assistant
+  turns, handled lane messages, durable facts) alone exceed 40 entries or
+  32 KiB, exactly as without the feature. No sequence of compactions can
+  cause it. At either cap the refusal tells the model to merge: a range that
+  completely covers earlier summaries replaces them. A merge that does not
+  raise the count or the bytes is always admitted, so a log written under
+  older rules can still be merged down. The worst-case request is therefore
+  50 entries and 48 KiB (the summary class on top of the protected budget);
+  summaries take ordinary slots first, so it only exceeds 40 entries when the
+  other protected entries are above 30.
 - Sizes come from `history_entry_bytes`, which mirrors the lane's per-event
   rendering (a test pins it to `_history`); it ignores archive placeholders, so
-  it can overstate an already-archived tool result.
+  it can overstate an already-archived tool result. With the summary budget
+  above, the "smaller than it replaces" rule is a usefulness check, not a
+  safety bound.
+- The per-turn budget line shows the summary count too:
+  `[context: ... 31 of 40 entries; model summaries 3 of 10]`.
 
 Scope rules, enforced from the chain-verified session snapshot:
 
@@ -84,11 +100,14 @@ Scope rules, enforced from the chain-verified session snapshot:
   `model.requested` event (the request whose reply is being executed). A range
   must end before it, so the current request, its reply, the tool intent and
   this tool's own receipt are never compacted.
-- **No nesting or overlap.** A range may not contain a `compaction.completed`
-  event or overlap an existing summary's range. Live replay already rejects
-  overlapping summaries and the service rejects a source range that contains a
-  summary, so the tool refuses these up front instead of breaking every later
-  request.
+- **Cover a summary completely or stay outside it.** A range may contain
+  earlier summaries (their ranges and their `compaction.completed` events);
+  covered summaries are merged into the new one (see below). A range that
+  partially overlaps an active summary, or lies strictly inside one, is
+  refused (`range partially overlaps the summary at sequence 14 (covering
+  3-9); cover that summary completely or stay outside it`), and nothing is
+  appended. A `compaction.completed` event cannot be named in
+  `keep_sequences`.
 - **No split tool calls.** A range may not contain only part of one tool call
   (events sharing a `call_id`); the uncovered half would otherwise bring the
   covered output back.
@@ -115,6 +134,31 @@ substring, 1-256 characters), plus `limit` (1-50, default 20).
   a 1 KiB `payload_prefix` with `payload_truncated`, `payload_bytes` and
   `payload_sha256`. Nothing is cut silently.
 
+### Merging summaries
+
+A later model summary whose range completely contains earlier active summaries
+supersedes them: only the newest is shown, the earlier ones stay in the log
+(and stay recallable through their source events). The rule,
+`resolve_active_summaries` in `model_summary.py`, reads the ordered log only
+(summaries in sequence order; a summary that overlaps no active summary
+becomes active; a model summary that fully contains every active summary it
+overlaps replaces them; anything else is an overlap error), so it gives the
+same active set after a restart and nothing new is persisted. Live replay,
+`SessionCompactionService.compact` and the tool all call it. An
+engine-written summary can never supersede (engine summaries stay flat, as
+before).
+
+The superseding summary is validated against the raw source events of its
+whole range, so every protected or critical event of that range must still be
+kept. The tool adds the events the absorbed summaries kept to
+`keep_sequences` itself (their `Modality` lines carry no sequences the model
+could name). The receipt lists `superseded_summaries` (their sequences).
+
+A crash between `compaction.completed` and the tool's own result is benign:
+the summary is already active and self-describing in history. A retry of the
+same range is refused as "not smaller than the range it replaces"; a wider
+range merges it.
+
 ## Persisted form and replay
 
 A model-written summary is an ordinary `compaction.completed` event with
@@ -124,7 +168,11 @@ against its source events (`validate_persisted_event`): the source range, the
 structured fields, each kept event against its current projection, the
 critical-retention gate and the narrative bound. An event edited out of band
 fails closed. Engine-written summaries are unchanged and still have to equal
-the canonical deterministic projection.
+the canonical deterministic projection. A model summary's source range may
+contain `compaction.completed` events (every compact turn has one, between
+`tool.started` and `tool.result`); an engine summary's may not. Every
+persisted summary is validated, including superseded ones, then only the
+active set is shown.
 
 In the provider history the summary replaces the covered range at its
 position, in one entry:
@@ -136,22 +184,27 @@ Modality tool.failed: {...}
 ```
 
 The narrative is rendered as data, the same way tool results are
-(`Tool result (data): {json}`): it is JSON-encoded on one line, with every
-control character and the Unicode line breaks U+0085, U+2028 and U+2029
-escaped, so model text can never start a new line or imitate a labelled
+(`Tool result (data): {json}`): it is JSON-encoded on one line through
+`history_json` (`application/agents/history_text.py`), and every line of the
+entry (the `Facts:`/`Decisions:`/... lines and each kept event's `Modality`
+line) goes through `single_line`, which escapes every character
+`str.splitlines` treats as a line boundary (`\n`, `\r`, U+000B, U+000C,
+U+001C-U+001E, U+0085, U+2028, U+2029). No value -- the narrative, a fact, a
+kept event's payload -- can start a new line or imitate a labelled
 `[seq N] [author]` entry. The entry keeps the user role that tool results and
 engine summaries already use, and gets no more authority than tool output. It
-stays protected (not evicted by the history window) because the originals it
-replaces are no longer shown; the size rules above bound it. Assistant role
-was the alternative, but the same entry carries verified kept events such as
-operator messages and failures, which must not be demoted to model output.
+stays pinned (not evicted by the history window) because the originals it
+replaces are no longer shown; the summary budget above bounds it. Assistant
+role was the alternative, but the same entry carries verified kept events such
+as operator messages and failures, which must not be demoted to model output.
 
 ## What the model sees
 
 With the flag on, each non-assistant history entry is prefixed with its
 session sequence (`[seq 14] ...`) so the model can name ranges, and the
 dynamic part of each prompt ends with a neutral budget line:
-`[context: history uses about 21034 of 32768 bytes and 31 of 40 entries]`.
+`[context: history uses about 21034 of 32768 bytes and 31 of 40 entries;
+model summaries 3 of 10]`.
 The tool descriptions say compaction is useful when that budget is close to
 full and say nothing more about when to use it; the eval below measures how
 models differ in that choice.
@@ -190,10 +243,12 @@ remote endpoint lacks the required opt-in.
 The eval renders history with a replica of `AgentLaneService._history`, not
 the lane itself, because the lane's history budget is a fixed 32 KiB and the
 comparison needs other budgets. The replica uses the lane's own summary
-rendering (`replacement_content`) and the lane's size rules
-(`compaction_admission`) at the run's budget; lane-specific details such as
-the recent-tool-evidence window and handled-message filtering are not
-reproduced.
+rendering (`replacement_content`), the active-summary rule
+(`active_summary_ranges`, so a superseded summary is not rendered twice) and
+the lane's size rules (`compaction_admission`, with the lane's 10-summary cap)
+at the run's budget; lane-specific details such as the recent-tool-evidence
+window and handled-message filtering are not reproduced. Eval numbers from
+before the summary-budget change are not comparable with later ones.
 
 ## Known limits
 
@@ -208,3 +263,16 @@ reproduced.
   (`summarized_modality`). A future summary schema bump must keep schema 3
   model summaries re-derivable, as for engine-written summaries (see the
   schema bump rule in `application/compaction_retention.py`).
+- Merges are limited to 1,000-event spans (the tool's cap and the service's
+  `max_events`). In a very long session, summaries can become unmergeable;
+  the tool then stays at its summary cap, but the lane keeps running.
+- A merge can never drop an earlier summary's kept events (they are
+  inherited), and it rewrites the head of history, which costs one
+  prefix-cache miss.
+- Replay validates superseded summaries on every request too, so its cost
+  grows with the number of merges.
+- Downgrade hazard: a runtime without supersession fails closed ("persisted
+  compaction ranges overlap") on a session that holds a superseding summary.
+- Uncompacted `lane.message` content stays raw multi-line text by design, so
+  a parent agent's message can still imitate another author's line; that is
+  out of scope here.
