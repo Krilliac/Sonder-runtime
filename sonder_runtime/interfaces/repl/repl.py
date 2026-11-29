@@ -737,6 +737,7 @@ def _confirm(question):
     if not _console_has_operator():
         return False
     danger = bool(getattr(question, "danger", False))
+    _live_pause()
     if isinstance(question, _Approval):
         for line in question.lines(_cols()):
             print(line)
@@ -1297,7 +1298,7 @@ def _installed_models():
     ``/model <tag>`` relies on that distinction before creating a session pin.
     """
     try:
-        payload = server._get("/api/tags")
+        payload = server._get("/v1/models")
     except Exception:
         return None
     return [
@@ -2456,8 +2457,112 @@ def _print_body(text, width):
         print(line)
 
 
+def _live_write(out, role):
+    if not out:
+        return
+    if role:
+        # Paint each physical line on its own so a wrap never leaves an
+        # open style running into the next line's indent.
+        out = "\n".join(_paint(part, role) if part else part for part in out.split("\n"))
+    sys.stdout.write(out)
+
+
+def _live_lock(state):
+    """The lock that serialises one live turn's writes (a no-op without one).
+
+    Provider streaming reaches the turn's ``LiveTurnStream`` through a
+    ``ContextVar``, and delegated children (``bootstrap/delegation_wiring.py``)
+    run in threads started from ``copy_context()``, so a worker can still be
+    feeding the wrapper while the main thread releases or pauses it.
+    """
+    lock = state.get("lock") if state else None
+    return lock if lock is not None else nullcontext()
+
+
+def _live_emit(state, text, role=None):
+    """Write streamed text through the turn's soft-wrapper (``S.StreamWrap``).
+
+    A held word belongs to the style it arrived in, so it is released before
+    text of another style continues the line.
+    """
+    with _live_lock(state):
+        wrapper = state.get("wrap") if state else None
+        if wrapper is None:
+            _live_write(text, role)
+        else:
+            if role != state.get("role"):
+                _live_write(wrapper.flush(), state.get("role"))
+                state["role"] = role
+            _live_write(wrapper.feed(text), role)
+        sys.stdout.flush()
+
+
+def _live_flush(state):
+    """Release the word the soft-wrapper still holds, before anything else prints."""
+    with _live_lock(state):
+        wrapper = state.get("wrap") if state else None
+        if wrapper is not None:
+            _live_write(wrapper.flush(), state.get("role"))
+            sys.stdout.flush()
+
+
+def _live_pause():
+    """Make room for a prompt in the middle of a live turn.
+
+    An approval question can arrive while the wrapper still holds the last
+    word of the streamed text (a tool call that was not streamed as a delta
+    releases nothing).  Release that word and end the partly written line,
+    so the prompt neither overtakes the word nor lands on the same line.
+    A held line start that is still undecided (a possible fence or table
+    row) is not forced: it stays held and is written, decided, by the text
+    that follows the prompt.  A turn that is not streaming does nothing.
+
+    The promise is against the calling thread only: a delegated child's
+    worker thread that is still streaming can write between the pause and
+    the prompt (the lock keeps each write whole, not the prompt exclusive).
+    """
+    from sonder_runtime.application.chat import stream_sink as _stream_sink
+
+    live = _stream_sink.turn_stream()
+    state = getattr(live, "_repl_state", None) if live is not None else None
+    if not state or not state.get("started"):
+        return
+    with _live_lock(state):
+        wrapper = state.get("wrap")
+        if wrapper is not None:
+            _live_write(wrapper.interrupt(), state.get("role"))
+        if not state.get("ended_with_newline", True):
+            sys.stdout.write("\n")
+            state["ended_with_newline"] = True
+        sys.stdout.flush()
+
+
+def _live_release(live_stream):
+    """Flush a live turn that ends without ``_print_chat_result`` (Ctrl-C, an exception).
+
+    Best effort: the caller is already unwinding, so a failing write must not
+    replace the exception that ended the turn.
+    """
+    state = getattr(live_stream, "_repl_state", None) if live_stream is not None else None
+    if not state:
+        return
+    try:
+        _live_flush(state)
+    except Exception as exc:
+        import logging
+
+        logging.getLogger(__name__).debug(
+            "live stream flush failed while the turn unwound: %s", type(exc).__name__,
+        )
+
+
 def _make_repl_live_stream(indicator, *, expose_reasoning=False):
-    """Build a terminal LiveTurnStream for interactive TTY chat turns, or None."""
+    """Build a terminal LiveTurnStream for interactive TTY chat turns, or None.
+
+    Streamed text is soft-wrapped to the terminal width as it arrives, as
+    ``_print_body`` wraps a finished answer, so a live answer never depends
+    on the terminal's own hard wrap.
+    """
     if not (_console_has_operator() and _stdout_is_interactive()):
         return None
     if _machine_output.enabled(os.environ) or hasattr(sys.stdout, "emit_event"):
@@ -2469,6 +2574,10 @@ def _make_repl_live_stream(indicator, *, expose_reasoning=False):
         "in_reasoning": False,
         "ended_with_newline": True,
         "seen_tools": set(),
+        "wrap": S.StreamWrap(_cols() - 1),
+        "role": None,
+        # Re-entrant: the callbacks below take it, and so do _live_emit/_live_flush.
+        "lock": threading.RLock(),
     }
 
     def _ensure_header():
@@ -2485,29 +2594,27 @@ def _make_repl_live_stream(indicator, *, expose_reasoning=False):
         safe = S.safe_text(piece)
         if not safe:
             return True
-        _ensure_header()
-        if state["in_reasoning"]:
-            if not state["ended_with_newline"]:
-                sys.stdout.write("\n")
-            sys.stdout.write("\n")
-            state["in_reasoning"] = False
-            state["ended_with_newline"] = True
-        sys.stdout.write(safe)
-        sys.stdout.flush()
-        state["ended_with_newline"] = safe.endswith("\n")
+        with state["lock"]:
+            _ensure_header()
+            if state["in_reasoning"]:
+                _live_emit(state, ("" if state["ended_with_newline"] else "\n") + "\n")
+                state["in_reasoning"] = False
+                state["ended_with_newline"] = True
+            _live_emit(state, safe)
+            state["ended_with_newline"] = safe.endswith("\n")
         return True
 
     def _write_reasoning(piece):
         safe = S.safe_text(piece)
         if not safe:
             return True
-        _ensure_header()
-        if not state["in_reasoning"]:
-            sys.stdout.write(_paint("thinking: ", "muted"))
-            state["in_reasoning"] = True
-        sys.stdout.write(_paint(safe, "muted"))
-        sys.stdout.flush()
-        state["ended_with_newline"] = safe.endswith("\n")
+        with state["lock"]:
+            _ensure_header()
+            if not state["in_reasoning"]:
+                _live_emit(state, "thinking: ", "muted")
+                state["in_reasoning"] = True
+            _live_emit(state, safe, "muted")
+            state["ended_with_newline"] = safe.endswith("\n")
         return True
 
     def _write_tool_call(delta):
@@ -2515,15 +2622,18 @@ def _make_repl_live_stream(indicator, *, expose_reasoning=False):
         name = fn.get("name") if isinstance(fn, dict) else None
         if isinstance(name, str) and name.strip():
             key = (delta.get("index", 0), name.strip())
-            if key not in state["seen_tools"]:
-                state["seen_tools"].add(key)
-                _ensure_header()
-                if not state["ended_with_newline"]:
-                    sys.stdout.write("\n")
-                sys.stdout.write(_paint("▸ calling %s\n" % S.safe_text(name.strip()), "muted"))
-                sys.stdout.flush()
-                state["in_reasoning"] = False
-                state["ended_with_newline"] = True
+            with state["lock"]:
+                if key not in state["seen_tools"]:
+                    state["seen_tools"].add(key)
+                    _ensure_header()
+                    _live_emit(
+                        state,
+                        ("" if state["ended_with_newline"] else "\n")
+                        + "▸ calling %s\n" % S.safe_text(name.strip()),
+                        "muted",
+                    )
+                    state["in_reasoning"] = False
+                    state["ended_with_newline"] = True
         return True
 
     live = _stream_sink.LiveTurnStream(
@@ -2587,14 +2697,14 @@ def _print_chat_result(text, started_at, *, offer_feedback=False,
             rest, _revised = live_stream.reconcile(clean_answer)
             if rest:
                 if repl_state.get("in_reasoning"):
-                    if not repl_state.get("ended_with_newline", True):
-                        sys.stdout.write("\n")
-                    sys.stdout.write("\n")
+                    _live_emit(repl_state, (
+                        "" if repl_state.get("ended_with_newline", True) else "\n"
+                    ) + "\n")
                     repl_state["in_reasoning"] = False
                 safe_rest = S.safe_text(rest)
-                sys.stdout.write(safe_rest)
-                sys.stdout.flush()
+                _live_emit(repl_state, safe_rest)
                 repl_state["ended_with_newline"] = safe_rest.endswith("\n")
+            _live_flush(repl_state)
             if not repl_state.get("ended_with_newline", True):
                 print()
             rows = _tool_row_lines(events, width)
@@ -2603,6 +2713,7 @@ def _print_chat_result(text, started_at, *, offer_feedback=False,
                 for line in rows:
                     print(line)
         else:
+            _live_flush(repl_state)
             if not repl_state.get("ended_with_newline", True):
                 print()
             print()
@@ -2613,6 +2724,8 @@ def _print_chat_result(text, started_at, *, offer_feedback=False,
                 print()
             _print_body(clean_answer, width)
     else:
+        if streamed_any:
+            _live_flush(repl_state)
         if streamed_any and not repl_state.get("ended_with_newline", True):
             print()
         # One empty line sets the reply apart from the line that asked for it.
@@ -5370,6 +5483,9 @@ def main(*, machine_output=False):
                 except BaseException:
                     if indicator is not None:
                         indicator.stop()
+                    # A cancelled (Ctrl-C) or failed turn still shows the
+                    # word its live stream was holding back.
+                    _live_release(repl_live)
                     raise
                 last_turn_metrics = _latest_repl_turn_metrics(session_id)
                 if _is_repl_error(out):

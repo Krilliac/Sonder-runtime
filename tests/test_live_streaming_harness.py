@@ -6,6 +6,8 @@ import json
 import threading
 import types
 
+import pytest
+
 from sonder_runtime.adapters.inference import sse_stream
 from sonder_runtime.application.chat import stream_sink
 from sonder_runtime.interfaces.http import live_stream
@@ -192,3 +194,193 @@ def test_repl_live_stream_streams_and_reconciles_without_duplication(monkeypatch
     assert "checking " in out
     assert "Hello world" in out
     assert out.count("Hello ") == 1
+
+
+_RAII = (
+    "RAII stands for Resource Acquisition Is Initialization, a C++ technique "
+    "where a resource is acquired in a constructor and released in the "
+    "destructor, so cleanup happens automatically"
+)
+
+
+def _narrow_terminal(monkeypatch, cols):
+    monkeypatch.setattr(repl, "_console_has_operator", lambda: True)
+    monkeypatch.setattr(repl, "_stdout_is_interactive", lambda: True)
+    monkeypatch.setattr(repl, "_cols", lambda: cols)
+    monkeypatch.delenv("SONDER_REPL_NDJSON", raising=False)
+
+
+class _StoppedIndicator:
+    def stop(self) -> None:
+        return None
+
+
+def test_repl_live_stream_wraps_streamed_answer_to_the_terminal(monkeypatch, capsys):
+    """Live deltas are soft-wrapped like a finished answer, held word included.
+
+    Off Linux the pty screen tests skip, so this is the guard that fails when
+    the REPL writes streamed deltas raw (no ``_live_emit``) or forgets the
+    word the wrapper still holds at the end of the turn (no ``_live_flush``).
+    """
+    _narrow_terminal(monkeypatch, 30)
+    live = repl._make_repl_live_stream(_StoppedIndicator())
+    assert live is not None
+    for pos in range(0, len(_RAII), 7):
+        assert live.emit(_RAII[pos:pos + 7]) is True
+
+    repl._print_chat_result(_RAII, 0.0, indicator=_StoppedIndicator(), live_stream=live)
+    lines = [repl.S.strip_ansi(line) for line in capsys.readouterr().out.split("\n")]
+    assert all(repl.S.cell_width(line) <= 29 for line in lines), lines
+    expected = repl.S.wrap(_RAII, 29)
+    assert len(expected) > 3
+    start = lines.index(expected[0])
+    assert lines[start:start + len(expected)] == expected
+
+
+def test_repl_live_stream_releases_the_held_word_when_a_turn_is_cancelled(monkeypatch, capsys):
+    """Ctrl-C or an exception skips _print_chat_result; the held word must still show."""
+    _narrow_terminal(monkeypatch, 30)
+    live = repl._make_repl_live_stream(_StoppedIndicator())
+    assert live.emit("partial answ") is True
+    assert not capsys.readouterr().out.endswith("answ")  # still held
+    repl._live_release(live)
+    assert capsys.readouterr().out == " answ"
+    repl._live_release(None)  # a turn without a live stream is a no-op
+
+
+def _drive_main_with_failing_turn(monkeypatch, exc, cols=30):
+    """Run ``repl.main`` for one chat line whose turn streams a partial word, then raises."""
+    import server
+
+    _narrow_terminal(monkeypatch, cols)
+    monkeypatch.setattr(repl, "_legacy_runtime", None)
+    repl.configure_legacy_runtime(server)
+    lines = iter(("tell me about RAII", "/exit"))
+    monkeypatch.setattr(repl, "_read_input", lambda *a, **k: next(lines, "/exit"))
+    monkeypatch.setattr(repl, "_startup_banner", lambda *a: "")
+    monkeypatch.setattr(repl, "_maybe_live_reload", lambda: None)
+    monkeypatch.setattr(repl, "_named_command_gate", lambda *a: (True, ""))
+    monkeypatch.setattr(repl, "_begin_chat_turn", lambda: None)
+    monkeypatch.setattr(repl.command_router, "resolve", lambda _line: None)
+    monkeypatch.setattr(repl.intents, "classify_work", lambda _line: False)
+    monkeypatch.setattr(
+        repl, "_print_chat_result",
+        lambda *a, **k: pytest.fail("a failed turn must not reach the result screen"),
+    )
+
+    def failing_turn(*_a, **_k):
+        live = stream_sink.turn_stream()
+        assert live is not None
+        assert live.emit("partial answ") is True
+        raise exc
+
+    monkeypatch.setattr(server, "sonder", failing_turn)
+    repl.main()
+
+
+def test_repl_main_releases_the_held_word_when_the_turn_raises(monkeypatch, capsys):
+    """The ``_live_release`` call in main's except block shows the word the wrapper held.
+
+    Delete that call and the held ``answ`` never reaches the terminal.
+    """
+    with pytest.raises(RuntimeError, match="provider exploded"):
+        _drive_main_with_failing_turn(monkeypatch, RuntimeError("provider exploded"))
+    out = repl.S.strip_ansi(capsys.readouterr().out)
+    assert "partial answ" in out
+
+
+def test_repl_main_releases_the_held_word_when_the_turn_is_interrupted(monkeypatch, capsys):
+    _drive_main_with_failing_turn(monkeypatch, KeyboardInterrupt())
+    out = repl.S.strip_ansi(capsys.readouterr().out)
+    assert "partial answ" in out
+
+
+def test_approval_prompt_never_overtakes_the_held_word(monkeypatch, capsys):
+    """_confirm releases the word a live turn holds and starts its question on a fresh line.
+
+    A tool that runs without a streamed tool-call delta leaves the last word
+    of the text in the wrapper; the approval lines used to print first.
+    """
+    import builtins
+
+    _narrow_terminal(monkeypatch, 60)
+    monkeypatch.setattr(repl, "_legacy_runtime", None)
+    import server
+
+    repl.configure_legacy_runtime(server)
+    monkeypatch.setattr(repl, "_flush_typeahead", lambda: None)
+    monkeypatch.setattr(builtins, "input", lambda prompt="": "n")
+    live = repl._make_repl_live_stream(_StoppedIndicator())
+    with stream_sink.armed(live):
+        assert live.emit("I will list the files in the folder") is True
+        question = repl._Approval("/ls", "ask", "lists a folder", "manual mode asks")
+        assert repl._confirm(question) is False
+    out = repl.S.strip_ansi(capsys.readouterr().out)
+    assert "the folder\n" in out, out
+    assert out.index("the folder") < out.index("approve")
+    # The wrapper starts its next line clean: no stale column, no stray break.
+    repl._live_release(live)
+    assert capsys.readouterr().out == ""
+
+
+def test_live_release_waits_for_a_worker_that_is_still_writing(monkeypatch):
+    """A delegated child (copy_context thread) may feed the wrapper while the main thread releases it.
+
+    The worker's write blocks inside the wrapper's lock; the release must wait
+    for it rather than flush a half-updated wrapper.
+    """
+    _narrow_terminal(monkeypatch, 40)
+    inside, go = threading.Event(), threading.Event()
+    written: list[str] = []
+
+    class _BlockingStdout:
+        def write(self, text):
+            written.append(text)
+            if threading.current_thread().name == "child":
+                inside.set()
+                assert go.wait(5)
+            return len(text)
+
+        def flush(self):
+            return None
+
+        def isatty(self):
+            return True
+
+    monkeypatch.setattr(repl.sys, "stdout", _BlockingStdout())
+    live = repl._make_repl_live_stream(_StoppedIndicator())
+    child = threading.Thread(target=lambda: live.emit("alpha beta gamma "), name="child")
+    child.start()
+    assert inside.wait(5)
+    releaser = threading.Thread(target=repl._live_release, args=(live,), name="main-release")
+    releaser.start()
+    releaser.join(0.3)
+    assert releaser.is_alive(), "release ran while the worker was mid-write"
+    go.set()
+    child.join(5)
+    releaser.join(5)
+    assert not child.is_alive() and not releaser.is_alive()
+
+
+def test_approval_prompt_mid_fence_start_keeps_the_fence(monkeypatch, capsys):
+    """A pause while the line start "``" is held must not turn the fence into prose."""
+    import builtins
+    import server
+
+    _narrow_terminal(monkeypatch, 40)
+    monkeypatch.setattr(repl, "_legacy_runtime", None)
+    repl.configure_legacy_runtime(server)
+    monkeypatch.setattr(repl, "_flush_typeahead", lambda: None)
+    monkeypatch.setattr(builtins, "input", lambda prompt="": "n")
+    live = repl._make_repl_live_stream(_StoppedIndicator())
+    with stream_sink.armed(live):
+        assert live.emit("intro\n``") is True
+        assert repl._confirm(repl._Approval("/ls", "ask", "lists", "asks")) is False
+        assert live.emit("`py\nx  =  1  # " + "long " * 12 + "\n```\nafter  it\n") is True
+    repl._live_release(live)
+    out = repl.S.strip_ansi(capsys.readouterr().out)
+    assert out.index("approve") < out.index("```py")
+    lines = out.split("\n")
+    # Fenced code passes through unwrapped; the closing fence still closes it.
+    assert ("x  =  1  # " + "long " * 12).rstrip() in [line.rstrip() for line in lines]
+    assert "after  it" in lines
