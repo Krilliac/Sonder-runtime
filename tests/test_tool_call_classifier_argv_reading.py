@@ -288,7 +288,14 @@ def test_the_dart_reading_equals_the_desktop_client_s_split(tmp_path):
         "import 'dart:convert';\nimport 'dart:io';\n\n" + _dart_split_source() + "\n\n"
         "void main(List<String> args) {\n"
         "  final inputs = (jsonDecode(File(args[0]).readAsStringSync()) as List).cast<String>();\n"
-        "  final out = [for (final s in inputs) [for (final t in _splitCommand(s.trim())) t.codeUnits]];\n"
+        "  List<List<int>>? split(String s) {\n"
+        "    try {\n"
+        "      return [for (final t in _splitCommand(s.trim())) t.codeUnits];\n"
+        "    } on FormatException {\n"
+        "      return null; // the client refuses an unclosed quote and runs nothing\n"
+        "    }\n"
+        "  }\n"
+        "  final out = [for (final s in inputs) split(s)];\n"
         "  File(args[1]).writeAsStringSync(jsonEncode(out));\n"
         "}\n", encoding="utf-8")
     chooser = random.Random(20261120)
@@ -300,13 +307,19 @@ def test_the_dart_reading_equals_the_desktop_client_s_split(tmp_path):
     subprocess.run([dart, "run", str(script), str(inputs), str(outputs)], check=True, timeout=300,
                    capture_output=True)
     results = json.loads(outputs.read_text(encoding="utf-8"))
+    windows = sys.platform == "win32"  # the client reads a mid-word quote by its own platform
     assert len(results) == len(texts)
     for text, words in zip(texts, results, strict=True):
+        if words is None:
+            # The client refuses an unclosed quote outright; the classifier still reads it (to the
+            # end of the text) and must not fault on it.
+            assert isinstance(rules._floor._dart_words(text, windows), list), repr(text)
+            continue
         dart_words = [struct.pack(f"<{len(units)}H", *units).decode("utf-16-le", "surrogatepass")
                       for units in words]
         # Dart's Process.start passes each word up to its first NUL (measured on Windows).
         expected = [word.split("\x00", 1)[0] for word in dart_words]
-        assert rules._floor._dart_words(text) == expected, repr(text)
+        assert rules._floor._dart_words(text, windows) == expected, repr(text)
         if expected:
             assert expected in rules._floor._argv_readings("run_program", {"command": text}), repr(text)
 

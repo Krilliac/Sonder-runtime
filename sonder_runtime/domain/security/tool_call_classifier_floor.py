@@ -552,24 +552,52 @@ def _client_argv(words: list[str]) -> list[str]:
     return [word[1:-1] if len(word) >= 2 and word[0] == word[-1] and word[0] in "'\"" else word for word in words]
 
 
-def _dart_words(text: str) -> list[str]:
+def _dart_words(text: str, windows: bool = False) -> list[str]:
     """``text`` as the desktop client runs ``run_program``'s ``command``, in one linear pass.
 
     ``app/lib/local_manager_native.dart`` ``executeClientTool`` trims it with
     Dart's ``String.trim`` (``_DART_BLANKS``) and splits it with
-    ``_splitCommand``: words end at ``_DART_BLANKS``, a ``'`` or ``"`` quote
-    anywhere in a word is removed and holds blanks, there is no escape
-    character, a quote left open runs to the end, and a word with no text
-    (``""``) is no word.  Dart then starts the argv with no shell and passes
-    each word up to its first NUL (measured on Windows), so each word is cut there.
+    ``_splitCommand``: words end at ``_DART_BLANKS``; a ``"`` quote anywhere in
+    a word, and a ``'`` quote (on Windows only at the start of a word: later
+    it is a plain character), is removed and holds blanks; inside ``"`` a
+    backslash before ``"`` or a backslash is an escape; a quote left open
+    (the client refuses it and runs nothing) is read to the end of the text,
+    so it never hides a word; a quoted empty text is an empty word.  Dart then
+    starts the argv with no shell and passes each word up to its first NUL
+    (measured on Windows), so each word is cut there.  ``windows`` reads it as
+    the Windows client does; ``_argv_readings`` reads both.
     """
     words: list[str] = []
-    for match in _DART_WORD.finditer(text.strip(_DART_BLANKS)):
-        word = match.group()
-        if "'" in word or '"' in word:
-            word = "".join(piece for found in _DART_PIECE.finditer(word) for piece in found.groups() if piece)
-        if word:
-            words.append(word.split("\x00", 1)[0])
+    buf: list[str] = []
+    quote = ""
+    has_token = False
+    body = text.strip(_DART_BLANKS)
+    size = len(body)
+    i = 0
+    while i < size:
+        char = body[i]
+        i += 1
+        if quote:
+            if quote == '"' and char == "\\" and i < size and body[i] in '"\\':
+                buf.append(body[i])
+                i += 1
+            elif char == quote:
+                quote = ""
+            else:
+                buf.append(char)
+        elif char == '"' or (char == "'" and (not windows or not has_token)):
+            quote = char
+            has_token = True
+        elif char in _DART_BLANKS:
+            if has_token:
+                words.append("".join(buf).split("\x00", 1)[0])
+                buf.clear()
+                has_token = False
+        else:
+            buf.append(char)
+            has_token = True
+    if has_token:
+        words.append("".join(buf).split("\x00", 1)[0])
     return words
 
 
@@ -599,9 +627,10 @@ def _argv_readings(name: str, arguments: Mapping[str, Any]) -> list[list[str]]:
                     argv = _client_argv(_shlex_words(reading, posix))
                     if argv not in key_readings:
                         key_readings.append(argv)
-            dart = _dart_words(text)
-            if dart not in key_readings:
-                key_readings.append(dart)
+            for windows in (False, True):
+                dart = _dart_words(text, windows)
+                if dart not in key_readings:
+                    key_readings.append(dart)
             readings.extend(key_readings)
     return readings
 
