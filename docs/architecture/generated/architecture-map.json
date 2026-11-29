@@ -583,7 +583,7 @@
       ]
     },
     {
-      "file_count": 463,
+      "file_count": 465,
       "name": "application",
       "python_files": [
         "sonder_runtime/application/__init__.py",
@@ -600,6 +600,7 @@
         "sonder_runtime/application/agents/history_text.py",
         "sonder_runtime/application/agents/host_turns.py",
         "sonder_runtime/application/agents/interactive_lanes.py",
+        "sonder_runtime/application/agents/lane_context_tools.py",
         "sonder_runtime/application/agents/lane_continuation.py",
         "sonder_runtime/application/agents/lineage_delegation.py",
         "sonder_runtime/application/agents/presets.py",
@@ -657,6 +658,7 @@
         "sonder_runtime/application/compaction/append_service.py",
         "sonder_runtime/application/compaction/engine.py",
         "sonder_runtime/application/compaction/legacy.py",
+        "sonder_runtime/application/compaction/model_summary.py",
         "sonder_runtime/application/compaction/session_service.py",
         "sonder_runtime/application/compaction_retention.py",
         "sonder_runtime/application/compute_fabric/__init__.py",

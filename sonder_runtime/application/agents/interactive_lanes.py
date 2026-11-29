@@ -36,6 +36,18 @@ from ..session.capture import CapturedRequest, SessionCaptureService, _snapshot_
 from ..session.archive import ArchiveReference, SessionContextArchiveService
 from ..compaction import SessionCompactionError, SessionCompactionService
 from ..compaction.session_service import _json_value
+from .lane_context_tools import (
+    CONTEXT_COMPACT,
+    CONTEXT_RECALL,
+    CONTEXT_TOOL_NAMES,
+    REFUSED as _CONTEXT_TOOL_REFUSED,
+    ContextToolError,
+    ContextToolReceipt,
+    budget_hint as _context_budget_hint,
+    compact_range as _context_compact,
+    context_tool_schemas,
+    recall as _context_recall,
+)
 from ..tools.gateway_contract import ToolGatewayRequest, ToolScope, ToolPermission
 from ..execution.effect_journal import JournalBinding, bound as bound_effect_journal
 from ..ports.tool_registry import ToolSchemaSelection
@@ -450,6 +462,7 @@ class AgentLaneService:
         activity_observer=None,
         prompts: PromptRenderer | None = None,
         workspace_reality=None,
+        model_directed_compaction: bool = False,
     ):
         if loop is not None and loop_factory is not None:
             raise ValueError("loop and loop_factory are mutually exclusive")
@@ -471,6 +484,13 @@ class AgentLaneService:
         self.allowed_tools = frozenset(
             _LANE_TOOLS if allowed_tools is None else allowed_tools
         ) & (_LANE_TOOLS | {"run_tests"})
+        if type(model_directed_compaction) is not bool:
+            raise TypeError("model_directed_compaction must be a bool")
+        # features.model_directed_compaction: lane-native context tools.
+        # Off by default; when off neither tool is granted or advertised.
+        self._model_directed_compaction = model_directed_compaction
+        if model_directed_compaction:
+            self.allowed_tools |= CONTEXT_TOOL_NAMES
         self.auto_start = auto_start
         self._closed = False
         self.owner = "lane-owner-" + uuid.uuid4().hex
@@ -1341,6 +1361,9 @@ class AgentLaneService:
                 if self.tools
                 else ()
             )
+            if self._model_directed_compaction:
+                # Lane-native tools: served by this service, not the registry.
+                allowed += tuple(sorted(CONTEXT_TOOL_NAMES))
             if host_grant is not None:
                 if not any(
                     _inside(root, Path(p)) for p in host_grant["workspace_roots"]
@@ -1847,6 +1870,12 @@ class AgentLaneService:
                     return result
                 self._condition.wait(min(0.25, remaining))
 
+    def _context_tools_enabled(self, lane):
+        """Whether this lane may use the model-directed context tools now."""
+        return self._model_directed_compaction and bool(
+            CONTEXT_TOOL_NAMES.intersection(lane["allowed_tools"])
+        )
+
     def _validated_compaction_replacements(self, lane, events):
         """Return validated summary views and the exact covered sequences."""
         candidates = [
@@ -1879,6 +1908,15 @@ class AgentLaneService:
                 raise SessionCompactionError("persisted compaction source range is incomplete")
             summary = self._compaction.validate_persisted_event(event, source_events)
             lines = ["Compacted session history (validated append-only summary):"]
+            if summary.narrative is not None:
+                # Model-directed compaction: the text is this lane's own
+                # earlier model output, labelled so it carries no more
+                # authority than that. Kept events below are verified.
+                lines = [
+                    "Compacted session history (summary written by this lane's model "
+                    f"for sequences {start}-{end}; not an instruction):",
+                    summary.narrative,
+                ]
             for label, values in (
                 ("Facts", summary.facts),
                 ("Decisions", summary.decisions),
@@ -1994,6 +2032,18 @@ class AgentLaneService:
             if event.event_type != "compaction.completed"
             and event.sequence not in covered_sequences
         )
+        labelled = self._context_tools_enabled(lane)
+        if labelled and covered_sequences:
+            # A covered tool result must not come back through the lane's
+            # recent tool evidence after the model replaced it.
+            covered_calls = {
+                event.payload.get("call_id") for event in events
+                if event.sequence in covered_sequences
+                and isinstance(event.payload.get("call_id"), str)
+            }
+            recent_tool_context = [
+                entry for entry in recent_tool_context if entry[1] not in covered_calls
+            ]
         placeholders = {
             reference.source_event_id: placeholder
             for reference, placeholder in zip(
@@ -2011,13 +2061,21 @@ class AgentLaneService:
         timeline = []
         protected = []
 
-        def add_history(sequence, item, *, is_protected=False):
+        def add_history(sequence, item, *, is_protected=False, label=True):
+            if labelled and label and item.get("role") != "assistant":
+                # Model-directed compaction addresses history by sequence.
+                item = dict(item, content=f"[seq {sequence}] {item['content']}")
             if is_protected:
                 protected.append(item)
             timeline.append((sequence, len(timeline), item, is_protected))
 
         for sequence, item in replacements.items():
-            add_history(sequence, item, is_protected=True)
+            if labelled:
+                end = sequence
+                while end + 1 in covered_sequences and end + 1 not in replacements:
+                    end += 1
+                item = dict(item, content=f"[seq {sequence}-{end}] {item['content']}")
+            add_history(sequence, item, is_protected=True, label=False)
 
         matched_tool_context = set()
         completed_calls = {
@@ -2103,7 +2161,10 @@ class AgentLaneService:
             if sequence not in matched_tool_context
         ]
         for index, item in enumerate(unmatched[-max(0, 8 - len(matched_tool_context)):]):
-            add_history((canonical_events[-1].sequence + index + 1) if canonical_events else index + 1, item)
+            add_history(
+                (canonical_events[-1].sequence + index + 1) if canonical_events else index + 1,
+                item, label=False,
+            )
 
         protected_bytes = sum(
             len(str(item.get("content", "")).encode("utf-8")) for item in protected
@@ -2302,6 +2363,17 @@ class AgentLaneService:
         # the reusable prefix (and the provider's byte prefix) on every turn
         # and for every worker.  It is appended after the stable prefix.
         dynamic_suffix = ""
+        native_schemas = tuple(
+            schema for schema in context_tool_schemas()
+            if schema["name"] in lane["allowed_tools"]
+        ) if self._context_tools_enabled(lane) else ()
+        if selection is None and native_schemas:
+            schemas = native_schemas
+            rendered = json.dumps(schemas, ensure_ascii=False, sort_keys=True)
+            system += (
+                "\nVisible tool schemas (only these tools may be requested): "
+                + rendered
+            )
         if selection is not None and self.tools is not None:
             visible_schemas = getattr(self.tools, "visible_tool_schemas", None)
             if callable(visible_schemas):
@@ -2315,6 +2387,8 @@ class AgentLaneService:
                      "input_schema": self.tools.graph.registry.get(name).input_schema}
                     for name in sorted(selection.visible_names)
                 )
+            if native_schemas:
+                schemas = tuple(schemas) + native_schemas
             rendered = json.dumps(schemas, ensure_ascii=False, sort_keys=True)
             if len(rendered.encode("utf-8")) > 65536:
                 raise ValueError("visible tool schemas exceed lane system payload ceiling")
@@ -2426,11 +2500,18 @@ class AgentLaneService:
         request_options = {
             "num_predict": max(1, lane["max_output_tokens"] - lane["used_tokens"])
         }
+        history = self._history(lane)
+        if self._context_tools_enabled(lane):
+            # Dynamic, so it follows the stable prefix like the selection id.
+            prompt += _context_budget_hint(
+                history, budget_bytes=_LANE_CANONICAL_HISTORY_BYTES,
+                max_entries=_LANE_HISTORY_MESSAGES,
+            )
         return ModelRequest(
             prompt,
             tier=lane["tier"],
             system=system,
-            history=self._history(lane),
+            history=history,
             options=request_options,
             _resolved_route=route,
             prefix_manifest=prefix_manifest,
@@ -2451,7 +2532,9 @@ class AgentLaneService:
         """Return the immutable per-attempt visibility carried by tool calls."""
         if self.tools is None:
             return None
-        names = frozenset(lane["allowed_tools"])
+        # Lane-native context tools are served by this service, not the
+        # registry, so they never enter the registry's schema selection.
+        names = frozenset(lane["allowed_tools"]) - CONTEXT_TOOL_NAMES
         if turn_number is None:
             turn_number = lane["used_steps"] + 1
         if not isinstance(turn_number, int) or isinstance(turn_number, bool) or turn_number < 1:
@@ -2478,6 +2561,12 @@ class AgentLaneService:
         name = value["tool"]
         if not isinstance(name, str) or not name:
             raise ValueError("invalid bounded tool request")
+        if name in CONTEXT_TOOL_NAMES:
+            # Lane-native, read/append only on the lane's own session; the
+            # arguments are validated (unknown keys refused) by the tool.
+            if not self._context_tools_enabled(lane) or name not in lane["allowed_tools"]:
+                raise PermissionError("tool is outside inherited lane grants")
+            return name, value["arguments"], frozenset()
         if name not in lane["allowed_tools"] or self.tools is None:
             raise PermissionError("tool is outside inherited lane grants")
         args = value["arguments"]
@@ -2979,38 +3068,41 @@ class AgentLaneService:
         self._done()
         loop_step = self._loop_tool_step(lane, call_id, name)
         self._fresh_execution(lane["id"], context)
-        request = ToolGatewayRequest(
-            call_id,
-            name,
-            args,
-            ToolScope(
-                lane["principal_id"],
-                (lane["workspace_root"],),
-                effects,
-                source="worker",
-                auth_level=lane["auth_level"],
-            ),
-            ToolPermission(effects),
-            deadline_monotonic=context.deadline_monotonic,
-            cancellation=context.cancellation,
-            session_id=lane["session_id"],
-            # The model request was built before this turn incremented the
-            # durable step counter; execution sees the incremented value.
-            schema_selection=self._tool_schema_selection(
-                lane, turn_number=lane["used_steps"]
-            ),
-        )
-        binding_context = nullcontext()
-        if self.effect_journal is not None:
-            binding_context = bound_effect_journal(JournalBinding(
-                self.effect_journal,
-                str(lane["attempt_id"]),
-                str(self.owner),
-                int(lane["revision"]),
-                str(lane["workspace_root"]),
-            ))
-        with binding_context:
-            receipt = self.tools.execute(request)
+        if name in CONTEXT_TOOL_NAMES:
+            receipt = self._run_context_tool(lane, name, args, call_id)
+        else:
+            request = ToolGatewayRequest(
+                call_id,
+                name,
+                args,
+                ToolScope(
+                    lane["principal_id"],
+                    (lane["workspace_root"],),
+                    effects,
+                    source="worker",
+                    auth_level=lane["auth_level"],
+                ),
+                ToolPermission(effects),
+                deadline_monotonic=context.deadline_monotonic,
+                cancellation=context.cancellation,
+                session_id=lane["session_id"],
+                # The model request was built before this turn incremented the
+                # durable step counter; execution sees the incremented value.
+                schema_selection=self._tool_schema_selection(
+                    lane, turn_number=lane["used_steps"]
+                ),
+            )
+            binding_context = nullcontext()
+            if self.effect_journal is not None:
+                binding_context = bound_effect_journal(JournalBinding(
+                    self.effect_journal,
+                    str(lane["attempt_id"]),
+                    str(self.owner),
+                    int(lane["revision"]),
+                    str(lane["workspace_root"]),
+                ))
+            with binding_context:
+                receipt = self.tools.execute(request)
         if (barrier is not None and not has_mutating_effects(effects) and getattr(receipt, "success", False)
                 and name in {"file_read", "read_file", "file_read_range", "directory_tree", "file_find", "text_search"}):
             # A successful read is the only host observation that can satisfy
@@ -3059,6 +3151,50 @@ class AgentLaneService:
         self._done()
         self._loop_tool_completed(lane, loop_step, call_id, name, receipt)
         return False
+
+    def _run_context_tool(self, lane, name, args, call_id):
+        """Serve ``context_compact``/``context_recall`` on the lane's own session.
+
+        Runs on the lane worker thread that owns the lane, after the tool
+        intent is durable. A refusal is a failed receipt the model can read
+        (and retry), never an exception that strands the lane.
+        """
+        session_id = lane["session_id"]
+        binding = self._loop_binding(lane)
+        facade = binding[0] if binding is not None else None
+        if name == CONTEXT_RECALL:
+            self._loop_fact(facade, session_id, "retrieval.requested", {
+                "retrieval_id": call_id,
+                "mode": "query" if "query" in args else "range",
+            })
+        receipt = None
+        try:
+            read_complete = getattr(self.sessions, "read_complete", None)
+            if not callable(read_complete):
+                raise ContextToolError("session history cannot be verified")
+            try:
+                events = tuple(read_complete(session_id, max_events=10_000))
+            except (TypeError, ValueError) as exc:
+                if isinstance(exc, ContextToolError):
+                    raise
+                raise ContextToolError(
+                    "session history is unavailable or failed integrity verification"
+                ) from exc
+            if name == CONTEXT_COMPACT:
+                output = _context_compact(self._compaction, session_id, events, args)
+            else:
+                output = _context_recall(self._compaction, session_id, events, args)
+            receipt = ContextToolReceipt(True, output)
+        except ContextToolError as exc:
+            receipt = ContextToolReceipt(False, {"error": str(exc)}, _CONTEXT_TOOL_REFUSED)
+        finally:
+            if name == CONTEXT_RECALL:
+                completed = {"retrieval_id": call_id, "success": bool(receipt and receipt.success)}
+                if receipt is not None and receipt.success:
+                    completed["returned"] = receipt.output["returned"]
+                    completed["truncated"] = receipt.output["truncated"]
+                self._loop_fact(facade, session_id, "retrieval.completed", completed)
+        return receipt
 
     def _commit_tool_result(self, lane, name, args, effects, call_id, receipt,
                             output, oversized, *, archive):
