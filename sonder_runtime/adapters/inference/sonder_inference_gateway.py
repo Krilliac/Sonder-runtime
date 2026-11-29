@@ -67,6 +67,7 @@ from urllib.parse import quote, urlsplit, urlunsplit
 from ...application.chat import stream_sink
 from ...application.chat.provider_bridge import UnsupportedProviderFeature
 from ...application.context import OperationContext, current_operation_context, local_owner_context
+from ...application.observability.trace_context import format_traceparent
 from ...application.ports.model_gateway import (
     Embedding,
     ModelRequest,
@@ -1544,7 +1545,27 @@ def correlation_headers(context: OperationContext) -> dict[str, str]:
         headers["X-Sonder-Priority"] = priority
     if not context.cloud_allowed:
         headers["X-Sonder-Local-Only"] = "1"
+    traceparent = _traceparent_header(context)
+    if traceparent is not None:
+        headers["traceparent"] = traceparent
     return headers
+
+
+def _traceparent_header(context: OperationContext) -> str | None:
+    """A valid W3C ``traceparent`` for this turn, or ``None``.
+
+    Sent only on Sonder-Inference calls (this module's ``correlation_headers``
+    is wired to no third-party provider): a trace id is correlation metadata
+    that must not reach an outside service.  A missing or malformed context
+    yields no header; nothing is ever repaired or invented.
+    """
+    parent = getattr(context, "trace_parent", None)
+    if parent is None:
+        return None
+    try:
+        return format_traceparent(parent)
+    except (TypeError, ValueError, AttributeError):
+        return None
 
 
 def _rfc3339(moment: datetime) -> str:
