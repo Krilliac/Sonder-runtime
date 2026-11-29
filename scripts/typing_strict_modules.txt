@@ -376,7 +376,6 @@ sonder_runtime/application/inspection/__init__.py
 sonder_runtime/application/inspection/use_cases.py
 sonder_runtime/application/instruction_discovery/__init__.py
 sonder_runtime/application/jobs/durable_registry.py
-sonder_runtime/application/jobs/generic_jobs.py
 sonder_runtime/application/jobs/session_lifecycle.py
 sonder_runtime/application/lifecycle_hooks/__init__.py
 sonder_runtime/application/lifecycle_hooks/registry.py

@@ -147,7 +147,7 @@ not create ledger records or checkboxes.
 
 | ID | Finding | Current evidence or missing proof |
 |---|---|---|
-| JOB-001 | PROVEN-CONTRACT | `WP5-JOB-001.md`; typed dependency-ordered generic jobs and `tests/test_wp5_generic_jobs.py`. |
+| JOB-001 | PROVEN-CONTRACT | `GENERIC-JOB-LIVE-INTEGRATION-2026-08-21.md`; generic jobs ride the durable job registry (`GenericJobExecutor` removed 2026-11-28 as unused). |
 | JOB-002 | PROVEN-CONTRACT | `REMAINING-AGENT-005-JOB-002-004.md`; `tests/test_remaining_agent_005_job_integration.py` directly covers durable start/list/poll/stream linkage and the SQLite registry boundary. |
 | JOB-003 | PROVEN-CONTRACT | `REMAINING-AGENT-005-JOB-002-004.md`; `tests/test_remaining_agent_005_job_integration.py` directly covers restart reconciliation, orphan recovery, and truthful incomplete-cleanup handling. |
 | JOB-004 | PROVEN-CONTRACT | `REMAINING-JOB-004-LOOP-006-PROCESS-TREE.md`, `JOB-004-PROCESS-PROVIDER-INTEGRATION-2026-08-21.md`; concrete subprocess provider wiring preserves process-group/tree cancellation, cleanup receipts, incomplete-cleanup truth, and terminal status propagation. |
