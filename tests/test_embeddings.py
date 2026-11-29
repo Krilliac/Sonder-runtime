@@ -342,23 +342,23 @@ def _capture_embed_body(monkeypatch):
     return sent
 
 
-def test_wire_model_name_uses_configured_spelling_and_strips_latest(monkeypatch):
+def test_wire_model_name_keeps_caller_spelling_and_strips_latest(monkeypatch):
     monkeypatch.setattr(e, "EMBED_MODEL", "nomic-embed-text")
 
     assert e.wire_model_name("nomic-embed-text") == "nomic-embed-text"
-    assert e.wire_model_name("NOMIC-embed-text:latest") == "nomic-embed-text"
+    assert e.wire_model_name("NOMIC-embed-text:latest") == "NOMIC-embed-text"
     assert e.wire_model_name("foo:latest") == "foo"
     assert e.wire_model_name("Foo:LATEST") == "Foo"
     assert e.wire_model_name("foo:7b") == "foo:7b"
     assert e.wire_model_name("") == ""
 
-    # configure_model() stores the canonical spelling; the wire id must still be bare.
-    monkeypatch.setattr(e, "EMBED_MODEL", "nomic-embed-text:latest")
-    assert e.wire_model_name("nomic-embed-text:latest") == "nomic-embed-text"
-    assert e.wire_model_name("NOMIC-embed-text") == "nomic-embed-text"
+    # configure_model() casefolds EMBED_MODEL; it must not rewrite the caller's case.
+    monkeypatch.setattr(e, "EMBED_MODEL", "foo-embed:latest")
+    assert e.wire_model_name("Foo-Embed") == "Foo-Embed"
+    assert e.wire_model_name("foo-embed:latest") == "foo-embed"
 
 
-def test_embed_puts_bare_configured_id_on_the_wire_but_keeps_canonical_identity(monkeypatch):
+def test_embed_puts_bare_id_on_the_wire_but_keeps_canonical_identity(monkeypatch):
     sent = _capture_embed_body(monkeypatch)
 
     for requested in ("nomic-embed-text", "NOMIC-embed-text:latest", "nomic-embed-text:latest"):
@@ -366,7 +366,9 @@ def test_embed_puts_bare_configured_id_on_the_wire_but_keeps_canonical_identity(
         assert vector is not None
         assert e.provenance(vector)["model"] == "nomic-embed-text:latest"
 
-    assert [body["model"] for body in sent] == ["nomic-embed-text"] * 3
+    assert [body["model"] for body in sent] == [
+        "nomic-embed-text", "NOMIC-embed-text", "nomic-embed-text",
+    ]
 
 
 def test_embed_strips_latest_from_an_unrelated_model_on_the_wire(monkeypatch):

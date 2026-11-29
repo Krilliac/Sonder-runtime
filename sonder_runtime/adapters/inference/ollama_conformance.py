@@ -17,6 +17,7 @@ from urllib.parse import urlsplit
 import sonder_runtime.adapters.inference.gpu_admission as gpu_admission
 from sonder_runtime.adapters.inference.ollama_endpoint import open_url
 from sonder_runtime.adapters.inference.si_text_capture import no_capture_headers
+from sonder_runtime.adapters.inference.sonder_inference_gateway import si_served_model as _si_served_model
 from sonder_runtime.domain.gpu_admission import CtxPolicy
 from sonder_runtime.application.routing.backend_conformance import (
     PROTOCOL_CASES,
@@ -117,7 +118,7 @@ class OllamaConformanceProbe:
 
         if not self._running:
             self._deadline = time.monotonic() + 5.0
-        query = "/v1/sonder/identity?model=" + urllib.parse.quote(self.model, safe="")
+        query = "/v1/sonder/identity?model=" + urllib.parse.quote(_si_served_model(self.model), safe="")
         payload = self._request(query, None, timeout=5)
         raw = payload.get("backend_identity")
         if not isinstance(raw, dict):
@@ -158,7 +159,7 @@ class OllamaConformanceProbe:
 
     def _chat(self, *, messages: list[dict], **options: object) -> dict:
         self._check_identity()
-        payload = {"model": self.model, "messages": messages, "stream": False,
+        payload = {"model": _si_served_model(self.model), "messages": messages, "stream": False,
                    "options": {"temperature": 0, "num_ctx": self.context_tokens,
                                "num_predict": 128}}
         payload.update(options)

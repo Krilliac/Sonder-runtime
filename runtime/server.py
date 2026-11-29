@@ -522,7 +522,7 @@ from sonder_runtime.interfaces.http.serve_policy import (
     serve_temperature as _serve_temperature, serve_temperature_override_value as _serve_temperature_request, serve_lane_temperature as _serve_lane_temperature,
 )
 from sonder_runtime.adapters.inference import (
-    ollama_endpoint, ollama_pool, prewarm_gate, startup_prewarm as _startup_prewarm,
+    ollama_endpoint, ollama_pool, prewarm_gate, startup_prewarm as _startup_prewarm, sonder_inference_gateway as _si_gateway,
 )
 from sonder_runtime.bootstrap import pool_wiring as _pool_wiring
 from sonder_runtime.adapters.inference import ollama_reporting as _ollama_reporting
@@ -1736,26 +1736,9 @@ _MODEL_PROMPT_IDENTITY_CACHE = {}
 _MODEL_PROMPT_IDENTITY_CACHE_LOCK = threading.Lock()
 
 
-def _si_wire_model(model):
-    """The id Sonder Inference serves for the runtime's Ollama-style ``model``.
-
-    SI keeps the id it was started with and does not strip ``:latest``; the
-    stable alias (``sonder:latest``) is Ollama-only, so it maps to the SI default.
-    """
-    from sonder_runtime.adapters.inference import sonder_inference_gateway as _si_gateway
-
-    name = str(model or "").strip()
-    if not name:
-        return name
-    if _si_gateway.is_stable_alias(name):
-        settings = _si_gateway.config_from_env(os.environ)
-        return settings.tier_models.get("sonder", settings.model)
-    return _si_gateway.si_wire_model_id(name)
-
-
 def _ollama_model_tag_metadata(model):
     """Return the selected SI model's digest/revision from /v1/sonder/identity, or None."""
-    payload = _get("/v1/sonder/identity?model=" + urllib.parse.quote(_si_wire_model(model), safe=""))
+    payload = _get("/v1/sonder/identity?model=" + urllib.parse.quote(_si_gateway.si_served_model(model), safe=""))
     ident = payload.get("backend_identity") if isinstance(payload, dict) else None
     if not isinstance(ident, dict):
         return None
@@ -1801,7 +1784,7 @@ def _model_prompt_identity(model):
         before = _ollama_model_tag_metadata(model)
         if before is None:
             raise ValueError("selected SI model lacks a stable digest/revision")
-        details = _get("/v1/sonder/identity?model=" + urllib.parse.quote(_si_wire_model(model), safe=""))
+        details = _get("/v1/sonder/identity?model=" + urllib.parse.quote(_si_gateway.si_served_model(model), safe=""))
         ident = details.get("backend_identity") if isinstance(details, dict) else None
         ident = ident if isinstance(ident, dict) else {}
         tokenizer_value = ident.get("tokenizer_digest")
@@ -1845,7 +1828,7 @@ def _model_context_metadata(model):
         except TypeError:
             details = _get("/v1/models")
         from sonder_runtime.adapters.inference.model_context_probe import parse_model_metadata
-        context_length, parameter_size, geometry, declared = parse_model_metadata(details, _si_wire_model(model).casefold())
+        context_length, parameter_size, geometry, declared = parse_model_metadata(details, _si_gateway.si_served_model(model).casefold())
         with _MODEL_CONTEXT_CACHE_LOCK:
             _MODEL_GEOMETRY_CACHE[key] = geometry
     except Exception:
@@ -5384,9 +5367,7 @@ def _post(
         with ollama_pool.admitted(OLLAMA_POOL, path, effective_payload, origin, deadline=deadline) as ticket:
             from sonder_runtime.adapters.inference import si_chat_codec as _si_codec
             body = ticket.body(send_data)
-            wire_obj = json.loads(body)
-            if is_inference_path and isinstance(wire_obj, dict) and isinstance(wire_obj.get("model"), str):
-                wire_obj["model"] = _si_wire_model(wire_obj["model"])
+            wire_obj = _si_gateway.body_with_served_model(json.loads(body)) if is_inference_path else json.loads(body)
             if path == "/v1/chat/completions":
                 wire_obj = _si_codec.to_openai_chat_payload(wire_obj)
                 wire_bytes = json.dumps(wire_obj).encode("utf-8")

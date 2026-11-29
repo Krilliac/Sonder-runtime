@@ -282,9 +282,9 @@ def _strip_latest(name: str) -> str:
 def configured_stable_alias() -> str:
     """The runtime's Ollama-only stable alias (model lists ``stable_alias``)."""
     try:
-        from .. import model_lists
+        from ..model_lists import load as load_model_lists
 
-        alias = str(model_lists.load().values["stable_alias"] or "").strip()
+        alias = str(load_model_lists().values["stable_alias"] or "").strip()
     except Exception:
         alias = ""
     return alias or _FALLBACK_STABLE_ALIAS
@@ -311,6 +311,30 @@ def si_wire_model_id(model: str, served_ids: Collection[str] | None = None) -> s
     if served_ids and name in served_ids:
         return name
     return _strip_latest(name)
+
+
+def si_served_model(model: object) -> str:
+    """Id Sonder Inference serves for the runtime's Ollama-style ``model``.
+
+    The stable alias is Ollama-only, so it maps to the configured SI model.
+    Never raises: an unreadable config sends ``default`` for the alias.
+    """
+    name = str(model or "").strip()
+    if not name:
+        return name
+    if is_stable_alias(name):
+        try:
+            return config_from_env(os.environ).model
+        except Exception:
+            return DEFAULT_MODEL
+    return si_wire_model_id(name)
+
+
+def body_with_served_model(body: object) -> object:
+    """``body`` with a string ``model`` mapped through :func:`si_served_model`."""
+    if isinstance(body, dict) and isinstance(body.get("model"), str):
+        body["model"] = si_served_model(body["model"])
+    return body
 
 
 # Ollama option name -> OpenAI/Sonder request field.  Only options that the

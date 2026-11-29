@@ -166,17 +166,12 @@ def wire_model_name(model):
 
     SI serves a model under the exact id it was started with and does not strip
     Ollama's ``:latest`` tag, so the canonical identity (used for cache keys and
-    comparisons) must not be sent as-is. The configured embedder is sent in its
-    configured spelling (``configure_model`` stores it canonical, so that spelling
-    also loses its ``:latest``); any other id loses one trailing ``:latest``.
-    Ollama treats ``name`` and ``name:latest`` alike, so this is safe there too.
+    comparisons) must not be sent as-is. The caller's spelling is kept (the
+    configured embedder is stored casefolded, so substituting it would rewrite
+    case) and one trailing ``:latest`` is dropped. Ollama treats ``name`` and
+    ``name:latest`` alike, so this is safe there too.
     """
     value = str(model or "").strip()
-    if not value:
-        return value
-    configured = str(EMBED_MODEL or "").strip()
-    if configured and canonical_model_name(value) == canonical_model_name(configured):
-        value = configured
     if value.casefold().endswith(":latest"):
         return value[: -len(":latest")]
     return value
