@@ -304,6 +304,7 @@ cloud = false                       # hosted-model consent gate
 web = false                         # web tools consent gate
 training = false
 npu = false
+model_directed_compaction = false   # lane context_compact/context_recall tools
 
 [capacity]
 http_requests = 4
@@ -545,6 +546,11 @@ hosted models. Remote compute also requires per-workload consent. See
 [Private Compute Fabric](../runbooks/compute-fabric.md). Also: `SONDER_FILE_ROOTS`,
 `SONDER_LOCATION_CONSENT`, `SONDER_EXPOSE_REASONING`, `SONDER_ALLOW_PRIVATE_COT`,
 `SONDER_ALLOW_SECURITY_MODEL_TOOLS`, `SONDER_ALLOW_NON_LOOPBACK_PROXY_BACKEND`.
+
+`SONDER_MODEL_DIRECTED_COMPACTION=1` (or `[features] model_directed_compaction
+= true`) gives interactive lanes the `context_compact` and `context_recall`
+tools, which let a lane's model summarise and recall its own history. It is off
+by default; see [Model-directed compaction](../model-directed-compaction.md).
 
 Chat call knobs (read by `server.py` at import): `SONDER_KEEP_ALIVE` (default
 `2m`, legacy `keep_alive` hint) and `SONDER_TIMEOUT` (default `300`
