@@ -427,7 +427,7 @@ def _configure_http_legacy_boundary(monkeypatch):
 
 @pytest.fixture
 def no_real_process_signals(monkeypatch):
-    """Opt-in guard: a test using fake pids must never reach the real OS.
+    """Opt-in guard: a test using fake pids must never send a real signal (os.kill / os.killpg only; taskkill, /proc and OpenProcess need per-test fakes).
 
     ``os.kill`` and ``os.killpg`` are replaced for the duration of the test
     only. Every call is recorded and answered with ``ProcessLookupError`` so
