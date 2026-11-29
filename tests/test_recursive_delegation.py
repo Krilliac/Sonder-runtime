@@ -316,9 +316,15 @@ def test_fan_in_preserves_failed_hypothesis_diagnostics_and_valid_sibling(
                and item.failure_code == "runner_failed" and item.evidence_refs for item in failed)
 
 
-def _settle_with_cancel_then_raise(tmp_path, error):
-    """Run hyp-2 so a cancel is recorded, then its runner raises ``error``."""
-    _, _, registry, delegation, request, context, _ = _setup(tmp_path)
+def _settle_with_cancel_then_raise(tmp_path, error, *, save_after_cancel=None):
+    """Run hyp-2 so a cancel is recorded, then its runner raises ``error``.
+
+    With ``save_after_cancel`` (a callable taking the repository, run before
+    dispatch) the runner instead calls ``save()`` after the cancel is recorded.
+    """
+    repo, _, registry, delegation, request, context, _ = _setup(tmp_path)
+    if save_after_cancel is not None:
+        save_after_cancel(repo)
     parent = _parent(delegation, request, context)
     original_factory = delegation._provider._runner_factory
     started, cancel_recorded = Event(), Event()
@@ -326,11 +332,13 @@ def _settle_with_cancel_then_raise(tmp_path, error):
 
     def fail_after_cancel(child_request, child_context):
         if child_request.child_id == "hyp-2":
-            def interrupted(*_):
+            def interrupted(_state, save, _control):
                 started.set()
                 # Recorded, not asserted: an AssertionError here would be
                 # swallowed by the runner-failure handling under test.
                 waits.append(cancel_recorded.wait(timeout=_BACKSTOP_SECONDS))
+                if save_after_cancel is not None:
+                    save({"step": 2})
                 raise error
             return interrupted
         return original_factory(child_request, child_context)
@@ -355,16 +363,18 @@ def _settle_with_cancel_then_raise(tmp_path, error):
 ])
 def test_a_runner_that_fails_after_a_recorded_cancel_settles_as_cancelled(tmp_path, caplog, error):
     """A cancel recorded before the runner raised wins, and the failure stays visible."""
-    with caplog.at_level("WARNING", logger="sonder_runtime.application.subagents.durable_continuation"):
+    with caplog.at_level("DEBUG", logger="sonder_runtime.application.subagents.durable_continuation"):
         result = _settle_with_cancel_then_raise(tmp_path, error)
     assert result.status is SubagentStatus.CANCELLED
     assert result.error.code == "cancelled"
     assert result.error.message.startswith("hypothesis abandoned")
     assert f"{type(error).__name__}: {error}" in result.error.message
-    records = [r for r in caplog.records if r.levelname == "WARNING"
-               and r.name.endswith("durable_continuation")]
-    assert records and type(error).__name__ in records[0].getMessage()
-    assert str(error) in records[0].getMessage() and "hyp-2" in records[0].getMessage()
+    records = [r for r in caplog.records if r.name.endswith("durable_continuation")
+               and "settled CANCELLED" in r.getMessage()]
+    assert records and all(r.levelname == "DEBUG" for r in records)
+    text = records[0].getMessage()
+    assert type(error).__name__ in text and "hyp-2" in text
+    assert str(error) not in text
 
 
 @pytest.mark.parametrize("error", [
@@ -375,6 +385,35 @@ def test_integrity_failures_are_never_overridden_by_a_recorded_cancel(tmp_path, 
     result = _settle_with_cancel_then_raise(tmp_path, error)
     assert result.status is SubagentStatus.FAILED
     assert result.error.code == "runner_failed" and str(error) in result.error.message
+
+
+_PROVENANCE_REFUSAL = "checkpoint provenance is already recorded for this sequence"
+
+
+def _patch_save_checkpoint(replacement):
+    def install(repo):
+        real = repo.save_checkpoint
+
+        def patched(checkpoint, *, expected_sequence):
+            if checkpoint.child_id == "hyp-2":
+                return replacement()
+            return real(checkpoint, expected_sequence=expected_sequence)
+
+        repo.save_checkpoint = patched
+    return install
+
+
+def _raise_invalid():
+    raise InvalidSubagentRequest(_PROVENANCE_REFUSAL)
+
+
+@pytest.mark.parametrize("replacement", [_raise_invalid, lambda: None],
+                         ids=["repository-invalid-request", "compare-and-set-conflict"])
+def test_checkpoint_integrity_refusals_after_a_cancel_stay_failed(tmp_path, replacement):
+    result = _settle_with_cancel_then_raise(
+        tmp_path, RuntimeError("unreached"), save_after_cancel=_patch_save_checkpoint(replacement))
+    assert result.status is SubagentStatus.FAILED
+    assert result.error.code == "runner_failed"
 
 
 def test_abandoned_hypothesis_retains_cancellation_evidence_at_fan_in(tmp_path):

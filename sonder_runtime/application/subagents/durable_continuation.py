@@ -667,6 +667,11 @@ class DurableContinuationService:
                 self._storage_failures[child_id] = error
                 control._event.set()
                 raise
+            except InvalidSubagentRequest as exc:
+                # The repository refuses a provenance-subject mismatch or a
+                # re-recorded sequence with this type. Those are Sonder's own
+                # integrity failures, not a runner fault a cancel can explain.
+                raise CheckpointProvenanceError(str(exc)) from exc
             if saved is None:
                 raise _CheckpointConflict("checkpoint compare-and-set conflict")
             fresh = self._require(child_id)
@@ -677,11 +682,13 @@ class DurableContinuationService:
                              produced: str | None = None) -> None:
             if failure is not None:
                 # The cancel wins the outcome, but the runner's failure is
-                # diagnostic evidence: log it and carry it in the error text.
+                # diagnostic evidence. The log carries only the type name (the
+                # message may hold user text and WARNING+ reaches the REPL
+                # notice queue); the text stays in the SubagentError message.
                 detail = f"{type(failure).__name__}: {_error_text(failure)}"[:300]
-                _logger.warning(
+                _logger.debug(
                     "child %s (parent %s) settled CANCELLED; runner also raised %s",
-                    child_id, record.request.parent_id, detail,
+                    child_id, record.request.parent_id, type(failure).__name__,
                 )
                 text = f"{text}; runner then raised {detail}"
             elapsed = usage(produced)

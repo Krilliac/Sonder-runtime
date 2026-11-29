@@ -160,7 +160,9 @@ class SQLiteDurableJobRegistry(SQLiteWorkerCapacity):
         # ``journal_mode=WAL`` on an existing rollback-mode jobs.db needs an
         # exclusive database lock.  Two processes opening a pre-WAL registry
         # can race for it, so retry that transient conflict (as the fanout
-        # store does) instead of failing a concurrent upgrade at startup.
+        # store does) instead of failing a concurrent upgrade at startup. Worst
+        # case the wait is about 2x ``_BUSY_TIMEOUT_SECONDS``: one busy-timeout
+        # inside the final attempt plus the retry deadline before it.
         deadline = time.monotonic() + _BUSY_TIMEOUT_SECONDS
         while True:
             try:

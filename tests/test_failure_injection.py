@@ -1,6 +1,7 @@
 """Offline, deterministic reliability scenarios across runtime boundaries."""
 from __future__ import annotations
 
+from contextlib import closing
 import io
 from pathlib import Path
 import socket
@@ -184,6 +185,24 @@ def test_sqlite_lock_is_retryable_and_does_not_poison_reopened_operation(tmp_pat
     assert caught.value.code == "CONCURRENCY_CONFLICT"
     assert "jobs.db" not in str(caught.value)
     assert registry.get("missing") is None
+
+
+def test_wal_conversion_retries_a_transient_lock_on_first_open(tmp_path):
+    db = tmp_path / "jobs.db"
+    connector = SQLiteFaultConnector()
+    connector.fail_next(
+        "execute",
+        sqlite3.OperationalError("database is locked"),
+        statement_contains="journal_mode",
+    )
+
+    registry = SQLiteDurableJobRegistry(db, connect_factory=connector)
+
+    assert connector.calls == 2
+    registry.start(_identity("after-wal-retry"))
+    assert registry.get("after-wal-retry") is not None
+    with closing(sqlite3.connect(db)) as check:
+        assert check.execute("PRAGMA journal_mode").fetchone()[0] == "wal"
 
 
 def test_sqlite_disk_full_aborts_transaction_without_partial_job(tmp_path):
