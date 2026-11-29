@@ -92,7 +92,9 @@ For a Sonder Inference tier, when the estimate is between 0.25x and 2x of the
 tier's window, Runtime replaces it with the endpoint's own token count: it POSTs
 the turn's text (history and prompt, plus about 4 tokens of template overhead
 per message and 3 for the reply) to the configured Sonder Inference
-`/v1/tokenize` (2 s timeout, text capped at 4 MiB, results cached by text hash).
+`/v1/tokenize` (a health probe and the POST each time out after 2 s, so a hung endpoint costs
+about 4 s once and is then skipped for 30 s; text capped at 4 MiB, results
+cached by text hash).
 The call is always sent local-only and never for a cloud-served model or a
 non-loopback endpoint. It uses no host request-rate token. Any failure (501
 from a backend without a tokenizer, a timeout, no answer) keeps the estimate;

@@ -11,7 +11,8 @@ Inference tier reads the TTL-cached ``/v1/models`` catalog (at most one bounded
 GET per TTL per endpoint), and an Ollama tier reads the same ``/api/show``
 metadata the turn's automatic window reads next (cached by ``server``).  A
 Sonder Inference tier whose window the estimate is within 0.25x-2x of also makes
-one bounded ``POST /v1/tokenize`` (2 s, result cached by text hash) to replace
+one bounded ``POST /v1/tokenize`` (2 s each for a health probe and the POST,
+so about 4 s worst case, once per 30 s on failure; result cached by text hash) to replace
 characters / 4 with the model's own count; any failure keeps the estimate.
 ``SONDER_SI_TOKENIZE=0`` turns that off.  Nothing here may fail a turn except the one deliberate refusal: a request
 known not to fit any configured tier.
