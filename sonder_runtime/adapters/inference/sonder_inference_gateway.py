@@ -2456,23 +2456,34 @@ class SonderInferenceGateway(OpenAICompatibleGateway):
     def post_tokenize(self, model: str, text: str, *, timeout: float) -> dict:
         """POST ``/v1/tokenize`` for ``text`` and return the response object.
 
-        The call carries the prompt, so it follows the same consent rule as a
-        generation (a non-loopback endpoint needs ``cloud_allowed`` on the
-        ambient operation context; with none, a local-only owner context is
-        used) and sends the same credentials and correlation headers.  Raises
-        the mapped domain error on any failure; the HTTP status stays as
-        ``__cause__.code``.  Callers (``si_tokenize``) treat every failure as
-        "no exact count".
+        The count is advisory, so this call is stricter than a generation:
+        it is always sent local-only (``cloud_allowed`` is forced off on the
+        operation context, so ``X-Sonder-Local-Only: 1`` is set and an endpoint
+        that is not loopback or an approved private worker is refused by
+        ``_enforce_consent``), and it is never sent for a model that
+        ``_is_remote_cloud_model`` identifies as cloud-served, judged from the
+        model name and the endpoint's health document.  It checks readiness
+        first (cached health), so an unready endpoint fails fast.  It sends
+        the same credentials and correlation headers as other calls.  Raises
+        on any failure; the HTTP status stays as ``__cause__.code``.  Callers
+        (``si_tokenize``) treat every failure as "no exact count".
         """
         settings = self.settings()
-        context = current_operation_context() or local_owner_context(
+        ambient = current_operation_context() or local_owner_context(
             correlation_id="context-fit-tokenize", source="http",
         )
+        context = replace(ambient, cloud_allowed=False)
         cfg = OpenAICompatibleConfig(
             base_url=settings.base_url, api_key=settings.api_key, model=model,
         )
         self._enforce_consent(cfg, context)
         self._call.settings = settings
+        snap = self._require_ready(settings, timeout)
+        if self._is_remote_cloud_model(snap.document, model):
+            raise Forbidden(
+                "model %r is served by a remote cloud provider; its prompt is not "
+                "sent to /v1/tokenize" % model
+            )
         with trust_scope(settings.ca_bundle):
             return self._post(
                 "/v1/tokenize", {"model": model, "content": text}, cfg, timeout,

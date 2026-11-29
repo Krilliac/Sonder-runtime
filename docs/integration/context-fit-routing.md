@@ -85,8 +85,20 @@ Inference request. `SonderInferenceGateway.generate` never reads it.
 
 Before a chat turn runs, Runtime estimates the prompt (history plus the new
 message) with the context-health estimator (about four characters per
-token); there is no tokenizer. The system prompt and retrieved memory are
-added later and are not counted, so the estimate is a floor.
+token). The system prompt and retrieved memory are added later and are not
+counted, so the estimate is a floor.
+
+For a Sonder Inference tier, when the estimate is between 0.25x and 2x of the
+tier's window, Runtime replaces it with the endpoint's own token count: it POSTs
+the turn's text (history and prompt, plus about 4 tokens of template overhead
+per message and 3 for the reply) to the configured Sonder Inference
+`/v1/tokenize` (2 s timeout, text capped at 4 MiB, results cached by text hash).
+The call is always sent local-only and never for a cloud-served model or a
+non-loopback endpoint. It uses no host request-rate token. Any failure (501
+from a backend without a tokenizer, a timeout, no answer) keeps the estimate;
+a 501 is remembered for 5 minutes and other failures for 30 seconds per
+endpoint and model. Ollama tiers always use the estimate. Set
+`SONDER_SI_TOKENIZE=0` to turn it off.
 
 - **At or below 4096 estimated tokens** nothing is looked up.
 - **Above it**, the estimate is compared with the context length of the model
@@ -99,7 +111,7 @@ added later and are not counted, so the estimate is a floor.
 |---|---|
 | fits, or the context length is unknown | the turn routes exactly as before |
 | does not fit, long-context tier set | the turn runs on the long-context tier; the receipt (`sonder_receipt.overflow` with `route: "context_fit"`), a `route.changed` event (`reason_code` `context_exceeds_model`) and an activity entry say so |
-| does not fit, no long-context tier (or it is too small, unbound, or excluded by capability evidence) | the turn fails before any model call with `ERROR: this request is about N tokens (estimated), which does not fit ...` and how to fix it; nothing is truncated |
+| does not fit, no long-context tier (or it is too small, unbound, or excluded by capability evidence) | the turn fails before any model call with `ERROR: this request is about N tokens (estimated), which does not fit ...` (`counted` instead of `estimated` when the tokenizer's count was used) and how to fix it; nothing is truncated |
 
 Set the long-context tier in the runtime policy
 (`runtime_policy_update routing_json='{"long_context_tier": "reasoning"}'`,

@@ -15,7 +15,8 @@ keeps its estimate) on every failure: text over :data:`MAX_TEXT_BYTES`, a
 disabled switch, a refused consent, a timeout, a connection error, a non-2xx
 status, or a response without a ``tokens`` list.  It never raises.  A 501
 (a backend without a tokenizer) is remembered per (endpoint, model) for
-:data:`UNSUPPORTED_TTL_SECONDS` so it is not asked again on every turn.
+:data:`UNSUPPORTED_TTL_SECONDS`, any other failure for
+:data:`FAILURE_TTL_SECONDS`, so neither is retried on every turn.
 
 Thread affinity: callable from any thread.  The result cache and the 501
 memory are guarded by one lock; the HTTP call is made outside it.
@@ -49,6 +50,7 @@ TIMEOUT_SECONDS = 2.0
 MAX_TEXT_BYTES = 4 * 1024 * 1024
 CACHE_ENTRIES = 256
 UNSUPPORTED_TTL_SECONDS = 300.0
+FAILURE_TTL_SECONDS = 30.0
 _UNSUPPORTED_ENTRIES = 32
 
 _lock = threading.Lock()
@@ -76,9 +78,9 @@ def _status_of(exc: BaseException) -> int | None:
     return code if isinstance(code, int) and not isinstance(code, bool) else None
 
 
-def _remember_unsupported(key: tuple[str, str]) -> None:
+def _remember_unsupported(key: tuple[str, str], seconds: float) -> None:
     with _lock:
-        _unsupported[key] = _clock() + UNSUPPORTED_TTL_SECONDS
+        _unsupported[key] = max(_unsupported.get(key, 0.0), _clock() + seconds)
         _unsupported.move_to_end(key)
         while len(_unsupported) > _UNSUPPORTED_ENTRIES:
             _unsupported.popitem(last=False)
@@ -123,8 +125,12 @@ def _count(gateway: SupportsTokenize, model: str, text: str) -> int | None:
     try:
         data = gateway.post_tokenize(model, text, timeout=TIMEOUT_SECONDS)
     except Exception as exc:  # noqa: BLE001 - mapped below, never propagated
-        if _status_of(exc) == 501:
-            _remember_unsupported(pair)
+        # A missing tokenizer (501) is remembered for minutes; a timeout, a
+        # refusal or an unreachable endpoint briefly, so a down endpoint does
+        # not cost every in-band turn the full timeout.
+        _remember_unsupported(
+            pair, UNSUPPORTED_TTL_SECONDS if _status_of(exc) == 501 else FAILURE_TTL_SECONDS,
+        )
         return None
     tokens = data.get("tokens") if isinstance(data, Mapping) else None
     if not isinstance(tokens, list):
