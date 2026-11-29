@@ -1176,7 +1176,7 @@
       "checked": false,
       "claim": "Telemetry sinks remain explicit ports owned outside domain logic.",
       "requirement_id": "SEAM-013",
-      "revision": 2,
+      "revision": 3,
       "status": "implemented_unverified"
     },
     {
@@ -1567,7 +1567,7 @@
   ],
   "schema": "sonder-requirement-status-v1",
   "source": {
-    "ledger_sha256": "8f738864e80a3c7f7a4a571e3b5e1d674c2151ee8b9497148a298d045d38fe6e",
+    "ledger_sha256": "4d72894109a8c0eab0c711453e5142fbd52f2e74ff2ed2c4e5cb2fa43eca6a3b",
     "spec_sha256": "1d7da49c5910bcf0bd5099ef1858312a8491a0429a4df33895d8088942278e33"
   }
 }

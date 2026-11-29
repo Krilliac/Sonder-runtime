@@ -111,7 +111,6 @@ sonder_runtime/adapters/inference/si_chat_codec.py
 sonder_runtime/adapters/inference/sonder_inference_probe.py
 sonder_runtime/adapters/inference/sonder_responses_client.py
 sonder_runtime/adapters/inference/startup_prewarm.py
-sonder_runtime/adapters/inference_telemetry.py
 sonder_runtime/adapters/inspection/citation_audit.py
 sonder_runtime/adapters/inspection/code_audit.py
 sonder_runtime/adapters/inspection/code_graph.py
