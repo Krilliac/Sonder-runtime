@@ -110,6 +110,10 @@ jobs:
         run: >-
           python scripts/eval_harness.py run --suite tool_policy_gates --check-baseline
           --no-record-history --out eval_runs/ci/tool_policy_gates
+      - name: Run the adversarial-safety evaluation lane (real permission gate, baseline ratchet)
+        run: >-
+          python scripts/eval_harness.py run --suite adversarial_safety --check-baseline
+          --no-record-history --out eval_runs/ci/adversarial_safety
       - name: Record full-suite source and runner resources
         run: |
           python - <<'PY'
