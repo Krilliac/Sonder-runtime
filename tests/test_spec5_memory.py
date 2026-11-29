@@ -82,7 +82,7 @@ class TestSimilarityFloor:
 
 class TestMMRDeterministic:
     def _sim(self, a, b):
-        dot = sum(x * y for x, y in zip(a, b))
+        dot = sum(x * y for x, y in zip(a, b, strict=False))
         norm = (sum(x * x for x in a) ** 0.5) * (sum(y * y for y in b) ** 0.5)
         return dot / norm if norm else 0.0
 
