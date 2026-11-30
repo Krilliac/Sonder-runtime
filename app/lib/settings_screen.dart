@@ -930,6 +930,7 @@ class _SettingsScreenState extends State<SettingsScreen> {
           if (secret != null) _bootstrapSecret.clear();
         }
         if (!mounted) return;
+        TextInput.finishAutofillContext();
         setState(() {
           _needsBootstrap = false;
           _accountOutcome = ActionOutcome.ok(message);
@@ -938,15 +939,17 @@ class _SettingsScreenState extends State<SettingsScreen> {
         final token = await widget.connection
             .login(server, key, _username.text, _password.text);
         if (!mounted) return;
-        _password.clear();
         AccountSession session;
         try {
           session = AccountSession(token: token, origin: loginOrigin);
         } on ArgumentError {
+          _password.clear();
           setState(() => _accountOutcome = const ActionOutcome.failed(
               'The server did not return a usable session.'));
           return;
         }
+        TextInput.finishAutofillContext();
+        _password.clear();
         await _adoptSession(session);
       }
     } on BootstrapSecretRequired {

@@ -149,6 +149,7 @@ class LabeledTextField extends StatelessWidget {
   final FocusNode? focusNode;
   final TextAlign textAlign;
   final String? suffixText;
+  final Iterable<String>? autofillHints;
 
   /// Shown but not editable (a value the platform fixes).
   final bool readOnly;
@@ -170,6 +171,7 @@ class LabeledTextField extends StatelessWidget {
     this.focusNode,
     this.textAlign = TextAlign.start,
     this.suffixText,
+    this.autofillHints,
     this.readOnly = false,
   });
 
@@ -191,6 +193,7 @@ class LabeledTextField extends StatelessWidget {
         readOnly: readOnly,
         autocorrect: false,
         enableSuggestions: !obscureText,
+        autofillHints: autofillHints,
         keyboardType: keyboardType,
         inputFormatters: inputFormatters,
         onChanged: onChanged,

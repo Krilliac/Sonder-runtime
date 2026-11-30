@@ -17,86 +17,90 @@ extension _AccountPage on _SettingsScreenState {
         ? validatePublicHostingPassword(_password.text,
             username: _username.text)
         : null;
-    return SettingsSection(
-      title: 'Sign in',
-      description: publicHosting || accountOnly
-          ? 'Sign in or create an account without a shared host API key.'
-          : 'Login keeps your deployment API key.',
-      children: [
-        SettingsFieldRow(
-          label: 'Username',
-          field: LabeledTextField(
-            fieldKey: const Key('settings-username'),
-            label: 'Username',
-            controller: _username,
-          ),
-        ),
-        SettingsFieldRow(
-          label: 'Password',
-          description: publicHosting
-              ? 'At least 12 characters with 3+ classes (upper, lower, digit, '
-                  'symbol), not containing your username.'
-              : 'At least 8 characters. The first account becomes admin.',
-          field: LabeledTextField(
-            fieldKey: const Key('settings-password'),
-            label: 'Password',
-            controller: _password,
-            obscureText: true,
-            onChanged: publicHosting ? (_) => _update(() {}) : null,
-          ),
-          below: pwHint == null
-              ? null
-              : FieldNote(
-                  StatusKind.warn,
-                  pwHint,
-                  key: const Key('settings-public-password-hint'),
-                ),
-        ),
-        if (_needsBootstrap && !publicHosting)
+    return AutofillGroup(
+      child: SettingsSection(
+        title: 'Sign in',
+        description: publicHosting || accountOnly
+            ? 'Sign in or create an account without a shared host API key.'
+            : 'Login keeps your deployment API key.',
+        children: [
           SettingsFieldRow(
-            label: 'Bootstrap secret',
-            description: 'The SONDER_BOOTSTRAP_SECRET value configured on the server. '
-                'Used once, never saved.',
+            label: 'Username',
             field: LabeledTextField(
-              fieldKey: const Key('settings-bootstrap-secret'),
+              fieldKey: const Key('settings-username'),
+              label: 'Username',
+              controller: _username,
+              autofillHints: const [AutofillHints.username],
+            ),
+          ),
+          SettingsFieldRow(
+            label: 'Password',
+            description: publicHosting
+                ? 'At least 12 characters with 3+ classes (upper, lower, digit, '
+                    'symbol), not containing your username.'
+                : 'At least 8 characters. The first account becomes admin.',
+            field: LabeledTextField(
+              fieldKey: const Key('settings-password'),
+              label: 'Password',
+              controller: _password,
+              obscureText: true,
+              autofillHints: const [AutofillHints.password],
+              onChanged: publicHosting ? (_) => _update(() {}) : null,
+            ),
+            below: pwHint == null
+                ? null
+                : FieldNote(
+                    StatusKind.warn,
+                    pwHint,
+                    key: const Key('settings-public-password-hint'),
+                  ),
+          ),
+          if (_needsBootstrap && !publicHosting)
+            SettingsFieldRow(
               label: 'Bootstrap secret',
-              controller: _bootstrapSecret,
-              obscureText: _obscureBootstrap,
-              mono: true,
-              suffix: VisibilityToggle(
-                obscured: _obscureBootstrap,
-                what: 'bootstrap secret',
-                onPressed: () =>
-                    _update(() => _obscureBootstrap = !_obscureBootstrap),
+              description: 'The SONDER_BOOTSTRAP_SECRET value configured on the server. '
+                  'Used once, never saved.',
+              field: LabeledTextField(
+                fieldKey: const Key('settings-bootstrap-secret'),
+                label: 'Bootstrap secret',
+                controller: _bootstrapSecret,
+                obscureText: _obscureBootstrap,
+                mono: true,
+                suffix: VisibilityToggle(
+                  obscured: _obscureBootstrap,
+                  what: 'bootstrap secret',
+                  onPressed: () =>
+                      _update(() => _obscureBootstrap = !_obscureBootstrap),
+                ),
               ),
             ),
+          _ActionRow(
+            buttons: [
+              AsyncActionButton(
+                buttonKey: const Key('settings-login'),
+                label: 'Login',
+                busyLabel: 'Signing in…',
+                doneLabel: null,
+                style: ActionButtonStyle.filled,
+                icon: Icons.login,
+                // Login and Register share the form, so each waits for the
+                // other; the running one keeps its own progress.
+                onPressed: _signInBusy ? null : _login,
+              ),
+              AsyncActionButton(
+                buttonKey: const Key('settings-register'),
+                label: 'Register',
+                busyLabel: 'Registering…',
+                doneLabel: null,
+                icon: Icons.person_add_alt,
+                onPressed: _signInBusy ? null : _register,
+              ),
+            ],
+            outcome: _accountOutcome,
+            onDismiss: () => _update(() => _accountOutcome = null),
           ),
-        _ActionRow(
-          buttons: [
-            AsyncActionButton(
-              buttonKey: const Key('settings-login'),
-              label: 'Login',
-              busyLabel: 'Signing in…',
-              doneLabel: null,
-              style: ActionButtonStyle.filled,
-              icon: Icons.login,
-              // Login and Register share the form, so each waits for the
-              // other; the running one keeps its own progress.
-              onPressed: _signInBusy ? null : _login,
-            ),
-            AsyncActionButton(
-              buttonKey: const Key('settings-register'),
-              label: 'Register',
-              busyLabel: 'Registering…',
-              doneLabel: null,
-              icon: Icons.person_add_alt,
-              onPressed: _signInBusy ? null : _register,
-            ),
-          ],
-          outcome: _accountOutcome,
-          onDismiss: () => _update(() => _accountOutcome = null),
-        ),
-      ],
+        ],
+      ),
     );
   }
 

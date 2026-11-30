@@ -1,6 +1,7 @@
 import 'dart:convert';
 
 import 'package:flutter/material.dart';
+import 'package:flutter/services.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:http/http.dart' as http;
 import 'package:http/testing.dart';
@@ -121,6 +122,120 @@ void main() {
       );
 
       await tester.pumpAndSettle();
+      await tester.pumpWidget(const SizedBox());
+    }, () => client);
+  });
+
+  testWidgets(
+      'sign-in fields expose autofill hints in an AutofillGroup and finish '
+      'autofill context on login and register', (tester) async {
+    _surface(tester, const Size(1200, 1400));
+    final finishCalls = <bool?>[];
+    tester.binding.defaultBinaryMessenger
+        .setMockMethodCallHandler(SystemChannels.textInput, (call) async {
+      if (call.method == 'TextInput.finishAutofillContext') {
+        finishCalls.add(call.arguments as bool?);
+      }
+      return null;
+    });
+    addTearDown(() => tester.binding.defaultBinaryMessenger
+        .setMockMethodCallHandler(SystemChannels.textInput, null));
+
+    var requireBootstrapOnce = true;
+    final client = MockClient((r) async {
+      if (r.url.path.endsWith('/register')) {
+        if (requireBootstrapOnce) {
+          requireBootstrapOnce = false;
+          return http.Response(
+            jsonEncode({
+              'error': {
+                'code': 'BOOTSTRAP_REQUIRED',
+                'message': 'Bootstrap secret required',
+              }
+            }),
+            403,
+          );
+        }
+        return http.Response(
+          jsonEncode({'ok': true, 'message': 'Account registered.'}),
+          200,
+        );
+      }
+      if (r.url.path.endsWith('/login')) {
+        return http.Response(
+          jsonEncode({'ok': true, 'token': 'tok-autofill'}),
+          200,
+        );
+      }
+      return http.Response('{"ok":true}', 200);
+    });
+
+    await http.runWithClient(() async {
+      await tester.pumpWidget(MaterialApp(
+        theme: SonderTheme.dark,
+        home: SettingsScreen(
+          settings: Settings(serverUrl: 'https://host.test'),
+          onChanged: (_) {},
+          initialCategory: SettingsCategory.account,
+        ),
+      ));
+      await tester.pumpAndSettle();
+
+      final groupFinder = find.byType(AutofillGroup);
+      expect(groupFinder, findsOneWidget);
+      final usernameFinder = find.descendant(
+        of: groupFinder,
+        matching: find.byKey(const Key('settings-username')),
+      );
+      final passwordFinder = find.descendant(
+        of: groupFinder,
+        matching: find.byKey(const Key('settings-password')),
+      );
+      expect(usernameFinder, findsOneWidget);
+      expect(passwordFinder, findsOneWidget);
+
+      final usernameField = tester.widget<TextField>(usernameFinder);
+      final passwordField = tester.widget<TextField>(passwordFinder);
+      expect(usernameField.autofillHints, contains(AutofillHints.username));
+      expect(passwordField.autofillHints, contains(AutofillHints.password));
+
+      // Trigger bootstrap-secret field and verify it stays hint-free.
+      await tester.enterText(usernameFinder, 'alice');
+      await tester.enterText(passwordFinder, 'password1234');
+      await tester.tap(find.byKey(const Key('settings-register')));
+      await tester.pumpAndSettle();
+
+      final bootstrapField = tester.widget<TextField>(
+        find.byKey(const Key('settings-bootstrap-secret')),
+      );
+      expect(bootstrapField.autofillHints, isNull);
+      expect(finishCalls, isEmpty);
+
+      // Complete registration and verify finishAutofillContext(shouldSave: true).
+      await tester.enterText(
+        find.byKey(const Key('settings-bootstrap-secret')),
+        'boot-secret',
+      );
+      await tester.tap(find.byKey(const Key('settings-register')));
+      await tester.pumpAndSettle();
+      expect(finishCalls, [true]);
+
+      // Complete login and verify finishAutofillContext(shouldSave: true) again.
+      finishCalls.clear();
+      await tester.tap(find.byKey(const Key('settings-login')));
+      await tester.pumpAndSettle();
+      expect(finishCalls, isNotEmpty);
+      expect(finishCalls, everyElement(isTrue));
+
+      // API key field on Connection stays hint-free.
+      await tester
+          .tap(find.byKey(const Key('category-${SettingsCategory.connection}')));
+      await tester.pumpAndSettle();
+      final apiKeyField = tester.widget<TextField>(
+        find.byKey(const Key('settings-api-key')),
+      );
+      expect(apiKeyField.autofillHints, isNull);
+
       await tester.pumpWidget(const SizedBox());
     }, () => client);
   });
