@@ -637,6 +637,7 @@ class _AppShellState extends State<AppShell>
           onSettingsChanged: widget.onSettingsChanged,
           backendFactory: widget.backendFactory,
           session: _session,
+          pendingApprovals: _approvals.waiting,
         ),
       ),
     );

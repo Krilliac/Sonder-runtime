@@ -1,5 +1,6 @@
 import 'dart:async';
 
+import 'package:flutter/foundation.dart' show ValueListenable;
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 
@@ -54,12 +55,21 @@ class ChatScreen extends StatefulWidget {
   /// its own, built with [backendFactory].
   final ChatSession? session;
 
+  /// Optional count of pending tool approvals from the shell's shared
+  /// [ApprovalsWatch.waiting] notifier.
+  final ValueListenable<int?>? pendingApprovals;
+
+  /// Optional count of returned/unread work runs ready for review.
+  final ValueListenable<int?>? returnedWorkRuns;
+
   const ChatScreen({
     super.key,
     required this.settings,
     required this.onSettingsChanged,
     this.backendFactory,
     this.session,
+    this.pendingApprovals,
+    this.returnedWorkRuns,
   });
 
   @override
@@ -84,6 +94,7 @@ class _ChatScreenState extends State<ChatScreen>
   final _input = TextEditingController();
   final _scroll = ScrollController();
   final _inputFocus = FocusNode();
+  final _returnedWorkRuns = ValueNotifier<int?>(null);
 
   List<SonderCommand> _paletteMatches = const [];
   int _paletteSelected = 0;
@@ -111,6 +122,7 @@ class _ChatScreenState extends State<ChatScreen>
     _appControl.addListener(_controlChanged);
     _chat.addListener(_chatChanged);
     _session.start();
+    _updateReturnedWorkRuns();
     _input.addListener(_updatePalette);
   }
 
@@ -140,6 +152,7 @@ class _ChatScreenState extends State<ChatScreen>
     _input.dispose();
     _scroll.dispose();
     _inputFocus.dispose();
+    _returnedWorkRuns.dispose();
     super.dispose();
   }
 
@@ -185,6 +198,24 @@ class _ChatScreenState extends State<ChatScreen>
     }
     // The palette follows the catalog when it lands.
     if (_input.text.startsWith('/')) _updatePalette(force: true);
+    _updateReturnedWorkRuns();
+  }
+
+  void _updateReturnedWorkRuns() {
+    if (widget.returnedWorkRuns != null) return;
+    var count = 0;
+    for (final t in _chat.threads) {
+      if (t.id == _chat.currentThreadId) continue;
+      for (final m in t.messages) {
+        final meta = m.responseMetadata;
+        if (meta != null &&
+            meta.workRunId.isNotEmpty &&
+            meta.workStatus == 'returned') {
+          count++;
+        }
+      }
+    }
+    _returnedWorkRuns.value = count > 0 ? count : null;
   }
 
   // -- Palette ---------------------------------------------------------------
@@ -1019,6 +1050,10 @@ class _ChatScreenState extends State<ChatScreen>
                         onRetry: () => unawaited(_chat.retryConnection()),
                         onSettings: () => _go(WorkspaceDestination.settings,
                             section: 'connection'),
+                        pendingApprovals: widget.pendingApprovals,
+                        returnedWorkRuns:
+                            widget.returnedWorkRuns ?? _returnedWorkRuns,
+                        onOpenRuntime: () => _go(WorkspaceDestination.runtime),
                       )
                     : Transcript(
                         entries: entries,
