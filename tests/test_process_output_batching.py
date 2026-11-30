@@ -799,10 +799,26 @@ def test_cancel_requests_publication_before_the_kill_and_never_waits_for_storage
         assert _eventually(ready.exists, 20)
         time.sleep(0.3)
         assert not registry.entered.is_set()  # pending in the window
-        began = time.monotonic()
-        provider.cancel("gated-cancel", "operator cancel")
-        # The persister is blocked in the store; cancel must not wait for it.
-        assert time.monotonic() - began < 8
+        # The store gate stays closed for the whole call, so cancel returning
+        # at all proves it never waits for storage.  The wait timeout (below the 60 s gate) is only a
+        # hang guard (not a latency bound): a cancel that did wait on the
+        # blocked store would never return until the gate opens in `finally`.
+        cancel_done = threading.Event()
+        cancel_errors = []
+
+        def run_cancel():
+            try:
+                provider.cancel("gated-cancel", "operator cancel")
+            except BaseException as exc:  # surfaced by the assertion below
+                cancel_errors.append(exc)
+            finally:
+                cancel_done.set()
+
+        canceller = threading.Thread(target=run_cancel, daemon=True)
+        canceller.start()
+        assert cancel_done.wait(45), "cancel blocked while storage was gated"
+        assert not cancel_errors, cancel_errors
+        assert not registry.gate.is_set()
         assert observed and observed[0] is True
     finally:
         registry.gate.set()
