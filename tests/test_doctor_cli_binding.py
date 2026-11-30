@@ -228,3 +228,46 @@ def test_discovery_refuses_remote_daemons():
         opener=lambda *a, **k: calls.append(a),
     ) is None
     assert calls == []
+
+
+@pytest.mark.parametrize(
+    "flags, expect_node",
+    [
+        ({}, True),
+        ({"skip_inference": True}, False),
+        ({"skip_ollama": True}, False),
+    ],
+)
+def test_doctor_json_adds_inference_node_only_when_probes_are_not_skipped(
+    monkeypatch, capsys, flags, expect_node,
+):
+    from types import SimpleNamespace
+
+    from sonder_runtime import __main__ as cli_main
+
+    base_report = {"overall": "ok", "checks": [{"name": "x", "status": "ok", "detail": ""}]}
+    node = {"primary": {}, "workers": [], "verdict": {"status": "ok"}}
+    monkeypatch.setattr(sonder_doctor, "default_checks", lambda: [])
+    monkeypatch.setattr(sonder_doctor, "storage_checks", lambda *a, **k: [])
+    monkeypatch.setattr(sonder_doctor, "ollama_checks", lambda *a, **k: [])
+    monkeypatch.setattr(sonder_doctor, "sonder_inference_checks", lambda *a, **k: [])
+    monkeypatch.setattr(sonder_doctor, "schema_check", lambda *a, **k: None)
+    monkeypatch.setattr(sonder_doctor, "schema_epoch_check", lambda *a, **k: None)
+    monkeypatch.setattr(sonder_doctor, "memory_checks", lambda *a, **k: [])
+    monkeypatch.setattr(sonder_doctor, "backup_check", lambda *a, **k: None)
+    monkeypatch.setattr(sonder_doctor, "run_doctor", lambda checks=None: dict(base_report))
+    monkeypatch.setattr(sonder_doctor, "inference_node_payload", lambda **k: node)
+    args = SimpleNamespace(
+        config=None, secrets=None, set=None, skip_ollama=False, skip_inference=False,
+        storage_probe=False, json=True, alert=False,
+    )
+    for key, value in flags.items():
+        setattr(args, key, value)
+    assert cli_main.cmd_doctor(args) == 0
+    out = json.loads(capsys.readouterr().out)
+    # Additive: the existing keys are untouched either way.
+    assert out["overall"] == "ok" and out["checks"] == base_report["checks"]
+    if expect_node:
+        assert out["inference_node"] == node
+    else:
+        assert "inference_node" not in out

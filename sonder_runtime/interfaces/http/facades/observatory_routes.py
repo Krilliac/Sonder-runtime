@@ -180,6 +180,12 @@ def ecosystem_document(
         if model_tool_policy is not None
         else _model_tool_policy_status(application, env_source)
     )
+    stats: dict[str, object] | None = dict(feed.stats()) if export_enabled else None
+    # emit_failures counts sink exceptions swallowed by RuntimeTelemetry; it is
+    # not the producer's dropped_events and is reported separately.
+    failures = getattr(getattr(application, "telemetry", None), "emit_failures", None)
+    if isinstance(failures, int) and not isinstance(failures, bool):
+        stats = {**(stats or {}), "emit_failures": failures}
     return build_ecosystem_status(
         generated_at=generated_at,
         runtime={
@@ -191,7 +197,7 @@ def ecosystem_document(
         gateway=application.model_gateway,
         export_enabled=export_enabled,
         runtime_stream=stream,
-        stats=feed.stats() if export_enabled else None,
+        stats=stats,
         observatory_origins=sorted(observatory_origins),
         dedicated_origins=sorted(dedicated_origins),
         runtime_base_url=base,

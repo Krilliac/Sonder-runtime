@@ -3,6 +3,8 @@ from datetime import datetime, timezone
 from types import SimpleNamespace
 
 from sonder_runtime.adapters.provider_bindings import ProviderBindings
+from sonder_runtime.application.observability import runtime_telemetry as rt
+from sonder_runtime.interfaces.http.facades.observatory_routes import ecosystem_document
 from sonder_runtime.application.observability.ecosystem_status import (
     ECOSYSTEM_SCHEMA,
     build_ecosystem_status,
@@ -103,7 +105,9 @@ def test_document_matches_contract_section_9_key_for_key():
                                 "connect_urls", "warnings"}
     assert set(observatory["runtime_stream"]) == {"discovery_url", "sse_url", "ndjson_url"}
     assert set(observatory["stats"]) == {"subscribers", "emitted_events", "dropped_events",
-                                         "retained_events", "buffer_capacity"}
+                                         "retained_events", "buffer_capacity",
+                                         "emit_failures"}
+    assert observatory["stats"]["emit_failures"] == 0
     assert observatory["connect_urls"] == ["http://127.0.0.1:18435", "http://127.0.0.1:18437"]
     assert any("synthetic" in warning for warning in observatory["warnings"])
 
@@ -193,3 +197,87 @@ def test_a_global_origin_does_not_hide_the_missing_observatory_origin():
 def test_bound_provider_warning_names_remaining_ollama_contracts():
     warnings = " | ".join(_build(_bindings(), SimpleNamespace())["observatory"]["warnings"])
     assert "still use Ollama" not in warnings
+
+
+class _RaisingSink:
+    def emit(self, event):
+        raise RuntimeError("sink down")
+
+
+class _ListSink:
+    def __init__(self):
+        self.events = []
+
+    def emit(self, event):
+        self.events.append(event)
+
+
+def _telemetry(sink):
+    return rt.RuntimeTelemetry(
+        sink, session_id="rts-0123456789ab", version="0.9.0",
+        clock=lambda: datetime(2026, 9, 26, tzinfo=timezone.utc),
+    )
+
+
+def test_emit_failures_counts_sink_exceptions_and_reaches_ecosystem_stats():
+    telemetry = _telemetry(_RaisingSink())
+    assert telemetry.emit_failures == 0
+    telemetry.session_ended(emitted_events=0, dropped_events=0)
+    telemetry.session_ended(emitted_events=0, dropped_events=0)
+    assert telemetry.emit_failures == 2
+
+    class _Feed:
+        instance_id = "rt-0123456789ab"
+        node_id = "host"
+
+        def stats(self):
+            return {"subscribers": 0, "emitted_events": 5, "dropped_events": 7,
+                    "retained_events": 5, "buffer_capacity": 64}
+
+    application = SimpleNamespace(
+        provider_bindings=_bindings("sonder_inference"),
+        model_gateway=SimpleNamespace(provider_status=lambda: {}),
+        telemetry=telemetry,
+    )
+    document = ecosystem_document(
+        application, _Feed(), base="http://127.0.0.1:18435", version="0.9.0",
+        generated_at="2026-09-26T10:00:00.000Z", node="host",
+        observatory_origins=[], dedicated_origins=[],
+        image_generation={}, model_tool_policy={}, env={},
+    )
+    stats = document["observatory"]["stats"]
+    assert stats["emit_failures"] == 2
+    # Separate counters: sink exceptions are not producer overflow.
+    assert stats["dropped_events"] == 7
+
+
+def test_emit_failures_is_reported_even_when_export_is_disabled():
+    telemetry = _telemetry(_RaisingSink())
+    telemetry.session_ended(emitted_events=0, dropped_events=0)
+    application = SimpleNamespace(
+        provider_bindings=_bindings("sonder_inference"),
+        model_gateway=SimpleNamespace(provider_status=lambda: {"sonder_inference": _inference_status()}),
+        telemetry=telemetry,
+    )
+    document = ecosystem_document(
+        application, None, base="http://127.0.0.1:18435", version="0.9.0",
+        generated_at="2026-09-26T10:00:00.000Z", node="host",
+        observatory_origins=[], dedicated_origins=[],
+        image_generation={}, model_tool_policy={}, env={},
+    )
+    assert document["observatory"]["stats"]["emit_failures"] == 1
+
+
+def test_session_ended_payload_carries_emit_failures():
+    sink = _ListSink()
+    telemetry = _telemetry(sink)
+    telemetry.session_ended(emitted_events=3, dropped_events=1)
+    (event,) = sink.events
+    assert event.event_code == "session.ended"
+    assert event.fields["emit_failures"] == 0
+    assert event.fields["dropped_events"] == 1
+
+
+def test_stats_without_emit_failures_default_to_zero():
+    document = _build(_bindings("sonder_inference"), SimpleNamespace(provider_status=lambda: {}))
+    assert document["observatory"]["stats"]["emit_failures"] == 0

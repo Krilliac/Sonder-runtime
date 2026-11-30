@@ -25,6 +25,7 @@ from sonder_runtime.adapters.selfmod import feature_refusal as _feature_refusal
 from sonder_runtime.adapters.process_liveness import pid_alive as _process_pid_alive
 from sonder_runtime.adapters.selfmod import (
     backup_restore as _backup_restore,
+    store_guard as _store_guard,
     verification as _verification,
     workspace as _workspace,
 )
@@ -146,8 +147,7 @@ def state_root() -> Path:
 
 
 def database_path() -> Path:
-    override = os.environ.get("SONDER_SELFMOD_DB", "").strip()
-    return Path(override).expanduser() if override else state_root() / "selfmod.db"
+    return _store_guard.resolve(state_root())
 
 
 def backups_root() -> Path:
@@ -1238,6 +1238,8 @@ def run_totals():
 
 
 def status_data():
+    if refused := _store_guard.refused_status(database_path, backups_root):
+        return refused
     reconcile_interrupted()
     reconcile_stale_deployment()
     runs = list_runs(20)

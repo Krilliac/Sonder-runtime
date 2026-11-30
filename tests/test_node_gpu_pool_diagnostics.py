@@ -692,3 +692,22 @@ def test_same_node_id_with_different_pools_warns_and_does_not_merge(tmp_path):
     assert report["discrete_vram_mib"] == 16303 + 16304
     assert len(report["warnings"]) == 1
     assert "node_id collision" in report["warnings"][0]
+
+
+def test_inference_node_payload_for_doctor_json():
+    def get(url: str, _headers: dict[str, str], _timeout: float) -> tuple[int, bytes]:
+        if url.endswith("/v1/sonder/health"):
+            return 200, json.dumps(_health_doc()).encode("utf-8")
+        if url.endswith("/v1/sonder/node"):
+            return 200, json.dumps(_discrete_only_node_doc()).encode("utf-8")
+        return 404, b'{"error":"not found"}'
+
+    gw = SonderInferenceGateway(
+        SonderInferenceConfig(base_url=PRIMARY), get_transport=get, transport=lambda *_a: {},
+    )
+    payload = sonder_doctor.inference_node_payload(env=BOUND_ENV, gateway=gw)
+    assert payload is not None
+    assert payload["verdict"]["status"] == "ok"
+    assert "primary" in payload and "workers" in payload
+    # No tier is bound to Sonder Inference: nothing to report, nothing probed.
+    assert sonder_doctor.inference_node_payload(env={"SONDER_MODEL_BACKEND": "ollama"}) is None

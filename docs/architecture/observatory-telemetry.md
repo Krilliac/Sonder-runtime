@@ -240,12 +240,17 @@ is replaced with `[unsafe-label]`.
 | Event | Attributes | When |
 |---|---|---|
 | `session.started` | `role: "runtime"`, `version`, `text_capture: "none"`, `provider_bindings {default_generation_provider, tier_providers, embedding_provider, fallbacks}` | graph composition |
-| `session.ended` | `emitted_events`, `dropped_events` | best effort when the graph closes |
+| `session.ended` | `emitted_events`, `dropped_events`, `emit_failures` | best effort when the graph closes |
 | `request.started` | `surface: "http.chat_completions" \| "a2a"`, `kind: "chat"`, `stream`, `requested_model`, `workload` | turn start, after request validation |
 | `route.selected` | `provider: "ollama" \| "openai_compatible" \| "sonder_inference"`, `operation: "chat" \| "generate"`, `model` (the provider-reported model when the reply names one), `attempt` (1-based in the turn), `status: "ok" \| "error"`, `error_code?` | once per provider send inside a turn, from the `dispatch_provider` observer, when the send completes (it carries the reply's model and usage, so a hung send shows no route until it ends) |
 | `route.changed` | `from_provider`, `to_provider`, `reason_code`, `attempt`; for a long-context overflow also `from_model`, `to_model`, `estimated_tokens`, `threshold` and `to_worker_id?` (the pool's opaque worker id; the receipt notice names the worker by `host:port`) | attempt k's provider differs from attempt k-1's, a fallback wrapper reports a pre-send fallback, or the long-context overflow moves the first attempt to its model (`reason_code: "context_over_threshold"`) |
 | `request.completed` \| `request.failed` \| `request.cancelled` | `outcome`, `total_ms`, `http_status`, `provider`, `model`, `attempts`, `prompt_tokens?`, `completion_tokens?`, `error_code?` | exactly once per started turn |
 | `request.failed` (`rejected: true`) | `outcome: "failed"`, `rejected: true`, `surface`, `kind: "chat"`, `http_status`, `error_code` (the HTTP metric label, e.g. `invalid_model`), `requested_model?`, `attempts: 0`, `total_ms` | a chat request from an authenticated caller refused before `request.started` (unknown model, invalid body, multimodal content, forbidden command, rate limit, drain); no `request.started` precedes it, so it never opens a request span |
+| `retry.scheduled` | `scope: "provider" \| "model_call" \| "tool"`, `attempt` (the upcoming attempt within the retrying loop; 2 is the first retry), `provider?`, `reason_code`, `tool?`, `delay_ms?` (the back-off waited before the re-send) | emitted by the loop that owns the retry at the moment the re-send is issued, after its back-off and every budget, cancel or admission check: a transient provider retry, a busy-timeout retry, or a failover of the same request to another pool worker or Sonder Inference endpoint (`scope: "provider"`), the tool loop re-asking after a transient model error (`model_call`), or a read-only tool re-executed (`tool`). A retry cancelled during its back-off is not reported, and neither is a pool try refused before its send (admission refusal, an expired budget). Each layer reports its own re-sends, one event per re-send. Compaction, tool-schema, think-option and thinking fallbacks change the request and are not retries. A provider switch is `route.changed`, not a retry |
+| `guard.no_progress` | `tool` (an admitted tool name, else `unknown`), `repeats`, `args_hash` (32-hex keyed digest, per process) | once, when one tool call with identical arguments is made the third time in a turn |
+| `context.compaction.started` \| `.completed` \| `.failed` | `compaction_id`, `reason_code: "context_overflow"`, `chars_saved` (completed only; characters, not tokens) | the tool loop compacts earlier tool observations after a context-overflow model error |
+| `agent.spawned` | `delegation_id`, `parent`, `role` (a closed `AgentRole` value), `task_hash` (32-hex keyed digest of role plus delegated work, per process); envelope `agent_id` = child id | a delegated child is accepted (bridged from `agent.delegation.accepted`) |
+| `agent.completed` \| `agent.failed` \| `agent.cancelled` | `terminal_status` (`succeeded`, `failed`, `timed_out`, `cancelled`), `steps`, `delegation_id`, `error_code?` (failed only); envelope `agent_id` = child id | the parent integrates the child's terminal result (bridged from `agent.delegation.terminal`; `timed_out` is `agent.failed`) |
 | `telemetry.dropped` | `dropped_events` (cumulative), `emitted_events`, `queue_capacity`, `final` | producer drops |
 
 A pre-send fallback (`SONDER_INFERENCE_FALLBACK=ollama` after a refusal from
@@ -288,7 +293,10 @@ the metric label, never the body, the error message or the credentials.
 
 Bridged EventSink events: only `model.escalation.decided`,
 `model.escalation.outcome` and `agent.delegation.accepted` cross into the
-stream. `summary` is dropped; `detail` is cleaned with the
+stream as themselves; `agent.delegation.accepted` and
+`agent.delegation.terminal` additionally become the `agent.*` events above,
+built from validated identifiers, a closed status map and a keyed digest
+(never copied through). Runtime `subagent.*` session events remain internal. `summary` is dropped; `detail` is cleaned with the
 `LocalObservabilitySink` field rules (`sanitize_event_detail`);
 `correlation_id` becomes `request_id` and `operation_id` becomes `run_id`.
 Authentication failures and permission receipts never leave the host.
@@ -323,14 +331,34 @@ for the request carry `run_id = R` and `attributes.parent_request_id = R`.
  "providers": {"default_generation_provider", "tier_providers": {"fast", "general", "code", "reasoning", "vision"},
                "embedding_provider", "fallbacks": {}, "status": {"<provider>": {...}}},
  "observatory": {"export_enabled", "runtime_stream": {"discovery_url", "sse_url", "ndjson_url"} | null,
-                 "stats": {"subscribers", "emitted_events", "dropped_events", "retained_events", "buffer_capacity"},
+                 "stats": {"subscribers", "emitted_events", "dropped_events", "retained_events", "buffer_capacity", "emit_failures"},
                  "cors_origins": [], "connect_urls": [], "warnings": []}}
 ```
 
 - `providers.status` comes from the model gateway's `provider_status()`; a
   gateway or provider without it reports `{"provider": id, "state": "unknown"}`.
   Sonder Inference's entry includes `tier_models` (`{tier: model}`), the
-  model each tier bound to it is served with (additive).
+  model each tier bound to it is served with (additive). It also carries
+  `node_health` (per-endpoint health-gate verdicts) and `prefix_locality`
+  (cache-locality summary and last routing decision), both content-free;
+  `node_health` keys, each verdict's `endpoint`, and
+  `prefix_locality.last_decision.selected_endpoint` / `degraded_skipped` are
+  display URLs (loopback URL, or scheme and host only for a remote endpoint);
+  raw remote paths never appear. Both fields are `null` when the provider's
+  settings or health read fails (the entry then carries only `detail`).
+- A metered OpenAI-compatible provider (remote endpoint with a spend ledger)
+  reports `daily_cap_usd`, `spent_today_usd`, `day_utc`, `calls_today`,
+  `key_slot_calls_today` and `cap_reached`, the same keys as the Anthropic
+  provider. Loopback or unmetered gateways omit them; a ledger fault leaves
+  them out and never fails the status. Reading the ledger takes a
+  cross-process file lock (5 s timeout), so a contended lock can delay the
+  status response by up to about 5-10 s in the worst case.
+- `observatory.stats.emit_failures` counts telemetry-sink exceptions that
+  `RuntimeTelemetry` swallowed. It is not `dropped_events` (producer buffer
+  overflow); the two are separate and must not be summed.
+- `doctor --json` adds an `inference_node` payload (the structured
+  `/v1/sonder/node` GPU pool report plus verdict) when a tier is bound to
+  Sonder Inference and the inference probes are not skipped.
 - URLs use the loopback listener address (`127.0.0.1` for a `0.0.0.0` bind).
 - `connect_urls` lists the Runtime base URL (when export is on) and the base
   URL of every provider whose status names telemetry URLs.
