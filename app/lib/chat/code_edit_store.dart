@@ -62,14 +62,17 @@ class CodeEditStore {
 
   /// Saves [edited] for a block. Returns false when it is over
   /// [maxEditBytes] or storage failed (including a full browser quota); the
-  /// key is then removed so the preferences cache never holds an edit that
-  /// was not stored, and the edit lives only in memory.
+  /// earlier saved edit of the block (if any) is then kept as it was, and the
+  /// new one lives only in memory.
   Future<bool> save(String language, String originalCode, String edited) async {
     if (utf8.encode(edited).length > maxEditBytes) return false;
     final key = keyOf(language, originalCode);
     SharedPreferences? prefs;
+    String? prior;
     try {
       prefs = await SharedPreferences.getInstance();
+      final earlier = prefs.get(key);
+      prior = earlier is String ? earlier : null;
       final stored = await prefs.setString(
           key,
           jsonEncode(<String, Object>{
@@ -77,20 +80,27 @@ class CodeEditStore {
             'at': DateTime.now().millisecondsSinceEpoch,
           }));
       if (!stored) {
-        await _forget(prefs, key);
+        await _restore(prefs, key, prior);
         return false;
       }
       await _trim(prefs, key);
       return true;
     } catch (_) {
-      if (prefs != null) await _forget(prefs, key);
+      if (prefs != null) await _restore(prefs, key, prior);
       return false;
     }
   }
 
-  Future<void> _forget(SharedPreferences prefs, String key) async {
+  /// Puts the cache back as it was before a failed write: the edit saved
+  /// earlier (if any) stays, and nothing half-written is left behind.
+  Future<void> _restore(
+      SharedPreferences prefs, String key, String? prior) async {
     try {
-      await prefs.remove(key);
+      if (prior == null) {
+        await prefs.remove(key);
+      } else {
+        await prefs.setString(key, prior);
+      }
     } catch (_) {
       // Nothing more can be done when storage is failing.
     }

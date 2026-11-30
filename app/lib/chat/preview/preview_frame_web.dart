@@ -43,15 +43,99 @@ extension type _FrameMessage(JSObject _) implements JSObject {
 /// is opaque, so `'*'` is the only target origin that reaches it; the payload
 /// is only the block's own code. Replaceable so tests can record what is
 /// sent (a sandboxed frame cannot be listened on from outside).
+@visibleForTesting
 void Function(web.Window target, JSAny? message) previewPostMessage =
     (target, message) => target.postMessage(message, '*'.toJS);
 
-/// The static view's document. An svg is wrapped in a bare page.
-String previewStaticDocument(PreviewKind kind, String code) =>
-    kind == PreviewKind.svg
-        ? '<!doctype html><html><head><meta charset="utf-8">'
-            '<style>html,body{margin:0}</style></head><body>$code</body></html>'
-        : code;
+/// Elements that can start a request or navigation with no script and no
+/// click, or run script: dropped wherever they are (SVG, foreignObject and
+/// template contents included). `link` is the important one: prerender,
+/// dns-prefetch and preconnect hints reach the network even under the app's
+/// CSP.
+const _removedElements = <String>{
+  'link',
+  'meta',
+  'base',
+  'iframe',
+  'frame',
+  'frameset',
+  'object',
+  'embed',
+  'portal',
+  'script',
+  'noscript',
+};
+
+/// Attributes that name a resource. Dropped unless the value is a `data:`
+/// URI (or, for `href`/`xlink:href`, a same-document `#fragment`, which
+/// loads nothing). `srcset` is always dropped: one `data:` candidate can be
+/// followed by network ones. `href` on an `a` is kept: it needs a click.
+const _urlAttributes = <String>{
+  'src',
+  'srcset',
+  'poster',
+  'data',
+  'ping',
+  'background',
+  'action',
+  'formaction',
+  'href',
+  'xlink:href',
+};
+
+/// Anything with `querySelectorAll`: a document or a fragment.
+extension type _Queryable(JSObject _) implements JSObject {
+  external web.NodeList querySelectorAll(String selectors);
+}
+
+void _cleanTree(_Queryable root) {
+  final all = root.querySelectorAll('*');
+  final elements = <web.Element>[
+    for (var i = 0; i < all.length; i++)
+      if (all.item(i) != null) all.item(i) as web.Element
+  ];
+  for (final element in elements) {
+    final name = element.localName.toLowerCase();
+    if (_removedElements.contains(name)) {
+      element.remove();
+      continue;
+    }
+    if (name == 'template') {
+      _cleanTree(_Queryable((element as web.HTMLTemplateElement).content));
+    }
+    final isLink = name == 'a';
+    for (final attribute in element.getAttributeNames().toDart) {
+      final key = attribute.toDart.toLowerCase();
+      if (!_urlAttributes.contains(key)) continue;
+      if (isLink && (key == 'href' || key == 'xlink:href')) continue;
+      final value =
+          (element.getAttribute(attribute.toDart) ?? '').trim().toLowerCase();
+      final fragmentOnly =
+          (key == 'href' || key == 'xlink:href') && value.startsWith('#');
+      if (key != 'srcset' && (value.startsWith('data:') || fragmentOnly)) {
+        continue;
+      }
+      element.removeAttribute(attribute.toDart);
+    }
+  }
+}
+
+/// The static view's document: [code] parsed by the browser's inert HTML
+/// parser (no script runs, nothing loads), cleaned of everything that could
+/// make a request on its own (see [_removedElements] and [_urlAttributes]),
+/// and serialised again. An svg is wrapped in a bare page first. No regex
+/// involved: the parser decides what is an element.
+String sanitizePreviewDocument(PreviewKind kind, String code) {
+  final wrapped = kind == PreviewKind.svg
+      ? '<!doctype html><html><head><style>html,body{margin:0}</style></head>'
+          '<body>$code</body></html>'
+      : code;
+  final doc = web.DOMParser().parseFromString(wrapped.toJS, 'text/html');
+  _cleanTree(_Queryable(doc));
+  final root = doc.documentElement;
+  if (root == null) return '<!doctype html>';
+  return '<!doctype html>${(root.outerHTML as JSString).toDart}';
+}
 
 /// Sets up [frame] for [code].
 ///
@@ -75,7 +159,7 @@ void configurePreviewFrame(web.HTMLIFrameElement frame,
       ..setAttribute('referrerpolicy', 'no-referrer')
       ..setAttribute('title', 'Code preview')
       ..allow = ''
-      ..setAttribute('srcdoc', previewStaticDocument(kind, code));
+      ..setAttribute('srcdoc', sanitizePreviewDocument(kind, code));
   }
   frame.style
     ..border = 'none'

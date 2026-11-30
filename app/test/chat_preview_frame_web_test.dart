@@ -92,7 +92,8 @@ void main() {
       expect(element.hasAttribute('sandbox'), isTrue);
       expect(element.getAttribute('sandbox'), '');
       expect(element.hasAttribute('src'), isFalse);
-      expect(element.getAttribute('srcdoc'), '<p>static</p>');
+      expect(element.getAttribute('srcdoc'), contains('<p>static</p>'));
+      expect(element.getAttribute('srcdoc'), startsWith('<!doctype html>'));
     });
 
     test('static svg is wrapped in a bare page', () {
@@ -101,9 +102,129 @@ void main() {
       final doc = element.getAttribute('srcdoc')!;
       expect(doc, startsWith('<!doctype html>'));
       expect(doc, contains('margin:0'));
-      expect(doc, contains('<svg id="s"/>'));
+      expect(doc, contains('<svg id="s"></svg>'));
       expect(element.getAttribute('sandbox'), '');
       expect(element.hasAttribute('src'), isFalse);
+    });
+  });
+
+  group('static sanitizer', () {
+    web.Document parse(String html) =>
+        web.DOMParser().parseFromString(html.toJS, 'text/html');
+
+    /// The sanitized static document for [code], parsed again to inspect.
+    web.Document clean(String code, {PreviewKind kind = PreviewKind.html}) =>
+        parse(sanitizePreviewDocument(kind, code));
+
+    test('drops prerender, dns-prefetch and preconnect links everywhere', () {
+      const links = '<link rel=prerender href="http://other.example/p">'
+          '<link rel=dns-prefetch href="//x.example">'
+          '<link rel=preconnect href="http://y.example">'
+          '<link rel=stylesheet href="http://z.example/a.css">';
+      for (final code in [
+        '<!doctype html><html><head>$links</head><body>hi</body></html>',
+        '<body>hi$links</body>',
+        '<svg xmlns="http://www.w3.org/2000/svg"><g>$links</g></svg>',
+        '<p>hi</p>$links',
+        '<template>$links</template>',
+        '<svg><foreignObject><div>$links</div></foreignObject></svg>',
+      ]) {
+        final out = sanitizePreviewDocument(PreviewKind.html, code);
+        expect(out, isNot(contains('<link')), reason: code);
+        expect(out, isNot(contains('example')), reason: code);
+        expect(clean(code).querySelectorAll('link').length, 0, reason: code);
+      }
+      for (final svg in [
+        '<svg xmlns="http://www.w3.org/2000/svg"><link rel="prerender" href="http://o.example/"/><rect/></svg>',
+        '<svg><g><link rel="dns-prefetch" href="//x.example"/></g></svg>',
+      ]) {
+        final out = sanitizePreviewDocument(PreviewKind.svg, svg);
+        expect(out, isNot(contains('example')), reason: svg);
+        expect(out, contains('margin:0'));
+      }
+    });
+
+    test('drops meta, base, frames, objects, embeds and scripts', () {
+      const code =
+          '<head><meta http-equiv=refresh content="0;url=http://e.example">'
+          '<base href="http://b.example/"></head><body>'
+          '<iframe src="http://f.example"></iframe>'
+          '<iframe srcdoc="<p>x</p>"></iframe>'
+          '<object data="http://o.example"></object>'
+          '<embed src="http://e2.example">'
+          '<portal src="http://p.example"></portal>'
+          '<script>alert(1)</script>'
+          '<noscript><img src="http://n.example/x"></noscript>'
+          '<template><iframe src="http://t.example"></iframe></template>'
+          '<p>kept</p></body>';
+      final out = sanitizePreviewDocument(PreviewKind.html, code);
+      for (final bad in [
+        'meta',
+        'base',
+        'iframe',
+        'object',
+        'embed',
+        'portal',
+        'script',
+        'noscript',
+        'example',
+        'alert'
+      ]) {
+        expect(out, isNot(contains(bad)), reason: bad);
+      }
+      expect(out, contains('<p>kept</p>'));
+    });
+
+    test('drops non-data resource attributes, keeps data: ones and links', () {
+      final doc = clean('<img id=a src="http://i.example/x.png">'
+          '<img id=b src="data:image/png;base64,AAAA">'
+          '<img id=c srcset="data:image/png;base64,AAAA 1x, http://i.example/2x 2x">'
+          '<video id=d poster="http://v.example/p.png"></video>'
+          '<form id=e action="http://f.example"><button id=f formaction="http://f2.example"></button></form>'
+          '<table background="http://t.example/b.png" id=g></table>'
+          '<a id=h href="http://link.example/" ping="http://ping.example/">x</a>'
+          '<svg><image id=i href="http://s.example/i.png"/>'
+          '<image id=j xlink:href="http://s.example/j.png"/>'
+          '<image id=k href="data:image/svg+xml;base64,AAAA"/>'
+          '<use id=l href="#shape"/><a id=m xlink:href="http://s.example/a"><text>t</text></a></svg>');
+      web.Element el(String id) => doc.getElementById(id)!;
+      expect(el('a').hasAttribute('src'), isFalse);
+      expect(el('b').getAttribute('src'), startsWith('data:image/png'));
+      expect(el('c').hasAttribute('srcset'), isFalse);
+      expect(el('d').hasAttribute('poster'), isFalse);
+      expect(el('e').hasAttribute('action'), isFalse);
+      expect(el('f').hasAttribute('formaction'), isFalse);
+      expect(el('g').hasAttribute('background'), isFalse);
+      expect(el('h').getAttribute('href'), 'http://link.example/');
+      expect(el('h').hasAttribute('ping'), isFalse);
+      expect(el('i').hasAttribute('href'), isFalse);
+      expect(el('j').getAttributeNames().toDart.map((n) => n.toDart),
+          isNot(contains('xlink:href')));
+      expect(el('k').getAttribute('href'), startsWith('data:image/svg'));
+      expect(el('l').getAttribute('href'), '#shape');
+      expect(el('m').getAttribute('xlink:href'), 'http://s.example/a');
+    });
+
+    test('keeps inline styles, svg shapes and text', () {
+      final doc = clean('<style>p{color:red}</style>'
+          '<p id=p style="background:#eee;color:blue">hello <b>world</b></p>'
+          '<svg width="40" height="40"><circle id=c cx="20" cy="20" r="10" fill="teal"/>'
+          '<text id=t x="1" y="2">label</text></svg>');
+      expect(doc.getElementById('p')!.getAttribute('style'),
+          'background:#eee;color:blue');
+      expect(doc.getElementById('p')!.textContent, 'hello world');
+      expect(doc.querySelectorAll('style').length, 1);
+      expect(doc.getElementById('c')!.getAttribute('r'), '10');
+      expect(doc.getElementById('t')!.textContent, 'label');
+    });
+
+    test('an svg block keeps its shapes inside the bare page', () {
+      final out = sanitizePreviewDocument(PreviewKind.svg,
+          '<svg viewBox="0 0 10 10"><rect id="r" width="5" height="5" fill="red"/></svg>');
+      expect(out, startsWith('<!doctype html>'));
+      expect(out, contains('margin:0'));
+      expect(out, contains('<rect'));
+      expect(out, contains('fill="red"'));
     });
   });
 

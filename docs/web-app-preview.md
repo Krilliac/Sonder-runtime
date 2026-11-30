@@ -5,8 +5,13 @@ Python) two ways. The code is written by a model, so it never runs without a
 click.
 
 - **Zero-click static render.** HTML and SVG blocks auto-show as a static,
-  script-free `sandbox=""` srcdoc frame (client side). No scripts, no requests
-  beyond the app's own CSP.
+  script-free `sandbox=""` srcdoc frame (client side). The frame inherits the
+  app's CSP, which blocks external images, styles, fonts and frames, but not
+  browser link hints: `<link rel=prerender|dns-prefetch|preconnect>` still
+  cause cross-origin requests and DNS lookups from a `sandbox=""` frame
+  (verified in Edge and Chrome 158). So the client first parses the code
+  with an inert `DOMParser` and removes `link`, `meta`, `base`, frame, object
+  and script elements and every non-`data:` resource URL, then sets `srcdoc`.
 - **Run.** Only after the user presses Run does the client load
   `preview/sandbox.html` and post the code to it. Run is the user's consent to
   run the model's code. SVG `<script>` elements run under Run too: SVG is not

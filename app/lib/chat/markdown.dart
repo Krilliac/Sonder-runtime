@@ -234,8 +234,17 @@ class _CodeBlockViewState extends State<CodeBlockView> {
     setState(() {
       _edited = saved;
       _tokens = tokenizeCode(saved, widget.language);
-      _run++;
+      _resetPreview();
     });
+  }
+
+  /// New code, new preview: back to the static view (or nothing, for js and
+  /// python). Scripts never carry over to different code; the person presses
+  /// Run again.
+  void _resetPreview() {
+    _run++;
+    _scripted = false;
+    _showPreview = _showPreview && (_kind?.hasStaticView ?? false);
   }
 
   @override
@@ -247,8 +256,7 @@ class _CodeBlockViewState extends State<CodeBlockView> {
       _tokens = tokenizeCode(_code, widget.language);
       // A different block: the old run must not outlive its code, and
       // scripts start off again.
-      _run++;
-      _scripted = false;
+      _resetPreview();
       _showPreview = _kind?.hasStaticView ?? false;
       unawaited(_loadEdit());
     }
@@ -313,7 +321,7 @@ class _CodeBlockViewState extends State<CodeBlockView> {
       if (text == _code) return;
       _edited = text == original ? null : text;
       _tokens = tokenizeCode(_code, language);
-      _run++;
+      _resetPreview();
     });
     if (text == original) {
       unawaited(widget.store.remove(language, original));
@@ -329,7 +337,7 @@ class _CodeBlockViewState extends State<CodeBlockView> {
       _closeEditor();
       _edited = null;
       _tokens = tokenizeCode(original, language);
-      _run++;
+      _resetPreview();
     });
     unawaited(widget.store.remove(language, original));
   }
@@ -552,7 +560,9 @@ class _CodeBlockViewState extends State<CodeBlockView> {
                     ),
                   ),
                 ),
-              if (kind != null && _showPreview)
+              if (kind != null &&
+                  _showPreview &&
+                  (_scripted || kind.hasStaticView))
                 Container(
                   decoration: BoxDecoration(
                       border: Border(top: BorderSide(color: tokens.hairline))),

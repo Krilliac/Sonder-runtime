@@ -1,7 +1,11 @@
+import 'dart:async';
+
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:shared_preferences/shared_preferences.dart';
+// ignore: depend_on_referenced_packages
+import 'package:shared_preferences_platform_interface/shared_preferences_platform_interface.dart';
 import 'package:sonder_runtime/chat/code_edit_store.dart';
 import 'package:sonder_runtime/chat/markdown.dart';
 import 'package:sonder_runtime/chat/preview/preview_frame.dart';
@@ -51,6 +55,35 @@ Future<void> _edit(WidgetTester tester, String text) async {
 Future<void> _save(WidgetTester tester) async {
   await tester.tap(find.byKey(const Key('code-block-save')));
   await tester.pumpAndSettle();
+}
+
+/// A store whose writes of values containing `FAIL` report failure (a full
+/// browser quota).
+class _QuotaStore extends InMemorySharedPreferencesStore {
+  _QuotaStore() : super.empty();
+
+  @override
+  Future<bool> setValue(String valueType, String key, Object value) async {
+    if (value is String && value.contains('FAIL')) return false;
+    return super.setValue(valueType, key, value);
+  }
+}
+
+/// A store whose load waits until [release] is called.
+class _SlowStore implements CodeEditStore {
+  final _gate = Completer<String?>();
+  void release(String? value) => _gate.complete(value);
+
+  @override
+  Future<String?> load(String language, String originalCode) => _gate.future;
+
+  @override
+  Future<bool> save(
+          String language, String originalCode, String edited) async =>
+      true;
+
+  @override
+  Future<void> remove(String language, String originalCode) async {}
 }
 
 void main() {
@@ -152,6 +185,21 @@ void main() {
       expect(await store.load('py', 'big0'), isNull);
       expect(await store.load('py', 'big5'), '5' * 200000);
     });
+  });
+
+  test('a failed write keeps the edit saved before it', () async {
+    SharedPreferencesStorePlatform.instance = _QuotaStore();
+    SharedPreferences.resetStatic();
+    addTearDown(() {
+      SharedPreferences.setMockInitialValues({});
+    });
+    const store = CodeEditStore();
+    expect(await store.save('py', 'a', 'one'), isTrue);
+    expect(await store.save('py', 'a', 'FAIL two'), isFalse);
+    expect(await store.load('py', 'a'), 'one');
+    // And with nothing saved before, a failure leaves nothing.
+    expect(await store.save('py', 'b', 'FAIL'), isFalse);
+    expect(await store.load('py', 'b'), isNull);
   });
 
   group('CodeBlockView editing', () {
@@ -400,6 +448,52 @@ void main() {
       expect(frame(tester).code, '<p>b</p>');
       // A new frame element (a new iframe on web), not the old one updated.
       expect(tester.element(find.byType(PreviewFrame)), isNot(same(before)));
+    });
+
+    testWidgets('a saved edit drops a scripted run back to the static view',
+        (tester) async {
+      await tester.pumpWidget(_app(const CodeBlockView(
+          code: '<p>a</p>', language: 'html', livePreview: true)));
+      await tester.pumpAndSettle();
+      await tester.tap(find.byKey(const Key('code-block-run')));
+      await tester.pumpAndSettle();
+      expect(frame(tester).scripted, isTrue);
+      await _edit(tester, '<p>b</p>');
+      await _save(tester);
+      expect(frame(tester).code, '<p>b</p>');
+      expect(frame(tester).scripted, isFalse);
+    });
+
+    testWidgets('a saved js edit does not run by itself', (tester) async {
+      await tester.pumpWidget(_app(
+          const CodeBlockView(code: 'a()', language: 'js', livePreview: true)));
+      await tester.pumpAndSettle();
+      await tester.tap(find.byKey(const Key('code-block-run')));
+      await tester.pumpAndSettle();
+      expect(frame(tester).scripted, isTrue);
+      await _edit(tester, 'b()');
+      await _save(tester);
+      expect(find.byType(PreviewFrame), findsNothing);
+      expect(find.byKey(const Key('code-block-run')), findsOneWidget);
+    });
+
+    testWidgets('an edit that loads after Run does not run scripted',
+        (tester) async {
+      final store = _SlowStore();
+      await tester.pumpWidget(_app(CodeBlockView(
+          code: '<p>a</p>',
+          language: 'html',
+          livePreview: true,
+          editable: true,
+          store: store)));
+      await tester.pumpAndSettle();
+      await tester.tap(find.byKey(const Key('code-block-run')));
+      await tester.pumpAndSettle();
+      expect(frame(tester).scripted, isTrue);
+      store.release('<p>saved</p>');
+      await tester.pumpAndSettle();
+      expect(frame(tester).code, '<p>saved</p>');
+      expect(frame(tester).scripted, isFalse);
     });
 
     testWidgets('a changed block code replaces the preview and drops scripts',
