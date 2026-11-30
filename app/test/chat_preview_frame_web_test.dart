@@ -243,7 +243,7 @@ void main() {
     test('svg animation elements are removed', () {
       final doc = clean('<svg><a><set attributeName=href to="https://e.example/"/>'
           '<animate attributeName="xlink:href" values="https://e.example/"/>'
-          '<animateMotion path="M0 0"/><animateTransform attributeName=transform/>'
+          '<animateMotion path="M0 0"/><animateTransform attributeName="transform"/>'
           '<discard/><mpath href="#p"/><text y=20>t</text></a></svg>');
       for (final tag in [
         'set',
