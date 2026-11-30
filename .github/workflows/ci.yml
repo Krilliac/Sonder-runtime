@@ -8,7 +8,10 @@ on:
   workflow_call:
 
 concurrency:
-  group: ci-${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
+  # Non-PR runs get a unique group (run_id): GitHub cancels a *pending* run in
+  # the same group when a newer one queues, even with cancel-in-progress false,
+  # which would silently drop CI for intermediate main merges.
+  group: ci-${{ github.workflow }}-${{ github.event_name == 'pull_request' && github.event.pull_request.number || github.run_id }}
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 permissions:
@@ -295,13 +298,15 @@ jobs:
           python -m pip install uv==0.12.19
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           uv pip install -r requirements-dev.txt --python "$env:RUNNER_TEMP\sonder-ci-venv\Scripts\python.exe"
+      # This step stays serial: under -n auto --dist loadfile it hit a 300 s
+      # faulthandler timeout in test_app_recovery_http.py and a worker access
+      # violation. The devtools step below is verified under xdist.
       - name: Exercise managed owner, artifact verifier, and lifecycle regressions
         id: windows-lifecycle-regressions
         env:
           PYTEST_MANAGED_OWNER_DIAGNOSTIC_DIR: ${{ runner.temp }}/sonder-owner-diagnostics
         run: >-
           & "$env:RUNNER_TEMP\sonder-ci-venv\Scripts\python.exe" -m pytest -q
-          -n auto --dist loadfile
           -p tests.fleet_stall_diagnostics
           --fleet-stall-evidence-dir "$env:RUNNER_TEMP/sonder-fleet-diagnostics"
           tests/test_managed_runtime_payload.py

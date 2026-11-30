@@ -387,6 +387,20 @@ def test_consume_settled_receipt_rejects_durable_receipt_mismatch(case):
         consume_settled_receipt(binding, replay, request, _StubAudit(entry))
 
 
+_RECEIPT_MISMATCH = "settled tool output does not match its durable receipt"
+_REFUSAL_REASONS = {
+    "binding_run_id": "does not belong to the bound journal run",
+    "binding_worker_id": "does not belong to the bound journal run",
+    "binding_scope": "no matching journal proof",
+    "request_arguments": "a different request was already admitted",
+    "principal_id": _RECEIPT_MISMATCH,
+    "workspace_roots": _RECEIPT_MISMATCH,
+    "tampered_output": _RECEIPT_MISMATCH,
+    "tampered_terminal": _RECEIPT_MISMATCH,
+    "schema_selection": _RECEIPT_MISMATCH,
+}
+
+
 @pytest.mark.parametrize(
     "mutation",
     [
@@ -474,7 +488,7 @@ def test_gateway_refuses_mismatched_settled_replay_without_invoking_tool(tmp_pat
         )
 
     with bound(resumed_binding), settled_receipts(receipts), gateway_calls.bound(_sequence()):
-        with pytest.raises(EffectJournalError):
+        with pytest.raises(EffectJournalError, match=_REFUSAL_REASONS[mutation]):
             _gateway(ports, audit).execute(resumed_request)
 
     # The invoker must never be called when settled receipt verification rejects.
