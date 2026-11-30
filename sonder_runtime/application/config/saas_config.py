@@ -18,11 +18,6 @@ from types import MappingProxyType
 
 FEATURES: tuple[str, ...] = (
     "usage_metering_enabled",
-    "enterprise_tier_enabled",
-    "cloud_inference_enabled",
-    "advanced_agents_enabled",
-    "admin_ui_enabled",
-    "observability_enabled",
 )
 
 # Monthly token allowance per account tier, used only while metering is on.

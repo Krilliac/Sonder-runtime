@@ -302,8 +302,17 @@ probe_timeout_ms = 2000
 [features]
 cloud = false                       # hosted-model consent gate
 web = false                         # web tools consent gate
-training = false
-npu = false
+training = true                     # false refuses starting a training run (not dry runs)
+npu = true                          # false forces NPU accelerator mode off and refuses enabling it
+source_modification = true          # false refuses self-mod plan, candidate edit and deploy
+# training, npu and source_modification default to true (today's behaviour).
+# These three switches are enforced at the point of action. SONDER_TRAINING, SONDER_NPU and
+# SONDER_SOURCE_MODIFICATION are overwritten from this table at startup; when they are unset (for example
+# selfmod_forever.py, nightly_*.py or adaptive_training.py run directly) the same sonder.toml is read.
+# They are checked at the point of action and refused with a `feature_disabled`
+# error naming the key; rollback, restore, cancel, training deploy/rollback and
+# status stay available. Changing them needs a restart of the server; standalone
+# lanes (selfmod_forever, nightly_*, adaptive_training) re-read the file on every check.
 
 [capacity]
 http_requests = 4

@@ -439,6 +439,30 @@ def _configure_http_legacy_boundary(monkeypatch):
     yield
 
 
+@pytest.fixture
+def no_real_process_signals(monkeypatch):
+    """Opt-in guard: a test using fake pids must never send a real signal (os.kill / os.killpg only; taskkill, /proc and OpenProcess need per-test fakes).
+
+    ``os.kill`` and ``os.killpg`` are replaced for the duration of the test
+    only. Every call is recorded and answered with ``ProcessLookupError`` so
+    the outcome cannot depend on which pids exist on the host; teardown then
+    fails the test if anything tried to signal. ``raising=False`` covers
+    Windows, where ``os.killpg`` does not exist (monkeypatch removes it again).
+    """
+    calls: list[tuple[str, int, int]] = []
+
+    def _recorder(name):
+        def _fake(pid, sig):
+            calls.append((name, pid, sig))
+            raise ProcessLookupError(pid)
+        return _fake
+
+    monkeypatch.setattr(os, "kill", _recorder("kill"), raising=False)
+    monkeypatch.setattr(os, "killpg", _recorder("killpg"), raising=False)
+    yield calls
+    assert not calls, f"fake-pid test reached the real OS signal API: {calls}"
+
+
 def _legacy_model_target(server, tier, strict):
     from sonder_runtime.application.ports.model_target import ModelTarget
 

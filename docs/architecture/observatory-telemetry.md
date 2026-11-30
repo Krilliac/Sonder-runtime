@@ -240,9 +240,9 @@ is replaced with `[unsafe-label]`.
 | Event | Attributes | When |
 |---|---|---|
 | `session.started` | `role: "runtime"`, `version`, `text_capture: "none"`, `provider_bindings {default_generation_provider, tier_providers, embedding_provider, fallbacks}` | graph composition |
-| `session.ended` | `emitted_events`, `dropped_events` | best effort when the graph closes |
+| `session.ended` | `emitted_events`, `dropped_events`, `emit_failures` | best effort when the graph closes |
 | `request.started` | `surface: "http.chat_completions" \| "a2a"`, `kind: "chat"`, `stream`, `requested_model`, `workload` | turn start, after request validation |
-| `route.selected` | `provider: "ollama" \| "openai_compatible" \| "sonder_inference"`, `operation: "chat" \| "generate"`, `model` (the provider-reported model when the reply names one), `attempt` (1-based in the turn), `status: "ok" \| "error"`, `error_code?` | once per provider send inside a turn, from the `dispatch_provider` observer, when the send completes (it carries the reply's model and usage, so a hung send shows no route until it ends) |
+| `route.selected` | `provider: "ollama" \| "openai_compatible" \| "sonder_inference"`, `operation: "chat" \| "generate"`, `model` (the provider-reported model when the reply names one), `attempt` (1-based in the turn), `status: "ok" \| "error"`, `error_code?`, `upstream_request_id?` (Sonder-Inference's own `sonder.request_id`, kept only when it matches the correlation-id grammar `[A-Za-z0-9._:-]{1,128}`; joins this attempt to SI's logs) | once per provider send inside a turn, from the `dispatch_provider` observer, when the send completes (it carries the reply's model and usage, so a hung send shows no route until it ends) |
 | `route.changed` | `from_provider`, `to_provider`, `reason_code`, `attempt`; for a long-context overflow also `from_model`, `to_model`, `estimated_tokens`, `threshold` and `to_worker_id?` (the pool's opaque worker id; the receipt notice names the worker by `host:port`) | attempt k's provider differs from attempt k-1's, a fallback wrapper reports a pre-send fallback, or the long-context overflow moves the first attempt to its model (`reason_code: "context_over_threshold"`) |
 | `request.completed` \| `request.failed` \| `request.cancelled` | `outcome`, `total_ms`, `http_status`, `provider`, `model`, `attempts`, `prompt_tokens?`, `completion_tokens?`, `error_code?` | exactly once per started turn |
 | `request.failed` (`rejected: true`) | `outcome: "failed"`, `rejected: true`, `surface`, `kind: "chat"`, `http_status`, `error_code` (the HTTP metric label, e.g. `invalid_model`), `requested_model?`, `attempts: 0`, `total_ms` | a chat request from an authenticated caller refused before `request.started` (unknown model, invalid body, multimodal content, forbidden command, rate limit, drain); no `request.started` precedes it, so it never opens a request span |
@@ -331,14 +331,34 @@ for the request carry `run_id = R` and `attributes.parent_request_id = R`.
  "providers": {"default_generation_provider", "tier_providers": {"fast", "general", "code", "reasoning", "vision"},
                "embedding_provider", "fallbacks": {}, "status": {"<provider>": {...}}},
  "observatory": {"export_enabled", "runtime_stream": {"discovery_url", "sse_url", "ndjson_url"} | null,
-                 "stats": {"subscribers", "emitted_events", "dropped_events", "retained_events", "buffer_capacity"},
+                 "stats": {"subscribers", "emitted_events", "dropped_events", "retained_events", "buffer_capacity", "emit_failures"},
                  "cors_origins": [], "connect_urls": [], "warnings": []}}
 ```
 
 - `providers.status` comes from the model gateway's `provider_status()`; a
   gateway or provider without it reports `{"provider": id, "state": "unknown"}`.
   Sonder Inference's entry includes `tier_models` (`{tier: model}`), the
-  model each tier bound to it is served with (additive).
+  model each tier bound to it is served with (additive). It also carries
+  `node_health` (per-endpoint health-gate verdicts) and `prefix_locality`
+  (cache-locality summary and last routing decision), both content-free;
+  `node_health` keys, each verdict's `endpoint`, and
+  `prefix_locality.last_decision.selected_endpoint` / `degraded_skipped` are
+  display URLs (loopback URL, or scheme and host only for a remote endpoint);
+  raw remote paths never appear. Both fields are `null` when the provider's
+  settings or health read fails (the entry then carries only `detail`).
+- A metered OpenAI-compatible provider (remote endpoint with a spend ledger)
+  reports `daily_cap_usd`, `spent_today_usd`, `day_utc`, `calls_today`,
+  `key_slot_calls_today` and `cap_reached`, the same keys as the Anthropic
+  provider. Loopback or unmetered gateways omit them; a ledger fault leaves
+  them out and never fails the status. Reading the ledger takes a
+  cross-process file lock (5 s timeout), so a contended lock can delay the
+  status response by up to about 5-10 s in the worst case.
+- `observatory.stats.emit_failures` counts telemetry-sink exceptions that
+  `RuntimeTelemetry` swallowed. It is not `dropped_events` (producer buffer
+  overflow); the two are separate and must not be summed.
+- `doctor --json` adds an `inference_node` payload (the structured
+  `/v1/sonder/node` GPU pool report plus verdict) when a tier is bound to
+  Sonder Inference and the inference probes are not skipped.
 - URLs use the loopback listener address (`127.0.0.1` for a `0.0.0.0` bind).
 - `connect_urls` lists the Runtime base URL (when export is on) and the base
   URL of every provider whose status names telemetry URLs.

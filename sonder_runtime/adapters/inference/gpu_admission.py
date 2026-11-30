@@ -347,18 +347,6 @@ class GpuAdmission:
         self._shape_cache: dict[tuple[str, str, str], policy.ExpertModelShape] = {}
         self._shape_failed: dict[tuple[str, str, str], float] = {}
 
-    def declare_streamed(self, model: str, placement: StreamedPlacement | None) -> None:
-        """Declare (or with None, withdraw) that ``model`` streams its experts.
-
-        Cold loads of a declared model are sized by
-        ``policy.estimate_streamed_footprint`` from ``/api/show`` metadata and
-        this placement instead of ``file_size * factor``."""
-        with self._lock:
-            if placement is None:
-                self._streamed.pop(model_key(model), None)
-            else:
-                self._streamed[model_key(model)] = placement
-
     def declared_backend_footprint(self, model: str, num_ctx: int = 0) -> Footprint | None:
         """The STREAMED footprint a binding declared for ``model``, else None.
 
@@ -1301,11 +1289,6 @@ def reset_typed_gpu_admission() -> None:
         _process_service = None
 
 
-def typed_config() -> GpuAdmissionConfig | None:
-    with _configuration_lock:
-        return _typed_config
-
-
 def process_service() -> GpuAdmission:
     """The one service this process shares (embeddings, vision, the pool)."""
     global _process_service
@@ -1359,5 +1342,5 @@ __all__ = [
     "configure_typed_gpu_admission", "default_store_path", "is_gated_backend_origin",
     "model_key", "passthrough_ticket", "policy_from_config", "process_service",
     "reset_typed_gpu_admission", "service_for_environment", "set_process_service",
-    "streamed_placements_from_environment", "typed_config",
+    "streamed_placements_from_environment",
 ]
