@@ -497,6 +497,18 @@ def run_code_gate(
     )
     if web_verified is False:
         return web_reply, False, repaired or web_repaired
+    if web_repaired and web_reply != gated:
+        # The web repair regenerated the whole answer: its Python block was
+        # never gated.  Re-gate it (no repair) before anything is called verified.
+        py_reply, verified, _ = _run_python_code_gate(
+            web_reply, **{**python_gate, "regenerate": None, "interaction_id": None},
+        )
+        if verified is False:
+            return py_reply, False, False
+        had_python = (
+            python_gate["code_gate_target"](web_reply) is not None
+            or python_gate["code_gate_compile_only_target"](web_reply) is not None
+        )
     combined = (verified is True and web_verified is True) if had_python else web_verified
     return web_reply, (True if combined is True else None), repaired or web_repaired
 

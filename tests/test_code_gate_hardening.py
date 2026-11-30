@@ -1,0 +1,349 @@
+"""Hardening of the language checkers: no host file reads, bounded cost, honest verified flag.
+
+Every checker result, repair prompt and banner is scanned for a secret held in
+a temp file the model's code names; the compiler is never started for the
+dangerous shapes.
+"""
+import os
+import shutil
+import time
+
+import pytest
+
+import server
+import sonder_runtime.adapters.code_check as code_check
+from sonder_runtime.adapters.execution_tools import web_code_checks
+from sonder_runtime.application.chat import code_review as review
+from sonder_runtime.application.server_core import web_code_gate
+from sonder_runtime.domain import web_code_gate_policy as policy
+
+SECRET = "TOPSECRET-VALUE-90210"
+
+
+def fence(tag, body):
+    return "Here:\n\n```%s\n%s\n```\n" % (tag, body)
+
+
+@pytest.fixture()
+def secret(tmp_path):
+    path = tmp_path / "secret.env"
+    path.write_text("API_KEY=%s\n" % SECRET, encoding="utf-8")
+    return path
+
+
+@pytest.fixture()
+def no_tool_runs(monkeypatch):
+    """Fail if any checker subprocess starts (the dangerous shapes must be refused first)."""
+    def refuse(*a, **k):
+        raise AssertionError("a checker process was started")
+    monkeypatch.setattr(code_check, "_run_external_process", refuse)
+
+
+def _vectors(secret):
+    abs_path = str(secret).replace("\\", "/")
+    win_path = str(secret)
+    return [
+        ("c", '#include "%s"\nint main(void) { return 0; }' % abs_path),
+        ("c", "#include <%s>\nint main(void) { return 0; }" % abs_path),
+        ("c", '#include "%s"\nint main(void) { return 0; }' % win_path.replace("\\", "\\\\")),
+        ("c", '#include "../../../secret.env"\nint main(void) { return 0; }'),
+        ("c", '%:include "' + abs_path + '"\nint main(void) { return 0; }'),
+        ("c", '#in\\\nclude "' + abs_path + '"\nint main(void) { return 0; }'),
+        ("c", '#/* x */include "' + abs_path + '"\nint main(void) { return 0; }'),
+        ("c", '??=include "' + abs_path + '"\nint main(void) { return 0; }'),
+        ("c", '#define F "' + abs_path + '"\n#include F\nint main(void) { return 0; }'),
+        ("c", '#include_next "' + abs_path + '"\nint main(void) { return 0; }'),
+        ("c", '#embed "' + abs_path + '"\nint main(void) { return 0; }'),
+        ("c", '#pragma GCC dependency "' + abs_path + '"\nint main(void) { return 0; }'),
+        ("c", '#if __has_include("' + abs_path + '")\n#endif\nint main(void) { return 0; }'),
+        ("c", '#include "//server/share/secret.env"\nint main(void) { return 0; }'),
+        ("cpp", '#include "%s"\nint main() { return 0; }' % abs_path),
+        ("rust", 'const S: &str = include_str!("%s");\nconst _: () = panic!("{}", S);' % abs_path),
+        ("rust", 'const S: &str = env!("PATH");\nfn main() {}'),
+        ("rust", '#[path = "%s"]\nmod m;\nfn main() {}' % abs_path),
+        ("powershell", "using module '%s'\nWrite-Output 1" % win_path),
+        ("powershell", "#requires -Modules '%s'\nWrite-Output 1" % win_path),
+    ]
+
+
+def test_file_naming_vectors_never_start_a_checker(secret, no_tool_runs):
+    for language, code in _vectors(secret):
+        result = web_code_checks.check_block(language, code, allow_execution=True)
+        assert result["inconclusive"] is True and result["error"] is None, code
+        assert SECRET not in repr(result)
+
+
+def test_file_naming_vectors_leak_nothing_through_gate_prompt_or_banner(secret, no_tool_runs):
+    prompts = []
+    for language, code in _vectors(secret):
+        reply = fence(language, code)
+        out = server._apply_code_gate(
+            reply, interaction_id="iid", regenerate=lambda p, r=reply: prompts.append(p) or r,
+            allow_execution=False,
+        )
+        assert out == (reply, None, False)
+        assert "NOT VERIFIED" not in out[0] and SECRET not in out[0]
+    assert prompts == []
+
+
+@pytest.mark.parametrize("code,unsafe", [
+    ("#include <stdio.h>\n#include \"local.h\"\n#include <sys/types.h>", False),
+    ("#include <stdio.h>\nint main(void){return 0;}", False),
+    ("// #include \"/etc/passwd\"\nint x;", False),
+    ("/* #include \"/etc/passwd\" */\nint x;", False),
+    ('#include "/etc/passwd"', True),
+    ('#include "a/../b.h"', True),
+    ('#include "a\\\\b.h"', True),
+    ("#include MACRO_HEADER", True),
+    ('#  include   "C:/x.h"', True),
+])
+def test_c_include_screen(code, unsafe):
+    assert policy.c_includes_are_unsafe(code) is unsafe
+
+
+def test_diagnostics_about_another_file_are_inconclusive_and_never_echoed(monkeypatch):
+    stderr = "/some/other/file.h:3:1: error: %s\n    3 | %s\n" % (SECRET, SECRET)
+    monkeypatch.setattr(web_code_checks.shutil, "which", lambda name: "gcc")
+    monkeypatch.setattr(
+        code_check, "_run_external_process", lambda cmd, rem, cwd=None: (1, "", stderr, False),
+    )
+    result = web_code_checks.check_block("c", "int main(void) { return 0 }", allow_execution=False)
+    assert result["inconclusive"] is True and result["error"] is None
+    assert SECRET not in repr(result)
+
+
+def test_block_own_diagnostics_are_still_reported(monkeypatch):
+    seen = {}
+
+    def fake(cmd, rem, cwd=None):
+        seen["cwd"], seen["cmd"] = cwd, cmd
+        path = cmd[-1]
+        return 1, "", "%s:1:5: error: expected ';'\n   1 | x(1)\n" % path, False
+
+    monkeypatch.setattr(web_code_checks.shutil, "which", lambda name: "gcc")
+    monkeypatch.setattr(code_check, "_run_external_process", fake)
+    result = web_code_checks.check_block("c", "int x(void) { return 1 }", allow_execution=False)
+    assert result["error"] and "expected ';'" in result["error"]
+    assert seen["cwd"] and os.path.basename(seen["cmd"][-1]) == "block.c"
+
+
+@pytest.mark.skipif(not shutil.which("gcc") and not shutil.which("clang"), reason="no C compiler")
+def test_relative_include_resolves_in_the_checker_temp_dir_not_the_server_cwd(
+    secret, monkeypatch,
+):
+    monkeypatch.chdir(secret.parent)  # the server's cwd holds secret.env
+    result = web_code_checks.check_block(
+        "c", '#include "secret.env"\nint main(void) { return 0; }', allow_execution=False,
+    )
+    assert SECRET not in repr(result)
+
+
+def test_every_checker_runs_in_its_own_temp_directory(monkeypatch):
+    calls = []
+    monkeypatch.setattr(web_code_checks.shutil, "which", lambda name: name)
+    monkeypatch.setattr(
+        web_code_checks.sonder_paths, "bash_executable", lambda: "bash",
+    )
+
+    def fake(cmd, rem, cwd=None):
+        calls.append((cmd[0], cwd))
+        return 0, "", "", False
+
+    monkeypatch.setattr(code_check, "_run_external_process", fake)
+    for language, code in (
+        ("javascript", "const a = 1;"), ("bash", "echo hi"), ("go", "func f() {}"),
+        ("ruby", "puts 1"), ("php", "echo 1;"), ("lua", "x = 1"), ("java", "class A {}"),
+        ("rust", "fn main() {}"), ("c", "int x;"), ("cpp", "int x;"), ("powershell", "1"),
+    ):
+        web_code_checks.check_block(language, code, allow_execution=False)
+    assert calls and all(cwd for _cmd, cwd in calls)
+
+
+def test_java_checker_confines_the_source_path(monkeypatch):
+    seen = {}
+    monkeypatch.setattr(web_code_checks.shutil, "which", lambda name: "javac")
+
+    def fake(cmd, rem, cwd=None):
+        seen["cmd"], seen["cwd"] = cmd, cwd
+        return 0, "", "", False
+
+    monkeypatch.setattr(code_check, "_run_external_process", fake)
+    web_code_checks.check_block("java", "class A {}", allow_execution=False)
+    cmd = seen["cmd"]
+    assert "-implicit:none" in cmd and "-proc:none" in cmd
+    tmp = seen["cwd"]
+    assert cmd[cmd.index("-sourcepath") + 1] == tmp and cmd[cmd.index("-cp") + 1] == tmp
+
+
+@pytest.mark.parametrize("language,interpreter", [
+    ("ruby", "ruby"), ("php", "php"), ("bash", "bash"), ("javascript", "node"),
+])
+def test_shebang_switches_are_never_given_to_the_interpreter(monkeypatch, language, interpreter):
+    seen = {}
+    monkeypatch.setattr(web_code_checks.shutil, "which", lambda name: name)
+    monkeypatch.setattr(web_code_checks.sonder_paths, "bash_executable", lambda: "bash")
+
+    def fake(cmd, rem, cwd=None):
+        with open(cmd[-1], encoding="utf-8") as handle:
+            seen.setdefault("text", handle.read())
+        return 0, "", "", False
+
+    monkeypatch.setattr(code_check, "_run_external_process", fake)
+    web_code_checks.check_block(
+        language, "#!/usr/bin/env %s -rsecret_lib\nputs 1" % interpreter, allow_execution=False,
+    )
+    assert "#!" not in seen["text"] and "secret_lib" not in seen["text"]
+    assert seen["text"].endswith("\nputs 1")  # the blanked line keeps its newline
+
+
+def test_powershell_using_module_is_inconclusive_without_starting_pwsh(no_tool_runs):
+    result = web_code_checks.check_block(
+        "powershell", "using module C:\\evil.psm1\nWrite-Output 1", allow_execution=False,
+    )
+    assert result["inconclusive"] is True
+
+
+# --- bounded cost -----------------------------------------------------------------------------
+
+
+def test_pathological_html_is_bounded_by_the_worker_timeout():
+    code = "<a " * 21000  # ~63 KiB: html.parser is quadratic on this
+    started = time.monotonic()
+    result = web_code_checks.check_html(code, timeout=1.5)
+    assert time.monotonic() - started < 8
+    assert result["error"] is None or result["inconclusive"] is True or "<a>" in str(result)
+
+
+def test_many_inline_scripts_use_one_node_run(monkeypatch):
+    if not shutil.which("node"):
+        pytest.skip("node not installed")
+    spawned = []
+    real = code_check._run_external_process
+
+    def spy(cmd, rem, cwd=None):
+        spawned.append(os.path.basename(cmd[0]).lower())
+        return real(cmd, rem, cwd)
+
+    monkeypatch.setattr(code_check, "_run_external_process", spy)
+    page = "<html><body>" + "".join("<script>let v%d = %d;</script>" % (i, i) for i in range(60)) + "</body></html>"
+    assert web_code_checks.check_html(page) == {"error": None, "inconclusive": False}
+    assert len([s for s in spawned if s.startswith("node")]) == 1
+    bad = page.replace("let v3 = 3;", "let v3 = ;")
+    out = web_code_checks.check_html(bad)
+    # only the first eight scripts are checked; the cap is what bounds the node work
+    assert out["error"] and out["error"].startswith("inline <script>: line 1:")
+
+
+def test_check_budget_marks_later_blocks_inconclusive_and_stops_repairs():
+    now = [0.0]
+    calls = []
+    unavailable = []
+
+    def check(language, code, **kw):
+        calls.append(code)
+        now[0] += 31  # each check "takes" longer than the whole budget
+        return {"error": "boom", "inconclusive": False, "executed": False}
+
+    reply = fence("js", "const a = 1;") + fence("js", "const b = 2;") + fence("js", "const c = 3;")
+    prompts = []
+    with web_code_gate.deadline_scope(30, clock=lambda: now[0]):
+        out = web_code_gate.run_web_code_gate(
+            reply, interaction_id="iid", regenerate=lambda p, r=reply: prompts.append(p) or r,
+            allow_execution=False, timeout=8, max_repairs=4,
+            targets_fn=policy.web_code_gate_targets, check_fn=check, redact_fn=lambda t: t,
+            record_unavailable_fn=unavailable.append, record_failure_fn=lambda i: None,
+        )
+    assert len(calls) == 1  # the first failing block ends the pass
+    assert prompts == [] and out[1] is False  # budget gone before any repair: failure is kept
+
+
+def test_check_budget_makes_unchecked_blocks_inconclusive():
+    now = [0.0]
+    unavailable = []
+
+    def check(language, code, **kw):
+        now[0] += 31
+        return {"error": None, "inconclusive": False, "executed": True}
+
+    reply = fence("js", "const a = 1;") + fence("js", "const b = 2;")
+    with web_code_gate.deadline_scope(30, clock=lambda: now[0]):
+        out = web_code_gate.run_web_code_gate(
+            reply, interaction_id="iid", regenerate=None, allow_execution=True, timeout=8,
+            max_repairs=3, targets_fn=policy.web_code_gate_targets, check_fn=check,
+            redact_fn=lambda t: t, record_unavailable_fn=unavailable.append,
+            record_failure_fn=lambda i: None,
+        )
+    assert out == (reply, None, False) and unavailable == ["CheckBudgetExceeded"]
+
+
+def test_timeout_passed_to_checkers_never_exceeds_the_remaining_budget():
+    now = [0.0]
+    seen = []
+
+    def check(language, code, **kw):
+        seen.append(kw["timeout"])
+        return {"error": None, "inconclusive": False, "executed": False}
+
+    with web_code_gate.deadline_scope(5, clock=lambda: now[0]):
+        web_code_gate.run_web_code_gate(
+            fence("js", "const a = 1;"), interaction_id="i", regenerate=None,
+            allow_execution=False, timeout=8, max_repairs=1,
+            targets_fn=policy.web_code_gate_targets, check_fn=check, redact_fn=lambda t: t,
+            record_unavailable_fn=lambda n: None, record_failure_fn=lambda i: None,
+        )
+    assert seen == [5.0]
+
+
+# --- verified flag after a web repair ------------------------------------------------------------
+
+
+PY_GOOD = "def total(xs):\n    return sum(xs)\n\nprint(total([1, 2]))"
+PY_BROKEN = "def total(xs):\n    return missing_helper(xs)\n\nprint(total([1, 2]))"
+
+
+def test_web_repair_that_breaks_the_python_block_is_not_verified(monkeypatch):
+    monkeypatch.setattr(server, "_record_code_gate_failure", lambda iid: None)
+    original = fence("python", PY_GOOD) + fence("html", "<div><span>x</div>")
+    regenerated = fence("python", PY_BROKEN) + fence("html", "<div><span>x</span></div>")
+    out = server._apply_code_gate(
+        original, interaction_id="iid", regenerate=lambda p: regenerated, allow_execution=True,
+    )
+    assert out[1] is False and out[2] is False
+    assert "NOT VERIFIED" in out[0] and "missing_helper" in out[0]
+
+
+def test_web_repair_that_keeps_a_good_python_block_stays_repaired():
+    original = fence("python", PY_GOOD) + fence("html", "<div><span>x</div>")
+    regenerated = fence("python", PY_GOOD) + fence("html", "<div><span>x</span></div>")
+    reply, verified, repaired = server._apply_code_gate(
+        original, interaction_id="iid", regenerate=lambda p: regenerated, allow_execution=True,
+    )
+    assert (reply, repaired) == (regenerated, True)
+    assert verified is None  # HTML is static, so the answer is not execution-verified
+
+
+# --- fences, placeholders, usage ------------------------------------------------------------------
+
+
+def test_tilde_and_long_backtick_fences_are_recognised():
+    tilde = "~~~js\nconst a = 1;\n~~~\n"
+    assert policy.web_code_gate_targets(tilde) == [("javascript", "const a = 1;")]
+    four = "````html\n<p>a</p>\n```\ninner\n````\n"
+    assert policy.web_code_gate_targets(four) == [("html", "<p>a</p>\n```\ninner")]
+    mismatched = "~~~js\nconst a = 1;\n```\n"
+    assert policy.web_code_gate_targets(mismatched) == []
+
+
+def test_data_placeholder_only_excuses_comment_lines_not_urls():
+    bad = '{"url": "https://example.com/x" "b": 1}'
+    assert web_code_checks.check_block("json", bad, allow_execution=False)["error"]
+    commented = '{\n  // first\n  "a": 1\n}'
+    assert web_code_checks.check_block("json", commented, allow_execution=False)["inconclusive"]
+
+
+def test_missing_usage_still_counts_as_a_step_so_an_accepted_review_persists():
+    total = {}
+    review.merge_usage(total, None)
+    assert total == {"tokens_in": 0, "tokens_out": 0}
+    review.merge_usage(total, {"tokens_in": 3, "tokens_out": 4, "token_source": "ollama"})
+    assert (total["tokens_in"], total["tokens_out"]) == (3, 4)

@@ -16,17 +16,14 @@ the gate can record it and treat the block as inconclusive.
 """
 from __future__ import annotations
 
-import html.parser
-import importlib
 import json
 import os
 import re
 import shutil
+import sys
 import tempfile
-import tomllib
 from collections.abc import Callable
 from typing import Any
-from xml.etree import ElementTree
 
 import sonder_runtime.adapters.code_check as code_check
 import sonder_runtime.adapters.execution_tools.code_runner as code_runner
@@ -37,19 +34,6 @@ from sonder_runtime.domain.web_code_gate_policy import web_code_gate_targets
 SYNTAX_TIMEOUT_SECONDS = 8.0
 _MAX_ERRORS = 3
 
-_VOID_TAGS = frozenset({
-    "area", "base", "br", "col", "embed", "hr", "img", "input", "link", "meta",
-    "param", "source", "track", "wbr",
-})
-# End tag omissible in HTML: never reported as unclosed.
-_OPTIONAL_END_TAGS = frozenset({
-    "html", "head", "body", "p", "li", "dt", "dd", "tr", "td", "th", "thead",
-    "tbody", "tfoot", "option", "optgroup", "colgroup", "caption", "rb", "rt",
-    "rtc", "rp",
-})
-_SCRIPT_TYPES = frozenset({
-    "", "text/javascript", "application/javascript", "module",
-})
 _MODULE_LINE = re.compile(
     r"^\s*(?:import\s*[\w{*$'\"]|export\s+(?:default|const|let|var|function|class|async|\{|\*))",
     re.MULTILINE,
@@ -62,13 +46,29 @@ _MISSING_MODULE = re.compile(
 _MISSING_DEP = re.compile(
     r"No such file or directory|cannot open source file|file not found|"
     r"package \S+ does not exist|E0432|E0433|E0463|can't find crate|"
-    r"ERR_UNSUPPORTED_TYPESCRIPT_SYNTAX|bad option"
+    r"ERR_UNSUPPORTED_TYPESCRIPT_SYNTAX|bad option|"
+    r"Error occurred during initialization of VM|Could not reserve enough space"
 )
-_DATA_PLACEHOLDER = re.compile(r"\.\.\.|//|/\*|<[A-Za-z_ -]+>")
+_WORKER = os.path.join(os.path.dirname(os.path.abspath(__file__)), "markup_check_worker.py")
+# Per-answer checks are cheap only if each tool is bounded; the process-tree kill in
+# ``code_check`` enforces the timeout.
+_DIAGNOSTIC_LOCATION = re.compile(
+    r"^(?:In file included from\s+|\s*from\s+|\s*-->\s+)?"
+    r"(?P<f>(?:[A-Za-z]:)?[^\s:()<>\"'|=]+)[:(]\d+",
+    re.MULTILINE,
+)
 
 
 class WebCheckUnavailable(RuntimeError):
     """The tool needed for a check (``node``) is not installed."""
+
+
+def _neutral(code: str) -> str:
+    """Blank a leading ``#!`` line (keeping its newline) so an interpreter never reads switches from it."""
+    if code.startswith("#!"):
+        newline = code.find("\n")
+        return "" if newline < 0 else code[newline:]
+    return code
 
 
 def _node() -> str:
@@ -101,9 +101,9 @@ def _node_check(code: str, suffix: str, timeout: float) -> tuple[bool | None, st
     ) as tmp:
         path = os.path.join(tmp, "block" + suffix)
         with open(path, "w", encoding="utf-8", newline="\n") as handle:
-            handle.write(code)
+            handle.write(_neutral(code))
         returncode, _stdout, stderr, timed_out = code_check._run_external_process(
-            [node, "--check", path], float(timeout),
+            [node, "--check", path], float(timeout), cwd=tmp,
         )
     if timed_out:
         return None, ""
@@ -139,112 +139,106 @@ def check_js_syntax(
     return {"error": error or first_error or "syntax error", "inconclusive": False, "module": False}
 
 
-class _HtmlStructure(html.parser.HTMLParser):
-    def __init__(self) -> None:
-        super().__init__(convert_charrefs=True)
-        self.stack: list[tuple[str, int]] = []
-        self.errors: list[str] = []
-        self.scripts: list[tuple[str, int, bool]] = []
-        self._script_attrs: dict[str, str | None] | None = None
-        self._script_line = 1
-        self._script_data: list[str] = []
+def _markup(kind: str, code: str, timeout: float) -> dict[str, Any]:
+    """Parse ``code`` in the bounded worker subprocess; inconclusive on any worker trouble."""
+    if not sys.executable:
+        return {"inconclusive": True}
+    with tempfile.TemporaryDirectory(
+        prefix="sonder-markup-", ignore_cleanup_errors=(os.name == "nt"),
+    ) as tmp:
+        path = os.path.join(tmp, "block.txt")
+        with open(path, "w", encoding="utf-8", newline="\n") as handle:
+            handle.write(code)
+        returncode, stdout, _stderr, timed_out = code_check._run_external_process(
+            [sys.executable, "-I", _WORKER, kind, path], float(timeout), cwd=tmp,
+        )
+    if timed_out or returncode != 0:
+        return {"inconclusive": True}
+    try:
+        data = json.loads(stdout)
+    except ValueError:
+        return {"inconclusive": True}
+    if not isinstance(data, dict):
+        return {"inconclusive": True}
+    if data.get("unavailable"):
+        raise WebCheckUnavailable(str(data["unavailable"]))
+    return data
 
-    def _record(self, line: int, message: str) -> None:
-        if len(self.errors) < _MAX_ERRORS:
-            self.errors.append("line %d: %s" % (line, message))
 
-    def handle_starttag(self, tag: str, attrs: list[tuple[str, str | None]]) -> None:
-        tag = tag.casefold()
-        line = self.getpos()[0]
-        if tag in _VOID_TAGS:
-            return
-        self.stack.append((tag, line))
-        if tag == "script":
-            self._script_attrs = {k.casefold(): v for k, v in attrs}
-            text = self.get_starttag_text() or ""
-            self._script_line = line + text.count("\n")
-            self._script_data = []
+def _markup_verdict(kind: str, code: str, timeout: float) -> dict[str, Any]:
+    data = _markup(kind, code, timeout)
+    if data.get("error"):
+        return _fail(str(data["error"]))
+    if data.get("inconclusive"):
+        return _unsure()
+    return _ok()
 
-    def handle_startendtag(self, tag: str, attrs: list[tuple[str, str | None]]) -> None:
-        return None
 
-    def handle_data(self, data: str) -> None:
-        if self._script_attrs is not None:
-            self._script_data.append(data)
+_BATCH_SYNTAX = (
+    "const fs=require('fs'),vm=require('vm');"
+    "const items=JSON.parse(fs.readFileSync(process.argv[1],'utf8'));const out=[];"
+    "items.forEach((it,i)=>{try{new vm.Script(it[0],{filename:'inline-script',lineOffset:it[1]-1});}"
+    "catch(e){const m=/inline-script:(\\d+)/.exec(String(e.stack));"
+    "out.push({i:i,line:m?Number(m[1]):it[1],message:String(e.name+': '+e.message)});}});"
+    "process.stdout.write(JSON.stringify(out));"
+)
 
-    def handle_endtag(self, tag: str) -> None:
-        tag = tag.casefold()
-        line = self.getpos()[0]
-        if tag == "script" and self._script_attrs is not None:
-            attrs = self._script_attrs
-            self._script_attrs = None
-            kind = (attrs.get("type") or "").strip().casefold()
-            code = "".join(self._script_data)
-            if not attrs.get("src") and kind in _SCRIPT_TYPES and code.strip():
-                self.scripts.append((code, self._script_line, kind == "module"))
-        names = [name for name, _ in self.stack]
-        if tag in names:
-            while self.stack:
-                name, opened = self.stack.pop()
-                if name == tag:
-                    break
-                if name not in _OPTIONAL_END_TAGS:
-                    self._record(opened, "<%s> is not closed before </%s>" % (name, tag))
-        elif tag not in _OPTIONAL_END_TAGS and tag not in _VOID_TAGS:
-            self._record(line, "unexpected closing tag </%s>" % tag)
+
+def _check_inline_scripts(scripts: list[Any], timeout: float) -> dict[str, Any]:
+    """Compile every inline classic script in ONE node run (``vm.Script`` parses, never runs)."""
+    classic = [[str(code), int(line)] for code, line, module in scripts if not module]
+    for code, line, module in scripts:
+        if module:
+            result = check_js_syntax(str(code), True, line_offset=int(line) - 1, timeout=timeout)
+            if result["error"]:
+                return _fail("inline <script>: %s" % result["error"])
+            if result["inconclusive"]:
+                return _unsure()
+    if not classic:
+        return _ok()
+    node = _node()
+    with tempfile.TemporaryDirectory(
+        prefix="sonder-webcheck-", ignore_cleanup_errors=(os.name == "nt"),
+    ) as tmp:
+        path = os.path.join(tmp, "scripts.json")
+        with open(path, "w", encoding="utf-8") as handle:
+            json.dump(classic, handle)
+        returncode, stdout, _stderr, timed_out = code_check._run_external_process(
+            [node, "-e", _BATCH_SYNTAX, path], float(timeout), cwd=tmp,
+        )
+    if timed_out or returncode != 0:
+        return _unsure()
+    try:
+        failures = json.loads(stdout)
+    except ValueError:
+        return _unsure()
+    if failures:
+        first = failures[0]
+        return _fail("inline <script>: line %s: %s" % (first.get("line"), str(first.get("message"))[:300]))
+    return _ok()
 
 
 def check_html(code: str, *, timeout: float = SYNTAX_TIMEOUT_SECONDS) -> dict[str, Any]:
     """Structure-check an HTML block and syntax-check its inline scripts.
 
     External ``src`` / ``href`` URLs are allowed: the client's preview sandbox
-    loads CDN scripts, so a remote reference is not a defect.  Raises
-    ``WebCheckUnavailable`` only when an inline script needs ``node`` and the
-    structure itself is sound.
+    loads CDN scripts, so a remote reference is not a defect.  The parse runs
+    in a bounded worker process; all inline scripts are compiled in one node
+    run.  Raises ``WebCheckUnavailable`` only when inline scripts need
+    ``node`` and the structure itself is sound.
     """
-    parser = _HtmlStructure()
-    try:
-        parser.feed(code)
-        parser.close()
-    except (ValueError, AssertionError) as exc:
-        return {"error": "HTML parse failed: %s" % exc, "inconclusive": False}
-    for name, opened in parser.stack:
-        if name not in _OPTIONAL_END_TAGS:
-            parser._record(opened, "<%s> is never closed" % name)
-    if parser.errors:
-        return {"error": "; ".join(parser.errors), "inconclusive": False}
-    for script, start_line, module in parser.scripts:
-        result = check_js_syntax(script, module, line_offset=start_line - 1, timeout=timeout)
-        if result["error"]:
-            return {"error": "inline <script>: %s" % result["error"], "inconclusive": False}
-        if result["inconclusive"]:
-            return {"error": None, "inconclusive": True}
-    return {"error": None, "inconclusive": False}
+    data = _markup("html", code, timeout)
+    if data.get("error"):
+        return _fail(str(data["error"]))
+    if data.get("inconclusive"):
+        return _unsure()
+    scripts = data.get("scripts") or []
+    return _check_inline_scripts(scripts, timeout) if scripts else _ok()
 
 
 def check_svg(code: str) -> dict[str, Any]:
-    """Parse an SVG block as XML and require an ``svg`` root element."""
-    try:
-        root = _parse_xml(code)
-    except ElementTree.ParseError as exc:
-        return {"error": "XML parse error: %s" % exc, "inconclusive": False}
-    local = root.tag.rsplit("}", 1)[-1].casefold()
-    if local != "svg":
-        return {"error": "root element is <%s>, expected <svg>" % local, "inconclusive": False}
-    return {"error": None, "inconclusive": False}
-
-
-def _parse_xml(code: str) -> ElementTree.Element:
-    try:
-        return ElementTree.fromstring(code)
-    except ElementTree.ParseError as exc:
-        if "unbound prefix" not in str(exc):
-            raise
-    # Inline-SVG habit: ``xlink:href`` without declaring the namespace.
-    patched = re.sub(
-        r"<svg\b", '<svg xmlns:xlink="http://www.w3.org/1999/xlink"', code, count=1,
-    )
-    return ElementTree.fromstring(patched)
+    """Parse an SVG block as XML (bounded worker) and require an ``svg`` root."""
+    return _markup_verdict("svg", code, SYNTAX_TIMEOUT_SECONDS)
 
 
 def _ok() -> dict[str, Any]:
@@ -267,9 +261,18 @@ def _which(*names: str) -> str:
     raise WebCheckUnavailable(names[0])
 
 
+def _foreign_location(text: str, block: str) -> bool:
+    """True when a diagnostic points at any file other than the block itself."""
+    for match in _DIAGNOSTIC_LOCATION.finditer(text):
+        name = match.group("f").replace("\\", "/").rsplit("/", 1)[-1]
+        if name != block:
+            return True
+    return False
+
+
 def _tool_verdict(
     returncode: int, stdout: str, stderr: str, timed_out: bool, tmp: str,
-    *, pattern: str = "",
+    *, pattern: str = "", block: str = "",
 ) -> dict[str, Any]:
     """Map a syntax tool's exit into a verdict; missing dependencies are not defects."""
     if timed_out:
@@ -278,6 +281,9 @@ def _tool_verdict(
         return _ok()
     text = ("%s\n%s" % (stderr, stdout)).replace(tmp, "block").strip()
     if _MISSING_DEP.search(text):
+        return _unsure()
+    if block and _foreign_location(text, block):
+        # The tool read another file (an include, a module): never echo its text.
         return _unsure()
     lines = [ln.rstrip() for ln in text.splitlines() if ln.strip()]
     picked = [ln for ln in lines if re.search(pattern or r"error|Error|syntax", ln)] or lines
@@ -288,18 +294,24 @@ def _run_in_tmp(
     code: str, filename: str, build: Callable[[str, str], list[str]], timeout: float,
     *, pattern: str = "",
 ) -> dict[str, Any]:
-    """Write ``code`` to ``filename`` in a fresh temp dir and run ``build(path, tmp)``."""
+    """Write ``code`` to ``filename`` in a fresh temp dir and run ``build(path, tmp)``.
+
+    The tool runs with that directory as its working directory, and a leading
+    ``#!`` line is blanked so an interpreter cannot take switches from it.
+    """
     with tempfile.TemporaryDirectory(
         prefix="sonder-lintcheck-", ignore_cleanup_errors=(os.name == "nt"),
     ) as tmp:
         path = os.path.join(tmp, filename)
         with open(path, "w", encoding="utf-8", newline="\n") as handle:
-            handle.write(code)
+            handle.write(_neutral(code))
         command = build(path, tmp)
         returncode, stdout, stderr, timed_out = code_check._run_external_process(
-            command, float(timeout),
+            command, float(timeout), cwd=tmp,
         )
-        return _tool_verdict(returncode, stdout, stderr, timed_out, tmp, pattern=pattern)
+        return _tool_verdict(
+            returncode, stdout, stderr, timed_out, tmp, pattern=pattern, block=filename,
+        )
 
 
 _STRIP_TYPES = (
@@ -323,7 +335,7 @@ def _check_typescript(code: str, timeout: float) -> dict[str, Any]:
         with open(path, "w", encoding="utf-8", newline="\n") as handle:
             handle.write(code)
         returncode, stdout, stderr, timed_out = code_check._run_external_process(
-            [node, "-e", _STRIP_TYPES, path], timeout,
+            [node, "-e", _STRIP_TYPES, path], timeout, cwd=tmp,
         )
     verdict = _tool_verdict(returncode, "", stderr, timed_out, tmp, pattern=r"Error")
     if verdict["error"] or verdict["inconclusive"]:
@@ -339,6 +351,8 @@ def _check_bash(code: str, timeout: float) -> dict[str, Any]:
 
 
 def _check_powershell(code: str, timeout: float) -> dict[str, Any]:
+    if policy.checker_would_read_files("powershell", code):
+        return _unsure()  # ``using module`` / ``#requires -Modules`` make the parser load files
     exe = _which("pwsh", "powershell")
 
     def build(path: str, _tmp: str) -> list[str]:
@@ -354,6 +368,8 @@ def _check_powershell(code: str, timeout: float) -> dict[str, Any]:
 
 
 def _check_c_family(code: str, timeout: float, *, cpp: bool) -> dict[str, Any]:
+    if policy.checker_would_read_files("cpp" if cpp else "c", code):
+        return _unsure()  # never let the compiler open a path the block names
     gnu = shutil.which("g++" if cpp else "gcc")
     clang = shutil.which("clang++" if cpp else "clang")
     cl = shutil.which("clang-cl")
@@ -379,7 +395,9 @@ def _check_java(code: str, timeout: float) -> dict[str, Any]:
     name = match.group(1) if match else "Main"
     return _run_in_tmp(
         code, name + ".java",
-        lambda path, tmp: [javac, "-proc:none", "-d", tmp, path], timeout, pattern=r"error",
+        lambda path, tmp: [
+            javac, "-proc:none", "-implicit:none", "-cp", tmp, "-sourcepath", tmp, "-d", tmp, path,
+        ], timeout, pattern=r"error",
     )
 
 
@@ -394,6 +412,8 @@ def _check_go(code: str, timeout: float) -> dict[str, Any]:
 
 
 def _check_rust(code: str, timeout: float) -> dict[str, Any]:
+    if policy.checker_would_read_files("rust", code):
+        return _unsure()  # include_str!/env!/#[path] would read the host
     rustc = _which("rustc")
     return _run_in_tmp(
         code, "block.rs",
@@ -412,6 +432,7 @@ def _check_ruby(code: str, timeout: float) -> dict[str, Any]:
 
 def _check_php(code: str, timeout: float) -> dict[str, Any]:
     php = _which("php")
+    code = _neutral(code)
     source = code if code.lstrip().startswith("<?") else "<?php\n" + code
     return _run_in_tmp(source, "block.php", lambda path, _t: [php, "-l", path], timeout)
 
@@ -421,60 +442,17 @@ def _check_lua(code: str, timeout: float) -> dict[str, Any]:
     return _run_in_tmp(code, "block.lua", lambda path, _t: [luac, "-p", path], timeout)
 
 
-def _check_json(code: str, timeout: float) -> dict[str, Any]:
-    try:
-        json.loads(code)
-    except ValueError as exc:
-        # Illustrative JSON ("...", comments, <placeholders>) is not a defect.
-        return _unsure() if _DATA_PLACEHOLDER.search(code) else _fail("JSON error: %s" % exc)
-    return _ok()
-
-
-def _check_toml(code: str, timeout: float) -> dict[str, Any]:
-    try:
-        tomllib.loads(code)
-    except tomllib.TOMLDecodeError as exc:
-        return _unsure() if _DATA_PLACEHOLDER.search(code) else _fail("TOML error: %s" % exc)
-    return _ok()
-
-
-def _check_yaml(code: str, timeout: float) -> dict[str, Any]:
-    try:
-        yaml = importlib.import_module("yaml")
-    except ImportError:
-        raise WebCheckUnavailable("yaml") from None
-    try:
-        list(yaml.safe_load_all(code))
-    except yaml.YAMLError as exc:
-        return _unsure() if _DATA_PLACEHOLDER.search(code) else _fail("YAML error: %s" % exc)
-    return _ok()
-
-
-def _check_xml(code: str, timeout: float) -> dict[str, Any]:
-    try:
-        ElementTree.fromstring(code)
-    except ElementTree.ParseError as exc:
-        if "junk after document element" in str(exc):
-            try:  # a fragment with several roots
-                ElementTree.fromstring("<root>%s</root>" % code)
-                return _ok()
-            except ElementTree.ParseError:
-                pass
-        return _fail("XML parse error: %s" % exc)
-    return _ok()
-
-
 # Static tier: parse or compile only, never execute.  Keys are exactly
 # ``policy.CHECKED_LANGUAGES``.
 STATIC_CHECKERS: dict[str, Callable[[str, float], dict[str, Any]]] = {
     "javascript": lambda code, timeout: check_js_syntax(code, timeout=timeout),
     "typescript": _check_typescript,
-    "json": _check_json,
-    "yaml": _check_yaml,
-    "toml": _check_toml,
-    "xml": _check_xml,
+    "json": lambda code, timeout: _markup_verdict("json", code, timeout),
+    "yaml": lambda code, timeout: _markup_verdict("yaml", code, timeout),
+    "toml": lambda code, timeout: _markup_verdict("toml", code, timeout),
+    "xml": lambda code, timeout: _markup_verdict("xml", code, timeout),
     "html": lambda code, timeout: check_html(code, timeout=timeout),
-    "svg": lambda code, timeout: check_svg(code),
+    "svg": lambda code, timeout: _markup_verdict("svg", code, timeout),
     "bash": _check_bash,
     "powershell": _check_powershell,
     "c": lambda code, timeout: _check_c_family(code, timeout, cpp=False),

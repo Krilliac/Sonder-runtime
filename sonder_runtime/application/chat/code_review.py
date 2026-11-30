@@ -16,6 +16,7 @@ from collections.abc import Callable
 from typing import Any
 
 import sonder_runtime.application.chat.admission_wait_status as wait_status
+from sonder_runtime.application.server_core.web_code_gate import deadline_scope
 from sonder_runtime.domain.web_code_gate_policy import review_code_blocks
 
 CHECKING_STATUS = "Checking the code…"
@@ -46,8 +47,9 @@ def review_flag_enabled(raw: str | None) -> bool:
 
 def merge_usage(total: dict[str, Any], step: dict[str, Any] | None) -> None:
     """Add one generation's token usage into ``total`` (in place)."""
-    if not step:
-        return
+    # A generation that reports no usage still counts as a (zero-token) step,
+    # so a repair or review it produced can be persisted.
+    step = step or {"tokens_in": 0, "tokens_out": 0}
     if not total:
         total.update(step)
         return
@@ -138,14 +140,15 @@ def gate_and_review(
     must neither regenerate nor record a failure outcome.  The review runs only
     when ``review_enabled`` and the gate did not end in failure.
     """
-    if review_code_blocks(response):
-        with wait_status.phase(CHECKING_STATUS):
+    with deadline_scope():  # one check budget for the gate, its repairs and the review re-gate
+        if review_code_blocks(response):
+            with wait_status.phase(CHECKING_STATUS):
+                gated, verified, repaired = gate(response)
+        else:
             gated, verified, repaired = gate(response)
-    else:
-        gated, verified, repaired = gate(response)
-    if verified is False or not review_enabled:
-        return gated, verified, repaired
-    return review_answer(gated, verified, repaired, ask=ask, gate=gate, on_accept=on_accept)
+        if verified is False or not review_enabled:
+            return gated, verified, repaired
+        return review_answer(gated, verified, repaired, ask=ask, gate=gate, on_accept=on_accept)
 
 
 __all__ = [

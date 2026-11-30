@@ -15,7 +15,12 @@ from collections.abc import Iterator
 MAX_WEB_BLOCKS = 4
 MAX_BLOCK_BYTES = 64 * 1024
 
-_FENCE_RE = re.compile(r"```([^\n`]*)\n(.*?)```", re.DOTALL)
+# ``` or ~~~ fences of any length >= 3; the closing fence repeats the opener's
+# character at least as many times.
+_FENCE_RE = re.compile(
+    r"(?P<fence>(?P<ch>[`~])(?P=ch){2,})(?P<info>[^\n`]*)\n(?P<body>.*?)(?P=fence)(?P=ch)*",
+    re.DOTALL,
+)
 
 # Fence tag -> canonical language, for every language that has a checker.
 _TAG_LANGUAGES = {
@@ -124,10 +129,10 @@ def _classify(info: str, body: str) -> str | None:
 
 def _blocks(reply: str) -> Iterator[tuple[str, str, str | None]]:
     text = str(reply or "")
-    if "```" not in text:
+    if "```" not in text and "~~~" not in text:
         return
-    for info, body in _FENCE_RE.findall(text):
-        code = body.strip()
+    for match in _FENCE_RE.finditer(text):
+        info, code = match["info"], match["body"].strip()
         if code and len(code.encode("utf-8", errors="replace")) <= MAX_BLOCK_BYTES:
             yield _tag_of(info), code, _classify(info, code)
 
@@ -174,13 +179,80 @@ def runs_on_host(language: str, code: str) -> bool:
     return _OTHER_NON_HOST.search(text) is None
 
 
+_C_SPLICE = re.compile(r"\\\r?\n")
+_C_COMMENT = re.compile(r"/\*.*?\*/|//[^\n]*", re.DOTALL)
+_C_DIRECTIVE = re.compile(
+    r"^[ \t]*#[ \t]*(include_next|include|import|embed|pragma[ \t]+GCC[ \t]+dependency)\b"
+    r"(?P<rest>[^\n]*)",
+    re.MULTILINE | re.IGNORECASE,
+)
+_C_LITERAL_PATH = re.compile(r'^\s*(?:<([^>\n]*)>|"([^"\n]*)")')
+_C_HAS = re.compile(r"__has_(?:include|include_next|embed)\b\s*\(?(?P<rest>[^\n]{0,300})")
+_RUST_FILE_ACCESS = re.compile(
+    r"\b(?:include|include_str|include_bytes|env|option_env)\s*!|#\s*!?\s*\[\s*path\b|"
+    r"#\s*!?\s*\[\s*cfg_attr\b[^\]]*\bpath\b"
+)
+_PWSH_FILE_ACCESS = re.compile(
+    r"^\s*using\s+(?:module|assembly)\b|^\s*#requires\b[^\n]*-(?:modules?|assembly)\b",
+    re.MULTILINE | re.IGNORECASE,
+)
+
+
+def _unsafe_include_path(path: str) -> bool:
+    return (
+        not path.strip()
+        or ".." in path
+        or "\\" in path
+        or ":" in path
+        or path.startswith(("/", "~"))
+    )
+
+
+def c_includes_are_unsafe(code: str) -> bool:
+    """True when a C/C++ block names a file outside a plain relative/system header.
+
+    A compiler diagnostic quotes the offending source line, so an include of an
+    absolute, parent-relative, UNC or computed path would turn the syntax check
+    into a host file read.  Trigraphs, digraphs, line splices and comments are
+    normalised first so they cannot hide the directive.
+    """
+    text = str(code or "").replace("??=", "#").replace("??/", "\\")
+    text = text.replace("%:%:", "##").replace("%:", "#")
+    text = _C_SPLICE.sub("", text)
+    text = _C_COMMENT.sub(" ", text)
+    if re.search(r"_Pragma\b", text) and "dependency" in text:
+        return True
+    for match in _C_DIRECTIVE.finditer(text):
+        if match.group(1).lower().startswith("pragma"):
+            return True
+        literal = _C_LITERAL_PATH.match(match.group("rest"))
+        if literal is None or _unsafe_include_path(literal.group(1) or literal.group(2) or ""):
+            return True
+    for match in _C_HAS.finditer(text):
+        literal = _C_LITERAL_PATH.match(match.group("rest"))
+        if literal is None or _unsafe_include_path(literal.group(1) or literal.group(2) or ""):
+            return True
+    return False
+
+
+def checker_would_read_files(language: str, code: str) -> bool:
+    """True when the syntax tool for ``language`` could read a host file for this block."""
+    if language in ("c", "cpp"):
+        return c_includes_are_unsafe(code)
+    if language == "rust":
+        return _RUST_FILE_ACCESS.search(code) is not None
+    if language == "powershell":
+        return _PWSH_FILE_ACCESS.search(code) is not None
+    return False
+
+
 def javascript_runs_on_host(code: str) -> bool:
     """Backward-compatible spelling of ``runs_on_host`` for JavaScript."""
     return runs_on_host("javascript", code)
 
 
 __all__ = [
-    "CHECKED_LANGUAGES", "EXECUTABLE_LANGUAGES", "MAX_BLOCK_BYTES", "MAX_WEB_BLOCKS",
+    "CHECKED_LANGUAGES", "EXECUTABLE_LANGUAGES", "c_includes_are_unsafe", "checker_would_read_files", "MAX_BLOCK_BYTES", "MAX_WEB_BLOCKS",
     "REVIEW_EXCLUDED_TAGS", "javascript_runs_on_host", "language_label",
     "review_code_blocks", "review_has_checker", "runs_on_host", "web_code_gate_targets",
 ]

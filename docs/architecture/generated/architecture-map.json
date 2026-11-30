@@ -38,7 +38,7 @@
   ],
   "layers": [
     {
-      "file_count": 545,
+      "file_count": 546,
       "name": "adapters",
       "python_files": [
         "sonder_runtime/adapters/__init__.py",
@@ -165,6 +165,7 @@
         "sonder_runtime/adapters/execution/worlds.py",
         "sonder_runtime/adapters/execution_tools/__init__.py",
         "sonder_runtime/adapters/execution_tools/code_runner.py",
+        "sonder_runtime/adapters/execution_tools/markup_check_worker.py",
         "sonder_runtime/adapters/execution_tools/web_code_checks.py",
         "sonder_runtime/adapters/extensions/host.py",
         "sonder_runtime/adapters/extensions/memory_limits.py",
