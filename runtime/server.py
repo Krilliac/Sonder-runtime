@@ -7068,6 +7068,7 @@ def _answer_with_history_impl(
     # binding covers every local model step of the rung, including repairs.
     rung_scope = contextlib.ExitStack()
     db_scope = contextlib.ExitStack()
+    db_scope.enter_context(_stable_system_context())
     conn = db_scope.enter_context(_turn_db_scope())
     try:
         if session_id:
