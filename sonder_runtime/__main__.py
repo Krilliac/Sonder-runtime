@@ -618,6 +618,7 @@ def cmd_migrate(args) -> int:
                 check_epoch2_cleanup,
             )
             from sonder_runtime.adapters.persistence.sqlite.bridge_migration import (
+                preflight_bridge_migration,
                 run_bridge_migration,
             )
 
@@ -635,34 +636,37 @@ def cmd_migrate(args) -> int:
             # or rewritten. Partial/unverified state still re-runs the
             # crash-safe bridge, which backs up first.
             import sqlite3
-
-            try:
-                existing = (
-                    check_epoch2_cleanup(home) if home.is_dir() else None
-                )
-            except (OSError, sqlite3.Error):
-                existing = None  # not provably adopted: take the safe path
-            if existing is not None and existing.allowed:
-                prior = _read_epoch2_receipt(home)
-                _emit(
-                    {
-                        "adopted": True,
-                        "already_adopted": True,
-                        "epoch": 2,
-                        "source_version": prior.get("source_version"),
-                        "backup_path": prior.get("backup_path"),
-                        "tasks_migrated": 0,
-                        "verified": True,
-                    },
-                    as_json=args.json,
-                )
-                return 0
             from sonder_runtime.application.persistence.migration_safety import (
                 MigrationSafetyError,
             )
 
             try:
-                receipt = run_bridge_migration(home, version="spec5-bridge-cli")
+                preflight_bridge_migration(home)
+                with sonder_migrations.migration_lock(sonder_home=home):
+                    try:
+                        existing = (
+                            check_epoch2_cleanup(home) if home.is_dir() else None
+                        )
+                    except (OSError, sqlite3.Error):
+                        existing = None  # not provably adopted: take the safe path
+                    if existing is not None and existing.allowed:
+                        prior = _read_epoch2_receipt(home)
+                        _emit(
+                            {
+                                "adopted": True,
+                                "already_adopted": True,
+                                "epoch": 2,
+                                "source_version": prior.get("source_version"),
+                                "backup_path": prior.get("backup_path"),
+                                "tasks_migrated": 0,
+                                "verified": True,
+                            },
+                            as_json=args.json,
+                        )
+                        return 0
+
+                    receipt = run_bridge_migration(home, version="spec5-bridge-cli")
+                    cleanup = check_epoch2_cleanup(home)
             except MigrationSafetyError as exc:
                 if args.json:
                     _emit(
@@ -671,7 +675,16 @@ def cmd_migrate(args) -> int:
                     )
                 print(f"migration refused: {exc}", file=sys.stderr)
                 return 1
-            cleanup = check_epoch2_cleanup(home)
+            except sonder_migrations.MigrationError as exc:
+                # A migration-lock timeout: a --json caller parses stdout, so
+                # it gets the same error object as a refusal.
+                if args.json:
+                    _emit(
+                        {"error": type(exc).__name__, "message": str(exc)},
+                        as_json=True,
+                    )
+                print(f"migration failed: {exc}", file=sys.stderr)
+                return 1
             if not cleanup.allowed:
                 print(
                     "epoch-2 adoption completed but verification failed: "
