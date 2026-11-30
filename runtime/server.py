@@ -1126,8 +1126,7 @@ def _gate_answer_code(response, *, iid, prompt, history, model, system,
         nonlocal captured
         gen = _make_generate(
             model, system, temperature, num_predict, num_ctx, cloud=cloud,
-            allow_cloud_fallback=_allow_cloud_fallback_for_target(tier_label),
-            top_k=top_k,
+            allow_cloud_fallback=_allow_cloud_fallback_for_target(tier_label), top_k=top_k,
         )
         repair_history = list(history or []) + [
             {"role": "user", "content": prompt},
@@ -1916,8 +1915,7 @@ def _make_generate(
     the decoder is not the same as verifying the result -- see
     `_require_schema_match`, which callers apply to the returned text.
     """
-    validate_request_temperature(temperature)
-    top_k = _chat_top_k.check_top_k(top_k)  # None: send none, the model default applies
+    top_k = _chat_top_k.check_sampling(temperature, top_k)  # None: send none, the model default applies
     cloud = bool(cloud or (_provider_bridge.active_rung() is None and _is_cloud_model_name(model)))
     if think is not None and not isinstance(think, bool):
         raise ValueError("think must be a boolean when supplied")
@@ -3505,10 +3503,8 @@ def control_command(prompt: str, history=None, session="", project="",
         return activity_status()
     if cmd == "/temp":
         return _chat_temperature.temp_command(arg, session, lane=temperature_lane)  # lane: the serve route's default
-    if cmd == "/topk":
-        return _chat_top_k.top_k_command(arg, session)
-    if cmd == "/effort":
-        return _chat_effort.effort_command(arg, session, lane=_chat_effort.lane_default_effort())
+    if cmd in ("/effort", "/topk"):
+        return _chat_effort.effort_command(arg, session, lane=_chat_effort.lane_default_effort()) if cmd == "/effort" else _chat_top_k.top_k_command(arg, session)
     if cmd in ("/autopilot", "/auto"):
         return _autopilot_command(arg, project=project, request_owner=autopilot_request_owner)
     if cmd in ("/runtime", "/models"):
@@ -6595,8 +6591,7 @@ def _sonder_impl_serialized(
     )
 
     session_id = _resolve_session(session)
-    temperature = (resolved_temperature := _chat_temperature.resolve_turn_temperature(request=temperature, session=session)).value
-    top_k_kw = _chat_top_k.top_k_kwargs(session=session)
+    temperature, top_k_kw = (resolved_temperature := _chat_temperature.resolve_turn_temperature(request=temperature, session=session)).value, _chat_top_k.top_k_kwargs(session=session)
     project_id = _resolve_project(project)
     explicit_context = bool(str(context_size or "").strip()) or int(num_ctx or 0) > 0 or _SESSION_NUM_CTX_PINNED
     if explicit_context:
@@ -6659,8 +6654,7 @@ def _sonder_impl_serialized(
                     conn, prompt, tgt_model, effective_system, temperature, num_predict,
                     num_ctx_eff, session_id, project_id, history, trace=trace,
                     tier=tier_label, cloud=cloud, augment=augment,
-                    allow_cloud_fallback=_allow_cloud_fallback_for_target(tier_label),
-                    **top_k_kw,
+                    allow_cloud_fallback=_allow_cloud_fallback_for_target(tier_label), **top_k_kw,
                 )
             except ModelCallError as error:
                 reason = (
@@ -6691,8 +6685,7 @@ def _sonder_impl_serialized(
                             response, iid=iid, prompt=prompt, history=history,
                             model=tgt_model, system=effective_system,
                             temperature=_chat_temperature.repair_temperature(temperature), num_predict=num_predict,
-                            num_ctx=num_ctx_eff, cloud=cloud, tier_label=tier_label,
-                            **top_k_kw,
+                            num_ctx=num_ctx_eff, cloud=cloud, tier_label=tier_label, **top_k_kw,
                         )
                     )
                     reason = (
@@ -6993,8 +6986,7 @@ def _answer_with_history_impl(
     escalation_plan, overflow = _overflow_route.plan(
         sys.modules[__name__], prompt, history, escalation_plan, context_size=context_size)
     overflow_failure = ""
-    temperature = (resolved_temperature := _chat_temperature.resolve_turn_temperature(request=_serve_temperature_request(), session=session, lane=_serve_lane_temperature())).value
-    top_k_kw = _chat_top_k.top_k_kwargs(session=session)
+    temperature, top_k_kw = (resolved_temperature := _chat_temperature.resolve_turn_temperature(request=_serve_temperature_request(), session=session, lane=_serve_lane_temperature())).value, _chat_top_k.top_k_kwargs(session=session)
     pinned_ctx = (
         _platform_requested_context(context_size, default_value=SESSION_NUM_CTX)
         if str(context_size or "").strip()
@@ -7081,8 +7073,7 @@ def _answer_with_history_impl(
                         # disabled.
                         tier=tier_label, cloud=cloud,
                         augment=bool(augment and model_augment),
-                        allow_cloud_fallback=_allow_cloud_fallback_for_target(tier_label),
-                        **top_k_kw,
+                        allow_cloud_fallback=_allow_cloud_fallback_for_target(tier_label), **top_k_kw,
                     )
                     _capture_turn(model, tier_label, trace_ctx, prompt, response, iid)
                     if iid is not None:
@@ -7114,7 +7105,6 @@ def _answer_with_history_impl(
                         learning=False, augmented=False,
                         remote_endpoint=not endpoint_is_local,
                     ):
-                        # top_k is not in the identity: the cache admits only temperature 0, where it cannot change the result
                         request_cache_key = request_cache.identity_key(
                             scope=cache_scope, model=model, model_revision=model_revision,
                             tier=tier_label,
@@ -7174,8 +7164,7 @@ def _answer_with_history_impl(
                             response, iid=iid, prompt=prompt, history=history,
                             model=model, system=effective_system,
                             temperature=_chat_temperature.repair_temperature(temperature), num_predict=reply_num_predict,
-                            num_ctx=req_ctx, cloud=cloud, tier_label=tier_label,
-                            **top_k_kw,
+                            num_ctx=req_ctx, cloud=cloud, tier_label=tier_label, **top_k_kw,
                         )
                     )
                     reason = (

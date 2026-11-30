@@ -12,6 +12,7 @@ from ..application.session.temperature_settings import session_key
 from ..application.session.top_k_settings import STORE, top_k_command
 from ..domain.common.errors import InvalidInput
 from ..domain.sampling_top_k import check_top_k, parse_top_k_setting
+from ..domain.request_temperature import validate_request_temperature
 from .chat_temperature import http_temperature_owner
 
 
@@ -19,6 +20,16 @@ def top_k_kwargs(*, session: object = None) -> dict[str, int]:
     """``{"top_k": k}`` when the session set one, else ``{}`` (call shape unchanged)."""
     value = STORE.get(session)
     return {} if value is None else {"top_k": value}
+
+
+def check_sampling(temperature: object, top_k: object) -> int | None:
+    """Validate a request's temperature, then its top-k; return the checked top-k.
+
+    ``None`` means send none.  Top-k is left out of the response-cache identity:
+    the cache admits only temperature 0, where it cannot change the result.
+    """
+    validate_request_temperature(temperature)
+    return check_top_k(top_k)
 
 
 def session_field(raw: object, session: object) -> tuple[bool, int | None]:
