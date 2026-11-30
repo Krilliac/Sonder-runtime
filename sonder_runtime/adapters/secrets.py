@@ -13,6 +13,7 @@ from __future__ import annotations
 import hashlib
 import hmac
 import json
+import logging
 import os
 import re
 import secrets as _secrets
@@ -22,6 +23,8 @@ from pathlib import Path
 
 from sonder_runtime.platform import paths as runtime_paths
 from sonder_runtime.platform import private_files
+
+_LOG = logging.getLogger(__name__)
 
 DEFAULT_OVERLAP_SECONDS = 24 * 3600
 MIN_OVERLAP_SECONDS = 60
@@ -90,14 +93,22 @@ def _write_private(path: Path, content: str) -> None:
         finally:
             os.close(fd)
         os.replace(tmp, path)
-        if os.name == "nt" and not private_files.restrict_private_file_acl(path):
-            raise RotationError(f"could not restrict the ACL of secret file {path}")
     except BaseException:
         try:
             tmp.unlink()
         except OSError:
             pass
         raise
+    # ``tmp`` already carried the confirmed protected DACL before ``os.replace``
+    # (which preserves the file's own security descriptor).  Re-tightening the
+    # destination path is best-effort only: raising after ``os.replace`` would
+    # abort key rotation after ``path`` was already committed on disk.
+    if os.name == "nt":
+        try:
+            if not private_files.restrict_private_file_acl(path):
+                _LOG.warning("post-replace ACL re-check returned False for %s", path)
+        except Exception:
+            _LOG.warning("post-replace ACL re-check raised for %s", path, exc_info=True)
 
 
 def _open_private_windows_tmp(tmp: Path) -> int:
@@ -143,13 +154,45 @@ def _create_private_if_missing(path: Path, content: str) -> bool:
     Returns ``True`` only to the process that created the file.  ``O_EXCL``
     has the required create-once semantics on both POSIX and Windows.
     """
+    path = Path(path)
     path.parent.mkdir(parents=True, exist_ok=True)
+    data = content.encode("utf-8")
+    if os.name == "nt":
+        try:
+            private_files.create_private_windows_file(path)
+        except FileExistsError:
+            return False
+        except OSError as exc:
+            raise RotationError(
+                f"could not create a private secret file at {path}: {type(exc).__name__}"
+            ) from exc
+        try:
+            fd = _open_private_windows_tmp(path)
+            try:
+                os.write(fd, data)
+                os.fsync(fd)
+            finally:
+                os.close(fd)
+        except BaseException:
+            try:
+                path.unlink()
+            except OSError:
+                pass
+            raise
+        return True
     try:
-        fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+        flags = (
+            os.O_WRONLY
+            | os.O_CREAT
+            | os.O_EXCL
+            | getattr(os, "O_BINARY", 0)
+            | getattr(os, "O_NOFOLLOW", 0)
+        )
+        fd = os.open(path, flags, 0o600)
     except FileExistsError:
         return False
     try:
-        os.write(fd, content.encode("utf-8"))
+        os.write(fd, data)
         os.fsync(fd)
     finally:
         os.close(fd)

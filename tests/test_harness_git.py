@@ -380,3 +380,45 @@ def test_git_cherry_pick_commit(tmp_path):
     )
     assert result["ok"] is True
     assert (root / "pick.txt").exists()
+
+
+def test_git_stash_pop_applies_by_commit_sha_and_uses_cross_process_lock(tmp_path, monkeypatch):
+    import git_tools
+
+    repo_a = _init_repo(tmp_path / "repo_a")
+    wt_b = tmp_path / "wt_b"
+    subprocess.run(
+        ["git", "-C", str(repo_a), "worktree", "add", "-b", "branch-b", str(wt_b)],
+        check=True, capture_output=True, text=True,
+    )
+
+    (repo_a / "hello.txt").write_text("from-a\n", encoding="utf-8")
+    assert harness_tools.git_stash(root=str(repo_a), action="push", message="stash-a")["ok"] is True
+
+    # Simulate an external git process pushing onto refs/stash right after
+    # _select_stash_target chose stash@{0} (shifting stash-a to stash@{1}).
+    real_run_git = harness_tools._run_git
+    injected = [False]
+
+    def racing_run_git(root, args, timeout=10):
+        if not injected[0] and args and args[0] == "stash" and args[1] in ("pop", "apply"):
+            injected[0] = True
+            (wt_b / "hello.txt").write_text("from-external-b\n", encoding="utf-8")
+            subprocess.run(
+                ["git", "-C", str(wt_b), "stash", "push", "-m", "external-b"],
+                check=True, capture_output=True, text=True,
+            )
+        return real_run_git(root, args, timeout=timeout)
+
+    monkeypatch.setattr(harness_tools, "_run_git", racing_run_git)
+
+    pop_a = harness_tools.git_stash(root=str(repo_a), action="pop")
+    assert pop_a["ok"] is True
+    # Must have applied stash-a (NOT external-b!), and left external-b intact on the stash list.
+    assert (repo_a / "hello.txt").read_text(encoding="utf-8") == "from-a\n"
+    remaining = git_tools.stash_entries(repo_a)
+    assert len(remaining) == 1
+    assert "external-b" in remaining[0][2]
+    # Cross-process lock file exists in git common dir.
+    common = git_tools._git_common_dir(repo_a)
+    assert (common / ".sonder-stash.lock").exists()

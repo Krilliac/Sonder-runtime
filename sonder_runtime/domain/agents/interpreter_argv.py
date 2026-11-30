@@ -1277,6 +1277,14 @@ def analyze_argv_command(
 _GLUED_DRIVE_RE = re.compile(r"[A-Za-z]:(?![\\/])")
 _SHORT_OPTION_NAME_RE = re.compile(r"[A-Za-z]{0,2}")
 _DRIVE_VALUE_LEADERS = frozenset("=:;,.@+- \t")
+# Long path-taking options accepted glued to their value (e.g. `-isystemC:x`,
+# `-iquoteC:x`, `-includeC:foo.h`, `-idirafterC:inc`, `/imsvcC:x`).
+_GLUED_LONG_PATH_OPTIONS = frozenset({
+    "isystem", "iquote", "idirafter", "include", "imacros",
+    "iprefix", "iwithprefix", "iwithprefixbefore", "isysroot", "imsvc",
+    "sysroot", "output", "out", "file", "config", "root", "dir", "path",
+    "cwd", "workdir",
+})
 
 
 def expand_argv_path_candidates(
@@ -1317,9 +1325,12 @@ def expand_argv_path_candidates(
                 body = raw.lstrip("-/")
                 for drive_rel in _GLUED_DRIVE_RE.finditer(body):
                     at = drive_rel.start()
+                    prefix = body[:at]
                     if not (
-                        _SHORT_OPTION_NAME_RE.fullmatch(body[:at])
+                        _SHORT_OPTION_NAME_RE.fullmatch(prefix)
                         or body[at - 1] in _DRIVE_VALUE_LEADERS
+                        or prefix.casefold() in _GLUED_LONG_PATH_OPTIONS
+                        or (at >= 1 and body[at - 1].islower() and body[at].isupper())
                     ):
                         continue
                     glued_drive = body[at:]

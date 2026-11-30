@@ -1815,6 +1815,28 @@ def git_stash(root=".", action="push", message="", include_untracked=True, timeo
         if not isinstance(refused_or_target, tuple):
             return refused_or_target
         selector, expected_commit = refused_or_target
+        if action == "pop":
+            # Apply by immutable commit SHA so an external push shifting
+            # stash@{n} can never apply another worktree's stash.
+            result = _run_git(root, ["stash", "apply", expected_commit], timeout=timeout)
+            if result.get("ok"):
+                try:
+                    current_ref = next(
+                        (
+                            ref
+                            for ref, sha, _ in git_tools.stash_entries(root, timeout=probe_timeout)
+                            if sha == expected_commit
+                        ),
+                        "",
+                    )
+                    if current_ref and git_tools.stash_commit_at(
+                        root, selector=current_ref, timeout=probe_timeout,
+                    ) == expected_commit:
+                        _run_git(root, ["stash", "drop", current_ref], timeout=probe_timeout)
+                    git_tools.forget_worktree_stash(root, expected_commit, timeout=probe_timeout)
+                except (OSError, ValueError, PermissionError, TimeoutError):
+                    pass
+            return result
         result = _run_git(root, ["stash", action, selector], timeout=timeout)
         if result.get("ok"):
             try:

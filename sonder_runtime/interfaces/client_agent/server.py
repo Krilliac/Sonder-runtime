@@ -44,6 +44,7 @@ _CONNECTION_SLOTS = threading.BoundedSemaphore(_MAX_CONCURRENT_CONNECTIONS)
 _AUTH_FAILURE_THRESHOLD = 10
 _AUTH_FAILURE_WINDOW_SECONDS = 60.0
 _AUTH_LOCKOUT_SECONDS = 30.0
+_AUTH_FAILURE_DELAY_SECONDS = 0.05
 _MAX_CALL_ID_CHARS = 256
 _MAX_APPROVAL_TOKEN_CHARS = 256
 _MAX_TOOL_NAME_CHARS = 128
@@ -492,6 +493,8 @@ def build_wsgi_app(
     allowed_origins: Iterable[str] = (),
     approval_ttl_seconds: float = _DEFAULT_APPROVAL_TTL_SECONDS,
     clock: Callable[[], float] = time.monotonic,
+    auth_failure_delay_seconds: float | None = None,
+    sleep: Callable[[float], None] = time.sleep,
 ) -> Callable[[WSGIEnvironment, StartResponse], Iterable[bytes]]:
     """Build the WSGI callable for the local client companion."""
     normalized_origins = frozenset(
@@ -499,6 +502,11 @@ def build_wsgi_app(
     )
     lock = threading.Lock()
     ttl_seconds = max(1.0, float(approval_ttl_seconds))
+    failure_delay = (
+        max(0.0, float(_AUTH_FAILURE_DELAY_SECONDS))
+        if auth_failure_delay_seconds is None
+        else max(0.0, float(auth_failure_delay_seconds))
+    )
     challenges: list[_ApprovalChallenge] = []
     auth_failures: list[float] = []
     auth_blocked_until = 0.0
@@ -683,6 +691,8 @@ def build_wsgi_app(
                     if len(auth_failures) >= _AUTH_FAILURE_THRESHOLD:
                         auth_blocked_until = now + _AUTH_LOCKOUT_SECONDS
                         auth_failures.clear()
+            if failure_delay > 0.0:
+                sleep(failure_delay)
             if retry_after:
                 return _respond(
                     start_response,

@@ -471,3 +471,35 @@ def test_close_stops_writer_even_when_outbox_stays_full():
     assert writer is not None and writer.is_alive()
     transport.close()
     assert not writer.is_alive()
+
+
+def test_authorize_rejects_concurrent_grant_rotation_race():
+    import time
+    from sonder_runtime.bootstrap.mcp_lane_notifications import LaneNotificationPolicy
+    from sonder_runtime.interfaces.mcp.transport import McpTransportError
+
+    router = SubscriptionNotificationRouter()
+    grant = {"revision": 1, "expires": time.time() + 600, "revoked": False}
+
+    class _RotatingStore:
+        def add_fact_listener(self, _cb):
+            return lambda: None
+
+        def parent_grant_state(self, _parent):
+            return dict(grant)
+
+    def verify_then_rotate(_parent, _token):
+        # Token verified against revision 1, then another thread rotates to revision 2
+        # before authorize() pins the subscription's GrantScope revision.
+        grant["revision"] = 2
+
+    policy = LaneNotificationPolicy(
+        router,
+        verify_parent=verify_then_rotate,
+        store_provider=lambda: _RotatingStore(),
+    )
+    with pytest.raises(McpTransportError, match="parent authority is invalid"):
+        policy.authorize(
+            "lane.updated",
+            {"parent_session_id": "parent-race", "parent_token": "t" * 32},
+        )

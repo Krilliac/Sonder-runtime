@@ -88,15 +88,23 @@ class LaneNotificationPolicy:
             or not isinstance(token, str) or not 16 <= len(token) <= 256
         ):
             raise McpTransportError("parent authority is invalid")
+        store = self._attach()
+        state_before = self._read_grant_state(store, parent)
+        if state_before is None or state_before["revoked"] or state_before["expires"] <= time.time():
+            raise McpTransportError("parent authority is invalid")
         try:
             self._verify_parent(parent, token)
         except Exception:
             raise McpTransportError("parent authority is invalid") from None
-        store = self._attach()
-        state = self._read_grant_state(store, parent)
-        if state is None or state["revoked"] or state["expires"] <= time.time():
+        state_after = self._read_grant_state(store, parent)
+        if (
+            state_after is None
+            or state_after["revoked"]
+            or state_after["expires"] <= time.time()
+            or state_after["revision"] != state_before["revision"]
+        ):
             raise McpTransportError("parent authority is invalid")
-        return GrantScope(parent_session_id=parent, revision=state["revision"])
+        return GrantScope(parent_session_id=parent, revision=state_after["revision"])
 
     @staticmethod
     def _read_grant_state(store: Any, parent: str) -> Mapping[str, Any] | None:
