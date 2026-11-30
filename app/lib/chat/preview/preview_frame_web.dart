@@ -419,7 +419,8 @@ class PreviewFrame extends StatefulWidget {
   State<PreviewFrame> createState() => _PreviewFrameState();
 }
 
-class _PreviewFrameState extends State<PreviewFrame> {
+class _PreviewFrameState extends State<PreviewFrame>
+    with AutomaticKeepAliveClientMixin {
   web.HTMLIFrameElement? _frame;
   JSFunction? _listener;
   late final PreviewHeightGate _gate = PreviewHeightGate(
@@ -429,6 +430,12 @@ class _PreviewFrameState extends State<PreviewFrame> {
       });
   double _height = 220;
   String? _error;
+
+  /// A scripted run stays alive while it scrolls out of a lazy list: a rebuilt
+  /// frame would run the code again (for Python, downloading the runtime again
+  /// and losing the output). The static view is cheap to rebuild.
+  @override
+  bool get wantKeepAlive => widget.scripted;
 
   @override
   void initState() {
@@ -480,6 +487,7 @@ class _PreviewFrameState extends State<PreviewFrame> {
 
   @override
   Widget build(BuildContext context) {
+    super.build(context);
     final height = widget.scripted ? _height : widget.staticHeight;
     return Column(
       crossAxisAlignment: CrossAxisAlignment.stretch,
