@@ -255,6 +255,10 @@ class ChatStore {
       for (final t in threads) {
         final name = _nameFor(t.id);
         if (names.contains(name)) continue;
+        if (_protectedNames.contains(name)) {
+          unsaved.add(t);
+          continue;
+        }
         try {
           await backend.write(name, jsonEncode(capThread(t).toJson()));
           _wroteThisSession.add(name);
@@ -434,6 +438,11 @@ class ChatStore {
     for (final thread in kept) {
       final name = _nameFor(thread.id);
       keepNames.add(name);
+      if (_protectedNames.contains(name)) {
+        ok = false;
+        _written.remove(thread.id);
+        continue;
+      }
       try {
         final data = jsonEncode(capThread(thread).toJson());
         if (_written[thread.id] == data) continue;

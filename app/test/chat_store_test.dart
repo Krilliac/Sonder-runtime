@@ -19,6 +19,40 @@ ChatThread _thread(String id, List<ChatMessage> messages, {int minute = 0}) =>
 
 ChatMessage _user(String text) => ChatMessage(role: Role.user, content: text);
 
+class _MemoryChatBackend implements ChatStoreBackend {
+  final Map<String, String> files = <String, String>{};
+  final Set<String> unreadable = <String>{};
+  bool failRename = false;
+
+  @override
+  Future<List<String>> list() async => files.keys.toList();
+
+  @override
+  Future<String?> read(String name) async {
+    if (unreadable.contains(name)) {
+      throw const FileSystemException('permission denied');
+    }
+    return files[name];
+  }
+
+  @override
+  Future<void> write(String name, String data) async {
+    files[name] = data;
+  }
+
+  @override
+  Future<void> delete(String name) async {
+    files.remove(name);
+  }
+
+  @override
+  Future<void> rename(String from, String to) async {
+    if (failRename) throw const FileSystemException('storage full');
+    final value = files.remove(from);
+    if (value != null) files[to] = value;
+  }
+}
+
 void main() {
   setUp(() {
     SharedPreferences.setMockInitialValues(<String, Object>{});
@@ -179,5 +213,31 @@ void main() {
     expect(isAccountSecretLine('  /Admin_Login x y'), isTrue);
     expect(isAccountSecretLine('/loginfoo'), isFalse);
     expect(isAccountSecretLine('how do I /login?'), isFalse);
+  });
+
+  test(
+      'unreadable thread that cannot be quarantined is never overwritten by a later save of the same id',
+      () async {
+    final backend = _MemoryChatBackend()..failRename = true;
+    ChatStore.backend = backend;
+    backend.files['thread-locked.json'] = 'original unreadable bytes';
+    backend.unreadable.add('thread-locked.json');
+    backend.files['thread-broken.json'] = '{"id": "broken", "mess';
+    backend.files['thread-good.json'] =
+        jsonEncode(_thread('good', [_user('ok')], minute: 1).toJson());
+
+    final loaded = await ChatStore.load();
+    expect(loaded.map((t) => t.id), ['good']);
+
+    final ok = await ChatStore.save([
+      _thread('locked', [_user('replacement')], minute: 2),
+      _thread('broken', [_user('replacement2')], minute: 3),
+      _thread('good', [_user('updated')], minute: 4),
+    ]);
+    expect(ok, isFalse);
+    expect(ChatStore.persistFailed.value, isTrue);
+    expect(backend.files['thread-locked.json'], 'original unreadable bytes');
+    expect(backend.files['thread-broken.json'], '{"id": "broken", "mess');
+    expect(backend.files['thread-good.json'], contains('updated'));
   });
 }
