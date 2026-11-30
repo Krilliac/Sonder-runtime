@@ -138,7 +138,7 @@ not create ledger records or checkboxes.
 | AGENT-004 | PROVEN-CONTRACT | `REMAINING-AGENT-004-008-009.md`; `tests/test_remaining_agent_004_008_009.py` directly covers the typed built-in preset catalog, including `researcher`. |
 | AGENT-005 | PROVEN-CONTRACT | `REMAINING-AGENT-005-JOB-002-004.md`; `tests/test_remaining_agent_005_job_integration.py` directly covers restart-persistent lineage and bounded read-only descendant/operator queries. |
 | AGENT-006 | PROVEN-CONTRACT | `REMAINING-AGENT-006.md`; `tests/test_remaining_durable_subagents.py` directly covers SQLite lineage/checkpoint CAS, restart resume, durable cancellation, and orphan recovery. |
-| AGENT-007 | PROVEN-CONTRACT | `WP5-AGENT-003.md`, `WP5-SUBAGENT-001.md`, `AGENT-007-BUDGET-ADMISSION-2026-08-21.md`; role/depth/count/concurrency admission enforcement, durable budget fields, and reservation release are focused-tested. |
+| AGENT-007 | PROVEN-CONTRACT | `WP5-AGENT-003.md`, `AGENT-007-BUDGET-ADMISSION-2026-08-21.md`; role/depth/count/concurrency admission enforcement, durable budget fields, and reservation release are focused-tested. |
 | AGENT-008 | PROVEN-CONTRACT | `REMAINING-AGENT-004-008-009.md`; `tests/test_remaining_agent_004_008_009.py` directly covers read/write workspace containment and parent-context isolation. |
 | AGENT-009 | PROVEN-CONTRACT | `REMAINING-AGENT-004-008-009.md`; `tests/test_remaining_agent_004_008_009.py` directly covers port-backed delegation, accepted events, bounded result evidence, and lineage validation. |
 | AGENT-010 | PROVEN-CONTRACT | `REMAINING-AGENT-010.md`; `tests/test_remaining_agent_010.py` directly covers the explorer → architect → editor → verifier → reviewer → integrator path, preset routing, durable lineage binding, evidence-backed terminal state, failure short-circuiting, and workspace enforcement. Durable child records remain provider-owned. |
@@ -147,7 +147,7 @@ not create ledger records or checkboxes.
 
 | ID | Finding | Current evidence or missing proof |
 |---|---|---|
-| JOB-001 | PROVEN-CONTRACT | `WP5-JOB-001.md`; typed dependency-ordered generic jobs and `tests/test_wp5_generic_jobs.py`. |
+| JOB-001 | PROVEN-CONTRACT | `GENERIC-JOB-LIVE-INTEGRATION-2026-08-21.md`; generic jobs ride the durable job registry (`GenericJobExecutor` removed 2026-11-28 as unused). |
 | JOB-002 | PROVEN-CONTRACT | `REMAINING-AGENT-005-JOB-002-004.md`; `tests/test_remaining_agent_005_job_integration.py` directly covers durable start/list/poll/stream linkage and the SQLite registry boundary. |
 | JOB-003 | PROVEN-CONTRACT | `REMAINING-AGENT-005-JOB-002-004.md`; `tests/test_remaining_agent_005_job_integration.py` directly covers restart reconciliation, orphan recovery, and truthful incomplete-cleanup handling. |
 | JOB-004 | PROVEN-CONTRACT | `REMAINING-JOB-004-LOOP-006-PROCESS-TREE.md`, `JOB-004-PROCESS-PROVIDER-INTEGRATION-2026-08-21.md`; concrete subprocess provider wiring preserves process-group/tree cancellation, cleanup receipts, incomplete-cleanup truth, and terminal status propagation. |

@@ -27,6 +27,7 @@ import sonder_runtime.adapters.reference_lookup_state as _lookup_state
 from sonder_runtime.adapters.filesystem import atomic_json as _atomic_json
 from sonder_runtime.domain.reference_lookup.applies import AppliesRule
 from sonder_runtime.domain.runtime_policy import rules as _rules
+from sonder_runtime.platform import feature_gates
 from sonder_runtime.platform import paths as runtime_paths
 import sonder_runtime.adapters.model_lists as _model_lists
 
@@ -164,6 +165,8 @@ def long_context_tier(policy=None, env=None) -> dict:
 
 def npu_mode(capability, policy=None) -> str:
     """Effective accelerator mode for one capability; unknown means off."""
+    if not feature_gates.enabled(feature_gates.NPU):
+        return "off"
     policy = load(create=False) if policy is None else policy
     return _rules.npu_mode(capability, policy)
 
@@ -404,6 +407,8 @@ def update(
         if npu:
             if not isinstance(npu, dict):
                 raise ValueError("npu update must be a JSON object")
+            if any(str(value or "").strip().lower() not in ("", "off") for value in npu.values()):
+                feature_gates.require(feature_gates.NPU, "enabling NPU acceleration")
             unknown = set(npu) - ({"mode"} | set(NPU_CAPABILITIES))
             if unknown:
                 raise ValueError(
@@ -464,14 +469,15 @@ def format_policy(policy=None) -> str:
             lane, tier, policy["local_models"][tier],
         ))
     npu = policy.get("npu") or DEFAULT_NPU
-    lines.append(
-        "  npu accelerator: mode=%s (routing=%s, embeddings=%s)"
-        % (
-            npu.get("mode", "off"),
-            npu.get("routing") or "-",
-            npu.get("embeddings") or "-",
+    if feature_gates.enabled(feature_gates.NPU):
+        npu_text = "mode=%s (routing=%s, embeddings=%s)" % (
+            npu.get("mode", "off"), npu.get("routing") or "-", npu.get("embeddings") or "-",
         )
-    )
+    else:
+        npu_text = "mode=off (%s; stored mode=%s)" % (
+            feature_gates.effective_npu_note(), npu.get("mode", "off"),
+        )
+    lines.append("  npu accelerator: " + npu_text)
     lines.append("  " + format_long_context_overflow(policy))
     for provider, tiers in sorted((policy.get("provider_models") or {}).items()):
         lines.append("  %s tier models (used only where that provider is bound): %s" % (
