@@ -103,7 +103,9 @@ def test_subprocess_provider_forwards_negotiated_subscription_notifications():
         timeout_seconds=2,
     )
     request = "".join([
-        _frame(1, "initialize", {"protocolVersions": ["2.0"], "capabilities": {"tools": {}}}),
+        _frame(1, "initialize", {
+            "protocolVersions": ["2.0"], "capabilities": {"tools": {}, "notifications": {}},
+        }),
         _frame(2, "sonder/subscribe", {"event": "progress"}),
         _frame(3, "tools/call", {"name": "echo", "arguments": {"value": "v"}}),
     ])
