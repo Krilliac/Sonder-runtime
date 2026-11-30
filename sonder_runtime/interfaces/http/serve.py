@@ -350,6 +350,55 @@ def _request_route(path) -> str:
     return urllib.parse.urlsplit(str(path or "")).path.rstrip("/") or "/"
 
 
+def _strip_url_query(target: str) -> str:
+    """Drop URL query, fragment, and userinfo before writing access logs."""
+    if not target:
+        return target
+    if any(ch in target for ch in "\t\r\n"):
+        head = target.split("?", 1)[0].split("#", 1)[0]
+        scheme, sep, rest = head.partition("://")
+        if sep:
+            authority, slash, path = rest.partition("/")
+            if "@" in authority:
+                authority = authority.rsplit("@", 1)[1]
+            return f"{scheme}://{authority}{slash}{path}"
+        return head
+    try:
+        parts = urllib.parse.urlsplit(target)
+    except ValueError:
+        return target.split("?", 1)[0].split("#", 1)[0]
+    netloc = parts.netloc
+    if "@" in netloc:
+        netloc = netloc.rsplit("@", 1)[1]
+    return urllib.parse.urlunsplit((parts.scheme, netloc, parts.path, "", ""))
+
+
+def _requestline_target(requestline: str) -> str:
+    """Extract the request-target portion of a raw HTTP request line."""
+    if not requestline:
+        return ""
+    _method, sep, rest = requestline.partition(" ")
+    if not sep:
+        return requestline
+    target_part, rsep, tail = rest.rpartition(" ")
+    if rsep and tail.startswith("HTTP/"):
+        return target_part
+    return rest
+
+
+def _sanitize_requestline(requestline: str) -> str:
+    """Rebuild an HTTP request line without URL query, fragment, or userinfo."""
+    if not requestline:
+        return requestline
+    method, sep, rest = requestline.partition(" ")
+    if not sep:
+        return _strip_url_query(requestline)
+    target_part, rsep, tail = rest.rpartition(" ")
+    if rsep and tail.startswith("HTTP/"):
+        return f"{method} {_strip_url_query(target_part)} {tail}"
+    return f"{method} {_strip_url_query(rest)}"
+
+
 _job_record_payload = _config_wiring.job_record_payload
 _job_start_payload = _config_wiring.job_start_payload
 _job_output_event_payload = _config_wiring.job_output_event_payload
@@ -2498,12 +2547,49 @@ class Handler(BaseHTTPRequestHandler):
         super().send_error(code, message, explain)
 
     def log_message(self, fmt, *args):
-        if (is_artifact_route(getattr(self, "path", ""))
-                or is_memory_replication_route(getattr(self, "path", ""))
-                or is_app_control_route(getattr(self, "path", ""))):
-            sys.stderr.write("[sonder_serve] private transfer response\n")
-            return
-        sys.stderr.write("[sonder_serve] %s\n" % (fmt % args))
+        candidates = [getattr(self, "path", "")]
+        raw_requestline = getattr(self, "requestline", "")
+        if isinstance(raw_requestline, str) and raw_requestline:
+            candidates.append(_requestline_target(raw_requestline))
+        if fmt == '"%s" %s %s' and args and isinstance(args[0], str):
+            candidates.append(_requestline_target(args[0]))
+        for candidate in candidates:
+            if not isinstance(candidate, str) or not candidate:
+                continue
+            stripped = _strip_url_query(candidate)
+            if (
+                is_artifact_route(candidate)
+                or is_artifact_route(stripped)
+                or is_memory_replication_route(candidate)
+                or is_memory_replication_route(stripped)
+                or is_app_control_route(candidate)
+                or is_app_control_route(stripped)
+            ):
+                sys.stderr.write("[sonder_serve] private transfer response\n")
+                return
+        if fmt == '"%s" %s %s' and args and isinstance(args[0], str):
+            args = (_sanitize_requestline(args[0]), *args[1:])
+        message = fmt % args
+        if isinstance(raw_requestline, str) and raw_requestline:
+            clean_req = _sanitize_requestline(raw_requestline)
+            if clean_req != raw_requestline:
+                message = (
+                    message
+                    .replace(raw_requestline, clean_req)
+                    .replace(repr(raw_requestline), repr(clean_req))
+                )
+        raw_path = getattr(self, "path", "")
+        if isinstance(raw_path, str) and raw_path:
+            clean_path = _strip_url_query(raw_path)
+            if clean_path != raw_path:
+                message = (
+                    message
+                    .replace(raw_path, clean_path)
+                    .replace(repr(raw_path), repr(clean_path))
+                )
+        sys.stderr.write(
+            "[sonder_serve] %s\n" % message.translate(self._control_char_table)
+        )
 
     def do_OPTIONS(self):
         # BaseHTTPRequestHandler may reuse this Handler for several HTTP/1.1
