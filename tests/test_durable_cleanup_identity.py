@@ -1295,24 +1295,24 @@ def test_startup_observation_rejects_empty_identity():
 # moved site fails here until someone reviews and classifies it.
 REVIEWED_CLEANUP_REQUEST_SITES = {
     ("sonder_runtime/adapters/execution/process_jobs.py",
-     "SubprocessJobProvider._exited_group_outcome"): ("live", "live"),
+     "SubprocessJobProvider._exited_group_outcome"): ("durable", "live", "live"),
     ("sonder_runtime/adapters/mcp_subprocess.py",
-     "McpSubprocessProvider._terminate_and_join"): ("durable", "live"),
+     "McpSubprocessProvider._terminate_and_join"): ("durable", "durable", "live"),
     ("sonder_runtime/adapters/mcp_subprocess.py",
-     "McpSubprocessProvider._terminate"): ("durable", "live"),
+     "McpSubprocessProvider._terminate"): ("durable", "durable", "live"),
     ("sonder_runtime/adapters/persistence/sqlite/job_registry.py",
-     "SQLiteDurableJobRegistry._blanket_cleanup"): ("durable", "durable"),
+     "SQLiteDurableJobRegistry._blanket_cleanup"): ("durable", "per-job", "per-job"),
     ("sonder_runtime/adapters/persistence/sqlite/job_registry.py",
-     "SQLiteDurableJobRegistry._proof_cleanup"): ("durable", "per-job"),
+     "SQLiteDurableJobRegistry._proof_cleanup"): ("durable", "per-job", "per-job"),
     ("sonder_runtime/application/capabilities/jobs.py",
-     "JobRegistryService.cancel_with_cleanup"): ("per-job", "per-job"),
+     "JobRegistryService.cancel_with_cleanup"): ("durable", "per-job", "per-job"),
     ("sonder_runtime/application/jobs/durable_registry.py",
-     "DurableJobRegistry.cleanup_request"): ("durable", "durable"),
+     "DurableJobRegistry.cleanup_request"): ("durable", "durable", "durable"),
     ("sonder_runtime/application/operations/graceful_drain.py",
-     "_cleanup_request"): ("durable", "durable"),
+     "_cleanup_request"): ("durable", "durable", "durable"),
 }
 
-_CLASSIFIED_KEYWORDS = ("live_handle", "root_exited")
+_CLASSIFIED_KEYWORDS = ("live_handle", "root_exited", "signal_survivors")
 _REQUEST = "ProcessTreeCleanupRequest"
 
 
@@ -1446,4 +1446,154 @@ def test_cleanup_request_guard_accepts_calls_imports_isinstance_and_annotations(
     )
     sites, _aliases, violations = _scan_cleanup_request_sites(source)
     assert violations == []
-    assert sites == {"f": ("durable", "per-job")}
+    assert sites == {"f": ("durable", "durable", "per-job")}
+
+
+# -- merge regressions: exited roots with no recorded identity -------------------
+#
+# Proof-mode startup recovery sends ``root_exited=True, signal_survivors=False``
+# for an exited root whose identity was never recorded.  Such a request can never
+# signal, so the supervisor must still run the signal-0 group-absence probe
+# instead of refusing it for the missing identity.
+
+def _exited_request(**overrides) -> ProcessTreeCleanupRequest:
+    values = dict(
+        job_id="noid", process_id=FAKE_PID, process_group_id=FAKE_PID,
+        process_identity=None, root_exited=True, signal_survivors=False,
+    )
+    values.update(overrides)
+    return ProcessTreeCleanupRequest(**values)
+
+
+def test_identityless_exited_root_with_absent_group_is_proven_without_signalling():
+    supervisor, fake_os, fake_subprocess, probe = _supervisor("posix", group_absent=True)
+
+    receipt = supervisor.cleanup(_exited_request())
+
+    assert receipt.complete is True and receipt.refusal is None
+    assert receipt.root_state is RootState.DEAD
+    assert fake_os.killpg_calls == [(FAKE_PID, 0)]
+    assert fake_subprocess.runs == [] and probe.calls == []
+
+
+def test_identityless_exited_root_with_live_group_is_reported_never_signalled():
+    supervisor, fake_os, fake_subprocess, _probe = _supervisor("posix", group_absent=False)
+
+    receipt = supervisor.cleanup(_exited_request())
+
+    assert receipt.complete is False and receipt.requested is False
+    assert receipt.disposition is CleanupDisposition.RETRY
+    assert fake_os.killpg_calls == [(FAKE_PID, 0)]  # signal 0 only, never SIGKILL
+    assert fake_subprocess.runs == []
+
+
+def test_identityless_exited_root_that_may_signal_is_still_refused():
+    supervisor, fake_os, fake_subprocess, _probe = _supervisor("posix", group_absent=True)
+
+    receipt = supervisor.cleanup(_exited_request(signal_survivors=True))
+
+    assert receipt.refusal is CleanupRefusal.NO_IDENTITY
+    assert _signals(fake_os, fake_subprocess) == []
+
+
+@pytest.mark.skipif(__import__("os").name != "posix", reason="process groups are POSIX-only")
+@pytest.mark.parametrize("cancel", [False, True])
+def test_registry_settles_identityless_exited_root_with_absent_group(tmp_path, cancel):
+    from tests import test_job_startup_recovery as startup
+
+    registry = SQLiteDurableJobRegistry(tmp_path / "jobs.db")
+    registry.start(startup._identity("noid"), metadata=startup._dead_owner())
+    registry.transition("noid", JobStatus.RUNNING)
+    if cancel:
+        registry.transition("noid", JobStatus.CANCELLATION_REQUESTED)
+    pid = startup._dead_pid()
+    startup._attach(
+        registry, "noid", process_id=pid, process_group_id=pid,
+        process_instance_identity="", process_exited_before_fingerprint="1",
+    )
+    supervisor, fake_os, _subprocess, _probe = _supervisor("posix", group_absent=True)
+
+    registry.reconcile_with_cleanup(supervisor)
+
+    record = registry.poll("noid")
+    assert record.status is (JobStatus.CANCELLED if cancel else JobStatus.INTERRUPTED)
+    assert registry.view("noid").metadata["recovery_outcome"]["tree_proof"] == "process-group"
+    assert fake_os.killpg_calls == [(pid, 0)]
+
+
+# -- blanket-mode cleanup markers -----------------------------------------------
+
+class _ScriptedSupervisor:
+    """Records requests and answers each with the next scripted receipt factory."""
+
+    def __init__(self, *factories) -> None:
+        self.factories = list(factories)
+        self.requests: list[ProcessTreeCleanupRequest] = []
+
+    def cleanup(self, request: ProcessTreeCleanupRequest) -> ProcessTreeCleanupReceipt:
+        self.requests.append(request)
+        return self.factories.pop(0)(request)
+
+
+def _refused(request):
+    return ProcessTreeCleanupReceipt(
+        request.job_id, False, complete=False, detail="refused",
+        refusal=CleanupRefusal.PROBE_UNKNOWN, root_state=RootState.UNKNOWN,
+    )
+
+
+def _requested_incomplete(request):
+    return ProcessTreeCleanupReceipt(request.job_id, True, complete=False, detail="requested")
+
+
+def _root_gone(request):
+    return ProcessTreeCleanupReceipt(
+        request.job_id, False, complete=False, detail="root gone",
+        refusal=CleanupRefusal.ROOT_GONE, root_state=RootState.DEAD,
+    )
+
+
+def _blanket(registry, supervisor, probe):
+    return registry.reconcile_with_cleanup(
+        supervisor, owner_instance_id="old", owner_alive=False, process_probe=probe,
+    )
+
+
+def test_blanket_refused_receipt_writes_no_marker_and_is_retried(tmp_path):
+    registry = SQLiteDurableJobRegistry(tmp_path / "jobs.db")
+    _running_job(registry, "refused", {"process_instance_identity": RECORDED})
+    supervisor = _ScriptedSupervisor(_refused, _refused)
+    probe = FakeProbe(PROCESS_ALIVE, RECORDED)
+
+    _blanket(registry, supervisor, probe)
+    assert "recovery_cleanup_identity" not in (registry.view("refused").metadata or {})
+    _blanket(registry, supervisor, probe)
+
+    assert len(supervisor.requests) == 2
+    assert all(not r.root_exited and r.signal_survivors for r in supervisor.requests)
+    assert registry.poll("refused").status is JobStatus.RUNNING
+
+
+def test_blanket_requested_receipt_writes_marker(tmp_path):
+    registry = SQLiteDurableJobRegistry(tmp_path / "jobs.db")
+    _running_job(registry, "asked", {"process_instance_identity": RECORDED})
+    supervisor = _ScriptedSupervisor(_requested_incomplete)
+
+    _blanket(registry, supervisor, FakeProbe(PROCESS_ALIVE, RECORDED))
+
+    assert registry.view("asked").metadata["recovery_cleanup_identity"] == RECORDED
+
+
+def test_blanket_marked_identity_that_died_is_settled_without_resignalling(tmp_path):
+    registry = SQLiteDurableJobRegistry(tmp_path / "jobs.db")
+    _running_job(registry, "died", {"process_instance_identity": RECORDED})
+    supervisor = _ScriptedSupervisor(_requested_incomplete, _root_gone)
+
+    _blanket(registry, supervisor, FakeProbe(PROCESS_ALIVE, RECORDED))
+    assert registry.poll("died").status is JobStatus.RUNNING
+    report = _blanket(registry, supervisor, FakeProbe(PROCESS_DEAD, None))
+
+    second = supervisor.requests[1]
+    assert second.root_exited is True and second.signal_survivors is False
+    assert registry.poll("died").status is JobStatus.INTERRUPTED
+    assert report.uncontained_job_ids == ("died",)

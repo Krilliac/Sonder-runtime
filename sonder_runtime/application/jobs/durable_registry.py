@@ -231,9 +231,13 @@ class ProcessTreeCleanupReceipt:
 class JobRecoveryReport:
     """Typed result of bounded restart reconciliation and cleanup.
 
+    ``interrupted_job_ids`` lists jobs written as interrupted by recovery.  In
+    proof mode that includes records settled on a refusal or with only the
+    root's death proven (the settlement outcome is recorded on the job);
+    ``uncontained_job_ids`` is always empty there.  In blanket mode
     ``interrupted_job_ids`` lists jobs whose orphan tree cleanup was proven
-    complete.  ``uncontained_job_ids`` lists jobs that were settled as
-    interrupted although no signal was sent because the supervisor returned a
+    complete, and ``uncontained_job_ids`` lists jobs settled as interrupted
+    although no signal was sent because the supervisor returned a
     deterministic ``CleanupRefusal`` (no recorded identity, the recorded pid
     now belongs to another process, no process group, unsupported platform);
     their process tree is not proven contained.  A ``PROBE_UNKNOWN`` refusal

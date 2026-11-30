@@ -68,7 +68,11 @@ class ProcessTreeSupervisor:
     def cleanup(self, request: ProcessTreeCleanupRequest) -> ProcessTreeCleanupReceipt:
         if not isinstance(request, ProcessTreeCleanupRequest):
             raise TypeError("request must be a ProcessTreeCleanupRequest")
-        if not request.live_handle and request.process_identity is None:
+        reports_only = request.root_exited and not request.signal_survivors
+        if not request.live_handle and request.process_identity is None and not reports_only:
+            # A request that can never signal (the root exited and survivors are
+            # only reported) needs no identity: _confirm_exited_group probes the
+            # group with signal 0 and proves absence or reports it.
             _LOG.warning(
                 "refusing process-tree cleanup without a live handle or a "
                 "recorded process identity: job_id=%r pid=%d",
@@ -225,6 +229,7 @@ class ProcessTreeSupervisor:
             return ProcessTreeCleanupReceipt(
                 request.job_id, False, complete=False,
                 detail="root exited but its process group still exists; not signalled",
+                root_state=RootState.DEAD,
             )
         if request.process_identity is None:
             return ProcessTreeCleanupReceipt(

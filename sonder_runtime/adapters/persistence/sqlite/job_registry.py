@@ -1600,10 +1600,17 @@ class SQLiteDurableJobRegistry(SQLiteWorkerCapacity):
             # handed to the supervisor, which refuses without signalling, and
             # the refusal below settles the record instead of retrying forever.
             identity = intent.process_identity
+            root_exited = False
             if identity is not None and (self.view(intent.record_id).metadata or {}).get(
                     "recovery_cleanup_identity") == identity:
                 state, _observed = process_probe(intent.process_id, identity)
-                if state != PROCESS_ALIVE:
+                if state == PROCESS_DEAD:
+                    # Cleanup was requested earlier but never proven complete
+                    # (every taskkill receipt, a failed killpg).  The root is
+                    # gone, so re-ask only for proof or a refusal that settles
+                    # the job: never re-send a signal to a dead root's group.
+                    root_exited = True
+                elif state != PROCESS_ALIVE:
                     continue
             # Rebuilt from the durable record: the pid may have been recycled
             # since it was recorded.  No live handle is asserted, so the
@@ -1612,6 +1619,7 @@ class SQLiteDurableJobRegistry(SQLiteWorkerCapacity):
                 intent.record_id, intent.process_id, intent.process_group_id,
                 intent.max_descendants, intent.reason,
                 process_identity=identity,
+                root_exited=root_exited, signal_survivors=not root_exited,
             )
             receipt = supervisor.cleanup(request)
             if not isinstance(receipt, ProcessTreeCleanupReceipt):
