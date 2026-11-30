@@ -71,6 +71,12 @@ def _guard_miss(monkeypatch, transport):
     monkeypatch.setattr(server, "_web_denial_guard", lambda *a, **k: None)
 
 
+# A /train turn runs a practice task and its checker inside the request; a fully
+# loaded runner needs far longer than _request's five-second default.  A broken
+# handler still fails: the reply content is asserted, and a hang times out.
+_TRAIN_TIMEOUT = 60
+
+
 def _train_over_http(monkeypatch, tmp_path, session):
     """POST ``/train 1`` through the real HTTP handler; one practice task asks QUESTION."""
     from tests.test_serve_auth import _http_server, _request
@@ -85,7 +91,8 @@ def _train_over_http(monkeypatch, tmp_path, session):
         status, _headers, payload = _request(
             port, "POST", "/v1/chat/completions",
             body=_chat_body(session, model="sonder", prompt="/train 1"),
-            headers={"Content-Type": "application/json"})
+            headers={"Content-Type": "application/json"},
+            timeout=_TRAIN_TIMEOUT)
     assert status == 200, payload
     return json.loads(payload)
 
