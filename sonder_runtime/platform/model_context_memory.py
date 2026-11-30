@@ -163,3 +163,49 @@ class ModelContextMemory:
         if cloud or pinned:
             return auto
         return declared_context.apply_declared_ceiling(auto, self.declared_for(model))
+
+
+MODEL_METADATA_CACHE_MAX_SIZE = DEFAULT_MAX_ENTRIES
+
+
+def bounded_cache_put(cache, key, value, max_size=MODEL_METADATA_CACHE_MAX_SIZE):
+    """Insert ``key`` into ``cache`` with oldest-first eviction at ``max_size``."""
+    if key in cache:
+        del cache[key]
+    cache[key] = value
+    cap = max(1, int(max_size))
+    while len(cache) > cap:
+        oldest = next(iter(cache))
+        del cache[oldest]
+
+
+class RecencySet(set):
+    """A set that evicts its oldest-added member once it holds more than ``max_size``.
+
+    ``add`` records recency; members that arrive by ``update`` (or leave by
+    ``clear``/``discard``) are tolerated: eviction falls back to an arbitrary
+    member when no recency is known. Callers hold their own lock.
+    """
+
+    def __init__(self, iterable=(), max_size=MODEL_METADATA_CACHE_MAX_SIZE):
+        super().__init__(iterable)
+        self._max_size = max_size
+        self._order = {}
+
+    def add(self, name):
+        order = self._order
+        if len(order) > len(self):
+            for stale in [k for k in order if k not in self]:
+                del order[stale]
+        if name in order:
+            del order[name]
+        order[name] = None
+        super().add(name)
+        cap = max(1, int(self._max_size))
+        while len(self) > cap:
+            if order:
+                oldest = next(iter(order))
+                del order[oldest]
+                self.discard(oldest)
+            else:
+                self.pop()

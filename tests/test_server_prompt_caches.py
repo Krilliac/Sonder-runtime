@@ -5,8 +5,6 @@ import builtins
 import os
 from types import SimpleNamespace
 
-import pytest
-
 import server
 from sonder_runtime.platform import system_profile
 

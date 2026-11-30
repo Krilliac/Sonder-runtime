@@ -90,7 +90,7 @@ from sonder_runtime.adapters.web import live_reload
 from sonder_runtime.platform import system_profile
 import emotion_vectors
 import preference_learning
-from sonder_runtime.adapters import process_liveness, loaded_source as _loaded_source
+from sonder_runtime.adapters import process_liveness, loaded_source as _loaded_source, turn_db
 import web_tools
 import local_service_probe as local_probe
 import web_intents
@@ -908,22 +908,7 @@ _THINKING_CAPABILITY_LOCK = threading.Lock()
 # request switch that asks for it.  Keep that transport capability separate
 # from the observed reasoning cache: disabling the request switch must not
 # make the model look non-reasoning for budgeting or output handling.
-_MODEL_METADATA_CACHE_MAX_SIZE = 256
-
-
-def _bounded_cache_put(cache, key, value, max_size=_MODEL_METADATA_CACHE_MAX_SIZE):
-    """Insert ``key`` into ``cache`` with oldest-first eviction at ``max_size``."""
-    if key in cache:
-        del cache[key]
-    cache[key] = value
-    cap = max(1, int(max_size))
-    while len(cache) > cap:
-        oldest = next(iter(cache))
-        del cache[oldest]
-
-
-_THINK_OPTION_UNSUPPORTED_CACHE = set()
-_THINK_OPTION_UNSUPPORTED_ORDER = {}
+_THINK_OPTION_UNSUPPORTED_CACHE = model_context_memory.RecencySet()
 def _apply_cloud_thinking_policy(payload, model, *, compact=False):
     """Apply hosted-model thinking controls without changing custom models."""
     return _apply_cloud_thinking_policy_controls(
@@ -944,7 +929,7 @@ def _remember_thinking_model(model):
     if not name:
         return
     with _THINKING_CAPABILITY_LOCK:
-        _bounded_cache_put(_THINKING_CAPABILITY_CACHE, name, True)
+        model_context_memory.bounded_cache_put(_THINKING_CAPABILITY_CACHE, name, True)
 
 
 def _known_thinking_model(model) -> bool:
@@ -970,24 +955,7 @@ def _remember_unsupported_think_option(model) -> None:
     if not name:
         return
     with _THINKING_CAPABILITY_LOCK:
-        if len(_THINK_OPTION_UNSUPPORTED_ORDER) > len(_THINK_OPTION_UNSUPPORTED_CACHE):
-            for stale in [
-                k for k in _THINK_OPTION_UNSUPPORTED_ORDER
-                if k not in _THINK_OPTION_UNSUPPORTED_CACHE
-            ]:
-                del _THINK_OPTION_UNSUPPORTED_ORDER[stale]
-        if name in _THINK_OPTION_UNSUPPORTED_ORDER:
-            del _THINK_OPTION_UNSUPPORTED_ORDER[name]
-        _THINK_OPTION_UNSUPPORTED_ORDER[name] = None
         _THINK_OPTION_UNSUPPORTED_CACHE.add(name)
-        cap = max(1, int(_MODEL_METADATA_CACHE_MAX_SIZE))
-        while len(_THINK_OPTION_UNSUPPORTED_CACHE) > cap:
-            if _THINK_OPTION_UNSUPPORTED_ORDER:
-                oldest = next(iter(_THINK_OPTION_UNSUPPORTED_ORDER))
-                del _THINK_OPTION_UNSUPPORTED_ORDER[oldest]
-                _THINK_OPTION_UNSUPPORTED_CACHE.discard(oldest)
-            else:
-                _THINK_OPTION_UNSUPPORTED_CACHE.pop()
 
 
 def _cloud_extra_usage_fallback(model, error):
@@ -1296,6 +1264,7 @@ MAX_TURNS = int(os.environ.get("SONDER_MAX_TURNS", "12"))
 _STRUCTURED_UNIQUE_ITEMS_MAX_ITEMS = 256
 
 _DB_PATH = sonder_paths.memory_db_path()
+_turn_db_scope, _TURN_DB, _BorrowedConnection = turn_db.bindings(lambda: _DB_PATH, lambda: _open_db)
 
 from sonder_runtime.adapters.observability.response_formatting import (
     FOOTER_PREFIX,
@@ -1582,134 +1551,8 @@ def _maybe_live_reload(*, create_policy=True):
     _refresh_runtime_policy(create=create_policy)
 
 
-_TURN_DB = threading.local()
-
-
-class _BorrowedConnection:
-    """A borrower's view of the current turn's thread-local SQLite handle.
-
-    It behaves like the private ``sqlite3.Connection`` the borrower would
-    otherwise have opened: ``with conn:`` commits on success and rolls back on
-    an exception, and ``close()`` discards any transaction the borrower left
-    open (``sqlite3.Connection.close`` does not commit), restores connection
-    attributes the borrower changed, and detaches the view so later use raises
-    ``ProgrammingError`` exactly as a closed connection does. Only the shared
-    handle itself stays open; the turn scope closes it.
-
-    Borrowed only when the shared handle has no open transaction (see
-    ``_borrowable_turn_handle``), so any transaction open at ``close()`` was
-    opened after the borrow, i.e. by this borrower in the sequential nested
-    call pattern this serves; a turn must not leave its own uncommitted writes
-    on the shared handle across a nested borrower's lifetime, since the
-    borrower's commit/rollback/close acts on them exactly as it would on a
-    private connection's. Thread affinity: the shared handle is
-    thread-local and ``check_same_thread=True``; never pass a view across
-    threads.
-    """
-
-    __slots__ = ("_conn", "_closed", "_saved_attrs")
-
-    def __init__(self, conn):
-        object.__setattr__(self, "_conn", conn)
-        object.__setattr__(self, "_closed", False)
-        object.__setattr__(self, "_saved_attrs", {})
-
-    def _target(self):
-        if object.__getattribute__(self, "_closed"):
-            raise memory_store.sqlite3.ProgrammingError("Cannot operate on a closed database.")
-        return object.__getattribute__(self, "_conn")
-
-    def close(self):
-        if object.__getattribute__(self, "_closed"):
-            return None
-        object.__setattr__(self, "_closed", True)
-        conn = object.__getattribute__(self, "_conn")
-        saved = object.__getattribute__(self, "_saved_attrs")
-        try:
-            if conn.in_transaction:
-                conn.rollback()
-        finally:
-            for name, value in saved.items():
-                setattr(conn, name, value)
-            saved.clear()
-        return None
-
-    def __getattr__(self, name):
-        return getattr(object.__getattribute__(self, "_target")(), name)
-
-    def __setattr__(self, name, value):
-        conn = object.__getattribute__(self, "_target")()
-        saved = object.__getattribute__(self, "_saved_attrs")
-        if name not in saved:
-            saved[name] = getattr(conn, name)
-        setattr(conn, name, value)
-
-    def __enter__(self):
-        object.__getattribute__(self, "_target")()
-        return self
-
-    def __exit__(self, exc_type, exc, tb):
-        # sqlite3.Connection.__exit__: commit on success, roll back on error,
-        # never suppress the exception.
-        return object.__getattribute__(self, "_target")().__exit__(exc_type, exc, tb)
-
-
-def _borrowable_turn_handle():
-    """The turn's shared handle when a borrower may use it, else None.
-
-    Never lend a handle with an open transaction: the borrower's commit,
-    rollback or close would act on work it does not own.
-    """
-    active = getattr(_TURN_DB, "entry", None)
-    if (
-        active is not None
-        and active[0] == _DB_PATH
-        and not getattr(active[1], "in_transaction", False)
-    ):
-        return active[1]
-    return None
-
-
 def _open_db():
-    shared = _borrowable_turn_handle()
-    if shared is not None:
-        return _BorrowedConnection(shared)
-    return memory_store.connect(_DB_PATH, check_same_thread=True)
-
-
-@contextlib.contextmanager
-def _turn_db_scope():
-    """Reuse one thread-local SQLite handle across nested _open_db calls in a turn.
-
-    Nested callers get a borrowed view (see ``_BorrowedConnection``) when
-    targeting the same DB path and no transaction is open on the shared
-    handle; otherwise a fresh connection is opened and pinned for the inner
-    scope, and the outer pin is restored when that scope exits. The real
-    handle is always closed on exit.
-    """
-    shared = _borrowable_turn_handle()
-    if shared is not None:
-        borrowed = _BorrowedConnection(shared)
-        try:
-            yield borrowed
-        finally:
-            borrowed.close()
-        return
-    previous = getattr(_TURN_DB, "entry", None)
-    conn = _open_db()
-    # Only a real connection is pinned (a test double opened through a
-    # patched _open_db is used as-is, as before the turn scope existed).
-    entry = (_DB_PATH, conn) if isinstance(conn, memory_store.sqlite3.Connection) else None
-    if entry is not None:
-        _TURN_DB.entry = entry
-    try:
-        yield conn
-    finally:
-        try:
-            if entry is not None and getattr(_TURN_DB, "entry", None) is entry:
-                _TURN_DB.entry = previous
-        finally:
-            conn.close()
+    return turn_db.borrow_or_open(_DB_PATH, memory_store.connect, check_same_thread=True)
 
 
 # A status surface may wait a moment for a busy store; it may not wait the
@@ -1876,9 +1719,7 @@ _MODEL_CONTEXT_CACHE_NEGATIVE_TTL = 30.0
 # Attention geometry parsed from the same /api/show response, guarded by
 # _MODEL_CONTEXT_CACHE_LOCK; None records "not modelled", not a failure.
 _MODEL_GEOMETRY_CACHE = {}
-_MODEL_CONTEXT_MEMORY = model_context_memory.ModelContextMemory(
-    max_entries=_MODEL_METADATA_CACHE_MAX_SIZE,
-)
+_MODEL_CONTEXT_MEMORY = model_context_memory.ModelContextMemory()
 _RESIDENCY_FEEDBACK = None
 _RESIDENCY_FEEDBACK_LOCK = threading.Lock()
 _PINNED_OLLAMA_ORIGIN = contextvars.ContextVar("sonder_pinned_ollama_origin", default=None)
@@ -1960,7 +1801,7 @@ def _model_prompt_identity(model):
         tokenizer = template_identity = None
     if not (tokenizer and template_identity):
         with _MODEL_PROMPT_IDENTITY_CACHE_LOCK:
-            _bounded_cache_put(_MODEL_PROMPT_IDENTITY_CACHE, key, (now, tokenizer, template_identity))
+            model_context_memory.bounded_cache_put(_MODEL_PROMPT_IDENTITY_CACHE, key, (now, tokenizer, template_identity))
     return tokenizer, template_identity
 
 
@@ -1990,15 +1831,11 @@ def _model_context_metadata(model):
         from sonder_runtime.adapters.inference.model_context_probe import parse_model_metadata
         context_length, parameter_size, geometry, declared = parse_model_metadata(details, key)
         with _MODEL_CONTEXT_CACHE_LOCK:
-            _bounded_cache_put(_MODEL_GEOMETRY_CACHE, key, geometry)
+            model_context_memory.bounded_cache_put(_MODEL_GEOMETRY_CACHE, key, geometry)
     except Exception:
         pass
     with _MODEL_CONTEXT_CACHE_LOCK:
-        _bounded_cache_put(
-            _MODEL_CONTEXT_CACHE,
-            key,
-            (now, None, None) if declared is False else (now, context_length, parameter_size),
-        )
+        model_context_memory.bounded_cache_put(_MODEL_CONTEXT_CACHE, key, (now, None, None) if declared is False else (now, context_length, parameter_size))
     return _MODEL_CONTEXT_MEMORY.settle(model, declared, context_length, parameter_size)
 
 
@@ -4145,12 +3982,7 @@ def _answer(conn, prompt, model, effective_system, temperature, num_predict,
         # newest. A fact someone just stored is the newest row in the project
         # by definition, so oldest-first makes recency the thing that loses.
         project_facts = (
-            [
-                f["text"]
-                for f in memory_store.facts_for_project(
-                    conn, project, newest_first=True, include_embedding=False,
-                )
-            ]
+            [f["text"] for f in memory_store.facts_for_project(conn, project, newest_first=True, include_embedding=False)]
             if project else []
         )
         retrieve_fn = retriever.retrieve
@@ -6572,9 +6404,7 @@ def _session_messages_light(
     msgs = []
     limit = MAX_TURNS if max_turns is None else max_turns
     if project is _ALL_PROJECTS:
-        turns = memory_store.session_turns(
-            conn, session_id, limit=limit if (limit and limit > 0) else None,
-        )
+        turns = memory_store.session_turns(conn, session_id, limit=limit if (limit and limit > 0) else None)
     else:
         turns = memory_store.session_turns_for_project(conn, session_id, project)
     if limit and limit > 0:
@@ -6786,17 +6616,9 @@ def _sonder_impl_serialized(
         )
 
     interaction_snapshot = None
-    rung_scope = contextlib.ExitStack()
-    db_scope = contextlib.ExitStack()
+    rung_scope, db_scope = contextlib.ExitStack(), contextlib.ExitStack()
     try:
-        # Entered inside the try, as in _answer_with_history_impl, so the
-        # finally below owns every scope this turn entered.
         conn = db_scope.enter_context(_turn_db_scope())
-        # Turn-handle rule (see _BorrowedConnection): `conn` is shared with every
-        # nested _open_db() caller in this turn. Commit (or roll back) the turn's
-        # own writes on `conn` before calling anything that may open the store;
-        # a borrower's commit, rollback or close acts on whatever is uncommitted
-        # on the shared handle, exactly as it would on its own connection.
         history = None
         is_first = False
         if session_id:
@@ -7176,19 +6998,9 @@ def _answer_with_history_impl(
     interaction_snapshot = None
     # Each rung binds the provider its tier is bound to (None = Ollama); the
     # binding covers every local model step of the rung, including repairs.
-    rung_scope = contextlib.ExitStack()
-    db_scope = contextlib.ExitStack()
+    rung_scope, db_scope = contextlib.ExitStack(), contextlib.ExitStack()
     try:
-        # Entered inside the try so a failing open (locked DB, permission,
-        # disk) still releases the system-context pin in the finally below
-        # instead of leaving it set on this (possibly reused) thread.
-        db_scope.enter_context(_stable_system_context())
-        conn = db_scope.enter_context(_turn_db_scope())
-        # Turn-handle rule (see _BorrowedConnection): `conn` is shared with every
-        # nested _open_db() caller in this turn. Commit (or roll back) the turn's
-        # own writes on `conn` before calling anything that may open the store;
-        # a borrower's commit, rollback or close acts on whatever is uncommitted
-        # on the shared handle, exactly as it would on its own connection.
+        conn = turn_db.enter_all(db_scope, _stable_system_context(), _turn_db_scope())
         if session_id:
             memory_store.touch_session(conn, session_id, project_id)
         attempt = 0

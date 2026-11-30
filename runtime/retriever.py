@@ -299,11 +299,11 @@ def _semantic_rank_with_compatibility(
             continue
         if embedding_revision is not None and b_rev != target_rev:
             continue
-        for lid, vec in zip(ids, unit_vecs):
+        for lid, vec in zip(ids, unit_vecs, strict=True):
             if lid in excluded:
                 continue
             compatible = True
-            scored.append((sum(a * b for a, b in zip(q_unit, vec)), lid))
+            scored.append((sum(a * b for a, b in zip(q_unit, vec, strict=True)), lid))
     scored.sort(reverse=True)
     return [lid for _, lid in scored[:limit]], compatible
 
