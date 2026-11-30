@@ -1,9 +1,10 @@
 /// The one Markdown presentation for chat answers, agent messages and
 /// returned reports (re-exported by `workspace_ui.dart`).
 ///
-/// * Fenced code blocks get a header with the language and a Copy button,
+/// * Fenced code blocks get a header with the language, Edit and Copy,
 ///   comfortable padding, horizontal scroll, and subtle token-coloured
-///   highlighting from [tokenizeCode].
+///   highlighting from [tokenizeCode]. In a final answer, html, svg, js and
+///   python blocks can also run live in a sandboxed frame (web only).
 /// * Links work: web and mail addresses open outside the app, anything else
 ///   is shown with Copy, and a link whose text names another site asks
 ///   first ([decideLink]).
@@ -19,7 +20,10 @@ import 'package:markdown/markdown.dart' as md;
 
 import '../theme.dart';
 import '../ui/kit.dart' show QuietAction, showSonderToast;
+import 'code_edit_store.dart';
 import 'links.dart';
+import 'preview/preview_frame.dart';
+import 'preview/previewable.dart';
 import 'syntax_highlight.dart';
 
 /// One Markdown owner for chat answers, agent messages and returned reports.
@@ -27,15 +31,23 @@ import 'syntax_highlight.dart';
 /// With [fullWidthCode] block content takes the full available (reading)
 /// width; it needs a bounded width, so it is opt-in for callers that lay
 /// the content out inside one. Code blocks always span the width they get.
+///
+/// [livePreview] (final answers only) lets previewable code blocks run in
+/// the sandboxed frame; [editable] shows Edit on every block and is turned
+/// off for text that is still streaming.
 class ConversationContent extends StatelessWidget {
   final String content;
   final Color? color;
   final bool fullWidthCode;
+  final bool livePreview;
+  final bool editable;
   const ConversationContent(
       {super.key,
       required this.content,
       this.color,
-      this.fullWidthCode = false});
+      this.fullWidthCode = false,
+      this.livePreview = false,
+      this.editable = true});
 
   @override
   Widget build(BuildContext context) {
@@ -55,7 +67,9 @@ class ConversationContent extends StatelessWidget {
       // Model-authored Markdown never fetches: see [markdownImageAllowed].
       imageBuilder: (uri, title, alt) =>
           _MarkdownImage(uri: uri, alt: alt ?? title ?? ''),
-      builders: <String, MarkdownElementBuilder>{'pre': _CodeBlockBuilder()},
+      builders: <String, MarkdownElementBuilder>{
+        'pre': _CodeBlockBuilder(livePreview: livePreview, editable: editable)
+      },
       onTapLink: (text, href, title) =>
           unawaited(openMarkdownLink(context, text, href)),
       styleSheet: MarkdownStyleSheet.fromTheme(theme).copyWith(
@@ -112,6 +126,10 @@ class ConversationContent extends StatelessWidget {
 
 /// Replaces flutter_markdown's plain `pre` block with [CodeBlockView].
 class _CodeBlockBuilder extends MarkdownElementBuilder {
+  final bool livePreview;
+  final bool editable;
+  _CodeBlockBuilder({required this.livePreview, required this.editable});
+
   @override
   bool isBlockElement() => true;
 
@@ -133,20 +151,44 @@ class _CodeBlockBuilder extends MarkdownElementBuilder {
     }
     // Markdown keeps the fence's final newline; the block does not show it.
     final code = element.textContent.replaceAll(RegExp(r'\n$'), '');
-    return CodeBlockView(code: code, language: language);
+    return CodeBlockView(
+        code: code,
+        language: language,
+        livePreview: livePreview,
+        editable: editable);
   }
 }
 
-/// A fenced code block: a header with the language and Copy, then the code
-/// in mono with subtle highlighting, scrolling sideways instead of
+/// A fenced code block: a header with the language, Edit and Copy, then the
+/// code in mono with subtle highlighting, scrolling sideways instead of
 /// wrapping.
+///
+/// Edit swaps the code for a text field; Save keeps the edit on this device
+/// ([CodeEditStore], never the message itself) and Revert returns to the
+/// model's code. With [livePreview], html/svg blocks show their result in a
+/// sandboxed frame and js/python blocks get a Run button.
 class CodeBlockView extends StatefulWidget {
   final String code;
 
   /// The fence's language (`cpp`, `python`), or empty.
   final String language;
 
-  const CodeBlockView({super.key, required this.code, this.language = ''});
+  /// Whether this block belongs to a final answer and may run live.
+  final bool livePreview;
+
+  /// Whether the block can be edited (off while the text still streams).
+  final bool editable;
+
+  /// Where edits are kept.
+  final CodeEditStore store;
+
+  const CodeBlockView(
+      {super.key,
+      required this.code,
+      this.language = '',
+      this.livePreview = false,
+      this.editable = true,
+      this.store = const CodeEditStore()});
 
   @override
   State<CodeBlockView> createState() => _CodeBlockViewState();
@@ -154,28 +196,69 @@ class CodeBlockView extends StatefulWidget {
 
 class _CodeBlockViewState extends State<CodeBlockView> {
   final _scroll = ScrollController();
-  late List<CodeToken> _tokens = tokenizeCode(widget.code, widget.language);
+
+  /// The saved edit of [CodeBlockView.code], or null when showing the
+  /// model's own code.
+  String? _edited;
+  late List<CodeToken> _tokens = tokenizeCode(_code, widget.language);
+  TextEditingController? _editor;
+  bool _showPreview = false;
+  int _run = 0;
   bool _copied = false;
   Timer? _reset;
+
+  String get _code => _edited ?? widget.code;
+
+  PreviewKind? get _kind =>
+      widget.livePreview ? previewKindOf(widget.language, _code) : null;
+
+  @override
+  void initState() {
+    super.initState();
+    _showPreview = _kind?.autoShow ?? false;
+    unawaited(_loadEdit());
+  }
+
+  Future<void> _loadEdit() async {
+    if (!widget.editable) return;
+    final original = widget.code;
+    final saved = await widget.store.load(widget.language, original);
+    if (!mounted || widget.code != original) return;
+    if (saved == null || saved == original || saved == _edited) return;
+    setState(() {
+      _edited = saved;
+      _tokens = tokenizeCode(saved, widget.language);
+      _run++;
+    });
+  }
 
   @override
   void didUpdateWidget(covariant CodeBlockView oldWidget) {
     super.didUpdateWidget(oldWidget);
     if (oldWidget.code != widget.code ||
         oldWidget.language != widget.language) {
-      _tokens = tokenizeCode(widget.code, widget.language);
+      _edited = null;
+      _tokens = tokenizeCode(_code, widget.language);
+      unawaited(_loadEdit());
     }
+    if (!oldWidget.livePreview && widget.livePreview) {
+      _showPreview = _kind?.autoShow ?? false;
+    } else if (oldWidget.livePreview && !widget.livePreview) {
+      _showPreview = false;
+    }
+    if (oldWidget.editable && !widget.editable) _closeEditor();
   }
 
   @override
   void dispose() {
     _reset?.cancel();
+    _editor?.dispose();
     _scroll.dispose();
     super.dispose();
   }
 
   Future<void> _copy() async {
-    await Clipboard.setData(ClipboardData(text: widget.code));
+    await Clipboard.setData(ClipboardData(text: _code));
     if (!mounted) return;
     setState(() => _copied = true);
     showSonderToast(context, 'Code copied');
@@ -185,6 +268,66 @@ class _CodeBlockViewState extends State<CodeBlockView> {
     });
   }
 
+  void _startEdit() {
+    setState(() {
+      _editor?.dispose();
+      _editor = TextEditingController(text: _code);
+    });
+  }
+
+  void _closeEditor() {
+    final editor = _editor;
+    _editor = null;
+    if (editor != null) {
+      // The field is still in the tree for this frame.
+      WidgetsBinding.instance.addPostFrameCallback((_) => editor.dispose());
+    }
+  }
+
+  void _cancelEdit() {
+    if (_editor == null) return;
+    setState(_closeEditor);
+  }
+
+  void _saveEdit() {
+    final editor = _editor;
+    if (editor == null) return;
+    final text = editor.text;
+    final language = widget.language;
+    final original = widget.code;
+    setState(() {
+      _closeEditor();
+      if (text == _code) return;
+      _edited = text == original ? null : text;
+      _tokens = tokenizeCode(_code, language);
+      _run++;
+    });
+    if (text == original) {
+      unawaited(widget.store.remove(language, original));
+    } else {
+      unawaited(widget.store.save(language, original, text));
+    }
+  }
+
+  void _revert() {
+    final language = widget.language;
+    final original = widget.code;
+    setState(() {
+      _closeEditor();
+      _edited = null;
+      _tokens = tokenizeCode(original, language);
+      _run++;
+    });
+    unawaited(widget.store.remove(language, original));
+  }
+
+  void _togglePreview() => setState(() {
+        _showPreview = !_showPreview;
+        if (_showPreview) _run++;
+      });
+
+  void _rerun() => setState(() => _run++);
+
   static Color _colorOf(CodeTokenKind kind, SonderTokens tokens) =>
       switch (kind) {
         CodeTokenKind.keyword => tokens.auto,
@@ -193,6 +336,115 @@ class _CodeBlockViewState extends State<CodeBlockView> {
         CodeTokenKind.comment => tokens.muted,
         CodeTokenKind.plain => tokens.text,
       };
+
+  /// The header's controls, right-aligned over the header bar. Each is a
+  /// 48 dp target hanging below the 40 dp bar, the pill on its centre line.
+  Widget _actions() {
+    const onBar = Alignment(0, -0.5);
+    final kind = _kind;
+    final editing = _editor != null;
+    return Row(
+      mainAxisSize: MainAxisSize.min,
+      children: [
+        if (editing) ...[
+          QuietAction(
+            key: const Key('code-block-save'),
+            icon: Icons.check,
+            label: 'Save',
+            semanticLabel: 'Save edited code',
+            alignment: onBar,
+            onPressed: _saveEdit,
+          ),
+          QuietAction(
+            key: const Key('code-block-cancel'),
+            icon: Icons.close,
+            label: 'Cancel',
+            semanticLabel: 'Cancel editing',
+            alignment: onBar,
+            onPressed: _cancelEdit,
+          ),
+        ] else ...[
+          if (kind != null) ...[
+            QuietAction(
+              key: const Key('code-block-preview'),
+              icon: _showPreview
+                  ? Icons.visibility_off_outlined
+                  : (kind.autoShow
+                      ? Icons.visibility_outlined
+                      : Icons.play_arrow_outlined),
+              label: _showPreview
+                  ? 'Hide'
+                  : (kind.autoShow ? 'Preview' : 'Run'),
+              semanticLabel: _showPreview
+                  ? 'Hide preview'
+                  : (kind.autoShow ? 'Show preview' : 'Run code'),
+              alignment: onBar,
+              onPressed: _togglePreview,
+            ),
+            if (_showPreview)
+              QuietAction(
+                key: const Key('code-block-rerun'),
+                icon: Icons.replay,
+                tooltip: 'Run again',
+                alignment: onBar,
+                onPressed: _rerun,
+              ),
+          ],
+          if (_edited != null)
+            QuietAction(
+              key: const Key('code-block-revert'),
+              icon: Icons.undo,
+              tooltip: 'Revert to original',
+              alignment: onBar,
+              onPressed: _revert,
+            ),
+          if (widget.editable)
+            QuietAction(
+              key: const Key('code-block-edit'),
+              icon: Icons.edit_outlined,
+              label: 'Edit',
+              semanticLabel: 'Edit code',
+              alignment: onBar,
+              onPressed: _startEdit,
+            ),
+          QuietAction(
+            key: const Key('code-block-copy'),
+            icon: _copied ? Icons.check : Icons.copy_outlined,
+            label: _copied ? 'Copied' : 'Copy',
+            semanticLabel: _copied ? 'Code copied' : 'Copy code',
+            selected: _copied,
+            alignment: onBar,
+            onPressed: _copy,
+          ),
+        ],
+      ],
+    );
+  }
+
+  Widget _editorField(SonderTokens tokens) {
+    void save() => _saveEdit();
+    return CallbackShortcuts(
+      bindings: <ShortcutActivator, VoidCallback>{
+        const SingleActivator(LogicalKeyboardKey.keyS, control: true): save,
+        const SingleActivator(LogicalKeyboardKey.keyS, meta: true): save,
+        const SingleActivator(LogicalKeyboardKey.escape): _cancelEdit,
+      },
+      child: Padding(
+        padding: const EdgeInsets.fromLTRB(
+            SonderSpace.lg, SonderSpace.md, SonderSpace.lg, SonderSpace.lg),
+        child: TextField(
+          key: const Key('code-block-editor'),
+          controller: _editor,
+          autofocus: true,
+          minLines: 3,
+          maxLines: 24,
+          keyboardType: TextInputType.multiline,
+          style: tokens.mono(13, color: tokens.text, height: 20),
+          decoration: const InputDecoration.collapsed(hintText: null),
+        ),
+      ),
+    );
+  }
 
   @override
   Widget build(BuildContext context) {
@@ -208,6 +460,8 @@ class _CodeBlockViewState extends State<CodeBlockView> {
         ),
     ];
     final label = widget.language;
+    final kind = _kind;
+    final edited = _edited != null;
     return Semantics(
       container: true,
       label: label.isEmpty ? 'Code' : 'Code, $label',
@@ -218,53 +472,91 @@ class _CodeBlockViewState extends State<CodeBlockView> {
             children: [
               Container(
                 height: SonderSpace.x4,
-                // Room on the right for the copy control: two 48px targets.
-                padding: const EdgeInsets.only(
-                    left: SonderSpace.lg, right: SonderSpace.x5 + SonderSpace.x5),
-                alignment: Alignment.centerLeft,
                 // The header bar: one tone below the code, inside the
-                // frame's top corners.
+                // frame's top corners. The label and controls sit over it.
                 decoration: BoxDecoration(
                   color: tokens.sunken,
                   borderRadius: const BorderRadius.vertical(
                       top: Radius.circular(SonderRadius.menu - 1)),
                 ),
-                child: ExcludeSemantics(
-                  child: Text(label,
-                      key: const Key('code-block-language'),
-                      maxLines: 1,
-                      overflow: TextOverflow.ellipsis,
-                      style: tokens.mono(12, color: tokens.text2)),
-                ),
               ),
-              Scrollbar(
-                controller: _scroll,
-                child: SingleChildScrollView(
+              if (_editor != null)
+                _editorField(tokens)
+              else
+                Scrollbar(
                   controller: _scroll,
-                  scrollDirection: Axis.horizontal,
-                  padding: const EdgeInsets.fromLTRB(SonderSpace.lg,
-                      SonderSpace.md, SonderSpace.lg, SonderSpace.lg),
-                  child: SelectableText.rich(
-                    TextSpan(style: base, children: spans),
-                    key: const Key('code-block-text'),
+                  child: SingleChildScrollView(
+                    controller: _scroll,
+                    scrollDirection: Axis.horizontal,
+                    padding: const EdgeInsets.fromLTRB(SonderSpace.lg,
+                        SonderSpace.md, SonderSpace.lg, SonderSpace.lg),
+                    child: SelectableText.rich(
+                      TextSpan(style: base, children: spans),
+                      key: const Key('code-block-text'),
+                    ),
                   ),
                 ),
-              ),
+              if (kind != null && _showPreview)
+                Container(
+                  decoration: BoxDecoration(
+                      border: Border(top: BorderSide(color: tokens.hairline))),
+                  child: ClipRRect(
+                    borderRadius: const BorderRadius.vertical(
+                        bottom: Radius.circular(SonderRadius.menu - 1)),
+                    child: PreviewFrame(
+                        key: ValueKey<int>(_run), kind: kind, code: _code),
+                  ),
+                ),
             ],
           ),
           Positioned(
             top: 0,
+            left: 0,
             right: SonderSpace.xs,
-            child: QuietAction(
-              key: const Key('code-block-copy'),
-              icon: _copied ? Icons.check : Icons.copy_outlined,
-              label: _copied ? 'Copied' : 'Copy',
-              semanticLabel: _copied ? 'Code copied' : 'Copy code',
-              selected: _copied,
-              // The 48 dp target hangs below the 40 dp header; the pill
-              // sits on the header's centre line.
-              alignment: const Alignment(0, -0.5),
-              onPressed: _copy,
+            child: Row(
+              children: [
+                Expanded(
+                  child: SizedBox(
+                    height: SonderSpace.x4,
+                    child: Padding(
+                      padding: const EdgeInsets.only(
+                          left: SonderSpace.lg, right: SonderSpace.sm),
+                      child: ExcludeSemantics(
+                        child: Row(
+                          children: [
+                            Flexible(
+                              child: Text(label,
+                                  key: const Key('code-block-language'),
+                                  maxLines: 1,
+                                  overflow: TextOverflow.ellipsis,
+                                  style: tokens.mono(12, color: tokens.text2)),
+                            ),
+                            if (edited)
+                              Padding(
+                                padding:
+                                    const EdgeInsets.only(left: SonderSpace.sm),
+                                child: Text('edited',
+                                    key: const Key('code-block-edited'),
+                                    maxLines: 1,
+                                    style:
+                                        tokens.mono(12, color: tokens.muted)),
+                              ),
+                          ],
+                        ),
+                      ),
+                    ),
+                  ),
+                ),
+                // Shrinks (never overflows) on a narrow bubble.
+                Flexible(
+                  flex: 0,
+                  child: FittedBox(
+                    fit: BoxFit.scaleDown,
+                    alignment: Alignment.centerRight,
+                    child: _actions(),
+                  ),
+                ),
+              ],
             ),
           ),
         ],
