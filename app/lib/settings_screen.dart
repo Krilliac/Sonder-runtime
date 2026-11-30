@@ -130,15 +130,19 @@ class _SettingsScreenState extends State<SettingsScreen> {
   /// whatever host is typed next.
   String _bootstrapServer = '';
 
-  /// The origin (scheme, host, port) the staged API key was entered or
-  /// confirmed for. The app keeps one API key, so a key is only ever sent to
-  /// this origin: pick a profile or type another server and the key is held
-  /// back from it until it is typed again or confirmed there.
-  late String _keyOrigin;
+  /// The origin (scheme, host, port) the staged API key is bound to. The app
+  /// keeps one API key, so a key is only ever sent to that origin: pick a
+  /// profile or type another server and the key is held back from it until
+  /// it is entered again or confirmed there.
+  ///
+  /// Typing never binds. A key typed or pasted afresh is bound nowhere and
+  /// is not sent by the probes that follow each keystroke in the server
+  /// field; Test connection, Save and "Use this key" bind it to the address
+  /// on screen at that moment.
+  late final _SecretBinding _keyBinding;
 
-  /// The key text [_keyOrigin] describes, to tell a typed change from a
-  /// selection change or a programmatic reset.
-  late String _keyText;
+  /// The same for the host launcher token and the launcher origin.
+  late final _SecretBinding _launcherBinding;
 
   /// Why the last "Save as profile" did nothing, until the next attempt.
   String? _profileNote;
@@ -272,10 +276,12 @@ class _SettingsScreenState extends State<SettingsScreen> {
       controller.addListener(_stagedEdited);
     }
     _bootstrapServer = _server.text;
-    _keyOrigin = _originKey(s.serverUrl);
-    _keyText = s.apiKey;
+    _keyBinding = _SecretBinding(_key, origin: _originKey(s.serverUrl));
+    _launcherBinding =
+        _SecretBinding(_launcherToken, origin: _originKey(s.launcherUrl));
     _server.addListener(_serverEdited);
-    _key.addListener(_keyEdited);
+    _key.addListener(_keyBinding.edited);
+    _launcherToken.addListener(_launcherBinding.edited);
     _contextFocus.addListener(_contextFocusChanged);
     _initialCategory = widget.initialCategory ??
         (_firstRun ? SettingsCategory.connection : null);
@@ -316,7 +322,8 @@ class _SettingsScreenState extends State<SettingsScreen> {
       controller.removeListener(_stagedEdited);
     }
     _server.removeListener(_serverEdited);
-    _key.removeListener(_keyEdited);
+    _key.removeListener(_keyBinding.edited);
+    _launcherToken.removeListener(_launcherBinding.edited);
     _contextFocus.removeListener(_contextFocusChanged);
     _contextFocus.dispose();
     for (final controller in _stagedText) {
@@ -371,33 +378,35 @@ class _SettingsScreenState extends State<SettingsScreen> {
     return trimmed.toLowerCase();
   }
 
-  /// A key typed or pasted belongs to the server staged at that moment.
-  void _keyEdited() {
-    if (_key.text == _keyText) return;
-    _keyText = _key.text;
-    _keyOrigin = _originKey(_server.text);
-  }
-
   /// Sets the key field to a value that belongs to [server] (the saved
-  /// pair), without treating it as typed for the staged server.
+  /// pair), without treating it as entered by hand.
   void _setKeyFor(String text, String server) {
-    _keyText = text;
-    _keyOrigin = _originKey(server);
     _setText(_key, text);
+    _keyBinding.bind(_originKey(server));
   }
 
-  /// Whether the staged key may go to [server]: it was entered or confirmed
-  /// for that origin, or the two are the saved pair the app already uses.
+  /// Whether the staged key may go to [server]: it is bound to that origin,
+  /// or the two are the saved pair the app already uses.
   bool _keyBelongsTo(String server) {
     final origin = _originKey(server);
-    return origin == _keyOrigin ||
+    return origin == _keyBinding.origin ||
         (origin == _originKey(_saved.serverUrl) &&
             _key.text.trim() == _saved.apiKey.trim());
   }
 
-  /// A key is staged, but for another origin than the staged server.
+  /// A key is staged, and it is bound to another origin than the staged
+  /// server: it needs the person's word before it goes anywhere new.
   bool get _keyHeldBack =>
-      _key.text.trim().isNotEmpty && !_keyBelongsTo(_server.text);
+      _key.text.trim().isNotEmpty &&
+      _keyBinding.origin != null &&
+      !_keyBelongsTo(_server.text);
+
+  /// A key is staged that is bound nowhere yet (typed or pasted afresh).
+  /// It is not sent until Test connection or Save binds it.
+  bool get _keyUnbound =>
+      _key.text.trim().isNotEmpty &&
+      _keyBinding.origin == null &&
+      !_keyBelongsTo(_server.text);
 
   /// The key to send to [server]: the staged key when it belongs there,
   /// otherwise none.
@@ -405,8 +414,46 @@ class _SettingsScreenState extends State<SettingsScreen> {
 
   /// The person confirmed the staged key for the staged server.
   void _useKeyHere() {
-    _stage(() => _keyOrigin = _originKey(_server.text));
+    _stage(() => _keyBinding.bind(_originKey(_server.text)));
     unawaited(_probeServerPolicy());
+  }
+
+  /// A paste into a secret field is starting (see [_SecretBinding.pasting]).
+  void _observePaste(_SecretBinding binding) {
+    unawaited(binding.pasting().then((entered) {
+      if (entered && mounted) setState(() {});
+    }));
+  }
+
+  /// Whether the staged launcher token may go to the launcher at [url]: it
+  /// is bound to that origin, or the two are the saved pair.
+  bool _launcherTokenBelongsTo(String url) {
+    final origin = _originKey(url);
+    return origin == _launcherBinding.origin ||
+        (origin == _originKey(_saved.launcherUrl) &&
+            _launcherToken.text.trim() == _saved.launcherToken.trim());
+  }
+
+  /// The staged launcher token is bound to another launcher than the one
+  /// staged. A token saved without any launcher URL was bound to none.
+  bool get _launcherTokenHeldBack {
+    final bound = _launcherBinding.origin;
+    return _launcherUrl.text.trim().isNotEmpty &&
+        bound != null &&
+        bound.isNotEmpty &&
+        !_launcherTokenBelongsTo(_launcherUrl.text);
+  }
+
+  /// The person confirmed the staged token for the staged launcher.
+  void _useLauncherTokenHere() => _stage(() {
+        _launcherBinding.bind(_originKey(_launcherUrl.text));
+        _launcherOutcome = null;
+      });
+
+  /// The host of [url] for a sentence, or [fallback] when it has none.
+  static String _hostOr(String url, String fallback) {
+    final host = Uri.tryParse(url.trim())?.host ?? '';
+    return host.isEmpty ? fallback : host;
   }
 
   void _forgetBootstrapSecret() {
@@ -438,15 +485,24 @@ class _SettingsScreenState extends State<SettingsScreen> {
       }
     }
 
-    follow(_server, (s) => s.serverUrl);
-    if (before.apiKey != next.apiKey &&
-        _key.text.trim() == before.apiKey.trim()) {
+    // The key before the server: moving the server field probes at once,
+    // and that probe must carry the key saved with the new server instead
+    // of going without one.
+    final serverFollows = before.serverUrl != next.serverUrl &&
+        _server.text.trim() == before.serverUrl.trim();
+    if (_key.text.trim() == before.apiKey.trim() &&
+        (before.apiKey != next.apiKey || serverFollows)) {
       _setKeyFor(next.apiKey, next.serverUrl);
     }
+    follow(_server, (s) => s.serverUrl);
     follow(_model, (s) => s.model);
     follow(_contextSize, (s) => s.contextSize);
     follow(_launcherUrl, (s) => s.launcherUrl);
     follow(_launcherToken, (s) => s.launcherToken);
+    if (_launcherUrl.text.trim() == next.launcherUrl.trim() &&
+        _launcherToken.text.trim() == next.launcherToken.trim()) {
+      _launcherBinding.bind(_originKey(next.launcherUrl));
+    }
     follow(_observatoryExecutable, (s) => s.observatoryExecutable);
     follow(_observatoryWebUrl, (s) => s.observatoryWebUrl);
     follow(_clientWorkspaceRoot, (s) => s.clientWorkspaceRoot);
@@ -696,12 +752,15 @@ class _SettingsScreenState extends State<SettingsScreen> {
       _stage(() => _executionMode = normalizeExecutionMode(value));
 
   void _discard() {
-    _setText(_server, _saved.serverUrl);
+    // The key before the server: restoring the server probes at once, and
+    // that probe must carry the saved key, not go without one.
     _setKeyFor(_saved.apiKey, _saved.serverUrl);
+    _setText(_server, _saved.serverUrl);
     _setText(_model, _saved.model);
     _setText(_contextSize, _saved.contextSize);
     _setText(_launcherUrl, _saved.launcherUrl);
     _setText(_launcherToken, _saved.launcherToken);
+    _launcherBinding.bind(_originKey(_saved.launcherUrl));
     _setText(_observatoryExecutable, _saved.observatoryExecutable);
     _setText(_observatoryWebUrl, _saved.observatoryWebUrl);
     _setText(_clientWorkspaceRoot, _saved.clientWorkspaceRoot);
@@ -817,7 +876,7 @@ class _SettingsScreenState extends State<SettingsScreen> {
   Future<void> _probeServerPolicy() async {
     final epoch = ++_capabilitiesEpoch;
     final server = _server.text;
-    // Never the key of another server: see [_keyOrigin].
+    // Never the key of another server: see [_keyBinding].
     final key = _keyFor(server);
     final account = _account?.matches(server) == true ? _account : null;
     final caps = await widget.connection.capabilities(server, key, account);
@@ -901,7 +960,13 @@ class _SettingsScreenState extends State<SettingsScreen> {
 
   Future<void> _testConnection() async {
     final server = _server.text;
-    setState(() => _connection = null);
+    setState(() {
+      _connection = null;
+      // An explicit test is the first use of a key bound nowhere yet: it
+      // binds the key to the address on screen. A key bound to another
+      // server stays held back.
+      if (_keyUnbound) _keyBinding.bind(_originKey(server));
+    });
     ConnectionDiagnosis diagnosis;
     try {
       final (catalog, routing) = await _probe(server, _keyFor(server));
@@ -944,7 +1009,25 @@ class _SettingsScreenState extends State<SettingsScreen> {
           StatusKind.warn, error ?? 'Enter the host launcher URL first.'));
       return;
     }
-    setState(() => _launcherOutcome = null);
+    if (_launcherTokenHeldBack) {
+      // The saved token goes only to the launcher it was saved with.
+      final there = _hostOr(_launcherUrl.text, 'this launcher');
+      setState(() => _launcherOutcome = ActionOutcome(
+            StatusKind.warn,
+            'The launcher token was entered for ${_launcherBinding.origin}, '
+            'so nothing was sent to $there.',
+            detail: 'Re-enter the token for $there, or confirm that this '
+                'one belongs there too.',
+          ));
+      return;
+    }
+    setState(() {
+      _launcherOutcome = null;
+      // An explicit test is the first use of a token bound nowhere yet.
+      if (_launcherBinding.origin == null) {
+        _launcherBinding.bind(_originKey(_launcherUrl.text));
+      }
+    });
     ActionOutcome outcome;
     try {
       final status = await widget.connection.launcherStatus(
@@ -983,6 +1066,8 @@ class _SettingsScreenState extends State<SettingsScreen> {
     }
     final server = _server.text;
     final key = _keyFor(server);
+    // Held here: once this screen is gone its widget must not be read.
+    final connection = widget.connection;
     // Read before any await: the form can be edited while a request runs.
     final username = _username.text;
     final password = _password.text;
@@ -1031,14 +1116,18 @@ class _SettingsScreenState extends State<SettingsScreen> {
           _accountOutcome = ActionOutcome.ok(message);
         });
       } else {
-        final token =
-            await widget.connection.login(server, key, username, password);
-        if (!mounted) return;
+        final token = await connection.login(server, key, username, password);
+        if (!mounted) {
+          // Nobody is left to keep this session: ask the server to end it
+          // rather than leave a live token no one holds.
+          unawaited(_revokeQuietly(connection, token, loginOrigin, key));
+          return;
+        }
         if (!current()) {
           // The session is for a server no longer on screen: do not keep
           // it, and ask that server to end it.
           _password.clear();
-          unawaited(_revokeQuietly(token, loginOrigin, key));
+          unawaited(_revokeQuietly(connection, token, loginOrigin, key));
           setState(() => _accountOutcome = ActionOutcome(
                 StatusKind.warn,
                 'Signed in to $loginOrigin, but the server changed '
@@ -1107,11 +1196,12 @@ class _SettingsScreenState extends State<SettingsScreen> {
   }
 
   /// Best effort: ends a session this screen decided not to keep. A failure
-  /// changes nothing here; the token is dropped either way.
-  Future<void> _revokeQuietly(String token, String origin, String key) async {
+  /// changes nothing here; the token is dropped either way. Static, so it
+  /// also runs after the screen is gone.
+  static Future<void> _revokeQuietly(SettingsConnection connection,
+      String token, String origin, String key) async {
     try {
-      await widget.connection
-          .logout(key, AccountSession(token: token, origin: origin));
+      await connection.logout(key, AccountSession(token: token, origin: origin));
     } catch (_) {}
   }
 
@@ -1156,7 +1246,13 @@ class _SettingsScreenState extends State<SettingsScreen> {
       _apiKeyIds = const <String>[];
       _apiOutcome = null;
       _saved = _saved.copyWith(accountSession: session);
-      _accountOutcome = result.credentialsStored
+      _accountOutcome = result.blocked
+          ? ActionOutcome(StatusKind.warn,
+              'Signed in to $origin, but the session was not stored.',
+              detail: 'Your saved preferences could not be loaded, so '
+                  'nothing is written over them. The session lasts until '
+                  'the app closes.')
+          : result.credentialsStored
           ? ActionOutcome.ok('Signed in to $origin.',
               detail: 'The session is stored in the system keyring.')
           : result.memoryOnly
@@ -1261,8 +1357,18 @@ class _SettingsScreenState extends State<SettingsScreen> {
       // One key, one server: it is never stored beside a server it was not
       // entered or confirmed for.
       refuse(
-          'The API key was entered for $_keyOrigin, not this server. '
-          'Re-enter it, confirm it for this server, or clear it, then save.',
+          'The API key was entered for ${_keyBinding.origin}, not this '
+          'server. Re-enter it, confirm it for this server, or clear it, '
+          'then save.',
+          page: SettingsCategory.connection);
+      return;
+    }
+    if (_launcherTokenHeldBack) {
+      // The same for the launcher token and the launcher it was saved with.
+      refuse(
+          'The host launcher token was entered for '
+          '${_launcherBinding.origin}, not this launcher. Re-enter it, '
+          'confirm it for this launcher, or clear it, then save.',
           page: SettingsCategory.connection);
       return;
     }
@@ -1317,7 +1423,10 @@ class _SettingsScreenState extends State<SettingsScreen> {
     // A connection check still running restores the policy just saved.
     _keyPolicy.saved(s.cleartextKeyHosts);
     if (!mounted) return;
-    _keyOrigin = _originKey(s.serverUrl);
+    // Saving is what binds: each secret now belongs with what it was saved
+    // beside.
+    _keyBinding.bind(_originKey(s.serverUrl), secret: s.apiKey);
+    _launcherBinding.bind(_originKey(s.launcherUrl), secret: s.launcherToken);
     widget.onChanged(s);
     if (parseContextTokens(_contextSize.text) != null) {
       _setText(_contextSize, s.contextSize);
@@ -1749,6 +1858,82 @@ class _SettingsScreenState extends State<SettingsScreen> {
             },
           ),
         ));
+  }
+}
+
+/// Which origin a staged secret (the API key, the host launcher token) is
+/// bound to, so that it is never sent anywhere else without the person's
+/// word.
+///
+/// A binding is set only by [bind]: on load, Save, an explicit test or an
+/// explicit confirmation. Editing never binds. While the field shows the
+/// bound text the secret belongs to [origin], however it got back there
+/// (typing a character and deleting it changes nothing). Any other text is
+/// bound nowhere, and so is the bound text once it was entered anew: the
+/// field was emptied first, or the whole of it was replaced or pasted over.
+///
+/// Owned by the screen state together with [_controller], which it does not
+/// dispose. UI isolate only.
+class _SecretBinding {
+  _SecretBinding(this._controller, {required String origin})
+      : _secret = _controller.text.trim(),
+        _origin = origin,
+        _last = _controller.value;
+
+  final TextEditingController _controller;
+  String _secret;
+  String _origin;
+  bool _enteredAnew = false;
+  TextEditingValue _last;
+
+  /// The origin the staged text is bound to, or null when there is no text
+  /// or it is bound nowhere.
+  String? get origin {
+    final staged = _controller.text.trim();
+    return !_enteredAnew && staged.isNotEmpty && staged == _secret
+        ? _origin
+        : null;
+  }
+
+  /// Binds [secret] (the staged text when omitted) to [origin].
+  void bind(String origin, {String? secret}) {
+    _secret = (secret ?? _controller.text).trim();
+    _origin = origin;
+    _enteredAnew = false;
+  }
+
+  static bool _coversAll(TextEditingValue value) {
+    final selection = value.selection;
+    return selection.isValid &&
+        selection.start == 0 &&
+        selection.end == value.text.length;
+  }
+
+  /// The controller's listener: notes when the secret is being entered from
+  /// scratch rather than adjusted.
+  void edited() {
+    final before = _last;
+    _last = _controller.value;
+    if (before.text == _last.text) return;
+    if (_last.text.isEmpty || before.text.isEmpty || _coversAll(before)) {
+      _enteredAnew = true;
+    }
+  }
+
+  /// A paste is starting. Pasting over the whole field, or into an empty
+  /// one, enters the secret anew even when it pastes the very same text,
+  /// which no text change would show. Resolves true when that happened.
+  Future<bool> pasting() async {
+    final value = _controller.value;
+    if (value.text.isNotEmpty && !_coversAll(value)) return false;
+    try {
+      final data = await Clipboard.getData(Clipboard.kTextPlain);
+      if ((data?.text ?? '').trim().isEmpty) return false;
+    } catch (_) {
+      return false;
+    }
+    _enteredAnew = true;
+    return true;
   }
 }
 

@@ -1,6 +1,7 @@
 import 'dart:async';
 
 import 'package:flutter/material.dart';
+import 'package:flutter/services.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 import 'package:sonder_runtime/account_session.dart';
@@ -28,7 +29,16 @@ class _RecordingConnection extends FakeConnection {
   Completer<String>? loginGate;
   final revoked = <String>[];
 
+  /// Every launcher check: where it went and the token it carried.
+  final launcherChecks = <({String url, String token})>[];
+
   Iterable<_Call> to(String server) => calls.where((c) => c.server == server);
+
+  @override
+  Future<LauncherStatus> launcherStatus(String launcherUrl, String token) {
+    launcherChecks.add((url: launcherUrl, token: token));
+    return super.launcherStatus(launcherUrl, token);
+  }
 
   @override
   Future<ServerCapabilities?> capabilities(
@@ -101,6 +111,40 @@ Future<void> _pump(
   ));
   await tester.pumpAndSettle();
 }
+
+/// Makes the clipboard hold [text] for pastes in this test.
+void _clipboard(WidgetTester tester, String text) {
+  tester.binding.defaultBinaryMessenger.setMockMethodCallHandler(
+    SystemChannels.platform,
+    (call) async => switch (call.method) {
+      'Clipboard.getData' => <String, Object?>{'text': text},
+      'Clipboard.hasStrings' => <String, Object?>{'value': true},
+      _ => null,
+    },
+  );
+  addTearDown(() => tester.binding.defaultBinaryMessenger
+      .setMockMethodCallHandler(SystemChannels.platform, null));
+}
+
+/// Selects everything in a Settings field and pastes over it (Ctrl+V).
+Future<void> _pasteOver(WidgetTester tester, String field) async {
+  final finder = settingsField(field);
+  await tester.ensureVisible(finder);
+  await tester.tap(finder);
+  await tester.pump();
+  final controller = tester.widget<TextField>(finder).controller!;
+  controller.selection =
+      TextSelection(baseOffset: 0, extentOffset: controller.text.length);
+  await tester.pump();
+  await tester.sendKeyDownEvent(LogicalKeyboardKey.controlLeft);
+  await tester.sendKeyEvent(LogicalKeyboardKey.keyV);
+  await tester.sendKeyUpEvent(LogicalKeyboardKey.controlLeft);
+  await tester.pumpAndSettle();
+}
+
+const _launcher = 'https://home.example:11436';
+const _otherLauncher = 'https://other.example:11436';
+const _launcherToken = 'launcher-token-0123456789abcdef';
 
 Future<void> _pickProfile(WidgetTester tester, String name) async {
   await tester
@@ -324,6 +368,340 @@ void main() {
     await tester.tap(find.byKey(const Key('settings-register')));
     await tester.pumpAndSettle();
     expect(field('bootstrap-secret').autofillHints, isNull);
+    await tester.pumpWidget(const SizedBox());
+  });
+
+  testWidgets(
+      'pasting the same key over the whole field releases the hold; the key '
+      'still goes nowhere until Test connection', (tester) async {
+    final connection = _RecordingConnection();
+    _clipboard(tester, 'home-key');
+    await _pump(tester, connection);
+    await _pickProfile(tester, 'Laptop');
+    expect(find.byKey(const Key('settings-key-held-back')), findsOneWidget);
+
+    connection.calls.clear();
+    await _pasteOver(tester, 'api-key');
+
+    // Entered again by hand for this server: no confirmation is asked, but
+    // pasting alone sends nothing.
+    expect(
+        tester.widget<TextField>(settingsField('api-key')).controller!.text,
+        'home-key');
+    expect(find.byKey(const Key('settings-key-held-back')), findsNothing);
+    expect(find.byKey(const Key('settings-key-unbound')), findsOneWidget);
+    expect(connection.calls.where((c) => c.key.isNotEmpty), isEmpty);
+
+    await tapTest(tester);
+    expect(
+        connection
+            .to(_laptop)
+            .where((c) => c.what == 'models')
+            .map((c) => c.key),
+        ['home-key']);
+    expect(find.byKey(const Key('settings-key-unbound')), findsNothing);
+    await tester.pumpWidget(const SizedBox());
+  });
+
+  testWidgets(
+      'typing a character and deleting it does not bind the saved key to '
+      'the other server', (tester) async {
+    final connection = _RecordingConnection();
+    await _pump(tester, connection);
+    await _pickProfile(tester, 'Laptop');
+    expect(find.byKey(const Key('settings-key-held-back')), findsOneWidget);
+
+    await tester.enterText(settingsField('api-key'), 'home-keyx');
+    await tester.pumpAndSettle();
+    await tester.enterText(settingsField('api-key'), 'home-key');
+    await tester.pumpAndSettle();
+
+    // The same key as before, so the same hold as before.
+    expect(find.byKey(const Key('settings-key-held-back')), findsOneWidget);
+    connection.calls.clear();
+    await tapTest(tester);
+    expect(connection.to(_laptop), isNotEmpty);
+    expect(connection.calls.map((c) => c.key).toSet(), {''});
+    expect(find.byKey(const Key('settings-key-held-back')), findsOneWidget);
+    await tester.pumpWidget(const SizedBox());
+  });
+
+  testWidgets(
+      'a key cleared and typed again for the other server needs no '
+      'confirmation', (tester) async {
+    final connection = _RecordingConnection();
+    Settings? saved;
+    await _pump(tester, connection, onChanged: (s) => saved = s);
+    await _pickProfile(tester, 'Laptop');
+
+    await tester.enterText(settingsField('api-key'), '');
+    await tester.pumpAndSettle();
+    await tester.enterText(settingsField('api-key'), 'home-key');
+    await tester.pumpAndSettle();
+    expect(find.byKey(const Key('settings-key-held-back')), findsNothing);
+
+    // Save is the explicit step that binds it.
+    await saveSettings(tester);
+    expect(saved?.serverUrl, _laptop);
+    expect(saved?.apiKey, 'home-key');
+    await tester.pumpWidget(const SizedBox());
+  });
+
+  testWidgets('Discard probes the saved server with its key', (tester) async {
+    final connection = _RecordingConnection();
+    await _pump(tester, connection);
+    await tester.enterText(settingsField('server-url'), _laptop);
+    await tester.pumpAndSettle();
+    await tester.enterText(settingsField('api-key'), 'laptop-key');
+    await tester.pumpAndSettle();
+
+    connection.calls.clear();
+    await tester.tap(find.byKey(const Key('settings-discard')));
+    await tester.pumpAndSettle();
+
+    expect(connection.to(_home), isNotEmpty);
+    expect(connection.to(_home).map((c) => c.key).toSet(), {'home-key'});
+    expect(connection.calls.where((c) => c.key == 'laptop-key'), isEmpty);
+    await tester.pumpWidget(const SizedBox());
+  });
+
+  testWidgets(
+      'settings changed from outside probe the new server with its own key',
+      (tester) async {
+    final connection = _RecordingConnection();
+    final before = _settings();
+    await _pump(tester, connection, settings: before);
+
+    connection.calls.clear();
+    await tester.pumpWidget(MaterialApp(
+      theme: SonderTheme.dark,
+      home: SettingsScreen(
+        settings: before.copyWith(serverUrl: _laptop, apiKey: 'laptop-key'),
+        onChanged: (_) {},
+        connection: connection,
+        initialCategory: SettingsCategory.connection,
+      ),
+    ));
+    await tester.pumpAndSettle();
+
+    expect(connection.to(_laptop), isNotEmpty);
+    expect(connection.to(_laptop).map((c) => c.key).toSet(), {'laptop-key'});
+    expect(connection.calls.where((c) => c.key == 'home-key'), isEmpty);
+    expect(find.byKey(const Key('settings-key-held-back')), findsNothing);
+    await tester.pumpWidget(const SizedBox());
+  });
+
+  testWidgets(
+      'first run: a key typed before the server belongs nowhere, reaches no '
+      'address typed on the way, and is bound by Test connection',
+      (tester) async {
+    final connection = _RecordingConnection();
+    // Nothing saved: the server field holds the untouched default.
+    await _pump(tester, connection, settings: Settings());
+    connection.calls.clear();
+
+    await tester.enterText(settingsField('api-key'), 'new-key');
+    await tester.pumpAndSettle();
+    // The address is typed after the key, and every step of it probes.
+    for (final typed in [
+      'https://example.co',
+      'https://example.com',
+      'https://example.com.a',
+      'https://example.com.au',
+    ]) {
+      await tester.enterText(settingsField('server-url'), typed);
+      await tester.pumpAndSettle();
+    }
+
+    // No server was chosen for the key, so none is named and none got it.
+    expect(find.byKey(const Key('settings-key-held-back')), findsNothing);
+    expect(find.textContaining('127.0.0.1:11435'), findsNothing);
+    expect(find.byKey(const Key('settings-key-unbound')), findsOneWidget);
+    expect(connection.to('https://example.com'), isNotEmpty);
+    expect(connection.calls.where((c) => c.key.isNotEmpty), isEmpty);
+
+    // The explicit test binds the key to the address on screen, and only it.
+    await tapTest(tester);
+    final withKey = connection.calls.where((c) => c.key.isNotEmpty).toList();
+    expect(withKey, isNotEmpty);
+    expect(withKey.map((c) => c.server).toSet(), {'https://example.com.au'});
+    expect(withKey.map((c) => c.key).toSet(), {'new-key'});
+    expect(find.byKey(const Key('settings-key-unbound')), findsNothing);
+
+    // Bound now: another address has to be confirmed like any other.
+    connection.calls.clear();
+    await tester.enterText(settingsField('server-url'), 'https://example.com');
+    await tester.pumpAndSettle();
+    expect(connection.calls.where((c) => c.key.isNotEmpty), isEmpty);
+    expect(find.byKey(const Key('settings-key-held-back')), findsOneWidget);
+    expect(find.textContaining('was entered for https://example.com.au'),
+        findsOneWidget);
+    await tester.pumpWidget(const SizedBox());
+  });
+
+  testWidgets(
+      'first run: Save binds a key typed before the server to the saved '
+      'address', (tester) async {
+    final connection = _RecordingConnection();
+    Settings? saved;
+    await _pump(tester, connection,
+        settings: Settings(), onChanged: (s) => saved = s);
+
+    await tester.enterText(settingsField('api-key'), 'new-key');
+    await tester.pumpAndSettle();
+    await tester.enterText(settingsField('server-url'), _home);
+    await tester.pumpAndSettle();
+    expect(connection.calls.where((c) => c.key.isNotEmpty), isEmpty);
+
+    await saveSettings(tester);
+    expect(saved?.serverUrl, _home);
+    expect(saved?.apiKey, 'new-key');
+
+    connection.calls.clear();
+    await tapTest(tester);
+    expect(connection.to(_home).map((c) => c.key).toSet(), {'new-key'});
+    await tester.pumpWidget(const SizedBox());
+  });
+
+  testWidgets(
+      'the saved launcher token is not sent to another launcher until it '
+      'is confirmed there, and Save waits too', (tester) async {
+    final connection = _RecordingConnection();
+    Settings? saved;
+    await _pump(tester, connection,
+        settings: Settings(
+          serverUrl: _home,
+          launcherUrl: _launcher,
+          launcherToken: _launcherToken,
+        ),
+        onChanged: (s) => saved = s);
+    Future<void> testLauncher() async {
+      final button = find.byKey(const Key('settings-test-launcher'));
+      await tester.ensureVisible(button);
+      await tester.tap(button);
+      await tester.pumpAndSettle();
+    }
+
+    // The saved pair: the token goes to the launcher it was saved with.
+    await testLauncher();
+    expect(connection.launcherChecks, [(url: _launcher, token: _launcherToken)]);
+
+    connection.launcherChecks.clear();
+    await tester.enterText(settingsField('launcher-url'), _otherLauncher);
+    await tester.pumpAndSettle();
+    final held = find.byKey(const Key('settings-launcher-token-held-back'));
+    expect(held, findsOneWidget);
+    await testLauncher();
+    // Nothing left the app, and the result says why.
+    expect(connection.launcherChecks, isEmpty);
+    expect(find.textContaining('nothing was sent to other.example'),
+        findsOneWidget);
+
+    await saveSettings(tester);
+    expect(saved, isNull);
+    final p = await SharedPreferences.getInstance();
+    expect(p.containsKey('sonder_launcher_url'), isFalse);
+    expect(
+        find.textContaining(
+            'The host launcher token was entered for $_launcher'),
+        findsWidgets);
+
+    // The same origin spelled with a trailing slash is not another launcher.
+    await tester.enterText(settingsField('launcher-url'), '$_launcher/');
+    await tester.pumpAndSettle();
+    expect(held, findsNothing);
+    await tester.enterText(settingsField('launcher-url'), _otherLauncher);
+    await tester.pumpAndSettle();
+
+    // An explicit confirmation is what lets the token travel.
+    final useHere = find.byKey(const Key('settings-launcher-token-use-here'));
+    await tester.ensureVisible(useHere);
+    await tester.tap(useHere);
+    await tester.pumpAndSettle();
+    expect(held, findsNothing);
+    await testLauncher();
+    expect(connection.launcherChecks,
+        [(url: _otherLauncher, token: _launcherToken)]);
+
+    await saveSettings(tester);
+    expect(saved?.launcherUrl, _otherLauncher);
+    expect(saved?.launcherToken, _launcherToken);
+    await tester.pumpWidget(const SizedBox());
+  });
+
+  testWidgets(
+      'a launcher token entered again for the new launcher is sent by the '
+      'explicit test', (tester) async {
+    final connection = _RecordingConnection();
+    await _pump(tester, connection,
+        settings: Settings(
+          serverUrl: _home,
+          launcherUrl: _launcher,
+          launcherToken: _launcherToken,
+        ));
+    await tester.enterText(settingsField('launcher-url'), _otherLauncher);
+    await tester.pumpAndSettle();
+    await tester.enterText(
+        settingsField('launcher-token'), 'other-token-0123456789abcdef');
+    await tester.pumpAndSettle();
+    expect(find.byKey(const Key('settings-launcher-token-held-back')),
+        findsNothing);
+
+    final button = find.byKey(const Key('settings-test-launcher'));
+    await tester.ensureVisible(button);
+    await tester.tap(button);
+    await tester.pumpAndSettle();
+    expect(connection.launcherChecks,
+        [(url: _otherLauncher, token: 'other-token-0123456789abcdef')]);
+    await tester.pumpWidget(const SizedBox());
+  });
+
+  testWidgets(
+      'a login that answers after Settings closed is revoked, not dropped',
+      (tester) async {
+    final connection = _RecordingConnection()..loginGate = Completer<String>();
+    await _pump(tester, connection, category: SettingsCategory.account);
+
+    await tester.enterText(settingsField('username'), 'alice');
+    await tester.enterText(settingsField('password'), 'password1234');
+    await tester.tap(find.byKey(const Key('settings-login')));
+    await tester.pump();
+    expect(connection.calls.last.what, 'login');
+
+    // The screen goes away while the sign-in is still in flight.
+    await tester.pumpWidget(const SizedBox());
+    connection.loginGate!.complete('tok-home');
+    await tester.pumpAndSettle();
+
+    expect(connection.revoked, ['tok-home']);
+    expect(await Settings.testingCredentialStore!.read('sonder_account_session'),
+        isNull);
+    expect(tester.takeException(), isNull);
+  });
+
+  testWidgets(
+      'a sign-in while saved preferences could not be loaded is kept for '
+      'this run only, and says so', (tester) async {
+    final credentials = Settings.testingCredentialStore!;
+    const stored = '{"token":"tok-stored","origin":"https://home.example"}';
+    await credentials.write('sonder_account_session', stored);
+    addTearDown(() => credentials.delete('sonder_account_session'));
+    Settings.markLoadFailed();
+    addTearDown(Settings.debugResetLoadState);
+    final connection = _RecordingConnection();
+    Settings? latest;
+    await _pump(tester, connection,
+        category: SettingsCategory.account, onChanged: (s) => latest = s);
+
+    await tester.enterText(settingsField('username'), 'alice');
+    await tester.enterText(settingsField('password'), 'password1234');
+    await tester.tap(find.byKey(const Key('settings-login')));
+    await tester.pumpAndSettle();
+
+    // Signed in for this run, but the session never read is not replaced.
+    expect(latest?.accountSession?.token, 'tok-alice');
+    expect(find.textContaining('the session was not stored'), findsOneWidget);
+    expect(await credentials.read('sonder_account_session'), stored);
     await tester.pumpWidget(const SizedBox());
   });
 }

@@ -154,6 +154,13 @@ class LabeledTextField extends StatelessWidget {
   /// Shown but not editable (a value the platform fixes).
   final bool readOnly;
 
+  /// Called as a paste into the field starts (the keyboard shortcut or the
+  /// Paste button of the in-app selection toolbar), before the text
+  /// changes. A paste that leaves the text as it was is otherwise
+  /// invisible. Not called for a paste the platform's own menu or keyboard
+  /// performs.
+  final VoidCallback? onPaste;
+
   const LabeledTextField({
     super.key,
     this.fieldKey,
@@ -173,7 +180,33 @@ class LabeledTextField extends StatelessWidget {
     this.suffixText,
     this.autofillHints,
     this.readOnly = false,
+    this.onPaste,
   });
+
+  /// The text field's stock menu, with [onPaste] run ahead of its Paste.
+  Widget _contextMenu(BuildContext context, EditableTextState state) {
+    if (SystemContextMenu.isSupportedByField(state)) {
+      return SystemContextMenu.editableText(editableTextState: state);
+    }
+    final paste = onPaste;
+    if (paste == null) {
+      return AdaptiveTextSelectionToolbar.editableText(
+          editableTextState: state);
+    }
+    return AdaptiveTextSelectionToolbar.buttonItems(
+      anchors: state.contextMenuAnchors,
+      buttonItems: [
+        for (final item in state.contextMenuButtonItems)
+          if (item.type == ContextMenuButtonType.paste)
+            item.copyWith(onPressed: () {
+              paste();
+              item.onPressed?.call();
+            })
+          else
+            item,
+      ],
+    );
+  }
 
   @override
   Widget build(BuildContext context) {
@@ -182,11 +215,10 @@ class LabeledTextField extends StatelessWidget {
     final style = mono
         ? tokens.mono(13.5, color: tokens.text, height: 22)
         : text.bodyMedium;
-    return Semantics(
-      container: true,
-      label: label,
-      child: TextField(
+    final paste = onPaste;
+    final field = TextField(
         key: fieldKey,
+        contextMenuBuilder: _contextMenu,
         controller: controller,
         focusNode: focusNode,
         obscureText: obscureText,
@@ -210,8 +242,34 @@ class LabeledTextField extends StatelessWidget {
           errorText: errorText,
           errorMaxLines: 3,
         ),
-      ),
+      );
+    return Semantics(
+      container: true,
+      label: label,
+      child: paste == null
+          ? field
+          : Actions(
+              actions: {PasteTextIntent: _PasteObserver(paste)},
+              child: field,
+            ),
     );
+  }
+}
+
+/// Runs [onPaste] as a keyboard paste starts, then lets the field paste as
+/// it always does.
+class _PasteObserver extends ContextAction<PasteTextIntent> {
+  _PasteObserver(this.onPaste);
+
+  final VoidCallback onPaste;
+
+  @override
+  Object? invoke(PasteTextIntent intent, [BuildContext? context]) {
+    onPaste();
+    final paste = callingAction;
+    return paste is ContextAction<PasteTextIntent>
+        ? paste.invoke(intent, context)
+        : paste?.invoke(intent);
   }
 }
 

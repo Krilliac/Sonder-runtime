@@ -17,6 +17,13 @@ extension _ConnectionPage on _SettingsScreenState {
     final profileNote = _profileNote;
     final keyNotes = <Widget>[
       if (_keyHeldBack) _heldBackKeyChoice(context),
+      if (_keyUnbound)
+        FieldNote(
+          StatusKind.note,
+          'This key has not been sent anywhere yet. Test connection or Save '
+          'uses it for ${_SettingsScreenState._hostOr(_server.text, 'this server')}.',
+          key: const Key('settings-key-unbound'),
+        ),
       if (_cleartextKeyAtRisk) _cleartextKeyChoice(context),
       if (_keyringWarning != null)
         FieldNote(
@@ -170,6 +177,7 @@ extension _ConnectionPage on _SettingsScreenState {
                 controller: _key,
                 obscureText: _obscureKey,
                 mono: true,
+                onPaste: () => _observePaste(_keyBinding),
                 suffix: VisibilityToggle(
                   obscured: _obscureKey,
                   what: 'API key',
@@ -238,6 +246,7 @@ extension _ConnectionPage on _SettingsScreenState {
                 controller: _launcherToken,
                 obscureText: _obscureLauncherToken,
                 mono: true,
+                onPaste: () => _observePaste(_launcherBinding),
                 suffix: VisibilityToggle(
                   obscured: _obscureLauncherToken,
                   what: 'launcher token',
@@ -245,6 +254,9 @@ extension _ConnectionPage on _SettingsScreenState {
                       () => _obscureLauncherToken = !_obscureLauncherToken),
                 ),
               ),
+              below: _launcherTokenHeldBack
+                  ? _heldBackLauncherTokenChoice(context)
+                  : null,
             ),
             _ActionRow(
               buttons: [
@@ -269,14 +281,14 @@ extension _ConnectionPage on _SettingsScreenState {
   /// The staged key belongs to another server: say it is held back, and
   /// offer the explicit ways to settle it.
   Widget _heldBackKeyChoice(BuildContext context) {
-    final host = Uri.tryParse(_server.text.trim())?.host ?? '';
-    final here = host.isEmpty ? 'this server' : host;
+    final here = _SettingsScreenState._hostOr(_server.text, 'this server');
     return Column(
       crossAxisAlignment: CrossAxisAlignment.stretch,
       children: [
         FieldNote(
           StatusKind.warn,
-          'This API key was entered for $_keyOrigin, so it is not sent to '
+          'This API key was entered for ${_keyBinding.origin}, so it is not '
+          'sent to '
           '$here. Type the key for $here, or confirm that this one belongs '
           'here too. Save waits for one of those.',
           key: const Key('settings-key-held-back'),
@@ -295,6 +307,42 @@ extension _ConnectionPage on _SettingsScreenState {
               key: const Key('settings-key-clear'),
               onPressed: _key.clear,
               child: const Text('Clear key'),
+            ),
+          ],
+        ),
+      ],
+    );
+  }
+
+  /// The staged launcher token belongs to another launcher: say it is held
+  /// back, and offer the explicit ways to settle it.
+  Widget _heldBackLauncherTokenChoice(BuildContext context) {
+    final here =
+        _SettingsScreenState._hostOr(_launcherUrl.text, 'this launcher');
+    return Column(
+      crossAxisAlignment: CrossAxisAlignment.stretch,
+      children: [
+        FieldNote(
+          StatusKind.warn,
+          'This token was entered for ${_launcherBinding.origin}, so it is '
+          'not sent to $here. Type the token for $here, or confirm that '
+          'this one belongs there too. Save waits for one of those.',
+          key: const Key('settings-launcher-token-held-back'),
+        ),
+        const SizedBox(height: SonderSpace.xs),
+        Wrap(
+          spacing: SonderSpace.sm,
+          runSpacing: SonderSpace.xs,
+          children: [
+            OutlinedButton(
+              key: const Key('settings-launcher-token-use-here'),
+              onPressed: _useLauncherTokenHere,
+              child: Text('Use this token for $here'),
+            ),
+            TextButton(
+              key: const Key('settings-launcher-token-clear'),
+              onPressed: _launcherToken.clear,
+              child: const Text('Clear token'),
             ),
           ],
         ),

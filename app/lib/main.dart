@@ -74,9 +74,10 @@ class _SonderRuntimeAppState extends State<SonderRuntimeApp>
       Settings.markLoadFailed();
       settings = Settings.defaults();
       retryable = true;
-      loadError = 'Could not load saved preferences. Using defaults for now; '
-          'nothing is saved until they load. Retry, or Reset settings to '
-          'erase what is stored and start over.';
+      loadError = 'Could not load saved preferences. Using defaults for now. '
+          'Appearance choices are still saved as you make them; your other '
+          "settings aren't saved until they load. Retry, or Reset settings "
+          'to erase the saved settings and credentials and start over.';
     }
     if (!mounted) return;
     setState(() {
@@ -101,16 +102,33 @@ class _SonderRuntimeAppState extends State<SonderRuntimeApp>
     setState(() => _resettingSettings = true);
     try {
       if (Settings.loadFailed) {
+        // The failure may have passed: when the stored settings load now,
+        // there is nothing to erase, and they are simply used.
+        await _load();
+        if (!Settings.loadFailed) {
+          if (mounted) setState(() => _resettingSettings = false);
+          return;
+        }
         await Settings.resetStored();
       } else {
         await Settings.resetUnreadable();
       }
+    } on SettingsResetException catch (error) {
+      if (!mounted) return;
+      setState(() {
+        _resettingSettings = false;
+        // Says which credentials went and which are still stored.
+        _loadError = error.message;
+      });
+      return;
     } catch (_) {
       if (!mounted) return;
       setState(() {
         _resettingSettings = false;
-        _loadError = 'Reset settings failed: the preference store or system '
-            'keyring could not be changed. Nothing was erased.';
+        _loadError = 'Reset settings stopped partway: the preference store '
+            'could not be changed, so some of the damaged values may still '
+            'be stored. Every other setting and every saved key is as it '
+            'was.';
       });
       return;
     }
@@ -280,8 +298,8 @@ class _PreferencesLoadBanner extends StatelessWidget {
   /// Called once the person confirmed the reset; null hides the button.
   final VoidCallback? onReset;
 
-  /// Whether the reset erases every stored setting and credential (the
-  /// whole load failed) or only the values in [resetLabels].
+  /// Whether the reset erases every stored setting and credential, chats
+  /// excepted (the whole load failed), or only the values in [resetLabels].
   final bool resetEverything;
   final List<String> resetLabels;
 
@@ -310,11 +328,12 @@ class _PreferencesLoadBanner extends StatelessWidget {
             ? 'Reset all settings?'
             : 'Reset the damaged settings?'),
         content: Text(resetEverything
-            ? 'This erases everything the app has stored on this device: the '
+            ? "This erases the app's saved settings on this device (the "
                 'server URL, connection profiles, hosts allowed the API key '
-                'over plain HTTP, and the saved API key, tokens and account '
-                'session. The app then starts from defaults. This cannot be '
-                'undone.'
+                'over plain HTTP and every other preference) and its saved '
+                'credentials: the API key, host launcher token, client '
+                'companion token and account session. Your chats are kept. '
+                'The app then starts from defaults. This cannot be undone.'
             : 'These go back to their defaults: ${resetLabels.join(', ')}. '
                 'Every other setting and every saved key is kept. This '
                 'cannot be undone.'),

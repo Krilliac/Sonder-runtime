@@ -48,7 +48,11 @@ void main() {
       // full saves are blocked, and the notice that explains it cannot be
       // dismissed while they are.
       expect(Settings.loadFailed, isTrue);
-      expect(find.textContaining('nothing is saved'), findsOneWidget);
+      // The notice does not claim more than is true: appearance choices
+      // are still written one by one.
+      expect(find.textContaining('nothing is saved'), findsNothing);
+      expect(find.textContaining("your other settings aren't saved until they load"),
+          findsOneWidget);
       expect(find.byKey(const Key('preferences-load-reset')), findsOneWidget);
       expect(find.byKey(const Key('preferences-load-dismiss')), findsNothing);
       final blocked = await tester.runAsync(
