@@ -60,6 +60,12 @@ class JobSummary {
     this.updatedAt,
   });
 
+  /// True once the job can no longer change. The server's terminal set is
+  /// `succeeded`, `failed` and `cancelled` (`TERMINAL_JOB_STATUSES` in
+  /// sonder_runtime/application/ports/jobs.py); `completed`, `done` and
+  /// `error` are older spellings kept for older servers. `interrupted` is
+  /// deliberately absent: the server can still resume or cancel such a job,
+  /// so Cancel must stay available.
   bool get isTerminal => const {
         'completed',
         'succeeded',
@@ -67,7 +73,6 @@ class JobSummary {
         'failed',
         'error',
         'cancelled',
-        'interrupted',
       }.contains(status);
 
   factory JobSummary.fromJson(Map<String, dynamic> json) => JobSummary(

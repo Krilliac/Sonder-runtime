@@ -22,12 +22,18 @@ class JobDetailPage extends StatefulWidget {
   final JobDetailDataSource source;
   final Duration pollInterval;
 
+  /// Most output pages one refresh reads before it stops and offers
+  /// "Load more". A page is at most 100 events / 64 KB, so the default
+  /// bounds one refresh to about 2000 events however long the job ran.
+  final int maxPagesPerRefresh;
+
   const JobDetailPage({
     super.key,
     required this.job,
     required this.source,
     this.pollInterval = const Duration(seconds: 1),
-  });
+    this.maxPagesPerRefresh = 20,
+  }) : assert(maxPagesPerRefresh > 0);
 
   @override
   State<JobDetailPage> createState() => _JobDetailPageState();
@@ -41,6 +47,9 @@ class _JobDetailPageState extends State<JobDetailPage> {
   int _nextWatermark = 0;
   bool _hasMore = false;
   bool _truncated = false;
+
+  /// True once older events were dropped to keep [_maxRetainedEvents].
+  bool _droppedEvents = false;
   JobResultSnapshot? _result;
   Object? _streamError;
   Object? _resultError;
@@ -76,6 +85,8 @@ class _JobDetailPageState extends State<JobDetailPage> {
     _pollTimer?.cancel();
     _pollTimer = Timer.periodic(widget.pollInterval, (_) {
       if (!mounted || _job.isTerminal) {
+        // A finished job is not polled; whatever output is still on the
+        // server is behind the "Load more" control.
         _pollTimer?.cancel();
         return;
       }
@@ -83,30 +94,61 @@ class _JobDetailPageState extends State<JobDetailPage> {
     });
   }
 
+  /// One refresh: output pages until the server has no more (bounded by
+  /// [JobDetailPage.maxPagesPerRefresh]), then the result. When that result
+  /// is the first sign the job finished, the output is read once more, since
+  /// the job's last lines can land between the two requests.
   Future<void> _pollOnce() async {
-    if (_polling) return;
-    _polling = true;
+    if (_polling || !mounted) return;
+    // In setState so the Refresh and Load more controls render disabled.
+    setState(() => _polling = true);
     try {
-      await _fetchStream();
+      var budget = widget.maxPagesPerRefresh;
+      budget -= await _drainStream(budget);
+      final wasTerminal = _job.isTerminal;
       await _fetchResult();
+      if (mounted && !wasTerminal && _job.isTerminal && budget > 0) {
+        await _drainStream(budget);
+      }
     } finally {
-      _polling = false;
+      if (mounted) {
+        setState(() => _polling = false);
+      } else {
+        _polling = false;
+      }
     }
   }
 
-  Future<void> _fetchStream() async {
+  /// Reads output pages while the server reports `has_more`, at most
+  /// [maxPages] of them. Returns how many pages were requested. Stops early
+  /// on a read error or a page that does not advance the watermark, so a
+  /// misbehaving server cannot hold the loop.
+  Future<int> _drainStream(int maxPages) async {
+    var pages = 0;
+    while (pages < maxPages && mounted) {
+      final before = _nextWatermark;
+      pages++;
+      final ok = await _fetchStream();
+      if (!ok || !_hasMore || _nextWatermark <= before) break;
+    }
+    return pages;
+  }
+
+  /// Fetches one output page. False when the read failed.
+  Future<bool> _fetchStream() async {
     try {
       final page = await widget.source.jobStream(
         _job.id,
         after: _nextWatermark,
       );
-      if (!mounted) return;
+      if (!mounted) return false;
       setState(() {
         _streamError = null;
         if (page.events.isNotEmpty) {
           _events.addAll(page.events);
           if (_events.length > _maxRetainedEvents) {
             _events.removeRange(0, _events.length - _maxRetainedEvents);
+            _droppedEvents = true;
           }
         }
         if (page.nextWatermark > _nextWatermark) {
@@ -115,9 +157,11 @@ class _JobDetailPageState extends State<JobDetailPage> {
         _hasMore = page.hasMore;
         _truncated = _truncated || page.truncated;
       });
+      return true;
     } catch (e) {
-      if (!mounted) return;
+      if (!mounted) return false;
       setState(() => _streamError = e);
+      return false;
     }
   }
 
@@ -125,7 +169,6 @@ class _JobDetailPageState extends State<JobDetailPage> {
     try {
       final snapshot = await widget.source.jobResult(_job.id);
       if (!mounted) return;
-      _pollTimer?.cancel();
       setState(() {
         _resultError = null;
         _result = snapshot;
@@ -153,46 +196,10 @@ class _JobDetailPageState extends State<JobDetailPage> {
 
   Future<void> _confirmCancel() async {
     if (_cancelling || _job.isTerminal) return;
-    final controller =
-        TextEditingController(text: 'Cancelled from Runtime UI');
     final confirmedReason = await showDialog<String>(
       context: context,
-      builder: (context) => AlertDialog(
-        key: const Key('job-cancel-dialog'),
-        title: const Text('Cancel job?'),
-        content: Column(
-          mainAxisSize: MainAxisSize.min,
-          crossAxisAlignment: CrossAxisAlignment.stretch,
-          children: [
-            Text(
-              'Cancel durable job ${_job.id}? Running work will be asked to stop.',
-            ),
-            const SizedBox(height: SonderSpace.md),
-            TextField(
-              key: const Key('job-cancel-reason'),
-              controller: controller,
-              maxLength: 256,
-              decoration: const InputDecoration(
-                labelText: 'Reason',
-                isDense: true,
-              ),
-            ),
-          ],
-        ),
-        actions: [
-          TextButton(
-            onPressed: () => Navigator.of(context).pop(),
-            child: const Text('Keep running'),
-          ),
-          FilledButton(
-            key: const Key('job-cancel-confirm'),
-            onPressed: () => Navigator.of(context).pop(controller.text.trim()),
-            child: const Text('Cancel job'),
-          ),
-        ],
-      ),
+      builder: (context) => _CancelJobDialog(jobId: _job.id),
     );
-    controller.dispose();
     if (confirmedReason == null || !mounted) return;
     final reason = confirmedReason.isEmpty
         ? 'Cancelled from Runtime UI'
@@ -250,7 +257,7 @@ class _JobDetailPageState extends State<JobDetailPage> {
         actions: [
           IconButton(
             key: const Key('job-detail-refresh'),
-            tooltip: 'Refresh job',
+            tooltip: _polling ? 'Refreshing job…' : 'Refresh job',
             onPressed: _polling ? null : _pollOnce,
             icon: const Icon(Icons.refresh),
           ),
@@ -294,11 +301,16 @@ class _JobDetailPageState extends State<JobDetailPage> {
           SettingsSection(
             key: const Key('job-output-section'),
             title: 'Output',
-            description: _truncated
-                ? 'Output was truncated to stay within the server byte budget.'
-                : _hasMore
-                    ? 'More output is available on the server.'
-                    : 'Bounded output events from this job.',
+            description: [
+              if (_truncated)
+                'Output was truncated to stay within the server byte budget.',
+              if (_hasMore)
+                'More output is available on the server.'
+              else if (!_truncated)
+                'Bounded output events from this job.',
+              if (_droppedEvents)
+                'Showing the most recent $_maxRetainedEvents events.',
+            ].join(' '),
             children: [
               if (_streamError != null)
                 Padding(
@@ -333,6 +345,20 @@ class _JobDetailPageState extends State<JobDetailPage> {
                         .textTheme
                         .bodySmall
                         ?.copyWith(fontFamily: 'monospace'),
+                  ),
+                ),
+              if (_hasMore && _streamError == null && !_loading)
+                Padding(
+                  padding: const EdgeInsets.fromLTRB(
+                      SonderSpace.md, 0, SonderSpace.md, SonderSpace.md),
+                  child: Align(
+                    alignment: Alignment.centerLeft,
+                    child: OutlinedButton.icon(
+                      key: const Key('job-output-load-more'),
+                      onPressed: _polling ? null : _pollOnce,
+                      icon: const Icon(Icons.expand_more, size: 18),
+                      label: Text(_polling ? 'Loading…' : 'Load more'),
+                    ),
                   ),
                 ),
             ],
@@ -378,6 +404,74 @@ class _JobDetailPageState extends State<JobDetailPage> {
           ],
         ],
       ),
+    );
+  }
+}
+
+/// Confirmation for cancelling a job, with an editable reason. Pops the
+/// trimmed reason, or null when the person keeps the job running.
+///
+/// The dialog's own [State] owns the reason controller, so it is disposed
+/// when the route is removed (after the exit animation), not while the
+/// closing dialog can still rebuild its text field.
+class _CancelJobDialog extends StatefulWidget {
+  final String jobId;
+
+  const _CancelJobDialog({required this.jobId});
+
+  @override
+  State<_CancelJobDialog> createState() => _CancelJobDialogState();
+}
+
+class _CancelJobDialogState extends State<_CancelJobDialog> {
+  final TextEditingController _reason =
+      TextEditingController(text: 'Cancelled from Runtime UI');
+
+  @override
+  void dispose() {
+    _reason.dispose();
+    super.dispose();
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    return AlertDialog(
+      key: const Key('job-cancel-dialog'),
+      title: const Text('Cancel job?'),
+      // Scrolls instead of overflowing when large text or the keyboard
+      // leaves little room on a phone.
+      scrollable: true,
+      content: Column(
+        mainAxisSize: MainAxisSize.min,
+        crossAxisAlignment: CrossAxisAlignment.stretch,
+        children: [
+          Text(
+            'Cancel durable job ${widget.jobId}? Running work will be asked '
+            'to stop.',
+          ),
+          const SizedBox(height: SonderSpace.md),
+          TextField(
+            key: const Key('job-cancel-reason'),
+            controller: _reason,
+            maxLength: 256,
+            decoration: const InputDecoration(
+              labelText: 'Reason',
+              isDense: true,
+            ),
+          ),
+        ],
+      ),
+      actions: [
+        TextButton(
+          onPressed: () => Navigator.of(context).pop(),
+          child: const Text('Keep running'),
+        ),
+        FilledButton(
+          key: const Key('job-cancel-confirm'),
+          onPressed: () => Navigator.of(context).pop(_reason.text.trim()),
+          child: const Text('Cancel job'),
+        ),
+      ],
     );
   }
 }
