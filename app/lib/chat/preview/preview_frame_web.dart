@@ -71,14 +71,24 @@ const _removedElements = <String>{
   'form',
   'mglyph',
   'malignmark',
+  // SVG animation: can rewrite an `a`'s href or fetch an image on its own.
+  'set',
+  'animate',
+  'animatecolor',
+  'animatemotion',
+  'animatetransform',
+  'discard',
+  'mpath',
 };
 
 /// Attributes that name a resource. Dropped unless the value is a `data:`
 /// URI (or, for `href`/`xlink:href`, a same-document `#fragment`, which
 /// loads nothing). `srcset` is always dropped: one `data:` candidate can be
-/// followed by network ones. On `a` and `area` only a `#fragment` href is
-/// kept (not even `data:`): one click inside the static frame would
-/// otherwise navigate it anywhere and bypass the chat's link confirmation.
+/// followed by network ones; `attributionsrc` is always dropped too. On `a`
+/// and `area` `href`/`xlink:href` are always dropped (fragments included: in
+/// an `about:srcdoc` frame `#x` resolves against the app's URL, so a click
+/// would navigate the frame to the app): a click inside the static frame
+/// would otherwise bypass the chat's link confirmation.
 const _urlAttributes = <String>{
   'src',
   'srcset',
@@ -90,7 +100,18 @@ const _urlAttributes = <String>{
   'formaction',
   'href',
   'xlink:href',
+  'attributionsrc',
 };
+
+/// Attributes dropped whatever their value.
+const _alwaysDropped = <String>{'srcset', 'attributionsrc'};
+
+/// What the URL parser strips from both ends of a value (U+0000..U+0020),
+/// and the tab and newlines it removes anywhere. Dart's `trim()` also strips
+/// other Unicode whitespace (nbsp), which the URL parser does not, so it must
+/// not be used to decide what a URL starts with.
+final _urlEdgeSpace = RegExp(r'^[\u0000-\u0020]+|[\u0000-\u0020]+$');
+final _urlInnerSpace = RegExp(r'[\t\n\r]');
 
 /// What the static view shows when [sanitizePreviewDocument] cannot reach a
 /// stable result: a constant, inert page. Written the way the browser
@@ -121,19 +142,26 @@ void _cleanTree(_Queryable root) {
       element.remove();
       continue;
     }
-    if (name == 'template') {
+    // Only HTML templates have `content`; SVG and MathML ones do not.
+    if (name == 'template' &&
+        element.namespaceURI == 'http://www.w3.org/1999/xhtml') {
       _cleanTree(_Queryable((element as web.HTMLTemplateElement).content));
     }
     final isLink = name == 'a' || name == 'area';
     for (final attribute in element.getAttributeNames().toDart) {
       final key = attribute.toDart.toLowerCase();
       if (!_urlAttributes.contains(key)) continue;
-      final value =
-          (element.getAttribute(attribute.toDart) ?? '').trim().toLowerCase();
       final isHref = key == 'href' || key == 'xlink:href';
+      if (_alwaysDropped.contains(key) || (isLink && isHref)) {
+        element.removeAttribute(attribute.toDart);
+        continue;
+      }
+      final value = (element.getAttribute(attribute.toDart) ?? '')
+          .replaceAll(_urlEdgeSpace, '')
+          .replaceAll(_urlInnerSpace, '')
+          .toLowerCase();
       final fragmentOnly = isHref && value.startsWith('#');
-      if (fragmentOnly) continue;
-      if (key != 'srcset' && !isLink && value.startsWith('data:')) continue;
+      if (fragmentOnly || value.startsWith('data:')) continue;
       element.removeAttribute(attribute.toDart);
     }
   }
@@ -159,18 +187,22 @@ String _cleanOnce(String html) {
 /// the first parse saw, and the iframe's own parse then makes live). So the
 /// pass repeats on its own output until two consecutive serialisations are
 /// identical, which means a fresh parse of the result, cleaned, gives back
-/// exactly the result. At most 4 passes; if the text is still changing,
-/// the result is [previewUnavailableDocument] (fail closed).
+/// exactly the result. At most 4 passes; if the text is still changing, or
+/// anything throws, the result is [previewUnavailableDocument] (fail closed).
 String sanitizePreviewDocument(PreviewKind kind, String code) {
   final wrapped = kind == PreviewKind.svg
       ? '<!doctype html><html><head><style>html,body{margin:0}</style></head>'
           '<body>$code</body></html>'
       : code;
-  var current = _cleanOnce(wrapped);
-  for (var pass = 1; pass < _maxSanitizePasses; pass++) {
-    final next = _cleanOnce(current);
-    if (next == current) return current;
-    current = next;
+  try {
+    var current = _cleanOnce(wrapped);
+    for (var pass = 1; pass < _maxSanitizePasses; pass++) {
+      final next = _cleanOnce(current);
+      if (next == current) return current;
+      current = next;
+    }
+  } catch (_) {
+    return previewUnavailableDocument;
   }
   return previewUnavailableDocument;
 }

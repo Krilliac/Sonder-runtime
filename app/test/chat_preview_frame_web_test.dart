@@ -206,7 +206,7 @@ void main() {
           isNot(contains('xlink:href')));
     });
 
-    test('links lose their href unless it is a #fragment', () {
+    test('links lose every href, fragments included', () {
       final doc = clean('<a id=a href="https://x.example/">x</a>'
           '<a id=b href="#top">y</a>'
           '<a id=c href="data:text/html,hi">z</a>'
@@ -215,14 +215,66 @@ void main() {
           '<a id=f href="https://x.example/"><text>t</text></a></svg>');
       web.Element el(String id) => doc.getElementById(id)!;
       expect(el('a').hasAttribute('href'), isFalse);
-      expect(el('b').getAttribute('href'), '#top');
+      expect(el('b').hasAttribute('href'), isFalse);
       expect(el('c').hasAttribute('href'), isFalse);
       expect(el('d').hasAttribute('href'), isFalse);
       expect(el('e').getAttributeNames().toDart.map((n) => n.toDart),
           isNot(contains('xlink:href')));
       expect(el('f').hasAttribute('href'), isFalse);
       expect(sanitizePreviewDocument(PreviewKind.html, '<a href="#top">x</a>'),
-          contains('href="#top"'));
+          isNot(contains('href')));
+    });
+
+    test('svg and mathml templates do not throw', () {
+      for (final code in [
+        '<svg><template><link rel=prerender href=//x.example></template></svg>',
+        '<math><template>x</template></math>',
+      ]) {
+        final out = sanitizePreviewDocument(PreviewKind.html, code);
+        expect(parse(out).querySelectorAll('link').length, 0, reason: code);
+        expect(out, isNot(contains('x.example')), reason: code);
+      }
+      final svg = sanitizePreviewDocument(PreviewKind.svg,
+          '<svg><template><link rel=prerender href=//x.example></template></svg>');
+      expect(parse(svg).querySelectorAll('link').length, 0);
+      expect(svg, isNot(contains('x.example')));
+    });
+
+    test('svg animation elements are removed', () {
+      final doc = clean('<svg><a><set attributeName=href to="https://e.example/"/>'
+          '<animate attributeName="xlink:href" values="https://e.example/"/>'
+          '<animateMotion path="M0 0"/><animateTransform attributeName=transform/>'
+          '<discard/><mpath href="#p"/><text y=20>t</text></a></svg>');
+      for (final tag in [
+        'set',
+        'animate',
+        'animatemotion',
+        'animatetransform',
+        'discard',
+        'mpath'
+      ]) {
+        expect(doc.querySelectorAll(tag).length, 0, reason: tag);
+      }
+      expect(doc.querySelectorAll('text').length, 1);
+    });
+
+    test('attributionsrc is always dropped', () {
+      final doc = clean('<img id=a src="data:image/gif;base64,R0lGODlhAQABAAAAACw=" '
+          'attributionsrc="data:,x"><a id=b attributionsrc="/x">y</a>');
+      expect(doc.getElementById('a')!.hasAttribute('attributionsrc'), isFalse);
+      expect(doc.getElementById('b')!.hasAttribute('attributionsrc'), isFalse);
+      expect(doc.getElementById('a')!.hasAttribute('src'), isTrue);
+    });
+
+    test('a data: URL behind non-URL-whitespace is not a data: URL', () {
+      final doc = clean('<img id=a src="\u00a0data:,x">'
+          '<img id=b src="  data:,x">'
+          '<img id=c src="da\nta:,x">'
+          '<svg><image id=d width=5 height=5 href="\u00a0#a"/></svg>');
+      expect(doc.getElementById('a')!.hasAttribute('src'), isFalse);
+      expect(doc.getElementById('b')!.getAttribute('src'), '  data:,x');
+      expect(doc.getElementById('c')!.hasAttribute('src'), isTrue);
+      expect(doc.getElementById('d')!.hasAttribute('href'), isFalse);
     });
 
     const m2 = '<form><math><mtext></form><form><mglyph><style></math>'

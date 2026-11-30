@@ -16,8 +16,14 @@ click.
   can turn text into live elements (mutation XSS, mXSS): the sanitizer
   repeats parse, clean, serialise until the output is stable (at most 4
   passes) and otherwise shows no static view (a fixed notice to press Run).
-  Links are inert: `href` on `a`/`area` is kept only for a same-document
-  `#fragment`.
+  Links are inert: `href`/`xlink:href` on `a`/`area` are always dropped
+  (a `#x` in an `about:srcdoc` frame resolves against the app URL), and SVG
+  animation elements (`set`, `animate`, ...) are removed so they cannot
+  rewrite one. Same-origin GETs to the Sonder server (CSS `url()` or
+  `@import`, `img-src 'self'`) remain possible from the static view. The
+  frame has an opaque origin, so these are cross-site requests: SameSite
+  cookies are not sent and nothing is leaked cross-origin (not verified in a
+  browser here; the request itself is what the probe observed).
 - **Run.** Only after the user presses Run does the client load
   `preview/sandbox.html` and post the code to it. Run is the user's consent to
   run the model's code. SVG `<script>` elements run under Run too: SVG is not

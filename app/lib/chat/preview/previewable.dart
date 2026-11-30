@@ -15,8 +15,8 @@ enum PreviewKind {
 
   /// html and svg have a static view (no scripts run; the code is sanitized
   /// first, since link hints can still fetch from a sandbox="" frame; links
-  /// are inert) that needs no click. Running scripts, for every kind, takes a click on
-  /// Run; js and python have no static view.
+  /// are inert) that needs no click. Running scripts, for every kind, takes
+  /// a click on Run; js and python have no static view.
   bool get hasStaticView => this == html || this == svg;
 }
 
