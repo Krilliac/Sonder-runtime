@@ -47,6 +47,21 @@ _ABANDONED_DISTILLATION_CLAIMS_LOCK = globals().get(
 _ABANDONED_DISTILLATION_CLAIMS = globals().get(
     "_ABANDONED_DISTILLATION_CLAIMS", set()
 )
+_LESSONS_WRITE_VERSION_LOCK = globals().get(
+    "_LESSONS_WRITE_VERSION_LOCK", threading.Lock()
+)
+_LESSONS_WRITE_VERSION = globals().get("_LESSONS_WRITE_VERSION", 0)
+
+
+def lessons_write_version():
+    """Monotonic process-local counter bumped on lesson insert/update/delete."""
+    return _LESSONS_WRITE_VERSION
+
+
+def _bump_lessons_write_version():
+    global _LESSONS_WRITE_VERSION
+    with _LESSONS_WRITE_VERSION_LOCK:
+        _LESSONS_WRITE_VERSION += 1
 
 DISTILLATION_CLAIMED = "claimed"
 DISTILLATION_RETRYABLE = "retryable"
@@ -506,6 +521,7 @@ def _migrate(conn):
             "WHERE embedding IS NOT NULL AND embedding_dim IS NULL "
             "AND length(embedding) > 0 AND length(embedding) % 4 = 0"
         )
+        _bump_lessons_write_version()
     tombstone_cols = _column_names(conn, "lesson_tombstones")
     if "source_interaction" not in tombstone_cols:
         # Legacy tombstones cannot be safely attributed to an interaction after
@@ -1882,6 +1898,7 @@ def _insert_lesson_rows(
     conn.execute(
         "INSERT INTO lessons_fts(lesson_id, text) VALUES(?, ?)", (lesson_id, text)
     )
+    _bump_lessons_write_version()
     return lesson_id
 
 
@@ -1931,6 +1948,49 @@ def all_lessons(conn):
         "embedding_dim FROM lessons"
     ).fetchall()
     return [dict(r) for r in rows]
+
+
+def lesson_embedding_rows(conn):
+    """Fetch only id and embedding columns for semantic indexing (skips lesson text)."""
+    return conn.execute(
+        "SELECT id, embedding, embedding_model, embedding_revision, embedding_dim "
+        "FROM lessons WHERE embedding IS NOT NULL"
+    ).fetchall()
+
+
+def lessons_cache_fingerprint(conn):
+    """Return ``(db_key, version_token)`` for process-level lesson vector caching.
+
+    Returns ``None`` while ``conn.in_transaction`` is True so uncommitted writes
+    stay visible to the active transaction and never pollute the shared cache.
+    """
+    if getattr(conn, "in_transaction", False):
+        return None
+    try:
+        db_rows = conn.execute("PRAGMA database_list").fetchall()
+        db_file = ""
+        for row in db_rows:
+            if row[1] == "main":
+                db_file = row[2] or ""
+                break
+        summary = conn.execute(
+            "SELECT COUNT(*), COALESCE(MAX(rowid), 0), "
+            "COALESCE(MIN(id), ''), COALESCE(MAX(id), '') FROM lessons"
+        ).fetchone()
+    except (sqlite3.Error, AttributeError):
+        return None
+    count = int(summary[0]) if summary is not None else 0
+    max_rowid = int(summary[1]) if summary is not None else 0
+    min_id = str(summary[2] or "") if summary is not None else ""
+    max_id = str(summary[3] or "") if summary is not None else ""
+    write_ver = lessons_write_version()
+    if db_file:
+        db_key = ("file", os.path.normcase(os.path.abspath(db_file)))
+        return db_key, (write_ver, count, max_rowid, min_id, max_id)
+    db_key = ("mem", id(conn))
+    return db_key, (
+        write_ver, count, max_rowid, min_id, max_id, int(getattr(conn, "total_changes", 0)),
+    )
 
 
 def _embedding_blob_integrity(blob):
@@ -2078,6 +2138,8 @@ def refresh_lesson_embedding(
         ])
     cur = conn.execute(sql, tuple(params))
     conn.commit()
+    if cur.rowcount > 0:
+        _bump_lessons_write_version()
     return cur.rowcount > 0
 
 
@@ -2388,6 +2450,8 @@ def _delete_lesson_rows(conn, lesson_id):
     cur = conn.execute("DELETE FROM lessons WHERE id=?", (lesson_id,))
     conn.execute("DELETE FROM lessons_fts WHERE lesson_id=?", (lesson_id,))
     conn.execute("DELETE FROM lesson_usage WHERE lesson_id=?", (lesson_id,))
+    if cur.rowcount > 0:
+        _bump_lessons_write_version()
     return cur.rowcount > 0
 
 

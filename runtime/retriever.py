@@ -4,7 +4,13 @@ import logging
 import math
 import os
 import re
+import threading
 from datetime import datetime, timedelta, timezone
+
+try:
+    import numpy as _np
+except ImportError:  # pragma: no cover - stdlib fallback
+    _np = None
 
 import sonder_runtime.adapters.embeddings as embeddings
 from sonder_runtime.adapters import memory_rerank, memory_store
@@ -190,6 +196,85 @@ def _stored_vector(row, qv, embedding_model=None, embedding_revision=None):
     return vector
 
 
+_LESSON_VECTOR_CACHE_LOCK = threading.Lock()
+_LESSON_VECTOR_CACHE = {}  # db_key -> (version_token, buckets)
+_LESSON_VECTOR_CACHE_MAX_DBS = 16
+
+
+def clear_lesson_vector_cache():
+    """Clear the process-local decoded lesson vector cache."""
+    with _LESSON_VECTOR_CACHE_LOCK:
+        _LESSON_VECTOR_CACHE.clear()
+
+
+def _build_lesson_vector_buckets(conn):
+    """Decode and unit-normalize valid lesson embeddings grouped by provenance."""
+    grouped_ids = {}
+    grouped_vecs = {}
+    for row in memory_store.lesson_embedding_rows(conn):
+        emb = row["embedding"]
+        if not emb:
+            continue
+        stored_dimension = row["embedding_dim"]
+        if (
+            isinstance(stored_dimension, bool)
+            or not isinstance(stored_dimension, int)
+            or stored_dimension <= 0
+        ):
+            continue
+        try:
+            vector = embeddings.from_blob(emb)
+        except (TypeError, ValueError, EOFError):
+            continue
+        if len(vector) != stored_dimension or not embeddings.valid_vector(vector):
+            continue
+        key = (
+            stored_dimension,
+            row["embedding_model"],
+            row["embedding_revision"] or None,
+        )
+        grouped_ids.setdefault(key, []).append(row["id"])
+        grouped_vecs.setdefault(key, []).append(vector)
+
+    buckets = {}
+    for key, ids in grouped_ids.items():
+        vecs = grouped_vecs[key]
+        if _np is not None:
+            mat = _np.asarray(vecs, dtype=_np.float64)
+            norms = _np.linalg.norm(mat, axis=1, keepdims=True)
+            mat = mat / norms
+            buckets[key] = (tuple(ids), mat)
+        else:
+            unit_vecs = []
+            for v in vecs:
+                norm = math.sqrt(sum(x * x for x in v))
+                unit_vecs.append(tuple(x / norm for x in v))
+            buckets[key] = (tuple(ids), tuple(unit_vecs))
+    return buckets
+
+
+def _get_lesson_vector_buckets(conn):
+    """Return cached decoded lesson vectors, rebuilding only when lessons change."""
+    fingerprint = memory_store.lessons_cache_fingerprint(conn)
+    if fingerprint is None:
+        return _build_lesson_vector_buckets(conn)
+    db_key, version = fingerprint
+    with _LESSON_VECTOR_CACHE_LOCK:
+        cached = _LESSON_VECTOR_CACHE.get(db_key)
+        if cached is not None and cached[0] == version:
+            return cached[1]
+    buckets = _build_lesson_vector_buckets(conn)
+    if memory_store.lessons_write_version() == version[0]:
+        with _LESSON_VECTOR_CACHE_LOCK:
+            if db_key in _LESSON_VECTOR_CACHE:
+                del _LESSON_VECTOR_CACHE[db_key]
+            _LESSON_VECTOR_CACHE[db_key] = (version, buckets)
+            while len(_LESSON_VECTOR_CACHE) > _LESSON_VECTOR_CACHE_MAX_DBS:
+                oldest = next(iter(_LESSON_VECTOR_CACHE))
+                del _LESSON_VECTOR_CACHE[oldest]
+    return buckets
+
+
 def _semantic_rank_with_compatibility(
     conn, qv, limit=10, exclude_ids=None,
     embedding_model=None, embedding_revision=None,
@@ -205,20 +290,45 @@ def _semantic_rank_with_compatibility(
     excluded = set(exclude_ids or ())
     if not embeddings.valid_vector(qv):
         return [], False
+    buckets = _get_lesson_vector_buckets(conn)
+    if not buckets:
+        return [], False
+    q_dim = len(qv)
+    target_rev = (embedding_revision or None) if embedding_revision is not None else None
+    if _np is not None:
+        q_arr = _np.asarray(qv, dtype=_np.float64)
+        q_norm = float(_np.linalg.norm(q_arr))
+        if q_norm == 0.0:
+            return [], False
+        q_unit = q_arr / q_norm
+    else:
+        q_norm = math.sqrt(sum(x * x for x in qv))
+        if q_norm == 0.0:
+            return [], False
+        q_unit = tuple(x / q_norm for x in qv)
+
     scored = []
     compatible = False
-    for les in memory_store.all_lessons(conn):
-        if les["id"] in excluded:
+    for (b_dim, b_model, b_rev), (ids, matrix_or_vecs) in buckets.items():
+        if b_dim != q_dim:
             continue
-        v = _stored_vector(
-            les, qv,
-            embedding_model=embedding_model,
-            embedding_revision=embedding_revision,
-        )
-        if v is None:
+        if embedding_model and b_model != embedding_model:
             continue
-        compatible = True
-        scored.append((embeddings.cosine(qv, v), les["id"]))
+        if embedding_revision is not None and b_rev != target_rev:
+            continue
+        if _np is not None:
+            sims = (matrix_or_vecs @ q_unit).tolist()
+            for lid, sim in zip(ids, sims):
+                if lid in excluded:
+                    continue
+                compatible = True
+                scored.append((sim, lid))
+        else:
+            for lid, vec in zip(ids, matrix_or_vecs):
+                if lid in excluded:
+                    continue
+                compatible = True
+                scored.append((sum(a * b for a, b in zip(q_unit, vec)), lid))
     scored.sort(reverse=True)
     return [lid for _, lid in scored[:limit]], compatible
 
