@@ -129,6 +129,11 @@ class _AppShellState extends State<AppShell>
   String? _projectFilter;
   int _identityGeneration = 0;
 
+  /// Set once the shell has sent the person to sign in for the current run
+  /// of rejected credentials; cleared when the server accepts again, so it
+  /// never loops and never pins anyone to Settings.
+  bool _signInRequested = false;
+
   DateTime _now() => widget.clock?.call() ?? DateTime.now();
 
   ValueListenable<ChatLinkRequest?> get _deepLink =>
@@ -162,6 +167,7 @@ class _AppShellState extends State<AppShell>
     };
     _session.chat.addListener(_chatChanged);
     _session.chat.status.addListener(_updateBadges);
+    _session.chat.connection.addListener(_connectionChanged);
     _approvals = ApprovalsWatch(
       read: widget.approvals ?? () => _session.api.approvals.list(limit: 50),
       connection: _session.chat.connection,
@@ -208,6 +214,7 @@ class _AppShellState extends State<AppShell>
     _deepLink.removeListener(_applyDeepLink);
     _session.chat.removeListener(_chatChanged);
     _session.chat.status.removeListener(_updateBadges);
+    _session.chat.connection.removeListener(_connectionChanged);
     _approvals.waiting.removeListener(_updateBadges);
     _approvals.dispose();
     _session.dispose();
@@ -217,6 +224,80 @@ class _AppShellState extends State<AppShell>
     _sidebarChat.dispose();
     _badges.dispose();
     super.dispose();
+  }
+
+  // -- Rejected credentials ---------------------------------------------------
+
+  /// The server stopped accepting this app's credentials (HTTP 401): a sign-in
+  /// that expired or was revoked, or a browser reload that dropped the
+  /// memory-only session. Once per such run, forget the dead account session
+  /// and send the person to sign in, with nothing modal left over the app.
+  void _connectionChanged() {
+    final connection = _session.chat.connection.value;
+    if (connection.isConnected) {
+      _signInRequested = false;
+      return;
+    }
+    if (!connection.needsSignIn || _signInRequested || !mounted) return;
+    _signInRequested = true;
+    // The notifier may fire inside a settings sync (a build); act after it.
+    scheduleMicrotask(() {
+      if (mounted) unawaited(_requireSignIn(connection.host));
+    });
+  }
+
+  Future<void> _requireSignIn(String host) async {
+    // Read before the session reset below clears the controller's copy.
+    final keyOnly = _session.chat.capabilities?.authMode == 'api-key';
+    final settings = widget.settings;
+    final account = settings.accountSession;
+    final dropped = account != null && account.matches(settings.serverUrl);
+    if (dropped) {
+      // The shared settings object, as Settings edits it in place, so no
+      // later sync can bring the rejected token back.
+      settings.accountSession = null;
+      _session.syncSettings(settings);
+      _identityChanged();
+      _settingsSaved(settings.copyWith());
+      try {
+        await Settings.clearAccountSession();
+      } catch (_) {
+        // A keyring that cannot delete still holds a token the server
+        // refuses; the next load reads it, gets a 401 and lands here again.
+      }
+      if (!mounted) return;
+    }
+    _dismissPopups();
+    if (_current == WorkspaceDestination.settings) {
+      _closeDrawer();
+    } else {
+      await _navigate(WorkspaceDestination.settings,
+          section:
+              keyOnly ? SettingsCategory.connection : SettingsCategory.account);
+      if (!mounted) return;
+    }
+    showSonderToast(
+      context,
+      keyOnly
+          ? '$host did not accept the API key.'
+          : dropped
+              ? 'Your sign-in ended. Sign in again to continue.'
+              : 'Sign in to use $host.',
+      kind: StatusKind.warn,
+      duration: const Duration(seconds: 6),
+    );
+  }
+
+  /// Close dialogs, sheets and menus in every navigator the shell owns, so
+  /// none is left blocking input over the sign-in page.
+  void _dismissPopups() {
+    for (final navigator in [
+      Navigator.maybeOf(context, rootNavigator: true),
+      _chatNavigatorKey.currentState,
+      _pageNavigatorKey.currentState,
+    ]) {
+      navigator?.popUntil((route) => route is! PopupRoute);
+    }
   }
 
   // -- Chat state for the sidebar ------------------------------------------

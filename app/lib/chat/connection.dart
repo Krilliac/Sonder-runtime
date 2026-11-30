@@ -21,7 +21,11 @@ class ConnectionStatus {
   /// Extra words for the notice ("HTTP 503"), never a raw exception.
   final String detail;
 
-  const ConnectionStatus(this.state, this.host, {this.detail = ''});
+  /// The HTTP status of the failed read, when the error carried one.
+  final int? httpStatus;
+
+  const ConnectionStatus(this.state, this.host,
+      {this.detail = '', this.httpStatus});
 
   factory ConnectionStatus.connecting(String serverUrl) =>
       ConnectionStatus(ConnState.connecting, hostOf(serverUrl));
@@ -51,16 +55,21 @@ class ConnectionStatus {
     }
     if (status == 401 || status == 403 || message.startsWith('Unauthorized')) {
       return ConnectionStatus(ConnState.unauthorized, host,
-          detail: status == null ? '' : 'HTTP $status');
+          detail: status == null ? '' : 'HTTP $status', httpStatus: status);
     }
     if (status != null) {
       return ConnectionStatus(ConnState.serverError, host,
-          detail: 'HTTP $status');
+          detail: 'HTTP $status', httpStatus: status);
     }
     return ConnectionStatus(ConnState.unreachable, host);
   }
 
   bool get isConnected => state == ConnState.connected;
+
+  /// The server did not accept the credentials this app sent (HTTP 401): the
+  /// person has to sign in (or enter a key) again. A 403 is a role limit on
+  /// a session that still works, so it never counts.
+  bool get needsSignIn => state == ConnState.unauthorized && httpStatus != 403;
 
   /// The transport is down or the server refused this address: chat cannot
   /// work, so the offline notice and the disabled mode chip apply.
@@ -116,8 +125,9 @@ class ConnectionStatus {
       other is ConnectionStatus &&
       other.state == state &&
       other.host == host &&
-      other.detail == detail;
+      other.detail == detail &&
+      other.httpStatus == httpStatus;
 
   @override
-  int get hashCode => Object.hash(state, host, detail);
+  int get hashCode => Object.hash(state, host, detail, httpStatus);
 }
