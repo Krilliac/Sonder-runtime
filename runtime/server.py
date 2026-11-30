@@ -1550,8 +1550,69 @@ def _maybe_live_reload(*, create_policy=True):
     _refresh_runtime_policy(create=create_policy)
 
 
+_TURN_DB = threading.local()
+
+
+class _BorrowedConnection:
+    """Non-closing view of the current turn's thread-local SQLite handle."""
+
+    __slots__ = ("_conn",)
+
+    def __init__(self, conn):
+        object.__setattr__(self, "_conn", conn)
+
+    def close(self):
+        return None
+
+    def __getattr__(self, name):
+        return getattr(object.__getattribute__(self, "_conn"), name)
+
+    def __setattr__(self, name, value):
+        setattr(object.__getattribute__(self, "_conn"), name, value)
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, exc_type, exc, tb):
+        return False
+
+
 def _open_db():
+    active = getattr(_TURN_DB, "entry", None)
+    if (
+        active is not None
+        and active[0] == _DB_PATH
+        and not getattr(active[1], "in_transaction", False)
+    ):
+        return _BorrowedConnection(active[1])
     return memory_store.connect(_DB_PATH, check_same_thread=True)
+
+
+@contextlib.contextmanager
+def _turn_db_scope():
+    """Reuse one thread-local SQLite handle across nested _open_db calls in a turn.
+
+    Nested callers get a non-closing borrowed handle when targeting the same DB
+    path and no transaction is open; the real handle is always closed on exit.
+    """
+    active = getattr(_TURN_DB, "entry", None)
+    if (
+        active is not None
+        and active[0] == _DB_PATH
+        and not getattr(active[1], "in_transaction", False)
+    ):
+        yield _BorrowedConnection(active[1])
+        return
+    conn = _open_db()
+    owns_pin = isinstance(conn, memory_store.sqlite3.Connection)
+    if owns_pin:
+        _TURN_DB.entry = (_DB_PATH, conn)
+    try:
+        yield conn
+    finally:
+        if owns_pin and getattr(_TURN_DB, "entry", None) == (_DB_PATH, conn):
+            _TURN_DB.entry = None
+        conn.close()
 
 
 # A status surface may wait a moment for a busy store; it may not wait the
@@ -6623,7 +6684,8 @@ def _sonder_impl_serialized(
 
     interaction_snapshot = None
     rung_scope = contextlib.ExitStack()
-    conn = _open_db()
+    db_scope = contextlib.ExitStack()
+    conn = db_scope.enter_context(_turn_db_scope())
     try:
         history = None
         is_first = False
@@ -6725,7 +6787,7 @@ def _sonder_impl_serialized(
         )
     finally:
         rung_scope.close()
-        conn.close()
+        db_scope.close()
 
     replacement = None
     if not explicit_target:
@@ -7005,7 +7067,8 @@ def _answer_with_history_impl(
     # Each rung binds the provider its tier is bound to (None = Ollama); the
     # binding covers every local model step of the rung, including repairs.
     rung_scope = contextlib.ExitStack()
-    conn = _open_db()
+    db_scope = contextlib.ExitStack()
+    conn = db_scope.enter_context(_turn_db_scope())
     try:
         if session_id:
             memory_store.touch_session(conn, session_id, project_id)
@@ -7208,7 +7271,7 @@ def _answer_with_history_impl(
         )
     finally:
         rung_scope.close()
-        conn.close()
+        db_scope.close()
     # The serve handler already routes web intents pre-model (no double routing
     # here); this is only the post-hoc net for denial phrasings it missed.
     replacement = _web_denial_guard(prompt, response, history=history)

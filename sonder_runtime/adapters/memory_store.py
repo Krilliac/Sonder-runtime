@@ -317,7 +317,45 @@ CREATE TABLE IF NOT EXISTS memory_authoritative_fact_activation (
 _SCHEMA += AUTHORITATIVE_INDEX_DDL
 
 
+_INITIALIZED_DB_PATHS_LOCK = globals().get(
+    "_INITIALIZED_DB_PATHS_LOCK", threading.Lock()
+)
+_INITIALIZED_DB_PATHS = globals().get("_INITIALIZED_DB_PATHS", {})
+_INITIALIZED_DB_PATHS_MAX = 128
+
+
+def reset_initialized_db_cache():
+    """Clear the process-local cache of already-initialized SQLite DB paths."""
+    with _INITIALIZED_DB_PATHS_LOCK:
+        _INITIALIZED_DB_PATHS.clear()
+
+
+def _db_file_identity(path):
+    """Return ``(norm_path, stat_sig_or_None)`` for a file-backed DB, else None."""
+    if not path:
+        return None
+    raw = os.fspath(path)
+    if not isinstance(raw, str):
+        raw = os.fsdecode(raw)
+    if raw == ":memory:" or raw.startswith("file:"):
+        return None
+    norm = os.path.normcase(os.path.abspath(raw))
+    try:
+        st = os.stat(norm)
+    except OSError:
+        return norm, None
+    if st.st_size <= 0:
+        return norm, None
+    return norm, (st.st_dev, st.st_ino, st.st_ctime_ns)
+
+
 def connect(path=":memory:", check_same_thread=True):
+    file_id = _db_file_identity(path)
+    stamp = _schema_stamp()
+    already_initialized = False
+    if file_id is not None and file_id[1] is not None:
+        with _INITIALIZED_DB_PATHS_LOCK:
+            already_initialized = _INITIALIZED_DB_PATHS.get(file_id[0]) == (file_id[1], stamp)
     conn = owned_sqlite_connect(path, check_same_thread=check_same_thread)
     try:
         conn.row_factory = sqlite3.Row
@@ -331,8 +369,19 @@ def connect(path=":memory:", check_same_thread=True):
         # turn. It surfaced in the desktop app as "Connection closed before full
         # header was received", with the OperationalError only in the server log.
         conn.execute("PRAGMA busy_timeout=30000")
-        conn.execute("PRAGMA journal_mode=WAL")
-        init_db(conn)
+        if not already_initialized:
+            conn.execute("PRAGMA journal_mode=WAL")
+            init_db(conn)
+            if file_id is not None:
+                fresh_id = _db_file_identity(file_id[0])
+                if fresh_id is not None and fresh_id[1] is not None:
+                    with _INITIALIZED_DB_PATHS_LOCK:
+                        if fresh_id[0] in _INITIALIZED_DB_PATHS:
+                            del _INITIALIZED_DB_PATHS[fresh_id[0]]
+                        _INITIALIZED_DB_PATHS[fresh_id[0]] = (fresh_id[1], stamp)
+                        while len(_INITIALIZED_DB_PATHS) > _INITIALIZED_DB_PATHS_MAX:
+                            oldest = next(iter(_INITIALIZED_DB_PATHS))
+                            del _INITIALIZED_DB_PATHS[oldest]
     except BaseException:
         conn.close()
         raise

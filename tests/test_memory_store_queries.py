@@ -142,3 +142,93 @@ def test_server_answer_queries_project_facts_newest_first_without_embedding(monk
         assert "fact 4" in trace["augmented_prompt"]
     finally:
         conn.close()
+
+
+def test_connect_skips_wal_pragma_and_init_db_after_first_init(tmp_path, monkeypatch):
+    import sqlite3
+
+    db = tmp_path / "repeat.db"
+    executed_per_open: list[list[str]] = []
+    real_owned = memory_store.owned_sqlite_connect
+
+    def tracing_owned(path, **kwargs):
+        conn = real_owned(path, **kwargs)
+        log: list[str] = []
+        executed_per_open.append(log)
+        conn.set_trace_callback(log.append)
+        return conn
+
+    init_calls = []
+    real_init = memory_store.init_db
+
+    def spy_init(conn):
+        init_calls.append(1)
+        return real_init(conn)
+
+    monkeypatch.setattr(memory_store, "owned_sqlite_connect", tracing_owned)
+    monkeypatch.setattr(memory_store, "init_db", spy_init)
+
+    c1 = memory_store.connect(str(db))
+    c1.close()
+    assert len(init_calls) == 1
+    assert any("journal_mode=WAL" in s for s in executed_per_open[0])
+
+    c2 = memory_store.connect(str(db))
+    try:
+        assert len(init_calls) == 1
+        assert not any("journal_mode" in s for s in executed_per_open[1]), executed_per_open[1]
+        assert any("busy_timeout=30000" in s for s in executed_per_open[1]), executed_per_open[1]
+        c2.set_trace_callback(None)
+        assert c2.execute("PRAGMA journal_mode").fetchone()[0].lower() == "wal"
+        assert c2.execute("PRAGMA busy_timeout").fetchone()[0] == 30000
+    finally:
+        c2.close()
+
+    # Replacing the file with a fresh empty DB must trigger re-initialization.
+    db.unlink()
+    c3 = memory_store.connect(str(db))
+    c3.close()
+    assert len(init_calls) == 2
+    assert any("journal_mode=WAL" in s for s in executed_per_open[2])
+
+
+def test_turn_db_scope_reuses_thread_local_handle_and_closes_on_exit(tmp_path, monkeypatch):
+    import sqlite3
+
+    db = tmp_path / "turn_reuse.db"
+    monkeypatch.setattr(server, "_DB_PATH", str(db))
+
+    connect_calls = []
+    real_connect = memory_store.connect
+
+    def spy_connect(path=":memory:", check_same_thread=True):
+        connect_calls.append(path)
+        return real_connect(path, check_same_thread=check_same_thread)
+
+    monkeypatch.setattr(memory_store, "connect", spy_connect)
+
+    with server._turn_db_scope() as outer:
+        assert len(connect_calls) == 1
+        nested1 = server._open_db()
+        memory_store.add_fact(nested1, "f1", "proj", "hello")
+        nested1.close()
+        assert len(connect_calls) == 1
+
+        # Outer connection must still be open after nested close().
+        assert [r["id"] for r in memory_store.facts_for_project(outer, "proj")] == ["f1"]
+
+        # Inside an active transaction on outer, nested _open_db must open a
+        # separate short-lived connection instead of sharing the open tx.
+        outer.execute("BEGIN")
+        try:
+            separate = server._open_db()
+            try:
+                assert len(connect_calls) == 2
+            finally:
+                separate.close()
+        finally:
+            outer.rollback()
+
+    # Exiting _turn_db_scope must close the real underlying connection.
+    with pytest.raises(sqlite3.ProgrammingError):
+        outer.execute("SELECT 1")
