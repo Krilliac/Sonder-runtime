@@ -8,8 +8,9 @@ Linux host for this revision.
 
 Prerequisites: Linux with systemd, `python3` with `venv`, root (`sudo`), a git
 checkout of a reviewed tag or commit, internet access to PyPI for the
-dependency install, and Ollama (installed separately, see
-[Provision models](#5-provision-models)).
+dependency install, and a Sonder Inference server (`sonder-infer`, the only
+local inference engine; installed separately, see
+[Provision models](#5-provision-models) and [sonder-inference.md](sonder-inference.md)).
 
 ## Directory layout
 
@@ -221,10 +222,13 @@ required, which does not fail the run (`adapters/preflight.py:80-83`). A config
 error such as `secrets file unreadable` makes the preflight exit 2
 (`sonder_runtime/__main__.py:392-396`); a failed required check exits 1
 (`:400`). Only `install_sonder.sh` collapses both into its own exit 1.
-`--skip-ollama` is correct until you
-have installed Ollama (next step); the service runs the full preflight (with
-the Ollama probe) itself before it starts (`packaging/systemd/sonder.service:21`).
-The unit still declares `After=network-online.target ollama.service`
+`--skip-ollama` is a legacy flag name that is kept: the preflight still probes
+the configured inference server by default (`check_ollama=not args.skip_ollama`,
+`sonder_runtime/__main__.py:422`), so it is passed here because no Sonder
+Inference server is provisioned yet (next step, section 5; see
+[sonder-inference.md](sonder-inference.md)). The service runs the full preflight
+(with the inference probe) itself before it starts
+(`packaging/systemd/sonder.service:21`). The unit still declares `After=network-online.target ollama.service`
 (`packaging/systemd/sonder.service:11`) as a legacy leftover; the ordering has no
 effect when Ollama is not installed.
 
