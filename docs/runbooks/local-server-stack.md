@@ -141,20 +141,7 @@ Sonder serves `/app/` from `<sonder-home>/web_app/releases/<release-id>` pointed
 
 ### 3.2 Ollama (`127.0.0.1:11434`)
 
-Even when primary generation runs through an OpenAI-compatible router or `sonder-infer`, Ollama remains the core local foundation for:
-- **Embeddings:** `SONDER_EMBEDDING_PROVIDER=ollama` + `SONDER_EMBED_MODEL=nomic-embed-text:latest`
-- **Vision:** `SONDER_VISION_PROVIDER=ollama` + `SONDER_VISION=<vision-model>` (for `vision_analyze` and visual inspection)
-- **Fallback & structured steps:** `SONDER_INFERENCE_FALLBACK=ollama` handles pre-send outages and schema/tool steps that an inference gateway delegates back to Ollama
-- **Ollama-native image-model discovery:** On platforms where Ollama supports image generation models natively (e.g., `x/z-image-turbo`, `x/flux2-klein`), Sonder automatically discovers them from `/api/tags`.
-
-```bash
-export OLLAMA_HOST="http://127.0.0.1:11434"
-export SONDER_EMBEDDING_PROVIDER="ollama"
-export SONDER_EMBED_MODEL="nomic-embed-text:latest"
-export SONDER_VISION_PROVIDER="ollama"
-export SONDER_VISION="<vision-model>"
-export SONDER_INFERENCE_FALLBACK="ollama"
-```
+Local Ollama provider bindings and Ollama fallback (`SONDER_INFERENCE_FALLBACK` only accepts `none` or empty) are retired; unsupported steps on Sonder Inference fail with HTTP 400 rather than falling back to Ollama. Use Sonder Inference (`127.0.0.1:11437`, section 3.3) for local generation, embeddings, and vision.
 
 ### 3.3 Sonder Inference Gateway (`127.0.0.1:11437`)
 
