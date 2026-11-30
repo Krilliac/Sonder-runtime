@@ -1349,4 +1349,137 @@ void main() {
     await expectTokenHeld(tester, connection);
     await tester.pumpWidget(const SizedBox());
   });
+
+  // -- Round 5: a paste releases a bound secret for one server only ----------
+
+  testWidgets(
+      'the saved key pasted over the whole field at its own server, and '
+      'tested there, is still held when another server is picked',
+      (tester) async {
+    final connection = _RecordingConnection();
+    _clipboard(tester, 'home-key');
+    await _pump(tester, connection);
+    final held = find.byKey(const Key('settings-key-held-back'));
+    final unbound = find.byKey(const Key('settings-key-unbound'));
+
+    await _pasteOver(tester, 'api-key');
+    expect(held, findsNothing);
+    expect(unbound, findsNothing);
+    connection.calls.clear();
+    await tapTest(tester);
+    expect(connection.to(_home).map((c) => c.key).toSet(), {'home-key'});
+
+    connection.calls.clear();
+    await _pickProfile(tester, 'Laptop');
+    expect(held, findsOneWidget);
+    expect(unbound, findsNothing);
+    await tapTest(tester);
+    expect(connection.to(_laptop), isNotEmpty);
+    expect(connection.calls.where((c) => c.key.isNotEmpty), isEmpty);
+    expect(held, findsOneWidget);
+    await tester.pumpWidget(const SizedBox());
+  });
+
+  testWidgets(
+      'the saved key pasted over the whole field for another server is '
+      'held again once the server changes, there and back', (tester) async {
+    final connection = _RecordingConnection();
+    _clipboard(tester, 'home-key');
+    await _pump(tester, connection);
+    await _pickProfile(tester, 'Laptop');
+    final held = find.byKey(const Key('settings-key-held-back'));
+    final unbound = find.byKey(const Key('settings-key-unbound'));
+    await _pasteOver(tester, 'api-key');
+    expect(held, findsNothing);
+    expect(unbound, findsOneWidget);
+
+    // A third server never saw the paste.
+    connection.calls.clear();
+    await tester.enterText(settingsField('server-url'), 'https://third.example');
+    await tester.pumpAndSettle();
+    expect(held, findsOneWidget);
+    expect(unbound, findsNothing);
+    await tapTest(tester);
+    expect(connection.to('https://third.example'), isNotEmpty);
+    expect(connection.calls.where((c) => c.key.isNotEmpty), isEmpty);
+
+    // Back on the laptop the paste no longer speaks for it either.
+    connection.calls.clear();
+    await _pickProfile(tester, 'Laptop');
+    expect(held, findsOneWidget);
+    expect(unbound, findsNothing);
+    await tapTest(tester);
+    expect(connection.to(_laptop), isNotEmpty);
+    expect(connection.calls.where((c) => c.key.isNotEmpty), isEmpty);
+    await tester.pumpWidget(const SizedBox());
+  });
+
+  testWidgets(
+      'an edit of the saved key pasted at its own server is held when '
+      'Ctrl+Z brings it back beside another server', (tester) async {
+    final connection = _RecordingConnection();
+    _clipboard(tester, 'home-key');
+    await _pump(tester, connection);
+    await _pasteOver(tester, 'api-key');
+    await _inputSays(tester, 'home-ke');
+    await _inputSays(tester, '');
+    final discard = find.byKey(const Key('settings-discard'));
+    await tester.ensureVisible(discard);
+    await tester.tap(discard);
+    await tester.pumpAndSettle();
+    await tester.pump(const Duration(seconds: 1));
+
+    await _pickProfile(tester, 'Laptop');
+    final controller = await _focusField(tester, 'api-key');
+    await _undo(tester);
+    await _undo(tester);
+    expect(controller.text, 'home-ke');
+    expect(find.byKey(const Key('settings-key-held-back')), findsOneWidget);
+    expect(find.byKey(const Key('settings-key-unbound')), findsNothing);
+    connection.calls.clear();
+    await tapTest(tester);
+    expect(connection.to(_laptop), isNotEmpty);
+    expect(connection.calls.where((c) => c.key.isNotEmpty), isEmpty);
+    await tester.pumpWidget(const SizedBox());
+  });
+
+  testWidgets(
+      'the saved launcher token pasted over the whole field at its own '
+      'launcher is still held for another launcher, tested first or not',
+      (tester) async {
+    final connection = _RecordingConnection();
+    _clipboard(tester, _launcherToken);
+    await _pump(tester, connection,
+        settings: Settings(
+          serverUrl: _home,
+          launcherUrl: _launcher,
+          launcherToken: _launcherToken,
+        ));
+    final held = find.byKey(const Key('settings-launcher-token-held-back'));
+    Future<void> expectHeldElsewhere() async {
+      connection.launcherChecks.clear();
+      await tester.enterText(settingsField('launcher-url'), _otherLauncher);
+      await tester.pumpAndSettle();
+      expect(held, findsOneWidget);
+      await _testLauncher(tester);
+      expect(connection.launcherChecks, isEmpty);
+      expect(find.textContaining('nothing was sent to other.example'),
+          findsOneWidget);
+    }
+
+    // Pasted, and the launcher changed straight away.
+    await _pasteOver(tester, 'launcher-token');
+    expect(held, findsNothing);
+    await expectHeldElsewhere();
+
+    // Pasted, tested at its own launcher, and then the launcher changed.
+    await tester.enterText(settingsField('launcher-url'), _launcher);
+    await tester.pumpAndSettle();
+    expect(held, findsNothing);
+    await _pasteOver(tester, 'launcher-token');
+    await _testLauncher(tester);
+    expect(connection.launcherChecks, [(url: _launcher, token: _launcherToken)]);
+    await expectHeldElsewhere();
+    await tester.pumpWidget(const SizedBox());
+  });
 }

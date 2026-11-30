@@ -179,7 +179,7 @@ extension _ConnectionPage on _SettingsScreenState {
                 controller: _key,
                 obscureText: _obscureKey,
                 mono: true,
-                onPaste: () => _observePaste(_keyBinding),
+                onPaste: () => _observePaste(_keyBinding, _server),
                 suffix: VisibilityToggle(
                   obscured: _obscureKey,
                   what: 'API key',
@@ -248,7 +248,8 @@ extension _ConnectionPage on _SettingsScreenState {
                 controller: _launcherToken,
                 obscureText: _obscureLauncherToken,
                 mono: true,
-                onPaste: () => _observePaste(_launcherBinding),
+                onPaste: () =>
+                    _observePaste(_launcherBinding, _launcherUrl),
                 suffix: VisibilityToggle(
                   obscured: _obscureLauncherToken,
                   what: 'launcher token',

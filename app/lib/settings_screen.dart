@@ -401,7 +401,7 @@ class _SettingsScreenState extends State<SettingsScreen> {
   /// goes anywhere new.
   bool get _keyHeldBack =>
       _key.text.trim().isNotEmpty &&
-      _keyBinding.origins.isNotEmpty &&
+      _keyBinding.originsAt(_originKey(_server.text)).isNotEmpty &&
       !_keyBelongsTo(_server.text);
 
   /// The origin a held-back key was entered for, for a sentence.
@@ -412,7 +412,7 @@ class _SettingsScreenState extends State<SettingsScreen> {
   /// It is not sent until Test connection or Save binds it.
   bool get _keyUnbound =>
       _key.text.trim().isNotEmpty &&
-      _keyBinding.origins.isEmpty &&
+      _keyBinding.originsAt(_originKey(_server.text)).isEmpty &&
       !_keyBelongsTo(_server.text);
 
   /// The key to send to [server]: the staged key when it belongs there,
@@ -425,9 +425,10 @@ class _SettingsScreenState extends State<SettingsScreen> {
     unawaited(_probeServerPolicy());
   }
 
-  /// A paste into a secret field is starting (see [_SecretBinding.pasting]).
-  void _observePaste(_SecretBinding binding) {
-    unawaited(binding.pasting().then((entered) {
+  /// A paste into a secret field is starting, beside the address in
+  /// [beside] (see [_SecretBinding.pasting]).
+  void _observePaste(_SecretBinding binding, TextEditingController beside) {
+    unawaited(binding.pasting(_originKey(beside.text)).then((entered) {
       if (entered && mounted) setState(() {});
     }));
   }
@@ -446,7 +447,7 @@ class _SettingsScreenState extends State<SettingsScreen> {
   /// none.
   String? get _launcherTokenHeldFor {
     final here = _originKey(_launcherUrl.text);
-    for (final origin in _launcherBinding.origins) {
+    for (final origin in _launcherBinding.originsAt(here)) {
       if (origin.isNotEmpty && origin != here) return origin;
     }
     return null;
@@ -1042,8 +1043,9 @@ class _SettingsScreenState extends State<SettingsScreen> {
     setState(() {
       _launcherOutcome = null;
       // An explicit test is the first use of a token bound nowhere yet.
-      if (_launcherBinding.origins.isEmpty) {
-        _launcherBinding.bind(_originKey(_launcherUrl.text));
+      final here = _originKey(_launcherUrl.text);
+      if (_launcherBinding.originsAt(here).isEmpty) {
+        _launcherBinding.bind(here);
       }
     });
     ActionOutcome outcome;
@@ -1897,14 +1899,12 @@ class _SettingsScreenState extends State<SettingsScreen> {
 /// the one origin in the set ([belongsTo]); text that involves secrets of
 /// two origins is held back from both. The text comes from:
 ///
-/// 1. No secret, when it was pasted over the whole field. A paste is a
-///    deliberate act that no undo can produce, and it is the one way to
-///    enter a bound secret anew.
-/// 2. Itself and nothing else, when it is exactly a bound secret: [bind]
+/// 1. Itself and nothing else, when it is exactly a bound secret: [bind]
 ///    spoke for that exact text.
-/// 3. Every bound secret it contains whole, however the field got to it:
-///    typed, undone, redone, or put there in one step by an input method.
-/// 4. When it was made by editing held text in place: every secret the
+/// 2. Every bound secret it contains whole, however the field got to it:
+///    typed, pasted, undone, redone, or put there in one step by an input
+///    method.
+/// 3. When it was made by editing held text in place: every secret the
 ///    text it was edited from came from, and every bound secret it still
 ///    shares at least half of (as one run of characters, anywhere). Such
 ///    a text is recorded with its secrets, and comes from them again
@@ -1913,9 +1913,18 @@ class _SettingsScreenState extends State<SettingsScreen> {
 /// Anything else was entered from scratch and is bound nowhere.
 ///
 /// So editing never releases. Text stops being held only through [bind]
-/// (the confirmation, for that exact text), a paste over the whole field,
-/// or by the field being emptied or wholly replaced and then holding text
-/// that is none of the above.
+/// (the confirmation, for that exact text), or by the field being emptied
+/// or wholly replaced and then holding text that is none of the above.
+///
+/// A paste over the whole field is the one way to enter a bound secret
+/// anew: a deliberate act that no undo can produce. It changes nothing
+/// about what the text comes from. It only lets the pasted text count as
+/// bound nowhere for the one origin that was on screen when it was pasted
+/// ([originsAt]), so that an explicit test or Save there can bind it. The
+/// first time the binding is asked about any other origin, the paste is
+/// forgotten for good, and the text is held to what it comes from again:
+/// a paste never speaks for a second origin, nor for the first one after
+/// the person has been elsewhere.
 ///
 /// One allowance, for a recorded text that is shorter than half of every
 /// bound secret (the first letters left after deleting the rest): it is
@@ -1960,12 +1969,23 @@ class _SecretBinding {
   /// bound nowhere. Never changed in place.
   Set<String> _sources = const {};
 
-  /// Text pasted over the whole field since the last [bind].
+  /// Text pasted over the whole field since the last [bind], and the
+  /// origin that was on screen then ([_pastedAt]). Both are forgotten as
+  /// soon as another origin is asked about.
   String? _pasted;
+  String? _pastedAt;
 
-  /// The origins the staged text is held to: empty when there is no text
-  /// or it is bound nowhere.
-  Set<String> get origins {
+  /// The origins the staged text is held to when it is to go to [origin]
+  /// (the one on screen): empty when there is no text or it is bound
+  /// nowhere.
+  ///
+  /// Asking about another origin than the one a paste was made for ends
+  /// that paste's release, so this is not a pure query.
+  Set<String> originsAt(String origin) {
+    if (_pasted != null && _pastedAt != origin) {
+      _pasted = null;
+      _pastedAt = null;
+    }
     final staged = _controller.text.trim();
     if (staged.isEmpty || staged == _pasted) return const {};
     return {for (final secret in _sources) _origins[secret]!};
@@ -1973,14 +1993,14 @@ class _SecretBinding {
 
   /// Whether the staged text is held to [origin] and to nothing else.
   bool belongsTo(String origin) {
-    final held = origins;
+    final held = originsAt(origin);
     return held.length == 1 && held.contains(origin);
   }
 
   /// An origin other than [origin] that the staged text is held to, or
   /// null when there is none.
   String? heldFrom(String origin) {
-    for (final held in origins) {
+    for (final held in originsAt(origin)) {
       if (held != origin) return held;
     }
     return null;
@@ -1993,6 +2013,7 @@ class _SecretBinding {
     final bound = (secret ?? _controller.text).trim();
     final staged = _controller.text.trim();
     _pasted = null;
+    _pastedAt = null;
     _last = _controller.value;
     if (bound.isNotEmpty) {
       _origins[bound] = origin;
@@ -2101,26 +2122,26 @@ class _SecretBinding {
     if (before.text == _last.text) return;
     final staged = _last.text.trim();
     final previous = before.text.trim();
-    if (staged.isEmpty || staged == _pasted) {
+    if (staged.isEmpty) {
       _sources = const {};
       return;
     }
     // Emptied or wholly selected first: what comes next starts from nothing.
+    // Pasted text is no exception to any of this: it comes from what it
+    // comes from, and an edit of it inherits that.
     final cleared = previous.isEmpty || _coversAll(before);
-    // Pasted text is bound nowhere, so an edit of it inherits nothing.
-    final inPlace = !cleared && previous != _pasted;
     _sources = _sourcesOf(
       staged,
-      from: inPlace ? _sources : const {},
+      from: cleared ? const {} : _sources,
       typed: _oneCharacterApart(cleared ? '' : previous, staged),
     );
   }
 
-  /// A paste is starting. Pasting over the whole field, or into an empty
-  /// one, enters the pasted text anew even when it is the very text that
-  /// was there, which no text change would show. Resolves true when that
-  /// happened.
-  Future<bool> pasting() async {
+  /// A paste is starting while [origin] is on screen. Pasting over the
+  /// whole field, or into an empty one, enters the pasted text anew for
+  /// [origin] even when it is the very text that was there, which no text
+  /// change would show. Resolves true when that happened.
+  Future<bool> pasting(String origin) async {
     final value = _controller.value;
     if (value.text.isNotEmpty && !_coversAll(value)) return false;
     final String pasted;
@@ -2132,6 +2153,7 @@ class _SecretBinding {
     }
     if (pasted.isEmpty) return false;
     _pasted = pasted;
+    _pastedAt = origin;
     return true;
   }
 }
