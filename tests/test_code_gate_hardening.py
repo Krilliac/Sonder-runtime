@@ -112,6 +112,18 @@ def test_file_naming_vectors_leak_nothing_through_gate_prompt_or_banner(secret, 
     ('#include "a\\\\b.h"', True),
     ("#include MACRO_HEADER", True),
     ('#  include   "C:/x.h"', True),
+    # Breaks splitlines() honours but compilers do not splice the same way.
+    ('#incl\\\f\nude "/etc/passwd"', True),
+    ('#incl\\\rude "/etc/passwd"', True),
+    ("int a;\v#include <stdio.h>", True),
+    ("int a;\x85int b;", True),
+    ("int a;\u2028int b;", True),
+    ("#include <stdio.h>\r\nint main(void){return 0;}\r\n", False),  # CRLF stays fine
+    # Windows device names resolve in every directory.
+    ('#include "CON"', True),
+    ('#include "com1.h"', True),
+    ("#include <sys/NUL>", True),
+    ('#include "console.h"', False),
 ])
 def test_c_include_screen(code, unsafe):
     assert policy.c_includes_are_unsafe(code) is unsafe

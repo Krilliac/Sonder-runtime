@@ -187,6 +187,12 @@ _C_ALLOWED_LINE = re.compile(
     r"\s*(?://.*)?$"
 )
 _C_DIRECTIVE_WORDS = ("include", "embed", "import", "__has_", "_Pragma", "pragma")
+# Line breaks str.splitlines() honours but a C compiler does not (or splices
+# differently); refusing them keeps the screen's idea of a line the compiler's.
+_C_ODD_BREAKS = ("\f", "\v", "\x1c", "\x1d", "\x1e", "\x85", " ", " ")
+_C_LONE_CR = re.compile(r"\r(?!\n)")
+# Windows device names resolve in every directory (CON, COM1, ...).
+_C_DEVICE_NAME = re.compile(r"(?i)^(?:con|prn|aux|nul|com[0-9]|lpt[0-9])(?:\.|$)")
 _PWSH_FILE_ACCESS = re.compile(
     r"^\s*using\s+(?:module|assembly)\b|^\s*#requires\b[^\n]*-(?:modules?|assembly)\b",
     re.MULTILINE | re.IGNORECASE,
@@ -210,6 +216,8 @@ def c_includes_are_unsafe(code: str) -> bool:
     raw = str(code or "")
     if "??" in raw or "%:" in raw or "\\u" in raw or "\\U" in raw or "\x00" in raw:
         return True
+    if any(ch in raw for ch in _C_ODD_BREAKS) or _C_LONE_CR.search(raw):
+        return True
     text = _C_SPLICE.sub("", raw)
     for line in text.splitlines():
         if not any(word in line for word in _C_DIRECTIVE_WORDS):
@@ -219,6 +227,8 @@ def c_includes_are_unsafe(code: str) -> bool:
             return True
         name = match.group("angle") or match.group("quoted") or ""
         if ".." in name or name.startswith("/"):
+            return True
+        if any(_C_DEVICE_NAME.match(part) for part in name.split("/")):
             return True
     return False
 
