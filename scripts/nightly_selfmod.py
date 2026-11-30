@@ -122,6 +122,8 @@ import selfmod
 from scripts import selfmod_host_grader
 from scripts import selfmod_linux_isolation
 from scripts import selfmod_oracle
+from sonder_runtime.adapters.selfmod import feature_refusal as _feature_refusal
+from sonder_runtime.adapters.selfmod import store_guard
 from sonder_runtime.application.selfmod import independent_oracle
 from sonder_runtime.application.selfmod.candidate_isolation import accepted_probe_attestation
 
@@ -1835,6 +1837,11 @@ def run(server, log, *, test_timeout=1800, branch=True, model="", num_ctx=0,
     if mode == "observe":
         return "mode=observe (observation only, no candidate created)"
 
+    # Consent switch first: no model call, run or workspace for a refused lane.
+    gate = _feature_refusal.refusal("unattended self-modification run")
+    if gate:
+        return gate
+
     # The model that would write the candidate is checked before anything
     # else: a blocked one must not start a run, a backup or a workspace.
     refusal = _model_refusal(server, model)
@@ -2163,7 +2170,11 @@ def main() -> int:
     from sonder_runtime.domain.security.redaction import redact_text
     def log(message):
         print(redact_text(message), flush=True)
-    log(json.dumps(selfmod.settings()))
+    try:
+        log(json.dumps(selfmod.settings()))
+    except store_guard.SelfmodStoreCollision as exc:
+        print(f"selfmod nightly refused: {exc}", file=sys.stderr, flush=True)
+        return 2
     log(run(server, log))
     return 0
 

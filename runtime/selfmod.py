@@ -21,15 +21,15 @@ from pathlib import Path
 
 import sonder_paths
 import sonder_logging
+from sonder_runtime.adapters.selfmod import feature_refusal as _feature_refusal
 from sonder_runtime.adapters.process_liveness import pid_alive as _process_pid_alive
 from sonder_runtime.adapters.selfmod import (
     backup_restore as _backup_restore,
+    store_guard as _store_guard,
     verification as _verification,
     workspace as _workspace,
 )
-from sonder_runtime.adapters.selfmod.backup_restore import (
-    ROLLBACK_RECEIPT_PREFIX,
-)
+from sonder_runtime.adapters.selfmod.backup_restore import ROLLBACK_RECEIPT_PREFIX
 from sonder_runtime.adapters.selfmod.verification import (
     SMOKE_PROBE as _SMOKE_PROBE,
     SMOKE_RECEIPT_PREFIX,
@@ -40,12 +40,8 @@ from sonder_runtime.adapters.selfmod.workspace import (
     INVENTORY_EXCLUDED as _INVENTORY_EXCLUDED,
     UNISOLATED_FLAG,
 )
-from sonder_runtime.application.selfmod.candidate_isolation import (
-    ISOLATION_KINDS,
-)
-from sonder_runtime.application.selfmod.stage_refusal import (
-    SelfmodStageNotApplied,
-)
+from sonder_runtime.application.selfmod.candidate_isolation import ISOLATION_KINDS
+from sonder_runtime.application.selfmod.stage_refusal import SelfmodStageNotApplied
 from sonder_runtime.application.selfmod.governance import (
     SENSITIVE_PARTS,
     SENSITIVE_PREFIXES,
@@ -151,8 +147,7 @@ def state_root() -> Path:
 
 
 def database_path() -> Path:
-    override = os.environ.get("SONDER_SELFMOD_DB", "").strip()
-    return Path(override).expanduser() if override else state_root() / "selfmod.db"
+    return _store_guard.resolve(state_root())
 
 
 def backups_root() -> Path:
@@ -363,6 +358,7 @@ def create_plan(
     criteria=None, risk="", expected_benefit="", rollback_plan="",
     maintenance_authorized=False, budgets=None, created_by="",
 ):
+    _feature_refusal.require_source_modification("self-modification plan")
     config = settings()
     if not config["enabled"]:
         raise PermissionError("self-modification is disabled")
@@ -524,6 +520,7 @@ def candidate_path(run_id):
 
 
 def apply_candidate_changes(run_id, changes):
+    _feature_refusal.require_source_modification("self-modification candidate edit")
     return _workspace.apply_candidate_changes(
         run_id,
         changes,
@@ -1030,6 +1027,7 @@ def _digest_mismatches(workspace: Path, changed_files, expected_digests) -> list
 
 def deploy(run_id, *, health_command=None, commit=True, expected_digests=None):
     """Install an approved single-file candidate."""
+    _feature_refusal.require_source_modification("self-modification deploy")
     hooks = _backup_restore.DeployHooks(
         get_run=get_run,
         deployment_lock=deployment_lock,
@@ -1240,6 +1238,8 @@ def run_totals():
 
 
 def status_data():
+    if refused := _store_guard.refused_status(database_path, backups_root):
+        return refused
     reconcile_interrupted()
     reconcile_stale_deployment()
     runs = list_runs(20)

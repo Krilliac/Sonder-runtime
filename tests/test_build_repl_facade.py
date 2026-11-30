@@ -15,8 +15,6 @@ from sonder_runtime.interfaces.repl.facades.build_tools import (
     UsageError,
     parse_build,
     parse_fix,
-    parse_restore,
-    register_build_commands,
     render_result,
     split_words,
 )
@@ -70,15 +68,15 @@ def test_fix_and_restore_grammar():
     assert parse_fix("cancel " + FIX) == ("build_fix_result", {"job_id": FIX, "cancel": True})
     # a target that happens to be called "status" is still a target
     assert parse_fix("status") == ("build_fix", {"target": "status"})
-    assert parse_restore(FIX) == ("build_fix_restore", {"job_id": FIX})
-    assert parse_restore(FIX + " src/a.cpp src/b.cpp") == (
+    assert parse_fix("restore " + FIX) == ("build_fix_restore", {"job_id": FIX})
+    assert parse_fix("restore " + FIX + " src/a.cpp src/b.cpp") == (
         "build_fix_restore", {"job_id": FIX, "files": ["src/a.cpp", "src/b.cpp"]})
     for bad in ("", "a b", "game --attempts x", "game --preset p"):
         with pytest.raises(UsageError):
             parse_fix(bad)
-    for bad in ("", "nope", FIX + " --force", FIX + " " + " ".join(["f"] * 7)):
+    for bad in ("nope", FIX + " --force", FIX + " " + " ".join(["f"] * 7)):
         with pytest.raises(UsageError):
-            parse_restore(bad)
+            parse_fix("restore " + bad)
 
 
 def test_split_keeps_windows_backslashes_and_quotes():
@@ -98,14 +96,14 @@ def test_the_facade_routes_only_through_execute_tool():
                 "next": "call build_job_result with this job_id"}
 
     repl = BuildReplFacade(execute_tool)
-    text = repl.build("run game --config Debug")
+    text = repl.dispatch("/build", "run game --config Debug").text
     assert calls == [("build_job", {"config": "Debug", "action": "build", "target": "game"})]
     assert JOB in text and "cmake --build [BUILD]" in text
-    assert "usage:" in repl.build("run a b") and len(calls) == 1
-    repl.fix_build("game")
-    repl.fix_build_restore(FIX)
+    assert "usage:" in repl.dispatch("/build", "run a b").text and len(calls) == 1
+    repl.dispatch("/fix-build", "game")
+    repl.dispatch("/fix-build", "restore " + FIX)
     assert [tool for tool, _ in calls] == ["build_job", "build_fix", "build_fix_restore"]
-    assert BuildReplFacade(None).build("") == NOT_COMPOSED
+    assert BuildReplFacade(None).dispatch("/build", "").text == NOT_COMPOSED
     # the module imports no service, adapter or root module: execute_tool is the only route
     tree = ast.parse(inspect.getsource(facade))
     imported = {node.module for node in ast.walk(tree) if isinstance(node, ast.ImportFrom)} | {
@@ -130,7 +128,7 @@ def test_refusals_and_reports_render():
     assert max(len(line) for line in text.splitlines()) <= 250
 
 
-def test_specs_are_well_formed_and_register():
+def test_specs_are_well_formed():
     names = [spec.name for spec in BUILD_COMMAND_SPECS]
     # restore is a /fix-build verb (``/fix-build restore <id>``), not a third command
     assert names == ["/build", "/fix-build"]
@@ -138,14 +136,3 @@ def test_specs_are_well_formed_and_register():
         assert spec.usage.startswith(spec.name) and spec.summary and spec.tools
         assert set(spec.tools) <= set(BUILD_TOOLS)
     assert {tool for spec in BUILD_COMMAND_SPECS for tool in spec.tools} == set(BUILD_TOOLS)
-    registered = {}
-    register_build_commands(lambda name, handler, spec: registered.setdefault(name, (handler, spec)),
-                            facade_getter=lambda: None)
-    assert set(registered) == set(names)
-    assert registered["/build"][0]("") == NOT_COMPOSED
-    seen = []
-    live = BuildReplFacade(lambda tool, arguments: seen.append(tool) or {"ok": True, "status": "x"})
-    register_build_commands(lambda name, handler, spec: registered.__setitem__(name, (handler, spec)),
-                            facade_getter=lambda: live)
-    registered["/fix-build"][0]("game")
-    assert seen == ["build_fix"]

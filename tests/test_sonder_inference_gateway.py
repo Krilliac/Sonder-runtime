@@ -639,6 +639,9 @@ def test_provider_status_keys_and_types_when_ready():
     assert list(status) == ["sonder_inference"]
     entry = status["sonder_inference"]
     assert tuple(entry) == STATUS_KEYS
+    # Routing status: present (null only when settings/health fail), content-free.
+    assert entry.pop("node_health") == {}
+    assert set(entry.pop("prefix_locality")) == {"summary", "last_decision"}
     assert entry == {
         "provider": "sonder_inference",
         "state": "ready",
@@ -1465,6 +1468,69 @@ def test_a3_backend_read_timeout_retry_can_succeed():
                                        _ctx(cancellation=token))
     assert response.text == "recovered"
     assert len(fake.posts) == 2 and token.waits == [5]
+
+class _TelemetrySink:
+    def __init__(self):
+        self.events = []
+
+    def emit(self, event):
+        self.events.append(event)
+
+
+@pytest.fixture
+def busy_retry_telemetry():
+    from sonder_runtime.application.observability import runtime_telemetry
+    from sonder_runtime.application.session import provider_attempts
+
+    sink = _TelemetrySink()
+    runtime = runtime_telemetry.RuntimeTelemetry(
+        sink, session_id="rts-0123456789ab", version="0.9.0",
+        clock=lambda: datetime(2026, 11, 28, tzinfo=timezone.utc),
+    )
+    provider_attempts.install_provider_attempt_observer(runtime)
+    try:
+        turn = runtime.begin_turn(turn_id="req-busy", surface="http.chat_completions",
+                                  stream=False, requested_model="sonder")
+        with runtime.activate(turn):
+            yield sink
+    finally:
+        provider_attempts.clear_provider_attempt_observer(runtime)
+
+
+def test_a3_busy_retry_is_reported_once_when_it_is_sent(busy_retry_telemetry):
+    sink = busy_retry_telemetry
+    fake, token = FakeInference(), _RetryToken()
+    fake.chat = lambda url, *_: (
+        _http_error(url, 503, "backend_unavailable", "read timed out")
+        if len(fake.posts) == 1 else _chat("recovered")
+    )
+    response = _gateway(fake).generate(ModelRequest(prompt="x", tier="fast"),
+                                       _ctx(cancellation=token))
+    assert response.text == "recovered" and len(fake.posts) == 2 and token.waits == [5]
+    order = [(e.event_code, dict(e.fields).get("attempt")) for e in sink.events
+             if e.event_code in ("route.selected", "retry.scheduled")]
+    assert order == [("route.selected", 1), ("retry.scheduled", 2), ("route.selected", 2)]
+    retry = next(dict(e.fields) for e in sink.events if e.event_code == "retry.scheduled")
+    assert retry == {"scope": "provider", "attempt": 2, "provider": "sonder_inference",
+                     "reason_code": "DEPENDENCY_UNAVAILABLE", "delay_ms": 5000}
+
+
+def test_a3_busy_retry_cancelled_during_backoff_is_not_reported(busy_retry_telemetry):
+    sink = busy_retry_telemetry
+
+    class CancelDuringWait(_RetryToken):
+        def wait(self, timeout):
+            super().wait(timeout)
+            self.cancelled = True
+            return True
+
+    fake = FakeInference(chat=lambda url, *_: _http_error(url, 503, "backend_unavailable", "read timed out"))
+    with pytest.raises(Cancelled):
+        _gateway(fake).generate(ModelRequest(prompt="x", tier="fast"),
+                                _ctx(cancellation=CancelDuringWait()))
+    assert len(fake.posts) == 1
+    assert "route.selected" in [e.event_code for e in sink.events]
+    assert "retry.scheduled" not in [e.event_code for e in sink.events]
 
 
 def test_a3_partial_stream_is_never_replayed():

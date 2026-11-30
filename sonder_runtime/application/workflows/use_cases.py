@@ -44,11 +44,6 @@ class WorkflowService:
         self._runner = runner
         self._loop_control = loop_control or DurableLoopControl()
 
-    @property
-    def loop_control(self) -> DurableLoopControl:
-        """Expose the durable control plane for an owning job/request boundary."""
-        return self._loop_control
-
     def list(self) -> ToolResult:
         try:
             workflows, path = self._repository.ensure()
