@@ -80,6 +80,13 @@ def _messages(value: Any) -> tuple[dict[str, str], ...]:
     return tuple(result)
 
 
+_RESPONSES_CONTINUATION_FIELDS = (
+    "previous_response_id",
+    "conversation",
+    "conversation_id",
+)
+
+
 def _responses_messages(value: Any) -> tuple[dict[str, str], ...]:
     if isinstance(value, str):
         return ({"role": "user", "content": _text(value, "input")},)
@@ -88,6 +95,10 @@ def _responses_messages(value: Any) -> tuple[dict[str, str], ...]:
     messages = []
     for index, raw in enumerate(value):
         item = _object(raw, "input[%d]" % index)
+        if item.get("type") == "item_reference":
+            raise CompatibilityError(
+                "input[%d] item_reference continuation is not supported" % index
+            )
         role = item.get("role", "user")
         content = item.get("content")
         # Support the common Responses input_text part, but not multimodal or
@@ -130,12 +141,25 @@ class OpenAICompatibility:
         model = _text(payload.get("model"), "model")
         if operation == "chat.completions":
             messages = _messages(payload.get("messages"))
+            reserved = {"model", "messages", "input", "stream"}
         else:
+            for field_name in _RESPONSES_CONTINUATION_FIELDS:
+                if payload.get(field_name) is not None:
+                    raise CompatibilityError(
+                        "%s is not supported on the stateless Responses route"
+                        % field_name
+                    )
             messages = _responses_messages(payload.get("input"))
+            reserved = {
+                "model",
+                "messages",
+                "input",
+                "stream",
+                *_RESPONSES_CONTINUATION_FIELDS,
+            }
         stream = payload.get("stream", False)
         if not isinstance(stream, bool):
             raise CompatibilityError("stream must be a boolean")
-        reserved = {"model", "messages", "input", "stream"}
         options = {key: value for key, value in payload.items() if key not in reserved}
         result = CanonicalRequest(operation, model, messages, stream, options,
                                   payload.get("metadata") if isinstance(payload.get("metadata"), Mapping) else {})
