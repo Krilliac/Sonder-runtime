@@ -24,7 +24,10 @@ answer, and nothing could stop the run.  This module gives each routed turn:
   thread that inherited the run's context waits without touching slot state.
 
 Runs are process-local threads; a restart reconciles rows left ``running`` to
-``interrupted``.
+``interrupted`` once their owner process is provably gone (see the store's
+``reconcile``).  A terminal answer the store could not record is held in
+memory, served to the caller, retried, and its row kept heartbeated until the
+write lands (see ``WorkRunner._persist_finish``).
 
 The durable store (``adapters.persistence.http_work_runs``) and the effect
 fence (``adapters.execution.effect_fence``) are injected by the HTTP
@@ -34,6 +37,7 @@ from __future__ import annotations
 
 import contextlib
 import contextvars
+import dataclasses
 import hashlib
 import logging
 import threading
@@ -54,8 +58,11 @@ DEFAULT_MAX_RUNNING = 2
 # raises max_running keeps working without also raising the live bound.
 DEFAULT_MAX_LIVE = 0
 AUTO_MIN_LIVE = 8
+HEARTBEAT_INTERVAL_SECONDS = 5.0
+FINISH_RETRY_DELAYS = (0.05, 0.10)
+MAX_UNPERSISTED_TERMINAL = 64
 # A fixed identity for this process: rows written by another process id and
-# still ``running`` can only be leftovers of a process that stopped.
+# still ``running`` are reconciled only after owner liveness/heartbeat checks.
 PROCESS_ID = "proc-" + uuid.uuid4().hex
 
 
@@ -79,9 +86,53 @@ class _Run:
     deadline: float
     parked: bool = False
     park_depth: int = 0
+    last_heartbeat_mono: float = 0.0
     done: threading.Event = field(default_factory=threading.Event)
     result: object = None
     error: BaseException | None = None
+
+
+@dataclass(frozen=True)
+class _UnpersistedTerminal:
+    run_id: str
+    owner_scope: str
+    status: str
+    raw_output: str
+    sanitized_output: str
+    output_truncated: bool
+    created_at: float
+    updated_at: float
+    deadline_at: float
+    cancel_requested: bool
+    # True once ``finish`` reported that the durable row was already terminal
+    # (a peer reconciled it): the answer lives only here, so it is served from
+    # memory and never written again.
+    superseded: bool = False
+
+    def to_public(self, base: dict | None = None) -> dict:
+        narration = dict((base or {}).get("narration") or {})
+        for stale in ("awaiting_approval", "awaiting_approvals"):
+            narration.pop(stale, None)
+        if self.status in {"returned", "cancelled", "interrupted", "delegated"}:
+            narration.pop("pending_refusal") if "pending_refusal" in narration else None
+        return {
+            "id": self.run_id,
+            "status": self.status,
+            "phase": self.status,
+            "awaiting_approval": None,
+            "awaiting_approvals": [],
+            "has_output": bool(self.sanitized_output),
+            "created_at": (base or {}).get("created_at", self.created_at),
+            "updated_at": self.updated_at,
+            "deadline_at": (base or {}).get("deadline_at", self.deadline_at),
+            "cancel_requested": bool((base or {}).get("cancel_requested", self.cancel_requested)),
+            "output": self.sanitized_output,
+            "output_truncated": self.output_truncated,
+            "narration": narration,
+            "acknowledgement": narration.get("acknowledgement", ""),
+            "result_receipt": narration.get("result_receipt", {}),
+            "pending_refusal": narration.get("pending_refusal") or None,
+        }
 
 
 @dataclass(frozen=True)
@@ -160,6 +211,7 @@ class RunHandle:
                     with runner._lock:
                         run.parked = False
                     break
+                runner._heartbeat_run(run)
                 threading.Event().wait(0.05)
 
 
@@ -172,7 +224,8 @@ class WorkRunner:
                  clock=time.monotonic,
                  stop_reason: Callable[[], str] | None = None,
                  lifetime: Callable[[], object] | None = None,
-                 thread_factory: Callable[..., object]):
+                 thread_factory: Callable[..., object],
+                 process_id: str = ""):
         # ``store``: start/finish/get/recent/request_cancel/cancel_requested/
         # reconcile.  ``effects``: Fence, held(fence), reason_lost(fence).
         # ``stop_reason()``: a process-wide reason every run must stop
@@ -186,11 +239,16 @@ class WorkRunner:
         # The runtime's owned-thread constructor, injected by the serving entry
         # point: interfaces may not import the platform layer directly.
         self._thread_factory = thread_factory
+        self._process_id = str(process_id or PROCESS_ID)
         self.configure(wait_seconds=wait_seconds, budget_seconds=budget_seconds,
                        max_running=max_running, max_live=max_live)
         self._clock = clock
         self._lock = threading.Lock()
         self._runs: dict[str, _Run] = {}
+        self._unpersisted: dict[str, _UnpersistedTerminal] = {}
+        self._flush_lock = threading.Lock()
+        self._keeper: threading.Timer | None = None
+        self._keeper_stopped = False
         self._reconciled = False
 
     def configure(self, *, wait_seconds, budget_seconds, max_running,
@@ -207,18 +265,242 @@ class WorkRunner:
 
     # -- lifecycle ---------------------------------------------------------
 
+    def _sanitize_output(self, text: str) -> tuple[str, bool]:
+        sanitizer = getattr(self._store, "sanitize_terminal_output", None)
+        if callable(sanitizer):
+            return sanitizer(text)
+        raw = text if isinstance(text, str) else ""
+        limit = 256 * 1024
+        return raw[:limit], len(raw) > limit
+
+    def _store_finish(self, run_id: str, status: str, text: str) -> bool:
+        """Write a terminal status; ``False`` only when the row was not ``running``.
+
+        A store whose ``finish`` returns nothing (older stores, test fakes) is
+        taken at its word; only an explicit ``False`` means a peer already
+        terminalized the row.  Store exceptions propagate.
+        """
+        return self._store.finish(run_id, status, text) is not False
+
+    def _log_superseded(self, run_id: str, status: str) -> None:
+        _LOG.error(
+            "HTTP work run %s finished as %s, but its durable record was already "
+            "terminal (a peer reconciled it); serving the answer from memory only",
+            run_id, status,
+        )
+
+    def _try_flush_one(self, run_id: str) -> bool:
+        """Retry one held answer; ``False`` while the store still fails.
+
+        Retries are serialized by ``_flush_lock`` so that a caller's read and
+        the keeper never race one write: the loser of such a race would see
+        ``finish`` report the row terminal and wrongly mark the answer
+        superseded.
+        """
+        with self._lock:
+            entry = self._unpersisted.get(run_id)
+        if entry is None or entry.superseded:
+            return True
+        with self._flush_lock:
+            with self._lock:
+                entry = self._unpersisted.get(run_id)
+            if entry is None or entry.superseded:
+                return True
+            try:
+                persisted = self._store_finish(entry.run_id, entry.status, entry.raw_output)
+            except Exception:
+                return False
+            with self._lock:
+                # Eviction may have dropped the entry meanwhile; never revive it.
+                if self._unpersisted.get(run_id) is entry:
+                    if persisted:
+                        self._unpersisted.pop(run_id, None)
+                    else:
+                        self._unpersisted[run_id] = dataclasses.replace(entry, superseded=True)
+        if not persisted:
+            self._log_superseded(run_id, entry.status)
+        return True
+
+    def _flush_all_unpersisted(self) -> None:
+        with self._lock:
+            pending_ids = [rid for rid, entry in self._unpersisted.items() if not entry.superseded]
+        for rid in pending_ids:
+            self._try_flush_one(rid)
+
+    def _persist_finish(
+        self, run_id: str, scope: str, status: str, text: str,
+        *, created_ts: float, deadline_ts: float, cancel_requested: bool = False,
+    ) -> bool:
+        """Record a run's terminal answer; ``True`` when the durable row holds it.
+
+        Otherwise the answer is held in ``_unpersisted`` and served from there:
+        either the store kept failing (the keeper retries the write and keeps
+        the row heartbeated meanwhile) or a peer already terminalized the row
+        (``superseded``; logged at error, never rewritten).
+        """
+        delays = tuple(float(d) for d in FINISH_RETRY_DELAYS)
+        last_exc: Exception | None = None
+        superseded = False
+        for attempt in range(len(delays) + 1):
+            try:
+                persisted = self._store_finish(run_id, status, text)
+            except Exception as exc:
+                last_exc = exc
+                if attempt < len(delays):
+                    threading.Event().wait(max(0.0, delays[attempt]))
+                continue
+            if persisted:
+                with self._lock:
+                    self._unpersisted.pop(run_id, None)
+                return True
+            superseded = True
+            break
+        if superseded:
+            self._log_superseded(run_id, status)
+        else:
+            _LOG.error(
+                "HTTP work run %s result could not be persisted",
+                run_id, exc_info=last_exc,
+            )
+        sanitized, truncated = self._sanitize_output(text)
+        fallback = _UnpersistedTerminal(
+            run_id=run_id,
+            owner_scope=scope,
+            status=status,
+            raw_output=text if isinstance(text, str) else "",
+            sanitized_output=sanitized,
+            output_truncated=truncated,
+            created_at=created_ts,
+            updated_at=time.time(),
+            deadline_at=deadline_ts,
+            cancel_requested=cancel_requested,
+            superseded=superseded,
+        )
+        with self._lock:
+            self._unpersisted[run_id] = fallback
+            bound = max(MAX_UNPERSISTED_TERMINAL, self.max_live)
+            while len(self._unpersisted) > bound:
+                oldest = next(iter(self._unpersisted))
+                if oldest == run_id and len(self._unpersisted) == 1:
+                    break
+                # An evicted answer is gone from memory; its row stays
+                # ``running`` (its owner is alive) until this process exits
+                # and a peer's reconcile finds the owner dead.
+                _LOG.error("HTTP work run %s unrecorded answer evicted from memory", oldest)
+                self._unpersisted.pop(oldest, None)
+            if not superseded:
+                self._ensure_keeper_locked()
+        return False
+
+    # -- unrecorded-answer keeper -------------------------------------------
+    #
+    # Thread affinity: ``_keeper`` is read and replaced only under ``_lock``.
+    # The decision to stop (no retryable entry left) and the insertion of a
+    # new entry happen under that same lock, so a held answer is never left
+    # without a keeper.  Ticks run on daemon ``threading.Timer`` threads, the
+    # same mechanism as the per-run heartbeat.
+
+    def _ensure_keeper_locked(self) -> None:
+        if self._keeper is not None or self._keeper_stopped:
+            return
+        timer = threading.Timer(self._heartbeat_interval(), self._keeper_tick)
+        timer.daemon = True
+        self._keeper = timer
+        timer.start()
+
+    def _keeper_tick(self) -> None:
+        """Retry each held write; while it still fails, keep its row heartbeated.
+
+        A peer interrupts a row whose owner liveness it cannot prove once the
+        row's heartbeat is stale, so the row of an answer still waiting for
+        the store keeps beating until the write lands or is superseded.
+        """
+        with self._lock:
+            if self._keeper_stopped:
+                self._keeper = None
+                return
+            pending = [rid for rid, entry in self._unpersisted.items() if not entry.superseded]
+        heartbeat_fn = getattr(self._store, "heartbeat", None)
+        for rid in pending:
+            if self._try_flush_one(rid) or not callable(heartbeat_fn):
+                continue
+            try:
+                heartbeat_fn(rid, process_id=self._process_id)
+            except Exception:
+                _LOG.debug("HTTP work run %s held-answer heartbeat failed", rid, exc_info=True)
+        with self._lock:
+            self._keeper = None
+            if any(not entry.superseded for entry in self._unpersisted.values()):
+                self._ensure_keeper_locked()
+
+    def _stop_keeper(self) -> None:
+        """Stop retrying held answers for good (test teardown)."""
+        with self._lock:
+            self._keeper_stopped = True
+            timer, self._keeper = self._keeper, None
+        if timer is not None:
+            timer.cancel()
+
     def reconcile(self) -> int:
-        """Mark runs an earlier process left ``running`` as ``interrupted``."""
-        changed = self._store.reconcile(PROCESS_ID)
+        """Mark runs another, now-gone process left ``running`` as ``interrupted``."""
+        self._flush_all_unpersisted()
+        changed = self._store.reconcile(self._process_id)
         self._reconciled = True
         if changed:
             _LOG.warning("reconciled %d interrupted HTTP work run(s) from an earlier process", changed)
         return changed
 
+    def _heartbeat_interval(self) -> float:
+        return max(0.02, float(HEARTBEAT_INTERVAL_SECONDS))
+
+    def _heartbeat_run(self, run: _Run, *, force: bool = False) -> None:
+        heartbeat_fn = getattr(self._store, "heartbeat", None)
+        if not callable(heartbeat_fn) or run.done.is_set():
+            return
+        now_mono = time.monotonic()
+        if not force and (now_mono - run.last_heartbeat_mono) < self._heartbeat_interval():
+            return
+        run.last_heartbeat_mono = now_mono
+        try:
+            heartbeat_fn(run.run_id, process_id=self._process_id)
+        except Exception:
+            _LOG.debug("HTTP work run %s heartbeat update failed", run.run_id, exc_info=True)
+
+    def _start_heartbeat_timer(self, run: _Run) -> Callable[[], None]:
+        if not callable(getattr(self._store, "heartbeat", None)):
+            return lambda: None
+        stop_event = threading.Event()
+        holder: dict[str, threading.Timer | None] = {"timer": None}
+
+        def tick() -> None:
+            if stop_event.is_set() or run.done.is_set():
+                return
+            self._heartbeat_run(run, force=True)
+            if stop_event.is_set() or run.done.is_set():
+                return
+            nxt = threading.Timer(self._heartbeat_interval(), tick)
+            nxt.daemon = True
+            holder["timer"] = nxt
+            nxt.start()
+
+        first = threading.Timer(self._heartbeat_interval(), tick)
+        first.daemon = True
+        holder["timer"] = first
+        first.start()
+
+        def stop() -> None:
+            stop_event.set()
+            current = holder.get("timer")
+            if current is not None:
+                current.cancel()
+
+        return stop
+
     def _fence(self, run: _Run):
         run_id = run.run_id
 
         def check() -> str:
+            self._heartbeat_run(run)
             if self._stop_reason is not None:
                 stopping = self._stop_reason()
                 if stopping:
@@ -264,8 +546,13 @@ class WorkRunner:
                 self.reconcile()
             except Exception:
                 _LOG.error("HTTP work run reconciliation failed", exc_info=True)
+        else:
+            self._flush_all_unpersisted()
         run_id = "wr-" + uuid.uuid4().hex
-        run = _Run(run_id, self._clock() + self.budget_seconds)
+        scope = owner_scope(principal)
+        created_wall = time.time()
+        deadline_wall = created_wall + self.budget_seconds
+        run = _Run(run_id, self._clock() + self.budget_seconds, last_heartbeat_mono=time.monotonic())
         with self._lock:
             if len(self._runs) >= self.max_live:
                 raise WorkCapacityExhausted(
@@ -280,8 +567,8 @@ class WorkRunner:
             self._runs[run_id] = run
         try:
             self._store.start(
-                run_id, owner_scope=owner_scope(principal), process_id=PROCESS_ID,
-                deadline_ts=time.time() + self.budget_seconds,
+                run_id, owner_scope=scope, process_id=self._process_id,
+                deadline_ts=deadline_wall,
             )
         except BaseException:
             with self._lock:
@@ -292,7 +579,11 @@ class WorkRunner:
                 on_admitted(run_id)
             except BaseException:
                 try:
-                    self._store.finish(run_id, "failed", "Acknowledgement could not be recorded; work did not start.")
+                    self._persist_finish(
+                        run_id, scope, "failed",
+                        "Acknowledgement could not be recorded; work did not start.",
+                        created_ts=created_wall, deadline_ts=deadline_wall,
+                    )
                 finally:
                     with self._lock:
                         self._runs.pop(run_id, None)
@@ -303,15 +594,16 @@ class WorkRunner:
         def body():
             status, text = "failed", ""
             token = _CURRENT_RUN.set(run_id)
+            stop_heartbeat = self._start_heartbeat_timer(run)
             try:
                 lifetime = (self._lifetime() if self._lifetime is not None
                             else contextlib.nullcontext())
-                scope = (body_scope(RunHandle(self, run, fence)) if body_scope is not None
-                         else contextlib.nullcontext())
+                body_ctx = (body_scope(RunHandle(self, run, fence)) if body_scope is not None
+                            else contextlib.nullcontext())
                 with (
                     lifetime,
                     self._effects.held(fence),
-                    scope,
+                    body_ctx,
                     foreground_turns.check_scope(lambda: bool(self._effects.reason_lost(fence))),
                 ):
                     run.result = call()
@@ -320,6 +612,7 @@ class WorkRunner:
                 run.error = error
                 _LOG.error("HTTP work run %s raised", run_id, exc_info=not waiter["attached"])
             finally:
+                stop_heartbeat()
                 _CURRENT_RUN.reset(token)
                 lost = self._effects.reason_lost(fence)
                 if status not in ("refused",) and lost:
@@ -328,10 +621,11 @@ class WorkRunner:
                         else "cancelled" if "cancelled" in lost
                         else "budget_exceeded"
                     )
-                try:
-                    self._store.finish(run_id, status, text)
-                except Exception:
-                    _LOG.error("HTTP work run %s result could not be persisted", run_id, exc_info=True)
+                self._persist_finish(
+                    run_id, scope, status, text,
+                    created_ts=created_wall, deadline_ts=deadline_wall,
+                    cancel_requested=(status == "cancelled"),
+                )
                 with self._lock:
                     self._runs.pop(run_id, None)
                 run.done.set()
@@ -349,10 +643,10 @@ class WorkRunner:
             except BaseException:
                 # body() never ran, so its cleanup did not either: free the slot
                 # and terminalize the durable row instead of leaving it running.
-                try:
-                    self._store.finish(run_id, "failed", "")
-                except Exception:
-                    _LOG.error("HTTP work run %s could not be marked failed", run_id, exc_info=True)
+                self._persist_finish(
+                    run_id, scope, "failed", "",
+                    created_ts=created_wall, deadline_ts=deadline_wall,
+                )
                 with self._lock:
                     self._runs.pop(run_id, None)
                 run.done.set()
@@ -362,7 +656,10 @@ class WorkRunner:
             deferred = bool(defer_start(start_worker)) if defer_start is not None else False
         except BaseException:
             try:
-                self._store.finish(run_id, "failed", "Work could not be queued.")
+                self._persist_finish(
+                    run_id, scope, "failed", "Work could not be queued.",
+                    created_ts=created_wall, deadline_ts=deadline_wall,
+                )
             finally:
                 with self._lock:
                     self._runs.pop(run_id, None)
@@ -391,16 +688,67 @@ class WorkRunner:
     # -- caller surface ------------------------------------------------------
 
     def get(self, run_id: str, principal: str) -> dict | None:
-        return self._store.get(run_id, owner_scope=owner_scope(principal))
+        scope = owner_scope(principal)
+        self._try_flush_one(run_id)
+        with self._lock:
+            fallback = self._unpersisted.get(run_id)
+        if fallback is not None:
+            if fallback.owner_scope != scope:
+                return None
+            base = None
+            try:
+                base = self._store.get(run_id, owner_scope=scope)
+            except Exception:
+                base = None
+            return fallback.to_public(base)
+        return self._store.get(run_id, owner_scope=scope)
 
     def recent(self, principal: str, limit: int = 20) -> list[dict]:
-        return self._store.recent(owner_scope=owner_scope(principal), limit=limit)
+        scope = owner_scope(principal)
+        self._flush_all_unpersisted()
+        rows = self._store.recent(owner_scope=scope, limit=limit)
+        with self._lock:
+            fallbacks = {
+                rid: entry for rid, entry in self._unpersisted.items()
+                if entry.owner_scope == scope
+            }
+        if not fallbacks:
+            return rows
+        by_id: dict[str, dict] = {}
+        for row in rows:
+            rid = str(row.get("id") or "")
+            if rid in fallbacks:
+                merged = fallbacks.pop(rid).to_public(row)
+                merged.pop("output", None)
+                by_id[rid] = merged
+            elif rid:
+                by_id[rid] = row
+        for rid, entry in fallbacks.items():
+            item = entry.to_public(None)
+            item.pop("output", None)
+            by_id[rid] = item
+        ordered = sorted(by_id.values(), key=lambda r: float(r.get("created_at") or 0.0), reverse=True)
+        return ordered[: max(1, min(100, int(limit)))]
 
     def cancel(self, run_id: str, principal: str) -> dict | None:
-        return self._store.request_cancel(run_id, owner_scope=owner_scope(principal))
+        scope = owner_scope(principal)
+        self._try_flush_one(run_id)
+        with self._lock:
+            fallback = self._unpersisted.get(run_id)
+        if fallback is not None:
+            if fallback.owner_scope != scope:
+                return None
+            base = None
+            try:
+                base = self._store.get(run_id, owner_scope=scope)
+            except Exception:
+                base = None
+            return fallback.to_public(base)
+        return self._store.request_cancel(run_id, owner_scope=scope)
 
 __all__ = [
     "DEFAULT_BUDGET_SECONDS", "AUTO_MIN_LIVE", "DEFAULT_MAX_LIVE", "DEFAULT_MAX_RUNNING", "DEFAULT_WAIT_SECONDS",
-    "PROCESS_ID", "RunHandle", "WorkCapacityExhausted", "current_run_id", "WorkOutcome", "WorkRunner",
+    "FINISH_RETRY_DELAYS", "HEARTBEAT_INTERVAL_SECONDS", "PROCESS_ID", "RunHandle",
+    "WorkCapacityExhausted", "current_run_id", "WorkOutcome", "WorkRunner",
     "owner_scope",
 ]
