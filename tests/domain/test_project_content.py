@@ -154,12 +154,12 @@ def test_no_ambiguity_between_launch_plan_and_real_path() -> None:
 
 
 def test_control_character_file_names_give_a_refusal_not_an_exception() -> None:
-    for name in ("a b.txt", "a\u0085b.txt", "a b", "a\nb", "a\x00b"):
+    for name in ("a\u2028b.txt", "a\u0085b.txt", "a\u2029b", "a\nb", "a\x00b"):
         res = _hash([("ok.txt", b"1"), (name, b"x")])
         assert not res.ok
         assert res.content_hash == ""
         assert "file name" in res.refusal
-    res = _hash([C.FileSpec("a b.txt", size=1)], reader=lambda r: b"x")
+    res = _hash([C.FileSpec("a\u2028b.txt", size=1)], reader=lambda r: b"x")
     assert not res.ok and res.content_hash == ""
 
 

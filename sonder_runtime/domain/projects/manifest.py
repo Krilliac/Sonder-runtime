@@ -85,20 +85,25 @@ MAX_SMOKE_TIMEOUT_S = 60
 DEFAULT_SMOKE_TIMEOUT_S = 20
 DEFAULT_SMOKE_EXPECT = "SONDER_SMOKE_OK"
 
-# Denylist (an allowlist would break legitimate engine variables such as SDL_* / PYGAME_*). Names are
-# compared casefolded. Exact names and prefixes that change how programs are found, loaded or
-# instrumented: the loader and PATH, language runtimes' startup hooks and option variables, compilers'
-# implicit flags and git/bash startup files.
-_ENV_REFUSED_EXACT = frozenset(
+# smoke.env is an ALLOWLIST. A denylist cannot be complete: loaders, toolchains and build systems
+# (MSBuild turns every environment variable into a property) read far too many variables. Only
+# these are accepted: exactly SONDER_SMOKE, and SDL_* / PYGAME_* engine settings (for example
+# SDL_VIDEODRIVER=dummy). This is user-visible configuration, NOT a security boundary: verify and Play
+# children are contained by the job, the scrubbed environment and the approval. L9 must apply its own
+# offline settings (PYTHONDONTWRITEBYTECODE, PYTHONPYCACHEPREFIX, NoDefaultCurrentDirectoryInExePath,
+# the offline toolchain flags) AFTER merging smoke.env so that they always win.
+_ENV_ALLOWED_EXACT = frozenset({"SONDER_SMOKE"})
+_ENV_ALLOWED_PREFIXES = ("SDL_", "PYGAME_")
+# Inside the allowed prefixes, keys that name a library or driver to LOAD (SDL_VIDEODRIVER and
+# SDL_AUDIODRIVER pick a built-in backend by name and stay allowed; these take a library path or
+# dynamic-API override). Refused by exact name, plus any key containing one of the fragments.
+_ENV_LIBRARY_KEYS = frozenset(
     {
-        "path", "pathext", "comspec", "systemroot", "nodefaultcurrentdirectoryinexepath",
-        "java_tool_options", "_java_options", "jdk_java_options",
-        "cl", "_cl_", "link", "bash_env",
+        "SDL_VIDEO_GL_DRIVER", "SDL_VIDEO_EGL_DRIVER", "SDL_OPENGL_LIBRARY", "SDL_OPENGLES_LIBRARY",
+        "SDL_EGL_LIBRARY", "SDL_VULKAN_LIBRARY", "SDL_DYNAMIC_API",
     }  # fmt: skip
 )
-_ENV_REFUSED_PREFIXES = (
-    "python", "ld_", "dyld_", "dotnet_", "cor_", "coreclr_", "lua_init", "node_", "perl5", "ruby", "git_",
-)  # fmt: skip
+_ENV_LIBRARY_FRAGMENTS = ("LIBRARY", "DYNAMIC_API", "GL_DRIVER", "EGL_DRIVER", "_LIB_", "_DLL")
 
 
 @dataclass(frozen=True)
@@ -218,18 +223,20 @@ def check_smoke_env_key(key: str) -> tuple[bool, str]:
     """Validate one ``smoke.env`` key. Returns ``(ok, reason)``; ``reason`` is ``""`` when ok."""
     if not isinstance(key, str) or key == "":
         return False, "environment variable names must be non-empty strings."
-    folded = key.casefold()
-    if folded in _ENV_REFUSED_EXACT or folded.startswith(_ENV_REFUSED_PREFIXES):
-        return False, (
-            f"refused env key '{key}': it changes how programs are found, loaded or instrumented "
-            "(PATH, PATHEXT, SYSTEMROOT, COMSPEC, PYTHON*, NODE_*, DOTNET_*, COR_*, CORECLR_*, LUA_INIT*, "
-            "PERL5*, RUBY*, GIT_*, LD_*, DYLD_*, JAVA_TOOL_OPTIONS, _JAVA_OPTIONS, JDK_JAVA_OPTIONS, CL, _CL_, "
-            "LINK, BASH_ENV, NoDefaultCurrentDirectoryInExePath)."
-        )
-    if folded.startswith("sonder_") and key != "SONDER_SMOKE":
-        return False, f"refused env key '{key}': SONDER_ names are reserved; only SONDER_SMOKE is allowed."
     if _ENV_KEY.fullmatch(key) is None:
         return False, f"refused env key '{key}': use 1-41 characters, A-Z 0-9 and _, starting with a letter."
+    if key in _ENV_LIBRARY_KEYS or (
+        key.startswith(_ENV_ALLOWED_PREFIXES) and any(frag in key for frag in _ENV_LIBRARY_FRAGMENTS)
+    ):
+        return False, (
+            f"refused env key '{key}': it names a library or driver to load; use a driver-name setting "
+            "such as SDL_VIDEODRIVER=dummy instead."
+        )
+    if key not in _ENV_ALLOWED_EXACT and not key.startswith(_ENV_ALLOWED_PREFIXES):
+        return False, (
+            f"refused env key '{key}': smoke.env accepts only SONDER_SMOKE and SDL_* / PYGAME_* settings "
+            "(other variables change how programs are found, loaded or built)."
+        )
     return True, ""
 
 

@@ -185,6 +185,10 @@ def _untrustworthy_windows_spelling(entry: str) -> bool:
     flat = entry.replace("/", "\\")
     if flat.startswith(("\\\\?\\", "\\\\.\\")):
         return True
+    # A colon anywhere after the drive letter is an NTFS stream or index-allocation spelling
+    # (D:\proj::$INDEX_ALLOCATION\bin, D:\proj:\bin) that names the same directory.
+    if ":" in flat[2:]:
+        return True
     return any(part not in (".", "..") and part.endswith((".", " ")) for part in flat.split("\\"))
 
 

@@ -271,7 +271,7 @@ def test_smoke_env_key_refusals(key: str) -> None:
 
 
 @pytest.mark.parametrize(
-    "key", ["SONDER_SMOKE", "SDL_VIDEODRIVER", "A", "A" * 41, "MY_FLAG_2", "PYGAME_HIDE_SUPPORT_PROMPT", "CLICK", "LINKS", "PYGAME_X"]
+    "key", ["SONDER_SMOKE", "SDL_VIDEODRIVER", "SDL_AUDIODRIVER", "SDL_A", "SDL_" + "A" * 37, "PYGAME_HIDE_SUPPORT_PROMPT", "PYGAME_X"]
 )
 def test_smoke_env_key_acceptance(key: str) -> None:
     assert M.check_smoke_env_key(key) == (True, "")
@@ -279,13 +279,13 @@ def test_smoke_env_key_acceptance(key: str) -> None:
 
 def test_smoke_env_value_rules_and_count() -> None:
     raw = _console()
-    raw["smoke"]["env"] = {"A": "x" * 257}
-    assert _errors(raw)["smoke.env.A"] == "bad_value"
-    raw["smoke"]["env"] = {"A": "a\0b"}
-    assert _errors(raw)["smoke.env.A"] == "bad_value"
-    raw["smoke"]["env"] = {"A": 1}
-    assert _errors(raw)["smoke.env.A"] == "bad_value"
-    raw["smoke"]["env"] = {f"K{i}": "1" for i in range(17)}
+    raw["smoke"]["env"] = {"SDL_A": "x" * 257}
+    assert _errors(raw)["smoke.env.SDL_A"] == "bad_value"
+    raw["smoke"]["env"] = {"SDL_A": "a\0b"}
+    assert _errors(raw)["smoke.env.SDL_A"] == "bad_value"
+    raw["smoke"]["env"] = {"SDL_A": 1}
+    assert _errors(raw)["smoke.env.SDL_A"] == "bad_value"
+    raw["smoke"]["env"] = {f"SDL_K{i}": "1" for i in range(17)}
     assert _errors(raw)["smoke.env"] == "too_many"
 
 
@@ -392,3 +392,39 @@ def test_project_tools_are_not_on_the_shared_user_allowlist() -> None:
     assert data  # the file was really read
     for name in M.ACCOUNT_PROJECT_TOOLS:
         assert name not in text, name
+
+
+_REVIEWER_BYPASS_KEYS = [
+    "CLASSPATH", "GOFLAGS", "GOTOOLCHAIN", "GOROOT", "GOPATH", "RUSTC_WRAPPER", "CARGO_BUILD_RUSTC_WRAPPER",
+    "RUSTFLAGS", "CARGO_HOME", "LUA_PATH", "LUA_CPATH", "LUA_CPATH_5_4", "GCC_EXEC_PREFIX", "COMPILER_PATH",
+    "CPATH", "CCC_OVERRIDE_OPTIONS", "CMAKE_TOOLCHAIN_FILE", "INCLUDE", "LIB", "LIBPATH", "WINDIR", "APPDATA",
+    "TEMP", "TMP", "HOME", "USERPROFILE", "MSBUILDENABLEALLPROPERTYFUNCTIONS", "A", "MY_FLAG_2", "CLICK", "LINKS",
+    "SONDER_SMOKE_X", "SDL", "PYGAME", "XSDL_VIDEODRIVER",
+]
+
+
+@pytest.mark.parametrize("key", _REVIEWER_BYPASS_KEYS)
+def test_smoke_env_allowlist_refuses_reviewer_bypass_names(key: str) -> None:
+    ok, reason = M.check_smoke_env_key(key)
+    assert not ok
+    assert reason.startswith(f"refused env key '{key}'")
+    raw = _console()
+    raw["smoke"]["env"] = {key: "1"}
+    assert f"smoke.env.{key}" in _errors(raw)
+
+
+@pytest.mark.parametrize(
+    "key",
+    [
+        "SDL_VIDEO_GL_DRIVER", "SDL_VIDEO_EGL_DRIVER", "SDL_OPENGL_LIBRARY", "SDL_OPENGLES_LIBRARY",
+        "SDL_EGL_LIBRARY", "SDL_VULKAN_LIBRARY", "SDL_DYNAMIC_API", "SDL_SOME_LIBRARY", "PYGAME_OPENGL_LIBRARY",
+    ],
+)
+def test_smoke_env_refuses_library_loading_sdl_keys(key: str) -> None:
+    ok, reason = M.check_smoke_env_key(key)
+    assert not ok and "library or driver" in reason
+
+
+def test_smoke_env_driver_name_keys_stay_allowed() -> None:
+    for key in ("SDL_VIDEODRIVER", "SDL_AUDIODRIVER", "SDL_RENDER_DRIVER"):
+        assert M.check_smoke_env_key(key) == (True, "")

@@ -1,7 +1,7 @@
 {
   "_comment": "Shared path-rule table for sonder-project/1 (design 2026-11-30 section 5.3). Consumed by tests/domain/test_project_paths.py and, in lane L5, by app/web/preview/project.html tests. Every non-ASCII character is written as a \\u escape so the intent survives editors. 'code' is the stable refusal code from sonder_runtime.domain.projects.paths.",
   "version": 1,
-  "_collision_note": "Collision keys use full Unicode case folding (Python str.casefold, JS needs a full-fold implementation or toLocaleLowerCase plus the sharp-s special case): Straße.txt and STRASSE.txt collide. A simple toLowerCase() does not fold the sharp s and is not enough.",
+  "_collision_note": "Collision keys use full Unicode case folding (Python str.casefold; JS needs a full-fold implementation or toLocaleLowerCase plus the sharp-s special case). Refusing Stra\u00dfe.txt next to STRASSE.txt is deliberately conservative: NTFS treats them as different files, but a project must extract safely on every file system, so the shared rule refuses the pair. A simple toLowerCase() does not fold the sharp s and is not enough.",
   "valid": [
     "index.html",
     "src/game.js",
@@ -149,7 +149,7 @@
     {"raw": "%E2%80%AEx.txt", "code": "format_char"},
     {"raw": "con%20.txt", "code": "device_name"},
     {"raw": "%2Fetc%2Fpasswd", "code": "absolute"},
-    {"raw": "caf%C3%A9.txt", "path": "café.txt"},
+    {"raw": "caf%C3%A9.txt", "path": "caf\u00e9.txt"},
     {"raw": "a+b.txt", "path": "a+b.txt"},
     {"raw": "bad%ffbyte", "code": "bad_encoding"}
   ]

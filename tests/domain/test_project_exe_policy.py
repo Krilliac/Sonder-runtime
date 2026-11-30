@@ -47,6 +47,9 @@ def test_filter_path_entries_drops_device_namespace_and_dot_space_components() -
         "//?/D:/proj/bin",
         "D:\\proj.\\bin",
         "D:\\proj \\bin",
+        "D:\\proj::$INDEX_ALLOCATION\\bin",
+        "D:\\proj:\\bin",
+        "D:/proj:stream/bin",
         "D:\\ok\\bin",
         "D:\\ok.d\\bin",
     ]
