@@ -11,6 +11,7 @@ from __future__ import annotations
 import base64
 import json
 import logging
+import time
 from types import SimpleNamespace
 
 import pytest
@@ -470,3 +471,147 @@ def test_http_user_role_account_never_reaches_the_image_generator(http_chat, mon
     assert http_chat.model == [REPORTED_PROMPT, verb_led]
     for reply in (natural, explicit):
         assert "MODEL ANSWER" in reply and "data:image" not in reply
+
+
+# 5. Classifier probes (idioms, questions, code, non-English, ReDoS) & all paths
+
+@pytest.mark.parametrize("text", [
+    "picture of health",
+    "a picture of health",
+    "picture of innocence",
+    "picture of perfection",
+    "image of perfection",
+    "draw a blank",
+    "draw a conclusion",
+    "draw conclusions from the data",
+    "draw the line here",
+    "draw a line in the sand",
+    "draw a comparison between A and B",
+    "draw a parallel between Rome and today",
+    "draw attention to the issue",
+    "draw a breath",
+    "paint a bleak picture",
+    "paint the town red",
+    "paint yourself into a corner",
+    "sketch out a rough plan",
+    "illustrate your point with an example",
+    "illustrate how TCP works",
+    "is that a picture of health?",
+    "what is a picture of a cat?",
+    "picture of health?",
+    "draw a cat?",
+    "draw a box in CSS",
+    "draw a box in SVG",
+    "draw a circle on an HTML5 canvas",
+    "draw a rectangle in pygame",
+    "draw a box in ASCII",
+    "draw a flowchart in mermaid",
+    "draw a triangle in OpenGL",
+    "draw a chart in matplotlib",
+    "draw a box in React",
+    "draw a box in Flutter",
+    "draw a diagram in LaTeX",
+    "draw a UML diagram",
+    "dibuja un gato",
+    "dessine un chat",
+    "ein Bild von einer Katze",
+    "猫の絵を描いて",
+])
+def test_idioms_questions_code_and_non_english_do_not_trigger_image_generation(text):
+    assert intents.classify_image_generation(text) is None
+    assert intents.classify_gif_generation(text) is None
+
+
+def test_mixed_english_lead_with_non_english_subject_preserves_unicode():
+    assert intents.classify_image_generation("image of 富士山") == "image of 富士山"
+
+
+def test_image_and_gif_classifiers_resist_100k_redos_inputs():
+    adversarial = (
+        "please " * 15000 + "x",
+        "a " * 50000,
+        " " * 100000 + "image of a cat",
+        "image of " + "a" * 100000,
+        "please " * 80 + "new " * 80 + "x",
+        "generate " + "completely random " * 30 + "x",
+        "animate " + "a " * 250 + "x",
+        "make " + "word " * 100 + "x",
+    )
+    for sample in adversarial:
+        started = time.perf_counter()
+        intents.classify_image_generation(sample)
+        intents.classify_gif_generation(sample)
+        elapsed = time.perf_counter() - started
+        assert elapsed < 0.5, f"classifier took {elapsed:.3f}s on len={len(sample)}"
+
+
+def test_removed_placeholder_and_ollama_image_stubs_are_gone():
+    assert not hasattr(image_generation, "_render_assetgen_png")
+    assert not hasattr(image_generation, "_call_ollama_image")
+
+
+def test_http_user_role_account_is_gated_on_streaming_responses_and_all_media_slashes(
+    http_chat, monkeypatch,
+):
+    from tests.test_serve_auth import _request
+
+    calls = []
+    _fake_backend(monkeypatch, calls)
+    http_chat.context = dict(HOSTED_USER)
+
+    # 1. Streaming /v1/chat/completions: plain-language image, GIF, and explicit image model.
+    for idx, (model_name, text, expect_refusal) in enumerate((
+        ("sonder", REPORTED_PROMPT, False),
+        ("sonder", "make a gif of a cat", False),
+        ("sdxl-turbo", "a neon fox", True),
+    )):
+        body = json.dumps({
+            "model": model_name,
+            "session": f"stream-u-{idx}",
+            "stream": True,
+            "messages": [{"role": "user", "content": text}],
+        }).encode("utf-8")
+        status, _, raw = _request(
+            http_chat.port, "POST", "/v1/chat/completions", body=body,
+            headers={"Content-Type": "application/json"}, timeout=30,
+        )
+        assert status == 200, raw
+        sse = raw.decode("utf-8", errors="replace")
+        assert "data:image" not in sse
+        if expect_refusal:
+            assert "developer" in sse.lower()
+        else:
+            assert "MODEL ANSWER" in sse
+
+    # 2. /v1/responses: plain-language image, GIF, explicit image model, and /image slash.
+    for model_name, text, expect_status, expect_refusal in (
+        ("sonder", REPORTED_PROMPT, 200, False),
+        ("sonder", "make a gif of a cat", 200, False),
+        ("sdxl-turbo", "a neon fox", 200, True),
+        ("sonder", "/image a red fox", 403, False),
+    ):
+        body = json.dumps({"model": model_name, "input": text}).encode("utf-8")
+        status, _, raw = _request(
+            http_chat.port, "POST", "/v1/responses", body=body,
+            headers={"Content-Type": "application/json"}, timeout=30,
+        )
+        assert status == expect_status, raw
+        payload = json.loads(raw)
+        if expect_status == 403:
+            assert payload["error"]["type"] == "forbidden_command"
+        else:
+            output_text = str(payload.get("output_text") or "")
+            assert "data:image" not in output_text
+            if expect_refusal:
+                assert "developer" in output_text.lower()
+            else:
+                assert "MODEL ANSWER" in output_text
+
+    # 3. /image, /img, and /gif slash commands all return 403 forbidden_command.
+    for cmd in ("/image a red fox", "/img a red fox", "/gif neon waves"):
+        status, payload = _post_raw(http_chat.port, cmd, session="slash-u")
+        assert status == 403, (cmd, payload)
+        assert payload["error"]["type"] == "forbidden_command"
+
+    assert calls == []
+    assert _generated_files(http_chat) == []
