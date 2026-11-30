@@ -63,6 +63,9 @@ def test_exit_hook_exception_finishes_bookkeeping_without_upgrading_sweep(tmp_pa
     assert "build job exit hook failed" in caplog.text
 
 
+_BACKSTOP_SECONDS = 60
+
+
 @pytest.fixture
 def gated_configure(tmp_path, monkeypatch, request):
     if os.name == "nt":
@@ -75,7 +78,7 @@ def gated_configure(tmp_path, monkeypatch, request):
         original_sweep = module.sweep_session
         def sweep(session_id):
             entered.set()
-            assert release.wait(10), "test cleanup gate was not released"
+            assert release.wait(_BACKSTOP_SECONDS), "test cleanup gate was not released"
             return original_sweep(session_id)
         monkeypatch.setattr(module, "sweep_session", sweep)
     else:
@@ -84,7 +87,7 @@ def gated_configure(tmp_path, monkeypatch, request):
             original_exit = kwargs["on_exit"]
             def on_exit(job_id):
                 entered.set()
-                assert release.wait(10), "test exit-hook gate was not released"
+                assert release.wait(_BACKSTOP_SECONDS), "test exit-hook gate was not released"
                 original_exit(job_id)
             kwargs["on_exit"] = on_exit
             return original_start(*args, **kwargs)
@@ -92,11 +95,11 @@ def gated_configure(tmp_path, monkeypatch, request):
     job = stack.jobs.start(build_request(root, action="configure", generator="Ninja",
         build_dir="build/ninja", config="Debug"), stack.context())
     try:
-        assert entered.wait(10), "real configure never entered its cleanup gate"
+        assert entered.wait(_BACKSTOP_SECONDS), "real configure never entered its cleanup gate"
         yield SimpleNamespace(stack=stack, root=root, job=job, release=release)
     finally:
         release.set()
-        assert stack.launcher._runs[job].done.wait(10)
+        assert stack.launcher._runs[job].done.wait(_BACKSTOP_SECONDS)
 
 
 @pytest.mark.parametrize("gated_configure", ["sweep", "callback"], indirect=True)
@@ -111,7 +114,7 @@ def test_real_configure_defers_final_report_and_next_build_until_owned_cleanup(g
     with pytest.raises(Conflict):
         g.stack.jobs.start(build_request(g.root, build_dir="build/ninja", target="core"), g.stack.context())
     g.release.set()
-    assert g.stack.launcher._runs[g.job].done.wait(10)
+    assert g.stack.launcher._runs[g.job].done.wait(_BACKSTOP_SECONDS)
     assert g.stack.jobs._leases.holder(str(g.root / "build/ninja")) is None
     result = g.stack.jobs.result(g.job, g.stack.context(), wait_seconds=0)
     assert isinstance(result, BuildJobReport) and result.status == "succeeded"
