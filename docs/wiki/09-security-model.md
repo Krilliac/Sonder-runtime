@@ -177,6 +177,17 @@ is in [rotate-credentials](../runbooks/rotate-credentials.md). The model:
   `SONDER_FILE_ROOTS` (a one-shot `/approve` of a call whose `extra_roots`
   names it works once). Classified secrets inside a named store (key files,
   `.env`) still need a developer token as before.
+- **Project folders are not reachable by the generic file tools.**
+  `<default_workspace_root>/projects` (`platform.paths.default_projects_root()`)
+  and every folder a provider registered with
+  `file_ops.register_protected_roots_provider` (linked project folders) are
+  refused for reads and mutations, by name, link spelling (junction, symlink,
+  8.3 short name, case), and hard-link identity, even with a developer token or
+  bypass. Searches and directory walks from a parent skip them. Only a root
+  that names the folder (or a folder inside it) in `[state].workspace_roots`,
+  `SONDER_FILE_ROOTS` or `file_roots.local` unlocks it; listing an ancestor
+  such as the default workspace does not. Project files are reached through
+  the project tools only.
 - **Permission policy** (`domain/execution/policy.py`, `permission_rules.py`)
   is first-match glob: `allow` / `ask` / `deny`, defaulting to `ask`, with
   `file_delete` denied and read-only status tools allowed by default. Modes,
