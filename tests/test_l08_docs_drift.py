@@ -107,6 +107,19 @@ def test_ag_drift_015_no_unread_embed_keep_alive_or_num_ctx_in_docs():
         assert "SONDER_EMBED_NUM_CTX" not in text, rel
 
 
+def test_ag_drift_026_requirement_audit_next_python_paths_exist():
+    import re
+
+    audit = _read("docs/architecture/REQUIREMENT-AUDIT-NEXT.md")
+    cited = sorted(
+        set(re.findall(r"(?:sonder_runtime|tests|scripts|runtime)/[A-Za-z0-9_./-]+\.py", audit))
+    )
+    assert cited
+    missing = [path for path in cited if not (ROOT / path).is_file()]
+    assert missing == [], f"broken paths in REQUIREMENT-AUDIT-NEXT.md: {missing}"
+
+
+
 
 
 
