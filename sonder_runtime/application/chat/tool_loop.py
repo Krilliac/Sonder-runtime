@@ -855,13 +855,15 @@ class ChatToolTurn:
         step_tools: list[dict[str, Any]] | None,
         *,
         started: float,
+        remaining_calls: int | None = None,
+        call_counter: list[int] | None = None,
     ) -> tuple[dict[str, Any] | None, list[dict[str, Any]], bool, Exception | None]:
         """Call ``generate_step`` with bounded transient retry, context compaction, and tool-schema fallback."""
         cur_messages = messages
         cur_tools = step_tools
         tools_disabled = False
         compacted = False
-        max_attempts = 3
+        max_attempts = 3 if remaining_calls is None else max(0, min(3, int(remaining_calls)))
         last_exc: Exception | None = None
         # The upcoming attempt of a due transient retry, reported where the
         # re-send starts; compaction and tools-disabled re-sends change the
@@ -877,6 +879,8 @@ class ChatToolTurn:
                 report_turn_event("retry.scheduled", {"scope": "model_call", "attempt": retry_attempt, "reason_code": "transient"})
                 retry_attempt = None
             try:
+                if call_counter is not None:
+                    call_counter[0] += 1
                 step = generate_step(cur_messages, cur_tools)
                 if attempt > 0:
                     GLOBAL_TELEMETRY.record("model_call_recovered", detail=f"attempt={attempt + 1}")
@@ -889,7 +893,8 @@ class ChatToolTurn:
                 GLOBAL_TELEMETRY.record("model_call_failed", detail=f"{err_class}: {exc}"[:160])
                 if err_class == "non_retryable":
                     raise
-                if err_class == "context_overflow" and not compacted:
+                can_retry = attempt < max_attempts - 1
+                if can_retry and err_class == "context_overflow" and not compacted:
                     compaction_id = "cmp-" + uuid.uuid4().hex[:12]
                     report_turn_event("context.compaction.started", {"compaction_id": compaction_id, "reason_code": "context_overflow"})
                     new_msgs, saved = compact_messages_for_retry(cur_messages)
@@ -902,12 +907,12 @@ class ChatToolTurn:
                         cur_messages = new_msgs
                         GLOBAL_TELEMETRY.record("context_compaction_retry", detail=f"saved={saved}")
                         continue
-                if err_class == "tools_unsupported" and cur_tools is not None:
+                if can_retry and err_class == "tools_unsupported" and cur_tools is not None:
                     cur_tools = None
                     tools_disabled = True
                     GLOBAL_TELEMETRY.record("tools_unsupported_fallback")
                     continue
-                if err_class == "transient" and attempt < max_attempts - 1:
+                if can_retry and err_class == "transient":
                     GLOBAL_TELEMETRY.record("transient_model_retry", detail=f"attempt={attempt + 1}")
                     retry_attempt = attempt + 2
                     if not self._sleep_interruptible(min(0.35, 0.15 * (attempt + 1)), started=started):
@@ -988,19 +993,28 @@ class ChatToolTurn:
                         break
                     if self._wall_exceeded(started):
                         break
-                    calls += 1
+                    remaining_calls = self.budget.max_model_calls - calls
+                    if remaining_calls <= 0:
+                        break
                     step_tools = (
                         list(self._active_tools_payload)
                         if (
-                            calls < self.budget.max_model_calls
+                            remaining_calls > 1
                             and not self.client_handoffs
                             and not tools_disabled_by_fallback
                         )
                         else None
                     )
+                    call_counter = [calls]
                     step, messages, newly_disabled, step_exc = self._call_model_with_recovery(
-                        generate_step, messages, step_tools, started=started,
+                        generate_step,
+                        messages,
+                        step_tools,
+                        started=started,
+                        remaining_calls=remaining_calls,
+                        call_counter=call_counter,
                     )
+                    calls = call_counter[0]
                     if newly_disabled:
                         tools_disabled_by_fallback = True
                     if step is None:

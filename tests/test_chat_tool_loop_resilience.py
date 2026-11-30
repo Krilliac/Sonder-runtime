@@ -801,3 +801,63 @@ def test_readonly_tool_retry_recreates_preapproved_scope_across_attempts():
     assert all(d is not None and getattr(d, "allowed", False) for d in consumed_decisions)
     assert [r.status for r in turn.records] == ["ok"]
 
+
+def test_model_call_retries_counted_and_bounded_by_max_model_calls():
+    manifest = build_tool_turn_manifest(admitted_tools=("file_read",), user_run_command=False, mode="auto")
+    invocations_a = {"n": 0}
+
+    def flaky_steps_a(_msgs: list[dict[str, Any]], _tools: Any) -> dict[str, Any]:
+        invocations_a["n"] += 1
+        if invocations_a["n"] == 1:
+            raise TimeoutError("transient timeout 1")
+        if invocations_a["n"] == 2:
+            return {
+                "message": {
+                    "role": "assistant",
+                    "content": "",
+                    "tool_calls": [{"id": "c1", "function": {"name": "file_read", "arguments": '{"path": "a.py"}'}}],
+                }
+            }
+        if invocations_a["n"] == 3:
+            raise TimeoutError("transient timeout 2")
+        return {"message": {"role": "assistant", "content": "Done after retries."}}
+
+    turn_a = ChatToolTurn(
+        manifest=manifest,
+        tools_payload=[],
+        backend=_StubBackend(lambda _n, _a: _ok_result("contents")),
+        permission_policy=_AllowPolicy(),
+        budget=ChatToolBudget(max_model_calls=5),
+    )
+    outcome_a = turn_a.run(flaky_steps_a, system="sys", prompt="read")
+    assert outcome_a.content == "Done after retries."
+    assert invocations_a["n"] == 4
+    assert outcome_a.model_calls == invocations_a["n"]
+
+    # Remaining max_model_calls budget strictly caps recovery retries.
+    invocations_b = {"n": 0}
+
+    def budget_exhausting_steps(_msgs: list[dict[str, Any]], _tools: Any) -> dict[str, Any]:
+        invocations_b["n"] += 1
+        if invocations_b["n"] == 1:
+            return {
+                "message": {
+                    "role": "assistant",
+                    "content": "",
+                    "tool_calls": [{"id": "c1", "function": {"name": "file_read", "arguments": '{"path": "a.py"}'}}],
+                }
+            }
+        raise TimeoutError("transient timeout on final budgeted call")
+
+    turn_b = ChatToolTurn(
+        manifest=manifest,
+        tools_payload=[],
+        backend=_StubBackend(lambda _n, _a: _ok_result("contents")),
+        permission_policy=_AllowPolicy(),
+        budget=ChatToolBudget(max_model_calls=2),
+    )
+    outcome_b = turn_b.run(budget_exhausting_steps, system="sys", prompt="read")
+    assert invocations_b["n"] == 2
+    assert outcome_b.model_calls == 2
+
+
