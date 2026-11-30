@@ -117,6 +117,42 @@ def _responses_messages(value: Any) -> tuple[dict[str, str], ...]:
     return _messages(messages)
 
 
+def _responses_usage(usage: Mapping[str, Any]) -> dict[str, Any]:
+    if not usage:
+        return {}
+    mapped: dict[str, Any] = {}
+    input_tokens = (
+        usage["input_tokens"]
+        if "input_tokens" in usage
+        else usage.get("prompt_tokens")
+    )
+    output_tokens = (
+        usage["output_tokens"]
+        if "output_tokens" in usage
+        else usage.get("completion_tokens")
+    )
+    if input_tokens is not None:
+        mapped["input_tokens"] = int(input_tokens)
+    if output_tokens is not None:
+        mapped["output_tokens"] = int(output_tokens)
+    if "total_tokens" in usage and usage["total_tokens"] is not None:
+        mapped["total_tokens"] = int(usage["total_tokens"])
+    elif "input_tokens" in mapped or "output_tokens" in mapped:
+        mapped["total_tokens"] = int(mapped.get("input_tokens", 0)) + int(
+            mapped.get("output_tokens", 0)
+        )
+    for key, value in usage.items():
+        if key not in {
+            "prompt_tokens",
+            "completion_tokens",
+            "input_tokens",
+            "output_tokens",
+            "total_tokens",
+        }:
+            mapped[key] = value
+    return mapped
+
+
 class OpenAICompatibility:
     """Normalize supported envelopes while retaining host-owned hooks."""
 
@@ -237,6 +273,10 @@ class OpenAICompatibility:
                     text = "".join(parts)
             text = _text(text, "output_text")
             finish = payload.get("status") or "completed"
+            if finish == "incomplete":
+                details = payload.get("incomplete_details")
+                if isinstance(details, Mapping) and details.get("reason") == "max_output_tokens":
+                    finish = "length"
             response_id = _text(payload.get("id"), "id")
         usage = payload.get("usage") or {}
         if not isinstance(usage, Mapping):
@@ -258,9 +298,24 @@ class OpenAICompatibility:
                                   "finish_reason": response.finish_reason}],
                     "usage": dict(response.usage)}
         if operation == "responses":
-            return {"id": response.response_id, "object": "response", "model": response.model,
-                    "status": "completed", "output_text": response.text,
-                    "output": [{"type": "message", "role": "assistant",
-                                 "content": [{"type": "output_text", "text": response.text}]}],
-                    "usage": dict(response.usage)}
+            is_length = response.finish_reason == "length"
+            is_incomplete = is_length or response.finish_reason == "incomplete"
+            rendered: dict[str, Any] = {
+                "id": response.response_id,
+                "object": "response",
+                "model": response.model,
+                "status": "incomplete" if is_incomplete else "completed",
+                "output_text": response.text,
+                "output": [
+                    {
+                        "type": "message",
+                        "role": "assistant",
+                        "content": [{"type": "output_text", "text": response.text}],
+                    }
+                ],
+                "usage": _responses_usage(response.usage),
+            }
+            if is_length:
+                rendered["incomplete_details"] = {"reason": "max_output_tokens"}
+            return rendered
         raise CompatibilityError("unsupported operation")

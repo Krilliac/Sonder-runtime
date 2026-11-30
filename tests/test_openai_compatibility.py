@@ -112,3 +112,106 @@ def test_normalize_model_post_route_returns_400_for_responses_continuation(conti
     assert status == 400
     assert body["error"]["type"] == "invalid_request"
     assert "not supported" in body["error"]["message"]
+
+
+def test_responses_render_maps_usage_and_incomplete_length_status():
+    from sonder_runtime.application.protocol.openai_compatibility import CanonicalResponse
+
+    completed = OpenAICompatibility.render(
+        CanonicalResponse(
+            operation="responses",
+            response_id="resp-1",
+            model="sonder",
+            text="Complete answer",
+            finish_reason="stop",
+            usage={"prompt_tokens": 14, "completion_tokens": 6, "total_tokens": 20},
+        )
+    )
+    assert completed["status"] == "completed"
+    assert "incomplete_details" not in completed
+    assert completed["usage"] == {
+        "input_tokens": 14,
+        "output_tokens": 6,
+        "total_tokens": 20,
+    }
+
+    truncated = OpenAICompatibility.render(
+        CanonicalResponse(
+            operation="responses",
+            response_id="resp-2",
+            model="sonder",
+            text="Cut off answer",
+            finish_reason="length",
+            usage={"prompt_tokens": 14, "completion_tokens": 64, "total_tokens": 78},
+        )
+    )
+    assert truncated["status"] == "incomplete"
+    assert truncated["incomplete_details"] == {"reason": "max_output_tokens"}
+    assert truncated["usage"] == {
+        "input_tokens": 14,
+        "output_tokens": 64,
+        "total_tokens": 78,
+    }
+
+
+def test_model_request_facade_render_text_preserves_usage_and_finish_reason():
+    rendered = ModelRequestFacade.render_text(
+        "responses",
+        "Truncated output",
+        "bonsai-27b",
+        receipt={"truncated": True},
+        usage={"prompt_tokens": 9, "completion_tokens": 32, "total_tokens": 41},
+        finish_reason="length",
+    )
+    assert rendered["object"] == "response"
+    assert rendered["status"] == "incomplete"
+    assert rendered["incomplete_details"] == {"reason": "max_output_tokens"}
+    assert rendered["usage"] == {
+        "input_tokens": 9,
+        "output_tokens": 32,
+        "total_tokens": 41,
+    }
+
+
+def test_chat_routes_responses_operation_forwards_usage_and_truncation(monkeypatch):
+    import contextlib
+    from sonder_runtime.adapters.observability.chat_formatting import chat_usage
+    from sonder_runtime.interfaces.http.facades import chat_routes
+    from tests.test_execution_mode_router import _make_chat_harness
+
+    monkeypatch.setattr(chat_routes, "run_chat_media_route", lambda **_kw: (None, None, ""))
+    monkeypatch.setattr(chat_routes, "rate_limit_and_meter", lambda *_a, **_kw: (True, ""))
+
+    handler, serve_mod, deps, payloads, _, _, _ = _make_chat_harness()
+    activity_span = {"tokens_in": 12, "tokens_out": 8}
+    serve_mod.server.activity_tracker.response_span = (
+        lambda *_a, **_kw: contextlib.nullcontext(activity_span)
+    )
+    deps.chat_formatting_mod = SimpleNamespace(chat_usage=chat_usage)
+    deps.thinking_controls_mod.begin_reply_truncation = lambda: ([True], "tok")
+
+    chat_routes.handle_chat_completions(
+        handler,
+        serve_mod,
+        {
+            "model": "sonder",
+            "messages": [{"role": "user", "content": "Write a short poem."}],
+        },
+        {"role": "admin", "authorized": True, "account": None},
+        model_operation="responses",
+        request_temperature=None,
+        facade=ModelRequestFacade(),
+        record_early_chat_metric=lambda _k: None,
+        deps=deps,
+    )
+
+    assert payloads[-1][0] == 200
+    body = payloads[-1][1]
+    assert body["object"] == "response"
+    assert body["status"] == "incomplete"
+    assert body["incomplete_details"] == {"reason": "max_output_tokens"}
+    assert body["usage"] == {
+        "input_tokens": 12,
+        "output_tokens": 8,
+        "total_tokens": 20,
+    }

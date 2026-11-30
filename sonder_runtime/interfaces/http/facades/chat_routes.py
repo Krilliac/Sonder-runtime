@@ -1523,12 +1523,19 @@ def handle_chat_completions(
     else:
         try:
             if model_operation == "responses":
+                finish_reason = (
+                    "length"
+                    if isinstance(receipt, dict) and receipt.get("truncated")
+                    else "stop"
+                )
                 handler._send_json(
                     facade.render_text(
                         model_operation,
                         content,
                         response_model or model,
                         receipt=receipt,
+                        usage=deps.chat_formatting_mod.chat_usage(activity_response),
+                        finish_reason=finish_reason,
                     ),
                     elapsed_ms=elapsed_ms,
                 )
