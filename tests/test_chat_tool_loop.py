@@ -796,3 +796,92 @@ def test_chat_tool_turn_enforces_and_reports_wall_deadlines(monkeypatch):
     assert any(ev.get("phase") == "failed" and ev.get("ok") is False for ev in agent_events_b)
     assert not any(ev.get("phase") == "completed" for ev in agent_events_b)
 
+
+def test_chat_tool_turn_carries_length_finish_metadata_to_receipt_and_stream():
+    import io
+    from types import SimpleNamespace
+    from sonder_runtime.domain.thinking_controls import REPLY_TRUNCATION, begin_reply_truncation
+    from sonder_runtime.interfaces.http import live_stream
+    from sonder_runtime.interfaces.http.facades import chat_helpers
+
+    manifest = build_tool_turn_manifest(admitted_tools=["file_read"], user_run_command=False, mode="auto")
+    backend = ChatRunBackend(
+        dispatch_agent_tool=lambda _name, _args, **_kw: "file-body",
+        catalog_provider=dict,
+        permission_policy=pm,
+        blocked_tools=frozenset(),
+    )
+    turn = ChatToolTurn(
+        manifest=manifest,
+        tools_payload=[],
+        backend=backend,
+        permission_policy=pm,
+        budget=ChatToolBudget(max_model_calls=4),
+    )
+
+    responses = iter([
+        (
+            {"model": "qwen3:8b", "done_reason": "tool_calls"},
+            {
+                "role": "assistant",
+                "content": "",
+                "tool_calls": [{"id": "c1", "function": {"name": "file_read", "arguments": {"path": "a.txt"}}}],
+            },
+        ),
+        (
+            {"model": "qwen3:8b", "done_reason": "length"},
+            {"role": "assistant", "content": "Partial answer cut at max_tokens"},
+        ),
+    ])
+
+    flag, token = begin_reply_truncation()
+    old_mode = pm.current_mode()
+    pm.set_mode(pm.AUTO)
+    try:
+        outcome = run_chat_tool_turn(
+            turn,
+            chat_request=lambda *_a, **_kw: next(responses),
+            model="qwen3:8b",
+            cloud=False,
+            options={},
+            keep_alive=None,
+            system="sys",
+            prompt="summarize",
+            history=None,
+        )
+    finally:
+        pm.set_mode(old_mode)
+        REPLY_TRUNCATION.reset(token)
+
+    assert outcome.finish_reason == "length"
+    assert outcome.truncated is True
+    assert outcome.response_meta.get("finish_reason") == "length"
+    assert outcome.response_meta.get("done_reason") == "length"
+    assert outcome.response_meta.get("truncated") is True
+    assert flag[0] is True
+
+    # Verify live_stream.write_stream_body emits finish_reason="length" from finish_reason metadata too.
+    buf = io.BytesIO()
+    handler = SimpleNamespace(wfile=buf, close_connection=False)
+    assert live_stream.write_stream_body(
+        handler,
+        chat_helpers.format_sse_chunk,
+        "iid-len-1",
+        "qwen3:8b",
+        outcome.content,
+        12,
+        {"request_id": "req-1", "finish_reason": outcome.finish_reason},
+        None,
+        None,
+    ) is True
+    raw_sse = buf.getvalue().decode("utf-8")
+    data_frames = [
+        json.loads(line[len("data: "):])
+        for line in raw_sse.splitlines()
+        if line.startswith("data: ") and line != "data: [DONE]"
+    ]
+    terminal = data_frames[-1]
+    assert terminal["choices"][0]["finish_reason"] == "length"
+    assert terminal["sonder_receipt"]["truncated"] is True
+
+

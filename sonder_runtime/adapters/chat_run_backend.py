@@ -320,6 +320,26 @@ def _extract_backend_usage(out: Any) -> dict[str, int]:
     return {"tokens_in": tokens_in, "tokens_out": tokens_out}
 
 
+_KNOWN_FINISH_REASONS = frozenset({
+    "stop", "length", "content_filter", "tool_calls", "function_call",
+})
+
+
+def _extract_finish_reason(out: Any) -> str:
+    if not isinstance(out, Mapping):
+        return ""
+    candidates: list[Any] = [out.get("finish_reason"), out.get("done_reason")]
+    choices = out.get("choices")
+    if isinstance(choices, (list, tuple)) and choices and isinstance(choices[0], Mapping):
+        candidates.append(choices[0].get("finish_reason"))
+    for raw in candidates:
+        if isinstance(raw, str):
+            norm = raw.strip().lower()
+            if norm in _KNOWN_FINISH_REASONS:
+                return norm
+    return ""
+
+
 def _accepts_kwarg(fn: Callable[..., Any], name: str) -> bool:
     try:
         params = inspect.signature(fn).parameters
@@ -380,10 +400,15 @@ def run_chat_tool_turn(
         out, message = chat_request(payload, **call_kwargs)
         msg_dict = message if isinstance(message, Mapping) else {"role": "assistant", "content": str(message or "")}
         out_map: Mapping[str, Any] = out if isinstance(out, Mapping) else {}
+        meta: dict[str, Any] = {"model": out_map.get("model") or model}
+        finish_reason = _extract_finish_reason(out_map)
+        if finish_reason:
+            meta["finish_reason"] = finish_reason
+            meta["done_reason"] = finish_reason
         return {
             "message": dict(msg_dict),
             "usage": _extract_backend_usage(out_map),
-            "meta": {"model": out_map.get("model") or model},
+            "meta": meta,
         }
 
     return turn.run(step, system=system, prompt=prompt, history=history)

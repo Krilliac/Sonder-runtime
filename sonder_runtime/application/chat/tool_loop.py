@@ -55,6 +55,7 @@ from sonder_runtime.domain.resilience import (
     format_fallback_hint,
     resolve_tool_name,
 )
+from sonder_runtime.domain.thinking_controls import note_reply_truncation
 from sonder_runtime.domain.tools.builtin_traits import builtin_traits
 
 _FENCED_PYTHON_RE = re.compile(r"```(?:python|py)\s*\r?\n(.*?)```", re.DOTALL | re.IGNORECASE)
@@ -262,6 +263,8 @@ class ChatToolOutcome:
     usage: dict[str, Any] = field(default_factory=dict)
     response_meta: dict[str, Any] = field(default_factory=dict)
     wall_exceeded: bool = False
+    finish_reason: str = ""
+    truncated: bool = False
 
     def receipt_entries(self) -> list[dict[str, Any]]:
         return [record.to_receipt() for record in self.records]
@@ -290,6 +293,7 @@ class ChatToolTurn:
     delegate_client_tool: Callable[[str, dict[str, Any]], tuple[str, ChatToolRecord]] | None = None
     client_handoffs: list[dict[str, Any]] = field(default_factory=list)
     records: list[ChatToolRecord] = field(default_factory=list)
+    last_response_meta: dict[str, Any] = field(default_factory=dict, init=False, repr=False)
     _dynamic_admitted: set[str] = field(default_factory=set, init=False, repr=False)
     _dynamic_order: list[str] = field(default_factory=list, init=False, repr=False)
     _active_tools_payload: list[dict[str, Any]] = field(default_factory=list, init=False, repr=False)
@@ -1084,8 +1088,14 @@ class ChatToolTurn:
                         total_in += step_in
                         total_out += step_out
                         meta = step.get("meta")
-                        if isinstance(meta, Mapping):
-                            last_meta = dict(meta)
+                        last_meta = dict(meta) if isinstance(meta, Mapping) else {}
+                        for reason_key in ("finish_reason", "done_reason"):
+                            raw_reason = last_meta.get(reason_key) or step.get(reason_key)
+                            if isinstance(raw_reason, str) and raw_reason.strip():
+                                norm_reason = raw_reason.strip().lower()
+                                last_meta["finish_reason"] = norm_reason
+                                last_meta.setdefault("done_reason", norm_reason)
+                                break
 
                     tool_calls = message.get("tool_calls")
                     content = str(message.get("content") or (step.get("content") if isinstance(step, Mapping) else "") or "")
@@ -1343,6 +1353,19 @@ class ChatToolTurn:
                     unsub_agent()
                 if unsub_peer is not None:
                     unsub_peer()
+        final_finish_reason = ""
+        final_truncated = False
+        if not aborted and not wall_exceeded:
+            raw_fr = last_meta.get("finish_reason") or last_meta.get("done_reason")
+            if isinstance(raw_fr, str) and raw_fr.strip():
+                final_finish_reason = raw_fr.strip().lower()
+                last_meta = dict(last_meta)
+                last_meta["finish_reason"] = final_finish_reason
+                if final_finish_reason == "length":
+                    final_truncated = True
+                    last_meta["truncated"] = True
+        note_reply_truncation(final_truncated)
+        self.last_response_meta = dict(last_meta)
         return ChatToolOutcome(
             content=final_content,
             records=tuple(self.records),
@@ -1358,6 +1381,8 @@ class ChatToolTurn:
             },
             response_meta=last_meta,
             wall_exceeded=wall_exceeded,
+            finish_reason=final_finish_reason,
+            truncated=final_truncated,
         )
 
 
