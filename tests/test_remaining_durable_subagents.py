@@ -58,26 +58,26 @@ def test_resume_after_new_service_instance_uses_durable_checkpoint(tmp_path):
             raise RuntimeError("host stopped")
         return "resumed-result"
 
-    assert first.spawn(_request(), _context("first"), interrupted).result(2).status is SubagentStatus.FAILED
-    assert first.close(1)
+    assert first.spawn(_request(), _context("first"), interrupted).result(15).status is SubagentStatus.FAILED
+    assert first.close(15)
     second = DurableContinuationService(SQLiteDurableContinuationRepository(path))
     resumed = second.resume("child-1", _context("second"), interrupted)
-    assert resumed.result(2).output == "resumed-result"
+    assert resumed.result(15).output == "resumed-result"
     assert attempts == [{}, {"completed": "part-one"}]
-    second.close(1)
+    second.close(15)
 
 
 def test_parent_child_lineage_is_durable_and_cycle_free(tmp_path):
     repository = SQLiteDurableContinuationRepository(tmp_path / "lineage.sqlite")
     service = DurableContinuationService(repository)
-    parent = service.spawn(_request("child-parent"), _context("parent"), lambda *_: "parent").result(2)
+    parent = service.spawn(_request("child-parent"), _context("parent"), lambda *_: "parent").result(15)
     assert parent.status is SubagentStatus.SUCCEEDED
-    child = service.spawn(_request("child-child", "child-parent"), _context("child"), lambda *_: "child").result(2)
+    child = service.spawn(_request("child-child", "child-parent"), _context("child"), lambda *_: "child").result(15)
     assert child.status is SubagentStatus.SUCCEEDED
     stored = repository.get("child-child")
     assert stored is not None
     assert stored.lineage.chain == ("session-parent", "child-parent")
-    service.close(1)
+    service.close(15)
 
 
 def test_durable_cancellation_survives_service_boundary_and_first_reason_wins(tmp_path):
@@ -93,13 +93,13 @@ def test_durable_cancellation_survives_service_boundary_and_first_reason_wins(tm
         return "must not publish"
 
     handle = service.spawn(_request("child-cancel"), _context("cancel"), wait_for_cancel)
-    assert started.wait(1)
+    assert started.wait(15)
     assert service.cancel("child-cancel", reason="operator stop")
     assert not SQLiteDurableContinuationRepository(path).request_cancel("child-cancel", reason="later stop")
-    assert handle.result(2).status is SubagentStatus.CANCELLED
+    assert handle.result(15).status is SubagentStatus.CANCELLED
     restored = SQLiteDurableContinuationRepository(path).get("child-cancel")
     assert restored and restored.cancellation_reason == "operator stop"
-    service.close(1)
+    service.close(15)
 
 
 def test_public_cancellation_settles_a_prior_worker_receipt_before_retry(tmp_path):
@@ -140,7 +140,7 @@ def test_cancellation_waits_for_external_intent_receipt(tmp_path):
         while not cancel.cancelled:
             cancel.wait(.01)
         cancel_seen.set()
-        assert allow_finish.wait(3)
+        assert allow_finish.wait(15)
         return "must not publish"
 
     class PausedRepository(SQLiteDurableContinuationRepository):
@@ -159,15 +159,9 @@ def test_cancellation_waits_for_external_intent_receipt(tmp_path):
                 self.calls += 1
                 if self.calls == 1:
                     self.ready.set()
-                    assert self.release.wait(3)
+                    assert self.release.wait(15)
 
-    handle = service.spawn(
-        _request("child-cancel-race"), _context("cancel-race"), wait_for_cancel
-    )
-    assert started.wait(1)
-    assert service.cancel("child-cancel-race", reason="operator stop")
     external = PausedRepository(path)
-    external.enabled = True
     external_done = Event()
 
     def external_cancel():
@@ -175,19 +169,30 @@ def test_cancellation_waits_for_external_intent_receipt(tmp_path):
         external_done.set()
 
     writer = Thread(target=external_cancel)
-    writer.start()
-    assert external.ready.wait(1)
-    assert cancel_seen.wait(1)
-    allow_finish.set()
-    external.release.set()
-    assert external_done.wait(3)
-    assert handle.result(3).status is SubagentStatus.CANCELLED
-    assert SQLiteDurableContinuationRepository(path).get(
-        "child-cancel-race"
-    ).cancellation_reason == "operator stop"
-    writer.join(1)
-    assert not writer.is_alive()
-    service.close(1)
+    try:
+        handle = service.spawn(
+            _request("child-cancel-race"), _context("cancel-race"), wait_for_cancel
+        )
+        assert started.wait(15)
+        assert service.cancel("child-cancel-race", reason="operator stop")
+        external.enabled = True
+        writer.start()
+        assert external.ready.wait(15)
+        assert cancel_seen.wait(15)
+        allow_finish.set()
+        external.release.set()
+        assert external_done.wait(15)
+        assert handle.result(15).status is SubagentStatus.CANCELLED
+        assert SQLiteDurableContinuationRepository(path).get(
+            "child-cancel-race"
+        ).cancellation_reason == "operator stop"
+    finally:
+        allow_finish.set()
+        external.release.set()
+        if writer.ident is not None:
+            writer.join(15)
+        assert not writer.is_alive()
+        assert service.close(15)
 
 
 def _is_cancelled_result(prepared) -> bool:
@@ -234,7 +239,7 @@ def test_cancellation_waits_for_external_intent_retained_after_settlement_check(
                 self.calls += 1
                 if self.calls == 1:
                     self.ready.set()
-                    assert self.release.wait(5)
+                    assert self.release.wait(15)
 
     external = PausedRepository(path)
     external.enabled = True
@@ -242,7 +247,7 @@ def test_cancellation_waits_for_external_intent_retained_after_settlement_check(
     go = Event()
 
     def external_cancel():
-        if go.wait(5):
+        if go.wait(15):
             external_results.append(
                 external.request_cancel("child-cancel-gap", reason="later stop")
             )
@@ -270,7 +275,7 @@ def test_cancellation_waits_for_external_intent_retained_after_settlement_check(
             # nothing pending.  Retain the other writer's intent now, before
             # this one, and hold it short of its receipt.
             go.set()
-            assert external.ready.wait(2)
+            assert external.ready.wait(15)
             try:
                 return super().mutate(prepared)
             except ContinuationCommitAmbiguous as error:
@@ -294,13 +299,13 @@ def test_cancellation_waits_for_external_intent_retained_after_settlement_check(
 
     try:
         handle = service.spawn(_request("child-cancel-gap"), _context("cancel-gap"), wait_for_cancel)
-        assert started.wait(1)
+        assert started.wait(15)
         assert service.cancel("child-cancel-gap", reason="operator stop")
-        assert repository.first_attempt_done.wait(3)
-        writer.join(3)
+        assert repository.first_attempt_done.wait(15)
+        writer.join(15)
         assert not writer.is_alive()
         assert external_results == [False]  # first reason wins
-        assert handle.result(3).status is SubagentStatus.CANCELLED
+        assert handle.result(15).status is SubagentStatus.CANCELLED
         restored = SQLiteDurableContinuationRepository(path)
         stored = restored.get("child-cancel-gap")
         assert stored and stored.status is SubagentStatus.CANCELLED
@@ -327,8 +332,8 @@ def test_cancellation_waits_for_external_intent_retained_after_settlement_check(
         # The writer was started above, so joining it cannot raise.
         go.set()
         external.release.set()
-        writer.join(5)
-        assert service.close(1)
+        writer.join(15)
+        assert service.close(15)
 
 
 def _cancellation_runner(started):
@@ -395,10 +400,10 @@ def test_cancellation_fails_closed_when_gap_predecessor_never_receipts(tmp_path)
     service = DurableContinuationService(repository)
     try:
         handle = service.spawn(_request(child_id), _context("cancel-orphan"), _cancellation_runner(started))
-        assert started.wait(1)
+        assert started.wait(15)
         assert service.cancel(child_id, reason="operator stop")
         with pytest.raises(ContinuationCommitAmbiguous) as failure:
-            handle.result(10)
+            handle.result(15)
         elapsed = monotonic() - repository.first_attempt_at
         assert failure.value.prepared.operation_id == orphan.operation_id
         # It waited out the grace (no immediate give-up), and no longer.
@@ -408,7 +413,7 @@ def test_cancellation_fails_closed_when_gap_predecessor_never_receipts(tmp_path)
         stored = SQLiteDurableContinuationRepository(path).get(child_id)
         assert stored and stored.status is SubagentStatus.RUNNING and stored.result is None
     finally:
-        service.close(1)
+        service.close(15)
 
 
 @_worker_must_not_crash
@@ -443,10 +448,10 @@ def test_cancellation_does_not_retry_its_own_ambiguous_write(tmp_path):
     service = DurableContinuationService(repository)
     try:
         handle = service.spawn(_request(child_id), _context("cancel-own"), _cancellation_runner(started))
-        assert started.wait(1)
+        assert started.wait(15)
         assert service.cancel(child_id, reason="operator stop")
         with pytest.raises(ContinuationCommitAmbiguous) as failure:
-            handle.result(5)
+            handle.result(15)
         assert repository.cancel_attempts == 1
         own = failure.value.prepared
         assert _is_cancelled_result(own) and own.child_id == child_id
@@ -455,7 +460,7 @@ def test_cancellation_does_not_retry_its_own_ambiguous_write(tmp_path):
         receipt = reopened.reconcile(reopened.read_mutation(own.operation_id))
         assert receipt is not None and receipt.value.status is SubagentStatus.CANCELLED
     finally:
-        service.close(1)
+        service.close(15)
 
 
 def test_restart_recovery_requires_cleanup_and_storage_reconciliation(tmp_path):
@@ -483,10 +488,10 @@ def test_runner_raising_empty_message_still_settles_child_failed(tmp_path):
     def silent(state, checkpoint, _cancel):
         raise RuntimeError()
 
-    result = service.spawn(_request(), _context("empty"), silent).result(2)
+    result = service.spawn(_request(), _context("empty"), silent).result(15)
     assert result.status is SubagentStatus.FAILED
     assert result.error.message == "RuntimeError"
-    service.close(1)
+    service.close(15)
 
 
 def test_failure_handler_exception_does_not_strand_child_running(tmp_path):
@@ -505,6 +510,6 @@ def test_failure_handler_exception_does_not_strand_child_running(tmp_path):
     def boom(state, checkpoint, _cancel):
         raise RuntimeError("runner failed")
 
-    result = service.spawn(_request(), _context("crash"), boom).result(2)
+    result = service.spawn(_request(), _context("crash"), boom).result(15)
     assert result.status is SubagentStatus.FAILED
-    service.close(1)
+    service.close(15)

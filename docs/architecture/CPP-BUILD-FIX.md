@@ -278,8 +278,8 @@ back to the exact before-digest reads as not applied. The details are in
 
   POST bodies are JSON objects; send `{}` when the route takes no fields.
 - REPL (`interfaces/repl/facades/build_tools.py`): `BUILD_COMMAND_SPECS` and
-  `register_build_commands(register, facade_getter=...)`. `BuildReplFacade`
-  runs every command through `execute_tool(tool_name, arguments)`.
+  `BuildReplFacade.dispatch(command, arg)`. `BuildReplFacade` runs every
+  command through `execute_tool(tool_name, arguments)`.
 - Brief: `install_build_brief(services, inventory)` chains a build line of at
   most 220 characters onto the capability summary, whose total cap is 480. A
   surface declares the turn's principal with
@@ -292,11 +292,10 @@ back to the exact before-digest reads as not applied. The details are in
 
 ### Hook instructions for the REPL and server lanes
 
-- `repl.py`: call `register_build_commands(register, facade_getter=...)`, where
-  `register(name, handler, spec)` installs `handler(arg) -> str`. The facade
-  getter returns `BuildReplFacade(execute_tool)`. `execute_tool` routes through
-  `application.tools` with `source="repl"`, and uses `gate="surface"` after the
-  console has asked.
+- `repl.py`: one slash-chain branch per command calls
+  `BuildReplFacade(execute_tool).dispatch(command, arg)` and renders the
+  returned `BuildOutcome`. `execute_tool` routes through `application.tools`
+  with `source="repl"`, and uses `gate="surface"` after the console has asked.
 - `command_catalog.py`: add `BUILD_COMMAND_SPECS` as catalog entries. Each
   entry's `tools` names the typed tools that grade its risk.
 - `server.py` (server lane):

@@ -107,10 +107,20 @@ probe_timeout_ms = 2000
 cloud = false
 web = false
 live_reload = false
-source_modification = false
+# Consent switches below are checked when the action runs. Default true (the
+# behaviour before they were enforced); set false and restart to refuse with a
+# structured `feature_disabled` error.
+# source_modification: self-modification plan, candidate edit and deploy
+#   (selfmod.create_plan / apply_candidate_changes / deploy). Rollback,
+#   restore and cancel stay available.
+source_modification = true
 host_control = false
-training = false
-npu = false
+# training: starting a QLoRA training run (adaptive_training.start_training,
+#   not dry runs). Training deploy/rollback and status stay available.
+training = true
+# npu: any non-off NPU accelerator mode. When false the effective mode is
+#   always off and enabling a mode through the runtime policy is refused.
+npu = true
 expose_reasoning = false
 allow_private_cot = false
 location_consent = false
