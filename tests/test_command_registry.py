@@ -39,3 +39,13 @@ def test_command_registry_exposes_restart_safe_agent_controls():
     assert "/capacity" in agents
     assert "/agentcancel" in agents
     assert "/agentretry" in agents
+
+
+def test_command_registry_describes_image_slash_as_generation_not_inspection():
+    by_name = {entry["name"]: entry for entry in command_registry.COMMANDS}
+    image_entry = by_name["/image"]
+    assert image_entry["category"] == "creative"
+    assert "generate" in image_entry["summary"].lower()
+    assert "inspect a guarded image" not in image_entry["summary"].lower()
+    for name in ("/image", "/img", "/gif"):
+        assert "procedural" not in by_name[name]["summary"].lower()

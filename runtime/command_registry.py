@@ -222,21 +222,21 @@ COMMANDS = [
     },
     {
         "name": "/image",
-        "category": "inspect",
+        "category": "creative",
         "risk": "ask",
-        "summary": "Inspect a guarded image's format, dimensions, size, and digest.",
+        "summary": "Generate an inline image via the configured image model (for image file metadata, use /inspectimage).",
     },
     {
         "name": "/img",
         "category": "creative",
         "risk": "ask",
-        "summary": "Generate an inline image via the local image model or procedural raster fallback.",
+        "summary": "Generate an inline image via the configured image model.",
     },
     {
         "name": "/gif",
         "category": "creative",
         "risk": "ask",
-        "summary": "Generate an animated GIF inline via the local image model or procedural GIF89a studio.",
+        "summary": "Generate an animated GIF inline via the configured image model.",
     },
     {
         "name": "/3d",

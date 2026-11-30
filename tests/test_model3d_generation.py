@@ -376,6 +376,9 @@ def test_serve_media_generation_errors_return_sanitized_message(monkeypatch):
     assert "unavailable" in msg.lower()
     assert "sk-abc" not in msg
     assert "Traceback" not in msg
+    assert "SONDER_3D_API_URL" not in msg
+    assert "Hunyuan3D" not in msg
+    assert "start the" not in msg.lower()
 
     img_msg = http_serve._format_media_generation_error(
         "image", ValueError("generated image exceeds inline byte budget"),
