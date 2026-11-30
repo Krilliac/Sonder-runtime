@@ -1549,6 +1549,47 @@ class SonderApi implements SonderApiPort {
     return ServerHealth.fromJson(decodeJsonObject(resp, 'server health'));
   }
 
+  /// Reads or writes one SaaS admin setting (`POST /v1/sonder/admin/saas`).
+  ///
+  /// The route accepts an empty body to read, or exactly one setting group per
+  /// write (`feature`+`enabled`, `tier`+`limit`, or `api_key_ttl_seconds`).
+  Future<SaasConfig> _saasAdminRequest(Map<String, dynamic> body) async {
+    final http.Response resp;
+    try {
+      resp = await requestPost(
+        _uri('/v1/sonder/admin/saas'),
+        headers: _headers(),
+        body: jsonEncode(body),
+        timeout: const Duration(seconds: 15),
+      );
+    } catch (e) {
+      throw SonderException('Cannot reach server: $e',
+          cause: e, code: SonderException.unreachableCode, retryable: true);
+    }
+    if (resp.statusCode == 401) {
+      throw _failure(resp, fallback: 'Unauthorized - check the API key.');
+    }
+    if (resp.statusCode == 403) {
+      throw responseException(resp, adminRequiredMessage)
+          .copyWith(message: adminRequiredMessage);
+    }
+    if (resp.statusCode != 200) {
+      throw _failure(resp, action: 'update SaaS settings');
+    }
+    return SaasConfig.fromJson(decodeJsonObject(resp, 'SaaS settings'));
+  }
+
+  Future<SaasConfig> fetchSaasConfig() => _saasAdminRequest(const {});
+
+  Future<SaasConfig> setSaasFeature(String feature, bool enabled) =>
+      _saasAdminRequest({'feature': feature, 'enabled': enabled});
+
+  Future<SaasConfig> setSaasTierLimit(String tier, int limit) =>
+      _saasAdminRequest({'tier': tier, 'limit': limit});
+
+  Future<SaasConfig> setSaasApiKeyTtl(int seconds) =>
+      _saasAdminRequest({'api_key_ttl_seconds': seconds});
+
   /// The server's whole published command surface (GET /v1/commands).
   ///
   /// Fetched once and cached by the caller: the catalog is a few hundred
@@ -4228,6 +4269,33 @@ class ServerHealth {
       activeMutations: _asInt(json['active_mutations']),
       live: typed.containsKey('live') ? _asBool(typed['live']) : true,
       ready: _asBool(typed['ready']),
+    );
+  }
+}
+
+class SaasConfig {
+  final Map<String, bool> features;
+  final Map<String, int> tierLimits;
+  final int apiKeyTtlSeconds;
+
+  const SaasConfig({
+    this.features = const {},
+    this.tierLimits = const {},
+    this.apiKeyTtlSeconds = 0,
+  });
+
+  factory SaasConfig.fromJson(Map<String, dynamic> json) {
+    final rawFeatures = json['features'];
+    final features = <String, bool>{};
+    if (rawFeatures is Map) {
+      for (final entry in rawFeatures.entries) {
+        features[entry.key.toString()] = _asBool(entry.value);
+      }
+    }
+    return SaasConfig(
+      features: Map.unmodifiable(features),
+      tierLimits: _intMap(json['tier_limits']),
+      apiKeyTtlSeconds: _asInt(json['api_key_ttl_seconds']),
     );
   }
 }

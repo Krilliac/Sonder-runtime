@@ -2195,8 +2195,8 @@ class _RuntimeScreenState extends State<RuntimeScreen>
           label: 'SaaS Config',
           group: 'Advanced',
           icon: Icons.settings_applications_outlined,
-          description: 'Where SaaS mode and metering are configured.',
-          builder: (context) => const SaasConfigPanel(),
+          description: 'Feature flags, tier limits and API-key lifetime.',
+          builder: (context) => SaasConfigPanel(api: _api),
         ),
       SonderCategory(
         id: RuntimeCategories.about,
