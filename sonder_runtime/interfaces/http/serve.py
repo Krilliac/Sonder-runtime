@@ -3038,6 +3038,25 @@ class Handler(BaseHTTPRequestHandler):
             ),
         )
 
+    def end_headers(self):
+        super().end_headers()
+        if getattr(self, "_suppress_response_body", False):
+            self.wfile = _read_routes._DiscardBodyWriter()
+
+    def do_HEAD(self):
+        real_wfile = self.wfile
+        self._suppress_response_body = True
+        try:
+            _read_routes.handle_head_request(
+                self, _SERVE_MOD, web_app_mod=web_app, web_app_settings=_WEB_APP,
+                is_app_control_route_fn=is_app_control_route,
+            )
+        finally:
+            self._suppress_response_body = False
+            self.wfile = real_wfile
+            with contextlib.suppress(OSError, ValueError):
+                real_wfile.flush()
+
     def do_GET(self):
         with contextlib.ExitStack() as stack:
             self._turn_stack = stack

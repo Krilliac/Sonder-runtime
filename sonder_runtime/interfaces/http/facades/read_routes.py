@@ -84,6 +84,49 @@ def log_auth_rate_limited(
         logger.warning(f"auth rate limit exceeded for client={client!r}")
 
 
+class _DiscardBodyWriter:
+    """Sink that discards post-header body bytes during HTTP HEAD responses."""
+
+    def write(self, data: bytes) -> int:
+        return len(data)
+
+    def flush(self) -> None:
+        return None
+
+
+def handle_head_request(
+    handler: Any,
+    serve_mod: Any,
+    *,
+    web_app_mod: Any,
+    web_app_settings: Any,
+    is_app_control_route_fn: Callable[[str], bool],
+) -> None:
+    """Serve HEAD on ``/app/`` and ``/app/preview/*`` static routes; 405 elsewhere."""
+    handler._correlation_id = ""
+    serve_mod._bind_request_build_principal(None)
+    handler._request_started = time.monotonic()
+    handler._request_body_consumed = False
+    handler._app_control_request = is_app_control_route_fn(getattr(handler, "path", ""))
+    handler._memory_replication_request = False
+    handler._spanda_headers = None
+    if handler._reject_disallowed_host():
+        return
+    if web_app_mod.handle_web_app(handler, web_app_settings):
+        return
+    handler._send_json_payload(
+        {
+            "error": {
+                "message": "method not allowed",
+                "type": "method_not_allowed",
+                "code": "METHOD_NOT_ALLOWED",
+            }
+        },
+        status=405,
+        headers={"Allow": "GET, POST, OPTIONS"},
+    )
+
+
 def handle_lifecycle_get(
     handler: Any,
     path: str,
@@ -958,6 +1001,7 @@ __all__ = [
     "handle_commands_get",
     "handle_compute_inventory_read",
     "handle_generated_model_get",
+    "handle_head_request",
     "handle_lifecycle_get",
     "handle_ollama_pool_admin",
     "handle_tool_inventory_read",
