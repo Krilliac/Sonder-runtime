@@ -1089,6 +1089,7 @@ class _ChatScreenState extends State<ChatScreen>
                 executionMode: _chat.executionMode,
                 onExecutionModeChanged: _selectExecutionMode,
                 status: _chat.status,
+                onSubmitCommand: _submit,
               ),
               ChatStatusStrip(
                 info: _chat.status,

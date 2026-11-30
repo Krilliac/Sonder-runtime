@@ -209,6 +209,74 @@ void main() {
       expect(contextUsageText(_context(123456, 131072).context),
           'Context: 123,456 of 131,072 tokens used (94%)');
     });
+
+    testWidgets(
+        'tapping context ring opens Context sheet with breakdown and Preview compaction',
+        (tester) async {
+      final backend = FakeChatBackend()
+        ..statusInfo = SystemInfo.fromJson({
+          'context': {
+            'context_limit': 8192,
+            'estimated_tokens': 2100,
+            'live_turns': 4,
+            'max_live_turns': 12,
+            'total_turns': 7,
+            'status': 'healthy',
+          },
+        });
+      await pumpChat(tester, backend, size: const Size(1440, 900));
+      await _settle(tester);
+
+      final expectedWords = contextUsageText(backend.statusInfo.context)!;
+      await tester.tap(find.byKey(const Key('context-ring')));
+      await _settle(tester);
+
+      final sheet = find.byKey(const Key('context-sheet'));
+      expect(sheet, findsOneWidget);
+      expect(find.descendant(of: sheet, matching: find.text(expectedWords)),
+          findsOneWidget);
+      expect(find.descendant(of: sheet, matching: find.text('4 / 12')),
+          findsOneWidget);
+      expect(find.descendant(of: sheet, matching: find.text('healthy')),
+          findsOneWidget);
+      expect(find.text('Preview compaction'), findsOneWidget);
+      expect(find.text('Compact now'), findsNothing);
+
+      // Preview compaction submits /compact through the composer submit path.
+      await tester.tap(find.byKey(const Key('context-sheet-preview-compact')));
+      await _settle(tester);
+      expect(sheet, findsNothing);
+      expect(backend.turns, hasLength(1));
+      expect(backend.lastTurn.request.history.last.content, '/compact');
+
+      await unmountChat(tester);
+    });
+
+    testWidgets('keyboard Enter on focused context ring opens Context sheet',
+        (tester) async {
+      final backend = FakeChatBackend()..statusInfo = _context(2100, 8192);
+      await pumpChat(tester, backend, size: const Size(1440, 900));
+      await _settle(tester);
+
+      final button = find.descendant(
+        of: find.byKey(const Key('context-ring')),
+        matching: find.byType(InkWell),
+      );
+      expect(button, findsOneWidget);
+      final inner = find.descendant(
+        of: button,
+        matching: find.byType(Row),
+      );
+      Focus.of(tester.element(inner)).requestFocus();
+      await tester.pump();
+      expect(Focus.of(tester.element(inner)).hasPrimaryFocus, isTrue);
+
+      await tester.sendKeyEvent(LogicalKeyboardKey.enter);
+      await _settle(tester);
+      expect(find.byKey(const Key('context-sheet')), findsOneWidget);
+
+      await unmountChat(tester);
+    });
   });
 
   group('keyboard and Send', () {

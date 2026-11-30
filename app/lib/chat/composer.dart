@@ -1,3 +1,5 @@
+import 'dart:async';
+
 import 'package:flutter/foundation.dart';
 import 'package:flutter/material.dart';
 
@@ -16,6 +18,7 @@ import '../settings/reasoning_effort.dart'
 import '../theme.dart';
 import '../ui/kit.dart' show QuietAction, RingMeter;
 import '../workspace_ui.dart' show conversationWidth;
+import 'context_sheet.dart';
 import 'model_picker.dart';
 
 // ---------------------------------------------------------------------------
@@ -327,6 +330,10 @@ class ChatComposer extends StatelessWidget {
   /// The status poll, for the context ring; null leaves the ring out.
   final ValueListenable<SystemInfo?>? status;
 
+  /// Submits a slash command (such as `/compact` from the context sheet)
+  /// through the composer's normal submit path.
+  final ValueChanged<String>? onSubmitCommand;
+
   const ChatComposer({
     super.key,
     required this.controller,
@@ -356,6 +363,7 @@ class ChatComposer extends StatelessWidget {
     this.onExecutionModeChanged,
     this.alwaysShowExecutionMode = false,
     this.status,
+    this.onSubmitCommand,
   });
 
   @override
@@ -592,7 +600,13 @@ class _ControlStrip extends StatelessWidget {
             if (status != null)
               LayoutId(
                 id: _StripSlot.ring,
-                child: _ContextRing(status: status, showPercent: c.desktop),
+                child: _ContextRing(
+                  status: status,
+                  showPercent: c.desktop,
+                  onPreviewCompaction: c.onSubmitCommand == null
+                      ? null
+                      : () => c.onSubmitCommand!('/compact'),
+                ),
               ),
             if (c.desktop)
               LayoutId(id: _StripSlot.hint, child: const _KeyboardHint()),
@@ -932,14 +946,20 @@ String? contextUsageText(ContextHealth? ctx) {
       '($percent%)';
 }
 
-/// How full the session's context is: a small ring (and, on wide layouts,
-/// the percentage) whose tooltip states the numbers. It turns warn at 75%
-/// and danger at 90%. Hidden while the server does not report context (an
-/// account without host-wide status, offline).
+/// How full the session's context is: a focusable button showing a small ring
+/// (and, on wide layouts, the percentage) that opens [ContextSheet] with a
+/// usage breakdown and `/compact` preview. It turns warn at 75% and danger at
+/// 90%. Hidden while the server does not report context (an account without
+/// host-wide status, offline).
 class _ContextRing extends StatelessWidget {
   final ValueListenable<SystemInfo?> status;
   final bool showPercent;
-  const _ContextRing({required this.status, this.showPercent = false});
+  final VoidCallback? onPreviewCompaction;
+  const _ContextRing({
+    required this.status,
+    this.showPercent = false,
+    this.onPreviewCompaction,
+  });
 
   @override
   Widget build(BuildContext context) {
@@ -957,30 +977,52 @@ class _ContextRing extends StatelessWidget {
         return Tooltip(
           key: const Key('context-ring'),
           message: words,
-          triggerMode: TooltipTriggerMode.tap,
-          // The ring's own label already says it.
+          // The button's own label already says it.
           excludeFromSemantics: true,
-          child: Padding(
-            padding: const EdgeInsets.symmetric(horizontal: SonderSpace.sm),
-            child: SizedBox(
-              height: 40,
-              child: Row(
-                mainAxisSize: MainAxisSize.min,
-                children: [
-                  RingMeter(value: fraction, semanticLabel: words),
-                  if (showPercent) ...[
-                    const SizedBox(width: SonderSpace.xs + SonderSpace.xxs),
-                    ExcludeSemantics(
-                      child: Text('${(fraction * 100).round()}%',
-                          key: const Key('context-ring-percent'),
-                          style: tokens.mono(11.5,
-                              color: RingMeter.colorFor(tokens, fraction) ==
-                                      tokens.accentText
-                                  ? tokens.muted
-                                  : RingMeter.colorFor(tokens, fraction))),
+          child: Semantics(
+            button: true,
+            label: words,
+            child: Material(
+              type: MaterialType.transparency,
+              child: InkWell(
+                borderRadius: BorderRadius.circular(SonderRadius.pill),
+                onTap: () => unawaited(showContextSheet(
+                  context,
+                  health: ctx,
+                  usageText: words,
+                  onPreviewCompaction: onPreviewCompaction,
+                )),
+                child: Padding(
+                  padding:
+                      const EdgeInsets.symmetric(horizontal: SonderSpace.sm),
+                  child: SizedBox(
+                    height: 40,
+                    child: Row(
+                      mainAxisSize: MainAxisSize.min,
+                      children: [
+                        ExcludeSemantics(
+                          child:
+                              RingMeter(value: fraction, semanticLabel: words),
+                        ),
+                        if (showPercent) ...[
+                          const SizedBox(
+                              width: SonderSpace.xs + SonderSpace.xxs),
+                          ExcludeSemantics(
+                            child: Text('${(fraction * 100).round()}%',
+                                key: const Key('context-ring-percent'),
+                                style: tokens.mono(11.5,
+                                    color:
+                                        RingMeter.colorFor(tokens, fraction) ==
+                                                tokens.accentText
+                                            ? tokens.muted
+                                            : RingMeter.colorFor(
+                                                tokens, fraction))),
+                          ),
+                        ],
+                      ],
                     ),
-                  ],
-                ],
+                  ),
+                ),
               ),
             ),
           ),
