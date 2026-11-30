@@ -547,6 +547,10 @@ def test_hard_linked_files_outside_the_folder_do_not_rescan_the_root(world, monk
         return real(path)
 
     monkeypatch.setattr(os, "scandir", counting)
+    # Freeze the caches' clock so a slow host cannot let the index TTL lapse mid-run.
+    monkeypatch.setattr(file_ops, "_monotonic", lambda: 1000.0)
+    file_ops._LINK_INDEX.clear()
+    file_ops._ROOTS_SNAPSHOT = None
     with file_ops.read_policy_snapshot():  # the control-plane inventory is not what is measured
         for first, second in pairs:
             assert NEEDLE in file_ops.read_file(str(first))["text"]
@@ -579,3 +583,30 @@ def test_a_hard_link_into_the_folder_is_refused(world):
     except OSError:
         pytest.skip("hard links are not available here")
     refused(lambda: file_ops.read_file(str(outside)))
+
+
+@pytest.mark.skipif(os.name != "nt", reason="the Windows name-listing branch")
+def test_unreadable_link_names_let_reads_through_and_refuse_writes(world, monkeypatch):
+    first, _second = _hard_pair(world.notes, "unlisted")
+    monkeypatch.setattr(file_ops, "_windows_link_names", lambda path: None)
+    assert NEEDLE in file_ops.read_file(str(first))["text"]
+    with pytest.raises(PermissionError, match="could not rule out a hard link") as caught:
+        file_ops.write_file(str(first), "x", mode="overwrite")
+    assert "other names could not be read" in str(caught.value)
+    assert NEEDLE in first.read_text(encoding="utf-8")
+
+
+@pytest.mark.skipif(os.name == "nt", reason="the POSIX index branch")
+def test_a_too_large_folder_names_its_cause(world, monkeypatch):
+    for index in range(40):
+        (world.alpha / ("f%02d" % index)).touch()
+    monkeypatch.setattr(file_ops, "_HARD_LINK_SCAN_LIMIT", 10)
+    first, _second = _hard_pair(world.notes, "outside2")
+    with pytest.raises(PermissionError, match="too large to index"):
+        file_ops.write_file(str(first), "x", mode="overwrite")
+
+
+@pytest.mark.skipif(os.name != "nt", reason="the Windows volume prefix")
+def test_the_volume_prefix_is_the_drive_for_an_ordinary_path(world):
+    prefix = file_ops._windows_volume_prefix(world.notes)
+    assert prefix.upper() == os.path.splitdrive(str(world.notes))[0].upper()

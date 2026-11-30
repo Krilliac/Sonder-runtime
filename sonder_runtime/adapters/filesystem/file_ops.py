@@ -1612,6 +1612,7 @@ _ROOTS_TTL_SECONDS = 1.0
 _HARD_LINK_SCAN_LIMIT = 50_000
 _LINK_INDEX: dict = {}
 _LINK_INDEX_TTL_SECONDS = 2.0
+_monotonic = time.monotonic  # one clock for the project-folder caches (tests freeze it)
 
 
 def _invalidate_project_caches_locked() -> None:
@@ -1722,7 +1723,7 @@ def _project_roots(*, cached: bool = False) -> tuple[tuple[Path, ...], bool]:
         snapshot = _ROOTS_SNAPSHOT
         if (
             snapshot is not None and snapshot[0] == key and snapshot[4] == generation
-            and time.monotonic() < snapshot[1]
+            and _monotonic() < snapshot[1]
         ):
             return snapshot[2], snapshot[3]
     default = _default_projects_root_resolved()
@@ -1731,7 +1732,7 @@ def _project_roots(*, cached: bool = False) -> tuple[tuple[Path, ...], bool]:
     if cached:
         with _PROJECT_ROOT_LOCK:
             if generation == _ROOTS_GENERATION:  # a register or unregister made this answer stale
-                _ROOTS_SNAPSHOT = (key, time.monotonic() + _ROOTS_TTL_SECONDS, roots, ok, generation)
+                _ROOTS_SNAPSHOT = (key, _monotonic() + _ROOTS_TTL_SECONDS, roots, ok, generation)
     return roots, ok
 
 
@@ -1743,20 +1744,53 @@ def protected_project_roots() -> tuple[Path, ...]:
     return _project_roots()[0]
 
 
+_WIN_LINK_API: tuple | None = None
+
+
+def _windows_link_api() -> tuple:
+    """kernel32's name-enumeration and volume calls with their prototypes, built once."""
+    global _WIN_LINK_API
+    api = _WIN_LINK_API
+    if api is None:
+        import ctypes
+        from ctypes import wintypes
+
+        kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+        find_first = kernel32.FindFirstFileNameW
+        find_first.argtypes = [wintypes.LPCWSTR, wintypes.DWORD, ctypes.POINTER(wintypes.DWORD), wintypes.LPWSTR]
+        find_first.restype = ctypes.c_void_p
+        find_next = kernel32.FindNextFileNameW
+        find_next.argtypes = [ctypes.c_void_p, ctypes.POINTER(wintypes.DWORD), wintypes.LPWSTR]
+        find_next.restype = wintypes.BOOL
+        find_close = kernel32.FindClose
+        find_close.argtypes = [ctypes.c_void_p]
+        volume_path = kernel32.GetVolumePathNameW
+        volume_path.argtypes = [wintypes.LPCWSTR, wintypes.LPWSTR, wintypes.DWORD]
+        volume_path.restype = wintypes.BOOL
+        api = _WIN_LINK_API = (find_first, find_next, find_close, volume_path)
+    return api
+
+
+def _windows_volume_prefix(path: Path) -> str:
+    """The volume root of *path* without its trailing separator: ``D:`` or a mount folder."""
+    import ctypes
+
+    fallback = os.path.splitdrive(os.path.abspath(path))[0]
+    try:
+        buffer = ctypes.create_unicode_buffer(1024)
+        if _windows_link_api()[3](os.fspath(path), buffer, 1024):
+            return buffer.value.rstrip("\\/") or fallback
+    except (OSError, AttributeError):
+        pass
+    return fallback
+
+
 def _windows_link_names(path: Path) -> list[str] | None:
     """Every name of the file at *path*, volume-relative (``\\dir\\name``), or None when unreadable."""
     import ctypes
     from ctypes import wintypes
 
-    kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
-    find_first = kernel32.FindFirstFileNameW
-    find_first.argtypes = [wintypes.LPCWSTR, wintypes.DWORD, ctypes.POINTER(wintypes.DWORD), wintypes.LPWSTR]
-    find_first.restype = ctypes.c_void_p
-    find_next = kernel32.FindNextFileNameW
-    find_next.argtypes = [ctypes.c_void_p, ctypes.POINTER(wintypes.DWORD), wintypes.LPWSTR]
-    find_next.restype = wintypes.BOOL
-    find_close = kernel32.FindClose
-    find_close.argtypes = [ctypes.c_void_p]
+    find_first, find_next, find_close, _volume_path = _windows_link_api()
     invalid = ctypes.c_void_p(-1).value
     more_data, end_of_names = 234, 38
     size = 1024
@@ -1800,7 +1834,7 @@ def _link_index(root: Path) -> tuple[int, frozenset] | None:
     file checked meanwhile.  None when the root holds more than
     ``_HARD_LINK_SCAN_LIMIT`` entries (the answer is then unknown).
     """
-    now = time.monotonic()
+    now = _monotonic()
     with _PROJECT_ROOT_LOCK:
         cached = _LINK_INDEX.get(root)
         generation = _ROOTS_GENERATION
@@ -1847,8 +1881,8 @@ def _link_index(root: Path) -> tuple[int, frozenset] | None:
     return entry
 
 
-def _hard_link_hit(path: Path, roots) -> tuple[Path | None, bool]:
-    """``(root the file has another name under or None, answer unknown)``.
+def _hard_link_hit(path: Path, roots) -> tuple[Path | None, str]:
+    """``(root the file has another name under or None, why the answer is unknown or "")``.
 
     Only a regular file with more than one name is looked at.  On Windows its own
     names are listed (cost: the number of names).  Elsewhere the file is compared
@@ -1857,53 +1891,53 @@ def _hard_link_hit(path: Path, roots) -> tuple[Path | None, bool]:
     not be listed); callers refuse mutations then and let reads through.
     """
     if _path_aliases.hard_link_count(path) < 2:
-        return None, False
+        return None, ""
     if os.name == "nt":
         names = _windows_link_names(path)
         if names is None:
-            return None, True
-        drive = os.path.splitdrive(os.path.abspath(path))[0]
+            return None, "the file's other names could not be read (for example on a network volume)"
+        prefix = _windows_volume_prefix(path)
         for name in names:
-            full = Path(drive + name)
+            full = Path(prefix + name)
             for root in roots:
                 if _is_inside(full, root):
-                    return root, False
-        return None, False
+                    return root, ""
+        return None, ""
     try:
         status = os.stat(path)
     except (OSError, ValueError):
-        return None, False
-    unknown = False
+        return None, ""
+    unknown = ""
     for root in roots:
         index = _link_index(root)
         if index is None:
-            unknown = True
+            unknown = "the project folder %s is too large to index" % root
             continue
         device, keys = index
         if status.st_dev == device and (status.st_dev, status.st_ino) in keys:
-            return root, False
+            return root, ""
     return None, unknown
 
 
 def _project_folder_hit(
     path: Path, roots, *, identity: bool, files: bool,
-) -> tuple[tuple[Path, Path | None] | None, bool]:
-    """``((root, spelling under it or None for a hard link) or None, hard-link answer unknown)``."""
+) -> tuple[tuple[Path, Path | None] | None, str]:
+    """``((root, spelling under it or None for a hard link) or None, why the hard-link answer is unknown or "")``."""
     for root in roots:
         if _is_inside(path, root):
-            return (root, path), False
+            return (root, path), ""
         if identity:
             # An 8.3 spelling or another name for a directory above the path:
             # the same directory as *root*, found by identity.
             equivalent = _path_aliases.local_equivalent(path, [root])
             if equivalent is not None:
-                return (root, equivalent), False
+                return (root, equivalent), ""
     if files:
         linked, unknown = _hard_link_hit(path, roots)
         if linked is not None:
-            return (linked, None), False
+            return (linked, None), ""
         return None, unknown
-    return None, False
+    return None, ""
 
 
 def _listed_grants() -> list[Path]:
@@ -1958,8 +1992,7 @@ def require_not_project_folder(path: Path, *, mutation: bool = False) -> None:
         if unknown and mutation:
             raise PermissionError(
                 "refusing to change %s: could not rule out a hard link into a project folder "
-                "(the folder is too large to index); project folders are managed by project "
-                "tools" % path
+                "(%s); project folders are managed by project tools" % (path, unknown)
             )
         return
     root, spelled = hit
