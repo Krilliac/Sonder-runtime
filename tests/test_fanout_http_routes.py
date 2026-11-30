@@ -470,3 +470,92 @@ def test_runtime_synthesis_admits_only_after_every_configuration_precondition(mo
     with pytest.raises(RuntimeError, match="refused"):
         server._fanout_synthesize_run({"id": "fan-1"}, "local-a", admit=refuse)
     assert order == ["model", "sources", "context_fit", "admit"]
+
+
+@pytest.mark.parametrize("action", ["synthesize", "resume"])
+def test_fanout_meter_refusal_is_not_stored_under_idempotency_key_across_restart(
+    monkeypatch, tmp_path, action,
+):
+    """A meter refusal must release the Idempotency-Key so a post-restart retry runs (not 409)."""
+    import served_action_receipts
+    import sonder_runtime.adapters.web.lifecycle as sonder_lifecycle
+    import sonder_runtime.interfaces.http.serve as serve
+
+    monkeypatch.setenv("SONDER_SERVED_ACTION_RECEIPTS_DB", str(tmp_path / "receipts.db"))
+    served_action_receipts.reset_for_tests()
+    sonder_lifecycle.reset_for_tests()
+
+    meter_allow = [False]
+    meter_calls: list[str] = []
+    work_calls: list[str] = []
+    sent: list[tuple[int, dict]] = []
+
+    monkeypatch.setattr(serve.admin_auth, "rate_limit", lambda *_a, **_kw: (True, ""))
+    monkeypatch.setattr(
+        serve.admin_auth,
+        "meter_usage",
+        lambda _conn, account, _tokens: (
+            meter_calls.append(account["username"])
+            or ((True, "") if meter_allow[0] else (False, "monthly token limit exceeded"))
+        ),
+    )
+    runtime = serve._legacy_runtime()
+    monkeypatch.setattr(runtime, "_open_db", lambda: SimpleNamespace(close=lambda: None))
+    monkeypatch.setattr(
+        runtime,
+        "_fanout_synthesize_run",
+        lambda run, synth_model, admit=None: (
+            (admit() if admit is not None else None)
+            or work_calls.append("synthesize")
+            or {"run_id": run["id"], "answer": synth_model}
+        ),
+    )
+    monkeypatch.setattr(
+        runtime,
+        "fanout_store",
+        SimpleNamespace(
+            can_resume=lambda _run_id, **_kw: True,
+            resume_run=lambda run_id, **_kw: work_calls.append("resume") or {"id": run_id},
+        ),
+    )
+    monkeypatch.setattr(runtime, "_execute_fanout_run", lambda _run_id: work_calls.append("execute"))
+    monkeypatch.setattr(runtime, "_fanout_receipt", lambda run_id: {"run_id": run_id, "status": "ok"})
+
+    handler = SimpleNamespace(
+        headers={"Idempotency-Key": f"meter-refusal-{action}"},
+        _send_auth_error=lambda: sent.append((401, {})),
+        _send_json_payload=lambda payload, status=200, headers=None: sent.append((status, payload)),
+        _fanout_run_for_context=lambda _context, run_id: ({"id": run_id}, None),
+    )
+    context = {
+        "mode": "account",
+        "authorized": True,
+        "api_key": False,
+        "account": {"username": "alice", "role": "developer", "tier": "free"},
+    }
+    path = f"/v1/fanout/fan-10/{action}"
+    body = {"synth_model": "local-a"} if action == "synthesize" else {"include_failed": True}
+
+    try:
+        # 1. Refused by monthly meter -> 429, no work performed.
+        assert serve.Handler._handle_fanout_post(handler, path, body, context)
+        assert sent[-1][0] == 429
+        assert work_calls == []
+
+        # 2. Simulate server restart (in-memory lifecycle cache cleared).
+        sonder_lifecycle.reset_for_tests()
+        meter_allow[0] = True
+
+        # 3. Retry with the SAME Idempotency-Key -> must succeed (200), NOT 409.
+        assert serve.Handler._handle_fanout_post(handler, path, body, context)
+        assert sent[-1][0] == 200
+        assert len(work_calls) >= 1
+
+        # 4. After completion + restart, same Idempotency-Key still fails closed with 409.
+        sonder_lifecycle.reset_for_tests()
+        assert serve.Handler._handle_fanout_post(handler, path, body, context)
+        assert sent[-1][0] == 409
+        assert sent[-1][1]["error"]["code"] == "IDEMPOTENT_ACTION_COMPLETED"
+    finally:
+        sonder_lifecycle.reset_for_tests()
+        served_action_receipts.reset_for_tests()

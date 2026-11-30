@@ -71,7 +71,7 @@ def run_chat_media_route(
     image_generation: Any,
     model3d_generation: Any,
     logger: logging.Logger,
-    media_permitted: bool = True,
+    media_permitted: bool = False,
 ) -> tuple[str | None, str, str]:
     """Dispatch natural-language 3D, GIF, or image chat requests safely."""
     if not media_permitted:
