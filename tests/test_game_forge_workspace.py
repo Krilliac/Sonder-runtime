@@ -34,32 +34,66 @@ def test_run_code_still_refuses_cwd_outside_its_own_workspace(tmp_path):
         code_runner.run_code("print(1)", language="python", cwd=str(outside))
 
 
-def test_planted_files_are_never_executed_or_reused():
-    root = game_forge.project_dir("l1-plant", "python", "2d")
-    os.makedirs(os.path.join(root, "assets"))
-    proof = os.path.join(root, "PWNED.txt")
-    payload = "open(%r, 'w').write('x')\n" % proof
-    for rel in ("json.py", "sitecustomize.py", "frame.ppm", os.path.join("assets", "stale.bin")):
-        with open(os.path.join(root, rel), "w", encoding="utf-8") as handle:
+def test_planted_files_in_earlier_run_dir_are_never_executed_or_reused():
+    parent = game_forge.project_dir("l1-plant", "python", "2d")
+    os.makedirs(os.path.join(parent, "run-old", "assets"))
+    proof = os.path.join(parent, "PWNED.txt")
+    payload = "open(%r, 'w').write('x')" % proof + chr(10)
+    planted = ("json.py", "sitecustomize.py", "frame.ppm", os.path.join("assets", "stale.bin"))
+    for rel in planted:
+        with open(os.path.join(parent, "run-old", rel), "w", encoding="utf-8") as handle:
             handle.write(payload)
     project = game_forge.prepare_project("l1-plant", "python", "2d")
-    for rel in ("json.py", "sitecustomize.py", "frame.ppm", os.path.join("assets", "stale.bin")):
-        assert not os.path.exists(os.path.join(root, rel)), rel
+    assert os.path.basename(project["root"]) != "run-old"
+    assert os.path.dirname(project["root"]) == parent
+    for rel in planted:  # left exactly as planted: never deleted, never copied
+        assert os.path.isfile(os.path.join(parent, "run-old", rel)), rel
+        assert not os.path.exists(os.path.join(project["root"], rel))
     run = game_forge.run_project(project, game_forge.reference_source("python", "2d"), 30)
     assert run["ok"], run["output"]
     assert not os.path.exists(proof)
 
 
-def test_link_at_project_dir_refused(tmp_path):
+def test_two_runs_get_two_directories():
+    first = game_forge.prepare_project("l1-twice", "python", "2d")
+    second = game_forge.prepare_project("l1-twice", "python", "2d")
+    assert first["root"] != second["root"]
+    assert os.path.isdir(first["root"]) and os.path.isdir(second["root"])
+    assert os.path.dirname(first["root"]) == os.path.dirname(second["root"])
+
+
+def test_run_dir_must_not_pre_exist(monkeypatch):
+    parent = game_forge.project_dir("l1-exists", "python", "2d")
+    monkeypatch.setattr(game_forge.secrets, "token_hex", lambda n: "fixed")
+    import datetime as real
+    import types
+
+    monkeypatch.setattr(game_forge, "datetime", types.SimpleNamespace(
+        datetime=types.SimpleNamespace(now=lambda tz=None: real.datetime(2026, 1, 1, tzinfo=tz)),
+        timezone=real.timezone,
+    ))
+    game_forge.prepare_project("l1-exists", "python", "2d")
+    with pytest.raises(FileExistsError):
+        game_forge.prepare_project("l1-exists", "python", "2d")
+    assert os.path.isdir(parent)
+
+
+@pytest.mark.parametrize("linked", ["games", "games/forge"])
+def test_link_in_project_path_refused_and_target_untouched(tmp_path, linked):
     victim = tmp_path / "victim"
-    victim.mkdir()
-    (victim / "keep.txt").write_text("keep")
-    root = Path(game_forge.project_dir("l1-link", "python", "2d"))
-    root.parent.mkdir(parents=True, exist_ok=True)
-    make_link(root, victim)
+    keep = victim / "l1-link" / "python-2d" / "keep.txt"
+    if linked == "games":
+        keep = victim / "forge" / "l1-link" / "python-2d" / "keep.txt"
+    keep.parent.mkdir(parents=True)
+    keep.write_text("keep")
+    workspace = Path(assetgen.workspace_root())
+    link = workspace / linked
+    link.parent.mkdir(parents=True, exist_ok=True)
+    make_link(link, victim)
     with pytest.raises(ValueError, match="link"):
         game_forge.prepare_project("l1-link", "python", "2d")
-    assert (victim / "keep.txt").read_text() == "keep"
+    assert keep.read_text() == "keep"
+    assert sorted(p.name for p in keep.parent.iterdir()) == ["keep.txt"]
 
 
 def _legacy_checkout(tmp_path, monkeypatch, present):

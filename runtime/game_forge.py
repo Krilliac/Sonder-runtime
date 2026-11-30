@@ -8,6 +8,8 @@ from __future__ import annotations
 
 import os
 import re
+import datetime
+import secrets
 import shutil
 import threading
 from pathlib import Path
@@ -225,30 +227,56 @@ def _pack_name(name: str, language: str, dimension: str) -> str:
     return stem + suffix
 
 
-def _reset_project_dir(root: str) -> None:
-    """Start every run from an empty project directory.
+def _new_run_dir(parent: str) -> str:
+    """Create a fresh, uniquely named run directory under ``parent``.
 
-    The asset workspace is writable by the model's file tools, so anything
-    already in a project directory (a planted script, header, module or frame)
-    was not written by this run and must never be executed, included or reused.
-    A link or junction at the directory (or its parent) is refused, not followed.
+    The asset workspace is writable by the model's file tools, so forge never
+    deletes, reuses or runs anything already there. Every component from the
+    workspace root down to ``parent`` is checked without following links (a
+    symlink, junction or reparse point is refused), ``parent`` must resolve
+    inside the resolved workspace, and the run directory is made with a plain
+    ``os.mkdir`` so an existing one is an error, never reused.
     """
-    for candidate in (os.path.dirname(root), root):
-        if os.path.lexists(candidate) and assetgen._is_link(Path(candidate)):
-            raise ValueError("forge project path is a link or junction: %s" % candidate)
-    if os.path.lexists(root):
-        if not os.path.isdir(root):
-            raise ValueError("forge project path is not a directory: %s" % root)
-        shutil.rmtree(root)
-    os.makedirs(root)
+    workspace = os.path.abspath(workspace_root())
+    parent = os.path.abspath(parent)
+    try:
+        relative = os.path.relpath(parent, workspace)
+    except ValueError:
+        relative = ".."
+    if relative == ".." or relative.startswith(".." + os.sep) or os.path.isabs(relative):
+        raise ValueError("unsafe forge project path")
+    current = workspace
+    for part in [piece for piece in relative.split(os.sep) if piece and piece != "."]:
+        current = os.path.join(current, part)
+        if os.path.lexists(current):
+            if assetgen._is_link(Path(current)):
+                raise ValueError("forge project path is a link or junction: %s" % current)
+            if not os.path.isdir(current):
+                raise ValueError("forge project path is not a directory: %s" % current)
+        else:
+            os.mkdir(current)
+            if assetgen._is_link(Path(current)):
+                raise ValueError("forge project path is a link or junction: %s" % current)
+    real_workspace = os.path.realpath(workspace)
+    try:
+        inside = os.path.commonpath([real_workspace, os.path.realpath(parent)]) == real_workspace
+    except ValueError:
+        inside = False
+    if not inside:
+        raise ValueError("forge project path resolves outside the asset workspace: %s" % parent)
+    run = os.path.join(parent, "run-%s-%s" % (
+        datetime.datetime.now(datetime.timezone.utc).strftime("%Y%m%dT%H%M%SZ"),
+        secrets.token_hex(4),
+    ))
+    os.mkdir(run)
+    return run
 
 
 def prepare_project(name: str, language: str, dimension: str, theme: str = "arcane",
                     seed: int = 1337) -> dict:
     language = normalize_language(language)
     dimension = normalize_dimension(dimension)
-    root = project_dir(name, language, dimension)
-    _reset_project_dir(root)
+    root = _new_run_dir(project_dir(name, language, dimension))
     pack_name = _pack_name(name, language, dimension)
     pack = assetgen.generate_pack(pack_name, dimension, theme, seed)
     _copy_assets(pack, os.path.join(root, "assets"))

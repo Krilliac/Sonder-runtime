@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import os
+import shutil
 import subprocess
 import sys
 from pathlib import Path
@@ -182,3 +183,61 @@ def test_invalid_workspace_is_reported_as_tool_error(home, monkeypatch):
     monkeypatch.setenv("SONDER_ASSET_WORKSPACE", "relative/dir")
     out = server.artifact_verify("artifacts/generated/x")
     assert out.startswith("ERROR:") and "SONDER_ASSET_WORKSPACE" in out
+
+
+def test_home_behind_a_junction_is_accepted_but_a_link_below_home_is_refused(tmp_path, monkeypatch):
+    real_home = tmp_path / "real-home"
+    (real_home / "ws").mkdir(parents=True)
+    other = tmp_path / "other"
+    other.mkdir()
+    home_link = tmp_path / "home-link"
+    make_link(home_link, real_home)
+    make_link(real_home / "below", other)
+    monkeypatch.setenv("USERPROFILE", str(home_link))
+    monkeypatch.setenv("HOME", str(home_link))
+    monkeypatch.setenv("SONDER_ASSET_WORKSPACE", str(home_link / "ws"))
+    assert Path(assetgen.workspace_root()) == home_link / "ws"
+    monkeypatch.setenv("SONDER_ASSET_WORKSPACE", str(home_link / "below"))
+    with pytest.raises(assetgen.AssetWorkspaceError, match="link"):
+        assetgen.workspace_root()
+
+
+def test_default_root_uses_the_same_link_rule(tmp_path, monkeypatch):
+    real_home = tmp_path / "real-home"
+    (real_home / "Sonder" / "workspaces").mkdir(parents=True)
+    home_link = tmp_path / "home-link"
+    make_link(home_link, real_home)
+    monkeypatch.delenv("SONDER_ASSET_WORKSPACE", raising=False)
+    monkeypatch.setenv("USERPROFILE", str(home_link))
+    monkeypatch.setenv("HOME", str(home_link))
+    monkeypatch.delenv("SONDER_DEFAULT_WORKSPACE_ROOT", raising=False)
+    assert Path(assetgen.workspace_root()) == home_link / "Sonder" / "workspaces" / "assetgen"
+    # a link below home on the default path is refused by the same rule
+    other = tmp_path / "other"
+    other.mkdir()
+    shutil.rmtree(real_home / "Sonder" / "workspaces")
+    make_link(real_home / "Sonder" / "workspaces", other)
+    with pytest.raises(assetgen.AssetWorkspaceError, match="link"):
+        assetgen.workspace_root()
+
+
+def test_one_relative_path_names_one_file_in_every_artifact_tool(home, tmp_path, monkeypatch):
+    import server
+
+    pack = assetgen.generate_pack("l1-same", "2d", "arcane", 7)
+    monkeypatch.setenv("SONDER_FILE_ROOTS", str(home / "assetgen"))
+    assert _inside(pack["root"], home / "assetgen")
+    # A stale decoy at the same relative path under the process working directory.
+    decoy = tmp_path / "cwd" / "artifacts" / "generated" / "l1-same"
+    decoy.mkdir(parents=True)
+    for name in ("tiles.png", "pickup.wav", "document.docx"):
+        (decoy / name).write_bytes(b"decoy")
+    monkeypatch.chdir(tmp_path / "cwd")
+    rel = "artifacts/generated/l1-same/"
+    assert "artifact verification: PASS" in server.artifact_verify(rel[:-1])
+    image = server.image_inspect(rel + "tiles.png")
+    assert "PNG" in image and "unknown" not in image
+    media = server.media_inspect(rel + "pickup.wav")
+    assert "refused" not in media and "wav" in media.lower()
+    document = server.document_extract(rel + "document.docx")
+    assert "refused" not in document

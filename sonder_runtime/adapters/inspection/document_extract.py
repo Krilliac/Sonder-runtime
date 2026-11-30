@@ -26,6 +26,7 @@ import xml.etree.ElementTree as ET
 import zipfile
 from typing import Any
 
+import sonder_runtime.adapters.artifact_grounding as artifact_grounding
 import sonder_runtime.adapters.filesystem.file_ops as file_ops
 
 
@@ -88,6 +89,7 @@ def _resolve_target(
     bypass: bool = False,
     developer_authorized: bool = False,
 ) -> Path:
+    path = artifact_grounding.resolve_asset_relative(path)
     requested = file_ops._requested_path(str(path or ""))
     if file_ops._is_reparse_point(requested):
         raise DocumentExtractError("document target must not be a symlink or junction")

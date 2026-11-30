@@ -117,6 +117,9 @@ GENERATOR_ID = "sonder-artifact-forge-stdlib"
 _SLUG = re.compile(r"^[a-z0-9][a-z0-9_-]{0,47}$")
 
 
+artifact_grounding.register_asset_workspace(lambda: workspace_root())
+
+
 class AssetWorkspaceError(ValueError):
     """The asset workspace cannot be established safely (tools report it as ERROR)."""
 
@@ -150,23 +153,47 @@ def _is_link(path: Path) -> bool:
 
 
 def _link_component(path: str) -> str | None:
-    """First path component (checked before resolve) that is a link, junction or reparse point."""
-    current = Path(os.path.abspath(path))
-    for candidate in (current, *current.parents):
-        if candidate.parent == candidate:
-            break
-        if _is_link(candidate):
-            return str(candidate)
+    """First link, junction or reparse point in ``path``, checked before resolving.
+
+    The anchor is the user's home: links at or above it (a home moved behind a
+    junction, a OneDrive placeholder, Silverblue's /home) are the user's own
+    arrangement and are tolerated; every component below it, and the leaf, is
+    checked. Outside home the anchor is the drive or filesystem root, and only
+    a link directly under it (macOS /tmp, /var) is tolerated; the leaf is
+    always checked.
+    """
+    current = os.path.abspath(path)
+    home = os.path.abspath(os.path.expanduser("~"))
+    try:
+        under_home = (
+            not home.startswith("~")
+            and os.path.commonpath([os.path.normcase(home), os.path.normcase(current)])
+            == os.path.normcase(home)
+        )
+    except ValueError:
+        under_home = False
+    if under_home:
+        start, tolerate_first = home, False
+    else:
+        drive, rest = os.path.splitdrive(current)
+        start, tolerate_first = drive + os.sep, True
+    parts = [piece for piece in os.path.relpath(current, start).split(os.sep) if piece and piece != "."]
+    candidate = start
+    for index, part in enumerate(parts):
+        candidate = os.path.join(candidate, part)
+        if tolerate_first and index == 0 and index != len(parts) - 1:
+            continue
+        if _is_link(Path(candidate)):
+            return candidate
     return None
 
 
-def _check_root(candidate: str, label: str, *, every_component: bool) -> str:
-    """Absolute, link-free, outside any checkout; creates nothing."""
+def _check_root(candidate: str, label: str) -> str:
+    """Absolute, link-free below the anchor, outside any checkout; creates nothing."""
     if not os.path.isabs(candidate):
         raise AssetWorkspaceError("%s must be an absolute path: %s" % (label, candidate))
     candidate = os.path.abspath(candidate)
-    link = _link_component(candidate) if every_component else (
-        candidate if _is_link(Path(candidate)) else None)
+    link = _link_component(candidate)
     if link:
         raise AssetWorkspaceError("%s uses a link, junction or reparse point: %s" % (label, link))
     if _inside_checkout(candidate):
@@ -185,8 +212,8 @@ def _default_workspace() -> str:
             "set SONDER_DEFAULT_WORKSPACE_ROOT or SONDER_ASSET_WORKSPACE"
         )
     label = "default asset workspace"
-    base_text = _check_root(str(base), label, every_component=False)
-    return _check_root(os.path.join(base_text, "assetgen"), label, every_component=False)
+    base_text = _check_root(str(base), label)
+    return _check_root(os.path.join(base_text, "assetgen"), label)
 
 
 def workspace_root() -> str:
@@ -198,8 +225,8 @@ def workspace_root() -> str:
     inside the runtime checkout. It fails closed when no user home is known,
     or when the default root is relative, a link, or inside a checkout.
     SONDER_ASSET_WORKSPACE overrides it. A set override must be an existing
-    absolute directory, with no component that is a symlink, junction or
-    reparse point, outside this checkout and any Sonder source checkout (a
+    absolute directory, with no component below the user home (or below the
+    drive root) that is a symlink, junction or reparse point, outside this checkout and any Sonder source checkout (a
     plain git repository elsewhere is fine). An invalid override raises
     AssetWorkspaceError naming the variable; it never falls back to the
     default, so a typo cannot silently move or widen where packs are written.
@@ -207,7 +234,7 @@ def workspace_root() -> str:
     override = os.environ.get("SONDER_ASSET_WORKSPACE", "").strip()
     if override:
         label = "SONDER_ASSET_WORKSPACE"
-        candidate = _check_root(os.path.expanduser(override), label, every_component=True)
+        candidate = _check_root(os.path.expanduser(override), label)
         if not os.path.isdir(candidate):
             raise AssetWorkspaceError("%s is not an existing directory: %s" % (label, override))
         return candidate

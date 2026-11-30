@@ -28,6 +28,7 @@ import threading
 import time
 from pathlib import Path
 
+import sonder_runtime.adapters.artifact_grounding as artifact_grounding
 import sonder_runtime.adapters.filesystem.file_ops as file_ops
 import sonder_runtime.adapters.git_discovery as git_discovery
 import sonder_runtime.adapters.process_tree as process_tree
@@ -3004,6 +3005,7 @@ def _jpeg_dimensions(path: Path):
 
 
 def image_inspect(path, *, extra_roots="", bypass=False):
+    path = artifact_grounding.resolve_asset_relative(path)
     target = _resolve(path, extra_roots=extra_roots, bypass=bypass)
     if not target.is_file():
         raise FileNotFoundError(str(target))
