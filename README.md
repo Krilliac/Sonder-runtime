@@ -56,12 +56,16 @@ Website: <https://sondercore.si>
 
 - Python 3.11 or later. CI on `main` runs 3.14; 3.12 runs in a non-required
   compatibility job; 3.11 is the untested floor (checked 2026-11-20).
-- Ollama, installed and running.
-- One generative local model. `setup_alias.py` pulls a base model, exposes it
-  as `sonder:latest`, and also tries to pull the `nomic-embed-text` embedding
-  model. Without an embedding model, chat works but semantic recall is
-  unavailable. Vision, reasoning, and other specialist models are optional.
-  See [model requirements and onboarding](docs/wiki/19-model-requirements-and-onboarding.md)
+- Sonder Inference (`sonder-infer serve`, default `http://127.0.0.1:11437`),
+  installed and running.
+- At least one local model registered in Sonder Inference's model store (for
+  example via `sonder-infer models import-ollama` or
+  `sonder-infer serve --model-dir <dir>`). For semantic recall and lessons,
+  configure an embedding model on Sonder Inference (`SONDER_INFERENCE_EMBED_MODEL`);
+  without one, chat works but semantic recall is unavailable. Vision,
+  reasoning, and other specialist models are optional. (`setup_alias.py` is
+  retired.) See
+  [model requirements and onboarding](docs/wiki/19-model-requirements-and-onboarding.md)
   and the [model catalog](docs/wiki/18-model-catalog.md).
 
 Runtime Python dependencies are pinned in
