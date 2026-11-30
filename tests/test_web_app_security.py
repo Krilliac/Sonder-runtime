@@ -360,6 +360,7 @@ def test_csp_and_headers_on_every_app_response_kind(monkeypatch, bundle, target,
         assert csp["script-src"] == ["'self'", "'wasm-unsafe-eval'"]
         assert csp["connect-src"] == ["'self'"]
         assert csp["frame-ancestors"] == ["'none'"]
+        assert csp["frame-src"] == ["'self'"]
         assert csp["object-src"] == ["'none'"] and csp["form-action"] == ["'none'"]
         assert csp["base-uri"] == ["'self'"]
         lowered = {k.lower(): v for k, v in headers.items()}
@@ -397,6 +398,116 @@ def test_shell_has_no_inline_script_for_the_csp(monkeypatch, tmp_path):
     scripts = re.findall(r"<script\b([^>]*)>", html, re.IGNORECASE)
     assert scripts and all("src=" in attrs for attrs in scripts)
     assert not re.search(r"\son[a-z]+\s*=", html, re.IGNORECASE)
+
+
+# -- chat live-preview sandbox page ----------------------------------------------
+
+_SANDBOX_PAGE = b"<!doctype html><title>preview</title>"
+
+
+@pytest.fixture()
+def preview_bundle(tmp_path):
+    web_app.clear_cache()
+    files = dict(DEFAULT_FILES)
+    files["preview/sandbox.html"] = _SANDBOX_PAGE
+    files["other/preview/sandbox.html"] = _SANDBOX_PAGE
+    files["preview/sandbox.html.map"] = b"{}"
+    write_release(tmp_path, files=files)
+    yield tmp_path
+    web_app.clear_cache()
+
+
+def test_sandbox_page_gets_sandbox_headers_only(monkeypatch, preview_bundle):
+    _enable(monkeypatch, preview_bundle)
+    with _server(monkeypatch) as port:
+        status, headers, body = _request(port, "GET", "/app/preview/sandbox.html")
+    assert status == 200 and body == _SANDBOX_PAGE
+    lowered = {k.lower(): v for k, v in headers.items()}
+    assert "x-frame-options" not in lowered
+    assert "cross-origin-opener-policy" not in lowered
+    assert lowered["referrer-policy"] == "no-referrer"
+    assert lowered["cross-origin-resource-policy"] == "same-origin"
+    assert lowered["x-content-type-options"] == "nosniff"
+    assert lowered["content-type"].startswith("text/html")
+    raw = lowered["content-security-policy"]
+    assert raw.startswith("sandbox allow-scripts;")
+    csp = _csp(headers)
+    assert csp["frame-ancestors"] == ["'self'"]
+    assert "allow-same-origin" not in raw
+    assert csp["connect-src"] == ["https://cdn.jsdelivr.net"]
+    assert csp["default-src"] == ["'none'"]
+    assert csp["base-uri"] == ["'none'"] and csp["form-action"] == ["'none'"]
+    assert csp["object-src"] == ["'none'"]
+    for directive, tokens in csp.items():
+        assert not {"*", "http:", "https:"} & set(tokens), directive
+
+
+def test_sandbox_headers_object_matches_served_headers():
+    names = {name for name, _ in web_app.SANDBOX_HEADERS}
+    assert "X-Frame-Options" not in names
+    assert web_app.SANDBOX_RELPATH == "preview/sandbox.html"
+
+
+def test_sandbox_page_not_modified_keeps_sandbox_headers(monkeypatch, preview_bundle):
+    _enable(monkeypatch, preview_bundle)
+    with _server(monkeypatch) as port:
+        _s, first, _b = _request(port, "GET", "/app/preview/sandbox.html")
+        etag = {k.lower(): v for k, v in first.items()}["etag"]
+        status, headers, _b = _request(
+            port, "GET", "/app/preview/sandbox.html", headers={"If-None-Match": etag})
+    assert status == 304
+    assert _csp(headers)["frame-ancestors"] == ["'self'"]
+
+
+@pytest.mark.parametrize("target", [
+    "/app/", "/app/main.dart.js", "/app/other/preview/sandbox.html",
+    "/app/preview/sandbox.html.map", "/app/Preview/sandbox.html", "/app/preview/Sandbox.html",
+    "/app/preview//sandbox.html", "/app/preview/sandbox.htm", "/app/preview", "/app/preview/",
+    "/app/%70review/sandbox.html.map",
+])
+def test_lookalike_paths_keep_the_app_headers(monkeypatch, preview_bundle, target):
+    _enable(monkeypatch, preview_bundle)
+    with _server(monkeypatch) as port:
+        _status, headers, _b = _request(port, "GET", target)
+    lowered = {k.lower(): v for k, v in headers.items()}
+    csp = _csp(headers)
+    assert lowered["x-frame-options"] == "DENY"
+    assert csp["frame-ancestors"] == ["'none'"]
+    assert csp["frame-src"] == ["'self'"]
+    assert "sandbox" not in csp
+    assert csp["script-src"] == ["'self'", "'wasm-unsafe-eval'"]
+
+
+def test_sandbox_page_source_cannot_reach_the_app():
+    import re
+    from pathlib import Path
+    html = (Path(__file__).resolve().parents[1] / "app" / "web" / "preview"
+            / "sandbox.html").read_text("utf-8")
+    assert "event.source" in html
+    assert "sonder-preview-run" in html
+    assert "allow-same-origin" not in html
+    assert "parent.document" not in html
+    assert not re.search(r"\btop\s*[.\[]", html)
+    assert not re.search(r"\blocalStorage\b|\bsessionStorage\b|\bdocument\.cookie\b", html)
+    assert not re.search(r"\bpostMessage\([^)]*\bcode\b", html)
+
+
+def test_build_inspection_accepts_the_sandbox_page(tmp_path):
+    """inspect_output only polices index.html; the sandbox page's inline script is intended."""
+    import importlib.util
+    from pathlib import Path
+    root = Path(__file__).resolve().parents[1]
+    spec = importlib.util.spec_from_file_location("build_web_app", root / "scripts" / "build_web_app.py")
+    module = importlib.util.module_from_spec(spec)
+    sys.modules.setdefault("build_web_app", module)
+    spec.loader.exec_module(module)
+    out = tmp_path / "out"
+    (out / "preview").mkdir(parents=True)
+    (out / "index.html").write_text(DEFAULT_FILES["index.html"].decode(), "utf-8")
+    (out / "flutter_bootstrap.js").write_text('"useLocalCanvasKit": true', "utf-8")
+    (out / "preview" / "sandbox.html").write_bytes(
+        (root / "app" / "web" / "preview" / "sandbox.html").read_bytes())
+    module.inspect_output(out)
 
 
 # -- concurrency ---------------------------------------------------------------

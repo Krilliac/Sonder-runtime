@@ -1,0 +1,260 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Sonder preview</title>
+<style>
+  html, body { margin: 0; padding: 0; background: #fff; color: #111; }
+  body { font: 13px/1.4 ui-monospace, SFMono-Regular, Consolas, monospace; padding: 8px; }
+</style>
+</head>
+<body>
+<!--
+  Sonder chat live-preview sandbox.  Served at /app/preview/sandbox.html with its
+  own Content-Security-Policy (`sandbox allow-scripts`) and embedded by the app in
+  an <iframe sandbox="allow-scripts">: the page has an opaque origin, so it has no
+  cookies, no storage and no access to the app.  It accepts exactly one run message
+  from its parent per load.  Protocol (frame -> parent):
+    {type:'sonder-preview-ready'}
+    {type:'sonder-preview-size', height:<int>}
+    {type:'sonder-preview-error', message:<short string>}
+  parent -> frame: {type:'sonder-preview-run', lang:'html'|'svg'|'js'|'python', code:<string>}
+-->
+<script>
+(function () {
+  'use strict';
+
+  var PYODIDE_VERSION = '314.0.8';
+  var PYODIDE_BASE = 'https://cdn.jsdelivr.net/pyodide/v' + PYODIDE_VERSION + '/full/';
+  var MAX_CODE = 512 * 1024;
+  var MAX_ERROR = 200;
+  var MAX_OUTPUT = 256 * 1024;
+  var consumed = false;
+  var lastHeight = -1;
+  var parentWindow = window.parent;
+
+  function post(message) {
+    // The frame origin is opaque, so '*' is the only usable target; messages
+    // carry only a type plus a number or a short string.
+    try { parentWindow.postMessage(message, '*'); } catch (ignored) { /* nothing to tell */ }
+  }
+
+  function reportError(text) {
+    var line = String(text == null ? '' : text).split('\n').filter(function (l) {
+      return l.trim() !== '';
+    }).pop() || 'error';
+    post({ type: 'sonder-preview-error', message: line.slice(0, MAX_ERROR) });
+  }
+
+  function reportSize() {
+    var root = document.documentElement;
+    if (!root) { return; }
+    // The root box's own height, not scrollHeight: scrollHeight never drops below the
+    // viewport, so the frame could not shrink after a taller render.
+    var height = Math.ceil(root.getBoundingClientRect().height);
+    if (!isFinite(height) || height < 0 || height === lastHeight) { return; }
+    lastHeight = height;
+    post({ type: 'sonder-preview-size', height: height });
+  }
+
+  function startSizeReporter() {
+    reportSize();
+    if (typeof ResizeObserver === 'function') {
+      var observer = new ResizeObserver(reportSize);
+      observer.observe(document.documentElement);
+      if (document.body) { observer.observe(document.body); }
+    }
+    window.addEventListener('load', reportSize);
+  }
+
+  function baseStyle() {
+    var style = document.createElement('style');
+    style.textContent = ':where(body){background:#fff;color:#111}';
+    return style;
+  }
+
+  function replaceDocument(markup) {
+    document.open();
+    document.write(markup);
+    document.close();
+  }
+
+  function installErrorHooks() {
+    window.addEventListener('error', function (event) {
+      var text = event.message || 'script error';
+      appendConsole('error', text);
+      reportError(text);
+    });
+    window.addEventListener('unhandledrejection', function (event) {
+      var reason = event.reason;
+      var text = 'Unhandled rejection: ' + (reason && reason.message ? reason.message : String(reason));
+      appendConsole('error', text);
+      reportError(text);
+    });
+  }
+
+  var consoleBox = null;
+  var consoleSize = 0;
+  function appendConsole(level, text) {
+    if (!consoleBox || consoleSize > MAX_OUTPUT) { return; }
+    consoleSize += text.length;
+    var line = document.createElement('div');
+    line.textContent = text;
+    if (level === 'error') { line.style.color = '#c62828'; }
+    if (level === 'warn') { line.style.color = '#b26a00'; }
+    consoleBox.appendChild(line);
+  }
+
+  function formatArg(value) {
+    if (typeof value === 'string') { return value; }
+    if (value instanceof Error) { return value.stack || String(value); }
+    try {
+      var json = JSON.stringify(value);
+      return json === undefined ? String(value) : json;
+    } catch (ignored) {
+      return String(value);
+    }
+  }
+
+  function runHtml(code, isSvg) {
+    var markup = isSvg ? '<!DOCTYPE html><meta charset="utf-8"><body style="margin:0">' + code : code;
+    replaceDocument(markup);
+    if (document.head) { document.head.insertBefore(baseStyle(), document.head.firstChild); }
+    startSizeReporter();
+  }
+
+  function runJs(code) {
+    replaceDocument(
+      '<!DOCTYPE html><html><head><meta charset="utf-8"></head><body>' +
+      '<div id="app"></div><pre id="console" style="margin:0;white-space:pre-wrap"></pre></body></html>');
+    document.head.insertBefore(baseStyle(), document.head.firstChild);
+    document.body.style.cssText = 'margin:0;padding:8px;font:14px system-ui,sans-serif';
+    consoleBox = document.getElementById('console');
+    consoleBox.style.font = '13px/1.4 ui-monospace,SFMono-Regular,Consolas,monospace';
+    ['log', 'info', 'warn', 'error'].forEach(function (level) {
+      var original = console[level];
+      console[level] = function () {
+        var text = Array.prototype.map.call(arguments, formatArg).join(' ');
+        appendConsole(level, text);
+        if (typeof original === 'function') { original.apply(console, arguments); }
+      };
+    });
+    installErrorHooks();
+    startSizeReporter();
+    var script = document.createElement('script');
+    script.textContent = code;
+    document.body.appendChild(script);
+    reportSize();
+  }
+
+  var PY_PRELUDE = [
+    'import os, io, base64',
+    'os.environ["MPLBACKEND"] = "AGG"',
+    'import js',
+    'import matplotlib',
+    'matplotlib.use("agg")',
+    'import matplotlib.pyplot as plt',
+    'def _sonder_show(*args, **kwargs):',
+    '    for num in plt.get_fignums():',
+    '        buf = io.BytesIO()',
+    '        plt.figure(num).savefig(buf, format="png", dpi=100, bbox_inches="tight")',
+    '        js.sonderEmitImage(base64.b64encode(buf.getvalue()).decode("ascii"))',
+    '    plt.close("all")',
+    'plt.show = _sonder_show'
+  ].join('\n');
+
+  function runPython(code) {
+    var out = document.createElement('pre');
+    var status = document.createElement('div');
+    var images = document.createElement('div');
+    out.style.cssText = 'margin:0;white-space:pre-wrap;word-break:break-word';
+    status.textContent = 'Loading Python…';
+    status.style.color = '#666';
+    document.body.appendChild(status);
+    document.body.appendChild(out);
+    document.body.appendChild(images);
+    installErrorHooks();
+    consoleBox = null;
+    startSizeReporter();
+
+    var written = 0;
+    function write(text, isError) {
+      if (written > MAX_OUTPUT) { return; }
+      written += text.length;
+      var span = document.createElement('span');
+      span.textContent = text + '\n';
+      if (isError) { span.style.color = '#c62828'; }
+      out.appendChild(span);
+    }
+    window.sonderEmitImage = function (b64) {
+      if (typeof b64 !== 'string' || !/^[A-Za-z0-9+\/=]+$/.test(b64)) { return; }
+      var img = document.createElement('img');
+      img.style.cssText = 'max-width:100%;display:block;margin:6px 0';
+      img.addEventListener('load', reportSize);
+      img.src = 'data:image/png;base64,' + b64;
+      images.appendChild(img);
+    };
+
+    function fail(error) {
+      status.remove();
+      var text = error && error.message ? error.message : String(error);
+      write(text, true);
+      reportError(text);
+    }
+
+    var loader = document.createElement('script');
+    loader.src = PYODIDE_BASE + 'pyodide.js';
+    loader.onerror = function () { fail('Could not load Python runtime from cdn.jsdelivr.net'); };
+    loader.onload = function () {
+      window.loadPyodide({ indexURL: PYODIDE_BASE }).then(function (pyodide) {
+        pyodide.setStdout({ batched: function (line) { write(line, false); } });
+        pyodide.setStderr({ batched: function (line) { write(line, true); } });
+        var usesPlots = /matplotlib|pylab/.test(code);
+        return pyodide.loadPackagesFromImports(code).then(function () {
+          if (usesPlots) { return pyodide.loadPackage('matplotlib').then(function () { pyodide.runPython(PY_PRELUDE); }); }
+        }).then(function () {
+          status.textContent = 'Running…';
+          var namespace = pyodide.globals.get('dict')();
+          return pyodide.runPythonAsync(code, { globals: namespace });
+        }).then(function (result) {
+          status.remove();
+          if (result !== undefined && result !== null && typeof result !== 'object' && typeof result !== 'function') {
+            write(String(result), false);
+          }
+          reportSize();
+        });
+      }).catch(fail);
+    };
+    document.head.appendChild(loader);
+  }
+
+  function onMessage(event) {
+    if (event.source !== parentWindow || consumed) { return; }
+    var data = event.data;
+    if (!data || typeof data !== 'object' || data.type !== 'sonder-preview-run') { return; }
+    if (typeof data.lang !== 'string' || typeof data.code !== 'string') { return; }
+    consumed = true;
+    window.removeEventListener('message', onMessage);
+    if (data.code.length > MAX_CODE) {
+      reportError('Code is too large to preview');
+      return;
+    }
+    var lang = data.lang.toLowerCase();
+    try {
+      if (lang === 'html' || lang === 'htm' || lang === 'xhtml') { runHtml(data.code, false); }
+      else if (lang === 'svg') { runHtml(data.code, true); }
+      else if (lang === 'js' || lang === 'javascript' || lang === 'mjs') { runJs(data.code); }
+      else if (lang === 'python' || lang === 'py' || lang === 'python3') { runPython(data.code); }
+      else { reportError('Unsupported language'); }
+    } catch (error) {
+      reportError(error && error.message ? error.message : String(error));
+    }
+  }
+
+  window.addEventListener('message', onMessage);
+  post({ type: 'sonder-preview-ready' });
+})();
+</script>
+</body>
+</html>
