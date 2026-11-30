@@ -12,6 +12,8 @@ extension _ConnectionPage on _SettingsScreenState {
     final hosts = ({..._saved.cleartextKeyHosts, ..._cleartextKeyHosts}
             .toList())
       ..sort();
+    final profiles = _saved.connectionProfiles;
+    final activeProfile = _matchingConnectionProfile();
     final launcherOutcome = _launcherOutcome;
     final runtimeLink = _runtimeLink('Open Runtime');
     return Column(
@@ -26,6 +28,70 @@ extension _ConnectionPage on _SettingsScreenState {
                   'use http://127.0.0.1:11435.'
               : null,
           children: [
+            if (Settings.pageOrigin == null)
+              SettingsFieldRow(
+                label: 'Saved profiles',
+                description:
+                    'Switch between named runtimes such as Home PC or Laptop. '
+                    'Keys and sessions stay tied to each server.',
+                field: profiles.isEmpty
+                    ? Text(
+                        'No saved profiles yet.',
+                        style: Theme.of(context).textTheme.bodySmall,
+                      )
+                    : InputDecorator(
+                        decoration: const InputDecoration(
+                          isDense: true,
+                          contentPadding: EdgeInsets.symmetric(
+                            horizontal: SonderSpace.md,
+                            vertical: SonderSpace.xs,
+                          ),
+                        ),
+                        child: DropdownButtonHideUnderline(
+                          child: DropdownButton<String>(
+                            key: const Key(
+                                'settings-connection-profile-dropdown'),
+                            isExpanded: true,
+                            isDense: true,
+                            value: activeProfile?.name,
+                            hint: const Text('Choose a saved profile'),
+                            items: [
+                              for (final profile in profiles)
+                                DropdownMenuItem<String>(
+                                  value: profile.name,
+                                  child: Text(
+                                    profile.name,
+                                    overflow: TextOverflow.ellipsis,
+                                  ),
+                                ),
+                            ],
+                            onChanged: _selectConnectionProfile,
+                          ),
+                        ),
+                      ),
+                action: Wrap(
+                  spacing: SonderSpace.xs,
+                  runSpacing: SonderSpace.xs,
+                  children: [
+                    OutlinedButton.icon(
+                      key: const Key('settings-save-profile'),
+                      icon: const Icon(Icons.bookmark_add_outlined, size: 18),
+                      label: const Text('Save as profile…'),
+                      onPressed: _server.text.trim().isEmpty
+                          ? null
+                          : _promptSaveConnectionProfile,
+                    ),
+                    if (activeProfile != null)
+                      IconButton(
+                        key: const Key('settings-delete-profile'),
+                        tooltip: 'Delete profile ${activeProfile.name}',
+                        icon: const Icon(Icons.delete_outline, size: 18),
+                        onPressed: () =>
+                            _deleteConnectionProfile(activeProfile),
+                      ),
+                  ],
+                ),
+              ),
             SettingsFieldRow(
               label: 'Server URL',
               description: Settings.pageOrigin != null
@@ -346,6 +412,79 @@ class _HostRow extends StatelessWidget {
           ]),
         ),
       ),
+    );
+  }
+}
+
+/// Dialog that asks for a friendly name for a saved runtime connection profile.
+class _SaveProfileDialog extends StatefulWidget {
+  final String url;
+  final String initialName;
+
+  const _SaveProfileDialog({required this.url, required this.initialName});
+
+  @override
+  State<_SaveProfileDialog> createState() => _SaveProfileDialogState();
+}
+
+class _SaveProfileDialogState extends State<_SaveProfileDialog> {
+  late final TextEditingController _controller =
+      TextEditingController(text: widget.initialName);
+  String? _errorText;
+
+  @override
+  void dispose() {
+    _controller.dispose();
+    super.dispose();
+  }
+
+  void _submit() {
+    final value = _controller.text.trim();
+    if (value.isEmpty) {
+      setState(() => _errorText = 'Enter a profile name.');
+      return;
+    }
+    Navigator.of(context).pop(value);
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    return AlertDialog(
+      title: const Text('Save connection profile'),
+      content: Column(
+        mainAxisSize: MainAxisSize.min,
+        crossAxisAlignment: CrossAxisAlignment.stretch,
+        children: [
+          Text(
+            'Save ${widget.url} under a name you recognize. API keys and '
+            'account sessions stay tied to each server.',
+            style: Theme.of(context).textTheme.bodySmall,
+          ),
+          const SizedBox(height: SonderSpace.md),
+          TextField(
+            key: const Key('settings-profile-name-field'),
+            controller: _controller,
+            autofocus: true,
+            decoration: InputDecoration(
+              labelText: 'Profile name',
+              hintText: 'Home PC, Laptop…',
+              errorText: _errorText,
+            ),
+            onSubmitted: (_) => _submit(),
+          ),
+        ],
+      ),
+      actions: [
+        TextButton(
+          onPressed: () => Navigator.of(context).pop(),
+          child: const Text('Cancel'),
+        ),
+        FilledButton(
+          key: const Key('settings-profile-save-confirm'),
+          onPressed: _submit,
+          child: const Text('Save profile'),
+        ),
+      ],
     );
   }
 }

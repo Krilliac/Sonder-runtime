@@ -520,6 +520,7 @@ class _SettingsScreenState extends State<SettingsScreen> {
   /// The staged values as [Settings]. The theme is never staged.
   Settings _current() => Settings(
         serverUrl: _server.text.trim(),
+        connectionProfiles: _saved.connectionProfiles,
         apiKey: _key.text,
         accountSession:
             _account?.matches(_server.text) == true ? _account : null,
@@ -1217,6 +1218,76 @@ class _SettingsScreenState extends State<SettingsScreen> {
             kind: StatusKind.warn);
       }
     }
+  }
+
+  ConnectionProfile? _matchingConnectionProfile() {
+    final current = _server.text.trim();
+    if (current.isEmpty) return null;
+    for (final profile in _saved.connectionProfiles) {
+      if (profile.url.trim() == current) return profile;
+    }
+    return null;
+  }
+
+  void _selectConnectionProfile(String? name) {
+    if (name == null) return;
+    for (final profile in _saved.connectionProfiles) {
+      if (profile.name == name) {
+        _setText(_server, profile.url);
+        return;
+      }
+    }
+  }
+
+  Future<void> _persistConnectionProfiles(
+    List<ConnectionProfile> profiles, {
+    required String savedToast,
+  }) async {
+    final normalized = normalizeConnectionProfiles(profiles);
+    setState(
+        () => _saved = _saved.copyWith(connectionProfiles: normalized));
+    widget.onChanged(_saved.copyWith());
+    try {
+      await Settings.saveConnectionProfiles(normalized);
+      if (mounted) showSonderToast(context, savedToast);
+    } catch (_) {
+      if (mounted) {
+        showSonderToast(
+          context,
+          'Could not save connection profiles.',
+          kind: StatusKind.warn,
+        );
+      }
+    }
+  }
+
+  Future<void> _promptSaveConnectionProfile() async {
+    final url = _server.text.trim();
+    if (url.isEmpty) return;
+    final existing = _matchingConnectionProfile();
+    final name = await showDialog<String>(
+      context: context,
+      builder: (context) => _SaveProfileDialog(
+        url: url,
+        initialName: existing?.name ?? '',
+      ),
+    );
+    if (name == null || name.isEmpty || !mounted) return;
+    final updated = [
+      ..._saved.connectionProfiles,
+      ConnectionProfile(name: name, url: url),
+    ];
+    await _persistConnectionProfiles(updated, savedToast: 'Saved profile $name');
+  }
+
+  Future<void> _deleteConnectionProfile(ConnectionProfile profile) async {
+    final updated = _saved.connectionProfiles
+        .where((p) => p.name.toLowerCase() != profile.name.toLowerCase())
+        .toList(growable: false);
+    await _persistConnectionProfiles(
+      updated,
+      savedToast: 'Removed profile ${profile.name}',
+    );
   }
 
   Future<void> _copyServerSetting(String setting) async {

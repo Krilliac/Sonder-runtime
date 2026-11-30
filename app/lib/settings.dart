@@ -73,9 +73,60 @@ class SettingsSaveResult {
   }
 }
 
+/// A named runtime server address (for example "Home PC" or "Laptop").
+///
+/// Profiles store only a label and URL; API keys and account sessions remain
+/// per-origin in the platform credential store.
+class ConnectionProfile {
+  final String name;
+  final String url;
+
+  const ConnectionProfile({required this.name, required this.url});
+
+  Map<String, dynamic> toJson() => {'name': name, 'url': url};
+
+  static ConnectionProfile? tryFromJson(Object? raw) {
+    if (raw is! Map) return null;
+    final name = (raw['name'] as String?)?.trim() ?? '';
+    final url = (raw['url'] as String?)?.trim() ?? '';
+    if (name.isEmpty || url.isEmpty) return null;
+    return ConnectionProfile(name: name, url: url);
+  }
+
+  @override
+  bool operator ==(Object other) =>
+      other is ConnectionProfile && other.name == name && other.url == url;
+
+  @override
+  int get hashCode => Object.hash(name, url);
+}
+
+/// Trims, drops empty entries, deduplicates by name (case-insensitive, keeping
+/// the latest URL), and caps [profiles] to a bounded list.
+List<ConnectionProfile> normalizeConnectionProfiles(
+  Iterable<ConnectionProfile> profiles, {
+  int maxCount = 50,
+}) {
+  final order = <String>[];
+  final byKey = <String, ConnectionProfile>{};
+  for (final raw in profiles) {
+    final name = raw.name.trim();
+    final url = raw.url.trim();
+    if (name.isEmpty || url.isEmpty) continue;
+    final key = name.toLowerCase();
+    if (!byKey.containsKey(key)) {
+      if (order.length >= maxCount) continue;
+      order.add(key);
+    }
+    byKey[key] = ConnectionProfile(name: name, url: url);
+  }
+  return [for (final key in order) byKey[key]!];
+}
+
 /// Persisted connection settings (server URL, API key, theme).
 class Settings {
   static const _kServer = 'sonder_server_url';
+  static const _kConnectionProfiles = 'sonder_connection_profiles';
   static const _kKey = 'sonder_api_key';
   static const _kAccount = 'sonder_account_session';
   static const _kDark = 'sonder_dark_mode';
@@ -149,6 +200,7 @@ class Settings {
       pageOrigin ?? 'http://127.0.0.1:11435';
 
   String serverUrl;
+  List<ConnectionProfile> connectionProfiles;
   String apiKey;
   AccountSession? accountSession;
 
@@ -220,6 +272,7 @@ class Settings {
 
   Settings({
     String? serverUrl,
+    List<ConnectionProfile> connectionProfiles = const [],
     this.apiKey = '',
     this.accountSession,
     this.themeMode = defaultThemeMode,
@@ -247,6 +300,7 @@ class Settings {
         reasoningEffort = normalizeEffort(reasoningEffort),
         _persona = normalizePersona(persona),
         _executionMode = normalizeExecutionMode(executionMode),
+        connectionProfiles = normalizeConnectionProfiles(connectionProfiles),
         serverUrl = serverUrl ?? defaultServerUrl;
 
   /// Fresh default settings used when persisted preferences cannot be read.
@@ -258,6 +312,7 @@ class Settings {
   /// the current one; [withoutAccountSession] drops it (sign out, forget).
   Settings copyWith({
     String? serverUrl,
+    List<ConnectionProfile>? connectionProfiles,
     String? apiKey,
     AccountSession? accountSession,
     bool withoutAccountSession = false,
@@ -288,6 +343,9 @@ class Settings {
   }) =>
       Settings(
         serverUrl: serverUrl ?? this.serverUrl,
+        connectionProfiles: [
+          ...connectionProfiles ?? this.connectionProfiles,
+        ],
         apiKey: apiKey ?? this.apiKey,
         accountSession: withoutAccountSession
             ? null
@@ -437,6 +495,7 @@ class Settings {
       cleartextKeyHosts: cleartextKeyHosts,
       accountSession: account,
       serverUrl: _storedServer(p),
+      connectionProfiles: _connectionProfilesFrom(p),
       apiKey: apiKey,
       themeMode: _themeModeFrom(p),
       model: p.getString(_kModel) ?? defaultModel,
@@ -461,6 +520,24 @@ class Settings {
           p.getString(_kClientAgentUrl) ?? defaultClientAgentUrl,
       clientAgentToken: clientAgentToken,
     );
+  }
+
+  /// Stored named connection profiles; missing or corrupt data falls back to
+  /// an empty list.
+  static List<ConnectionProfile> _connectionProfilesFrom(SharedPreferences p) {
+    try {
+      final raw = p.getString(_kConnectionProfiles);
+      if (raw == null || raw.isEmpty) return const <ConnectionProfile>[];
+      final decoded = jsonDecode(raw);
+      if (decoded is! List) return const <ConnectionProfile>[];
+      return normalizeConnectionProfiles(
+        decoded
+            .map(ConnectionProfile.tryFromJson)
+            .whereType<ConnectionProfile>(),
+      );
+    } catch (_) {
+      return const <ConnectionProfile>[];
+    }
   }
 
   /// The stored temperature; a missing or garbled value is Auto (null).
@@ -595,6 +672,10 @@ class Settings {
     }
     await p.remove(_kAccount);
     await p.setString(_kServer, serverUrl.trim());
+    await p.setString(
+      _kConnectionProfiles,
+      jsonEncode([for (final profile in connectionProfiles) profile.toJson()]),
+    );
     await p.setString(_kThemeMode,
         themeModes.contains(themeMode) ? themeMode : defaultThemeMode);
     // Kept for builds that still read the boolean.
@@ -663,6 +744,18 @@ class Settings {
     await p.setString(_kThemeMode, mode);
     // Kept for builds that still read the boolean.
     await p.setBool(_kDark, mode != 'light');
+  }
+
+  /// Persists only the named connection profile list. Profiles carry no
+  /// credentials and never bypass the staged server URL / session guard.
+  static Future<void> saveConnectionProfiles(
+      List<ConnectionProfile> profiles) async {
+    final normalized = normalizeConnectionProfiles(profiles);
+    final p = await SharedPreferences.getInstance();
+    await p.setString(
+      _kConnectionProfiles,
+      jsonEncode([for (final profile in normalized) profile.toJson()]),
+    );
   }
 
   /// Stores a freshly signed-in [session] in the secure store, so a login
