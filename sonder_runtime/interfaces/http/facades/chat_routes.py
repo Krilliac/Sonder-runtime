@@ -1558,32 +1558,64 @@ def handle_chat_completions(
                     if isinstance(receipt, dict) and receipt.get("truncated")
                     else "stop"
                 )
-                handler._send_json(
-                    facade.render_text(
-                        model_operation,
-                        content,
-                        response_model or model,
-                        receipt=receipt,
-                        usage=deps.chat_formatting_mod.chat_usage(activity_response),
-                        finish_reason=finish_reason,
-                    ),
-                    elapsed_ms=elapsed_ms,
+                payload = facade.render_text(
+                    model_operation,
+                    content,
+                    response_model or model,
+                    receipt=receipt,
+                    usage=deps.chat_formatting_mod.chat_usage(activity_response),
+                    finish_reason=finish_reason,
                 )
             else:
-                handler._send_json(
-                    serve_mod._chat_completion_object(
-                        content,
-                        model,
-                        iid=response_iid,
-                        reasoning=response_reasoning,
-                        elapsed_ms=elapsed_ms,
-                        receipt=receipt,
-                        activity_response=activity_response,
-                    ),
+                payload = serve_mod._chat_completion_object(
+                    content,
+                    model,
+                    iid=response_iid,
+                    reasoning=response_reasoning,
                     elapsed_ms=elapsed_ms,
+                    receipt=receipt,
+                    activity_response=activity_response,
                 )
-        finally:
-            handler._record_chat_completion_metric(lifecycle, "ok", request_started)
+            delivered = _deliver_chat_json(
+                handler, serve_mod, payload, elapsed_ms=elapsed_ms,
+            )
+        except BaseException:
+            handler._record_chat_completion_metric(lifecycle, "error", request_started)
+            raise
+        handler._record_chat_completion_metric(
+            lifecycle,
+            "ok" if delivered else "cancelled",
+            request_started,
+        )
+
+
+def _deliver_chat_json(
+    handler: Any,
+    serve_mod: Any,
+    payload: dict[str, Any],
+    *,
+    elapsed_ms: int | float | None = None,
+) -> bool:
+    """Write a nonstreaming JSON completion and return False on client disconnect."""
+    send_json = getattr(handler, "_send_json", None)
+    serve_handler_cls = getattr(serve_mod, "Handler", None)
+    default_send_json = (
+        getattr(serve_handler_cls, "_send_json", None)
+        if serve_handler_cls is not None
+        else None
+    )
+    try:
+        if (
+            default_send_json is not None
+            and getattr(send_json, "__func__", None) is default_send_json
+            and callable(getattr(handler, "_send_json_payload", None))
+        ):
+            delivered = handler._send_json_payload(payload, elapsed_ms=elapsed_ms)
+        else:
+            delivered = handler._send_json(payload, elapsed_ms=elapsed_ms)
+    except (BrokenPipeError, ConnectionAbortedError, ConnectionResetError):
+        return False
+    return delivered is not False
 
 
 def send_stream(
