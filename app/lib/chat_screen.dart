@@ -127,6 +127,7 @@ class _ChatScreenState extends State<ChatScreen>
     _appControl.addListener(_controlChanged);
     _chat.addListener(_chatChanged);
     _session.start();
+    _replyStreaming.value = _chat.sending;
     _updateReturnedWorkRuns();
     _input.addListener(_updatePalette);
   }
