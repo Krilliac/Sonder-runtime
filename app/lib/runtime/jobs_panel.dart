@@ -10,6 +10,7 @@ import 'package:flutter/material.dart';
 
 import '../api.dart';
 import '../ui/kit.dart';
+import 'fanout_detail.dart';
 import 'job_detail.dart';
 import 'overview.dart';
 import 'runtime_data.dart';
@@ -111,6 +112,9 @@ class FanoutList extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) {
+    final detailSource = source is FanoutDetailDataSource
+        ? source as FanoutDetailDataSource
+        : null;
     return SettingsSection(
       title: 'Model fanout',
       description: 'One prompt answered by several models at once.',
@@ -122,16 +126,37 @@ class FanoutList extends StatelessWidget {
           what: 'fanout runs',
           load: source.fanoutRuns,
           empty: 'No fanout runs',
-          row: (run) => RuntimeRow(
-            kind: lifecycleStatus(run.status),
-            word: run.status.isEmpty ? null : run.status,
-            title: RuntimeRowTitle(run.id, mono: true, maxLines: 1),
-            subtitle: RuntimeRowDetail([
-              '${run.answered}/${run.selected} answered',
-              if (run.failed > 0) '${run.failed} failed',
-              if (run.running > 0) '${run.running} running',
-            ].join(' · ')),
-          ),
+          row: (run) {
+            final rowWidget = RuntimeRow(
+              kind: lifecycleStatus(run.status),
+              word: run.status.isEmpty ? null : run.status,
+              title: RuntimeRowTitle(run.id, mono: true, maxLines: 1),
+              subtitle: RuntimeRowDetail([
+                '${run.answered}/${run.selected} answered',
+                if (run.failed > 0) '${run.failed} failed',
+                if (run.running > 0) '${run.running} running',
+              ].join(' · ')),
+              actions: detailSource == null
+                  ? const []
+                  : const [Icon(Icons.chevron_right, size: 18)],
+            );
+            if (detailSource == null) return rowWidget;
+            return Material(
+              type: MaterialType.transparency,
+              child: InkWell(
+                key: Key('fanout-row-${run.id}'),
+                onTap: () => Navigator.of(context).push(
+                  MaterialPageRoute<void>(
+                    builder: (_) => FanoutDetailPage(
+                      run: run,
+                      source: detailSource,
+                    ),
+                  ),
+                ),
+                child: rowWidget,
+              ),
+            );
+          },
         ),
       ],
     );

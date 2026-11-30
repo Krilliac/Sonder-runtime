@@ -292,6 +292,220 @@ abstract interface class ExtensionControlDataSource {
   });
 }
 
+/// One model's answer in a fanout receipt (`GET /v1/fanout/<id>`).
+class FanoutAnswer {
+  final String model;
+  final String answer;
+  final int elapsedMs;
+  final String? servedModel;
+  final int? tokensIn;
+  final int? tokensOut;
+  final bool truncated;
+  final String? doneReason;
+
+  const FanoutAnswer({
+    required this.model,
+    required this.answer,
+    this.elapsedMs = 0,
+    this.servedModel,
+    this.tokensIn,
+    this.tokensOut,
+    this.truncated = false,
+    this.doneReason,
+  });
+
+  factory FanoutAnswer.fromJson(Map<String, dynamic> json) {
+    final rawAnswer = json['answer']?.toString() ?? '';
+    final served = _text(json['served_model'], 120);
+    final reason = _text(json['done_reason'], 48);
+    return FanoutAnswer(
+      model: _text(json['model'], 120),
+      answer: rawAnswer.length <= 16384
+          ? rawAnswer
+          : '${rawAnswer.substring(0, 16384)}…',
+      elapsedMs: _int(json['elapsed_ms']) ?? 0,
+      servedModel: served.isEmpty ? null : served,
+      tokensIn: _int(json['tokens_in']),
+      tokensOut: _int(json['tokens_out']),
+      truncated: json['answer_truncated'] == true,
+      doneReason: reason.isEmpty ? null : reason,
+    );
+  }
+}
+
+/// One failed or unknown model row in a fanout receipt.
+class FanoutFailure {
+  final String model;
+  final String error;
+  final String status;
+  final String? failureClass;
+  final int elapsedMs;
+  final int? retryAfterMs;
+
+  const FanoutFailure({
+    required this.model,
+    required this.error,
+    this.status = 'failed',
+    this.failureClass,
+    this.elapsedMs = 0,
+    this.retryAfterMs,
+  });
+
+  factory FanoutFailure.fromJson(Map<String, dynamic> json) {
+    final cls = _text(json['failure_class'], 48);
+    return FanoutFailure(
+      model: _text(json['model'], 120),
+      error: _safeText(json['error'], 400),
+      status: _text(json['status'], 32).toLowerCase(),
+      failureClass: cls.isEmpty ? null : cls,
+      elapsedMs: _int(json['elapsed_ms']) ?? 0,
+      retryAfterMs: _int(json['retry_after_ms']),
+    );
+  }
+}
+
+/// One skipped model row in a fanout receipt.
+class FanoutSkip {
+  final String model;
+  final String reason;
+
+  const FanoutSkip({required this.model, required this.reason});
+
+  factory FanoutSkip.fromJson(Map<String, dynamic> json) => FanoutSkip(
+        model: _text(json['model'], 120),
+        reason: _safeText(json['reason'], 240),
+      );
+}
+
+/// Full receipt for one fanout run (`GET /v1/fanout/<id>`).
+class FanoutReceipt {
+  final String runId;
+  final String status;
+  final String scope;
+  final int selected;
+  final int answered;
+  final int failed;
+  final int unknown;
+  final int pending;
+  final int running;
+  final int skippedCount;
+  final int totalElapsedMs;
+  final List<FanoutAnswer> answers;
+  final List<FanoutFailure> failures;
+  final List<FanoutSkip> skipped;
+
+  const FanoutReceipt({
+    required this.runId,
+    required this.status,
+    this.scope = '',
+    this.selected = 0,
+    this.answered = 0,
+    this.failed = 0,
+    this.unknown = 0,
+    this.pending = 0,
+    this.running = 0,
+    this.skippedCount = 0,
+    this.totalElapsedMs = 0,
+    this.answers = const [],
+    this.failures = const [],
+    this.skipped = const [],
+  });
+
+  bool get isActive =>
+      running > 0 ||
+      pending > 0 ||
+      const {'running', 'pending', 'queued', 'started', 'active'}
+          .contains(status);
+
+  factory FanoutReceipt.fromJson(Map<String, dynamic> json) {
+    final rawAnswers = json['answers'];
+    final rawFailures = json['failures'];
+    final rawSkipped = json['skipped'];
+    return FanoutReceipt(
+      runId: _text(json['run_id'], 80),
+      status: _text(json['status'], 32).toLowerCase(),
+      scope: _text(json['scope'], 32),
+      selected: _int(json['models_selected']) ?? 0,
+      answered: _int(json['models_answered']) ?? 0,
+      failed: _int(json['models_failed']) ?? 0,
+      unknown: _int(json['models_unknown']) ?? 0,
+      pending: _int(json['models_pending']) ?? 0,
+      running: _int(json['models_running']) ?? 0,
+      skippedCount: _int(json['models_skipped']) ?? 0,
+      totalElapsedMs: _int(json['total_elapsed_ms']) ?? 0,
+      answers: rawAnswers is List
+          ? rawAnswers
+              .whereType<Map>()
+              .map((e) => FanoutAnswer.fromJson(Map<String, dynamic>.from(e)))
+              .toList(growable: false)
+          : const [],
+      failures: rawFailures is List
+          ? rawFailures
+              .whereType<Map>()
+              .map((e) => FanoutFailure.fromJson(Map<String, dynamic>.from(e)))
+              .toList(growable: false)
+          : const [],
+      skipped: rawSkipped is List
+          ? rawSkipped
+              .whereType<Map>()
+              .map((e) => FanoutSkip.fromJson(Map<String, dynamic>.from(e)))
+              .toList(growable: false)
+          : const [],
+    );
+  }
+}
+
+/// Output from `POST /v1/fanout/<id>/synthesize`.
+class FanoutSynthesis {
+  final String runId;
+  final String synthModel;
+  final String answer;
+  final int sourceCount;
+
+  const FanoutSynthesis({
+    required this.runId,
+    required this.synthModel,
+    required this.answer,
+    this.sourceCount = 0,
+  });
+
+  factory FanoutSynthesis.fromJson(Map<String, dynamic> json) {
+    final prov = json['provenance'] is Map
+        ? Map<String, dynamic>.from(json['provenance'] as Map)
+        : const <String, dynamic>{};
+    final rawAnswer = json['answer']?.toString() ?? '';
+    return FanoutSynthesis(
+      runId: _text(json['run_id'], 80),
+      synthModel: _text(json['synth_model'], 120),
+      answer: rawAnswer.length <= 32768
+          ? rawAnswer
+          : '${rawAnswer.substring(0, 32768)}…',
+      sourceCount: _int(prov['source_count']) ?? 0,
+    );
+  }
+}
+
+/// Optional fanout receipt and follow-up actions implemented by
+/// [HttpRuntimeDataSource].
+abstract interface class FanoutDetailDataSource {
+  Future<FanoutReceipt> fanoutReceipt(String runId);
+
+  Future<FanoutReceipt> cancelFanout(String runId, {String? idempotencyKey});
+
+  Future<FanoutReceipt> resumeFanout(
+    String runId, {
+    bool includeFailed = false,
+    bool retryUnknown = false,
+    String? idempotencyKey,
+  });
+
+  Future<FanoutSynthesis> synthesizeFanout(
+    String runId, {
+    String synthModel = '',
+    String? idempotencyKey,
+  });
+}
+
 /// One non-sensitive fanout history row from `GET /v1/fanout`.
 class FanoutSummary {
   final String id;
@@ -442,7 +656,8 @@ class HttpRuntimeDataSource
         RuntimeDataSource,
         JobDetailDataSource,
         OperationsEventsDataSource,
-        ExtensionControlDataSource {
+        ExtensionControlDataSource,
+        FanoutDetailDataSource {
   final String baseUrl;
   final String apiKey;
   final AccountSession? accountSession;
@@ -756,5 +971,97 @@ class HttpRuntimeDataSource
         if (cleanProject.isNotEmpty) 'project_id': cleanProject,
       },
     );
+  }
+
+  static String _encodedFanoutId(String runId) {
+    final trimmed = runId.trim();
+    if (trimmed.isEmpty || trimmed.length > 80 || trimmed.contains('/')) {
+      throw ArgumentError.value(runId, 'runId', 'invalid fanout run id');
+    }
+    return Uri.encodeComponent(trimmed);
+  }
+
+  @override
+  Future<FanoutReceipt> fanoutReceipt(String runId) async {
+    final encoded = _encodedFanoutId(runId);
+    final decoded = await _send(
+      'GET',
+      _uri('/v1/fanout/$encoded'),
+      'Could not load fanout receipt',
+    );
+    if (decoded is! Map) {
+      throw SonderException('Could not load fanout receipt: unreadable response.');
+    }
+    return FanoutReceipt.fromJson(Map<String, dynamic>.from(decoded));
+  }
+
+  @override
+  Future<FanoutReceipt> cancelFanout(
+    String runId, {
+    String? idempotencyKey,
+  }) async {
+    final encoded = _encodedFanoutId(runId);
+    final decoded = await _send(
+      'POST',
+      _uri('/v1/fanout/$encoded/cancel'),
+      'Could not cancel fanout run',
+      body: const {},
+      extraHeaders: {
+        'Idempotency-Key': idempotencyKey ?? newIdempotencyKey('fanout-cancel'),
+      },
+    );
+    if (decoded is! Map) {
+      throw SonderException('Could not cancel fanout run: unreadable response.');
+    }
+    return FanoutReceipt.fromJson(Map<String, dynamic>.from(decoded));
+  }
+
+  @override
+  Future<FanoutReceipt> resumeFanout(
+    String runId, {
+    bool includeFailed = false,
+    bool retryUnknown = false,
+    String? idempotencyKey,
+  }) async {
+    final encoded = _encodedFanoutId(runId);
+    final decoded = await _send(
+      'POST',
+      _uri('/v1/fanout/$encoded/resume'),
+      'Could not resume fanout run',
+      body: {
+        'include_failed': includeFailed,
+        'retry_unknown': retryUnknown,
+      },
+      extraHeaders: {
+        'Idempotency-Key': idempotencyKey ?? newIdempotencyKey('fanout-resume'),
+      },
+    );
+    if (decoded is! Map) {
+      throw SonderException('Could not resume fanout run: unreadable response.');
+    }
+    return FanoutReceipt.fromJson(Map<String, dynamic>.from(decoded));
+  }
+
+  @override
+  Future<FanoutSynthesis> synthesizeFanout(
+    String runId, {
+    String synthModel = '',
+    String? idempotencyKey,
+  }) async {
+    final encoded = _encodedFanoutId(runId);
+    final decoded = await _send(
+      'POST',
+      _uri('/v1/fanout/$encoded/synthesize'),
+      'Could not synthesize fanout run',
+      body: {'synth_model': synthModel.trim()},
+      extraHeaders: {
+        'Idempotency-Key': idempotencyKey ?? newIdempotencyKey('fanout-synth'),
+      },
+    );
+    if (decoded is! Map) {
+      throw SonderException(
+          'Could not synthesize fanout run: unreadable response.');
+    }
+    return FanoutSynthesis.fromJson(Map<String, dynamic>.from(decoded));
   }
 }
