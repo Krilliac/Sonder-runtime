@@ -9,8 +9,12 @@ Cost on the normal path: a turn whose estimated prompt is at or below
 ``context_fit.PROBE_FLOOR_TOKENS`` does no lookup at all.  Above it, a Sonder
 Inference tier reads the TTL-cached ``/v1/models`` catalog (at most one bounded
 GET per TTL per endpoint), and an Ollama tier reads the same ``/api/show``
-metadata the turn's automatic window reads next (cached by ``server``).
-Nothing here may fail a turn except the one deliberate refusal: a request
+metadata the turn's automatic window reads next (cached by ``server``).  A
+Sonder Inference tier whose window the estimate is within 0.25x-2x of also makes
+one bounded ``POST /v1/tokenize`` (2 s each for a health probe and the POST,
+so about 4 s worst case, once per 30 s on failure; result cached by text hash) to replace
+characters / 4 with the model's own count; any failure keeps the estimate.
+``SONDER_SI_TOKENIZE=0`` turns that off.  Nothing here may fail a turn except the one deliberate refusal: a request
 known not to fit any configured tier.
 
 Thread affinity: none.  Every function reads the host's live state on the
@@ -20,6 +24,7 @@ calling thread; the only shared state is the gateway's profile cache
 from __future__ import annotations
 
 import os
+import threading
 from collections.abc import Callable, Mapping
 from dataclasses import replace
 from typing import Any, cast
@@ -42,6 +47,18 @@ import sonder_runtime.adapters.inference.launch_profile_cache as launch_profile_
 _ELIGIBLE_REROUTE = frozenset(_rules.LOCAL_TIERS) | {"sonder"}
 PROVIDER_OLLAMA = "ollama"
 PROVIDER_INFERENCE = "sonder_inference"
+
+# ``/v1/tokenize`` counts the raw text only.  The chat template adds role
+# markers around every message (about 4 tokens each in ChatML-style
+# templates) and primes the reply (about 3 tokens).  These are deliberately
+# round figures: they keep the exact count from under-reading, not a model of
+# any one template.
+MESSAGE_OVERHEAD_TOKENS = 4
+REPLY_PRIMING_TOKENS = 3
+# The exact count is requested only when the estimate is between 0.25x and 2x
+# of the start tier's window (the low edge also covers CJK text, which
+# characters / 4 undercounts by up to about 3x).
+REFINE_BAND = (0.25, 2.0)
 
 
 def _record_activity(kind: str, **fields: object) -> None:
@@ -173,6 +190,71 @@ def _evidence_failure(target: _fit.TierWindow) -> str:
     return ""
 
 
+_tokenize_gateway_lock = threading.Lock()
+_tokenize_gateway_instance: Any = None
+
+
+def _tokenize_gateway() -> Any:
+    """The gateway the tokenize call goes through (the configured Inference).
+
+    One shared instance, so its health cache is reused between turns.  It has
+    its own no-op request admission: an advisory count must never spend a
+    token of the host's model-request rate limit that the turn itself needs.
+    """
+    global _tokenize_gateway_instance
+    with _tokenize_gateway_lock:
+        if _tokenize_gateway_instance is None:
+            from ..model_request_admission import HostModelRequestAdmission
+            from .sonder_inference_gateway import SonderInferenceGateway
+
+            _tokenize_gateway_instance = SonderInferenceGateway(
+                request_admission=HostModelRequestAdmission(),
+            )
+        return _tokenize_gateway_instance
+
+
+def _prompt_text(prompt: str, history: Any) -> tuple[str, int]:
+    """``(text, message count)`` of the fields ``estimate_prompt_tokens`` reads."""
+    parts: list[str] = []
+    for message in history or ():
+        if isinstance(message, Mapping):
+            parts.append(_overflow._message_text(message.get("content")))
+    parts.append(prompt)
+    return "\n".join(parts), len(parts)
+
+
+def _refined_estimate(
+    estimated: int, window: _fit.TierWindow, tier: str, prompt: str, history: Any,
+) -> tuple[int, bool]:
+    """``(tokens, counted)``: the Sonder Inference tokenizer's count, else ``estimated``.
+
+    Only a turn whose estimate is within ``REFINE_BAND`` of the window is
+    refined: further away, characters / 4 cannot change the verdict.  The
+    model is the one the tier's request names.  Any failure keeps the
+    estimate (``si_tokenize.count_tokens`` never raises).
+    """
+    from .si_tokenize import count_tokens, enabled
+
+    context_tokens = window.context_tokens
+    if not context_tokens or not enabled():
+        return estimated, False
+    low, high = REFINE_BAND
+    if not context_tokens * low <= estimated <= context_tokens * high:
+        return estimated, False
+    try:
+        from .sonder_inference_gateway import config_from_env
+
+        settings = config_from_env(None)
+        model = str(settings.tier_models.get(tier, settings.model))
+        text, messages = _prompt_text(prompt, history)
+        exact = count_tokens(_tokenize_gateway(), model, text)
+    except Exception:
+        return estimated, False
+    if exact is None:
+        return estimated, False
+    return exact + MESSAGE_OVERHEAD_TOKENS * messages + REPLY_PRIMING_TOKENS, True
+
+
 def plan(
     host: Any, prompt: str, history: Any, escalation_plan: tier_escalation.Plan,
     *, pinned: bool = False,
@@ -189,6 +271,11 @@ def plan(
         window = tier_window(
             host, str(start.tier or ""), str(start.model or ""), provider, pinned=pinned,
         )
+        counted = False
+        if provider == PROVIDER_INFERENCE:
+            estimated, counted = _refined_estimate(
+                estimated, window, str(start.tier or ""), prompt, history,
+            )
         policy = host._RUNTIME_POLICY or host._refresh_runtime_policy(create=True)
         long_tier = str(_rules.effective_long_context_tier(policy, os.environ)["tier"])
         if str(start.tier or "").strip().lower() not in _ELIGIBLE_REROUTE:
@@ -204,6 +291,8 @@ def plan(
             estimated, window, long_context_tier=long_tier, window_for=window_for,
             evidence_failure=_evidence_failure,
         )
+        if decision is not None and counted:
+            decision = replace(decision, counted=True)
     except Exception:
         return escalation_plan, None
     if decision is None or not decision.switched or decision.target is None:
