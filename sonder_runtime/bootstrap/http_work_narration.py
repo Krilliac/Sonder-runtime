@@ -31,6 +31,13 @@ _BUSY = re.compile(
     r"|WORK_CAPACITY_EXHAUSTED|model pool: it is busy"
     r"|timed out waiting for \w+ worker capacity)\b"
 )
+# The Autopilot start path (server._autopilot_start) reports its own outcomes
+# in plain text; the hosted fleet fallback runs through it.  A full run queue
+# is retryable (busy); the operator's unattended-verifier policy declining the
+# run is a refusal; any other start failure is failed.
+_AUTOPILOT_BUSY = "autopilot not started: capacity reached"
+_AUTOPILOT_REFUSED = "autopilot not started: no verifier tool is allowed unattended"
+_AUTOPILOT_FAILED = ("autopilot request failed:", "autopilot not started")
 _DELEGATING_LINKS = frozenset({"fleet", "autopilot"})
 
 
@@ -55,6 +62,12 @@ def classify_output(output) -> str:
         return "refused"
     if _FAILURE.match(first):
         return "busy" if _BUSY.search(first) else "failed"
+    if first.startswith(_AUTOPILOT_BUSY):
+        return "busy"
+    if first.startswith(_AUTOPILOT_REFUSED):
+        return "refused"
+    if first.startswith(_AUTOPILOT_FAILED):
+        return "failed"
     return "returned"
 
 

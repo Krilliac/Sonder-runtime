@@ -21,6 +21,8 @@ const workRunStatuses = {
   'budget_exceeded',
   'interrupted',
   'failed',
+  'busy',
+  'delegated',
 };
 
 /// One concise server-authored narration line for a routed work run.

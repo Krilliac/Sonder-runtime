@@ -20,6 +20,7 @@ from typing import Any
 from sonder_runtime.application.chat.handoff_receipts import ChatWorkResult
 from sonder_runtime.application.chat.honesty import guard_unbacked_work_run_claim
 from sonder_runtime.application.chat.lane_followups import (
+    bounded_run_lookup,
     lane_retry_objective,
     mark_lane_records,
 )
@@ -620,13 +621,19 @@ def handle_chat_completions(
             else item
             for item in history
         ]
+    # A lane turn is recognised only by a work run this caller owns (the
+    # server's record), never by prose; one bounded, memoized lookup per request.
+    work_principal = serve_mod._state_principal(context)
+    owned_work_run = bounded_run_lookup(
+        lambda run_id: serve_mod._WORK_RUNNER.get(run_id, work_principal) is not None,
+    )
     # A bare "try again" right after a work-lane turn repeats that lane request.
-    lane_retry = lane_retry_objective(prompt, history or ())
+    lane_retry = lane_retry_objective(prompt, history or (), owned_work_run)
     # A lane turn's acknowledgement and control text are host output: replayed
     # as an assistant reply, a tool-less model imitates them (and invents a
     # work-run id).  Keep the lane output, marked as a host record.
     if history:
-        history = mark_lane_records(history)
+        history = mark_lane_records(history, owned_work_run)
 
     account_header = handler.headers.get("X-Sonder-Account-Token", "")
     auth_header = handler.headers.get("Authorization", "")
@@ -1282,10 +1289,8 @@ def handle_chat_completions(
             ):
                 # Plain chat cannot start work: withhold a reply that claims a
                 # work run this caller does not own (or imitates the lane ack).
-                work_principal = serve_mod._state_principal(context)
                 content = guard_unbacked_work_run_claim(
-                    content,
-                    lambda run_id: serve_mod._WORK_RUNNER.get(run_id, work_principal) is not None,
+                    content, owned_work_run, user_text=prompt,
                 )
             serve_mod._record_chat(
                 "assistant",
