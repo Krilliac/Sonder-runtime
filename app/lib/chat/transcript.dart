@@ -975,6 +975,7 @@ class _TranscriptTurnState extends State<TranscriptTurn> {
             ToolRunCard(
               event: tool,
               turnEnded: true,
+              turnFailed: message.error,
               onApprove:
                   tool.isClientTarget ? actions.onApproveClient : null,
               onDeny: tool.isClientTarget ? actions.onDenyClient : null,

@@ -418,4 +418,60 @@ void main() {
     expect(loaded.single.id, 'chat-heavy');
     expect(loaded.single.messages.last.content, startsWith('149 '));
   });
+
+  test(
+      'tool runs round-trip through ChatStore and pending approvals reload as expired',
+      () async {
+    const completedRun = ChatToolRun(
+      id: 'run-1',
+      callId: 'aaaa1111bbbb2222',
+      name: 'run_code',
+      state: 'done',
+      digest:
+          '1111111111111111111111111111111111111111111111111111111111111111',
+      summary: 'print(1)',
+      language: 'python',
+      backend: 'isolated',
+      ok: true,
+      output: '1',
+    );
+    const pendingRun = ChatToolRun(
+      id: 'run-2',
+      callId: 'cccc3333dddd4444',
+      name: 'write_file',
+      state: 'awaiting_client_approval',
+      digest:
+          '2222222222222222222222222222222222222222222222222222222222222222',
+      summary: 'path=notes.txt',
+      backend: 'client',
+      executionTarget: 'client',
+      risk: 'high',
+    );
+    const msg = ChatMessage(
+      role: Role.assistant,
+      content: 'Done.',
+      toolRuns: [completedRun, pendingRun],
+    );
+    expect(msg.toWire().containsKey('tool_runs'), isFalse);
+
+    await ChatStore.save([
+      _thread('chat-tools', [_user('go'), msg], minute: 5),
+    ]);
+    ChatStore.resetCache();
+    final loaded = await ChatStore.load();
+    final reloadedRuns = loaded.single.messages.last.toolRuns;
+    expect(reloadedRuns, hasLength(2));
+    expect(reloadedRuns[0], completedRun);
+    expect(reloadedRuns[1].id, 'run-2');
+    expect(reloadedRuns[1].name, 'write_file');
+    expect(reloadedRuns[1].state, 'expired');
+    expect(reloadedRuns[1].error, ChatToolRun.expiredApprovalMessage);
+
+    // Legacy messages without tool_runs still parse cleanly.
+    final legacyMessage = ChatMessage.fromJson(const {
+      'role': 'assistant',
+      'content': 'older message',
+    });
+    expect(legacyMessage.toolRuns, isEmpty);
+  });
 }

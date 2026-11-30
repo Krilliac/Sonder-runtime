@@ -788,6 +788,96 @@ void main() {
     );
     expect(transcriptsDiffer(base, base.sublist(0, 3)), isTrue);
   });
+
+  testWidgets(
+      'tool-call cards persist across thread switch and restart without approval tokens',
+      (tester) async {
+    final backend = FakeChatBackend();
+    final c = await _start(tester, backend);
+    final originalThreadId = c.currentThreadId;
+
+    final sent = c.send('run tools');
+    await tester.pump();
+    backend.lastTurn.tool(const ChatStreamToolEvent(
+      id: 'call-done-1',
+      callId: 'aaaa1111bbbb2222',
+      digest:
+          '1111111111111111111111111111111111111111111111111111111111111111',
+      tool: 'run_code',
+      language: 'python',
+      preview: 'print(42)',
+      backend: 'isolated',
+      state: 'done',
+      ok: true,
+      result: ToolRunResult(ok: true, output: '42'),
+    ));
+    backend.lastTurn.tool(const ChatStreamToolEvent(
+      id: 'call-client-2',
+      callId: 'cccc3333dddd4444',
+      digest:
+          '2222222222222222222222222222222222222222222222222222222222222222',
+      tool: 'write_file',
+      preview: 'path=notes.txt',
+      backend: 'client',
+      executionTarget: 'client',
+      phase: 'awaiting_client_result',
+      state: 'awaiting_client_approval',
+      risk: 'high',
+      companionApprovalToken: 'secret-approval-token-never-store',
+      companionArgsDigest: 'secret-args-digest',
+    ));
+    backend.lastTurn.done('Finished tool turn.');
+    await tester.pump();
+    await sent;
+    await tester.pump();
+
+    expect(c.entries.last.toolCalls, hasLength(2));
+
+    // Switch away and back: tool cards must survive.
+    c.newChat();
+    await tester.pump();
+    final originalThread =
+        c.threads.firstWhere((t) => t.id == originalThreadId);
+    c.switchThread(originalThread);
+    await tester.pump();
+
+    expect(c.entries.last.toolCalls, hasLength(2));
+    expect(c.entries.last.toolCalls[0].tool, 'run_code');
+    expect(c.entries.last.toolCalls[0].state, 'done');
+    expect(c.entries.last.toolCalls[0].result?.output, '42');
+    expect(c.entries.last.toolCalls[1].tool, 'write_file');
+    expect(c.entries.last.toolCalls[1].state, 'expired');
+    expect(c.entries.last.toolCalls[1].companionApprovalToken, isEmpty);
+
+    // Persisted storage must never contain approval tokens.
+    final stored = await storedChatText();
+    expect(stored, isNot(contains('secret-approval-token-never-store')));
+    expect(stored, isNot(contains('secret-args-digest')));
+
+    // Simulate app restart with a brand-new controller.
+    c.dispose();
+    ChatStore.resetCache();
+    final restarted = ChatController(backend, model: 'sonder');
+    await restarted.loadThreads();
+    await tester.pump();
+    final reloadedThread =
+        restarted.threads.firstWhere((t) => t.id == originalThreadId);
+    restarted.switchThread(reloadedThread);
+    await tester.pump();
+
+    expect(restarted.entries.last.toolCalls, hasLength(2));
+    expect(restarted.entries.last.toolCalls[0].tool, 'run_code');
+    expect(restarted.entries.last.toolCalls[0].state, 'done');
+    expect(
+      restarted.entries.last.toolCalls[0].digest,
+      '1111111111111111111111111111111111111111111111111111111111111111',
+    );
+    expect(restarted.entries.last.toolCalls[0].preview, 'print(42)');
+    expect(restarted.entries.last.toolCalls[1].tool, 'write_file');
+    expect(restarted.entries.last.toolCalls[1].state, 'expired');
+    expect(restarted.entries.last.toolCalls[1].error, isNotEmpty);
+    restarted.dispose();
+  });
 }
 
 class _DelayedModeWriteBackend extends FakeChatBackend {

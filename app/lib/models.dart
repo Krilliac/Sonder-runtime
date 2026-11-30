@@ -629,6 +629,133 @@ class ChatRefusal {
       };
 }
 
+/// Persisted, redacted summary of one tool call on a saved assistant turn.
+///
+/// Approval tokens and raw execution arguments are never stored. A pending
+/// approval (`awaiting_client_approval` / `awaiting_approval`) reloads as
+/// `expired` because the server-side call may no longer be active.
+class ChatToolRun {
+  static const String expiredApprovalMessage =
+      'Approval expired after reload; rerun the turn to try again.';
+
+  static bool isPendingApprovalState(String state) =>
+      state == 'awaiting_client_approval' || state == 'awaiting_approval';
+
+  final String id;
+  final String callId;
+  final String name;
+  final String state;
+  final String digest;
+  final String summary;
+  final String language;
+  final String backend;
+  final String executionTarget;
+  final String risk;
+  final bool? ok;
+  final bool denied;
+  final String error;
+  final String output;
+
+  const ChatToolRun({
+    required this.id,
+    this.callId = '',
+    required this.name,
+    required this.state,
+    this.digest = '',
+    this.summary = '',
+    this.language = '',
+    this.backend = '',
+    this.executionTarget = '',
+    this.risk = '',
+    this.ok,
+    this.denied = false,
+    this.error = '',
+    this.output = '',
+  });
+
+  Map<String, Object> toJson() => {
+        'id': _boundedMetadataText(id, 128),
+        if (callId.isNotEmpty) 'call_id': _boundedMetadataText(callId, 64),
+        'name': _boundedMetadataText(name, 128),
+        'state': _boundedMetadataText(state, 32),
+        if (digest.isNotEmpty) 'digest': _boundedMetadataText(digest, 128),
+        if (summary.isNotEmpty) 'summary': _boundedMetadataText(summary, 1024),
+        if (language.isNotEmpty) 'language': _boundedMetadataText(language, 32),
+        if (backend.isNotEmpty) 'backend': _boundedMetadataText(backend, 32),
+        if (executionTarget.isNotEmpty)
+          'execution_target': _boundedMetadataText(executionTarget, 32),
+        if (risk.isNotEmpty) 'risk': _boundedMetadataText(risk, 32),
+        if (ok != null) 'ok': ok!,
+        if (denied) 'denied': true,
+        if (error.isNotEmpty) 'error': _boundedMetadataText(error, 1024),
+        if (output.isNotEmpty) 'output': _boundedMetadataText(output, 4096),
+      };
+
+  factory ChatToolRun.fromJson(Map<String, dynamic> json) {
+    final rawState = _boundedMetadataText(json['state'], 32);
+    final wasPendingApproval = isPendingApprovalState(rawState);
+    final restoredState = wasPendingApproval ? 'expired' : rawState;
+    final rawError = _boundedMetadataText(json['error'], 1024);
+    final restoredError = wasPendingApproval && rawError.isEmpty
+        ? expiredApprovalMessage
+        : rawError;
+    final rawOk = json['ok'];
+    return ChatToolRun(
+      id: _boundedMetadataText(json['id'], 128),
+      callId: _boundedMetadataText(json['call_id'], 64),
+      name: _boundedMetadataText(json['name'] ?? json['tool'], 128),
+      state: restoredState,
+      digest: _boundedMetadataText(json['digest'], 128),
+      summary: _boundedMetadataText(json['summary'] ?? json['preview'], 1024),
+      language: _boundedMetadataText(json['language'], 32),
+      backend: _boundedMetadataText(json['backend'], 32),
+      executionTarget: _boundedMetadataText(json['execution_target'], 32),
+      risk: _boundedMetadataText(json['risk'], 32),
+      ok: rawOk is bool ? rawOk : null,
+      denied: json['denied'] == true,
+      error: restoredError,
+      output: _boundedMetadataText(json['output'], 4096),
+    );
+  }
+
+  @override
+  bool operator ==(Object other) =>
+      identical(this, other) ||
+      other is ChatToolRun &&
+          id == other.id &&
+          callId == other.callId &&
+          name == other.name &&
+          state == other.state &&
+          digest == other.digest &&
+          summary == other.summary &&
+          language == other.language &&
+          backend == other.backend &&
+          executionTarget == other.executionTarget &&
+          risk == other.risk &&
+          ok == other.ok &&
+          denied == other.denied &&
+          error == other.error &&
+          output == other.output;
+
+  @override
+  int get hashCode => Object.hash(
+        id,
+        callId,
+        name,
+        state,
+        digest,
+        summary,
+        language,
+        backend,
+        executionTarget,
+        risk,
+        ok,
+        denied,
+        error,
+        output,
+      );
+}
+
 class ChatMessage {
   final Role role;
   final String content;
@@ -649,6 +776,9 @@ class ChatMessage {
   /// Client/server diagnostics kept out of assistant content and model history.
   final String diagnostic;
 
+  /// Persisted redacted tool-call summaries for this assistant turn.
+  final List<ChatToolRun> toolRuns;
+
   const ChatMessage({
     required this.role,
     required this.content,
@@ -657,6 +787,7 @@ class ChatMessage {
     this.reasoning = '',
     this.responseMetadata,
     this.diagnostic = '',
+    this.toolRuns = const [],
   });
 
   ChatMessage copyWith({
@@ -666,6 +797,7 @@ class ChatMessage {
     String? reasoning,
     ChatResponseMetadata? responseMetadata,
     String? diagnostic,
+    List<ChatToolRun>? toolRuns,
   }) {
     return ChatMessage(
       role: role,
@@ -675,6 +807,7 @@ class ChatMessage {
       reasoning: reasoning ?? this.reasoning,
       responseMetadata: responseMetadata ?? this.responseMetadata,
       diagnostic: diagnostic ?? this.diagnostic,
+      toolRuns: toolRuns ?? this.toolRuns,
     );
   }
 
@@ -721,10 +854,20 @@ class ChatMessage {
         if (responseMetadata != null)
           'response_metadata': responseMetadata!.toJson(),
         'diagnostic': diagnostic,
+        if (toolRuns.isNotEmpty)
+          'tool_runs': toolRuns.map((t) => t.toJson()).toList(),
       };
 
   factory ChatMessage.fromJson(Map<String, dynamic> json) {
     final roleName = json['role']?.toString() ?? 'assistant';
+    final rawRuns = json['tool_runs'];
+    final toolRuns = rawRuns is List
+        ? rawRuns
+            .whereType<Map>()
+            .map((r) => ChatToolRun.fromJson(Map<String, dynamic>.from(r)))
+            .where((r) => r.id.isNotEmpty || r.name.isNotEmpty)
+            .toList(growable: false)
+        : const <ChatToolRun>[];
     return ChatMessage(
       role: Role.values.firstWhere(
         (r) => r.name == roleName,
@@ -740,6 +883,7 @@ class ChatMessage {
             )
           : null,
       diagnostic: json['diagnostic']?.toString() ?? '',
+      toolRuns: toolRuns,
     );
   }
 }

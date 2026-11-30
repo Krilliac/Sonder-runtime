@@ -353,6 +353,9 @@ class ChatStore {
     for (final m in thread.messages) {
       if (m.pending) continue;
       chars += m.content.length + m.reasoning.length + m.diagnostic.length;
+      for (final run in m.toolRuns) {
+        chars += run.summary.length + run.error.length + run.output.length;
+      }
       if (chars >= _isolateEncodeThresholdChars) return true;
     }
     return false;
@@ -395,7 +398,17 @@ class ChatStore {
         a.error == b.error &&
         a.reasoning == b.reasoning &&
         a.diagnostic == b.diagnostic &&
-        identical(a.responseMetadata, b.responseMetadata);
+        identical(a.responseMetadata, b.responseMetadata) &&
+        _sameToolRuns(a.toolRuns, b.toolRuns);
+  }
+
+  static bool _sameToolRuns(List<ChatToolRun> a, List<ChatToolRun> b) {
+    if (identical(a, b)) return true;
+    if (a.length != b.length) return false;
+    for (var i = 0; i < a.length; i++) {
+      if (a[i] != b[i]) return false;
+    }
+    return true;
   }
 
   static const _truncationMarker =

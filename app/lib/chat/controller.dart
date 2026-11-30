@@ -123,6 +123,97 @@ bool transcriptsDiffer(List<ChatMessage> a, List<ChatMessage> b) {
   return false;
 }
 
+final RegExp _sensitiveArgKey = RegExp(
+  r'token|secret|password|passwd|api[_-]?key|auth|bearer|cookie|credential|private[_-]?key',
+  caseSensitive: false,
+);
+
+final RegExp _sensitiveInlineValue = RegExp(
+  r'((?:bearer\s+|(?:token|secret|password|api[_-]?key)\s*[=:]\s*))\S+',
+  caseSensitive: false,
+);
+
+String _redactToolSummary(ChatStreamToolEvent e) {
+  String raw;
+  if (e.preview.trim().isNotEmpty) {
+    raw = e.preview.trim();
+  } else if (e.args.isNotEmpty) {
+    raw = e.args.entries
+        .map((kv) => _sensitiveArgKey.hasMatch(kv.key)
+            ? '${kv.key}=[redacted]'
+            : '${kv.key}=${kv.value}')
+        .join(' ');
+  } else if (e.detail.trim().isNotEmpty) {
+    raw = e.detail.trim();
+  } else if (e.code.trim().isNotEmpty) {
+    raw = e.code.trim();
+  } else {
+    return '';
+  }
+  raw = raw.replaceAllMapped(
+    _sensitiveInlineValue,
+    (m) => '${m.group(1)}[redacted]',
+  );
+  if (raw.length > 1024) return '${raw.substring(0, 1024)}...';
+  return raw;
+}
+
+/// Convert a live [ChatStreamToolEvent] into a persisted [ChatToolRun].
+/// Approval tokens and raw execution arguments are never stored.
+ChatToolRun toolRunFromEvent(ChatStreamToolEvent e) {
+  final resultText = (e.result?.output ?? '').isNotEmpty
+      ? e.result!.output
+      : (e.result?.stdoutTail ?? '');
+  return ChatToolRun(
+    id: e.id.isNotEmpty ? e.id : e.callId,
+    callId: e.callId,
+    name: e.tool,
+    state: e.state,
+    digest: e.digest,
+    summary: _redactToolSummary(e),
+    language: e.language,
+    backend: e.backend,
+    executionTarget: e.executionTarget,
+    risk: e.risk,
+    ok: e.ok,
+    denied: e.denied,
+    error: e.error ?? '',
+    output: resultText.length > 4096
+        ? '${resultText.substring(0, 4096)}...'
+        : resultText,
+  );
+}
+
+/// Rebuild a [ChatStreamToolEvent] for display from a persisted [ChatToolRun].
+/// Pending approvals are restored as `expired` because the server-side pending
+/// call may no longer exist and approval tokens are never persisted.
+ChatStreamToolEvent toolEventFromRun(ChatToolRun run) {
+  final expired = ChatToolRun.isPendingApprovalState(run.state);
+  final state = expired ? 'expired' : run.state;
+  final error = expired && run.error.isEmpty
+      ? ChatToolRun.expiredApprovalMessage
+      : (run.error.isEmpty ? null : run.error);
+  return ChatStreamToolEvent(
+    id: run.id.isNotEmpty ? run.id : run.callId,
+    callId: run.callId,
+    digest: run.digest,
+    tool: run.name,
+    language: run.language,
+    preview: run.summary,
+    backend: run.backend,
+    executionTarget: run.executionTarget,
+    phase: state,
+    risk: run.risk,
+    ok: run.ok,
+    denied: run.denied,
+    state: state,
+    error: error,
+    result: run.output.isNotEmpty
+        ? ToolRunResult(ok: run.ok ?? (state == 'done'), output: run.output)
+        : null,
+  );
+}
+
 /// Outcome of a mode change request, for the shell to report.
 enum ModeChangeOutcome { changed, declined, readOnly, failed, unchanged }
 
@@ -1039,7 +1130,15 @@ class ChatController extends ChangeNotifier {
   void _setEntries(List<ChatMessage> messages) {
     _entries
       ..clear()
-      ..addAll(messages.map((m) => ChatEntry(_nextId++, m)));
+      ..addAll(messages.map((m) => ChatEntry(
+            _nextId++,
+            m,
+            toolCalls: m.toolRuns.isEmpty
+                ? const []
+                : List<ChatStreamToolEvent>.unmodifiable(
+                    m.toolRuns.map(toolEventFromRun),
+                  ),
+          )));
     // The status line's tier is the last reply's route.
     for (final m in messages.reversed) {
       final tier = m.responseMetadata?.tier ?? '';
@@ -1617,12 +1716,22 @@ class ChatController extends ChangeNotifier {
       if (idx >= 0) {
         final nextTools = List<ChatStreamToolEvent>.of(tools);
         nextTools[idx] = update(nextTools[idx]);
+        final unmodifiableTools =
+            List<ChatStreamToolEvent>.unmodifiable(nextTools);
+        final nextMessage = _entries[i].message.copyWith(
+              toolRuns: List<ChatToolRun>.unmodifiable(
+                unmodifiableTools.map(toolRunFromEvent),
+              ),
+            );
         _entries[i] =
-            _entries[i].withMessage(_entries[i].message, toolCalls: List.unmodifiable(nextTools));
+            _entries[i].withMessage(nextMessage, toolCalls: unmodifiableTools);
         changed = true;
       }
     }
-    if (changed) _notify();
+    if (changed) {
+      _notify();
+      unawaited(saveCurrentThread());
+    }
   }
 
   /// Execute a paused `execution_target="client"` tool on the user's PC and
@@ -1972,11 +2081,18 @@ class ChatController extends ChangeNotifier {
             expectedGeneration != _backendGeneration)) {
       return;
     }
+    final persistedMessage = toolCalls.isNotEmpty && message.toolRuns.isEmpty
+        ? message.copyWith(
+            toolRuns: List<ChatToolRun>.unmodifiable(
+              toolCalls.map(toolRunFromEvent),
+            ),
+          )
+        : message;
     final threadId = _turnThreadId;
     if (threadId == _currentThreadId) {
       _replace(
           _pendingId,
-          (e) => ChatEntry(e.id, message,
+          (e) => ChatEntry(e.id, persistedMessage,
               retryable: retryable,
               elapsedMs: elapsedMs,
               toolCalls: toolCalls));
@@ -1986,7 +2102,7 @@ class ChatController extends ChangeNotifier {
       // thread that asked.
       final thread = _threads.where((t) => t.id == threadId).firstOrNull;
       if (thread != null) {
-        await _saveThread(threadId, [...thread.messages, message]);
+        await _saveThread(threadId, [...thread.messages, persistedMessage]);
       }
     }
   }
