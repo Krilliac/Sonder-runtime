@@ -23,6 +23,24 @@ export '../api.dart' show ScopedExtensionRecord;
 /// Largest runtime panel response read into memory, in bytes.
 const runtimeResponseMaxBytes = 4 * 1024 * 1024;
 
+/// How long `POST /v1/fanout/<id>/synthesize` may take before this client
+/// stops waiting. The server answers it synchronously and gives the local
+/// synthesis model `FANOUT_SYNTHESIS_TIMEOUT_SECONDS` (120 s, in
+/// runtime/server.py), so the client waits a little longer than that.
+const fanoutSynthesisTimeout = Duration(seconds: 130);
+
+/// How long `POST /v1/fanout/<id>/resume` may take when the receipt does
+/// not say how long the run's models are allowed: the server answers only
+/// after every resumed model has finished or hit its own request timeout.
+const fanoutResumeFallbackTimeout = Duration(minutes: 10);
+
+/// Slack added to the server's own upper bound for a resume: model load and
+/// unload and the lease wait are outside that bound.
+const _fanoutResumeSlack = Duration(seconds: 60);
+
+/// Longest a resume request is held open, whatever the receipt says.
+const _fanoutResumeCeiling = Duration(minutes: 30);
+
 int? _int(Object? value) => value is num ? value.toInt() : null;
 
 DateTime? _epoch(Object? value) {
@@ -399,6 +417,21 @@ class FanoutReceipt {
   final List<FanoutFailure> failures;
   final List<FanoutSkip> skipped;
 
+  /// Per-model request timeout in seconds
+  /// (`admission.execution.request_timeout_s`), or null when absent.
+  final int? requestTimeoutSeconds;
+
+  /// The server's upper bound for running every selected model once, in
+  /// milliseconds (`admission.upper_bounds.scheduled_request_phase_wall_ms`).
+  final int? scheduledWallMs;
+
+  /// Whether the run was created with cloud calls allowed
+  /// (`admission.privacy.cloud_opt_in`).
+  final bool cloudOptIn;
+
+  /// Selected cloud models (`admission.privacy.cloud_targets`).
+  final List<String> cloudTargets;
+
   const FanoutReceipt({
     required this.runId,
     required this.status,
@@ -414,19 +447,80 @@ class FanoutReceipt {
     this.answers = const [],
     this.failures = const [],
     this.skipped = const [],
+    this.requestTimeoutSeconds,
+    this.scheduledWallMs,
+    this.cloudOptIn = false,
+    this.cloudTargets = const [],
   });
 
+  /// True while the server still owns the run. Its active set is `queued`,
+  /// `running` and `cancelling` (`ACTIVE_RUNS` in
+  /// sonder_runtime/adapters/persistence/fanout_store.py); a run being
+  /// cancelled must not be offered Resume.
   bool get isActive =>
       running > 0 ||
       pending > 0 ||
-      const {'running', 'pending', 'queued', 'started', 'active'}
-          .contains(status);
+      const {
+        'running',
+        'pending',
+        'queued',
+        'started',
+        'active',
+        'cancelling',
+      }.contains(status);
+
+  /// True when a resume can send the prompt to a cloud model: the run has
+  /// cloud targets and was created with cloud calls allowed. The server
+  /// still applies its current cloud policy at dispatch time.
+  bool get mayDispatchToCloud => cloudOptIn && cloudTargets.isNotEmpty;
+
+  /// How long a client should hold `POST /v1/fanout/<id>/resume` open. The
+  /// server answers only when every resumed model has finished or timed
+  /// out, so this is the receipt's own upper bound plus slack, or
+  /// [fanoutResumeFallbackTimeout] when the receipt carries no bound.
+  Duration get resumeDeadline {
+    Duration bound;
+    final wallMs = scheduledWallMs;
+    final perModel = requestTimeoutSeconds;
+    if (wallMs != null && wallMs > 0) {
+      bound = Duration(milliseconds: wallMs) + _fanoutResumeSlack;
+    } else if (perModel != null && perModel > 0) {
+      bound = Duration(seconds: perModel * (selected < 1 ? 1 : selected)) +
+          _fanoutResumeSlack;
+    } else {
+      bound = fanoutResumeFallbackTimeout;
+    }
+    if (bound < fanoutSynthesisTimeout) return fanoutSynthesisTimeout;
+    return bound > _fanoutResumeCeiling ? _fanoutResumeCeiling : bound;
+  }
 
   factory FanoutReceipt.fromJson(Map<String, dynamic> json) {
     final rawAnswers = json['answers'];
     final rawFailures = json['failures'];
     final rawSkipped = json['skipped'];
+    Map<String, dynamic> section(Object? parent, String key) {
+      final value = parent is Map ? parent[key] : null;
+      return value is Map
+          ? Map<String, dynamic>.from(value)
+          : const <String, dynamic>{};
+    }
+
+    final admission = section(json, 'admission');
+    final privacy = section(admission, 'privacy');
+    final rawCloudTargets = privacy['cloud_targets'];
     return FanoutReceipt(
+      requestTimeoutSeconds:
+          _int(section(admission, 'execution')['request_timeout_s']),
+      scheduledWallMs: _int(section(admission, 'upper_bounds')[
+          'scheduled_request_phase_wall_ms']),
+      cloudOptIn: privacy['cloud_opt_in'] == true,
+      cloudTargets: rawCloudTargets is List
+          ? rawCloudTargets
+              .take(32)
+              .map((m) => _text(m, 120))
+              .where((m) => m.isNotEmpty)
+              .toList(growable: false)
+          : const [],
       runId: _text(json['run_id'], 80),
       status: _text(json['status'], 32).toLowerCase(),
       scope: _text(json['scope'], 32),
@@ -497,13 +591,23 @@ abstract interface class FanoutDetailDataSource {
 
   Future<FanoutReceipt> cancelFanout(String runId, {String? idempotencyKey});
 
+  /// Resumes the run and waits for the server to finish it: the route
+  /// answers only once every resumed model has finished or timed out.
+  /// [timeout] is how long to wait (normally [FanoutReceipt.resumeDeadline]);
+  /// null uses [fanoutResumeFallbackTimeout]. Pass the same
+  /// [idempotencyKey] when retrying the same resume so the server joins the
+  /// first request instead of starting another.
   Future<FanoutReceipt> resumeFanout(
     String runId, {
     bool includeFailed = false,
     bool retryUnknown = false,
     String? idempotencyKey,
+    Duration? timeout,
   });
 
+  /// Runs a local synthesis over the run's answers and waits for it, up to
+  /// [fanoutSynthesisTimeout]. Pass the same [idempotencyKey] when retrying
+  /// the same synthesis.
   Future<FanoutSynthesis> synthesizeFanout(
     String runId, {
     String synthModel = '',
@@ -705,6 +809,7 @@ class HttpRuntimeDataSource
     String fallback, {
     Map<String, dynamic>? body,
     Map<String, String>? extraHeaders,
+    Duration? timeout,
   }) async {
     try {
       // One deadline covers headers and body, redirects are not followed,
@@ -719,7 +824,9 @@ class HttpRuntimeDataSource
           ...?extraHeaders,
         },
         body: method == 'POST' ? jsonEncode(body ?? const {}) : null,
-        timeout: timeout,
+        // [timeout] is for the few routes the server answers only after
+        // long-running work; everything else keeps the panel deadline.
+        timeout: timeout ?? this.timeout,
         maxBodyBytes: runtimeResponseMaxBytes,
       );
       Object? decoded;
@@ -1027,6 +1134,7 @@ class HttpRuntimeDataSource
     bool includeFailed = false,
     bool retryUnknown = false,
     String? idempotencyKey,
+    Duration? timeout,
   }) async {
     final encoded = _encodedFanoutId(runId);
     final decoded = await _send(
@@ -1040,6 +1148,8 @@ class HttpRuntimeDataSource
       extraHeaders: {
         'Idempotency-Key': idempotencyKey ?? newIdempotencyKey('fanout-resume'),
       },
+      // The server runs the resumed models before it answers.
+      timeout: timeout ?? fanoutResumeFallbackTimeout,
     );
     if (decoded is! Map) {
       throw SonderException('Could not resume fanout run: unreadable response.');
@@ -1062,6 +1172,8 @@ class HttpRuntimeDataSource
       extraHeaders: {
         'Idempotency-Key': idempotencyKey ?? newIdempotencyKey('fanout-synth'),
       },
+      // The server generates the synthesis before it answers.
+      timeout: fanoutSynthesisTimeout,
     );
     if (decoded is! Map) {
       throw SonderException(

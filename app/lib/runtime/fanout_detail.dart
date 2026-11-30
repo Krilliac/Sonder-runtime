@@ -1,5 +1,12 @@
 /// Comparison view for one model fanout run (`GET /v1/fanout/<id>`), with
 /// idempotent Cancel, Resume and Synthesize follow-ups.
+///
+/// Resume and Synthesize are answered by the server only after the work is
+/// done (minutes, not seconds), so this page shows a long-running state,
+/// waits as long as the server may take, and reuses one `Idempotency-Key`
+/// per action until the server has answered it. When no answer arrives it
+/// re-reads the receipt and reports the run's real state instead of
+/// declaring a failure it cannot know.
 library;
 
 import 'dart:async';
@@ -35,8 +42,21 @@ class _FanoutDetailPageState extends State<FanoutDetailPage> {
   FanoutSynthesis? _synthesis;
   Object? _loadError;
   String? _actionError;
+
+  /// Shown when an action's outcome is not known (no answer arrived) or was
+  /// read back from the receipt rather than from the action's own reply.
+  _ActionNote? _actionNote;
+
+  /// What the in-flight action is doing, shown while [_acting].
+  String? _progress;
   bool _loading = false;
   bool _acting = false;
+
+  /// Idempotency keys of actions the server has not answered yet, by action
+  /// signature (the action and its exact payload, which is what the server
+  /// binds a key to). An entry is dropped once the server answers, with
+  /// success or an error, so only a retry of an unanswered action reuses it.
+  final Map<String, String> _unansweredKeys = {};
 
   @override
   void initState() {
@@ -59,6 +79,87 @@ class _FanoutDetailPageState extends State<FanoutDetailPage> {
       setState(() => _loadError = e);
     } finally {
       if (mounted) setState(() => _loading = false);
+    }
+  }
+
+  String _keyFor(String signature, String prefix) =>
+      _unansweredKeys.putIfAbsent(signature, () => newIdempotencyKey(prefix));
+
+  static String _spoken(Duration d) {
+    if (d.inSeconds < 120) return '${d.inSeconds} seconds';
+    final minutes = (d.inSeconds / 60).ceil();
+    return '$minutes minutes';
+  }
+
+  static String _counts(FanoutReceipt r) => [
+        '${r.answered}/${r.selected} answered',
+        if (r.failed > 0) '${r.failed} failed',
+        if (r.unknown > 0) '${r.unknown} unknown',
+        if (r.running > 0) '${r.running} running',
+        if (r.pending > 0) '${r.pending} pending',
+      ].join(' · ');
+
+  /// Runs one long server action. [signature] names the action and its
+  /// payload; [run] receives the Idempotency-Key to send.
+  ///
+  /// A reply (success or an HTTP error) settles the action and retires its
+  /// key. No reply (the client's deadline passed, or the connection dropped)
+  /// leaves the outcome unknown: the key is kept for a retry, the receipt is
+  /// re-read and [describeUnknown] turns it into what the page says.
+  Future<void> _runLongAction({
+    required String signature,
+    required String keyPrefix,
+    required String progress,
+    required String failurePrefix,
+    required Future<void> Function(String idempotencyKey) run,
+    required _ActionNote Function(FanoutReceipt current) describeUnknown,
+  }) async {
+    final key = _keyFor(signature, keyPrefix);
+    setState(() {
+      _acting = true;
+      _actionError = null;
+      _actionNote = null;
+      _progress = progress;
+    });
+    try {
+      await run(key);
+      _unansweredKeys.remove(signature);
+    } on SonderException catch (e) {
+      if (e.httpStatus != null) {
+        // The server answered: this attempt is over, a retry is a new one.
+        _unansweredKeys.remove(signature);
+        if (mounted) setState(() => _actionError = e.message);
+        return;
+      }
+      if (!mounted) return;
+      setState(() => _progress = 'Checking the run on the server…');
+      FanoutReceipt? current;
+      try {
+        current = await widget.source.fanoutReceipt(widget.run.id);
+      } catch (_) {
+        current = null;
+      }
+      if (!mounted) return;
+      setState(() {
+        if (current == null) {
+          _actionError = '${e.message} The run could not be re-read either, '
+              'so its state is not known. Trying again sends the same '
+              'request key, so the server will not start it twice.';
+        } else {
+          _receipt = current;
+          _actionNote = describeUnknown(current);
+        }
+      });
+    } catch (e) {
+      _unansweredKeys.remove(signature);
+      if (mounted) setState(() => _actionError = '$failurePrefix: $e');
+    } finally {
+      if (mounted) {
+        setState(() {
+          _acting = false;
+          _progress = null;
+        });
+      }
     }
   }
 
@@ -90,6 +191,7 @@ class _FanoutDetailPageState extends State<FanoutDetailPage> {
     setState(() {
       _acting = true;
       _actionError = null;
+      _actionNote = null;
     });
     try {
       final updated = await widget.source.cancelFanout(widget.run.id);
@@ -117,13 +219,29 @@ class _FanoutDetailPageState extends State<FanoutDetailPage> {
         builder: (context, setDialogState) => AlertDialog(
           key: const Key('fanout-resume-dialog'),
           title: const Text('Resume fanout run'),
+          // Scrolls instead of overflowing on a phone or with large text.
+          scrollable: true,
           content: Column(
             mainAxisSize: MainAxisSize.min,
             crossAxisAlignment: CrossAxisAlignment.stretch,
             children: [
-              const Text(
-                'Re-run unfinished slots for this fanout receipt.',
+              Text(
+                'Re-run unfinished slots for this fanout receipt. The server '
+                'answers when every resumed model has finished or timed out, '
+                'which can take up to ${_spoken(receipt.resumeDeadline)}.',
               ),
+              if (receipt.mayDispatchToCloud) ...[
+                const SizedBox(height: SonderSpace.sm),
+                WorkspaceNotice(
+                  key: const Key('fanout-resume-cloud-notice'),
+                  kind: StatusKind.warn,
+                  title: 'Resuming may send the prompt to cloud models',
+                  detail: 'This run was started with cloud models allowed. '
+                      'A resumed cloud slot sends the prompt off this '
+                      'machine again and may be metered: '
+                      '${receipt.cloudTargets.join(', ')}.',
+                ),
+              ],
               const SizedBox(height: SonderSpace.sm),
               CheckboxListTile(
                 key: const Key('fanout-resume-include-failed'),
@@ -163,27 +281,40 @@ class _FanoutDetailPageState extends State<FanoutDetailPage> {
       ),
     );
     if (options == null || !mounted) return;
-    setState(() {
-      _acting = true;
-      _actionError = null;
-    });
-    try {
-      final updated = await widget.source.resumeFanout(
-        widget.run.id,
-        includeFailed: options.$1,
-        retryUnknown: options.$2,
-      );
-      if (!mounted) return;
-      setState(() => _receipt = updated);
-    } on SonderException catch (e) {
-      if (!mounted) return;
-      setState(() => _actionError = e.message);
-    } catch (e) {
-      if (!mounted) return;
-      setState(() => _actionError = 'Could not resume fanout run: $e');
-    } finally {
-      if (mounted) setState(() => _acting = false);
-    }
+    final deadline = receipt.resumeDeadline;
+    await _runLongAction(
+      // The server binds a resume's key to both retry options.
+      signature: 'resume|${options.$1}|${options.$2}',
+      keyPrefix: 'fanout-resume',
+      progress: 'Resuming… the server answers when every resumed model has '
+          'finished or timed out. This can take up to ${_spoken(deadline)}.',
+      failurePrefix: 'Could not resume fanout run',
+      run: (key) async {
+        final updated = await widget.source.resumeFanout(
+          widget.run.id,
+          includeFailed: options.$1,
+          retryUnknown: options.$2,
+          idempotencyKey: key,
+          timeout: deadline,
+        );
+        if (mounted) setState(() => _receipt = updated);
+      },
+      describeUnknown: (current) => current.isActive
+          ? _ActionNote(
+              StatusKind.running,
+              'Resume is still running on the server',
+              'No reply arrived within ${_spoken(deadline)}, but the run is '
+                  '${current.status}: ${_counts(current)}. Refresh to follow '
+                  'it. There is no need to resume again.',
+            )
+          : _ActionNote(
+              StatusKind.note,
+              'The run is now ${current.status}: ${_counts(current)}',
+              'No reply to Resume arrived within ${_spoken(deadline)}; this '
+                  'is the run as the server has it now. Resuming again with '
+                  'the same options sends the same request key.',
+            ),
+    );
   }
 
   Future<void> _confirmSynthesize() async {
@@ -194,13 +325,16 @@ class _FanoutDetailPageState extends State<FanoutDetailPage> {
       builder: (context) => AlertDialog(
         key: const Key('fanout-synth-dialog'),
         title: const Text('Synthesize outputs'),
+        // Scrolls instead of overflowing on a phone or with large text.
+        scrollable: true,
         content: Column(
           mainAxisSize: MainAxisSize.min,
           crossAxisAlignment: CrossAxisAlignment.stretch,
           children: [
             const Text(
               'Combine the answered model outputs using a local synthesis '
-              'model. Leave blank to use the server default.',
+              'model. Leave blank to use the server default. This can take '
+              'up to 2 minutes.',
             ),
             const SizedBox(height: SonderSpace.md),
             TextField(
@@ -227,26 +361,33 @@ class _FanoutDetailPageState extends State<FanoutDetailPage> {
       ),
     );
     if (synthModel == null || !mounted) return;
-    setState(() {
-      _acting = true;
-      _actionError = null;
-    });
-    try {
-      final result = await widget.source.synthesizeFanout(
-        widget.run.id,
-        synthModel: synthModel,
-      );
-      if (!mounted) return;
-      setState(() => _synthesis = result);
-    } on SonderException catch (e) {
-      if (!mounted) return;
-      setState(() => _actionError = e.message);
-    } catch (e) {
-      if (!mounted) return;
-      setState(() => _actionError = 'Could not synthesize fanout run: $e');
-    } finally {
-      if (mounted) setState(() => _acting = false);
-    }
+    await _runLongAction(
+      // The server binds a synthesis key to the chosen model.
+      signature: 'synthesize|$synthModel',
+      keyPrefix: 'fanout-synth',
+      progress: 'Synthesizing… this can take up to 2 minutes.',
+      failurePrefix: 'Could not synthesize fanout run',
+      run: (key) async {
+        final result = await widget.source.synthesizeFanout(
+          widget.run.id,
+          synthModel: synthModel,
+          idempotencyKey: key,
+        );
+        if (mounted) setState(() => _synthesis = result);
+      },
+      // A synthesis is returned once and not stored with the run, so the
+      // receipt cannot say whether it finished: say exactly that.
+      describeUnknown: (current) => _ActionNote(
+        StatusKind.unknown,
+        'No synthesis arrived within ${_spoken(fanoutSynthesisTimeout)}',
+        'The server may still be generating it. A synthesis is not stored '
+            'with the run, so the receipt cannot show whether it finished; '
+            'the run itself is unchanged (${current.status}: '
+            '${_counts(current)}). Synthesize again with the same model to '
+            'pick up the same request instead of starting a second '
+            'generation.',
+      ),
+    );
   }
 
   Widget _answerCard(BuildContext context, FanoutAnswer item) {
@@ -394,10 +535,7 @@ class _FanoutDetailPageState extends State<FanoutDetailPage> {
                           word: statusWord.isEmpty ? 'unknown' : statusWord,
                           value: receipt == null
                               ? widget.run.id
-                              : '${receipt.answered}/${receipt.selected} answered'
-                                  '${receipt.failed > 0 ? ' · ${receipt.failed} failed' : ''}'
-                                  '${receipt.unknown > 0 ? ' · ${receipt.unknown} unknown' : ''}'
-                                  '${receipt.running > 0 ? ' · ${receipt.running} running' : ''}',
+                              : _counts(receipt),
                         ),
                         if (receipt != null)
                           SettingRow(
@@ -436,6 +574,43 @@ class _FanoutDetailPageState extends State<FanoutDetailPage> {
                           ),
                       ],
                     ),
+                    if (_acting && _progress != null) ...[
+                      const SizedBox(height: SonderSpace.md),
+                      Semantics(
+                        key: const Key('fanout-action-progress'),
+                        liveRegion: true,
+                        child: Row(
+                          crossAxisAlignment: CrossAxisAlignment.start,
+                          children: [
+                            const Padding(
+                              padding: EdgeInsets.only(
+                                  top: SonderSpace.xxs, right: SonderSpace.md),
+                              child: SizedBox(
+                                width: 16,
+                                height: 16,
+                                child:
+                                    CircularProgressIndicator(strokeWidth: 2),
+                              ),
+                            ),
+                            Expanded(
+                              child: Text(
+                                _progress!,
+                                style: Theme.of(context).textTheme.bodyMedium,
+                              ),
+                            ),
+                          ],
+                        ),
+                      ),
+                    ],
+                    if (_actionNote != null) ...[
+                      const SizedBox(height: SonderSpace.md),
+                      WorkspaceNotice(
+                        key: const Key('fanout-action-pending'),
+                        kind: _actionNote!.kind,
+                        title: _actionNote!.title,
+                        detail: _actionNote!.detail,
+                      ),
+                    ],
                     if (_actionError != null) ...[
                       const SizedBox(height: SonderSpace.md),
                       WorkspaceNotice(
@@ -511,4 +686,14 @@ class _FanoutDetailPageState extends State<FanoutDetailPage> {
                 ),
     );
   }
+}
+
+/// What the page says about an action whose reply never arrived, built from
+/// the receipt read afterwards.
+class _ActionNote {
+  final StatusKind kind;
+  final String title;
+  final String detail;
+
+  const _ActionNote(this.kind, this.title, this.detail);
 }
