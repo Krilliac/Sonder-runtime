@@ -10,6 +10,7 @@ from dataclasses import dataclass
 from enum import StrEnum
 from hashlib import sha256
 import json
+import logging
 from typing import Iterable, Mapping
 
 from sonder_runtime.application.extensions.provenance_inventory import (
@@ -17,6 +18,7 @@ from sonder_runtime.application.extensions.provenance_inventory import (
     ExtensionHealthState,
     ExtensionProvenanceAdmission,
     ProvenanceInventory,
+    SignatureVerifier,
 )
 from sonder_runtime.application.extensions.quarantine import (
     QuarantineDecision,
@@ -24,6 +26,13 @@ from sonder_runtime.application.extensions.quarantine import (
 )
 from sonder_runtime.domain.extensions.manifest import ExtensionManifest
 from sonder_runtime.domain.extensions.artifact import ExtensionArtifactReceipt
+
+
+logger = logging.getLogger(__name__)
+
+# Health reason appended when a persisted record is downgraded because it no
+# longer passes admission against the current provenance inventory.
+REVALIDATED_ON_LOAD = "revalidated-on-load"
 
 
 class ExtensionRegistryError(ValueError):
@@ -145,14 +154,25 @@ class ExtensionRegistry:
         admission: ExtensionProvenanceAdmission | None = None,
         repository: object | None = None,
         max_records: int = 256,
+        signature_verifier: SignatureVerifier | None = None,
     ) -> None:
+        """Create a registry; ``signature_verifier`` is the only source of "verified".
+
+        Without a verifier (the production default today) every provenance
+        signature counts as unverified, so no installation can become HEALTHY.
+        """
         if max_records < 1 or max_records > 4096:
             raise ExtensionRegistryError("max_records must be between 1 and 4096")
         if admission is not None and provenance is not None:
             raise ExtensionRegistryError("provide admission or provenance, not both")
+        if signature_verifier is not None and not callable(signature_verifier):
+            raise TypeError("signature_verifier must be callable")
+        self._signature_verifier = signature_verifier
         self._quarantine = quarantine or QuarantineRegistry()
-        self._admission = admission or (
-            ExtensionProvenanceAdmission(provenance, self._quarantine) if provenance is not None else None
+        # No provenance means an empty inventory, never open admission: every
+        # install is then UNVERIFIED with "provenance-missing".
+        self._admission = admission or ExtensionProvenanceAdmission(
+            provenance if provenance is not None else ProvenanceInventory.build(()), self._quarantine,
         )
         self._max_records = max_records
         self._repository = repository
@@ -165,11 +185,23 @@ class ExtensionRegistry:
             loaded = tuple(loader())
             if len(loaded) > max_records:
                 raise ExtensionRegistryError("persisted extension state exceeds capacity")
+            downgraded = 0
             for record in loaded:
                 if not isinstance(record, ExtensionInstallRecord):
                     raise ExtensionRegistryError("persisted extension state is invalid")
-                self._records[record.key] = record
+                revalidated = self._revalidate_persisted(record)
+                if revalidated is not record:
+                    downgraded += 1
+                    logger.warning(
+                        f"persisted extension state downgraded on load, extension_id={record.extension_id!r}, "
+                        f"scope={record.scope.value!r}, project_id={record.project_id!r}, "
+                        f"stored_state={record.health_state.value!r}, stored_enabled={record.enabled}, "
+                        f"state={revalidated.health_state.value!r}, reasons={revalidated.health_reasons!r}"
+                    )
+                self._records[revalidated.key] = revalidated
                 self._quarantine.restore_crash_count(record.extension_id, record.crash_count, installation_key=record.key)
+            if downgraded:
+                self._persist()
 
     def install(
         self,
@@ -180,7 +212,6 @@ class ExtensionRegistry:
         protocol: str | None = None,
         available_dependencies: Iterable[str] = (),
         granted_permissions: Iterable[str] = (),
-        signatures_verified: bool = False,
         replace: bool = False,
         artifact: ExtensionArtifactReceipt | None = None,
     ) -> ExtensionInstallRecord:
@@ -190,7 +221,7 @@ class ExtensionRegistry:
             raise ExtensionRegistryError("artifact must be an ExtensionArtifactReceipt")
         if artifact is not None and not artifact.verified:
             raise ExtensionRegistryError("unverified artifact cannot be installed")
-        if artifact is not None and self._admission is not None:
+        if artifact is not None:
             matching = tuple(
                 item for item in self._admission.inventory.records
                 if item.extension_id == manifest.extension_id and item.version == manifest.version
@@ -202,25 +233,39 @@ class ExtensionRegistry:
             raise ExtensionAlreadyInstalledError(f"extension already installed: {manifest.extension_id}")
         if key not in self._records and len(self._records) >= self._max_records:
             raise ExtensionRegistryError("extension registry capacity exhausted")
+        # A replacement without a fresh receipt keeps the old one; it only
+        # admits HEALTHY if its digest is the one provenance binds for the
+        # new manifest (see ``_evaluate``).
+        effective_artifact = artifact if artifact is not None else (
+            self._records[key].artifact if key in self._records else None
+        )
         health, quarantine = self._evaluate(
             manifest,
+            artifact=effective_artifact,
             protocol=protocol or manifest.protocol,
             available_dependencies=set(available_dependencies),
             granted_permissions=set(granted_permissions),
-            signatures_verified=signatures_verified,
         )
         record = self._make_record(
             manifest, normalized_scope, normalized_project, health, quarantine,
             enabled=health.state is ExtensionHealthState.HEALTHY,
             crash_count=self._records[key].crash_count if key in self._records else 0,
-            artifact=artifact if artifact is not None else (self._records[key].artifact if key in self._records else None),
+            artifact=effective_artifact,
         )
         self._records[key] = record
         self._persist()
         return record
 
     def update(self, manifest: ExtensionManifest, **kwargs: object) -> ExtensionInstallRecord:
-        """Replace an existing installation record after re-evaluating it."""
+        """Replace an existing installation record after re-evaluating it.
+
+        Update never creates an installation: the slot must already exist.
+        """
+        scope = kwargs.get("scope")
+        project_id = kwargs.get("project_id")
+        if not isinstance(scope, (str, ExtensionScope)) or (project_id is not None and not isinstance(project_id, str)):
+            raise ExtensionRegistryError("update requires a scope and an optional text project_id")
+        self._get(manifest.extension_id, scope, project_id)
         kwargs["replace"] = True
         return self.install(manifest, **kwargs)  # type: ignore[arg-type]
 
@@ -245,8 +290,6 @@ class ExtensionRegistry:
     @property
     def provenance_inventory(self) -> ProvenanceInventory:
         """Return configured trust records, or an explicit empty inventory."""
-        if self._admission is None:
-            return ProvenanceInventory.build(())
         return self._admission.inventory
 
     def evaluate_health(
@@ -258,15 +301,14 @@ class ExtensionRegistry:
         protocol: str | None = None,
         available_dependencies: Iterable[str] = (),
         granted_permissions: Iterable[str] = (),
-        signatures_verified: bool = False,
     ) -> ExtensionInstallRecord:
         record = self._get(extension_id, scope, project_id)
         health, quarantine = self._evaluate(
             record.manifest,
+            artifact=record.artifact,
             protocol=protocol or record.manifest.protocol,
             available_dependencies=set(available_dependencies),
             granted_permissions=set(granted_permissions),
-            signatures_verified=signatures_verified,
         )
         updated = self._make_record(
             record.manifest, record.scope, record.project_id, health, quarantine,
@@ -339,23 +381,95 @@ class ExtensionRegistry:
             ))
         return tuple(diagnostics)
 
-    def _evaluate(self, manifest: ExtensionManifest, *, protocol: str, available_dependencies: set[str], granted_permissions: set[str], signatures_verified: bool) -> tuple[ProvenanceHealth, QuarantineDecision | None]:
-        if self._admission is not None:
-            try:
-                health = self._admission.evaluate(
-                    manifest, protocol=protocol, available_dependencies=available_dependencies,
-                    granted_permissions=granted_permissions, signatures_verified=signatures_verified,
-                )
-            except KeyError:
-                health = ProvenanceHealth(manifest.extension_id, ExtensionHealthState.UNVERIFIED, ("provenance-missing",))
-            return health, health.quarantine
-        decision = self._quarantine.evaluate(
-            manifest, protocol=protocol, available_dependencies=available_dependencies,
-            granted_permissions=granted_permissions,
+    def _revalidate_persisted(self, record: ExtensionInstallRecord) -> ExtensionInstallRecord:
+        """Re-run admission for a stored record; only ever downgrade it.
+
+        A stored row is never trusted to be runnable on its own say-so: a
+        HEALTHY row is re-evaluated against the current provenance inventory
+        and kept only if it is still HEALTHY, including the artifact receipt
+        against the digest provenance binds today (a revoked build is
+        downgraded).  Compatibility is evaluated with no granted permissions
+        and no available dependencies, the same context the application
+        facade installs with.  Signatures are checked with the injected
+        verifier, so without one (the production default) they count as
+        unverified.
+
+        The record itself is always kept (manifest, artifact receipt, crash
+        count), so a downgrade is recoverable with ``evaluate_health`` and
+        ``enable`` once provenance admits it again.  Rows that are already
+        not runnable are returned unchanged, preserving quarantine evidence.
+        """
+        if not record.healthy:
+            if not record.enabled:
+                return record
+            return ExtensionInstallRecord(
+                record.extension_id, record.scope, record.project_id, record.version,
+                record.manifest_digest, record.manifest, False, record.health_state,
+                tuple(dict.fromkeys((*record.health_reasons, REVALIDATED_ON_LOAD))),
+                record.quarantine, record.crash_count, record.artifact,
+            )
+        manifest = record.manifest
+        health, quarantine = self._evaluate(
+            manifest,
+            artifact=record.artifact,
+            protocol=manifest.protocol,
+            available_dependencies=set(),
+            granted_permissions=set(),
         )
-        state = ExtensionHealthState.QUARANTINED if decision.quarantined else ExtensionHealthState.HEALTHY
-        health = ProvenanceHealth(manifest.extension_id, state, decision.reasons, decision)
-        return health, decision
+        if health.state is ExtensionHealthState.HEALTHY:
+            return record
+        downgraded = ProvenanceHealth(
+            health.extension_id, health.state,
+            tuple(dict.fromkeys((*health.reasons, REVALIDATED_ON_LOAD))), health.quarantine,
+        )
+        return self._make_record(
+            manifest, record.scope, record.project_id, downgraded, quarantine,
+            enabled=False, crash_count=record.crash_count, artifact=record.artifact,
+        )
+
+    def _signatures_verified(self, manifest: ExtensionManifest) -> bool:
+        """Ask the injected verifier about this manifest's provenance record.
+
+        Fails closed: no verifier, no provenance record, a verifier error, or
+        any return value other than ``True`` all mean "not verified".
+        """
+        verifier = self._signature_verifier
+        if verifier is None:
+            return False
+        try:
+            provenance = self._admission.inventory.record(manifest.extension_id)
+        except KeyError:
+            return False
+        try:
+            return verifier(provenance.signing_material(), provenance.signature) is True
+        except Exception as error:  # a third-party verifier must not fail open
+            logger.warning(
+                f"extension signature verifier raised, treating as unverified, "
+                f"extension_id={manifest.extension_id!r}, error_type={type(error).__name__}"
+            )
+            return False
+
+    def _evaluate(self, manifest: ExtensionManifest, *, artifact: ExtensionArtifactReceipt | None, protocol: str, available_dependencies: set[str], granted_permissions: set[str]) -> tuple[ProvenanceHealth, QuarantineDecision | None]:
+        try:
+            health = self._admission.evaluate(
+                manifest, protocol=protocol, available_dependencies=available_dependencies,
+                granted_permissions=granted_permissions, signatures_verified=self._signatures_verified(manifest),
+            )
+        except KeyError:
+            health = ProvenanceHealth(manifest.extension_id, ExtensionHealthState.UNVERIFIED, ("provenance-missing",))
+        if health.state is ExtensionHealthState.HEALTHY:
+            # HEALTHY also requires the installed bytes to be the build that
+            # provenance binds.  Admission only returns HEALTHY for the
+            # provenance record of this manifest's id and version.
+            bound_digest = self._admission.inventory.record(manifest.extension_id).artifact_digest
+            if artifact is None or not artifact.verified:
+                # A repository may hand back any receipt; only a verified one counts.
+                health = ProvenanceHealth(manifest.extension_id, ExtensionHealthState.UNVERIFIED, ("artifact-missing",))
+            elif artifact.artifact_digest != bound_digest:
+                health = ProvenanceHealth(
+                    manifest.extension_id, ExtensionHealthState.UNVERIFIED, ("artifact-digest-mismatch",),
+                )
+        return health, health.quarantine
 
     @staticmethod
     def _make_record(manifest: ExtensionManifest, scope: ExtensionScope, project_id: str | None, health: ProvenanceHealth, quarantine: QuarantineDecision | None, *, enabled: bool, crash_count: int, artifact: ExtensionArtifactReceipt | None = None) -> ExtensionInstallRecord:
@@ -400,5 +514,5 @@ class ExtensionRegistry:
 __all__ = [
     "ExtensionAlreadyInstalledError", "ExtensionInstallRecord", "ExtensionNotFoundError",
     "ExtensionRegistry", "ExtensionRegistryError", "ExtensionRegistrySnapshot", "ExtensionRepairDiagnostic",
-    "ExtensionScope",
+    "ExtensionScope", "REVALIDATED_ON_LOAD",
 ]

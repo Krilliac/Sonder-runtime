@@ -33,12 +33,9 @@ import sonder_runtime.adapters.runtime_policy as runtime_policy
 import promotion_eval
 from sonder_runtime.adapters.process_liveness import pid_alive as _process_pid_alive
 from sonder_runtime.adapters.process_liveness import PROCESS_DEAD, probe_process, process_identity
-from sonder_runtime.adapters.training import (
-    alias_lifecycle as _alias_lifecycle,
-    artifacts as _artifacts,
-    deployment as _deployment,
-)
-from sonder_runtime.platform import system_profile
+from sonder_runtime.adapters.training import alias_lifecycle as _alias_lifecycle, artifacts as _artifacts
+from sonder_runtime.adapters.training import deployment as _deployment
+from sonder_runtime.platform import feature_gates, system_profile
 import sonder_paths
 import training_data
 
@@ -169,6 +166,9 @@ def _disk_ok(path, required_gb):
 
 
 def start_training(plan, *, confirmed=False, dry_run=False, resume=False, runner=subprocess.run):
+    refused = None if dry_run else feature_gates.refusal(feature_gates.TRAINING, "training start")
+    if refused:
+        return False, "Training blocked: " + refused
     if _MAX_TRAINING_JOBS is not None and _MAX_TRAINING_JOBS < 1 and not dry_run:
         return False, "Training blocked: training_jobs capacity set to 0."
     if dry_run or not plan.training.enabled or not confirmed:
