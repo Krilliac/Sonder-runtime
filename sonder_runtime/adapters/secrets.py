@@ -16,10 +16,12 @@ import json
 import os
 import re
 import secrets as _secrets
+import stat
 import time
 from pathlib import Path
 
 from sonder_runtime.platform import paths as runtime_paths
+from sonder_runtime.platform import private_files
 
 DEFAULT_OVERLAP_SECONDS = 24 * 3600
 MIN_OVERLAP_SECONDS = 60
@@ -44,15 +46,49 @@ def _hash_key(key: str) -> str:
 
 
 def _write_private(path: Path, content: str) -> None:
+    path = Path(path)
     path.parent.mkdir(parents=True, exist_ok=True)
-    tmp = path.with_name(path.name + f".tmp-{os.getpid()}")
-    fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    tmp = path.with_name(f".{path.name}.{_secrets.token_hex(8)}.tmp")
+    created_windows_acl = False
+    if os.name == "nt":
+        try:
+            private_files.create_private_windows_file(tmp)
+            created_windows_acl = True
+        except FileExistsError:
+            raise
+        except OSError:
+            created_windows_acl = False
     try:
-        os.write(fd, content.encode("utf-8"))
-        os.fsync(fd)
-    finally:
-        os.close(fd)
-    os.replace(tmp, path)
+        if created_windows_acl:
+            info = os.lstat(tmp)
+            if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1:
+                raise RotationError(f"temporary secret path is not an unlinked regular file: {tmp}")
+            fd = os.open(tmp, os.O_WRONLY | getattr(os, "O_BINARY", 0))
+        else:
+            flags = (
+                os.O_WRONLY
+                | os.O_CREAT
+                | os.O_EXCL
+                | getattr(os, "O_BINARY", 0)
+                | getattr(os, "O_NOFOLLOW", 0)
+            )
+            fd = os.open(tmp, flags, 0o600)
+        try:
+            os.write(fd, content.encode("utf-8"))
+            os.fsync(fd)
+        finally:
+            os.close(fd)
+        if os.name == "nt":
+            private_files.restrict_private_file_acl(tmp)
+        os.replace(tmp, path)
+        if os.name == "nt":
+            private_files.restrict_private_file_acl(path)
+    except BaseException:
+        try:
+            tmp.unlink()
+        except OSError:
+            pass
+        raise
 
 
 def _create_private_if_missing(path: Path, content: str) -> bool:
