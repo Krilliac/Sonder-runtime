@@ -442,11 +442,16 @@ class ComposerAction {
   final String label;
   final VoidCallback onSelected;
 
+  /// Optional section heading rendered above a contiguous run of actions in
+  /// the composer's "+" menu.
+  final String? group;
+
   const ComposerAction({
     required this.id,
     required this.icon,
     required this.label,
     required this.onSelected,
+    this.group,
   });
 }
 
@@ -763,12 +768,32 @@ class _ActionsMenu extends StatelessWidget {
   final List<ComposerAction> actions;
   const _ActionsMenu({required this.actions});
 
+  static const double _groupHeaderHeight = 28;
+  static const double _dividerHeight = 8;
+
   @override
   Widget build(BuildContext context) {
     final tokens = SonderTokens.of(context);
+    final labelStyle = Theme.of(context).textTheme.labelSmall?.copyWith(
+          color: tokens.muted,
+          fontWeight: FontWeight.w600,
+        );
+    var groupHeaders = 0;
+    var dividers = 0;
+    String? seenGroup;
+    for (var i = 0; i < actions.length; i++) {
+      final group = actions[i].group;
+      if (group != seenGroup) {
+        if (i > 0) dividers++;
+        if (group != null) groupHeaders++;
+        seenGroup = group;
+      }
+    }
     // The menu rises from the button, clear of the text being written.
-    final menuHeight =
-        actions.length * kMinInteractiveDimension + 2 * SonderSpace.sm;
+    final menuHeight = actions.length * kMinInteractiveDimension +
+        groupHeaders * _groupHeaderHeight +
+        dividers * _dividerHeight +
+        2 * SonderSpace.sm;
     return PopupMenuButton<ComposerAction>(
       key: const Key('composer-actions'),
       tooltip: 'More actions',
@@ -776,20 +801,42 @@ class _ActionsMenu extends StatelessWidget {
       position: PopupMenuPosition.over,
       offset: Offset(0, -menuHeight),
       onSelected: (action) => action.onSelected(),
-      itemBuilder: (context) => [
-        for (final action in actions)
-          PopupMenuItem<ComposerAction>(
-            key: Key('composer-action-${action.id}'),
-            value: action,
-            child: Row(children: [
-              Icon(action.icon, size: 18, color: tokens.text2),
-              const SizedBox(width: SonderSpace.md),
-              Flexible(
-                child: Text(action.label, overflow: TextOverflow.ellipsis),
-              ),
-            ]),
-          ),
-      ],
+      itemBuilder: (context) {
+        final items = <PopupMenuEntry<ComposerAction>>[];
+        String? currentGroup;
+        for (var i = 0; i < actions.length; i++) {
+          final action = actions[i];
+          if (action.group != currentGroup) {
+            if (items.isNotEmpty) {
+              items.add(const PopupMenuDivider(height: _dividerHeight));
+            }
+            if (action.group != null) {
+              items.add(
+                PopupMenuItem<ComposerAction>(
+                  enabled: false,
+                  height: _groupHeaderHeight,
+                  child: Text(action.group!, style: labelStyle),
+                ),
+              );
+            }
+            currentGroup = action.group;
+          }
+          items.add(
+            PopupMenuItem<ComposerAction>(
+              key: Key('composer-action-${action.id}'),
+              value: action,
+              child: Row(children: [
+                Icon(action.icon, size: 18, color: tokens.text2),
+                const SizedBox(width: SonderSpace.md),
+                Flexible(
+                  child: Text(action.label, overflow: TextOverflow.ellipsis),
+                ),
+              ]),
+            ),
+          );
+        }
+        return items;
+      },
       // A 48 dp target around a 36 dp circle, like Send at the other end.
       child: SizedBox.square(
         dimension: SonderSpace.x5,
@@ -1312,8 +1359,15 @@ class CommandBrowser extends StatefulWidget {
   final CommandCatalog catalog;
   final bool fromServer;
 
-  const CommandBrowser(
-      {super.key, required this.catalog, required this.fromServer});
+  /// Optional category to open directly (when present in [catalog]).
+  final String? initialCategory;
+
+  const CommandBrowser({
+    super.key,
+    required this.catalog,
+    required this.fromServer,
+    this.initialCategory,
+  });
 
   @override
   State<CommandBrowser> createState() => _CommandBrowserState();
@@ -1327,6 +1381,10 @@ class _CommandBrowserState extends State<CommandBrowser> {
   @override
   void initState() {
     super.initState();
+    final initial = widget.initialCategory;
+    if (initial != null && widget.catalog.byCategory.containsKey(initial)) {
+      _category = initial;
+    }
     _search.addListener(() {
       final next = _search.text.trim().toLowerCase();
       if (next == _query) return;

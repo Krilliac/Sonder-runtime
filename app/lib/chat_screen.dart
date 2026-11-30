@@ -652,14 +652,95 @@ class _ChatScreenState extends State<ChatScreen>
 
   // -- Navigation -------------------------------------------------------------
 
-  Future<void> _openCommandBrowser() async {
+  Future<void> _openCommandBrowser({String? initialCategory}) async {
     final picked = await showDialog<String>(
       context: context,
       builder: (_) => CommandBrowser(
-          catalog: _chat.catalog, fromServer: _chat.catalogFromServer),
+        catalog: _chat.catalog,
+        fromServer: _chat.catalogFromServer,
+        initialCategory: initialCategory,
+      ),
     );
     if (picked == null || !mounted) return;
     _pickCommand(picked);
+  }
+
+  bool _catalogHasCommand(Set<String> names) {
+    for (final cmd in _chat.catalog.commands) {
+      final lower = cmd.name.toLowerCase();
+      final head = lower.split(RegExp(r'\s+')).first;
+      if (names.contains(lower) || names.contains(head)) return true;
+    }
+    return false;
+  }
+
+  List<ComposerAction> _composerActions() {
+    final hasImage = _catalogHasCommand(const {'/img', '/image'});
+    final hasGif = _catalogHasCommand(const {'/gif'});
+    final has3d = _catalogHasCommand(const {'/3d', '/model3d'});
+    final hasMoreAssets = _chat.catalog.byCategory.containsKey('creative') ||
+        _catalogHasCommand(
+            const {'/asset', '/assets', '/assetgen', '/artifact'});
+    return [
+      ComposerAction(
+        id: 'commands',
+        icon: Icons.terminal_rounded,
+        label: 'Browse commands',
+        onSelected: () => unawaited(_openCommandBrowser()),
+      ),
+      ComposerAction(
+        id: 'project',
+        icon: Icons.folder_outlined,
+        label: 'Set project',
+        onSelected: () => unawaited(_editProject()),
+      ),
+      ComposerAction(
+        id: 'server-conversations',
+        icon: Icons.link_outlined,
+        label: 'Server conversations',
+        onSelected: () => unawaited(_openAppControl()),
+      ),
+      ComposerAction(
+        id: 'execution-mode',
+        icon: Icons.alt_route_rounded,
+        label:
+            'Execution mode (${executionModeShortLabel(_chat.executionMode)})',
+        onSelected: () => unawaited(_openExecutionModePicker()),
+      ),
+      if (hasImage)
+        ComposerAction(
+          id: 'create-image',
+          icon: Icons.image_outlined,
+          label: 'Image',
+          group: 'Create',
+          onSelected: () => _pickCommand('/img'),
+        ),
+      if (hasGif)
+        ComposerAction(
+          id: 'create-gif',
+          icon: Icons.gif_box_outlined,
+          label: 'GIF',
+          group: 'Create',
+          onSelected: () => _pickCommand('/gif'),
+        ),
+      if (has3d)
+        ComposerAction(
+          id: 'create-3d',
+          icon: Icons.view_in_ar_outlined,
+          label: '3D model',
+          group: 'Create',
+          onSelected: () => _pickCommand('/3d'),
+        ),
+      if (hasMoreAssets)
+        ComposerAction(
+          id: 'create-more-assets',
+          icon: Icons.auto_awesome_outlined,
+          label: 'More assets',
+          group: 'Create',
+          onSelected: () =>
+              unawaited(_openCommandBrowser(initialCategory: 'creative')),
+        ),
+    ];
   }
 
   void _selectModel(String m) {
@@ -960,33 +1041,7 @@ class _ChatScreenState extends State<ChatScreen>
                 onKey: _onComposerKey,
                 modeChip: _modeChip(),
                 onOpenCommands: _openCommandBrowser,
-                actions: [
-                  ComposerAction(
-                    id: 'commands',
-                    icon: Icons.terminal_rounded,
-                    label: 'Browse commands',
-                    onSelected: () => unawaited(_openCommandBrowser()),
-                  ),
-                  ComposerAction(
-                    id: 'project',
-                    icon: Icons.folder_outlined,
-                    label: 'Set project',
-                    onSelected: () => unawaited(_editProject()),
-                  ),
-                  ComposerAction(
-                    id: 'server-conversations',
-                    icon: Icons.link_outlined,
-                    label: 'Server conversations',
-                    onSelected: () => unawaited(_openAppControl()),
-                  ),
-                  ComposerAction(
-                    id: 'execution-mode',
-                    icon: Icons.alt_route_rounded,
-                    label:
-                        'Execution mode (${executionModeShortLabel(_chat.executionMode)})',
-                    onSelected: () => unawaited(_openExecutionModePicker()),
-                  ),
-                ],
+                actions: _composerActions(),
                 desktop: desktop,
                 models: _chat.models,
                 model: _chat.model,
