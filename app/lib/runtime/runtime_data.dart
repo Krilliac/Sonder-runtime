@@ -18,6 +18,8 @@ import '../account_session.dart';
 import '../api.dart';
 import '../api/transport.dart' show ResponseTooLargeException, sendRequest;
 
+export '../api.dart' show ScopedExtensionRecord;
+
 /// Largest runtime panel response read into memory, in bytes.
 const runtimeResponseMaxBytes = 4 * 1024 * 1024;
 
@@ -279,6 +281,17 @@ abstract interface class OperationsEventsDataSource {
   Future<OperationsEventsPage> operationsEvents({int limit = 50, String? cursor});
 }
 
+/// Optional admin extension registry control capability implemented by
+/// [HttpRuntimeDataSource].
+abstract interface class ExtensionControlDataSource {
+  Future<void> controlExtension(
+    String extensionId,
+    String action, {
+    required String scope,
+    String? projectId,
+  });
+}
+
 /// One non-sensitive fanout history row from `GET /v1/fanout`.
 class FanoutSummary {
   final String id;
@@ -428,7 +441,8 @@ class HttpRuntimeDataSource
     implements
         RuntimeDataSource,
         JobDetailDataSource,
-        OperationsEventsDataSource {
+        OperationsEventsDataSource,
+        ExtensionControlDataSource {
   final String baseUrl;
   final String apiKey;
   final AccountSession? accountSession;
@@ -714,5 +728,33 @@ class HttpRuntimeDataSource
       throw SonderException('Could not load audit log: unreadable response.');
     }
     return OperationsEventsPage.fromJson(Map<String, dynamic>.from(decoded));
+  }
+
+  @override
+  Future<void> controlExtension(
+    String extensionId,
+    String action, {
+    required String scope,
+    String? projectId,
+  }) async {
+    final cleanAction = action.trim().toLowerCase();
+    if (!const {'enable', 'disable', 'repair'}.contains(cleanAction)) {
+      throw ArgumentError.value(action, 'action', 'unsupported extension action');
+    }
+    final cleanId = extensionId.trim();
+    if (cleanId.isEmpty || cleanId.contains('/')) {
+      throw ArgumentError.value(extensionId, 'extensionId', 'invalid extension id');
+    }
+    final cleanScope = scope.trim().isEmpty ? 'global' : scope.trim();
+    final cleanProject = projectId?.trim() ?? '';
+    await _send(
+      'POST',
+      _uri('/v1/extensions/registry/${Uri.encodeComponent(cleanId)}/$cleanAction'),
+      'Could not $cleanAction extension $cleanId',
+      body: {
+        'scope': cleanScope,
+        if (cleanProject.isNotEmpty) 'project_id': cleanProject,
+      },
+    );
   }
 }

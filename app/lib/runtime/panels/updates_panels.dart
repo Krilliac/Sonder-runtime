@@ -6,8 +6,54 @@ class _ExtensionRegistrySection extends StatelessWidget {
 
   const _ExtensionRegistrySection({required this.status});
 
+  Future<void> _confirmAndRun(
+    BuildContext context,
+    _RuntimeScreenState s,
+    ExtensionRecord record,
+    String action,
+  ) async {
+    final projectId = record is ScopedExtensionRecord ? record.projectId : null;
+    final title = switch (action) {
+      'enable' => 'Enable extension?',
+      'disable' => 'Disable extension?',
+      _ => 'Repair extension?',
+    };
+    final scopeLine = projectId == null || projectId.isEmpty
+        ? 'Scope: ${record.scope.isEmpty ? 'global' : record.scope}'
+        : 'Scope: ${record.scope} (project $projectId)';
+    final confirmed = await showDialog<bool>(
+      context: context,
+      builder: (context) => AlertDialog(
+        key: const Key('ext-confirm-dialog'),
+        title: Text(title),
+        content: Text(
+          '${action[0].toUpperCase()}${action.substring(1)} '
+          '${record.extensionId} (v${record.version})?\n$scopeLine',
+        ),
+        actions: [
+          TextButton(
+            onPressed: () => Navigator.of(context).pop(false),
+            child: const Text('Cancel'),
+          ),
+          FilledButton(
+            key: const Key('ext-confirm-submit'),
+            onPressed: () => Navigator.of(context).pop(true),
+            child: Text('${action[0].toUpperCase()}${action.substring(1)}'),
+          ),
+        ],
+      ),
+    );
+    if (confirmed == true) {
+      await s._runExtensionAction(record, action);
+    }
+  }
+
   @override
   Widget build(BuildContext context) {
+    final s = context.findAncestorStateOfType<_RuntimeScreenState>();
+    final canControl = s != null &&
+        s._hostAdminAllowed &&
+        s._data is ExtensionControlDataSource;
     return SettingsSection(
       key: const Key('extensions-section'),
       title: 'Extensions',
@@ -22,22 +68,61 @@ class _ExtensionRegistrySection extends StatelessWidget {
           const RuntimeEmptyRow('No extension installations are registered.',
               icon: Icons.extension_outlined)
         else
-          for (final record in status.records)
-            RuntimeRow(
-              kind: record.enabled && record.healthState == 'healthy'
-                  ? StatusKind.ok
-                  : record.enabled
-                      ? StatusKind.warn
-                      : StatusKind.skipped,
-              word: record.enabled ? record.healthState : 'off',
-              title: RuntimeRowTitle(record.extensionId, mono: true),
-              subtitle: RuntimeRowDetail([
-                '${record.scope} · v${record.version}',
-                record.enabled ? 'enabled' : 'disabled',
-                if (record.memoryLimitBytes != null)
-                  'memory ${record.memoryLimitBytes} B',
-              ].join(' · ')),
-            ),
+          for (final record in status.records) ...[
+            Builder(builder: (context) {
+              final projectId =
+                  record is ScopedExtensionRecord ? record.projectId : null;
+              final rowKey = s?._extensionRowKey(record) ?? record.extensionId;
+              final busy = s?._extensionBusy.contains(rowKey) ?? false;
+              final outcome = s?._extensionOutcomes[rowKey];
+              final toggleAction = record.enabled ? 'disable' : 'enable';
+              return RuntimeRow(
+                kind: record.enabled && record.healthState == 'healthy'
+                    ? StatusKind.ok
+                    : record.enabled
+                        ? StatusKind.warn
+                        : StatusKind.skipped,
+                word: record.enabled ? record.healthState : 'off',
+                title: RuntimeRowTitle(record.extensionId, mono: true),
+                subtitle: RuntimeRowDetail([
+                  '${record.scope} · v${record.version}',
+                  if (projectId != null && projectId.isNotEmpty)
+                    'project $projectId',
+                  record.enabled ? 'enabled' : 'disabled',
+                  if (record.memoryLimitBytes != null)
+                    'memory ${record.memoryLimitBytes} B',
+                ].join(' · ')),
+                actions: !canControl
+                    ? const []
+                    : [
+                        OutlinedButton(
+                          key: Key('ext-toggle-${record.extensionId}'),
+                          onPressed: busy
+                              ? null
+                              : () => _confirmAndRun(
+                                  context, s, record, toggleAction),
+                          child: Text(record.enabled ? 'Disable' : 'Enable'),
+                        ),
+                        OutlinedButton(
+                          key: Key('ext-repair-${record.extensionId}'),
+                          onPressed: busy
+                              ? null
+                              : () => _confirmAndRun(
+                                  context, s, record, 'repair'),
+                          child: const Text('Repair'),
+                        ),
+                      ],
+                below: outcome == null
+                    ? null
+                    : OutcomeView(
+                        outcome,
+                        onDismiss: s == null
+                            ? null
+                            : () => s._dismissExtensionOutcome(rowKey),
+                      ),
+              );
+            }),
+          ],
       ],
     );
   }

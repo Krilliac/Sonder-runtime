@@ -283,6 +283,10 @@ class _RuntimeScreenState extends State<RuntimeScreen>
   final Set<String> _stopping = {};
   final Map<String, ActionOutcome> _runOutcomes = {};
 
+  /// Extension registry rows with an enable/disable/repair action in flight.
+  final Set<String> _extensionBusy = {};
+  final Map<String, ActionOutcome> _extensionOutcomes = {};
+
   /// Approvals: call ids being checked, call ids being approved (after the
   /// sheet), nonces being revoked, bulk flags, and each one's outcome.
   final Set<String> _approvalBusy = {};
@@ -351,6 +355,8 @@ class _RuntimeScreenState extends State<RuntimeScreen>
       _updateStatus = null;
       _extensionRegistry = null;
       _runOutcomes.clear();
+      _extensionBusy.clear();
+      _extensionOutcomes.clear();
       _console.clear();
       _tracked.clear();
       _commandOf.clear();
@@ -1828,6 +1834,67 @@ class _RuntimeScreenState extends State<RuntimeScreen>
       return;
     }
     if (!stopped) throw const _ActionFailed();
+  }
+
+  String _extensionRowKey(ExtensionRecord record) {
+    final projectId = record is ScopedExtensionRecord ? record.projectId : null;
+    return '${record.extensionId}|${record.scope}|${projectId ?? ''}';
+  }
+
+  void _dismissExtensionOutcome(String rowKey) {
+    setState(() => _extensionOutcomes.remove(rowKey));
+  }
+
+  Future<void> _runExtensionAction(
+      ExtensionRecord record, String action) async {
+    final control = _data is ExtensionControlDataSource
+        ? _data as ExtensionControlDataSource
+        : null;
+    if (control == null || !_hostAdminAllowed) return;
+    final rowKey = _extensionRowKey(record);
+    if (_extensionBusy.contains(rowKey)) return;
+    final projectId = record is ScopedExtensionRecord ? record.projectId : null;
+    final generation = _statusGeneration;
+    setState(() {
+      _extensionBusy.add(rowKey);
+      _extensionOutcomes.remove(rowKey);
+    });
+    try {
+      await control.controlExtension(
+        record.extensionId,
+        action,
+        scope: record.scope,
+        projectId: projectId,
+      );
+      if (!mounted || generation != _statusGeneration) return;
+      final refreshed = await _api.fetchExtensionRegistry();
+      if (!mounted || generation != _statusGeneration) return;
+      final verb = switch (action) {
+        'enable' => 'Enabled',
+        'disable' => 'Disabled',
+        _ => 'Repaired',
+      };
+      setState(() {
+        if (refreshed != null) _extensionRegistry = refreshed;
+        _extensionOutcomes[rowKey] =
+            ActionOutcome.ok('$verb ${record.extensionId}.', word: 'done');
+      });
+    } on SonderException catch (e) {
+      if (!mounted || generation != _statusGeneration) return;
+      setState(() {
+        _extensionOutcomes[rowKey] = ActionOutcome.failed(e.message);
+      });
+    } catch (e) {
+      if (!mounted || generation != _statusGeneration) return;
+      setState(() {
+        _extensionOutcomes[rowKey] = ActionOutcome.failed(
+            RequestFailure.read(e, resource: 'extension $action').message);
+      });
+    } finally {
+      if (mounted && generation == _statusGeneration) {
+        setState(() => _extensionBusy.remove(rowKey));
+      }
+    }
   }
 
   Future<void> _serverLifecycle(String actionId) {

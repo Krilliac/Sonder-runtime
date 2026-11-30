@@ -1498,8 +1498,16 @@ class SonderApi implements SonderApiPort {
       );
     }
     try {
-      return ExtensionRegistryStatus.fromJson(
-          decodeJsonObject(resp, 'extension registry status'));
+      final raw = decodeJsonObject(resp, 'extension registry status');
+      final persistence = raw['persistence']?.toString() ?? 'unknown';
+      final records = ((raw['records'] as List<dynamic>?) ?? const [])
+          .whereType<Map<String, dynamic>>()
+          .map(ScopedExtensionRecord.fromJson)
+          .toList(growable: false);
+      return ExtensionRegistryStatus(
+        persistence: persistence,
+        records: records,
+      );
     } catch (_) {
       throw SonderException('Could not parse extension registry status.');
     }
@@ -4296,6 +4304,38 @@ class SaasConfig {
       features: Map.unmodifiable(features),
       tierLimits: _intMap(json['tier_limits']),
       apiKeyTtlSeconds: _asInt(json['api_key_ttl_seconds']),
+    );
+  }
+}
+
+/// Extension record that also preserves the server's `project_id` field for
+/// scoped enable/disable/repair requests.
+class ScopedExtensionRecord extends ExtensionRecord {
+  final String? projectId;
+
+  const ScopedExtensionRecord({
+    required super.extensionId,
+    required super.scope,
+    required super.version,
+    required super.enabled,
+    required super.healthState,
+    super.memoryLimitBytes,
+    super.artifactDigest,
+    this.projectId,
+  });
+
+  factory ScopedExtensionRecord.fromJson(Map<String, dynamic> json) {
+    final base = ExtensionRecord.fromJson(json);
+    final rawProject = json['project_id']?.toString().trim() ?? '';
+    return ScopedExtensionRecord(
+      extensionId: base.extensionId,
+      scope: base.scope,
+      version: base.version,
+      enabled: base.enabled,
+      healthState: base.healthState,
+      memoryLimitBytes: base.memoryLimitBytes,
+      artifactDigest: base.artifactDigest,
+      projectId: rawProject.isEmpty ? null : rawProject,
     );
   }
 }
