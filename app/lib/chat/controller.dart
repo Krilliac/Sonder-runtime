@@ -123,15 +123,133 @@ bool transcriptsDiffer(List<ChatMessage> a, List<ChatMessage> b) {
   return false;
 }
 
+/// [server] (a replayed transcript, role and content only) merged onto
+/// [local] position by position, so a replay never wipes what only the app
+/// keeps (tool cards, reasoning, response metadata, diagnostics):
+///
+/// * same role and content: the local message, untouched;
+/// * same role, different content: the server's content (and no error
+///   flag, since the server holds a finished message), with the local
+///   reasoning, metadata, diagnostic and tool runs carried over;
+/// * different role: a different message, so the server's replaces it;
+/// * server extras are appended; local extras beyond the server's
+///   transcript are kept.
+///
+/// Pending rows in [local] are skipped (they are never persisted).
+List<ChatMessage> mergeReplayedTranscript(
+    List<ChatMessage> local, List<ChatMessage> server) {
+  final kept = local.where((m) => !m.pending).toList(growable: false);
+  final merged = <ChatMessage>[];
+  for (var i = 0; i < server.length; i++) {
+    final s = server[i];
+    if (i >= kept.length) {
+      merged.add(s);
+      continue;
+    }
+    final l = kept[i];
+    if (l.role != s.role) {
+      merged.add(s);
+    } else if (l.content == s.content) {
+      merged.add(l);
+    } else {
+      merged.add(l.copyWith(content: s.content, error: false));
+    }
+  }
+  for (var i = server.length; i < kept.length; i++) {
+    merged.add(kept[i]);
+  }
+  return merged;
+}
+
 final RegExp _sensitiveArgKey = RegExp(
   r'token|secret|password|passwd|api[_-]?key|auth|bearer|cookie|credential|private[_-]?key',
   caseSensitive: false,
 );
 
-final RegExp _sensitiveInlineValue = RegExp(
-  r'((?:bearer\s+|(?:token|secret|password|api[_-]?key)\s*[=:]\s*))\S+',
+/// A key name that labels a credential: `password`, `DB_PASSWORD`,
+/// `api_key`, `OPENAI_API_KEY`, `client_secret`, `GITHUB_TOKEN`,
+/// `Authorization`, `auth`, ... (`tokens`/`tokenizer` and `author` are not).
+const String _secretKeyName = r'[\w.-]*?(?:passw(?:or)?d|passphrase|secret|'
+    r'token(?![a-z])|api[_-]?key|apikey|access[_-]?key|private[_-]?key|'
+    r'credentials?|authorization|auth(?![a-z])|cookie)[\w.-]*';
+
+/// A value: an already redacted marker, a quoted string, an auth scheme
+/// plus its credential, or a run of characters up to a separator.
+const String _secretValue =
+    r'''(?:\[redacted\]|"(?:[^"\\]|\\.)*"|'(?:[^'\\]|\\.)*'|'''
+    r'''(?:bearer|basic|token)\s+[^\s,;}\]"']+|[^\s,;}\]]+)''';
+
+/// `"key": "value"`, `'key': 'value'` (JSON, Python dict literals).
+final RegExp _quotedSecretPair = RegExp(
+  '(["\'])($_secretKeyName)\\1(\\s*[:=]\\s*)($_secretValue)',
   caseSensitive: false,
 );
+
+/// `key=value`, `key: value`, `KEY=value` (env dumps, headers, CLI flags,
+/// Dart map literals).
+final RegExp _bareSecretPair = RegExp(
+  '(?<![\\w"\'])($_secretKeyName)(\\s*[:=]\\s*)($_secretValue)',
+  caseSensitive: false,
+);
+
+/// Credential shapes recognisable without a key name.
+final List<(RegExp, String)> _secretShapes = [
+  (
+    RegExp(r'-----BEGIN [A-Z ]*PRIVATE KEY-----[\s\S]*?'
+        r'(?:-----END [A-Z ]*PRIVATE KEY-----|$)'),
+    '[redacted private key]'
+  ),
+  (RegExp(r'\bbearer\s+[A-Za-z0-9._~+/=-]+', caseSensitive: false),
+    'Bearer [redacted]'),
+  (RegExp(r'\beyJ[\w-]{6,}\.[\w-]{6,}\.[\w-]{6,}'), '[redacted]'),
+  (RegExp(r'\bsk-[\w-]{16,}'), '[redacted]'),
+  (RegExp(r'\bgh[pousr]_[A-Za-z0-9]{20,}'), '[redacted]'),
+  (RegExp(r'\bgithub_pat_\w{20,}'), '[redacted]'),
+  (RegExp(r'\bxox[abposr]-[A-Za-z0-9-]{10,}'), '[redacted]'),
+  (RegExp(r'\bAKIA[0-9A-Z]{16}\b'), '[redacted]'),
+];
+
+/// `scheme://user:password@host`: keeps the user, drops the password.
+final RegExp _urlCredentials =
+    RegExp(r'(\b[a-z][a-z0-9+.-]*://[^\s/:@]+:)[^\s/@]+@', caseSensitive: false);
+
+String _redactedLike(String value) {
+  if (value.length >= 2 &&
+      (value.startsWith('"') || value.startsWith("'")) &&
+      value.endsWith(value[0])) {
+    return '${value[0]}[redacted]${value[0]}';
+  }
+  return '[redacted]';
+}
+
+/// [text] with credentials replaced by `[redacted]`: key/value pairs whose
+/// key names a credential (quoted JSON/dict keys and bare `KEY=value` /
+/// `Key: value` forms), auth headers, credentials in URLs, private key
+/// blocks and well-known token shapes. Best-effort pattern matching for
+/// text persisted to disk; it is not a guarantee.
+String redactCredentials(String text) {
+  if (text.isEmpty) return text;
+  var out = text.replaceAllMapped(
+    _quotedSecretPair,
+    (m) => '${m[1]}${m[2]}${m[1]}${m[3]}${_redactedLike(m[4]!)}',
+  );
+  out = out.replaceAllMapped(
+    _bareSecretPair,
+    (m) => '${m[1]}${m[2]}${_redactedLike(m[3]!)}',
+  );
+  out = out.replaceAllMapped(_urlCredentials, (m) => '${m[1]}[redacted]@');
+  for (final (pattern, replacement) in _secretShapes) {
+    out = out.replaceAll(pattern, replacement);
+  }
+  return out;
+}
+
+String _boundedRedacted(String text, int max) {
+  // Bound first so the redaction work is bounded too; a value cut at the
+  // limit still sits behind its key and is redacted.
+  final bounded = text.length > max ? '${text.substring(0, max)}...' : text;
+  return redactCredentials(bounded);
+}
 
 String _redactToolSummary(ChatStreamToolEvent e) {
   String raw;
@@ -150,16 +268,15 @@ String _redactToolSummary(ChatStreamToolEvent e) {
   } else {
     return '';
   }
-  raw = raw.replaceAllMapped(
-    _sensitiveInlineValue,
-    (m) => '${m.group(1)}[redacted]',
-  );
-  if (raw.length > 1024) return '${raw.substring(0, 1024)}...';
-  return raw;
+  return _boundedRedacted(raw, 1024);
 }
 
 /// Convert a live [ChatStreamToolEvent] into a persisted [ChatToolRun].
-/// Approval tokens and raw execution arguments are never stored.
+///
+/// Approval tokens, companion argument digests and the raw argument map are
+/// never stored. The summary (the preview, or the arguments rendered as
+/// `key=value` with credential-named keys blanked), the error and the first
+/// 4096 characters of the output all pass through [redactCredentials].
 ChatToolRun toolRunFromEvent(ChatStreamToolEvent e) {
   final resultText = (e.result?.output ?? '').isNotEmpty
       ? e.result!.output
@@ -177,10 +294,8 @@ ChatToolRun toolRunFromEvent(ChatStreamToolEvent e) {
     risk: e.risk,
     ok: e.ok,
     denied: e.denied,
-    error: e.error ?? '',
-    output: resultText.length > 4096
-        ? '${resultText.substring(0, 4096)}...'
-        : resultText,
+    error: _boundedRedacted(e.error ?? '', 1024),
+    output: _boundedRedacted(resultText, 4096),
   );
 }
 
@@ -1119,6 +1234,16 @@ class ChatController extends ChangeNotifier {
           (replayed.length == localKept.length &&
               transcriptsDiffer(localKept, replayed));
       if (!differs) return;
+      final merged = mergeReplayedTranscript(localKept, replayed);
+      // Nothing new from the server (e.g. only the local error flag
+      // differed on an otherwise identical message): keep everything.
+      if (merged.length == localKept.length) {
+        var same = true;
+        for (var i = 0; i < merged.length && same; i++) {
+          same = identical(merged[i], localKept[i]);
+        }
+        if (same) return;
+      }
 
       var title = existing.title;
       if (title.trim().isEmpty || title == 'New chat' || title == existing.id) {
@@ -1134,11 +1259,11 @@ class ChatController extends ChangeNotifier {
       final nextThreads = List<ChatThread>.of(_threads);
       nextThreads[idx] = existing.copyWith(
         title: title,
-        messages: replayed,
+        messages: merged,
       );
       _threads = nextThreads;
       if (threadId == _currentThreadId) {
-        _setEntries(replayed);
+        _setEntries(merged);
         _refreshLocalContextMeter();
       }
       _notify();
@@ -1801,6 +1926,13 @@ class ChatController extends ChangeNotifier {
     if (ev == null) {
       return const ApprovalOutcome(ApprovalStatus.failed,
           message: 'Client tool call is no longer active.');
+    }
+    // Defence in depth: only a call paused for this person's decision runs.
+    // A settled (done, denied, error, expired) or already running call is
+    // never executed again by a stale or repeated approve.
+    if (!ev.isAwaitingClientApproval) {
+      return const ApprovalOutcome(ApprovalStatus.failed,
+          message: 'Client tool call is not awaiting approval.');
     }
     final expectedTool = ev.tool.trim();
     final suppliedTool = toolName.trim();

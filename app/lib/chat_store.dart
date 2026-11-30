@@ -548,11 +548,28 @@ class ChatStore {
     }
   }
 
+  /// The [maxThreads] threads that get a file. Threads with stored messages
+  /// rank first (newest first); message-less threads (a server session the
+  /// app has only listed, a fresh "New chat") only fill the slots left, so
+  /// they can never evict a conversation that exists nowhere else.
+  static List<ChatThread> _threadsToKeep(List<ChatThread> threads) {
+    int newestFirst(ChatThread a, ChatThread b) =>
+        b.updatedAt.compareTo(a.updatedAt);
+    bool hasStoredMessages(ChatThread t) => t.messages.any((m) => !m.pending);
+    final withMessages = threads.where(hasStoredMessages).toList()
+      ..sort(newestFirst);
+    final kept = withMessages.take(maxThreads).toList();
+    final free = maxThreads - kept.length;
+    if (free > 0) {
+      final empty = threads.where((t) => !hasStoredMessages(t)).toList()
+        ..sort(newestFirst);
+      kept.addAll(empty.take(free));
+    }
+    return kept;
+  }
+
   static Future<bool> _saveNow(List<ChatThread> threads) async {
-    final kept = ([...threads]
-          ..sort((a, b) => b.updatedAt.compareTo(a.updatedAt)))
-        .take(maxThreads)
-        .toList();
+    final kept = _threadsToKeep(threads);
     final keepNames = <String>{};
     var ok = true;
     for (final thread in kept) {

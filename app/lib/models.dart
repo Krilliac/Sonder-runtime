@@ -629,11 +629,20 @@ class ChatRefusal {
       };
 }
 
-/// Persisted, redacted summary of one tool call on a saved assistant turn.
+/// Persisted summary of one tool call on a saved assistant turn.
 ///
-/// Approval tokens and raw execution arguments are never stored. A pending
-/// approval (`awaiting_client_approval` / `awaiting_approval`) reloads as
-/// `expired` because the server-side call may no longer be active.
+/// What is stored: ids, tool name, state, digest, language/backend/target/
+/// risk, ok/denied, a [summary] (the call's preview, or its arguments
+/// rendered as `key=value`; up to 1024 chars), the [error] (up to 1024
+/// chars) and the start of the [output] (up to 4096 chars of the result or
+/// stdout tail). The controller passes summary, error and output through
+/// credential redaction (`redactCredentials`, best-effort pattern matching)
+/// before they reach this type. Approval tokens, companion argument digests
+/// and the raw argument map are never stored.
+///
+/// A pending approval (`awaiting_client_approval` / `awaiting_approval`)
+/// reloads as `expired` because the server-side call may no longer be
+/// active.
 class ChatToolRun {
   static const String expiredApprovalMessage =
       'Approval expired after reload; rerun the turn to try again.';
