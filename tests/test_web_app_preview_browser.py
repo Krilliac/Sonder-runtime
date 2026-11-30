@@ -70,7 +70,9 @@ function watch(name, f, onReady) {
 function run(f, lang, code) {
   f.contentWindow.postMessage({type: 'sonder-preview-run', lang: lang, code: code}, '*');
 }
-var html = frame(), twice = frame(), js = frame(), cookie = frame(), pdoc = frame(), sib = frame();
+var html = frame(), twice = frame(), js = frame(), cookie = frame(), pdoc = frame(), sib = frame(),
+    wheel = frame();
+wheel.style.cssText = 'position:fixed;left:0;top:0;width:300px;height:200px;z-index:9;border:0';
 watch('html', html, function (f) { run(f, 'html', '<p style="height:300px">hi</p>'); });
 watch('twice', twice, function (f) {
   // An unsupported language consumes the one run without replacing the document, so
@@ -84,6 +86,9 @@ watch('cookie', cookie, function (f) {
 });
 watch('pdoc', pdoc, function (f) {
   run(f, 'js', 'try { parent.document.title; } catch (e) { throw new Error("parent:" + e.name); }');
+});
+watch('wheel', wheel, function (f) {
+  run(f, 'js', 'for (var i = 0; i < 200; i++) { console.log("line " + i); }');
 });
 // A sibling frame (not the sandbox's parent) tries to run code in the last frame.
 var sibling = document.createElement('iframe');
@@ -190,6 +195,39 @@ class _Cdp:
         self._sock.close()
 
 
+def _drive_wheel_and_keys(cdp: "_Cdp") -> None:
+    """Trusted wheel and key input over the 'wheel' frame (top-left, 300x200, 200 log lines).
+
+    The frame's own document scrolls first; only input it cannot use is forwarded.
+    """
+    def messages() -> list[dict]:
+        reply = cdp.call("Runtime.evaluate", expression="JSON.stringify(window.R || [])",
+                         returnByValue=True)
+        return [m for m in json.loads(reply["result"]["result"]["value"]) if m["name"] == "wheel"]
+
+    deadline = time.monotonic() + 30
+    while time.monotonic() < deadline:
+        if any(m["d"].get("type") == "sonder-preview-size" and m["d"]["height"] >= 1000
+               for m in messages()):
+            break
+        time.sleep(0.3)
+    time.sleep(0.3)
+    for _ in range(60):
+        cdp.call("Input.dispatchMouseEvent", type="mouseWheel", x=50, y=50, deltaX=0, deltaY=100)
+        time.sleep(0.03)
+    time.sleep(0.5)
+    for event_type in ("mousePressed", "mouseReleased"):
+        cdp.call("Input.dispatchMouseEvent", type=event_type, x=50, y=50, button="left",
+                 clickCount=1)
+    for _ in range(5):
+        cdp.call("Input.dispatchKeyEvent", type="rawKeyDown", key="ArrowDown", code="ArrowDown",
+                 windowsVirtualKeyCode=40)
+        cdp.call("Input.dispatchKeyEvent", type="keyUp", key="ArrowDown", code="ArrowDown",
+                 windowsVirtualKeyCode=40)
+        time.sleep(0.05)
+    time.sleep(0.5)
+
+
 @pytest.fixture(scope="module")
 def results():
     server = http.server.ThreadingHTTPServer(
@@ -236,6 +274,10 @@ def results():
                                      returnByValue=True)
                     collected = json.loads(reply["result"]["result"]["value"])
                     break
+            _drive_wheel_and_keys(cdp)
+            reply = cdp.call("Runtime.evaluate", expression="JSON.stringify(window.R || [])",
+                             returnByValue=True)
+            collected = json.loads(reply["result"]["result"]["value"])
     finally:
         if cdp is not None:
             cdp.close()
@@ -287,3 +329,18 @@ def test_message_from_a_non_parent_source_is_ignored(results):
 def test_cookie_and_parent_document_access_throw(results):
     assert any("cookie:SecurityError" in e for e in _errors(results, "cookie"))
     assert any("parent:SecurityError" in e for e in _errors(results, "pdoc"))
+
+
+def test_wheel_the_frame_cannot_use_is_forwarded_to_the_parent(results):
+    # 60 wheel steps of 100px over a frame whose own document scrolls about 3400px: the
+    # first ~35 are used by the frame, so only the rest may be forwarded.
+    wheel = [m for m in results["wheel"] if m.get("type") == "sonder-preview-wheel"]
+    assert wheel, results["wheel"]
+    assert all(isinstance(m["dy"], (int, float)) and m["dy"] > 0 for m in wheel), wheel
+    steps_forwarded_by_wheel = [m for m in wheel if m["dy"] == 100]
+    assert 10 <= len(steps_forwarded_by_wheel) <= 40, len(steps_forwarded_by_wheel)
+
+
+def test_scroll_keys_at_the_end_are_forwarded_with_the_key_step(results):
+    keys = [m for m in results["wheel"] if m.get("type") == "sonder-preview-wheel" and m["dy"] == 40]
+    assert len(keys) >= 3, results["wheel"]

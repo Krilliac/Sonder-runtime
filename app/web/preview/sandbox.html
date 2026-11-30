@@ -19,6 +19,11 @@
     {type:'sonder-preview-ready'}
     {type:'sonder-preview-size', height:<int>}
     {type:'sonder-preview-error', message:<short string>}
+    {type:'sonder-preview-wheel', dy:<number, CSS px, + = down>}
+  A wheel or scroll key (arrows, PageUp/PageDown, Space) that this page cannot scroll any
+  further is passed to the parent as 'sonder-preview-wheel', so the chat keeps scrolling
+  instead of stopping while the pointer or focus is over a long frame. Only trusted,
+  unhandled events are forwarded.
   Run is click-only in the app. The code runs on this page's main thread, so a synchronous
   endless loop (while(1){}) cannot be stopped from inside; the user closes or reloads the
   frame. There is deliberately no watchdog: none can interrupt the main thread.
@@ -65,7 +70,70 @@
     post({ type: 'sonder-preview-size', height: height });
   }
 
+  var LINE_PX = 16;
+  var SCROLL_KEY_PX = 40;
+
+  // Whether `el` (or an ancestor, up to the root) can still scroll by `dy` in the
+  // direction of its sign. The document's own scroller is checked last.
+  function canScroll(el, dy) {
+    var root = document.scrollingElement || document.documentElement;
+    var node = el && el.nodeType === 1 ? el : (el && el.parentElement) || null;
+    while (node && node !== document.body && node !== document.documentElement) {
+      var overflow = window.getComputedStyle(node).overflowY;
+      if ((overflow === 'auto' || overflow === 'scroll' || overflow === 'overlay') &&
+          node.scrollHeight > node.clientHeight) {
+        if (dy > 0 && node.scrollTop + node.clientHeight < node.scrollHeight - 1) { return true; }
+        if (dy < 0 && node.scrollTop > 0) { return true; }
+      }
+      node = node.parentElement;
+    }
+    if (!root) { return false; }
+    if (dy > 0) { return root.scrollTop + root.clientHeight < root.scrollHeight - 1; }
+    return root.scrollTop > 0;
+  }
+
+  function forwardScroll(target, dy) {
+    if (!isFinite(dy) || dy === 0 || canScroll(target, dy)) { return; }
+    post({ type: 'sonder-preview-wheel', dy: dy });
+  }
+
+  function onWheel(event) {
+    if (!event.isTrusted || event.defaultPrevented || event.ctrlKey) { return; }
+    var dy = event.deltaY;
+    if (event.deltaMode === 1) { dy *= LINE_PX; }
+    else if (event.deltaMode === 2) { dy *= window.innerHeight; }
+    forwardScroll(event.target, dy);
+  }
+
+  function onKeyDown(event) {
+    if (!event.isTrusted || event.defaultPrevented ||
+        event.ctrlKey || event.altKey || event.metaKey) { return; }
+    var target = event.target;
+    if (target && target.nodeType === 1) {
+      var tag = target.tagName;
+      if (tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT' || target.isContentEditable) { return; }
+    }
+    var page = window.innerHeight * 0.875;
+    var dy = 0;
+    switch (event.key) {
+      case 'ArrowDown': dy = SCROLL_KEY_PX; break;
+      case 'ArrowUp': dy = -SCROLL_KEY_PX; break;
+      case 'PageDown': dy = page; break;
+      case 'PageUp': dy = -page; break;
+      case ' ': dy = event.shiftKey ? -page : page; break;
+      default: return;
+    }
+    forwardScroll(target, dy);
+  }
+
+  // Installed after the document is replaced: document.open() erases the window's listeners.
+  function installScrollForwarding() {
+    window.addEventListener('wheel', onWheel, { passive: true });
+    window.addEventListener('keydown', onKeyDown, { passive: true });
+  }
+
   function startSizeReporter() {
+    installScrollForwarding();
     reportSize();
     if (typeof ResizeObserver === 'function') {
       var observer = new ResizeObserver(reportSize);

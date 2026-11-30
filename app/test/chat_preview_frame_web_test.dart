@@ -20,6 +20,7 @@ import 'package:web/web.dart' as web;
 const _ready = 'sonder-preview-ready';
 const _size = 'sonder-preview-size';
 const _error = 'sonder-preview-error';
+const _wheel = 'sonder-preview-wheel';
 
 class _Post {
   final web.Window target;
@@ -38,11 +39,13 @@ void main() {
   late List<_Post> posts;
   late List<double> sizes;
   late List<String> errors;
+  late List<double> wheels;
 
   setUp(() {
     posts = [];
     sizes = [];
     errors = [];
+    wheels = [];
     previewPostMessage =
         (target, message) => posts.add(_Post(target, message.dartify()));
   });
@@ -75,6 +78,7 @@ void main() {
         code: code,
         onSize: sizes.add,
         onError: errors.add,
+        onWheel: wheels.add,
       );
 
   group('iframe attributes', () {
@@ -463,6 +467,49 @@ void main() {
       expect(errors[1].length, previewMaxErrorChars + 1);
       expect(errors[1], endsWith('…'));
       expect(errors[2], 'Error');
+    });
+
+    test('a wheel step is clamped to +-1000 and kept in both directions', () {
+      final element = frame();
+      final handler = handlerFor(element);
+      final win = element.contentWindow;
+      handler.handle(_event(win, {'type': _wheel, 'dy': 120}));
+      handler.handle(_event(win, {'type': _wheel, 'dy': -40.5}));
+      handler.handle(_event(win, {'type': _wheel, 'dy': 1e9}));
+      handler.handle(_event(win, {'type': _wheel, 'dy': -1e9}));
+      expect(wheels, [120, -40.5, 1000, -1000]);
+      expect(posts, isEmpty);
+      expect(sizes, isEmpty);
+    });
+
+    test('a wheel with NaN, infinity or a non-number is ignored', () {
+      final element = frame();
+      final handler = handlerFor(element);
+      final win = element.contentWindow;
+      handler.handle(_event(win, {'type': _wheel, 'dy': double.nan}));
+      handler.handle(_event(win, {'type': _wheel, 'dy': double.infinity}));
+      handler.handle(
+          _event(win, {'type': _wheel, 'dy': double.negativeInfinity}));
+      handler.handle(_event(win, {'type': _wheel, 'dy': '100'}));
+      handler.handle(_event(win, {'type': _wheel, 'dy': null}));
+      handler.handle(_event(win, {
+        'type': _wheel,
+        'dy': [100]
+      }));
+      handler.handle(_event(win, {'type': _wheel}));
+      expect(wheels, isEmpty);
+    });
+
+    test('a wheel from another window is ignored', () {
+      final element = frame();
+      final other = frame();
+      final handler = handlerFor(element);
+      for (final source in <JSObject?>[web.window, other.contentWindow, null]) {
+        handler.handle(_event(source, {'type': _wheel, 'dy': 100}));
+      }
+      expect(wheels, isEmpty);
+      handler.handle(_event(element.contentWindow, {'type': _wheel, 'dy': 100}));
+      expect(wheels, [100]);
     });
   });
 

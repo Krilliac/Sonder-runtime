@@ -32,11 +32,16 @@ const previewMaxErrorChars = 200;
 const _typeReady = 'sonder-preview-ready';
 const _typeSize = 'sonder-preview-size';
 const _typeError = 'sonder-preview-error';
+const _typeWheel = 'sonder-preview-wheel';
+
+/// Largest scroll step taken from one wheel message, logical pixels.
+const double previewMaxWheelDelta = 1000;
 
 extension type _FrameMessage(JSObject _) implements JSObject {
   external JSAny? get type;
   external JSAny? get height;
   external JSAny? get message;
+  external JSAny? get dy;
 }
 
 /// Sends [message] to the preview frame's [target] window. The frame's origin
@@ -258,13 +263,16 @@ void configurePreviewFrame(web.HTMLIFrameElement frame,
 /// The run message is sent once, however often the frame says ready.
 /// Heights are clamped to the preview limits and NaN, infinity and
 /// non-numbers are dropped; error text is cut to [previewMaxErrorChars] and
-/// stripped of control characters.
+/// stripped of control characters. A wheel step (`dy`, positive = down) the
+/// frame could not use itself is clamped to +-[previewMaxWheelDelta], and NaN,
+/// infinity and non-numbers are dropped.
 class PreviewMessageHandler {
   final web.Window? Function() frameWindow;
   final PreviewKind kind;
   final String code;
   final void Function(double height) onSize;
   final void Function(String message) onError;
+  final void Function(double dy) onWheel;
   bool _sent = false;
 
   PreviewMessageHandler(
@@ -272,7 +280,10 @@ class PreviewMessageHandler {
       required this.kind,
       required this.code,
       required this.onSize,
-      required this.onError});
+      required this.onError,
+      this.onWheel = _ignoreWheel});
+
+  static void _ignoreWheel(double dy) {}
 
   void handle(web.MessageEvent event) {
     final window = frameWindow();
@@ -312,6 +323,13 @@ class PreviewMessageHandler {
           text = '${text.substring(0, previewMaxErrorChars)}…';
         }
         onError(text.isEmpty ? 'Error' : text);
+      case _typeWheel:
+        final value = message.dy;
+        if (value == null || !value.isA<JSNumber>()) return;
+        final dy = (value as JSNumber).toDartDouble;
+        if (dy.isNaN || dy.isInfinite) return;
+        onWheel(
+            dy.clamp(-previewMaxWheelDelta, previewMaxWheelDelta).toDouble());
     }
   }
 }
@@ -424,10 +442,25 @@ class _PreviewFrameState extends State<PreviewFrame> {
         onError: (text) {
           if (mounted) setState(() => _error = text);
         },
+        onWheel: _scrollParent,
       );
       _listener = handler.handle.toJS;
       web.window.addEventListener('message', _listener!);
     }
+  }
+
+  /// Scrolls the chat by [dy] when the frame has hit the end of its own
+  /// scroll: the wheel over an iframe never reaches Flutter, so without this
+  /// the chat stops scrolling while the pointer is over a tall frame.
+  /// `pointerScroll` clamps to the extents and sends the scroll
+  /// notifications, so the transcript's "Latest" logic sees an upward scroll.
+  void _scrollParent(double dy) {
+    if (!mounted) return;
+    final position =
+        Scrollable.maybeOf(context, axis: Axis.vertical)?.position;
+    if (position == null || !position.hasPixels) return;
+    position.pointerScroll(
+        axisDirectionIsReversed(position.axisDirection) ? -dy : dy);
   }
 
   void _onFrameCreated(Object element) {

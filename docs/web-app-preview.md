@@ -57,8 +57,13 @@ What Run isolates from the app:
   parent reloads the frame for every re-run.
 - Frame to parent messages carry only a type plus a number or a short string
   (`sonder-preview-ready`, `sonder-preview-size` with `height`,
-  `sonder-preview-error` with `message`). No HTML from the frame is rendered by
-  the app.
+  `sonder-preview-error` with `message`, `sonder-preview-wheel` with `dy`). No
+  HTML from the frame is rendered by the app.
+- The only thing the frame can do to the chat is scroll it: a `dy` is accepted
+  only from the frame's own window, only as a finite number, clamped to
+  +-1000 px, and applied to the chat's vertical scroll position (which clamps
+  to its own extents). Running code can send it at will (it can post any
+  message), so it can scroll the chat up or down, and nothing more.
 - Path match is exact (no prefix, no case folding, no `//`): anything else
   keeps the app headers with `X-Frame-Options: DENY`.
 
@@ -100,4 +105,15 @@ parent to frame: `{type:'sonder-preview-run', lang:'html'|'svg'|'js'|'python', c
 (aliases `htm`, `xhtml`, `javascript`, `mjs`, `py`, `python3` are accepted).
 
 frame to parent: `{type:'sonder-preview-ready'}`,
-`{type:'sonder-preview-size', height:int}`, `{type:'sonder-preview-error', message:string}`.
+`{type:'sonder-preview-size', height:int}`, `{type:'sonder-preview-error', message:string}`,
+`{type:'sonder-preview-wheel', dy:number}`.
+
+`sonder-preview-wheel` exists because a mouse wheel or key over an iframe goes to the
+iframe's document and never reaches Flutter: once the frame's own scroll hits its end
+(or it has none), nothing would chain to the chat and the chat would stop scrolling while
+the pointer or focus is over the frame. The page's trusted, unhandled `wheel` events and
+the keys ArrowUp/ArrowDown (40 px), PageUp/PageDown and Space (7/8 of the frame height)
+are forwarded only when neither the event target's scroll chain nor the document can
+scroll further in that direction. `deltaY` is normalised to pixels (line x16, page x frame
+height); the parent clamps `dy` to +-1000 and scrolls the nearest vertical scrollable
+(the transcript), so the transcript's detach and "Latest" logic sees an upward scroll.
