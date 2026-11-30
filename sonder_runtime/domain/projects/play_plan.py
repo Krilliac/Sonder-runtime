@@ -16,13 +16,14 @@ import re
 from collections.abc import Sequence
 from dataclasses import dataclass
 
-from sonder_runtime.domain.projects.exe_rules import classify_argv0
+from sonder_runtime.domain.projects.exe_rules import classify_argv0, require_platform
 from sonder_runtime.domain.projects.manifest import Command, ProjectManifest
 
 PLAY = "play"
 SMOKE = "smoke"
 APPROVAL_TAG = "project_play"
 
+_UNC = re.compile(r"\\\\[^\\/?.][^\\/]*\\[^\\/]+")
 _DRIVE_ABS = re.compile(r"[A-Za-z]:[\\/]")
 
 
@@ -74,7 +75,22 @@ class PlanResult:
 
 
 def _is_absolute(path: str) -> bool:
-    return path.startswith(("/", "\\")) or _DRIVE_ABS.match(path) is not None
+    """Absolute for a resolved executable: a drive path (either slash), a UNC share or a POSIX ``/..``.
+
+    Not absolute (refused): rooted-without-drive (one leading backslash), drive-relative (``C:foo``)
+    and the Win32 device namespaces (``//?/``, ``//./`` in either slash style), consistent with
+    ``paths.py``, which refuses leading separators and drive-relative forms.
+    """
+    if path.startswith("/") and not path.startswith("//"):
+        return True
+    flat = path.replace("/", "\\")
+    if flat.startswith(("\\\\?\\", "\\\\.\\")):
+        return False
+    if flat.startswith("\\\\"):
+        return _UNC.match(flat) is not None
+    if flat.startswith("\\"):
+        return False
+    return _DRIVE_ABS.match(path) is not None
 
 
 def _refuse(text: str) -> PlanResult:
@@ -92,6 +108,7 @@ def _argv0(cmd: Command, platform: str) -> tuple[str, bool] | str:
 
 def build_play_plan(manifest: ProjectManifest, *, platform: str = "windows") -> PlanResult:
     """Launch plan for the user-initiated Play of a console or desktop project."""
+    require_platform(platform)
     if manifest.kind == "browser":
         return _refuse(
             "browser projects are played in the web app's sandboxed frame, not launched as a program."
@@ -118,6 +135,7 @@ def build_play_plan(manifest: ProjectManifest, *, platform: str = "windows") -> 
 
 def build_smoke_plan(manifest: ProjectManifest, *, platform: str = "windows") -> PlanResult:
     """Launch plan for the offline smoke run: the run command plus ``smoke.args`` and ``smoke.env``."""
+    require_platform(platform)
     if manifest.kind == "browser":
         return _refuse("browser projects are smoke-checked in a browser, not as a launched program.")
     if manifest.run is None:

@@ -748,6 +748,14 @@ sonder_runtime/domain/profiling/__init__.py
 sonder_runtime/domain/profiling/frames.py
 sonder_runtime/domain/profiling/model.py
 sonder_runtime/domain/profiling/perf_text.py
+sonder_runtime/domain/projects/__init__.py
+sonder_runtime/domain/projects/browser_refs.py
+sonder_runtime/domain/projects/content.py
+sonder_runtime/domain/projects/exe_rules.py
+sonder_runtime/domain/projects/manifest.py
+sonder_runtime/domain/projects/paths.py
+sonder_runtime/domain/projects/play_plan.py
+sonder_runtime/domain/projects/verification.py
 sonder_runtime/domain/promotion/__init__.py
 sonder_runtime/domain/promotion/measured.py
 sonder_runtime/domain/prompt_composition.py
@@ -901,11 +909,3 @@ sonder_runtime/platform/symbol_consent.py
 sonder_runtime/platform/tier_model_options.py
 sonder_runtime/platform/version.py
 sonder_runtime/sdk.py
-sonder_runtime/domain/projects/__init__.py
-sonder_runtime/domain/projects/browser_refs.py
-sonder_runtime/domain/projects/content.py
-sonder_runtime/domain/projects/exe_rules.py
-sonder_runtime/domain/projects/manifest.py
-sonder_runtime/domain/projects/paths.py
-sonder_runtime/domain/projects/play_plan.py
-sonder_runtime/domain/projects/verification.py

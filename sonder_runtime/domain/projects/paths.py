@@ -41,6 +41,7 @@ SHELL_METADATA_EXTENSIONS: frozenset[str] = frozenset(
         ".url",
         ".lnk",
         ".searchconnector-ms",
+        ".search-ms",
         ".scf",
         ".website",
         ".appref-ms",

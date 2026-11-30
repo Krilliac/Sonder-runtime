@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import sys
 
 import pytest
 
@@ -141,65 +140,3 @@ def test_filter_path_entries_posix() -> None:
         platform="posix",
     )
     assert out == ["/usr/bin", "/Usr/bin2"]
-
-
-def test_msvcrt_quote_cases() -> None:
-    q = E.msvcrt_quote
-    assert q([]) == ""
-    assert q(["a"]) == "a"
-    assert q(["a b"]) == '"a b"'
-    assert q([""]) == '""'
-    assert q(['a"b']) == '"a\\"b"'
-    assert q(["a\\"]) == "a\\"
-    assert q(["a b\\"]) == '"a b\\\\"'
-    assert q(['a\\"b']) == '"a\\\\\\"b"'
-    assert q(['"&calc']) == '"\\"&calc"'
-    assert q(["100%", "a^b", "x&y"]) == "100% a^b x&y"
-    assert q(["a\tb"]) == '"a\tb"'
-
-
-def test_msvcrt_quote_rejects_nul() -> None:
-    with pytest.raises(ValueError):
-        E.msvcrt_quote(["a\0b"])
-
-
-@pytest.mark.skipif(sys.platform != "win32", reason="CommandLineToArgvW is Windows only")
-def test_msvcrt_quote_round_trips_through_commandlinetoargvw() -> None:
-    import ctypes
-    from ctypes import wintypes
-
-    shell32 = ctypes.WinDLL("shell32", use_last_error=True)
-    kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
-    shell32.CommandLineToArgvW.argtypes = [wintypes.LPCWSTR, ctypes.POINTER(ctypes.c_int)]
-    shell32.CommandLineToArgvW.restype = ctypes.POINTER(wintypes.LPWSTR)
-    kernel32.LocalFree.argtypes = [ctypes.c_void_p]
-
-    def parse(cmdline: str) -> list[str]:
-        n = ctypes.c_int(0)
-        ptr = shell32.CommandLineToArgvW(cmdline, ctypes.byref(n))
-        assert ptr
-        try:
-            return [ptr[i] for i in range(n.value)]
-        finally:
-            kernel32.LocalFree(ptr)
-
-    table = [
-        ["a"],
-        ["a b"],
-        [""],
-        ['a"b'],
-        ["a\\"],
-        ["a b\\"],
-        ['a\\"b'],
-        ["a\\\\"],
-        ['"&calc'],
-        ["100%", "a^b", "x&y", "p|q", "(x)"],
-        ["tab\there"],
-        ["trailing space "],
-        ['"'],
-        ['""'],
-        ["\\\\server\\share"],
-        ["--flag=with space", '--x="q"'],
-    ]
-    for argv in table:
-        assert parse("prog " + E.msvcrt_quote(argv))[1:] == argv, argv

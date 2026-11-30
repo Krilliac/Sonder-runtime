@@ -20,7 +20,9 @@ from sonder_runtime.domain.projects import content as C
         (b"\xfe\xed\xfa\xcf....", "macho"),
         (b"\xce\xfa\xed\xfe....", "macho"),
         (b"\xcf\xfa\xed\xfe....", "macho"),
-        (b"\xca\xfe\xba\xbe\x00\x00\x00\x02", "macho"),  # fat, 2 archs
+        (b"\xca\xfe\xba\xbe\x00\x00\x00\x02", "cafebabe"),  # fat Mach-O, 2 archs
+        (b"\xca\xfe\xba\xbe\x00\x00\x00\x34", "cafebabe"),  # Java class file: refused too, no heuristic
+        (b"\xca\xfe\xba\xbe", "cafebabe"),
         (b"\xca\xfe\xba\xbf\x00\x00\x00\x02", "macho"),  # fat64
         (b"L\x00\x00\x00\x01\x14\x02\x00", "lnk"),
     ],
@@ -36,7 +38,6 @@ def test_sniff_executables(data: bytes, kind: str) -> None:
         b"M",
         b"hello",
         b"<!doctype html>",
-        b"\xca\xfe\xba\xbe\x00\x00\x00\x34",  # Java class file, major version 52
         b"L\x00",
         b"mz",
     ],
@@ -91,8 +92,8 @@ def test_hash_is_order_independent_and_documented_encoding() -> None:
     h.update(b"files\n")
     for rel, data in (("a/x.txt", b"one"), ("b.txt", b"two")):
         h.update(rel.encode("utf-8") + b"\0" + hashlib.sha256(data).hexdigest().encode("ascii") + b"\0" + str(len(data)).encode("ascii") + b"\n")
-    h.update(b"launch\n-\n")
-    h.update(b"root\n-\n")
+    h.update(b"launch\n\x00")
+    h.update(b"root\n\x00")
     assert res.content_hash == h.hexdigest()
 
 
@@ -115,14 +116,51 @@ def test_hash_includes_launch_plan_and_real_path() -> None:
     assert C.canonical_json({"b": 1, "a": "\u00e9"}) == '{"a":"\\u00e9","b":1}'
 
 
-def test_hash_covers_build_outputs_and_pycache_but_not_sonder_dir() -> None:
+def test_hash_covers_every_file_including_sonder_dirs() -> None:
     base = _hash([("a.py", b"1")]).content_hash
-    for extra in ("bin/game.exe", "src/__pycache__/a.cpython-312.pyc", "sonder-project.json", "obj/x.o", "node_modules/p/i.js"):
-        assert _hash([("a.py", b"1"), (extra, b"z")]).content_hash != base, extra
-    # fixed .sonder/ is not part of the hash and is not counted.
-    res = _hash([("a.py", b"1"), (".sonder/state.json", b"z"), (".SONDER/y", b"q")])
-    assert res.content_hash == base
-    assert res.file_count == 1
+    extras = (
+        "bin/game.exe",
+        "src/__pycache__/a.cpython-312.pyc",
+        "sonder-project.json",
+        "obj/x.o",
+        "node_modules/p/i.js",
+        ".sonder/stage2.py",
+        ".SONDER/y",
+        ".ſonder/z",  # long s: a different directory on NTFS
+        "pkg/.sonder/p.js",
+    )
+    for extra in extras:
+        res = _hash([("a.py", b"1"), (extra, b"z")])
+        assert res.content_hash != base, extra
+        assert res.file_count == 2, extra
+
+
+def test_links_under_sonder_dir_are_flagged() -> None:
+    spec = C.FileSpec
+    for rel in (".sonder/l.py", ".SONDER/l.py", ".ſonder/l.py"):
+        res = _hash([spec("a.txt", size=1), spec(rel, size=1, is_link=True)], reader=lambda r: b"x")
+        assert not res.ok and res.links == (rel,), rel
+        res = _hash([spec(rel, size=1, nlink=2)], reader=lambda r: b"x")
+        assert res.links == (rel,)
+
+
+def test_no_ambiguity_between_launch_plan_and_real_path() -> None:
+    f = [("a.txt", b"x")]
+    one = _hash(f, launch_plan="X\nroot\nY", real_path=None).content_hash
+    two = _hash(f, launch_plan="X", real_path="Y\nroot\n-").content_hash
+    assert one != two
+    assert _hash(f, real_path=None).content_hash != _hash(f, real_path="-").content_hash
+    assert _hash(f, launch_plan=None).content_hash != _hash(f, launch_plan="-").content_hash
+
+
+def test_control_character_file_names_give_a_refusal_not_an_exception() -> None:
+    for name in ("a b.txt", "a\u0085b.txt", "a b", "a\nb", "a\x00b"):
+        res = _hash([("ok.txt", b"1"), (name, b"x")])
+        assert not res.ok
+        assert res.content_hash == ""
+        assert "file name" in res.refusal
+    res = _hash([C.FileSpec("a b.txt", size=1)], reader=lambda r: b"x")
+    assert not res.ok and res.content_hash == ""
 
 
 def test_links_and_hard_links_are_flagged() -> None:
@@ -164,7 +202,7 @@ def test_reader_is_used_for_filespecs_and_must_match_size() -> None:
 
 
 def test_hash_rejects_bad_relpaths_and_duplicates() -> None:
-    for bad in ("a\b.txt", "/abs", "../x", "a//b"):
+    for bad in ("a\\b.txt", "/abs", "../x", "a//b"):
         with pytest.raises(ValueError):
             _hash([(bad, b"x")])
     with pytest.raises(ValueError):

@@ -5,7 +5,8 @@ Pure functions over ``bytes`` and ``str``; the caller supplies file bytes (a lis
 
 Content refusals
     ``project_write`` and PUT refuse bytes that start with a PE header (``MZ``), ELF
-    (``\\x7fELF``), a Mach-O magic or a Windows shortcut (``L\\0\\0\\0``), whatever the extension.
+    (``\\x7fELF``), a Mach-O magic (including ``CAFEBABE``, which is also the Java class magic: both
+    are refused, no heuristic), or a Windows shortcut (``L\\0\\0\\0``), whatever the extension.
     Text files must be valid UTF-8; binary assets (images, audio, fonts) are allowed by extension.
 
 ``content_hash`` encoding (version 1, stable; do not change without bumping the header)
@@ -16,18 +17,22 @@ Content refusals
           "files\\n"
           for each file sorted by UTF-8 bytes of relpath:
               relpath_utf8 NUL lowercase_hex_sha256(file bytes) NUL decimal_size "\\n"
-          "launch\\n" (canonical_json(launch_plan) | "-") "\\n"
-          "root\\n"   (real_path utf-8 | "-") "\\n"
+          "launch\\n" opt(canonical_json(launch_plan))
+          "root\\n"   opt(real_path)
         )
+        opt(None) = 0x00;  opt(text) = 0x01 || 8-byte big-endian length || utf-8 bytes
 
-    * It covers **every regular file** the caller lists, including build outputs, ``__pycache__``
-      and ``sonder-project.json``. The one exception is Sonder's own top-level ``.sonder/``
-      directory (case-insensitive), which is neither hashed nor counted.
+    * It covers **every regular file** the caller lists, with no exclusions: build outputs,
+      ``__pycache__``, ``sonder-project.json`` and anything under ``.sonder``, ``.SONDER`` or a
+      look-alike such as ``.\\u017fonder`` (different directories on NTFS). Sonder keeps no state
+      inside a project folder, so nothing is exempt: a file there can be executed by the project.
     * ``relpath`` is hashed exactly as given: ``/`` separated, no normalisation, no case folding.
-      It must not contain control characters, a backslash, ``..`` or empty segments (ValueError),
-      so a name cannot forge another line.
-    * Links and hard links are flagged (``links``) and make the result not ``ok``; Verify and
-      Play refuse on that. Over ``max_files`` or ``max_bytes`` the hash is withheld.
+      A backslash, a leading ``/``, ``..`` or empty segments raise ``ValueError`` (caller bug). A
+      name containing a control character or line separator (NTFS allows U+2028, U+0085, ...)
+      cannot be encoded unambiguously, so the result is a refusal (``content_hash == ""``), never
+      an exception.
+    * Links and hard links, anywhere, are flagged (``links``) and make the result not ``ok``;
+      Verify and Play refuse on that. Over ``max_files`` or ``max_bytes`` the hash is withheld.
 """
 
 from __future__ import annotations
@@ -39,14 +44,15 @@ from collections.abc import Callable, Iterable, Mapping
 from dataclasses import dataclass, field
 from typing import Any
 
-from sonder_runtime.domain.projects.paths import SONDER_DIR
-
 HASH_FORMAT = "sonder-project-content/1"
 MAX_FINGERPRINT_FILES = 5000
 MAX_FINGERPRINT_BYTES = 1 << 30
 
 REASON_LINKS = "project contains links or hard links"
 REASON_TOO_LARGE = "project folder too large to fingerprint"
+REASON_BAD_NAME = "project contains a file name with control or line-separator characters"
+
+_CONTROL_CATEGORIES = frozenset({"Cc", "Cs", "Zl", "Zp"})
 
 #: Extensions stored as binary assets (casefolded, with the dot). ``.svg`` is text and not listed.
 BINARY_EXTENSIONS: frozenset[str] = frozenset(
@@ -58,16 +64,16 @@ BINARY_EXTENSIONS: frozenset[str] = frozenset(
 )
 
 _MACHO_THIN = (b"\xfe\xed\xfa\xce", b"\xfe\xed\xfa\xcf", b"\xce\xfa\xed\xfe", b"\xcf\xfa\xed\xfe")
-# A fat Mach-O header is CAFEBABE + a big-endian architecture count (a handful). A Java class file
-# shares the magic but its next four bytes are minor/major version, major >= 45.
-_FAT_MAGIC = b"\xca\xfe\xba\xbe"
 _FAT64_MAGIC = b"\xca\xfe\xba\xbf"
-_JAVA_MIN_VERSION_WORD = 45
+# CAFEBABE is both a universal Mach-O header and a Java class file. Telling them apart needs a
+# heuristic, so every file starting with it is refused.
+_CAFEBABE = b"\xca\xfe\xba\xbe"
 
 _EXECUTABLE_LABEL = {
     "pe": "a Windows PE executable (MZ header)",
     "elf": "an ELF executable",
     "macho": "a Mach-O executable",
+    "cafebabe": "a Mach-O universal binary or Java class file (CAFEBABE header)",
     "lnk": "a Windows shortcut (.lnk)",
 }
 
@@ -82,21 +88,17 @@ def canonical_json(value: Any) -> str:
 
 
 def sniff_executable(data: bytes) -> str | None:
-    """Return ``"pe"``, ``"elf"``, ``"macho"``, ``"lnk"`` or ``None`` from the leading bytes."""
-    head = bytes(data[:8])
+    """Return ``"pe"``, ``"elf"``, ``"macho"``, ``"cafebabe"``, ``"lnk"`` or ``None`` from the leading bytes."""
+    head = bytes(data[:4])
     if head[:2] == b"MZ":
         return "pe"
-    if head[:4] == b"\x7fELF":
+    if head == b"\x7fELF":
         return "elf"
-    if head[:4] in _MACHO_THIN or head[:4] == _FAT64_MAGIC:
+    if head in _MACHO_THIN or head == _FAT64_MAGIC:
         return "macho"
-    if head[:4] == _FAT_MAGIC:
-        if len(head) < 8:
-            return "macho"  # too short to be a class file; refuse rather than guess
-        if int.from_bytes(head[4:8], "big") < _JAVA_MIN_VERSION_WORD:
-            return "macho"
-        return None
-    if head[:4] == b"L\x00\x00\x00":
+    if head == _CAFEBABE:
+        return "cafebabe"
+    if head == b"L\x00\x00\x00":
         return "lnk"
     return None
 
@@ -168,16 +170,21 @@ def _validate_relpath(rel: str) -> None:
         raise ValueError("relpath must be a non-empty string")
     if rel.startswith("/") or "\\" in rel:
         raise ValueError(f"relpath must be relative and use '/': {rel!r}")
-    for ch in rel:
-        if unicodedata.category(ch) in ("Cc", "Zl", "Zp", "Cs"):
-            raise ValueError(f"relpath contains a control character: {rel!r}")
     for seg in rel.split("/"):
         if seg in ("", ".", ".."):
             raise ValueError(f"relpath has an empty, '.' or '..' segment: {rel!r}")
 
 
-def _is_sonder_dir(rel: str) -> bool:
-    return rel.split("/", 1)[0].casefold() == SONDER_DIR
+def _has_unencodable_char(rel: str) -> bool:
+    return any(unicodedata.category(ch) in _CONTROL_CATEGORIES for ch in rel)
+
+
+def _opt(text: str | None) -> bytes:
+    """Unambiguous optional field: ``None`` and every string encode differently."""
+    if text is None:
+        return b"\x00"
+    data = text.encode("utf-8", "surrogatepass")
+    return b"\x01" + len(data).to_bytes(8, "big") + data
 
 
 def compute_content_hash(
@@ -195,9 +202,15 @@ def compute_content_hash(
     a ``FileSpec`` come from ``reader(relpath)`` and must match ``size``. ``launch_plan`` is the
     resolved launch plan (a mapping, canonicalised here, or an already-canonical string).
     """
+    items = list(files)
+    for item in items:
+        name = item.relpath if isinstance(item, FileSpec) else item[0]
+        if isinstance(name, str) and _has_unencodable_char(name):
+            return ContentHashResult("", 0, 0, (), REASON_BAD_NAME)
+
     entries: list[tuple[str, int, bytes | None, bool]] = []
     seen: set[str] = set()
-    for item in files:
+    for item in items:
         if isinstance(item, FileSpec):
             rel, size, data, linked = item.relpath, item.size, None, item.is_link or item.nlink > 1
         else:
@@ -207,8 +220,6 @@ def compute_content_hash(
         if rel in seen:
             raise ValueError(f"duplicate relpath: {rel!r}")
         seen.add(rel)
-        if _is_sonder_dir(rel):
-            continue
         entries.append((rel, size, data, linked))
 
     total = sum(size for _rel, size, _data, _linked in entries)
@@ -229,9 +240,9 @@ def compute_content_hash(
         digest.update(rel.encode("utf-8", "surrogatepass") + b"\0")
         digest.update(sha256_hex(data).encode("ascii") + b"\0")
         digest.update(str(size).encode("ascii") + b"\n")
-    plan_text = canonical_json(launch_plan) if isinstance(launch_plan, Mapping) else (launch_plan or "-")
-    digest.update(b"launch\n" + plan_text.encode("utf-8") + b"\n")
-    digest.update(b"root\n" + (real_path if real_path else "-").encode("utf-8", "surrogatepass") + b"\n")
+    plan_text = canonical_json(launch_plan) if isinstance(launch_plan, Mapping) else launch_plan
+    digest.update(b"launch\n" + _opt(plan_text))
+    digest.update(b"root\n" + _opt(real_path))
     return ContentHashResult(
         digest.hexdigest(), len(entries), total, links, REASON_LINKS if links else ""
     )

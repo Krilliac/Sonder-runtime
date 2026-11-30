@@ -256,6 +256,10 @@ def test_project_exe_target_accepted_and_posix_extensionless() -> None:
         "PATH", "PATHEXT", "Path", "path", "PYTHONPATH", "PYTHONHOME", "PYTHONDONTWRITEBYTECODE", "PYTHONPYCACHEPREFIX",
         "NODE_OPTIONS", "LD_PRELOAD", "LD_LIBRARY_PATH", "DYLD_INSERT_LIBRARIES", "COMSPEC", "NoDefaultCurrentDirectoryInExePath",
         "SONDER_HOME", "SONDER_TOKEN", "SONDER_SMOKE2", "lower", "1ABC", "A-B", "", "A" * 42, "A B",
+        "JAVA_TOOL_OPTIONS", "_JAVA_OPTIONS", "JDK_JAVA_OPTIONS", "DOTNET_STARTUP_HOOKS", "DOTNET_ROOT", "DOTNET_gcServer",
+        "COR_PROFILER", "CORECLR_ENABLE_PROFILING", "LUA_INIT", "LUA_INIT_5_4", "NODE_PATH", "NODE_EXTRA_CA_CERTS",
+        "SYSTEMROOT", "SystemRoot", "CL", "_CL_", "LINK", "PERL5LIB", "PERL5OPT", "RUBYOPT", "RUBYLIB",
+        "GIT_SSH_COMMAND", "GIT_DIR", "BASH_ENV",
     ],
 )
 def test_smoke_env_key_refusals(key: str) -> None:
@@ -266,7 +270,9 @@ def test_smoke_env_key_refusals(key: str) -> None:
     assert any(i.field.startswith("smoke.env") for i in M.parse_manifest(raw).errors)
 
 
-@pytest.mark.parametrize("key", ["SONDER_SMOKE", "SDL_VIDEODRIVER", "A", "A" * 41, "MY_FLAG_2", "PYGAME_HIDE_SUPPORT_PROMPT"])
+@pytest.mark.parametrize(
+    "key", ["SONDER_SMOKE", "SDL_VIDEODRIVER", "A", "A" * 41, "MY_FLAG_2", "PYGAME_HIDE_SUPPORT_PROMPT", "CLICK", "LINKS", "PYGAME_X"]
+)
 def test_smoke_env_key_acceptance(key: str) -> None:
     assert M.check_smoke_env_key(key) == (True, "")
 
@@ -359,3 +365,30 @@ def test_project_limits_defaults_match_design() -> None:
     assert lim.fingerprint_max_bytes == 1 << 30
     assert lim.account_max_projects == 20
     assert lim.account_max_bytes == 64 << 20
+
+
+@pytest.mark.parametrize("platform", ["win32", "nt", "Windows", "", "WINDOWS", "linux", None])
+def test_parse_manifest_platform_fails_closed(platform) -> None:
+    with pytest.raises(ValueError):
+        M.parse_manifest(_console(), platform=platform)
+    with pytest.raises(ValueError):
+        M.parse_manifest(_browser(), platform=platform)
+
+
+def test_extensionless_run_target_not_accepted_for_unknown_platform_spelling() -> None:
+    raw = _console()
+    raw["run"] = {"cmd": ["bin/game"], "cwd": ""}
+    with pytest.raises(ValueError):
+        M.parse_manifest(raw, platform="win32")
+
+
+def test_project_tools_are_not_on_the_shared_user_allowlist() -> None:
+    """B1: the account path has its own list; the name-matched allowlist must not gain these names."""
+    from pathlib import Path
+
+    path = Path(__file__).resolve().parents[2] / "sonder_runtime" / "adapters" / "data" / "user_tool_allowlist.json"
+    text = path.read_text(encoding="utf-8")
+    data = json.loads(text)
+    assert data  # the file was really read
+    for name in M.ACCOUNT_PROJECT_TOOLS:
+        assert name not in text, name

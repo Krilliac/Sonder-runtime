@@ -12,6 +12,18 @@ Rules mirrored from section 9.2:
   scheme (any case), ``data:``/``blob:`` and ``../`` that climbs above the root are *not* local;
 * ``<base>`` is refused (the frame's resolver does not support it);
 * an import cycle refuses the module project (Q5).
+
+Known differences from the frame's resolver (the frame is authoritative; this module only has to
+be no more permissive):
+
+* **Schemes.** ``javascript:``, ``file:``, ``mailto:``, ``ws:`` and every other scheme classify as
+  ``other_scheme`` and are never resolved or counted as missing here; the frame passes them through
+  untouched for the CSP to decide. ``data:`` and ``blob:`` are likewise not resolved.
+* **``%5c``.** The path is percent-decoded exactly once and then a decoded backslash is treated as
+  ``/`` (so ``..%5cx`` is a climb and ``a%5cb.js`` resolves to ``a/b.js``). A browser keeps ``%5c``
+  encoded in the request path (a file name containing a backslash) and only converts a literal
+  backslash. This module is therefore stricter on climbing and may resolve a name the frame would
+  report as not found; project paths cannot contain a backslash, so neither names a real file.
 """
 
 from __future__ import annotations

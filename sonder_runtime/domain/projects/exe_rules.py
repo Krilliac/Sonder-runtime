@@ -11,8 +11,11 @@ policy has one definition:
 * There is no ``PATHEXT`` expansion: only ``<name>.exe`` (Windows) or ``<name>`` (POSIX) is a
   search candidate, so ``python.bat``, ``node.cmd`` and shims are skipped.
 * ``PATH`` entries that are empty, ``.``, relative, inside the project, equal to the runtime's
-  current directory or under Sonder's own prefixes are dropped before the search.
-* :func:`msvcrt_quote` is the reference command-line quoter for the Windows launchers.
+  current directory or under Sonder's own prefixes are dropped before the search. That filter
+  compares spellings only: **L7 must resolve each entry to its real path before calling it**.
+* ``platform`` is exactly ``"windows"`` or ``"posix"``; anything else raises ``ValueError``.
+* :func:`msvcrt_quote` is the reference command-line quoter for the Windows launchers; see its
+  docstring for the ``argv[0]`` limit (no backslash escapes in the first token).
 """
 
 from __future__ import annotations
@@ -73,8 +76,23 @@ def _extension(name: str) -> str:
     return last[dot:].casefold() if dot > 0 else ""
 
 
+PLATFORMS: tuple[str, ...] = ("windows", "posix")
+
+
+def require_platform(platform: str) -> str:
+    """Return ``platform`` if it is exactly ``"windows"`` or ``"posix"``; otherwise raise ``ValueError``.
+
+    Fails closed: ``"win32"``, ``"nt"``, ``"Windows"`` or ``""`` must never silently select the
+    POSIX rules (which accept extensionless targets).
+    """
+    if not isinstance(platform, str) or platform not in PLATFORMS:
+        raise ValueError(f"platform must be 'windows' or 'posix', got {platform!r}")
+    return platform
+
+
 def classify_argv0(argv0: str, *, platform: str = "windows") -> ArgvDecision:
-    """Decide whether ``argv0`` is acceptable. ``platform`` is ``"windows"`` or ``"posix"``."""
+    """Decide whether ``argv0`` is acceptable. ``platform`` is ``"windows"`` or ``"posix"`` (else ``ValueError``)."""
+    require_platform(platform)
     if not isinstance(argv0, str) or argv0 == "":
         return _fail("empty", str(argv0 or ""), "argv[0] must be a toolchain name or a project-relative .exe path.")
     if argv0 in TOOLCHAIN_ALLOWLIST:
@@ -104,6 +122,14 @@ def classify_argv0(argv0: str, *, platform: str = "windows") -> ArgvDecision:
     check = check_project_path(argv0, allow_fixed_ignore=True)
     if not check.ok:
         return _fail("bad_path", argv0, check.reason.split(": ", 1)[-1])
+    last = check.path.rsplit("/", 1)[-1].casefold()
+    shadowed = last[:-4] if last.endswith(".exe") else last
+    if shadowed in TOOLCHAIN_ALLOWLIST and (last.endswith(".exe") or platform == "posix"):
+        return _fail(
+            "toolchain_shadow", argv0,
+            f"'{shadowed}' is a toolchain name; a project program must not be named like one "
+            "(it would be confused with the real toolchain). Rename the built program.",
+        )  # fmt: skip
     if platform == "windows":
         if ext == ".exe":
             return ArgvDecision(True, "project", check.path, built_from_project=True)
@@ -120,7 +146,7 @@ def classify_argv0(argv0: str, *, platform: str = "windows") -> ArgvDecision:
 
 def toolchain_file_name(name: str, platform: str) -> str:
     """File name searched for toolchain ``name``: ``name.exe`` on Windows, ``name`` on POSIX."""
-    return f"{name}.exe" if platform == "windows" else name
+    return f"{name}.exe" if require_platform(platform) == "windows" else name
 
 
 def search_candidate_names(name: str, platform: str) -> tuple[str, ...]:
@@ -137,7 +163,7 @@ def accepts_search_candidate(filename: str, name: str, platform: str) -> bool:
 
 
 def not_found_reason(name: str, platform: str) -> str:
-    if platform == "windows":
+    if require_platform(platform) == "windows":
         return f"{name}.exe not found on PATH (shims such as .bat/.cmd are not run)"
     return f"{name} not found on PATH"
 
@@ -153,6 +179,13 @@ def _is_absolute(path: str, platform: str) -> bool:
         drive, rest = ntpath.splitdrive(path)
         return bool(drive) and rest[:1] in ("\\", "/")
     return path.startswith("/")
+
+
+def _untrustworthy_windows_spelling(entry: str) -> bool:
+    flat = entry.replace("/", "\\")
+    if flat.startswith(("\\\\?\\", "\\\\.\\")):
+        return True
+    return any(part not in (".", "..") and part.endswith((".", " ")) for part in flat.split("\\"))
 
 
 def _within(norm_path: str, norm_root: str, sep: str) -> bool:
@@ -174,7 +207,16 @@ def filter_path_entries(
     the runtime's current directory (the directory itself); every directory at or under each of
     ``excluded_prefixes`` (``sys.prefix``, ``sys.exec_prefix``, the Sonder install). Callers pass
     real paths; this function does not touch the file system.
+
+    **This compares spellings only.** L7 must resolve every entry (and the project root, cwd and
+    prefixes) to its real path (``os.path.realpath`` / ``GetFinalPathNameByHandle``) *before*
+    calling this, so junctions, symlinks and 8.3 names cannot hide an excluded directory. On
+    Windows, entries that use the Win32 device namespaces (the ``//?/`` and ``//./`` prefixes in
+    either slash style), or that have a component ending in a dot or a space (Win32 strips
+    those, so ``D:/proj./bin`` names ``D:/proj/bin``), are dropped outright because their
+    spelling cannot be trusted.
     """
+    require_platform(platform)
     sep = "\\" if platform == "windows" else "/"
     project = _norm(project_root, platform)
     cwd = _norm(runtime_cwd, platform)
@@ -182,6 +224,8 @@ def filter_path_entries(
     kept: list[str] = []
     for entry in entries:
         if not entry or entry == "." or not _is_absolute(entry, platform):
+            continue
+        if platform == "windows" and _untrustworthy_windows_spelling(entry):
             continue
         norm = _norm(entry, platform)
         if _within(norm, project, sep) or norm == cwd or any(_within(norm, p, sep) for p in prefixes):
@@ -213,10 +257,27 @@ def msvcrt_quote(argv: Iterable[str]) -> str:
 
     Reference for the Windows launchers (no ``cmd.exe`` is involved, so ``& | ^ %`` need no
     escaping). Raises ``ValueError`` for an argument containing NUL.
+
+    **``argv[0]`` limit (L7 / L16 / L17 must keep it):** ``CommandLineToArgvW`` and the MSVCRT
+    startup code parse the first token without backslash escapes (it ends at the next ``"`` or,
+    unquoted, at whitespace). So ``argv[0]`` is wrapped in plain quotes with no escaping, and an
+    ``argv[0]`` that contains ``"``, or that ends in a backslash while containing a space, cannot be
+    represented and raises ``ValueError``. Callers pass the resolved absolute executable path as
+    ``argv[0]`` (and as the application name), which validated project paths never make ambiguous.
     """
     parts: list[str] = []
-    for arg in argv:
+    for index, arg in enumerate(argv):
         if "\0" in arg:
             raise ValueError("argument contains NUL")
-        parts.append(_quote_one(arg))
+        parts.append(_quote_argv0(arg) if index == 0 else _quote_one(arg))
     return " ".join(parts)
+
+
+def _quote_argv0(arg: str) -> str:
+    """``argv[0]`` is parsed WITHOUT backslash escapes: quote it plain, refuse what cannot round-trip."""
+    if '"' in arg:
+        raise ValueError('argv[0] must not contain a double quote')
+    needs_quotes = arg == "" or any(ch in arg for ch in " \t\n\v")
+    if needs_quotes and arg.endswith("\\") and " " in arg:
+        raise ValueError("argv[0] must not end in a backslash when it contains a space")
+    return f'"{arg}"' if needs_quotes else arg

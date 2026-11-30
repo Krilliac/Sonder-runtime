@@ -116,7 +116,7 @@ def test_is_fixed_ignored_for_display_and_zip() -> None:
 
 
 def test_shell_metadata_sets() -> None:
-    assert {".library-ms", ".url", ".lnk", ".searchconnector-ms", ".scf"} <= P.SHELL_METADATA_EXTENSIONS
+    assert {".library-ms", ".url", ".lnk", ".searchconnector-ms", ".search-ms", ".scf"} <= P.SHELL_METADATA_EXTENSIONS
     assert {"desktop.ini", "autorun.inf"} <= P.SHELL_METADATA_NAMES
     assert P.is_shell_metadata_name("DESKTOP.INI")
     assert P.is_shell_metadata_name("x.SearchConnector-MS")

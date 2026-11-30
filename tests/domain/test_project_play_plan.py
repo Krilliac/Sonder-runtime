@@ -114,10 +114,28 @@ def test_canonical_json_binds_resolved_exe() -> None:
         p.canonical_json("python.exe")  # must be absolute
 
 
-def test_absolute_exe_accepts_posix_and_unc() -> None:
+def test_absolute_exe_accepts_posix_drive_and_unc() -> None:
     p = PP.build_play_plan(_m()).plan
     assert p.canonical_json("/usr/bin/python3")
+    assert p.canonical_json("C:/Python313/python.exe")
     assert p.canonical_json("\\\\srv\\share\\python.exe")
+
+
+def test_rooted_without_drive_and_device_namespace_are_not_absolute() -> None:
+    p = PP.build_play_plan(_m()).plan
+    for bad in ("\\foo\\python.exe", "\\\\?\\C:\\py\\python.exe", "\\\\.\\C:\\py\\python.exe", "//?/C:/py/python.exe", "C:python.exe", "rel\\python.exe"):
+        with pytest.raises(ValueError):
+            p.canonical_json(bad)
+
+
+@pytest.mark.parametrize("platform", ["win32", "nt", "Windows", "", None])
+def test_plan_builders_fail_closed_on_unknown_platform(platform) -> None:
+    with pytest.raises(ValueError):
+        PP.build_play_plan(_m(), platform=platform)
+    with pytest.raises(ValueError):
+        PP.build_smoke_plan(_m(), platform=platform)
+    with pytest.raises(ValueError):
+        PP.build_play_plan(_browser(), platform=platform)
 
 
 def test_approval_digest_is_length_prefixed() -> None:

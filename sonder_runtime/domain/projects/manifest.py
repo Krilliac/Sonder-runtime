@@ -23,6 +23,7 @@ from sonder_runtime.domain.projects.exe_rules import (
     REFUSED_PROGRAMS,
     TOOLCHAIN_ALLOWLIST,
     classify_argv0,
+    require_platform,
 )
 from sonder_runtime.domain.projects.paths import FIXED_IGNORE_DIRS, check_project_path
 
@@ -84,8 +85,20 @@ MAX_SMOKE_TIMEOUT_S = 60
 DEFAULT_SMOKE_TIMEOUT_S = 20
 DEFAULT_SMOKE_EXPECT = "SONDER_SMOKE_OK"
 
-_ENV_REFUSED_EXACT = frozenset({"path", "pathext", "node_options", "comspec", "nodefaultcurrentdirectoryinexepath"})
-_ENV_REFUSED_PREFIXES = ("python", "ld_", "dyld_")
+# Denylist (an allowlist would break legitimate engine variables such as SDL_* / PYGAME_*). Names are
+# compared casefolded. Exact names and prefixes that change how programs are found, loaded or
+# instrumented: the loader and PATH, language runtimes' startup hooks and option variables, compilers'
+# implicit flags and git/bash startup files.
+_ENV_REFUSED_EXACT = frozenset(
+    {
+        "path", "pathext", "comspec", "systemroot", "nodefaultcurrentdirectoryinexepath",
+        "java_tool_options", "_java_options", "jdk_java_options",
+        "cl", "_cl_", "link", "bash_env",
+    }  # fmt: skip
+)
+_ENV_REFUSED_PREFIXES = (
+    "python", "ld_", "dyld_", "dotnet_", "cor_", "coreclr_", "lua_init", "node_", "perl5", "ruby", "git_",
+)  # fmt: skip
 
 
 @dataclass(frozen=True)
@@ -208,8 +221,10 @@ def check_smoke_env_key(key: str) -> tuple[bool, str]:
     folded = key.casefold()
     if folded in _ENV_REFUSED_EXACT or folded.startswith(_ENV_REFUSED_PREFIXES):
         return False, (
-            f"refused env key '{key}': it changes how programs are found or loaded "
-            "(PATH, PATHEXT, PYTHON*, NODE_OPTIONS, LD_*, DYLD_*, COMSPEC, NoDefaultCurrentDirectoryInExePath)."
+            f"refused env key '{key}': it changes how programs are found, loaded or instrumented "
+            "(PATH, PATHEXT, SYSTEMROOT, COMSPEC, PYTHON*, NODE_*, DOTNET_*, COR_*, CORECLR_*, LUA_INIT*, "
+            "PERL5*, RUBY*, GIT_*, LD_*, DYLD_*, JAVA_TOOL_OPTIONS, _JAVA_OPTIONS, JDK_JAVA_OPTIONS, CL, _CL_, "
+            "LINK, BASH_ENV, NoDefaultCurrentDirectoryInExePath)."
         )
     if folded.startswith("sonder_") and key != "SONDER_SMOKE":
         return False, f"refused env key '{key}': SONDER_ names are reserved; only SONDER_SMOKE is allowed."
@@ -348,8 +363,9 @@ def parse_manifest(source: Mapping[str, Any] | str | bytes, *, platform: str = "
 
     All issues are collected (not just the first). Sonder-owned fields in ``source`` are
     dropped and listed in ``ignored_owned``. ``platform`` selects the extensionless-target rule
-    of :func:`exe_rules.classify_argv0`.
+    of :func:`exe_rules.classify_argv0`; anything but ``"windows"`` or ``"posix"`` raises ``ValueError``.
     """
+    require_platform(platform)
     out = _Collector()
     raw: Any = source
     if isinstance(source, (bytes, bytearray)):
