@@ -35,10 +35,25 @@ def _user_session(control, username="bob", password="other-password"):
     return token
 
 
+def _clear_auth_failure_buckets():
+    """Forget charged 401s so each forged token is judged alone.
+
+    Every app-control 401 spends the shared per-client auth bucket (capacity
+    10); without this the 11th forgery is answered AUTH_RATE_LIMITED, which
+    says nothing about whether a raw header value is an identity.
+    """
+    import sonder_runtime.adapters.web.lifecycle as sonder_lifecycle
+
+    lifecycle = sonder_lifecycle.get()
+    with lifecycle._auth_lock:
+        lifecycle._auth_buckets.clear()
+
+
 def test_a_raw_header_value_is_not_an_identity_for_any_account_route(http_control):
     port, _, _ = http_control
     for route in ("api-keys/list", "api-keys/generate", "api-keys/revoke", "swarm/status"):
         for forged in ("root", "admin", "alice", "x"):
+            _clear_auth_failure_buckets()
             status, headers, body = _post(port, route, forged)
             assert status == 401, (route, forged, body)
             assert body["error"]["code"] == "APP_CONTROL_AUTH_REQUIRED"

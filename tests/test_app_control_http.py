@@ -27,6 +27,7 @@ def _reset_test_wire_admission():
         assert not wire._ACTIVE
         wire._RATE.clear()
         wire._GLOBAL_RATE[:] = [0, 0.0]
+        wire._RECENT_OK.clear()
     lifecycle = sonder_lifecycle.get()
     with lifecycle._auth_lock:
         lifecycle._auth_buckets.clear()
@@ -1481,6 +1482,11 @@ def test_proxied_clients_with_distinct_xff_do_not_starve_each_other(
 
 
 def test_xff_rotation_remains_bounded_by_global_cap(tmp_path, monkeypatch):
+    """Rotating addresses that never authenticate spend one global budget.
+
+    Authenticated successes do not drain it, and a client that authenticated
+    recently is still admitted once address-rotating failures have spent it.
+    """
     from sonder_runtime.interfaces.http import app_control as wire
 
     server, thread, token, credential, origin = _proxied_http_control(
@@ -1489,8 +1495,53 @@ def test_xff_rotation_remains_bounded_by_global_cap(tmp_path, monkeypatch):
     try:
         monkeypatch.setattr(wire, "_GLOBAL_RATE_LIMIT", 5)
         port = server.server_port
+
+        def get(xff, deployment_key="deployment-key"):
+            return request(
+                port,
+                "GET",
+                "/v1/app-control/selection",
+                headers={
+                    "Origin": origin,
+                    "Authorization": "Bearer " + deployment_key,
+                    "X-Sonder-Account-Token": token,
+                    "X-Sonder-App-Control": credential,
+                    "X-Forwarded-For": xff,
+                },
+            )
+
+        # Twice the global budget in authenticated successes: none is charged.
+        for _ in range(10):
+            assert get("198.51.100.50")[0] == 200
         for idx in range(1, 6):
-            status, _, _ = request(
+            assert get(f"203.0.113.{idx}", "wrong-deployment-key")[0] == 401
+        capped, _, body = get("203.0.113.6", "wrong-deployment-key")
+        assert capped == 429
+        assert body["error"]["code"] == "APP_CONTROL_BUSY"
+        # A client with no recent authenticated success waits out the window...
+        fresh, _, fresh_body = get("203.0.113.7")
+        assert fresh == 429
+        assert fresh_body["error"]["code"] == "APP_CONTROL_BUSY"
+        # ...but an already-authenticated session is not held at 429.
+        status, _, kept = get("198.51.100.50")
+        assert status == 200
+        assert kept == {"ok": True, "selection": None}
+    finally:
+        server.shutdown()
+        server.server_close()
+        thread.join(timeout=5)
+        _reset_test_wire_admission()
+
+
+def test_ipv6_clients_share_one_peer_bucket_per_64(tmp_path, monkeypatch):
+    server, thread, token, credential, origin = _proxied_http_control(
+        tmp_path, monkeypatch
+    )
+    try:
+        port = server.server_port
+
+        def get(xff):
+            return request(
                 port,
                 "GET",
                 "/v1/app-control/selection",
@@ -1499,29 +1550,78 @@ def test_xff_rotation_remains_bounded_by_global_cap(tmp_path, monkeypatch):
                     "Authorization": "Bearer deployment-key",
                     "X-Sonder-Account-Token": token,
                     "X-Sonder-App-Control": credential,
-                    "X-Forwarded-For": f"203.0.113.{idx}",
+                    "X-Forwarded-For": xff,
                 },
             )
-            assert status == 200
-        capped, _, body = request(
-            port,
-            "GET",
-            "/v1/app-control/selection",
-            headers={
-                "Origin": origin,
-                "Authorization": "Bearer deployment-key",
-                "X-Sonder-Account-Token": token,
-                "X-Sonder-App-Control": credential,
-                "X-Forwarded-For": "203.0.113.6",
-            },
-        )
-        assert capped == 429
+
+        for idx in range(1, 31):
+            assert get(f"2001:db8:0:5::{idx:x}")[0] == 200
+        same_64, _, body = get("2001:db8:0:5:ffff::1")
+        assert same_64 == 429
         assert body["error"]["code"] == "APP_CONTROL_BUSY"
+        assert get("2001:db8:0:6::1")[0] == 200
     finally:
         server.shutdown()
         server.server_close()
         thread.join(timeout=5)
         _reset_test_wire_admission()
+
+
+@pytest.mark.parametrize(
+    ("client", "key"),
+    [
+        ("203.0.113.9", "203.0.113.9"),
+        ("2001:db8:0:5:1:2:3:4", "2001:db8:0:5::/64"),
+        ("fe80::1%eth0", "fe80::/64"),
+        ("::ffff:203.0.113.9", "203.0.113.9"),
+        ("not-an-address", "not-an-address"),
+        ("", ""),
+    ],
+)
+def test_rate_key_groups_ipv6_by_64_and_keeps_other_clients_exact(client, key):
+    from sonder_runtime.interfaces.http import app_control as wire
+
+    assert wire._rate_key(client) == key
+
+
+def test_only_failed_replies_spend_the_global_budget():
+    from sonder_runtime.interfaces.http import app_control as wire
+
+    _reset_test_wire_admission()
+    try:
+        for status, method in ((200, "GET"), (201, "POST"), (200, "OPTIONS"),
+                               (429, "GET"), (503, "GET")):
+            wire._note_reply("203.0.113.1", status, method)
+        assert wire._GLOBAL_RATE[0] == 0
+        assert set(wire._RECENT_OK) == {"203.0.113.1"}
+        for status in (400, 401, 403, 404):
+            wire._note_reply("203.0.113.2", status, "GET")
+        assert wire._GLOBAL_RATE[0] == 4
+        assert "203.0.113.2" not in wire._RECENT_OK
+        wire._note_reply("203.0.113.3", 200, "OPTIONS")
+        assert "203.0.113.3" not in wire._RECENT_OK
+    finally:
+        _reset_test_wire_admission()
+
+
+def test_failure_accounting_error_still_sends_the_401(http_control, monkeypatch):
+    from sonder_runtime.interfaces.http import serve
+
+    def broken(self, reason="invalid-credentials"):
+        raise RuntimeError("accounting store unavailable")
+
+    monkeypatch.setattr(serve.Handler, "_record_auth_failure", broken)
+    port, token, _ = http_control
+    status, headers, body = request(
+        port,
+        "GET",
+        "/v1/app-control/selection",
+        headers={"Authorization": "Bearer wrong-deployment-key",
+                 "X-Sonder-Account-Token": token},
+    )
+    assert status == 401
+    assert body == {"ok": False, "error": {"code": "APP_CONTROL_AUTH_REQUIRED"}}
+    assert headers["Cache-Control"] == "no-store"
 
 
 def test_repeated_bad_credentials_trip_shared_auth_limiter(http_control, monkeypatch):
