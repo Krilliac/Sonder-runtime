@@ -38,7 +38,7 @@
   ],
   "layers": [
     {
-      "file_count": 544,
+      "file_count": 546,
       "name": "adapters",
       "python_files": [
         "sonder_runtime/adapters/__init__.py",
@@ -266,7 +266,9 @@
         "sonder_runtime/adapters/inference/served_tier_models.py",
         "sonder_runtime/adapters/inference/si_chat_codec.py",
         "sonder_runtime/adapters/inference/si_pool_headers.py",
+        "sonder_runtime/adapters/inference/si_response_meta.py",
         "sonder_runtime/adapters/inference/si_text_capture.py",
+        "sonder_runtime/adapters/inference/si_tokenize.py",
         "sonder_runtime/adapters/inference/sonder_inference_gateway.py",
         "sonder_runtime/adapters/inference/sonder_inference_probe.py",
         "sonder_runtime/adapters/inference/sonder_responses_client.py",
@@ -275,7 +277,6 @@
         "sonder_runtime/adapters/inference/static_membership.py",
         "sonder_runtime/adapters/inference/telemetry.py",
         "sonder_runtime/adapters/inference/vision.py",
-        "sonder_runtime/adapters/inference_telemetry.py",
         "sonder_runtime/adapters/inspection/archive_tools.py",
         "sonder_runtime/adapters/inspection/citation_audit.py",
         "sonder_runtime/adapters/inspection/code_audit.py",
@@ -531,6 +532,7 @@
         "sonder_runtime/adapters/security_eval/repo_reader.py",
         "sonder_runtime/adapters/selfmod/__init__.py",
         "sonder_runtime/adapters/selfmod/backup_restore.py",
+        "sonder_runtime/adapters/selfmod/feature_refusal.py",
         "sonder_runtime/adapters/selfmod/store_guard.py",
         "sonder_runtime/adapters/selfmod/verification.py",
         "sonder_runtime/adapters/selfmod/workspace.py",
@@ -588,7 +590,7 @@
       ]
     },
     {
-      "file_count": 464,
+      "file_count": 459,
       "name": "application",
       "python_files": [
         "sonder_runtime/application/__init__.py",
@@ -605,6 +607,7 @@
         "sonder_runtime/application/agents/history_text.py",
         "sonder_runtime/application/agents/host_turns.py",
         "sonder_runtime/application/agents/interactive_lanes.py",
+        "sonder_runtime/application/agents/lane_action_keys.py",
         "sonder_runtime/application/agents/lane_continuation.py",
         "sonder_runtime/application/agents/lineage_delegation.py",
         "sonder_runtime/application/agents/presets.py",
@@ -672,7 +675,6 @@
         "sonder_runtime/application/compute_fabric/index.py",
         "sonder_runtime/application/compute_fabric/jobs.py",
         "sonder_runtime/application/compute_fabric/placement_queue.py",
-        "sonder_runtime/application/compute_fabric/refresh.py",
         "sonder_runtime/application/compute_fabric/registry.py",
         "sonder_runtime/application/compute_fabric/service.py",
         "sonder_runtime/application/compute_fabric/spool_budget.py",
@@ -682,7 +684,6 @@
         "sonder_runtime/application/context.py",
         "sonder_runtime/application/context_health.py",
         "sonder_runtime/application/context_integration.py",
-        "sonder_runtime/application/context_manifest.py",
         "sonder_runtime/application/context_manifests.py",
         "sonder_runtime/application/context_overflow_recovery.py",
         "sonder_runtime/application/context_planner.py",
@@ -748,7 +749,6 @@
         "sonder_runtime/application/instruction_discovery/__init__.py",
         "sonder_runtime/application/instruction_discovery/registry.py",
         "sonder_runtime/application/jobs/durable_registry.py",
-        "sonder_runtime/application/jobs/generic_jobs.py",
         "sonder_runtime/application/jobs/session_lifecycle.py",
         "sonder_runtime/application/lifecycle.py",
         "sonder_runtime/application/lifecycle_hooks/__init__.py",
@@ -770,7 +770,6 @@
         "sonder_runtime/application/memory/outcome_service.py",
         "sonder_runtime/application/memory/playbook_context.py",
         "sonder_runtime/application/memory/procedural_learning.py",
-        "sonder_runtime/application/memory/recall_service.py",
         "sonder_runtime/application/memory/receipt_bound_fact_promotion.py",
         "sonder_runtime/application/memory/receipt_observation.py",
         "sonder_runtime/application/memory/replication.py",
@@ -809,7 +808,6 @@
         "sonder_runtime/application/persistence/facade.py",
         "sonder_runtime/application/persistence/migration_safety.py",
         "sonder_runtime/application/persistence/outbox_cas.py",
-        "sonder_runtime/application/plugin_manifest.py",
         "sonder_runtime/application/ports/__init__.py",
         "sonder_runtime/application/ports/account_auth.py",
         "sonder_runtime/application/ports/app_control.py",
@@ -1045,7 +1043,6 @@
         "sonder_runtime/application/updates/publication.py",
         "sonder_runtime/application/updates/recovery_rehearsal.py",
         "sonder_runtime/application/updates/release_evidence.py",
-        "sonder_runtime/application/updates/update_service.py",
         "sonder_runtime/application/vision/__init__.py",
         "sonder_runtime/application/vision/use_cases.py",
         "sonder_runtime/application/worker_registry/__init__.py",
@@ -1159,11 +1156,10 @@
       ]
     },
     {
-      "file_count": 349,
+      "file_count": 343,
       "name": "domain",
       "python_files": [
         "sonder_runtime/domain/__init__.py",
-        "sonder_runtime/domain/adaptive_batcher.py",
         "sonder_runtime/domain/adaptive_concurrency.py",
         "sonder_runtime/domain/agent_escalation_identity.py",
         "sonder_runtime/domain/agent_help_parsing.py",
@@ -1208,7 +1204,6 @@
         "sonder_runtime/domain/binaries/pe_debug.py",
         "sonder_runtime/domain/binaries/reader.py",
         "sonder_runtime/domain/binaries/symstore.py",
-        "sonder_runtime/domain/bloom_filter.py",
         "sonder_runtime/domain/build/__init__.py",
         "sonder_runtime/domain/build/attribution.py",
         "sonder_runtime/domain/build/compile_db.py",
@@ -1258,7 +1253,6 @@
         "sonder_runtime/domain/computer_use/controls.py",
         "sonder_runtime/domain/computer_use/intent.py",
         "sonder_runtime/domain/computer_use/rules.py",
-        "sonder_runtime/domain/consistent_hash.py",
         "sonder_runtime/domain/context/__init__.py",
         "sonder_runtime/domain/context/compaction.py",
         "sonder_runtime/domain/context/compaction_plan_formatting.py",
@@ -1282,7 +1276,6 @@
         "sonder_runtime/domain/crash/sanitizer.py",
         "sonder_runtime/domain/crash/valgrind_xml.py",
         "sonder_runtime/domain/data_transform.py",
-        "sonder_runtime/domain/deadline_scheduler.py",
         "sonder_runtime/domain/debugging/__init__.py",
         "sonder_runtime/domain/debugging/plan_digest.py",
         "sonder_runtime/domain/debugging/symbol_path.py",
@@ -1437,7 +1430,6 @@
         "sonder_runtime/domain/routing/capability_profiles.py",
         "sonder_runtime/domain/routing/capability_router.py",
         "sonder_runtime/domain/routing/execution_mode_router.py",
-        "sonder_runtime/domain/routing/fleet_router.py",
         "sonder_runtime/domain/routing/model_names.py",
         "sonder_runtime/domain/routing/node_health_gate.py",
         "sonder_runtime/domain/routing/prefix_locality.py",
@@ -1508,13 +1500,12 @@
         "sonder_runtime/domain/updates/stash_formatting.py",
         "sonder_runtime/domain/verification_progress.py",
         "sonder_runtime/domain/work_narration.py",
-        "sonder_runtime/domain/work_stealing.py",
         "sonder_runtime/domain/worker_capacity.py",
         "sonder_runtime/domain/worker_epoch_fence.py"
       ]
     },
     {
-      "file_count": 98,
+      "file_count": 99,
       "name": "interfaces",
       "python_files": [
         "sonder_runtime/interfaces/__init__.py",
@@ -1575,6 +1566,7 @@
         "sonder_runtime/interfaces/http/facades/permission_mode_post.py",
         "sonder_runtime/interfaces/http/facades/read_routes.py",
         "sonder_runtime/interfaces/http/facades/request_security.py",
+        "sonder_runtime/interfaces/http/facades/saas_admin_routes.py",
         "sonder_runtime/interfaces/http/facades/saas_auth.py",
         "sonder_runtime/interfaces/http/facades/session.py",
         "sonder_runtime/interfaces/http/facades/slash_helpers.py",
@@ -1618,7 +1610,7 @@
       ]
     },
     {
-      "file_count": 61,
+      "file_count": 62,
       "name": "platform",
       "python_files": [
         "sonder_runtime/platform/__init__.py",
@@ -1642,6 +1634,7 @@
         "sonder_runtime/platform/deployment_auth.py",
         "sonder_runtime/platform/environment_options.py",
         "sonder_runtime/platform/environment_probe.py",
+        "sonder_runtime/platform/feature_gates.py",
         "sonder_runtime/platform/gpu_admission_config.py",
         "sonder_runtime/platform/hardware_identity.py",
         "sonder_runtime/platform/hardware_probe.py",

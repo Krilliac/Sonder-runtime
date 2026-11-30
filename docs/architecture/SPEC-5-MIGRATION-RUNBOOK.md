@@ -59,13 +59,11 @@ Enforced by `scripts/check_architecture.py`.
 
 ## New Application Services
 
-- `application/memory/recall_service.py` -- Lexical + semantic + MMR recall
 - `application/memory/outcome_service.py` -- Atomic outcome recording with outbox
 - `application/execution/tool_service.py` -- Descriptor->policy->execute pipeline
 - `application/automation/automation_service.py` -- CAS-based claim/lease protocol
 - `application/selfmod/selfmod_service.py` -- Guarded lifecycle state machine
 - `application/training/training_service.py` -- Attended-only training, immutable deployment
-- `application/updates/update_service.py` -- TUF verification, drain, health gates
 - `application/errors.py` -- Error re-exports for interface boundary
 
 ## New Interface Modules
