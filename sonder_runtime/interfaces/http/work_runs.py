@@ -467,7 +467,14 @@ class WorkRunner:
             self.stop_periodic_reconcile()
             return
         try:
-            self.reconcile()
+            with self._reconcile_lock:
+                # Stop may have run since the check above; it waits on this
+                # lock, so re-checking here keeps a stopped timer from starting
+                # a fresh pass after stop has returned.
+                with self._lock:
+                    still_active = self._reconciler_active and not self._keeper_stopped
+                if still_active:
+                    self._reconcile_locked()
         except Exception:
             _LOG.error("periodic HTTP work run reconciliation failed", exc_info=True)
         with self._lock:
@@ -489,6 +496,13 @@ class WorkRunner:
             with self._lock:
                 self._schedule_reconciler_locked()
 
+    def start_periodic_reconcile_logged(self, logger: logging.Logger) -> None:
+        """``start_periodic_reconcile`` for startup: a failed first pass is logged, not raised."""
+        try:
+            self.start_periodic_reconcile()
+        except Exception:
+            logger.error("HTTP work run reconciliation failed at startup", exc_info=True)
+
     def stop_periodic_reconcile(self) -> None:
         """Stop periodic background reconciliation."""
         with self._lock:
@@ -496,28 +510,45 @@ class WorkRunner:
             timer, self._reconciler = self._reconciler, None
         if timer is not None:
             timer.cancel()
-
-    def reconcile(self) -> int:
-        """Mark runs another, now-gone process left ``running`` as ``interrupted``."""
+        # Wait for a pass already inside reconcile() (a tick past the timer).
         with self._reconcile_lock:
-            self._flush_all_unpersisted()
-            changed = self._store.reconcile(self._process_id)
-            self._reconciled = True
-            self._last_reconcile_mono = float(self._clock())
+            pass
+
+    def _reconcile_locked(self) -> int:
+        """Run one pass; the caller holds ``_reconcile_lock``."""
+        self._flush_all_unpersisted()
+        changed = self._store.reconcile(self._process_id)
+        self._reconciled = True
+        self._last_reconcile_mono = float(self._clock())
         if changed:
             _LOG.warning("reconciled %d interrupted HTTP work run(s) from an earlier process", changed)
         return changed
 
-    def reconcile_if_due(self, *, require_initial: bool = False) -> int:
-        """Re-run reconcile when never reconciled or the periodic interval elapsed."""
+    def reconcile(self) -> int:
+        """Mark runs another, now-gone process left ``running`` as ``interrupted``."""
+        with self._reconcile_lock:
+            return self._reconcile_locked()
+
+    def _reconcile_due(self) -> bool:
+        if not self._reconciled:
+            return True
+        return (float(self._clock()) - self._last_reconcile_mono) >= self._reconcile_interval()
+
+    def reconcile_if_due(self) -> int:
+        """Re-run reconcile when never reconciled or the periodic interval elapsed.
+
+        "Due" is re-checked under ``_reconcile_lock`` so two callers that both
+        saw it due cannot run back-to-back passes.
+        """
         if not callable(getattr(self._store, "reconcile", None)):
             return 0
-        if require_initial and not self._reconciled:
-            return 0
-        if self._reconciled and (float(self._clock()) - self._last_reconcile_mono) < self._reconcile_interval():
+        if not self._reconcile_due():
             return 0
         try:
-            return self.reconcile()
+            with self._reconcile_lock:
+                if not self._reconcile_due():
+                    return 0
+                return self._reconcile_locked()
         except Exception:
             _LOG.error("HTTP work run reconciliation failed", exc_info=True)
             return 0
@@ -613,7 +644,7 @@ class WorkRunner:
         own thread around ``call()``: the composition root uses it to re-enter
         the admission-time permission scope and install the approval hook.
         """
-        if not self._reconciled or (float(self._clock()) - self._last_reconcile_mono) >= self._reconcile_interval():
+        if self._reconcile_due():
             self.reconcile_if_due()
         else:
             self._flush_all_unpersisted()
@@ -758,7 +789,6 @@ class WorkRunner:
 
     def get(self, run_id: str, principal: str) -> dict | None:
         scope = owner_scope(principal)
-        self.reconcile_if_due(require_initial=True)
         self._try_flush_one(run_id)
         with self._lock:
             fallback = self._unpersisted.get(run_id)
@@ -775,7 +805,6 @@ class WorkRunner:
 
     def recent(self, principal: str, limit: int = 20) -> list[dict]:
         scope = owner_scope(principal)
-        self.reconcile_if_due(require_initial=True)
         self._flush_all_unpersisted()
         rows = self._store.recent(owner_scope=scope, limit=limit)
         with self._lock:
