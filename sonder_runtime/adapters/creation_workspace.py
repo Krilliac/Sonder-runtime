@@ -80,7 +80,7 @@ def _is_within(path: Path, root: Path) -> bool:
     return True
 
 
-def _under_source_checkout(path: Path, source_root: Path | None) -> bool:
+def under_source_checkout(path: Path, source_root: Path | None = None) -> bool:
     """Return whether *path* is within a known Sonder source checkout."""
     candidates = []
     if source_root is not None:
@@ -106,6 +106,10 @@ def _under_source_checkout(path: Path, source_root: Path | None) -> bool:
         if _is_within(path, root):
             return True
     return False
+
+
+def _under_source_checkout(path: Path, source_root: Path | None) -> bool:
+    return under_source_checkout(path, source_root)
 
 
 def _validate_run_id(run_id: object) -> str:

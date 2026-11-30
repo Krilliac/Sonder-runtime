@@ -573,6 +573,22 @@ def generation_prompt(project: dict, concept: str = "") -> str:
     )
 
 
+_LEGACY_NOTICE_SHOWN = False
+
+
+def legacy_forge_notice() -> str:
+    """One-time notice when pre-fix forge output still sits in the checkout."""
+    global _LEGACY_NOTICE_SHOWN
+    if _LEGACY_NOTICE_SHOWN:
+        return ""
+    legacy = os.path.join(
+        os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "games", "forge")
+    if not os.path.isdir(legacy) or os.path.abspath(legacy) == os.path.abspath(forge_root()):
+        return ""
+    _LEGACY_NOTICE_SHOWN = True
+    return "older forge output is in %s; move it if you want to keep it" % legacy
+
+
 def format_suite(suite: dict) -> str:
     rows = suite.get("results") or []
     passed = sum(1 for row in rows if row.get("ok"))

@@ -13,6 +13,7 @@ from __future__ import annotations
 import hashlib
 import html
 import json
+import logging
 import math
 import os
 import random
@@ -111,30 +112,57 @@ KIND_ARTIFACTS = {
     "rigged_model": ("rigged.glb", "texture.png"),
     "scene": ("scene.json",),
 }
+_LOG = logging.getLogger(__name__)
 MAX_NAME = 48
 MAX_IMAGE_SIDE = 512
 GENERATOR_ID = "sonder-artifact-forge-stdlib"
 _SLUG = re.compile(r"^[a-z0-9][a-z0-9_-]{0,47}$")
 
 
+def _default_workspace() -> str:
+    """App-owned default: <Sonder workspaces root>/assetgen, outside any checkout."""
+    from sonder_runtime.platform import paths
+
+    base = paths.default_workspace_root()
+    if base is None:
+        base = paths.default_home()
+    return os.path.abspath(os.path.join(str(base), "assetgen"))
+
+
+def _inside_checkout(path: str) -> bool:
+    from sonder_runtime.adapters import creation_workspace
+
+    source = Path(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+    return creation_workspace.under_source_checkout(Path(path).resolve(strict=False), source)
+
+
 def workspace_root() -> str:
     """Root that generated asset packs must stay inside.
 
-    Defaults to this file's own directory, which is what it has always been.
+    Defaults to ``<Sonder workspaces root>/assetgen`` (``%USERPROFILE%\Sonder\
+    workspaces\assetgen`` on Windows, ``~/Sonder/workspaces/assetgen``
+    elsewhere), created on first use; never inside the runtime checkout.
     SONDER_ASSET_WORKSPACE overrides it so a caller can stage packs somewhere
-    else -- e.g. alongside the project the assets are for, rather than inside
-    the runtime checkout. The override must be an existing absolute directory;
-    anything else is ignored and the default stands, so a typo cannot silently
-    widen where packs may be written.
+    else. The override must be an existing absolute directory outside any
+    Sonder source checkout; a relative path, a missing directory, or a
+    checkout path is refused with a logged warning and the default stands, so
+    a typo cannot silently widen where packs may be written.
     """
     override = os.environ.get("SONDER_ASSET_WORKSPACE", "").strip()
     if override:
-        if not os.path.isabs(override):
-            return os.path.abspath(os.path.dirname(os.path.dirname(__file__)))
-        candidate = os.path.abspath(os.path.expanduser(override))
-        if os.path.isdir(candidate):
-            return candidate
-    return os.path.abspath(os.path.dirname(os.path.dirname(__file__)))
+        if not os.path.isabs(os.path.expanduser(override)):
+            _LOG.warning("SONDER_ASSET_WORKSPACE must be absolute; using the default: %s", override)
+        else:
+            candidate = os.path.abspath(os.path.expanduser(override))
+            if not os.path.isdir(candidate):
+                _LOG.warning("SONDER_ASSET_WORKSPACE is not a directory; using the default: %s", override)
+            elif _inside_checkout(candidate):
+                _LOG.warning("SONDER_ASSET_WORKSPACE is inside a source checkout; using the default: %s", override)
+            else:
+                return candidate
+    default = _default_workspace()
+    os.makedirs(default, exist_ok=True)
+    return default
 
 
 def default_asset_root() -> str:
