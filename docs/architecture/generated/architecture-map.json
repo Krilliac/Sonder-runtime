@@ -38,7 +38,7 @@
   ],
   "layers": [
     {
-      "file_count": 542,
+      "file_count": 543,
       "name": "adapters",
       "python_files": [
         "sonder_runtime/adapters/__init__.py",
@@ -530,6 +530,7 @@
         "sonder_runtime/adapters/security_eval/repo_reader.py",
         "sonder_runtime/adapters/selfmod/__init__.py",
         "sonder_runtime/adapters/selfmod/backup_restore.py",
+        "sonder_runtime/adapters/selfmod/store_guard.py",
         "sonder_runtime/adapters/selfmod/verification.py",
         "sonder_runtime/adapters/selfmod/workspace.py",
         "sonder_runtime/adapters/semantic_tier.py",
@@ -1050,7 +1051,7 @@
       ]
     },
     {
-      "file_count": 93,
+      "file_count": 95,
       "name": "bootstrap",
       "python_files": [
         "sonder_runtime/bootstrap/__init__.py",
@@ -1103,6 +1104,7 @@
         "sonder_runtime/bootstrap/host_tools.py",
         "sonder_runtime/bootstrap/http_command_narration.py",
         "sonder_runtime/bootstrap/http_work_narration.py",
+        "sonder_runtime/bootstrap/job_startup_recovery.py",
         "sonder_runtime/bootstrap/lane_tests.py",
         "sonder_runtime/bootstrap/legacy_interfaces.py",
         "sonder_runtime/bootstrap/legacy_mcp.py",
@@ -1119,6 +1121,7 @@
         "sonder_runtime/bootstrap/managed_runtime_owner.py",
         "sonder_runtime/bootstrap/managed_standalone.py",
         "sonder_runtime/bootstrap/managed_terminal_eligibility.py",
+        "sonder_runtime/bootstrap/mcp_lane_notifications.py",
         "sonder_runtime/bootstrap/memory_replication.py",
         "sonder_runtime/bootstrap/mesh_agent_tools.py",
         "sonder_runtime/bootstrap/model_gateways.py",

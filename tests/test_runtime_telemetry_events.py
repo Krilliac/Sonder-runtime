@@ -226,7 +226,7 @@ def test_session_events_describe_bindings_without_content(telemetry):
     assert started.fields["role"] == "runtime"
     assert started.fields["text_capture"] == "none"
     assert started.fields["provider_bindings"]["fallbacks"] == {}
-    assert ended.fields == {"emitted_events": 4, "dropped_events": 0}
+    assert ended.fields == {"emitted_events": 4, "dropped_events": 0, "emit_failures": 0}
 
 
 def test_a_failing_sink_never_fails_the_turn():

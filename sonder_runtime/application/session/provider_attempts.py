@@ -112,6 +112,70 @@ def report_fanout_event(
         pass
 
 
+def report_turn_event(
+    event_type: str,
+    fields: Mapping[str, object] | None = None,
+) -> None:
+    """Tell the observer one whitelisted orchestration fact (retry, no-progress, compaction).
+
+    Observers without ``turn_event`` ignore it, as does a call outside a turn;
+    it never raises.
+    """
+    hook = getattr(_attempt_observer, "turn_event", None)
+    if not callable(hook):
+        return
+    try:
+        hook(str(event_type), dict(fields or {}))
+    except Exception:
+        pass
+
+
+def _retry_reason_code(error: BaseException) -> str:
+    """Domain code for the failure a retry answers (classified ModelCallError HTTP statuses included)."""
+    status = getattr(error, "status", None)
+    if getattr(error, "kind", None) == "http" and type(status) is int:
+        if status == 429:
+            return "CAPACITY_EXCEEDED"
+        if status in (408, 504):
+            return "DEADLINE_EXCEEDED"
+        return "DEPENDENCY_UNAVAILABLE" if status >= 500 else "INVALID_INPUT"
+    return telemetry_error_code(error)
+
+
+def report_provider_retry(provider, *, attempt, error=None, reason_code=None, delay_ms=None) -> None:
+    """Tell the observer this frame is re-sending the same request to ``provider``.
+
+    Only the loop that owns a retry calls this, immediately before the re-send
+    and after every wait, budget or abort check that can still cancel it, so a
+    retry that is never sent is never reported.  ``attempt`` is the upcoming
+    attempt within that loop (2 for the first retry).  It never raises.
+    """
+    try:
+        code = reason_code or (_retry_reason_code(error) if error is not None else None)
+        fields = {"scope": "provider", "attempt": attempt, "provider": provider, "reason_code": code}
+        if delay_ms:
+            fields["delay_ms"] = delay_ms
+    except Exception:
+        return
+    report_turn_event("retry.scheduled", fields)
+
+
+def dispatch_resendable(dispatch, failed, provider, operation, payload, send):
+    """Run ``dispatch`` for a sender that a worker pool may call again for one request.
+
+    ``failed`` is the caller's per-request list of reason codes of sends that
+    already failed; a later call is a failover re-send and is reported as one
+    provider retry at the moment it is issued.
+    """
+    if failed:
+        report_provider_retry(provider, attempt=len(failed) + 1, reason_code=failed[-1])
+    try:
+        return dispatch(provider, operation, payload, send)
+    except Exception as error:
+        failed.append(_retry_reason_code(error))
+        raise
+
+
 def report_ensemble_event(
     phase: str,
     fields: Mapping[str, object] | None = None,

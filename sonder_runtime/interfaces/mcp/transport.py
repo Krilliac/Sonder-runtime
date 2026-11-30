@@ -5,7 +5,9 @@ import inspect
 import json
 import logging
 import math
+import queue
 import threading
+import time
 from dataclasses import dataclass
 from typing import Any, Callable, Mapping, Protocol, TextIO
 
@@ -17,12 +19,19 @@ from ...application.protocol.mcp_compatibility import (
 )
 from ...application.protocol.mcp_tasks import McpTaskInvalidInput, McpTaskNotFound
 from ...application.tools.generated_catalogs import GeneratedCatalogs
+from ...application.ports.runtime_threads import Thread as owned_runtime_thread
 from ...application.ports.tool_registry import ToolDescriptor
 
 
 # Capabilities this transport serves only when the client advertised them too:
 # the Tasks methods below are gated on the negotiated overlap.
 _CLIENT_OPT_IN_CAPABILITIES = frozenset({"tasks"})
+# Notifications waiting for the writer thread. A client that stops reading
+# fills this and further notifications are dropped (and counted) instead of
+# blocking the thread that produced the event.
+_NOTIFICATION_QUEUE_MAX = 256
+_WRITER_JOIN_SECONDS = 5.0
+_RESPONSE_FLUSH_SECONDS = 0.5
 
 
 @dataclass(frozen=True)
@@ -208,6 +217,7 @@ class StdioMcpTransport:
         task_handler: Any = None,
         legacy_contract: LegacyMcpContract | None = None,
         notifications: SubscriptionNotificationRouter | None = None,
+        subscription_policy: Any = None,
         connection_id: str = "stdio", limits: McpTransportLimits | None = None,
         server_info_version: str | None = None,
     ) -> None:
@@ -235,6 +245,18 @@ class StdioMcpTransport:
         self._negotiation: McpNegotiation | None = None
         self._write_lock = threading.Lock()
         self._closed = False
+        # ``subscription_policy`` (optional) exposes ``events`` (the exportable
+        # kinds), ``authorize(event, params) -> scope`` which raises to refuse,
+        # and ``project(event, payload, scopes) -> dict | None`` which returns
+        # the outbound payload or None to withhold it from this connection.
+        self._policy = subscription_policy
+        self._scopes: dict[str, set[Any]] = {}
+        self._scope_lock = threading.Lock()
+        self._outbox: queue.Queue[Any] = queue.Queue(maxsize=_NOTIFICATION_QUEUE_MAX)
+        self._writer: threading.Thread | None = None
+        self._writer_lock = threading.Lock()
+        self._drop_lock = threading.Lock()
+        self.dropped_notifications = 0
         self._catalog = self._build_catalog(tool_catalog)
         if len(self._catalog) > self._limits.max_tools:
             raise McpTransportError("tool catalog exceeds max_tools")
@@ -288,11 +310,80 @@ class StdioMcpTransport:
         return self._negotiation
 
     def close(self) -> None:
-        """Mark the transport closed and detach any active subscriptions."""
-        with self._write_lock:
-            self._closed = True
+        """Flush queued notifications, mark closed, detach active subscriptions."""
+        self._stop_writer()
+        # A plain store, not the write lock: a client that stopped reading can
+        # leave the writer holding that lock inside a blocked write, and closing
+        # must not wait on it.
+        self._closed = True
+        self._detach()
+
+    def _detach(self) -> None:
         if self._router is not None:
             self._router.unsubscribe(self._connection_id)
+        with self._scope_lock:
+            self._scopes.clear()
+
+    def _ensure_writer(self) -> None:
+        with self._writer_lock:
+            if self._writer is None and not self._closed:
+                self._writer = owned_runtime_thread(
+                    target=self._drain_outbox, daemon=True,
+                    name=f"mcp-notify-{self._connection_id}",
+                )
+                self._writer.start()
+
+    def _stop_writer(self) -> None:
+        with self._writer_lock:
+            writer = self._writer
+        if writer is None or writer is threading.current_thread():
+            return
+        try:
+            self._outbox.put(None, timeout=0.5)
+        except queue.Full:
+            return
+        writer.join(_WRITER_JOIN_SECONDS)
+
+    def flush_notifications(self, timeout: float = 5.0) -> bool:
+        """Wait until queued notifications were written or dropped."""
+        deadline = time.monotonic() + timeout
+        while self._outbox.unfinished_tasks:
+            if time.monotonic() >= deadline:
+                return False
+            time.sleep(0.001)
+        return True
+
+    def _drain_outbox(self) -> None:
+        while True:
+            item = self._outbox.get()
+            try:
+                if item is None or self._closed:
+                    return
+                self._deliver(item)
+            finally:
+                self._outbox.task_done()
+            if self._closed:
+                return
+
+    def _deliver(self, item: Mapping[str, Any]) -> None:
+        try:
+            self._write(item)
+        except McpTransportError as exc:
+            logger.warning(
+                f"dropping MCP notification connection_id={self._connection_id!r}: {exc}"
+            )
+        except (OSError, ValueError) as exc:
+            logger.warning(
+                f"closing broken MCP transport during notification "
+                f"connection_id={self._connection_id!r}: {type(exc).__name__}"
+            )
+            self._closed = True
+            self._detach()
+        except Exception as exc:
+            logger.warning(
+                f"dropping MCP notification connection_id={self._connection_id!r}: "
+                f"{type(exc).__name__}"
+            )
 
     def serve(self) -> int:
         logger.info(f"MCP serve loop started connection_id={self._connection_id!r}")
@@ -365,6 +456,10 @@ class StdioMcpTransport:
 
     def _write_response_or_fallback(self, response: dict[str, Any]) -> bool:
         """Write a response or degrade to a bounded error. Returns False if stream broke."""
+        # Notifications produced while this request was handled go out first, so
+        # a client sees them before the response. The wait is bounded: a client
+        # that stopped reading must not hold the serve loop here indefinitely.
+        self.flush_notifications(_RESPONSE_FLUSH_SECONDS)
         try:
             self._write(response)
             return True
@@ -555,7 +650,9 @@ class StdioMcpTransport:
                 if name not in _CLIENT_OPT_IN_CAPABILITIES or name in negotiated
             ]
             return {"protocolVersion": self._negotiation.agreed_version,
-                    "capabilities": {name: {} for name in advertised},
+                    "capabilities": {
+                        name: self._capability_detail(name) for name in advertised
+                    },
                     "serverInfo": {
                         "name": "sonder-runtime",
                         "version": self._server_info_version
@@ -598,6 +695,8 @@ class StdioMcpTransport:
         if method == "sonder/subscribe":
             event = params.get("event")
             logger.debug(f"sonder/subscribe event={event!r} connection_id={self._connection_id!r}")
+            if "notifications" not in self._negotiation.capabilities:
+                raise McpTransportError("MCP notifications capability was not negotiated")
             if (
                 self._router is None
                 or not isinstance(event, str)
@@ -605,15 +704,32 @@ class StdioMcpTransport:
                 or len(event) > 128
             ):
                 raise McpTransportError("subscription router and event are required")
+            if self._policy is not None:
+                if event not in self._policy.events:
+                    raise McpTransportError("event is not available for subscription")
+                scope = self._policy.authorize(event, params)
+                with self._scope_lock:
+                    self._scopes.setdefault(event, set()).add(scope)
             self._router.subscribe(self._connection_id, event, self._on_notification)
+            self._ensure_writer()
             return {"subscribed": event}
         if method == "sonder/unsubscribe":
             event = params.get("event")
             logger.debug(f"sonder/unsubscribe event={event!r} connection_id={self._connection_id!r}")
             if self._router is not None:
                 self._router.unsubscribe(self._connection_id, event if isinstance(event, str) else None)
+            with self._scope_lock:
+                if isinstance(event, str):
+                    self._scopes.pop(event, None)
+                else:
+                    self._scopes.clear()
             return {"unsubscribed": event}
         raise _MethodNotFound(method)
+
+    def _capability_detail(self, name: str) -> dict[str, Any]:
+        if name == "notifications" and self._policy is not None:
+            return {"events": sorted(self._policy.events)}
+        return {}
 
     @staticmethod
     def _valid_id(value: Any) -> bool:
@@ -655,29 +771,37 @@ class StdioMcpTransport:
                 flush()
 
     def _on_notification(self, event: str, payload: Mapping[str, Any]) -> None:
-        with self._write_lock:
-            if self._closed:
-                return
-        logger.debug(f"sending notification event={event!r} connection_id={self._connection_id!r}")
+        """Queue one notification for the writer thread; never blocks the caller."""
+        if self._closed:
+            return
         try:
-            self._write({"jsonrpc": "2.0", "method": "notifications/event",
-                         "params": {"event": event, "payload": dict(payload)}})
-        except McpTransportError as exc:
-            logger.warning(
-                f"dropping MCP notification event={event!r} "
-                f"connection_id={self._connection_id!r}: {exc}"
-            )
-        except (OSError, ValueError) as exc:
-            logger.warning(
-                f"closing broken MCP transport during notification "
-                f"connection_id={self._connection_id!r}: {type(exc).__name__}"
-            )
-            self.close()
+            outbound: Mapping[str, Any] | None = payload
+            if self._policy is not None:
+                with self._scope_lock:
+                    scopes = frozenset(self._scopes.get(event, ()))
+                outbound = self._policy.project(event, payload, scopes)
+            if outbound is None:
+                return
+            frame = {"jsonrpc": "2.0", "method": "notifications/event",
+                     "params": {"event": event, "payload": dict(outbound)}}
         except Exception as exc:
             logger.warning(
                 f"dropping MCP notification event={event!r} "
                 f"connection_id={self._connection_id!r}: {type(exc).__name__}"
             )
+            return
+        self._ensure_writer()
+        try:
+            self._outbox.put_nowait(frame)
+        except queue.Full:
+            with self._drop_lock:
+                self.dropped_notifications += 1
+                first = self.dropped_notifications == 1
+            if first:
+                logger.warning(
+                    f"MCP client is not reading; dropping notifications "
+                    f"connection_id={self._connection_id!r}"
+                )
 
 
 __all__ = ["McpTransportError", "McpTransportLimits", "StdioMcpTransport"]
