@@ -1911,6 +1911,9 @@ def catalog() -> tuple[CatalogCommand, ...]:
     return tuple(filled)
 
 
+_HTTP_IMAGE_SUMMARY = "Generate an inline image via the configured image model."
+
+
 @functools.lru_cache(maxsize=1)
 def http_catalog() -> tuple[CatalogCommand, ...]:
     """Commands the HTTP chat slash dispatcher can actually execute.
@@ -1933,7 +1936,18 @@ def http_catalog() -> tuple[CatalogCommand, ...]:
             continue
         canonical = command.name if command.name in direct else spellings[0]
         aliases = tuple(name for name in spellings if name != canonical)
-        commands.append(replace(command, name=canonical, aliases=aliases))
+        entry = replace(command, name=canonical, aliases=aliases)
+        if canonical == "/image":
+            # Over HTTP /image generates an image (serve.py); the console
+            # treats it as an alias of /inspectimage. Describe each surface
+            # accurately instead of sharing the console wording.
+            entry = replace(
+                entry,
+                aliases=tuple(n for n in aliases if n != "/inspectimage"),
+                category="creative",
+                summary=_HTTP_IMAGE_SUMMARY,
+            )
+        commands.append(entry)
     return tuple(commands)
 
 

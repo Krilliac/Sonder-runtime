@@ -367,3 +367,14 @@ def test_native_command_with_no_backing_tool_returns_none():
 @pytest.mark.parametrize("line", ["", "   ", "hello world", "file_read x"])
 def test_non_slash_line_returns_none(line):
     assert parse_invocation(line) is None
+
+
+def test_image_slash_is_surface_aware():
+    """Console /image inspects (alias of /inspectimage); HTTP /image generates."""
+    console = next(c for c in catalog() if "/image" in c.all_names)
+    assert "/inspectimage" in console.all_names
+    assert "inspect" in console.summary.lower()
+    served = next(c for c in catalog_module.http_catalog() if c.name == "/image")
+    assert "generate" in served.summary.lower()
+    assert "/inspectimage" not in served.all_names
+    assert served.category == "creative"

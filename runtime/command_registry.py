@@ -222,9 +222,9 @@ COMMANDS = [
     },
     {
         "name": "/image",
-        "category": "creative",
+        "category": "inspect",
         "risk": "ask",
-        "summary": "Generate an inline image via the configured image model (for image file metadata, use /inspectimage).",
+        "summary": "Inspect a guarded image's format, dimensions, size, and digest.",
     },
     {
         "name": "/img",
