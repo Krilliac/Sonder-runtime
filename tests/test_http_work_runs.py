@@ -178,10 +178,87 @@ def test_runs_are_owner_scoped(work_env, monkeypatch):
 
 
 def test_restart_reconciles_orphaned_running_rows(work_env):
-    http_work_runs.start("wr-" + "0" * 32, owner_scope="wo-x", process_id="proc-old",
-                         deadline_ts=0)
-    assert work_env.reconcile() == 1
-    assert http_work_runs.get("wr-" + "0" * 32, owner_scope="wo-x")["status"] == "interrupted"
+    import subprocess
+    import sys
+    import time
+    from sonder_runtime.adapters.process_liveness import current_process_owner
+
+    finished = subprocess.Popen([sys.executable, "-c", "pass"])
+    finished.wait(timeout=30)
+    dead_owner = {
+        **current_process_owner(),
+        "owner_pid": finished.pid,
+        "owner_identity": "",
+    }
+    dead_id = "wr-" + "0" * 32
+    stale_id = "wr-" + "1" * 32
+    live_peer_id = "wr-" + "2" * 32
+
+    http_work_runs.start(
+        dead_id, owner_scope="wo-x", process_id="proc-dead", deadline_ts=0, owner=dead_owner,
+    )
+    http_work_runs.start(
+        stale_id, owner_scope="wo-x", process_id="proc-stale", deadline_ts=0,
+        now=time.time() - 300.0,
+    )
+    http_work_runs.start(
+        live_peer_id, owner_scope="wo-x", process_id="proc-live-peer",
+        deadline_ts=time.time() + 600.0,
+    )
+
+    assert work_env.reconcile() == 2
+    assert http_work_runs.get(dead_id, owner_scope="wo-x")["status"] == "interrupted"
+    assert http_work_runs.get(stale_id, owner_scope="wo-x")["status"] == "interrupted"
+    assert http_work_runs.get(live_peer_id, owner_scope="wo-x")["status"] == "running"
+
+
+def test_live_work_runner_refreshes_owner_heartbeat_against_peer_reconcile(work_env, monkeypatch):
+    import sqlite3
+    import time
+
+    monkeypatch.setattr(work_runs, "HEARTBEAT_INTERVAL_SECONDS", 0.04, raising=False)
+    started, release = threading.Event(), threading.Event()
+    peer = work_runs.WorkRunner(
+        store=http_work_runs, effects=effect_fence, wait_seconds=1,
+        budget_seconds=60, max_running=1, thread_factory=owned_runtime_thread,
+        process_id="proc-live-peer",
+    )
+
+    def slow_call():
+        started.set()
+        release.wait(5)
+        return "peer survived"
+
+    principal = serve._state_principal(LOCAL)
+    outcome = peer.run(principal, slow_call, classify=lambda r: ("returned", str(r)), wait_seconds=0)
+    try:
+        assert started.wait(5)
+        scope = work_runs.owner_scope(principal)
+        created_ts = http_work_runs.get(outcome.run_id, owner_scope=scope)["created_at"]
+        refreshed_hb = created_ts
+        deadline = time.monotonic() + 3.0
+        while time.monotonic() < deadline:
+            with sqlite3.connect(http_work_runs.database_path()) as conn:
+                row = conn.execute(
+                    "SELECT heartbeat_ts FROM http_work_runs WHERE run_id = ?",
+                    (outcome.run_id,),
+                ).fetchone()
+            if row is not None and float(row[0]) >= created_ts + 0.08:
+                refreshed_hb = float(row[0])
+                break
+            threading.Event().wait(0.02)
+        assert refreshed_hb >= created_ts + 0.08
+        # At check_now = refreshed_hb + 0.02 with stale_after = 0.05, an unrefreshed
+        # created_ts would have been marked stale, whereas the refreshed heartbeat survives.
+        assert http_work_runs.reconcile(
+            "proc-other", now=refreshed_hb + 0.02, stale_after=0.05,
+        ) == 0
+        assert http_work_runs.get(outcome.run_id, owner_scope=scope)["status"] == "running"
+    finally:
+        release.set()
+    record = _wait_finished(outcome.run_id)
+    assert record["status"] == "returned"
+    assert record["output"] == "peer survived"
 
 
 def test_work_run_http_routes(work_env, monkeypatch):

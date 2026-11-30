@@ -54,8 +54,9 @@ DEFAULT_MAX_RUNNING = 2
 # raises max_running keeps working without also raising the live bound.
 DEFAULT_MAX_LIVE = 0
 AUTO_MIN_LIVE = 8
+HEARTBEAT_INTERVAL_SECONDS = 5.0
 # A fixed identity for this process: rows written by another process id and
-# still ``running`` can only be leftovers of a process that stopped.
+# still ``running`` are reconciled only after owner liveness/heartbeat checks.
 PROCESS_ID = "proc-" + uuid.uuid4().hex
 
 
@@ -79,6 +80,7 @@ class _Run:
     deadline: float
     parked: bool = False
     park_depth: int = 0
+    last_heartbeat_mono: float = 0.0
     done: threading.Event = field(default_factory=threading.Event)
     result: object = None
     error: BaseException | None = None
@@ -160,6 +162,7 @@ class RunHandle:
                     with runner._lock:
                         run.parked = False
                     break
+                runner._heartbeat_run(run)
                 threading.Event().wait(0.05)
 
 
@@ -172,7 +175,8 @@ class WorkRunner:
                  clock=time.monotonic,
                  stop_reason: Callable[[], str] | None = None,
                  lifetime: Callable[[], object] | None = None,
-                 thread_factory: Callable[..., object]):
+                 thread_factory: Callable[..., object],
+                 process_id: str = ""):
         # ``store``: start/finish/get/recent/request_cancel/cancel_requested/
         # reconcile.  ``effects``: Fence, held(fence), reason_lost(fence).
         # ``stop_reason()``: a process-wide reason every run must stop
@@ -186,6 +190,7 @@ class WorkRunner:
         # The runtime's owned-thread constructor, injected by the serving entry
         # point: interfaces may not import the platform layer directly.
         self._thread_factory = thread_factory
+        self._process_id = str(process_id or PROCESS_ID)
         self.configure(wait_seconds=wait_seconds, budget_seconds=budget_seconds,
                        max_running=max_running, max_live=max_live)
         self._clock = clock
@@ -208,17 +213,64 @@ class WorkRunner:
     # -- lifecycle ---------------------------------------------------------
 
     def reconcile(self) -> int:
-        """Mark runs an earlier process left ``running`` as ``interrupted``."""
-        changed = self._store.reconcile(PROCESS_ID)
+        """Mark runs an earlier dead/stale process left ``running`` as ``interrupted``."""
+        changed = self._store.reconcile(self._process_id)
         self._reconciled = True
         if changed:
             _LOG.warning("reconciled %d interrupted HTTP work run(s) from an earlier process", changed)
         return changed
 
+    def _heartbeat_interval(self) -> float:
+        return max(0.02, float(HEARTBEAT_INTERVAL_SECONDS))
+
+    def _heartbeat_run(self, run: _Run, *, force: bool = False) -> None:
+        heartbeat_fn = getattr(self._store, "heartbeat", None)
+        if not callable(heartbeat_fn) or run.done.is_set():
+            return
+        now_mono = time.monotonic()
+        if not force and (now_mono - run.last_heartbeat_mono) < self._heartbeat_interval():
+            return
+        run.last_heartbeat_mono = now_mono
+        try:
+            heartbeat_fn(run.run_id, process_id=self._process_id)
+        except Exception:
+            _LOG.debug("HTTP work run %s heartbeat update failed", run.run_id, exc_info=True)
+
+    def _start_heartbeat_timer(self, run: _Run) -> Callable[[], None]:
+        if not callable(getattr(self._store, "heartbeat", None)):
+            return lambda: None
+        stop_event = threading.Event()
+        holder: dict[str, threading.Timer | None] = {"timer": None}
+
+        def tick() -> None:
+            if stop_event.is_set() or run.done.is_set():
+                return
+            self._heartbeat_run(run, force=True)
+            if stop_event.is_set() or run.done.is_set():
+                return
+            nxt = threading.Timer(self._heartbeat_interval(), tick)
+            nxt.daemon = True
+            holder["timer"] = nxt
+            nxt.start()
+
+        first = threading.Timer(self._heartbeat_interval(), tick)
+        first.daemon = True
+        holder["timer"] = first
+        first.start()
+
+        def stop() -> None:
+            stop_event.set()
+            current = holder.get("timer")
+            if current is not None:
+                current.cancel()
+
+        return stop
+
     def _fence(self, run: _Run):
         run_id = run.run_id
 
         def check() -> str:
+            self._heartbeat_run(run)
             if self._stop_reason is not None:
                 stopping = self._stop_reason()
                 if stopping:
@@ -265,7 +317,7 @@ class WorkRunner:
             except Exception:
                 _LOG.error("HTTP work run reconciliation failed", exc_info=True)
         run_id = "wr-" + uuid.uuid4().hex
-        run = _Run(run_id, self._clock() + self.budget_seconds)
+        run = _Run(run_id, self._clock() + self.budget_seconds, last_heartbeat_mono=time.monotonic())
         with self._lock:
             if len(self._runs) >= self.max_live:
                 raise WorkCapacityExhausted(
@@ -280,7 +332,7 @@ class WorkRunner:
             self._runs[run_id] = run
         try:
             self._store.start(
-                run_id, owner_scope=owner_scope(principal), process_id=PROCESS_ID,
+                run_id, owner_scope=owner_scope(principal), process_id=self._process_id,
                 deadline_ts=time.time() + self.budget_seconds,
             )
         except BaseException:
@@ -303,6 +355,7 @@ class WorkRunner:
         def body():
             status, text = "failed", ""
             token = _CURRENT_RUN.set(run_id)
+            stop_heartbeat = self._start_heartbeat_timer(run)
             try:
                 lifetime = (self._lifetime() if self._lifetime is not None
                             else contextlib.nullcontext())
@@ -320,6 +373,7 @@ class WorkRunner:
                 run.error = error
                 _LOG.error("HTTP work run %s raised", run_id, exc_info=not waiter["attached"])
             finally:
+                stop_heartbeat()
                 _CURRENT_RUN.reset(token)
                 lost = self._effects.reason_lost(fence)
                 if status not in ("refused",) and lost:
