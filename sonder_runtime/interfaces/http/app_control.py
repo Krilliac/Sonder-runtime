@@ -11,6 +11,9 @@ _SLOTS = threading.BoundedSemaphore(8)
 _LOCK = threading.Lock()
 _ACTIVE = {}
 _RATE = {}
+_PEER_RATE_LIMIT = 30
+_GLOBAL_RATE_LIMIT = 240
+_GLOBAL_RATE = [0, 0.0]
 
 
 def is_app_control_route(path):
@@ -28,11 +31,18 @@ def _admit(peer):
             for key in tuple(_RATE):
                 if _RATE[key][1] + 60 <= now:
                     _RATE.pop(key)
+            global_count, global_started = _GLOBAL_RATE
+            if global_started + 60 <= now:
+                global_count, global_started = 0, now
+            if global_count >= _GLOBAL_RATE_LIMIT:
+                raise ControlError(429, "APP_CONTROL_BUSY")
             if peer not in _RATE and len(_RATE) >= 1024:
                 raise ControlError(429, "APP_CONTROL_BUSY")
             count, started = _RATE.get(peer, (0, now))
-            if count >= 30 or _ACTIVE.get(peer, 0) >= 2:
+            if count >= _PEER_RATE_LIMIT or _ACTIVE.get(peer, 0) >= 2:
                 raise ControlError(429, "APP_CONTROL_BUSY")
+            _GLOBAL_RATE[0] = global_count + 1
+            _GLOBAL_RATE[1] = global_started
             _RATE[peer] = (count + 1, started)
             _ACTIVE[peer] = _ACTIVE.get(peer, 0) + 1
             held = True
@@ -212,6 +222,10 @@ def handle_app_control(
             handler.close_connection = True
             return False
         published = True
+        if status == 401:
+            record_failure = getattr(handler, "_record_auth_failure", None)
+            if callable(record_failure):
+                record_failure("app-control-auth-failed")
         try:
             sent = handler._send_json_payload(
                 body,
@@ -232,8 +246,13 @@ def handle_app_control(
             return False
 
     try:
-        peer = handler._peer()
-        with _admit(peer), ExitStack() as scopes:
+        raw_peer = handler._peer()
+        client_ip_fn = getattr(handler, "_client_ip", None)
+        client = client_ip_fn() if callable(client_ip_fn) else raw_peer
+        auth_rate_limited = getattr(handler, "_auth_rate_limited", None)
+        if callable(auth_rate_limited) and auth_rate_limited():
+            return True
+        with _admit(client), ExitStack() as scopes:
             if binding is None or binding.store is None:
                 raise ControlError(503, "APP_CONTROL_UNAVAILABLE")
             scopes.enter_context(binding._private_inventory_scope())
@@ -249,7 +268,7 @@ def handle_app_control(
             # Validate the actual bound listener, not just a configured label.
             listener = handler.server.server_address[0]
             if not binding.transport_allowed(
-                listener=listener, raw_peer=peer, origin=origin
+                listener=listener, raw_peer=raw_peer, origin=origin
             ):
                 raise ControlError(403, "APP_CONTROL_TRANSPORT_REFUSED")
             if method == "OPTIONS":

@@ -2803,6 +2803,8 @@ class Handler(BaseHTTPRequestHandler):
         return must_close
 
     def _send_json_payload(self, payload, status=200, headers=None, elapsed_ms=None):
+        if getattr(self, "_app_control_request", False):
+            headers = {"Cache-Control": "no-store", "Referrer-Policy": "no-referrer", **(headers or {})}
         return _request_security.send_json_payload(
             self, _SERVE_MOD, payload, status=status, headers=headers, elapsed_ms=elapsed_ms,
         )
