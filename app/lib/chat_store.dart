@@ -109,7 +109,8 @@ class PrefsChatStoreBackend implements ChatStoreBackend {
 ///   bytes, dropping the oldest messages first.
 /// * The v1 single-blob history (`sonder_chat_threads_v1`) is migrated once;
 ///   a v1 blob that cannot be parsed is kept as
-///   `sonder_chat_threads_v1.corrupt`.
+///   `sonder_chat_threads_v1.corrupt`; while that copy cannot be written the
+///   v1 key itself is kept and the migration retried on the next start.
 class ChatStore {
   static const legacyKey = 'sonder_chat_threads_v1';
   static const _migratedName = 'migrated-v1';
@@ -121,6 +122,12 @@ class ChatStore {
   /// Replaceable for tests and for a native app-support directory
   /// ([useDirectory]).
   static ChatStoreBackend backend = PrefsChatStoreBackend();
+
+  /// Where the v1 legacy blob is read from. Replaceable in tests (for a
+  /// preferences store that rejects writes); [resetCache] restores it.
+  @visibleForTesting
+  static Future<SharedPreferences> Function() legacyPrefs =
+      SharedPreferences.getInstance;
 
   /// What was last written per thread, so a save rewrites only threads that
   /// changed.
@@ -152,6 +159,7 @@ class ChatStore {
     _wroteThisSession.clear();
     _protectedNames.clear();
     _migrationPending = false;
+    legacyPrefs = SharedPreferences.getInstance;
     keepUnknownFiles = false;
     _threadsSaveFailed = false;
     _sessionsPersistFailed = false;
@@ -280,7 +288,7 @@ class ChatStore {
   static Future<List<ChatThread>> _migrateLegacy() async {
     final names = await backend.list();
     if (names.contains(_migratedName)) return const <ChatThread>[];
-    final prefs = await SharedPreferences.getInstance();
+    final prefs = await legacyPrefs();
     final raw = prefs.getString(legacyKey);
     if (raw != null && raw.trim().isNotEmpty) {
       var threads = <ChatThread>[];
@@ -293,8 +301,18 @@ class ChatStore {
       } catch (_) {
         // Keep the unreadable v1 blob for a person to recover; never
         // overwrite it.
-        if (await prefs.setString('$legacyKey.corrupt', raw)) {
-          await prefs.remove(legacyKey);
+        var backedUp = false;
+        try {
+          backedUp = await prefs.setString('$legacyKey.corrupt', raw);
+        } catch (_) {
+          backedUp = false;
+        }
+        if (!backedUp) {
+          // The legacy key is the only copy: keep it, write no marker and
+          // do not set [_migrationPending] (completing the migration would
+          // remove the key). The next start retries the backup.
+          persistFailed.value = true;
+          return const <ChatThread>[];
         }
       }
       final unsaved = <ChatThread>[];
@@ -332,7 +350,7 @@ class ChatStore {
 
   static Future<void> _completeMigration() async {
     try {
-      final prefs = await SharedPreferences.getInstance();
+      final prefs = await legacyPrefs();
       await backend.write(_migratedName, DateTime.now().toIso8601String());
       if (!await prefs.remove(legacyKey)) {
         throw StateError('Failed to remove legacy key');

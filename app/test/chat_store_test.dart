@@ -69,6 +69,12 @@ class _RejectingPrefs implements SharedPreferences {
   Object? get(String key) => data[key];
 
   @override
+  String? getString(String key) {
+    final value = data[key];
+    return value is String ? value : null;
+  }
+
+  @override
   Future<bool> setString(String key, String value) async {
     if (rejectSetString) return false;
     data[key] = value;
@@ -203,6 +209,41 @@ void main() {
     expect(loaded, hasLength(1));
     final prefs = await SharedPreferences.getInstance();
     expect(prefs.getString('${ChatStore.legacyKey}.corrupt'), '[{"broken');
+  });
+
+  test(
+      'an unreadable v1 blob whose backup write fails is kept, unmarked, '
+      'and retried next start', () async {
+    final backend = _MemoryChatBackend();
+    ChatStore.backend = backend;
+    final prefs = _RejectingPrefs()
+      ..data[ChatStore.legacyKey] = '[{"broken'
+      ..rejectSetString = true;
+    ChatStore.legacyPrefs = () async => prefs;
+
+    final loaded = await ChatStore.load();
+    expect(loaded, hasLength(1));
+    // The only copy survives; no marker, so the next start retries.
+    expect(prefs.data[ChatStore.legacyKey], '[{"broken');
+    expect(prefs.data.containsKey('${ChatStore.legacyKey}.corrupt'), isFalse);
+    expect(backend.files.containsKey('migrated-v1'), isFalse);
+    expect(ChatStore.persistFailed.value, isTrue);
+
+    // A later successful save must not complete the migration either.
+    prefs.rejectSetString = false;
+    expect(
+        await ChatStore.save([
+          _thread('chat-new', [_user('hi')], minute: 1)
+        ]),
+        isTrue);
+    expect(prefs.data[ChatStore.legacyKey], '[{"broken');
+    expect(backend.files.containsKey('migrated-v1'), isFalse);
+
+    // Next start: the backup now succeeds, then the legacy key goes.
+    await ChatStore.load();
+    expect(prefs.data['${ChatStore.legacyKey}.corrupt'], '[{"broken');
+    expect(prefs.data.containsKey(ChatStore.legacyKey), isFalse);
+    expect(backend.files.containsKey('migrated-v1'), isTrue);
   });
 
   test('threads are capped at 500 messages and 2 MB', () async {
