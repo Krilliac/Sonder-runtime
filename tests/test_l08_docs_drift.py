@@ -45,3 +45,25 @@ def test_ag_drift_008_app_readme_updated_for_sonder_inference():
     assert "Sonder Inference" in app_readme
     assert "SONDER_INFERENCE_EMBED_MODEL" in app_readme
 
+
+def test_ag_drift_007_si_provider_docs_cover_capability_gated_embeddings_and_rerank():
+    provider_doc = _read("docs/architecture/sonder-inference-provider.md")
+    si_runbook = _read("docs/runbooks/sonder-inference.md")
+
+    for name, text in (
+        ("docs/architecture/sonder-inference-provider.md", provider_doc),
+        ("docs/runbooks/sonder-inference.md", si_runbook),
+    ):
+        assert "serves no embeddings" not in text, name
+        assert "SONDER_EMBEDDING_PROVIDER=ollama" not in text, name
+        assert 'SONDER_EMBEDDING_PROVIDER = "ollama"' not in text, name
+        assert "SONDER_INFERENCE_EMBED_MODEL" in text, name
+        assert "SONDER_INFERENCE_RERANK_MODEL" in text, name
+        assert "/v1/embeddings" in text, name
+        assert "/v1/rerank" in text, name
+
+    normalized_provider = " ".join(provider_doc.split())
+    assert "does not advertise embeddings capability" in normalized_provider
+    assert "configure an embedding model on Sonder Inference" in normalized_provider
+
+

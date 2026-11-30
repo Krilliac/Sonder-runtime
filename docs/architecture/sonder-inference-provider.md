@@ -31,16 +31,30 @@ normalize to `sonder_inference`, in `SONDER_MODEL_BACKEND` and in every
 refused as an unknown provider because it names the chat tier and the local
 model alias; the error points at `sonder-inference`.
 
-Inference API v1 serves no embeddings, so a deployment that binds generation
-to Inference binds embeddings elsewhere:
+Embeddings (`/v1/embeddings`) and reranking (`/v1/rerank`) are **capability-gated**:
+the gateway executes them on Sonder Inference when the server's health document
+advertises the matching capability (`embeddings`/`embedding` via
+`embeddings_supported()`, or `rerank`/`reranking`/`cross_encoder` via
+`rerank_supported()`):
 
 ```text
 SONDER_MODEL_BACKEND=sonder-inference
-SONDER_EMBEDDING_PROVIDER=ollama
+SONDER_INFERENCE_EMBED_MODEL=<embedding-model-id>
+SONDER_INFERENCE_RERANK_MODEL=<rerank-model-id>
 ```
 
-An embedding call routed to Inference raises `DependencyUnavailable` telling
-the operator to set `SONDER_EMBEDDING_PROVIDER=ollama`.
+`SONDER_EMBEDDING_PROVIDER` defaults to `SONDER_MODEL_BACKEND`
+(`sonder_inference`) and may also be pointed at another supported provider
+(such as `openai-compatible`); local `ollama` is retired and rejected at
+startup. If an embedding call reaches a Sonder Inference endpoint that does not
+advertise embeddings capability for the target model, the gateway raises
+`DependencyUnavailable`: `"sonder-inference at <url> does not advertise
+embeddings capability for '<model>'; configure an embedding model on Sonder
+Inference"` (or `"does not serve requested embedding model '<model>'"`). A
+rerank call against an endpoint that does not advertise rerank capability
+raises `UnsupportedProviderFeature`: `"rerank is not supported by
+sonder-inference at <url> (endpoint does not advertise rerank capability for
+'<model>')"`.
 
 ## Configuration
 
@@ -53,6 +67,8 @@ task does not switch thinking or sampling modes between decisions.
 | `SONDER_INFERENCE_BASE_URL` | `http://127.0.0.1:11437` | Server origin: `http(s)://host[:port][/path]` with no credentials, query or fragment (otherwise `InvalidInput`). A path prefix is kept (the gateway requests `<prefix>/v1/...`, so the proxy must serve that prefix or strip it) and a trailing `/` is removed. `0.0.0.0`/`::` are rewritten to `127.0.0.1`/`::1`. Wins over the ready file, which wins over the default. |
 | `SONDER_INFERENCE_READY_FILE` | unset | Used only when the base URL is unset: the `url` field of a `serve --ready-file`. A missing file means the server is not listening yet and raises `SonderInferenceUnreachable`; a malformed file is a configuration error. The file is a JSON document with a `url` field, at most 65536 bytes (larger is `InvalidInput`). |
 | `SONDER_INFERENCE_MODEL` | `default` | Model id sent when no tier mapping applies. |
+| `SONDER_INFERENCE_EMBED_MODEL` | unset | Explicit embedding model id sent to `/v1/embeddings` when the endpoint advertises embeddings capability (overridden by a per-call `model`, otherwise falls back to the `embedding` tier mapping or `SONDER_INFERENCE_MODEL`). |
+| `SONDER_INFERENCE_RERANK_MODEL` | unset | Explicit rerank model id sent to `/v1/rerank` when the endpoint advertises rerank capability (overridden by a per-call `model`, otherwise falls back to the `rerank` tier mapping or `SONDER_INFERENCE_MODEL`). |
 | `SONDER_INFERENCE_TIER_MODELS` | unset | `fast=a,general=b`; keys must be provider tiers. |
 | `SONDER_INFERENCE_API_KEY` | unset | Sent as `Authorization: Bearer`; in the log redaction set. Required for any non-loopback base URL; set it to the server's `--token-file` value. |
 | `SONDER_ALLOW_REMOTE_INFERENCE` | `0` | `1` permits a non-loopback base URL (see consent). Accepted values are `0`, `1` and empty (treated as `0`) after stripping whitespace; anything else is `InvalidInput`. |
@@ -372,7 +388,8 @@ Inference gateway in `PreSendFallbackGateway`:
 These never generate.
 
 - `capability_health()` → `CapabilityHealth(provider="sonder_inference",
-  capabilities={GENERATION}, healthy=<state is ready>, checked_at, detail)`.
+  capabilities={GENERATION} | ({EMBEDDINGS} when ready health advertises embeddings),
+  healthy=<state is ready>, checked_at, detail)`.
 - `backend_identity(model=None)` → `BackendIdentity | None` from
   `GET /v1/sonder/identity[?model=]` (schema `sonder.inference.identity/1`).
   `backend_identity` must carry exactly the nine `BackendIdentity` keys with

@@ -35,13 +35,24 @@ serves synthetic output; doctor reports it as a warning.
 
 ## Bind tiers to it
 
-Inference API v1 serves no embeddings, so keep embeddings on Ollama:
+Sonder Inference is the default local backend (`SONDER_MODEL_BACKEND=sonder-inference`).
+Embeddings (`/v1/embeddings`) and reranking (`/v1/rerank`) are capability-gated
+and run on Sonder Inference when the server advertises the matching capability
+in `/v1/sonder/health`:
 
 ```text
 SONDER_MODEL_BACKEND=sonder-inference
-SONDER_EMBEDDING_PROVIDER=ollama
 SONDER_INFERENCE_BASE_URL=http://127.0.0.1:11437
+SONDER_INFERENCE_EMBED_MODEL=<embedding-model-id>
+SONDER_INFERENCE_RERANK_MODEL=<rerank-model-id>
 ```
+
+`SONDER_EMBEDDING_PROVIDER` defaults to `SONDER_MODEL_BACKEND`
+(`sonder-inference`) and may also be set to another supported provider such as
+`openai-compatible`; local `ollama` is retired and rejected at startup. If an
+embedding call reaches a server that does not advertise embeddings capability,
+it fails with `DependencyUnavailable` (`does not advertise embeddings
+capability for '<model>'; configure an embedding model on Sonder Inference`).
 
 Or bind only some tiers, e.g. `SONDER_FAST_PROVIDER=sonder-inference`. Map
 tiers to Inference model ids with `SONDER_INFERENCE_TIER_MODELS=fast=a,general=b`;
@@ -142,10 +153,12 @@ the runtime host:
 
    ```powershell
    $env:SONDER_MODEL_BACKEND = "sonder-inference"
-   $env:SONDER_EMBEDDING_PROVIDER = "ollama"
    $env:SONDER_ALLOW_REMOTE_INFERENCE = "1"
    $env:SONDER_INFERENCE_BASE_URL = "https://sonder.example.com"
    $env:SONDER_INFERENCE_API_KEY = "<the server's --token-file contents>"
+   # Optional, when the server advertises /v1/embeddings or /v1/rerank:
+   # $env:SONDER_INFERENCE_EMBED_MODEL = "<embedding-model-id>"
+   # $env:SONDER_INFERENCE_RERANK_MODEL = "<rerank-model-id>"
    ```
 
    - The base URL is the proxy's root, matching the Caddy recipe, which has
