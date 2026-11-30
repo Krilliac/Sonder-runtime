@@ -182,12 +182,13 @@ is in [rotate-credentials](../runbooks/rotate-credentials.md). The model:
   and every folder a provider registered with
   `file_ops.register_protected_roots_provider` (linked project folders) are
   refused for reads and mutations, by name, link spelling (junction, symlink,
-  8.3 short name, case), and hard-link identity, even with a developer token or
-  bypass. Searches and directory walks from a parent skip them. Only a root
-  that names the folder (or a folder inside it) in `[state].workspace_roots`,
-  `SONDER_FILE_ROOTS` or `file_roots.local` unlocks it; listing an ancestor
-  such as the default workspace does not. Project files are reached through
-  the project tools only.
+  8.3 short name, case), and hard-link identity. A developer token, bypass
+  mode and a call's own `extra_roots` do not unlock them. Searches and
+  directory walks from a parent skip them. Only a root that names the folder
+  (or a folder inside it) in `[state].workspace_roots`, `SONDER_FILE_ROOTS` or
+  `file_roots.local` unlocks it, or a one-shot `/approve` of that exact call;
+  listing an ancestor such as the default workspace does not. Project files
+  are reached through the project tools only.
 - **Permission policy** (`domain/execution/policy.py`, `permission_rules.py`)
   is first-match glob: `allow` / `ask` / `deny`, defaulting to `ask`, with
   `file_delete` denied and read-only status tools allowed by default. Modes,

@@ -1525,6 +1525,11 @@ def _require_mutation_access(
     refusal = _policy_file_refusal(path, holding=False)
     if refusal is not None:
         raise refusal
+    # Every tool that writes ends here, including those that resolve their
+    # target through the read resolvers (json_patch, text_patch, archive
+    # extract and create, sqlite_mutate): a project folder is refused first,
+    # whatever the developer token says.
+    require_not_project_folder(path, mutation=True)
     if developer_authorized:
         return
     if _git_metadata_component(path) or _git_metadata_component(_resolve_best_effort(path)):
@@ -1588,48 +1593,62 @@ def _require_mutation_access(
 # tools refuse them for reads and mutations, whatever the developer token or
 # bypass say, unless the user listed that folder (or a folder inside it) as a
 # file root.  Listing an ancestor, the default workspace included, does not
-# unlock them.  The check runs where a path is resolved (``resolve_path``,
-# ``resolve_repository_read_path``) because only there are the call's own extra
-# roots known, and again in the directory walks and the read-sensitive-file
-# predicate so a search from a parent folder never reaches them.
+# unlock them, and neither does a call's own ``extra_roots``: the only unlocks
+# are ``SONDER_FILE_ROOTS``, the roots file (``[state].workspace_roots``) and
+# the one-shot ``/approve`` reach scope.  The check runs where a path is
+# resolved (``resolve_path``, ``resolve_repository_read_path``) and in
+# ``_require_mutation_access`` (every tool that writes through the read
+# resolvers ends there), and again in the directory walks and the
+# read-sensitive-file predicate so a search from a parent folder never reaches
+# them.
 
 _PROJECT_ROOT_PROVIDERS: list = []
 _PROJECT_ROOT_LOCK = threading.Lock()
 _PROVIDER_LAST_GOOD: dict = {}
 _PROVIDER_WARNED: set = set()
 _ROOTS_SNAPSHOT: tuple | None = None
+_ROOTS_GENERATION = 0
 _ROOTS_TTL_SECONDS = 1.0
 _HARD_LINK_SCAN_LIMIT = 50_000
+_LINK_INDEX: dict = {}
+_LINK_INDEX_TTL_SECONDS = 2.0
+
+
+def _invalidate_project_caches_locked() -> None:
+    global _ROOTS_SNAPSHOT, _ROOTS_GENERATION
+    _ROOTS_SNAPSHOT = None
+    _ROOTS_GENERATION += 1
+    _LINK_INDEX.clear()
 
 
 def register_protected_roots_provider(provider) -> None:
     """Add a callable returning absolute folders the generic file tools must not reach.
 
     Called at each protection decision with no argument; it must return an
-    iterable of absolute local paths and be cheap and thread-safe.  Registering
+    iterable of absolute local paths and be cheap and thread-safe.  It must
+    RAISE when it cannot read its registry, and return ``[]`` only when nothing
+    is linked: an empty list drops the roots it returned before.  Registering
     the same callable twice is a no-op.  With no provider registered only the
     default projects folder is protected.  If a provider raises (or returns a
     bad entry) the list it last returned successfully is kept and one warning is
     logged per failure streak; a provider that has never succeeded makes every
     mutation refuse (reads still judge by the default folder).
     """
-    global _ROOTS_SNAPSHOT
     if not callable(provider):
         raise TypeError("a protected roots provider must be callable")
     with _PROJECT_ROOT_LOCK:
         if provider not in _PROJECT_ROOT_PROVIDERS:
             _PROJECT_ROOT_PROVIDERS.append(provider)
-        _ROOTS_SNAPSHOT = None
+        _invalidate_project_caches_locked()
 
 
 def unregister_protected_roots_provider(provider) -> None:
-    global _ROOTS_SNAPSHOT
     with _PROJECT_ROOT_LOCK:
         if provider in _PROJECT_ROOT_PROVIDERS:
             _PROJECT_ROOT_PROVIDERS.remove(provider)
         _PROVIDER_LAST_GOOD.pop(provider, None)
         _PROVIDER_WARNED.discard(provider)
-        _ROOTS_SNAPSHOT = None
+        _invalidate_project_caches_locked()
 
 
 def _linked_project_roots() -> tuple[tuple[Path, ...], bool]:
@@ -1653,11 +1672,16 @@ def _linked_project_roots() -> tuple[tuple[Path, ...], bool]:
                 if parsed is None:
                     raise ValueError("a protected root must be an absolute local path")
                 current.append(_resolve_best_effort(parsed))
+            with _PROJECT_ROOT_LOCK:
+                if provider in _PROJECT_ROOT_PROVIDERS:
+                    _PROVIDER_LAST_GOOD[provider] = tuple(current)
+                    _PROVIDER_WARNED.discard(provider)
         except Exception as exc:
             with _PROJECT_ROOT_LOCK:
                 last = _PROVIDER_LAST_GOOD.get(provider)
                 first_failure = provider not in _PROVIDER_WARNED
-                _PROVIDER_WARNED.add(provider)
+                if provider in _PROJECT_ROOT_PROVIDERS:
+                    _PROVIDER_WARNED.add(provider)
             if first_failure:
                 import logging
 
@@ -1671,9 +1695,6 @@ def _linked_project_roots() -> tuple[tuple[Path, ...], bool]:
             else:
                 found.extend(last)
             continue
-        with _PROJECT_ROOT_LOCK:
-            _PROVIDER_LAST_GOOD[provider] = tuple(current)
-            _PROVIDER_WARNED.discard(provider)
         found.extend(current)
     return tuple(dict.fromkeys(found)), complete
 
@@ -1692,20 +1713,25 @@ def _default_projects_root_resolved() -> Path | None:
 def _project_roots(*, cached: bool = False) -> tuple[tuple[Path, ...], bool]:
     global _ROOTS_SNAPSHOT
     key = None
+    generation = _ROOTS_GENERATION
     if cached:
         key = (
             os.environ.get("SONDER_DEFAULT_WORKSPACE_ROOT", ""),
             os.environ.get("USERPROFILE", ""), os.environ.get("HOME", ""),
-            len(_PROJECT_ROOT_PROVIDERS),
         )
         snapshot = _ROOTS_SNAPSHOT
-        if snapshot is not None and snapshot[0] == key and time.monotonic() < snapshot[1]:
+        if (
+            snapshot is not None and snapshot[0] == key and snapshot[4] == generation
+            and time.monotonic() < snapshot[1]
+        ):
             return snapshot[2], snapshot[3]
     default = _default_projects_root_resolved()
     linked, ok = _linked_project_roots()
     roots = tuple(dict.fromkeys(([default] if default is not None else []) + list(linked)))
     if cached:
-        _ROOTS_SNAPSHOT = (key, time.monotonic() + _ROOTS_TTL_SECONDS, roots, ok)
+        with _PROJECT_ROOT_LOCK:
+            if generation == _ROOTS_GENERATION:  # a register or unregister made this answer stale
+                _ROOTS_SNAPSHOT = (key, time.monotonic() + _ROOTS_TTL_SECONDS, roots, ok, generation)
     return roots, ok
 
 
@@ -1717,65 +1743,185 @@ def protected_project_roots() -> tuple[Path, ...]:
     return _project_roots()[0]
 
 
-def _hard_linked_into(path: Path, root: Path) -> bool:
-    """Whether the regular file at *path* has another name under *root*.
+def _windows_link_names(path: Path) -> list[str] | None:
+    """Every name of the file at *path*, volume-relative (``\\dir\\name``), or None when unreadable."""
+    import ctypes
+    from ctypes import wintypes
 
-    Only a file with more than one name is looked at.  The scan never follows a
-    link and gives up (answering yes, so the file is refused) past
-    ``_HARD_LINK_SCAN_LIMIT`` entries.
-    """
-    if _path_aliases.hard_link_count(path) < 2:
-        return False
+    kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+    find_first = kernel32.FindFirstFileNameW
+    find_first.argtypes = [wintypes.LPCWSTR, wintypes.DWORD, ctypes.POINTER(wintypes.DWORD), wintypes.LPWSTR]
+    find_first.restype = ctypes.c_void_p
+    find_next = kernel32.FindNextFileNameW
+    find_next.argtypes = [ctypes.c_void_p, ctypes.POINTER(wintypes.DWORD), wintypes.LPWSTR]
+    find_next.restype = wintypes.BOOL
+    find_close = kernel32.FindClose
+    find_close.argtypes = [ctypes.c_void_p]
+    invalid = ctypes.c_void_p(-1).value
+    more_data, end_of_names = 234, 38
+    size = 1024
+    names: list[str] = []
+    handle = None
+    for _attempt in range(4):
+        buffer = ctypes.create_unicode_buffer(size)
+        length = wintypes.DWORD(size)
+        handle = find_first(os.fspath(path), 0, ctypes.byref(length), buffer)
+        if handle is not None and handle != invalid:
+            break
+        handle = None
+        if ctypes.get_last_error() != more_data:
+            return None
+        size = max(size * 2, int(length.value) + 1)
+    if handle is None:
+        return None
     try:
-        target = os.stat(path)
+        names.append(buffer.value)
+        while True:
+            length = wintypes.DWORD(size)
+            if find_next(handle, ctypes.byref(length), buffer):
+                names.append(buffer.value)
+                continue
+            error = ctypes.get_last_error()
+            if error == end_of_names:
+                return names
+            if error == more_data:
+                size = max(size * 2, int(length.value) + 1)
+                buffer = ctypes.create_unicode_buffer(size)
+                continue
+            return None
+    finally:
+        find_close(handle)
+
+
+def _link_index(root: Path) -> tuple[int, frozenset] | None:
+    """``(st_dev, {(st_dev, st_ino)})`` of the regular files under *root* with more than one name.
+
+    Built once per roots snapshot (``_LINK_INDEX_TTL_SECONDS``) and shared by every
+    file checked meanwhile.  None when the root holds more than
+    ``_HARD_LINK_SCAN_LIMIT`` entries (the answer is then unknown).
+    """
+    now = time.monotonic()
+    with _PROJECT_ROOT_LOCK:
+        cached = _LINK_INDEX.get(root)
+        generation = _ROOTS_GENERATION
+    if cached is not None and now < cached[0]:
+        return cached[1]
+    try:
+        device = os.stat(root).st_dev
     except (OSError, ValueError):
-        return False
-    scanned = 0
-    pending = [root]
-    while pending:
-        base = pending.pop()
-        try:
-            with os.scandir(base) as scan:
-                entries = list(scan)
-        except OSError:
-            continue
-        for entry in entries:
-            scanned += 1
-            if scanned > _HARD_LINK_SCAN_LIMIT:
-                return True
+        entry: tuple[int, frozenset] | None = (0, frozenset())
+    else:
+        keys: set = set()
+        scanned = 0
+        entry = (device, frozenset())
+        pending = [root]
+        overflow = False
+        while pending and not overflow:
+            base = pending.pop()
             try:
-                if entry.is_symlink():
-                    continue
-                if entry.is_dir(follow_symlinks=False):
-                    if not _is_reparse_point(Path(entry.path)):
-                        pending.append(Path(entry.path))
-                    continue
-                status = os.lstat(entry.path)
+                with os.scandir(base) as scan:
+                    entries = list(scan)
             except OSError:
                 continue
-            if stat.S_ISREG(status.st_mode) and os.path.samestat(target, status):
-                return True
-    return False
+            for item in entries:
+                scanned += 1
+                if scanned > _HARD_LINK_SCAN_LIMIT:
+                    overflow = True
+                    break
+                try:
+                    if item.is_symlink():
+                        continue
+                    if item.is_dir(follow_symlinks=False):
+                        if not _is_reparse_point(Path(item.path)):
+                            pending.append(Path(item.path))
+                        continue
+                    status = os.lstat(item.path)
+                except OSError:
+                    continue
+                if stat.S_ISREG(status.st_mode) and status.st_nlink > 1:
+                    keys.add((status.st_dev, status.st_ino))
+        entry = None if overflow else (device, frozenset(keys))
+    with _PROJECT_ROOT_LOCK:
+        if generation == _ROOTS_GENERATION:
+            _LINK_INDEX[root] = (now + _LINK_INDEX_TTL_SECONDS, entry)
+    return entry
+
+
+def _hard_link_hit(path: Path, roots) -> tuple[Path | None, bool]:
+    """``(root the file has another name under or None, answer unknown)``.
+
+    Only a regular file with more than one name is looked at.  On Windows its own
+    names are listed (cost: the number of names).  Elsewhere the file is compared
+    with a per-root index of multi-name files, and a root on another device is
+    skipped.  "Unknown" means the root was too large to index (or the names could
+    not be listed); callers refuse mutations then and let reads through.
+    """
+    if _path_aliases.hard_link_count(path) < 2:
+        return None, False
+    if os.name == "nt":
+        names = _windows_link_names(path)
+        if names is None:
+            return None, True
+        drive = os.path.splitdrive(os.path.abspath(path))[0]
+        for name in names:
+            full = Path(drive + name)
+            for root in roots:
+                if _is_inside(full, root):
+                    return root, False
+        return None, False
+    try:
+        status = os.stat(path)
+    except (OSError, ValueError):
+        return None, False
+    unknown = False
+    for root in roots:
+        index = _link_index(root)
+        if index is None:
+            unknown = True
+            continue
+        device, keys = index
+        if status.st_dev == device and (status.st_dev, status.st_ino) in keys:
+            return root, False
+    return None, unknown
 
 
 def _project_folder_hit(
     path: Path, roots, *, identity: bool, files: bool,
-) -> tuple[Path, Path | None] | None:
-    """(root, spelling of *path* under that root or None for a hard link) or None."""
+) -> tuple[tuple[Path, Path | None] | None, bool]:
+    """``((root, spelling under it or None for a hard link) or None, hard-link answer unknown)``."""
     for root in roots:
         if _is_inside(path, root):
-            return root, path
+            return (root, path), False
         if identity:
             # An 8.3 spelling or another name for a directory above the path:
             # the same directory as *root*, found by identity.
             equivalent = _path_aliases.local_equivalent(path, [root])
             if equivalent is not None:
-                return root, equivalent
+                return (root, equivalent), False
     if files:
-        for root in roots:
-            if _hard_linked_into(path, root):
-                return root, None
-    return None
+        linked, unknown = _hard_link_hit(path, roots)
+        if linked is not None:
+            return (linked, None), False
+        return None, unknown
+    return None, False
+
+
+def _listed_grants() -> list[Path]:
+    """The roots the user listed: ``SONDER_FILE_ROOTS``, the roots file and the one-shot reach scope.
+
+    Never a call's own ``extra_roots``: bypass mode and a developer token forward
+    those, so counting them would let either unlock a project folder.
+    """
+    out: list[Path] = []
+    for root in (
+        *_split_roots(os.environ.get("SONDER_FILE_ROOTS", "")),
+        *_roots_from_file(),
+        *_reach_roots(),
+    ):
+        resolved = _resolve_best_effort(root)
+        if resolved not in out:
+            out.append(resolved)
+    return out
 
 
 def _project_root_listed(root: Path, spelled: Path | None, grants) -> bool:
@@ -1791,14 +1937,12 @@ def _project_root_listed(root: Path, spelled: Path | None, grants) -> bool:
     return False
 
 
-def require_not_project_folder(
-    path: Path, *, extra_roots: str = "", bypass: bool = False, mutation: bool = False,
-) -> None:
+def require_not_project_folder(path: Path, *, mutation: bool = False) -> None:
     """Refuse *path* when it is inside a project folder the user has not listed.
 
-    ``extra_roots`` count as listed only with ``bypass`` (as in ``resolve_path``).
     A mutation is refused outright while a provider that has never answered is
-    registered; a provider that answered before keeps its last list.
+    registered, and when a hard link into a project folder cannot be ruled out;
+    a provider that answered before keeps its last list.
     """
     roots, answered = _project_roots()
     if mutation and not answered:
@@ -1809,11 +1953,17 @@ def require_not_project_folder(
     if not roots:
         return
     resolved = _resolve_best_effort(Path(path))
-    hit = _project_folder_hit(resolved, roots, identity=True, files=True)
+    hit, unknown = _project_folder_hit(resolved, roots, identity=True, files=True)
     if hit is None:
+        if unknown and mutation:
+            raise PermissionError(
+                "refusing to change %s: could not rule out a hard link into a project folder "
+                "(the folder is too large to index); project folders are managed by project "
+                "tools" % path
+            )
         return
     root, spelled = hit
-    if _project_root_listed(root, spelled, _unattenuated_roots(extra_roots if bypass else "")):
+    if _project_root_listed(root, spelled, _listed_grants()):
         return
     raise PermissionError(
         "refusing to %s %s: it is inside the project folder %s. Projects are managed by "
@@ -1835,13 +1985,13 @@ def is_protected_projects_path(path, *, files: bool = False) -> bool:
         candidate = Path(os.path.abspath(os.fspath(path)))
     except (OSError, ValueError, TypeError):
         return False
-    hit = _project_folder_hit(candidate, roots, identity=False, files=files)
+    hit, _unknown = _project_folder_hit(candidate, roots, identity=False, files=files)
     if hit is None:
         return False
-    return not _project_root_listed(hit[0], hit[1], _unattenuated_roots(""))
+    return not _project_root_listed(hit[0], hit[1], _listed_grants())
 
 
-def _require_no_project_ancestor_delete(resolved: Path, *, extra_roots: str, bypass: bool) -> None:
+def _require_no_project_ancestor_delete(resolved: Path) -> None:
     """Refuse a recursive delete of a folder that holds an unlisted project folder."""
     roots, _answered = _project_roots()
     grants = None
@@ -1849,7 +1999,7 @@ def _require_no_project_ancestor_delete(resolved: Path, *, extra_roots: str, byp
         if root == resolved or not _is_inside(root, resolved):
             continue
         if grants is None:
-            grants = _unattenuated_roots(extra_roots if bypass else "")
+            grants = _listed_grants()
         if not _project_root_listed(root, None, grants):
             raise PermissionError(
                 "refusing to delete %s: it holds the project folder %s. Projects are managed "
@@ -2042,6 +2192,7 @@ def require_read_access(
     extra_roots: str = "",
     bypass: bool = False,
     developer_authorized: bool = False,
+    mutation: bool = False,
 ) -> Path:
     """Resolve *path* and enforce the secret/control-plane read guard.
 
@@ -2050,7 +2201,7 @@ def require_read_access(
     fail-closed guard as ``read_file`` / ``inspect_data``. Returns the
     resolved path when the read is permitted.
     """
-    p = resolve_path(path, extra_roots=extra_roots, bypass=bypass)
+    p = resolve_path(path, extra_roots=extra_roots, bypass=bypass, mutation=mutation)
     _require_read_access(p, developer_authorized or bypass)
     return p
 
@@ -2106,6 +2257,7 @@ def resolve_repository_read_path(
     allow_workspace_root: bool = False,
     reject_sensitive: bool = True,
     extra_roots: str = "",
+    mutation: bool = False,
 ) -> Path:
     """Resolve an agent read path inside an AUTHORIZED root.
 
@@ -2170,7 +2322,7 @@ def resolve_repository_read_path(
         if not _is_inside(resolved, root) and resolved != root:
             raise PermissionError("repository path escapes the workspace root")
 
-    require_not_project_folder(resolved, extra_roots=extra_roots, bypass=True)
+    require_not_project_folder(resolved, mutation=mutation)
     if resolved == root and not allow_workspace_root:
         raise PermissionError("repository file path must resolve below its root")
     if reject_sensitive:
@@ -2235,7 +2387,7 @@ def _require_safe_recursive_delete(
     refusal = _policy_file_refusal(resolved, holding=True)
     if refusal is not None:
         raise refusal
-    _require_no_project_ancestor_delete(resolved, extra_roots=extra_roots, bypass=bypass)
+    _require_no_project_ancestor_delete(resolved)
     if developer_authorized:
         return
     _require_no_reparse_components(requested)
@@ -2525,9 +2677,7 @@ def resolve_path(
         resolved = candidate.resolve()
     except OSError:
         resolved = _normalized_absolute(candidate)
-    require_not_project_folder(
-        resolved, extra_roots=extra_roots, bypass=effective_bypass, mutation=mutation,
-    )
+    require_not_project_folder(resolved, mutation=mutation)
     roots = allowed_roots(extra_roots if effective_bypass else "")
     if effective_bypass and not _MANAGED_ROOTS.get():
         return resolved

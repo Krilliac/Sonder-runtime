@@ -7,6 +7,7 @@ root.  Everything else under the default workspace behaves as before.
 """
 import os
 import subprocess
+from pathlib import Path
 
 import pytest
 
@@ -30,6 +31,7 @@ class World:
         self.secret = self.alpha / "project_file.txt"
         self.secret.write_text(NEEDLE + " inside alpha", encoding="utf-8")
         (self.beta / "other.txt").write_text(NEEDLE + " inside beta", encoding="utf-8")
+        self.project_file = self.secret
         self.ordinary = self.notes / "plain.txt"
         self.ordinary.write_text(NEEDLE + " ordinary", encoding="utf-8")
 
@@ -175,6 +177,7 @@ def test_hard_link_to_a_project_file_refused(world):
     refused(lambda: file_ops.read_file(str(link)))
     refused(lambda: file_ops.write_file(str(link), "x", mode="overwrite"))
     hits = workbench.text_search(NEEDLE, root=str(world.notes), include_ignored=True)
+    assert any("plain.txt" in match["path"] for match in hits["matches"])
     assert all("hard.txt" not in match["path"] for match in hits["matches"])
     assert all("inside alpha" not in match["text"] for match in hits["matches"])
 
@@ -259,10 +262,36 @@ def test_listing_only_the_workspace_does_not_unlock(world, monkeypatch):
     refused(lambda: file_ops.read_file(str(world.secret)))
 
 
-def test_extra_roots_with_bypass_unlock(world):
-    got = file_ops.read_file(str(world.secret), extra_roots=str(world.projects), bypass=True)
-    assert NEEDLE in got["text"]
-    refused(lambda: file_ops.read_file(str(world.secret), extra_roots=str(world.ws), bypass=True))
+def test_extra_roots_never_unlock_even_with_bypass_or_a_developer_token(world):
+    target = str(world.project_file)
+    extra = str(world.projects)
+    refused(lambda: file_ops.read_file(target, extra_roots=extra, bypass=True))
+    refused(lambda: file_ops.read_file(target, extra_roots=extra, developer_authorized=True))
+    refused(lambda: file_ops.write_file(target, "x", mode="overwrite", extra_roots=extra, bypass=True))
+    refused(lambda: file_ops.write_file(
+        target, "x", mode="overwrite", extra_roots=extra, bypass=True, developer_authorized=True,
+    ))
+    refused(lambda: file_ops.resolve_repository_read_path(target, extra_roots=extra))
+    refused(lambda: workbench.text_search(NEEDLE, root=str(world.projects), extra_roots=extra, bypass=True))
+    assert world.project_file.read_text(encoding="utf-8").startswith(NEEDLE)
+
+
+def test_a_one_shot_reach_scope_unlocks(world):
+    with file_ops.reach_scope(lambda: str(world.projects)):
+        assert NEEDLE in file_ops.read_file(str(world.project_file))["text"]
+    refused(lambda: file_ops.read_file(str(world.project_file)))
+
+
+def test_recursive_delete_of_an_ancestor_is_refused_even_with_a_developer_token(world):
+    refused(lambda: file_ops.delete_path(
+        str(world.ws), recursive=True, dry_run=False, confirm="DELETE %s" % world.ws.resolve(),
+        developer_authorized=True,
+    ))
+    refused(lambda: file_ops.delete_path(
+        str(world.projects), recursive=True, dry_run=False, confirm="DELETE %s" % world.projects.resolve(),
+        developer_authorized=True,
+    ))
+    assert world.project_file.exists()
 
 
 # ---- linked project folders through the provider hook -------------------------------------
@@ -295,13 +324,33 @@ def test_linked_root_is_allowed_again_when_listed(linked, world, monkeypatch):
     file_ops.write_file(str(linked / "new.txt"), "ok")
 
 
-def test_linked_root_by_hard_link_and_junction_spelling(linked, world):
+def test_linked_root_by_hard_link_spelling(linked, world):
     link = linked.parent / "alias.txt"
     try:
         os.link(linked / "main.txt", link)
     except OSError:
         pytest.skip("hard links are not available here")
     refused(lambda: file_ops.read_file(str(link)))
+    refused(lambda: file_ops.write_file(str(link), "x", mode="overwrite"))
+
+
+def test_linked_root_by_junction_spelling(linked, world):
+    link = world.notes / "linked_jn"
+    if os.name == "nt":
+        try:
+            import _winapi
+
+            _winapi.CreateJunction(str(linked), str(link))
+        except Exception:
+            pytest.skip("cannot create a junction here")
+    else:
+        try:
+            os.symlink(linked, link, target_is_directory=True)
+        except OSError:
+            pytest.skip("cannot create a link here")
+    refused(lambda: file_ops.read_file(str(link / "main.txt")))
+    with pytest.raises(PermissionError):
+        file_ops.write_file(str(link / "main.txt"), "x", mode="overwrite")
 
 
 @pytest.mark.skipif(os.name != "nt", reason="case-insensitive file names are a Windows rule")
@@ -371,3 +420,162 @@ def test_provider_returning_a_bad_entry_counts_as_a_failure(world):
 def test_register_requires_a_callable():
     with pytest.raises(TypeError):
         file_ops.register_protected_roots_provider("nope")
+
+
+def test_an_empty_provider_answer_drops_the_earlier_roots(world):
+    folder = world.tmp / "elsewhere" / "my_game_folder"
+    folder.mkdir(parents=True)
+    state = {"roots": [str(folder)]}
+    world.register(lambda: list(state["roots"]))
+    assert file_ops._resolve_best_effort(folder) in file_ops.protected_project_roots()
+    state["roots"] = []
+    assert file_ops._resolve_best_effort(folder) not in file_ops.protected_project_roots()
+
+
+# ---- tools that write through the read resolvers (provider never answered) -------------------
+
+@pytest.fixture
+def unknown_registry(world, monkeypatch):
+    folder = world.tmp / "elsewhere" / "linked"
+    folder.mkdir(parents=True)
+    world.roots(monkeypatch, folder.parent)
+
+    def provider():
+        raise RuntimeError("registry down")
+
+    world.register(provider)
+    world.linked = folder
+    return folder
+
+
+def test_json_patch_apply_refused_while_the_registry_never_answered(unknown_registry):
+    import sonder_runtime.adapters.filesystem.json_patch as json_patch
+
+    target = unknown_registry / "data.json"
+    target.write_text('{"a": 1}', encoding="utf-8")
+    with pytest.raises(PermissionError, match="protected folder registry"):
+        json_patch.patch_json(
+            str(target), [{"op": "replace", "path": "/a", "value": 2}], mode="apply",
+        )
+    assert target.read_text(encoding="utf-8") == '{"a": 1}'
+
+
+def test_text_patch_apply_refused_while_the_registry_never_answered(unknown_registry):
+    import sonder_runtime.adapters.filesystem.text_patch as text_patch
+
+    target = unknown_registry / "t.txt"
+    target.write_text("hello\n", encoding="utf-8")
+    patch = "--- a/t.txt\n+++ b/t.txt\n@@ -1 +1 @@\n-hello\n+patched\n"
+    with pytest.raises(PermissionError, match="protected folder registry"):
+        text_patch.text_patch(str(unknown_registry), patch, apply=True)
+    assert target.read_text(encoding="utf-8") == "hello\n"
+
+
+def test_archive_extract_and_create_refused_while_the_registry_never_answered(unknown_registry, world):
+    import zipfile
+
+    import archive_create
+    import sonder_runtime.adapters.inspection.archive_tools as archive_tools
+
+    bundle = world.notes / "bundle.zip"
+    with zipfile.ZipFile(bundle, "w") as archive:
+        archive.writestr("a.txt", "a")
+    with pytest.raises(PermissionError, match="protected folder registry"):
+        archive_tools.extract_archive(str(bundle), str(unknown_registry / "out"))
+    assert not (unknown_registry / "out").exists()
+    (unknown_registry / "src.txt").write_text("x", encoding="utf-8")
+    with pytest.raises(PermissionError, match="protected folder registry"):
+        archive_create.create_archive(str(unknown_registry), ["src.txt"], "made.zip")
+    assert not (unknown_registry / "made.zip").exists()
+
+
+def test_data_convert_output_refused_while_the_registry_never_answered(unknown_registry):
+    import data_convert
+
+    source = unknown_registry / "in.json"
+    source.write_text('[{"name": "a", "id": 1}]', encoding="utf-8")
+    with pytest.raises(Exception, match="protected folder registry"):
+        data_convert.convert_data(source, unknown_registry / "out.csv", ["name", "id"], apply=True)
+    assert not (unknown_registry / "out.csv").exists()
+
+
+def test_json_patch_refuses_a_listed_registry_folder_until_the_user_lists_it(world, monkeypatch):
+    import sonder_runtime.adapters.filesystem.json_patch as json_patch
+
+    folder = world.tmp / "elsewhere" / "linked"
+    folder.mkdir(parents=True)
+    target = folder / "data.json"
+    target.write_text('{"a": 1}', encoding="utf-8")
+    world.roots(monkeypatch, folder.parent)
+    world.register(lambda: [str(folder)])
+    with pytest.raises(PermissionError, match="project"):
+        json_patch.patch_json(str(target), [{"op": "replace", "path": "/a", "value": 2}], mode="apply")
+    world.roots(monkeypatch, folder)
+    json_patch.patch_json(str(target), [{"op": "replace", "path": "/a", "value": 2}], mode="apply")
+    assert '"a": 2' in target.read_text(encoding="utf-8")
+
+
+# ---- hard-link identity: cost and false positives --------------------------------------------
+
+def _hard_pair(directory, name):
+    first = directory / (name + ".txt")
+    first.write_text(NEEDLE + " " + name, encoding="utf-8")
+    second = directory / (name + "_l.txt")
+    try:
+        os.link(first, second)
+    except OSError:
+        pytest.skip("hard links are not available here")
+    return first, second
+
+
+def test_hard_linked_files_outside_the_folder_do_not_rescan_the_root(world, monkeypatch):
+    big = world.alpha / "big"
+    big.mkdir()
+    for index in range(300):
+        (big / ("f%04d" % index)).touch()
+    store = world.notes / "store"
+    store.mkdir()
+    pairs = [_hard_pair(store, "m%d" % index) for index in range(8)]
+    projects = world.projects.resolve()
+    scans = []
+    real = os.scandir
+
+    def counting(path="."):
+        resolved = Path(path).resolve()
+        if resolved == projects or projects in resolved.parents:
+            scans.append(str(path))
+        return real(path)
+
+    monkeypatch.setattr(os, "scandir", counting)
+    with file_ops.read_policy_snapshot():  # the control-plane inventory is not what is measured
+        for first, second in pairs:
+            assert NEEDLE in file_ops.read_file(str(first))["text"]
+            assert NEEDLE in file_ops.read_file(str(second))["text"]
+    workbench.text_search(NEEDLE, root=str(world.notes), include_ignored=True)
+    if os.name == "nt":
+        assert scans == []
+    else:
+        # One index build walks each folder once (4 folders here), not once per file.
+        assert len(scans) <= 6
+
+
+def test_a_hard_linked_file_outside_a_huge_folder_is_still_readable(world, monkeypatch):
+    for index in range(40):
+        (world.alpha / ("f%02d" % index)).touch()
+    monkeypatch.setattr(file_ops, "_HARD_LINK_SCAN_LIMIT", 10)
+    first, _second = _hard_pair(world.notes, "outside")
+    assert NEEDLE in file_ops.read_file(str(first))["text"]
+    if os.name != "nt":
+        with pytest.raises(PermissionError, match="could not rule out a hard link"):
+            file_ops.write_file(str(first), "x", mode="overwrite")
+
+
+def test_a_hard_link_into_the_folder_is_refused(world):
+    first = world.alpha / "shared.txt"
+    first.write_text(NEEDLE, encoding="utf-8")
+    outside = world.notes / "shared_out.txt"
+    try:
+        os.link(first, outside)
+    except OSError:
+        pytest.skip("hard links are not available here")
+    refused(lambda: file_ops.read_file(str(outside)))
