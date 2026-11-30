@@ -219,6 +219,7 @@ extension _AccountPage on _SettingsScreenState {
       children: [
         AsyncActionButton(
           label: 'Refresh Swarm Status',
+          doneLabel: null,
           icon: Icons.refresh,
           onPressed: () =>
               _runAccountCall('Swarm status', (api) => api.getSwarmStatus()),
@@ -264,6 +265,7 @@ extension _AccountPage on _SettingsScreenState {
           buttons: [
             AsyncActionButton(
               label: 'List Keys',
+              doneLabel: null,
               icon: Icons.list,
               onPressed: () => _runKeyCall(
                 'API keys',
@@ -283,6 +285,7 @@ extension _AccountPage on _SettingsScreenState {
             ),
             AsyncActionButton(
               label: 'Generate New Key',
+              doneLabel: null,
               icon: Icons.vpn_key,
               onPressed: () => _runKeyCall(
                 'New API key',
@@ -336,6 +339,7 @@ extension _AccountPage on _SettingsScreenState {
                   AsyncActionButton(
                     buttonKey: Key('settings-revoke-key-$id'),
                     label: 'Revoke $id',
+                    doneLabel: null,
                     icon: Icons.delete_forever,
                     onPressed: () => _runKeyCall(
                       'Revoke API key',
