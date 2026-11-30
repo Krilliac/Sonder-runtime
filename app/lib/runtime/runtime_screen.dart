@@ -1992,7 +1992,9 @@ class _RuntimeScreenState extends State<RuntimeScreen>
   /// The server's own graceful-drain deadline in seconds
   /// (`drain_deadline_seconds` in sonder_runtime/adapters/web/lifecycle.py).
   /// Once it passes the server runs its flush hooks and stops listening
-  /// whether or not work settled.
+  /// whether or not work settled. This is the server's default: neither
+  /// `GET /health` nor the drain receipt reports the configured value, so
+  /// the copy below says "about".
   static const _serverDrainDeadlineSeconds = 25;
 
   /// Asked by the Drain button before anything is posted. A drain cannot be
@@ -2006,10 +2008,11 @@ class _RuntimeScreenState extends State<RuntimeScreen>
         title: const Text('Drain, then restart?'),
         content: const Text(
           'The server stops accepting new work as soon as you confirm. '
-          'Requests already running get up to '
+          'Chat and run requests already in progress get about '
           '$_serverDrainDeadlineSeconds seconds to finish, and the server '
-          'restarts once it is idle. Chats and jobs sent in the meantime '
-          'are refused until it is back.',
+          'restarts once they are done. Background jobs, fanout runs and '
+          'builds are not waited for and may be interrupted. Anything sent '
+          'in the meantime is refused until the server is back.',
         ),
         actions: [
           TextButton(
@@ -2046,7 +2049,8 @@ class _RuntimeScreenState extends State<RuntimeScreen>
     if (!mounted || generation != _statusGeneration) {
       return const LocalActionResult(false, 'Server changed during drain.');
     }
-    _setProgress('server', 'Draining active work…', generation: generation);
+    _setProgress('server', 'Waiting for chat and run requests to finish…',
+        generation: generation);
 
     final deadline = DateTime.now().add(widget.drainTimeout);
     var elapsed = Duration.zero;
@@ -2063,7 +2067,8 @@ class _RuntimeScreenState extends State<RuntimeScreen>
         }
         final count = probe.activeMutations;
         final label = count > 0
-            ? 'Draining ($count active ${count == 1 ? 'request' : 'requests'})…'
+            ? 'Draining ($count ${count == 1 ? 'request' : 'requests'} '
+                'still running)…'
             : 'Waiting for server to settle…';
         _setProgress('server', label, generation: generation);
       } catch (e) {
@@ -2093,7 +2098,7 @@ class _RuntimeScreenState extends State<RuntimeScreen>
       return LocalActionResult(
         false,
         'The server did not report idle in time. Its own drain deadline is '
-        '$_serverDrainDeadlineSeconds seconds, after which it stops '
+        'about $_serverDrainDeadlineSeconds seconds, after which it stops '
         'listening, so it has usually exited by now. $restartHint',
       );
     }

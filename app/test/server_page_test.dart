@@ -279,6 +279,19 @@ void main() {
       expect(find.byKey(const Key('drain-confirm-dialog')), findsOneWidget);
       expect(find.textContaining('stops accepting new work'), findsOneWidget);
       expect(find.textContaining('restarts once'), findsOneWidget);
+      // Only in-flight chat and run requests are waited for, and the
+      // deadline is the server's default, not a promise.
+      expect(
+        find.textContaining(
+            'Chat and run requests already in progress get about 25 seconds'),
+        findsOneWidget,
+      );
+      expect(
+        find.textContaining('Background jobs, fanout runs and builds are not '
+            'waited for and may be interrupted'),
+        findsOneWidget,
+      );
+      expect(find.textContaining('up to 25 seconds'), findsNothing);
       expect(calls, isNot(contains('POST /v1/admin/drain')));
 
       await tester.tap(find.byKey(const Key('drain-confirm-submit')));
@@ -419,6 +432,11 @@ void main() {
       await tester.pumpAndSettle();
       await tester.tap(find.byKey(const Key('drain-confirm-submit')));
       await tester.pump();
+      await tester.pump(const Duration(milliseconds: 20));
+      // The count is the server's in-flight mutating requests, not all work.
+      expect(find.textContaining('Draining (3 requests still running)'),
+          findsOneWidget);
+      expect(find.textContaining('active requests'), findsNothing);
       for (var i = 0; i < 10; i++) {
         await tester.pump(const Duration(milliseconds: 20));
       }
@@ -431,6 +449,8 @@ void main() {
       expect(find.textContaining('force-stop'), findsNothing);
       expect(find.byKey(const Key('drain-fallback-stop')), findsNothing);
       expect(find.textContaining('has usually exited'), findsOneWidget);
+      expect(find.textContaining('drain deadline is about 25 seconds'),
+          findsOneWidget);
       expect(find.byKey(const Key('drain-fallback-restart')), findsOneWidget);
 
       await tester.tap(find.byKey(const Key('drain-fallback-restart')));
