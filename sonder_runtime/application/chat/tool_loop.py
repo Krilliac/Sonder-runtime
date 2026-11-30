@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import contextvars
 import hashlib
+import inspect
 import json
 import math
 import re
@@ -238,6 +239,19 @@ def _safe_signature_key(tool_name: str, args: Mapping[str, Any]) -> str:
     return f"{tool_name}:{rendered}"
 
 
+def _accepts_kwarg(fn: Callable[..., Any], name: str) -> bool:
+    try:
+        params = inspect.signature(fn).parameters
+    except (TypeError, ValueError):
+        return False
+    if name in params:
+        return params[name].kind in (
+            inspect.Parameter.POSITIONAL_OR_KEYWORD,
+            inspect.Parameter.KEYWORD_ONLY,
+        )
+    return any(p.kind == inspect.Parameter.VAR_KEYWORD for p in params.values())
+
+
 @dataclass(frozen=True)
 class ChatToolOutcome:
     """Final output and structured records from running a ``ChatToolTurn``."""
@@ -247,6 +261,7 @@ class ChatToolOutcome:
     model_calls: int = 0
     usage: dict[str, Any] = field(default_factory=dict)
     response_meta: dict[str, Any] = field(default_factory=dict)
+    wall_exceeded: bool = False
 
     def receipt_entries(self) -> list[dict[str, Any]]:
         return [record.to_receipt() for record in self.records]
@@ -287,10 +302,17 @@ class ChatToolTurn:
         except Exception:
             return True
 
-    def _wall_exceeded(self, started: float | None) -> bool:
+    def _wall_remaining(self, started: float | None) -> float | None:
         if started is None:
-            return False
-        return (time.monotonic() - started) >= self.budget.wall_seconds
+            return None
+        wall = float(self.budget.wall_seconds)
+        if not math.isfinite(wall):
+            return None
+        return max(0.0, wall - (time.monotonic() - started))
+
+    def _wall_exceeded(self, started: float | None) -> bool:
+        rem = self._wall_remaining(started)
+        return rem is not None and rem <= 0.0
 
     def _sleep_interruptible(self, seconds: float, *, started: float | None = None) -> bool:
         """Sleep up to *seconds* while polling abort/wall bounds; return ``False`` if cancelled."""
@@ -850,7 +872,7 @@ class ChatToolTurn:
 
     def _call_model_with_recovery(
         self,
-        generate_step: Callable[[list[dict[str, Any]], list[dict[str, Any]] | None], dict[str, Any]],
+        generate_step: Callable[..., dict[str, Any]],
         messages: list[dict[str, Any]],
         step_tools: list[dict[str, Any]] | None,
         *,
@@ -865,6 +887,7 @@ class ChatToolTurn:
         compacted = False
         max_attempts = 3 if remaining_calls is None else max(0, min(3, int(remaining_calls)))
         last_exc: Exception | None = None
+        accepts_timeout = _accepts_kwarg(generate_step, "timeout")
         # The upcoming attempt of a due transient retry, reported where the
         # re-send starts; compaction and tools-disabled re-sends change the
         # payload, are not retries, and leave it None.
@@ -873,7 +896,8 @@ class ChatToolTurn:
         for attempt in range(max_attempts):
             if self._is_aborted():
                 return None, cur_messages, tools_disabled, None
-            if self._wall_exceeded(started):
+            rem_wall = self._wall_remaining(started)
+            if rem_wall is not None and rem_wall <= 0.0:
                 return None, cur_messages, tools_disabled, last_exc
             if retry_attempt is not None:
                 report_turn_event("retry.scheduled", {"scope": "model_call", "attempt": retry_attempt, "reason_code": "transient"})
@@ -881,7 +905,10 @@ class ChatToolTurn:
             try:
                 if call_counter is not None:
                     call_counter[0] += 1
-                step = generate_step(cur_messages, cur_tools)
+                if accepts_timeout and rem_wall is not None:
+                    step = generate_step(cur_messages, cur_tools, timeout=rem_wall)
+                else:
+                    step = generate_step(cur_messages, cur_tools)
                 if attempt > 0:
                     GLOBAL_TELEMETRY.record("model_call_recovered", detail=f"attempt={attempt + 1}")
                 return step, cur_messages, tools_disabled, None
@@ -893,6 +920,8 @@ class ChatToolTurn:
                 GLOBAL_TELEMETRY.record("model_call_failed", detail=f"{err_class}: {exc}"[:160])
                 if err_class == "non_retryable":
                     raise
+                if self._wall_exceeded(started):
+                    break
                 can_retry = attempt < max_attempts - 1
                 if can_retry and err_class == "context_overflow" and not compacted:
                     compaction_id = "cmp-" + uuid.uuid4().hex[:12]
@@ -926,7 +955,7 @@ class ChatToolTurn:
 
     def run(
         self,
-        generate_step: Callable[[list[dict[str, Any]], list[dict[str, Any]] | None], dict[str, Any]],
+        generate_step: Callable[..., dict[str, Any]],
         *,
         system: str,
         prompt: str,
@@ -952,6 +981,7 @@ class ChatToolTurn:
         last_meta: dict[str, Any] = {}
         final_content = ""
         aborted = False
+        wall_exceeded = False
         board_cursor = 0
         has_run_code_tool = (
             any(t.name == "run_code" for t in self.manifest.tools)
@@ -992,6 +1022,7 @@ class ChatToolTurn:
                         aborted = True
                         break
                     if self._wall_exceeded(started):
+                        wall_exceeded = True
                         break
                     remaining_calls = self.budget.max_model_calls - calls
                     if remaining_calls <= 0:
@@ -1020,6 +1051,18 @@ class ChatToolTurn:
                     if step is None:
                         if self._is_aborted():
                             aborted = True
+                            break
+                        if self._wall_exceeded(started):
+                            wall_exceeded = True
+                            if step_exc is not None and self.records:
+                                GLOBAL_TELEMETRY.record("graceful_degraded_summary", detail=str(step_exc)[:160])
+                                ok_summary = ", ".join(
+                                    f"{r.tool}({r.status})" for r in self.records[-8:]
+                                )
+                                final_content = (
+                                    f"Model call failed after completing tool step(s) [{ok_summary}]: "
+                                    f"{type(step_exc).__name__}: {step_exc}"
+                                )
                             break
                         if step_exc is not None and not self.records:
                             raise step_exc
@@ -1142,6 +1185,7 @@ class ChatToolTurn:
                             stopped_early = True
                             break
                         if self._wall_exceeded(started):
+                            wall_exceeded = True
                             stopped_early = True
                             break
                         norm_call, norm_call_id, raw_tool_name = _normalize_tool_call_entry(
@@ -1244,13 +1288,34 @@ class ChatToolTurn:
                     if digest:
                         messages.append({"role": "user", "content": "[PEER BOARD UPDATES]\n" + digest})
                 else:
-                    final_content = final_content or "Reached the per-turn tool-call limit before completing a final reply."
+                    if self._wall_exceeded(started) and not final_content.strip():
+                        wall_exceeded = True
+                    else:
+                        final_content = final_content or "Reached the per-turn tool-call limit before completing a final reply."
+
+                if not aborted and not final_content.strip() and self._wall_exceeded(started):
+                    wall_exceeded = True
 
                 if aborted:
                     last_meta = dict(last_meta)
                     last_meta["aborted"] = True
                     if not final_content.strip():
                         final_content = "Turn cancelled before completion."
+                    _delegation.emit_agent_event(
+                        phase="failed",
+                        step=calls,
+                        max_steps=self.budget.max_model_calls,
+                        ok=False,
+                        elapsed_ms=int((time.monotonic() - started) * 1000),
+                        summary=compact_text(final_content, limit=180),
+                        model=str(last_meta.get("model") or ""),
+                    )
+                elif wall_exceeded:
+                    last_meta = dict(last_meta)
+                    last_meta["wall_exceeded"] = True
+                    if not final_content.strip():
+                        final_content = "Turn exceeded its wall-time budget before completion."
+                    final_content = guard_chat_turn_hallucinations(final_content, self.records)
                     _delegation.emit_agent_event(
                         phase="failed",
                         step=calls,
@@ -1292,6 +1357,7 @@ class ChatToolTurn:
                 "token_source": "chat_tool_loop",
             },
             response_meta=last_meta,
+            wall_exceeded=wall_exceeded,
         )
 
 

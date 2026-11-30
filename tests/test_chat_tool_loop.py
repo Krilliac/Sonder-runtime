@@ -9,7 +9,7 @@ import pytest
 
 import permission_modes as pm
 import server
-from sonder_runtime.adapters.chat_run_backend import ChatRunBackend
+from sonder_runtime.adapters.chat_run_backend import ChatRunBackend, run_chat_tool_turn
 from sonder_runtime.adapters.security.approval_ledger import ApprovalLedger
 from sonder_runtime.application.chat.honesty import guard_unverified_run_claim
 from sonder_runtime.application.chat.tool_loop import (
@@ -688,3 +688,111 @@ def test_wave2_chat_tools_wiring_capabilities_project_root_and_slash_wait(monkey
     assert wait_kwargs_seen["is_aborted"]() is False
     early_obj.client_gone = True
     assert wait_kwargs_seen["is_aborted"]() is True
+
+
+def test_chat_tool_turn_enforces_and_reports_wall_deadlines(monkeypatch):
+    clock = [1000.0]
+    monkeypatch.setattr("sonder_runtime.application.chat.tool_loop.time.monotonic", lambda: clock[0])
+
+    manifest = build_tool_turn_manifest(admitted_tools=["file_read"], user_run_command=False, mode="auto")
+    backend = ChatRunBackend(
+        dispatch_agent_tool=lambda _name, _args, **_kw: (clock.__setitem__(0, clock[0] + 1.5), "contents")[1],
+        catalog_provider=dict,
+        permission_policy=pm,
+        blocked_tools=frozenset(),
+    )
+    agent_events: list[dict] = []
+    turn = ChatToolTurn(
+        manifest=manifest,
+        tools_payload=[],
+        backend=backend,
+        permission_policy=pm,
+        budget=ChatToolBudget(wall_seconds=4.0, max_model_calls=4),
+        on_agent_event=agent_events.append,
+    )
+
+    seen_timeouts: list[float | None] = []
+    call_idx = {"n": 0}
+
+    def slow_chat_request(payload, *, model, cloud=False, timeout=None, **_kw):
+        seen_timeouts.append(timeout)
+        call_idx["n"] += 1
+        if call_idx["n"] == 1:
+            clock[0] += 1.0
+            return (
+                {"model": model},
+                {
+                    "role": "assistant",
+                    "content": "",
+                    "tool_calls": [{"id": "c1", "function": {"name": "file_read", "arguments": {"path": "a.txt"}}}],
+                },
+            )
+        # Second call gets only the remaining wall budget (4.0 - 2.5 = 1.5s) and times out at the deadline.
+        assert timeout is not None
+        clock[0] += float(timeout) + 0.1
+        raise TimeoutError("request timed out at wall deadline")
+
+    old_mode = pm.current_mode()
+    pm.set_mode(pm.AUTO)
+    try:
+        outcome = run_chat_tool_turn(
+            turn,
+            chat_request=slow_chat_request,
+            model="qwen3:8b",
+            cloud=False,
+            options={},
+            keep_alive=None,
+            system="sys",
+            prompt="inspect",
+            history=None,
+        )
+    finally:
+        pm.set_mode(old_mode)
+
+    assert len(seen_timeouts) == 2
+    assert seen_timeouts[0] == pytest.approx(4.0)
+    assert seen_timeouts[1] == pytest.approx(1.5)
+    assert outcome.wall_exceeded is True
+    assert outcome.response_meta.get("wall_exceeded") is True
+    assert any(ev.get("phase") == "failed" and ev.get("ok") is False for ev in agent_events)
+    assert not any(ev.get("phase") == "completed" for ev in agent_events)
+
+    # Also verify between-step wall exhaustion sets wall_exceeded and emits ok=False.
+    agent_events_b: list[dict] = []
+    backend_b = ChatRunBackend(
+        dispatch_agent_tool=lambda _name, _args, **_kw: (clock.__setitem__(0, clock[0] + 5.0), "ok")[1],
+        catalog_provider=dict,
+        permission_policy=pm,
+        blocked_tools=frozenset(),
+    )
+    turn_b = ChatToolTurn(
+        manifest=manifest,
+        tools_payload=[],
+        backend=backend_b,
+        permission_policy=pm,
+        budget=ChatToolBudget(wall_seconds=3.0, max_model_calls=4),
+        on_agent_event=agent_events_b.append,
+    )
+    old_mode = pm.current_mode()
+    pm.set_mode(pm.AUTO)
+    try:
+        outcome_b = turn_b.run(
+            lambda _m, _t: {
+                "message": {
+                    "role": "assistant",
+                    "content": "",
+                    "tool_calls": [{"id": "c1", "function": {"name": "file_read", "arguments": {"path": "a.txt"}}}],
+                }
+            },
+            system="sys",
+            prompt="inspect",
+            history=None,
+        )
+    finally:
+        pm.set_mode(old_mode)
+
+    assert outcome_b.wall_exceeded is True
+    assert outcome_b.response_meta.get("wall_exceeded") is True
+    assert any(ev.get("phase") == "failed" and ev.get("ok") is False for ev in agent_events_b)
+    assert not any(ev.get("phase") == "completed" for ev in agent_events_b)
+

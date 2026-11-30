@@ -1,6 +1,7 @@
 """Execution backend for ``ChatToolTurn`` tool calls (``run_code``, ``tool_search``, workspace)."""
 from __future__ import annotations
 
+import inspect
 import math
 import os
 import re
@@ -319,6 +320,19 @@ def _extract_backend_usage(out: Any) -> dict[str, int]:
     return {"tokens_in": tokens_in, "tokens_out": tokens_out}
 
 
+def _accepts_kwarg(fn: Callable[..., Any], name: str) -> bool:
+    try:
+        params = inspect.signature(fn).parameters
+    except (TypeError, ValueError):
+        return False
+    if name in params:
+        return params[name].kind in (
+            inspect.Parameter.POSITIONAL_OR_KEYWORD,
+            inspect.Parameter.KEYWORD_ONLY,
+        )
+    return any(p.kind == inspect.Parameter.VAR_KEYWORD for p in params.values())
+
+
 def run_chat_tool_turn(
     turn: Any,
     *,
@@ -332,7 +346,15 @@ def run_chat_tool_turn(
     history: list[dict[str, Any]] | None,
 ) -> Any:
     """Execute ``turn`` against ``server._chat_request`` and return ``ChatToolOutcome``."""
-    def step(messages: list[dict[str, Any]], tools_payload: list[dict[str, Any]] | None) -> dict[str, Any]:
+    accepts_timeout = _accepts_kwarg(chat_request, "timeout")
+    accepts_cancel = _accepts_kwarg(chat_request, "cancel_check")
+
+    def step(
+        messages: list[dict[str, Any]],
+        tools_payload: list[dict[str, Any]] | None,
+        *,
+        timeout: float | None = None,
+    ) -> dict[str, Any]:
         payload: dict[str, Any] = {
             "model": model,
             "messages": messages,
@@ -341,14 +363,21 @@ def run_chat_tool_turn(
         }
         if not cloud and keep_alive is not None:
             payload["keep_alive"] = keep_alive
-        out, message = chat_request(
-            payload,
-            model=model,
-            cloud=cloud,
-            tools=tools_payload,
-            return_message=True,
-            accept_native_tool_calls=True,
-        )
+        call_kwargs: dict[str, Any] = {
+            "model": model,
+            "cloud": cloud,
+            "tools": tools_payload,
+            "return_message": True,
+            "accept_native_tool_calls": True,
+        }
+        if timeout is not None and math.isfinite(timeout):
+            bounded_timeout = max(0.001, float(timeout))
+            if accepts_timeout:
+                call_kwargs["timeout"] = bounded_timeout
+        is_aborted_fn = getattr(turn, "_is_aborted", None)
+        if accepts_cancel and callable(is_aborted_fn):
+            call_kwargs["cancel_check"] = is_aborted_fn
+        out, message = chat_request(payload, **call_kwargs)
         msg_dict = message if isinstance(message, Mapping) else {"role": "assistant", "content": str(message or "")}
         out_map: Mapping[str, Any] = out if isinstance(out, Mapping) else {}
         return {
