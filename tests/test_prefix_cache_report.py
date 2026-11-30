@@ -232,3 +232,13 @@ def test_prewarm_prefills_the_local_system_prefix(monkeypatch):
     assert body["messages"][-1]["role"] == "user"
     assert body["options"]["num_ctx"] == 8192 and body["options"]["num_predict"] == 1
     assert body["keep_alive"] == server.KEEP_ALIVE
+
+
+def test_prefill_keeps_its_user_turn_through_the_si_codec():
+    # A future codec filter that dropped empty messages would bring back the
+    # system-only body Sonder Inference refuses (400 invalid_messages).
+    from sonder_runtime.adapters.inference import si_chat_codec
+
+    body = prefill_payload("m", "SYS", options={"num_ctx": 8192}, keep_alive="5m")
+    wire = si_chat_codec.to_openai_chat_payload(body)
+    assert wire["messages"][-1] == {"role": "user", "content": ""}
