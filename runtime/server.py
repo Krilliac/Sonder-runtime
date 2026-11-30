@@ -5461,6 +5461,7 @@ def prewarm_model(tier: str = "", *, announce: bool = False) -> bool:
                 lambda: prewarm_gate.run_as_prewarm(lambda: _post(path, body, timeout=_PREWARM_LOAD_TIMEOUT)),
                 readiness_probe=lambda: _startup_prewarm.probe_inference_ready(BASE),
                 sleep_fn=_prewarm_retry_sleep,
+                max_total_seconds=_PREWARM_LOAD_TIMEOUT,
             )
             _startup_prewarm.load_finished(model, announce=announce)
         except Exception as exc:

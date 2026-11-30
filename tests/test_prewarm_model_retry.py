@@ -2,7 +2,9 @@
 from __future__ import annotations
 
 import email.message
+import errno
 import io
+import socket
 import threading
 import time
 import urllib.error
@@ -105,3 +107,54 @@ def test_prewarm_model_caller_is_not_blocked_by_retries(monkeypatch):
     assert server.prewarm_model("general") is True
     assert time.monotonic() - t0 < 0.15
     started[0].join(5)
+
+
+@pytest.mark.real_prewarm
+def test_prewarm_model_timeout_makes_exactly_one_post(monkeypatch):
+    posts, sleeps, failed, finished = _arrange(monkeypatch, [TimeoutError("timed out"), {}, {}, {}])
+    assert server.prewarm_model("general") is True
+    assert len(posts) == 1
+    assert sleeps == []
+    assert len(failed) == 1 and isinstance(failed[0], TimeoutError)
+    assert finished == []
+
+
+@pytest.mark.parametrize("error", [
+    pytest.param(TimeoutError("t"), id="timeout"),
+    pytest.param(socket.timeout("t"), id="socket-timeout"),
+    pytest.param(urllib.error.URLError(socket.timeout("t")), id="urlerror-socket-timeout"),
+    pytest.param(urllib.error.URLError(TimeoutError("t")), id="urlerror-timeout"),
+    pytest.param(urllib.error.URLError(OSError("dns")), id="urlerror-oserror"),
+    pytest.param(OSError("dns"), id="oserror"),
+])
+def test_timeouts_and_generic_oserrors_are_not_retryable(error):
+    assert startup_prewarm.is_retryable_prewarm_error(error) is False
+
+
+@pytest.mark.parametrize("error", [
+    pytest.param(_http_error(503), id="503"),
+    pytest.param(ConnectionRefusedError("r"), id="refused"),
+    pytest.param(urllib.error.URLError(ConnectionRefusedError("r")), id="urlerror-refused"),
+    pytest.param(urllib.error.URLError(OSError(errno.ECONNREFUSED, "r")), id="urlerror-econnrefused"),
+    pytest.param(urllib.error.URLError(OSError(10061, "r")), id="urlerror-wsaeconnrefused"),
+])
+def test_start_up_window_errors_are_retryable(error):
+    assert startup_prewarm.is_retryable_prewarm_error(error) is True
+
+
+def test_retry_window_is_capped_by_max_total_seconds():
+    now = [0.0]
+    calls: list[int] = []
+
+    def load():
+        calls.append(1)
+        raise _http_error(503)
+
+    def sleep(seconds):
+        now[0] += seconds
+
+    with pytest.raises(urllib.error.HTTPError):
+        startup_prewarm.run_with_prewarm_retry(
+            load, max_attempts=10, initial_backoff=1.0, max_backoff=4.0,
+            sleep_fn=sleep, max_total_seconds=3.0, clock=lambda: now[0])
+    assert len(calls) == 2  # t=0 fail, sleep 1 -> t=1 fail, next sleep 2 would pass 3.0

@@ -19,6 +19,7 @@ create it is logged. Nothing here owns shared state beyond the logger.
 """
 from __future__ import annotations
 
+import errno
 import json
 import logging
 import re
@@ -65,17 +66,28 @@ def _describe_prewarm_error(error: BaseException) -> str:
     return type(error).__name__
 
 
+_WSAECONNREFUSED = 10061
+
+
+def _is_connection_refused(cause: object) -> bool:
+    if isinstance(cause, ConnectionRefusedError):
+        return True
+    return isinstance(cause, OSError) and not isinstance(cause, TimeoutError)         and cause.errno in (errno.ECONNREFUSED, _WSAECONNREFUSED)
+
+
 def is_retryable_prewarm_error(error: BaseException) -> bool:
-    """Return ``True`` when ``error`` indicates SI is starting (503) or not yet listening."""
+    """Return ``True`` only for SI's start-up window: HTTP 503 or connection refused.
+
+    A timeout (bare, ``socket.timeout`` or wrapped in ``URLError``) is never
+    retried: the request was already sent, so the load is slow, not down, and
+    replaying it would hold the prewarm slot. Generic ``OSError`` is not retried.
+    """
     code = getattr(error, "code", None)
     if isinstance(code, int) and not isinstance(code, bool):
         return code == 503
-    if isinstance(error, (ConnectionRefusedError, ConnectionResetError, TimeoutError)):
-        return True
     if isinstance(error, urllib.error.URLError):
-        cause = getattr(error, "reason", None)
-        return isinstance(cause, (ConnectionRefusedError, ConnectionResetError, TimeoutError, OSError))
-    return False
+        return _is_connection_refused(getattr(error, "reason", None))
+    return _is_connection_refused(error)
 
 
 def probe_inference_ready(
@@ -152,8 +164,15 @@ def run_with_prewarm_retry(
     initial_backoff: float = 0.25,
     max_backoff: float = 2.0,
     sleep_fn: Callable[[float], None] = time.sleep,
+    max_total_seconds: float | None = None,
+    clock: Callable[[], float] = time.monotonic,
 ) -> _T:
-    """Execute ``load_fn`` with optional SI readiness polling and bounded 503/refused backoff."""
+    """Execute ``load_fn`` with optional SI readiness polling and bounded 503/refused backoff.
+
+    ``max_total_seconds`` caps the whole retry window: a retry whose backoff would
+    end at or past that many seconds after the call began re-raises instead.
+    """
+    deadline = None if max_total_seconds is None else clock() + max(0.0, float(max_total_seconds))
     attempts = max(1, int(max_attempts))
     base_delay = max(0.0, float(initial_backoff))
     cap_delay = max(base_delay, float(max_backoff))
@@ -171,7 +190,10 @@ def run_with_prewarm_retry(
         except Exception as exc:
             if attempt >= attempts - 1 or not is_retryable_prewarm_error(exc):
                 raise
-            sleep_fn(min(cap_delay, base_delay * (2**attempt)))
+            delay = min(cap_delay, base_delay * (2**attempt))
+            if deadline is not None and clock() + delay >= deadline:
+                raise
+            sleep_fn(delay)
             if readiness_probe is not None:
                 wait_for_inference_ready(
                     readiness_probe,
