@@ -641,21 +641,27 @@ function Measure-RpcPeerRtt(
     $measured = @()
     for ($i = 0; $i -lt $Samples; $i++) {
         $client = New-Object System.Net.Sockets.TcpClient
-        $async = $null
         $sw = [System.Diagnostics.Stopwatch]::StartNew()
         try {
-            $async = $client.BeginConnect($TargetHost, $TargetPort, $null, $null)
-            if (-not $async.AsyncWaitHandle.WaitOne($TimeoutMs)) {
+            # ConnectAsync + Task.Wait: never touch an IAsyncResult wait handle, which the
+            # framework disposes itself once a (loopback) connect completes synchronously.
+            $task = $client.ConnectAsync($TargetHost, $TargetPort)
+            $completed = $false
+            try {
+                $completed = $task.Wait($TimeoutMs)
+            }
+            catch [System.AggregateException] {
+                $inner = $_.Exception.InnerException
+                if ($null -eq $inner) { $inner = $_.Exception }
+                throw $inner
+            }
+            if (-not $completed) {
                 throw "RPC peer ${TargetHost}:$TargetPort timed out during RTT probe."
             }
-            $client.EndConnect($async)
             $sw.Stop()
             $measured += [math]::Round($sw.Elapsed.TotalMilliseconds, 4)
         }
         finally {
-            if ($null -ne $async -and $null -ne $async.AsyncWaitHandle) {
-                $async.AsyncWaitHandle.Dispose()
-            }
             $client.Close()
         }
     }
