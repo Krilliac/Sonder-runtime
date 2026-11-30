@@ -601,6 +601,28 @@ def authenticate_session(conn: sqlite3.Connection, token: str):
     )
 
 
+def is_stale_session(conn: sqlite3.Connection, token: str) -> bool:
+    """Return True iff *token* matches an existing expired or revoked session row."""
+    if conn.in_transaction:
+        return False
+    if (type(token) is not str or not 1 <= len(token) <= 512
+            or any(not 33 <= ord(char) <= 126 for char in token)):
+        return False
+    try:
+        row = conn.execute(
+            "SELECT username, expires_ts, revoked FROM account_sessions WHERE token_hash=?",
+            (_hash_token(token),),
+        ).fetchone()
+    except sqlite3.OperationalError:
+        return False
+    if not row:
+        return False
+    if not (row["revoked"] or int(row["expires_ts"] or 0) <= _now()):
+        return False
+    account = public_account(conn, row["username"])
+    return bool(account and not account["banned"])
+
+
 def read_session_reference(conn: sqlite3.Connection, reference: str):
     """Read one exact login for private background admission, without its bearer.
 
@@ -1045,4 +1067,3 @@ def api_key_account(conn: sqlite3.Connection, key: str) -> dict | None:
         return None
     account["via_api_key"] = True
     return account
-
