@@ -2351,7 +2351,8 @@ ALWAYS_ASK_TOOLS = frozenset({"project_link"})
 def always_asks(tool_name: str, arguments=None) -> bool:
     """Whether this call asks every time, in every mode (including bypass).
 
-    Deleting files: the ``file_delete`` tool, and a host program or code
+    ``ALWAYS_ASK_TOOLS`` (``project_link``: the grant outlives the call), and
+    deleting files: the ``file_delete`` tool, and a host program or code
     (``git rm``, ``rm``, ``del``, ``Remove-Item``, ``os.remove``...) run
     through a host-program tool (``delete_calls.HOST_PROGRAM_TOOLS``). The
     ask is answered per call: an approval is one-shot and bound to the exact
@@ -2537,7 +2538,8 @@ def _decide(tool_name: str, *, interactive: bool, mode: str | None,
     if opaque_powershell and mode_action == ALLOW:
         mode_action = ASK
 
-    # 2c. Deleting files asks every time in every mode (including bypass): no
+    # 2c. ALWAYS_ASK_TOOLS (project_link) and deleting files ask every time in
+    #     every mode (including bypass): no
     #     mode or allow rule can waive it; unattended requires a one-shot
     #     approval bound to the exact call. ``plan`` keeps denying it outright.
     always_ask = always_asks(name, arguments)

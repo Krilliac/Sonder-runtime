@@ -119,7 +119,7 @@ def test_unattended_link_takes_the_approval_ledger_path(tmp_path, monkeypatch):
     store = approval_ledger.ApprovalLedger(tmp_path / "approvals.db")
     monkeypatch.setattr(pm, "_approval_ledger", lambda: store)
     pm.reset_unattended_for_tests()
-    args = {"location": "D:\code\foo"}
+    args = {"location": r"D:\code\foo"}
     try:
         for mode in (pm.MANUAL, pm.AUTO, pm.BYPASS):
             refused = pm.decide("project_link", mode=mode, interactive=False,
