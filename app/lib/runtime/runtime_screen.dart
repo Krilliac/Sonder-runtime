@@ -29,6 +29,7 @@ import 'host_tools_panel.dart';
 import 'jobs_panel.dart';
 import 'model_routing.dart';
 import 'overview.dart';
+import 'panels/audit_log_panel.dart';
 import 'panels/saas_config_panel.dart';
 import 'runtime_data.dart';
 import 'runtime_rows.dart';

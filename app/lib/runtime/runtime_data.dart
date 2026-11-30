@@ -36,6 +36,14 @@ String _text(Object? value, [int limit = 160]) {
   return text.length <= limit ? text : '${text.substring(0, limit)}…';
 }
 
+final _controlChars = RegExp(r'[\x00-\x1f\x7f]+');
+
+String _safeText(Object? value, [int limit = 240]) {
+  final cleaned =
+      (value?.toString() ?? '').replaceAll(_controlChars, ' ').trim();
+  return cleaned.length <= limit ? cleaned : '${cleaned.substring(0, limit)}…';
+}
+
 /// One durable job from `GET /v1/jobs` (admin).
 class JobSummary {
   final String id;
@@ -176,6 +184,99 @@ abstract interface class JobDetailDataSource {
   Future<JobResultSnapshot> jobResult(String jobId);
 
   Future<JobSummary?> cancelJob(String jobId, {required String reason});
+}
+
+/// One durable audit / operations event from `GET /v1/observability/operations-events`.
+class OperationEventRecord {
+  final String eventId;
+  final DateTime? occurredAt;
+  final String component;
+  final String eventCode;
+  final String severity;
+  final String summary;
+  final String detailSummary;
+  final String? correlationId;
+  final String? principalId;
+  final String? operationId;
+
+  const OperationEventRecord({
+    required this.eventId,
+    this.occurredAt,
+    required this.component,
+    required this.eventCode,
+    required this.severity,
+    required this.summary,
+    this.detailSummary = '',
+    this.correlationId,
+    this.principalId,
+    this.operationId,
+  });
+
+  factory OperationEventRecord.fromJson(Map<String, dynamic> json) {
+    final rawDetail = json['detail'];
+    var detailText = '';
+    if (rawDetail is Map && rawDetail.isNotEmpty) {
+      final parts = <String>[];
+      for (final entry in rawDetail.entries.take(8)) {
+        final k = _safeText(entry.key, 40);
+        final v = _safeText(entry.value, 80);
+        if (k.isNotEmpty) parts.add('$k=$v');
+      }
+      detailText = _safeText(parts.join(', '), 320);
+    } else if (rawDetail != null) {
+      detailText = _safeText(rawDetail, 320);
+    }
+    final corr = _safeText(json['correlation_id'], 80);
+    final principal = _safeText(json['principal_id'], 80);
+    final opId = _safeText(json['operation_id'], 80);
+    return OperationEventRecord(
+      eventId: _safeText(json['event_id'], 80),
+      occurredAt: _epoch(json['occurred_at_utc']),
+      component: _safeText(json['component'], 64),
+      eventCode: _safeText(json['event_code'], 80),
+      severity: _safeText(json['severity'], 16).toUpperCase(),
+      summary: _safeText(json['summary'], 240),
+      detailSummary: detailText,
+      correlationId: corr.isEmpty ? null : corr,
+      principalId: principal.isEmpty ? null : principal,
+      operationId: opId.isEmpty ? null : opId,
+    );
+  }
+}
+
+/// One cursor-paged slice of durable operations events.
+class OperationsEventsPage {
+  final List<OperationEventRecord> events;
+  final String? nextCursor;
+  final int limit;
+
+  const OperationsEventsPage({
+    this.events = const [],
+    this.nextCursor,
+    this.limit = 50,
+  });
+
+  factory OperationsEventsPage.fromJson(Map<String, dynamic> json) {
+    final rawEvents = json['events'];
+    final events = rawEvents is List
+        ? rawEvents
+            .whereType<Map>()
+            .map((e) => OperationEventRecord.fromJson(
+                Map<String, dynamic>.from(e)))
+            .toList(growable: false)
+        : const <OperationEventRecord>[];
+    final rawCursor = json['next_cursor']?.toString().trim() ?? '';
+    return OperationsEventsPage(
+      events: events,
+      nextCursor: rawCursor.isEmpty ? null : rawCursor,
+      limit: _int(json['limit']) ?? 50,
+    );
+  }
+}
+
+/// Optional durable audit log capability implemented by [HttpRuntimeDataSource].
+abstract interface class OperationsEventsDataSource {
+  Future<OperationsEventsPage> operationsEvents({int limit = 50, String? cursor});
 }
 
 /// One non-sensitive fanout history row from `GET /v1/fanout`.
@@ -324,7 +425,10 @@ abstract interface class RuntimeDataSource {
 
 /// Direct HTTP reads bound to the configured server only (no fallback).
 class HttpRuntimeDataSource
-    implements RuntimeDataSource, JobDetailDataSource {
+    implements
+        RuntimeDataSource,
+        JobDetailDataSource,
+        OperationsEventsDataSource {
   final String baseUrl;
   final String apiKey;
   final AccountSession? accountSession;
@@ -586,4 +690,29 @@ class HttpRuntimeDataSource
         apiKey: apiKey,
         accountSession: accountSession,
       ).modelCatalog();
+
+  @override
+  Future<OperationsEventsPage> operationsEvents({
+    int limit = 50,
+    String? cursor,
+  }) async {
+    final clamped = limit.clamp(1, 200);
+    final query = <String, String>{'limit': '$clamped'};
+    final cleanCursor = cursor?.trim() ?? '';
+    if (cleanCursor.isNotEmpty) {
+      if (cleanCursor.length > 128) {
+        throw ArgumentError.value(cursor, 'cursor', 'cursor exceeds 128 chars');
+      }
+      query['cursor'] = cleanCursor;
+    }
+    final decoded = await _send(
+      'GET',
+      _uri('/v1/observability/operations-events', query),
+      'Could not load audit log',
+    );
+    if (decoded is! Map) {
+      throw SonderException('Could not load audit log: unreadable response.');
+    }
+    return OperationsEventsPage.fromJson(Map<String, dynamic>.from(decoded));
+  }
 }
