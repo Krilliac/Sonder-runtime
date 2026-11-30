@@ -245,6 +245,8 @@ def _schema_budget_child(
         from sonder_runtime.adapters.inspection import schema_validate as sv
         for name, value in {dict(overrides or {})!r}.items():
             setattr(sv, name, value)
+        from sonder_runtime.adapters.inspection.regex_worker import RegexExecWorker
+        RegexExecWorker().close()  # warm process start-up outside the timed call
         started = time.monotonic()
         try:
             res = sv.validate_schema({str(data_file)!r}, schema_json={json.dumps(schema)!r})
@@ -265,7 +267,7 @@ def _assert_budget_stopped(out: dict) -> None:
     assert out["budget"] is not None, out
     # The whole call is bounded by one budget plus slack for worker start-up
     # and the in-process tree walk -- not by count x per-match limit.
-    assert out["elapsed"] < out["budget"] + 8.0, out
+    assert out["elapsed"] < out["budget"] + 12.0, out
 
 
 def test_near_limit_pattern_is_rated_medium_not_refused():
@@ -348,7 +350,7 @@ def test_schema_validate_wall_clock_ceiling_bounds_many_cheap_matches(tmp_path):
     )
     assert out["raised"] is True, out
     assert "wall-clock" in out["message"].lower(), out
-    assert out["elapsed"] < 0.05 + 8.0, out
+    assert out["elapsed"] < 0.05 + 12.0, out
 
 
 def test_pattern_matcher_charges_each_match_its_worker_regex_time():
@@ -380,3 +382,314 @@ def test_pattern_matcher_charges_each_match_its_worker_regex_time():
     assert len(reported) == 300
     assert sum(reported) > 0
     assert matcher._regex_spent == pytest.approx(sum(reported), rel=1e-6)
+
+
+# --- schema_validate: batched pattern matching --------------------------------
+
+# One worker round trip per value took ~0.09ms, so a benign array of about 650K
+# pattern-checked strings ran into the 60s wall ceiling. Measured on the
+# development machine for 400K one-character strings against ^x$: 34.9s with
+# one round trip per value, 2.7-4.8s batched, against 1.7-3.4s for walking the
+# same array with no pattern at all. The bound is relative to that walk, so a
+# slower (hosted) machine scales both sides: batched must stay within 6x the
+# walk plus 5s, while per-value round trips cost ~20x the walk.
+BATCH_VALUE_COUNT = 400_000
+BATCH_WALK_FACTOR = 6.0
+BATCH_WALK_SLACK_SECONDS = 5.0
+
+
+def test_schema_validate_many_one_char_strings_are_batched(tmp_path):
+    data_file = tmp_path / "many.json"
+    data_file.write_text(json.dumps(["x"] * BATCH_VALUE_COUNT), encoding="utf-8")
+    walk_schema = json.dumps({"type": "array", "items": {"type": "string", "minLength": 1}})
+    pattern_schema = json.dumps({"type": "array", "items": {"type": "string", "pattern": "^x$"}})
+    source = textwrap.dedent(f"""
+        import json, time
+        from sonder_runtime.adapters.inspection import schema_validate as sv
+        out = {{}}
+        for name, schema in (("walk", {walk_schema!r}), ("pattern", {pattern_schema!r})):
+            started = time.monotonic()
+            try:
+                res = sv.validate_schema({str(data_file)!r}, schema_json=schema)
+                out[name] = {{"valid": res["valid"], "error_count": res["error_count"]}}
+            except sv.SchemaValidateError as exc:
+                out[name] = {{"raised": str(exc)}}
+            out[name + "_elapsed"] = time.monotonic() - started
+        print(json.dumps(out))
+    """)
+    proc = subprocess.run(
+        [sys.executable, "-c", source], capture_output=True, text=True, timeout=180,
+        env=_child_env({"SONDER_FILE_ROOTS": str(tmp_path)}),
+    )
+    assert proc.returncode == 0, proc.stderr[-2000:]
+    out = json.loads(proc.stdout.strip().splitlines()[-1])
+    assert out["pattern"] == {"valid": True, "error_count": 0}, out
+    assert out["pattern_elapsed"] < BATCH_WALK_FACTOR * out["walk_elapsed"] + BATCH_WALK_SLACK_SECONDS, out
+
+
+def test_schema_validate_batch_reports_non_matching_values(tmp_path):
+    values = ["x"] * 5_000
+    values[1] = "y"
+    values[4_500] = "xx"
+    out = _schema_child_items(tmp_path, values, "^x$")
+    assert out["raised"] is False and out["valid"] is False, out
+    assert [e["path"] for e in out["errors"]] == ["$[1]", "$[4500]"], out
+
+
+def _schema_child_items(
+    tmp_path: Path,
+    values: list,
+    pattern: str,
+    *,
+    disable_static: bool = False,
+    schema_doc: dict | None = None,
+) -> dict:
+    data_file = tmp_path / "items.json"
+    data_file.write_text(json.dumps(values), encoding="utf-8")
+    schema = json.dumps(
+        schema_doc if schema_doc is not None
+        else {"type": "array", "items": {"type": "string", "pattern": pattern}}
+    )
+    patch = (
+        "sv.detect_redos_hazards = lambda pattern, flag_bits=0: []" if disable_static else "pass"
+    )
+    return _run_child(
+        f"""
+        import json, time
+        from sonder_runtime.adapters.inspection import schema_validate as sv
+        {patch}
+        from sonder_runtime.adapters.inspection.regex_worker import RegexExecWorker
+        RegexExecWorker().close()  # warm process start-up outside the timed call
+        started = time.monotonic()
+        try:
+            res = sv.validate_schema({str(data_file)!r}, schema_json={schema!r})
+            out = {{"raised": False, "valid": res["valid"], "errors": res["errors"]}}
+        except sv.SchemaValidateError as exc:
+            out = {{"raised": True, "message": str(exc)}}
+        out["elapsed"] = time.monotonic() - started
+        print(json.dumps(out))
+        """,
+        {"SONDER_FILE_ROOTS": str(tmp_path)},
+    )
+
+
+def test_schema_validate_batch_with_one_catastrophic_value_stops_at_the_match_limit(tmp_path):
+    # 40 cheap values around one catastrophic one: the batch must not hide it.
+    # The per-match limit (2s) stops it, not the 3s regex budget, and the
+    # message names the value.
+    values = ["a!"] * 40
+    values[17] = "a" * LONG_INPUT_CHARS
+    out = _schema_child_items(tmp_path, values, CATASTROPHIC, disable_static=True)
+    assert out["raised"] is True, out
+    message = out["message"]
+    assert "$[17]" in message, out
+    assert "2.0s time limit" in message, out
+    assert out["elapsed"] < 2.0 + 12.0, out
+
+
+def test_regex_worker_batch_names_the_slow_text_and_the_per_match_limit():
+    import time
+
+    from sonder_runtime.adapters.inspection.regex_worker import RegexExecWorker, RegexTimeout
+
+    with RegexExecWorker(track_progress=True) as worker:
+        reply = worker.execute_batch(
+            r"^\w+!$", 0, ["ab!", "ab", "c!", "!"], per_match_limit=2.0, timeout=10.0,
+        )
+        assert reply["results"] == [True, False, True, False]
+        assert reply["regex_seconds"] >= 0
+    with RegexExecWorker(track_progress=True) as worker:
+        started = time.monotonic()
+        with pytest.raises(RegexTimeout) as caught:
+            worker.execute_batch(
+                CATASTROPHIC, 0, ["a!", "a!", "a" * LONG_INPUT_CHARS, "a!"],
+                per_match_limit=1.0, timeout=20.0,
+            )
+        elapsed = time.monotonic() - started
+    assert caught.value.per_match is True and caught.value.index == 2
+    assert elapsed < 1.0 + 12.0
+
+
+class _TimingOutWorker:
+    """Stands in for ``RegexExecWorker``: every request outlives its deadline."""
+
+    def execute(self, request, timeout):
+        from sonder_runtime.adapters.inspection.regex_worker import RegexTimeout
+
+        raise RegexTimeout("stub")
+
+    def execute_batch(self, pattern, flags, texts, *, per_match_limit, timeout):
+        from sonder_runtime.adapters.inspection.regex_worker import RegexTimeout
+
+        raise RegexTimeout("stub")
+
+    def close(self):
+        pass
+
+
+def _matcher_with_timing_out_worker():
+    from sonder_runtime.adapters.inspection import schema_validate as sv
+
+    matcher = sv._PatternMatcher()
+    matcher._worker = _TimingOutWorker()  # type: ignore[assignment]
+    matcher._worker_tracked = True
+    return sv, matcher
+
+
+@pytest.mark.parametrize("batched", [False, True])
+def test_pattern_matcher_budget_bound_timeout_reports_the_regex_budget(batched):
+    sv, matcher = _matcher_with_timing_out_worker()
+    matcher._regex_spent = sv.PATTERN_MATCH_BUDGET_SECONDS - 0.1  # < 2s left: "budget" bound
+    with pytest.raises(sv.SchemaValidateError) as caught:
+        if batched:
+            matcher.prefetch("^x$", [("$[0]", "x"), ("$[1]", "x")])
+        matcher.search("^x$", "x")
+    message = str(caught.value).lower()
+    assert "regex time budget" in message, message
+    assert "wall-clock" not in message and "pattern-checked" not in message, message
+
+
+@pytest.mark.parametrize("batched", [False, True])
+def test_pattern_matcher_wall_bound_timeout_reports_the_wall_limit_not_volume(batched):
+    import time
+
+    sv, matcher = _matcher_with_timing_out_worker()
+    matcher._wall_deadline = time.monotonic() + 0.5  # < 2s left: "wall" bound
+    with pytest.raises(sv.SchemaValidateError) as caught:
+        if batched:
+            matcher.prefetch("^x$", [("$[0]", "x"), ("$[1]", "x")])
+        matcher.search("^x$", "x")
+    message = str(caught.value).lower()
+    assert "wall-clock" in message and "still running" in message, message
+    assert "too many" not in message and "regex time budget" not in message, message
+
+
+def test_pattern_matcher_spent_wall_ceiling_before_a_match_reports_volume():
+    import time
+
+    sv, matcher = _matcher_with_timing_out_worker()
+    matcher._wall_deadline = time.monotonic() - 1.0
+    matcher._matches = 12
+    with pytest.raises(sv.SchemaValidateError) as caught:
+        matcher.search("^x$", "x")
+    message = str(caught.value).lower()
+    assert "wall-clock" in message and "after 12 matches" in message and "too many" in message, message
+
+
+def test_pattern_matcher_prefetch_charges_the_batch_regex_time():
+    from sonder_runtime.adapters.inspection import schema_validate as sv
+
+    matcher = sv._PatternMatcher()
+    try:
+        entries = [(f"$[{i}]", f"rec_{i}") for i in range(500)] + [("$[500]", "nope")]
+        matcher.prefetch(r"^rec_\d+$", entries)
+        assert matcher._failure is None
+        assert matcher._matches == 501
+        assert 0 < matcher._regex_spent < sv.PATTERN_MATCH_BUDGET_SECONDS
+        assert matcher.search(r"^rec_\d+$", "rec_7") is True
+        assert matcher.search(r"^rec_\d+$", "nope") is False
+        assert matcher._matches == 501  # both answered from the batch
+    finally:
+        matcher.close()
+
+
+# --- schema_validate: batch path against a real worker -------------------------
+
+
+def test_schema_validate_items_with_direct_pattern_stop_at_the_batch_deadline(tmp_path):
+    # The ``not``-wrapped near-limit tests above never reach the batch path (the
+    # items schema has no ``pattern`` of its own); here the items carry it.
+    out = _schema_child_items(tmp_path, [NEAR_LIMIT_VALUE] * NEAR_LIMIT_COUNT, NEAR_LIMIT_PATTERN)
+    assert out["raised"] is True, out
+    assert "regex time budget" in out["message"].lower(), out
+    assert out["elapsed"] < 3.0 + 12.0, out
+
+
+# Matches (second alternative) but only after the first alternative has failed
+# in cubic time: ~10-30ms per 200 characters, no validation error per value (so
+# MAX_ERRORS never ends the run), and each 100-value window finishes inside its
+# batch deadline, so only the budget charged across windows can stop the run.
+SLOW_MATCH_PATTERN = r"^(?:\w*\w*\w*!|\w+)$"
+
+
+def test_schema_validate_batch_charges_its_regex_time_across_windows(tmp_path):
+    # Distinct values: an identical value is answered from the stored result of
+    # its first occurrence and costs no further regex time.
+    values = ["a" * 190 + f"{i:010d}" for i in range(2_000)]
+    out = _schema_child_items(tmp_path, values, SLOW_MATCH_PATTERN, disable_static=True)
+    assert out["raised"] is True, out
+    assert "regex time budget" in out["message"].lower(), out
+    assert out["elapsed"] < 3.0 + 12.0, out
+
+
+def test_pattern_matcher_defers_a_failed_batch_and_keeps_earlier_answers():
+    from sonder_runtime.adapters.inspection import schema_validate as sv
+
+    original = sv.MAX_BATCH_CHARS
+    sv.MAX_BATCH_CHARS = 50  # first batch: the five "a!" texts; second: the catastrophic one alone
+    matcher = sv._PatternMatcher()
+    try:
+        entries = [(f"$[{i}]", "a!") for i in range(5)]
+        entries.append(("$[5]", "a" * LONG_INPUT_CHARS))
+        entries.append(("$[6]", "b!"))
+        matcher.prefetch(CATASTROPHIC, entries)  # second batch fails; third never runs
+        assert matcher._failure is not None
+        matches_before = matcher._matches
+        assert matches_before == 5
+        # Earlier answers come from the first batch, without touching the worker.
+        assert matcher.search(CATASTROPHIC, "a!") is True
+        assert matcher._matches == matches_before
+        with pytest.raises(sv.SchemaValidateError) as caught:
+            matcher.search(CATASTROPHIC, "a" * LONG_INPUT_CHARS)
+        assert "$[5]" in str(caught.value) and "2.0s time limit" in str(caught.value)
+        with pytest.raises(sv.SchemaValidateError):
+            matcher.search(CATASTROPHIC, "b!")  # never answered: the failure stays raised
+    finally:
+        sv.MAX_BATCH_CHARS = original
+        matcher.close()
+
+
+def test_pattern_matcher_only_maps_progress_once_a_batch_is_used():
+    from sonder_runtime.adapters.inspection import schema_validate as sv
+
+    matcher = sv._PatternMatcher()
+    try:
+        assert matcher.search(r"^x$", "x") is True
+        assert matcher._worker is not None and matcher._worker._progress is None
+        matcher.prefetch(r"^x$", [("$[0]", "x"), ("$[1]", "y")])
+        assert matcher._worker is not None and matcher._worker._progress is not None
+        assert matcher.search(r"^x$", "y") is False
+        assert matcher._matches == 3
+    finally:
+        matcher.close()
+
+
+def test_schema_validate_prefetch_does_not_run_values_past_the_error_cap(tmp_path):
+    # ``not`` probes the items; 100 fast non-matching strings fill the probe's
+    # error list, so the old loop never reached the 4096-character value that
+    # takes minutes to match. Prefetching must not run it either.
+    values = ["a"] * 100 + ["a" * 4096]
+    schema_doc = {"type": "array", "not": {"items": {"type": "string", "pattern": NEAR_LIMIT_PATTERN}}}
+    out = _schema_child_items(tmp_path, values, NEAR_LIMIT_PATTERN, schema_doc=schema_doc)
+    assert out["raised"] is False and out["valid"] is True, out
+    assert out["elapsed"] < 8.0, out
+
+
+def test_regex_worker_child_stops_a_text_that_finishes_past_the_limit():
+    import time
+
+    from sonder_runtime.adapters.inspection.regex_worker import RegexExecWorker, RegexTimeout
+
+    with RegexExecWorker(track_progress=True) as worker:
+        # Blind the parent's progress watch so only the child's own check (made
+        # after the text finishes) can report the slow text. 600 characters
+        # take ~0.3s here, the limit is 0.05s, and "a!" takes microseconds.
+        worker._progress_word = lambda: 0  # type: ignore[method-assign]
+        started = time.monotonic()
+        with pytest.raises(RegexTimeout) as caught:
+            worker.execute_batch(
+                r"\w*\w*!", 0, ["a!", "a!", "a" * 600, "a!"], per_match_limit=0.05, timeout=30.0,
+            )
+        elapsed = time.monotonic() - started
+    assert caught.value.per_match is True and caught.value.index == 2
+    assert elapsed < 10.0

@@ -424,6 +424,8 @@ def format_status(data: Mapping[str, Any]) -> str:
         ),
         "  backup root: %s" % data["backup_root"],
     ]
+    if data.get("database_refused"):
+        lines.append("  UNAVAILABLE: %s" % data["database_refused"])
     shown = list(data["runs"][:10])
     for run in shown:
         lines.append(

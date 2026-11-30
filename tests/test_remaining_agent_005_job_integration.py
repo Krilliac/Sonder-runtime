@@ -86,7 +86,8 @@ def test_lineage_projection_exposes_durable_revisions_to_concurrent_readers(tmp_
 
 def test_recovery_executes_only_bounded_cleanup_and_requires_complete_receipt(tmp_path) -> None:
     registry = SQLiteDurableJobRegistry(tmp_path / "jobs.db")
-    registry.start(identity("orphan"), process_id=42, process_group_id=42)
+    registry.start(identity("orphan"), process_id=42, process_group_id=42,
+                   metadata={"process_instance_identity": "recorded-identity"})
     registry.transition("orphan", JobStatus.RUNNING)
     supervisor = Supervisor([])
     report = registry.reconcile_with_cleanup(supervisor, owner_instance_id="old", owner_alive=False,
@@ -97,7 +98,7 @@ def test_recovery_executes_only_bounded_cleanup_and_requires_complete_receipt(tm
     assert registry.poll("orphan").status is JobStatus.INTERRUPTED
 
     registry2 = SQLiteDurableJobRegistry(tmp_path / "jobs2.db")
-    registry2.start(identity("orphan"), process_id=42)
+    registry2.start(identity("orphan"), process_id=42, metadata={"process_instance_identity": "recorded-identity"})
     registry2.transition("orphan", JobStatus.RUNNING)
     report2 = registry2.reconcile_with_cleanup(Supervisor([], complete=False), owner_instance_id="old", owner_alive=False)
     assert report2.interrupted_job_ids == ()
