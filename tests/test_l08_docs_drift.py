@@ -29,3 +29,19 @@ def test_ag_drift_006_no_retired_ollama_fallback_recipes_or_stale_deploy_warning
     assert "fallback to ollama" not in si_runbook.lower()
     assert "fall back to ollama" not in si_runbook.lower()
     assert "400" in si_runbook
+
+
+def test_ag_drift_008_app_readme_updated_for_sonder_inference():
+    app_readme = _read("app/README.md")
+
+    assert "Ollama is the local inference host" not in app_readme
+    assert "+ Ollama inference" not in app_readme
+    assert "SONDER_INFERENCE_FALLBACK=ollama" not in app_readme
+    assert "SONDER_EMBEDDING_PROVIDER=ollama" not in app_readme
+    assert "Sonder Inference serves no embeddings" not in app_readme
+    assert "an Ollama runtime" not in app_readme
+    assert "Python/Ollama" not in app_readme
+    assert "Ollama preflight" not in app_readme
+    assert "Sonder Inference" in app_readme
+    assert "SONDER_INFERENCE_EMBED_MODEL" in app_readme
+
