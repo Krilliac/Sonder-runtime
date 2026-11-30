@@ -559,3 +559,75 @@ def test_drain_fences_a_detached_run_and_counts_it_as_in_flight(work_env, monkey
     assert "draining" in observed["after"]
     assert record["status"] == "interrupted"
     assert coordinator.active_mutations == 0
+
+
+def test_periodic_reconcile_settles_pre_upgrade_legacy_row_after_deadline(work_env, monkeypatch):
+    """A pre-upgrade legacy row skipped at startup must settle via periodic reconcile once past deadline."""
+    monkeypatch.setattr(work_runs, "RECONCILE_INTERVAL_SECONDS", 0.04, raising=False)
+    monkeypatch.setattr(http_work_runs, "stale_seconds", lambda: 0.05)
+
+    scope = work_runs.owner_scope(serve._state_principal(LOCAL))
+    now = time.time()
+    legacy_id = "wr-" + "e" * 32
+    http_work_runs.start(
+        legacy_id, owner_scope=scope, process_id="proc-legacy",
+        deadline_ts=now + 0.35, now=now,
+    )
+    # Make the row look like a pre-upgrade legacy row: no owner stamp, no heartbeat.
+    conn = sqlite3.connect(http_work_runs.database_path())
+    try:
+        conn.execute(
+            "UPDATE http_work_runs SET owner_json = '{}', heartbeat_ts = 0 WHERE run_id = ?",
+            (legacy_id,),
+        )
+        conn.commit()
+    finally:
+        conn.close()
+
+    # Startup reconcile runs immediately: legacy row is still within deadline + stale window.
+    work_env.start_periodic_reconcile()
+    try:
+        assert _db_row(legacy_id)["status"] == "running"
+        # Wait without making any runner.run()/get() call: periodic reconcile must settle it.
+        deadline = time.monotonic() + 3.0
+        settled = False
+        while time.monotonic() < deadline:
+            if _db_row(legacy_id)["status"] == "interrupted":
+                settled = True
+                break
+            threading.Event().wait(0.02)
+        assert settled, "periodic reconcile did not settle pre-upgrade legacy row after deadline"
+    finally:
+        work_env.stop_periodic_reconcile()
+
+
+def test_work_runner_reconciles_again_when_interval_elapses(work_env, monkeypatch):
+    """reconcile_if_due re-runs store.reconcile once RECONCILE_INTERVAL_SECONDS elapses."""
+    now_mono = [100.0]
+    reconcile_calls: list[str] = []
+    real_reconcile = http_work_runs.reconcile
+
+    def counting_reconcile(process_id, **kwargs):
+        reconcile_calls.append(process_id)
+        return real_reconcile(process_id, **kwargs)
+
+    monkeypatch.setattr(http_work_runs, "reconcile", counting_reconcile)
+    monkeypatch.setattr(work_runs, "RECONCILE_INTERVAL_SECONDS", 10.0, raising=False)
+    runner = work_runs.WorkRunner(
+        store=http_work_runs, effects=effect_fence, wait_seconds=1,
+        budget_seconds=60, max_running=1, clock=lambda: now_mono[0],
+        thread_factory=owned_runtime_thread, process_id="proc-periodic-check",
+    )
+    principal = serve._state_principal(LOCAL)
+    runner.reconcile()
+    assert len(reconcile_calls) == 1
+
+    # Before interval elapses: get() must not re-run reconcile.
+    now_mono[0] = 105.0
+    runner.get("wr-" + "d" * 32, principal)
+    assert len(reconcile_calls) == 1
+
+    # Once interval elapses: get() triggers reconcile again.
+    now_mono[0] = 111.0
+    runner.get("wr-" + "d" * 32, principal)
+    assert len(reconcile_calls) == 2

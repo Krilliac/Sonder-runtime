@@ -59,6 +59,7 @@ DEFAULT_MAX_RUNNING = 2
 DEFAULT_MAX_LIVE = 0
 AUTO_MIN_LIVE = 8
 HEARTBEAT_INTERVAL_SECONDS = 5.0
+RECONCILE_INTERVAL_SECONDS = 30.0
 FINISH_RETRY_DELAYS = (0.05, 0.10)
 MAX_UNPERSISTED_TERMINAL = 64
 # A fixed identity for this process: rows written by another process id and
@@ -247,9 +248,13 @@ class WorkRunner:
         self._runs: dict[str, _Run] = {}
         self._unpersisted: dict[str, _UnpersistedTerminal] = {}
         self._flush_lock = threading.Lock()
+        self._reconcile_lock = threading.Lock()
         self._keeper: threading.Timer | None = None
         self._keeper_stopped = False
+        self._reconciler: threading.Timer | None = None
+        self._reconciler_active = False
         self._reconciled = False
+        self._last_reconcile_mono = 0.0
 
     def configure(self, *, wait_seconds, budget_seconds, max_running,
                   max_live=DEFAULT_MAX_LIVE):
@@ -434,21 +439,88 @@ class WorkRunner:
                 self._ensure_keeper_locked()
 
     def _stop_keeper(self) -> None:
-        """Stop retrying held answers for good (test teardown)."""
+        """Stop retrying held answers and periodic reconciliation (test teardown)."""
         with self._lock:
             self._keeper_stopped = True
             timer, self._keeper = self._keeper, None
         if timer is not None:
             timer.cancel()
+        self.stop_periodic_reconcile()
+
+    def _reconcile_interval(self) -> float:
+        return max(0.02, float(RECONCILE_INTERVAL_SECONDS))
+
+    def _schedule_reconciler_locked(self) -> None:
+        if self._reconciler is not None or not self._reconciler_active or self._keeper_stopped:
+            return
+        timer = threading.Timer(self._reconcile_interval(), self._reconciler_tick)
+        timer.daemon = True
+        self._reconciler = timer
+        timer.start()
+
+    def _reconciler_tick(self) -> None:
+        with self._lock:
+            self._reconciler = None
+            if not self._reconciler_active or self._keeper_stopped:
+                return
+        if self._stop_reason is not None and self._stop_reason():
+            self.stop_periodic_reconcile()
+            return
+        try:
+            self.reconcile()
+        except Exception:
+            _LOG.error("periodic HTTP work run reconciliation failed", exc_info=True)
+        with self._lock:
+            if self._reconciler_active and not self._keeper_stopped:
+                self._schedule_reconciler_locked()
+
+    def start_periodic_reconcile(self) -> int:
+        """Run an immediate reconcile pass and keep reconciling periodically.
+
+        Pre-upgrade legacy rows (no owner stamp, no heartbeat) wait out their
+        recorded deadline plus the stale threshold before settling; running
+        reconcile periodically settles them without waiting for a restart.
+        """
+        with self._lock:
+            self._reconciler_active = True
+        try:
+            return self.reconcile()
+        finally:
+            with self._lock:
+                self._schedule_reconciler_locked()
+
+    def stop_periodic_reconcile(self) -> None:
+        """Stop periodic background reconciliation."""
+        with self._lock:
+            self._reconciler_active = False
+            timer, self._reconciler = self._reconciler, None
+        if timer is not None:
+            timer.cancel()
 
     def reconcile(self) -> int:
         """Mark runs another, now-gone process left ``running`` as ``interrupted``."""
-        self._flush_all_unpersisted()
-        changed = self._store.reconcile(self._process_id)
-        self._reconciled = True
+        with self._reconcile_lock:
+            self._flush_all_unpersisted()
+            changed = self._store.reconcile(self._process_id)
+            self._reconciled = True
+            self._last_reconcile_mono = float(self._clock())
         if changed:
             _LOG.warning("reconciled %d interrupted HTTP work run(s) from an earlier process", changed)
         return changed
+
+    def reconcile_if_due(self, *, require_initial: bool = False) -> int:
+        """Re-run reconcile when never reconciled or the periodic interval elapsed."""
+        if not callable(getattr(self._store, "reconcile", None)):
+            return 0
+        if require_initial and not self._reconciled:
+            return 0
+        if self._reconciled and (float(self._clock()) - self._last_reconcile_mono) < self._reconcile_interval():
+            return 0
+        try:
+            return self.reconcile()
+        except Exception:
+            _LOG.error("HTTP work run reconciliation failed", exc_info=True)
+            return 0
 
     def _heartbeat_interval(self) -> float:
         return max(0.02, float(HEARTBEAT_INTERVAL_SECONDS))
@@ -541,11 +613,8 @@ class WorkRunner:
         own thread around ``call()``: the composition root uses it to re-enter
         the admission-time permission scope and install the approval hook.
         """
-        if not self._reconciled:
-            try:
-                self.reconcile()
-            except Exception:
-                _LOG.error("HTTP work run reconciliation failed", exc_info=True)
+        if not self._reconciled or (float(self._clock()) - self._last_reconcile_mono) >= self._reconcile_interval():
+            self.reconcile_if_due()
         else:
             self._flush_all_unpersisted()
         run_id = "wr-" + uuid.uuid4().hex
@@ -689,6 +758,7 @@ class WorkRunner:
 
     def get(self, run_id: str, principal: str) -> dict | None:
         scope = owner_scope(principal)
+        self.reconcile_if_due(require_initial=True)
         self._try_flush_one(run_id)
         with self._lock:
             fallback = self._unpersisted.get(run_id)
@@ -705,6 +775,7 @@ class WorkRunner:
 
     def recent(self, principal: str, limit: int = 20) -> list[dict]:
         scope = owner_scope(principal)
+        self.reconcile_if_due(require_initial=True)
         self._flush_all_unpersisted()
         rows = self._store.recent(owner_scope=scope, limit=limit)
         with self._lock:
@@ -748,7 +819,7 @@ class WorkRunner:
 
 __all__ = [
     "DEFAULT_BUDGET_SECONDS", "AUTO_MIN_LIVE", "DEFAULT_MAX_LIVE", "DEFAULT_MAX_RUNNING", "DEFAULT_WAIT_SECONDS",
-    "FINISH_RETRY_DELAYS", "HEARTBEAT_INTERVAL_SECONDS", "PROCESS_ID", "RunHandle",
+    "FINISH_RETRY_DELAYS", "HEARTBEAT_INTERVAL_SECONDS", "PROCESS_ID", "RECONCILE_INTERVAL_SECONDS", "RunHandle",
     "WorkCapacityExhausted", "current_run_id", "WorkOutcome", "WorkRunner",
     "owner_scope",
 ]
