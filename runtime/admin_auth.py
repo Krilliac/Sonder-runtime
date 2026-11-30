@@ -871,16 +871,20 @@ _MAX_API_KEY_LENGTH = 128
 # ``saas_settings`` row holding the lifetime of newly minted keys in seconds.
 # Absent or 0: keys never expire (the default).
 API_KEY_TTL_SETTING = "api_key_ttl_seconds"
+# Upper bound on the key lifetime (10 years); keeps ``created + ttl`` far inside SQLite INTEGER.
+MAX_API_KEY_TTL_SECONDS = 10 * 365 * 24 * 60 * 60
 
 
 def set_api_key_ttl(conn: sqlite3.Connection, seconds: int) -> None:
     """Set the lifetime of keys minted from now on; 0 means they never expire.
 
     Keys already issued keep the expiry they were minted with.
-    ``ValueError`` for anything but a non-negative integer.
+    ``ValueError`` for anything but an integer from 0 to ``MAX_API_KEY_TTL_SECONDS``.
     """
     if type(seconds) is not int or seconds < 0:
         raise ValueError("api key ttl must be a non-negative integer")
+    if seconds > MAX_API_KEY_TTL_SECONDS:
+        raise ValueError(f"api key ttl must be at most {MAX_API_KEY_TTL_SECONDS} seconds")
     init(conn)
     conn.execute(
         "INSERT OR REPLACE INTO saas_settings(key, value) VALUES(?, ?)",
@@ -889,7 +893,11 @@ def set_api_key_ttl(conn: sqlite3.Connection, seconds: int) -> None:
     conn.commit()
 
 
-def _api_key_ttl(conn: sqlite3.Connection) -> int:
+def issued_ttl_seconds(conn: sqlite3.Connection) -> int:
+    """The lifetime in seconds of keys minted now; 0 means they never expire.
+
+    Reads only: the caller has already initialised the schema.
+    """
     row = conn.execute(
         "SELECT value FROM saas_settings WHERE key=?", (API_KEY_TTL_SETTING,)
     ).fetchone()
@@ -897,7 +905,7 @@ def _api_key_ttl(conn: sqlite3.Connection) -> int:
         seconds = int(str(row[0]).strip()) if row else 0
     except ValueError:  # an unparsable row is no TTL, like an absent one
         return 0
-    return max(0, seconds)
+    return min(max(0, seconds), MAX_API_KEY_TTL_SECONDS)
 
 
 @coordinated_account_mutation
@@ -927,7 +935,7 @@ def generate_api_key(conn: sqlite3.Connection, username: str) -> dict:
         ).fetchone()[0]
         if int(held) >= MAX_API_KEYS_PER_ACCOUNT:
             raise ValueError("api key limit reached")
-        ttl = _api_key_ttl(conn)
+        ttl = issued_ttl_seconds(conn)
         expires = created + ttl if ttl else None
         conn.execute(
             "INSERT INTO account_api_keys(key_id, username, key_hash, created_ts, expires_ts) "
