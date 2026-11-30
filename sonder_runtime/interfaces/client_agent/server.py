@@ -569,8 +569,9 @@ def build_wsgi_app(
                 "Content-Type, Authorization, X-Sonder-Client-Agent-Token",
             ),
             ("Access-Control-Allow-Methods", "GET, POST, OPTIONS"),
-            ("Access-Control-Allow-Private-Network", "true"),
         ]
+        if normalized in normalized_origins:
+            headers.append(("Access-Control-Allow-Private-Network", "true"))
         return headers
 
     def _respond(
