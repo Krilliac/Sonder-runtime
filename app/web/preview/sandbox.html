@@ -22,8 +22,12 @@
     {type:'sonder-preview-wheel', dy:<number, CSS px, + = down>}
   A wheel or scroll key (arrows, PageUp/PageDown, Space) that this page cannot scroll any
   further is passed to the parent as 'sonder-preview-wheel', so the chat keeps scrolling
-  instead of stopping while the pointer or focus is over a long frame. Only trusted,
-  unhandled events are forwarded.
+  instead of stopping while the pointer or focus is over a long frame. Only trusted events
+  are forwarded, and only if the page's own listeners did not call preventDefault(): the
+  decision is read in a timeout after the event has finished dispatching (this page's
+  listener is added before the code runs, so it fires first and cannot see a later
+  listener's preventDefault() at dispatch time). Whether the page could scroll is read at
+  dispatch time, before the browser's own scrolling runs.
   Run is click-only in the app. The code runs on this page's main thread, so a synchronous
   endless loop (while(1){}) cannot be stopped from inside; the user closes or reloads the
   frame. There is deliberately no watchdog: none can interrupt the main thread.
@@ -77,6 +81,13 @@
   // direction of its sign. The document's own scroller is checked last.
   function canScroll(el, dy) {
     var root = document.scrollingElement || document.documentElement;
+    // overflow:hidden on the root (or on the body, when the root is visible) means the
+    // viewport does not scroll for the user even though the content overflows.
+    var rootOverflow = window.getComputedStyle(document.documentElement).overflowY;
+    if (rootOverflow === 'visible' && document.body) {
+      rootOverflow = window.getComputedStyle(document.body).overflowY;
+    }
+    var rootScrolls = rootOverflow !== 'hidden' && rootOverflow !== 'clip';
     var node = el && el.nodeType === 1 ? el : (el && el.parentElement) || null;
     while (node && node !== document.body && node !== document.documentElement) {
       var overflow = window.getComputedStyle(node).overflowY;
@@ -87,32 +98,56 @@
       }
       node = node.parentElement;
     }
-    if (!root) { return false; }
+    if (!root || !rootScrolls) { return false; }
     if (dy > 0) { return root.scrollTop + root.clientHeight < root.scrollHeight - 1; }
     return root.scrollTop > 0;
   }
 
-  function forwardScroll(target, dy) {
+  // `scrollable` is decided now (before the browser scrolls); whether the page handled the
+  // event is decided after dispatch has finished.
+  function forwardScroll(event, target, dy) {
     if (!isFinite(dy) || dy === 0 || canScroll(target, dy)) { return; }
-    post({ type: 'sonder-preview-wheel', dy: dy });
+    setTimeout(function () {
+      if (event.defaultPrevented) { return; }
+      post({ type: 'sonder-preview-wheel', dy: dy });
+    }, 0);
+  }
+
+  // The innermost target, looking through shadow roots.
+  function realTarget(event) {
+    var path = typeof event.composedPath === 'function' ? event.composedPath() : [];
+    return path.length > 0 ? path[0] : event.target;
+  }
+
+  // Elements where a key means something other than scrolling.
+  function takesTypingKeys(el) {
+    if (!el || el.nodeType !== 1) { return false; }
+    var tag = el.tagName;
+    return tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT' || el.isContentEditable;
+  }
+
+  // Elements that Space activates.
+  function activatedBySpace(el) {
+    if (!el || el.nodeType !== 1) { return false; }
+    var tag = el.tagName;
+    if (tag === 'BUTTON' || tag === 'SUMMARY') { return true; }
+    if (tag === 'INPUT') { return true; }
+    if ((tag === 'A' || tag === 'AREA') && el.hasAttribute('href')) { return true; }
+    return (tag === 'VIDEO' || tag === 'AUDIO') && el.hasAttribute('controls');
   }
 
   function onWheel(event) {
-    if (!event.isTrusted || event.defaultPrevented || event.ctrlKey) { return; }
+    if (!event.isTrusted || event.ctrlKey) { return; }
     var dy = event.deltaY;
     if (event.deltaMode === 1) { dy *= LINE_PX; }
     else if (event.deltaMode === 2) { dy *= window.innerHeight; }
-    forwardScroll(event.target, dy);
+    forwardScroll(event, realTarget(event), dy);
   }
 
   function onKeyDown(event) {
-    if (!event.isTrusted || event.defaultPrevented ||
-        event.ctrlKey || event.altKey || event.metaKey) { return; }
-    var target = event.target;
-    if (target && target.nodeType === 1) {
-      var tag = target.tagName;
-      if (tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT' || target.isContentEditable) { return; }
-    }
+    if (!event.isTrusted || event.ctrlKey || event.altKey || event.metaKey) { return; }
+    var target = realTarget(event);
+    if (takesTypingKeys(target)) { return; }
     var page = window.innerHeight * 0.875;
     var dy = 0;
     switch (event.key) {
@@ -120,10 +155,13 @@
       case 'ArrowUp': dy = -SCROLL_KEY_PX; break;
       case 'PageDown': dy = page; break;
       case 'PageUp': dy = -page; break;
-      case ' ': dy = event.shiftKey ? -page : page; break;
+      case ' ':
+        if (activatedBySpace(target)) { return; }
+        dy = event.shiftKey ? -page : page;
+        break;
       default: return;
     }
-    forwardScroll(target, dy);
+    forwardScroll(event, target, dy);
   }
 
   // Installed after the document is replaced: document.open() erases the window's listeners.

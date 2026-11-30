@@ -60,10 +60,27 @@ What Run isolates from the app:
   `sonder-preview-error` with `message`, `sonder-preview-wheel` with `dy`). No
   HTML from the frame is rendered by the app.
 - The only thing the frame can do to the chat is scroll it: a `dy` is accepted
-  only from the frame's own window, only as a finite number, clamped to
-  +-1000 px, and applied to the chat's vertical scroll position (which clamps
-  to its own extents). Running code can send it at will (it can post any
-  message), so it can scroll the chat up or down, and nothing more.
+  only from the frame's own window, only as a finite non-zero number, clamped
+  to +-1000 px, and applied to the nearest vertical scrollable above the frame
+  (the chat in the main transcript, or the agent and work-run lists where
+  `ConversationContent` is used), which clamps to its own extents. Running code
+  can send it at will (it can post any message), so it can scroll that list up
+  or down, and nothing more.
+- The on-screen rule: the parent applies a `dy` only while the frame is really
+  on screen. Its box must be laid out, it must not be a kept-alive (off-stage)
+  child of the list, its rectangle must overlap the scrollable's viewport, and
+  the scrollable's physics must accept user scrolling, as for a real wheel. A
+  genuine forward always comes from a frame under the pointer or holding
+  focus, so this costs nothing legitimate. Without it, a run scrolled out of
+  view (kept alive, see below) could post `dy` in a timer and hold the chat in
+  place: every applied step stops the reader's own scroll, drag or "Latest"
+  animation. While the frame is visible, hostile code can still cancel
+  in-flight scroll animations and drags and toggle the transcript's
+  auto-follow, by scrolling.
+- A scripted run is kept alive while it scrolls out of the list (so scrolling
+  back shows the same run, not a rebuilt item that lost it). The cost: an
+  off-screen run keeps using CPU, timers and audio until Hide, a chat switch or
+  a reload, and every run that stays alive keeps its memory.
 - Path match is exact (no prefix, no case folding, no `//`): anything else
   keeps the app headers with `X-Frame-Options: DENY`.
 
@@ -111,9 +128,18 @@ frame to parent: `{type:'sonder-preview-ready'}`,
 `sonder-preview-wheel` exists because a mouse wheel or key over an iframe goes to the
 iframe's document and never reaches Flutter: once the frame's own scroll hits its end
 (or it has none), nothing would chain to the chat and the chat would stop scrolling while
-the pointer or focus is over the frame. The page's trusted, unhandled `wheel` events and
+the pointer or focus is over the frame. The page's trusted `wheel` events and
 the keys ArrowUp/ArrowDown (40 px), PageUp/PageDown and Space (7/8 of the frame height)
 are forwarded only when neither the event target's scroll chain nor the document can
-scroll further in that direction. `deltaY` is normalised to pixels (line x16, page x frame
-height); the parent clamps `dy` to +-1000 and scrolls the nearest vertical scrollable
-(the transcript), so the transcript's detach and "Latest" logic sees an upward scroll.
+scroll further in that direction (read when the event is dispatched, before the browser
+scrolls; a root with `overflow:hidden` does not count as scrollable), and only if the
+page did not call `preventDefault()`. That last check is made in a zero-delay timeout
+after dispatch has finished, because the sandbox's listener is added before the run's
+code, so it fires first and could not see a later listener's `preventDefault()` at
+dispatch time. Keys are ignored for typing targets (input, textarea, select,
+contenteditable, found through shadow roots with `composedPath()`), and Space is also
+left alone on elements it activates (buttons, `summary`, inputs, links with `href`,
+media with controls). `deltaY` is normalised to pixels (line x16, page x frame
+height); the parent clamps `dy` to +-1000 and, subject to the on-screen rule above,
+scrolls the nearest vertical scrollable, so the transcript's detach and "Latest" logic
+sees an upward scroll.

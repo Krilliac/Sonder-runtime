@@ -500,6 +500,15 @@ void main() {
       expect(wheels, isEmpty);
     });
 
+    test('a zero wheel step (either sign) is ignored', () {
+      final element = frame();
+      final handler = handlerFor(element);
+      final win = element.contentWindow;
+      handler.handle(_event(win, {'type': _wheel, 'dy': 0}));
+      handler.handle(_event(win, {'type': _wheel, 'dy': -0.0}));
+      expect(wheels, isEmpty);
+    });
+
     test('a wheel from another window is ignored', () {
       final element = frame();
       final other = frame();
@@ -510,6 +519,171 @@ void main() {
       expect(wheels, isEmpty);
       handler.handle(_event(element.contentWindow, {'type': _wheel, 'dy': 100}));
       expect(wheels, [100]);
+    });
+  });
+
+  group('scrolling the chat from the frame', () {
+    final probe = GlobalKey();
+
+    /// A list whose item [probeIndex] is [probe]; every item is 100 px high.
+    Widget listWith(
+            {bool reverse = false,
+            ScrollController? controller,
+            ScrollPhysics? physics,
+            int probeIndex = 3}) =>
+        MaterialApp(
+          home: Scaffold(
+            body: ListView.builder(
+              reverse: reverse,
+              controller: controller,
+              physics: physics,
+              itemExtent: 100,
+              itemCount: 40,
+              itemBuilder: (_, i) =>
+                  i == probeIndex ? SizedBox(key: probe) : const SizedBox(),
+            ),
+          ),
+        );
+
+    testWidgets('moves a forward list in the direction of the step',
+        (tester) async {
+      final controller = ScrollController(initialScrollOffset: 300);
+      addTearDown(controller.dispose);
+      await tester.pumpWidget(listWith(controller: controller));
+      expect(scrollPreviewParent(probe.currentContext!, 50), isTrue);
+      expect(controller.offset, 350);
+      expect(scrollPreviewParent(probe.currentContext!, -120), isTrue);
+      expect(controller.offset, 230);
+    });
+
+    testWidgets('moves a reversed list the way a real wheel does',
+        (tester) async {
+      final controller = ScrollController(initialScrollOffset: 300);
+      addTearDown(controller.dispose);
+      await tester.pumpWidget(listWith(reverse: true, controller: controller));
+      expect(scrollPreviewParent(probe.currentContext!, 50), isTrue);
+      expect(controller.offset, 250);
+      expect(scrollPreviewParent(probe.currentContext!, -120), isTrue);
+      expect(controller.offset, 370);
+    });
+
+    testWidgets('a zero step, NaN and a no-scroll physics do nothing',
+        (tester) async {
+      final controller = ScrollController(initialScrollOffset: 300);
+      addTearDown(controller.dispose);
+      await tester.pumpWidget(listWith(controller: controller));
+      expect(scrollPreviewParent(probe.currentContext!, 0), isFalse);
+      expect(scrollPreviewParent(probe.currentContext!, -0.0), isFalse);
+      expect(scrollPreviewParent(probe.currentContext!, double.nan), isFalse);
+      expect(controller.offset, 300);
+      final locked = ScrollController(initialScrollOffset: 300);
+      addTearDown(locked.dispose);
+      await tester.pumpWidget(listWith(
+          controller: locked, physics: const NeverScrollableScrollPhysics()));
+      expect(scrollPreviewParent(probe.currentContext!, 50), isFalse);
+      expect(locked.offset, 300);
+    });
+
+    testWidgets('a laid-out child outside the viewport is ignored',
+        (tester) async {
+      final controller = ScrollController();
+      addTearDown(controller.dispose);
+      // Item 7 spans 700..800 in a 600 px viewport: inside the cache extent
+      // (built and laid out), outside what is on screen.
+      await tester.pumpWidget(listWith(controller: controller, probeIndex: 7));
+      expect(probe.currentContext, isNotNull);
+      expect(scrollPreviewParent(probe.currentContext!, 50), isFalse);
+      expect(controller.offset, 0);
+    });
+
+    Widget framesIn(ScrollController controller, List<Widget> first) =>
+        MaterialApp(
+          home: Scaffold(
+            body: ListView.builder(
+              controller: controller,
+              itemCount: 40,
+              itemBuilder: (_, i) =>
+                  i < first.length ? first[i] : const SizedBox(height: 100),
+            ),
+          ),
+        );
+
+    final frameFinder = find.byType(PreviewFrame, skipOffstage: false);
+
+    testWidgets('a scripted frame survives scrolling out of the list; the static view does not',
+        (tester) async {
+      final controller = ScrollController();
+      addTearDown(controller.dispose);
+      await tester.pumpWidget(framesIn(controller, const [
+        PreviewFrame(
+            key: ValueKey('scripted'),
+            kind: PreviewKind.js,
+            code: 'x=1',
+            scripted: true),
+        PreviewFrame(
+            key: ValueKey('static'), kind: PreviewKind.html, code: '<p>x</p>'),
+      ]));
+      final scripted =
+          find.byKey(const ValueKey('scripted'), skipOffstage: false);
+      final static = find.byKey(const ValueKey('static'), skipOffstage: false);
+      final state = tester.state(scripted);
+      expect(static, findsOneWidget);
+      controller.jumpTo(3000);
+      await tester.pump();
+      await tester.pump();
+      expect(scripted, findsOneWidget);
+      expect(identical(tester.state(scripted), state), isTrue);
+      expect(state.mounted, isTrue);
+      expect(static, findsNothing);
+      controller.jumpTo(0);
+      await tester.pump();
+      expect(identical(tester.state(scripted), state), isTrue);
+      expect(static, findsOneWidget);
+    });
+
+    testWidgets('a kept-alive frame, off screen, cannot scroll the list',
+        (tester) async {
+      final controller = ScrollController();
+      addTearDown(controller.dispose);
+      await tester.pumpWidget(framesIn(controller, const [
+        PreviewFrame(
+            key: ValueKey('scripted'),
+            kind: PreviewKind.js,
+            code: 'x=1',
+            scripted: true),
+      ]));
+      // On screen: allowed.
+      expect(scrollPreviewParent(tester.element(frameFinder), 40), isTrue);
+      expect(controller.offset, 40);
+      controller.jumpTo(3000);
+      await tester.pump();
+      await tester.pump();
+      expect(frameFinder, findsOneWidget);
+      expect(scrollPreviewParent(tester.element(frameFinder), -1000), isFalse);
+      expect(controller.offset, 3000);
+    });
+
+    testWidgets('the state is disposed when the key changes or the entry goes',
+        (tester) async {
+      final controller = ScrollController();
+      addTearDown(controller.dispose);
+      Widget withKey(Object key) => framesIn(controller, [
+            PreviewFrame(
+                key: ValueKey(key),
+                kind: PreviewKind.js,
+                code: 'x=1',
+                scripted: true),
+          ]);
+      await tester.pumpWidget(withKey('a'));
+      final first = tester.state(frameFinder);
+      await tester.pumpWidget(withKey('b'));
+      final second = tester.state(frameFinder);
+      expect(first.mounted, isFalse);
+      expect(identical(first, second), isFalse);
+      expect(second.mounted, isTrue);
+      await tester.pumpWidget(framesIn(controller, const []));
+      expect(second.mounted, isFalse);
+      expect(frameFinder, findsNothing);
     });
   });
 

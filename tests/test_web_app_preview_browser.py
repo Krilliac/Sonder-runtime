@@ -71,8 +71,12 @@ function run(f, lang, code) {
   f.contentWindow.postMessage({type: 'sonder-preview-run', lang: lang, code: code}, '*');
 }
 var html = frame(), twice = frame(), js = frame(), cookie = frame(), pdoc = frame(), sib = frame(),
-    wheel = frame();
+    wheel = frame(), plain = frame(), prevjs = frame(), prevhtml = frame();
 wheel.style.cssText = 'position:fixed;left:0;top:0;width:300px;height:200px;z-index:9;border:0';
+[plain, prevjs, prevhtml].forEach(function (f, i) {
+  f.style.cssText = 'position:fixed;left:320px;top:' + (i * 200) + 'px;width:300px;height:180px;' +
+    'z-index:9;border:0';
+});
 watch('html', html, function (f) { run(f, 'html', '<p style="height:300px">hi</p>'); });
 watch('twice', twice, function (f) {
   // An unsupported language consumes the one run without replacing the document, so
@@ -89,6 +93,21 @@ watch('pdoc', pdoc, function (f) {
 });
 watch('wheel', wheel, function (f) {
   run(f, 'js', 'for (var i = 0; i < 200; i++) { console.log("line " + i); }');
+});
+// Short pages (nothing to scroll): input is forwarded unless the page handled it.
+watch('plain', plain, function (f) { run(f, 'js', 'console.log("short")'); });
+watch('prevjs', prevjs, function (f) {
+  run(f, 'js', 'console.log("short"); ' +
+    'window.addEventListener("keydown", function (e) { e.preventDefault(); ' +
+    'parent.postMessage({type: "sonder-preview-error", message: "seen-key"}, "*"); }); ' +
+    'window.addEventListener("wheel", function (e) { e.preventDefault(); }, {passive: false});');
+});
+watch('prevhtml', prevhtml, function (f) {
+  run(f, 'html', '<body style="margin:0"><p style="margin:0">short</p><script>window.addEventListener("load", function () {' +
+    'window.addEventListener("keydown", function (e) { e.preventDefault();' +
+    'parent.postMessage({type: "sonder-preview-error", message: "seen-key"}, "*"); });' +
+    'window.addEventListener("wheel", function (e) { e.preventDefault(); }, {passive: false});' +
+    '});<\/script>');
 });
 // A sibling frame (not the sandbox's parent) tries to run code in the last frame.
 var sibling = document.createElement('iframe');
@@ -200,10 +219,10 @@ def _drive_wheel_and_keys(cdp: "_Cdp") -> None:
 
     The frame's own document scrolls first; only input it cannot use is forwarded.
     """
-    def messages() -> list[dict]:
+    def messages(name: str = "wheel") -> list[dict]:
         reply = cdp.call("Runtime.evaluate", expression="JSON.stringify(window.R || [])",
                          returnByValue=True)
-        return [m for m in json.loads(reply["result"]["result"]["value"]) if m["name"] == "wheel"]
+        return [m for m in json.loads(reply["result"]["result"]["value"]) if m["name"] == name]
 
     deadline = time.monotonic() + 30
     while time.monotonic() < deadline:
@@ -226,6 +245,28 @@ def _drive_wheel_and_keys(cdp: "_Cdp") -> None:
                  windowsVirtualKeyCode=40)
         time.sleep(0.05)
     time.sleep(0.5)
+    # Short pages at x=320.., y=0/200/400: click to focus, then 3 wheel steps and 3 ArrowDown.
+    for name, top in (("plain", 0), ("prevjs", 200), ("prevhtml", 400)):
+        end = time.monotonic() + 30
+        while time.monotonic() < end and not any(
+                m["d"].get("type") == "sonder-preview-size" for m in messages(name)):
+            time.sleep(0.3)
+        time.sleep(0.5)  # let a load listener in the page run
+        x, y = 370, top + 50
+        for event_type in ("mousePressed", "mouseReleased"):
+            cdp.call("Input.dispatchMouseEvent", type=event_type, x=x, y=y, button="left",
+                     clickCount=1)
+        for _ in range(3):
+            cdp.call("Input.dispatchMouseEvent", type="mouseWheel", x=x, y=y, deltaX=0,
+                     deltaY=100)
+            time.sleep(0.05)
+        for _ in range(3):
+            cdp.call("Input.dispatchKeyEvent", type="rawKeyDown", key="ArrowDown",
+                     code="ArrowDown", windowsVirtualKeyCode=40)
+            cdp.call("Input.dispatchKeyEvent", type="keyUp", key="ArrowDown", code="ArrowDown",
+                     windowsVirtualKeyCode=40)
+            time.sleep(0.05)
+    time.sleep(1.0)
 
 
 @pytest.fixture(scope="module")
@@ -344,3 +385,26 @@ def test_wheel_the_frame_cannot_use_is_forwarded_to_the_parent(results):
 def test_scroll_keys_at_the_end_are_forwarded_with_the_key_step(results):
     keys = [m for m in results["wheel"] if m.get("type") == "sonder-preview-wheel" and m["dy"] == 40]
     assert len(keys) >= 3, results["wheel"]
+
+
+def _wheel_msgs(results, name):
+    return [m for m in results.get(name, []) if m.get("type") == "sonder-preview-wheel"]
+
+
+def test_input_on_a_short_page_is_forwarded(results):
+    # Control for the next two tests: with nothing to scroll and no handler, both the wheel
+    # steps (100) and the key steps (40) reach the parent.
+    sent = [m["dy"] for m in _wheel_msgs(results, "plain")]
+    assert sent.count(100) >= 2 and sent.count(40) >= 2, sent
+
+
+def test_input_the_page_handled_in_its_own_listener_is_not_forwarded(results):
+    # The page's listener was added after the sandbox's own, so preventDefault() is only
+    # visible once dispatch has finished.
+    assert "seen-key" in _errors(results, "prevjs")  # the key did reach the page
+    assert _wheel_msgs(results, "prevjs") == []
+
+
+def test_listener_added_on_load_in_an_html_run_is_respected(results):
+    assert "seen-key" in _errors(results, "prevhtml")  # the key did reach the page
+    assert _wheel_msgs(results, "prevhtml") == []

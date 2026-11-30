@@ -2,6 +2,7 @@ import 'dart:async';
 import 'dart:js_interop';
 
 import 'package:flutter/material.dart';
+import 'package:flutter/rendering.dart';
 import 'package:web/web.dart' as web;
 
 import '../../theme.dart';
@@ -327,7 +328,7 @@ class PreviewMessageHandler {
         final value = message.dy;
         if (value == null || !value.isA<JSNumber>()) return;
         final dy = (value as JSNumber).toDartDouble;
-        if (dy.isNaN || dy.isInfinite) return;
+        if (dy.isNaN || dy.isInfinite || dy == 0) return;
         onWheel(
             dy.clamp(-previewMaxWheelDelta, previewMaxWheelDelta).toDouble());
     }
@@ -419,6 +420,50 @@ class PreviewFrame extends StatefulWidget {
   State<PreviewFrame> createState() => _PreviewFrameState();
 }
 
+/// Scrolls the nearest vertical [Scrollable] above [frameContext] (the chat
+/// in the main transcript, or the agent and work-run lists) by [dy] pixels
+/// (positive = down) when the scripted frame has hit the end of its own
+/// scroll: the wheel over an iframe never reaches Flutter, so without this the
+/// chat stops scrolling while the pointer is over a tall frame. Returns
+/// whether it scrolled.
+///
+/// Only a frame that is really on screen may do this: a hidden run that is
+/// kept alive must not be able to hold the chat in place (each
+/// `pointerScroll` stops the user's own scroll or animation). So the frame's
+/// box must be laid out, must not be a kept-alive (off-stage) child of its
+/// list, and must overlap the scrollable's viewport. A zero step is ignored,
+/// and the scrollable's physics must accept user scrolling, as for a real
+/// wheel. `pointerScroll` clamps to the extents and sends the scroll
+/// notifications, so the transcript's "Latest" logic sees an upward scroll.
+@visibleForTesting
+bool scrollPreviewParent(BuildContext frameContext, double dy) {
+  if (dy == 0 || dy.isNaN) return false;
+  final scrollable = Scrollable.maybeOf(frameContext, axis: Axis.vertical);
+  final position = scrollable?.position;
+  if (scrollable == null || position == null || !position.hasPixels) {
+    return false;
+  }
+  if (!position.physics.shouldAcceptUserOffset(position)) return false;
+  final box = frameContext.findRenderObject();
+  final viewport = scrollable.context.findRenderObject();
+  if (box is! RenderBox || !box.attached || !box.hasSize) return false;
+  if (viewport is! RenderBox || !viewport.attached || !viewport.hasSize) {
+    return false;
+  }
+  for (RenderObject? node = box; node != null; node = node.parent) {
+    final data = node.parentData;
+    if (data is SliverMultiBoxAdaptorParentData && data.keptAlive) {
+      return false;
+    }
+  }
+  final frameRect = box.localToGlobal(Offset.zero) & box.size;
+  final viewRect = viewport.localToGlobal(Offset.zero) & viewport.size;
+  if (!frameRect.overlaps(viewRect)) return false;
+  position.pointerScroll(
+      axisDirectionIsReversed(position.axisDirection) ? -dy : dy);
+  return true;
+}
+
 class _PreviewFrameState extends State<PreviewFrame>
     with AutomaticKeepAliveClientMixin {
   web.HTMLIFrameElement? _frame;
@@ -431,9 +476,13 @@ class _PreviewFrameState extends State<PreviewFrame>
   double _height = 220;
   String? _error;
 
-  /// A scripted run stays alive while it scrolls out of a lazy list: a rebuilt
-  /// frame would run the code again (for Python, downloading the runtime again
-  /// and losing the output). The static view is cheap to rebuild.
+  /// A scripted run stays alive while it scrolls out of a lazy list. Without
+  /// this the list disposes the whole item once it leaves the cache extent;
+  /// the run state (`_scripted`, in the code block's state in the same item)
+  /// is lost, so scrolling back showed the static view and the run was gone
+  /// (for Python, the downloaded runtime and the output with it). The
+  /// keep-alive request reaches the list's own `AutomaticKeepAlive` around the
+  /// item. The static view is cheap to rebuild and is not kept.
   @override
   bool get wantKeepAlive => widget.scripted;
 
@@ -456,18 +505,9 @@ class _PreviewFrameState extends State<PreviewFrame>
     }
   }
 
-  /// Scrolls the chat by [dy] when the frame has hit the end of its own
-  /// scroll: the wheel over an iframe never reaches Flutter, so without this
-  /// the chat stops scrolling while the pointer is over a tall frame.
-  /// `pointerScroll` clamps to the extents and sends the scroll
-  /// notifications, so the transcript's "Latest" logic sees an upward scroll.
   void _scrollParent(double dy) {
     if (!mounted) return;
-    final position =
-        Scrollable.maybeOf(context, axis: Axis.vertical)?.position;
-    if (position == null || !position.hasPixels) return;
-    position.pointerScroll(
-        axisDirectionIsReversed(position.axisDirection) ? -dy : dy);
+    scrollPreviewParent(context, dy);
   }
 
   void _onFrameCreated(Object element) {
