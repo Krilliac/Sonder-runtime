@@ -47,6 +47,7 @@ import math
 import numbers
 import os
 import re
+import secrets
 import socket
 import ssl  # noqa: F401  (tests patch ssl through this module)
 import sys
@@ -67,6 +68,7 @@ from urllib.parse import quote, urlsplit, urlunsplit
 from ...application.chat import stream_sink
 from ...application.chat.provider_bridge import UnsupportedProviderFeature
 from ...application.context import OperationContext, current_operation_context, local_owner_context
+from ...application.observability.trace_context import child_context, format_traceparent
 from ...application.ports.model_gateway import (
     Embedding,
     ModelRequest,
@@ -147,6 +149,7 @@ from .openai_compat_gateway import (
     shared_https_context,  # noqa: F401  (re-exported)
 )
 from .request_tuning import thinking_supported, tune_request
+from .si_response_meta import WarningDeduper, complete_counts_from_total, parse_si_meta
 from .sse_stream import post_streaming, stall_limits
 from .telemetry import from_openai_compatible
 
@@ -263,7 +266,7 @@ STATUS_KEYS = (
     "provider", "state", "healthy", "checked_at", "detail", "capabilities",
     "base_url", "version", "api_version", "models", "synthetic", "identity",
     "telemetry", "fallback", "fallback_count", "tier_models",
-    "busy", "workers", "tier_context",
+    "busy", "workers", "tier_context", "node_health", "prefix_locality",
 )
 
 _BIND_ADDRESS_REWRITES = {"0.0.0.0": "127.0.0.1", "::": "::1"}
@@ -353,6 +356,9 @@ class SonderInferenceResponse(ModelResponse):
     tool_calls: tuple[Mapping[str, object], ...] | None = None
     # OpenAI-format token logprobs returned when requested, or None.
     logprobs: Mapping[str, object] | None = None
+    # Sonder-Inference's own ``sonder.request_id`` for this exchange (bounded,
+    # safe id string) so a runtime turn can be joined to SI's logs.
+    upstream_request_id: str | None = None
 
 
 def _native_tools_flag(env: Mapping[str, str] | None) -> str:
@@ -1073,6 +1079,29 @@ def is_loopback_url(base_url: str) -> bool:
         return False
 
 
+def _display_endpoint_key(raw: object) -> str:
+    """Status-safe label for a raw endpoint URL (never userinfo, path or query).
+
+    Loopback endpoints keep ``host:port``; a remote endpoint keeps scheme and
+    host only, matching ``SonderInferenceSettings.display_base_url``.
+    """
+    try:
+        parts = urlsplit(str(raw))
+        host = parts.hostname
+        port = parts.port
+    except ValueError:
+        return "(unparsable endpoint)"
+    if not parts.scheme or not host or "%" in host:
+        # No host, or a percent-encoded host (a unix-socket path), is never shown.
+        return "(unparsable endpoint)"
+    shown = "[%s]" % host if ":" in host else host
+    if port is not None:
+        shown = "%s:%d" % (shown, port)
+    if is_loopback_url(str(raw)):
+        return urlunsplit((parts.scheme, shown, parts.path.rstrip("/"), "", ""))
+    return urlunsplit((parts.scheme, shown, "", "", ""))
+
+
 def _parse_tier_models(raw: str) -> dict[str, str]:
     result: dict[str, str] = {}
     for item in (part.strip() for part in raw.split(",")):
@@ -1568,7 +1597,33 @@ def correlation_headers(
         headers["X-Sonder-Priority"] = priority
     if not context.cloud_allowed:
         headers["X-Sonder-Local-Only"] = "1"
+    traceparent = _traceparent_header(context)
+    if traceparent is not None:
+        headers["traceparent"] = traceparent
     return headers
+
+
+def _traceparent_header(context: OperationContext) -> str | None:
+    """A valid W3C ``traceparent`` for this turn, or ``None``.
+
+    Sent only on Sonder-Inference calls (this module's ``correlation_headers``
+    is wired to no third-party provider): a trace id is correlation metadata
+    that must not reach an outside service.  A missing or malformed context
+    yields no header; nothing is ever repaired or invented.
+    """
+    parent = getattr(context, "trace_parent", None)
+    if parent is None:
+        return None
+    try:
+        # Validate the caller's context first (child_context ignores its parent
+        # id), then send a fresh span under the same trace id per request.
+        format_traceparent(parent)
+        child = child_context(parent, secrets.token_hex(8))
+        # W3C Trace Context: unknown trace-flags are zeroed on outgoing
+        # requests; only the sampled bit (0x01) is defined at level 1.
+        return format_traceparent(replace(child, flags=child.flags & 0x01))
+    except (TypeError, ValueError, AttributeError):
+        return None
 
 
 def _rfc3339(moment: datetime) -> str:
@@ -1734,6 +1789,7 @@ class SonderInferenceGateway(OpenAICompatibleGateway):
         # Settings of the call in flight on this thread, so the transport's
         # error classifiers can name the endpoint and update its health.
         self._call = threading.local()
+        self._si_warnings = WarningDeduper(logger, "sonder-inference")
         # Private-worker placement (primary only): one child gateway per
         # approved worker, rebuilt when its resolved settings change, plus the
         # in-flight count per endpoint and a rotation cursor for ties.
@@ -1777,6 +1833,21 @@ class SonderInferenceGateway(OpenAICompatibleGateway):
     def node_health_status(self) -> dict[str, dict[str, object]]:
         """Content-free per-endpoint health gate status (NAT-08 + pp/tg baselines)."""
         return self._node_health_gate.status(now=self._monotonic())
+
+    def _display_node_health(self) -> dict[str, dict[str, object]]:
+        """``node_health_status`` re-keyed by display URL (no remote paths)."""
+        shown: dict[str, dict[str, object]] = {}
+        for raw_key, verdict in self.node_health_status().items():
+            label = _display_endpoint_key(raw_key)
+            if label in shown:
+                n = 2
+                while "%s#%d" % (label, n) in shown:
+                    n += 1
+                label = "%s#%d" % (label, n)
+            row = dict(verdict)
+            row["endpoint"] = label
+            shown[label] = row
+        return shown
 
     def _observe_health_device_telemetry(
         self,
@@ -2475,6 +2546,45 @@ class SonderInferenceGateway(OpenAICompatibleGateway):
         """``{provider: {tier: model}}`` from configuration alone (no I/O)."""
         return {PROVIDER_ID: self._tier_models(self.settings())}
 
+    # -- exact token count (/v1/tokenize) ------------------------------------
+
+    def post_tokenize(self, model: str, text: str, *, timeout: float) -> dict:
+        """POST ``/v1/tokenize`` for ``text`` and return the response object.
+
+        The count is advisory, so this call is stricter than a generation:
+        it is always sent local-only (``cloud_allowed`` is forced off on the
+        operation context, so ``X-Sonder-Local-Only: 1`` is set and an endpoint
+        that is not loopback or an approved private worker is refused by
+        ``_enforce_consent``), and it is never sent for a model that
+        ``_is_remote_cloud_model`` identifies as cloud-served, judged from the
+        model name and the endpoint's health document.  It checks readiness
+        first (cached health), so an unready endpoint fails fast.  It sends
+        the same credentials and correlation headers as other calls.  Raises
+        on any failure; the HTTP status stays as ``__cause__.code``.  Callers
+        (``si_tokenize``) treat every failure as "no exact count".
+        """
+        settings = self.settings()
+        ambient = current_operation_context() or local_owner_context(
+            correlation_id="context-fit-tokenize", source="http",
+        )
+        context = replace(ambient, cloud_allowed=False)
+        cfg = OpenAICompatibleConfig(
+            base_url=settings.base_url, api_key=settings.api_key, model=model,
+        )
+        self._enforce_consent(cfg, context)
+        self._call.settings = settings
+        snap = self._require_ready(settings, timeout)
+        if self._is_remote_cloud_model(snap.document, model):
+            raise Forbidden(
+                "model %r is served by a remote cloud provider; its prompt is not "
+                "sent to /v1/tokenize" % model
+            )
+        with trust_scope(settings.ca_bundle):
+            return self._post(
+                "/v1/tokenize", {"model": model, "content": text}, cfg, timeout,
+                context=context,
+            )
+
     # -- launch-profile metadata (/v1/models) --------------------------------
 
     def _fetch_profile_catalog(self, settings: SonderInferenceConfig) -> LaunchProfileCatalog:
@@ -2644,6 +2754,13 @@ class SonderInferenceGateway(OpenAICompatibleGateway):
                 logger.info("sonder-inference profile metadata unavailable: %s", _bounded(
                     exc if isinstance(exc, SonderError) else type(exc).__name__,
                 ))
+        try:
+            entry["node_health"] = self._display_node_health()
+            entry["prefix_locality"] = self.prefix_locality_status()
+        except Exception as exc:  # noqa: BLE001 - status reports, never raises
+            logger.info("routing status unavailable: %s", _bounded(
+                exc if isinstance(exc, SonderError) else type(exc).__name__,
+            ))
         pool = self._ollama_pool
         if pool is not None:
             # Reuse the worker rows read above: one health call per worker.
@@ -3358,6 +3475,7 @@ class SonderInferenceGateway(OpenAICompatibleGateway):
                     )
                 )
                 routable_set = set(routable_keys)
+                shown_urls = {item[0]: item[2].display_base_url for item in open_}
                 filtered_open = [item for item in open_ if item[0] in routable_set]
                 ready = [item for item in filtered_open
                          if self._inflight.get(item[0], 0) < item[2].max_inflight]
@@ -3430,7 +3548,13 @@ class SonderInferenceGateway(OpenAICompatibleGateway):
                     "expected_decode_work_ms": chosen_est.expected_decode_work_ms,
                     "locality_bonus_ms": chosen_est.locality_bonus_ms,
                     "total_cost_ms": chosen_est.total_cost_ms,
-                    "degraded_skipped": degraded_skipped,
+                    # Display labels only: the raw keys are full URLs (remote
+                    # paths included) and this decision reaches status,
+                    # response_meta and receipts.
+                    "degraded_skipped": tuple(
+                        shown_urls.get(raw_key) or _display_endpoint_key(raw_key)
+                        for raw_key in degraded_skipped
+                    ),
                     "degraded_fallback": degraded_fallback,
                 }
                 self._last_routing_decision = decision
@@ -3727,6 +3851,8 @@ class SonderInferenceGateway(OpenAICompatibleGateway):
             return served
 
         served = served_model(data)
+        si_meta = parse_si_meta(data)
+        self._si_warnings.report(si_meta)
         tool_calls = _extract_response_tool_calls(
             data, tools=tools, tool_choice=tool_choice,
         )
@@ -3768,6 +3894,10 @@ class SonderInferenceGateway(OpenAICompatibleGateway):
                                       context=context)
                 self._check_liveness(context, phase="during model call")
                 served = served_model(data)
+                # The answer now comes from the retry; never label it with the
+                # first reply's request id or counts flag.
+                si_meta = parse_si_meta(data)
+                self._si_warnings.report(si_meta)
                 tool_calls = _extract_response_tool_calls(
                     data, tools=tools, tool_choice=tool_choice,
                 )
@@ -3804,6 +3934,11 @@ class SonderInferenceGateway(OpenAICompatibleGateway):
         output_count = usage.get("completion_tokens")
         if output_count is None:
             output_count = timings.get("predicted_n")
+        if si_meta is not None and si_meta.counts_from_backend is True:
+            # SI counted these tokens on the backend: complete a missing side
+            # from its own total rather than leaving it to a local estimate.
+            prompt_count, output_count = complete_counts_from_total(
+                prompt_count, output_count, usage)
         choices = data.get("choices")
         finish = choices[0].get("finish_reason") if (
             isinstance(choices, list) and choices and isinstance(choices[0], dict)
@@ -3823,6 +3958,13 @@ class SonderInferenceGateway(OpenAICompatibleGateway):
             summary=json.dumps(self._call.response_meta, sort_keys=True),
             **self._call.response_meta,
         )
+        # Correlation and provenance for last_response_meta consumers; kept out of
+        # the activity event above, whose summary text is length-bounded.
+        if si_meta is not None:
+            if si_meta.request_id is not None:
+                self._call.response_meta["upstream_request_id"] = si_meta.request_id
+            if si_meta.counts_from_backend is not None:
+                self._call.response_meta["token_counts_from_backend"] = si_meta.counts_from_backend
         response = SonderInferenceResponse(
             text=text,
             model=served,
@@ -3835,6 +3977,7 @@ class SonderInferenceGateway(OpenAICompatibleGateway):
             finish_reason=finish,
             tool_calls=tool_calls,
             logprobs=response_logprobs,
+            upstream_request_id=si_meta.request_id if si_meta is not None else None,
         )
         default_registry().observe_inference(PROVIDER_ID, telemetry)
         return response

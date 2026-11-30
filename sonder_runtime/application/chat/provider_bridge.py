@@ -692,6 +692,11 @@ def ollama_shape(response: ModelResponse, *, finish_reason=None) -> dict[str, ob
     if (response.tokens_in is not None and type(cached) is int
             and 0 <= cached <= response.tokens_in):
         shaped["prompt_eval_cached_count"] = cached
+    # The serving provider's own request id (Sonder-Inference ``sonder.request_id``),
+    # already bounded to the correlation-id grammar by the gateway.
+    upstream_id = getattr(response, "upstream_request_id", None)
+    if isinstance(upstream_id, str) and upstream_id:
+        shaped["upstream_request_id"] = upstream_id
     return shaped
 
 

@@ -33,6 +33,7 @@ _ACTIONS = frozenset(
         "cancel",
         "reports",
         "ack",
+        "retrieve_archive",
     }
 )
 _ALIASES = {"message": "send_message", "report": "reports"}

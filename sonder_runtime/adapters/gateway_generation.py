@@ -36,6 +36,7 @@ def gateway_generate_text(application, prompt, tier="fast", system="", temperatu
         cloud_allowed=cloud_allowed,
         remote_ollama_allowed=remote_ollama_allowed,
         timeout_seconds=float(timeout) if timeout else None,
+        trace_parent=ambient.trace_parent if ambient is not None else None,
     )
     try:
         # The offload asks for its own tier; the gateway routes it, never the
