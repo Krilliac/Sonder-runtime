@@ -5070,7 +5070,7 @@ def main(*, machine_output=False):
                                 _emit(out)
                     elif cmd in (
                         "/report", "/endreport", "/checklist", "/plan",
-                        "/inventory", "/workspace",
+                        "/inventory",
                         "/tree", "/folders", "/search", "/grep",
                         "/programs", "/programfind", "/scripts", "/scriptfind",
                         "/image", "/inspectimage", "/doc", "/document_extract",

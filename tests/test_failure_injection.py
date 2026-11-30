@@ -232,7 +232,8 @@ class _Cleanup:
 
 def test_restart_recovery_rejects_cleanup_receipt_for_another_job(tmp_path):
     registry = SQLiteDurableJobRegistry(tmp_path / "jobs.db")
-    registry.start(_identity("recover-me"), process_id=44, process_group_id=44)
+    registry.start(_identity("recover-me"), process_id=44, process_group_id=44,
+                   metadata={"process_instance_identity": "recorded-identity"})
     registry.transition("recover-me", JobStatus.RUNNING)
     supervisor = _Cleanup(
         lambda _request: ProcessTreeCleanupReceipt(
