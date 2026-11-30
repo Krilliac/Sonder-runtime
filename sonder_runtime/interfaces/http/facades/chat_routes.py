@@ -334,20 +334,21 @@ def handle_chat_completions(
         return
 
     meter_after_admission = rate_limit_and_meter is _DEFAULT_RATE_LIMIT_AND_METER
-    conn = runtime._open_db()
-    try:
-        if meter_after_admission:
-            ok, msg = rate_limit_account(conn, account, serve_mod.admin_auth)
-        else:
-            ok, msg = rate_limit_and_meter(conn, account, serve_mod.admin_auth)
-    finally:
-        conn.close()
-    if not ok:
-        record_early_chat_metric("rate_limited")
-        handler._send_json_payload(
-            {"error": {"message": msg, "type": "rate_limit"}}, status=429,
-        )
-        return
+    if account or not meter_after_admission:
+        conn = runtime._open_db()
+        try:
+            if meter_after_admission:
+                ok, msg = rate_limit_account(conn, account, serve_mod.admin_auth)
+            else:
+                ok, msg = rate_limit_and_meter(conn, account, serve_mod.admin_auth)
+        finally:
+            conn.close()
+        if not ok:
+            record_early_chat_metric("rate_limited")
+            handler._send_json_payload(
+                {"error": {"message": msg, "type": "rate_limit"}}, status=429,
+            )
+            return
 
     stream: Any = req.get("stream", False)
     if stream is None:
@@ -702,7 +703,7 @@ def handle_chat_completions(
             state.lock,
             contextlib.ExitStack() as early_scope,
         ):
-            if meter_after_admission:
+            if meter_after_admission and account:
                 conn = runtime._open_db()
                 try:
                     ok, msg = meter_account_usage(

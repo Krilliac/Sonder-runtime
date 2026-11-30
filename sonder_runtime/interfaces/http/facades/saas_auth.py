@@ -34,18 +34,24 @@ def mode_principal(context: Any, state_principal_of: Callable[[Any], str]) -> st
 
 def rate_limit_account(conn: Any, account: dict[str, Any] | None, account_auth: Any) -> tuple[bool, str]:
     """Enforce per-minute tier rate limit for an account."""
+    if not account:
+        return True, ""
     ok, msg = account_auth.rate_limit(conn, account)
     return bool(ok), str(msg or "")
 
 
 def meter_account_usage(conn: Any, account: dict[str, Any] | None, account_auth: Any) -> tuple[bool, str]:
     """Charge monthly SaaS token metering when enabled."""
+    if not account:
+        return True, ""
     ok, msg = account_auth.meter_usage(conn, account, account_auth.CHAT_REQUEST_TOKEN_ESTIMATE)
     return bool(ok), str(msg or "")
 
 
 def rate_limit_and_meter(conn: Any, account: dict[str, Any] | None, account_auth: Any) -> tuple[bool, str]:
     """Enforce per-minute tier rate limit, then monthly SaaS token metering when enabled."""
+    if not account:
+        return True, ""
     ok, msg = rate_limit_account(conn, account, account_auth)
     if ok:
         ok, msg = meter_account_usage(conn, account, account_auth)

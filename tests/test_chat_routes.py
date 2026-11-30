@@ -146,3 +146,37 @@ def test_responses_rendering_failure_records_error_and_reraises(monkeypatch):
         )
 
     assert metrics == ["error"]
+
+
+def test_accountless_chat_request_never_opens_sqlite_db(monkeypatch):
+    monkeypatch.setattr(chat_routes, "run_chat_media_route", lambda **_kw: (None, None, ""))
+    handler, serve_mod, deps, payloads, _, _, _ = _make_chat_harness()
+    serve_mod.server._open_db = lambda: pytest.fail(
+        "runtime._open_db() must not be called when account is None"
+    )
+
+    chat_routes.handle_chat_completions(
+        handler,
+        serve_mod,
+        {"model": "sonder", "messages": [{"role": "user", "content": "Hello"}]},
+        {"role": "admin", "authorized": True, "account": None},
+        model_operation="chat.completions",
+        request_temperature=None,
+        facade=None,
+        record_early_chat_metric=lambda _k: None,
+        deps=deps,
+    )
+
+    assert payloads[-1][0] == 200
+
+
+def test_rate_limit_and_saas_helpers_short_circuit_without_account_before_init():
+    import admin_auth
+    from sonder_runtime.interfaces.http.facades import saas_auth
+
+    unopened_conn = object()
+    assert admin_auth.rate_limit(unopened_conn, None) == (True, "")
+    assert admin_auth.meter_usage(unopened_conn, None, 500) == (True, "")
+    assert saas_auth.rate_limit_account(unopened_conn, None, admin_auth) == (True, "")
+    assert saas_auth.meter_account_usage(unopened_conn, None, admin_auth) == (True, "")
+    assert saas_auth.rate_limit_and_meter(unopened_conn, None, admin_auth) == (True, "")

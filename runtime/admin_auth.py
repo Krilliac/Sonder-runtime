@@ -733,9 +733,9 @@ def rate_limit(conn: sqlite3.Connection, account: dict | None, cost: int = 1) ->
     never limited.  This applies whatever the SaaS switches say; monthly token
     metering is :func:`meter_usage`.
     """
-    init(conn)
     if not account:
         return True, ""
+    init(conn)
     limit = DEFAULT_RATE_LIMIT
     if account.get("tier") == "pro":
         limit = 600
