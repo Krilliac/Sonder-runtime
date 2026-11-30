@@ -12,6 +12,7 @@ import time
 import uuid
 
 from ..context import narrow_private_node
+from .lane_action_keys import ACTION_ALLOWED_KEYS
 from ..ports.managed_authority import ManagedAuthority
 from ..ports.lane_continuation import (
     ApprovalOutcomeUnknown,
@@ -600,6 +601,15 @@ class LaneContinuationService:
             "parent_lane_id",
         }.intersection(payload):
             raise PermissionError("host identity cannot be supplied by command")
+        allowed = ACTION_ALLOWED_KEYS.get(action)
+        if allowed is None:
+            raise ValueError("unknown host lane command")
+        unexpected = set(payload) - allowed
+        if unexpected:
+            raise ValueError(
+                "unexpected argument(s) for agent lane action %s: %s"
+                % (action, ", ".join(sorted(unexpected)[:4]))
+            )
         args = dict(payload)
         parent = record["parent_session_id"]
         lane_id = args.pop("lane_id", None)
@@ -623,6 +633,10 @@ class LaneContinuationService:
             raise ValueError("lane_id required")
         if action in {"inspect", "wait"}:
             return getattr(self.lanes, action)(lane_id, context, **args)
+        if action == "retrieve_archive":
+            return self.lanes.retrieve_archived_tool(
+                lane_id, args.pop("archive_id", None), context
+            )
         if action == "send_message":
             return self.lanes.send_message(
                 lane_id, context=context, author="parent", **args

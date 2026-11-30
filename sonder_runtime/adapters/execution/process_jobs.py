@@ -436,6 +436,12 @@ class SubprocessJobProvider:
                 and callable(resume_process)
             ):
                 resume_process(process)
+            record = self._registry.transition(
+                request.identity.job_id,
+                JobStatus.RUNNING,
+                expected_revision=record.revision,
+                expected_status=JobStatus.PENDING,
+            )
             with self._timer_lock:
                 # A consumer may complete a process as soon as it is visible.
                 # Its capacity lease must already be available for release.

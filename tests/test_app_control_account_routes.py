@@ -47,8 +47,8 @@ def test_a_raw_header_value_is_not_an_identity_for_any_account_route(http_contro
 
 def test_swarm_status_needs_an_admin_session(http_control, control, monkeypatch):
     port, admin_token, _ = http_control
-    monkeypatch.setitem(master_orchestrator._AGENTS, "agent-1",
-                        {"id": "agent-1", "owner_id": "someone", "status": "running"})
+    monkeypatch.setattr(master_orchestrator, "_AGENTS",
+                        {"agent-1": {"id": "agent-1", "owner_id": "someone", "status": "running"}})
     status, _, body = _post(port, "swarm/status", admin_token)
     assert status == 200 and body["ok"] is True
     assert [row["id"] for row in body["status"]] == ["agent-1"]

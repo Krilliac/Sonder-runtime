@@ -6,8 +6,10 @@ protocol boundaries, so a trace started by an OpenTelemetry-instrumented
 caller breaks at Sonder's front door. This module is the validated
 building block for the interface layer (``interfaces/http``,
 ``interfaces/mcp``, ``interfaces/a2a``) to accept and emit ``traceparent``
-headers when that propagation is wired; nothing imports it on the hot path
-yet, and it deliberately imports no OpenTelemetry SDK.
+headers when that propagation is wired. Outbound, the Sonder-Inference gateway
+emits it from ``OperationContext.trace_parent`` (never to third-party clouds);
+inbound, the HTTP surface parses it into that field
+(``inbound_trace_kwargs``). It deliberately imports no OpenTelemetry SDK.
 
 Grounding: the field grammar, version handling, and validity rules follow
 the W3C Trace Context recommendation (level 1) — 2-hex-digit version
