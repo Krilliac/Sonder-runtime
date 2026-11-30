@@ -47,11 +47,15 @@ extension type _FrameMessage(JSObject _) implements JSObject {
 void Function(web.Window target, JSAny? message) previewPostMessage =
     (target, message) => target.postMessage(message, '*'.toJS);
 
-/// Elements that can start a request or navigation with no script and no
-/// click, or run script: dropped wherever they are (SVG, foreignObject and
-/// template contents included). `link` is the important one: prerender,
+/// Elements dropped wherever they are (SVG, foreignObject and template
+/// contents included). Most can start a request or navigation with no script
+/// and no click, or run script: `link` is the important one, since prerender,
 /// dns-prefetch and preconnect hints reach the network even under the app's
-/// CSP.
+/// CSP. `form`, `mglyph` and `malignmark` are the known drivers of the
+/// namespace-confusion mutations (mXSS) that make text in one parse into live
+/// elements in the next; none of them is useful in a static view. The
+/// fixed-point check in [sanitizePreviewDocument] is the real defence; this
+/// list only makes the known drivers vanish.
 const _removedElements = <String>{
   'link',
   'meta',
@@ -64,12 +68,17 @@ const _removedElements = <String>{
   'portal',
   'script',
   'noscript',
+  'form',
+  'mglyph',
+  'malignmark',
 };
 
 /// Attributes that name a resource. Dropped unless the value is a `data:`
 /// URI (or, for `href`/`xlink:href`, a same-document `#fragment`, which
 /// loads nothing). `srcset` is always dropped: one `data:` candidate can be
-/// followed by network ones. `href` on an `a` is kept: it needs a click.
+/// followed by network ones. On `a` and `area` only a `#fragment` href is
+/// kept (not even `data:`): one click inside the static frame would
+/// otherwise navigate it anywhere and bypass the chat's link confirmation.
 const _urlAttributes = <String>{
   'src',
   'srcset',
@@ -82,6 +91,16 @@ const _urlAttributes = <String>{
   'href',
   'xlink:href',
 };
+
+/// What the static view shows when [sanitizePreviewDocument] cannot reach a
+/// stable result: a constant, inert page.
+const previewUnavailableDocument =
+    '<!doctype html><html><body><p style="font:13px sans-serif;color:#555">'
+    'Preview not shown for this code. Press Run to run it in the sandbox.'
+    '</p></body></html>';
+
+/// Most parse, clean, serialise passes before giving up.
+const _maxSanitizePasses = 4;
 
 /// Anything with `querySelectorAll`: a document or a fragment.
 extension type _Queryable(JSObject _) implements JSObject {
@@ -103,21 +122,28 @@ void _cleanTree(_Queryable root) {
     if (name == 'template') {
       _cleanTree(_Queryable((element as web.HTMLTemplateElement).content));
     }
-    final isLink = name == 'a';
+    final isLink = name == 'a' || name == 'area';
     for (final attribute in element.getAttributeNames().toDart) {
       final key = attribute.toDart.toLowerCase();
       if (!_urlAttributes.contains(key)) continue;
-      if (isLink && (key == 'href' || key == 'xlink:href')) continue;
       final value =
           (element.getAttribute(attribute.toDart) ?? '').trim().toLowerCase();
-      final fragmentOnly =
-          (key == 'href' || key == 'xlink:href') && value.startsWith('#');
-      if (key != 'srcset' && (value.startsWith('data:') || fragmentOnly)) {
-        continue;
-      }
+      final isHref = key == 'href' || key == 'xlink:href';
+      final fragmentOnly = isHref && value.startsWith('#');
+      if (fragmentOnly) continue;
+      if (key != 'srcset' && !isLink && value.startsWith('data:')) continue;
       element.removeAttribute(attribute.toDart);
     }
   }
+}
+
+/// One parse, clean, serialise pass over [html].
+String _cleanOnce(String html) {
+  final doc = web.DOMParser().parseFromString(html.toJS, 'text/html');
+  _cleanTree(_Queryable(doc));
+  final root = doc.documentElement;
+  if (root == null) return '<!doctype html>';
+  return '<!doctype html>${(root.outerHTML as JSString).toDart}';
 }
 
 /// The static view's document: [code] parsed by the browser's inert HTML
@@ -125,16 +151,26 @@ void _cleanTree(_Queryable root) {
 /// make a request on its own (see [_removedElements] and [_urlAttributes]),
 /// and serialised again. An svg is wrapped in a bare page first. No regex
 /// involved: the parser decides what is an element.
+///
+/// One pass is not enough: serialising and re-parsing can turn text into
+/// elements (mutation XSS; for example `<link>` text inside a `<style>` that
+/// the first parse saw, and the iframe's own parse then makes live). So the
+/// pass repeats on its own output until two consecutive serialisations are
+/// identical, which means a fresh parse of the result, cleaned, gives back
+/// exactly the result. At most 4 passes; if the text is still changing,
+/// the result is [previewUnavailableDocument] (fail closed).
 String sanitizePreviewDocument(PreviewKind kind, String code) {
   final wrapped = kind == PreviewKind.svg
       ? '<!doctype html><html><head><style>html,body{margin:0}</style></head>'
           '<body>$code</body></html>'
       : code;
-  final doc = web.DOMParser().parseFromString(wrapped.toJS, 'text/html');
-  _cleanTree(_Queryable(doc));
-  final root = doc.documentElement;
-  if (root == null) return '<!doctype html>';
-  return '<!doctype html>${(root.outerHTML as JSString).toDart}';
+  var current = _cleanOnce(wrapped);
+  for (var pass = 1; pass < _maxSanitizePasses; pass++) {
+    final next = _cleanOnce(current);
+    if (next == current) return current;
+    current = next;
+  }
+  return previewUnavailableDocument;
 }
 
 /// Sets up [frame] for [code].

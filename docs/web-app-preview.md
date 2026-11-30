@@ -10,8 +10,14 @@ click.
   browser link hints: `<link rel=prerender|dns-prefetch|preconnect>` still
   cause cross-origin requests and DNS lookups from a `sandbox=""` frame
   (verified in Edge and Chrome 158). So the client first parses the code
-  with an inert `DOMParser` and removes `link`, `meta`, `base`, frame, object
-  and script elements and every non-`data:` resource URL, then sets `srcdoc`.
+  with an inert `DOMParser` and removes `link`, `meta`, `base`, `form`, frame,
+  object and script elements and every non-`data:` resource URL, then sets
+  `srcdoc`. One pass is not enough, because re-parsing the serialised output
+  can turn text into live elements (mutation XSS, mXSS): the sanitizer
+  repeats parse, clean, serialise until the output is stable (at most 4
+  passes) and otherwise shows no static view (a fixed notice to press Run).
+  Links are inert: `href` on `a`/`area` is kept only for a same-document
+  `#fragment`.
 - **Run.** Only after the user presses Run does the client load
   `preview/sandbox.html` and post the code to it. Run is the user's consent to
   run the model's code. SVG `<script>` elements run under Run too: SVG is not

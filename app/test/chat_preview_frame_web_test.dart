@@ -175,12 +175,12 @@ void main() {
       expect(out, contains('<p>kept</p>'));
     });
 
-    test('drops non-data resource attributes, keeps data: ones and links', () {
+    test('drops non-data resource attributes, keeps data: ones', () {
       final doc = clean('<img id=a src="http://i.example/x.png">'
           '<img id=b src="data:image/png;base64,AAAA">'
           '<img id=c srcset="data:image/png;base64,AAAA 1x, http://i.example/2x 2x">'
           '<video id=d poster="http://v.example/p.png"></video>'
-          '<form id=e action="http://f.example"><button id=f formaction="http://f2.example"></button></form>'
+          '<div id=e action="http://f.example"><button id=f formaction="http://f2.example"></button></div>'
           '<table background="http://t.example/b.png" id=g></table>'
           '<a id=h href="http://link.example/" ping="http://ping.example/">x</a>'
           '<svg><image id=i href="http://s.example/i.png"/>'
@@ -195,14 +195,90 @@ void main() {
       expect(el('e').hasAttribute('action'), isFalse);
       expect(el('f').hasAttribute('formaction'), isFalse);
       expect(el('g').hasAttribute('background'), isFalse);
-      expect(el('h').getAttribute('href'), 'http://link.example/');
+      expect(el('h').hasAttribute('href'), isFalse);
       expect(el('h').hasAttribute('ping'), isFalse);
       expect(el('i').hasAttribute('href'), isFalse);
       expect(el('j').getAttributeNames().toDart.map((n) => n.toDart),
           isNot(contains('xlink:href')));
       expect(el('k').getAttribute('href'), startsWith('data:image/svg'));
       expect(el('l').getAttribute('href'), '#shape');
-      expect(el('m').getAttribute('xlink:href'), 'http://s.example/a');
+      expect(el('m').getAttributeNames().toDart.map((n) => n.toDart),
+          isNot(contains('xlink:href')));
+    });
+
+    test('links lose their href unless it is a #fragment', () {
+      final doc = clean('<a id=a href="https://x.example/">x</a>'
+          '<a id=b href="#top">y</a>'
+          '<a id=c href="data:text/html,hi">z</a>'
+          '<map name=m><area id=d href="https://x.example/"></map>'
+          '<svg><a id=e xlink:href="https://x.example/"><text>t</text></a>'
+          '<a id=f href="https://x.example/"><text>t</text></a></svg>');
+      web.Element el(String id) => doc.getElementById(id)!;
+      expect(el('a').hasAttribute('href'), isFalse);
+      expect(el('b').getAttribute('href'), '#top');
+      expect(el('c').hasAttribute('href'), isFalse);
+      expect(el('d').hasAttribute('href'), isFalse);
+      expect(el('e').getAttributeNames().toDart.map((n) => n.toDart),
+          isNot(contains('xlink:href')));
+      expect(el('f').hasAttribute('href'), isFalse);
+      expect(sanitizePreviewDocument(PreviewKind.html, '<a href="#top">x</a>'),
+          contains('href="#top"'));
+    });
+
+    const m2 = '<form><math><mtext></form><form><mglyph><style></math>'
+        '<link rel=prerender href=B/m2><link rel=dns-prefetch href=//m2-d.example.com>'
+        '<link rel=preconnect href=http://m2-c.example.com>';
+
+    test('the m2 mutation payload yields no link element', () {
+      final out = sanitizePreviewDocument(PreviewKind.html, m2);
+      expect(parse(out).querySelectorAll('link').length, 0);
+      expect(out, isNot(contains('example.com')));
+      expect(
+          out == previewUnavailableDocument ||
+              sanitizePreviewDocument(PreviewKind.html, out) == out,
+          isTrue);
+    });
+
+    test('output is a fixed point with no active elements', () {
+      final payloads = <String>[
+        m2,
+        '<svg></p><style><a id="</style><link rel=prerender href=B/1>">',
+        '<math><mtext><table><mglyph><style><!--</style><link rel=prerender href=B/3>-->',
+        '<svg><style><link rel=prerender href=B/5></style></svg>',
+        '<noembed><p title="</noembed><link rel=prerender href=B/6>">',
+        '<xmp><p title="</xmp><link rel=prerender href=B/7>">',
+        '<plaintext><link rel=prerender href=B/8>',
+        '<noscript><p title="</noscript><link rel=prerender href=B/10>">',
+        '<template><template><link rel=prerender href=B/11></template></template>',
+        '<div><template shadowrootmode=open><link rel=prerender href=B/12><slot></slot></template>x</div>',
+        '<math><style><p title="</style><link rel=prerender href=B/14>"></style></math>',
+        '<svg><foreignObject><link rel=prerender href=B/15></foreignObject></svg>',
+        '<select><option>a</option><link rel=prerender href=B/16></select>',
+        '<table><caption><svg><style><p title="</style><link rel=prerender href=B/17>"></svg></table>',
+        '<math><annotation-xml encoding="text/html"><style><p title="</style><link rel=prerender href=B/23>"></style></annotation-xml></math>',
+        '<meta http-equiv=refresh content="0;url=B/29"><base href=B/29/><iframe src=/x></iframe><object data=B/o></object><embed src=B/e>',
+        '<form action=B/f><button formaction=B/g>b</button></form><script>alert(1)</script>',
+        '<p>plain</p>',
+      ];
+      for (final code in payloads) {
+        final out = sanitizePreviewDocument(PreviewKind.html, code);
+        expect(sanitizePreviewDocument(PreviewKind.html, out), out,
+            reason: code);
+        final doc = parse(out);
+        for (final tag in [
+          'link',
+          'meta',
+          'base',
+          'iframe',
+          'object',
+          'embed',
+          'script',
+          'form'
+        ]) {
+          expect(doc.querySelectorAll(tag).length, 0,
+              reason: '$tag from $code');
+        }
+      }
     });
 
     test('keeps inline styles, svg shapes and text', () {
