@@ -97,8 +97,8 @@
         if (dy < 0 && node.scrollTop > 0) { return true; }
       }
       // Out of a shadow root, continue at its host.
-      var top = node.getRootNode ? node.getRootNode() : null;
-      node = node.parentElement || (top && top.host) || null;
+      var hostRoot = node.getRootNode ? node.getRootNode() : null;
+      node = node.parentElement || (hostRoot && hostRoot.host) || null;
     }
     if (!root || !rootScrolls) { return false; }
     if (dy > 0) { return root.scrollTop + root.clientHeight < root.scrollHeight - 1; }
