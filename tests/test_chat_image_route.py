@@ -179,6 +179,55 @@ def test_unavailable_reply_is_worded_for_a_hosted_user(caplog):
     assert "SONDER_IMAGE_API_URL" in caplog.text
 
 
+@pytest.mark.parametrize("kind, exc, expected", [
+    ("image", RuntimeError("image API `sdxl` failed (OSError) at D:/secret/path"),
+     "Image generation failed on the server, so no image was made. Try again."),
+    ("gif", OSError("disk full"),
+     "GIF generation failed on the server, so no animation was made. Try again."),
+    ("3d", RuntimeError("mesh export crashed"),
+     "3D model generation failed on the server, so no model was made. Try again."),
+    ("image", ValueError("generated image exceeds inline byte budget (9 > 1 bytes)"),
+     "The image came back larger than the inline size budget, so it can't be shown in chat. Try again."),
+])
+def test_failure_replies_are_worded_for_a_hosted_user_and_keep_the_detail_in_the_log(
+    caplog, kind, exc, expected,
+):
+    logger = logging.getLogger("test_chat_image_route")
+    with caplog.at_level(logging.WARNING, logger=logger.name):
+        reply = media_routes.format_media_generation_error(kind, exc, logger=logger)
+    assert reply == expected
+    assert "server logs" not in reply and "configure" not in reply
+    assert str(exc) not in reply
+    assert type(exc).__name__ in caplog.text
+
+
+def test_http_failed_image_api_reply_does_not_send_the_user_to_server_logs(
+    http_chat, monkeypatch,
+):
+    monkeypatch.setenv("SONDER_IMAGE_API_URL", "http://127.0.0.1:11440")
+
+    def refuse(_backend, _prompt, *, timeout):
+        raise OSError("connection refused")
+
+    monkeypatch.setattr(image_generation, "_call_openai_image_api", refuse)
+
+    reply = _post_chat(http_chat.port, "/image a red fox")
+
+    assert reply.startswith("Image generation failed on the server, so no image was made.")
+    assert "server logs" not in reply and "data:image" not in reply and "fox" not in reply
+    assert _generated_files(http_chat) == []
+
+
+def test_standing_profile_does_not_claim_image_generation_exists():
+    from pathlib import Path
+
+    text = " ".join((Path(serve.__file__).resolve().parents[3] / "system_profile.md")
+                    .read_text(encoding="utf-8").split())
+    assert "never deny that local image" not in text
+    assert "only when this server has an image backend configured" in text
+    assert "Never say an image was made" in text
+
+
 # 3. Attachments and authority at the route ------------------------------------
 
 def _route(prompt, **overrides):

@@ -47,7 +47,12 @@ def format_media_generation_error(
     *,
     logger: logging.Logger,
 ) -> str:
-    """Log media generation failures server-side and return a sanitized chat message."""
+    """Log media generation failures server-side and return a sanitized chat message.
+
+    The reply is read by a hosted chat user, who has no server log to check:
+    it says what happened and nothing about how to operate the server.  The
+    exception detail goes to the log only.
+    """
     if isinstance(exc, ImageBackendUnavailable):
         # The operator detail (which settings to change) stays in the log.
         logger.warning("Chat %s generation unavailable: %s", kind, exc)
@@ -66,24 +71,15 @@ def format_media_generation_error(
                 "3D model generation produced a payload exceeding the configured safety "
                 "size limit. Try a simpler prompt or lower face count."
             )
-        return (
-            "3D model generation failed before a model could be produced. "
-            "Check the server logs for details and try again."
-        )
+        return "3D model generation failed on the server, so no model was made. Try again."
     if kind == "gif":
-        return (
-            "GIF generation failed before an animation could be produced. "
-            "Check the server logs for details and try again."
-        )
+        return "GIF generation failed on the server, so no animation was made. Try again."
     if "inline byte budget" in lowered or "byte limit" in lowered:
         return (
-            "Image generation produced an image exceeding the inline size budget. "
-            "Try again or configure a smaller output resolution."
+            "The image came back larger than the inline size budget, so it can't be "
+            "shown in chat. Try again."
         )
-    return (
-        "Image generation failed before an image could be produced. "
-        "Check the server logs for details and try again."
-    )
+    return "Image generation failed on the server, so no image was made. Try again."
 
 
 def run_media_slash(
