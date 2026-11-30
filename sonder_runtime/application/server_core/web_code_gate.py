@@ -39,6 +39,8 @@ class CheckBudget:
         self.conclusive = 0
         self.inconclusive = 0
         self.skipped = False
+        # (block index, language) -> True when that block was really checked
+        self.outcomes: dict[tuple[int, str], bool] = {}
 
     def remaining(self) -> float:
         return self.seconds - self.spent
@@ -46,6 +48,7 @@ class CheckBudget:
     def reset_stats(self) -> None:
         self.conclusive = self.inconclusive = 0
         self.skipped = False
+        self.outcomes = {}
 
 
 _BUDGET: ContextVar[CheckBudget | None] = ContextVar("sonder_code_gate_budget", default=None)
@@ -102,7 +105,8 @@ def _check_all(
     inconclusive = False
     expired = False
     budget = _BUDGET.get()
-    for language, code in targets:
+    for index, (language, code) in enumerate(targets):
+        key = (index, language)
         left = _remaining()
         if left is not None and left <= 0:
             if not expired:
@@ -112,6 +116,7 @@ def _check_all(
             if budget is not None:
                 budget.skipped = True
                 budget.inconclusive += 1
+                budget.outcomes[key] = False
             continue
         started = budget.clock() if budget is not None else 0.0
         try:
@@ -123,6 +128,7 @@ def _check_all(
             if budget is not None:
                 budget.spent += max(0.0, budget.clock() - started)
                 budget.inconclusive += 1
+                budget.outcomes[key] = False
             record_unavailable_fn(type(exc).__name__)
             inconclusive = True
             all_executed = False
@@ -133,15 +139,18 @@ def _check_all(
         if error:
             if budget is not None:
                 budget.conclusive += 1
+                budget.outcomes[key] = True
             return (language, redact_fn(error) or "failed its check"), False, inconclusive, expired
         if result.get("inconclusive"):
             inconclusive = True
             all_executed = False
             if budget is not None:
                 budget.inconclusive += 1
+                budget.outcomes[key] = False
         else:
             if budget is not None:
                 budget.conclusive += 1
+                budget.outcomes[key] = True
             if not result.get("executed"):
                 all_executed = False
     return None, all_executed, inconclusive, expired
@@ -169,7 +178,14 @@ def run_web_code_gate(
     record_unavailable_fn: Callable[[str], None],
     record_failure_fn: Callable[[Any], None],
 ) -> tuple[str, bool | None, bool]:
-    """Check a reply's JS/HTML/SVG blocks with bounded repair."""
+    """Check a reply's non-Python blocks with bounded repair.
+
+    When a repair's re-check cannot run because the check budget is spent, the
+    repaired answer is returned as ``(repaired, None, False)``: unverified, no
+    banner.  ``repaired`` is False on purpose (there is no unverified-repair
+    persistence path), so the user sees the repaired text while the stored
+    interaction keeps the original answer.
+    """
     with deadline_scope():
         return _run_web_code_gate(
             reply, interaction_id=interaction_id, regenerate=regenerate,

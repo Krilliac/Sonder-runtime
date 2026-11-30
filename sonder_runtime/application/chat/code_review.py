@@ -114,7 +114,7 @@ def review_answer(
         if not reviewed or is_no_bugs(reviewed) or not _acceptable(answer, reviewed):
             return answer, verified, repaired
         budget = current_budget()
-        before_inconclusive = budget.inconclusive if budget is not None else 0
+        before = dict(budget.outcomes) if budget is not None else {}
         if budget is not None:
             budget.reset_stats()
         try:
@@ -122,7 +122,8 @@ def review_answer(
         except Exception:
             return answer, verified, repaired
         if budget is not None and (
-            budget.skipped or (budget.inconclusive and not before_inconclusive)
+            budget.skipped
+            or any(not ok and before.get(key) for key, ok in budget.outcomes.items())
         ):
             # The re-check did not really happen (budget) or lost a check the original
             # answer had passed: an unchecked "fix" is never accepted.

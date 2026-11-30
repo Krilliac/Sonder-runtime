@@ -289,6 +289,13 @@ def _tool_verdict(
         # The tool read another file (an include, a module): never echo its text.
         return _unsure()
     lines = [ln.rstrip() for ln in text.splitlines() if ln.strip()]
+    # A static_assert message can carry arbitrary text (a C++26 user-generated message
+    # built from an included file): keep only the fact that it failed.
+    lines = [
+        ln[: ln.index("static assertion failed") + len("static assertion failed")]
+        if "static assertion failed" in ln else ln
+        for ln in lines
+    ]
     picked = [ln for ln in lines if re.search(pattern or r"error|Error|syntax", ln)] or lines
     return _fail("\n".join(picked[:_MAX_ERRORS]))
 

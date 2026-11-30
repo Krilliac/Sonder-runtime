@@ -179,59 +179,46 @@ def runs_on_host(language: str, code: str) -> bool:
     return _OTHER_NON_HOST.search(text) is None
 
 
-_C_SPLICE = re.compile(r"\\\r?\n")
-# One left-to-right pass: string, char and raw-string literals are kept as they are (an
-# include path is a literal) so a comment marker inside one is not mistaken for a comment.
-_C_TOKEN = re.compile(
-    r"""R"(?P<d>[^()\\\s]{0,16})\(.*?\)(?P=d)"|"(?:\\.|[^"\\\n])*"|'(?:\\.|[^'\\\n])*'|/\*.*?\*/|//[^\n]*""",
-    re.DOTALL,
+_C_SPLICE = re.compile(r"\\[ \t]*\r?\n")
+# The only lines that may mention include/embed/import/pragma/__has_ at all: a plain
+# include of a simple name (subdirectories only in the <...> form).
+_C_ALLOWED_LINE = re.compile(
+    r'^\s*#\s*include\s*(?:<(?P<angle>[A-Za-z0-9_][A-Za-z0-9_./+-]*)>|"(?P<quoted>[A-Za-z0-9_][A-Za-z0-9_.+-]*)")'
+    r"\s*(?://.*)?$"
 )
-_C_DIRECTIVE = re.compile(
-    r"^[ \t]*#[ \t]*(include_next|include|import|embed|pragma[ \t]+GCC[ \t]+dependency)\b"
-    r"(?P<rest>[^\n]*)",
-    re.MULTILINE | re.IGNORECASE,
-)
-_C_LITERAL_PATH = re.compile(r'^\s*(?:<([^>\n]*)>|"([^"\n]*)")')
-_C_HAS = re.compile(r"__has_(?:include|include_next|embed)\b\s*\(?(?P<rest>[^\n]{0,300})")
+_C_DIRECTIVE_WORDS = ("include", "embed", "import", "__has_", "_Pragma", "pragma")
 _PWSH_FILE_ACCESS = re.compile(
     r"^\s*using\s+(?:module|assembly)\b|^\s*#requires\b[^\n]*-(?:modules?|assembly)\b",
     re.MULTILINE | re.IGNORECASE,
 )
 
 
-def _unsafe_include_path(path: str) -> bool:
-    return (
-        not path.strip()
-        or ".." in path
-        or "\\" in path
-        or ":" in path
-        or path.startswith(("/", "~"))
-    )
-
-
 def c_includes_are_unsafe(code: str) -> bool:
-    """True when a C/C++ block names a file outside a plain relative/system header.
+    """True unless every file-naming construct in a C/C++ block is a plain include.
 
-    A compiler diagnostic quotes the offending source line, so an include of an
-    absolute, parent-relative, UNC or computed path would turn the syntax check
-    into a host file read.  Trigraphs, digraphs, line splices and comments are
-    normalised first so they cannot hide the directive.
+    A compiler diagnostic can quote file contents (``#embed`` in a
+    ``static_assert`` message, a ``#include``d line), so the syntax check must
+    never be able to open a host file.  This is an allow-list over the *raw*
+    text, with no comment or literal stripping to desynchronise (``1'0`` digit
+    separators, raw strings, ``#/*\n*/include``): trigraphs, ``%:`` digraphs,
+    universal character names and NULs refuse the block outright, and any line
+    that contains one of the directive words anywhere (comment, string,
+    identifier included) must be exactly ``#include <name>`` / ``#include
+    "name"`` with a simple name.  Anything else is inconclusive (a harmless
+    false positive for the gate).
     """
-    text = str(code or "").replace("??=", "#").replace("??/", "\\")
-    text = text.replace("%:%:", "##").replace("%:", "#")
-    text = _C_SPLICE.sub("", text)
-    text = _C_TOKEN.sub(lambda m: " " if m.group(0).startswith("/") else m.group(0), text)
-    if re.search(r"_Pragma\b", text):
-        return True  # a macro can build ``GCC dependency "<path>"``
-    for match in _C_DIRECTIVE.finditer(text):
-        if match.group(1).lower().startswith("pragma"):
+    raw = str(code or "")
+    if "??" in raw or "%:" in raw or "\\u" in raw or "\\U" in raw or "\x00" in raw:
+        return True
+    text = _C_SPLICE.sub("", raw)
+    for line in text.splitlines():
+        if not any(word in line for word in _C_DIRECTIVE_WORDS):
+            continue
+        match = _C_ALLOWED_LINE.match(line)
+        if match is None:
             return True
-        literal = _C_LITERAL_PATH.match(match.group("rest"))
-        if literal is None or _unsafe_include_path(literal.group(1) or literal.group(2) or ""):
-            return True
-    for match in _C_HAS.finditer(text):
-        literal = _C_LITERAL_PATH.match(match.group("rest"))
-        if literal is None or _unsafe_include_path(literal.group(1) or literal.group(2) or ""):
+        name = match.group("angle") or match.group("quoted") or ""
+        if ".." in name or name.startswith("/"):
             return True
     return False
 

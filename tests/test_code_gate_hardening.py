@@ -90,8 +90,23 @@ def test_file_naming_vectors_leak_nothing_through_gate_prompt_or_banner(secret, 
 @pytest.mark.parametrize("code,unsafe", [
     ("#include <stdio.h>\n#include \"local.h\"\n#include <sys/types.h>", False),
     ("#include <stdio.h>\nint main(void){return 0;}", False),
-    ("// #include \"/etc/passwd\"\nint x;", False),
-    ("/* #include \"/etc/passwd\" */\nint x;", False),
+    ("#include <sys/types.h>\n#include <vector> // the usual", False),
+    ("// #include \"/etc/passwd\"\nint x;", True),  # allow-list: any mention must be a plain include
+    ("/* #include \"/etc/passwd\" */\nint x;", True),
+    ("int myinclude = 1;", True),
+    ("#/*\n*/include \"/etc/passwd\"", True),
+    ("#include </etc/passwd>", True),
+    ('#include "../x.h"', True),
+    ("#include <../x.h>", True),
+    ("#include <a/../b.h>", True),
+    ("#pragma once", True),
+    ("#embed \"x\"", True),
+    ("#import <x>", True),
+    ("#if __has_include(<x>)\n#endif", True),
+    ("int a = 1'0; const char* s = \"'/*\";\n#embed \"/x\"\n// */", True),
+    ("int x = 1; // \\u0041", True),
+    ("??=include <x.h>", True),
+    ("%:include <x.h>", True),
     ('#include "/etc/passwd"', True),
     ('#include "a/../b.h"', True),
     ('#include "a\\\\b.h"', True),
@@ -497,3 +512,99 @@ def test_repair_recheck_skipped_for_budget_returns_the_repair_unverified_without
         )
     assert out == (fixed, None, False)
     assert "NOT VERIFIED" not in out[0] and recorded == []
+
+
+# --- the include screen is an allow-list over the raw text ----------------------------------------
+
+
+def test_digit_separator_desync_cannot_hide_an_embed(secret, no_tool_runs):
+    path = str(secret).replace("\\", "/")
+    code = (
+        "int a = 1'0; const char* s = \"'/*\";\n"
+        "constexpr char d[] = {\n"
+        '#embed "%s"\n'
+        ", 0};\n"
+        "struct M { constexpr unsigned long size() const { return 4; } "
+        "constexpr const char* data() const { return d; } };\n"
+        "static_assert(sizeof(d) == 0, M{});\n"
+        "// */\n"
+        "int main() { return 0; }" % path
+    )
+    prompts = []
+    reply = fence("cpp", code)
+    out = server._apply_code_gate(
+        reply, interaction_id="iid", regenerate=lambda p: prompts.append(p) or reply,
+        allow_execution=False,
+    )
+    assert out == (reply, None, False) and prompts == [] and SECRET not in out[0]
+
+
+def test_multiline_comment_directive_and_identifier_vectors_are_inconclusive(secret, no_tool_runs):
+    path = str(secret).replace("\\", "/")
+    for code in (
+        '#/*\n*/include "%s"\nint main(void) { return 0; }' % path,
+        "int myinclude = 1;\nint main(void) { return 0; }",
+        '#include "../x.h"\nint main(void) { return 0; }',
+        "#include <%s>\nint main(void) { return 0; }" % path,
+    ):
+        result = web_code_checks.check_block("c", code, allow_execution=False)
+        assert result["inconclusive"] is True and result["error"] is None
+
+
+@pytest.mark.skipif(not shutil.which("g++") and not shutil.which("clang++"), reason="no C++ compiler")
+@pytest.mark.parametrize("code,broken", [
+    ("#include <vector>\nint main() { std::vector<int> v; return (int)v.size(); }", False),
+    ("#include <vector>\nint main() { std::vector<int> v; return (int)v.size() }", True),
+    ("#include <sys/types.h>\nint main() { return 0; }", False),
+    ('#include "foo.h"\nint main() { return 0; }', None),  # foo.h is absent: inconclusive
+])
+def test_ordinary_includes_are_still_compiled(monkeypatch, code, broken):
+    spawned = []
+    real = code_check._run_external_process
+    monkeypatch.setattr(
+        code_check, "_run_external_process",
+        lambda cmd, rem, cwd=None: spawned.append(cmd[0]) or real(cmd, rem, cwd),
+    )
+    result = web_code_checks.check_block("cpp", code, allow_execution=False)
+    assert spawned, "the compiler must run for a plain include"
+    if broken is None:
+        assert result["inconclusive"] is True
+    else:
+        assert bool(result["error"]) is broken
+
+
+def test_static_assert_message_text_is_never_echoed(monkeypatch):
+    stderr = "%s:6:25: error: static assertion failed: " + SECRET + "\n"
+    monkeypatch.setattr(web_code_checks.shutil, "which", lambda name: "g++")
+    monkeypatch.setattr(
+        code_check, "_run_external_process",
+        lambda cmd, rem, cwd=None: (1, "", stderr % cmd[-1], False),
+    )
+    result = web_code_checks.check_block("cpp", "int x;", allow_execution=False)
+    assert result["error"] and result["error"].endswith("static assertion failed")
+    assert SECRET not in repr(result)
+
+
+def test_review_rejects_a_different_block_turning_inconclusive():
+    now = [0.0]
+
+    def check(language, code, **kw):
+        now[0] += 1
+        if "UNSURE" in code:
+            return {"error": None, "inconclusive": True, "executed": False}
+        return {"error": None, "inconclusive": False, "executed": False}
+
+    def gate(text, *, repair=True):
+        return web_code_gate.run_web_code_gate(
+            text, interaction_id=None, regenerate=None, allow_execution=False, timeout=8,
+            max_repairs=1, targets_fn=policy.web_code_gate_targets, check_fn=check,
+            redact_fn=lambda t: t, record_unavailable_fn=lambda n: None,
+            record_failure_fn=lambda i: None,
+        )
+
+    # block 0 was inconclusive originally; block 1 was really checked
+    original = fence("js", "const a = 1; // UNSURE") + fence("js", "const b = 2;")
+    reviewed = fence("js", "const a = 1; // UNSURE, kept") + fence("js", "const b = 2; // UNSURE now")
+    with web_code_gate.deadline_scope(30, clock=lambda: now[0]):
+        out = review.gate_and_review(original, gate=gate, ask=lambda p, b: reviewed, review_enabled=True)
+    assert out[0] == original and out[2] is False
