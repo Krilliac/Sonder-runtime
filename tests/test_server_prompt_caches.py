@@ -170,3 +170,35 @@ def test_model_context_and_geometry_caches_are_bounded_oldest_first(monkeypatch)
     finally:
         server._MODEL_CONTEXT_CACHE.clear()
         server._MODEL_GEOMETRY_CACHE.clear()
+
+
+def test_thinking_capability_cache_is_bounded_oldest_first():
+    saved = dict(server._THINKING_CAPABILITY_CACHE)
+    server._THINKING_CAPABILITY_CACHE.clear()
+    try:
+        for i in range(300):
+            server._remember_thinking_model(f"reasoner-{i}")
+        assert len(server._THINKING_CAPABILITY_CACHE) <= 256
+        assert "reasoner-0" not in server._THINKING_CAPABILITY_CACHE
+        assert server._THINKING_CAPABILITY_CACHE.get("reasoner-299") is True
+    finally:
+        server._THINKING_CAPABILITY_CACHE.clear()
+        server._THINKING_CAPABILITY_CACHE.update(saved)
+
+
+def test_model_context_memory_tables_are_bounded_oldest_first():
+    memory = server._MODEL_CONTEXT_MEMORY
+    memory.clear()
+    try:
+        for i in range(300):
+            name = f"ctxmem-{i}"
+            memory.settle(name, 4096, 8192, "1B")
+            memory.metadata_unavailable(f"never-probed-{i}", None, None, cloud=False, pinned=False)
+        assert len(memory._last_success) <= 256
+        assert len(memory._declared) <= 256
+        assert len(memory._unprobed_logged) <= 256
+        assert memory.recall("ctxmem-0") == (None, None)
+        assert memory.recall("ctxmem-299") == (8192, "1B")
+        assert memory.declared_for("ctxmem-299") == 4096
+    finally:
+        memory.clear()

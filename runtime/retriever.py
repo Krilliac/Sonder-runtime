@@ -7,11 +7,6 @@ import re
 import threading
 from datetime import datetime, timedelta, timezone
 
-try:
-    import numpy as _np
-except ImportError:  # pragma: no cover - stdlib fallback
-    _np = None
-
 import sonder_runtime.adapters.embeddings as embeddings
 from sonder_runtime.adapters import memory_rerank, memory_store
 
@@ -238,18 +233,11 @@ def _build_lesson_vector_buckets(conn):
 
     buckets = {}
     for key, ids in grouped_ids.items():
-        vecs = grouped_vecs[key]
-        if _np is not None:
-            mat = _np.asarray(vecs, dtype=_np.float64)
-            norms = _np.linalg.norm(mat, axis=1, keepdims=True)
-            mat = mat / norms
-            buckets[key] = (tuple(ids), mat)
-        else:
-            unit_vecs = []
-            for v in vecs:
-                norm = math.sqrt(sum(x * x for x in v))
-                unit_vecs.append(tuple(x / norm for x in v))
-            buckets[key] = (tuple(ids), tuple(unit_vecs))
+        unit_vecs = []
+        for v in grouped_vecs[key]:
+            norm = math.sqrt(sum(x * x for x in v))
+            unit_vecs.append(tuple(x / norm for x in v))
+        buckets[key] = (tuple(ids), tuple(unit_vecs))
     return buckets
 
 
@@ -295,40 +283,25 @@ def _semantic_rank_with_compatibility(
         return [], False
     q_dim = len(qv)
     target_rev = (embedding_revision or None) if embedding_revision is not None else None
-    if _np is not None:
-        q_arr = _np.asarray(qv, dtype=_np.float64)
-        q_norm = float(_np.linalg.norm(q_arr))
-        if q_norm == 0.0:
-            return [], False
-        q_unit = q_arr / q_norm
-    else:
-        q_norm = math.sqrt(sum(x * x for x in qv))
-        if q_norm == 0.0:
-            return [], False
-        q_unit = tuple(x / q_norm for x in qv)
+    q_norm = math.sqrt(sum(x * x for x in qv))
+    if q_norm == 0.0:
+        return [], False
+    q_unit = tuple(x / q_norm for x in qv)
 
     scored = []
     compatible = False
-    for (b_dim, b_model, b_rev), (ids, matrix_or_vecs) in buckets.items():
+    for (b_dim, b_model, b_rev), (ids, unit_vecs) in buckets.items():
         if b_dim != q_dim:
             continue
         if embedding_model and b_model != embedding_model:
             continue
         if embedding_revision is not None and b_rev != target_rev:
             continue
-        if _np is not None:
-            sims = (matrix_or_vecs @ q_unit).tolist()
-            for lid, sim in zip(ids, sims):
-                if lid in excluded:
-                    continue
-                compatible = True
-                scored.append((sim, lid))
-        else:
-            for lid, vec in zip(ids, matrix_or_vecs):
-                if lid in excluded:
-                    continue
-                compatible = True
-                scored.append((sum(a * b for a, b in zip(q_unit, vec)), lid))
+        for lid, vec in zip(ids, unit_vecs):
+            if lid in excluded:
+                continue
+            compatible = True
+            scored.append((sum(a * b for a, b in zip(q_unit, vec)), lid))
     scored.sort(reverse=True)
     return [lid for _, lid in scored[:limit]], compatible
 

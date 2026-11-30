@@ -58,7 +58,14 @@ def lessons_write_version():
     return _LESSONS_WRITE_VERSION
 
 
-def _bump_lessons_write_version():
+def bump_lessons_write_version():
+    """Invalidate process-local lesson caches after a lesson/embedding write.
+
+    Every writer that changes a lesson's text or embedding outside this
+    module's own helpers (raw SQL repairs, for one) must call this after its
+    commit; the lesson vector cache cannot otherwise see an in-place update
+    that leaves the row count and ids unchanged.
+    """
     global _LESSONS_WRITE_VERSION
     with _LESSONS_WRITE_VERSION_LOCK:
         _LESSONS_WRITE_VERSION += 1
@@ -317,45 +324,7 @@ CREATE TABLE IF NOT EXISTS memory_authoritative_fact_activation (
 _SCHEMA += AUTHORITATIVE_INDEX_DDL
 
 
-_INITIALIZED_DB_PATHS_LOCK = globals().get(
-    "_INITIALIZED_DB_PATHS_LOCK", threading.Lock()
-)
-_INITIALIZED_DB_PATHS = globals().get("_INITIALIZED_DB_PATHS", {})
-_INITIALIZED_DB_PATHS_MAX = 128
-
-
-def reset_initialized_db_cache():
-    """Clear the process-local cache of already-initialized SQLite DB paths."""
-    with _INITIALIZED_DB_PATHS_LOCK:
-        _INITIALIZED_DB_PATHS.clear()
-
-
-def _db_file_identity(path):
-    """Return ``(norm_path, stat_sig_or_None)`` for a file-backed DB, else None."""
-    if not path:
-        return None
-    raw = os.fspath(path)
-    if not isinstance(raw, str):
-        raw = os.fsdecode(raw)
-    if raw == ":memory:" or raw.startswith("file:"):
-        return None
-    norm = os.path.normcase(os.path.abspath(raw))
-    try:
-        st = os.stat(norm)
-    except OSError:
-        return norm, None
-    if st.st_size <= 0:
-        return norm, None
-    return norm, (st.st_dev, st.st_ino, st.st_ctime_ns)
-
-
 def connect(path=":memory:", check_same_thread=True):
-    file_id = _db_file_identity(path)
-    stamp = _schema_stamp()
-    already_initialized = False
-    if file_id is not None and file_id[1] is not None:
-        with _INITIALIZED_DB_PATHS_LOCK:
-            already_initialized = _INITIALIZED_DB_PATHS.get(file_id[0]) == (file_id[1], stamp)
     conn = owned_sqlite_connect(path, check_same_thread=check_same_thread)
     try:
         conn.row_factory = sqlite3.Row
@@ -369,19 +338,8 @@ def connect(path=":memory:", check_same_thread=True):
         # turn. It surfaced in the desktop app as "Connection closed before full
         # header was received", with the OperationalError only in the server log.
         conn.execute("PRAGMA busy_timeout=30000")
-        if not already_initialized:
-            conn.execute("PRAGMA journal_mode=WAL")
-            init_db(conn)
-            if file_id is not None:
-                fresh_id = _db_file_identity(file_id[0])
-                if fresh_id is not None and fresh_id[1] is not None:
-                    with _INITIALIZED_DB_PATHS_LOCK:
-                        if fresh_id[0] in _INITIALIZED_DB_PATHS:
-                            del _INITIALIZED_DB_PATHS[fresh_id[0]]
-                        _INITIALIZED_DB_PATHS[fresh_id[0]] = (fresh_id[1], stamp)
-                        while len(_INITIALIZED_DB_PATHS) > _INITIALIZED_DB_PATHS_MAX:
-                            oldest = next(iter(_INITIALIZED_DB_PATHS))
-                            del _INITIALIZED_DB_PATHS[oldest]
+        conn.execute("PRAGMA journal_mode=WAL")
+        init_db(conn)
     except BaseException:
         conn.close()
         raise
@@ -570,7 +528,7 @@ def _migrate(conn):
             "WHERE embedding IS NOT NULL AND embedding_dim IS NULL "
             "AND length(embedding) > 0 AND length(embedding) % 4 = 0"
         )
-        _bump_lessons_write_version()
+        bump_lessons_write_version()
     tombstone_cols = _column_names(conn, "lesson_tombstones")
     if "source_interaction" not in tombstone_cols:
         # Legacy tombstones cannot be safely attributed to an interaction after
@@ -1947,7 +1905,7 @@ def _insert_lesson_rows(
     conn.execute(
         "INSERT INTO lessons_fts(lesson_id, text) VALUES(?, ?)", (lesson_id, text)
     )
-    _bump_lessons_write_version()
+    bump_lessons_write_version()
     return lesson_id
 
 
@@ -2011,7 +1969,11 @@ def lessons_cache_fingerprint(conn):
     """Return ``(db_key, version_token)`` for process-level lesson vector caching.
 
     Returns ``None`` while ``conn.in_transaction`` is True so uncommitted writes
-    stay visible to the active transaction and never pollute the shared cache.
+    stay visible to the active transaction and never pollute the shared cache,
+    and for a database with no file (``:memory:`` or temporary): such a
+    database is private to its connection, and the only process-wide key for a
+    connection, ``id(conn)``, is reused after garbage collection, so a later
+    connection could be served another database's vectors.
     """
     if getattr(conn, "in_transaction", False):
         return None
@@ -2022,6 +1984,8 @@ def lessons_cache_fingerprint(conn):
             if row[1] == "main":
                 db_file = row[2] or ""
                 break
+        if not db_file:
+            return None
         summary = conn.execute(
             "SELECT COUNT(*), COALESCE(MAX(rowid), 0), "
             "COALESCE(MIN(id), ''), COALESCE(MAX(id), '') FROM lessons"
@@ -2033,13 +1997,8 @@ def lessons_cache_fingerprint(conn):
     min_id = str(summary[2] or "") if summary is not None else ""
     max_id = str(summary[3] or "") if summary is not None else ""
     write_ver = lessons_write_version()
-    if db_file:
-        db_key = ("file", os.path.normcase(os.path.abspath(db_file)))
-        return db_key, (write_ver, count, max_rowid, min_id, max_id)
-    db_key = ("mem", id(conn))
-    return db_key, (
-        write_ver, count, max_rowid, min_id, max_id, int(getattr(conn, "total_changes", 0)),
-    )
+    db_key = ("file", os.path.normcase(os.path.abspath(db_file)))
+    return db_key, (write_ver, count, max_rowid, min_id, max_id)
 
 
 def _embedding_blob_integrity(blob):
@@ -2188,7 +2147,7 @@ def refresh_lesson_embedding(
     cur = conn.execute(sql, tuple(params))
     conn.commit()
     if cur.rowcount > 0:
-        _bump_lessons_write_version()
+        bump_lessons_write_version()
     return cur.rowcount > 0
 
 
@@ -2500,7 +2459,7 @@ def _delete_lesson_rows(conn, lesson_id):
     conn.execute("DELETE FROM lessons_fts WHERE lesson_id=?", (lesson_id,))
     conn.execute("DELETE FROM lesson_usage WHERE lesson_id=?", (lesson_id,))
     if cur.rowcount > 0:
-        _bump_lessons_write_version()
+        bump_lessons_write_version()
     return cur.rowcount > 0
 
 

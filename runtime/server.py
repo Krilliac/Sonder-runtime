@@ -944,7 +944,7 @@ def _remember_thinking_model(model):
     if not name:
         return
     with _THINKING_CAPABILITY_LOCK:
-        _THINKING_CAPABILITY_CACHE[name] = True
+        _bounded_cache_put(_THINKING_CAPABILITY_CACHE, name, True)
 
 
 def _known_thinking_model(model) -> bool:
@@ -1876,7 +1876,9 @@ _MODEL_CONTEXT_CACHE_NEGATIVE_TTL = 30.0
 # Attention geometry parsed from the same /api/show response, guarded by
 # _MODEL_CONTEXT_CACHE_LOCK; None records "not modelled", not a failure.
 _MODEL_GEOMETRY_CACHE = {}
-_MODEL_CONTEXT_MEMORY = model_context_memory.ModelContextMemory()
+_MODEL_CONTEXT_MEMORY = model_context_memory.ModelContextMemory(
+    max_entries=_MODEL_METADATA_CACHE_MAX_SIZE,
+)
 _RESIDENCY_FEEDBACK = None
 _RESIDENCY_FEEDBACK_LOCK = threading.Lock()
 _PINNED_OLLAMA_ORIGIN = contextvars.ContextVar("sonder_pinned_ollama_origin", default=None)

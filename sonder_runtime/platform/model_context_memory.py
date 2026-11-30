@@ -11,7 +11,9 @@ probe happened to succeed.  This tracker remembers, per model:
 * which never-probed models were already reported, so the log fires once.
 
 Thread-safe: every method takes the tracker's own lock.  Cloud names are never
-tracked or probed.
+tracked or probed.  Each per-model table is bounded (``max_entries``, oldest
+first evicted), so a long-lived process that sees many model names cannot grow
+it without limit; an evicted model is simply probed (and logged) afresh.
 """
 
 import logging
@@ -21,6 +23,17 @@ import sonder_runtime.platform.context_policy as context_policy
 import sonder_runtime.platform.declared_context as declared_context
 
 _LOG = logging.getLogger("sonder.server")
+
+DEFAULT_MAX_ENTRIES = 256
+
+
+def _bounded_put(table, key, value, max_entries):
+    """Insert ``key`` with oldest-first eviction once ``table`` exceeds the cap."""
+    if key in table:
+        del table[key]
+    table[key] = value
+    while len(table) > max_entries:
+        del table[next(iter(table))]
 
 
 def model_key(name) -> str:
@@ -36,11 +49,13 @@ def model_key(name) -> str:
 
 
 class ModelContextMemory:
-    def __init__(self):
+    def __init__(self, max_entries=DEFAULT_MAX_ENTRIES):
         self._lock = threading.Lock()
+        self._max_entries = max(1, int(max_entries))
         self._last_success = {}
         self._declared = {}
-        self._unprobed_logged = set()
+        # Insertion-ordered dict used as a set so the oldest entry can be evicted.
+        self._unprobed_logged = {}
 
     def clear(self) -> None:
         with self._lock:
@@ -74,10 +89,12 @@ class ModelContextMemory:
         key = model_key(model)
         with self._lock:
             if declared is not False:
-                self._last_success[key] = (context_length, parameter_size)
+                _bounded_put(
+                    self._last_success, key, (context_length, parameter_size), self._max_entries,
+                )
                 resolved = declared_context.resolve_declared_context(declared, context_length)
                 if resolved:
-                    self._declared[key] = resolved
+                    _bounded_put(self._declared, key, resolved, self._max_entries)
                 else:
                     self._declared.pop(key, None)
                 return context_length, parameter_size
@@ -101,7 +118,7 @@ class ModelContextMemory:
                 return False
             first = key not in self._unprobed_logged and not pinned
             if first:  # a pin skips the log, so the line still appears once unpinned
-                self._unprobed_logged.add(key)
+                _bounded_put(self._unprobed_logged, key, None, self._max_entries)
         if first:
             _LOG.info(
                 "model %r has no successful metadata probe yet; context is capped at %d",

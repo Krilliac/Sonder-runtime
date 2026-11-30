@@ -144,52 +144,41 @@ def test_server_answer_queries_project_facts_newest_first_without_embedding(monk
         conn.close()
 
 
-def test_connect_skips_wal_pragma_and_init_db_after_first_init(tmp_path, monkeypatch):
+def test_connect_reinitializes_a_database_overwritten_in_place(tmp_path):
+    """An in-place overwrite keeps the file's device, inode and (on Windows,
+    where st_ctime is the creation time) ctime; connect must still run
+    init_db on what is now an unmigrated database."""
     import sqlite3
 
-    db = tmp_path / "repeat.db"
-    executed_per_open: list[list[str]] = []
-    real_owned = memory_store.owned_sqlite_connect
-
-    def tracing_owned(path, **kwargs):
-        conn = real_owned(path, **kwargs)
-        log: list[str] = []
-        executed_per_open.append(log)
-        conn.set_trace_callback(log.append)
-        return conn
-
-    init_calls = []
-    real_init = memory_store.init_db
-
-    def spy_init(conn):
-        init_calls.append(1)
-        return real_init(conn)
-
-    monkeypatch.setattr(memory_store, "owned_sqlite_connect", tracing_owned)
-    monkeypatch.setattr(memory_store, "init_db", spy_init)
-
-    c1 = memory_store.connect(str(db))
-    c1.close()
-    assert len(init_calls) == 1
-    assert any("journal_mode=WAL" in s for s in executed_per_open[0])
-
-    c2 = memory_store.connect(str(db))
+    db = tmp_path / "overwritten.db"
+    first = memory_store.connect(str(db))
     try:
-        assert len(init_calls) == 1
-        assert not any("journal_mode" in s for s in executed_per_open[1]), executed_per_open[1]
-        assert any("busy_timeout=30000" in s for s in executed_per_open[1]), executed_per_open[1]
-        c2.set_trace_callback(None)
-        assert c2.execute("PRAGMA journal_mode").fetchone()[0].lower() == "wal"
-        assert c2.execute("PRAGMA busy_timeout").fetchone()[0] == 30000
+        assert first.execute("SELECT COUNT(*) FROM lessons").fetchone()[0] == 0
     finally:
-        c2.close()
+        first.close()
 
-    # Replacing the file with a fresh empty DB must trigger re-initialization.
-    db.unlink()
-    c3 = memory_store.connect(str(db))
-    c3.close()
-    assert len(init_calls) == 2
-    assert any("journal_mode=WAL" in s for s in executed_per_open[2])
+    blank = tmp_path / "blank.db"
+    raw = sqlite3.connect(str(blank))
+    try:
+        raw.execute("CREATE TABLE unrelated(v)")
+        raw.commit()
+    finally:
+        raw.close()
+    with open(db, "r+b") as handle:
+        handle.seek(0)
+        handle.write(blank.read_bytes())
+        handle.truncate()
+    for suffix in ("-wal", "-shm"):
+        sidecar = tmp_path / ("overwritten.db" + suffix)
+        if sidecar.exists():
+            sidecar.unlink()
+
+    second = memory_store.connect(str(db))
+    try:
+        assert second.execute("SELECT COUNT(*) FROM lessons").fetchone()[0] == 0
+        assert second.execute("PRAGMA journal_mode").fetchone()[0].lower() == "wal"
+    finally:
+        second.close()
 
 
 def test_turn_db_scope_reuses_thread_local_handle_and_closes_on_exit(tmp_path, monkeypatch):

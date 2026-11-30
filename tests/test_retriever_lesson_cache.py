@@ -161,3 +161,50 @@ def test_lesson_embedding_cache_preserves_exclude_ids_and_provenance(tmp_path):
         assert compat_post_rb is True and "L_TX" not in ranked_post_rb
     finally:
         conn.close()
+
+
+def test_self_heal_embedding_repair_invalidates_the_lesson_vector_cache(tmp_path):
+    import self_heal
+
+    db = str(tmp_path / "memory.db")
+    conn = memory_store.connect(db)
+    try:
+        memory_store.add_lesson(conn, "L1", "lesson", None, "i1")
+        conn.execute(
+            "UPDATE lessons SET embedding=?, embedding_model=?, "
+            "embedding_revision=?, embedding_dim=? WHERE id='L1'",
+            (b"bad", "stale-model", "stale-revision", 999),
+        )
+        conn.commit()
+    finally:
+        conn.close()
+    before = memory_store.lessons_write_version()
+    _after, actions = self_heal.repair(db, apply=True)
+    assert any("cleared bad embedding" in a for a in actions)
+    # The raw UPDATE leaves count and ids unchanged; only the write version
+    # can tell the process-local vector cache that a lesson changed.
+    assert memory_store.lessons_write_version() > before
+
+
+def test_in_memory_databases_are_never_served_from_the_shared_vector_cache():
+    # id(conn) is reused once a connection is collected, so an in-memory DB has
+    # no stable process-wide key and must not be cached across connections.
+    conn = memory_store.connect(":memory:")
+    try:
+        memory_store.add_lesson(
+            conn, "L1", "one", _blob([1.0, 0.0]), "i1",
+            embedding_model="m1", embedding_revision="r1", embedding_dim=2,
+        )
+        assert memory_store.lessons_cache_fingerprint(conn) is None
+        retriever.clear_lesson_vector_cache()
+        ranked, compat = retriever._semantic_rank_with_compatibility(
+            conn, [1.0, 0.0], limit=5, embedding_model="m1", embedding_revision="r1",
+        )
+        assert compat is True and ranked == ["L1"]
+        assert retriever._LESSON_VECTOR_CACHE == {}
+    finally:
+        conn.close()
+
+
+def test_retriever_has_no_untested_numpy_branch():
+    assert not hasattr(retriever, "_np")
