@@ -58,7 +58,7 @@ def _trickle_until_closed(sock, chunks, interval=0.3, limit=8.0):
             sock.settimeout(interval)
             if sock.recv(1) == b"":
                 return time.monotonic() - start
-        except socket.timeout:
+        except TimeoutError:
             continue
         except OSError:
             return time.monotonic() - start
@@ -70,7 +70,7 @@ def _read_response(sock):
     while b"\r\n\r\n" not in data:
         data += sock.recv(4096)
     head, _, rest = data.partition(b"\r\n\r\n")
-    length = int([h for h in head.split(b"\r\n") if h.lower().startswith(b"content-length")][0].split(b":")[1])
+    length = int(next(h for h in head.split(b"\r\n") if h.lower().startswith(b"content-length")).split(b":")[1])
     while len(rest) < length:
         rest += sock.recv(4096)
     return head, rest
@@ -99,24 +99,69 @@ def test_normal_request_succeeds(port):
     sock.close()
 
 
-def test_keep_alive_second_request_gets_fresh_deadline(port):
+def test_keep_alive_second_request_gets_fresh_deadline(port, monkeypatch):
+    monkeypatch.setattr(_Echo, "request_header_deadline_seconds", 2.5)
+    monkeypatch.setattr(_Echo, "request_body_deadline_seconds", 2.5)
     sock = _connect(port)
     sock.sendall(b"GET / HTTP/1.1\r\nHost: h\r\n\r\n")
     assert _read_response(sock)[1] == b"ok"
-    time.sleep(1.0)
-    # Second request starts 1.0 s after the first connection event and takes
-    # 1.0 s more to send: past one deadline measured from connect, inside a
-    # fresh one.
+    # Each leg is about half a deadline (2x headroom); together they exceed one
+    # deadline measured from the first request, so only a reset passes.
+    time.sleep(1.3)
     sock.sendall(b"POST /x HTTP/1.1\r\nHost: h\r\nContent-Length: 4\r\n\r\n")
-    time.sleep(1.0)
+    time.sleep(1.3)
     sock.sendall(b"abcd")
     assert _read_response(sock)[1] == b"4"
     sock.close()
 
 
+def test_expect_100_continue_body_trickle_is_cut_at_body_deadline(port):
+    sock = _connect(port)
+    sock.sendall(b"POST /x HTTP/1.1\r\nHost: h\r\nContent-Length: 1000\r\nExpect: 100-continue\r\n\r\n")
+    assert sock.recv(64).startswith(b"HTTP/1.1 100")
+    elapsed = _trickle_until_closed(sock, [b"a"] * 60)
+    sock.close()
+    assert elapsed is not None and elapsed < 4.0
+
+
+def test_read_after_expiry_raises_at_once():
+    left, right = socket.socketpair()
+    try:
+        reader = request_deadline.DeadlineReader(left)
+        reader.arm(0.2, "body")
+        buf = bytearray(8)
+        with pytest.raises(TimeoutError):
+            reader.readinto(buf)
+        assert reader.expired
+        right.sendall(b"x" * 200)
+        start = time.monotonic()
+        with pytest.raises(TimeoutError):
+            reader.readinto(buf)
+        assert time.monotonic() - start < 0.1
+    finally:
+        left.close()
+        right.close()
+
+
+def test_bytes_already_buffered_are_taken_after_deadline_passes():
+    left, right = socket.socketpair()
+    try:
+        reader = request_deadline.DeadlineReader(left)
+        reader.arm(0.05, "body")
+        right.sendall(b"abcd")
+        time.sleep(0.2)
+        buf = bytearray(8)
+        assert reader.readinto(buf) == 4
+        with pytest.raises(TimeoutError):
+            reader.readinto(buf)
+    finally:
+        left.close()
+        right.close()
+
+
 def test_large_body_at_reasonable_rate_is_not_cut_off(port, monkeypatch):
-    monkeypatch.setattr(request_deadline, "MIN_BODY_RATE_BYTES_PER_SECOND", 40_000)
-    body = b"z" * 100_000  # scaled deadline 2.5 s beats the 1.5 s base
+    monkeypatch.setattr(request_deadline, "MIN_BODY_RATE_BYTES_PER_SECOND", 20_000)
+    body = b"z" * 100_000  # scaled deadline 5 s; sending takes 2 s, past the 1.5 s base
     sock = _connect(port)
     sock.sendall(b"POST /x HTTP/1.1\r\nHost: h\r\nContent-Length: %d\r\n\r\n" % len(body))
     for i in range(0, len(body), 20_000):

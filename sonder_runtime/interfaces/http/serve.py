@@ -28,6 +28,7 @@ from collections import OrderedDict
 from dataclasses import replace
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
+
 from sonder_runtime.interfaces.http.artifact_transfer import handle_artifact_transfer, is_artifact_route
 from sonder_runtime.interfaces.http import web_app
 from sonder_runtime.adapters.http_request_deadline import DeadlineRequestMixin
@@ -57,7 +58,6 @@ _MEMORY_REPLICATION_SERVICE = None
 _ACCOUNT_LOGOUT_ADMISSION = threading.BoundedSemaphore(2)
 from sonder_runtime.platform import context_policy
 from sonder_runtime.platform.config_environment import env_bool
-
 import logging as _logging_module
 _serve_logger = _logging_module.getLogger(__name__)
 

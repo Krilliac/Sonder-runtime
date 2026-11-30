@@ -4,8 +4,12 @@ Settings (read once at import; see ``REQUEST_TIMEOUT_SECONDS`` in serve.py for
 the per-recv idle timeout these sit on top of).  Both reset for every request
 on a keep-alive connection and stop applying once the response begins:
 
-* ``SONDER_REQUEST_HEADER_DEADLINE_SECONDS`` (default 30, min 5): request line
-  plus headers.
+These bound how long ONE connection can be held; they do not by themselves stop
+a peer that reconnects fast enough to occupy every connection slot.  Per-peer
+limits belong at the proxy or tunnel.
+
+* ``SONDER_REQUEST_HEADER_DEADLINE_SECONDS`` (default 10, min 2): request line
+  plus headers (the served Handler is HTTP/1.0, so no keep-alive wait).
 * ``SONDER_REQUEST_BODY_DEADLINE_SECONDS`` (default 60, min 5): the declared
   body, raised to ``content_length / 16 KiB/s`` (capped at 16 MiB) so large
   artifact uploads still finish.
@@ -33,18 +37,19 @@ from typing import Any
 
 _log = logging.getLogger("sonder_runtime.http.deadline")
 
-
-
-def _env_seconds(name: str, default: int) -> int:
+def _env_seconds(name: str, default: int, minimum: int) -> int:
     try:
-        return max(5, int(os.environ.get(name, "") or default))
+        return max(minimum, int(os.environ.get(name, "") or default))
     except ValueError:
-        return max(5, default)
+        return max(minimum, default)
 
 
-REQUEST_HEADER_DEADLINE_SECONDS = _env_seconds("SONDER_REQUEST_HEADER_DEADLINE_SECONDS", 30)
-REQUEST_BODY_DEADLINE_SECONDS = _env_seconds("SONDER_REQUEST_BODY_DEADLINE_SECONDS", 60)
+REQUEST_HEADER_DEADLINE_SECONDS = _env_seconds("SONDER_REQUEST_HEADER_DEADLINE_SECONDS", 10, 2)
+REQUEST_BODY_DEADLINE_SECONDS = _env_seconds("SONDER_REQUEST_BODY_DEADLINE_SECONDS", 60, 5)
 # Slowest sustained upload rate the body deadline tolerates, in bytes/second.
+# Windows' monotonic clock ticks about every 15.6 ms; a recv timeout that fires
+# within one tick of the deadline is the deadline.
+_CLOCK_SLACK_SECONDS = 0.02
 MIN_BODY_RATE_BYTES_PER_SECOND = 16 * 1024
 MAX_SCALED_BODY_BYTES = 16 * 1024 * 1024
 
@@ -73,26 +78,48 @@ class DeadlineReader(socket.SocketIO):
         self._deadline = None
 
     def _expire(self) -> None:
+        # Sticky: once expired every later read on this connection fails, even
+        # if route code catches the first error and tries to read again.
         if not self.expired:
             self.expired = True
             _log.warning("request %s read deadline exceeded; closing connection", self._phase)
         self._deadline = None
         raise TimeoutError("request read deadline exceeded")
 
+    def _final_nonblocking_read(self, b: Any) -> int | None:
+        """Take bytes already in the kernel buffer; expire only if none are ready."""
+        sock = self._socket
+        prior = sock.gettimeout()
+        sock.settimeout(0)
+        try:
+            got = super().readinto(b)
+        except (BlockingIOError, TimeoutError):
+            got = None
+        finally:
+            try:
+                sock.settimeout(prior)
+            except OSError:
+                pass
+        if got is None:
+            self._expire()
+        return got
+
     def readinto(self, b: Any) -> int | None:
+        if self.expired:
+            raise TimeoutError("request read deadline exceeded")
         deadline = self._deadline
         if deadline is None:
             return super().readinto(b)
         remaining = deadline - time.monotonic()
         if remaining <= 0:
-            self._expire()
+            return self._final_nonblocking_read(b)
         sock = self._socket
         prior = sock.gettimeout()
         sock.settimeout(remaining if prior is None else min(prior, remaining))
         try:
             return super().readinto(b)
         except TimeoutError:
-            if time.monotonic() >= deadline:
+            if time.monotonic() >= deadline - _CLOCK_SLACK_SECONDS:
                 self._expire()
             raise
         finally:
@@ -151,9 +178,15 @@ class DeadlineRequestMixin:
     def send_response_only(self, code: int, message: str | None = None) -> None:
         # The deadline covers reading the request, never generating or
         # streaming the response.
-        if self._deadline_reader is not None:
+        # An interim 1xx (Expect: 100-continue) invites the body, so it stays armed.
+        if self._deadline_reader is not None and code >= 200:
             self._deadline_reader.disarm()
         super().send_response_only(code, message)  # type: ignore[misc]
 
 
-__all__ = ["DeadlineRequestMixin", "DeadlineReader", "body_deadline_seconds", "MIN_BODY_RATE_BYTES_PER_SECOND"]
+__all__ = [
+    "MIN_BODY_RATE_BYTES_PER_SECOND",
+    "DeadlineReader",
+    "DeadlineRequestMixin",
+    "body_deadline_seconds",
+]
