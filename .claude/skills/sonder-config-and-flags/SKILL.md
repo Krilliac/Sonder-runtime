@@ -118,7 +118,7 @@ in `_validate` (`config.py:440-585`).
 | `SONDER_HTTP_SESSION_STATE_LIMIT` | `128` | 2..1024 | `config.py:80`, `463-464` |
 | `SONDER_HTTP_SESSION_STATE_OWNER_LIMIT` | `32` | 1..limit-1 | `config.py:81`, `465-469` |
 | `SONDER_TRAIN_MAX_N` | `500` | >= 1 | `config.py:84`, `470-471` |
-| `SONDER_TLS_TERMINATED_BY_PROXY` | `false` | operator declaration that a TLS proxy fronts the listener; non-loopback needs it, and when true even a loopback bind requires strong credentials (24+ char API key, 32+ char account secret, no local-open) | `config.py:86-89` |
+| `SONDER_TLS_TERMINATED_BY_PROXY` | `false` | operator declaration that a TLS proxy fronts the listener; non-loopback needs it, and when true even a loopback bind requires strong credentials per auth mode (24+ char API key for api-key/both/either, 32+ char account secret for account/both/either, local-open refused) | `config.py:86-89` |
 | `SONDER_QUEUE_DEPTH` | `32` | capacity section; >= 1 | `config.py:131`, `559-563`; reader `adapters/web/lifecycle.py:365` |
 | `SONDER_METRICS` | `1` (enabled) | export of `[observability].metrics_enabled` | `__main__.py:547`; reader `adapters/web/lifecycle.py:354` |
 
