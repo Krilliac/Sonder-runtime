@@ -494,3 +494,102 @@ def test_anti_hijack_prompts_reach_chat_even_with_active_last_iid(monkeypatch):
         assert reply1.startswith("CHAT_OK:ELI5")
         assert reply2.startswith("CHAT_OK:forecast")
         assert len(seen_prompts) == 2
+
+
+
+def test_http_media_routes_require_developer_authority_and_tool_role(monkeypatch):
+    media_calls: list[tuple[str, str]] = []
+    chat_calls: list[str] = []
+    runtime = ts._legacy_runtime()
+
+    monkeypatch.setenv("SONDER_IMAGE_MODEL", "sdxl-turbo:latest")
+    monkeypatch.setattr(
+        runtime,
+        "answer_with_history",
+        lambda prompt, *a, **k: chat_calls.append(prompt) or f"CHAT_FALLBACK:{prompt}",
+    )
+    monkeypatch.setattr(
+        ts._image_generation,
+        "generate_chat_image",
+        lambda prompt, **kw: media_calls.append(("image", prompt))
+        or SimpleNamespace(markdown=f"![img]({prompt})", model_id="sdxl-turbo:latest"),
+    )
+    monkeypatch.setattr(
+        ts._image_generation,
+        "generate_chat_gif",
+        lambda prompt, **kw: media_calls.append(("gif", prompt))
+        or SimpleNamespace(markdown=f"![gif]({prompt})", model_id="gif-studio"),
+    )
+    monkeypatch.setattr(
+        ts._model3d_generation,
+        "generate_chat_3d_model",
+        lambda prompt, **kw: media_calls.append(("3d", prompt))
+        or SimpleNamespace(markdown=f"[3d]({prompt})", model_id="hunyuan3d"),
+    )
+    monkeypatch.setattr(ts.admin_auth, "rate_limit", lambda *_a, **_kw: (True, ""))
+    monkeypatch.setattr(ts.admin_auth, "meter_usage", lambda *_a, **_kw: (True, ""))
+    monkeypatch.setattr(ts, "_handle_work_intent", lambda *_a, **_kw: None)
+
+    current_ctx = [dict(_USER_CTX)]
+    monkeypatch.setattr(ts.Handler, "_request_auth_context", lambda _self: current_ctx[0])
+
+    def _post_with_model(port: int, prompt: str, model: str = "sonder", session: str = "media-gate") -> str:
+        payload = {
+            "model": model,
+            "session": session,
+            "messages": [{"role": "user", "content": prompt}],
+        }
+        body = json.dumps(payload).encode("utf-8")
+        conn = http.client.HTTPConnection("127.0.0.1", port, timeout=30)
+        conn.request("POST", "/v1/chat/completions", body=body, headers={"Content-Type": "application/json"})
+        response = conn.getresponse()
+        status, raw = response.status, response.read()
+        conn.close()
+        assert status == 200, raw
+        return json.loads(raw)["choices"][0]["message"]["content"]
+
+    with _http_server(monkeypatch) as port:
+        # 1. User-role account: natural-language image/gif/3d and explicit image model never invoke generators.
+        current_ctx[0] = {
+            "authorized": True,
+            "mode": "account",
+            "api_key": False,
+            "account": {"role": "user", "username": "alice"},
+        }
+        assert _post_with_model(port, "generate an image of a cat", session="u1").startswith("CHAT_FALLBACK:")
+        assert _post_with_model(port, "animate a cute pixel cat", session="u2").startswith("CHAT_FALLBACK:")
+        assert _post_with_model(port, "generate a 3d model of a medieval lantern", session="u3").startswith("CHAT_FALLBACK:")
+        refusal = _post_with_model(port, "a neon fox", model="sdxl-turbo:latest", session="u4")
+        assert "developer" in refusal.lower()
+        assert media_calls == []
+
+        # 2. Non-developer account even if tool role check were unrestrictive: still blocked without developer authority.
+        orig_restricted = ts._restricted_tool_role
+        monkeypatch.setattr(ts, "_restricted_tool_role", lambda _ctx: None)
+        assert _post_with_model(port, "generate an image of a cat", session="nd1").startswith("CHAT_FALLBACK:")
+        refusal2 = _post_with_model(port, "a neon fox", model="sdxl-turbo:latest", session="nd2")
+        assert "developer" in refusal2.lower()
+        assert media_calls == []
+
+        # 2b. Developer authority present, but restricted tool role active: still blocked by role policy.
+        current_ctx[0] = {
+            "authorized": True,
+            "mode": "account",
+            "api_key": False,
+            "account": {"role": "developer", "username": "dev1"},
+        }
+        monkeypatch.setattr(ts, "_restricted_tool_role", lambda _ctx: "user")
+        assert _post_with_model(port, "generate an image of a cat", session="rt1").startswith("CHAT_FALLBACK:")
+        refusal3 = _post_with_model(port, "a neon fox", model="sdxl-turbo:latest", session="rt2")
+        assert "developer" in refusal3.lower()
+        assert media_calls == []
+
+        # 3. Developer-role account with real tool permissions: reaches image and 3D generators.
+        monkeypatch.setattr(ts, "_restricted_tool_role", orig_restricted)
+        img_reply = _post_with_model(port, "generate an image of a cat", session="d1")
+        explicit_reply = _post_with_model(port, "a neon fox", model="sdxl-turbo:latest", session="d2")
+        m3d_reply = _post_with_model(port, "generate a 3d model of a medieval lantern", session="d3")
+        assert img_reply.startswith("![img](")
+        assert explicit_reply == "![img](a neon fox)"
+        assert m3d_reply.startswith("[3d](")
+        assert [kind for kind, _ in media_calls] == ["image", "image", "3d"]

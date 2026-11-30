@@ -1058,6 +1058,9 @@ def handle_chat_completions(
                     explicit_image_model = (
                         deps.image_generation_mod.is_image_generation_model_name(model)
                     )
+                    media_permitted = bool(
+                        role_runs_tools and serve_mod._developer_authorized(context)
+                    )
                     allow_media_route = allow_control_routes or serve_mod._model_to_tier(
                         model
                     ) in ("general", "code", "fast", "creative")
@@ -1070,6 +1073,7 @@ def handle_chat_completions(
                         image_generation=deps.image_generation_mod,
                         model3d_generation=deps.model3d_generation_mod,
                         logger=logger,
+                        media_permitted=media_permitted,
                     )
                     if media_reply is not None:
                         reply, response_model, response_tier = (
