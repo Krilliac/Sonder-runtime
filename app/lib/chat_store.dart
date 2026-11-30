@@ -159,6 +159,7 @@ class ChatStore {
     _wroteThisSession.clear();
     _protectedNames.clear();
     _migrationPending = false;
+    _legacyBackupFailed = false;
     legacyPrefs = SharedPreferences.getInstance;
     keepUnknownFiles = false;
     _threadsSaveFailed = false;
@@ -171,9 +172,13 @@ class ChatStore {
     persistFailed.value = false;
   }
 
-  /// True while the last save could not write every thread (quota, disk,
-  /// permissions). The UI shows a warning; the next fully successful save
-  /// clears it.
+  /// True while chat history is not safely on disk: the last save could not
+  /// write every thread (quota, disk, permissions), history was never read
+  /// ([keepUnknownFiles]), session rotation state could not be written, or a
+  /// v1 history is still only partly migrated or could not be backed up.
+  /// The UI shows a warning. It is always the OR of those conditions (see
+  /// [_updatePersistFailed]), so a successful save clears it only when none
+  /// of them still holds, and it does not go off and on again between them.
   static final ValueNotifier<bool> persistFailed = ValueNotifier<bool>(false);
 
   static bool _threadsSaveFailed = false;
@@ -184,8 +189,11 @@ class ChatStore {
 
   static void _updatePersistFailed() {
     try {
-      persistFailed.value =
-          _threadsSaveFailed || keepUnknownFiles || _sessionsPersistFailed;
+      persistFailed.value = _threadsSaveFailed ||
+          keepUnknownFiles ||
+          _sessionsPersistFailed ||
+          _migrationPending ||
+          _legacyBackupFailed;
     } catch (_) {}
   }
 
@@ -205,6 +213,11 @@ class ChatStore {
   /// A v1 history was only partly migrated: the first fully successful save
   /// completes the migration (marker written, legacy key removed).
   static bool _migrationPending = false;
+
+  /// An unreadable v1 history could not be copied aside this session: the
+  /// legacy key is its only copy. Cleared by the next [load] that manages
+  /// the copy (or finds nothing left to copy).
+  static bool _legacyBackupFailed = false;
 
   static String _nameFor(String id) {
     final safe = id.replaceAll(RegExp(r'[^A-Za-z0-9_.-]'), '_');
@@ -286,6 +299,7 @@ class ChatStore {
   /// A retry never overwrites a thread file that already exists (the person
   /// may have edited it since), and never deletes anything.
   static Future<List<ChatThread>> _migrateLegacy() async {
+    _legacyBackupFailed = false;
     final names = await backend.list();
     if (names.contains(_migratedName)) return const <ChatThread>[];
     final prefs = await legacyPrefs();
@@ -311,7 +325,8 @@ class ChatStore {
           // The legacy key is the only copy: keep it, write no marker and
           // do not set [_migrationPending] (completing the migration would
           // remove the key). The next start retries the backup.
-          persistFailed.value = true;
+          _legacyBackupFailed = true;
+          _updatePersistFailed();
           return const <ChatThread>[];
         }
       }
@@ -334,7 +349,7 @@ class ChatStore {
         // A write failure is not a corrupt blob: keep the legacy key,
         // write no marker, and retry (see [_migrationPending]).
         _migrationPending = true;
-        persistFailed.value = true;
+        _updatePersistFailed();
         return unsaved;
       }
       await prefs.remove(legacyKey);

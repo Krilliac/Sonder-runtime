@@ -107,7 +107,8 @@ void main() {
     final a1 = merged[1];
     expect(a1.error, isFalse);
     expect(a1.toolRuns, [_a1Run]);
-    expect(a1.diagnostic, 'code: STREAM_DROPPED');
+    // The diagnostic described the failure the server's answer replaces.
+    expect(a1.diagnostic, isEmpty);
 
     final a2 = merged[3];
     expect(a2.reasoning, 'thought about a2');
@@ -132,8 +133,9 @@ void main() {
     c.dispose();
   });
 
-  test('mergeReplayedTranscript drops local fields only for a different message',
-      () {
+  test(
+      'mergeReplayedTranscript keeps a local message the server lacks and '
+      'gives a different server message no local fields', () {
     const local = [
       ChatMessage(role: Role.user, content: 'u1'),
       ChatMessage(
@@ -144,10 +146,13 @@ void main() {
       ChatMessage(role: Role.user, content: 'a different turn'),
     ];
     final merged = mergeReplayedTranscript(local, server);
+    expect(merged, hasLength(3));
     expect(identical(merged[0], local[0]), isTrue);
-    expect(merged[1].role, Role.user);
-    expect(merged[1].content, 'a different turn');
-    expect(merged[1].toolRuns, isEmpty);
+    // The server has no answer to u1: the local one stays, with its card.
+    expect(identical(merged[1], local[1]), isTrue);
+    expect(merged[2].role, Role.user);
+    expect(merged[2].content, 'a different turn');
+    expect(merged[2].toolRuns, isEmpty);
   });
 
   test('persisted tool cards redact credentials in summary, output and error',
