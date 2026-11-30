@@ -47,6 +47,7 @@ import math
 import numbers
 import os
 import re
+import secrets
 import socket
 import ssl  # noqa: F401  (tests patch ssl through this module)
 import sys
@@ -67,6 +68,7 @@ from urllib.parse import quote, urlsplit, urlunsplit
 from ...application.chat import stream_sink
 from ...application.chat.provider_bridge import UnsupportedProviderFeature
 from ...application.context import OperationContext, current_operation_context, local_owner_context
+from ...application.observability.trace_context import child_context, format_traceparent
 from ...application.ports.model_gateway import (
     Embedding,
     ModelRequest,
@@ -1595,7 +1597,33 @@ def correlation_headers(
         headers["X-Sonder-Priority"] = priority
     if not context.cloud_allowed:
         headers["X-Sonder-Local-Only"] = "1"
+    traceparent = _traceparent_header(context)
+    if traceparent is not None:
+        headers["traceparent"] = traceparent
     return headers
+
+
+def _traceparent_header(context: OperationContext) -> str | None:
+    """A valid W3C ``traceparent`` for this turn, or ``None``.
+
+    Sent only on Sonder-Inference calls (this module's ``correlation_headers``
+    is wired to no third-party provider): a trace id is correlation metadata
+    that must not reach an outside service.  A missing or malformed context
+    yields no header; nothing is ever repaired or invented.
+    """
+    parent = getattr(context, "trace_parent", None)
+    if parent is None:
+        return None
+    try:
+        # Validate the caller's context first (child_context ignores its parent
+        # id), then send a fresh span under the same trace id per request.
+        format_traceparent(parent)
+        child = child_context(parent, secrets.token_hex(8))
+        # W3C Trace Context: unknown trace-flags are zeroed on outgoing
+        # requests; only the sampled bit (0x01) is defined at level 1.
+        return format_traceparent(replace(child, flags=child.flags & 0x01))
+    except (TypeError, ValueError, AttributeError):
+        return None
 
 
 def _rfc3339(moment: datetime) -> str:
