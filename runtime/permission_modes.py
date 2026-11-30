@@ -649,6 +649,11 @@ NATIVE_MCP_WORK = {
     "project_open": "safe",
     "project_download": "safe",
     "project_delete": "dangerous",
+    # Link / Unlink folder (design 6.1a, 7.2). Link writes the manifest and a
+    # state-home grant that outlives the call; it also confirms once per folder
+    # in every mode (``ALWAYS_ASK_TOOLS``). Unlink only drops that grant.
+    "project_link": "mutation",
+    "project_unlink": "safe",
 }
 
 # Native-only tools that start a host process. ``risk_of`` grades them
@@ -2318,7 +2323,9 @@ def _unattended_reason(name: str, active: str, risk: str, call: str = "",
             remedies.append(http_approval_text(call))
     noun = _EFFECT_NOUNS.get(risk, "is graded %s" % risk)
     if always_ask:
-        noun = "deletes files, which always asks in every mode"
+        noun = ("links a folder, which always asks in every mode"
+                if name in ALWAYS_ASK_TOOLS
+                else "deletes files, which always asks in every mode")
     text = (
         "%s %s and nobody is here to answer %s's ask, so it is refused "
         "rather than assumed; %s"
@@ -2328,6 +2335,17 @@ def _unattended_reason(name: str, active: str, risk: str, call: str = "",
     if over_http:
         text += ". " + NO_ROUTE_AROUND
     return text
+
+
+# Tools that ask on every call in every mode, including ``auto`` and ``bypass``,
+# though they are not file deletions. ``project_link`` is the one-time
+# confirmation per folder of design 6.1a. This is deliberately not
+# ``DURABLE_AUTHORITY_TOOLS``: that class refuses an unattended caller outright
+# before the approval ledger is consulted, which would leave the HTTP 409 ->
+# ``POST /v1/approvals/{call_id}`` flow with no way to succeed. ``always_ask``
+# keeps the ask in bypass AND lets a one-shot approval bound to the exact call
+# satisfy it. Grants nothing standing: an allow rule cannot waive it.
+ALWAYS_ASK_TOOLS = frozenset({"project_link"})
 
 
 def always_asks(tool_name: str, arguments=None) -> bool:
@@ -2344,6 +2362,8 @@ def always_asks(tool_name: str, arguments=None) -> bool:
     from sonder_runtime.domain.security import delete_calls
 
     name = str(tool_name or "").strip().lstrip("/")
+    if name in ALWAYS_ASK_TOOLS:
+        return True
     try:
         return delete_calls.deletes_files(name, arguments)
     except Exception:
@@ -2637,7 +2657,9 @@ def _decide(tool_name: str, *, interactive: bool, mode: str | None,
     )
     reason = mode_reason(action, active, risk)
     if always_ask and action == ASK:
-        reason = "deleting files asks every time, in every mode (%s)" % reason
+        reason = ("%s every time, in every mode (%s)"
+                  % ("linking a folder asks" if name in ALWAYS_ASK_TOOLS
+                     else "deleting files asks", reason))
     return Decision(action, active, risk, reason, name,
                     source=decision_source, call_id=call)
 
