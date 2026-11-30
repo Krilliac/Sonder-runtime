@@ -166,7 +166,6 @@ def repair(db_path, module_names=None, apply=False):
             actions.append("%s: %s" % (issue.code, action))
 
     conn = memory_store.connect(db_path)
-    embeddings_cleared = False
     try:
         for issue in issues:
             if issue.code == "store_orphan_fts":
@@ -189,14 +188,9 @@ def repair(db_path, module_names=None, apply=False):
                     (issue.target,),
                 )
                 actions.append("cleared bad embedding for lesson %s" % issue.target)
-                embeddings_cleared = True
         conn.commit()
     finally:
         conn.close()
-    if embeddings_cleared:
-        # Raw UPDATE leaves the lesson count and ids unchanged, so the
-        # process-local lesson vector cache must be told explicitly.
-        memory_store.bump_lessons_write_version()
     if not actions:
         actions.append("no repairable issues found")
     return check(db_path, module_names=module_names), actions

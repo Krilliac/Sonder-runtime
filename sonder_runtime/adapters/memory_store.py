@@ -47,28 +47,6 @@ _ABANDONED_DISTILLATION_CLAIMS_LOCK = globals().get(
 _ABANDONED_DISTILLATION_CLAIMS = globals().get(
     "_ABANDONED_DISTILLATION_CLAIMS", set()
 )
-_LESSONS_WRITE_VERSION_LOCK = globals().get(
-    "_LESSONS_WRITE_VERSION_LOCK", threading.Lock()
-)
-_LESSONS_WRITE_VERSION = globals().get("_LESSONS_WRITE_VERSION", 0)
-
-
-def lessons_write_version():
-    """Monotonic process-local counter bumped on lesson insert/update/delete."""
-    return _LESSONS_WRITE_VERSION
-
-
-def bump_lessons_write_version():
-    """Invalidate process-local lesson caches after a lesson/embedding write.
-
-    Every writer that changes a lesson's text or embedding outside this
-    module's own helpers (raw SQL repairs, for one) must call this after its
-    commit; the lesson vector cache cannot otherwise see an in-place update
-    that leaves the row count and ids unchanged.
-    """
-    global _LESSONS_WRITE_VERSION
-    with _LESSONS_WRITE_VERSION_LOCK:
-        _LESSONS_WRITE_VERSION += 1
 
 DISTILLATION_CLAIMED = "claimed"
 DISTILLATION_RETRYABLE = "retryable"
@@ -528,7 +506,6 @@ def _migrate(conn):
             "WHERE embedding IS NOT NULL AND embedding_dim IS NULL "
             "AND length(embedding) > 0 AND length(embedding) % 4 = 0"
         )
-        bump_lessons_write_version()
     tombstone_cols = _column_names(conn, "lesson_tombstones")
     if "source_interaction" not in tombstone_cols:
         # Legacy tombstones cannot be safely attributed to an interaction after
@@ -599,7 +576,37 @@ def _migrate(conn):
 # Bump when _migrate()/post-migration indexes gain a step that _SCHEMA's own
 # text does not change.
 # Schema-text edits are picked up automatically -- see _schema_stamp().
-_MIGRATION_REVISION = 5
+_MIGRATION_REVISION = 6
+
+
+# A database-held version of the lesson vectors, so a process-local cache of
+# decoded embeddings (runtime/retriever.py) can tell that ANY connection, in
+# any process, inserted, deleted or re-embedded a lesson: the MCP server and
+# sonder_serve share one memory.db, and an in-place ``UPDATE ... SET
+# embedding`` changes neither the row count nor the ids. Triggers bump the
+# single counter row in the writer's own transaction, so a rolled-back write
+# never bumps it and a committed one always does, whatever code path wrote it.
+# ``epoch`` is random per database file, so a different database copied over
+# the same path cannot collide with a cached (path, version).
+# Created after _migrate() because the UPDATE trigger names migrated columns.
+_LESSON_VECTOR_VERSION_DDL = (
+    "CREATE TABLE IF NOT EXISTS lesson_vector_version ("
+    "id INTEGER PRIMARY KEY CHECK(id = 1), "
+    "epoch TEXT NOT NULL, "
+    "version INTEGER NOT NULL)",
+    "INSERT OR IGNORE INTO lesson_vector_version(id, epoch, version) "
+    "VALUES(1, lower(hex(randomblob(8))), 0)",
+    "CREATE TRIGGER IF NOT EXISTS lesson_vector_version_on_insert "
+    "AFTER INSERT ON lessons BEGIN "
+    "UPDATE lesson_vector_version SET version = version + 1 WHERE id = 1; END",
+    "CREATE TRIGGER IF NOT EXISTS lesson_vector_version_on_delete "
+    "AFTER DELETE ON lessons BEGIN "
+    "UPDATE lesson_vector_version SET version = version + 1 WHERE id = 1; END",
+    "CREATE TRIGGER IF NOT EXISTS lesson_vector_version_on_update "
+    "AFTER UPDATE OF id, embedding, embedding_model, embedding_revision, embedding_dim "
+    "ON lessons BEGIN "
+    "UPDATE lesson_vector_version SET version = version + 1 WHERE id = 1; END",
+)
 
 
 def _schema_stamp():
@@ -637,6 +644,8 @@ def init_db(conn):
         # write lock inside the script before any schema snapshot/migration.
         conn.executescript("BEGIN IMMEDIATE;\n" + _SCHEMA + OUTBOX_DDL)
         _migrate(conn)
+        for statement in _LESSON_VECTOR_VERSION_DDL:
+            conn.execute(statement)
         # Indexes reference migrated columns, so they must come after _migrate.
         conn.execute(
             "CREATE INDEX IF NOT EXISTS idx_interactions_session "
@@ -1905,7 +1914,6 @@ def _insert_lesson_rows(
     conn.execute(
         "INSERT INTO lessons_fts(lesson_id, text) VALUES(?, ?)", (lesson_id, text)
     )
-    bump_lessons_write_version()
     return lesson_id
 
 
@@ -1968,37 +1976,37 @@ def lesson_embedding_rows(conn):
 def lessons_cache_fingerprint(conn):
     """Return ``(db_key, version_token)`` for process-level lesson vector caching.
 
-    Returns ``None`` while ``conn.in_transaction`` is True so uncommitted writes
-    stay visible to the active transaction and never pollute the shared cache,
-    and for a database with no file (``:memory:`` or temporary): such a
-    database is private to its connection, and the only process-wide key for a
-    connection, ``id(conn)``, is reused after garbage collection, so a later
-    connection could be served another database's vectors.
+    The token is the database-held ``lesson_vector_version`` row (see
+    ``_LESSON_VECTOR_VERSION_DDL``), which every committed lesson insert,
+    delete or embedding update bumps, from any connection or process. One
+    primary-key read per call.
+
+    Returns ``None`` (do not cache) while ``conn.in_transaction`` is True, so
+    uncommitted writes stay visible to the active transaction and never
+    pollute the shared cache; for a database with no file (``:memory:`` or
+    temporary), which is private to its connection and has no stable
+    process-wide key (``id(conn)`` is reused after garbage collection); and
+    when the version row is missing or unreadable.
     """
     if getattr(conn, "in_transaction", False):
         return None
     try:
-        db_rows = conn.execute("PRAGMA database_list").fetchall()
         db_file = ""
-        for row in db_rows:
+        for row in conn.execute("PRAGMA database_list").fetchall():
             if row[1] == "main":
                 db_file = row[2] or ""
                 break
         if not db_file:
             return None
-        summary = conn.execute(
-            "SELECT COUNT(*), COALESCE(MAX(rowid), 0), "
-            "COALESCE(MIN(id), ''), COALESCE(MAX(id), '') FROM lessons"
+        version = conn.execute(
+            "SELECT epoch, version FROM lesson_vector_version WHERE id = 1"
         ).fetchone()
     except (sqlite3.Error, AttributeError):
         return None
-    count = int(summary[0]) if summary is not None else 0
-    max_rowid = int(summary[1]) if summary is not None else 0
-    min_id = str(summary[2] or "") if summary is not None else ""
-    max_id = str(summary[3] or "") if summary is not None else ""
-    write_ver = lessons_write_version()
+    if version is None:
+        return None
     db_key = ("file", os.path.normcase(os.path.abspath(db_file)))
-    return db_key, (write_ver, count, max_rowid, min_id, max_id)
+    return db_key, (str(version[0]), int(version[1]))
 
 
 def _embedding_blob_integrity(blob):
@@ -2146,8 +2154,6 @@ def refresh_lesson_embedding(
         ])
     cur = conn.execute(sql, tuple(params))
     conn.commit()
-    if cur.rowcount > 0:
-        bump_lessons_write_version()
     return cur.rowcount > 0
 
 
@@ -2458,8 +2464,6 @@ def _delete_lesson_rows(conn, lesson_id):
     cur = conn.execute("DELETE FROM lessons WHERE id=?", (lesson_id,))
     conn.execute("DELETE FROM lessons_fts WHERE lesson_id=?", (lesson_id,))
     conn.execute("DELETE FROM lesson_usage WHERE lesson_id=?", (lesson_id,))
-    if cur.rowcount > 0:
-        bump_lessons_write_version()
     return cur.rowcount > 0
 
 

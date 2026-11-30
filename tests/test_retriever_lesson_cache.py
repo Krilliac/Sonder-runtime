@@ -1,8 +1,15 @@
 """Tests for cached/indexed lesson embedding lookup in runtime/retriever.py."""
 from __future__ import annotations
 
+import os
+import subprocess
+import sys
+
 import retriever
 from sonder_runtime.adapters import embeddings, memory_store
+
+
+_REPO_ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 
 
 def _blob(vec):
@@ -163,27 +170,162 @@ def test_lesson_embedding_cache_preserves_exclude_ids_and_provenance(tmp_path):
         conn.close()
 
 
-def test_self_heal_embedding_repair_invalidates_the_lesson_vector_cache(tmp_path):
-    import self_heal
+def _run_in_other_process(tmp_path, code, *args):
+    """Run ``code`` in a fresh interpreter: a second Sonder process on the DB."""
+    env = dict(os.environ)
+    env["SONDER_HOME"] = str(tmp_path / "other-process-home")
+    env["PYTHONPATH"] = os.pathsep.join([_REPO_ROOT, os.path.join(_REPO_ROOT, "runtime")])
+    result = subprocess.run(
+        [sys.executable, "-c", code, *args],
+        cwd=str(tmp_path), env=env, capture_output=True, text=True, timeout=120,
+    )
+    assert result.returncode == 0, result.stdout + result.stderr
+    return result.stdout
 
+
+def _rank(conn, query):
+    return retriever._semantic_rank_with_compatibility(
+        conn, query, limit=5, embedding_model="m1", embedding_revision="r1",
+    )
+
+
+_REEMBED_L1 = (
+    "import sqlite3, struct, sys\n"
+    "c = sqlite3.connect(sys.argv[1])\n"
+    "c.execute('UPDATE lessons SET embedding=? WHERE id=?', "
+    "(struct.pack('<3f', 0.0, 0.0, 1.0), 'L1'))\n"
+    "c.commit()\n"
+    "c.close()\n"
+)
+
+_CORRUPT_L1_THEN_SELF_HEAL = (
+    "import sqlite3, struct, sys\n"
+    "db = sys.argv[1]\n"
+    "c = sqlite3.connect(db)\n"
+    "c.execute('UPDATE lessons SET embedding=? WHERE id=?', "
+    "(struct.pack('<2f', float('nan'), 1.0), 'L1'))\n"
+    "c.commit()\n"
+    "c.close()\n"
+    "import self_heal\n"
+    # Only the memory store is in scope: never let the child judge or rewrite
+    # file-backed config of whatever home it resolves.
+    "self_heal._check_file_backed_config = lambda: []\n"
+    "self_heal._check_venv = lambda: []\n"
+    "self_heal._repair_file_backed_config = lambda issue: None\n"
+    "_after, actions = self_heal.repair(db, apply=True)\n"
+    "print('|'.join(actions))\n"
+)
+
+
+def test_reembed_from_another_process_is_seen_without_clearing_the_cache(tmp_path):
     db = str(tmp_path / "memory.db")
     conn = memory_store.connect(db)
     try:
-        memory_store.add_lesson(conn, "L1", "lesson", None, "i1")
-        conn.execute(
-            "UPDATE lessons SET embedding=?, embedding_model=?, "
-            "embedding_revision=?, embedding_dim=? WHERE id='L1'",
-            (b"bad", "stale-model", "stale-revision", 999),
+        memory_store.add_lesson(
+            conn, "L1", "alpha", _blob([1.0, 0.0, 0.0]), "i1",
+            embedding_model="m1", embedding_revision="r1", embedding_dim=3,
         )
-        conn.commit()
+        memory_store.add_lesson(
+            conn, "L2", "beta", _blob([0.6, 0.8, 0.0]), "i2",
+            embedding_model="m1", embedding_revision="r1", embedding_dim=3,
+        )
+        assert _rank(conn, [1.0, 0.0, 0.0]) == (["L1", "L2"], True)  # cached now
     finally:
         conn.close()
-    before = memory_store.lessons_write_version()
-    _after, actions = self_heal.repair(db, apply=True)
-    assert any("cleared bad embedding" in a for a in actions)
-    # The raw UPDATE leaves count and ids unchanged; only the write version
-    # can tell the process-local vector cache that a lesson changed.
-    assert memory_store.lessons_write_version() > before
+
+    # Another process re-embeds L1 in place: same row count, same ids.
+    _run_in_other_process(tmp_path, _REEMBED_L1, db)
+
+    conn = memory_store.connect(db)
+    try:
+        assert _rank(conn, [1.0, 0.0, 0.0]) == (["L2", "L1"], True)
+        assert _rank(conn, [0.0, 0.0, 1.0])[0][0] == "L1"
+    finally:
+        conn.close()
+
+
+def test_self_heal_repair_in_another_process_is_reflected_in_retrieval(tmp_path):
+    db = str(tmp_path / "memory.db")
+    conn = memory_store.connect(db)
+    try:
+        memory_store.add_lesson(
+            conn, "L1", "alpha", _blob([1.0, 0.0]), "i1",
+            embedding_model="m1", embedding_revision="r1", embedding_dim=2,
+        )
+        memory_store.add_lesson(
+            conn, "L2", "beta", _blob([0.6, 0.8]), "i2",
+            embedding_model="m1", embedding_revision="r1", embedding_dim=2,
+        )
+        assert _rank(conn, [1.0, 0.0]) == (["L1", "L2"], True)  # cached now
+    finally:
+        conn.close()
+
+    out = _run_in_other_process(tmp_path, _CORRUPT_L1_THEN_SELF_HEAL, db)
+    assert "cleared bad embedding for lesson L1" in out
+
+    conn = memory_store.connect(db)
+    try:
+        row = conn.execute("SELECT embedding FROM lessons WHERE id='L1'").fetchone()
+        assert row[0] is None
+        assert _rank(conn, [1.0, 0.0]) == (["L2"], True)
+    finally:
+        conn.close()
+
+
+_VERSION_TRIGGERS = {
+    "lesson_vector_version_on_insert",
+    "lesson_vector_version_on_delete",
+    "lesson_vector_version_on_update",
+}
+
+
+def test_existing_database_without_version_triggers_gets_them_on_connect(tmp_path):
+    db = str(tmp_path / "memory.db")
+    conn = memory_store.connect(db)
+    try:
+        # Make it look like a database initialized by a build before the
+        # persisted lesson version existed.
+        for name in sorted(_VERSION_TRIGGERS):
+            conn.execute("DROP TRIGGER %s" % name)
+        conn.execute("DROP TABLE lesson_vector_version")
+        conn.execute("PRAGMA user_version=0")
+        conn.commit()
+        assert memory_store.lessons_cache_fingerprint(conn) is None
+    finally:
+        conn.close()
+
+    conn = memory_store.connect(db)
+    try:
+        triggers = {
+            r[0] for r in conn.execute(
+                "SELECT name FROM sqlite_master WHERE type='trigger' AND tbl_name='lessons'"
+            )
+        }
+        assert _VERSION_TRIGGERS <= triggers
+        _key, (epoch, start) = memory_store.lessons_cache_fingerprint(conn)
+        memory_store.add_lesson(
+            conn, "L1", "one", _blob([1.0, 0.0]), "i1",
+            embedding_model="m1", embedding_revision="r1", embedding_dim=2,
+        )
+        _key, (epoch_after, after_insert) = memory_store.lessons_cache_fingerprint(conn)
+        assert epoch_after == epoch and after_insert > start
+
+        # A rolled-back re-embed does not move the version; a committed one does.
+        conn.execute("UPDATE lessons SET embedding=? WHERE id='L1'", (_blob([0.0, 1.0]),))
+        conn.rollback()
+        assert memory_store.lessons_cache_fingerprint(conn)[1][1] == after_insert
+        conn.execute("UPDATE lessons SET embedding=? WHERE id='L1'", (_blob([0.0, 1.0]),))
+        conn.commit()
+        after_update = memory_store.lessons_cache_fingerprint(conn)[1][1]
+        assert after_update > after_insert
+        # A text-only edit changes no vector and does not invalidate the cache.
+        conn.execute("UPDATE lessons SET text='renamed' WHERE id='L1'")
+        conn.commit()
+        assert memory_store.lessons_cache_fingerprint(conn)[1][1] == after_update
+        assert memory_store.delete_lesson(conn, "L1") is True
+        assert memory_store.lessons_cache_fingerprint(conn)[1][1] > after_update
+    finally:
+        conn.close()
 
 
 def test_in_memory_databases_are_never_served_from_the_shared_vector_cache():

@@ -251,15 +251,17 @@ def _get_lesson_vector_buckets(conn):
         cached = _LESSON_VECTOR_CACHE.get(db_key)
         if cached is not None and cached[0] == version:
             return cached[1]
+    # The version was read before the rows, so these buckets are at least as
+    # new as it. A write committed in between leaves the database version
+    # higher than the stored one, and the next call rebuilds: never stale.
     buckets = _build_lesson_vector_buckets(conn)
-    if memory_store.lessons_write_version() == version[0]:
-        with _LESSON_VECTOR_CACHE_LOCK:
-            if db_key in _LESSON_VECTOR_CACHE:
-                del _LESSON_VECTOR_CACHE[db_key]
-            _LESSON_VECTOR_CACHE[db_key] = (version, buckets)
-            while len(_LESSON_VECTOR_CACHE) > _LESSON_VECTOR_CACHE_MAX_DBS:
-                oldest = next(iter(_LESSON_VECTOR_CACHE))
-                del _LESSON_VECTOR_CACHE[oldest]
+    with _LESSON_VECTOR_CACHE_LOCK:
+        if db_key in _LESSON_VECTOR_CACHE:
+            del _LESSON_VECTOR_CACHE[db_key]
+        _LESSON_VECTOR_CACHE[db_key] = (version, buckets)
+        while len(_LESSON_VECTOR_CACHE) > _LESSON_VECTOR_CACHE_MAX_DBS:
+            oldest = next(iter(_LESSON_VECTOR_CACHE))
+            del _LESSON_VECTOR_CACHE[oldest]
     return buckets
 
 

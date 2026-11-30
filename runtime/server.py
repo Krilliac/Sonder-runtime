@@ -6788,8 +6788,15 @@ def _sonder_impl_serialized(
     interaction_snapshot = None
     rung_scope = contextlib.ExitStack()
     db_scope = contextlib.ExitStack()
-    conn = db_scope.enter_context(_turn_db_scope())
     try:
+        # Entered inside the try, as in _answer_with_history_impl, so the
+        # finally below owns every scope this turn entered.
+        conn = db_scope.enter_context(_turn_db_scope())
+        # Turn-handle rule (see _BorrowedConnection): `conn` is shared with every
+        # nested _open_db() caller in this turn. Commit (or roll back) the turn's
+        # own writes on `conn` before calling anything that may open the store;
+        # a borrower's commit, rollback or close acts on whatever is uncommitted
+        # on the shared handle, exactly as it would on its own connection.
         history = None
         is_first = False
         if session_id:
@@ -7177,6 +7184,11 @@ def _answer_with_history_impl(
         # instead of leaving it set on this (possibly reused) thread.
         db_scope.enter_context(_stable_system_context())
         conn = db_scope.enter_context(_turn_db_scope())
+        # Turn-handle rule (see _BorrowedConnection): `conn` is shared with every
+        # nested _open_db() caller in this turn. Commit (or roll back) the turn's
+        # own writes on `conn` before calling anything that may open the store;
+        # a borrower's commit, rollback or close acts on whatever is uncommitted
+        # on the shared handle, exactly as it would on its own connection.
         if session_id:
             memory_store.touch_session(conn, session_id, project_id)
         attempt = 0
