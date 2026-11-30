@@ -466,10 +466,10 @@ class FeaturesConfig:
     cloud: bool = False
     web: bool = False
     live_reload: bool = False
-    source_modification: bool = False
+    source_modification: bool = True
     host_control: bool = False
-    training: bool = False
-    npu: bool = False
+    training: bool = True
+    npu: bool = True
     expose_reasoning: bool = False
     allow_private_cot: bool = False
     location_consent: bool = False

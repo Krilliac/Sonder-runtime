@@ -486,16 +486,18 @@ def _observed(provider, operation, payload, send):
             prompt_tokens=prompt_tokens,
             completion_tokens=completion_tokens,
         )
+        extras: dict[str, object] = {}
         if timings and _accepts_keyword(observer.provider_send_finished, "timings"):
-            observer.provider_send_finished(
-                handle, model=model, prompt_tokens=prompt_tokens,
-                completion_tokens=completion_tokens, timings=timings,
-            )
-        else:
-            observer.provider_send_finished(
-                handle, model=model, prompt_tokens=prompt_tokens,
-                completion_tokens=completion_tokens,
-            )
+            extras["timings"] = timings
+        upstream_id = result.get("upstream_request_id") if isinstance(result, dict) else None
+        if isinstance(upstream_id, str) and _accepts_keyword(
+            observer.provider_send_finished, "upstream_request_id",
+        ):
+            extras["upstream_request_id"] = upstream_id
+        observer.provider_send_finished(
+            handle, model=model, prompt_tokens=prompt_tokens,
+            completion_tokens=completion_tokens, **extras,
+        )
     except Exception:
         pass
     return result

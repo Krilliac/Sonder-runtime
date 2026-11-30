@@ -102,6 +102,13 @@ def _now() -> str:
     return datetime.now(timezone.utc).isoformat()
 
 
+# How long one registry operation waits for a competing writer before it is
+# reported as ``ConcurrencyConflict``.  A writer's commit can stall on fsync
+# for seconds on a loaded host; the bound exists to fail a wedged store, not to
+# turn ordinary contention into an error.
+_BUSY_TIMEOUT_SECONDS = 15.0
+
+
 def _storage_failure(exc: BaseException) -> SonderError:
     """Map SQLite/OS failures without leaking paths or driver vocabulary."""
     message = str(exc).casefold()
@@ -271,9 +278,35 @@ class SQLiteDurableJobRegistry(SQLiteWorkerCapacity):
             raise TypeError("connect_factory must be callable")
         self._connect_factory = connect_factory or owned_sqlite_connect
         self._lock = Lock()
-        with self._connect() as connection:
-            initialize_schema(connection)
-            initialize_capacity_schema(connection)
+        # ``journal_mode=WAL`` on an existing rollback-mode jobs.db needs an
+        # exclusive database lock.  Two processes opening a pre-WAL registry
+        # can race for it, so retry that transient conflict (as the fanout
+        # store does) instead of failing a concurrent upgrade at startup. Worst
+        # case the wait is about 2x ``_BUSY_TIMEOUT_SECONDS``: one busy-timeout
+        # inside the final attempt plus the retry deadline before it.
+        deadline = time.monotonic() + _BUSY_TIMEOUT_SECONDS
+        while True:
+            try:
+                with self._connect() as connection:
+                    # WAL lets readers proceed while a writer commits
+                    # (rollback-journal mode blocks every reader for the
+                    # writer's whole fsync-bound commit).  The mode is stored
+                    # in the file; sidecars are covered by the owned-connection
+                    # private-mode pass.
+                    mode = connection.execute("PRAGMA journal_mode=WAL").fetchone()
+                    if mode is None or str(mode[0]).lower() != "wal":
+                        logger.warning(
+                            "job registry could not enable WAL (journal_mode=%s); "
+                            "continuing in that mode",
+                            None if mode is None else mode[0],
+                        )
+                    initialize_schema(connection)
+                    initialize_capacity_schema(connection)
+                break
+            except ConcurrencyConflict:
+                if time.monotonic() >= deadline:
+                    raise
+                time.sleep(0.05)
 
     @contextmanager
     def _connect(self) -> Iterator[sqlite3.Connection]:
@@ -284,9 +317,9 @@ class SQLiteDurableJobRegistry(SQLiteWorkerCapacity):
         sleeps, filesystem quotas, or touching an operator database.
         """
         try:
-            connection = self._connect_factory(str(self._path), timeout=5.0)
+            connection = self._connect_factory(str(self._path), timeout=_BUSY_TIMEOUT_SECONDS)
             with closing(connection):
-                connection.execute("PRAGMA busy_timeout=5000")
+                connection.execute(f"PRAGMA busy_timeout={int(_BUSY_TIMEOUT_SECONDS * 1000)}")
                 connection.execute("PRAGMA foreign_keys=ON")
                 with connection:
                     yield connection
@@ -592,6 +625,7 @@ class SQLiteDurableJobRegistry(SQLiteWorkerCapacity):
         batch = validated_output_batch(entries)
         encoded = [len(entry.data.encode("utf-8")) for entry in batch]
         with self._lock, self._connect() as connection:
+            connection.execute("BEGIN IMMEDIATE")
             row = self._row(connection, job_id)
             if row is None:
                 raise KeyError(f"unknown job {job_id!r}")

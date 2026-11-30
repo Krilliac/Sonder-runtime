@@ -511,9 +511,12 @@ class RuntimeLifecycle:
 
     def operation_context(
         self, correlation_id: str, auth_context: dict | None = None,
-        *, timeout_seconds: float = 30.0,
+        *, timeout_seconds: float = 30.0, trace_parent=None,
     ) -> OperationContext:
-        """Create the typed context carried by the live HTTP boundary."""
+        """Create the typed context carried by the live HTTP boundary.
+
+        ``trace_parent`` is a validated inbound W3C ``TraceParent`` or None.
+        """
         auth = auth_context or {}
         account = auth.get("account") or {}
         role = account.get("role") if isinstance(account, dict) else None
@@ -528,6 +531,7 @@ class RuntimeLifecycle:
             auth_level=auth_level,
             timeout_seconds=timeout_seconds,
             cancellation=self.coordinator.cancellation,
+            trace_parent=trace_parent,
         )
         if principal:
             return OperationContext(
@@ -537,6 +541,7 @@ class RuntimeLifecycle:
                 source=context.source,
                 deadline_monotonic=context.deadline_monotonic,
                 cancellation=context.cancellation,
+                trace_parent=trace_parent,
             )
         return context
 

@@ -10,6 +10,7 @@ from __future__ import annotations
 from sonder_runtime.adapters.persistence.owned_sqlite import connect as owned_sqlite_connect
 
 import contextlib
+import logging
 import os
 import re
 import socket
@@ -309,6 +310,9 @@ def _ensure_schema(path: str) -> None:
         _INITIALIZED_PATHS.add(resolved)
 
 
+logger = logging.getLogger(__name__)
+
+
 def _connect() -> sqlite3.Connection:
     path = database_path(); _ensure_schema(path)
     conn = owned_sqlite_connect(path, timeout=5, check_same_thread=False)
@@ -443,7 +447,7 @@ def create_run(prompt: str, models, *, request_owner: str = "", request_role: st
 
 
 def get_run(run_id: str) -> dict | None:
-    reconcile_stale_runs()
+    reconcile_for_read()
     conn = _connect()
     try: return _row(conn.execute("SELECT * FROM fanout_runs WHERE id=?", (str(run_id),)).fetchone())
     finally: conn.close()
@@ -510,7 +514,7 @@ def recent_run_summaries(*, request_owner: str | None = None,
     a broad row after it has already crossed an authorization boundary.
     """
     limit = max(1, min(int(limit), 100))
-    reconcile_stale_runs()
+    reconcile_for_read()
     # Batch child runs belong to their job: one job would otherwise flood the
     # run history with a row per step.
     clauses, values = ["runs.batch_job_id=''"], []
@@ -943,6 +947,24 @@ def reconcile_stale_runs(now: float | None = None) -> int:
     # and therefore always survives this pass.
     maybe_prune(current)
     return changed
+
+
+def reconcile_for_read() -> None:
+    """Reconcile stale runs ahead of a read, without letting contention fail it.
+
+    Reconciliation is housekeeping that takes the write lock.  A reader that
+    cannot get it within the busy timeout still has valid rows to return (the
+    next read retries), so a busy writer must not turn a status read, or the
+    receipt of a job that was just created, into an error.  Only lock
+    contention is tolerated; every other fault propagates.
+    """
+    try:
+        reconcile_stale_runs()
+    except sqlite3.OperationalError as exc:
+        text = str(exc).lower()
+        if "locked" not in text and "busy" not in text:
+            raise
+        logger.warning("stale-run reconciliation skipped: database busy")
 
 
 def record_model_health(model: str, *, model_class: str = "", success: bool = False,

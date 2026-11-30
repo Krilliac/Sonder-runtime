@@ -262,8 +262,8 @@ def owner(tmp_path):
 def test_dead_owner_production_job_is_reaped_and_settled(owner, tmp_path):
     registry = SQLiteDurableJobRegistry(owner.database)
     view = registry.view(owner.job_id)
-    # The provider leaves a launched job PENDING with an attached process.
-    assert view.record.status is JobStatus.PENDING
+    # The provider publishes a launched job RUNNING with an attached process.
+    assert view.record.status is JobStatus.RUNNING
     assert view.metadata["launch_state"] == "attached"
     assert not _dead(owner.root) and not _dead(owner.grandchild)
     recorded_identity = view.metadata["process_instance_identity"]
@@ -294,7 +294,7 @@ def test_live_owner_production_job_is_not_touched(owner, tmp_path):
     assert supervisor.requests == []
     assert report.interrupted_job_ids == ()
     view = registry.view(owner.job_id)
-    assert view.record.status is JobStatus.PENDING
+    assert view.record.status is JobStatus.RUNNING
     assert _recovery_keys(view.metadata) == []
     assert not _dead(owner.root)
     assert not _dead(owner.grandchild)
