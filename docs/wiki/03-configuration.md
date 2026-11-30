@@ -1587,20 +1587,27 @@ procedure: [runbook](../runbooks/sonder-inference.md)):
 
 | Variable | Default | Meaning |
 |---|---|---|
-| `SONDER_MODEL_BACKEND`, `SONDER_<TIER>_PROVIDER` | `ollama` | `sonder-inference` (also `sonder_inference`, `sonder-infer`, `inference`) selects the provider; `sonder` is refused |
+| `SONDER_MODEL_BACKEND`, `SONDER_<TIER>_PROVIDER` | `sonder-inference` | `sonder-inference` (also `sonder_inference`, `sonder-infer`, `inference`) is the default local provider; `sonder` and retired `ollama` are refused |
 | `SONDER_INFERENCE_BASE_URL` | `http://127.0.0.1:11437` | `sonder-infer serve` origin |
 | `SONDER_INFERENCE_READY_FILE` | unset | `url` of a `serve --ready-file`, used only without a base URL |
 | `SONDER_INFERENCE_MODEL` | `default` | model id when no tier mapping applies |
+| `SONDER_INFERENCE_EMBED_MODEL` | unset | explicit embedding model id for capability-gated `/v1/embeddings` |
+| `SONDER_INFERENCE_RERANK_MODEL` | unset | explicit rerank model id for capability-gated `/v1/rerank` |
 | `SONDER_INFERENCE_TIER_MODELS` | unset | e.g. `fast=a,general=b` |
 | `SONDER_INFERENCE_API_KEY` | unset | bearer token; redacted from logs |
+| `SONDER_INFERENCE_API_KEY_FILE` | unset | file containing the bearer token when `SONDER_INFERENCE_API_KEY` is unset |
+| `SONDER_INFERENCE_CA_BUNDLE` | unset | custom CA bundle PEM for remote Inference TLS verification |
 | `SONDER_ALLOW_REMOTE_INFERENCE` | `0` | `1` permits a non-loopback URL, which also needs `https://`, a key, and a cloud-allowed context |
 | `SONDER_INFERENCE_PRIVATE_WORKERS` | unset | JSON list of approved private workers (https private IP, own CA bundle, own token variable); needs `SONDER_ALLOW_REMOTE_INFERENCE=1`, not cloud consent; requests are placed on the least-loaded endpoint ([provider reference](../architecture/sonder-inference-provider.md#private-workers)) |
 | `SONDER_INFERENCE_TIMEOUT_SECONDS` | `300` | per-call ceiling, never beyond the operation deadline |
+| `SONDER_INFERENCE_STARTUP_TIMEOUT_SECONDS` | `60` | startup readiness timeout (`[inference].startup_timeout_seconds`) |
 | `SONDER_INFERENCE_STREAM_IDLE_TIMEOUT_SECONDS` | `0` (off) | Streaming only: abort when no bytes (keep-alive comments count) arrive for this long once the response has started; `0`-`86400`. Inside the total timeout above. Off by default because a long prefill can legitimately be silent. The error names the idle timeout and the elapsed seconds. |
 | `SONDER_INFERENCE_STREAM_FIRST_CONTENT_TIMEOUT_SECONDS` | `0` (off) | Streaming only: abort when no content, reasoning or tool-call delta has arrived this long after the request started (empty keep-alive deltas do not count); `0`-`86400`. Pair a long `SONDER_INFERENCE_TIMEOUT_SECONDS` with these for a slow large model that must still fail fast when it stalls. The `openai_compatible` provider reads `SONDER_OPENAI_STREAM_IDLE_TIMEOUT_SECONDS` and `SONDER_OPENAI_STREAM_FIRST_CONTENT_TIMEOUT_SECONDS` (same meaning); it streams only when the caller streams. The idle clock resets per complete line received, so one line trickling in for longer than the limit counts as idle. If the endpoint answers a stream request with a single JSON body, the idle limit bounds the whole body read after the headers, and the first-content limit then acts as a cap on time-to-headers. Streamed turns on `openai_compatible` tiers now send `"stream": true` and `stream_options: {"include_usage": true}`; an endpoint that rejects either field fails with "endpoint rejected request (HTTP 400)". |
 | `SONDER_INFERENCE_HEALTH_TTL_SECONDS` | `5` | health-cache lifetime |
+| `SONDER_INFERENCE_PROFILE_TTL_SECONDS` | `60` | cache TTL (`0`-`3600` s) for `/v1/models` launch-profile metadata |
+| `SONDER_INFERENCE_NATIVE_TOOLS` | `auto` | OpenAI native tool-calling toggle (`auto`, `on`, `off`) |
 | `SONDER_NODE_HEALTH_BASELINES` | unset | Optional JSON object mapping inference endpoint URLs to per-node health-gate baselines (`baseline_tg_tps`, `baseline_pp_tps`, `expected_pcie_width`, `expected_pcie_gen`, `spec_bandwidth_gbps`, `max_baseline_context_tokens`) for `SonderInferenceGateway`'s per-node health gate (FED-03). Malformed JSON or invalid fields log a warning and are ignored at gateway construction. |
-| `SONDER_INFERENCE_FALLBACK` | `none` | `ollama` sends requests Inference never received to local Ollama once, and serves schema/tool/image chat steps (which Inference v1 cannot carry) on local Ollama |
+| `SONDER_INFERENCE_FALLBACK` | `none` | Only `none` or empty is valid (local Ollama fallback is retired and rejected at startup) |
 | `SONDER_INFERENCE_ALLOW_TEXT_CAPTURE` | unset (off) | The runtime sends `X-Sonder-No-Capture: 1` on every Sonder Inference call so Inference does not capture request text. Set `1`, `true`, `on` or `yes` to stop sending it and let Inference's own `--text-capture` policy apply; any other value keeps capture off. The runtime also sends `X-Sonder-Task-Id` when the operation carries a valid task id and `X-Sonder-Deadline-Ms` (relative milliseconds left on the operation, 1 to 2147483647) when it has a deadline. |
 
 Provider bindings apply to every model call that selects a tier. This includes
@@ -1763,6 +1770,112 @@ the operator-installed TUF root; default `<SONDER_HOME>/updates/trusted_root.jso
 
 `python -m sonder_runtime diagnostics` prints a redacted bundle of the
 effective configuration, schema state, and preflight for support.
+
+### Additional runtime, server, routing, and hardware environment variables
+
+The tables below group additional `SONDER_*` variables read directly by `sonder_runtime` modules.
+
+#### Server, HTTP lifecycle, receipts, and launcher
+
+| Variable | Default | Meaning |
+|---|---|---|
+| `SONDER_API` | `http://127.0.0.1:11435` | Base HTTP API URL used by REPL thin-client calls (`interfaces/repl/repl.py`). |
+| `SONDER_PUBLIC_HOSTING` | `0` | Exported from `[server].public_hosting` (`__main__.py`). |
+| `SONDER_REQUEST_TIMEOUT_SECONDS` | `300` | Per-request timeout exported from `[server].request_timeout_seconds`. |
+| `SONDER_STREAM_IDLE_TIMEOUT_SECONDS` | `60` | Stream idle timeout exported from `[server].stream_idle_timeout_seconds`. |
+| `SONDER_REASONING_AUDIENCE` | `[server].reasoning_audience` | Controls reasoning exposure audience on HTTP responses. |
+| `SONDER_HTTP_MAX_CONNECTIONS` | `256` | Maximum concurrent HTTP sockets accepted by the stdlib server (clamped `16..4096`). |
+| `SONDER_HTTP_SESSION_STATE_LIMIT` | `[server].session_state_limit` | Global cap on in-memory HTTP session states. |
+| `SONDER_HTTP_SESSION_STATE_OWNER_LIMIT` | `[server].session_state_owner_limit` | Per-owner cap on in-memory HTTP session states. |
+| `SONDER_HTTP_WORK_RUNS_DB` | `<state>/http_work_runs.db` | Override path for the durable routed HTTP work-runs SQLite database. |
+| `SONDER_HTTP_WORK_RUN_LIMIT` | `512` | Maximum stored HTTP work-run rows (clamped `16..100000`). |
+| `SONDER_HTTP_WORK_RUN_RETENTION_SECONDS` | `604800` (7 d) | Retention window for finished HTTP work runs (clamped `3600..2592000`). |
+| `SONDER_OWNER_MAX_INFLIGHT` | `2` | Per-owner concurrent request cap in HTTP lifecycle admission (`adapters/web/lifecycle.py`). |
+| `SONDER_SERVED_RECEIPT_LIMIT` | `4096` | Maximum persisted served-action receipts (clamped `1..1000000`). |
+| `SONDER_SERVED_RECEIPT_OWNER_LIMIT` | `512` | Per-owner served-action receipt cap (clamped `1..1000000`). |
+| `SONDER_SERVED_RECEIPT_TTL_SECONDS` | `604800` (7 d) | Served-action receipt retention window (clamped up to 365 d). |
+| `SONDER_SERVE_TEMPERATURE` | unset | Override default generation temperature for HTTP `serve` turns (`interfaces/http/serve_policy.py`). |
+| `SONDER_TRAIN_MAX_N` | `[server].train_max_n` | Upper bound for HTTP `/train` practice requests. |
+| `SONDER_HOST_CONTROL` | `0` | Exported flag indicating whether host-control endpoints are enabled. |
+| `SONDER_LAUNCHER_QUIET` | unset | Set `1` to suppress routine HTTP access logging in the host launcher. |
+| `SONDER_RUNTIME_ROLE` | unset | Explicit runtime role tag reported in launcher health (`domain/launcher_health.py`). |
+| `SONDER_EXECUTION_FEED_DETAIL` | unset (`0`) | Set `1` to include extended detail fields in the live execution feed (`activity_tracker.py`). |
+| `SONDER_EXTENSIONS_DB` | `<state>/extensions.db` | Override path for the control-plane extensions SQLite database. |
+
+#### Routing, thinking, chat tools, and worker pools
+
+| Variable | Default | Meaning |
+|---|---|---|
+| `SONDER_AUTO_EXECUTION_MODE` | enabled | Toggle automatic chat-to-workbench/autopilot execution-mode routing (`execution_mode_service.py`). |
+| `SONDER_AUTO_ENSEMBLE_TIERS` | unset | Comma-separated tiers eligible for automatic ensemble escalation. |
+| `SONDER_AUTO_ENSEMBLE_OFFLOAD` | unset | Toggle automatic ensemble offload on eligible turns (`bootstrap/thinking_ensemble.py`). |
+| `SONDER_ROUTER_FAST_TIER_MS` | unset | Latency threshold (ms) used by execution-mode routing to classify fast tiers. |
+| `SONDER_ROUTER_SLOW_TIER_MS` | unset | Latency threshold (ms) used by execution-mode routing to classify slow tiers. |
+| `SONDER_THINKING` | unset | Runtime-policy thinking mode override (`domain/runtime_policy/rules.py`). |
+| `SONDER_THINKING_ENSEMBLE` | unset | Enable multi-model thinking ensemble routing (`domain/routing/thinking_ensemble.py`). |
+| `SONDER_THINKING_DELEGATION` | unset | Enable thinking-tier delegation in ensemble routing. |
+| `SONDER_REASONING_EFFORT` | unset | Default reasoning-effort hint (`low`/`medium`/`high`, `adapters/chat_effort.py`). |
+| `SONDER_CHAT_REPLY_NUM_PREDICT` | `1024` | Output token cap for ordinary default-route chat replies (`domain/thinking_controls.py`). |
+| `SONDER_EXPLICIT_REPLY_NUM_PREDICT` | `4096` | Output token cap for explicit-tier or tool-loop chat replies. |
+| `SONDER_CHAT_TOOLS` | `1` | Enable (`1`) or disable (`0`) chat-lane tool calling (`bootstrap/chat_tools_wiring.py`). |
+| `SONDER_CHAT_TOOL_MODELS` | unset | Comma-separated model allowlist patterns permitted to drive chat tools. |
+| `SONDER_RESTRICTED_TOOL_LANE_ADMIN_OPEN` | unset | Explicit admin override flag for restricted tool-lane checks (`restricted_tool_lane.py`). |
+| `SONDER_PRESERVE_LEGACY_CLOUD_GENERAL` | unset | Keep legacy cloud-general tier mapping behavior when migrating (`domain/cloud_tier_policy.py`). |
+| `SONDER_HOSTED_OVERFLOW_RETRY` | unset (`0`) | Opt-in retry flag for hosted overflow failures (`platform/model_retry_policy.py`). |
+| `SONDER_OLLAMA_WORKER_MAX_INFLIGHT_BY_ORIGIN` | unset | Per-origin max-inflight overrides for legacy worker-pool scheduling (`ollama_pool.py`). |
+| `SONDER_POOL_STREAM_ADMISSION_TIMEOUT_SECONDS` | unset | Queue admission timeout (s) for streamed pool requests (`ollama_pool.py`). |
+| `SONDER_STRATEGY_OBSERVE` | unset | Enable strategy observation mode (`bootstrap/strategy.py`). |
+| `SONDER_STRATEGY_CANARY_PERCENT` | `0` | Percentage (`0..100`) of strategy executions routed through the canary lane. |
+| `SONDER_STRATEGY_CHECKPOINT_DB` | `<state>/strategy/checkpoints.db` | Override SQLite path for strategy/codegen container checkpoints. |
+
+#### GPU admission (`[gpu_admission]`)
+
+| Variable | Default | Meaning |
+|---|---|---|
+| `SONDER_GPU_ADMISSION` | `enforce` | GPU admission mode (`[gpu_admission].mode`: `enforce`, `observe`, `off`). |
+| `SONDER_GPU_ADMISSION_STORE` | `""` | Override SQLite store path for cross-process GPU admission leases (`[gpu_admission].store_path`). |
+| `SONDER_GPU_SLOTS` | `1` | Concurrent generation GPU slots (`[gpu_admission].gpu_slots`). |
+| `SONDER_GPU_EMBED_SLOTS` | `1` | Concurrent embedding slots (`[gpu_admission].embed_slots`). |
+| `SONDER_GPU_PROBE_SLOTS` | `2` | Concurrent lightweight probe slots (`[gpu_admission].probe_slots`). |
+| `SONDER_GPU_PROBE_WAIT_MS` | `2000` | Wait ceiling (ms) for probe slot acquisition (`[gpu_admission].probe_wait_ms`). |
+| `SONDER_GPU_QUEUE_DEPTH` | `64` | Maximum queued GPU admission waiters (`[gpu_admission].max_queue_depth`). |
+| `SONDER_GPU_QUEUE_WAIT_SECONDS` | `300` | Maximum seconds a waiter may queue (`[gpu_admission].max_queue_wait_seconds`). |
+| `SONDER_GPU_POLL_MS` | `100` | Queue poll interval in ms (`[gpu_admission].poll_interval_ms`). |
+| `SONDER_MIN_AVAILABLE_RAM_MB` | `4096` | Minimum free host RAM floor (MiB) before admission queues/refuses (`[gpu_admission].min_available_ram_mb`). |
+| `SONDER_MIN_COMMIT_HEADROOM_MB` | `4096` | Minimum OS commit headroom floor (MiB) (`[gpu_admission].min_commit_headroom_mb`). |
+| `SONDER_GPU_ON_HOST_FLOOR` | `queue` | Action when host memory floor is breached (`[gpu_admission].on_host_floor`). |
+| `SONDER_GPU_CTX_CONFLICT` | `serve_pinned` | Policy when requested context conflicts with pinned context (`[gpu_admission].ctx_conflict`). |
+| `SONDER_GPU_STREAMED_MODELS` | unset | Comma-separated model names treated as streamed/offloaded by GPU admission. |
+
+#### Memory, media, tooling, hardware overrides, and NPU
+
+| Variable | Default | Meaning |
+|---|---|---|
+| `SONDER_EMBED_DIM` | auto | Pin expected embedding vector dimension (`adapters/embeddings.py`). |
+| `SONDER_EMBED_REVISION` | auto | Pin embedding model revision metadata tag (`adapters/embeddings.py`). |
+| `SONDER_RECALL_MIN_SIM` | `0.25` | Minimum cosine similarity threshold for vector recall (`adapters/recall.py`). |
+| `SONDER_DISTILLATION_TIMEOUT` | `20` | Timeout in seconds for lesson distillation calls (`domain/distillation_policy.py`). |
+| `SONDER_FLEET_STALL_WARN_INTERVAL_SECONDS` | unset | Interval (s) between repeated fleet stall warnings (`persistence/fleet_store.py`). |
+| `SONDER_SEARCH_URL` | unset | Custom web-search endpoint URL (`adapters/web_search.py`). |
+| `SONDER_GENERATED_IMAGES_MAX_BYTES` | default cap | Byte budget ceiling for stored generated images (`adapters/image_generation.py`). |
+| `SONDER_GENERATED_MODELS_MAX_BYTES` | default cap | Byte budget ceiling for stored generated 3D meshes (`adapters/model3d_generation.py`). |
+| `SONDER_3D_DEFAULT_TEXTURE` | `1` | Enable (`1`) or disable (`0`) default texture synthesis on 3D mesh generation. |
+| `SONDER_3D_TIMEOUT_SECONDS` | default timeout | Timeout in seconds for 3D mesh synthesis calls (`adapters/model3d_generation.py`). |
+| `SONDER_3D_YIELD_LLAMASERVER_URL` | unset | Optional `llama-server` URL to yield VRAM before 3D synthesis. |
+| `SONDER_AMBIGUOUS_WIDE` | `0` | Treat Unicode East Asian Ambiguous characters as wide in the REPL (`interfaces/repl/style.py`). |
+| `SONDER_NO_MENU` | unset | Set non-empty to disable the interactive REPL slash-command menu. |
+| `SONDER_LINTER_PATH` | unset | Explicit path to external linter binary (`adapters/code_check.py`). |
+| `SONDER_LLAMA_CPP` | unset | Path to a local `llama.cpp` checkout for GGUF adapter conversion (`adapters/training/artifacts.py`). |
+| `SONDER_POWERSHELL` | auto | Explicit PowerShell executable path for Windows Authenticode checks (`adapters/artifact_fetch.py`). |
+| `SONDER_AUTHENTICODE_PATH` | internal | Target path passed into the Authenticode verification helper. |
+| `SONDER_RUN_WINDOW_DIR` | unset | Override directory for interactive `code_runner` run-window logs. |
+| `SONDER_VCVARS64` | auto | Explicit path to `vcvars64.bat` for MSVC execution in `code_runner`. |
+| `SONDER_UPDATE_ALLOW_INSECURE_SOURCE` | `0` | Development-only opt-in allowing non-HTTPS update sources (`adapters/updates/service.py`). |
+| `SONDER_RAM_GB`, `SONDER_AVAILABLE_RAM_GB`, `SONDER_VRAM_GB`, `SONDER_FREE_VRAM_GB` | probed | Hardware-profile overrides for total/available RAM and VRAM (GB) (`platform/system_profile.py`, `npu_broker.py`). |
+| `SONDER_GPU_VENDOR`, `SONDER_GPU_NAME`, `SONDER_CUDA_AVAILABLE`, `SONDER_ROCM_AVAILABLE`, `SONDER_COMPUTE_CAPABILITY` | probed | Hardware-profile overrides for detected GPU vendor, name, CUDA/ROCm availability, and compute capability. |
+| `SONDER_NPU_PROBE`, `SONDER_NPU_DETECTED`, `SONDER_NPU_VENDOR`, `SONDER_NPU_NAME` | probed | Hardware-profile NPU probe toggle and NPU detection overrides (`platform/system_profile.py`). |
+| `SONDER_NPU_MIN_FREE_RAM_GB`, `SONDER_NPU_MAX_RSS_MB`, `SONDER_NPU_IDLE_UNLOAD_S`, `SONDER_NPU_CIRCUIT_COOLDOWN_S` | broker defaults | Resource guardrails, idle unload timeout, and circuit-breaker cooldown for the NPU worker (`npu_broker.py`). |
+| `SONDER_NPU_TEST_HOOKS` | `0` | Test-only gate enabling deterministic NPU simulator hooks (`npu_broker.py`). |
 
 ## One user-global file
 

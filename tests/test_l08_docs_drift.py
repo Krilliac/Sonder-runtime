@@ -142,6 +142,52 @@ def test_ag_drift_018_configuration_wiki_defaults_and_all_sonder_config_sections
     assert missing == [], f"missing SonderConfig sections in 03-configuration.md: {missing}"
 
 
+def test_ag_drift_020_all_sonder_env_vars_and_si_vars_documented():
+    import re
+
+    non_operator = {
+        "SONDER_CLIENT",
+        "SONDER_TOOL_SCHEMA_SUBSET_V1",
+        "SONDER_STABLE_ALIAS",
+        "SONDER_AUTH_TOKEN",
+        "SONDER_MCP_TOKEN",
+        "SONDER_REMOTE_TOKEN",
+        "SONDER_LAUNCHER_CONTROL_GATE",
+        "SONDER_VCVARS_BAT",
+        "SONDER_VCVARS_ARGS",
+        "SONDER_ALERT_TITLE",
+        "SONDER_ALERT_DETAIL",
+        "SONDER_SELFMOD_DB",
+        "SONDER_SELFMOD_HOME",
+        "SONDER_NPU_STAGE_DIR",
+        "SONDER_NPU_FAKE_RSS_MB",
+        "SONDER_NPU_FORCE_NO_ORT",
+        "SONDER_NPU_SIM_CRASH_ON_RUN",
+        "SONDER_NPU_SIM_DELAY_MS",
+        "SONDER_NPU_SIM_GARBAGE_ON_RUN",
+    }
+    code_vars: set[str] = set()
+    for py in sorted((ROOT / "sonder_runtime").rglob("*.py")):
+        text = py.read_text(encoding="utf-8", errors="ignore")
+        for m in re.finditer(r'["\'](SONDER_[A-Z0-9_]+)["\']', text):
+            var = m.group(1)
+            if not var.endswith("_") and var not in non_operator:
+                code_vars.add(var)
+
+    doc_vars: set[str] = set()
+    for md in sorted((ROOT / "docs").rglob("*.md")):
+        doc_vars.update(re.findall(r"\bSONDER_[A-Z0-9_]+\b", md.read_text(encoding="utf-8", errors="ignore")))
+
+    missing_docs = sorted(code_vars - doc_vars)
+    assert missing_docs == [], f"undocumented SONDER_* vars ({len(missing_docs)}): {missing_docs[:15]}"
+
+    si_doc = _read("docs/architecture/sonder-inference-provider.md")
+    si_vars = sorted(v for v in code_vars if v.startswith("SONDER_INFERENCE_"))
+    missing_si = [v for v in si_vars if v not in si_doc]
+    assert missing_si == [], f"SONDER_INFERENCE_* missing from sonder-inference-provider.md: {missing_si}"
+
+
+
 
 
 
