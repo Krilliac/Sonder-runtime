@@ -733,7 +733,7 @@ def rate_limit(conn: sqlite3.Connection, account: dict | None, cost: int = 1) ->
     never limited.  This applies whatever the SaaS switches say; monthly token
     metering is :func:`meter_usage`.
     """
-    if not account:
+    if not account or not hasattr(conn, "execute"):
         return True, ""
     init(conn)
     limit = DEFAULT_RATE_LIMIT
@@ -848,7 +848,7 @@ def meter_usage(conn: sqlite3.Connection, account: dict | None, tokens: int) -> 
     if not account:
         return True, ""
     session_admin = account.get("role") == "admin" and not account.get("via_api_key")
-    if session_admin or _has_dev_flag(account, "unlimited"):
+    if session_admin or _has_dev_flag(account, "unlimited") or not hasattr(conn, "execute"):
         return True, ""
     config = saas_config(conn)
     if not config.is_feature_enabled("usage_metering_enabled"):

@@ -44,7 +44,8 @@ def meter_account_usage(conn: Any, account: dict[str, Any] | None, account_auth:
     """Charge monthly SaaS token metering when enabled."""
     if not account:
         return True, ""
-    ok, msg = account_auth.meter_usage(conn, account, account_auth.CHAT_REQUEST_TOKEN_ESTIMATE)
+    tokens = getattr(account_auth, "CHAT_REQUEST_TOKEN_ESTIMATE", 500)
+    ok, msg = account_auth.meter_usage(conn, account, tokens)
     return bool(ok), str(msg or "")
 
 

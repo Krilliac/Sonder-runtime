@@ -19,6 +19,33 @@ from __future__ import annotations
 
 from typing import Any, Callable
 
+from .saas_auth import rate_limit_and_meter
+
+
+def _admit_fanout_budget(
+    handler: Any,
+    context: Any,
+    *,
+    runtime: Any,
+    account_auth: Any,
+) -> bool:
+    """Enforce per-minute rate limit and SaaS monthly metering before fanout model work."""
+    account = context.get("account") if isinstance(context, dict) else None
+    if not account:
+        return True
+    conn = runtime._open_db()
+    try:
+        ok, message = rate_limit_and_meter(conn, account, account_auth)
+    finally:
+        conn.close()
+    if not ok:
+        handler._send_json_payload(
+            {"error": {"message": message, "type": "rate_limit"}},
+            status=429,
+        )
+        return False
+    return True
+
 
 def serve_get(handler: Any, route: str, *, parse_query: Callable[[], dict],
               developer_authorized: Callable[[Any], bool],
@@ -141,19 +168,12 @@ def serve_post(handler: Any, path: str, req: Any, context: Any, *, runtime: Any,
             handler._send_json_payload({"error": {"message": "synth_model must be a string", "type": "invalid_request"}}, status=400)
             return True
         # Synthesis starts a fresh bounded local generation.  In shared
-        # deployments it must consume the same per-account admission
-        # budget as chat completions, otherwise callers can bypass the
-        # inference rate limit by repeatedly synthesizing one receipt.
-        conn = runtime._open_db()
-        try:
-            ok, message = account_auth.rate_limit(conn, context.get("account"))
-        finally:
-            conn.close()
-        if not ok:
-            handler._send_json_payload(
-                {"error": {"message": message, "type": "rate_limit"}},
-                status=429,
-            )
+        # deployments it must consume the same per-account admission and SaaS
+        # metering budget as chat completions, otherwise callers can bypass the
+        # inference rate limit or monthly cap by synthesizing receipts.
+        if not _admit_fanout_budget(
+            handler, context, runtime=runtime, account_auth=account_auth,
+        ):
             return True
         try:
             payload = replay(
@@ -193,6 +213,10 @@ def serve_post(handler: Any, path: str, req: Any, context: Any, *, runtime: Any,
                 return True
         include_failed = req.get("include_failed") is True
         retry_unknown = req.get("retry_unknown") is True
+        if not _admit_fanout_budget(
+            handler, context, runtime=runtime, account_auth=account_auth,
+        ):
+            return True
 
         def resume():
             resumed = runtime.fanout_store.resume_run(
