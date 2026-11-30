@@ -224,6 +224,9 @@ error such as `secrets file unreadable` makes the preflight exit 2
 `--skip-ollama` is correct until you
 have installed Ollama (next step); the service runs the full preflight (with
 the Ollama probe) itself before it starts (`packaging/systemd/sonder.service:21`).
+The unit still declares `After=network-online.target ollama.service`
+(`packaging/systemd/sonder.service:11`) as a legacy leftover; the ordering has no
+effect when Ollama is not installed.
 
 A fresh state home is stamped at epoch 2 by `serve`, `migrate`, `repl` and
 `mcp` before they create any store, so running `migrate` first is safe
