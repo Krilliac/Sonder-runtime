@@ -18,12 +18,168 @@ create it is logged. Nothing here owns shared state beyond the logger.
 """
 from __future__ import annotations
 
+import json
 import logging
-from typing import Any, Callable
+import re
+import time
+import urllib.error
+import urllib.request
+from typing import Any, Callable, TypeVar
+from urllib.parse import urlsplit
 
 from sonder_runtime.adapters.inference.gpu_admission import GpuAdmissionRefused
 
 logger = logging.getLogger("sonder.prewarm")
+
+_T = TypeVar("_T")
+_LOOPBACK_HOSTS = frozenset({"127.0.0.1", "localhost", "::1"})
+_MAX_REASON_CHARS = 80
+_WS_RE = re.compile(r"\s+")
+
+
+class _NoRedirect(urllib.request.HTTPRedirectHandler):
+    def redirect_request(self, req, fp, code, msg, headers, newurl):  # type: ignore[override]
+        return None
+
+
+def _sanitize_reason(raw: object) -> str:
+    if not isinstance(raw, str) or not raw:
+        return ""
+    printable = "".join(ch if (ch.isprintable() and ch not in "\r\n\t") else " " for ch in raw)
+    collapsed = _WS_RE.sub(" ", printable).strip()
+    return collapsed[:_MAX_REASON_CHARS]
+
+
+def _describe_prewarm_error(error: BaseException) -> str:
+    code = getattr(error, "code", None)
+    if isinstance(code, int) and not isinstance(code, bool):
+        reason = _sanitize_reason(getattr(error, "reason", None) or getattr(error, "msg", None))
+        if reason and reason != str(code):
+            return f"{type(error).__name__}: HTTP {code} {reason}"
+        return f"{type(error).__name__}: HTTP {code}"
+    if isinstance(error, urllib.error.URLError):
+        cause = getattr(error, "reason", None)
+        if isinstance(cause, BaseException):
+            return f"{type(error).__name__}: {type(cause).__name__}"
+    return type(error).__name__
+
+
+def is_retryable_prewarm_error(error: BaseException) -> bool:
+    """Return ``True`` when ``error`` indicates SI is starting (503) or not yet listening."""
+    code = getattr(error, "code", None)
+    if isinstance(code, int) and not isinstance(code, bool):
+        return code == 503
+    if isinstance(error, (ConnectionRefusedError, ConnectionResetError, TimeoutError)):
+        return True
+    if isinstance(error, urllib.error.URLError):
+        cause = getattr(error, "reason", None)
+        return isinstance(cause, (ConnectionRefusedError, ConnectionResetError, TimeoutError, OSError))
+    return False
+
+
+def probe_inference_ready(
+    base_url: str,
+    *,
+    timeout: float = 1.5,
+    opener: urllib.request.OpenerDirector | None = None,
+) -> str:
+    """Probe loopback ``/v1/sonder/health``; return ``'ready'``, ``'starting'``, or ``'other'``."""
+    try:
+        parsed = urlsplit(str(base_url or "").strip())
+    except ValueError:
+        return "other"
+    host = (parsed.hostname or "").strip().lower()
+    if parsed.scheme not in ("http", "https") or host not in _LOOPBACK_HOSTS or not parsed.netloc:
+        return "other"
+    health_url = f"{parsed.scheme}://{parsed.netloc}/v1/sonder/health"
+    active_opener = opener or urllib.request.build_opener(
+        urllib.request.ProxyHandler({}),
+        _NoRedirect(),
+    )
+    req = urllib.request.Request(health_url, headers={"Accept": "application/json"}, method="GET")
+    try:
+        with active_opener.open(req, timeout=max(0.1, float(timeout))) as resp:
+            raw = resp.read(16_384)
+        doc = json.loads(raw.decode("utf-8", errors="replace")) if raw else {}
+        if isinstance(doc, dict) and str(doc.get("status") or "").strip().lower() == "starting":
+            return "starting"
+        return "ready"
+    except urllib.error.HTTPError as exc:
+        try:
+            return "starting" if int(exc.code) == 503 else "other"
+        finally:
+            exc.close()
+    except (ConnectionRefusedError, ConnectionResetError, TimeoutError):
+        return "starting"
+    except urllib.error.URLError as exc:
+        if isinstance(getattr(exc, "reason", None), (ConnectionRefusedError, ConnectionResetError, TimeoutError, OSError)):
+            return "starting"
+        return "other"
+    except Exception:
+        return "other"
+
+
+def wait_for_inference_ready(
+    probe: Callable[[], str],
+    *,
+    max_attempts: int = 6,
+    initial_backoff: float = 0.25,
+    max_backoff: float = 2.0,
+    sleep_fn: Callable[[float], None] = time.sleep,
+) -> bool:
+    """Poll ``probe`` with bounded backoff while SI reports ``'starting'``."""
+    attempts = max(1, int(max_attempts))
+    base_delay = max(0.0, float(initial_backoff))
+    cap_delay = max(base_delay, float(max_backoff))
+    for attempt in range(attempts):
+        try:
+            verdict = probe()
+        except Exception:
+            verdict = "other"
+        if verdict != "starting":
+            return True
+        if attempt < attempts - 1:
+            sleep_fn(min(cap_delay, base_delay * (2**attempt)))
+    return False
+
+
+def run_with_prewarm_retry(
+    load_fn: Callable[[], _T],
+    *,
+    readiness_probe: Callable[[], str] | None = None,
+    max_attempts: int = 4,
+    initial_backoff: float = 0.25,
+    max_backoff: float = 2.0,
+    sleep_fn: Callable[[float], None] = time.sleep,
+) -> _T:
+    """Execute ``load_fn`` with optional SI readiness polling and bounded 503/refused backoff."""
+    attempts = max(1, int(max_attempts))
+    base_delay = max(0.0, float(initial_backoff))
+    cap_delay = max(base_delay, float(max_backoff))
+    if readiness_probe is not None:
+        wait_for_inference_ready(
+            readiness_probe,
+            max_attempts=max(attempts, 4),
+            initial_backoff=base_delay,
+            max_backoff=cap_delay,
+            sleep_fn=sleep_fn,
+        )
+    for attempt in range(attempts):
+        try:
+            return load_fn()
+        except Exception as exc:
+            if attempt >= attempts - 1 or not is_retryable_prewarm_error(exc):
+                raise
+            sleep_fn(min(cap_delay, base_delay * (2**attempt)))
+            if readiness_probe is not None:
+                wait_for_inference_ready(
+                    readiness_probe,
+                    max_attempts=2,
+                    initial_backoff=base_delay,
+                    max_backoff=cap_delay,
+                    sleep_fn=sleep_fn,
+                )
+    raise AssertionError("unreachable")
 
 
 def load_finished(model: str, *, announce: bool = True) -> None:
@@ -36,16 +192,24 @@ def load_finished(model: str, *, announce: bool = True) -> None:
 
 
 def load_failed(model: str, error: BaseException, *, announce: bool = True) -> None:
-    """The prewarm worker's load request failed; admission refusals say why."""
+    """The prewarm worker's load request failed; admission refusals and HTTP statuses say why."""
     level = logging.WARNING if announce else logging.DEBUG
     if isinstance(error, GpuAdmissionRefused):
         logger.log(level, "prewarm: %s refused by GPU admission (%s): %s", model,
                    error.refusal.reason.value, error.refusal.detail)
     else:
-        logger.log(level, "prewarm: %s not loaded (%s)", model, type(error).__name__)
+        logger.log(level, "prewarm: %s not loaded (%s)", model, _describe_prewarm_error(error))
 
 
-def run_default_model_prewarm(prewarm: Callable[[str], bool]) -> str:
+def run_default_model_prewarm(
+    prewarm: Callable[[str], bool],
+    *,
+    readiness_probe: Callable[[], str] | None = None,
+    max_attempts: int = 4,
+    initial_backoff: float = 0.25,
+    max_backoff: float = 2.0,
+    sleep_fn: Callable[[float], None] = time.sleep,
+) -> str:
     """Start the default model's prewarm; return the outcome word that was logged.
 
     Runs on the starter thread, after :func:`start_default_model_prewarm` has
@@ -54,14 +218,22 @@ def run_default_model_prewarm(prewarm: Callable[[str], bool]) -> str:
     there was nothing to load.
     """
     try:
-        if prewarm(""):
+        started = run_with_prewarm_retry(
+            lambda: prewarm(""),
+            readiness_probe=readiness_probe,
+            max_attempts=max_attempts,
+            initial_backoff=initial_backoff,
+            max_backoff=max_backoff,
+            sleep_fn=sleep_fn,
+        )
+        if started:
             logger.info("prewarm: default chat model load started")
             return "started"
         logger.info("prewarm: skipped at start (no local default model to load, "
                     "a cloud or other-provider tier, or a load already in flight)")
         return "skipped"
     except Exception as error:
-        logger.warning("prewarm: start-up prewarm failed (%s)", type(error).__name__,
+        logger.warning("prewarm: start-up prewarm failed (%s)", _describe_prewarm_error(error),
                        exc_info=True)
         return "failed"
 
@@ -69,6 +241,7 @@ def run_default_model_prewarm(prewarm: Callable[[str], bool]) -> str:
 def start_default_model_prewarm(
     *, setting: bool, prewarm: Callable[[str], bool], enabled: Callable[[], bool],
     thread_factory: Callable[..., Any],
+    readiness_probe: Callable[[], str] | None = None,
 ) -> bool:
     """Spawn the starter thread when prewarm is on; ``True`` if it was started.
 
@@ -93,10 +266,17 @@ def start_default_model_prewarm(
         logger.info("prewarm: skipped at start (prewarm is disabled)")
         return False
     try:
-        thread = thread_factory(
-            target=run_default_model_prewarm, args=(prewarm,),
-            name="sonder-startup-prewarm", daemon=True,
-        )
+        if readiness_probe is None:
+            thread = thread_factory(
+                target=run_default_model_prewarm, args=(prewarm,),
+                name="sonder-startup-prewarm", daemon=True,
+            )
+        else:
+            thread = thread_factory(
+                target=lambda: run_default_model_prewarm(prewarm, readiness_probe=readiness_probe),
+                args=(),
+                name="sonder-startup-prewarm", daemon=True,
+            )
         thread.start()
     except Exception:
         logger.warning("prewarm: could not start the start-up prewarm thread", exc_info=True)
@@ -105,6 +285,12 @@ def start_default_model_prewarm(
 
 
 __all__ = [
-    "load_failed", "load_finished", "run_default_model_prewarm",
+    "is_retryable_prewarm_error",
+    "load_failed",
+    "load_finished",
+    "probe_inference_ready",
+    "run_default_model_prewarm",
+    "run_with_prewarm_retry",
     "start_default_model_prewarm",
+    "wait_for_inference_ready",
 ]
