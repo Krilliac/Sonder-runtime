@@ -164,6 +164,11 @@ class _SettingsScreenState extends State<SettingsScreen> {
   bool _checkingCompanion = false;
   int _capabilitiesEpoch = 0;
 
+  /// Monotonic counter bumped whenever the active account session or target
+  /// server changes, so in-flight account/key replies from a prior identity
+  /// are discarded instead of rendering under the new one.
+  int _accountGeneration = 0;
+
   ConnectionDiagnosis? _connection;
   ActionOutcome? _launcherOutcome;
   ActionOutcome? _accountOutcome;
@@ -316,11 +321,15 @@ class _SettingsScreenState extends State<SettingsScreen> {
   void _serverEdited() {
     if (_server.text == _bootstrapServer) return;
     _bootstrapServer = _server.text;
+    _accountGeneration++;
     setState(() {
       // A result for another address would mislead.
       _connection = null;
       _capabilities = null;
       _whoami = null;
+      _newApiKey = null;
+      _apiKeyIds = const <String>[];
+      _apiOutcome = null;
       if (_needsBootstrap || _bootstrapSecret.text.isNotEmpty) {
         _forgetBootstrapSecret();
       }
@@ -395,6 +404,12 @@ class _SettingsScreenState extends State<SettingsScreen> {
       _cleartextKeyHosts = {...next.cleartextKeyHosts};
     }
     if (_sameSession(_account, before.accountSession)) {
+      if (!_sameSession(_account, next.accountSession)) {
+        _accountGeneration++;
+        _newApiKey = null;
+        _apiKeyIds = const <String>[];
+        _apiOutcome = null;
+      }
       _account = next.accountSession;
     }
     _saved = next.copyWith();
@@ -1003,7 +1018,11 @@ class _SettingsScreenState extends State<SettingsScreen> {
     final result = stored;
     if (result == null) {
       setState(() {
+        _accountGeneration++;
         _account = session;
+        _newApiKey = null;
+        _apiKeyIds = const <String>[];
+        _apiOutcome = null;
         _accountOutcome = ActionOutcome.ok('Signed in to $origin.',
             detail: 'Save to keep this session with the new server URL.');
       });
@@ -1011,7 +1030,11 @@ class _SettingsScreenState extends State<SettingsScreen> {
       return;
     }
     setState(() {
+      _accountGeneration++;
       _account = session;
+      _newApiKey = null;
+      _apiKeyIds = const <String>[];
+      _apiOutcome = null;
       _saved = _saved.copyWith(accountSession: session);
       _accountOutcome = result.credentialsStored
           ? ActionOutcome.ok('Signed in to $origin.',
@@ -1029,11 +1052,13 @@ class _SettingsScreenState extends State<SettingsScreen> {
   }
 
   void _dropSession() {
+    _accountGeneration++;
     _account = null;
     _signedInUser = null;
     _signedInToken = null;
     _newApiKey = null;
     _apiKeyIds = const <String>[];
+    _apiOutcome = null;
     _whoami = null;
     _password.clear();
     _saved = _saved.copyWith(withoutAccountSession: true);

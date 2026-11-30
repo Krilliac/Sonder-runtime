@@ -180,21 +180,34 @@ extension _AccountPage on _SettingsScreenState {
             _account?.matches(_server.text) == true ? _account : null,
       );
 
+  bool _sameAccountContext(
+    int generation,
+    AccountSession? account,
+    String server,
+  ) =>
+      mounted &&
+      _accountGeneration == generation &&
+      _SettingsScreenState._sameSession(_account, account) &&
+      _server.text == server;
+
   /// Runs one account-API call and shows what the server answered. A failure
   /// is shown as a failure, never as success.
   Future<void> _runAccountCall(
     String title,
     Future<Map<String, dynamic>> Function(SonderApi api) call,
   ) async {
+    final generation = _accountGeneration;
+    final account = _account;
+    final server = _server.text;
     try {
       final reply = await call(_accountApi);
-      if (!mounted) return;
+      if (!_sameAccountContext(generation, account, server)) return;
       _update(() => _apiOutcome = ActionOutcome.ok(
             title,
             output: const JsonEncoder.withIndent('  ').convert(reply),
           ));
     } on SonderException catch (e) {
-      if (!mounted) return;
+      if (!_sameAccountContext(generation, account, server)) return;
       _update(() => _apiOutcome = ActionOutcome.failed(title, detail: e.message));
     }
   }
@@ -222,15 +235,18 @@ extension _AccountPage on _SettingsScreenState {
     void Function(Map<String, dynamic> reply) onReply, {
     String? detail,
   }) async {
+    final generation = _accountGeneration;
+    final account = _account;
+    final server = _server.text;
     try {
       final reply = await call(_accountApi);
-      if (!mounted) return;
+      if (!_sameAccountContext(generation, account, server)) return;
       _update(() {
         onReply(reply);
         _apiOutcome = ActionOutcome.ok(title, detail: detail);
       });
     } on SonderException catch (e) {
-      if (!mounted) return;
+      if (!_sameAccountContext(generation, account, server)) return;
       _update(() => _apiOutcome = ActionOutcome.failed(title, detail: e.message));
     }
   }
