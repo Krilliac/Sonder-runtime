@@ -27,6 +27,7 @@ from sonder_runtime.application.chat import provider_bridge
 from sonder_runtime.application.context import (
     OperationContext,
     current_operation_context,
+    current_task_id,
     local_owner_context,
 )
 from sonder_runtime.domain.common.errors import Cancelled, SonderError
@@ -878,14 +879,16 @@ def operation_context(
             cancellation=BridgeCancellation(cancel_check),
             cloud_allowed=cloud_allowed,
             remote_ollama_allowed=remote_ollama_allowed,
+            task_id=current_task_id() or ambient.task_id,
         )
-    return local_owner_context(
+    context = local_owner_context(
         correlation_id="chat-%s" % os.urandom(6).hex(),
         timeout_seconds=float(timeout) if timeout else None,
         cancellation=BridgeCancellation(cancel_check),
         cloud_allowed=cloud_allowed,
         remote_ollama_allowed=remote_ollama_allowed,
     )
+    return dataclasses.replace(context, task_id=current_task_id())
 
 
 def _provider_display_url(gateway: object, provider: str) -> str:

@@ -82,6 +82,8 @@ class ProcessTreeCleanupRequest:
     reason: str = "job cancelled"
     process_identity: str | None = None
     root_exited: bool = False
+    # False: when the exited root's group still exists, report it and never signal it.
+    signal_survivors: bool = True
 
     def __post_init__(self) -> None:
         if not self.job_id.strip() or self.process_id <= 0:
@@ -96,6 +98,8 @@ class ProcessTreeCleanupRequest:
             raise ValueError("process identity must be non-empty when provided")
         if type(self.root_exited) is not bool:
             raise ValueError("root_exited must be a Boolean")
+        if type(self.signal_survivors) is not bool:
+            raise ValueError("signal_survivors must be a Boolean")
 
 
 @dataclass(frozen=True, slots=True)
@@ -127,6 +131,9 @@ class JobRecoveryReport:
     plan: DrainPlan
     cleanup_receipts: tuple[ProcessTreeCleanupReceipt, ...]
     interrupted_job_ids: tuple[str, ...]
+    deferred_cleanups: int = 0
+    # Records the proof-mode scan examined (0 in blanket mode).
+    scanned_records: int = 0
 
 
 class ProcessTreeCleanupContract(Protocol):

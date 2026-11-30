@@ -342,6 +342,8 @@ def test_notification_fault_isolation_and_post_close_suppression():
     # First publish hits BrokenPipeError on `broken`, which auto-closes and
     # unsubscribes itself without interrupting delivery to `healthy`.
     router.publish("ev", {"ok": 1})
+    broken.flush_notifications()
+    healthy.flush_notifications()
     assert router.subscriber_count("ev") == 1
     assert [json.loads(line)["params"]["payload"] for line in healthy_out.getvalue().splitlines()] == [{"ok": 1}]
 
@@ -349,6 +351,7 @@ def test_notification_fault_isolation_and_post_close_suppression():
     router.publish("ev", {"huge": "x" * 500})
     router.publish("ev", {"bad": float("nan")})
     router.publish("ev", {"ok": 2})
+    healthy.flush_notifications()
     assert [json.loads(line)["params"]["payload"] for line in healthy_out.getvalue().splitlines()] == [
         {"ok": 1}, {"ok": 2},
     ]
