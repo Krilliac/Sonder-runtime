@@ -878,6 +878,54 @@ void main() {
     expect(restarted.entries.last.toolCalls[1].error, isNotEmpty);
     restarted.dispose();
   });
+
+  testWidgets(
+      'failed session rotation write retries, surfaces failure, keeps counter, and flushes on recovery',
+      (tester) async {
+    final storeBackend = _FailingSessionsStoreBackend();
+    SharedPreferences.setMockInitialValues(<String, Object>{});
+    ChatStore.backend = storeBackend;
+    ChatStore.resetCache();
+
+    final chatBackend = FakeChatBackend();
+    final c = ChatController(chatBackend, model: 'sonder');
+    await c.start();
+    await tester.pump();
+    final threadId = c.currentThreadId;
+
+    // Fail writes to sessions.json, then cancel a first turn to trigger rotation.
+    storeBackend.failSessionsWrites = true;
+    final announcements = <String>[];
+    c.onAnnounce = announcements.add;
+    final sent = c.send('first prompt');
+    await tester.pump();
+    c.cancel();
+    await sent;
+    await tester.pump();
+
+    expect(c.sessionFor(threadId), '$threadId-1');
+    expect(storeBackend.sessionWriteAttempts, greaterThanOrEqualTo(2));
+    expect(c.sessionRotationPersistFailed, isTrue);
+    expect(c.sessionRotationNotice, isNotNull);
+    expect(ChatStore.persistFailed.value, isTrue);
+    expect(announcements.any((a) => a.toLowerCase().contains('session')), isTrue);
+
+    // Recovering storage flushes the pending counter on the next turn save.
+    storeBackend.failSessionsWrites = false;
+    final second = c.send('retry prompt');
+    await tester.pump();
+    expect(chatBackend.lastTurn.request.sessionId, '$threadId-1');
+    chatBackend.lastTurn.done('ok');
+    await tester.pump();
+    await second;
+    await tester.pump();
+
+    expect(await ChatStore.loadSessions(), {threadId: 1});
+    expect(c.sessionRotationPersistFailed, isFalse);
+    expect(c.sessionRotationNotice, isNull);
+    expect(ChatStore.persistFailed.value, isFalse);
+    c.dispose();
+  });
 }
 
 class _DelayedModeWriteBackend extends FakeChatBackend {
@@ -935,5 +983,37 @@ class _PaginatedSessionsBackend extends FakeChatBackend
     final delayed = delayedCursors[after];
     if (delayed != null) return delayed;
     return pages[after];
+  }
+}
+
+class _FailingSessionsStoreBackend implements ChatStoreBackend {
+  final Map<String, String> files = <String, String>{};
+  bool failSessionsWrites = false;
+  int sessionWriteAttempts = 0;
+
+  @override
+  Future<List<String>> list() async => files.keys.toList();
+
+  @override
+  Future<String?> read(String name) async => files[name];
+
+  @override
+  Future<void> write(String name, String data) async {
+    if (name == 'sessions.json') {
+      sessionWriteAttempts++;
+      if (failSessionsWrites) {
+        throw StateError('sessions.json write rejected');
+      }
+    }
+    files[name] = data;
+  }
+
+  @override
+  Future<void> delete(String name) async => files.remove(name);
+
+  @override
+  Future<void> rename(String from, String to) async {
+    final v = files.remove(from);
+    if (v != null) files[to] = v;
   }
 }

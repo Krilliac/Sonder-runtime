@@ -22,6 +22,7 @@ ChatMessage _user(String text) => ChatMessage(role: Role.user, content: text);
 class _MemoryChatBackend implements ChatStoreBackend {
   final Map<String, String> files = <String, String>{};
   final Set<String> unreadable = <String>{};
+  final Set<String> failWrites = <String>{};
   bool failRename = false;
 
   @override
@@ -37,6 +38,9 @@ class _MemoryChatBackend implements ChatStoreBackend {
 
   @override
   Future<void> write(String name, String data) async {
+    if (failWrites.contains(name)) {
+      throw const FileSystemException('write failed');
+    }
     files[name] = data;
   }
 
@@ -473,5 +477,35 @@ void main() {
       'content': 'older message',
     });
     expect(legacyMessage.toolRuns, isEmpty);
+  });
+
+  test('corrupt or unreadable sessions.json is quarantined and surfaced',
+      () async {
+    final backend = _MemoryChatBackend();
+    ChatStore.backend = backend;
+    backend.files['sessions.json'] = '{broken';
+
+    final loaded = await ChatStore.loadSessions();
+    expect(loaded, isEmpty);
+    expect(backend.files['sessions.json.corrupt'], '{broken');
+    expect(backend.files.containsKey('sessions.json'), isFalse);
+    expect(ChatStore.persistFailed.value, isTrue);
+
+    // Non-object JSON is also quarantined without overwriting the first backup.
+    backend.files['sessions.json'] = '[1, 2, 3]';
+    final loaded2 = await ChatStore.loadSessions();
+    expect(loaded2, isEmpty);
+    expect(backend.files['sessions.json.corrupt-1'], '[1, 2, 3]');
+
+    // When quarantine rename fails, sessions.json is protected from overwrites.
+    backend.failRename = true;
+    backend.files['sessions.json'] = 'locked-bytes';
+    backend.unreadable.add('sessions.json');
+    await ChatStore.loadSessions();
+    await expectLater(
+      ChatStore.saveSessions({'chat-a': 1}),
+      throwsA(isA<StateError>()),
+    );
+    expect(backend.files['sessions.json'], 'locked-bytes');
   });
 }

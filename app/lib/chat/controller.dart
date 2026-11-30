@@ -287,7 +287,17 @@ class ChatController extends ChangeNotifier {
   /// warning is about unread history, not a refused write).
   bool get historyUnread => ChatStore.keepUnknownFiles;
 
-  Map<String, int> _sessions = <String, int>{};
+  final Map<String, int> _sessions = <String, int>{};
+  bool _sessionsDirty = false;
+  bool _sessionRotationPersistFailed = false;
+
+  /// True while session-rotation counters failed to persist or were unreadable.
+  bool get sessionRotationPersistFailed => _sessionRotationPersistFailed;
+
+  String? _sessionRotationNotice;
+
+  /// Human-readable notice when session-rotation persistence failed, or null.
+  String? get sessionRotationNotice => _sessionRotationNotice;
 
   // -- Turn ---------------------------------------------------------------
   ChatTurn? _turn;
@@ -929,7 +939,18 @@ class ChatController extends ChangeNotifier {
     List<ChatThread> loaded;
     try {
       loaded = await ChatStore.load();
-      _sessions = await ChatStore.loadSessions();
+      final loadedSessions = await ChatStore.loadSessions();
+      for (final entry in loadedSessions.entries) {
+        final currentCount = _sessions[entry.key] ?? 0;
+        if (entry.value > currentCount) {
+          _sessions[entry.key] = entry.value;
+        }
+      }
+      if (ChatStore.sessionsCorrupt) {
+        _sessionRotationPersistFailed = true;
+        _sessionRotationNotice =
+            'Session rotation state could not be read and was set aside.';
+      }
     } catch (e) {
       // History could not be read at all: start fresh rather than leave the
       // chat stuck loading, and say so.
@@ -1196,6 +1217,9 @@ class ChatController extends ChangeNotifier {
     if (isCurrent) _refreshLocalContextMeter();
     _notify();
     await ChatStore.save(_threads);
+    if (_sessionsDirty && !_disposed) {
+      await _persistSessions(retries: 0);
+    }
   }
 
   void newChat() {
@@ -1249,9 +1273,8 @@ class ChatController extends ChangeNotifier {
     _notify();
     await ChatStore.save(next);
     if (session != null) {
-      try {
-        await ChatStore.saveSessions(_sessions);
-      } catch (_) {}
+      _sessionsDirty = true;
+      await _persistSessions(retries: 1);
     }
     return DeletedThread._(stored, index < 0 ? 0 : index, wasCurrent,
         session, placeholder?.id);
@@ -1278,9 +1301,8 @@ class ChatController extends ChangeNotifier {
     _notify();
     await ChatStore.save(next);
     if (deleted._session != null) {
-      try {
-        await ChatStore.saveSessions(_sessions);
-      } catch (_) {}
+      _sessionsDirty = true;
+      await _persistSessions(retries: 1);
     }
   }
 
@@ -1306,11 +1328,39 @@ class ChatController extends ChangeNotifier {
     return null;
   }
 
+  Future<void> _persistSessions({int retries = 1}) async {
+    Object? lastError;
+    for (var attempt = 0; attempt <= retries; attempt++) {
+      if (_disposed) return;
+      try {
+        await ChatStore.saveSessions(_sessions);
+        _sessionsDirty = false;
+        final hadError =
+            _sessionRotationPersistFailed || _sessionRotationNotice != null;
+        _sessionRotationPersistFailed = false;
+        _sessionRotationNotice = null;
+        if (hadError) _notify();
+        return;
+      } catch (e) {
+        lastError = e;
+      }
+    }
+    if (_disposed) return;
+    _sessionsDirty = true;
+    _sessionRotationPersistFailed = true;
+    const notice =
+        'Could not save session rotation state. Cancelled turns stay isolated '
+        'for this session; saving will retry automatically.';
+    _sessionRotationNotice = notice;
+    debugPrint('Failed to persist session rotation counters: $lastError');
+    onAnnounce?.call(notice);
+    _notify();
+  }
+
   Future<void> _rotateSession(String threadId) async {
     _sessions[threadId] = (_sessions[threadId] ?? 0) + 1;
-    try {
-      await ChatStore.saveSessions(_sessions);
-    } catch (_) {}
+    _sessionsDirty = true;
+    await _persistSessions(retries: 1);
   }
 
   // -- Local toggles -------------------------------------------------------

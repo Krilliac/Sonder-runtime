@@ -153,6 +153,9 @@ class ChatStore {
     _protectedNames.clear();
     _migrationPending = false;
     keepUnknownFiles = false;
+    _threadsSaveFailed = false;
+    _sessionsPersistFailed = false;
+    sessionsCorrupt = false;
     // Tests swap zones and backends; do not wait on an earlier run's work.
     _queued = null;
     _queuedDone = null;
@@ -164,6 +167,19 @@ class ChatStore {
   /// permissions). The UI shows a warning; the next fully successful save
   /// clears it.
   static final ValueNotifier<bool> persistFailed = ValueNotifier<bool>(false);
+
+  static bool _threadsSaveFailed = false;
+  static bool _sessionsPersistFailed = false;
+
+  /// True when `sessions.json` was unreadable or corrupt on the last load.
+  static bool sessionsCorrupt = false;
+
+  static void _updatePersistFailed() {
+    try {
+      persistFailed.value =
+          _threadsSaveFailed || keepUnknownFiles || _sessionsPersistFailed;
+    } catch (_) {}
+  }
 
   /// Set when history could not be read at all: saves then never delete
   /// files for threads they do not know about, so unread history survives.
@@ -492,10 +508,10 @@ class ChatStore {
         }
         // Complete first: a throwing listener must not strand the callers.
         done.complete(ok);
-        try {
-          // Never clear the warning while history was never read.
-          persistFailed.value = !ok || keepUnknownFiles;
-        } catch (_) {}
+        _threadsSaveFailed = !ok;
+        // Never clear the warning while history was never read or session
+        // rotation persistence is still failing.
+        _updatePersistFailed();
       }
     } finally {
       _saving = false;
@@ -567,22 +583,52 @@ class ChatStore {
 
   /// Per-thread session rotation counters (P1-9).
   static Future<Map<String, int>> loadSessions() async {
+    sessionsCorrupt = false;
+    String? raw;
     try {
-      final raw = await backend.read(_sessionsName);
-      if (raw == null) return <String, int>{};
+      raw = await backend.read(_sessionsName);
+    } catch (_) {
+      sessionsCorrupt = true;
+      _sessionsPersistFailed = true;
+      await _trySetAside(_sessionsName);
+      _updatePersistFailed();
+      return <String, int>{};
+    }
+    if (raw == null) return <String, int>{};
+    try {
       final decoded = jsonDecode(raw);
-      if (decoded is! Map) return <String, int>{};
+      if (decoded is! Map) {
+        throw const FormatException('sessions blob is not a JSON object');
+      }
       return {
         for (final e in decoded.entries)
           if (e.value is int) e.key.toString(): e.value as int,
       };
     } catch (_) {
+      sessionsCorrupt = true;
+      _sessionsPersistFailed = true;
+      await _trySetAside(_sessionsName);
+      _updatePersistFailed();
       return <String, int>{};
     }
   }
 
-  static Future<void> saveSessions(Map<String, int> sessions) =>
-      backend.write(_sessionsName, jsonEncode(sessions));
+  static Future<void> saveSessions(Map<String, int> sessions) async {
+    if (_protectedNames.contains(_sessionsName)) {
+      _sessionsPersistFailed = true;
+      _updatePersistFailed();
+      throw StateError('Cannot overwrite protected $_sessionsName');
+    }
+    try {
+      await backend.write(_sessionsName, jsonEncode(sessions));
+      _sessionsPersistFailed = false;
+      _updatePersistFailed();
+    } catch (_) {
+      _sessionsPersistFailed = true;
+      _updatePersistFailed();
+      rethrow;
+    }
+  }
 }
 
 (ChatThread, String) _capAndEncodeThread(ChatThread thread) {
