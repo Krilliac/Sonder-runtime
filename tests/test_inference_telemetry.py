@@ -2,7 +2,7 @@ from __future__ import annotations
 
 import math
 
-from sonder_runtime.adapters.inference_telemetry import (
+from sonder_runtime.adapters.inference.telemetry import (
     from_ollama,
     from_openai_compatible,
 )

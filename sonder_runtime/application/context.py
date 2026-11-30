@@ -15,7 +15,10 @@ from contextlib import contextmanager
 from contextvars import ContextVar
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Iterator, Literal, Protocol
+from typing import TYPE_CHECKING, Iterator, Mapping, Literal, Protocol
+
+if TYPE_CHECKING:
+    from .observability.trace_context import TraceParent
 
 
 class CancellationToken(Protocol):
@@ -68,6 +71,10 @@ class OperationContext:
     # is optional for one-shot calls, but long-running coding runs bind it so
     # subprocess jobs can be replayed with the same conversation.
     session_id: str | None = None
+    # The W3C trace context of this turn, when a surface supplied a valid one.
+    # Only the Sonder-Inference gateway propagates it (never to third-party
+    # clouds); ``None`` means no ``traceparent`` is sent.
+    trace_parent: TraceParent | None = None
     # The task, job or lane this call serves, when the caller knows one.
     # Sent to Sonder Inference as X-Sonder-Task-Id only if it is a valid id.
     task_id: str | None = None
@@ -96,6 +103,7 @@ def local_owner_context(
     timeout_seconds: float | None = None,
     cancellation: CancellationToken | None = None,
     session_id: str | None = None,
+    trace_parent: TraceParent | None = None,
 ) -> OperationContext:
     """Audited factory for the single-owner local context."""
     if session_id is not None and (
@@ -118,7 +126,19 @@ def local_owner_context(
         remote_ollama_allowed=remote_ollama_allowed,
         private_node_allowed=private_node_allowed,
         session_id=session_id,
+        trace_parent=trace_parent,
     )
+
+
+def inbound_trace_kwargs(headers: Mapping[str, str]) -> dict[str, TraceParent]:
+    """``{"trace_parent": ctx}`` for a valid inbound ``traceparent``, else ``{}``.
+
+    Never mints a context: absent or malformed input yields no keyword at all.
+    """
+    from .observability.trace_context import parse_traceparent
+
+    parsed = parse_traceparent(headers.get("traceparent"))
+    return {} if parsed is None else {"trace_parent": parsed}
 
 
 # The ambient context is the one a surface (HTTP chat, A2A) already built for
