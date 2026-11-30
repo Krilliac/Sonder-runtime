@@ -4,6 +4,7 @@ import 'package:flutter/widgets.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 import 'package:sonder_runtime/api.dart';
+import 'package:sonder_runtime/chat/backend.dart';
 import 'package:sonder_runtime/chat/connection.dart';
 import 'package:sonder_runtime/chat/controller.dart';
 import 'package:sonder_runtime/chat_store.dart';
@@ -607,6 +608,111 @@ void main() {
     expect(c.status.value?.context?.estimatedTokens, tokensAfterTurn);
     c.dispose();
   });
+
+  testWidgets('syncServerSessions follows pagination cursors across pages',
+      (tester) async {
+    final backend = _PaginatedSessionsBackend({
+      '': SessionPage(
+        sessions: [
+          SessionSummary(
+            id: 'srv-1',
+            title: 'First page session',
+            turns: 1,
+            updatedAt: DateTime.utc(2026, 11, 22, 12, 3),
+          ),
+        ],
+        next: 'cur-2',
+      ),
+      'cur-2': SessionPage(
+        sessions: [
+          SessionSummary(
+            id: 'srv-2',
+            title: 'Second page session',
+            turns: 1,
+            updatedAt: DateTime.utc(2026, 11, 22, 12, 2),
+          ),
+        ],
+        next: 'cur-3',
+      ),
+      'cur-3': SessionPage(
+        sessions: [
+          SessionSummary(
+            id: 'srv-3',
+            title: 'Third page session',
+            turns: 1,
+            updatedAt: DateTime.utc(2026, 11, 22, 12, 1),
+          ),
+        ],
+        next: '',
+      ),
+    });
+
+    final c = await _start(tester, backend);
+    backend.requestedCursors.clear();
+    await c.syncServerSessions(force: true);
+    await tester.pump();
+
+    expect(backend.requestedCursors, ['', 'cur-2', 'cur-3']);
+    final ids = c.threads.map((t) => t.id).toSet();
+    expect(ids, containsAll(['srv-1', 'srv-2', 'srv-3']));
+    c.dispose();
+  });
+
+  testWidgets('syncServerSessions stops on repeating cursor and generation change',
+      (tester) async {
+    final page2Gate = Completer<SessionPage?>();
+    final backend = _PaginatedSessionsBackend(
+      {
+        '': SessionPage(
+          sessions: [
+            SessionSummary(
+              id: 'srv-old',
+              title: 'Old server session',
+              turns: 1,
+              updatedAt: DateTime.utc(2026, 11, 22, 12, 0),
+            ),
+          ],
+          next: 'cur-2',
+        ),
+      },
+      delayedCursors: {'cur-2': page2Gate.future},
+    );
+
+    final c = await _start(tester, backend);
+    // The startup sync is already awaiting page2Gate; switch identity before it resolves.
+    final nextBackend = FakeChatBackend(serverUrl: 'http://127.0.0.1:11436');
+    c.updateBackend(nextBackend, identityChanged: true);
+    page2Gate.complete(SessionPage(
+      sessions: [
+        SessionSummary(
+          id: 'srv-stale-page2',
+          title: 'Stale',
+          turns: 1,
+          updatedAt: DateTime.utc(2026, 11, 22, 12, 1),
+        ),
+      ],
+    ));
+    await tester.pump();
+    expect(c.threads.any((t) => t.id == 'srv-stale-page2'), isFalse);
+
+    // Repeating cursor must not loop forever.
+    final loopingBackend = _PaginatedSessionsBackend({
+      '': const SessionPage(
+        sessions: [SessionSummary(id: 'srv-loop', title: 'Loop', turns: 1)],
+        next: 'same-cursor',
+      ),
+      'same-cursor': const SessionPage(
+        sessions: [SessionSummary(id: 'srv-loop-2', title: 'Loop2', turns: 1)],
+        next: 'same-cursor',
+      ),
+    });
+    c.updateBackend(loopingBackend, identityChanged: true);
+    await tester.pump();
+    loopingBackend.requestedCursors.clear();
+    await c.syncServerSessions(force: true);
+    expect(loopingBackend.requestedCursors, ['', 'same-cursor']);
+    c.dispose();
+  });
 }
 
 class _DelayedModeWriteBackend extends FakeChatBackend {
@@ -637,4 +743,32 @@ class _GatedBackend extends FakeChatBackend {
 
   @override
   Future<List<String>> listModels() => modelsGate.future;
+}
+
+class _PaginatedSessionsBackend extends FakeChatBackend
+    implements PaginatedServerSessionsBackend {
+  final Map<String, SessionPage> pages;
+  final Map<String, Future<SessionPage?>> delayedCursors;
+  final List<String> requestedCursors = <String>[];
+
+  _PaginatedSessionsBackend(
+    this.pages, {
+    this.delayedCursors = const <String, Future<SessionPage?>>{},
+  });
+
+  @override
+  Future<SessionPage?> listServerSessions({int limit = 50}) =>
+      listServerSessionsPage(limit: limit);
+
+  @override
+  Future<SessionPage?> listServerSessionsPage({
+    int limit = 50,
+    String after = '',
+  }) async {
+    listServerSessionsCalls++;
+    requestedCursors.add(after);
+    final delayed = delayedCursors[after];
+    if (delayed != null) return delayed;
+    return pages[after];
+  }
 }

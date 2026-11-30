@@ -373,6 +373,8 @@ class ChatController extends ChangeNotifier {
       _backendGeneration++;
       _pollInFlight = false;
       _modeInFlight = false;
+      _syncingSessions = false;
+      _syncSessionsFuture = null;
       _modeReadOnly = false;
       _mode = null;
       _lastKnownMode = null;
@@ -862,20 +864,49 @@ class ChatController extends ChangeNotifier {
     return future;
   }
 
+  static const int maxServerSessionPages = 20;
+
+  Future<SessionPage?> _fetchServerSessionsPage(
+    ChatBackend backend, {
+    required int limit,
+    required String after,
+  }) {
+    if (backend is PaginatedServerSessionsBackend) {
+      return backend.listServerSessionsPage(limit: limit, after: after);
+    }
+    if (after.isNotEmpty) return Future<SessionPage?>.value(null);
+    return backend.listServerSessions(limit: limit);
+  }
+
   Future<void> _runSyncServerSessions() async {
     _syncingSessions = true;
     final generation = _backendGeneration;
+    final backend = _backend;
     try {
-      final page = await _backend.listServerSessions(limit: 50);
-      if (_disposed || generation != _backendGeneration) return;
+      final sessions = <SessionSummary>[];
+      final seenCursors = <String>{};
+      var cursor = '';
+      for (var pageCount = 0; pageCount < maxServerSessionPages; pageCount++) {
+        final page = await _fetchServerSessionsPage(
+          backend,
+          limit: 50,
+          after: cursor,
+        );
+        if (_disposed || generation != _backendGeneration) return;
+        if (page == null) break;
+        sessions.addAll(page.sessions);
+        final nextCursor = page.next.trim();
+        if (nextCursor.isEmpty || !seenCursors.add(nextCursor)) break;
+        cursor = nextCursor;
+      }
       _lastSessionSync = DateTime.now();
-      if (page == null || page.sessions.isEmpty) return;
+      if (sessions.isEmpty) return;
 
       final updatedThreads = List<ChatThread>.of(_threads);
       var changed = false;
       var shouldReplayCurrent = false;
 
-      for (final summary in page.sessions) {
+      for (final summary in sessions) {
         if (summary.id.isEmpty) continue;
         final existingIdx = updatedThreads.indexWhere(
           (t) => t.id == summary.id || sessionFor(t.id) == summary.id,
@@ -932,8 +963,10 @@ class ChatController extends ChangeNotifier {
     } catch (_) {
       // Offline, 403 for non-admin, or older server: leave local threads intact.
     } finally {
-      _syncingSessions = false;
-      _syncSessionsFuture = null;
+      if (generation == _backendGeneration) {
+        _syncingSessions = false;
+        _syncSessionsFuture = null;
+      }
     }
   }
 
