@@ -37,7 +37,13 @@ _MAX_HEADER_COUNT = 64
 _MAX_HEADER_BYTES = 16_384
 _REQUEST_READ_TIMEOUT_SECONDS = 30.0
 _MAX_ORIGIN_CHARS = 512
+MIN_CLIENT_AGENT_TOKEN_CHARS = 32
 _MAX_TOKEN_CHARS = 4_096
+_MAX_CONCURRENT_CONNECTIONS = 32
+_CONNECTION_SLOTS = threading.BoundedSemaphore(_MAX_CONCURRENT_CONNECTIONS)
+_AUTH_FAILURE_THRESHOLD = 10
+_AUTH_FAILURE_WINDOW_SECONDS = 60.0
+_AUTH_LOCKOUT_SECONDS = 30.0
 _MAX_CALL_ID_CHARS = 256
 _MAX_APPROVAL_TOKEN_CHARS = 256
 _MAX_TOOL_NAME_CHARS = 128
@@ -346,6 +352,50 @@ class ClientAgentServer(socketserver.ThreadingMixIn, WSGIServer):
     token: str = ""
     policy: ClientAgentPolicy
     allowed_origins: frozenset[str] = frozenset()
+    _connection_slots: threading.BoundedSemaphore = _CONNECTION_SLOTS
+
+    def process_request(self, request: Any, client_address: Any) -> None:
+        slots = self._connection_slots
+        if not slots.acquire(blocking=False):
+            self._reject_over_capacity(request)
+            self.shutdown_request(request)
+            return
+        try:
+            super().process_request(request, client_address)
+        except BaseException:
+            slots.release()
+            raise
+
+    def process_request_thread(self, request: Any, client_address: Any) -> None:
+        try:
+            super().process_request_thread(request, client_address)
+        finally:
+            self._connection_slots.release()
+
+    @staticmethod
+    def _reject_over_capacity(request: Any) -> None:
+        body = (
+            b'{"ok":false,"error":{"code":"TOO_MANY_CONNECTIONS",'
+            b'"message":"Too many concurrent connections"}}'
+        )
+        head = (
+            b"HTTP/1.1 503 Service Unavailable\r\n"
+            b"Cache-Control: no-store\r\n"
+            b"X-Content-Type-Options: nosniff\r\n"
+            b"Content-Type: application/json; charset=utf-8\r\n"
+            b"Content-Length: " + str(len(body)).encode("ascii") + b"\r\n"
+            b"Connection: close\r\n\r\n"
+        )
+        try:
+            request.settimeout(0.05)
+            try:
+                request.recv(4096)
+            except OSError:
+                pass
+            request.settimeout(1.0)
+            request.sendall(head + body)
+        except OSError:
+            pass
 
 
 class _ClientAgentIPv6Server(ClientAgentServer):
@@ -450,6 +500,8 @@ def build_wsgi_app(
     lock = threading.Lock()
     ttl_seconds = max(1.0, float(approval_ttl_seconds))
     challenges: list[_ApprovalChallenge] = []
+    auth_failures: list[float] = []
+    auth_blocked_until = 0.0
 
     def _prune_challenges_locked(now: float) -> None:
         challenges[:] = [c for c in challenges if c.expires_at > now]
@@ -526,6 +578,7 @@ def build_wsgi_app(
         status: int,
         payload: Mapping[str, Any] | None,
         origin_header: str = "",
+        extra_headers: Iterable[tuple[str, str]] = (),
     ) -> list[bytes]:
         status_text = {
             200: "200 OK",
@@ -538,13 +591,16 @@ def build_wsgi_app(
             411: "411 Length Required",
             413: "413 Payload Too Large",
             414: "414 URI Too Long",
+            429: "429 Too Many Requests",
             431: "431 Request Header Fields Too Large",
             500: "500 Internal Server Error",
+            503: "503 Service Unavailable",
         }.get(status, f"{status} Error")
         headers: list[tuple[str, str]] = [
             ("Cache-Control", "no-store"),
             ("X-Content-Type-Options", "nosniff"),
             *_cors_headers(origin_header),
+            *list(extra_headers),
         ]
         if payload is None:
             start_response(status_text, headers)
@@ -601,11 +657,38 @@ def build_wsgi_app(
                 origin_header,
             )
 
+        nonlocal auth_blocked_until
+        with lock:
+            now = float(clock())
+            if now < auth_blocked_until:
+                retry_after = max(1, int(auth_blocked_until - now) + 1)
+                return _respond(
+                    start_response,
+                    429,
+                    {
+                        "ok": False,
+                        "error": {
+                            "code": "TOO_MANY_REQUESTS",
+                            "message": "Too many failed authentication attempts; retry later",
+                        },
+                    },
+                    origin_header,
+                    extra_headers=(("Retry-After", str(retry_after)),),
+                )
+
         supplied_token = _extract_token(environ)
         if not supplied_token or not hmac.compare_digest(
             supplied_token.encode("utf-8"),
             token.encode("utf-8"),
         ):
+            with lock:
+                now = float(clock())
+                cutoff = now - _AUTH_FAILURE_WINDOW_SECONDS
+                auth_failures[:] = [ts for ts in auth_failures if ts > cutoff]
+                auth_failures.append(now)
+                if len(auth_failures) >= _AUTH_FAILURE_THRESHOLD:
+                    auth_blocked_until = now + _AUTH_LOCKOUT_SECONDS
+                    auth_failures.clear()
             return _respond(
                 start_response,
                 401,
@@ -618,6 +701,9 @@ def build_wsgi_app(
                 },
                 origin_header,
             )
+
+        with lock:
+            auth_failures.clear()
 
         if method == "GET" and path == "/v1/client-agent/status":
             with lock:
@@ -995,6 +1081,8 @@ def create_client_agent_server(
     max_mode: str | None = None,
     allow_bypass: bool = False,
     token: str | None = None,
+    enforce_min_token_length: bool = False,
+    max_connections: int | None = None,
     allowed_origins: Iterable[str] = (),
     approval_ttl_seconds: float = _DEFAULT_APPROVAL_TTL_SECONDS,
     clock: Callable[[], float] = time.monotonic,
@@ -1009,9 +1097,16 @@ def create_client_agent_server(
         else clean_host
     )
     server_cls = _ClientAgentIPv6Server if ":" in bind_host else ClientAgentServer
-    effective_token = (token or "").strip() or secrets.token_urlsafe(32)
+    supplied_token = (token or "").strip()
+    if enforce_min_token_length and supplied_token and len(supplied_token) < MIN_CLIENT_AGENT_TOKEN_CHARS:
+        raise ValueError(
+            f"client_agent token must be at least {MIN_CLIENT_AGENT_TOKEN_CHARS} characters"
+        )
+    effective_token = supplied_token or secrets.token_urlsafe(32)
     if len(effective_token) > _MAX_TOKEN_CHARS or _has_control_chars(effective_token):
         raise ValueError("client_agent token must be a single-line string without control characters")
+    if max_connections is not None and (isinstance(max_connections, bool) or int(max_connections) < 1):
+        raise ValueError("max_connections must be a positive integer")
     policy = ClientAgentPolicy(
         workspace_root=workspace_root,
         mode=mode,
@@ -1040,5 +1135,7 @@ def create_client_agent_server(
         srv.token = effective_token
         srv.policy = policy
         srv.allowed_origins = normalized_origins
+        if max_connections is not None:
+            srv._connection_slots = threading.BoundedSemaphore(int(max_connections))
         return srv
     raise RuntimeError("unexpected WSGI server class")
