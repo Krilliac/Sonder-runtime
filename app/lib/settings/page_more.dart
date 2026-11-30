@@ -83,6 +83,30 @@ extension _MorePages on _SettingsScreenState {
                       child: const Text('Reset'),
                     ),
             ),
+            SettingsFieldRow(
+              label: 'Reading width',
+              description:
+                  'How wide conversations may grow on a large window.',
+              field: Align(
+                alignment: AlignmentDirectional.centerStart,
+                child: SingleChildScrollView(
+                  scrollDirection: Axis.horizontal,
+                  child: SegmentedButton<String>(
+                    key: const Key('settings-reading-width'),
+                    showSelectedIcon: false,
+                    segments: const [
+                      ButtonSegment(value: 'narrow', label: Text('Narrow')),
+                      ButtonSegment(value: 'default', label: Text('Default')),
+                      ButtonSegment(value: 'wide', label: Text('Wide')),
+                      ButtonSegment(value: 'full', label: Text('Full')),
+                    ],
+                    selected: {_saved.readingWidth},
+                    onSelectionChanged: (selection) =>
+                        _setReadingWidth(selection.first),
+                  ),
+                ),
+              ),
+            ),
             SettingRow(
               label: 'High contrast',
               description:

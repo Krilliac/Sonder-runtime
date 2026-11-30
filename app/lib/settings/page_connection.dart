@@ -14,6 +14,17 @@ extension _ConnectionPage on _SettingsScreenState {
       ..sort();
     final profiles = _saved.connectionProfiles;
     final activeProfile = _matchingConnectionProfile();
+    final profileNote = _profileNote;
+    final keyNotes = <Widget>[
+      if (_keyHeldBack) _heldBackKeyChoice(context),
+      if (_cleartextKeyAtRisk) _cleartextKeyChoice(context),
+      if (_keyringWarning != null)
+        FieldNote(
+          StatusKind.warn,
+          _keyringWarning!,
+          key: const Key('settings-keyring-warning'),
+        ),
+    ];
     final launcherOutcome = _launcherOutcome;
     final runtimeLink = _runtimeLink('Open Runtime');
     return Column(
@@ -33,7 +44,8 @@ extension _ConnectionPage on _SettingsScreenState {
                 label: 'Saved profiles',
                 description:
                     'Switch between named runtimes such as Home PC or Laptop. '
-                    'Keys and sessions stay tied to each server.',
+                    'A profile stores a name and URL only: the API key is '
+                    'not saved per profile.',
                 field: profiles.isEmpty
                     ? Text(
                         'No saved profiles yet.',
@@ -91,6 +103,13 @@ extension _ConnectionPage on _SettingsScreenState {
                       ),
                   ],
                 ),
+                below: profileNote == null
+                    ? null
+                    : FieldNote(
+                        StatusKind.warn,
+                        profileNote,
+                        key: const Key('settings-profile-note'),
+                      ),
               ),
             SettingsFieldRow(
               label: 'Server URL',
@@ -157,20 +176,15 @@ extension _ConnectionPage on _SettingsScreenState {
                   onPressed: () => _update(() => _obscureKey = !_obscureKey),
                 ),
               ),
-              below: !_cleartextKeyAtRisk && _keyringWarning == null
+              below: keyNotes.isEmpty
                   ? null
                   : Column(
                       crossAxisAlignment: CrossAxisAlignment.stretch,
                       children: [
-                        if (_cleartextKeyAtRisk) _cleartextKeyChoice(context),
-                        if (_cleartextKeyAtRisk && _keyringWarning != null)
-                          const SizedBox(height: SonderSpace.md),
-                        if (_keyringWarning != null)
-                          FieldNote(
-                            StatusKind.warn,
-                            _keyringWarning!,
-                            key: const Key('settings-keyring-warning'),
-                          ),
+                        for (var i = 0; i < keyNotes.length; i++) ...[
+                          if (i > 0) const SizedBox(height: SonderSpace.md),
+                          keyNotes[i],
+                        ],
                       ],
                     ),
             ),
@@ -245,6 +259,42 @@ extension _ConnectionPage on _SettingsScreenState {
               ],
               outcome: launcherOutcome,
               onDismiss: () => _update(() => _launcherOutcome = null),
+            ),
+          ],
+        ),
+      ],
+    );
+  }
+
+  /// The staged key belongs to another server: say it is held back, and
+  /// offer the explicit ways to settle it.
+  Widget _heldBackKeyChoice(BuildContext context) {
+    final host = Uri.tryParse(_server.text.trim())?.host ?? '';
+    final here = host.isEmpty ? 'this server' : host;
+    return Column(
+      crossAxisAlignment: CrossAxisAlignment.stretch,
+      children: [
+        FieldNote(
+          StatusKind.warn,
+          'This API key was entered for $_keyOrigin, so it is not sent to '
+          '$here. Type the key for $here, or confirm that this one belongs '
+          'here too. Save waits for one of those.',
+          key: const Key('settings-key-held-back'),
+        ),
+        const SizedBox(height: SonderSpace.xs),
+        Wrap(
+          spacing: SonderSpace.sm,
+          runSpacing: SonderSpace.xs,
+          children: [
+            OutlinedButton(
+              key: const Key('settings-key-use-here'),
+              onPressed: _useKeyHere,
+              child: Text('Use this key for $here'),
+            ),
+            TextButton(
+              key: const Key('settings-key-clear'),
+              onPressed: _key.clear,
+              child: const Text('Clear key'),
             ),
           ],
         ),
@@ -456,8 +506,9 @@ class _SaveProfileDialogState extends State<_SaveProfileDialog> {
         crossAxisAlignment: CrossAxisAlignment.stretch,
         children: [
           Text(
-            'Save ${widget.url} under a name you recognize. API keys and '
-            'account sessions stay tied to each server.',
+            'Save ${widget.url} under a name you recognize. The profile '
+            "stores this name and URL only; the API key isn't saved per "
+            'profile.',
             style: Theme.of(context).textTheme.bodySmall,
           ),
           const SizedBox(height: SonderSpace.md),

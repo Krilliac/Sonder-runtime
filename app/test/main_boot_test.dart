@@ -5,6 +5,7 @@ import 'package:http/http.dart' as http;
 import 'package:http/testing.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 import 'package:sonder_runtime/main.dart';
+import 'package:sonder_runtime/settings.dart';
 import 'package:sonder_runtime/shell/app_shell.dart';
 import 'package:sonder_runtime/shell/splash.dart';
 import 'package:sonder_runtime/theme.dart';
@@ -12,6 +13,9 @@ import 'package:sonder_runtime/theme.dart';
 const _prefsChannel = MethodChannel('plugins.flutter.io/shared_preferences');
 
 void main() {
+  setUp(Settings.debugResetLoadState);
+  tearDown(Settings.debugResetLoadState);
+
   testWidgets(
       'startup recovers visibly with defaults and retry when SharedPreferences throws',
       (tester) async {
@@ -40,9 +44,21 @@ void main() {
       );
       expect(find.textContaining('defaults'), findsOneWidget);
 
+      // The defaults on screen are never written over the real preferences:
+      // full saves are blocked, and the notice that explains it cannot be
+      // dismissed while they are.
+      expect(Settings.loadFailed, isTrue);
+      expect(find.textContaining('nothing is saved'), findsOneWidget);
+      expect(find.byKey(const Key('preferences-load-reset')), findsOneWidget);
+      expect(find.byKey(const Key('preferences-load-dismiss')), findsNothing);
+      final blocked = await tester.runAsync(
+          () => (Settings.defaults()..reasoningEffort = 'high').save());
+      expect(blocked!.blocked, isTrue);
+
       // Restore working preferences and retry loading.
       SharedPreferences.setMockInitialValues(<String, Object>{
         'sonder_theme_mode': 'dark',
+        'sonder_server_url': 'https://home.example',
       });
       await tester.tap(find.byKey(const Key('preferences-load-retry')));
       await tester.pumpAndSettle();
@@ -51,6 +67,11 @@ void main() {
         find.byKey(const Key('preferences-load-error-banner')),
         findsNothing,
       );
+      // The blocked save left what was stored alone, and saves work again.
+      expect(Settings.loadFailed, isFalse);
+      final prefs = await SharedPreferences.getInstance();
+      expect(prefs.getString('sonder_server_url'), 'https://home.example');
+      expect(prefs.containsKey('sonder_reasoning_effort'), isFalse);
       final app = tester.widget<MaterialApp>(find.byType(MaterialApp));
       expect(app.themeMode, ThemeMode.dark);
       await tester.pumpWidget(const SizedBox());
@@ -75,6 +96,14 @@ void main() {
         find.byKey(const Key('preferences-load-error-banner')),
         findsOneWidget,
       );
+      // It names the damaged value, says Retry cannot fix it, and offers
+      // Reset settings instead of a Retry that would change nothing.
+      expect(find.textContaining('Server URL'), findsOneWidget);
+      expect(find.textContaining('Retrying will not fix'), findsOneWidget);
+      expect(find.byKey(const Key('preferences-load-retry')), findsNothing);
+      expect(find.byKey(const Key('preferences-load-reset')), findsOneWidget);
+      // Only that one key fell back: saves are not blocked.
+      expect(Settings.loadFailed, isFalse);
 
       // Dismissing hides the banner while keeping the app usable.
       await tester.tap(find.byKey(const Key('preferences-load-dismiss')));
@@ -84,6 +113,53 @@ void main() {
         findsNothing,
       );
       expect(find.byType(AppShell), findsOneWidget);
+      await tester.pumpWidget(const SizedBox());
+    }, () => client);
+  });
+
+  testWidgets(
+      'Reset settings asks first, then clears only the damaged value',
+      (tester) async {
+    SharedPreferences.setMockInitialValues(<String, Object>{
+      'sonder_model': 12345,
+      'sonder_theme_mode': 'dark',
+      'sonder_launcher_url': 'https://home.example:11436',
+    });
+
+    final client = MockClient((request) async => http.Response('{}', 200));
+    await http.runWithClient(() async {
+      await tester.pumpWidget(const SonderRuntimeApp(manageLocalServer: false));
+      await tester.pumpAndSettle();
+      expect(find.textContaining('(Model)'), findsOneWidget);
+      final prefs = await SharedPreferences.getInstance();
+
+      // Cancel changes nothing.
+      await tester.tap(find.byKey(const Key('preferences-load-reset')));
+      await tester.pumpAndSettle();
+      expect(find.byKey(const Key('preferences-reset-dialog')), findsOneWidget);
+      expect(find.textContaining('Every other setting'), findsOneWidget);
+      await tester.tap(find.text('Cancel'));
+      await tester.pumpAndSettle();
+      expect(prefs.containsKey('sonder_model'), isTrue);
+      expect(
+        find.byKey(const Key('preferences-load-error-banner')),
+        findsOneWidget,
+      );
+
+      // Confirm removes the damaged key and nothing else.
+      await tester.tap(find.byKey(const Key('preferences-load-reset')));
+      await tester.pumpAndSettle();
+      await tester.tap(find.byKey(const Key('preferences-reset-confirm')));
+      await tester.pumpAndSettle();
+      expect(
+        find.byKey(const Key('preferences-load-error-banner')),
+        findsNothing,
+      );
+      expect(prefs.containsKey('sonder_model'), isFalse);
+      expect(prefs.getString('sonder_theme_mode'), 'dark');
+      expect(
+          prefs.getString('sonder_launcher_url'), 'https://home.example:11436');
+      expect(Settings.unreadableKeys, isEmpty);
       await tester.pumpWidget(const SizedBox());
     }, () => client);
   });

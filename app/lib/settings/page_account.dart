@@ -44,7 +44,13 @@ extension _AccountPage on _SettingsScreenState {
               label: 'Password',
               controller: _password,
               obscureText: true,
-              autofillHints: const [AutofillHints.password],
+              // One field serves Login and Register: `password` fills a
+              // saved one, `newPassword` lets a password manager offer to
+              // create and save one when registering.
+              autofillHints: const [
+                AutofillHints.password,
+                AutofillHints.newPassword,
+              ],
               onChanged: publicHosting ? (_) => _update(() {}) : null,
             ),
             below: pwHint == null
@@ -179,7 +185,7 @@ extension _AccountPage on _SettingsScreenState {
 
   SonderApi get _accountApi => SonderApi(
         baseUrl: _server.text,
-        apiKey: _key.text,
+        apiKey: _keyFor(_server.text),
         accountSession:
             _account?.matches(_server.text) == true ? _account : null,
       );

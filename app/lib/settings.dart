@@ -52,15 +52,21 @@ class SettingsSaveResult {
   /// The platform keeps credentials in memory only (web default).
   final bool memoryOnly;
 
+  /// Nothing was written: stored preferences could not be loaded this run
+  /// ([Settings.loadFailed]), so writing would replace them with defaults.
+  final bool blocked;
+
   const SettingsSaveResult({
     this.credentialsStored = true,
     this.memoryOnly = false,
+    this.blocked = false,
   });
 
-  bool get keyringUnavailable => !credentialsStored && !memoryOnly;
+  bool get keyringUnavailable => !blocked && !credentialsStored && !memoryOnly;
 
   /// The warning a settings surface shows, or null when all was stored.
   String? get warning {
+    if (blocked) return Settings.saveBlockedMessage;
     if (keyringUnavailable) {
       return 'System keyring unavailable: key not saved. It stays in memory '
           'until the app closes; save again once the keyring works.';
@@ -75,8 +81,10 @@ class SettingsSaveResult {
 
 /// A named runtime server address (for example "Home PC" or "Laptop").
 ///
-/// Profiles store only a label and URL; API keys and account sessions remain
-/// per-origin in the platform credential store.
+/// Profiles store a name and a URL only. The API key is not saved per
+/// profile: the app keeps one API key, and Settings holds it back from a
+/// server it was not entered for until it is re-entered or confirmed there.
+/// An account session stays bound to the origin it signed in to.
 class ConnectionProfile {
   final String name;
   final String url;
@@ -101,11 +109,49 @@ class ConnectionProfile {
   int get hashCode => Object.hash(name, url);
 }
 
+/// The most named connection profiles the app keeps.
+const maxConnectionProfiles = 50;
+
+/// Why [url] cannot be saved as a connection profile, or null when it can:
+/// an http(s) address with a host and no embedded credentials.
+String? connectionProfileUrlError(String url) {
+  final uri = Uri.tryParse(url.trim());
+  if (uri == null ||
+      !const {'http', 'https'}.contains(uri.scheme.toLowerCase()) ||
+      uri.host.isEmpty) {
+    return 'Enter a full http:// or https:// server URL first.';
+  }
+  if (uri.userInfo.isNotEmpty) {
+    return 'A profile URL cannot contain a user name or password.';
+  }
+  return null;
+}
+
+/// [url] in the form two spellings of one server address share: lower-case
+/// scheme and host, default port dropped, no trailing slash. Text that is
+/// not an http(s) URL is only trimmed of whitespace and trailing slashes.
+String normalizedServerUrl(String url) {
+  final trimmed = url.trim().replaceAll(RegExp(r'/+$'), '');
+  final uri = Uri.tryParse(trimmed);
+  if (uri == null ||
+      !const {'http', 'https'}.contains(uri.scheme.toLowerCase()) ||
+      uri.host.isEmpty) {
+    return trimmed;
+  }
+  try {
+    final path = uri.path.replaceAll(RegExp(r'/+$'), '');
+    final query = uri.hasQuery ? '?${uri.query}' : '';
+    return '${uri.origin}$path$query';
+  } catch (_) {
+    return trimmed;
+  }
+}
+
 /// Trims, drops empty entries, deduplicates by name (case-insensitive, keeping
 /// the latest URL), and caps [profiles] to a bounded list.
 List<ConnectionProfile> normalizeConnectionProfiles(
   Iterable<ConnectionProfile> profiles, {
-  int maxCount = 50,
+  int maxCount = maxConnectionProfiles,
 }) {
   final order = <String>[];
   final byKey = <String, ConnectionProfile>{};
@@ -132,6 +178,7 @@ class Settings {
   static const _kDark = 'sonder_dark_mode';
   static const _kThemeMode = 'sonder_theme_mode';
   static const _kTextScale = 'sonder_text_scale';
+  static const _kReadingWidth = 'sonder_reading_width';
   static const _kReduceMotion = 'sonder_reduce_motion';
   static const _kHighContrast = 'sonder_high_contrast';
   static const _kModel = 'sonder_model';
@@ -154,6 +201,94 @@ class Settings {
   static const _kClientAgentUrl = 'sonder_client_agent_url';
   static const _kClientAgentToken = 'sonder_client_agent_token';
   static const _credentials = PlatformCredentialStore();
+
+  /// Every credential key, in the keyring (or, from older builds, in
+  /// preferences).
+  static const _credentialKeys = [
+    _kKey,
+    _kLauncherToken,
+    _kClientAgentToken,
+    _kAccount,
+  ];
+
+  /// What each stored preference is called in the app, for the notice that
+  /// names the ones that could not be read.
+  static const _preferenceLabels = <String, String>{
+    _kServer: 'Server URL',
+    _kConnectionProfiles: 'Connection profiles',
+    _kThemeMode: 'Theme',
+    _kDark: 'Theme',
+    _kTextScale: 'Text size',
+    _kReadingWidth: 'Reading width',
+    _kReduceMotion: 'Reduce motion',
+    _kHighContrast: 'High contrast',
+    _kModel: 'Model',
+    _kAllowHosted: 'Hosted/cloud tiers',
+    _kContextSize: 'Context size',
+    _kTemperature: 'Temperature',
+    _kReasoningEffort: 'Reasoning effort',
+    _kPersona: 'Persona',
+    _kExecutionMode: 'Execution mode',
+    _kKeepServerRunning: 'Keep local server running',
+    _kAllowApproximateLocation: 'Approximate location',
+    _kLauncherUrl: 'Host launcher URL',
+    _kObservatoryExecutable: 'Observatory executable',
+    _kObservatoryWebUrl: 'Observatory web URL',
+    _kCleartextKeyHosts: 'Hosts allowed the API key over plain HTTP',
+    _kClientExecEnabled: 'Tool execution on this device',
+    _kClientPermissionMode: 'Tool permission mode',
+    _kClientWorkspaceRoot: 'Workspace folder',
+    _kClientAgentUrl: 'Client companion URL',
+  };
+
+  /// The stored values a server this app starts is configured from. When
+  /// one is unreadable the app does not start a server on a guess.
+  static const _localServerKeys = {
+    _kAllowHosted,
+    _kContextSize,
+    _kKeepServerRunning,
+    _kLauncherUrl,
+  };
+
+  static bool _loadFailed = false;
+  static List<String> _unreadableKeys = const <String>[];
+
+  /// Whether stored preferences could not be loaded at all this run. While
+  /// true, [save] and [saveConnectionProfiles] write nothing: the settings
+  /// in memory are defaults, and writing them would replace the real ones.
+  /// A later successful [load] or an explicit [resetStored] clears it.
+  ///
+  /// Process-wide state, read and written on the UI isolate only.
+  static bool get loadFailed => _loadFailed;
+
+  /// Records that [load] threw and the app is running on [Settings.defaults].
+  static void markLoadFailed() => _loadFailed = true;
+
+  /// The preference keys the last [load] found but could not read (a value
+  /// of the wrong type, or text that does not parse). Each fell back to its
+  /// default on its own; every other key loaded normally.
+  static List<String> get unreadableKeys => List.unmodifiable(_unreadableKeys);
+
+  /// [unreadableKeys] by the names the app shows, without duplicates.
+  static List<String> get unreadableLabels => [
+        ...{for (final key in _unreadableKeys) _preferenceLabels[key] ?? key},
+      ];
+
+  /// Whether an unreadable key is one a locally started server depends on.
+  static bool get localServerSettingsUnreadable =>
+      _unreadableKeys.any(_localServerKeys.contains);
+
+  /// What a settings surface says when [save] was blocked.
+  static const saveBlockedMessage =
+      'Nothing was saved: your saved preferences could not be loaded, and '
+      'saving now would replace them with defaults. Use Retry or Reset '
+      'settings in the notice at the top of the window.';
+
+  @visibleForTesting
+  static void debugResetLoadState() {
+    _loadFailed = false;
+    _unreadableKeys = const <String>[];
+  }
 
   /// Test-only override: widget tests do not load desktop/mobile plugins, and
   /// must never wait indefinitely on an unimplemented credential channel.
@@ -184,8 +319,26 @@ class Settings {
 
   /// The saved server. In a browser it is always the page origin: a stored
   /// or typed URL must never make the page a credentialed cross-origin client.
-  static String _storedServer(SharedPreferences p) =>
-      pageOrigin ?? p.getString(_kServer) ?? defaultServerUrl;
+  static String _storedServer(SharedPreferences p,
+          [List<String>? unreadable]) =>
+      pageOrigin ??
+      _read(unreadable, _kServer, () => p.getString(_kServer)) ??
+      defaultServerUrl;
+
+  /// One stored value, or null when it is missing or cannot be read. A
+  /// value of the wrong type throws inside the plugin; that key is recorded
+  /// in [unreadable] and falls back alone, so one corrupt key never costs
+  /// the others.
+  static T? _read<T>(List<String>? unreadable, String key, T? Function() read) {
+    try {
+      return read();
+    } catch (_) {
+      if (unreadable != null && !unreadable.contains(key)) {
+        unreadable.add(key);
+      }
+      return null;
+    }
+  }
 
   /// Test-only page origin; non-null makes [defaultServerUrl] behave as it
   /// does in a browser.
@@ -215,6 +368,9 @@ class Settings {
   /// Multiplier layered on top of the OS text scale, clamped to
   /// [textScaleMin]..[textScaleMax] (`1.0` keeps the OS scale unchanged).
   double textScale;
+
+  /// One of [readingWidths]: how wide conversation columns may grow.
+  String readingWidth;
 
   /// `system` or `on`. `on` forces reduced motion across [SonderMotion] and
   /// `MediaQuery.disableAnimations`.
@@ -291,6 +447,7 @@ class Settings {
     this.accountSession,
     this.themeMode = defaultThemeMode,
     double textScale = defaultTextScale,
+    String readingWidth = defaultReadingWidth,
     String reduceMotion = defaultAccessibilityMode,
     String highContrast = defaultAccessibilityMode,
     this.model = defaultModel,
@@ -314,6 +471,7 @@ class Settings {
     this.clientAgentToken = '',
   })  : clientExecEnabled = clientExecEnabled ?? defaultClientExecEnabled,
         textScale = normalizeTextScale(textScale),
+        readingWidth = normalizeReadingWidth(readingWidth),
         reduceMotion = normalizeAccessibilityMode(reduceMotion),
         highContrast = normalizeAccessibilityMode(highContrast),
         temperature = normalizeTemperature(temperature),
@@ -338,6 +496,7 @@ class Settings {
     bool withoutAccountSession = false,
     String? themeMode,
     double? textScale,
+    String? readingWidth,
     String? reduceMotion,
     String? highContrast,
     String? model,
@@ -375,6 +534,7 @@ class Settings {
             : accountSession ?? this.accountSession,
         themeMode: themeMode ?? this.themeMode,
         textScale: textScale ?? this.textScale,
+        readingWidth: readingWidth ?? this.readingWidth,
         reduceMotion: reduceMotion ?? this.reduceMotion,
         highContrast: highContrast ?? this.highContrast,
         model: model ?? this.model,
@@ -413,6 +573,14 @@ class Settings {
   static const textScaleMin = 0.9;
   static const textScaleMax = 1.5;
   static const defaultTextScale = 1.0;
+
+  /// Named reading widths, narrowest first. The column width each one gives
+  /// lives with the layout (`readingWidths` in workspace_ui.dart).
+  static const readingWidths = ['narrow', 'default', 'wide', 'full'];
+  static const defaultReadingWidth = 'default';
+
+  static String normalizeReadingWidth(String? value) =>
+      readingWidths.contains(value) ? value! : defaultReadingWidth;
 
   static const accessibilityModes = ['system', 'on'];
   static const defaultAccessibilityMode = 'system';
@@ -485,6 +653,7 @@ class Settings {
     final p = await SharedPreferences.getInstance();
     final credentials =
         credentialStore ?? testingCredentialStore ?? _credentials;
+    final unreadable = <String>[];
     var apiKey = '';
     var launcherToken = '';
     var clientAgentToken = '';
@@ -492,12 +661,7 @@ class Settings {
     if (memoryOnlyCredentials) {
       // Memory-only means nothing at rest on Web: purge any legacy plaintext
       // or older browser-stored tokens rather than restoring or migrating them.
-      for (final key in const [
-        _kKey,
-        _kLauncherToken,
-        _kClientAgentToken,
-        _kAccount,
-      ]) {
+      for (final key in _credentialKeys) {
         await p.remove(key);
         try {
           await credentials.delete(key);
@@ -530,122 +694,86 @@ class Settings {
         account = null;
       }
     }
-    final cleartextKeyHosts =
-        p.getStringList(_kCleartextKeyHosts) ?? const <String>[];
+    String? string(String key) =>
+        _read(unreadable, key, () => p.getString(key));
+    bool? boolean(String key) => _read(unreadable, key, () => p.getBool(key));
+    final cleartextKeyHosts = _read(unreadable, _kCleartextKeyHosts,
+            () => p.getStringList(_kCleartextKeyHosts)) ??
+        const <String>[];
     CleartextKeyPolicy.allowOnly(cleartextKeyHosts);
-    return Settings(
+    final settings = Settings(
       cleartextKeyHosts: cleartextKeyHosts,
       accountSession: account,
-      serverUrl: _storedServer(p),
-      connectionProfiles: _connectionProfilesFrom(p),
+      serverUrl: _storedServer(p, unreadable),
+      connectionProfiles: _connectionProfilesFrom(p, unreadable),
       apiKey: apiKey,
-      themeMode: _themeModeFrom(p),
-      textScale: _textScaleFrom(p),
-      reduceMotion: _accessibilityModeFrom(p, _kReduceMotion),
-      highContrast: _accessibilityModeFrom(p, _kHighContrast),
-      model: p.getString(_kModel) ?? defaultModel,
-      allowHosted: p.getBool(_kAllowHosted) ?? false,
-      contextSize: p.getString(_kContextSize) ?? '8192',
-      temperature: _temperatureFrom(p),
-      reasoningEffort: _reasoningEffortFrom(p),
-      persona: _personaFrom(p),
-      executionMode: _executionModeFrom(p),
-      keepServerRunning: p.getBool(_kKeepServerRunning) ?? false,
-      allowApproximateLocation: p.getBool(_kAllowApproximateLocation) ?? false,
-      launcherUrl: p.getString(_kLauncherUrl) ?? '',
+      themeMode: _themeModeFrom(p, unreadable),
+      textScale: _textScaleFrom(p, unreadable),
+      readingWidth: normalizeReadingWidth(string(_kReadingWidth)),
+      reduceMotion: normalizeAccessibilityMode(string(_kReduceMotion)),
+      highContrast: normalizeAccessibilityMode(string(_kHighContrast)),
+      model: string(_kModel) ?? defaultModel,
+      allowHosted: boolean(_kAllowHosted) ?? false,
+      contextSize: string(_kContextSize) ?? '8192',
+      temperature: _read(unreadable, _kTemperature,
+          () => parseTemperature(p.getString(_kTemperature))),
+      reasoningEffort: _read(unreadable, _kReasoningEffort,
+          () => parseEffort(p.getString(_kReasoningEffort))),
+      persona: _read(
+          unreadable, _kPersona, () => parsePersona(p.getString(_kPersona))),
+      executionMode: _read(unreadable, _kExecutionMode,
+          () => parseExecutionMode(p.getString(_kExecutionMode))),
+      keepServerRunning: boolean(_kKeepServerRunning) ?? false,
+      allowApproximateLocation: boolean(_kAllowApproximateLocation) ?? false,
+      launcherUrl: string(_kLauncherUrl) ?? '',
       launcherToken: launcherToken,
-      observatoryExecutable: p.getString(_kObservatoryExecutable) ?? '',
-      observatoryWebUrl: p.getString(_kObservatoryWebUrl) ?? '',
+      observatoryExecutable: string(_kObservatoryExecutable) ?? '',
+      observatoryWebUrl: string(_kObservatoryWebUrl) ?? '',
       clientExecEnabled:
-          p.getBool(_kClientExecEnabled) ?? defaultClientExecEnabled,
-      clientPermissionMode:
-          p.getString(_kClientPermissionMode) ?? 'manual',
-      clientWorkspaceRoot: p.getString(_kClientWorkspaceRoot) ?? '',
-      clientAgentUrl:
-          p.getString(_kClientAgentUrl) ?? defaultClientAgentUrl,
+          boolean(_kClientExecEnabled) ?? defaultClientExecEnabled,
+      clientPermissionMode: string(_kClientPermissionMode) ?? 'manual',
+      clientWorkspaceRoot: string(_kClientWorkspaceRoot) ?? '',
+      clientAgentUrl: string(_kClientAgentUrl) ?? defaultClientAgentUrl,
       clientAgentToken: clientAgentToken,
     );
+    // The store answered: later saves start from what it really holds.
+    _loadFailed = false;
+    _unreadableKeys = unreadable;
+    return settings;
   }
 
-  /// Stored named connection profiles; missing or corrupt data falls back to
-  /// an empty list.
-  static List<ConnectionProfile> _connectionProfilesFrom(SharedPreferences p) {
-    try {
+  /// Stored named connection profiles. Missing data is an empty list; data
+  /// that is not a JSON list is recorded in [unreadable] and falls back to
+  /// an empty list on its own.
+  static List<ConnectionProfile> _connectionProfilesFrom(
+      SharedPreferences p, List<String> unreadable) {
+    final decoded = _read<Object>(unreadable, _kConnectionProfiles, () {
       final raw = p.getString(_kConnectionProfiles);
-      if (raw == null || raw.isEmpty) return const <ConnectionProfile>[];
-      final decoded = jsonDecode(raw);
-      if (decoded is! List) return const <ConnectionProfile>[];
-      return normalizeConnectionProfiles(
-        decoded
-            .map(ConnectionProfile.tryFromJson)
-            .whereType<ConnectionProfile>(),
-      );
-    } catch (_) {
-      return const <ConnectionProfile>[];
-    }
-  }
-
-  /// The stored temperature; a missing or garbled value is Auto (null).
-  static double? _temperatureFrom(SharedPreferences p) {
-    try {
-      return parseTemperature(p.getString(_kTemperature));
-    } catch (_) {
-      return null;
-    }
-  }
-
-  /// The stored reasoning effort; a missing or garbled value is Auto (null).
-  static String? _reasoningEffortFrom(SharedPreferences p) {
-    try {
-      return parseEffort(p.getString(_kReasoningEffort));
-    } catch (_) {
-      return null;
-    }
-  }
-
-  /// The stored persona; a missing or garbled value is Auto (null).
-  static String? _personaFrom(SharedPreferences p) {
-    try {
-      return parsePersona(p.getString(_kPersona));
-    } catch (_) {
-      return null;
-    }
-  }
-
-  /// The stored execution mode; a missing or garbled value is Auto (null).
-  static String? _executionModeFrom(SharedPreferences p) {
-    try {
-      return parseExecutionMode(p.getString(_kExecutionMode));
-    } catch (_) {
-      return null;
-    }
+      if (raw == null || raw.isEmpty) return null;
+      final value = jsonDecode(raw);
+      if (value is! List) throw const FormatException('not a list');
+      return value;
+    });
+    if (decoded is! List) return const <ConnectionProfile>[];
+    return normalizeConnectionProfiles(
+      decoded.map(ConnectionProfile.tryFromJson).whereType<ConnectionProfile>(),
+    );
   }
 
   /// The stored preference, falling back to the boolean older builds wrote
   /// (a choice someone made stays theirs), then to [defaultThemeMode].
-  static String _themeModeFrom(SharedPreferences p) {
-    final stored = p.getString(_kThemeMode);
+  static String _themeModeFrom(SharedPreferences p, List<String> unreadable) {
+    final stored =
+        _read(unreadable, _kThemeMode, () => p.getString(_kThemeMode));
     if (stored != null && themeModes.contains(stored)) return stored;
-    final dark = p.getBool(_kDark);
+    final dark = _read(unreadable, _kDark, () => p.getBool(_kDark));
     if (dark == null) return defaultThemeMode;
     return dark ? 'dark' : 'light';
   }
 
-  static double _textScaleFrom(SharedPreferences p) {
-    try {
-      return normalizeTextScale(p.getDouble(_kTextScale));
-    } catch (_) {
-      return defaultTextScale;
-    }
-  }
-
-  static String _accessibilityModeFrom(SharedPreferences p, String key) {
-    try {
-      return normalizeAccessibilityMode(p.getString(key));
-    } catch (_) {
-      return defaultAccessibilityMode;
-    }
-  }
+  static double _textScaleFrom(SharedPreferences p, List<String> unreadable) =>
+      normalizeTextScale(
+          _read(unreadable, _kTextScale, () => p.getDouble(_kTextScale)));
 
   /// Writes bearer credentials only to the platform credential store.
   ///
@@ -657,6 +785,9 @@ class Settings {
       throw StateError(
           'Handle the existing account session before switching servers');
     }
+    // Nothing loaded means these are defaults: writing them would replace
+    // the real server URL, profiles and allowed hosts.
+    if (_loadFailed) return const SettingsSaveResult(blocked: true);
     final p = await SharedPreferences.getInstance();
     final credentials =
         credentialStore ?? testingCredentialStore ?? _credentials;
@@ -742,6 +873,7 @@ class Settings {
     // Kept for builds that still read the boolean.
     await p.setBool(_kDark, darkMode);
     await p.setDouble(_kTextScale, normalizeTextScale(textScale));
+    await p.setString(_kReadingWidth, normalizeReadingWidth(readingWidth));
     await p.setString(
         _kReduceMotion, normalizeAccessibilityMode(reduceMotion));
     await p.setString(
@@ -818,6 +950,12 @@ class Settings {
     await p.setDouble(_kTextScale, normalizeTextScale(textScale));
   }
 
+  /// Persists only the reading width (one of [readingWidths]).
+  static Future<void> saveReadingWidth(String width) async {
+    final p = await SharedPreferences.getInstance();
+    await p.setString(_kReadingWidth, normalizeReadingWidth(width));
+  }
+
   /// Persists only the reduced-motion preference (`system` or `on`).
   static Future<void> saveReduceMotion(String mode) async {
     final p = await SharedPreferences.getInstance();
@@ -832,14 +970,54 @@ class Settings {
 
   /// Persists only the named connection profile list. Profiles carry no
   /// credentials and never bypass the staged server URL / session guard.
+  ///
+  /// Throws [StateError] while [loadFailed]: the list in memory did not come
+  /// from the store, so writing it would drop the profiles really saved.
   static Future<void> saveConnectionProfiles(
       List<ConnectionProfile> profiles) async {
+    if (_loadFailed) {
+      throw StateError('Saved preferences were not loaded');
+    }
     final normalized = normalizeConnectionProfiles(profiles);
     final p = await SharedPreferences.getInstance();
     await p.setString(
       _kConnectionProfiles,
       jsonEncode([for (final profile in normalized) profile.toJson()]),
     );
+  }
+
+  /// Removes the stored values the last [load] could not read, so each
+  /// goes back to its default and stops being reported. Every readable
+  /// preference and every credential is left alone. Call only after the
+  /// person confirmed it.
+  static Future<void> resetUnreadable() async {
+    final p = await SharedPreferences.getInstance();
+    for (final key in _unreadableKeys) {
+      await p.remove(key);
+    }
+    _unreadableKeys = const <String>[];
+  }
+
+  /// Erases every stored setting and credential, so the app continues from
+  /// defaults and saves work again. Call only after the person confirmed
+  /// it. Throws, changing nothing about [loadFailed], when the store or the
+  /// keyring still cannot be written.
+  static Future<void> resetStored({CredentialStore? credentialStore}) async {
+    final p = await SharedPreferences.getInstance();
+    final credentials =
+        credentialStore ?? testingCredentialStore ?? _credentials;
+    // Credentials first: a key left behind would be paired with the default
+    // server on the next start.
+    for (final key in _credentialKeys) {
+      await credentials.delete(key);
+      await p.remove(key);
+    }
+    for (final key in _preferenceLabels.keys) {
+      await p.remove(key);
+    }
+    CleartextKeyPolicy.allowOnly(const <String>[]);
+    _loadFailed = false;
+    _unreadableKeys = const <String>[];
   }
 
   /// Stores a freshly signed-in [session] in the secure store, so a login

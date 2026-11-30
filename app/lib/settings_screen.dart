@@ -130,6 +130,19 @@ class _SettingsScreenState extends State<SettingsScreen> {
   /// whatever host is typed next.
   String _bootstrapServer = '';
 
+  /// The origin (scheme, host, port) the staged API key was entered or
+  /// confirmed for. The app keeps one API key, so a key is only ever sent to
+  /// this origin: pick a profile or type another server and the key is held
+  /// back from it until it is typed again or confirmed there.
+  late String _keyOrigin;
+
+  /// The key text [_keyOrigin] describes, to tell a typed change from a
+  /// selection change or a programmatic reset.
+  late String _keyText;
+
+  /// Why the last "Save as profile" did nothing, until the next attempt.
+  String? _profileNote;
+
   late bool _allowHosted;
 
   /// Staged sampling temperature; null is Auto.
@@ -259,7 +272,10 @@ class _SettingsScreenState extends State<SettingsScreen> {
       controller.addListener(_stagedEdited);
     }
     _bootstrapServer = _server.text;
+    _keyOrigin = _originKey(s.serverUrl);
+    _keyText = s.apiKey;
     _server.addListener(_serverEdited);
+    _key.addListener(_keyEdited);
     _contextFocus.addListener(_contextFocusChanged);
     _initialCategory = widget.initialCategory ??
         (_firstRun ? SettingsCategory.connection : null);
@@ -300,6 +316,7 @@ class _SettingsScreenState extends State<SettingsScreen> {
       controller.removeListener(_stagedEdited);
     }
     _server.removeListener(_serverEdited);
+    _key.removeListener(_keyEdited);
     _contextFocus.removeListener(_contextFocusChanged);
     _contextFocus.dispose();
     for (final controller in _stagedText) {
@@ -330,10 +347,65 @@ class _SettingsScreenState extends State<SettingsScreen> {
       _newApiKey = null;
       _apiKeyIds = const <String>[];
       _apiOutcome = null;
+      _accountOutcome = null;
+      _profileNote = null;
       if (_needsBootstrap || _bootstrapSecret.text.isNotEmpty) {
         _forgetBootstrapSecret();
       }
     });
+    unawaited(_probeServerPolicy());
+  }
+
+  /// The origin a server address names, for comparing where a key belongs;
+  /// text that is not a URL yet compares as typed.
+  static String _originKey(String server) {
+    final trimmed = server.trim();
+    final uri = Uri.tryParse(trimmed);
+    if (uri != null && uri.host.isNotEmpty) {
+      try {
+        return uri.origin.toLowerCase();
+      } catch (_) {
+        // Not http(s): fall through to the text itself.
+      }
+    }
+    return trimmed.toLowerCase();
+  }
+
+  /// A key typed or pasted belongs to the server staged at that moment.
+  void _keyEdited() {
+    if (_key.text == _keyText) return;
+    _keyText = _key.text;
+    _keyOrigin = _originKey(_server.text);
+  }
+
+  /// Sets the key field to a value that belongs to [server] (the saved
+  /// pair), without treating it as typed for the staged server.
+  void _setKeyFor(String text, String server) {
+    _keyText = text;
+    _keyOrigin = _originKey(server);
+    _setText(_key, text);
+  }
+
+  /// Whether the staged key may go to [server]: it was entered or confirmed
+  /// for that origin, or the two are the saved pair the app already uses.
+  bool _keyBelongsTo(String server) {
+    final origin = _originKey(server);
+    return origin == _keyOrigin ||
+        (origin == _originKey(_saved.serverUrl) &&
+            _key.text.trim() == _saved.apiKey.trim());
+  }
+
+  /// A key is staged, but for another origin than the staged server.
+  bool get _keyHeldBack =>
+      _key.text.trim().isNotEmpty && !_keyBelongsTo(_server.text);
+
+  /// The key to send to [server]: the staged key when it belongs there,
+  /// otherwise none.
+  String _keyFor(String server) => _keyBelongsTo(server) ? _key.text : '';
+
+  /// The person confirmed the staged key for the staged server.
+  void _useKeyHere() {
+    _stage(() => _keyOrigin = _originKey(_server.text));
     unawaited(_probeServerPolicy());
   }
 
@@ -367,7 +439,10 @@ class _SettingsScreenState extends State<SettingsScreen> {
     }
 
     follow(_server, (s) => s.serverUrl);
-    follow(_key, (s) => s.apiKey);
+    if (before.apiKey != next.apiKey &&
+        _key.text.trim() == before.apiKey.trim()) {
+      _setKeyFor(next.apiKey, next.serverUrl);
+    }
     follow(_model, (s) => s.model);
     follow(_contextSize, (s) => s.contextSize);
     follow(_launcherUrl, (s) => s.launcherUrl);
@@ -403,16 +478,21 @@ class _SettingsScreenState extends State<SettingsScreen> {
     if (setEquals(_cleartextKeyHosts, before.cleartextKeyHosts.toSet())) {
       _cleartextKeyHosts = {...next.cleartextKeyHosts};
     }
+    var identityChanged = false;
     if (_sameSession(_account, before.accountSession)) {
       if (!_sameSession(_account, next.accountSession)) {
+        identityChanged = true;
         _accountGeneration++;
         _newApiKey = null;
         _apiKeyIds = const <String>[];
         _apiOutcome = null;
+        // Who the last identity was says nothing about this one.
+        _whoami = null;
       }
       _account = next.accountSession;
     }
     _saved = next.copyWith();
+    if (identityChanged) unawaited(_probeServerPolicy());
   }
 
   String get _modelValue {
@@ -526,6 +606,7 @@ class _SettingsScreenState extends State<SettingsScreen> {
             _account?.matches(_server.text) == true ? _account : null,
         themeMode: _saved.themeMode,
         textScale: _saved.textScale,
+        readingWidth: _saved.readingWidth,
         reduceMotion: _saved.reduceMotion,
         highContrast: _saved.highContrast,
         allowHosted: _allowHosted,
@@ -616,7 +697,7 @@ class _SettingsScreenState extends State<SettingsScreen> {
 
   void _discard() {
     _setText(_server, _saved.serverUrl);
-    _setText(_key, _saved.apiKey);
+    _setKeyFor(_saved.apiKey, _saved.serverUrl);
     _setText(_model, _saved.model);
     _setText(_contextSize, _saved.contextSize);
     _setText(_launcherUrl, _saved.launcherUrl);
@@ -736,7 +817,8 @@ class _SettingsScreenState extends State<SettingsScreen> {
   Future<void> _probeServerPolicy() async {
     final epoch = ++_capabilitiesEpoch;
     final server = _server.text;
-    final key = _key.text;
+    // Never the key of another server: see [_keyOrigin].
+    final key = _keyFor(server);
     final account = _account?.matches(server) == true ? _account : null;
     final caps = await widget.connection.capabilities(server, key, account);
     WhoamiInfo? who;
@@ -822,7 +904,7 @@ class _SettingsScreenState extends State<SettingsScreen> {
     setState(() => _connection = null);
     ConnectionDiagnosis diagnosis;
     try {
-      final (catalog, routing) = await _probe(server, _key.text);
+      final (catalog, routing) = await _probe(server, _keyFor(server));
       if (mounted) _rememberModels(server, catalog, routing);
       diagnosis = diagnoseReachable(server,
           modelCount: catalog.ids.length,
@@ -839,7 +921,7 @@ class _SettingsScreenState extends State<SettingsScreen> {
 
   Future<ModelChoices> _loadModelChoices() async {
     final server = _server.text;
-    final (catalog, routing) = await _probe(server, _key.text);
+    final (catalog, routing) = await _probe(server, _keyFor(server));
     if (mounted && _server.text == server) {
       _rememberModels(server, catalog, routing);
     }
@@ -900,7 +982,16 @@ class _SettingsScreenState extends State<SettingsScreen> {
       return;
     }
     final server = _server.text;
-    final key = _key.text;
+    final key = _keyFor(server);
+    // Read before any await: the form can be edited while a request runs.
+    final username = _username.text;
+    final password = _password.text;
+    final generation = _accountGeneration;
+    // A reply belongs to the server it was asked of. Once the server (or
+    // the identity) changed, it must not sign this screen in, or explain
+    // itself under another address.
+    bool current() =>
+        mounted && _accountGeneration == generation && _server.text == server;
     setState(() {
       _signInBusy = true;
       _accountOutcome = null;
@@ -910,8 +1001,8 @@ class _SettingsScreenState extends State<SettingsScreen> {
       if (register) {
         if (_isPublicHosting) {
           final hintError = validatePublicHostingPassword(
-            _password.text,
-            username: _username.text,
+            password,
+            username: username,
           );
           if (hintError != null) {
             setState(() => _accountOutcome = ActionOutcome.failed(hintError));
@@ -925,24 +1016,37 @@ class _SettingsScreenState extends State<SettingsScreen> {
           message = await widget.connection.register(
             server,
             key,
-            _username.text,
-            _password.text,
+            username,
+            password,
             bootstrapSecret: secret,
           );
         } finally {
           // Used once, whatever the outcome.
           if (secret != null) _bootstrapSecret.clear();
         }
-        if (!mounted) return;
+        if (!current()) return;
         TextInput.finishAutofillContext();
         setState(() {
           _needsBootstrap = false;
           _accountOutcome = ActionOutcome.ok(message);
         });
       } else {
-        final token = await widget.connection
-            .login(server, key, _username.text, _password.text);
+        final token =
+            await widget.connection.login(server, key, username, password);
         if (!mounted) return;
+        if (!current()) {
+          // The session is for a server no longer on screen: do not keep
+          // it, and ask that server to end it.
+          _password.clear();
+          unawaited(_revokeQuietly(token, loginOrigin, key));
+          setState(() => _accountOutcome = ActionOutcome(
+                StatusKind.warn,
+                'Signed in to $loginOrigin, but the server changed '
+                'meanwhile, so that session was not kept.',
+                detail: 'Sign in again on the server you want.',
+              ));
+          return;
+        }
         AccountSession session;
         try {
           session = AccountSession(token: token, origin: loginOrigin);
@@ -954,10 +1058,10 @@ class _SettingsScreenState extends State<SettingsScreen> {
         }
         TextInput.finishAutofillContext();
         _password.clear();
-        await _adoptSession(session);
+        await _adoptSession(session, username);
       }
     } on BootstrapSecretRequired {
-      if (!mounted) return;
+      if (!current()) return;
       if (_isPublicHosting) {
         setState(() {
           _needsBootstrap = false;
@@ -977,7 +1081,7 @@ class _SettingsScreenState extends State<SettingsScreen> {
         );
       });
     } on SonderException catch (e) {
-      if (!mounted) return;
+      if (!current()) return;
       final diagnosis = diagnoseConnectionError(e, server);
       final explained = diagnosis.state == ServerReachability.refused ||
           diagnosis.state == ServerReachability.rateLimited;
@@ -990,11 +1094,11 @@ class _SettingsScreenState extends State<SettingsScreen> {
                 : null);
       });
     } on ArgumentError {
-      if (!mounted) return;
+      if (!current()) return;
       setState(() => _accountOutcome = const ActionOutcome.failed(
           'Sign-in needs an https:// server URL off this device.'));
     } catch (_) {
-      if (!mounted) return;
+      if (!current()) return;
       setState(() => _accountOutcome = const ActionOutcome.failed(
           'Account request could not be completed.'));
     } finally {
@@ -1002,14 +1106,23 @@ class _SettingsScreenState extends State<SettingsScreen> {
     }
   }
 
-  /// A fresh sign-in. When it belongs to the saved server it is stored at
-  /// once, in the secure store and bound to its exact origin
+  /// Best effort: ends a session this screen decided not to keep. A failure
+  /// changes nothing here; the token is dropped either way.
+  Future<void> _revokeQuietly(String token, String origin, String key) async {
+    try {
+      await widget.connection
+          .logout(key, AccountSession(token: token, origin: origin));
+    } catch (_) {}
+  }
+
+  /// A fresh sign-in as [username]. When it belongs to the saved server it
+  /// is stored at once, in the secure store and bound to its exact origin
   /// ([Settings.storeAccountSession]), and handed to the app: no second
   /// Save. A sign-in to a server URL that is not saved yet stays staged, and
   /// Save stores both together.
-  Future<void> _adoptSession(AccountSession session) async {
+  Future<void> _adoptSession(AccountSession session, String username) async {
     final origin = session.origin;
-    final user = _username.text.trim();
+    final user = username.trim();
     _signedInUser = user.isEmpty ? null : user;
     _signedInToken = session.token;
     SettingsSaveResult? stored;
@@ -1080,7 +1193,7 @@ class _SettingsScreenState extends State<SettingsScreen> {
       _accountOutcome = null;
     });
     try {
-      await widget.connection.logout(_key.text, account);
+      await widget.connection.logout(_keyFor(_server.text), account);
       await Settings.clearAccountSession();
       if (!mounted) return;
       setState(() {
@@ -1134,10 +1247,23 @@ class _SettingsScreenState extends State<SettingsScreen> {
       }
     }
 
+    if (Settings.loadFailed) {
+      refuse(Settings.saveBlockedMessage);
+      return;
+    }
     final account = _account;
     if (account != null && !account.matches(_server.text)) {
       refuse('Sign out on the account server, or forget the local session, '
           'before switching servers.');
+      return;
+    }
+    if (_keyHeldBack) {
+      // One key, one server: it is never stored beside a server it was not
+      // entered or confirmed for.
+      refuse(
+          'The API key was entered for $_keyOrigin, not this server. '
+          'Re-enter it, confirm it for this server, or clear it, then save.',
+          page: SettingsCategory.connection);
       return;
     }
     final contextError = contextSizeError(_contextSize.text);
@@ -1184,9 +1310,14 @@ class _SettingsScreenState extends State<SettingsScreen> {
       });
       return;
     }
+    if (result.blocked) {
+      if (mounted) setState(() => _saveError = Settings.saveBlockedMessage);
+      return;
+    }
     // A connection check still running restores the policy just saved.
     _keyPolicy.saved(s.cleartextKeyHosts);
     if (!mounted) return;
+    _keyOrigin = _originKey(s.serverUrl);
     widget.onChanged(s);
     if (parseContextTokens(_contextSize.text) != null) {
       _setText(_contextSize, s.contextSize);
@@ -1239,6 +1370,23 @@ class _SettingsScreenState extends State<SettingsScreen> {
     }
   }
 
+  /// Applies and persists at once, like the theme and the text size.
+  Future<void> _setReadingWidth(String width) async {
+    final normalized = Settings.normalizeReadingWidth(width);
+    if (normalized == _saved.readingWidth) return;
+    setState(() => _saved = _saved.copyWith(readingWidth: normalized));
+    widget.onChanged(_saved.copyWith());
+    try {
+      await Settings.saveReadingWidth(normalized);
+    } catch (_) {
+      if (mounted) {
+        showSonderToast(
+            context, "Reading width changed but couldn't be saved.",
+            kind: StatusKind.warn);
+      }
+    }
+  }
+
   Future<void> _setHighContrast(String mode) async {
     final normalized = Settings.normalizeAccessibilityMode(mode);
     if (normalized == _saved.highContrast) return;
@@ -1271,15 +1419,19 @@ class _SettingsScreenState extends State<SettingsScreen> {
     }
   }
 
+  /// The profile whose address is the staged one. Spellings of the same
+  /// address match (a trailing slash, letter case of the host).
   ConnectionProfile? _matchingConnectionProfile() {
-    final current = _server.text.trim();
+    final current = normalizedServerUrl(_server.text);
     if (current.isEmpty) return null;
     for (final profile in _saved.connectionProfiles) {
-      if (profile.url.trim() == current) return profile;
+      if (normalizedServerUrl(profile.url) == current) return profile;
     }
     return null;
   }
 
+  /// Stages a profile's URL. Nothing else moves: the API key is not part of
+  /// a profile, and [_keyFor] holds it back from the new origin.
   void _selectConnectionProfile(String? name) {
     if (name == null) return;
     for (final profile in _saved.connectionProfiles) {
@@ -1294,9 +1446,15 @@ class _SettingsScreenState extends State<SettingsScreen> {
     List<ConnectionProfile> profiles, {
     required String savedToast,
   }) async {
+    if (Settings.loadFailed) {
+      setState(() => _profileNote = Settings.saveBlockedMessage);
+      return;
+    }
     final normalized = normalizeConnectionProfiles(profiles);
-    setState(
-        () => _saved = _saved.copyWith(connectionProfiles: normalized));
+    setState(() {
+      _saved = _saved.copyWith(connectionProfiles: normalized);
+      _profileNote = null;
+    });
     widget.onChanged(_saved.copyWith());
     try {
       await Settings.saveConnectionProfiles(normalized);
@@ -1312,9 +1470,42 @@ class _SettingsScreenState extends State<SettingsScreen> {
     }
   }
 
+  Future<bool> _confirmProfileChange({
+    required String title,
+    required String body,
+    required String action,
+    required Key confirmKey,
+  }) async {
+    final confirmed = await showDialog<bool>(
+      context: context,
+      builder: (context) => AlertDialog(
+        title: Text(title),
+        content: Text(body),
+        actions: [
+          TextButton(
+            onPressed: () => Navigator.of(context).pop(false),
+            child: const Text('Cancel'),
+          ),
+          FilledButton(
+            key: confirmKey,
+            onPressed: () => Navigator.of(context).pop(true),
+            child: Text(action),
+          ),
+        ],
+      ),
+    );
+    return confirmed == true;
+  }
+
   Future<void> _promptSaveConnectionProfile() async {
     final url = _server.text.trim();
     if (url.isEmpty) return;
+    final urlError = connectionProfileUrlError(url);
+    if (urlError != null) {
+      setState(() => _profileNote = urlError);
+      return;
+    }
+    setState(() => _profileNote = null);
     final existing = _matchingConnectionProfile();
     final name = await showDialog<String>(
       context: context,
@@ -1324,6 +1515,28 @@ class _SettingsScreenState extends State<SettingsScreen> {
       ),
     );
     if (name == null || name.isEmpty || !mounted) return;
+    ConnectionProfile? sameName;
+    for (final profile in _saved.connectionProfiles) {
+      if (profile.name.toLowerCase() == name.toLowerCase()) sameName = profile;
+    }
+    if (sameName == null &&
+        _saved.connectionProfiles.length >= maxConnectionProfiles) {
+      setState(() => _profileNote =
+          'You already have $maxConnectionProfiles profiles, the most the '
+          'app keeps. Delete one, then save "$name".');
+      return;
+    }
+    if (sameName != null &&
+        normalizedServerUrl(sameName.url) != normalizedServerUrl(url)) {
+      final replace = await _confirmProfileChange(
+        title: 'Replace profile ${sameName.name}?',
+        body: '${sameName.name} currently opens ${sameName.url}. Replacing '
+            'it points the profile at $url instead.',
+        action: 'Replace',
+        confirmKey: const Key('settings-profile-replace-confirm'),
+      );
+      if (!replace || !mounted) return;
+    }
     final updated = [
       ..._saved.connectionProfiles,
       ConnectionProfile(name: name, url: url),
@@ -1332,6 +1545,14 @@ class _SettingsScreenState extends State<SettingsScreen> {
   }
 
   Future<void> _deleteConnectionProfile(ConnectionProfile profile) async {
+    final delete = await _confirmProfileChange(
+      title: 'Delete profile ${profile.name}?',
+      body: 'The profile for ${profile.url} is removed from this device. '
+          'The server, its API key and any account session are not touched.',
+      action: 'Delete profile',
+      confirmKey: const Key('settings-profile-delete-confirm'),
+    );
+    if (!delete || !mounted) return;
     final updated = _saved.connectionProfiles
         .where((p) => p.name.toLowerCase() != profile.name.toLowerCase())
         .toList(growable: false);

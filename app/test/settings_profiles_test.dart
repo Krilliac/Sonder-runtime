@@ -104,8 +104,21 @@ void main() {
     // Delete the active profile ("Home PC") and verify it is removed.
     final deleteButton = find.byKey(const Key('settings-delete-profile'));
     expect(deleteButton, findsOneWidget);
+
+    // Delete asks first; Cancel keeps the profile.
     await tester.tap(deleteButton);
     await tester.pumpAndSettle();
+    expect(find.text('Delete profile Home PC?'), findsOneWidget);
+    await tester.tap(find.text('Cancel'));
+    await tester.pumpAndSettle();
+    expect(latest?.connectionProfiles.map((p) => p.name),
+        ['Home PC', 'Laptop']);
+
+    await tester.tap(deleteButton);
+    await tester.pumpAndSettle();
+    await tester.tap(find.byKey(const Key('settings-profile-delete-confirm')));
+    await tester.pumpAndSettle();
+    expect(latest?.connectionProfiles.map((p) => p.name), ['Laptop']);
 
     await tester.tap(dropdown);
     await tester.pumpAndSettle();
@@ -186,6 +199,160 @@ void main() {
       findsOneWidget,
     );
 
+    await tester.pumpWidget(const SizedBox());
+  });
+
+  Future<Settings?> pumpProfiles(
+    WidgetTester tester,
+    Settings settings,
+  ) async {
+    _surface(tester, const Size(1200, 1400));
+    Settings? latest;
+    await tester.pumpWidget(MaterialApp(
+      theme: SonderTheme.dark,
+      home: SettingsScreen(
+        settings: settings,
+        onChanged: (s) => latest = s,
+        connection: FakeConnection(),
+        initialCategory: SettingsCategory.connection,
+      ),
+    ));
+    await tester.pumpAndSettle();
+    return latest;
+  }
+
+  Future<void> saveProfileAs(WidgetTester tester, String name) async {
+    await tester.tap(find.byKey(const Key('settings-save-profile')));
+    await tester.pumpAndSettle();
+    await tester.enterText(
+        find.byKey(const Key('settings-profile-name-field')), name);
+    await tester.tap(find.byKey(const Key('settings-profile-save-confirm')));
+    await tester.pumpAndSettle();
+  }
+
+  Future<List<ConnectionProfile>> storedProfiles() async =>
+      (await Settings.load()).connectionProfiles;
+
+  testWidgets('saving under an existing name asks before replacing it',
+      (tester) async {
+    await pumpProfiles(
+      tester,
+      Settings(
+        serverUrl: 'https://laptop.example',
+        connectionProfiles: const [
+          ConnectionProfile(name: 'Home PC', url: 'https://home.example'),
+        ],
+      ),
+    );
+
+    // Cancel keeps the old address.
+    await saveProfileAs(tester, 'home pc');
+    expect(find.text('Replace profile Home PC?'), findsOneWidget);
+    await tester.tap(find.text('Cancel'));
+    await tester.pumpAndSettle();
+    expect(await storedProfiles(), isEmpty);
+
+    await saveProfileAs(tester, 'home pc');
+    await tester.tap(find.byKey(const Key('settings-profile-replace-confirm')));
+    await tester.pumpAndSettle();
+    expect(await storedProfiles(), const [
+      ConnectionProfile(name: 'home pc', url: 'https://laptop.example'),
+    ]);
+    await tester.pumpWidget(const SizedBox());
+  });
+
+  testWidgets('the profile cap is said out loud instead of dropping the save',
+      (tester) async {
+    final full = [
+      for (var i = 0; i < maxConnectionProfiles; i++)
+        ConnectionProfile(name: 'PC $i', url: 'https://pc$i.example'),
+    ];
+    await pumpProfiles(
+      tester,
+      Settings(serverUrl: 'https://new.example', connectionProfiles: full),
+    );
+
+    await saveProfileAs(tester, 'One too many');
+
+    expect(find.byKey(const Key('settings-profile-note')), findsOneWidget);
+    expect(
+        find.textContaining('already have $maxConnectionProfiles profiles'),
+        findsOneWidget);
+    expect(find.textContaining('Saved profile One too many'), findsNothing);
+    // Nothing was written: the note is the whole outcome.
+    final p = await SharedPreferences.getInstance();
+    expect(p.containsKey('sonder_connection_profiles'), isFalse);
+
+    // Re-pointing an existing name is not a new profile, so it still works.
+    await saveProfileAs(tester, 'PC 3');
+    await tester.tap(find.byKey(const Key('settings-profile-replace-confirm')));
+    await tester.pumpAndSettle();
+    final stored = await storedProfiles();
+    expect(stored, hasLength(maxConnectionProfiles));
+    expect(stored.firstWhere((p) => p.name == 'PC 3').url,
+        'https://new.example');
+    await tester.pumpWidget(const SizedBox());
+  });
+
+  testWidgets('a profile needs a valid http(s) URL', (tester) async {
+    await pumpProfiles(tester, Settings(serverUrl: 'https://home.example'));
+
+    for (final bad in ['home.example', 'ftp://home.example', 'https://']) {
+      await tester.enterText(settingsField('server-url'), bad);
+      await tester.pumpAndSettle();
+      await tester.tap(find.byKey(const Key('settings-save-profile')));
+      await tester.pumpAndSettle();
+      expect(find.byKey(const Key('settings-profile-name-field')), findsNothing,
+          reason: bad);
+      expect(find.textContaining('Enter a full http:// or https://'),
+          findsOneWidget,
+          reason: bad);
+    }
+    await tester.enterText(
+        settingsField('server-url'), 'https://user:pw@home.example');
+    await tester.pumpAndSettle();
+    await tester.tap(find.byKey(const Key('settings-save-profile')));
+    await tester.pumpAndSettle();
+    expect(find.textContaining('cannot contain a user name or password'),
+        findsOneWidget);
+
+    // Editing the URL clears the note; a good URL opens the dialog.
+    await tester.enterText(settingsField('server-url'), 'https://home.example');
+    await tester.pumpAndSettle();
+    expect(find.byKey(const Key('settings-profile-note')), findsNothing);
+    await tester.tap(find.byKey(const Key('settings-save-profile')));
+    await tester.pumpAndSettle();
+    expect(find.byKey(const Key('settings-profile-name-field')), findsOneWidget);
+    await tester.pumpWidget(const SizedBox());
+  });
+
+  testWidgets('the active profile matches whatever the URL spelling',
+      (tester) async {
+    await pumpProfiles(
+      tester,
+      Settings(
+        serverUrl: 'https://home.example',
+        connectionProfiles: const [
+          ConnectionProfile(name: 'Home PC', url: 'https://Home.Example/'),
+        ],
+      ),
+    );
+
+    DropdownButton<String> dropdown() => tester.widget(
+        find.byKey(const Key('settings-connection-profile-dropdown')));
+    expect(dropdown().value, 'Home PC');
+    expect(find.byKey(const Key('settings-delete-profile')), findsOneWidget);
+
+    await tester.enterText(
+        settingsField('server-url'), 'https://home.example:443//');
+    await tester.pumpAndSettle();
+    expect(dropdown().value, 'Home PC');
+
+    await tester.enterText(
+        settingsField('server-url'), 'https://home.example:8443');
+    await tester.pumpAndSettle();
+    expect(dropdown().value, isNull);
+    expect(find.byKey(const Key('settings-delete-profile')), findsNothing);
     await tester.pumpWidget(const SizedBox());
   });
 

@@ -8,6 +8,7 @@ import 'shell/preferences.dart';
 import 'shell/splash.dart';
 import 'theme.dart';
 import 'ui/status_vocab.dart';
+import 'workspace_ui.dart' show ReadingWidth, readingWidthFor;
 
 void main() {
   WidgetsFlutterBinding.ensureInitialized();
@@ -27,7 +28,13 @@ class _SonderRuntimeAppState extends State<SonderRuntimeApp>
     with WidgetsBindingObserver {
   Settings? _settings;
   String? _loadError;
+
+  /// Whether Retry can help: only when the store itself did not answer. A
+  /// stored value that cannot be read stays unreadable however often it is
+  /// loaded, so that notice offers Reset settings alone.
+  bool _loadRetryable = false;
   bool _retryingLoad = false;
+  bool _resettingSettings = false;
   bool _sidebarCollapsed = false;
   bool _startedLocalServer = false;
   bool _startingLocalServer = false;
@@ -48,17 +55,35 @@ class _SonderRuntimeAppState extends State<SonderRuntimeApp>
     }
     Settings settings;
     String? loadError;
+    var retryable = false;
     try {
       settings = await Settings.load();
+      final unreadable = Settings.unreadableLabels;
+      if (unreadable.isNotEmpty) {
+        final what =
+            unreadable.length == 1 ? 'a saved setting' : 'some saved settings';
+        loadError = 'Could not read $what '
+            '(${unreadable.join(', ')}), so the default is used there. '
+            'Everything else loaded. Retrying will not fix a damaged value: '
+            'Reset settings clears it.';
+      }
     } catch (_) {
+      // Defaults keep the app usable, but must never be written over what
+      // is really stored: saves stay blocked until a load succeeds or the
+      // person resets.
+      Settings.markLoadFailed();
       settings = Settings.defaults();
-      loadError = 'Could not load saved preferences. Using defaults.';
+      retryable = true;
+      loadError = 'Could not load saved preferences. Using defaults for now; '
+          'nothing is saved until they load. Retry, or Reset settings to '
+          'erase what is stored and start over.';
     }
     if (!mounted) return;
     setState(() {
       _sidebarCollapsed = collapsed;
       _settings = settings;
       _loadError = loadError;
+      _loadRetryable = retryable;
       _retryingLoad = false;
     });
     _autoStartServer(settings);
@@ -68,6 +93,29 @@ class _SonderRuntimeAppState extends State<SonderRuntimeApp>
     if (_retryingLoad) return;
     setState(() => _retryingLoad = true);
     await _load();
+  }
+
+  /// Runs after the person confirmed the banner's Reset settings.
+  Future<void> _resetSettings() async {
+    if (_resettingSettings) return;
+    setState(() => _resettingSettings = true);
+    try {
+      if (Settings.loadFailed) {
+        await Settings.resetStored();
+      } else {
+        await Settings.resetUnreadable();
+      }
+    } catch (_) {
+      if (!mounted) return;
+      setState(() {
+        _resettingSettings = false;
+        _loadError = 'Reset settings failed: the preference store or system '
+            'keyring could not be changed. Nothing was erased.';
+      });
+      return;
+    }
+    await _load();
+    if (mounted) setState(() => _resettingSettings = false);
   }
 
   void _dismissLoadError() {
@@ -82,6 +130,10 @@ class _SonderRuntimeAppState extends State<SonderRuntimeApp>
         !LocalManager.canRunLocalTools) {
       return;
     }
+    // Never start a server from guessed values: after a failed load these
+    // are defaults (the real ones may name a host launcher or forbid cloud
+    // tiers), and an unreadable server setting is a guess too.
+    if (Settings.loadFailed || Settings.localServerSettingsUnreadable) return;
     _startingLocalServer = true;
     try {
       final result = await LocalManager.startServer(
@@ -166,7 +218,10 @@ class _SonderRuntimeAppState extends State<SonderRuntimeApp>
             disableAnimations: disableAnimations,
             highContrast: highContrast,
           ),
-          child: child ?? const SizedBox.shrink(),
+          child: ReadingWidth(
+            maxWidth: readingWidthFor(settings?.readingWidth),
+            child: child ?? const SizedBox.shrink(),
+          ),
         );
       },
       // `/app/#/c/<session id>` opens that chat (see chat_link.dart).
@@ -181,8 +236,18 @@ class _SonderRuntimeAppState extends State<SonderRuntimeApp>
                     _PreferencesLoadBanner(
                       message: _loadError!,
                       retrying: _retryingLoad,
-                      onRetry: _retryLoad,
-                      onDismiss: _dismissLoadError,
+                      resetting: _resettingSettings,
+                      // A reset that failed with nothing left to reset has
+                      // nothing more to offer than Dismiss.
+                      onRetry: _loadRetryable ? _retryLoad : null,
+                      onReset: Settings.loadFailed ||
+                              Settings.unreadableKeys.isNotEmpty
+                          ? _resetSettings
+                          : null,
+                      resetEverything: Settings.loadFailed,
+                      resetLabels: Settings.unreadableLabels,
+                      onDismiss:
+                          Settings.loadFailed ? null : _dismissLoadError,
                     ),
                   Expanded(
                     child: AppShell(
@@ -198,20 +263,76 @@ class _SonderRuntimeAppState extends State<SonderRuntimeApp>
   }
 }
 
-/// Visible recovery banner shown when startup preferences could not be read
-/// and the app fell back to [Settings.defaults].
+/// Visible recovery banner shown when startup preferences could not be
+/// loaded (the app runs on [Settings.defaults], saves blocked) or when some
+/// stored values could not be read (each fell back alone).
+///
+/// Retry is offered only when it can help; Reset settings asks first and
+/// says exactly what it erases.
 class _PreferencesLoadBanner extends StatelessWidget {
   final String message;
   final bool retrying;
-  final VoidCallback onRetry;
-  final VoidCallback onDismiss;
+  final bool resetting;
+
+  /// Null when loading again cannot change the outcome.
+  final VoidCallback? onRetry;
+
+  /// Called once the person confirmed the reset; null hides the button.
+  final VoidCallback? onReset;
+
+  /// Whether the reset erases every stored setting and credential (the
+  /// whole load failed) or only the values in [resetLabels].
+  final bool resetEverything;
+  final List<String> resetLabels;
+
+  /// Null while saves are blocked: the notice is then the only way back.
+  final VoidCallback? onDismiss;
 
   const _PreferencesLoadBanner({
     required this.message,
     required this.retrying,
+    required this.resetting,
     required this.onRetry,
+    required this.onReset,
+    required this.resetEverything,
+    required this.resetLabels,
     required this.onDismiss,
   });
+
+  Future<void> _confirmReset(BuildContext context) async {
+    final reset = onReset;
+    if (reset == null) return;
+    final confirmed = await showDialog<bool>(
+      context: context,
+      builder: (context) => AlertDialog(
+        key: const Key('preferences-reset-dialog'),
+        title: Text(resetEverything
+            ? 'Reset all settings?'
+            : 'Reset the damaged settings?'),
+        content: Text(resetEverything
+            ? 'This erases everything the app has stored on this device: the '
+                'server URL, connection profiles, hosts allowed the API key '
+                'over plain HTTP, and the saved API key, tokens and account '
+                'session. The app then starts from defaults. This cannot be '
+                'undone.'
+            : 'These go back to their defaults: ${resetLabels.join(', ')}. '
+                'Every other setting and every saved key is kept. This '
+                'cannot be undone.'),
+        actions: [
+          TextButton(
+            onPressed: () => Navigator.of(context).pop(false),
+            child: const Text('Cancel'),
+          ),
+          FilledButton(
+            key: const Key('preferences-reset-confirm'),
+            onPressed: () => Navigator.of(context).pop(true),
+            child: const Text('Reset settings'),
+          ),
+        ],
+      ),
+    );
+    if (confirmed == true) reset();
+  }
 
   @override
   Widget build(BuildContext context) {
@@ -219,6 +340,7 @@ class _PreferencesLoadBanner extends StatelessWidget {
     final text = Theme.of(context).textTheme;
     const kind = StatusKind.warn;
     final color = kind.color(tokens);
+    final busy = retrying || resetting;
     return Material(
       key: const Key('preferences-load-error-banner'),
       color: tokens.panel,
@@ -255,12 +377,20 @@ class _PreferencesLoadBanner extends StatelessWidget {
                     style: text.bodySmall?.copyWith(color: tokens.text),
                   ),
                 ),
-                TextButton(
-                  key: const Key('preferences-load-retry'),
-                  onPressed: retrying ? null : onRetry,
-                  child: Text(retrying ? 'Retrying…' : 'Retry'),
-                ),
-                IconButton(
+                if (onRetry != null)
+                  TextButton(
+                    key: const Key('preferences-load-retry'),
+                    onPressed: busy ? null : onRetry,
+                    child: Text(retrying ? 'Retrying…' : 'Retry'),
+                  ),
+                if (onReset != null)
+                  TextButton(
+                    key: const Key('preferences-load-reset'),
+                    onPressed: busy ? null : () => _confirmReset(context),
+                    child: Text(resetting ? 'Resetting…' : 'Reset settings'),
+                  ),
+                if (onDismiss != null)
+                  IconButton(
                   key: const Key('preferences-load-dismiss'),
                   tooltip: 'Dismiss notice',
                   iconSize: 18,
