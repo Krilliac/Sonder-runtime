@@ -1,6 +1,6 @@
 {
   "capabilities": {
-    "catalog_digest": "b21625600b4fb927715cd8970ffefbeafb9f6388e4b38866d8d57ba466260c8b",
+    "catalog_digest": "16d2303ef0dc2dec31ce263ae3e3335c28216fa98e6ceb73e3bb6f0f0fc85af6",
     "operational": {
       "compute": {
         "configured_peer_count": "integer",
@@ -70,7 +70,7 @@
     "schema": "sonder-runtime-capability-reference-v1",
     "sdk": {
       "authorization": "runtime-evaluated",
-      "catalog_digest": "b21625600b4fb927715cd8970ffefbeafb9f6388e4b38866d8d57ba466260c8b",
+      "catalog_digest": "16d2303ef0dc2dec31ce263ae3e3335c28216fa98e6ceb73e3bb6f0f0fc85af6",
       "mcp_versions": [
         "2025-11-25",
         "2025-06-18",
@@ -13242,7 +13242,9 @@
       "tool": ""
     },
     {
-      "aliases": [],
+      "aliases": [
+        "/topk"
+      ],
       "category": "diagnostics",
       "name": "/effort",
       "native": true,
@@ -20626,16 +20628,6 @@
     },
     {
       "aliases": [],
-      "category": "diagnostics",
-      "name": "/topk",
-      "native": true,
-      "params": [],
-      "risk": "safe",
-      "summary": "show/set this session's top-k sampling (auto = model default)",
-      "tool": ""
-    },
-    {
-      "aliases": [],
       "category": "runtime",
       "name": "/trace",
       "native": true,
@@ -23740,14 +23732,14 @@
   "configuration_source": "sonder_runtime.platform.config._SECTION_TYPES plus sonder_runtime.platform.memory_replication_config",
   "counts": {
     "capabilities": 273,
-    "commands": 398,
+    "commands": 397,
     "configuration": 336,
     "events": 43,
     "native_tools": 94,
     "schemas": 4,
     "tools": 273
   },
-  "digest": "35ed720197cd7f410ab3d4a1e1ae412fc31ce0a33abd55fae95c73c5dbea146a",
+  "digest": "25a40c2add247b14491176ee49bccaaeffd8cf2da76191a5ea57ef5282e7082c",
   "events": [
     {
       "name": "session.started",
@@ -27278,9 +27270,9 @@
   ],
   "schema": "sonder-runtime-document-reference-v1",
   "schemas": {
-    "catalog_digest": "b21625600b4fb927715cd8970ffefbeafb9f6388e4b38866d8d57ba466260c8b",
+    "catalog_digest": "16d2303ef0dc2dec31ce263ae3e3335c28216fa98e6ceb73e3bb6f0f0fc85af6",
     "client": {
-      "digest": "b21625600b4fb927715cd8970ffefbeafb9f6388e4b38866d8d57ba466260c8b",
+      "digest": "16d2303ef0dc2dec31ce263ae3e3335c28216fa98e6ceb73e3bb6f0f0fc85af6",
       "events": [
         {
           "name": "approval.denied",
@@ -60407,7 +60399,7 @@
   },
   "sources": {
     "runtime/command_catalog.py": "55f0c863b38e1801b0bc5c60b0c997f4c2d6df7251e56798667394652e68e914",
-    "runtime/server.py": "813309b88107bfa3a4092b4c3e502588abca9946848aede741dcc3d6dd1c7e3e",
+    "runtime/server.py": "192c9c66f2d53ff345acc930a6b9bb84b106272055496acd56ce6d10f2522550",
     "sonder_runtime/application/tools/generated_catalogs.py": "332f23bad788ee427203c64a35f9e36affa2ec11af0ea08889ac9aaa821b0d89",
     "sonder_runtime/bootstrap/native_mcp.py": "77a4e11595e5adbd784dcc67c050b549fd66b063514d3efb63a1735a3a5bc744",
     "sonder_runtime/domain/common/events.py": "00cef1ef3a8f1add797633486103af8de9864f53a451447133a792422d52a208",
