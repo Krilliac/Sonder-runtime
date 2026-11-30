@@ -4265,18 +4265,37 @@ class ServerHealth {
       state == 'stopped' ||
       (draining && activeMutations == 0);
 
+  /// Parses `GET /health`. The server sends the process state as
+  /// `process_state` (`StateSnapshot.as_dict`) and `typed_health` as
+  /// `{states: [...], dependencies, detail}` (`HealthSnapshot.as_dict`),
+  /// where `states` lists the flags that hold: `live`, `ready`, `draining`,
+  /// `degraded`, `dependency_unhealthy`, `recovery_required`. The older
+  /// `process` / `state` keys and boolean `typed_health` flags are still
+  /// read as fallbacks.
   factory ServerHealth.fromJson(Map<String, dynamic> json) {
     final typed = json['typed_health'] is Map
         ? Map<String, dynamic>.from(json['typed_health'] as Map)
         : const <String, dynamic>{};
+    final rawStates = typed['states'];
+    final states = rawStates is List
+        ? rawStates.map((s) => s.toString().trim().toLowerCase()).toSet()
+        : null;
+    bool flag(String name, {required bool absent}) {
+      if (states != null) return states.contains(name);
+      return typed.containsKey(name) ? _asBool(typed[name]) : absent;
+    }
+
     final rawState =
-        (json['process'] ?? json['state'] ?? '').toString().trim().toLowerCase();
+        (json['process_state'] ?? json['process'] ?? json['state'] ?? '')
+            .toString()
+            .trim()
+            .toLowerCase();
     return ServerHealth(
       state: rawState,
-      draining: _asBool(json['draining']) || _asBool(typed['draining']),
+      draining: _asBool(json['draining']) || flag('draining', absent: false),
       activeMutations: _asInt(json['active_mutations']),
-      live: typed.containsKey('live') ? _asBool(typed['live']) : true,
-      ready: _asBool(typed['ready']),
+      live: flag('live', absent: true),
+      ready: flag('ready', absent: false),
     );
   }
 }

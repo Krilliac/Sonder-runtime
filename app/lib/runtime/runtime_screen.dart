@@ -129,7 +129,7 @@ class RuntimeScreen extends StatefulWidget {
   /// Poll interval while waiting for `/v1/admin/drain` to finish active work.
   final Duration drainPollInterval;
 
-  /// Maximum time to wait for graceful drain before offering a Stop fallback.
+  /// Maximum time to wait for graceful drain before pointing at Start/Restart.
   final Duration drainTimeout;
 
   const RuntimeScreen({
@@ -275,7 +275,8 @@ class _RuntimeScreenState extends State<RuntimeScreen>
   /// Which server lifecycle action is running: start, stop, restart or drain-restart.
   String _serverActionId = '';
 
-  /// Set when a graceful drain timed out so the Server page offers a plain Stop.
+  /// Set when a graceful drain timed out so the Server page offers Restart
+  /// (or Start server without a host launcher) right under the message.
   bool _drainTimedOut = false;
 
   /// Work runs with a Stop request in flight: a second confirm while the
@@ -1910,6 +1911,44 @@ class _RuntimeScreenState extends State<RuntimeScreen>
     return _runLocal('server', label, run);
   }
 
+  /// The server's own graceful-drain deadline in seconds
+  /// (`drain_deadline_seconds` in sonder_runtime/adapters/web/lifecycle.py).
+  /// Once it passes the server runs its flush hooks and stops listening
+  /// whether or not work settled.
+  static const _serverDrainDeadlineSeconds = 25;
+
+  /// Asked by the Drain button before anything is posted. A drain cannot be
+  /// undone from here: the server refuses new work from the moment the
+  /// request lands.
+  Future<bool?> _confirmDrain() {
+    return showDialog<bool>(
+      context: context,
+      builder: (context) => AlertDialog(
+        key: const Key('drain-confirm-dialog'),
+        title: const Text('Drain, then restart?'),
+        content: const Text(
+          'The server stops accepting new work as soon as you confirm. '
+          'Requests already running get up to '
+          '$_serverDrainDeadlineSeconds seconds to finish, and the server '
+          'restarts once it is idle. Chats and jobs sent in the meantime '
+          'are refused until it is back.',
+        ),
+        actions: [
+          TextButton(
+            key: const Key('drain-confirm-cancel'),
+            onPressed: () => Navigator.of(context).pop(false),
+            child: const Text('Keep serving'),
+          ),
+          FilledButton(
+            key: const Key('drain-confirm-submit'),
+            onPressed: () => Navigator.of(context).pop(true),
+            child: const Text('Drain and restart'),
+          ),
+        ],
+      ),
+    );
+  }
+
   Future<void> _drainThenRestart() {
     setState(() {
       _serverActionId = 'drain-restart';
@@ -1969,9 +2008,15 @@ class _RuntimeScreenState extends State<RuntimeScreen>
     }
     if (!idle) {
       setState(() => _drainTimedOut = true);
-      return const LocalActionResult(
+      final restartHint = widget.settings.usesHostLauncher ||
+              widget.settings.hasHostLauncher
+          ? 'Use Restart to bring it back.'
+          : 'Use Start server to bring it back.';
+      return LocalActionResult(
         false,
-        'Drain timed out while work was still active. Use Stop to force-stop.',
+        'The server did not report idle in time. Its own drain deadline is '
+        '$_serverDrainDeadlineSeconds seconds, after which it stops '
+        'listening, so it has usually exited by now. $restartHint',
       );
     }
 

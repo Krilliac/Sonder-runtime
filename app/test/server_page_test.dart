@@ -11,7 +11,101 @@ import 'package:sonder_runtime/theme.dart';
 
 import 'runtime_fixtures.dart';
 
+/// `GET /health` as the server builds it: `StateSnapshot.as_dict()`
+/// (sonder_runtime/platform/service_state.py) merged with the lifecycle
+/// fields in `RuntimeLifecycle.health_payload`
+/// (sonder_runtime/adapters/web/lifecycle.py). `typed_health` is
+/// `HealthSnapshot.as_dict()`: a sorted `states` list, not booleans.
+Map<String, dynamic> serverHealthPayload({
+  required String processState,
+  required bool draining,
+  required int activeMutations,
+  String reason = 'admin drain request',
+}) {
+  final live = processState != 'failed' && processState != 'stopping';
+  final ready = processState == 'ready' || processState == 'degraded';
+  return {
+    'process_state': processState,
+    'reason': reason,
+    'dependencies': {
+      'inference': {'state': 'ready', 'required': true, 'detail': ''},
+    },
+    'build': {'version': '2026.11.30', 'commit': '39fa961c9'},
+    'deployment': {'mode': 'single-node'},
+    'draining': draining,
+    'active_mutations': activeMutations,
+    'operations_store': 'ok',
+    'typed_health': {
+      'states': [
+        if (draining) 'draining',
+        if (live) 'live',
+        if (ready) 'ready',
+      ],
+      'dependencies': {'inference': 'ready'},
+      'detail': ready ? '' : 'process state is $processState',
+    },
+    'admission': {
+      'accepting': !draining,
+      'stop_reason': draining ? reason : '',
+      'accepted': 12,
+      'rejected': 0,
+      'resources': <String, dynamic>{},
+    },
+    'telemetry': <String, dynamic>{},
+    'schemas': <String, dynamic>{},
+  };
+}
+
 void main() {
+  test('ServerHealth reads process_state and typed_health.states from the real /health payload',
+      () {
+    final draining = ServerHealth.fromJson(serverHealthPayload(
+      processState: 'draining',
+      draining: true,
+      activeMutations: 2,
+    ));
+    expect(draining.state, 'draining');
+    expect(draining.draining, isTrue);
+    expect(draining.activeMutations, 2);
+    expect(draining.live, isTrue);
+    expect(draining.ready, isFalse);
+    expect(draining.isIdleForRestart, isFalse);
+
+    final ready = ServerHealth.fromJson(serverHealthPayload(
+      processState: 'ready',
+      draining: false,
+      activeMutations: 0,
+      reason: 'startup complete',
+    ));
+    expect(ready.state, 'ready');
+    expect(ready.live, isTrue);
+    expect(ready.ready, isTrue);
+    expect(ready.isIdleForRestart, isFalse);
+
+    // The drain thread moves the process to STOPPING once its barriers are
+    // done; the listener can still answer one more probe in that state.
+    final stopping = ServerHealth.fromJson(serverHealthPayload(
+      processState: 'stopping',
+      draining: true,
+      activeMutations: 1,
+      reason: 'drain deadline expired',
+    ));
+    expect(stopping.state, 'stopping');
+    expect(stopping.live, isFalse);
+    expect(stopping.isIdleForRestart, isTrue);
+
+    // Older fixtures and servers: the previous keys still parse.
+    final legacy = ServerHealth.fromJson(const {
+      'process': 'draining',
+      'draining': true,
+      'active_mutations': 0,
+      'typed_health': {'live': true, 'ready': false, 'draining': true},
+    });
+    expect(legacy.state, 'draining');
+    expect(legacy.live, isTrue);
+    expect(legacy.isIdleForRestart, isTrue);
+  });
+
   test('SonderApi.drain posts to /v1/admin/drain with Idempotency-Key', () async {
     String? sentPath;
     String? sentMethod;
@@ -125,12 +219,11 @@ void main() {
         healthChecks++;
         final active = healthChecks < 2 ? 2 : 0;
         return http.Response(
-          jsonEncode({
-            'process': 'draining',
-            'draining': true,
-            'active_mutations': active,
-            'typed_health': {'live': true, 'ready': false, 'draining': true},
-          }),
+          jsonEncode(serverHealthPayload(
+            processState: 'draining',
+            draining: true,
+            activeMutations: active,
+          )),
           200,
         );
       }
@@ -180,6 +273,15 @@ void main() {
       await tester.pumpAndSettle();
 
       await tester.tap(find.byKey(const Key('drain-restart-server')));
+      await tester.pumpAndSettle();
+
+      // Nothing is posted until the person confirms what a drain does.
+      expect(find.byKey(const Key('drain-confirm-dialog')), findsOneWidget);
+      expect(find.textContaining('stops accepting new work'), findsOneWidget);
+      expect(find.textContaining('restarts once'), findsOneWidget);
+      expect(calls, isNot(contains('POST /v1/admin/drain')));
+
+      await tester.tap(find.byKey(const Key('drain-confirm-submit')));
       await tester.pump();
       await tester.pump(const Duration(milliseconds: 50));
       await tester.pump(const Duration(milliseconds: 50));
@@ -200,7 +302,55 @@ void main() {
     }, () => client);
   });
 
-  testWidgets('Drain timeout reveals plain Stop fallback', (tester) async {
+  testWidgets('Cancelling the drain confirmation posts nothing', (tester) async {
+    final calls = <String>[];
+    final client = MockClient((request) async {
+      calls.add('${request.method} ${request.url.path}');
+      return http.Response('{}', 404);
+    });
+
+    tester.view.physicalSize = const Size(1280, 1000);
+    tester.view.devicePixelRatio = 1;
+    addTearDown(() {
+      tester.view.resetPhysicalSize();
+      tester.view.resetDevicePixelRatio();
+    });
+
+    await http.runWithClient(() async {
+      await tester.pumpWidget(MaterialApp(
+        theme: SonderTheme.dark,
+        home: RuntimeScreen(
+          settings: Settings(
+            serverUrl: 'http://127.0.0.1:11435',
+            launcherUrl: 'http://127.0.0.1:11436',
+            launcherToken: 'launcher-token-0123456789abcdef',
+          ),
+          initialInfo: healthySystemInfo(),
+          liveUpdates: false,
+          dataSource: FakeRuntimeData(),
+          now: runtimeNow,
+          initialCategory: 'server',
+        ),
+      ));
+      await tester.pumpAndSettle();
+      calls.clear();
+
+      await tester.tap(find.byKey(const Key('drain-restart-server')));
+      await tester.pumpAndSettle();
+      expect(find.byKey(const Key('drain-confirm-dialog')), findsOneWidget);
+
+      await tester.tap(find.byKey(const Key('drain-confirm-cancel')));
+      await tester.pumpAndSettle();
+
+      expect(find.byKey(const Key('drain-confirm-dialog')), findsNothing);
+      expect(calls, isNot(contains('POST /v1/admin/drain')));
+      expect(find.byKey(const Key('runtime-busy')), findsNothing);
+      await tester.pumpWidget(const SizedBox());
+    }, () => client);
+  });
+
+  testWidgets('Drain timeout points at Restart, not a force-stop',
+      (tester) async {
     final calls = <String>[];
     final client = MockClient((request) async {
       calls.add('${request.method} ${request.url.path}');
@@ -212,26 +362,28 @@ void main() {
       }
       if (request.url.path == '/health') {
         return http.Response(
-          jsonEncode({
-            'process': 'draining',
-            'draining': true,
-            'active_mutations': 3,
-            'typed_health': {'live': true, 'ready': false, 'draining': true},
-          }),
+          jsonEncode(serverHealthPayload(
+            processState: 'draining',
+            draining: true,
+            activeMutations: 3,
+          )),
           200,
         );
       }
-      if (request.url.path == '/v1/launcher/stop') {
+      if (request.url.path == '/v1/launcher/restart') {
         return http.Response(
           jsonEncode({
             'ok': true,
             'launcher': 'sonder-launcher 1.2',
-            'server_running': false,
-            'server_state': 'stopped',
-            'message': 'Stopped.',
+            'server_running': true,
+            'server_state': 'running',
+            'message': 'Restarted cleanly.',
           }),
           200,
         );
+      }
+      if (request.url.path == '/v1/sonder/status') {
+        return http.Response('{"status": "ready", "models": []}', 200);
       }
       return http.Response('{}', 404);
     });
@@ -264,6 +416,8 @@ void main() {
       await tester.pumpAndSettle();
 
       await tester.tap(find.byKey(const Key('drain-restart-server')));
+      await tester.pumpAndSettle();
+      await tester.tap(find.byKey(const Key('drain-confirm-submit')));
       await tester.pump();
       for (var i = 0; i < 10; i++) {
         await tester.pump(const Duration(milliseconds: 20));
@@ -272,9 +426,14 @@ void main() {
 
       expect(calls, contains('POST /v1/admin/drain'));
       expect(calls, isNot(contains('POST /v1/launcher/restart')));
-      expect(find.byKey(const Key('drain-fallback-stop')), findsOneWidget);
+      // The server's own drain deadline (25 s) has passed by the time this
+      // page gives up, so the way forward is Start/Restart, not a force-stop.
+      expect(find.textContaining('force-stop'), findsNothing);
+      expect(find.byKey(const Key('drain-fallback-stop')), findsNothing);
+      expect(find.textContaining('has usually exited'), findsOneWidget);
+      expect(find.byKey(const Key('drain-fallback-restart')), findsOneWidget);
 
-      await tester.tap(find.byKey(const Key('drain-fallback-stop')));
+      await tester.tap(find.byKey(const Key('drain-fallback-restart')));
       await tester.pump();
       await tester.pump(const Duration(seconds: 2));
       for (var i = 0; i < 10; i++) {
@@ -283,7 +442,8 @@ void main() {
         await tester.pump(const Duration(milliseconds: 50));
       }
 
-      expect(calls, contains('POST /v1/launcher/stop'));
+      expect(calls, contains('POST /v1/launcher/restart'));
+      expect(calls, isNot(contains('POST /v1/launcher/stop')));
       await tester.pumpWidget(const SizedBox());
     }, () => client);
   });

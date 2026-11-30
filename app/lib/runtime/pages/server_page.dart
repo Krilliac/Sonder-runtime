@@ -113,6 +113,7 @@ class _LocalServerSection extends StatelessWidget {
                   busyLabel: 'Draining…',
                   doneLabel: null,
                   busy: running('drain-restart'),
+                  confirm: s._confirmDrain,
                   onPressed: blocked ? null : s._drainThenRestart,
                   onError: (_, __) {},
                 ),
@@ -163,11 +164,17 @@ class _LocalServerSection extends StatelessWidget {
                   child: Align(
                     alignment: Alignment.centerLeft,
                     child: OutlinedButton.icon(
-                      key: const Key('drain-fallback-stop'),
-                      onPressed:
-                          blocked ? null : () => s._serverLifecycle('stop'),
-                      icon: const Icon(Icons.stop_circle_outlined, size: 18),
-                      label: const Text('Stop now'),
+                      key: const Key('drain-fallback-restart'),
+                      onPressed: blocked
+                          ? null
+                          : () => s._serverLifecycle(
+                              launcher ? 'restart' : 'start'),
+                      icon: Icon(
+                          launcher
+                              ? Icons.restart_alt
+                              : Icons.play_arrow_outlined,
+                          size: 18),
+                      label: Text(launcher ? 'Restart' : 'Start server'),
                     ),
                   ),
                 ),
