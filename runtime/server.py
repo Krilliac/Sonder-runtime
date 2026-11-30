@@ -1586,46 +1586,79 @@ _TURN_DB = threading.local()
 
 
 class _BorrowedConnection:
-    """Non-closing view of the current turn's thread-local SQLite handle."""
+    """A borrower's view of the current turn's thread-local SQLite handle.
 
-    __slots__ = ("_conn",)
+    It behaves like the private ``sqlite3.Connection`` the borrower would
+    otherwise have opened: ``with conn:`` commits on success and rolls back on
+    an exception, and ``close()`` discards any transaction the borrower left
+    open (``sqlite3.Connection.close`` does not commit), restores connection
+    attributes the borrower changed, and detaches the view so later use raises
+    ``ProgrammingError`` exactly as a closed connection does. Only the shared
+    handle itself stays open; the turn scope closes it.
+
+    Borrowed only when the shared handle has no open transaction (see
+    ``_borrowable_turn_handle``), so any transaction open at ``close()`` was
+    opened after the borrow, i.e. by this borrower in the sequential nested
+    call pattern this serves; a turn must not leave its own uncommitted writes
+    on the shared handle across a nested borrower's lifetime, since the
+    borrower's commit/rollback/close acts on them exactly as it would on a
+    private connection's. Thread affinity: the shared handle is
+    thread-local and ``check_same_thread=True``; never pass a view across
+    threads.
+    """
+
+    __slots__ = ("_conn", "_closed", "_saved_attrs")
 
     def __init__(self, conn):
         object.__setattr__(self, "_conn", conn)
+        object.__setattr__(self, "_closed", False)
+        object.__setattr__(self, "_saved_attrs", {})
+
+    def _target(self):
+        if object.__getattribute__(self, "_closed"):
+            raise memory_store.sqlite3.ProgrammingError("Cannot operate on a closed database.")
+        return object.__getattribute__(self, "_conn")
 
     def close(self):
+        if object.__getattribute__(self, "_closed"):
+            return None
+        object.__setattr__(self, "_closed", True)
+        conn = object.__getattribute__(self, "_conn")
+        saved = object.__getattribute__(self, "_saved_attrs")
+        try:
+            if conn.in_transaction:
+                conn.rollback()
+        finally:
+            for name, value in saved.items():
+                setattr(conn, name, value)
+            saved.clear()
         return None
 
     def __getattr__(self, name):
-        return getattr(object.__getattribute__(self, "_conn"), name)
+        return getattr(object.__getattribute__(self, "_target")(), name)
 
     def __setattr__(self, name, value):
-        setattr(object.__getattribute__(self, "_conn"), name, value)
+        conn = object.__getattribute__(self, "_target")()
+        saved = object.__getattribute__(self, "_saved_attrs")
+        if name not in saved:
+            saved[name] = getattr(conn, name)
+        setattr(conn, name, value)
 
     def __enter__(self):
+        object.__getattribute__(self, "_target")()
         return self
 
     def __exit__(self, exc_type, exc, tb):
-        return False
+        # sqlite3.Connection.__exit__: commit on success, roll back on error,
+        # never suppress the exception.
+        return object.__getattribute__(self, "_target")().__exit__(exc_type, exc, tb)
 
 
-def _open_db():
-    active = getattr(_TURN_DB, "entry", None)
-    if (
-        active is not None
-        and active[0] == _DB_PATH
-        and not getattr(active[1], "in_transaction", False)
-    ):
-        return _BorrowedConnection(active[1])
-    return memory_store.connect(_DB_PATH, check_same_thread=True)
+def _borrowable_turn_handle():
+    """The turn's shared handle when a borrower may use it, else None.
 
-
-@contextlib.contextmanager
-def _turn_db_scope():
-    """Reuse one thread-local SQLite handle across nested _open_db calls in a turn.
-
-    Nested callers get a non-closing borrowed handle when targeting the same DB
-    path and no transaction is open; the real handle is always closed on exit.
+    Never lend a handle with an open transaction: the borrower's commit,
+    rollback or close would act on work it does not own.
     """
     active = getattr(_TURN_DB, "entry", None)
     if (
@@ -1633,18 +1666,50 @@ def _turn_db_scope():
         and active[0] == _DB_PATH
         and not getattr(active[1], "in_transaction", False)
     ):
-        yield _BorrowedConnection(active[1])
+        return active[1]
+    return None
+
+
+def _open_db():
+    shared = _borrowable_turn_handle()
+    if shared is not None:
+        return _BorrowedConnection(shared)
+    return memory_store.connect(_DB_PATH, check_same_thread=True)
+
+
+@contextlib.contextmanager
+def _turn_db_scope():
+    """Reuse one thread-local SQLite handle across nested _open_db calls in a turn.
+
+    Nested callers get a borrowed view (see ``_BorrowedConnection``) when
+    targeting the same DB path and no transaction is open on the shared
+    handle; otherwise a fresh connection is opened and pinned for the inner
+    scope, and the outer pin is restored when that scope exits. The real
+    handle is always closed on exit.
+    """
+    shared = _borrowable_turn_handle()
+    if shared is not None:
+        borrowed = _BorrowedConnection(shared)
+        try:
+            yield borrowed
+        finally:
+            borrowed.close()
         return
+    previous = getattr(_TURN_DB, "entry", None)
     conn = _open_db()
-    owns_pin = isinstance(conn, memory_store.sqlite3.Connection)
-    if owns_pin:
-        _TURN_DB.entry = (_DB_PATH, conn)
+    # Only a real connection is pinned (a test double opened through a
+    # patched _open_db is used as-is, as before the turn scope existed).
+    entry = (_DB_PATH, conn) if isinstance(conn, memory_store.sqlite3.Connection) else None
+    if entry is not None:
+        _TURN_DB.entry = entry
     try:
         yield conn
     finally:
-        if owns_pin and getattr(_TURN_DB, "entry", None) == (_DB_PATH, conn):
-            _TURN_DB.entry = None
-        conn.close()
+        try:
+            if entry is not None and getattr(_TURN_DB, "entry", None) is entry:
+                _TURN_DB.entry = previous
+        finally:
+            conn.close()
 
 
 # A status surface may wait a moment for a busy store; it may not wait the
@@ -7104,9 +7169,12 @@ def _answer_with_history_impl(
     # binding covers every local model step of the rung, including repairs.
     rung_scope = contextlib.ExitStack()
     db_scope = contextlib.ExitStack()
-    db_scope.enter_context(_stable_system_context())
-    conn = db_scope.enter_context(_turn_db_scope())
     try:
+        # Entered inside the try so a failing open (locked DB, permission,
+        # disk) still releases the system-context pin in the finally below
+        # instead of leaving it set on this (possibly reused) thread.
+        db_scope.enter_context(_stable_system_context())
+        conn = db_scope.enter_context(_turn_db_scope())
         if session_id:
             memory_store.touch_session(conn, session_id, project_id)
         attempt = 0
