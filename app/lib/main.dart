@@ -7,6 +7,7 @@ import 'shell/chat_link.dart';
 import 'shell/preferences.dart';
 import 'shell/splash.dart';
 import 'theme.dart';
+import 'ui/status_vocab.dart';
 
 void main() {
   WidgetsFlutterBinding.ensureInitialized();
@@ -25,6 +26,8 @@ class SonderRuntimeApp extends StatefulWidget {
 class _SonderRuntimeAppState extends State<SonderRuntimeApp>
     with WidgetsBindingObserver {
   Settings? _settings;
+  String? _loadError;
+  bool _retryingLoad = false;
   bool _sidebarCollapsed = false;
   bool _startedLocalServer = false;
   bool _startingLocalServer = false;
@@ -37,12 +40,38 @@ class _SonderRuntimeAppState extends State<SonderRuntimeApp>
   }
 
   Future<void> _load() async {
-    final collapsed = ShellPreferences.sidebarCollapsed();
-    final settings = await Settings.load();
-    _sidebarCollapsed = await collapsed;
+    var collapsed = false;
+    try {
+      collapsed = await ShellPreferences.sidebarCollapsed();
+    } catch (_) {
+      collapsed = false;
+    }
+    Settings settings;
+    String? loadError;
+    try {
+      settings = await Settings.load();
+    } catch (_) {
+      settings = Settings.defaults();
+      loadError = 'Could not load saved preferences. Using defaults.';
+    }
     if (!mounted) return;
-    setState(() => _settings = settings);
+    setState(() {
+      _sidebarCollapsed = collapsed;
+      _settings = settings;
+      _loadError = loadError;
+      _retryingLoad = false;
+    });
     _autoStartServer(settings);
+  }
+
+  Future<void> _retryLoad() async {
+    if (_retryingLoad) return;
+    setState(() => _retryingLoad = true);
+    await _load();
+  }
+
+  void _dismissLoadError() {
+    setState(() => _loadError = null);
   }
 
   Future<void> _autoStartServer(Settings settings) async {
@@ -123,12 +152,103 @@ class _SonderRuntimeAppState extends State<SonderRuntimeApp>
       home: _Boot(
         child: settings == null
             ? const ShellSplash(key: ValueKey('splash'))
-            : AppShell(
+            : Column(
                 key: const ValueKey('shell'),
-                settings: settings,
-                onSettingsChanged: _update,
-                initialSidebarCollapsed: _sidebarCollapsed,
+                children: [
+                  if (_loadError != null)
+                    _PreferencesLoadBanner(
+                      message: _loadError!,
+                      retrying: _retryingLoad,
+                      onRetry: _retryLoad,
+                      onDismiss: _dismissLoadError,
+                    ),
+                  Expanded(
+                    child: AppShell(
+                      settings: settings,
+                      onSettingsChanged: _update,
+                      initialSidebarCollapsed: _sidebarCollapsed,
+                    ),
+                  ),
+                ],
               ),
+      ),
+    );
+  }
+}
+
+/// Visible recovery banner shown when startup preferences could not be read
+/// and the app fell back to [Settings.defaults].
+class _PreferencesLoadBanner extends StatelessWidget {
+  final String message;
+  final bool retrying;
+  final VoidCallback onRetry;
+  final VoidCallback onDismiss;
+
+  const _PreferencesLoadBanner({
+    required this.message,
+    required this.retrying,
+    required this.onRetry,
+    required this.onDismiss,
+  });
+
+  @override
+  Widget build(BuildContext context) {
+    final tokens = SonderTokens.of(context);
+    final text = Theme.of(context).textTheme;
+    const kind = StatusKind.warn;
+    final color = kind.color(tokens);
+    return Material(
+      key: const Key('preferences-load-error-banner'),
+      color: tokens.panel,
+      child: SafeArea(
+        bottom: false,
+        child: Container(
+          width: double.infinity,
+          decoration: BoxDecoration(
+            border: Border(bottom: BorderSide(color: tokens.hairline)),
+          ),
+          padding: const EdgeInsets.symmetric(
+            horizontal: SonderSpace.lg,
+            vertical: SonderSpace.sm,
+          ),
+          child: Semantics(
+            liveRegion: true,
+            label: '${kind.word}: $message',
+            child: Row(
+              children: [
+                ExcludeSemantics(
+                  child: Text(
+                    '${kind.glyph} ${kind.word}',
+                    style: tokens.mono(
+                      12.5,
+                      color: color,
+                      weight: FontWeight.w600,
+                    ),
+                  ),
+                ),
+                const SizedBox(width: SonderSpace.md),
+                Expanded(
+                  child: Text(
+                    message,
+                    style: text.bodySmall?.copyWith(color: tokens.text),
+                  ),
+                ),
+                TextButton(
+                  key: const Key('preferences-load-retry'),
+                  onPressed: retrying ? null : onRetry,
+                  child: Text(retrying ? 'Retrying…' : 'Retry'),
+                ),
+                IconButton(
+                  key: const Key('preferences-load-dismiss'),
+                  tooltip: 'Dismiss notice',
+                  iconSize: 18,
+                  icon: Icon(Icons.close, color: tokens.text2),
+                  onPressed: onDismiss,
+                ),
+              ],
+            ),
+          ),
+        ),
       ),
     );
   }

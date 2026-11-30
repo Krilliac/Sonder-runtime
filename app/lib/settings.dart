@@ -249,6 +249,9 @@ class Settings {
         _executionMode = normalizeExecutionMode(executionMode),
         serverUrl = serverUrl ?? defaultServerUrl;
 
+  /// Fresh default settings used when persisted preferences cannot be read.
+  factory Settings.defaults() => Settings();
+
   bool get isConfigured => serverUrl.trim().isNotEmpty;
 
   /// A copy with the given fields replaced. A null [accountSession] keeps
