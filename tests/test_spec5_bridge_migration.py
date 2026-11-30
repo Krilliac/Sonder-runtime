@@ -148,6 +148,58 @@ class TestBridgeMigration:
         assert stdout.strip() == "True"
         assert check_epoch(sonder_home / "memory.db") == EPOCH
 
+    def test_cli_adopt_epoch2_times_out_when_migration_lock_is_held(
+        self, sonder_home, monkeypatch, capsys
+    ):
+        import sonder_runtime.adapters.persistence.migrations as sonder_migrations
+        from sonder_runtime.__main__ import main
+        from sonder_runtime.platform import paths as runtime_paths
+
+        _create_legacy_memory_db(sonder_home)
+        monkeypatch.setattr(
+            sonder_migrations,
+            "migration_lock",
+            lambda timeout=30.0, *, sonder_home=None: _FileLock(
+                (sonder_home or runtime_paths.ensure_home()) / "locks" / "migrations.lock",
+                timeout=0.2,
+            ),
+        )
+
+        with _FileLock(sonder_home / "locks" / "migrations.lock"):
+            try:
+                rc = main(["migrate", "--adopt-epoch2", "--set", f"state.home={sonder_home}"])
+            finally:
+                runtime_paths.reset_home()
+            _, err = capsys.readouterr()
+            assert rc == 1
+            assert "could not acquire migration lock" in err
+
+            try:
+                rc_json = main(
+                    ["migrate", "--adopt-epoch2", "--json", "--set", f"state.home={sonder_home}"]
+                )
+            finally:
+                runtime_paths.reset_home()
+            out_json, err_json = capsys.readouterr()
+            assert rc_json == 1
+            failure = json.loads(out_json)
+            assert failure["error"] == "MigrationError"
+            assert "could not acquire migration lock" in failure["message"]
+            assert "could not acquire migration lock" in err_json
+            assert check_epoch(sonder_home / "memory.db") is None
+            assert not (sonder_home / "automation.db").exists()
+
+        try:
+            rc_after = main(
+                ["migrate", "--adopt-epoch2", "--json", "--set", f"state.home={sonder_home}"]
+            )
+        finally:
+            runtime_paths.reset_home()
+        out_after, _ = capsys.readouterr()
+        assert rc_after == 0
+        assert json.loads(out_after)["adopted"] is True
+        assert check_epoch(sonder_home / "memory.db") == EPOCH
+
     def test_new_install_creates_epoch_2(self, sonder_home):
         receipt = run_bridge_migration(sonder_home)
         assert receipt.epoch == EPOCH
