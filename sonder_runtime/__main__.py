@@ -675,6 +675,16 @@ def cmd_migrate(args) -> int:
                     )
                 print(f"migration refused: {exc}", file=sys.stderr)
                 return 1
+            except sonder_migrations.MigrationError as exc:
+                # A migration-lock timeout: a --json caller parses stdout, so
+                # it gets the same error object as a refusal.
+                if args.json:
+                    _emit(
+                        {"error": type(exc).__name__, "message": str(exc)},
+                        as_json=True,
+                    )
+                print(f"migration failed: {exc}", file=sys.stderr)
+                return 1
             if not cleanup.allowed:
                 print(
                     "epoch-2 adoption completed but verification failed: "

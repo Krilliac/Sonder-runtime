@@ -173,6 +173,19 @@ class TestBridgeMigration:
             _, err = capsys.readouterr()
             assert rc == 1
             assert "could not acquire migration lock" in err
+
+            try:
+                rc_json = main(
+                    ["migrate", "--adopt-epoch2", "--json", "--set", f"state.home={sonder_home}"]
+                )
+            finally:
+                runtime_paths.reset_home()
+            out_json, err_json = capsys.readouterr()
+            assert rc_json == 1
+            failure = json.loads(out_json)
+            assert failure["error"] == "MigrationError"
+            assert "could not acquire migration lock" in failure["message"]
+            assert "could not acquire migration lock" in err_json
             assert check_epoch(sonder_home / "memory.db") is None
             assert not (sonder_home / "automation.db").exists()
 
