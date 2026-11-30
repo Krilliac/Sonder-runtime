@@ -47,9 +47,14 @@ abstract class ChatStoreBackend {
 class PrefsChatStoreBackend implements ChatStoreBackend {
   static const prefix = 'sonder_chat_v2/';
 
+  final Future<SharedPreferences> Function() _getPrefs;
+
+  PrefsChatStoreBackend({Future<SharedPreferences> Function()? getPrefs})
+      : _getPrefs = getPrefs ?? SharedPreferences.getInstance;
+
   @override
   Future<List<String>> list() async {
-    final prefs = await SharedPreferences.getInstance();
+    final prefs = await _getPrefs();
     return prefs
         .getKeys()
         .where((k) => k.startsWith(prefix))
@@ -59,29 +64,39 @@ class PrefsChatStoreBackend implements ChatStoreBackend {
 
   @override
   Future<String?> read(String name) async {
-    final prefs = await SharedPreferences.getInstance();
+    final prefs = await _getPrefs();
     final value = prefs.get('$prefix$name');
     return value is String ? value : null;
   }
 
   @override
   Future<void> write(String name, String data) async {
-    final prefs = await SharedPreferences.getInstance();
-    await prefs.setString('$prefix$name', data);
+    final prefs = await _getPrefs();
+    if (!await prefs.setString('$prefix$name', data)) {
+      throw StateError('Failed to write preference $name');
+    }
   }
 
   @override
   Future<void> delete(String name) async {
-    final prefs = await SharedPreferences.getInstance();
-    await prefs.remove('$prefix$name');
+    final prefs = await _getPrefs();
+    if (!await prefs.remove('$prefix$name')) {
+      throw StateError('Failed to remove preference $name');
+    }
   }
 
   @override
   Future<void> rename(String from, String to) async {
-    final prefs = await SharedPreferences.getInstance();
+    final prefs = await _getPrefs();
     final value = prefs.get('$prefix$from');
-    if (value is String) await prefs.setString('$prefix$to', value);
-    await prefs.remove('$prefix$from');
+    if (value is String) {
+      if (!await prefs.setString('$prefix$to', value)) {
+        throw StateError('Failed to write preference $to');
+      }
+    }
+    if (!await prefs.remove('$prefix$from')) {
+      throw StateError('Failed to remove preference $from');
+    }
   }
 }
 
@@ -248,8 +263,9 @@ class ChatStore {
       } catch (_) {
         // Keep the unreadable v1 blob for a person to recover; never
         // overwrite it.
-        await prefs.setString('$legacyKey.corrupt', raw);
-        await prefs.remove(legacyKey);
+        if (await prefs.setString('$legacyKey.corrupt', raw)) {
+          await prefs.remove(legacyKey);
+        }
       }
       final unsaved = <ChatThread>[];
       for (final t in threads) {
@@ -288,7 +304,9 @@ class ChatStore {
     try {
       final prefs = await SharedPreferences.getInstance();
       await backend.write(_migratedName, DateTime.now().toIso8601String());
-      await prefs.remove(legacyKey);
+      if (!await prefs.remove(legacyKey)) {
+        throw StateError('Failed to remove legacy key');
+      }
       _migrationPending = false;
     } catch (_) {
       // Still pending: the next successful save tries again.

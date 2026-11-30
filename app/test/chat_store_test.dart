@@ -53,6 +53,35 @@ class _MemoryChatBackend implements ChatStoreBackend {
   }
 }
 
+class _RejectingPrefs implements SharedPreferences {
+  final Map<String, Object> data = <String, Object>{};
+  bool rejectSetString = false;
+  bool rejectRemove = false;
+
+  @override
+  Set<String> getKeys() => data.keys.toSet();
+
+  @override
+  Object? get(String key) => data[key];
+
+  @override
+  Future<bool> setString(String key, String value) async {
+    if (rejectSetString) return false;
+    data[key] = value;
+    return true;
+  }
+
+  @override
+  Future<bool> remove(String key) async {
+    if (rejectRemove) return false;
+    data.remove(key);
+    return true;
+  }
+
+  @override
+  dynamic noSuchMethod(Invocation invocation) => super.noSuchMethod(invocation);
+}
+
 void main() {
   setUp(() {
     SharedPreferences.setMockInitialValues(<String, Object>{});
@@ -239,5 +268,53 @@ void main() {
     expect(backend.files['thread-locked.json'], 'original unreadable bytes');
     expect(backend.files['thread-broken.json'], '{"id": "broken", "mess');
     expect(backend.files['thread-good.json'], contains('updated'));
+  });
+
+  test('PrefsChatStoreBackend surfaces rejected setString and remove calls',
+      () async {
+    final prefs = _RejectingPrefs();
+    final backend = PrefsChatStoreBackend(getPrefs: () async => prefs);
+    ChatStore.backend = backend;
+
+    prefs.rejectSetString = true;
+    await expectLater(
+      backend.write('thread-a.json', '{}'),
+      throwsA(isA<StateError>()),
+    );
+    final ok = await ChatStore.save([
+      _thread('a', [_user('hello')], minute: 1),
+    ]);
+    expect(ok, isFalse);
+    expect(ChatStore.persistFailed.value, isTrue);
+
+    // Seed a valid key, then reject setString during rename: source must stay.
+    prefs.rejectSetString = false;
+    await backend.write('thread-b.json', 'original');
+    prefs.rejectSetString = true;
+    await expectLater(
+      backend.rename('thread-b.json', 'thread-b.json.corrupt'),
+      throwsA(isA<StateError>()),
+    );
+    expect(
+      prefs.data['${PrefsChatStoreBackend.prefix}thread-b.json'],
+      'original',
+    );
+    expect(
+      prefs.data.containsKey(
+          '${PrefsChatStoreBackend.prefix}thread-b.json.corrupt'),
+      isFalse,
+    );
+
+    // Reject remove during delete and rename.
+    prefs.rejectSetString = false;
+    prefs.rejectRemove = true;
+    await expectLater(
+      backend.delete('thread-b.json'),
+      throwsA(isA<StateError>()),
+    );
+    await expectLater(
+      backend.rename('thread-b.json', 'thread-b.json.corrupt'),
+      throwsA(isA<StateError>()),
+    );
   });
 }
