@@ -1181,8 +1181,25 @@ def test_external_mcp_gate_does_not_deadlock_when_waiter_cancels_and_loop_closes
     assert asyncio.run(_next_caller()) == "acquired"
 
 
+class _FakePidCleanup:
+    """Cleanup double for providers whose process is a fake with a made-up pid.
+
+    Supplying ``cleanup=`` also stops the provider's own direct ``os.killpg``
+    fallback, so the fake pid never reaches the host OS.
+    """
+
+    def __init__(self) -> None:
+        self.requests: list = []
+
+    def cleanup(self, request):
+        self.requests.append(request)
+        return mcp_subprocess.ProcessTreeCleanupReceipt(
+            request.job_id, True, complete=True, detail="fake pid cleanup",
+        )
+
+
 def test_subprocess_provider_post_loop_rechecks_output_limit_and_skipped_worker_when_already_exited(
-    monkeypatch,
+    monkeypatch, no_real_process_signals,
 ):
     # Case A: process is already exited (poll() == 0) while stdout reader exceeds
     # max_output_bytes on its first read after the top-of-loop check.
@@ -1208,6 +1225,7 @@ def test_subprocess_provider_post_loop_rechecks_output_limit_and_skipped_worker_
         ["fast-overflow"],
         timeout_seconds=5.0,
         max_output_bytes=16,
+        cleanup=_FakePidCleanup(),
         popen=lambda *_a, **_k: _FastOverflowProcess(),
     )
     with pytest.raises(McpProviderOutputLimit, match="max_output_bytes"):
@@ -1256,6 +1274,7 @@ def test_subprocess_provider_post_loop_rechecks_output_limit_and_skipped_worker_
     provider2 = McpSubprocessProvider(
         ["fast-skip"],
         timeout_seconds=5.0,
+        cleanup=_FakePidCleanup(),
         popen=lambda *_a, **_k: _ExitedProcess(),
     )
     with pytest.raises(RuntimeError, match="terminated before running"):
@@ -1263,7 +1282,9 @@ def test_subprocess_provider_post_loop_rechecks_output_limit_and_skipped_worker_
     assert provider2._process is None
 
 
-def test_subprocess_provider_does_not_double_terminate_or_double_emit_on_stubborn_process():
+def test_subprocess_provider_does_not_double_terminate_or_double_emit_on_stubborn_process(
+    no_real_process_signals,
+):
     events: list[str] = []
     cleanup_calls: list[str] = []
     unblock = threading.Event()
@@ -1318,7 +1339,9 @@ def test_subprocess_provider_does_not_double_terminate_or_double_emit_on_stubbor
     assert provider._process is None
 
 
-def test_subprocess_provider_write_stdin_handles_short_writes_and_text_mode_mock():
+def test_subprocess_provider_write_stdin_handles_short_writes_and_text_mode_mock(
+    no_real_process_signals,
+):
     written_bytes = bytearray()
 
     class _ShortWriteBinaryStdin:
@@ -1356,6 +1379,7 @@ def test_subprocess_provider_write_stdin_handles_short_writes_and_text_mode_mock
     provider = McpSubprocessProvider(
         ["short-write"],
         timeout_seconds=5.0,
+        cleanup=_FakePidCleanup(),
         popen=lambda *_a, **_k: _ShortWriteProcess(),
     )
     stdout, stderr = provider.run(payload)
@@ -1394,6 +1418,7 @@ def test_subprocess_provider_write_stdin_handles_short_writes_and_text_mode_mock
     provider2 = McpSubprocessProvider(
         ["text-stdin"],
         timeout_seconds=5.0,
+        cleanup=_FakePidCleanup(),
         popen=lambda *_a, **_k: _TextStdinProcess(),
     )
     stdout2, _ = provider2.run("hello-text-mode")

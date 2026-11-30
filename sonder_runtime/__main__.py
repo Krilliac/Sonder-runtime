@@ -35,6 +35,7 @@ import sys
 from sonder_runtime.adapters.persistence.migrations import STORE_NAMES
 from sonder_runtime.domain.artifact_mobility_label import is_public_mobility_label
 from sonder_runtime.platform import config as sonder_config
+from sonder_runtime.platform import feature_gates
 from sonder_runtime.platform import paths as runtime_paths
 from sonder_runtime.platform import version as sonder_version
 from sonder_runtime.application.command_surface import McpCommand
@@ -1242,6 +1243,7 @@ def _export_runtime_environment(config, *, include_typed_runtime: bool = True) -
     )
     os.environ["SONDER_TRAINING"] = "1" if config.features.training else "0"
     os.environ["SONDER_NPU"] = "1" if config.features.npu else "0"
+    feature_gates.warn_disabled(config.features)
     os.environ["SONDER_EXPOSE_REASONING"] = (
         "1" if config.features.expose_reasoning else "0"
     )

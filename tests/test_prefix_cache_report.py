@@ -150,7 +150,8 @@ def test_observe_chat_turn_reads_ollama_meta_and_is_fail_soft(monkeypatch):
 def test_prefill_payload_is_one_token_with_turn_options():
     body = prefill_payload("m", "SYS", options={"num_ctx": 8192, "num_predict": 900}, keep_alive="5m")
     assert body == {
-        "model": "m", "messages": [{"role": "system", "content": "SYS"}], "stream": False,
+        "model": "m", "messages": [{"role": "system", "content": "SYS"}, {"role": "user", "content": ""}],
+        "stream": False,
         "keep_alive": "5m", "options": {"num_ctx": 8192, "num_predict": 1},
     }
 
@@ -224,6 +225,20 @@ def test_prewarm_prefills_the_local_system_prefix(monkeypatch):
     assert server.prewarm_model("general") is True
     [(path, body)] = posts
     assert path == "/v1/chat/completions"
-    assert body["messages"] == [{"role": "system", "content": "SYSTEM PREFIX"}]
+    assert body["messages"] == [
+        {"role": "system", "content": "SYSTEM PREFIX"}, {"role": "user", "content": ""},
+    ]
+    # Sonder Inference refuses a chat whose last message is not from the user or a tool.
+    assert body["messages"][-1]["role"] == "user"
     assert body["options"]["num_ctx"] == 8192 and body["options"]["num_predict"] == 1
     assert body["keep_alive"] == server.KEEP_ALIVE
+
+
+def test_prefill_keeps_its_user_turn_through_the_si_codec():
+    # A future codec filter that dropped empty messages would bring back the
+    # system-only body Sonder Inference refuses (400 invalid_messages).
+    from sonder_runtime.adapters.inference import si_chat_codec
+
+    body = prefill_payload("m", "SYS", options={"num_ctx": 8192}, keep_alive="5m")
+    wire = si_chat_codec.to_openai_chat_payload(body)
+    assert wire["messages"][-1] == {"role": "user", "content": ""}

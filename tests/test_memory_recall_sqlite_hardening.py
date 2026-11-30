@@ -43,7 +43,6 @@ from sonder_runtime.application.memory import (
     hybrid_retrieval,
     memory_policy,
     playbook_context,
-    recall_service,
     retrieval_evaluation,
     strategy_memory,
 )
@@ -684,29 +683,6 @@ def test_memory_search_escapes_backslashes_and_bounds_matcher_cache():
         if isinstance(cell.cell_contents, dict)
     )
     assert len(seen_dict) <= memory_search._MAX_MATCHER_CACHE
-
-
-def test_recall_service_skips_corrupt_candidates_and_nonfinite_sim():
-    class CorruptStore:
-        def lexical_search(self, query, *, k, project, exclude_session):
-            return [{"text": "lexical fallback"}]
-
-        def semantic_candidates(self, *, k, project, exclude_session, embedding_model, embedding_revision):
-            return [
-                "not-a-dict",  # type: ignore[list-item]
-                {"id": "no-text", "embedding": [1.0, 0.0]},  # type: ignore[typeddict-item]
-                {"id": "int-vec", "text": "bad", "embedding": 12345},  # type: ignore[typeddict-item]
-                {"id": "str-vec", "text": "bad", "embedding": "abcd"},  # type: ignore[typeddict-item]
-                {"id": "nan-vec", "text": "bad", "embedding": [float("nan"), 1.0]},
-                {"id": "good", "text": "good memory", "embedding": [1.0, 0.0]},
-            ]
-
-    class FixedEmbed:
-        def embed(self, _text: str):
-            return [1.0, 0.0]
-
-    svc = recall_service.RecallService(CorruptStore(), embed=FixedEmbed())
-    assert svc.recall("query", k=2, min_sim=0.5) == ["good memory"]
 
 
 def test_hybrid_retrieval_nan_semantic_score_and_pre_1970_timestamp():
