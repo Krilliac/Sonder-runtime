@@ -52,13 +52,7 @@ from ...orchestration_commands import reply_receipt_fields
 from .approvals import turn_refusal_receipt
 from .config_wiring import HTTPRequestError, LiveSessionCaptureFailure
 from .observatory_routes import is_legacy_error_reply
-from .saas_auth import (
-    meter_account_usage,
-    rate_limit_account,
-    rate_limit_and_meter,
-)
-
-_DEFAULT_RATE_LIMIT_AND_METER = rate_limit_and_meter
+from .saas_auth import meter_account_usage, rate_limit_account
 
 
 @dataclass
@@ -333,14 +327,42 @@ def handle_chat_completions(
         )
         return
 
-    meter_after_admission = rate_limit_and_meter is _DEFAULT_RATE_LIMIT_AND_METER
-    if account or not meter_after_admission:
+    # An explicit image-generation model (``model`` or a natural "use model X"
+    # selection) is media generation, which needs the same authority as the
+    # later media gate (developer authority and an unrestricted tool role).
+    # Refuse it here, before the rate limit and the monthly meter, so a
+    # forbidden request is neither charged nor answered as a 200 refusal.
+    # The media gate in the turn below stays as defence in depth.
+    requested_model = (
+        natural_model["model"]
+        if natural_model and natural_model["kind"] == "model"
+        else model
+    )
+    if deps.image_generation_mod.is_image_generation_model_name(requested_model) and not (
+        serve_mod._restricted_tool_role(context) is None
+        and serve_mod._developer_authorized(context)
+    ):
+        record_early_chat_metric("forbidden_command")
+        handler._send_json_payload(
+            {
+                "error": {
+                    "message": "developer or admin authentication is required for image generation models",
+                    "type": "forbidden_command",
+                }
+            },
+            status=403,
+        )
+        return
+
+    # The per-minute rate limit is spent here, before the remaining request
+    # validation: an anti-abuse budget, so a stream of invalid requests still
+    # spends it.  The monthly SaaS meter is charged only after validation and
+    # chat-slot admission (below), so an invalid or unadmitted request is
+    # never metered.
+    if account:
         conn = runtime._open_db()
         try:
-            if meter_after_admission:
-                ok, msg = rate_limit_account(conn, account, serve_mod.admin_auth)
-            else:
-                ok, msg = rate_limit_and_meter(conn, account, serve_mod.admin_auth)
+            ok, msg = rate_limit_account(conn, account, serve_mod.admin_auth)
         finally:
             conn.close()
         if not ok:
@@ -703,7 +725,7 @@ def handle_chat_completions(
             state.lock,
             contextlib.ExitStack() as early_scope,
         ):
-            if meter_after_admission and account:
+            if account:
                 conn = runtime._open_db()
                 try:
                     ok, msg = meter_account_usage(
@@ -713,11 +735,6 @@ def handle_chat_completions(
                     conn.close()
                 if not ok:
                     record_early_chat_metric("rate_limited")
-                    handler._record_chat_completion_metric(
-                        lifecycle,
-                        "rate_limited",
-                        getattr(handler, "_request_started", request_started_inner),
-                    )
                     handler._send_json_payload(
                         {"error": {"message": msg, "type": "rate_limit"}},
                         status=429,
@@ -1581,9 +1598,7 @@ def handle_chat_completions(
                     receipt=receipt,
                     activity_response=activity_response,
                 )
-            delivered = _deliver_chat_json(
-                handler, serve_mod, payload, elapsed_ms=elapsed_ms,
-            )
+            delivered = _deliver_chat_json(handler, payload, elapsed_ms=elapsed_ms)
         except BaseException:
             handler._record_chat_completion_metric(lifecycle, "error", request_started)
             raise
@@ -1596,28 +1611,17 @@ def handle_chat_completions(
 
 def _deliver_chat_json(
     handler: Any,
-    serve_mod: Any,
     payload: dict[str, Any],
     *,
     elapsed_ms: int | float | None = None,
 ) -> bool:
-    """Write a nonstreaming JSON completion and return False on client disconnect."""
-    send_json = getattr(handler, "_send_json", None)
-    serve_handler_cls = getattr(serve_mod, "Handler", None)
-    default_send_json = (
-        getattr(serve_handler_cls, "_send_json", None)
-        if serve_handler_cls is not None
-        else None
-    )
+    """Write a nonstreaming JSON completion and return False on client disconnect.
+
+    ``Handler._send_json`` returns the transport's delivery result; a handler
+    that returns nothing (a test double) is treated as delivered.
+    """
     try:
-        if (
-            default_send_json is not None
-            and getattr(send_json, "__func__", None) is default_send_json
-            and callable(getattr(handler, "_send_json_payload", None))
-        ):
-            delivered = handler._send_json_payload(payload, elapsed_ms=elapsed_ms)
-        else:
-            delivered = handler._send_json(payload, elapsed_ms=elapsed_ms)
+        delivered = handler._send_json(payload, elapsed_ms=elapsed_ms)
     except (BrokenPipeError, ConnectionAbortedError, ConnectionResetError):
         return False
     return delivered is not False

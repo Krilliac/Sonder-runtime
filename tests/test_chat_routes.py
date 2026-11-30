@@ -10,7 +10,8 @@ from tests.test_execution_mode_router import _make_chat_harness
 
 def _setup_metric_harness(monkeypatch):
     monkeypatch.setattr(chat_routes, "run_chat_media_route", lambda **_kw: (None, None, ""))
-    monkeypatch.setattr(chat_routes, "rate_limit_and_meter", lambda *_a, **_kw: (True, ""))
+    monkeypatch.setattr(chat_routes, "rate_limit_account", lambda *_a, **_kw: (True, ""))
+    monkeypatch.setattr(chat_routes, "meter_account_usage", lambda *_a, **_kw: (True, ""))
     handler, serve_mod, deps, payloads, _, _, _ = _make_chat_harness()
     metrics: list[str] = []
     handler._record_chat_completion_metric = (
@@ -59,18 +60,17 @@ def test_nonstreaming_delivery_records_cancelled_when_send_json_returns_false(mo
 
 
 def test_nonstreaming_delivery_records_cancelled_via_serve_handler_send_json_payload(monkeypatch):
-    """Even when serve.Handler._send_json omits return, _send_json_payload bool is honored."""
+    """The real ``serve.Handler._send_json`` carries a disconnect to the metric."""
+    import sonder_runtime.interfaces.http.serve as serve
+
     handler, serve_mod, deps, _payloads, metrics = _setup_metric_harness(monkeypatch)
 
     class _ServeLikeHandler:
-        def _send_json(self, obj, elapsed_ms=None):
-            # Mirrors serve.Handler._send_json which forgot `return`.
-            self._send_json_payload(obj, elapsed_ms=elapsed_ms)
+        _send_json = serve.Handler._send_json
 
         def _send_json_payload(self, _obj, status=200, headers=None, elapsed_ms=None):
             return False
 
-    serve_mod.Handler = _ServeLikeHandler
     bound = _ServeLikeHandler()
     handler._send_json = bound._send_json
     handler._send_json_payload = bound._send_json_payload
@@ -179,4 +179,21 @@ def test_rate_limit_and_saas_helpers_short_circuit_without_account_before_init()
     assert admin_auth.meter_usage(unopened_conn, None, 500) == (True, "")
     assert saas_auth.rate_limit_account(unopened_conn, None, admin_auth) == (True, "")
     assert saas_auth.meter_account_usage(unopened_conn, None, admin_auth) == (True, "")
-    assert saas_auth.rate_limit_and_meter(unopened_conn, None, admin_auth) == (True, "")
+    # No combined helper: it would charge the monthly meter before admission.
+    assert not hasattr(saas_auth, "rate_limit_and_meter")
+
+
+def test_serve_handler_send_json_returns_the_delivery_result():
+    """``Handler._send_json`` reports a client disconnect instead of dropping it."""
+    import sonder_runtime.interfaces.http.serve as serve
+
+    class _Disconnected:
+        def _send_json_payload(self, _obj, status=200, headers=None, elapsed_ms=None):
+            return False
+
+    class _Delivered:
+        def _send_json_payload(self, _obj, status=200, headers=None, elapsed_ms=None):
+            return True
+
+    assert serve.Handler._send_json(_Disconnected(), {"ok": 1}) is False
+    assert serve.Handler._send_json(_Delivered(), {"ok": 1}) is True

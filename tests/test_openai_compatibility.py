@@ -131,7 +131,9 @@ def test_responses_render_maps_usage_and_incomplete_length_status():
     assert "incomplete_details" not in completed
     assert completed["usage"] == {
         "input_tokens": 14,
+        "input_tokens_details": {"cached_tokens": 0},
         "output_tokens": 6,
+        "output_tokens_details": {"reasoning_tokens": 0},
         "total_tokens": 20,
     }
 
@@ -149,7 +151,9 @@ def test_responses_render_maps_usage_and_incomplete_length_status():
     assert truncated["incomplete_details"] == {"reason": "max_output_tokens"}
     assert truncated["usage"] == {
         "input_tokens": 14,
+        "input_tokens_details": {"cached_tokens": 0},
         "output_tokens": 64,
+        "output_tokens_details": {"reasoning_tokens": 0},
         "total_tokens": 78,
     }
 
@@ -168,7 +172,9 @@ def test_model_request_facade_render_text_preserves_usage_and_finish_reason():
     assert rendered["incomplete_details"] == {"reason": "max_output_tokens"}
     assert rendered["usage"] == {
         "input_tokens": 9,
+        "input_tokens_details": {"cached_tokens": 0},
         "output_tokens": 32,
+        "output_tokens_details": {"reasoning_tokens": 0},
         "total_tokens": 41,
     }
 
@@ -180,7 +186,8 @@ def test_chat_routes_responses_operation_forwards_usage_and_truncation(monkeypat
     from tests.test_execution_mode_router import _make_chat_harness
 
     monkeypatch.setattr(chat_routes, "run_chat_media_route", lambda **_kw: (None, None, ""))
-    monkeypatch.setattr(chat_routes, "rate_limit_and_meter", lambda *_a, **_kw: (True, ""))
+    monkeypatch.setattr(chat_routes, "rate_limit_account", lambda *_a, **_kw: (True, ""))
+    monkeypatch.setattr(chat_routes, "meter_account_usage", lambda *_a, **_kw: (True, ""))
 
     handler, serve_mod, deps, payloads, _, _, _ = _make_chat_harness()
     activity_span = {"tokens_in": 12, "tokens_out": 8}
@@ -212,6 +219,64 @@ def test_chat_routes_responses_operation_forwards_usage_and_truncation(monkeypat
     assert body["incomplete_details"] == {"reason": "max_output_tokens"}
     assert body["usage"] == {
         "input_tokens": 12,
+        "input_tokens_details": {"cached_tokens": 0},
         "output_tokens": 8,
+        "output_tokens_details": {"reasoning_tokens": 0},
         "total_tokens": 20,
+    }
+
+
+def test_responses_usage_emits_the_responses_detail_objects():
+    """ResponseUsage requires input_tokens_details and output_tokens_details.
+
+    Names checked against openai/openai-openapi (manual_spec) ``ResponseUsage``
+    and ``CompletionUsage``: chat ``prompt_tokens_details.cached_tokens`` and
+    ``completion_tokens_details.reasoning_tokens`` map to the Responses
+    ``input_tokens_details.cached_tokens`` and
+    ``output_tokens_details.reasoning_tokens``.
+    """
+    from sonder_runtime.application.protocol.openai_compatibility import CanonicalResponse
+
+    def usage_of(usage):
+        return OpenAICompatibility.render(
+            CanonicalResponse(
+                operation="responses", response_id="resp-u", model="sonder",
+                text="answer", finish_reason="stop", usage=usage,
+            )
+        )["usage"]
+
+    assert usage_of({
+        "prompt_tokens": 14,
+        "completion_tokens": 6,
+        "total_tokens": 20,
+        "prompt_tokens_details": {"cached_tokens": 8},
+        "completion_tokens_details": {"reasoning_tokens": 4},
+    }) == {
+        "input_tokens": 14,
+        "input_tokens_details": {"cached_tokens": 8},
+        "output_tokens": 6,
+        "output_tokens_details": {"reasoning_tokens": 4},
+        "total_tokens": 20,
+    }
+    # A backend that reports no breakdown still yields the required shape.
+    assert usage_of({"prompt_tokens": 3, "completion_tokens": 2}) == {
+        "input_tokens": 3,
+        "input_tokens_details": {"cached_tokens": 0},
+        "output_tokens": 2,
+        "output_tokens_details": {"reasoning_tokens": 0},
+        "total_tokens": 5,
+    }
+    # Responses-shaped input passes through without chat-shaped leftovers.
+    assert usage_of({
+        "input_tokens": 1,
+        "input_tokens_details": {"cached_tokens": 1},
+        "output_tokens": 1,
+        "output_tokens_details": {"reasoning_tokens": 0},
+        "total_tokens": 2,
+    }) == {
+        "input_tokens": 1,
+        "input_tokens_details": {"cached_tokens": 1},
+        "output_tokens": 1,
+        "output_tokens_details": {"reasoning_tokens": 0},
+        "total_tokens": 2,
     }

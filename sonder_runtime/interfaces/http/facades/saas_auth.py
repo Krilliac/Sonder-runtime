@@ -33,7 +33,12 @@ def mode_principal(context: Any, state_principal_of: Callable[[Any], str]) -> st
 
 
 def rate_limit_account(conn: Any, account: dict[str, Any] | None, account_auth: Any) -> tuple[bool, str]:
-    """Enforce per-minute tier rate limit for an account."""
+    """Enforce per-minute tier rate limit for an account.
+
+    Spent per request attempt.  The monthly charge is a separate call,
+    :func:`meter_account_usage`, made only once the work is admitted; there is
+    deliberately no combined helper that would charge before admission.
+    """
     if not account:
         return True, ""
     ok, msg = account_auth.rate_limit(conn, account)
@@ -49,20 +54,9 @@ def meter_account_usage(conn: Any, account: dict[str, Any] | None, account_auth:
     return bool(ok), str(msg or "")
 
 
-def rate_limit_and_meter(conn: Any, account: dict[str, Any] | None, account_auth: Any) -> tuple[bool, str]:
-    """Enforce per-minute tier rate limit, then monthly SaaS token metering when enabled."""
-    if not account:
-        return True, ""
-    ok, msg = rate_limit_account(conn, account, account_auth)
-    if ok:
-        ok, msg = meter_account_usage(conn, account, account_auth)
-    return bool(ok), str(msg)
-
-
 __all__ = [
     "meter_account_usage",
     "mode_principal",
     "rate_limit_account",
-    "rate_limit_and_meter",
     "resolve_account_token",
 ]

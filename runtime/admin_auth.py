@@ -296,6 +296,8 @@ def init(conn: sqlite3.Connection) -> None:
             revoked INTEGER DEFAULT 0
         );
         CREATE INDEX IF NOT EXISTS account_sessions_expires_ts ON account_sessions(expires_ts);
+        CREATE INDEX IF NOT EXISTS account_sessions_revoked_created_ts
+            ON account_sessions(revoked, created_ts);
         CREATE TABLE IF NOT EXISTS account_rate (
             username TEXT,
             window_start INTEGER,
@@ -475,9 +477,13 @@ def login(
     login_throttle.record_success(throttle_key, client_ip)
     now = _now()
     token = _new_token()
+    # Two statements, each served by its own index (an OR across columns is a
+    # full scan).  Expiry matches ``authenticate``: a session whose expires_ts
+    # equals now is still live, so only ``expires_ts < now`` is pruned.
+    conn.execute("DELETE FROM account_sessions WHERE expires_ts < ?", (now,))
     conn.execute(
-        "DELETE FROM account_sessions WHERE expires_ts <= ? OR (revoked = 1 AND created_ts <= ?)",
-        (now, now - SESSION_REVOKED_GRACE_SECONDS),
+        "DELETE FROM account_sessions WHERE revoked = 1 AND created_ts <= ?",
+        (now - SESSION_REVOKED_GRACE_SECONDS,),
     )
     conn.execute(
         "INSERT INTO account_sessions(token_hash, username, created_ts, expires_ts) "
@@ -733,8 +739,10 @@ def rate_limit(conn: sqlite3.Connection, account: dict | None, cost: int = 1) ->
     never limited.  This applies whatever the SaaS switches say; monthly token
     metering is :func:`meter_usage`.
     """
-    if not account or not hasattr(conn, "execute"):
+    if not account:
         return True, ""
+    # No connection-type check: a wrong ``conn`` must raise, never read as an
+    # unlimited account.
     init(conn)
     limit = DEFAULT_RATE_LIMIT
     if account.get("tier") == "pro":
@@ -848,7 +856,7 @@ def meter_usage(conn: sqlite3.Connection, account: dict | None, tokens: int) -> 
     if not account:
         return True, ""
     session_admin = account.get("role") == "admin" and not account.get("via_api_key")
-    if session_admin or _has_dev_flag(account, "unlimited") or not hasattr(conn, "execute"):
+    if session_admin or _has_dev_flag(account, "unlimited"):
         return True, ""
     config = saas_config(conn)
     if not config.is_feature_enabled("usage_metering_enabled"):

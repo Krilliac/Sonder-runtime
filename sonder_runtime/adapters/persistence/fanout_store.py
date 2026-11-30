@@ -873,12 +873,7 @@ def request_cancel(run_id: str) -> dict | None:
         return _row(conn.execute("SELECT * FROM fanout_runs WHERE id=?", (str(run_id),)).fetchone())
 
 
-def resume_run(run_id: str, *, include_failed: bool = False, retry_unknown: bool = False) -> dict | None:
-    """Requeue unfinished terminal receipts; unknown requests require explicit opt-in.
-
-    The worker must claim the resulting queued run before any call is made.
-    """
-    now = time.time()
+def _resume_statuses(include_failed: bool, retry_unknown: bool) -> list[str]:
     # A stale worker may have claimed one target, leaving later targets pending.
     # They have never been dispatched, so resume them without asking callers to
     # opt into replaying the potentially metered unknown target.
@@ -887,6 +882,38 @@ def resume_run(run_id: str, *, include_failed: bool = False, retry_unknown: bool
         statuses.append("failed")
     if retry_unknown:
         statuses.append("unknown")
+    return statuses
+
+
+def can_resume(run_id: str, *, include_failed: bool = False, retry_unknown: bool = False) -> bool:
+    """Read-only: would :func:`resume_run` requeue anything with these options?
+
+    Lets a caller refuse (and not charge) a non-resumable request before any
+    mutation.  The answer can go stale before ``resume_run``; that call stays
+    authoritative and returns ``None`` when it requeues nothing.
+    """
+    statuses = _resume_statuses(include_failed, retry_unknown)
+    marks = ",".join("?" for _ in statuses)
+    conn = _connect()
+    try:
+        row = conn.execute("SELECT status FROM fanout_runs WHERE id=?", (str(run_id),)).fetchone()
+        if row is None or row["status"] not in TERMINAL_RUNS:
+            return False
+        return conn.execute(
+            "SELECT 1 FROM fanout_results WHERE run_id=? AND status IN (%s) LIMIT 1" % marks,
+            (str(run_id), *statuses),
+        ).fetchone() is not None
+    finally:
+        conn.close()
+
+
+def resume_run(run_id: str, *, include_failed: bool = False, retry_unknown: bool = False) -> dict | None:
+    """Requeue unfinished terminal receipts; unknown requests require explicit opt-in.
+
+    The worker must claim the resulting queued run before any call is made.
+    """
+    now = time.time()
+    statuses = _resume_statuses(include_failed, retry_unknown)
     marks = ",".join("?" for _ in statuses)
     with _write_transaction() as conn:
         row = conn.execute("SELECT * FROM fanout_runs WHERE id=?", (str(run_id),)).fetchone()

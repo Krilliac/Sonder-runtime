@@ -5,8 +5,11 @@
 * ``GET /v1/fanout/<run_id>`` returns one caller-authorized receipt;
 * ``POST /v1/fanout/<run_id>/cancel``, ``resume`` and ``synthesize`` mutate
   it, each bound to an opt-in ``Idempotency-Key`` replay guard over the run
-  and the complete action payload; synthesis also spends the caller's
-  inference rate-limit budget.
+  and the complete action payload.  Resume and synthesis start model work:
+  each attempt spends one per-minute rate-limit unit before the replay guard,
+  and the monthly SaaS charge is taken inside the guarded action, after its
+  preconditions pass and immediately before the model work, so a replayed key
+  or a rejected request is never charged.
 
 ``handler`` is serve.py's request handler: these functions use its auth
 check, its per-run owner check (``_fanout_run_for_context``), its headers and
@@ -19,23 +22,53 @@ from __future__ import annotations
 
 from typing import Any, Callable
 
-from .saas_auth import rate_limit_and_meter
+from .saas_auth import meter_account_usage, rate_limit_account
 
 
-def _admit_fanout_budget(
+class _UsageRefusal:
+    """The monthly SaaS meter refused an action; nothing was started or charged.
+
+    Returned from inside the replay guard, so a same-key retry receives the
+    same refusal and is not charged again.  Treated as read-only.
+    """
+
+    __slots__ = ("message",)
+
+    def __init__(self, message: str) -> None:
+        self.message = message
+
+
+class _UsageRefused(Exception):
+    """Raised by the admit hook to stop a synthesis before generation."""
+
+    def __init__(self, message: str) -> None:
+        super().__init__(message)
+        self.message = message
+
+
+def _account_of(context: Any) -> Any:
+    return context.get("account") if isinstance(context, dict) else None
+
+
+def _admit_fanout_rate(
     handler: Any,
     context: Any,
     *,
     runtime: Any,
     account_auth: Any,
 ) -> bool:
-    """Enforce per-minute rate limit and SaaS monthly metering before fanout model work."""
-    account = context.get("account") if isinstance(context, dict) else None
+    """Spend one per-minute rate-limit unit for a fanout model-work attempt.
+
+    Taken per HTTP attempt, before the replay guard: a replay or a request
+    later rejected still spends per-minute budget (anti-abuse), but only the
+    action that really runs is metered (:func:`_charge_fanout_usage`).
+    """
+    account = _account_of(context)
     if not account:
         return True
     conn = runtime._open_db()
     try:
-        ok, message = rate_limit_and_meter(conn, account, account_auth)
+        ok, message = rate_limit_account(conn, account, account_auth)
     finally:
         conn.close()
     if not ok:
@@ -44,6 +77,33 @@ def _admit_fanout_budget(
             status=429,
         )
         return False
+    return True
+
+
+def _charge_fanout_usage(context: Any, *, runtime: Any, account_auth: Any) -> str:
+    """Charge the monthly SaaS estimate; return the refusal message, or ``""``.
+
+    Call only from inside the replay guard's factory, after the action's
+    preconditions passed, so each admitted action is charged exactly once.
+    """
+    account = _account_of(context)
+    if not account:
+        return ""
+    conn = runtime._open_db()
+    try:
+        ok, message = meter_account_usage(conn, account, account_auth)
+    finally:
+        conn.close()
+    return "" if ok else (message or "monthly token limit exceeded")
+
+
+def _send_usage_refusal(handler: Any, result: Any) -> bool:
+    if not isinstance(result, _UsageRefusal):
+        return False
+    handler._send_json_payload(
+        {"error": {"message": result.message, "type": "rate_limit"}},
+        status=429,
+    )
     return True
 
 
@@ -171,15 +231,33 @@ def serve_post(handler: Any, path: str, req: Any, context: Any, *, runtime: Any,
         # deployments it must consume the same per-account admission and SaaS
         # metering budget as chat completions, otherwise callers can bypass the
         # inference rate limit or monthly cap by synthesizing receipts.
-        if not _admit_fanout_budget(
+        if not _admit_fanout_rate(
             handler, context, runtime=runtime, account_auth=account_auth,
         ):
             return True
-        try:
-            payload = replay(
-                "synthesize\0%s" % synth_model,
-                lambda: runtime._fanout_synthesize_run(_run, synth_model),
+
+        def admit_synthesis():
+            # Called by the runtime once the synthesis model, the complete
+            # answer sources and the context fit are validated, immediately
+            # before generation: a configuration rejection is never charged.
+            refusal = _charge_fanout_usage(
+                context, runtime=runtime, account_auth=account_auth,
             )
+            if refusal:
+                raise _UsageRefused(refusal)
+
+        def synthesize():
+            try:
+                return runtime._fanout_synthesize_run(
+                    _run, synth_model, admit=admit_synthesis,
+                )
+            except _UsageRefused as refused:
+                return _UsageRefusal(refused.message)
+
+        try:
+            payload = replay("synthesize\0%s" % synth_model, synthesize)
+            if _send_usage_refusal(handler, payload):
+                return True
             if not send_idempotency_refusal(handler, payload):
                 handler._send_json_payload(payload)
         except runtime.ModelCallError as exc:
@@ -213,12 +291,27 @@ def serve_post(handler: Any, path: str, req: Any, context: Any, *, runtime: Any,
                 return True
         include_failed = req.get("include_failed") is True
         retry_unknown = req.get("retry_unknown") is True
-        if not _admit_fanout_budget(
+        if not _admit_fanout_rate(
             handler, context, runtime=runtime, account_auth=account_auth,
         ):
             return True
 
         def resume():
+            # Check resumability read-only first: a run with nothing to
+            # requeue is a 400, never a charge.  A concurrent resume of the
+            # same run can still win the race after this check; that request
+            # is then charged and answered 400 (over-, never under-charged).
+            if not runtime.fanout_store.can_resume(
+                run_id,
+                include_failed=include_failed,
+                retry_unknown=retry_unknown,
+            ):
+                return False
+            refusal = _charge_fanout_usage(
+                context, runtime=runtime, account_auth=account_auth,
+            )
+            if refusal:
+                return _UsageRefusal(refusal)
             resumed = runtime.fanout_store.resume_run(
                 run_id,
                 include_failed=include_failed,
@@ -240,8 +333,7 @@ def serve_post(handler: Any, path: str, req: Any, context: Any, *, runtime: Any,
         )
         if send_idempotency_refusal(handler, resumed):
             return True
-        if resumed is None:
-            handler._send_json_payload({"error": {"message": "fanout run is not resumable with the selected retry options", "type": "invalid_request"}}, status=400)
+        if _send_usage_refusal(handler, resumed):
             return True
         if not resumed:
             handler._send_json_payload({"error": {"message": "fanout run is not resumable with the selected retry options", "type": "invalid_request"}}, status=400)

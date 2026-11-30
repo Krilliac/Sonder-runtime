@@ -117,7 +117,25 @@ def _responses_messages(value: Any) -> tuple[dict[str, str], ...]:
     return _messages(messages)
 
 
+def _usage_detail(usage: Mapping[str, Any], names: tuple[str, str], field: str) -> int:
+    """One detail count from Responses- or chat-shaped usage; 0 when unreported."""
+    for name in names:
+        details = usage.get(name)
+        if isinstance(details, Mapping) and details.get(field) is not None:
+            return int(details[field])
+    return 0
+
+
 def _responses_usage(usage: Mapping[str, Any]) -> dict[str, Any]:
+    """Map usage to the Responses ``ResponseUsage`` shape.
+
+    ``ResponseUsage`` (openai/openai-openapi) requires ``input_tokens``,
+    ``input_tokens_details.cached_tokens``, ``output_tokens``,
+    ``output_tokens_details.reasoning_tokens`` and ``total_tokens``.  The
+    details come from the Responses names or the chat ``prompt_tokens_details``
+    / ``completion_tokens_details``; an unreported count is 0.  Chat-shaped
+    keys are never forwarded under their chat names.
+    """
     if not usage:
         return {}
     mapped: dict[str, Any] = {}
@@ -133,8 +151,18 @@ def _responses_usage(usage: Mapping[str, Any]) -> dict[str, Any]:
     )
     if input_tokens is not None:
         mapped["input_tokens"] = int(input_tokens)
+        mapped["input_tokens_details"] = {
+            "cached_tokens": _usage_detail(
+                usage, ("input_tokens_details", "prompt_tokens_details"), "cached_tokens",
+            ),
+        }
     if output_tokens is not None:
         mapped["output_tokens"] = int(output_tokens)
+        mapped["output_tokens_details"] = {
+            "reasoning_tokens": _usage_detail(
+                usage, ("output_tokens_details", "completion_tokens_details"), "reasoning_tokens",
+            ),
+        }
     if "total_tokens" in usage and usage["total_tokens"] is not None:
         mapped["total_tokens"] = int(usage["total_tokens"])
     elif "input_tokens" in mapped or "output_tokens" in mapped:
@@ -148,6 +176,10 @@ def _responses_usage(usage: Mapping[str, Any]) -> dict[str, Any]:
             "input_tokens",
             "output_tokens",
             "total_tokens",
+            "input_tokens_details",
+            "output_tokens_details",
+            "prompt_tokens_details",
+            "completion_tokens_details",
         }:
             mapped[key] = value
     return mapped
