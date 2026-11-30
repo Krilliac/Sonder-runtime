@@ -147,6 +147,7 @@ from .openai_compat_gateway import (
     shared_https_context,  # noqa: F401  (re-exported)
 )
 from .request_tuning import thinking_supported, tune_request
+from .si_response_meta import WarningDeduper, complete_counts_from_total, parse_si_meta
 from .sse_stream import post_streaming, stall_limits
 from .telemetry import from_openai_compatible
 
@@ -353,6 +354,9 @@ class SonderInferenceResponse(ModelResponse):
     tool_calls: tuple[Mapping[str, object], ...] | None = None
     # OpenAI-format token logprobs returned when requested, or None.
     logprobs: Mapping[str, object] | None = None
+    # Sonder-Inference's own ``sonder.request_id`` for this exchange (bounded,
+    # safe id string) so a runtime turn can be joined to SI's logs.
+    upstream_request_id: str | None = None
 
 
 def _native_tools_flag(env: Mapping[str, str] | None) -> str:
@@ -1757,6 +1761,7 @@ class SonderInferenceGateway(OpenAICompatibleGateway):
         # Settings of the call in flight on this thread, so the transport's
         # error classifiers can name the endpoint and update its health.
         self._call = threading.local()
+        self._si_warnings = WarningDeduper(logger, "sonder-inference")
         # Private-worker placement (primary only): one child gateway per
         # approved worker, rebuilt when its resolved settings change, plus the
         # in-flight count per endpoint and a rotation cursor for ties.
@@ -3779,6 +3784,8 @@ class SonderInferenceGateway(OpenAICompatibleGateway):
             return served
 
         served = served_model(data)
+        si_meta = parse_si_meta(data)
+        self._si_warnings.report(si_meta)
         tool_calls = _extract_response_tool_calls(
             data, tools=tools, tool_choice=tool_choice,
         )
@@ -3820,6 +3827,10 @@ class SonderInferenceGateway(OpenAICompatibleGateway):
                                       context=context)
                 self._check_liveness(context, phase="during model call")
                 served = served_model(data)
+                # The answer now comes from the retry; never label it with the
+                # first reply's request id or counts flag.
+                si_meta = parse_si_meta(data)
+                self._si_warnings.report(si_meta)
                 tool_calls = _extract_response_tool_calls(
                     data, tools=tools, tool_choice=tool_choice,
                 )
@@ -3856,6 +3867,11 @@ class SonderInferenceGateway(OpenAICompatibleGateway):
         output_count = usage.get("completion_tokens")
         if output_count is None:
             output_count = timings.get("predicted_n")
+        if si_meta is not None and si_meta.counts_from_backend is True:
+            # SI counted these tokens on the backend: complete a missing side
+            # from its own total rather than leaving it to a local estimate.
+            prompt_count, output_count = complete_counts_from_total(
+                prompt_count, output_count, usage)
         choices = data.get("choices")
         finish = choices[0].get("finish_reason") if (
             isinstance(choices, list) and choices and isinstance(choices[0], dict)
@@ -3875,6 +3891,13 @@ class SonderInferenceGateway(OpenAICompatibleGateway):
             summary=json.dumps(self._call.response_meta, sort_keys=True),
             **self._call.response_meta,
         )
+        # Correlation and provenance for last_response_meta consumers; kept out of
+        # the activity event above, whose summary text is length-bounded.
+        if si_meta is not None:
+            if si_meta.request_id is not None:
+                self._call.response_meta["upstream_request_id"] = si_meta.request_id
+            if si_meta.counts_from_backend is not None:
+                self._call.response_meta["token_counts_from_backend"] = si_meta.counts_from_backend
         response = SonderInferenceResponse(
             text=text,
             model=served,
@@ -3887,6 +3910,7 @@ class SonderInferenceGateway(OpenAICompatibleGateway):
             finish_reason=finish,
             tool_calls=tool_calls,
             logprobs=response_logprobs,
+            upstream_request_id=si_meta.request_id if si_meta is not None else None,
         )
         default_registry().observe_inference(PROVIDER_ID, telemetry)
         return response
