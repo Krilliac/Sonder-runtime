@@ -29,6 +29,14 @@ class ShowShortcutsIntent extends Intent {
   const ShowShortcutsIntent();
 }
 
+class FocusComposerIntent extends Intent {
+  const FocusComposerIntent();
+}
+
+class CopyLastAnswerIntent extends Intent {
+  const CopyLastAnswerIntent();
+}
+
 /// Whether the platform's primary shortcut modifier is ⌘ rather than Ctrl.
 bool usesCommandKey(TargetPlatform platform) =>
     platform == TargetPlatform.macOS || platform == TargetPlatform.iOS;
@@ -67,6 +75,10 @@ Map<ShortcutActivator, Intent> shellShortcuts(TargetPlatform platform) {
     primary(LogicalKeyboardKey.slash): const ShowShortcutsIntent(),
     // Ctrl+? where "/" needs Shift.
     primary(LogicalKeyboardKey.slash, shift: true): const ShowShortcutsIntent(),
+    // Ctrl+Shift+L avoids Ctrl+L (browser address bar); Ctrl+Shift+Y avoids
+    // Ctrl+Shift+C (Chrome DevTools).
+    primary(LogicalKeyboardKey.keyL, shift: true): const FocusComposerIntent(),
+    primary(LogicalKeyboardKey.keyY, shift: true): const CopyLastAnswerIntent(),
   };
 }
 
@@ -131,6 +143,12 @@ List<(String, List<_ShortcutEntry>)> _guide(ShortcutKeys k) => [
           _ShortcutEntry([
             [k.primary, '/']
           ], 'Show keyboard shortcuts'),
+          _ShortcutEntry([
+            [k.primary, k.shift, 'L']
+          ], 'Focus composer'),
+          _ShortcutEntry([
+            [k.primary, k.shift, 'Y']
+          ], 'Copy last answer'),
         ],
       ),
       (
@@ -145,6 +163,13 @@ List<(String, List<_ShortcutEntry>)> _guide(ShortcutKeys k) => [
           _ShortcutEntry([
             [k.shift, 'Tab']
           ], 'Next permission mode', note: 'raising it asks first'),
+          const _ShortcutEntry([
+            ['↑'],
+            ['↓'],
+          ], 'Previous or next prompt', note: 'when empty or recalling'),
+          const _ShortcutEntry([
+            ['Esc']
+          ], 'Stop reply', note: 'while streaming'),
           const _ShortcutEntry([
             ['↑'],
             ['↓'],

@@ -2,6 +2,7 @@ import 'dart:async';
 
 import 'package:flutter/foundation.dart';
 import 'package:flutter/material.dart';
+import 'package:flutter/services.dart';
 
 import '../agent_screen.dart';
 import '../chat/connection.dart';
@@ -506,6 +507,44 @@ class _AppShellState extends State<AppShell>
     _session.page?.openCommandBrowser();
   }
 
+  /// Move to Chat (if elsewhere) and put keyboard focus in the composer,
+  /// even on narrow widths because the user explicitly pressed the shortcut.
+  Future<void> _focusComposer() async {
+    if (_current == WorkspaceDestination.chat) {
+      _session.page?.focusComposer();
+      return;
+    }
+    await _navigate(WorkspaceDestination.chat);
+    if (!mounted || _current != WorkspaceDestination.chat) return;
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      if (mounted && _current == WorkspaceDestination.chat) {
+        _session.page?.focusComposer();
+      }
+    });
+  }
+
+  Future<void> _copyLastAnswer() async {
+    final entries = _session.chat.entries;
+    String? answer;
+    for (var i = entries.length - 1; i >= 0; i--) {
+      final msg = entries[i].message;
+      if (msg.role == Role.assistant &&
+          !msg.pending &&
+          !msg.error &&
+          msg.content.trim().isNotEmpty) {
+        answer = msg.content;
+        break;
+      }
+    }
+    if (answer == null) {
+      showSonderToast(context, 'No answer to copy yet.', kind: StatusKind.note);
+      return;
+    }
+    await Clipboard.setData(ClipboardData(text: answer));
+    if (!mounted) return;
+    showSonderToast(context, 'Last answer copied.');
+  }
+
   /// Runtime's "Change mode": the composer's mode picker owns mode changes
   /// (and the raise sheet), so go to Chat and open it there.
   Future<void> _changePermissionMode() async {
@@ -666,6 +705,10 @@ class _AppShellState extends State<AppShell>
             onInvoke: (_) => _toggleSidebar()),
         ShowShortcutsIntent: CallbackAction<ShowShortcutsIntent>(
             onInvoke: (_) => unawaited(showShortcutGuide(context))),
+        FocusComposerIntent: CallbackAction<FocusComposerIntent>(
+            onInvoke: (_) => unawaited(_focusComposer())),
+        CopyLastAnswerIntent: CallbackAction<CopyLastAnswerIntent>(
+            onInvoke: (_) => unawaited(_copyLastAnswer())),
       };
 
   @override

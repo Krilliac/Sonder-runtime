@@ -14,6 +14,7 @@ import 'chat/empty_state.dart';
 import 'chat/permission_mode.dart';
 import 'chat/status_strip.dart';
 import 'chat/transcript.dart';
+import 'models.dart';
 import 'settings.dart';
 import 'settings/execution_mode_choice.dart'
     show
@@ -87,6 +88,8 @@ class _ChatScreenState extends State<ChatScreen>
   List<SonderCommand> _paletteMatches = const [];
   int _paletteSelected = 0;
   bool _paletteGrouped = false;
+  int? _historyIndex;
+  String? _historyText;
   int _seenEntries = 0;
   int _seenPendingLength = 0;
   String _seenThreadId = '';
@@ -163,6 +166,8 @@ class _ChatScreenState extends State<ChatScreen>
       // to another conversation (sidebar, search) opens it at its end.
       final switched = _seenThreadId.isNotEmpty;
       _seenThreadId = threadId;
+      _historyIndex = null;
+      _historyText = null;
       if (switched) {
         _seenEntries = entries.length;
         _seenPendingLength = 0;
@@ -186,6 +191,10 @@ class _ChatScreenState extends State<ChatScreen>
 
   void _updatePalette({bool force = false}) {
     final text = _input.text;
+    if (_historyText != null && text != _historyText) {
+      _historyIndex = null;
+      _historyText = null;
+    }
     List<SonderCommand> matches = const [];
     var grouped = false;
     final catalog = _chat.catalog;
@@ -220,6 +229,8 @@ class _ChatScreenState extends State<ChatScreen>
   }
 
   void _pickCommand(String command) {
+    _historyIndex = null;
+    _historyText = null;
     final insert = command.contains(' ') ? command : '$command ';
     _input.value = TextEditingValue(
       text: insert,
@@ -231,6 +242,28 @@ class _ChatScreenState extends State<ChatScreen>
       _paletteSelected = 0;
     });
     _inputFocus.requestFocus();
+  }
+
+  List<String> get _userPromptHistory => [
+        for (final e in _chat.entries)
+          if (e.message.role == Role.user && e.message.content.isNotEmpty)
+            e.message.content,
+      ];
+
+  bool get _isRecallingHistory =>
+      _historyIndex != null &&
+      _historyText != null &&
+      _input.text == _historyText &&
+      _input.selection.isCollapsed &&
+      _input.selection.baseOffset == _historyText!.length;
+
+  void _setRecalledPrompt(int index, String text) {
+    _historyIndex = index;
+    _historyText = text;
+    _input.value = TextEditingValue(
+      text: text,
+      selection: TextSelection.collapsed(offset: text.length),
+    );
   }
 
   KeyEventResult _onComposerKey(KeyEvent event) {
@@ -261,7 +294,47 @@ class _ChatScreenState extends State<ChatScreen>
       }
       return KeyEventResult.handled;
     }
-    if (_paletteMatches.isEmpty) return KeyEventResult.ignored;
+    if (_paletteMatches.isEmpty) {
+      if (key == LogicalKeyboardKey.escape) {
+        if (_chat.sending) {
+          _cancelSend();
+          return KeyEventResult.handled;
+        }
+        return KeyEventResult.ignored;
+      }
+      final hw = HardwareKeyboard.instance;
+      final bare = !hw.isShiftPressed &&
+          !hw.isControlPressed &&
+          !hw.isMetaPressed &&
+          !hw.isAltPressed;
+      if (bare && key == LogicalKeyboardKey.arrowUp) {
+        final recalling = _isRecallingHistory;
+        if (_input.text.isEmpty || recalling) {
+          final history = _userPromptHistory;
+          if (history.isEmpty) return KeyEventResult.ignored;
+          final next = recalling
+              ? (_historyIndex! > 0
+                  ? (_historyIndex! - 1).clamp(0, history.length - 1)
+                  : 0)
+              : history.length - 1;
+          _setRecalledPrompt(next, history[next]);
+          return KeyEventResult.handled;
+        }
+      }
+      if (bare && key == LogicalKeyboardKey.arrowDown && _isRecallingHistory) {
+        final history = _userPromptHistory;
+        final next = _historyIndex! + 1;
+        if (next < history.length) {
+          _setRecalledPrompt(next, history[next]);
+        } else {
+          _historyIndex = null;
+          _historyText = null;
+          _input.clear();
+        }
+        return KeyEventResult.handled;
+      }
+      return KeyEventResult.ignored;
+    }
     if (key == LogicalKeyboardKey.arrowDown) {
       setState(() =>
           _paletteSelected = (_paletteSelected + 1) % _paletteMatches.length);
@@ -292,6 +365,8 @@ class _ChatScreenState extends State<ChatScreen>
   void _submit([String? preset]) {
     final text = (preset ?? _input.text).trim();
     if (text.isEmpty) return;
+    _historyIndex = null;
+    _historyText = null;
     final intercept = classifyIntercept(text);
     if (intercept != null) {
       // Cleared first: a typed password must not linger in the composer.
