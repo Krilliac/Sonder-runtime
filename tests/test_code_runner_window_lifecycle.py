@@ -225,8 +225,15 @@ def test_close_windows_job_never_raises_for_an_unmarshalable_handle():
 
 
 @pytest.mark.skipif(os.name != "nt", reason="Windows Job Objects")
-def test_lifetime_expiry_survives_a_bad_job_handle():
+def test_lifetime_expiry_survives_a_bad_job_handle(monkeypatch):
     """The expiry runs on a timer thread; an exception there is unhandled."""
+    # The bad job handle falls through to descendant/taskkill teardown of
+    # ``proc.pid``, which is a made-up pid: keep it away from the real OS.
+    fallbacks = []
+    monkeypatch.setattr(code_runner, "_terminate_windows_descendants", fallbacks.append)
+    monkeypatch.setattr(
+        code_runner.subprocess, "run", lambda argv, **_kw: fallbacks.append(argv),
+    )
     registry = code_runner._WindowRegistry()
     proc = _Proc()
     proc._sonder_job_handle = object()
@@ -237,6 +244,7 @@ def test_lifetime_expiry_survives_a_bad_job_handle():
 
     registry._windows[1] = {"proc": proc, "job": object(), "timer": _Timer(), "run_dir": None}
     registry._expire(1)
+    assert fallbacks, "teardown fallback was expected to run against the fakes"
     assert registry._windows == {}
 
 

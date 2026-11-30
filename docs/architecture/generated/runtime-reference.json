@@ -22763,7 +22763,7 @@
       "type": "bool"
     },
     {
-      "default": false,
+      "default": true,
       "field": "source_modification",
       "section": "features",
       "type": "bool"
@@ -22775,13 +22775,13 @@
       "type": "bool"
     },
     {
-      "default": false,
+      "default": true,
       "field": "training",
       "section": "features",
       "type": "bool"
     },
     {
-      "default": false,
+      "default": true,
       "field": "npu",
       "section": "features",
       "type": "bool"
@@ -23743,7 +23743,7 @@
     "schemas": 4,
     "tools": 273
   },
-  "digest": "81755050663092bc7823b181262465d67b5342664be7b4a7d8d0061bf727b1c8",
+  "digest": "4a9cd43110a6fbe8c0dcca6b5320710c0154fa99e7f43aa6b53d685f88b796ed",
   "events": [
     {
       "name": "session.started",
@@ -60409,7 +60409,7 @@
     "sonder_runtime/domain/common/events.py": "00cef1ef3a8f1add797633486103af8de9864f53a451447133a792422d52a208",
     "sonder_runtime/domain/operational_capabilities.py": "6f8f2083343ac1b0de076cd4d545b5f99602a9916c185bd15d965ffa0c405fe6",
     "sonder_runtime/interfaces/sdk/discovery.py": "db8aeca8dd84d06cbbf834495db30b211956393375676f23899a28685aea015b",
-    "sonder_runtime/platform/config.py": "03a573c9a2ac572116ab019426466e11e4473dd5daca1ee6656eae9f77c85d5b",
+    "sonder_runtime/platform/config.py": "4a183c7a3ea2ce251e2e807b7d479fc853e67637f592e119764ca5496087d950",
     "sonder_runtime/platform/memory_replication_config.py": "f9fc0a642812bdc456ac082f0f8c52f051822f0160e16882b634895feb0cea61"
   },
   "tool_source": "server.mcp._tool_manager.list_tools",

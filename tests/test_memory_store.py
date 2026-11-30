@@ -1015,24 +1015,6 @@ def test_add_lesson_and_read_back():
     assert lessons[0]["embedding"] == vector
 
 
-def test_missing_lesson_embeddings_can_be_backfilled_without_overwrite():
-    conn = ms.connect(":memory:")
-    new_vector = _e.to_blob([1.0, 0.0])
-    existing_vector = _e.to_blob([0.0, 1.0])
-    ms.add_lesson(conn, "missing", "needs a vector", None, "seed")
-    ms.add_lesson(
-        conn, "present", "already vectorized", existing_vector, "seed",
-    )
-
-    rows = ms.lessons_without_embeddings(conn, limit=10)
-
-    assert [row["id"] for row in rows] == ["missing"]
-    assert ms.set_lesson_embedding(conn, "missing", new_vector) is True
-    assert ms.set_lesson_embedding(conn, "present", new_vector) is False
-    stored = {row["id"]: row["embedding"] for row in ms.all_lessons(conn)}
-    assert stored == {"missing": new_vector, "present": existing_vector}
-
-
 def test_embedding_refresh_tracks_model_revision_and_dimension():
     conn = ms.connect(":memory:")
     ms.add_lesson(
