@@ -179,6 +179,21 @@ def pytest_terminal_summary(terminalreporter, exitstatus, config):
 
 
 @pytest.fixture(autouse=True)
+def _isolated_asset_workspace(monkeypatch, tmp_path):
+    """Point assetgen/game_forge/meshgen output at a per-test directory.
+
+    With SONDER_ASSET_WORKSPACE unset, assetgen.workspace_root() defaults to
+    <user home>/Sonder/workspaces/assetgen. Tests must not write there, so the
+    override is an existing absolute directory outside the checkout. Tests of
+    the unset default clear it with monkeypatch.delenv and redirect the
+    default workspace root themselves.
+    """
+    target = tmp_path / "asset-workspace"
+    target.mkdir()
+    monkeypatch.setenv("SONDER_ASSET_WORKSPACE", str(target))
+
+
+@pytest.fixture(autouse=True)
 def _no_incidental_prewarm(request, monkeypatch):
     """Keep incidental HTTP chat tests from prewarming a real local model.
 
