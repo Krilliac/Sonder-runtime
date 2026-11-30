@@ -57,6 +57,22 @@ def _http(port: int, method: str, path: str, *, token: str = "", body: dict | No
         conn.close()
 
 
+def _chat_quota_rows(db_path: str, username: str) -> list[tuple[int, int]]:
+    """``(window_start, count)`` rows of the per-account chat quota table."""
+    conn = memory_store.connect(db_path)
+    try:
+        # No table-exists guard: a missing table must fail, not pass vacuously.
+        return [
+            (int(row[0]), int(row[1]))
+            for row in conn.execute(
+                "SELECT window_start, count FROM account_rate WHERE username=?",
+                (username,),
+            ).fetchall()
+        ]
+    finally:
+        conn.close()
+
+
 def test_authenticated_get_flood_returns_429_without_consuming_chat_budget(
     monkeypatch, tmp_path
 ):
@@ -87,19 +103,9 @@ def test_authenticated_get_flood_returns_429_without_consuming_chat_budget(
         bob_status, _, _ = _http(port, "GET", "/v1/models", token=bob_token)
         assert bob_status == 200
 
-        # Alice's SQLite chat/inference tier quota was NOT touched by the GET flood.
-        check_conn = memory_store.connect(db_path)
-        try:
-            row = check_conn.execute(
-                "SELECT COUNT(*) FROM sqlite_master WHERE type='table' AND name='account_rate_limits'"
-            ).fetchone()
-            if row and row[0]:
-                used = check_conn.execute(
-                    "SELECT request_count FROM account_rate_limits WHERE username='alice'"
-                ).fetchone()
-                assert used is None or used[0] == 0
-        finally:
-            check_conn.close()
+        # Alice's SQLite chat/inference tier quota (admin_auth ``account_rate``)
+        # was NOT touched by the GET flood.
+        assert _chat_quota_rows(db_path, "alice") == []
 
         chat_status, _, chat_payload = _http(
             port,
@@ -110,6 +116,8 @@ def test_authenticated_get_flood_returns_429_without_consuming_chat_budget(
         )
         assert chat_status == 200, chat_payload
         assert chat_payload["choices"][0]["message"]["content"].startswith("chat-ok")
+        # The chat POST is what spends the quota: exactly one unit.
+        assert sum(count for _, count in _chat_quota_rows(db_path, "alice")) == 1
 
 
 def test_default_account_read_bucket_is_generous_and_unauthenticated_paths_unchanged(

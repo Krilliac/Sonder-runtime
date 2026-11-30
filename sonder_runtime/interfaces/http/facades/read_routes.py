@@ -241,8 +241,14 @@ _ACCOUNT_READ_LOCK = threading.Lock()
 _ACCOUNT_READ_BUCKETS: OrderedDict[str, tuple[float, float]] = OrderedDict()
 
 
-class AccountReadRateLimited(BaseException):
-    """Raised when an authenticated account exhausts its in-memory GET read budget."""
+class AccountReadRateLimited(Exception):
+    """Raised when an authenticated account exhausts its in-memory GET read budget.
+
+    Raised only from the first auth-context bind of a ``do_GET`` request, and
+    ``do_GET`` answers it with 429. Every GET route makes that bind outside any
+    ``except Exception`` of its own (checked when this stopped deriving from
+    ``BaseException``); a route that wraps it in one must re-raise this.
+    """
 
     def __init__(self, retry_after: int) -> None:
         super().__init__("account read rate limit exceeded")
