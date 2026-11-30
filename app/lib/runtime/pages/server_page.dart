@@ -78,10 +78,11 @@ class _LocalServerSection extends StatelessWidget {
           description: s._waitingForLauncherOperation
               ? 'Waiting for the host to finish.'
               : 'Changes apply to every chat and agent on this server.',
+          stackBelow: double.infinity,
           trailing: Wrap(
             spacing: SonderSpace.sm,
             runSpacing: SonderSpace.sm,
-            alignment: WrapAlignment.end,
+            alignment: WrapAlignment.start,
             children: [
               AsyncActionButton(
                 buttonKey: const Key('start-server'),
