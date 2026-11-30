@@ -2455,6 +2455,8 @@ class SonderResponsesSession:
         self._correlation = correlation
         self._max_history = max_history
         self._lock = threading.Lock()
+        self._send_lock = threading.Lock()
+        self._epoch = 0
         self._last_response_id: str | None = initial_response_id
         self._session_key: str | None = prompt_cache_key
         self._history: deque[ResponsesResult] = deque(maxlen=max_history)
@@ -2481,9 +2483,35 @@ class SonderResponsesSession:
     def reset(self) -> None:
         """Clear retained chain state (for example after ``PreviousResponseNotFound``)."""
         with self._lock:
+            self._epoch += 1
             self._last_response_id = None
             self._session_key = self._prompt_cache_key
             self._history.clear()
+
+    def _acquire_send_lock(
+        self,
+        *,
+        context: OperationContext | None,
+        cancellation: object | None,
+    ) -> None:
+        combined_cancel = _combine_cancellation(context, cancellation)
+        if _cancelled_quietly(combined_cancel):
+            raise Cancelled("sonder-inference /v1/responses session send cancelled before start")
+        budget_seconds = _compute_budget_seconds(self._client._config, context)
+        deadline = time.monotonic() + budget_seconds
+        while True:
+            if _cancelled_quietly(combined_cancel):
+                raise Cancelled("sonder-inference /v1/responses session send cancelled while waiting")
+            remaining = deadline - time.monotonic()
+            if remaining <= 0.0:
+                raise DeadlineExceeded(
+                    "sonder-inference /v1/responses session send timed out waiting for in-flight turn"
+                )
+            if self._send_lock.acquire(timeout=min(0.025, remaining)):
+                if _cancelled_quietly(combined_cancel):
+                    self._send_lock.release()
+                    raise Cancelled("sonder-inference /v1/responses session send cancelled before start")
+                return
 
     def send(
         self,
@@ -2506,55 +2534,61 @@ class SonderResponsesSession:
         on_function_call_delta: Callable[[ResponsesStreamEvent], object] | None = None,
     ) -> ResponsesResult:
         """Send the next turn chained to ``last_response_id``."""
-        with self._lock:
-            prev_id = self._last_response_id
-        # Send default session instructions on the first turn, or explicit
-        # per-turn instructions whenever supplied.
-        effective_instructions = (
-            instructions if instructions is not None else (self._instructions if prev_id is None else None)
-        )
-        effective_tools = self._tools if tools is None else tuple(tools)
-        effective_tool_choice = self._tool_choice if tool_choice is None else tool_choice
-        request = ResponsesRequest(
-            input=input,
-            model=self._model,
-            instructions=effective_instructions,
-            previous_response_id=prev_id,
-            tools=effective_tools,
-            tool_choice=effective_tool_choice,
-            text_format=self._text_format,
-            reasoning_effort=self._reasoning_effort,
-            temperature=self._temperature if temperature is None else temperature,
-            top_p=self._top_p,
-            max_output_tokens=(
-                self._max_output_tokens if max_output_tokens is None else max_output_tokens
-            ),
-            logprobs=self._logprobs,
-            top_logprobs=self._top_logprobs,
-            stream=stream,
-            store=store,
-            prompt_cache_key=self._prompt_cache_key if prev_id is None else None,
-            priority=self._priority if priority is None else priority,
-            workload=self._workload if workload is None else workload,
-            deadline_ms=self._deadline_ms if deadline_ms is None else deadline_ms,
-            reasoning_budget=self._reasoning_budget,
-            correlation=self._correlation,
-        )
-        result = self._client.create(
-            request,
-            context=context,
-            cancellation=cancellation,
-            on_event=on_event,
-            on_text_delta=on_text_delta,
-            on_function_call_delta=on_function_call_delta,
-        )
-        with self._lock:
-            self._history.append(result)
-            if store and result.status == "completed":
-                self._last_response_id = result.id
-            if result.sonder.session_key:
-                self._session_key = result.sonder.session_key
-        return result
+        self._acquire_send_lock(context=context, cancellation=cancellation)
+        try:
+            with self._lock:
+                prev_id = self._last_response_id
+                send_epoch = self._epoch
+            # Send default session instructions on the first turn, or explicit
+            # per-turn instructions whenever supplied.
+            effective_instructions = (
+                instructions if instructions is not None else (self._instructions if prev_id is None else None)
+            )
+            effective_tools = self._tools if tools is None else tuple(tools)
+            effective_tool_choice = self._tool_choice if tool_choice is None else tool_choice
+            request = ResponsesRequest(
+                input=input,
+                model=self._model,
+                instructions=effective_instructions,
+                previous_response_id=prev_id,
+                tools=effective_tools,
+                tool_choice=effective_tool_choice,
+                text_format=self._text_format,
+                reasoning_effort=self._reasoning_effort,
+                temperature=self._temperature if temperature is None else temperature,
+                top_p=self._top_p,
+                max_output_tokens=(
+                    self._max_output_tokens if max_output_tokens is None else max_output_tokens
+                ),
+                logprobs=self._logprobs,
+                top_logprobs=self._top_logprobs,
+                stream=stream,
+                store=store,
+                prompt_cache_key=self._prompt_cache_key if prev_id is None else None,
+                priority=self._priority if priority is None else priority,
+                workload=self._workload if workload is None else workload,
+                deadline_ms=self._deadline_ms if deadline_ms is None else deadline_ms,
+                reasoning_budget=self._reasoning_budget,
+                correlation=self._correlation,
+            )
+            result = self._client.create(
+                request,
+                context=context,
+                cancellation=cancellation,
+                on_event=on_event,
+                on_text_delta=on_text_delta,
+                on_function_call_delta=on_function_call_delta,
+            )
+            with self._lock:
+                if self._epoch == send_epoch:
+                    self._history.append(result)
+                    if store and result.status == "completed":
+                        self._last_response_id = result.id
+                    if result.sonder.session_key:
+                        self._session_key = result.sonder.session_key
+            return result
+        finally:
+            self._send_lock.release()
 
     def submit_tool_outputs(
         self,
