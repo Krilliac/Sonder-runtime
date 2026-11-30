@@ -9,6 +9,8 @@ from __future__ import annotations
 import os
 import re
 import shutil
+import threading
+from pathlib import Path
 from concurrent.futures import ThreadPoolExecutor, as_completed
 
 import assetgen
@@ -223,12 +225,30 @@ def _pack_name(name: str, language: str, dimension: str) -> str:
     return stem + suffix
 
 
+def _reset_project_dir(root: str) -> None:
+    """Start every run from an empty project directory.
+
+    The asset workspace is writable by the model's file tools, so anything
+    already in a project directory (a planted script, header, module or frame)
+    was not written by this run and must never be executed, included or reused.
+    A link or junction at the directory (or its parent) is refused, not followed.
+    """
+    for candidate in (os.path.dirname(root), root):
+        if os.path.lexists(candidate) and assetgen._is_link(Path(candidate)):
+            raise ValueError("forge project path is a link or junction: %s" % candidate)
+    if os.path.lexists(root):
+        if not os.path.isdir(root):
+            raise ValueError("forge project path is not a directory: %s" % root)
+        shutil.rmtree(root)
+    os.makedirs(root)
+
+
 def prepare_project(name: str, language: str, dimension: str, theme: str = "arcane",
                     seed: int = 1337) -> dict:
     language = normalize_language(language)
     dimension = normalize_dimension(dimension)
     root = project_dir(name, language, dimension)
-    os.makedirs(root, exist_ok=True)
+    _reset_project_dir(root)
     pack_name = _pack_name(name, language, dimension)
     pack = assetgen.generate_pack(pack_name, dimension, theme, seed)
     _copy_assets(pack, os.path.join(root, "assets"))
@@ -474,6 +494,7 @@ def _run_project_once(project: dict, code: str, timeout: int) -> dict:
         language=project["language"],
         timeout=max(2, min(int(timeout), 60)),
         cwd=project["root"],
+        allowed_root=workspace_root(),
     )
     output = ((result.get("stdout") or "") + "\n" + (result.get("stderr") or "")).strip()
     frame_ok = _valid_frame(project["frame"])
@@ -574,19 +595,30 @@ def generation_prompt(project: dict, concept: str = "") -> str:
 
 
 _LEGACY_NOTICE_SHOWN = False
+_LEGACY_NOTICE_LOCK = threading.Lock()
 
 
 def legacy_forge_notice() -> str:
     """One-time notice when pre-fix forge output still sits in the checkout."""
     global _LEGACY_NOTICE_SHOWN
-    if _LEGACY_NOTICE_SHOWN:
-        return ""
     legacy = os.path.join(
         os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "games", "forge")
-    if not os.path.isdir(legacy) or os.path.abspath(legacy) == os.path.abspath(forge_root()):
-        return ""
-    _LEGACY_NOTICE_SHOWN = True
+    with _LEGACY_NOTICE_LOCK:
+        if _LEGACY_NOTICE_SHOWN or not os.path.isdir(legacy):
+            return ""
+        try:
+            if os.path.abspath(legacy) == os.path.abspath(forge_root()):
+                return ""
+        except ValueError:
+            pass  # no usable workspace: the legacy output is still worth mentioning
+        _LEGACY_NOTICE_SHOWN = True
     return "older forge output is in %s; move it if you want to keep it" % legacy
+
+
+def legacy_forge_notice_line() -> str:
+    """The notice as an appendable line (newline-prefixed), or an empty string."""
+    notice = legacy_forge_notice()
+    return (chr(10) + notice) if notice else ""
 
 
 def format_suite(suite: dict) -> str:
@@ -605,4 +637,7 @@ def format_suite(suite: dict) -> str:
             lines.append(str(row["output"])[:1000])
         if row.get("root"):
             lines.append("  root: %s" % row["root"])
+    notice = legacy_forge_notice()
+    if notice:
+        lines.append(notice)
     return "\n".join(lines)

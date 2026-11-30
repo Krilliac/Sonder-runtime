@@ -14747,7 +14747,7 @@ def artifact_verify(path: str) -> str:
     try:
         # Refuse a UNC/device spelling before any filesystem call (NTLM leak);
         # PermissionError is an OSError, so the handler below reports it.
-        path = file_ops._reject_network_path(str(path or ""))
+        path = artifact_grounding.resolve_asset_relative(file_ops._reject_network_path(str(path or "")), assetgen.workspace_root)
         target = os.path.abspath(os.path.expanduser(path))
         if not os.path.exists(target):
             return "ERROR: artifact path not found: %s" % target
@@ -14974,7 +14974,7 @@ def game_generate_and_test(
             ok=False, started=started, summary=str(exc),
         )
         return "ERROR: %s" % exc
-    output = _campaign_helpers_core.format_game_generate_report(result)
+    output = _campaign_helpers_core.format_game_generate_report(result) + game_forge.legacy_forge_notice_line()
     if result.get("root"):
         activity_tracker.record_file_change(
             "create", result["root"], summary="generated persistent game project",
@@ -15869,7 +15869,7 @@ def artifact_ground(
     started = time.time()
     try:
         resolved = file_ops.require_read_access(
-            path,
+            artifact_grounding.resolve_asset_relative(path, assetgen.workspace_root),
             extra_roots=extra_roots,
             bypass=_file_bypass_allowed(token, approval),
             developer_authorized=_file_developer_allowed(token),

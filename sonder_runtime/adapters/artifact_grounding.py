@@ -54,6 +54,25 @@ GLB_ACCESSOR_FIXED_SLOTS = 5
 MAX_GLB_TOTAL_ACCESSOR_SLOTS = 11_000_000
 
 
+def resolve_asset_relative(path, workspace_root) -> str:
+    """Resolve ``artifacts/generated/...`` against the asset workspace.
+
+    Generated packs live in the asset workspace, not the process working
+    directory.  A relative path under ``artifacts/generated`` is joined to
+    ``workspace_root()`` (a callable, so other paths never touch it); absolute
+    paths and anything else are returned unchanged.  ``workspace_root`` may
+    raise ValueError, which the tools report as an error.
+    """
+    text = str(path or "")
+    if not text or os.path.isabs(os.path.expanduser(text)):
+        return text
+    normalized = os.path.normpath(text)
+    posix = normalized.replace(os.sep, "/")
+    if posix == "artifacts/generated" or posix.startswith("artifacts/generated/"):
+        return os.path.join(workspace_root(), normalized)
+    return text
+
+
 def _is_reparse_point(path: Path) -> bool:
     """Return whether *path* is a symlink or Windows reparse point.
 
