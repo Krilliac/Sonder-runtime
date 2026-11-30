@@ -84,4 +84,17 @@ def test_ag_drift_009_readme_and_architecture_present_sonder_inference_as_local_
     assert "Sonder Inference" in arch
 
 
+def test_ag_drift_014_local_server_stack_removes_nonexistent_allowed_origins_and_11434_map():
+    stack = _read("docs/runbooks/local-server-stack.md")
+
+    assert "SONDER_ALLOWED_ORIGINS" not in stack
+    assert "SONDER_ALLOWED_HOSTS" in stack
+    assert "SONDER_CORS_ORIGINS" in stack
+    assert "11434" not in stack
+    assert "### 3.2 Ollama" not in stack
+    assert "ollama serve" not in stack
+    assert "127.0.0.1:11437" in stack
+
+
+
 

@@ -11,7 +11,7 @@ How all the core and optional local servers in a full Sonder Runtime deployment 
 Sonder Runtime is a **local-first orchestration layer**, not a monolithic model runner. Separating inference, image/GIF synthesis, browser tool delegation, live observability, and TLS termination into dedicated loopback services solves four practical constraints:
 
 1. **GPU VRAM isolation:** Primary coding and chat LLMs typically occupy most of a primary discrete GPU. Running diffusion image generation on a secondary GPU / integrated GPU (or disk-backed / CPU-offloaded) and heavy reasoning or security-specialist models on an optional private worker host prevents constant model evictions and out-of-memory failures.
-2. **Throughput vs. flexibility:** A dedicated `llama-server` router (or single-model server) provides FlashAttention, quantized KV caches, native speculative decoding (MTP), and concurrent multi-model routing (`SONDER_OPENAI_TIER_MODELS`), while `sonder-infer` + Ollama handle lazy model loading, embeddings, vision, and cross-host worker pooling.
+2. **Throughput vs. flexibility:** A dedicated `llama-server` router (or single-model server) provides FlashAttention, quantized KV caches, native speculative decoding (MTP), and concurrent multi-model routing (`SONDER_OPENAI_TIER_MODELS`), while **Sonder Inference** (`sonder-infer serve`, default `127.0.0.1:11437`) handles local model serving, capability-gated embeddings and reranking, vision, and cross-host private-worker pooling.
 3. **Browser sandbox boundary:** The Flutter Web UI cannot execute workspace tools directly in the browser. A dedicated loopback **Client Companion** (`sonder_runtime.interfaces.client_agent`) bridges browser-delegated tool execution under your own client-local permission mode.
 4. **Defense in depth:** All core services and observability endpoints bind strictly to `127.0.0.1`. Remote phone/LAN access only enters through an explicit TLS reverse proxy, private worker pooling uses explicit opt-in over HTTPS with pinned CA bundles and per-worker bearer tokens, and Sonder Observatory connects strictly read-only with route-scoped CORS (`SONDER_OBSERVATORY_ORIGINS`).
 
@@ -33,8 +33,7 @@ flowchart TB
 
     subgraph LocalBackends["Local Model & Media Backends"]
         OpenAIRouter["OpenAI-Compatible Router / llama-server (:18080 or :11438)"]
-        SonderInfer["Sonder Inference Gateway (:11437)"]
-        Ollama["Ollama (:11434, models, vision, embeddings)"]
+        SonderInfer["Sonder Inference (:11437, models, embeddings, rerank, vision)"]
         SDServer["Image & GIF Server (:11440, /v1/images/generations)"]
         Hunyuan3D["Hunyuan3D-2 Mesh Server (:8081, Bearer SONDER_3D_API_KEY)"]
     end
@@ -55,13 +54,11 @@ flowchart TB
     Web -. "X-Sonder-Client-Exec" .-> Companion
     MCP -. "Shared runtime env" .-> LocalBackends
 
-    API -- "fast, general, code, creative, draft (SONDER_OPENAI_TIER_MODELS)" --> OpenAIRouter
-    API -- "reasoning & security tiers (sonder-inference)" --> SonderInfer
-    API -- "embeddings, vision, schema/tool fallback" --> Ollama
+    API -- "fast, general, code, creative, draft (optional SONDER_OPENAI_TIER_MODELS)" --> OpenAIRouter
+    API -- "default local tiers, reasoning, security, embeddings & vision (sonder-inference)" --> SonderInfer
     API -- "image prompts, /image & /gif" --> SDServer
     API -- "3D mesh synthesis (generate_3d_model / /3d)" --> Hunyuan3D
 
-    SonderInfer -- "local Ollama models" --> Ollama
     SonderInfer -- "pooled worker models" --> WInfer
     OpenAIRouter -. "opt-in RPC sharding" .-> WRPC
 
@@ -79,9 +76,8 @@ All local services bind to `127.0.0.1` by default. Only an explicit TLS reverse 
 
 | Default Port | Service | Entrypoint / Binary | Primary Role | Typical Hardware |
 |---|---|---|---|---|
-| `127.0.0.1:11434` | **Ollama** | `ollama serve` | Local model store, embeddings, vision, lazy backend for `sonder-infer`, structured/tool fallback | Primary GPU / RAM |
 | `127.0.0.1:11435` | **Sonder Runtime HTTP + Web UI** | `python -m sonder_runtime serve` | OpenAI-compatible API, `/app/` Flutter Web UI, 8-tier routing, memory, approvals, agent lanes, `/image` & `/gif`, `/v1/sonder/ecosystem` | CPU |
-| `127.0.0.1:11437` | **Sonder Inference Gateway** | `sonder-infer serve` | Streaming inference gateway (`api_version 1`), multi-model registry, private worker pooling, live telemetry producer | Proxies Ollama + workers |
+| `127.0.0.1:11437` | **Sonder Inference** | `sonder-infer serve` | Default local model server (`api_version 1`), model store, generation, capability-gated `/v1/embeddings` and `/v1/rerank`, vision, private worker pooling, live telemetry producer | Primary GPU / RAM (+ optional private workers) |
 | `127.0.0.1:18080` | **Multi-Model OpenAI-Compatible Router** *(optional)* | `llama-server --models-preset ...` | Serves multiple local models concurrently on one loopback port (FlashAttention, quantized KV cache, MTP) wired via `SONDER_OPENAI_TIER_MODELS` | Primary discrete GPU |
 | `127.0.0.1:11438` | **Single-Model Fast `llama-server`** *(optional fallback)* | `llama-server` | High-throughput single-model OpenAI-compatible server when not using a multi-model router | Primary discrete GPU |
 | `127.0.0.1:11439` | **Sonder Client Companion** *(optional)* | `python -m sonder_runtime.interfaces.client_agent` | Browser-delegated local workspace tool execution (`X-Sonder-Client-Exec: 1`) | CPU |
@@ -112,7 +108,7 @@ Sonder supports **8 local model tiers** in `RuntimeModelConfiguration` (plus opt
 | `general` | `SONDER_GENERAL` | `SONDER_GENERAL_PROVIDER` | Default everyday chat and synthesis |
 | `code` | `SONDER_CODE` | `SONDER_CODE_PROVIDER` | Primary software engineering and tool-driven coding |
 | `reasoning` *(optional)* | `SONDER_REASONING` | `SONDER_REASONING_PROVIDER` | Deep multi-step analysis (often offloaded to a private worker) |
-| `vision` *(optional)* | `SONDER_VISION` | `SONDER_VISION_PROVIDER` | Image inspection and multimodal critique (typically Ollama) |
+| `vision` *(optional)* | `SONDER_VISION` | `SONDER_VISION_PROVIDER` | Image inspection and multimodal critique (Sonder Inference or OpenAI-compatible vision model) |
 | `security` *(optional specialist)* | `SONDER_SECURITY` | `SONDER_SECURITY_PROVIDER` | Defensive security analysis, threat modeling, and audit tasks (see Section 7 for tool-lane policy) |
 | `creative` *(optional specialist)* | `SONDER_CREATIVE` | `SONDER_CREATIVE_PROVIDER` | Long-form prose, narrative, ideation, and creative writing |
 | `draft` *(optional specialist)* | `SONDER_DRAFT` | `SONDER_DRAFT_PROVIDER` | Ultra-fast speculative/draft helper and rapid scratchpad turns |
@@ -134,37 +130,32 @@ Unbound optional tiers fall back cleanly to general-purpose models so default si
     --set server.web_app_enabled=true
   ```
   This unlocks `auto` permission mode, one-click and bulk Approvals (`Approve all`, `Deny all`, `Revoke all`), and bulk clearing of finished agent lanes/background runs without requiring a hosted account login.
-- **Multi-device LAN (`both` behind a TLS proxy):** Set `server.auth_mode=both`, `server.tls_terminated_by_proxy=true`, `SONDER_ALLOWED_HOSTS`, `SONDER_ALLOWED_ORIGINS`, and `SONDER_CORS_ORIGINS` (see [secure-remote-access.md](secure-remote-access.md)).
+- **Multi-device LAN (`both` behind a TLS proxy):** Set `server.auth_mode=both`, `server.tls_terminated_by_proxy=true`, `SONDER_ALLOWED_HOSTS`, and `SONDER_CORS_ORIGINS` (plus `SONDER_CLIENT_AGENT_ALLOWED_ORIGINS` if using the Client Companion; see [secure-remote-access.md](secure-remote-access.md)).
 
 **Serving updated Flutter Web builds:**
 Sonder serves `/app/` from `<sonder-home>/web_app/releases/<release-id>` pointed to by `<sonder-home>/web_app/current.json` (`{"release": "<release-id>"}`). After running `flutter build web --release --base-href /app/`, copy `app/build/web/*` into a new release directory and update `current.json`.
 
-### 3.2 Ollama (`127.0.0.1:11434`)
+### 3.2 Sonder Inference (`127.0.0.1:11437`)
 
-Local Ollama provider bindings and Ollama fallback (`SONDER_INFERENCE_FALLBACK` only accepts `none` or empty) are retired; unsupported steps on Sonder Inference fail with HTTP 400 rather than falling back to Ollama. Use Sonder Inference (`127.0.0.1:11437`, section 3.3) for local generation, embeddings, and vision.
-
-### 3.3 Sonder Inference Gateway (`127.0.0.1:11437`)
-
-`sonder-infer` sits in front of Ollama (and optional private worker peers) and exposes `/v1/sonder/health`, `/.well-known/sonder-telemetry`, and OpenAI-compatible streaming endpoints.
+Sonder Inference (`sonder-infer serve`) is the default local model server (`127.0.0.1:11437`) for generation, capability-gated `/v1/embeddings` and `/v1/rerank`, vision, and optional private-worker pooling. Local Ollama provider bindings and Ollama fallback (`SONDER_INFERENCE_FALLBACK` only accepts `none` or empty) are retired; unsupported steps fail with HTTP 400.
 
 ```bash
 sonder-infer serve \
-  --backend ollama \
-  --ollama-url http://127.0.0.1:11434 \
   --port 11437 \
-  --lazy-models \
+  --model-dir <models-dir> \
   --model <general-model> \
   --model <fast-model> \
   --model <reasoning-model> \
   --model <security-model>
 ```
 
-Wire Sonder Runtime to it via:
+Wire Sonder Runtime to it via (default `SONDER_MODEL_BACKEND=sonder-inference`, `SONDER_INFERENCE_BASE_URL=http://127.0.0.1:11437`):
 ```bash
 export SONDER_MODEL_BACKEND="sonder-inference"
 export SONDER_INFERENCE_BASE_URL="http://127.0.0.1:11437"
 export SONDER_INFERENCE_MODEL="<general-model>"
 export SONDER_INFERENCE_TIER_MODELS="fast=<fast-model>,code=<code-model>,general=<general-model>,reasoning=<reasoning-model>,security=<security-model>,creative=<creative-model>,draft=<draft-model>"
+export SONDER_INFERENCE_EMBED_MODEL="<embed-model>"
 export SONDER_INFERENCE_THINKING="on"
 ```
 
@@ -175,7 +166,7 @@ export SONDER_INFERENCE_WORKER_TOKEN="<worker-bearer-token>"
 export SONDER_INFERENCE_PRIVATE_WORKERS='[{"url":"https://<worker-ip>:8443/sonder-inference","ca_bundle":"<path-to-ca-bundle.pem>","token_env":"SONDER_INFERENCE_WORKER_TOKEN","max_inflight":1}]'
 ```
 
-### 3.4 Multi-Model OpenAI-Compatible Routing (`SONDER_OPENAI_TIER_MODELS`) & Fast `llama-server`
+### 3.3 Multi-Model OpenAI-Compatible Routing (`SONDER_OPENAI_TIER_MODELS`) & Fast `llama-server`
 
 When running an OpenAI-compatible multi-model router such as `llama-server` in preset-router mode (`127.0.0.1:18080`), you can keep both a fast low-latency model and a primary coding/general model resident in GPU VRAM simultaneously (plus smaller draft models loaded on demand) and map individual Sonder tiers to distinct model IDs on that single endpoint using **`SONDER_OPENAI_TIER_MODELS`**.
 
@@ -420,16 +411,15 @@ sequenceDiagram
 
 Start dependencies from the bottom up so Sonder detects live multi-model, inference, and image backends at boot:
 
-1. **Ollama** (`http://127.0.0.1:11434/api/version`)
+1. **Sonder Inference** (`http://127.0.0.1:11437/v1/sonder/health` -> `status: ready`)
 2. **Multi-Model OpenAI-Compatible Router** *(optional)* (`http://127.0.0.1:18080/health` -> `{"status":"ok"}` and `http://127.0.0.1:18080/v1/models`) — or single-model fallback (`http://127.0.0.1:11438/health`)
-3. **Sonder Inference Gateway** (`http://127.0.0.1:11437/v1/sonder/health` -> `status: ready`)
-4. **Private Worker Inference** *(optional, remote read-only check)* (`https://<worker-ip>:8443/sonder-inference/v1/sonder/health` with pinned CA bundle + bearer token)
-5. **Local Image Server** *(optional)* (`http://127.0.0.1:11440/v1/models` -> HTTP `200`; note `sd-server` returns `404` on `/health`)
-6. **Local Hunyuan3D-2 Mesh Server** *(optional)* (`http://127.0.0.1:8081`, launched with `-NoText` when `:11440` handles concept synthesis and authenticated with `SONDER_3D_API_KEY`)
-7. **Sonder Runtime HTTP + Web UI** (`http://127.0.0.1:11435/live`, `/health`, authenticated `/v1/models`, and `/v1/sonder/ecosystem`; UI at `http://127.0.0.1:11435/app/`)
-8. **Client Companion** *(optional, for Web UI local tools)* (`http://127.0.0.1:11439/health`)
-9. **Sonder Observatory + Bridge** *(optional)* (`http://127.0.0.1:5173/` -> HTTP `200`; `/.well-known/sonder-telemetry` on `:5174`, `:5175`, and `:11437`)
-10. **LAN TLS Proxy** *(optional)* (`https://<lan-ip>:8443/app/`)
+3. **Private Worker Inference** *(optional, remote read-only check)* (`https://<worker-ip>:8443/sonder-inference/v1/sonder/health` with pinned CA bundle + bearer token)
+4. **Local Image Server** *(optional)* (`http://127.0.0.1:11440/v1/models` -> HTTP `200`; note `sd-server` returns `404` on `/health`)
+5. **Local Hunyuan3D-2 Mesh Server** *(optional)* (`http://127.0.0.1:8081`, launched with `-NoText` when `:11440` handles concept synthesis and authenticated with `SONDER_3D_API_KEY`)
+6. **Sonder Runtime HTTP + Web UI** (`http://127.0.0.1:11435/live`, `/health`, authenticated `/v1/models`, and `/v1/sonder/ecosystem`; UI at `http://127.0.0.1:11435/app/`)
+7. **Client Companion** *(optional, for Web UI local tools)* (`http://127.0.0.1:11439/health`)
+8. **Sonder Observatory + Bridge** *(optional)* (`http://127.0.0.1:5173/` -> HTTP `200`; `/.well-known/sonder-telemetry` on `:5174`, `:5175`, and `:11437`)
+9. **LAN TLS Proxy** *(optional)* (`https://<lan-ip>:8443/app/`)
 
 Run the built-in read-only runtime health check at any time:
 ```bash
@@ -446,10 +436,9 @@ python -m sonder_runtime doctor
 | All `openai-compatible` tiers hit the same model | `SONDER_OPENAI_TIER_MODELS` is unset or has a typo in tier/model ID | Export `SONDER_OPENAI_TIER_MODELS="fast=<id>,general=<id>,code=<id>,creative=<id>,draft=<id>"` matching `/v1/models` IDs on `:18080` and restart `:11435` |
 | Image server probe fails with HTTP 404 on `/health` | `sd-server` exposes `/v1/models` and `/v1/images/generations`, not `/health` | Probe `http://127.0.0.1:11440/v1/models` instead of `/health` |
 | Image or `/gif` prompts use procedural fallback instead of diffusion | `:11440` (`sd-server`) is offline, `SONDER_IMAGE_API_URL` is unset, or Pillow is absent for GIF animation | Start `sd-server` on `127.0.0.1:11440`, export `SONDER_IMAGE_API_URL=http://127.0.0.1:11440`, verify Pillow is installed in the runtime venv, and restart `:11435` |
-| Ollama image model fails on Windows/Linux with MLX error | Ollama's experimental `x/*` image models currently require Apple MLX | Use `sd-server` (`stable-diffusion.cpp`) via `SONDER_IMAGE_API_URL` instead |
 | Observatory browser UI cannot connect to `:11435` | Missing `SONDER_OBSERVATORY_ORIGINS` or browser cannot attach Bearer auth via URL | Set `SONDER_OBSERVATORY_ORIGINS` to include `http://127.0.0.1:5173`, and connect authenticated producers through the desktop app (`--token-file`) or a loopback GET-only telemetry bridge (`:5174`) |
 | Web UI does not reflect a fresh `flutter build web` | `:11435` serves `<sonder-home>/web_app/releases/<current>` via `current.json` | Copy `app/build/web/*` into a new release folder and update `current.json` |
-| Primary GPU VRAM contention after vision calls | Ollama kept the vision model resident alongside `llama-server` | Unload the vision model (`ollama stop <vision-model>`) after vision tasks |
+| Primary GPU VRAM contention across local servers | Vision or secondary models kept resident alongside another GPU server | Unload idle models via Sonder Inference (`unload`) or run diffusion/secondary models on a secondary GPU |
 | Port conflict on `:11439` | Client Companion already owns `11439` | Run the image server on `11440` (or another free loopback port) |
 
 ---
