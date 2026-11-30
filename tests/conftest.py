@@ -194,6 +194,20 @@ def _no_incidental_prewarm(request, monkeypatch):
 
 
 @pytest.fixture(autouse=True)
+def _no_live_exact_token_count(request, monkeypatch):
+    """Keep context-fit routing from POSTing to a live Sonder Inference.
+
+    ``context_fit_route.plan`` asks the configured Inference endpoint for an
+    exact token count when a long turn on an Inference tier is near its window.
+    On a developer or CI machine that endpoint may be the real one, whose answer
+    would change the decision under test.  Tests of that call opt back in with
+    @pytest.mark.live_token_count and supply their own transport.
+    """
+    if request.node.get_closest_marker("live_token_count") is None:
+        monkeypatch.setenv("SONDER_SI_TOKENIZE", "0")
+
+
+@pytest.fixture(autouse=True)
 def _isolate_routing_environment(monkeypatch):
     """Restore deployment routing variables after every test.
 

@@ -783,6 +783,7 @@ The opt-in overflow above is decided first.
 | `SONDER_LONG_CONTEXT_TIER=<tier>` | override it for this process; an invalid value is ignored and reported |
 | `SONDER_OLLAMA_TIER_OPTIONS='{"code": {"num_ctx": 32768}}'` | an Ollama tier's request window (512..1048576), also the length the check measures it against; an explicit request context size still wins |
 | `SONDER_INFERENCE_PROFILE_TTL_SECONDS` | how long `/v1/models` profile metadata is cached per endpoint (default 60, 0..3600) |
+| `SONDER_SI_TOKENIZE=0` | turn off the exact token count: by default, for a long turn near a Sonder Inference tier's window, the prompt text is POSTed to the local Sonder Inference `/v1/tokenize` (local-only, never for cloud models or non-loopback endpoints) so the routing check uses the model's own count instead of characters / 4. Default on; any failure keeps the estimate |
 
 `runtime_policy_status` lists the long-context tier and each tier's
 effective context. Details and an example:
