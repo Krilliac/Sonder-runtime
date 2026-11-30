@@ -239,6 +239,18 @@ void main() {
           isTrue);
     });
 
+    test('the unavailable notice is itself a fixed point; plaintext fails closed',
+        () {
+      expect(
+          sanitizePreviewDocument(PreviewKind.html, previewUnavailableDocument),
+          previewUnavailableDocument);
+      // <plaintext> grows by an end tag on every serialisation: never stable.
+      expect(
+          sanitizePreviewDocument(
+              PreviewKind.html, '<plaintext><link rel=prerender href=B/8>'),
+          previewUnavailableDocument);
+    });
+
     test('output is a fixed point with no active elements', () {
       final payloads = <String>[
         m2,

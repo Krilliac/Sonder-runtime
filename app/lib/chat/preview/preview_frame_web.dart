@@ -93,9 +93,11 @@ const _urlAttributes = <String>{
 };
 
 /// What the static view shows when [sanitizePreviewDocument] cannot reach a
-/// stable result: a constant, inert page.
+/// stable result: a constant, inert page. Written the way the browser
+/// serialises it, so it is itself a fixed point of the sanitizer.
 const previewUnavailableDocument =
-    '<!doctype html><html><body><p style="font:13px sans-serif;color:#555">'
+    '<!doctype html><html><head></head><body>'
+    '<p style="font:13px sans-serif;color:#555">'
     'Preview not shown for this code. Press Run to run it in the sandbox.'
     '</p></body></html>';
 
