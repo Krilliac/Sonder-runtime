@@ -14,7 +14,8 @@ the chat reply.  The database is created ``0600``.
 Bounds: answers are truncated to ``MAX_OUTPUT_CHARS``; finished rows expire
 after ``retention_seconds()`` and the table keeps at most ``row_limit()`` rows
 (oldest finished first).  ``running`` rows are never pruned; a row left
-``running`` by an earlier process is reconciled to ``interrupted``.
+``running`` by a process that is gone is reconciled to ``interrupted``
+(``reconcile``; a provably live owner's rows are never touched).
 
 Terminal statuses beyond the lane's own return: ``refused`` (the host or lane
 declined), ``failed`` (an error or an unmet evidence requirement), ``busy`` (no
@@ -310,8 +311,14 @@ def sanitize_terminal_output(output: str) -> tuple[str, bool]:
     return text[:MAX_OUTPUT_CHARS], len(text) > MAX_OUTPUT_CHARS
 
 
-def finish(run_id: str, status: str, output: str = "", *, now: float | None = None) -> None:
-    """Record the terminal status and bounded answer of a running run."""
+def finish(run_id: str, status: str, output: str = "", *, now: float | None = None) -> bool:
+    """Record the terminal status and bounded answer of a running run.
+
+    Returns ``True`` when this call moved the row out of ``running`` and
+    ``False`` when nothing changed: the row is gone or a peer (reconcile, an
+    earlier finish) already made it terminal.  A ``False`` result means the
+    durable row does not hold this answer.
+    """
     if status not in TERMINAL_STATUSES:
         raise ValueError("terminal work-run status required")
     text = _redact_for_storage(output) if isinstance(output, str) else ""
@@ -338,13 +345,14 @@ def finish(run_id: str, status: str, output: str = "", *, now: float | None = No
                     "UPDATE http_work_runs SET narration = ? WHERE run_id = ?",
                     (json.dumps(narr, separators=(",", ":"), ensure_ascii=True), run_id),
                 )
-        conn.execute(
+        changed = conn.execute(
             "UPDATE http_work_runs SET status = ?, output = ?, output_truncated = ?, "
             "updated_ts = ? WHERE run_id = ? AND status = 'running'",
             (status, text[:MAX_OUTPUT_CHARS], int(truncated),
              time.time() if now is None else float(now), run_id),
-        )
+        ).rowcount
         conn.commit()
+        return bool(changed)
     finally:
         conn.close()
 
@@ -557,26 +565,47 @@ def recent(*, owner_scope: str, limit: int = 20) -> list[dict]:
     return summaries
 
 
+def _row_float(row, name: str) -> float:
+    try:
+        return float(row[name] or 0.0)
+    except (TypeError, ValueError, KeyError, IndexError):
+        return 0.0
+
+
 def _is_orphaned_owner(row, *, check_now: float, threshold: float, process_probe) -> bool:
+    """Whether a peer may mark this ``running`` row ``interrupted``.
+
+    * A recorded owner that is provably dead: yes.
+    * A recorded owner that is provably alive: never.  A live owner may hold
+      the run's answer in memory while its store is failing (its heartbeat
+      stops with the run body); interrupting the row would discard that
+      answer once the store recovers.  The job registry keeps a live owner's
+      records for the same reason.
+    * A recorded owner whose liveness cannot be proven here (another host or
+      PID namespace, an unreadable fingerprint): only a stale heartbeat
+      decides, because ``process_liveness`` forbids acting on unknown alone.
+    * A legacy row with no owner stamp (written by an older peer, which never
+      heartbeats): the row's own wall-clock deadline plus the stale threshold
+      must also have passed, so a still-running older peer is not interrupted
+      60 s into its budget.  Such a row whose writer did die stays ``running``
+      until that deadline.
+    """
     try:
         owner_meta = json.loads(row["owner_json"] or "{}")
     except (TypeError, ValueError, KeyError, IndexError):
         owner_meta = {}
     if not isinstance(owner_meta, dict):
         owner_meta = {}
-    try:
-        hb = float(row["heartbeat_ts"] or 0.0)
-    except (TypeError, ValueError, KeyError, IndexError):
-        hb = 0.0
-    last_beat = hb if hb > 0.0 else float(row["updated_ts"] or row["created_ts"] or 0.0)
-    heartbeat_stale = (check_now - last_beat) > threshold
-    if owner_meta:
-        state = recorded_owner_state(owner_meta, probe=process_probe)
-        if state == PROCESS_DEAD:
-            return True
-        if state == PROCESS_ALIVE:
-            return heartbeat_stale
-    return heartbeat_stale
+    hb = _row_float(row, "heartbeat_ts")
+    last_beat = hb if hb > 0.0 else (_row_float(row, "updated_ts") or _row_float(row, "created_ts"))
+    if not owner_meta:
+        return (check_now - max(last_beat, _row_float(row, "deadline_ts"))) > threshold
+    state = recorded_owner_state(owner_meta, probe=process_probe)
+    if state == PROCESS_DEAD:
+        return True
+    if state == PROCESS_ALIVE:
+        return False
+    return (check_now - last_beat) > threshold
 
 
 def reconcile(
@@ -586,7 +615,11 @@ def reconcile(
     stale_after: float | None = None,
     process_probe: Callable[[object, str | None], tuple[str, str | None]] = probe_process,
 ) -> int:
-    """Mark runs left ``running`` by a dead or stale owner process as ``interrupted``."""
+    """Mark another process's ``running`` rows whose owner is gone as ``interrupted``.
+
+    See ``_is_orphaned_owner`` for when an owner counts as gone; a provably
+    live owner's rows are never touched.
+    """
     check_now = time.time() if now is None else float(now)
     threshold = stale_seconds() if stale_after is None else max(0.0, float(stale_after))
     conn = _connect()
@@ -594,7 +627,7 @@ def reconcile(
         conn.execute("BEGIN IMMEDIATE")
         _ensure_owner_columns(conn)
         rows = conn.execute(
-            "SELECT run_id, owner_json, heartbeat_ts, updated_ts, created_ts "
+            "SELECT run_id, owner_json, heartbeat_ts, updated_ts, created_ts, deadline_ts "
             "FROM http_work_runs WHERE status = 'running' AND process_id != ?",
             (process_id,),
         ).fetchall()
@@ -620,35 +653,6 @@ def reconcile(
         conn.close()
 
 
-def reconcile_local(
-    process_id: str, active_run_ids: tuple[str, ...] | list[str] | set[str],
-    *, now: float | None = None,
-) -> int:
-    """Mark same-process ``running`` rows with no live runner entry as ``interrupted``."""
-    check_now = time.time() if now is None else float(now)
-    active = tuple(str(rid) for rid in active_run_ids if rid)
-    conn = _connect()
-    try:
-        conn.execute("BEGIN IMMEDIATE")
-        if active:
-            placeholders = ", ".join("?" for _ in active)
-            changed = conn.execute(
-                f"UPDATE http_work_runs SET status = 'interrupted', updated_ts = ? "
-                f"WHERE status = 'running' AND process_id = ? AND run_id NOT IN ({placeholders})",
-                (check_now, process_id, *active),
-            ).rowcount
-        else:
-            changed = conn.execute(
-                "UPDATE http_work_runs SET status = 'interrupted', updated_ts = ? "
-                "WHERE status = 'running' AND process_id = ?",
-                (check_now, process_id),
-            ).rowcount
-        conn.commit()
-        return int(changed or 0)
-    finally:
-        conn.close()
-
-
 def reset_for_tests() -> None:
     with _LOCK:
         _INITIALIZED.clear()
@@ -657,7 +661,7 @@ def reset_for_tests() -> None:
 __all__ = [
     "HEARTBEAT_STALE_SECONDS", "MAX_OUTPUT_CHARS", "STATUSES", "TERMINAL_STATUSES",
     "cancel_requested", "database_path", "finish", "get", "heartbeat", "recent",
-    "reconcile", "reconcile_local", "request_cancel", "reset_for_tests",
+    "reconcile", "request_cancel", "reset_for_tests",
     "retention_seconds", "row_limit", "sanitize_terminal_output", "stale_seconds",
     "start", "set_narration", "link_run", "links",
 ]
