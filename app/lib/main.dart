@@ -33,6 +33,10 @@ class _SonderRuntimeAppState extends State<SonderRuntimeApp>
   /// stored value that cannot be read stays unreadable however often it is
   /// loaded, so that notice offers Reset settings alone.
   bool _loadRetryable = false;
+
+  /// The notice is good news (a reset that found nothing to erase), not a
+  /// warning.
+  bool _loadNoticeOk = false;
   bool _retryingLoad = false;
   bool _resettingSettings = false;
   bool _sidebarCollapsed = false;
@@ -84,6 +88,7 @@ class _SonderRuntimeAppState extends State<SonderRuntimeApp>
       _sidebarCollapsed = collapsed;
       _settings = settings;
       _loadError = loadError;
+      _loadNoticeOk = false;
       _loadRetryable = retryable;
       _retryingLoad = false;
     });
@@ -106,7 +111,16 @@ class _SonderRuntimeAppState extends State<SonderRuntimeApp>
         // there is nothing to erase, and they are simply used.
         await _load();
         if (!Settings.loadFailed) {
-          if (mounted) setState(() => _resettingSettings = false);
+          if (!mounted) return;
+          setState(() {
+            _resettingSettings = false;
+            // Say why the reset just confirmed did not happen.
+            const loaded = 'Nothing was erased: your saved settings loaded '
+                'this time, so they are in use again.';
+            final damaged = _loadError;
+            _loadNoticeOk = damaged == null;
+            _loadError = damaged == null ? loaded : '$loaded $damaged';
+          });
           return;
         }
         await Settings.resetStored();
@@ -253,6 +267,7 @@ class _SonderRuntimeAppState extends State<SonderRuntimeApp>
                   if (_loadError != null)
                     _PreferencesLoadBanner(
                       message: _loadError!,
+                      kind: _loadNoticeOk ? StatusKind.ok : StatusKind.warn,
                       retrying: _retryingLoad,
                       resetting: _resettingSettings,
                       // A reset that failed with nothing left to reset has
@@ -289,6 +304,9 @@ class _SonderRuntimeAppState extends State<SonderRuntimeApp>
 /// says exactly what it erases.
 class _PreferencesLoadBanner extends StatelessWidget {
   final String message;
+
+  /// Warn for a failed or partial load; ok for a notice that all is well.
+  final StatusKind kind;
   final bool retrying;
   final bool resetting;
 
@@ -308,6 +326,7 @@ class _PreferencesLoadBanner extends StatelessWidget {
 
   const _PreferencesLoadBanner({
     required this.message,
+    required this.kind,
     required this.retrying,
     required this.resetting,
     required this.onRetry,
@@ -357,7 +376,6 @@ class _PreferencesLoadBanner extends StatelessWidget {
   Widget build(BuildContext context) {
     final tokens = SonderTokens.of(context);
     final text = Theme.of(context).textTheme;
-    const kind = StatusKind.warn;
     final color = kind.color(tokens);
     final busy = retrying || resetting;
     return Material(

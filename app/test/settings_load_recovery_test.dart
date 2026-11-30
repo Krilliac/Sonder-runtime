@@ -342,7 +342,8 @@ void main() {
     expect(
         failure.message,
         contains(
-            'Not removed: Client companion token, Account session.'));
+            'May still be stored: Client companion token, Account session.'));
+    expect(failure.message, isNot(contains('untouched')));
     expect(failure.message, isNot(contains('Nothing was erased')));
     final p = await SharedPreferences.getInstance();
     expect(p.getString('sonder_server_url'), 'https://home.example');

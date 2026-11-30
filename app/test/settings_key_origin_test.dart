@@ -230,8 +230,11 @@ void main() {
     await tester.pumpAndSettle();
     expect(connection.calls.map((c) => c.key).toSet(), {'home-key'});
 
-    // A key typed while another server is staged belongs to that server...
+    // A key typed from scratch while another server is staged belongs to
+    // that server...
     await tester.enterText(settingsField('server-url'), 'https://other.example');
+    await tester.pumpAndSettle();
+    await tester.enterText(settingsField('api-key'), '');
     await tester.pumpAndSettle();
     await tester.enterText(settingsField('api-key'), 'other-key');
     await tester.pumpAndSettle();
@@ -427,23 +430,43 @@ void main() {
   });
 
   testWidgets(
-      'a key cleared and typed again for the other server needs no '
-      'confirmation', (tester) async {
+      'the saved key cleared and typed back is still the saved key: held '
+      'until confirmed, while a different key typed from scratch is free',
+      (tester) async {
     final connection = _RecordingConnection();
     Settings? saved;
     await _pump(tester, connection, onChanged: (s) => saved = s);
     await _pickProfile(tester, 'Laptop');
+    final held = find.byKey(const Key('settings-key-held-back'));
 
     await tester.enterText(settingsField('api-key'), '');
     await tester.pumpAndSettle();
+    expect(held, findsNothing);
     await tester.enterText(settingsField('api-key'), 'home-key');
     await tester.pumpAndSettle();
-    expect(find.byKey(const Key('settings-key-held-back')), findsNothing);
+    // Text alone cannot tell typing it back from undoing the clear.
+    expect(held, findsOneWidget);
+    await saveSettings(tester);
+    expect(saved, isNull);
+
+    // Another key, entered from an empty field, was never bound anywhere.
+    await tester.enterText(settingsField('api-key'), '');
+    await tester.pumpAndSettle();
+    await tester.enterText(settingsField('api-key'), 'h');
+    await tester.pumpAndSettle();
+    await tester.enterText(settingsField('api-key'), 'hunter-key');
+    await tester.pumpAndSettle();
+    expect(held, findsNothing);
+    expect(find.byKey(const Key('settings-key-unbound')), findsOneWidget);
+    expect(find.textContaining('is not sent to laptop.example yet'),
+        findsOneWidget);
+    expect(find.textContaining('Login, Register and the model picker go '),
+        findsOneWidget);
 
     // Save is the explicit step that binds it.
     await saveSettings(tester);
     expect(saved?.serverUrl, _laptop);
-    expect(saved?.apiKey, 'home-key');
+    expect(saved?.apiKey, 'hunter-key');
     await tester.pumpWidget(const SizedBox());
   });
 
@@ -641,6 +664,8 @@ void main() {
         ));
     await tester.enterText(settingsField('launcher-url'), _otherLauncher);
     await tester.pumpAndSettle();
+    await tester.enterText(settingsField('launcher-token'), '');
+    await tester.pumpAndSettle();
     await tester.enterText(
         settingsField('launcher-token'), 'other-token-0123456789abcdef');
     await tester.pumpAndSettle();
@@ -702,6 +727,158 @@ void main() {
     expect(latest?.accountSession?.token, 'tok-alice');
     expect(find.textContaining('the session was not stored'), findsOneWidget);
     expect(await credentials.read('sonder_account_session'), stored);
+    await tester.pumpWidget(const SizedBox());
+  });
+
+  testWidgets(
+      'a character appended to the held key does not release it: Test '
+      'connection sends nothing, before or after it is deleted again',
+      (tester) async {
+    final connection = _RecordingConnection();
+    await _pump(tester, connection);
+    await _pickProfile(tester, 'Laptop');
+    final held = find.byKey(const Key('settings-key-held-back'));
+    expect(held, findsOneWidget);
+
+    // One keystroke at the end of the saved key.
+    connection.calls.clear();
+    await tester.enterText(settingsField('api-key'), 'home-keyx');
+    await tester.pumpAndSettle();
+    expect(held, findsOneWidget);
+    expect(find.byKey(const Key('settings-key-unbound')), findsNothing);
+    await tapTest(tester);
+    expect(connection.to(_laptop), isNotEmpty);
+    expect(connection.calls.where((c) => c.key.isNotEmpty), isEmpty);
+    expect(held, findsOneWidget);
+
+    // Backspace: the exact saved key again, after a Test in between.
+    await tester.enterText(settingsField('api-key'), 'home-key');
+    await tester.pumpAndSettle();
+    await tapTest(tester);
+    expect(connection.calls.where((c) => c.key.isNotEmpty), isEmpty);
+    expect(held, findsOneWidget);
+
+    // Only the explicit confirmation lets the edited key travel.
+    await tester.enterText(settingsField('api-key'), 'home-keyx');
+    await tester.pumpAndSettle();
+    await tester.ensureVisible(find.byKey(const Key('settings-key-use-here')));
+    await tester.tap(find.byKey(const Key('settings-key-use-here')));
+    await tester.pumpAndSettle();
+    expect(held, findsNothing);
+    connection.calls.clear();
+    await tapTest(tester);
+    expect(
+        connection.to(_laptop).where((c) => c.what == 'models').map((c) => c.key),
+        ['home-keyx']);
+    await tester.pumpWidget(const SizedBox());
+  });
+
+  testWidgets(
+      'Save refuses the saved key with a character appended beside another '
+      'server', (tester) async {
+    final connection = _RecordingConnection();
+    Settings? saved;
+    await _pump(tester, connection, onChanged: (s) => saved = s);
+    await _pickProfile(tester, 'Laptop');
+
+    await tester.enterText(settingsField('api-key'), 'home-keyx');
+    await tester.pumpAndSettle();
+    await saveSettings(tester);
+
+    expect(saved, isNull);
+    final p = await SharedPreferences.getInstance();
+    expect(p.containsKey('sonder_server_url'), isFalse);
+    expect(await Settings.testingCredentialStore!.read('sonder_api_key'),
+        isNot('home-keyx'));
+    expect(find.textContaining('was entered for $_home'), findsWidgets);
+    await tester.pumpWidget(const SizedBox());
+  });
+
+  testWidgets(
+      'replacing the whole key and undoing it leaves the saved key held',
+      (tester) async {
+    final connection = _RecordingConnection();
+    await _pump(tester, connection);
+    await _pickProfile(tester, 'Laptop');
+    final field = settingsField('api-key');
+    final controller = tester.widget<TextField>(field).controller!;
+    await tester.ensureVisible(field);
+    await tester.tap(field);
+    // Past the pause after which the field records an undo step.
+    await tester.pump(const Duration(seconds: 1));
+
+    // Select all, type one character.
+    controller.selection =
+        TextSelection(baseOffset: 0, extentOffset: controller.text.length);
+    await tester.pump(const Duration(seconds: 1));
+    tester.testTextInput.updateEditingValue(const TextEditingValue(
+        text: 'x', selection: TextSelection.collapsed(offset: 1)));
+    await tester.pump(const Duration(seconds: 1));
+    expect(controller.text, 'x');
+
+    // Ctrl+Z brings the saved key back.
+    await tester.sendKeyDownEvent(LogicalKeyboardKey.controlLeft);
+    await tester.sendKeyEvent(LogicalKeyboardKey.keyZ);
+    await tester.sendKeyUpEvent(LogicalKeyboardKey.controlLeft);
+    await tester.pumpAndSettle();
+    expect(controller.text, 'home-key');
+
+    // It is the saved key, however the field got back to it.
+    expect(find.byKey(const Key('settings-key-held-back')), findsOneWidget);
+    expect(find.byKey(const Key('settings-key-unbound')), findsNothing);
+    connection.calls.clear();
+    await tapTest(tester);
+    expect(connection.to(_laptop), isNotEmpty);
+    expect(connection.calls.where((c) => c.key.isNotEmpty), isEmpty);
+
+    // And an edit made from there is still an edit of the saved key.
+    await tester.enterText(field, 'home-keyy');
+    await tester.pumpAndSettle();
+    await tapTest(tester);
+    expect(connection.calls.where((c) => c.key.isNotEmpty), isEmpty);
+    await tester.pumpWidget(const SizedBox());
+  });
+
+  testWidgets(
+      'a launcher token that arrives with reloaded settings is not sent to '
+      'a launcher typed before they loaded', (tester) async {
+    final connection = _RecordingConnection();
+    // Running on defaults (the load failed): no launcher, no token.
+    final defaults = Settings(serverUrl: _home);
+    await _pump(tester, connection, settings: defaults);
+    await tester.enterText(settingsField('launcher-url'), _otherLauncher);
+    await tester.pumpAndSettle();
+
+    // Retry loads what is really stored.
+    await tester.pumpWidget(MaterialApp(
+      theme: SonderTheme.dark,
+      home: SettingsScreen(
+        settings: defaults.copyWith(
+            launcherUrl: _launcher, launcherToken: _launcherToken),
+        onChanged: (_) {},
+        connection: connection,
+        initialCategory: SettingsCategory.connection,
+      ),
+    ));
+    await tester.pumpAndSettle();
+    expect(
+        tester
+            .widget<TextField>(settingsField('launcher-token'))
+            .controller!
+            .text,
+        _launcherToken);
+    expect(
+        tester.widget<TextField>(settingsField('launcher-url')).controller!.text,
+        _otherLauncher);
+
+    // The stored token belongs to the stored launcher, not the typed one.
+    expect(find.byKey(const Key('settings-launcher-token-held-back')),
+        findsOneWidget);
+    final button = find.byKey(const Key('settings-test-launcher'));
+    await tester.ensureVisible(button);
+    await tester.tap(button);
+    await tester.pumpAndSettle();
+    expect(connection.launcherChecks, isEmpty);
     await tester.pumpWidget(const SizedBox());
   });
 }

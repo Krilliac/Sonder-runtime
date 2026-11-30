@@ -133,12 +133,13 @@ class _SettingsScreenState extends State<SettingsScreen> {
   /// The origin (scheme, host, port) the staged API key is bound to. The app
   /// keeps one API key, so a key is only ever sent to that origin: pick a
   /// profile or type another server and the key is held back from it until
-  /// it is entered again or confirmed there.
+  /// it is confirmed there or another key is entered from scratch.
   ///
-  /// Typing never binds. A key typed or pasted afresh is bound nowhere and
-  /// is not sent by the probes that follow each keystroke in the server
-  /// field; Test connection, Save and "Use this key" bind it to the address
-  /// on screen at that moment.
+  /// Typing never binds, and editing the bound key never frees it (see
+  /// [_SecretBinding]). A key entered from scratch is bound nowhere and is
+  /// not sent by the probes that follow each keystroke in the server field;
+  /// Test connection, Save and "Use this key" bind it to the address on
+  /// screen at that moment.
   late final _SecretBinding _keyBinding;
 
   /// The same for the host launcher token and the launcher origin.
@@ -401,7 +402,7 @@ class _SettingsScreenState extends State<SettingsScreen> {
       _keyBinding.origin != null &&
       !_keyBelongsTo(_server.text);
 
-  /// A key is staged that is bound nowhere yet (typed or pasted afresh).
+  /// A key is staged that is bound nowhere yet (entered from scratch).
   /// It is not sent until Test connection or Save binds it.
   bool get _keyUnbound =>
       _key.text.trim().isNotEmpty &&
@@ -498,9 +499,11 @@ class _SettingsScreenState extends State<SettingsScreen> {
     follow(_model, (s) => s.model);
     follow(_contextSize, (s) => s.contextSize);
     follow(_launcherUrl, (s) => s.launcherUrl);
-    follow(_launcherToken, (s) => s.launcherToken);
-    if (_launcherUrl.text.trim() == next.launcherUrl.trim() &&
-        _launcherToken.text.trim() == next.launcherToken.trim()) {
+    // A token that follows belongs to the launcher it is saved with, even
+    // when the launcher URL field holds something typed here and stays.
+    if (before.launcherToken != next.launcherToken &&
+        _launcherToken.text.trim() == before.launcherToken.trim()) {
+      _setText(_launcherToken, next.launcherToken);
       _launcherBinding.bind(_originKey(next.launcherUrl));
     }
     follow(_observatoryExecutable, (s) => s.observatoryExecutable);
@@ -1862,15 +1865,22 @@ class _SettingsScreenState extends State<SettingsScreen> {
 }
 
 /// Which origin a staged secret (the API key, the host launcher token) is
-/// bound to, so that it is never sent anywhere else without the person's
+/// held to, so that it is never sent anywhere else without the person's
 /// word.
 ///
 /// A binding is set only by [bind]: on load, Save, an explicit test or an
-/// explicit confirmation. Editing never binds. While the field shows the
-/// bound text the secret belongs to [origin], however it got back there
-/// (typing a character and deleting it changes nothing). Any other text is
-/// bound nowhere, and so is the bound text once it was entered anew: the
-/// field was emptied first, or the whole of it was replaced or pasted over.
+/// explicit confirmation. Editing never binds, and editing never releases:
+///
+/// * The bound text is held to [origin] however the field got to it:
+///   typed back, undone or redone.
+/// * So is every text reached by editing the bound text in place (a
+///   character added or removed), and every such text the field returns
+///   to later while it still shows most of the secret.
+/// * Text is bound nowhere only when it was entered from scratch: the
+///   field was emptied first, or the whole of it was replaced, and what
+///   was typed is not one of the texts above. Pasting over the whole field
+///   is the one way to enter the bound text itself anew, because a paste
+///   is a deliberate act that no undo can produce.
 ///
 /// Owned by the screen state together with [_controller], which it does not
 /// dispose. UI isolate only.
@@ -1878,28 +1888,41 @@ class _SecretBinding {
   _SecretBinding(this._controller, {required String origin})
       : _secret = _controller.text.trim(),
         _origin = origin,
-        _last = _controller.value;
+        _last = _controller.value {
+    _held = {if (_secret.isNotEmpty) _secret};
+    _derived = _secret.isNotEmpty;
+  }
 
   final TextEditingController _controller;
   String _secret;
   String _origin;
-  bool _enteredAnew = false;
   TextEditingValue _last;
 
-  /// The origin the staged text is bound to, or null when there is no text
+  /// The bound secret and every text edited in place from it.
+  late Set<String> _held;
+
+  /// Whether the staged text descends from the bound secret.
+  late bool _derived;
+
+  /// Text pasted over the whole field since the last [bind].
+  String? _pasted;
+
+  /// The origin the staged text is held to, or null when there is no text
   /// or it is bound nowhere.
   String? get origin {
     final staged = _controller.text.trim();
-    return !_enteredAnew && staged.isNotEmpty && staged == _secret
-        ? _origin
-        : null;
+    return staged.isNotEmpty && _derived && staged != _pasted ? _origin : null;
   }
 
-  /// Binds [secret] (the staged text when omitted) to [origin].
+  /// Binds [secret] (the staged text when omitted) to [origin]. Text staged
+  /// beside a different [secret] is taken to descend from it.
   void bind(String origin, {String? secret}) {
     _secret = (secret ?? _controller.text).trim();
     _origin = origin;
-    _enteredAnew = false;
+    _held = {if (_secret.isNotEmpty) _secret};
+    _derived = _secret.isNotEmpty;
+    _pasted = null;
+    _last = _controller.value;
   }
 
   static bool _coversAll(TextEditingValue value) {
@@ -1909,30 +1932,68 @@ class _SecretBinding {
         selection.end == value.text.length;
   }
 
-  /// The controller's listener: notes when the secret is being entered from
-  /// scratch rather than adjusted.
+  /// Whether [text] still shows at least half of the bound secret, counted
+  /// from both ends. A remnant shorter than that (the first letter left
+  /// after deleting the rest) is not the secret any more, so a new key
+  /// that happens to start the same way is not taken for the old one.
+  bool _resembles(String text) {
+    final most = text.length < _secret.length ? text.length : _secret.length;
+    var prefix = 0;
+    while (prefix < most && text[prefix] == _secret[prefix]) {
+      prefix++;
+    }
+    var suffix = 0;
+    while (suffix < most - prefix &&
+        text[text.length - 1 - suffix] ==
+            _secret[_secret.length - 1 - suffix]) {
+      suffix++;
+    }
+    return (prefix + suffix) * 2 >= _secret.length;
+  }
+
+  /// The controller's listener: follows whether the staged text still
+  /// descends from the bound secret.
   void edited() {
     final before = _last;
     _last = _controller.value;
     if (before.text == _last.text) return;
-    if (_last.text.isEmpty || before.text.isEmpty || _coversAll(before)) {
-      _enteredAnew = true;
+    final staged = _last.text.trim();
+    final previous = before.text.trim();
+    if (staged.isEmpty || staged == _pasted) {
+      _derived = false;
+      return;
     }
+    // Back at the secret, or at an edit of it: held again, whatever came
+    // in between (undo and redo land here).
+    if (_held.contains(staged) && (staged == _secret || _resembles(staged))) {
+      _derived = true;
+      return;
+    }
+    if (previous.isEmpty || previous == _pasted || _coversAll(before)) {
+      // Typed from scratch.
+      _derived = false;
+      return;
+    }
+    // An edit in place keeps whatever the text before it was.
+    if (_derived) _held.add(staged);
   }
 
   /// A paste is starting. Pasting over the whole field, or into an empty
-  /// one, enters the secret anew even when it pastes the very same text,
-  /// which no text change would show. Resolves true when that happened.
+  /// one, enters the pasted text anew even when it is the very text that
+  /// was there, which no text change would show. Resolves true when that
+  /// happened.
   Future<bool> pasting() async {
     final value = _controller.value;
     if (value.text.isNotEmpty && !_coversAll(value)) return false;
+    final String pasted;
     try {
       final data = await Clipboard.getData(Clipboard.kTextPlain);
-      if ((data?.text ?? '').trim().isEmpty) return false;
+      pasted = (data?.text ?? '').trim();
     } catch (_) {
       return false;
     }
-    _enteredAnew = true;
+    if (pasted.isEmpty) return false;
+    _pasted = pasted;
     return true;
   }
 }

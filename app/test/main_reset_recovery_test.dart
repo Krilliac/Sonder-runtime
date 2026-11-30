@@ -58,9 +58,9 @@ void main() {
           find.descendant(of: banner, matching: find.textContaining(text));
       expect(notice('Nothing was erased'), findsNothing);
       expect(
-          notice('No credential was removed (API key, Host launcher token, '
-              'Client companion token, Account session are untouched) and '
-              'no setting was erased.'),
+          notice('No credential is known to be removed (API key, Host '
+              'launcher token, Client companion token, Account session may '
+              'still be stored) and no setting was erased.'),
           findsOneWidget);
       // Still blocked, and both ways out are still offered.
       expect(Settings.loadFailed, isTrue);
@@ -102,12 +102,21 @@ void main() {
       await tester.tap(find.byKey(const Key('preferences-reset-confirm')));
       await tester.pumpAndSettle();
 
-      // Loaded, not erased: the notice is gone and everything is still there.
+      // Loaded, not erased: one line says so, and everything is still
+      // there.
+      final banner = find.byKey(const Key('preferences-load-error-banner'));
       expect(
-        find.byKey(const Key('preferences-load-error-banner')),
-        findsNothing,
-      );
+          find.descendant(
+              of: banner,
+              matching: find.textContaining('Nothing was erased: your saved '
+                  'settings loaded this time')),
+          findsOneWidget);
+      expect(find.byKey(const Key('preferences-load-reset')), findsNothing);
+      expect(find.byKey(const Key('preferences-load-retry')), findsNothing);
       expect(Settings.loadFailed, isFalse);
+      await tester.tap(find.byKey(const Key('preferences-load-dismiss')));
+      await tester.pumpAndSettle();
+      expect(banner, findsNothing);
       final prefs = await SharedPreferences.getInstance();
       expect(prefs.getString('sonder_server_url'), 'https://home.example');
       expect(prefs.getString('sonder_theme_mode'), 'dark');

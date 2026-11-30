@@ -20,8 +20,10 @@ extension _ConnectionPage on _SettingsScreenState {
       if (_keyUnbound)
         FieldNote(
           StatusKind.note,
-          'This key has not been sent anywhere yet. Test connection or Save '
-          'uses it for ${_SettingsScreenState._hostOr(_server.text, 'this server')}.',
+          'This key is not sent to '
+          '${_SettingsScreenState._hostOr(_server.text, 'this server')} yet. '
+          'Test connection or Save starts using it there; until then '
+          'Login, Register and the model picker go without it.',
           key: const Key('settings-key-unbound'),
         ),
       if (_cleartextKeyAtRisk) _cleartextKeyChoice(context),

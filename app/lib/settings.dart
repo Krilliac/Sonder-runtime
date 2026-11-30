@@ -85,8 +85,10 @@ class SettingsResetException implements Exception {
   /// Credentials erased before the failure, by the names the app shows.
   final List<String> removedCredentials;
 
-  /// Credentials still stored: the one that failed and those after it.
-  /// Empty when every credential went and the preference store failed.
+  /// Credentials not known to be gone: the one whose removal failed (one
+  /// of its copies may already be deleted) and those after it, which were
+  /// not touched. Empty when every credential went and the preference
+  /// store failed.
   final List<String> keptCredentials;
 
   const SettingsResetException({
@@ -104,13 +106,13 @@ class SettingsResetException implements Exception {
     }
     if (removedCredentials.isEmpty) {
       return 'Reset settings failed: the preference store or system keyring '
-          'could not be changed. No credential was removed '
-          '(${keptCredentials.join(', ')} are untouched) and no setting was '
-          'erased.';
+          'could not be changed. No credential is known to be removed '
+          '(${keptCredentials.join(', ')} may still be stored) and no '
+          'setting was erased.';
     }
     return 'Reset settings stopped partway: the system keyring or '
         'preference store could not be changed. Removed: '
-        '${removedCredentials.join(', ')}. Not removed: '
+        '${removedCredentials.join(', ')}. May still be stored: '
         '${keptCredentials.join(', ')}. No setting was erased.';
   }
 
@@ -1106,7 +1108,7 @@ class Settings {
   /// Throws [SettingsResetException], changing nothing about [loadFailed],
   /// when the store or the keyring still cannot be written. Credentials go
   /// one by one, so the exception names the ones already removed and the
-  /// ones still stored.
+  /// ones that may still be stored.
   static Future<void> resetStored({CredentialStore? credentialStore}) async {
     final labels = [for (final key in _credentialKeys) _credentialLabels[key]!];
     final SharedPreferences p;
@@ -1123,8 +1125,9 @@ class Settings {
     for (var i = 0; i < _credentialKeys.length; i++) {
       final key = _credentialKeys[i];
       try {
-        // The legacy plaintext copy first: if either step fails, the
-        // credential is still stored and is reported as not removed.
+        // The legacy plaintext copy first. If the keyring delete then
+        // fails, the keyring copy is still there; if the first step
+        // fails, both are. Either way it is reported as possibly stored.
         await p.remove(key);
         await credentials.delete(key);
       } catch (_) {
