@@ -24,7 +24,7 @@ _STATES = frozenset({"ready", "degraded", "unavailable", "unknown"})
 _DISCOVERY_SUFFIX = "/.well-known/sonder-telemetry"
 _STAT_KEYS = (
     "subscribers", "emitted_events", "dropped_events", "retained_events",
-    "buffer_capacity",
+    "buffer_capacity", "emit_failures",
 )
 _IMAGE_BACKENDS = frozenset({"openai_api", "ollama"})
 _ALLOW_SECURITY_MODEL_TOOLS_ENV = "SONDER_ALLOW_SECURITY_MODEL_TOOLS"
