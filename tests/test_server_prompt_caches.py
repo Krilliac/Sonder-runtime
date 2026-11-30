@@ -112,3 +112,61 @@ def test_system_profile_caches_by_mtime_and_invalidates_on_write(tmp_path, monke
     fourth = system_profile.system_prompt()
     assert "v3 external edit" in fourth
     assert len(open_reads) == 3
+
+
+def test_think_option_unsupported_cache_is_bounded_oldest_first():
+    saved = set(server._THINK_OPTION_UNSUPPORTED_CACHE)
+    server._THINK_OPTION_UNSUPPORTED_CACHE.clear()
+    try:
+        for i in range(300):
+            server._remember_unsupported_think_option(f"think-model-{i}")
+        assert len(server._THINK_OPTION_UNSUPPORTED_CACHE) <= 256
+        assert server._think_option_supported("think-model-0") is True
+        assert server._think_option_supported("think-model-299") is False
+    finally:
+        server._THINK_OPTION_UNSUPPORTED_CACHE.clear()
+        server._THINK_OPTION_UNSUPPORTED_CACHE.update(saved)
+
+
+def test_model_prompt_identity_cache_is_bounded_oldest_first(monkeypatch):
+    monkeypatch.setattr(server, "BASE", "http://127.0.0.1:11434")
+    monkeypatch.setattr(
+        server,
+        "OLLAMA_POOL",
+        SimpleNamespace(configured_origins=("http://127.0.0.1:11434",)),
+    )
+    monkeypatch.setattr(server, "_get", lambda *_a, **_k: {})
+    server._MODEL_PROMPT_IDENTITY_CACHE.clear()
+    try:
+        for i in range(300):
+            assert server._model_prompt_identity(f"missing-id-{i}") == (None, None)
+        assert len(server._MODEL_PROMPT_IDENTITY_CACHE) <= 256
+        assert "missing-id-0" not in server._MODEL_PROMPT_IDENTITY_CACHE
+        assert "missing-id-299" in server._MODEL_PROMPT_IDENTITY_CACHE
+    finally:
+        server._MODEL_PROMPT_IDENTITY_CACHE.clear()
+
+
+def test_model_context_and_geometry_caches_are_bounded_oldest_first(monkeypatch):
+    monkeypatch.setattr(
+        server,
+        "_get",
+        lambda _path, model=None: {
+            "object": "list",
+            "data": [{"id": model or "", "context_length": 8192}],
+        },
+    )
+    server._MODEL_CONTEXT_CACHE.clear()
+    server._MODEL_GEOMETRY_CACHE.clear()
+    try:
+        for i in range(300):
+            server._model_context_metadata(f"ctx-model-{i}")
+        assert len(server._MODEL_CONTEXT_CACHE) <= 256
+        assert len(server._MODEL_GEOMETRY_CACHE) <= 256
+        assert "ctx-model-0" not in server._MODEL_CONTEXT_CACHE
+        assert "ctx-model-299" in server._MODEL_CONTEXT_CACHE
+        assert "ctx-model-0" not in server._MODEL_GEOMETRY_CACHE
+        assert "ctx-model-299" in server._MODEL_GEOMETRY_CACHE
+    finally:
+        server._MODEL_CONTEXT_CACHE.clear()
+        server._MODEL_GEOMETRY_CACHE.clear()

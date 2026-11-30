@@ -908,7 +908,22 @@ _THINKING_CAPABILITY_LOCK = threading.Lock()
 # request switch that asks for it.  Keep that transport capability separate
 # from the observed reasoning cache: disabling the request switch must not
 # make the model look non-reasoning for budgeting or output handling.
+_MODEL_METADATA_CACHE_MAX_SIZE = 256
+
+
+def _bounded_cache_put(cache, key, value, max_size=_MODEL_METADATA_CACHE_MAX_SIZE):
+    """Insert ``key`` into ``cache`` with oldest-first eviction at ``max_size``."""
+    if key in cache:
+        del cache[key]
+    cache[key] = value
+    cap = max(1, int(max_size))
+    while len(cache) > cap:
+        oldest = next(iter(cache))
+        del cache[oldest]
+
+
 _THINK_OPTION_UNSUPPORTED_CACHE = set()
+_THINK_OPTION_UNSUPPORTED_ORDER = {}
 def _apply_cloud_thinking_policy(payload, model, *, compact=False):
     """Apply hosted-model thinking controls without changing custom models."""
     return _apply_cloud_thinking_policy_controls(
@@ -955,7 +970,24 @@ def _remember_unsupported_think_option(model) -> None:
     if not name:
         return
     with _THINKING_CAPABILITY_LOCK:
+        if len(_THINK_OPTION_UNSUPPORTED_ORDER) > len(_THINK_OPTION_UNSUPPORTED_CACHE):
+            for stale in [
+                k for k in _THINK_OPTION_UNSUPPORTED_ORDER
+                if k not in _THINK_OPTION_UNSUPPORTED_CACHE
+            ]:
+                del _THINK_OPTION_UNSUPPORTED_ORDER[stale]
+        if name in _THINK_OPTION_UNSUPPORTED_ORDER:
+            del _THINK_OPTION_UNSUPPORTED_ORDER[name]
+        _THINK_OPTION_UNSUPPORTED_ORDER[name] = None
         _THINK_OPTION_UNSUPPORTED_CACHE.add(name)
+        cap = max(1, int(_MODEL_METADATA_CACHE_MAX_SIZE))
+        while len(_THINK_OPTION_UNSUPPORTED_CACHE) > cap:
+            if _THINK_OPTION_UNSUPPORTED_ORDER:
+                oldest = next(iter(_THINK_OPTION_UNSUPPORTED_ORDER))
+                del _THINK_OPTION_UNSUPPORTED_ORDER[oldest]
+                _THINK_OPTION_UNSUPPORTED_CACHE.discard(oldest)
+            else:
+                _THINK_OPTION_UNSUPPORTED_CACHE.pop()
 
 
 def _cloud_extra_usage_fallback(model, error):
@@ -1861,7 +1893,7 @@ def _model_prompt_identity(model):
         tokenizer = template_identity = None
     if not (tokenizer and template_identity):
         with _MODEL_PROMPT_IDENTITY_CACHE_LOCK:
-            _MODEL_PROMPT_IDENTITY_CACHE[key] = (now, tokenizer, template_identity)
+            _bounded_cache_put(_MODEL_PROMPT_IDENTITY_CACHE, key, (now, tokenizer, template_identity))
     return tokenizer, template_identity
 
 
@@ -1891,11 +1923,15 @@ def _model_context_metadata(model):
         from sonder_runtime.adapters.inference.model_context_probe import parse_model_metadata
         context_length, parameter_size, geometry, declared = parse_model_metadata(details, key)
         with _MODEL_CONTEXT_CACHE_LOCK:
-            _MODEL_GEOMETRY_CACHE[key] = geometry
+            _bounded_cache_put(_MODEL_GEOMETRY_CACHE, key, geometry)
     except Exception:
         pass
     with _MODEL_CONTEXT_CACHE_LOCK:
-        _MODEL_CONTEXT_CACHE[key] = (now, None, None) if declared is False else (now, context_length, parameter_size)
+        _bounded_cache_put(
+            _MODEL_CONTEXT_CACHE,
+            key,
+            (now, None, None) if declared is False else (now, context_length, parameter_size),
+        )
     return _MODEL_CONTEXT_MEMORY.settle(model, declared, context_length, parameter_size)
 
 
