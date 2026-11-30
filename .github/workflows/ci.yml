@@ -301,6 +301,7 @@ jobs:
           PYTEST_MANAGED_OWNER_DIAGNOSTIC_DIR: ${{ runner.temp }}/sonder-owner-diagnostics
         run: >-
           & "$env:RUNNER_TEMP\sonder-ci-venv\Scripts\python.exe" -m pytest -q
+          -n auto --dist loadfile
           -p tests.fleet_stall_diagnostics
           --fleet-stall-evidence-dir "$env:RUNNER_TEMP/sonder-fleet-diagnostics"
           tests/test_managed_runtime_payload.py
@@ -402,6 +403,7 @@ jobs:
         timeout-minutes: 8
         run: >-
           & "$env:RUNNER_TEMP\sonder-ci-venv\Scripts\python.exe" -m pytest -q -rs
+          -n auto --dist loadfile
           tests/test_build_environment_windows_fakes.py
           tests/test_debug_windows_fakes.py
           tests/test_host_tool_discovery_windows.py
