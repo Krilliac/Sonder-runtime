@@ -2241,7 +2241,7 @@ def _validate(config: SonderConfig, errors: list[str]) -> None:
         and tls_terminated_by_proxy is True
         and auth_mode_is_exact_string
         and auth_mode in ("api-key", "both", "either")
-        and require_account is not True
+        and not (require_account is True and auth_mode == "api-key")
         and not _has_minimum_api_key(api_key)
     ):
         # A TLS-terminating proxy makes remote callers arrive from loopback,
@@ -2249,7 +2249,7 @@ def _validate(config: SonderConfig, errors: list[str]) -> None:
         # account-secret minimum is enforced at bind time (serve.py).
         errors.append(
             "tls_terminated_by_proxy requires SONDER_API_KEY of at least "
-            f"{MIN_API_KEY_LENGTH} characters for api-key authentication"
+            f"{MIN_API_KEY_LENGTH} characters for auth_mode {auth_mode!r}"
         )
     if profile_is_exact_string and profile == "server-private":
         if not _has_minimum_api_key(api_key):

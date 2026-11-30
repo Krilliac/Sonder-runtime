@@ -824,3 +824,40 @@ def test_loopback_without_proxy_keeps_short_key_allowed(tmp_path):
     toml = _loopback_proxy_toml(tmp_path, False)
     config = load_config(toml, env={"SONDER_API_KEY": "short"})
     assert config.server.tls_terminated_by_proxy is False
+
+
+def _loopback_proxy_account_toml(tmp_path, auth_mode: str):
+    toml = tmp_path / "sonder.toml"
+    toml.write_text(
+        f"""
+[server]
+host = "127.0.0.1"
+auth_mode = "{auth_mode}"
+require_account = true
+tls_terminated_by_proxy = true
+""",
+        encoding="utf-8",
+    )
+    return toml
+
+
+@pytest.mark.parametrize("auth_mode", ["both", "either"])
+def test_loopback_proxy_require_account_still_needs_key_for_both_either(tmp_path, auth_mode):
+    toml = _loopback_proxy_account_toml(tmp_path, auth_mode)
+    with pytest.raises(ConfigError) as excinfo:
+        load_config(toml, env={"SONDER_API_KEY": "short"})
+    assert any(
+        "tls_terminated_by_proxy requires SONDER_API_KEY" in e
+        and repr(auth_mode) in e
+        for e in excinfo.value.errors
+    )
+
+
+def test_loopback_proxy_require_account_api_key_mode_needs_no_key(tmp_path):
+    toml = _loopback_proxy_account_toml(tmp_path, "api-key")
+    errors: list[str] = []
+    try:
+        load_config(toml, env={})
+    except ConfigError as exc:
+        errors = list(exc.errors)
+    assert not any("tls_terminated_by_proxy requires SONDER_API_KEY" in e for e in errors)

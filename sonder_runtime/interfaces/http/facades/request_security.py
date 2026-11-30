@@ -1124,16 +1124,27 @@ def validate_bind_security(
         "local-open": False,
     }.get(mode, False)
     if loopback:
-        # A TLS-terminating proxy makes every remote caller arrive from a
-        # loopback socket, so loopback is no evidence of a local-only caller.
+        # A TLS-terminating proxy makes remote callers arrive from loopback,
+        # so loopback is no evidence of a local-only caller.
         if not secure:
             logger.critical(
                 f"bind security violation: loopback host={host!r} behind a TLS proxy "
                 f"with auth_mode={mode!r} lacks strong credentials, refusing to start"
             )
+            problems = []
+            if mode == "local-open":
+                problems.append("local-open is never allowed behind a proxy")
+            if mode in ("api-key", "both", "either") and not strong_api:
+                problems.append(
+                    f"SONDER_API_KEY must be at least {min_api_key_length} characters"
+                )
+            if mode in ("account", "both", "either") and not strong_account:
+                problems.append(
+                    f"SONDER_AUTH_SECRET must be at least {min_account_secret_length} characters"
+                )
             raise RuntimeError(
                 "tls_terminated_by_proxy requires explicitly configured strong "
-                "authentication; local-open is never allowed behind a proxy"
+                f"authentication: {'; '.join(problems)}"
             )
         return
     logger.warning(

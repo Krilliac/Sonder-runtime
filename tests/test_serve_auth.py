@@ -4004,3 +4004,23 @@ def test_loopback_without_tls_proxy_keeps_local_dev_credentials(mode, api_key, s
         "127.0.0.1", api_key=api_key, auth_mode=mode, auth_secret=secret,
         tls_terminated_by_proxy=False,
     )
+
+
+def test_loopback_proxy_refusal_names_the_short_credential_without_values():
+    with pytest.raises(RuntimeError) as excinfo:
+        ts._validate_bind_security(
+            "127.0.0.1", api_key="shortvalue", auth_mode="both",
+            auth_secret=_PROXY_STRONG_ACCOUNT,
+            tls_terminated_by_proxy=True,
+        )
+    message = str(excinfo.value)
+    assert f"SONDER_API_KEY must be at least {runtime_config.MIN_API_KEY_LENGTH}" in message
+    assert "SONDER_AUTH_SECRET" not in message
+    assert "local-open" not in message
+    assert "shortvalue" not in message
+
+    with pytest.raises(RuntimeError, match="local-open is never allowed behind a proxy"):
+        ts._validate_bind_security(
+            "127.0.0.1", api_key="", auth_mode="local-open", auth_secret="",
+            tls_terminated_by_proxy=True,
+        )
