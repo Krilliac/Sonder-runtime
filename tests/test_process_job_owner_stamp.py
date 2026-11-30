@@ -82,7 +82,7 @@ def _stale(identity: str) -> str:
 
 
 # 17
-def test_start_stamps_this_process_as_owner_and_stays_pending():
+def test_start_stamps_this_process_as_owner_and_is_running():
     registry = DurableJobRegistry()
     provider = SubprocessJobProvider(
         registry, process_cleanup=_Cleanup(), launcher=lambda *_a, **_k: _Process(),
@@ -96,7 +96,7 @@ def test_start_stamps_this_process_as_owner_and_stays_pending():
         ("python", "-c", "pass"), max_descendants=2,
     ))
     view = registry.view(job_id)
-    assert view.record.status is JobStatus.PENDING
+    assert view.record.status is JobStatus.RUNNING
     assert view.metadata["owner_pid"] == os.getpid()
     assert view.metadata["owner_identity"] == process_identity(os.getpid())
     assert view.metadata["owner_identity"] != "fake-child-identity"

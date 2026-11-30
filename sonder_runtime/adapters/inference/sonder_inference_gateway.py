@@ -47,6 +47,7 @@ import math
 import numbers
 import os
 import re
+import secrets
 import socket
 import ssl  # noqa: F401  (tests patch ssl through this module)
 import sys
@@ -67,6 +68,7 @@ from urllib.parse import quote, urlsplit, urlunsplit
 from ...application.chat import stream_sink
 from ...application.chat.provider_bridge import UnsupportedProviderFeature
 from ...application.context import OperationContext, current_operation_context, local_owner_context
+from ...application.observability.trace_context import child_context, format_traceparent
 from ...application.ports.model_gateway import (
     Embedding,
     ModelRequest,
@@ -1595,7 +1597,33 @@ def correlation_headers(
         headers["X-Sonder-Priority"] = priority
     if not context.cloud_allowed:
         headers["X-Sonder-Local-Only"] = "1"
+    traceparent = _traceparent_header(context)
+    if traceparent is not None:
+        headers["traceparent"] = traceparent
     return headers
+
+
+def _traceparent_header(context: OperationContext) -> str | None:
+    """A valid W3C ``traceparent`` for this turn, or ``None``.
+
+    Sent only on Sonder-Inference calls (this module's ``correlation_headers``
+    is wired to no third-party provider): a trace id is correlation metadata
+    that must not reach an outside service.  A missing or malformed context
+    yields no header; nothing is ever repaired or invented.
+    """
+    parent = getattr(context, "trace_parent", None)
+    if parent is None:
+        return None
+    try:
+        # Validate the caller's context first (child_context ignores its parent
+        # id), then send a fresh span under the same trace id per request.
+        format_traceparent(parent)
+        child = child_context(parent, secrets.token_hex(8))
+        # W3C Trace Context: unknown trace-flags are zeroed on outgoing
+        # requests; only the sampled bit (0x01) is defined at level 1.
+        return format_traceparent(replace(child, flags=child.flags & 0x01))
+    except (TypeError, ValueError, AttributeError):
+        return None
 
 
 def _rfc3339(moment: datetime) -> str:
@@ -2517,6 +2545,45 @@ class SonderInferenceGateway(OpenAICompatibleGateway):
     def served_tier_models(self) -> Mapping[str, Mapping[str, str]]:
         """``{provider: {tier: model}}`` from configuration alone (no I/O)."""
         return {PROVIDER_ID: self._tier_models(self.settings())}
+
+    # -- exact token count (/v1/tokenize) ------------------------------------
+
+    def post_tokenize(self, model: str, text: str, *, timeout: float) -> dict:
+        """POST ``/v1/tokenize`` for ``text`` and return the response object.
+
+        The count is advisory, so this call is stricter than a generation:
+        it is always sent local-only (``cloud_allowed`` is forced off on the
+        operation context, so ``X-Sonder-Local-Only: 1`` is set and an endpoint
+        that is not loopback or an approved private worker is refused by
+        ``_enforce_consent``), and it is never sent for a model that
+        ``_is_remote_cloud_model`` identifies as cloud-served, judged from the
+        model name and the endpoint's health document.  It checks readiness
+        first (cached health), so an unready endpoint fails fast.  It sends
+        the same credentials and correlation headers as other calls.  Raises
+        on any failure; the HTTP status stays as ``__cause__.code``.  Callers
+        (``si_tokenize``) treat every failure as "no exact count".
+        """
+        settings = self.settings()
+        ambient = current_operation_context() or local_owner_context(
+            correlation_id="context-fit-tokenize", source="http",
+        )
+        context = replace(ambient, cloud_allowed=False)
+        cfg = OpenAICompatibleConfig(
+            base_url=settings.base_url, api_key=settings.api_key, model=model,
+        )
+        self._enforce_consent(cfg, context)
+        self._call.settings = settings
+        snap = self._require_ready(settings, timeout)
+        if self._is_remote_cloud_model(snap.document, model):
+            raise Forbidden(
+                "model %r is served by a remote cloud provider; its prompt is not "
+                "sent to /v1/tokenize" % model
+            )
+        with trust_scope(settings.ca_bundle):
+            return self._post(
+                "/v1/tokenize", {"model": model, "content": text}, cfg, timeout,
+                context=context,
+            )
 
     # -- launch-profile metadata (/v1/models) --------------------------------
 

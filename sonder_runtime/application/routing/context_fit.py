@@ -3,7 +3,9 @@
 Before a chat turn runs, its prompt (history plus the new message) is
 estimated with the runtime's cheap estimator
 (:func:`sonder_runtime.application.routing.long_context_overflow.estimate_prompt_tokens`,
-the context-health estimator; no tokenizer).  The estimate is compared with
+the context-health estimator).  For a Sonder Inference tier whose window the
+estimate is near, the adapter replaces the estimate with the endpoint's own
+token count (``POST /v1/tokenize``) when it answers.  The count is compared with
 the context length of the model the turn's first rung is bound to:
 
 * a Sonder Inference tier: the ``context_length`` its launch profile
@@ -86,6 +88,8 @@ class FitDecision:
     estimated_tokens: int
     target: TierWindow | None = None
     reason: str = ""
+    # True when ``estimated_tokens`` is the inference server's own count.
+    counted: bool = False
 
     @property
     def switched(self) -> bool:
@@ -109,9 +113,10 @@ class FitDecision:
     def error_text(self) -> str:
         """The actionable failure for a turn no configured tier can hold."""
         lines = [
-            "this request is about %d tokens (estimated), which does not fit %s; "
+            "this request is about %d tokens (%s), which does not fit %s; "
             "it was not sent, so nothing was truncated." % (
-                self.estimated_tokens, self.start.describe(),
+                self.estimated_tokens, "counted" if self.counted else "estimated",
+                self.start.describe(),
             ),
         ]
         if self.reason:
