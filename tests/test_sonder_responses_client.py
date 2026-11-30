@@ -1341,3 +1341,78 @@ def test_validate_data_image_uri_rejects_oversized_base64_before_decode(
     oversized_uri = "data:image/png;base64," + ("A" * (MAX_IMAGE_BASE64_CHARS + 4))
     with pytest.raises(InvalidInput, match="maximum encoded size"):
         validate_data_image_uri(oversized_uri)
+
+
+def test_session_history_is_bounded_and_preserves_chaining() -> None:
+    turn_idx = {"n": 0}
+    seen_prev_ids: list[object] = []
+
+    class _MemResp:
+        status = 200
+        headers = {"Content-Type": "application/json"}
+
+        def __init__(self, raw: bytes) -> None:
+            self._buf = io.BytesIO(raw)
+
+        def read(self, size: int = -1) -> bytes:
+            return self._buf.read(size)
+
+        def close(self) -> None:
+            self._buf.close()
+
+        def __enter__(self) -> "_MemResp":
+            return self
+
+        def __exit__(self, *args: object) -> None:
+            self.close()
+
+    class _MemOpener(urllib.request.OpenerDirector):
+        def open(self, fullurl: object, data: object = None, timeout: object = None) -> object:  # type: ignore[override]
+            raw_body = getattr(fullurl, "data", None) if data is None else data
+            body = json.loads(bytes(raw_body).decode("utf-8")) if isinstance(raw_body, (bytes, bytearray)) else {}
+            seen_prev_ids.append(body.get("previous_response_id"))
+            turn_idx["n"] += 1
+            n = turn_idx["n"]
+            doc = _sample_response_doc(output_text=f"turn-{n}")
+            doc["id"] = f"resp_{n}"
+            return _MemResp(json.dumps(doc).encode("utf-8"))
+
+    client = SonderResponsesClient(
+        SonderResponsesConfig(base_url="http://127.0.0.1:11437"),
+        opener_factory=lambda _budget: _MemOpener(),
+    )
+
+    # 1. Default session history is bounded (does not grow without bound across 40 turns)
+    default_session = client.start_session()
+    for i in range(40):
+        default_session.send(f"msg-{i}")
+    assert len(default_session.history) == 32
+    assert default_session.history[0].id == "resp_9"
+    assert default_session.history[-1].id == "resp_40"
+    assert default_session.last_response_id == "resp_40"
+
+    # 2. Custom max_history bound retains only the most recent N results while chaining continues
+    turn_idx["n"] = 0
+    seen_prev_ids.clear()
+    bounded_session = client.start_session(max_history=3)
+    for i in range(5):
+        bounded_session.send(f"step-{i}")
+    assert [r.id for r in bounded_session.history] == ["resp_3", "resp_4", "resp_5"]
+    assert bounded_session.last_response_id == "resp_5"
+    assert seen_prev_ids == [None, "resp_1", "resp_2", "resp_3", "resp_4"]
+    bounded_session.reset()
+    assert bounded_session.history == ()
+
+    # 3. max_history=0 retains zero history entries while still chaining previous_response_id
+    turn_idx["n"] = 0
+    zero_session = client.start_session(max_history=0)
+    zero_session.send("one")
+    zero_session.send("two")
+    assert zero_session.history == ()
+    assert zero_session.last_response_id == "resp_2"
+
+    # 4. Negative or boolean max_history is rejected
+    with pytest.raises(InvalidInput):
+        client.start_session(max_history=-1)
+    with pytest.raises(InvalidInput):
+        client.start_session(max_history=True)  # type: ignore[arg-type]

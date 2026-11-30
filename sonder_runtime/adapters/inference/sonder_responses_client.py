@@ -44,6 +44,7 @@ import threading
 import time
 import urllib.error
 import urllib.request
+from collections import deque
 from collections.abc import Callable, Generator, Iterator, Mapping, Sequence
 from dataclasses import dataclass, field, replace
 from pathlib import Path
@@ -85,6 +86,7 @@ from .si_text_capture import no_capture_headers
 API_VERSION = 1
 DEFAULT_BASE_URL = "http://127.0.0.1:11437"
 DEFAULT_MODEL = "default"
+DEFAULT_SESSION_HISTORY_LIMIT = 32
 RESPONSES_PATH = "/v1/responses"
 
 ACCEPTED_LOOPBACK_HOSTS: tuple[str, ...] = ("127.0.0.1", "localhost", "::1")
@@ -2378,6 +2380,7 @@ class SonderResponsesClient:
         deadline_ms: int | None = None,
         reasoning_budget: int | None = None,
         correlation: ResponsesCorrelationHeaders | None = None,
+        max_history: int = DEFAULT_SESSION_HISTORY_LIMIT,
     ) -> "SonderResponsesSession":
         """Create a stateful multi-turn ``previous_response_id`` session."""
         return SonderResponsesSession(
@@ -2399,6 +2402,7 @@ class SonderResponsesClient:
             deadline_ms=deadline_ms,
             reasoning_budget=reasoning_budget,
             correlation=correlation,
+            max_history=max_history,
         )
 
 
@@ -2427,7 +2431,10 @@ class SonderResponsesSession:
         reasoning_budget: int | None = None,
         correlation: ResponsesCorrelationHeaders | None = None,
         initial_response_id: str | None = None,
+        max_history: int = DEFAULT_SESSION_HISTORY_LIMIT,
     ) -> None:
+        if isinstance(max_history, bool) or not isinstance(max_history, int) or max_history < 0:
+            raise InvalidInput("max_history must be a non-negative integer")
         self._client = client
         self._model = model
         self._instructions = instructions
@@ -2446,10 +2453,15 @@ class SonderResponsesSession:
         self._deadline_ms = deadline_ms
         self._reasoning_budget = reasoning_budget
         self._correlation = correlation
+        self._max_history = max_history
         self._lock = threading.Lock()
         self._last_response_id: str | None = initial_response_id
         self._session_key: str | None = prompt_cache_key
-        self._history: list[ResponsesResult] = []
+        self._history: deque[ResponsesResult] = deque(maxlen=max_history)
+
+    @property
+    def max_history(self) -> int:
+        return self._max_history
 
     @property
     def last_response_id(self) -> str | None:
@@ -2594,6 +2606,7 @@ __all__ = [
     "API_VERSION",
     "DEFAULT_BASE_URL",
     "DEFAULT_MODEL",
+    "DEFAULT_SESSION_HISTORY_LIMIT",
     "MAX_DEADLINE_MS",
     "MAX_IMAGES_PER_REQUEST",
     "MAX_IMAGE_BASE64_CHARS",
