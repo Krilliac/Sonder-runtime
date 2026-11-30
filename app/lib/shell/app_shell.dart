@@ -540,7 +540,16 @@ class _AppShellState extends State<AppShell>
       showSonderToast(context, 'No answer to copy yet.', kind: StatusKind.note);
       return;
     }
-    await Clipboard.setData(ClipboardData(text: answer));
+    try {
+      await Clipboard.setData(ClipboardData(text: answer));
+    } catch (_) {
+      // The platform refused the clipboard (no permission, no focus).
+      if (mounted) {
+        showSonderToast(context, "Couldn't copy the last answer.",
+            kind: StatusKind.fail);
+      }
+      return;
+    }
     if (!mounted) return;
     showSonderToast(context, 'Last answer copied.');
   }

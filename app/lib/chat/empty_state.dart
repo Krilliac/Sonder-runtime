@@ -45,12 +45,15 @@ class ChatEmptyState extends StatelessWidget {
   /// (reuses [ApprovalsWatch.waiting]). Null or 0 hides the control.
   final ValueListenable<int?>? pendingApprovals;
 
-  /// Optional count of returned/unread work runs ready for review.
-  /// Null or 0 hides the control.
+  /// Optional count of returned work runs the person has not seen yet
+  /// (their answers sit in other conversations). Null or 0 hides the control.
   final ValueListenable<int?>? returnedWorkRuns;
 
-  /// Opens the Runtime page when an item in the 'Needs you' row is activated.
+  /// Opens the Runtime page, where pending approvals are reviewed.
   final VoidCallback? onOpenRuntime;
+
+  /// Opens the conversation that holds the newest unseen work-run answer.
+  final VoidCallback? onOpenReturnedWork;
 
   const ChatEmptyState({
     super.key,
@@ -61,6 +64,7 @@ class ChatEmptyState extends StatelessWidget {
     this.pendingApprovals,
     this.returnedWorkRuns,
     this.onOpenRuntime,
+    this.onOpenReturnedWork,
   });
 
   @override
@@ -108,6 +112,7 @@ class ChatEmptyState extends StatelessWidget {
                         pendingApprovals: pendingApprovals,
                         returnedWorkRuns: returnedWorkRuns,
                         onOpenRuntime: onOpenRuntime,
+                        onOpenReturnedWork: onOpenReturnedWork,
                       ),
                     const SizedBox(height: SonderSpace.x3),
                     Wrap(
@@ -263,11 +268,13 @@ class _NeedsYouRow extends StatelessWidget {
   final ValueListenable<int?>? pendingApprovals;
   final ValueListenable<int?>? returnedWorkRuns;
   final VoidCallback? onOpenRuntime;
+  final VoidCallback? onOpenReturnedWork;
 
   const _NeedsYouRow({
     required this.pendingApprovals,
     required this.returnedWorkRuns,
     required this.onOpenRuntime,
+    required this.onOpenReturnedWork,
   });
 
   @override
@@ -319,8 +326,8 @@ class _NeedsYouRow extends StatelessWidget {
                       icon: Icons.assignment_turned_in_outlined,
                       iconColor: tokens.accentText,
                       label: returnedLabel,
-                      semanticLabel: '$returnedLabel — open Runtime',
-                      onPressed: onOpenRuntime,
+                      semanticLabel: '$returnedLabel — open the conversation',
+                      onPressed: onOpenReturnedWork,
                     ),
                 ],
               ),

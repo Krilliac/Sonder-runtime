@@ -1,3 +1,4 @@
+import 'package:flutter/foundation.dart' show ValueListenable;
 import 'package:flutter/material.dart';
 
 import '../api.dart';
@@ -16,12 +17,14 @@ String _grouped(int n) {
 }
 
 /// Opens the context usage breakdown as a bottom sheet on narrow viewports
-/// and a compact dialog on wider ones.
+/// and a compact dialog on wider ones. While [replyStreaming] is true the
+/// compaction preview is disabled and says why.
 Future<void> showContextSheet(
   BuildContext context, {
   required ContextHealth health,
   String? usageText,
   VoidCallback? onPreviewCompaction,
+  ValueListenable<bool>? replyStreaming,
 }) {
   final narrow = MediaQuery.sizeOf(context).width < 600;
   if (narrow) {
@@ -37,6 +40,7 @@ Future<void> showContextSheet(
             health: health,
             usageText: usageText,
             onPreviewCompaction: onPreviewCompaction,
+            replyStreaming: replyStreaming,
           ),
         ),
       ),
@@ -48,12 +52,20 @@ Future<void> showContextSheet(
       insetPadding: const EdgeInsets.all(SonderSpace.xxl),
       child: ConstrainedBox(
         constraints: const BoxConstraints(maxWidth: 420),
-        child: Padding(
-          padding: const EdgeInsets.all(SonderSpace.xl),
-          child: ContextSheet(
-            health: health,
-            usageText: usageText,
-            onPreviewCompaction: onPreviewCompaction,
+        // A bare Dialog does not name its route; the bottom sheet does.
+        child: Semantics(
+          scopesRoute: true,
+          namesRoute: true,
+          explicitChildNodes: true,
+          label: 'Context breakdown',
+          child: Padding(
+            padding: const EdgeInsets.all(SonderSpace.xl),
+            child: ContextSheet(
+              health: health,
+              usageText: usageText,
+              onPreviewCompaction: onPreviewCompaction,
+              replyStreaming: replyStreaming,
+            ),
           ),
         ),
       ),
@@ -68,12 +80,20 @@ class ContextSheet extends StatelessWidget {
   final String? usageText;
   final VoidCallback? onPreviewCompaction;
 
+  /// True while a reply is streaming: `/compact` cannot be sent then, so the
+  /// preview button is disabled and says why. Null reads as never.
+  final ValueListenable<bool>? replyStreaming;
+
   const ContextSheet({
     super.key,
     required this.health,
     this.usageText,
     this.onPreviewCompaction,
+    this.replyStreaming,
   });
+
+  static const ValueListenable<bool> _idle =
+      AlwaysStoppedAnimation<bool>(false);
 
   @override
   Widget build(BuildContext context) {
@@ -105,86 +125,99 @@ class ContextSheet extends StatelessWidget {
         : '${health.liveTurns}';
     final preview = onPreviewCompaction;
 
-    return Semantics(
-      scopesRoute: true,
-      namesRoute: true,
-      explicitChildNodes: true,
-      label: 'Context breakdown',
-      child: Column(
-        key: const Key('context-sheet'),
-        mainAxisSize: MainAxisSize.min,
-        crossAxisAlignment: CrossAxisAlignment.stretch,
-        children: [
-          Row(
-            children: [
-              Expanded(
-                child: Text(
-                  'Context',
-                  style: text.titleMedium?.copyWith(fontWeight: FontWeight.w600),
-                ),
-              ),
-              StatusPill(statusKind, word: statusWord, dense: true),
-              const SizedBox(width: SonderSpace.xs),
-              IconButton(
-                tooltip: 'Close',
-                icon: const Icon(Icons.close, size: 18),
-                onPressed: () => Navigator.of(context).pop(),
-              ),
-            ],
-          ),
-          const SizedBox(height: SonderSpace.xs),
-          Text(
-            summary,
-            style: text.bodySmall?.copyWith(color: tokens.text2),
-          ),
-          const SizedBox(height: SonderSpace.lg),
-          Meter(
-            value: fraction,
-            label: 'Tokens',
-            valueLabel: limit > 0
-                ? '${_grouped(used)} / ${_grouped(limit)} ($percent%)'
-                : _grouped(used),
-            warnAt: 0.75,
-            dangerAt: 0.90,
-          ),
-          const SizedBox(height: SonderSpace.lg),
-          Meter(
-            value: turnRatio,
-            label: 'Live turns',
-            valueLabel: turnValueLabel,
-          ),
-          if (health.totalTurns > 0)
-            Padding(
-              padding: const EdgeInsets.only(top: SonderSpace.xs),
+    // The route showing this (dialog or bottom sheet) scopes and names
+    // itself, so the sheet adds no route semantics of its own.
+    return Column(
+      key: const Key('context-sheet'),
+      mainAxisSize: MainAxisSize.min,
+      crossAxisAlignment: CrossAxisAlignment.stretch,
+      children: [
+        Row(
+          children: [
+            Expanded(
               child: Text(
-                '${health.liveTurns} live of ${health.totalTurns} total turns',
-                style: text.bodySmall?.copyWith(color: tokens.muted),
+                'Context',
+                style: text.titleMedium?.copyWith(fontWeight: FontWeight.w600),
               ),
             ),
-          if (preview != null) ...[
-            const SizedBox(height: SonderSpace.lg),
-            Divider(height: 1, color: tokens.hairline),
-            const SizedBox(height: SonderSpace.md),
-            Text(
-              'Preview only — runs /compact without modifying the session.',
-              style: text.bodySmall?.copyWith(color: tokens.muted),
-            ),
-            const SizedBox(height: SonderSpace.sm),
-            Align(
-              alignment: Alignment.centerLeft,
-              child: OutlinedButton.icon(
-                key: const Key('context-sheet-preview-compact'),
-                icon: const Icon(Icons.compress_rounded, size: 18),
-                label: const Text('Preview compaction'),
-                onPressed: () {
-                  Navigator.of(context).pop();
-                  preview();
-                },
-              ),
+            StatusPill(statusKind, word: statusWord, dense: true),
+            const SizedBox(width: SonderSpace.xs),
+            IconButton(
+              tooltip: 'Close',
+              icon: const Icon(Icons.close, size: 18),
+              onPressed: () => Navigator.of(context).pop(),
             ),
           ],
+        ),
+        const SizedBox(height: SonderSpace.xs),
+        Text(
+          summary,
+          style: text.bodySmall?.copyWith(color: tokens.text2),
+        ),
+        const SizedBox(height: SonderSpace.lg),
+        Meter(
+          value: fraction,
+          label: 'Tokens',
+          valueLabel: limit > 0
+              ? '${_grouped(used)} / ${_grouped(limit)} ($percent%)'
+              : _grouped(used),
+          warnAt: 0.75,
+          dangerAt: 0.90,
+        ),
+        const SizedBox(height: SonderSpace.lg),
+        Meter(
+          value: turnRatio,
+          label: 'Live turns',
+          valueLabel: turnValueLabel,
+        ),
+        if (health.totalTurns > 0)
+          Padding(
+            padding: const EdgeInsets.only(top: SonderSpace.xs),
+            child: Text(
+              '${health.liveTurns} live of ${health.totalTurns} total turns',
+              style: text.bodySmall?.copyWith(color: tokens.muted),
+            ),
+          ),
+        if (preview != null) ...[
+          const SizedBox(height: SonderSpace.lg),
+          Divider(height: 1, color: tokens.hairline),
+          const SizedBox(height: SonderSpace.md),
+          Text(
+            'Preview only — runs /compact without modifying the session.',
+            style: text.bodySmall?.copyWith(color: tokens.muted),
+          ),
+          const SizedBox(height: SonderSpace.sm),
+          ValueListenableBuilder<bool>(
+            valueListenable: replyStreaming ?? _idle,
+            builder: (context, streaming, _) => Column(
+              mainAxisSize: MainAxisSize.min,
+              crossAxisAlignment: CrossAxisAlignment.start,
+              children: [
+                OutlinedButton.icon(
+                  key: const Key('context-sheet-preview-compact'),
+                  icon: const Icon(Icons.compress_rounded, size: 18),
+                  label: const Text('Preview compaction'),
+                  onPressed: streaming
+                      ? null
+                      : () {
+                          Navigator.of(context).pop();
+                          preview();
+                        },
+                ),
+                if (streaming)
+                  Padding(
+                    padding: const EdgeInsets.only(top: SonderSpace.xs),
+                    child: Text(
+                      'Available when the reply finishes.',
+                      key: const Key('context-sheet-preview-blocked'),
+                      style: text.bodySmall?.copyWith(color: tokens.muted),
+                    ),
+                  ),
+              ],
+            ),
+          ),
         ],
-      ),
+      ],
     );
   }
 }

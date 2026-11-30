@@ -166,7 +166,8 @@ List<(String, List<_ShortcutEntry>)> _guide(ShortcutKeys k) => [
           const _ShortcutEntry([
             ['↑'],
             ['↓'],
-          ], 'Previous or next prompt', note: 'when empty or recalling'),
+          ], 'Previous or next prompt',
+              note: 'when empty, or at the edge of a recalled prompt'),
           const _ShortcutEntry([
             ['Esc']
           ], 'Stop reply', note: 'while streaming'),

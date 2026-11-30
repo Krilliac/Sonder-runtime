@@ -8,6 +8,7 @@ import 'package:sonder_runtime/chat/composer.dart';
 import 'package:sonder_runtime/chat/model_picker.dart';
 import 'package:sonder_runtime/runtime/model_routing.dart';
 import 'package:sonder_runtime/theme.dart';
+import 'package:sonder_runtime/ui/kit.dart' show RingMeter;
 import 'package:sonder_runtime/workspace_ui.dart' show conversationWidth;
 
 import 'chat_fakes.dart';
@@ -560,54 +561,244 @@ void main() {
     expect(tester.widget<Text>(summaryFinder).overflow, isNull);
   });
 
-  group('lazy list viewports (no shrinkWrap)', () {
-    testWidgets(
-        'command palette, command browser, and model picker disable shrinkWrap '
-        'inside bounded parents', (tester) async {
-      final manyModels = <String>[
-        'sonder',
-        for (var i = 0; i < 60; i++) 'local-model-$i:7b',
-      ];
-      final backend = FakeChatBackend()..models = manyModels;
+  group('bounded lists are as tall as their content', () {
+    testWidgets('one palette match gives a short card; many stay capped',
+        (tester) async {
+      final backend = _CatalogBackend(const CommandCatalog(
+        commands: [
+          SonderCommand(
+              name: '/help',
+              category: 'basic',
+              summary: 'List commands',
+              usage: '/help'),
+          SonderCommand(
+              name: '/stats',
+              category: 'basic',
+              summary: 'Show stats',
+              usage: '/stats'),
+          SonderCommand(
+              name: '/status',
+              category: 'basic',
+              summary: 'Show status',
+              usage: '/status'),
+        ],
+        categories: {'basic': 'Core commands'},
+        popular: ['/help'],
+      ));
       await pumpChat(tester, backend, size: const Size(1440, 900));
       await _settle(tester);
 
-      // Command palette disables shrinkWrap.
-      await tester.enterText(find.byType(TextField), '/');
+      await tester.enterText(find.byType(TextField), '/he');
       await _settle(tester);
-      final paletteList =
-          tester.widget<ListView>(find.byKey(const Key('command-palette')));
-      expect(paletteList.shrinkWrap, isFalse);
+      final list = find.byKey(const Key('command-palette'));
+      expect(find.descendant(of: list, matching: find.byType(CommandRow)),
+          findsOneWidget);
+      final row = tester.getSize(
+          find.descendant(of: list, matching: find.byType(CommandRow)));
+      // The list hugs its one row (plus its own padding) instead of filling
+      // the card's 320 px maximum.
+      expect(tester.getSize(list).height,
+          closeTo(row.height + 2 * SonderSpace.xs, 0.5));
+      final card = tester.getSize(find.byType(CommandPalette)).height;
+      expect(card, lessThan(160));
 
-      // Command browser categories and commands lists disable shrinkWrap.
-      await tester.tap(find.byKey(const Key('command-palette-browse')));
+      // More matches make a taller card.
+      await tester.enterText(find.byType(TextField), '/st');
       await _settle(tester);
-      final categoriesList = tester.widget<ListView>(
-          find.byKey(const Key('command-browser-categories')));
-      expect(categoriesList.shrinkWrap, isFalse);
-
-      await tester.enterText(
-          find.byKey(const Key('command-browser-search')), 'help');
-      await _settle(tester);
-      final commandsList = tester.widget<ListView>(
-          find.byKey(const Key('command-browser-commands')));
-      expect(commandsList.shrinkWrap, isFalse);
-
-      await tester.sendKeyEvent(LogicalKeyboardKey.escape);
-      await _settle(tester);
-
-      // Model picker disables shrinkWrap and renders lazily for large lists.
-      await tester.tap(_picker);
-      await _settle(tester);
-      final modelList =
-          tester.widget<ListView>(find.byKey(const Key('model-picker-list')));
-      expect(modelList.shrinkWrap, isFalse);
-      // Lazy builder: the 60th off-screen model is not eagerly mounted.
-      expect(
-          find.byKey(const Key('model-option-local-model-59:7b')), findsNothing);
+      expect(find.descendant(of: list, matching: find.byType(CommandRow)),
+          findsNWidgets(2));
+      expect(tester.getSize(find.byType(CommandPalette)).height,
+          greaterThan(card));
       expect(tester.takeException(), isNull);
-
       await unmountChat(tester);
     });
+
+    testWidgets('a long palette is capped at its maximum height and scrolls',
+        (tester) async {
+      final backend = _CatalogBackend(CommandCatalog(
+        commands: [
+          for (var i = 0; i < 40; i++)
+            SonderCommand(
+                name: '/cmd$i',
+                category: 'basic',
+                summary: 'Command $i',
+                usage: '/cmd$i'),
+        ],
+        categories: const {'basic': 'Core commands'},
+        popular: const ['/cmd0'],
+      ));
+      await pumpChat(tester, backend, size: const Size(1440, 900));
+      await _settle(tester);
+      await tester.enterText(find.byType(TextField), '/cmd');
+      await _settle(tester);
+      // 320 px of card, plus the 8 px gap under it.
+      expect(tester.getSize(find.byType(CommandPalette)).height,
+          closeTo(320 + SonderSpace.sm, 0.5));
+      // Still lazy: the last of 40 rows is not built.
+      expect(find.text('/cmd39'), findsNothing);
+      expect(tester.takeException(), isNull);
+      await unmountChat(tester);
+    });
+
+    testWidgets('a two-model picker gives a short popover', (tester) async {
+      final backend = FakeChatBackend()..models = const ['sonder', 'general'];
+      await pumpChat(tester, backend, size: const Size(1440, 900));
+      await _settle(tester);
+      await tester.tap(_picker);
+      await _settle(tester);
+      final list = find.byKey(const Key('model-picker-list'));
+      final rows = [
+        find.byKey(const Key('model-option-sonder')),
+        find.byKey(const Key('model-option-general')),
+      ];
+      final first = tester.getRect(rows.first);
+      final last = tester.getRect(rows.last);
+      final listRect = tester.getRect(list);
+      // The list ends right under its last row, and the popover right
+      // under the list: nothing is stretched to the 560 px maximum.
+      expect(listRect.bottom, closeTo(last.bottom + SonderSpace.xs, 0.5));
+      expect(tester.getRect(_panel).bottom, closeTo(listRect.bottom, 2));
+      expect(tester.getSize(_panel).height,
+          lessThan(4 * first.height + 120));
+      expect(tester.takeException(), isNull);
+      await unmountChat(tester);
+    });
+
+    testWidgets('a long model list is capped, scrolls and stays lazy',
+        (tester) async {
+      final backend = FakeChatBackend()
+        ..models = <String>[
+          'sonder',
+          for (var i = 0; i < 60; i++) 'local-model-$i:7b',
+        ];
+      await pumpChat(tester, backend, size: const Size(1440, 900));
+      await _settle(tester);
+      await tester.tap(_picker);
+      await _settle(tester);
+      expect(tester.getSize(_panel).height, lessThanOrEqualTo(560));
+      expect(tester.getSize(_panel).height, greaterThan(300));
+      expect(find.byKey(const Key('model-option-local-model-59:7b')),
+          findsNothing);
+      expect(tester.takeException(), isNull);
+      await unmountChat(tester);
+    });
+
+    testWidgets('the command browser is as tall as its results',
+        (tester) async {
+      const catalog = CommandCatalog(
+        categories: {'chat': 'Conversation helpers'},
+        commands: [
+          SonderCommand(
+            name: '/ensemble_answer',
+            usage: '/ensemble_answer <prompt>',
+            summary: 'Ask several tiers.',
+            category: 'chat',
+            risk: 'safe',
+          ),
+        ],
+      );
+      tester.view.physicalSize = const Size(1200, 900);
+      tester.view.devicePixelRatio = 1.0;
+      addTearDown(tester.view.reset);
+      await tester.pumpWidget(
+        MaterialApp(
+          theme: SonderTheme.dark,
+          home: const Scaffold(
+            body: CommandBrowser(catalog: catalog, fromServer: true),
+          ),
+        ),
+      );
+      await tester.pumpAndSettle();
+      // One category row, not a list stretched to the dialog's 620 px.
+      final categories = find.byKey(const Key('command-browser-categories'));
+      expect(
+          tester.getSize(categories).height,
+          closeTo(
+              tester
+                  .getSize(find.byKey(const Key('command-category-chat')))
+                  .height,
+              0.5));
+
+      await tester.enterText(
+          find.byKey(const Key('command-browser-search')), 'ens');
+      await tester.pumpAndSettle();
+      final commands = find.byKey(const Key('command-browser-commands'));
+      expect(
+          tester.getSize(commands).height,
+          closeTo(tester.getSize(find.byType(CommandRow)).height, 0.5));
+      expect(tester.takeException(), isNull);
+    });
   });
+
+  testWidgets(
+      'Preview compaction is disabled, with the reason, while a reply streams',
+      (tester) async {
+    final backend = FakeChatBackend()..statusInfo = _context(2100, 8192);
+    await pumpChat(tester, backend, size: const Size(1440, 900));
+    await _settle(tester);
+
+    await tester.enterText(find.byType(TextField), 'a long question');
+    await tester.testTextInput.receiveAction(TextInputAction.send);
+    await tester.pump();
+    expect(backend.turns, hasLength(1));
+
+    await tester.tap(find.byKey(const Key('context-ring')));
+    await _settle(tester);
+    final sheet = find.byKey(const Key('context-sheet'));
+    final button = find.byKey(const Key('context-sheet-preview-compact'));
+    final reason = find.byKey(const Key('context-sheet-preview-blocked'));
+    expect(sheet, findsOneWidget);
+    expect(tester.widget<ButtonStyleButton>(button).enabled, isFalse);
+    expect(reason, findsOneWidget);
+    expect(find.text('Available when the reply finishes.'), findsOneWidget);
+
+    // Activating it neither closes the sheet nor sends anything.
+    await tester.tap(button, warnIfMissed: false);
+    await _settle(tester);
+    expect(sheet, findsOneWidget);
+    expect(backend.turns, hasLength(1));
+
+    // The reply ends while the sheet is still open: the button comes back.
+    backend.lastTurn.done('the answer');
+    await _settle(tester);
+    expect(tester.widget<ButtonStyleButton>(button).enabled, isTrue);
+    expect(reason, findsNothing);
+
+    await tester.tap(button);
+    await _settle(tester);
+    expect(sheet, findsNothing);
+    expect(backend.turns, hasLength(2));
+    expect(backend.lastTurn.request.history.last.content, '/compact');
+    backend.lastTurn.done('compacted');
+    await _settle(tester);
+    await unmountChat(tester);
+  });
+
+  testWidgets('the context ring is a 48 dp target on a phone', (tester) async {
+    final backend = FakeChatBackend()..statusInfo = _context(2100, 8192);
+    await pumpChat(tester, backend, size: const Size(390, 844));
+    await _settle(tester);
+    final target = tester.getSize(find.descendant(
+      of: find.byKey(const Key('context-ring')),
+      matching: find.byType(InkWell),
+    ));
+    expect(target.width, greaterThanOrEqualTo(48));
+    expect(target.height, greaterThanOrEqualTo(48));
+    // The ring itself keeps its size.
+    expect(
+        tester.getSize(find.descendant(
+            of: find.byKey(const Key('context-ring')),
+            matching: find.byType(RingMeter))),
+        const Size.square(18));
+    expect(tester.takeException(), isNull);
+    await unmountChat(tester);
+  });
+}
+
+class _CatalogBackend extends FakeChatBackend {
+  final CommandCatalog catalog;
+  _CatalogBackend(this.catalog);
+
+  @override
+  Future<CommandCatalog> fetchCommands() async => catalog;
 }

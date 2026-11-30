@@ -334,6 +334,10 @@ class ChatComposer extends StatelessWidget {
   /// through the composer's normal submit path.
   final ValueChanged<String>? onSubmitCommand;
 
+  /// Whether a reply is streaming, as something the context sheet can keep
+  /// listening to after this widget rebuilds; null reads as never.
+  final ValueListenable<bool>? replyStreaming;
+
   const ChatComposer({
     super.key,
     required this.controller,
@@ -364,6 +368,7 @@ class ChatComposer extends StatelessWidget {
     this.alwaysShowExecutionMode = false,
     this.status,
     this.onSubmitCommand,
+    this.replyStreaming,
   });
 
   @override
@@ -454,13 +459,20 @@ class ComposerAction {
   /// the composer's "+" menu.
   final String? group;
 
+  /// Why the action cannot be used right now, shown under its label; null
+  /// when it can.
+  final String? disabledReason;
+
   const ComposerAction({
     required this.id,
     required this.icon,
     required this.label,
     required this.onSelected,
     this.group,
+    this.disabledReason,
   });
+
+  bool get enabled => disabledReason == null;
 }
 
 /// The composer's frame: a large rounded surface lifted off the page by a
@@ -603,6 +615,7 @@ class _ControlStrip extends StatelessWidget {
                 child: _ContextRing(
                   status: status,
                   showPercent: c.desktop,
+                  replyStreaming: c.replyStreaming,
                   onPreviewCompaction: c.onSubmitCommand == null
                       ? null
                       : () => c.onSubmitCommand!('/compact'),
@@ -788,10 +801,12 @@ class _ActionsMenu extends StatelessWidget {
   @override
   Widget build(BuildContext context) {
     final tokens = SonderTokens.of(context);
-    final labelStyle = Theme.of(context).textTheme.labelSmall?.copyWith(
-          color: tokens.muted,
-          fontWeight: FontWeight.w600,
-        );
+    final text = Theme.of(context).textTheme;
+    final labelStyle = text.labelSmall?.copyWith(
+      color: tokens.muted,
+      fontWeight: FontWeight.w600,
+    );
+    final reasonStyle = text.bodySmall?.copyWith(color: tokens.muted);
     var groupHeaders = 0;
     var dividers = 0;
     String? seenGroup;
@@ -826,24 +841,40 @@ class _ActionsMenu extends StatelessWidget {
             }
             if (action.group != null) {
               items.add(
-                PopupMenuItem<ComposerAction>(
-                  enabled: false,
+                _MenuGroupHeader<ComposerAction>(
+                  label: action.group!,
+                  style: labelStyle,
                   height: _groupHeaderHeight,
-                  child: Text(action.group!, style: labelStyle),
                 ),
               );
             }
             currentGroup = action.group;
           }
+          final reason = action.disabledReason;
           items.add(
             PopupMenuItem<ComposerAction>(
               key: Key('composer-action-${action.id}'),
               value: action,
+              enabled: action.enabled,
               child: Row(children: [
-                Icon(action.icon, size: 18, color: tokens.text2),
+                Icon(action.icon,
+                    size: 18,
+                    color: action.enabled ? tokens.text2 : tokens.muted),
                 const SizedBox(width: SonderSpace.md),
                 Flexible(
-                  child: Text(action.label, overflow: TextOverflow.ellipsis),
+                  child: reason == null
+                      ? Text(action.label, overflow: TextOverflow.ellipsis)
+                      : Column(
+                          mainAxisSize: MainAxisSize.min,
+                          crossAxisAlignment: CrossAxisAlignment.start,
+                          children: [
+                            Text(action.label,
+                                overflow: TextOverflow.ellipsis),
+                            Text(reason,
+                                style: reasonStyle,
+                                overflow: TextOverflow.ellipsis),
+                          ],
+                        ),
                 ),
               ]),
             ),
@@ -863,6 +894,44 @@ class _ActionsMenu extends StatelessWidget {
             child: Icon(Icons.add_rounded, size: 20, color: tokens.text2),
           ),
         ),
+      ),
+    );
+  }
+}
+
+/// A section heading inside a popup menu: read as a heading, not as a
+/// menu item that happens to be disabled, and never focusable or selectable.
+class _MenuGroupHeader<T> extends PopupMenuEntry<T> {
+  final String label;
+  final TextStyle? style;
+
+  @override
+  final double height;
+
+  const _MenuGroupHeader({
+    super.key,
+    required this.label,
+    required this.height,
+    this.style,
+  });
+
+  @override
+  bool represents(T? value) => false;
+
+  @override
+  State<_MenuGroupHeader<T>> createState() => _MenuGroupHeaderState<T>();
+}
+
+class _MenuGroupHeaderState<T> extends State<_MenuGroupHeader<T>> {
+  @override
+  Widget build(BuildContext context) {
+    return Semantics(
+      header: true,
+      child: Container(
+        height: widget.height,
+        alignment: AlignmentDirectional.centerStart,
+        padding: const EdgeInsets.symmetric(horizontal: SonderSpace.lg),
+        child: Text(widget.label, style: widget.style),
       ),
     );
   }
@@ -955,10 +1024,12 @@ class _ContextRing extends StatelessWidget {
   final ValueListenable<SystemInfo?> status;
   final bool showPercent;
   final VoidCallback? onPreviewCompaction;
+  final ValueListenable<bool>? replyStreaming;
   const _ContextRing({
     required this.status,
     this.showPercent = false,
     this.onPreviewCompaction,
+    this.replyStreaming,
   });
 
   @override
@@ -991,14 +1062,25 @@ class _ContextRing extends StatelessWidget {
                   health: ctx,
                   usageText: words,
                   onPreviewCompaction: onPreviewCompaction,
+                  replyStreaming: replyStreaming,
                 )),
                 child: Padding(
                   padding:
                       const EdgeInsets.symmetric(horizontal: SonderSpace.sm),
-                  child: SizedBox(
-                    height: 40,
+                  // Touch layouts (no percentage beside the ring) get a
+                  // full 48 dp target around the same small ring.
+                  child: ConstrainedBox(
+                    constraints: showPercent
+                        ? const BoxConstraints.tightFor(height: 40)
+                        : const BoxConstraints(
+                            minWidth: kMinInteractiveDimension -
+                                2 * SonderSpace.sm,
+                            minHeight: kMinInteractiveDimension,
+                            maxHeight: kMinInteractiveDimension,
+                          ),
                     child: Row(
                       mainAxisSize: MainAxisSize.min,
+                      mainAxisAlignment: MainAxisAlignment.center,
                       children: [
                         ExcludeSemantics(
                           child:
@@ -1362,6 +1444,8 @@ class CommandPalette extends StatelessWidget {
   Widget _list(List<_PaletteRow> rows, TextTheme text) {
     return ListView.builder(
       key: const Key('command-palette'),
+      // The card is as tall as its matches, up to its maximum height.
+      shrinkWrap: true,
       padding: const EdgeInsets.symmetric(vertical: SonderSpace.xs),
       itemCount: rows.length,
       itemBuilder: (context, i) {
@@ -1530,6 +1614,7 @@ class _CommandBrowserState extends State<CommandBrowser> {
                         );
                         return ListView.builder(
                           key: const Key('command-browser-categories'),
+                          shrinkWrap: true,
                           itemCount: categoryEntries.length,
                           itemBuilder: (context, i) {
                             final entry = categoryEntries[i];
@@ -1553,6 +1638,7 @@ class _CommandBrowserState extends State<CommandBrowser> {
                       })
                     : ListView.builder(
                         key: const Key('command-browser-commands'),
+                        shrinkWrap: true,
                         itemCount: results.length,
                         itemBuilder: (context, i) => CommandRow(
                           command: results[i],

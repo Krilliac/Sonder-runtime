@@ -59,9 +59,6 @@ class ChatScreen extends StatefulWidget {
   /// [ApprovalsWatch.waiting] notifier.
   final ValueListenable<int?>? pendingApprovals;
 
-  /// Optional count of returned/unread work runs ready for review.
-  final ValueListenable<int?>? returnedWorkRuns;
-
   const ChatScreen({
     super.key,
     required this.settings,
@@ -69,7 +66,6 @@ class ChatScreen extends StatefulWidget {
     this.backendFactory,
     this.session,
     this.pendingApprovals,
-    this.returnedWorkRuns,
   });
 
   @override
@@ -94,7 +90,16 @@ class _ChatScreenState extends State<ChatScreen>
   final _input = TextEditingController();
   final _scroll = ScrollController();
   final _inputFocus = FocusNode();
+
+  /// Returned work runs waiting unseen in other threads, for the empty
+  /// state's "Needs you" row; null when there are none.
   final _returnedWorkRuns = ValueNotifier<int?>(null);
+  List<ChatThread>? _countedThreads;
+  String _countedThreadId = '';
+
+  /// Whether a reply is streaming, for surfaces that outlive a rebuild of
+  /// this page (the context sheet).
+  final _replyStreaming = ValueNotifier<bool>(false);
 
   List<SonderCommand> _paletteMatches = const [];
   int _paletteSelected = 0;
@@ -153,6 +158,7 @@ class _ChatScreenState extends State<ChatScreen>
     _scroll.dispose();
     _inputFocus.dispose();
     _returnedWorkRuns.dispose();
+    _replyStreaming.dispose();
     super.dispose();
   }
 
@@ -198,24 +204,30 @@ class _ChatScreenState extends State<ChatScreen>
     }
     // The palette follows the catalog when it lands.
     if (_input.text.startsWith('/')) _updatePalette(force: true);
+    _replyStreaming.value = _chat.sending;
     _updateReturnedWorkRuns();
   }
 
+  /// Recount the unseen returned work runs, but only when the thread list
+  /// or the open thread changed: the controller replaces its list on every
+  /// thread change and leaves it alone while a reply streams.
   void _updateReturnedWorkRuns() {
-    if (widget.returnedWorkRuns != null) return;
-    var count = 0;
-    for (final t in _chat.threads) {
-      if (t.id == _chat.currentThreadId) continue;
-      for (final m in t.messages) {
-        final meta = m.responseMetadata;
-        if (meta != null &&
-            meta.workRunId.isNotEmpty &&
-            meta.workStatus == 'returned') {
-          count++;
-        }
-      }
+    final threads = _chat.threads;
+    final threadId = _chat.currentThreadId;
+    if (identical(threads, _countedThreads) && threadId == _countedThreadId) {
+      return;
     }
+    _countedThreads = threads;
+    _countedThreadId = threadId;
+    final count = _chat.unseenWorkRunCount;
     _returnedWorkRuns.value = count > 0 ? count : null;
+  }
+
+  /// Open the thread that holds the newest unseen returned work run, which
+  /// also marks it seen.
+  void _openReturnedWork() {
+    final thread = _chat.unseenWorkThread;
+    if (thread != null) _chat.switchThread(thread);
   }
 
   // -- Palette ---------------------------------------------------------------
@@ -281,12 +293,28 @@ class _ChatScreenState extends State<ChatScreen>
             e.message.content,
       ];
 
-  bool get _isRecallingHistory =>
+  /// The composer still shows a recalled prompt exactly as recalled.
+  bool get _recalledUnchanged =>
       _historyIndex != null &&
       _historyText != null &&
       _input.text == _historyText &&
-      _input.selection.isCollapsed &&
-      _input.selection.baseOffset == _historyText!.length;
+      _input.selection.isCollapsed;
+
+  /// The caret's offset; an unset selection reads as the end of the text.
+  int get _caretOffset {
+    final offset = _input.selection.baseOffset;
+    final length = _input.text.length;
+    return offset < 0 || offset > length ? length : offset;
+  }
+
+  /// No line break before the caret. Lines are the typed ones: a long line
+  /// that wraps on screen still counts as one.
+  bool get _caretOnFirstLine =>
+      !_input.text.substring(0, _caretOffset).contains('\n');
+
+  /// No line break after the caret.
+  bool get _caretOnLastLine =>
+      !_input.text.substring(_caretOffset).contains('\n');
 
   void _setRecalledPrompt(int index, String text) {
     _historyIndex = index;
@@ -300,6 +328,16 @@ class _ChatScreenState extends State<ChatScreen>
   KeyEventResult _onComposerKey(KeyEvent event) {
     if (event is! KeyDownEvent) return KeyEventResult.ignored;
     final key = event.logicalKey;
+    // An input method is composing: Esc cancels its candidate and the
+    // arrows move through its candidates, so none of them is ours.
+    final composing = _input.value.composing;
+    if (composing.isValid &&
+        !composing.isCollapsed &&
+        (key == LogicalKeyboardKey.escape ||
+            key == LogicalKeyboardKey.arrowUp ||
+            key == LogicalKeyboardKey.arrowDown)) {
+      return KeyEventResult.ignored;
+    }
     // Shift+Tab cycles the permission mode here in the composer only (with
     // the palette closed), so it moves focus backwards everywhere else.
     // Raising the mode still goes through the raise sheet.
@@ -338,9 +376,11 @@ class _ChatScreenState extends State<ChatScreen>
           !hw.isControlPressed &&
           !hw.isMetaPressed &&
           !hw.isAltPressed;
+      // History steps only from an empty box or from the edge of a prompt
+      // still as recalled; inside a multi-line one the arrows move the caret.
       if (bare && key == LogicalKeyboardKey.arrowUp) {
-        final recalling = _isRecallingHistory;
-        if (_input.text.isEmpty || recalling) {
+        final recalling = _recalledUnchanged;
+        if (_input.text.isEmpty || (recalling && _caretOnFirstLine)) {
           final history = _userPromptHistory;
           if (history.isEmpty) return KeyEventResult.ignored;
           final next = recalling
@@ -352,7 +392,10 @@ class _ChatScreenState extends State<ChatScreen>
           return KeyEventResult.handled;
         }
       }
-      if (bare && key == LogicalKeyboardKey.arrowDown && _isRecallingHistory) {
+      if (bare &&
+          key == LogicalKeyboardKey.arrowDown &&
+          _recalledUnchanged &&
+          _caretOnLastLine) {
         final history = _userPromptHistory;
         final next = _historyIndex! + 1;
         if (next < history.length) {
@@ -706,10 +749,16 @@ class _ChatScreenState extends State<ChatScreen>
   }
 
   List<ComposerAction> _composerActions() {
-    final hasImage = _catalogHasCommand(const {'/img', '/image'});
-    final hasGif = _catalogHasCommand(const {'/gif'});
-    final has3d = _catalogHasCommand(const {'/3d', '/model3d'});
-    final hasMoreAssets = _chat.catalog.byCategory.containsKey('creative') ||
+    // Only the server's own catalog says what it can generate. Without it
+    // (offline, or a server that publishes none) the entries stay visible
+    // but disabled, with the reason, rather than offer what may not exist.
+    final known = _chat.catalogFromServer;
+    final unavailable = known ? null : 'Needs a connected runtime';
+    final hasImage = !known || _catalogHasCommand(const {'/img', '/image'});
+    final hasGif = !known || _catalogHasCommand(const {'/gif'});
+    final has3d = !known || _catalogHasCommand(const {'/3d', '/model3d'});
+    final hasMoreAssets = !known ||
+        _chat.catalog.byCategory.containsKey('creative') ||
         _catalogHasCommand(
             const {'/asset', '/assets', '/assetgen', '/artifact'});
     return [
@@ -744,6 +793,7 @@ class _ChatScreenState extends State<ChatScreen>
           icon: Icons.image_outlined,
           label: 'Image',
           group: 'Create',
+          disabledReason: unavailable,
           onSelected: () => _pickCommand('/img'),
         ),
       if (hasGif)
@@ -752,6 +802,7 @@ class _ChatScreenState extends State<ChatScreen>
           icon: Icons.gif_box_outlined,
           label: 'GIF',
           group: 'Create',
+          disabledReason: unavailable,
           onSelected: () => _pickCommand('/gif'),
         ),
       if (has3d)
@@ -760,6 +811,7 @@ class _ChatScreenState extends State<ChatScreen>
           icon: Icons.view_in_ar_outlined,
           label: '3D model',
           group: 'Create',
+          disabledReason: unavailable,
           onSelected: () => _pickCommand('/3d'),
         ),
       if (hasMoreAssets)
@@ -768,6 +820,7 @@ class _ChatScreenState extends State<ChatScreen>
           icon: Icons.auto_awesome_outlined,
           label: 'More assets',
           group: 'Create',
+          disabledReason: unavailable,
           onSelected: () =>
               unawaited(_openCommandBrowser(initialCategory: 'creative')),
         ),
@@ -1051,9 +1104,9 @@ class _ChatScreenState extends State<ChatScreen>
                         onSettings: () => _go(WorkspaceDestination.settings,
                             section: 'connection'),
                         pendingApprovals: widget.pendingApprovals,
-                        returnedWorkRuns:
-                            widget.returnedWorkRuns ?? _returnedWorkRuns,
+                        returnedWorkRuns: _returnedWorkRuns,
                         onOpenRuntime: () => _go(WorkspaceDestination.runtime),
+                        onOpenReturnedWork: _openReturnedWork,
                       )
                     : Transcript(
                         entries: entries,
@@ -1066,6 +1119,7 @@ class _ChatScreenState extends State<ChatScreen>
                 controller: _input,
                 focusNode: _inputFocus,
                 sending: _chat.sending,
+                replyStreaming: _replyStreaming,
                 onSend: () => _submit(),
                 onCancel: _cancelSend,
                 paletteMatches: _paletteMatches,

@@ -1,6 +1,7 @@
 import 'package:flutter/material.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:sonder_runtime/api.dart';
+import 'package:sonder_runtime/chat/composer.dart';
 import 'package:sonder_runtime/chat_screen.dart';
 
 import 'chat_fakes.dart';
@@ -99,8 +100,28 @@ void main() {
     await tester.pumpAndSettle();
 
     // Verify all Create entries appear under the Create group header.
+    final semantics = tester.ensureSemantics();
     await _openPlusMenu(tester);
     expect(find.text('Create'), findsOneWidget);
+    // The header is a heading, not a disabled menu item.
+    expect(tester.getSemantics(find.text('Create')),
+        isSemantics(label: 'Create', isHeader: true));
+    expect(
+        find.ancestor(
+            of: find.text('Create'),
+            matching: find.byWidgetPredicate((w) => w is PopupMenuItem)),
+        findsNothing);
+    semantics.dispose();
+    for (final id in ['image', 'gif', '3d', 'more-assets']) {
+      expect(
+          tester
+              .widget<PopupMenuItem<ComposerAction>>(
+                  find.byKey(Key('composer-action-create-$id')))
+              .enabled,
+          isTrue,
+          reason: id);
+    }
+    expect(find.text('Needs a connected runtime'), findsNothing);
     expect(find.byKey(const Key('composer-action-create-image')), findsOneWidget);
     expect(find.byKey(const Key('composer-action-create-gif')), findsOneWidget);
     expect(find.byKey(const Key('composer-action-create-3d')), findsOneWidget);
@@ -192,6 +213,53 @@ void main() {
     expect(find.byKey(const Key('composer-action-create-3d')), findsNothing);
     expect(find.byKey(const Key('composer-action-create-more-assets')),
         findsNothing);
+
+    await unmountChat(tester);
+  });
+
+  testWidgets(
+      'without the server catalog the Create entries are disabled and say why',
+      (tester) async {
+    // The stock fake has no command catalog, like an unreachable or older
+    // server: the app is on its built-in fallback list.
+    final backend = FakeChatBackend();
+    await pumpChat(tester, backend);
+    await tester.pumpAndSettle();
+
+    await _openPlusMenu(tester);
+    expect(find.text('Create'), findsOneWidget);
+    for (final id in ['image', 'gif', '3d', 'more-assets']) {
+      final item = find.byKey(Key('composer-action-create-$id'));
+      expect(item, findsOneWidget, reason: id);
+      expect(tester.widget<PopupMenuItem<ComposerAction>>(item).enabled,
+          isFalse,
+          reason: id);
+      expect(
+          find.descendant(
+              of: item, matching: find.text('Needs a connected runtime')),
+          findsOneWidget,
+          reason: id);
+    }
+    // The ordinary entries are unaffected.
+    expect(
+        tester
+            .widget<PopupMenuItem<ComposerAction>>(
+                find.byKey(const Key('composer-action-commands')))
+            .enabled,
+        isTrue);
+
+    // Tapping a disabled entry inserts nothing and opens nothing.
+    await tester.tap(find.byKey(const Key('composer-action-create-image')),
+        warnIfMissed: false);
+    await tester.pumpAndSettle();
+    expect(_composerController(tester).text, isEmpty);
+    await tester.tap(
+        find.byKey(const Key('composer-action-create-more-assets')),
+        warnIfMissed: false);
+    await tester.pumpAndSettle();
+    expect(find.byKey(const Key('command-browser')), findsNothing);
+    expect(backend.turns, isEmpty);
+    expect(tester.takeException(), isNull);
 
     await unmountChat(tester);
   });

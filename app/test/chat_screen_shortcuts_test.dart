@@ -151,6 +151,152 @@ void main() {
     });
   });
 
+  group('recalled multi-line prompts', () {
+    testWidgets(
+        'Up moves the caret inside a recalled multi-line prompt and recalls '
+        'again only from its first line', (tester) async {
+      final backend = FakeChatBackend();
+      await pumpChat(
+        tester,
+        backend,
+        prefs: _seededThread(const [
+          ChatMessage(role: Role.user, content: 'first prompt'),
+          ChatMessage(role: Role.assistant, content: 'first reply'),
+          ChatMessage(role: Role.user, content: 'line one\nline two'),
+          ChatMessage(role: Role.assistant, content: 'second reply'),
+        ]),
+      );
+      await _settle(tester);
+      await tester.tap(_composer);
+      await tester.pump();
+
+      await tester.sendKeyEvent(LogicalKeyboardKey.arrowUp);
+      await tester.pump();
+      final input = _composerController(tester);
+      expect(input.text, 'line one\nline two');
+      expect(input.selection.baseOffset, input.text.length);
+
+      // The caret is on the last line: Up is the field's own, not history.
+      await tester.sendKeyEvent(LogicalKeyboardKey.arrowUp);
+      await tester.pump();
+      expect(input.text, 'line one\nline two');
+      // Down on the first line is the field's own too.
+      input.selection = const TextSelection.collapsed(offset: 3);
+      await tester.pump();
+      await tester.sendKeyEvent(LogicalKeyboardKey.arrowDown);
+      await tester.pump();
+      expect(input.text, 'line one\nline two');
+
+      // From the first line, Up steps to the older prompt.
+      input.selection = const TextSelection.collapsed(offset: 3);
+      await tester.pump();
+      await tester.sendKeyEvent(LogicalKeyboardKey.arrowUp);
+      await tester.pump();
+      expect(input.text, 'first prompt');
+
+      // Down steps forward again (caret at the end, on the last line),
+      // then clears.
+      await tester.sendKeyEvent(LogicalKeyboardKey.arrowDown);
+      await tester.pump();
+      expect(input.text, 'line one\nline two');
+      await tester.sendKeyEvent(LogicalKeyboardKey.arrowDown);
+      await tester.pump();
+      expect(input.text, isEmpty);
+
+      await unmountChat(tester);
+    });
+  });
+
+  group('input method composing', () {
+    testWidgets('Esc does not stop the reply while an IME is composing',
+        (tester) async {
+      final backend = FakeChatBackend();
+      await pumpChat(tester, backend);
+      await _settle(tester);
+
+      await tester.tap(_composer);
+      await tester.enterText(_composer, 'long running prompt');
+      await tester.sendKeyEvent(LogicalKeyboardKey.enter);
+      await tester.pump();
+      expect(backend.turns, hasLength(1));
+
+      final input = _composerController(tester);
+      input.value = const TextEditingValue(
+        text: 'nihon',
+        selection: TextSelection.collapsed(offset: 5),
+        composing: TextRange(start: 0, end: 5),
+      );
+      await tester.pump();
+      await tester.sendKeyEvent(LogicalKeyboardKey.escape);
+      await tester.pump();
+      expect(backend.lastTurn.cancels, 0);
+      expect(input.text, 'nihon');
+
+      // Composition committed: Esc is Stop again.
+      input.value = const TextEditingValue(
+        text: 'nihon',
+        selection: TextSelection.collapsed(offset: 5),
+      );
+      await tester.pump();
+      await tester.sendKeyEvent(LogicalKeyboardKey.escape);
+      await tester.pump();
+      expect(backend.lastTurn.cancels, 1);
+      await unmountChat(tester);
+    });
+
+    testWidgets('Up and Down do not step history while an IME is composing',
+        (tester) async {
+      final backend = FakeChatBackend();
+      await pumpChat(
+        tester,
+        backend,
+        prefs: _seededThread(const [
+          ChatMessage(role: Role.user, content: 'first prompt'),
+          ChatMessage(role: Role.assistant, content: 'first reply'),
+          ChatMessage(role: Role.user, content: 'second prompt'),
+          ChatMessage(role: Role.assistant, content: 'second reply'),
+        ]),
+      );
+      await _settle(tester);
+      await tester.tap(_composer);
+      await tester.pump();
+      await tester.sendKeyEvent(LogicalKeyboardKey.arrowUp);
+      await tester.pump();
+      final input = _composerController(tester);
+      expect(input.text, 'second prompt');
+
+      // Same text, now with a live composing range over its last word.
+      const composing = TextEditingValue(
+        text: 'second prompt',
+        selection: TextSelection.collapsed(offset: 13),
+        composing: TextRange(start: 7, end: 13),
+      );
+      input.value = composing;
+      await tester.pump();
+      await tester.sendKeyEvent(LogicalKeyboardKey.arrowUp);
+      await tester.pump();
+      expect(input.text, 'second prompt');
+      // The field's own Up moved the caret, which ends a composition in
+      // this test harness; start one again for Down.
+      input.value = composing;
+      await tester.pump();
+      await tester.sendKeyEvent(LogicalKeyboardKey.arrowDown);
+      await tester.pump();
+      expect(input.text, 'second prompt');
+
+      // Without the composing range the same key steps back.
+      input.value = const TextEditingValue(
+        text: 'second prompt',
+        selection: TextSelection.collapsed(offset: 13),
+      );
+      await tester.pump();
+      await tester.sendKeyEvent(LogicalKeyboardKey.arrowUp);
+      await tester.pump();
+      expect(input.text, 'first prompt');
+      await unmountChat(tester);
+    });
+  });
+
   group('Escape cancels streaming turn', () {
     testWidgets('Esc cancels an in-flight turn when palette is closed',
         (tester) async {
@@ -257,6 +403,43 @@ void main() {
       expect(copied, 'latest answer');
       expect(find.byType(SnackBar), findsOneWidget);
       expect(find.textContaining('copied', findRichText: true), findsOneWidget);
+      await unmountChat(tester);
+    });
+
+    testWidgets('a refused clipboard says so instead of claiming a copy',
+        (tester) async {
+      tester.binding.defaultBinaryMessenger.setMockMethodCallHandler(
+        SystemChannels.platform,
+        (call) async {
+          if (call.method == 'Clipboard.setData') {
+            throw PlatformException(code: 'denied', message: 'no clipboard');
+          }
+          return null;
+        },
+      );
+      addTearDown(() => tester.binding.defaultBinaryMessenger
+          .setMockMethodCallHandler(SystemChannels.platform, null));
+
+      await pumpShell(
+        tester,
+        FakeChatBackend(),
+        prefs: _seededThread(const [
+          ChatMessage(role: Role.user, content: 'q1'),
+          ChatMessage(role: Role.assistant, content: 'the answer'),
+        ]),
+      );
+      await _settle(tester);
+
+      await _keys(
+        tester,
+        [LogicalKeyboardKey.controlLeft, LogicalKeyboardKey.shiftLeft],
+        LogicalKeyboardKey.keyY,
+      );
+
+      expect(tester.takeException(), isNull);
+      expect(find.textContaining("Couldn't copy", findRichText: true),
+          findsOneWidget);
+      expect(find.textContaining('copied', findRichText: true), findsNothing);
       await unmountChat(tester);
     });
 

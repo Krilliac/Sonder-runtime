@@ -527,6 +527,9 @@ class _ModelPickerPanelState extends State<_ModelPickerPanel> {
                 : ListView.builder(
                     key: const Key('model-picker-list'),
                     controller: _list,
+                    // The popover is as tall as its models, up to its
+                    // maximum height.
+                    shrinkWrap: true,
                     padding:
                         const EdgeInsets.symmetric(vertical: SonderSpace.xs),
                     itemCount: entries.length,
