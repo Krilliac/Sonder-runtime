@@ -2,12 +2,17 @@
 
 Static checks never run model code: each tool in ``STATIC_CHECKERS`` only
 parses or compiles (``node --check``, ``bash -n``, the PowerShell parser,
-``gcc -fsyntax-only``, ``gofmt -e``, ``rustc --emit=metadata`` ...), or the
+``gcc -fsyntax-only``, ``gofmt -e`` ...), or the
 block is parsed in-process (JSON, TOML, YAML, XML, HTML).  A checker that can
 execute code while checking (``perl -c`` runs BEGIN blocks) is deliberately
 absent.  Only ``run_block`` executes, and the gate calls it only when the
 caller's execution policy allows host execution (never in the web app's
 default manual mode).
+
+Rust has no checker: rustc's const evaluation and macros can read host files or the
+environment (``include_str!``, ``env!``, aliased or macro-built), so it is never run.
+Checker processes are bounded by time (timeout and process-tree kill) but not by
+memory: a Job Object / rlimit cap is not available through the shared helper.
 
 Every function is synchronous, stateless and safe to call from any thread.
 Subprocesses use the scrubbed child environment and the process-tree kill of
@@ -177,7 +182,10 @@ def _markup_verdict(kind: str, code: str, timeout: float) -> dict[str, Any]:
 _BATCH_SYNTAX = (
     "const fs=require('fs'),vm=require('vm');"
     "const items=JSON.parse(fs.readFileSync(process.argv[1],'utf8'));const out=[];"
-    "items.forEach((it,i)=>{try{new vm.Script(it[0],{filename:'inline-script',lineOffset:it[1]-1});}"
+    "items.forEach((it,i)=>{try{"
+    "if(it[2]){if(typeof vm.SourceTextModule!=='function'){out.push({i:i,unsure:true});return;}"
+    "new vm.SourceTextModule(it[0],{identifier:'inline-script',lineOffset:it[1]-1});}"
+    "else{new vm.Script(it[0],{filename:'inline-script',lineOffset:it[1]-1});}}"
     "catch(e){const m=/inline-script:(\\d+)/.exec(String(e.stack));"
     "out.push({i:i,line:m?Number(m[1]):it[1],message:String(e.name+': '+e.message)});}});"
     "process.stdout.write(JSON.stringify(out));"
@@ -185,15 +193,8 @@ _BATCH_SYNTAX = (
 
 
 def _check_inline_scripts(scripts: list[Any], timeout: float) -> dict[str, Any]:
-    """Compile every inline classic script in ONE node run (``vm.Script`` parses, never runs)."""
-    classic = [[str(code), int(line)] for code, line, module in scripts if not module]
-    for code, line, module in scripts:
-        if module:
-            result = check_js_syntax(str(code), True, line_offset=int(line) - 1, timeout=timeout)
-            if result["error"]:
-                return _fail("inline <script>: %s" % result["error"])
-            if result["inconclusive"]:
-                return _unsure()
+    """Compile every inline script in ONE node run (``vm.Script`` / ``vm.SourceTextModule`` parse, never run)."""
+    classic = [[str(code), int(line), bool(module)] for code, line, module in scripts]
     if not classic:
         return _ok()
     node = _node()
@@ -204,7 +205,7 @@ def _check_inline_scripts(scripts: list[Any], timeout: float) -> dict[str, Any]:
         with open(path, "w", encoding="utf-8") as handle:
             json.dump(classic, handle)
         returncode, stdout, _stderr, timed_out = code_check._run_external_process(
-            [node, "-e", _BATCH_SYNTAX, path], float(timeout), cwd=tmp,
+            [node, "--experimental-vm-modules", "-e", _BATCH_SYNTAX, path], float(timeout), cwd=tmp,
         )
     if timed_out or returncode != 0:
         return _unsure()
@@ -212,8 +213,10 @@ def _check_inline_scripts(scripts: list[Any], timeout: float) -> dict[str, Any]:
         failures = json.loads(stdout)
     except ValueError:
         return _unsure()
+    if failures and all(f.get("unsure") for f in failures):
+        return _unsure()
     if failures:
-        first = failures[0]
+        first = next(f for f in failures if not f.get("unsure"))
         return _fail("inline <script>: line %s: %s" % (first.get("line"), str(first.get("message"))[:300]))
     return _ok()
 
@@ -411,20 +414,6 @@ def _check_go(code: str, timeout: float) -> dict[str, Any]:
     )
 
 
-def _check_rust(code: str, timeout: float) -> dict[str, Any]:
-    if policy.checker_would_read_files("rust", code):
-        return _unsure()  # include_str!/env!/#[path] would read the host
-    rustc = _which("rustc")
-    return _run_in_tmp(
-        code, "block.rs",
-        lambda path, tmp: [
-            rustc, "--emit=metadata", "--crate-type", "lib", "--edition", "2021",
-            "-A", "warnings", "-o", os.path.join(tmp, "block.rmeta"), path,
-        ],
-        timeout, pattern=r"^error",
-    )
-
-
 def _check_ruby(code: str, timeout: float) -> dict[str, Any]:
     ruby = _which("ruby")
     return _run_in_tmp(code, "block.rb", lambda path, _t: [ruby, "-c", path], timeout)
@@ -459,7 +448,6 @@ STATIC_CHECKERS: dict[str, Callable[[str, float], dict[str, Any]]] = {
     "cpp": lambda code, timeout: _check_c_family(code, timeout, cpp=True),
     "java": _check_java,
     "go": _check_go,
-    "rust": _check_rust,
     "ruby": _check_ruby,
     "php": _check_php,
     "lua": _check_lua,

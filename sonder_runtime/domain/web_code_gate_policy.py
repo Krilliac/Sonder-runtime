@@ -32,7 +32,7 @@ _TAG_LANGUAGES = {
     "powershell": "powershell", "pwsh": "powershell", "ps1": "powershell",
     "c": "c", "c99": "c", "c11": "c",
     "cpp": "cpp", "c++": "cpp", "cxx": "cpp", "cc": "cpp", "hpp": "cpp",
-    "java": "java", "go": "go", "golang": "go", "rust": "rust", "rs": "rust",
+    "java": "java", "go": "go", "golang": "go",
     "ruby": "ruby", "rb": "ruby", "php": "php", "lua": "lua",
 }
 # Languages with a gate checker (the adapter's table must cover exactly these).
@@ -43,7 +43,7 @@ _OTHER_TAGS = {
     "py": "python", "python": "python", "python3": "python",
     "cs": "csharp", "c#": "csharp", "csharp": "csharp", "kt": "kotlin", "kotlin": "kotlin",
     "zsh": "zsh", "shell": "bash", "pl": "perl", "perl": "perl", "bat": "batch",
-    "cmd": "batch", "batch": "batch", "rscript": "r", "r": "r",
+    "cmd": "batch", "batch": "batch", "rscript": "r", "r": "r", "rs": "rust",
 }
 
 # Output, transcripts, prose-like and data/config blocks: never a review trigger.
@@ -180,7 +180,12 @@ def runs_on_host(language: str, code: str) -> bool:
 
 
 _C_SPLICE = re.compile(r"\\\r?\n")
-_C_COMMENT = re.compile(r"/\*.*?\*/|//[^\n]*", re.DOTALL)
+# One left-to-right pass: string, char and raw-string literals are kept as they are (an
+# include path is a literal) so a comment marker inside one is not mistaken for a comment.
+_C_TOKEN = re.compile(
+    r"""R"(?P<d>[^()\\\s]{0,16})\(.*?\)(?P=d)"|"(?:\\.|[^"\\\n])*"|'(?:\\.|[^'\\\n])*'|/\*.*?\*/|//[^\n]*""",
+    re.DOTALL,
+)
 _C_DIRECTIVE = re.compile(
     r"^[ \t]*#[ \t]*(include_next|include|import|embed|pragma[ \t]+GCC[ \t]+dependency)\b"
     r"(?P<rest>[^\n]*)",
@@ -188,10 +193,6 @@ _C_DIRECTIVE = re.compile(
 )
 _C_LITERAL_PATH = re.compile(r'^\s*(?:<([^>\n]*)>|"([^"\n]*)")')
 _C_HAS = re.compile(r"__has_(?:include|include_next|embed)\b\s*\(?(?P<rest>[^\n]{0,300})")
-_RUST_FILE_ACCESS = re.compile(
-    r"\b(?:include|include_str|include_bytes|env|option_env)\s*!|#\s*!?\s*\[\s*path\b|"
-    r"#\s*!?\s*\[\s*cfg_attr\b[^\]]*\bpath\b"
-)
 _PWSH_FILE_ACCESS = re.compile(
     r"^\s*using\s+(?:module|assembly)\b|^\s*#requires\b[^\n]*-(?:modules?|assembly)\b",
     re.MULTILINE | re.IGNORECASE,
@@ -219,9 +220,9 @@ def c_includes_are_unsafe(code: str) -> bool:
     text = str(code or "").replace("??=", "#").replace("??/", "\\")
     text = text.replace("%:%:", "##").replace("%:", "#")
     text = _C_SPLICE.sub("", text)
-    text = _C_COMMENT.sub(" ", text)
-    if re.search(r"_Pragma\b", text) and "dependency" in text:
-        return True
+    text = _C_TOKEN.sub(lambda m: " " if m.group(0).startswith("/") else m.group(0), text)
+    if re.search(r"_Pragma\b", text):
+        return True  # a macro can build ``GCC dependency "<path>"``
     for match in _C_DIRECTIVE.finditer(text):
         if match.group(1).lower().startswith("pragma"):
             return True
@@ -239,8 +240,6 @@ def checker_would_read_files(language: str, code: str) -> bool:
     """True when the syntax tool for ``language`` could read a host file for this block."""
     if language in ("c", "cpp"):
         return c_includes_are_unsafe(code)
-    if language == "rust":
-        return _RUST_FILE_ACCESS.search(code) is not None
     if language == "powershell":
         return _PWSH_FILE_ACCESS.search(code) is not None
     return False

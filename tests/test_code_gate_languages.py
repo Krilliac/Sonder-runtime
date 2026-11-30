@@ -32,7 +32,7 @@ def have(*names):
     ("html", "html"), ("svg", "svg"), ("bash", "bash"), ("sh", "bash"),
     ("powershell", "powershell"), ("pwsh", "powershell"), ("ps1", "powershell"),
     ("c", "c"), ("cpp", "cpp"), ("c++", "cpp"), ("java", "java"), ("go", "go"),
-    ("golang", "go"), ("rust", "rust"), ("rs", "rust"), ("ruby", "ruby"),
+    ("golang", "go"), ("ruby", "ruby"),
     ("php", "php"), ("lua", "lua"),
 ])
 def test_gate_targets_cover_every_checked_language(tag, language):
@@ -40,7 +40,7 @@ def test_gate_targets_cover_every_checked_language(tag, language):
     assert language in policy.CHECKED_LANGUAGES
 
 
-@pytest.mark.parametrize("tag", ["perl", "kotlin", "swift", "sql", "csharp", "r", "zsh", "dart"])
+@pytest.mark.parametrize("tag", ["perl", "kotlin", "swift", "sql", "csharp", "r", "zsh", "dart", "rust"])
 def test_languages_without_a_checker_are_not_gate_targets(tag):
     assert policy.web_code_gate_targets(fence(tag, "x = 1;")) == []
     assert policy.review_code_blocks(fence(tag, "x = 1;")) == [(
@@ -151,17 +151,12 @@ def test_cpp_syntax_error_is_found():
     assert good["error"] is None
 
 
-@pytest.mark.skipif(not have("rustc"), reason="rustc not installed")
-def test_rust_error_is_found_and_unresolved_crates_are_inconclusive():
-    bad = web_code_checks.check_block("rust", "fn main() { let x = ; }", allow_execution=False)
-    assert bad["error"] and "expected expression" in bad["error"]
-    good = web_code_checks.check_block(
-        "rust", "fn add(a: i32, b: i32) -> i32 { a + b }\nfn main() { println!(\"{}\", add(1, 2)); }",
-        allow_execution=False,
-    )
-    assert good["error"] is None
-    crate = web_code_checks.check_block("rust", "use rand::Rng;\nfn main() {}", allow_execution=False)
-    assert crate["error"] is None and crate["inconclusive"] is True
+def test_rust_has_no_checker_and_is_reviewed_as_an_unchecked_language():
+    assert "rust" not in policy.CHECKED_LANGUAGES and "rust" not in web_code_checks.STATIC_TIER
+    assert policy.web_code_gate_targets(fence("rust", "fn main() { let x = ; }")) == []
+    assert policy.review_code_blocks(fence("rs", "fn main() {}")) == [("rust", "fn main() {}")]
+    with pytest.raises(ValueError):
+        web_code_checks.check_block("rust", "fn main() {}", allow_execution=True)
 
 
 @pytest.mark.skipif(not have("node"), reason="node not installed")

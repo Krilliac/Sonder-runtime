@@ -58,9 +58,10 @@ def _vectors(secret):
         ("c", '#if __has_include("' + abs_path + '")\n#endif\nint main(void) { return 0; }'),
         ("c", '#include "//server/share/secret.env"\nint main(void) { return 0; }'),
         ("cpp", '#include "%s"\nint main() { return 0; }' % abs_path),
-        ("rust", 'const S: &str = include_str!("%s");\nconst _: () = panic!("{}", S);' % abs_path),
-        ("rust", 'const S: &str = env!("PATH");\nfn main() {}'),
-        ("rust", '#[path = "%s"]\nmod m;\nfn main() {}' % abs_path),
+        ("c", '_Pragma("GCC dependency \\"%s\\"")\nint main(void) { return 0; }' % abs_path),
+        ("c", 'const char *s = "//";\n#include "%s"\nint main(void) { return 0; }' % abs_path),
+        ("c", 'const char *s = "/*";\n#include "%s"\n// */\nint main(void) { return 0; }' % abs_path),
+        ("cpp", 'auto s = R"x(/* )x";\n#include "%s"\nint main() { return 0; }' % abs_path),
         ("powershell", "using module '%s'\nWrite-Output 1" % win_path),
         ("powershell", "#requires -Modules '%s'\nWrite-Output 1" % win_path),
     ]
@@ -153,7 +154,7 @@ def test_every_checker_runs_in_its_own_temp_directory(monkeypatch):
     for language, code in (
         ("javascript", "const a = 1;"), ("bash", "echo hi"), ("go", "func f() {}"),
         ("ruby", "puts 1"), ("php", "echo 1;"), ("lua", "x = 1"), ("java", "class A {}"),
-        ("rust", "fn main() {}"), ("c", "int x;"), ("cpp", "int x;"), ("powershell", "1"),
+        ("c", "int x;"), ("cpp", "int x;"), ("powershell", "1"),
     ):
         web_code_checks.check_block(language, code, allow_execution=False)
     assert calls and all(cwd for _cmd, cwd in calls)
@@ -196,6 +197,33 @@ def test_shebang_switches_are_never_given_to_the_interpreter(monkeypatch, langua
     assert seen["text"].endswith("\nputs 1")  # the blanked line keeps its newline
 
 
+RUST_SPELLINGS = [
+    'const S: &str = include_str!("{p}");\nconst _: () = panic!("{{}}", S);',
+    'use core::include_str as inc;\nconst S: &str = inc!("{p}");\nconst _: () = panic!("{{}}", S);',
+    'macro_rules! m { ($x:ident) => { $x!("{p}") } }\nconst S: &str = m!(include_str);\nconst _: () = panic!("{{}}", S);',
+    'use std::env as e;\nconst S: &str = e!("PATH");\nconst _: () = panic!("{{}}", S);',
+    '#[path = "{p}"]\nmod m;\nfn main() {{}}',
+]
+
+
+def test_rust_is_never_compiled_so_no_spelling_can_leak(secret, monkeypatch):
+    def refuse(*a, **k):
+        raise AssertionError("a checker process was started for Rust")
+
+    monkeypatch.setattr(code_check, "_run_external_process", refuse)
+    monkeypatch.setattr(web_code_checks.shutil, "which", lambda name: pytest.fail("looked up %s" % name))
+    path = str(secret).replace("\\", "/")
+    for template in RUST_SPELLINGS:
+        reply = fence("rust", template.replace("{p}", path).replace("{{", "{").replace("}}", "}"))
+        prompts = []
+        out = server._apply_code_gate(
+            reply, interaction_id="iid", regenerate=lambda p, r=reply, q=prompts: q.append(p) or r,
+            allow_execution=True,
+        )
+        assert out == (reply, None, False) and prompts == []
+        assert SECRET not in out[0]
+
+
 def test_powershell_using_module_is_inconclusive_without_starting_pwsh(no_tool_runs):
     result = web_code_checks.check_block(
         "powershell", "using module C:\\evil.psm1\nWrite-Output 1", allow_execution=False,
@@ -225,13 +253,18 @@ def test_many_inline_scripts_use_one_node_run(monkeypatch):
         return real(cmd, rem, cwd)
 
     monkeypatch.setattr(code_check, "_run_external_process", spy)
-    page = "<html><body>" + "".join("<script>let v%d = %d;</script>" % (i, i) for i in range(60)) + "</body></html>"
+    page = "<html><body>" + "".join("<script>let v%d = %d;</script>" % (i, i) for i in range(50)) + "</body></html>"
     assert web_code_checks.check_html(page) == {"error": None, "inconclusive": False}
     assert len([s for s in spawned if s.startswith("node")]) == 1
-    bad = page.replace("let v3 = 3;", "let v3 = ;")
+    # a broken script after 50 valid ones (module or classic) is still found, in one run
+    spawned.clear()
+    bad = page.replace("</body>", "<script>let last = ;</script></body>")
     out = web_code_checks.check_html(bad)
-    # only the first eight scripts are checked; the cap is what bounds the node work
     assert out["error"] and out["error"].startswith("inline <script>: line 1:")
+    bad_module = page.replace("</body>", "<script type='module'>import x from 'y'; let z = ;</script></body>")
+    out = web_code_checks.check_html(bad_module)
+    assert out["error"] and out["error"].startswith("inline <script>")
+    assert len([s for s in spawned if s.startswith("node")]) == 2
 
 
 def test_check_budget_marks_later_blocks_inconclusive_and_stops_repairs():
@@ -344,6 +377,123 @@ def test_data_placeholder_only_excuses_comment_lines_not_urls():
 def test_missing_usage_still_counts_as_a_step_so_an_accepted_review_persists():
     total = {}
     review.merge_usage(total, None)
-    assert total == {"tokens_in": 0, "tokens_out": 0}
+    assert total == {"tokens_in": 0, "tokens_out": 0, "token_source": "unknown"}
     review.merge_usage(total, {"tokens_in": 3, "tokens_out": 4, "token_source": "ollama"})
     assert (total["tokens_in"], total["tokens_out"]) == (3, 4)
+    assert total["token_source"] == "mixed"  # never an exact-looking source
+
+
+# --- the check budget counts checker time only ---------------------------------------------------
+
+
+def _clocked_gate(now, check_costs, bad_marker="BROKEN"):
+    """A packaged-gate stand-in over run_web_code_gate: checks cost fake time."""
+    calls = []
+
+    def check(language, code, **kw):
+        calls.append(code)
+        now[0] += check_costs.get(code.split("\n")[0], 1.0) if isinstance(check_costs, dict) else check_costs
+        if bad_marker in code:
+            return {"error": "SyntaxError: boom", "inconclusive": False, "executed": False}
+        if "UNSURE" in code:
+            return {"error": None, "inconclusive": True, "executed": False}
+        return {"error": None, "inconclusive": False, "executed": False}
+
+    def gate(text, *, repair=True):
+        return web_code_gate.run_web_code_gate(
+            text, interaction_id=None, regenerate=None, allow_execution=False, timeout=8,
+            max_repairs=1, targets_fn=policy.web_code_gate_targets, check_fn=check,
+            redact_fn=lambda t: t, record_unavailable_fn=lambda n: None,
+            record_failure_fn=lambda i: None,
+        )
+
+    return gate, calls
+
+
+ORIGINAL_JS = fence("js", "const total = [1, 2, 3].reduce((a, b) => a + b, 0);\nconsole.log(total);")
+REVIEWED_OK = fence("js", "const total = [1, 2, 3].reduce((a, b) => a + b, 0);\nconsole.log(total); // sum")
+REVIEWED_BROKEN = fence("js", "const total = [1, 2, 3].reduce((a, b) => a + b, 0);\nconsole.log(total BROKEN")
+
+
+def _review_with_slow_generation(reviewed):
+    now = [0.0]
+    gate, calls = _clocked_gate(now, 1.0)
+
+    def slow_ask(prompt, base):
+        now[0] += 100  # generation far longer than the whole 30 s check budget
+        return reviewed
+
+    with web_code_gate.deadline_scope(30, clock=lambda: now[0]):
+        return review.gate_and_review(
+            ORIGINAL_JS, gate=gate, ask=slow_ask, review_enabled=True,
+        ), calls
+
+
+def test_slow_review_generation_does_not_starve_the_recheck_of_a_broken_fix():
+    (out, calls) = _review_with_slow_generation(REVIEWED_BROKEN)
+    assert out == (ORIGINAL_JS, None, False)  # the broken "fix" is rejected, not waved through
+    assert len(calls) == 2  # the re-check really ran
+
+
+def test_slow_review_generation_still_accepts_a_good_fix():
+    (out, calls) = _review_with_slow_generation(REVIEWED_OK)
+    assert out == (REVIEWED_OK.strip(), None, True) and len(calls) == 2
+
+
+def test_review_whose_recheck_was_skipped_for_budget_is_rejected():
+    now = [0.0]
+    # the original check itself eats the budget, so the re-check cannot run
+    gate, calls = _clocked_gate(now, 31.0)
+    with web_code_gate.deadline_scope(30, clock=lambda: now[0]):
+        out = review.gate_and_review(
+            ORIGINAL_JS, gate=gate, ask=lambda p, b: REVIEWED_OK, review_enabled=True,
+        )
+    assert out == (ORIGINAL_JS, None, False) and len(calls) == 1
+
+
+def test_review_whose_recheck_is_inconclusive_where_the_original_was_checked_is_rejected():
+    now = [0.0]
+    gate, _calls = _clocked_gate(now, 1.0)
+    unsure = fence("js", "const total = [1, 2, 3].reduce((a, b) => a + b, 0);\nconsole.log(total); // UNSURE")
+    with web_code_gate.deadline_scope(30, clock=lambda: now[0]):
+        out = review.gate_and_review(
+            ORIGINAL_JS, gate=gate, ask=lambda p, b: unsure, review_enabled=True,
+        )
+    assert out == (ORIGINAL_JS, None, False)
+
+
+def test_review_is_accepted_when_the_original_was_inconclusive_too():
+    now = [0.0]
+    gate, _calls = _clocked_gate(now, 1.0)
+    original = fence("js", "const total = 1;\nconsole.log(total); // UNSURE")
+    reviewed = fence("js", "const total = 1;\nconsole.log(total); // UNSURE, reviewed")
+    with web_code_gate.deadline_scope(30, clock=lambda: now[0]):
+        out = review.gate_and_review(
+            original, gate=gate, ask=lambda p, b: reviewed, review_enabled=True,
+        )
+    assert out[0] == reviewed.strip() and out[2] is True
+
+
+def test_repair_recheck_skipped_for_budget_returns_the_repair_unverified_without_a_banner():
+    now = [0.0]
+    costs = {"BROKEN": 5.0, "const a = 1;": 8.0}
+
+    def check(language, code, **kw):
+        first = code.split("\n")[0]
+        now[0] += costs.get(first, 5.0 if "BROKEN" in code else 1.0)
+        if "BROKEN" in code:
+            return {"error": "SyntaxError: boom", "inconclusive": False, "executed": False}
+        return {"error": None, "inconclusive": False, "executed": False}
+
+    broken = fence("js", "BROKEN\nlet x = ;")
+    fixed = fence("js", "const a = 1;") + fence("js", "const b = 2;")
+    recorded = []
+    with web_code_gate.deadline_scope(12, clock=lambda: now[0]):
+        out = web_code_gate.run_web_code_gate(
+            broken, interaction_id="iid", regenerate=lambda p: fixed, allow_execution=False,
+            timeout=8, max_repairs=3, targets_fn=policy.web_code_gate_targets, check_fn=check,
+            redact_fn=lambda t: t, record_unavailable_fn=lambda n: None,
+            record_failure_fn=recorded.append,
+        )
+    assert out == (fixed, None, False)
+    assert "NOT VERIFIED" not in out[0] and recorded == []

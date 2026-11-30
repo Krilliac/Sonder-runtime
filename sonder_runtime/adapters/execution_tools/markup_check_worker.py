@@ -32,7 +32,6 @@ _OPTIONAL_END_TAGS = frozenset({
     "rtc", "rp",
 })
 _SCRIPT_TYPES = frozenset({"", "text/javascript", "application/javascript", "module"})
-_MAX_SCRIPTS = 8
 # Illustrative data ("...", a comment line, <placeholders>) is not a defect.
 _DATA_PLACEHOLDER = re.compile(r"\.\.\.|^\s*//|/\*|<[A-Za-z_ -]+>", re.MULTILINE)
 
@@ -79,8 +78,7 @@ class _HtmlStructure(html.parser.HTMLParser):
             kind = (attrs.get("type") or "").strip().casefold()
             code = "".join(self._script_data)
             if not attrs.get("src") and kind in _SCRIPT_TYPES and code.strip():
-                if len(self.scripts) < _MAX_SCRIPTS:
-                    self.scripts.append([code, self._script_line, kind == "module"])
+                self.scripts.append([code, self._script_line, kind == "module"])
         names = [name for name, _ in self.stack]
         if tag in names:
             while self.stack:

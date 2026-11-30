@@ -25,29 +25,55 @@ from sonder_runtime.domain.web_code_gate_policy import language_label
 _Targets = Sequence[tuple[str, str]]
 
 # One budget for every check an answer triggers (gate, repairs, review re-gate).
+# It counts checker time only: model generation between checks is not charged.
 CHECK_BUDGET_SECONDS = 30.0
-_DEADLINE: ContextVar[tuple[float, Callable[[], float]] | None] = ContextVar(
-    "sonder_code_gate_deadline", default=None)
+
+
+class CheckBudget:
+    """Checker time spent so far, plus what the checks concluded (one answer, one thread)."""
+
+    def __init__(self, seconds: float, clock: Callable[[], float]) -> None:
+        self.seconds = float(seconds)
+        self.clock = clock
+        self.spent = 0.0
+        self.conclusive = 0
+        self.inconclusive = 0
+        self.skipped = False
+
+    def remaining(self) -> float:
+        return self.seconds - self.spent
+
+    def reset_stats(self) -> None:
+        self.conclusive = self.inconclusive = 0
+        self.skipped = False
+
+
+_BUDGET: ContextVar[CheckBudget | None] = ContextVar("sonder_code_gate_budget", default=None)
 
 
 @contextlib.contextmanager
 def deadline_scope(
     seconds: float = CHECK_BUDGET_SECONDS, clock: Callable[[], float] = time.monotonic,
 ) -> Iterator[None]:
-    """Bound the total time the enclosed checks may take (an active scope wins)."""
-    if _DEADLINE.get() is not None:
+    """Bound the total checker time of the enclosed work (an active scope wins)."""
+    if _BUDGET.get() is not None:
         yield
         return
-    token = _DEADLINE.set((clock() + float(seconds), clock))
+    token = _BUDGET.set(CheckBudget(seconds, clock))
     try:
         yield
     finally:
-        _DEADLINE.reset(token)
+        _BUDGET.reset(token)
+
+
+def current_budget() -> CheckBudget | None:
+    """The active budget (for the review's re-check comparison), if any."""
+    return _BUDGET.get()
 
 
 def _remaining() -> float | None:
-    state = _DEADLINE.get()
-    return None if state is None else state[0] - state[1]()
+    budget = _BUDGET.get()
+    return None if budget is None else budget.remaining()
 
 
 def _digest(targets: _Targets) -> str:
@@ -63,8 +89,10 @@ def _check_all(
     check_fn: Callable[..., Mapping[str, Any]],
     redact_fn: Callable[[str], str],
     record_unavailable_fn: Callable[[str], None],
-) -> tuple[tuple[str, str] | None, bool, bool]:
-    """Return ``(failure, all_executed, inconclusive)`` for ``targets``.
+) -> tuple[tuple[str, str] | None, bool, bool, bool]:
+    """Return ``(failure, all_executed, inconclusive, skipped)`` for ``targets``.
+
+    ``skipped`` is True when the check budget ran out before every block was checked.
 
     ``failure`` is ``(language, redacted error text)`` of the first failing
     block.  A checker that raises (``node`` missing, a crash) makes that block
@@ -73,6 +101,7 @@ def _check_all(
     all_executed = True
     inconclusive = False
     expired = False
+    budget = _BUDGET.get()
     for language, code in targets:
         left = _remaining()
         if left is not None and left <= 0:
@@ -80,26 +109,42 @@ def _check_all(
                 record_unavailable_fn("CheckBudgetExceeded")
             expired = inconclusive = True
             all_executed = False
+            if budget is not None:
+                budget.skipped = True
+                budget.inconclusive += 1
             continue
+        started = budget.clock() if budget is not None else 0.0
         try:
             result = check_fn(
                 language, code, allow_execution=allow_execution,
                 timeout=timeout if left is None else max(1.0, min(float(timeout), left)),
             )
         except Exception as exc:
+            if budget is not None:
+                budget.spent += max(0.0, budget.clock() - started)
+                budget.inconclusive += 1
             record_unavailable_fn(type(exc).__name__)
             inconclusive = True
             all_executed = False
             continue
+        if budget is not None:
+            budget.spent += max(0.0, budget.clock() - started)
         error = str(result.get("error") or "").strip()
         if error:
-            return (language, redact_fn(error) or "failed its check"), False, inconclusive
+            if budget is not None:
+                budget.conclusive += 1
+            return (language, redact_fn(error) or "failed its check"), False, inconclusive, expired
         if result.get("inconclusive"):
             inconclusive = True
             all_executed = False
-        elif not result.get("executed"):
-            all_executed = False
-    return None, all_executed, inconclusive
+            if budget is not None:
+                budget.inconclusive += 1
+        else:
+            if budget is not None:
+                budget.conclusive += 1
+            if not result.get("executed"):
+                all_executed = False
+    return None, all_executed, inconclusive, expired
 
 
 def _summary(text: str, redact_fn: Callable[[str], str]) -> str:
@@ -151,7 +196,7 @@ def _run_web_code_gate(
     targets = targets_fn(reply)
     if not targets:
         return reply, None, False
-    failure_at, all_executed, inconclusive = _check_all(
+    failure_at, all_executed, inconclusive, _skipped = _check_all(
         targets, allow_execution=allow_execution, timeout=timeout, check_fn=check_fn,
         redact_fn=redact_fn, record_unavailable_fn=record_unavailable_fn,
     )
@@ -182,12 +227,16 @@ def _run_web_code_gate(
             if digest in seen:
                 break
             seen.add(digest)
-            retry_failure, retry_executed, retry_inconclusive = _check_all(
+            retry_failure, retry_executed, retry_inconclusive, retry_skipped = _check_all(
                 repaired_targets, allow_execution=allow_execution, timeout=timeout,
                 check_fn=check_fn, redact_fn=redact_fn,
                 record_unavailable_fn=record_unavailable_fn,
             )
             if retry_failure is None:
+                if retry_skipped:
+                    # Out of check budget before the repair could be re-checked: hand the
+                    # repaired answer back unverified (no banner, not a verified repair).
+                    return repaired, None, False
                 if retry_inconclusive:
                     failure = "%s (repair verification was inconclusive)" % failure
                     break
@@ -205,4 +254,4 @@ def _run_web_code_gate(
     )
 
 
-__all__ = ["CHECK_BUDGET_SECONDS", "deadline_scope", "run_web_code_gate"]
+__all__ = ["CHECK_BUDGET_SECONDS", "CheckBudget", "current_budget", "deadline_scope", "run_web_code_gate"]

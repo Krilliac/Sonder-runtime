@@ -16,7 +16,7 @@ from collections.abc import Callable
 from typing import Any
 
 import sonder_runtime.application.chat.admission_wait_status as wait_status
-from sonder_runtime.application.server_core.web_code_gate import deadline_scope
+from sonder_runtime.application.server_core.web_code_gate import current_budget, deadline_scope
 from sonder_runtime.domain.web_code_gate_policy import review_code_blocks
 
 CHECKING_STATUS = "Checking the code…"
@@ -49,7 +49,7 @@ def merge_usage(total: dict[str, Any], step: dict[str, Any] | None) -> None:
     """Add one generation's token usage into ``total`` (in place)."""
     # A generation that reports no usage still counts as a (zero-token) step,
     # so a repair or review it produced can be persisted.
-    step = step or {"tokens_in": 0, "tokens_out": 0}
+    step = step or {"tokens_in": 0, "tokens_out": 0, "token_source": "unknown"}
     if not total:
         total.update(step)
         return
@@ -113,9 +113,19 @@ def review_answer(
             return answer, verified, repaired
         if not reviewed or is_no_bugs(reviewed) or not _acceptable(answer, reviewed):
             return answer, verified, repaired
+        budget = current_budget()
+        before_inconclusive = budget.inconclusive if budget is not None else 0
+        if budget is not None:
+            budget.reset_stats()
         try:
             rechecked, new_verified, _ = gate(reviewed, repair=False)
         except Exception:
+            return answer, verified, repaired
+        if budget is not None and (
+            budget.skipped or (budget.inconclusive and not before_inconclusive)
+        ):
+            # The re-check did not really happen (budget) or lost a check the original
+            # answer had passed: an unchecked "fix" is never accepted.
             return answer, verified, repaired
     if new_verified is False or rechecked != reviewed:
         return answer, verified, repaired
