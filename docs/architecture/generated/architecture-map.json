@@ -38,7 +38,7 @@
   ],
   "layers": [
     {
-      "file_count": 544,
+      "file_count": 545,
       "name": "adapters",
       "python_files": [
         "sonder_runtime/adapters/__init__.py",
@@ -221,6 +221,7 @@
         "sonder_runtime/adapters/host_tools/probes.py",
         "sonder_runtime/adapters/host_tools/snapshot_store.py",
         "sonder_runtime/adapters/host_tools/windows.py",
+        "sonder_runtime/adapters/http_request_deadline.py",
         "sonder_runtime/adapters/image_generation.py",
         "sonder_runtime/adapters/inference/__init__.py",
         "sonder_runtime/adapters/inference/anthropic_gateway.py",
