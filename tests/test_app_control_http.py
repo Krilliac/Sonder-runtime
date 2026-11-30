@@ -1604,6 +1604,26 @@ def test_only_failed_replies_spend_the_global_budget():
         _reset_test_wire_admission()
 
 
+def test_full_recent_success_table_keeps_fresh_sessions(monkeypatch):
+    from sonder_runtime.interfaces.http import app_control as wire
+
+    _reset_test_wire_admission()
+    monkeypatch.setattr(wire, "_RECENT_OK_MAX", 3)
+    try:
+        for key in ("legit", "spray-1", "spray-2"):
+            wire._note_reply(key, 200, "GET")
+        wire._note_reply("spray-3", 200, "GET")
+        # Every entry is younger than the keep window: nobody is displaced.
+        assert list(wire._RECENT_OK) == ["legit", "spray-1", "spray-2"]
+        # Age the oldest success past the keep window.
+        wire._RECENT_OK["legit"] -= wire._RECENT_OK_KEEP_SECONDS + 1
+        wire._note_reply("spray-3", 200, "GET")
+        # Only that stale entry made room.
+        assert list(wire._RECENT_OK) == ["spray-1", "spray-2", "spray-3"]
+    finally:
+        _reset_test_wire_admission()
+
+
 def test_failure_accounting_error_still_sends_the_401(http_control, monkeypatch):
     from sonder_runtime.interfaces.http import serve
 

@@ -25,6 +25,7 @@ _GLOBAL_RATE = [0, 0.0]
 _RECENT_OK = {}
 _RECENT_OK_SECONDS = 600
 _RECENT_OK_MAX = 1024
+_RECENT_OK_KEEP_SECONDS = 180
 
 
 def is_app_control_route(path):
@@ -54,10 +55,16 @@ def _note_reply(key, status, method):
         elif 200 <= status < 300 and method != "OPTIONS" and key is not None:
             # Every 2xx other than a preflight is answered only after the
             # deployment key and the account session have been verified.
+            # Oldest success first. A full table never drops an entry younger
+            # than _RECENT_OK_KEEP_SECONDS, so an account spraying /64s cannot
+            # push out sessions that authenticated minutes ago.
+            if key not in _RECENT_OK and len(_RECENT_OK) >= _RECENT_OK_MAX:
+                oldest = next(iter(_RECENT_OK))
+                if _RECENT_OK[oldest] + _RECENT_OK_KEEP_SECONDS > now:
+                    return
+                _RECENT_OK.pop(oldest)
             _RECENT_OK.pop(key, None)
             _RECENT_OK[key] = now
-            while len(_RECENT_OK) > _RECENT_OK_MAX:
-                _RECENT_OK.pop(next(iter(_RECENT_OK)))
 
 
 @contextmanager
