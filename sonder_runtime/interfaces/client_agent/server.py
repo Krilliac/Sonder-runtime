@@ -658,11 +658,32 @@ def build_wsgi_app(
                 origin_header,
             )
 
+        # Failed authentication is throttled per server, but only failing
+        # attempts are refused while the throttle holds: a request carrying the
+        # correct token is always served, so a stale client polling with an old
+        # token (or an attacker guessing) cannot lock the real client out.  A
+        # successful request does not reset the failure count either, so a
+        # legitimate poller cannot keep wiping the count that throttles a
+        # guesser.
         nonlocal auth_blocked_until
-        with lock:
-            now = float(clock())
-            if now < auth_blocked_until:
-                retry_after = max(1, int(auth_blocked_until - now) + 1)
+        supplied_token = _extract_token(environ)
+        if not supplied_token or not hmac.compare_digest(
+            supplied_token.encode("utf-8"),
+            token.encode("utf-8"),
+        ):
+            retry_after = 0
+            with lock:
+                now = float(clock())
+                if now < auth_blocked_until:
+                    retry_after = max(1, int(auth_blocked_until - now) + 1)
+                else:
+                    cutoff = now - _AUTH_FAILURE_WINDOW_SECONDS
+                    auth_failures[:] = [ts for ts in auth_failures if ts > cutoff]
+                    auth_failures.append(now)
+                    if len(auth_failures) >= _AUTH_FAILURE_THRESHOLD:
+                        auth_blocked_until = now + _AUTH_LOCKOUT_SECONDS
+                        auth_failures.clear()
+            if retry_after:
                 return _respond(
                     start_response,
                     429,
@@ -676,20 +697,6 @@ def build_wsgi_app(
                     origin_header,
                     extra_headers=(("Retry-After", str(retry_after)),),
                 )
-
-        supplied_token = _extract_token(environ)
-        if not supplied_token or not hmac.compare_digest(
-            supplied_token.encode("utf-8"),
-            token.encode("utf-8"),
-        ):
-            with lock:
-                now = float(clock())
-                cutoff = now - _AUTH_FAILURE_WINDOW_SECONDS
-                auth_failures[:] = [ts for ts in auth_failures if ts > cutoff]
-                auth_failures.append(now)
-                if len(auth_failures) >= _AUTH_FAILURE_THRESHOLD:
-                    auth_blocked_until = now + _AUTH_LOCKOUT_SECONDS
-                    auth_failures.clear()
             return _respond(
                 start_response,
                 401,
@@ -702,9 +709,6 @@ def build_wsgi_app(
                 },
                 origin_header,
             )
-
-        with lock:
-            auth_failures.clear()
 
         if method == "GET" and path == "/v1/client-agent/status":
             with lock:

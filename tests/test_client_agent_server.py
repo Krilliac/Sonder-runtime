@@ -93,21 +93,60 @@ def test_auth_failure_throttling_blocks_after_repeated_bad_tokens(tmp_path: Path
             status, _, _ = _http_get(port, "/v1/client-agent/status", token="wrong-token")
             assert status == 401
 
-        # Once the failure threshold is reached, requests receive 429 even with the valid token.
-        status_throttled, hdrs, body = _http_get(port, "/v1/client-agent/status", token=STRONG_TOKEN)
-        assert status_throttled == 429
-        assert "retry-after" in hdrs
-        assert body is not None and body["ok"] is False
+        # Once the failure threshold is reached, failing attempts receive 429.
+        for bad in ("wrong-token", None):
+            status_throttled, hdrs, body = _http_get(port, "/v1/client-agent/status", token=bad)
+            assert status_throttled == 429
+            assert "retry-after" in hdrs
+            assert body is not None and body["ok"] is False
+
+        # The valid token is never locked out by someone else's failures (a
+        # stale client polling with an old token must not deny the real one),
+        # and its success does not reset the throttle on the failing caller.
+        status_ok, _, body_ok = _http_get(port, "/v1/client-agent/status", token=STRONG_TOKEN)
+        assert status_ok == 200
+        assert body_ok is not None and body_ok["ok"] is True
+        status_still, _, _ = _http_get(port, "/v1/client-agent/status", token="wrong-token")
+        assert status_still == 429
 
         # /health stays reachable while auth is throttled.
         health_status, _, _ = _http_get(port, "/health")
         assert health_status == 200
 
-        # Advancing past the 30s backoff restores normal authentication.
+        # Advancing past the 30s backoff lets failing attempts be answered 401 again.
         now[0] += 31.0
+        status_bad, _, _ = _http_get(port, "/v1/client-agent/status", token="wrong-token")
+        assert status_bad == 401
         status_ok, _, body_ok = _http_get(port, "/v1/client-agent/status", token=STRONG_TOKEN)
         assert status_ok == 200
         assert body_ok is not None and body_ok["ok"] is True
+    finally:
+        srv.shutdown()
+        srv.server_close()
+        thread.join(timeout=3.0)
+
+
+def test_valid_token_success_does_not_reset_the_failure_count(tmp_path: Path):
+    now = [100.0]
+    srv = create_client_agent_server(
+        host="127.0.0.1",
+        port=0,
+        workspace_root=tmp_path,
+        token=STRONG_TOKEN,
+        clock=lambda: now[0],
+    )
+    port = int(srv.server_address[1])
+    thread = threading.Thread(target=srv.serve_forever, daemon=True)
+    thread.start()
+    try:
+        # A legitimate client polling between guesses must not keep wiping the
+        # count that throttles the guesser.
+        for _ in range(9):
+            assert _http_get(port, "/v1/client-agent/status", token="wrong-token")[0] == 401
+            assert _http_get(port, "/v1/client-agent/status", token=STRONG_TOKEN)[0] == 200
+        assert _http_get(port, "/v1/client-agent/status", token="wrong-token")[0] == 401
+        assert _http_get(port, "/v1/client-agent/status", token="wrong-token")[0] == 429
+        assert _http_get(port, "/v1/client-agent/status", token=STRONG_TOKEN)[0] == 200
     finally:
         srv.shutdown()
         srv.server_close()
