@@ -66,6 +66,11 @@ class SignatureRecord:
         _sha256(self.signed_digest, "signed_digest")
 
 
+# Verifies one provenance record: called with ``ExtensionProvenance.signing_material()``
+# and its ``SignatureRecord``; only a return value of exactly ``True`` counts as verified.
+SignatureVerifier = Callable[[bytes, SignatureRecord], bool]
+
+
 @dataclass(frozen=True, slots=True)
 class TrustRecord:
     source: str
@@ -188,7 +193,7 @@ class ProvenanceInventory:
         if rebuilt.digest != self.digest:
             raise ValueError("provenance inventory digest mismatch")
 
-    def verify_signatures(self, verifier: Callable[[bytes, SignatureRecord], bool]) -> None:
+    def verify_signatures(self, verifier: SignatureVerifier) -> None:
         for record in self.records:
             if not verifier(record.signing_material(), record.signature):
                 raise ValueError(f"signature rejected for {record.extension_id}")
@@ -246,5 +251,6 @@ class ExtensionProvenanceAdmission:
 
 __all__ = [
     "ExtensionHealth", "ExtensionHealthState", "ExtensionProvenance", "ExtensionProvenanceAdmission",
-    "ProvenanceInventory", "SbomEntry", "SbomInventory", "SignatureRecord", "TrustLevel", "TrustRecord",
+    "ProvenanceInventory", "SbomEntry", "SbomInventory", "SignatureRecord", "SignatureVerifier", "TrustLevel",
+    "TrustRecord",
 ]

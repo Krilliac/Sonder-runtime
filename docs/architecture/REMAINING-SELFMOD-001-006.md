@@ -4,7 +4,8 @@
 
 This slice closes the remaining application-level governance gap around
 self-modification candidates. It is intentionally isolated from the existing
-`SelfModificationService`: the existing service owns the legacy lifecycle,
+`SelfModificationService` (removed 2026-11-28; the legacy lifecycle is now
+owned by `GuardedLegacySelfmodService`): the existing service owned the legacy lifecycle,
 while `SelfmodGovernance` supplies an evidence-first authorization boundary
 for new callers.
 
