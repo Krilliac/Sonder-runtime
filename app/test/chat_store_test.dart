@@ -125,9 +125,58 @@ class _CountingThread extends ChatThread {
 
   @override
   Map<String, Object> toJson() {
-    encodeLog.add(id);
+    // Count full encodes only: the save-skip check converts a message-less
+    // copy to compare thread-level fields, which encodes no messages.
+    if (messages.isNotEmpty) encodeLog.add(id);
     return super.toJson();
   }
+}
+
+/// A thread with one more persisted field than [ChatThread] knows today,
+/// standing in for a field a later change adds (e.g. `unseenWorkRuns`).
+class _ExtraFieldThread extends ChatThread {
+  final int extra;
+
+  const _ExtraFieldThread(
+    this.extra, {
+    required super.id,
+    required super.title,
+    required super.project,
+    required super.createdAt,
+    required super.updatedAt,
+    required super.messages,
+  });
+
+  @override
+  ChatThread copyWith({
+    String? title,
+    String? project,
+    DateTime? updatedAt,
+    List<ChatMessage>? messages,
+  }) =>
+      _ExtraFieldThread(
+        extra,
+        id: id,
+        title: title ?? this.title,
+        project: project ?? this.project,
+        createdAt: createdAt,
+        updatedAt: updatedAt ?? this.updatedAt,
+        messages: messages ?? this.messages,
+      );
+
+  @override
+  Map<String, Object> toJson() => {...super.toJson(), 'extra': extra};
+}
+
+/// A message with one more persisted field than [ChatMessage] knows today.
+class _ExtraFieldMessage extends ChatMessage {
+  final int extra;
+
+  const _ExtraFieldMessage(this.extra, {required super.content})
+      : super(role: Role.assistant);
+
+  @override
+  Map<String, Object> toJson() => {...super.toJson(), 'extra': extra};
 }
 
 void main() {
@@ -446,6 +495,43 @@ void main() {
     final loaded = await ChatStore.load();
     final reloadedT1 = loaded.firstWhere((t) => t.id == 'chat-1');
     expect(reloadedT1.messages.single.content, 'alpha-edited');
+  });
+
+  test(
+      'a change only to a persisted field the save-skip cache was not told '
+      'about is still written', () async {
+    final backend = _MemoryChatBackend();
+    ChatStore.backend = backend;
+    final messages = [_user('q'), const _ExtraFieldMessage(1, content: 'a')];
+    _ExtraFieldThread thread(int threadExtra, List<ChatMessage> ms) =>
+        _ExtraFieldThread(
+          threadExtra,
+          id: 'chat-x',
+          title: 'x',
+          project: 'default',
+          createdAt: DateTime(2026, 9, 25, 12),
+          updatedAt: DateTime(2026, 9, 25, 12),
+          messages: ms,
+        );
+
+    expect(await ChatStore.save([thread(1, messages)]), isTrue);
+    expect(backend.files['thread-chat-x.json'], contains('"extra":1}'));
+
+    // Thread-level field only (same message list instance).
+    expect(await ChatStore.save([thread(2, messages)]), isTrue);
+    final threadJson = jsonDecode(backend.files['thread-chat-x.json']!)
+        as Map<String, dynamic>;
+    expect(threadJson['extra'], 2);
+
+    // Message-level field only.
+    expect(
+        await ChatStore.save([
+          thread(2, [messages[0], const _ExtraFieldMessage(7, content: 'a')])
+        ]),
+        isTrue);
+    final msgJson = jsonDecode(backend.files['thread-chat-x.json']!)
+        as Map<String, dynamic>;
+    expect((msgJson['messages'] as List).last['extra'], 7);
   });
 
   test('large thread encodes off-isolate and round-trips within cap', () async {

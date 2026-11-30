@@ -395,13 +395,17 @@ class ChatStore {
     return false;
   }
 
+  /// True when [a] and [b] would persist the same JSON.
+  ///
+  /// Compares the persisted shape itself ([ChatThread.toJson] /
+  /// [ChatMessage.toJson]) rather than a hand-written field list, so a field
+  /// added to `toJson` later is never silently left unsaved. Cheap in the
+  /// common case: thread-level fields are compared on a message-less copy,
+  /// and only messages that are not the identical object are converted.
   static bool _samePersistedThread(ChatThread a, ChatThread b) {
     if (identical(a, b)) return true;
-    if (a.id != b.id ||
-        a.title != b.title ||
-        a.project != b.project ||
-        a.createdAt != b.createdAt ||
-        a.updatedAt != b.updatedAt) {
+    if (!_sameJson(a.copyWith(messages: const <ChatMessage>[]).toJson(),
+        b.copyWith(messages: const <ChatMessage>[]).toJson())) {
       return false;
     }
     final aMsgs = a.messages;
@@ -427,22 +431,30 @@ class ChatStore {
 
   static bool _sameMessage(ChatMessage a, ChatMessage b) {
     if (identical(a, b)) return true;
-    return a.role == b.role &&
-        a.content == b.content &&
-        a.error == b.error &&
-        a.reasoning == b.reasoning &&
-        a.diagnostic == b.diagnostic &&
-        identical(a.responseMetadata, b.responseMetadata) &&
-        _sameToolRuns(a.toolRuns, b.toolRuns);
+    // Cheap early-out before building both maps.
+    if (a.role != b.role || a.content != b.content) return false;
+    return _sameJson(a.toJson(), b.toJson());
   }
 
-  static bool _sameToolRuns(List<ChatToolRun> a, List<ChatToolRun> b) {
+  /// Deep equality over JSON-shaped values (maps, lists, primitives).
+  static bool _sameJson(Object? a, Object? b) {
     if (identical(a, b)) return true;
-    if (a.length != b.length) return false;
-    for (var i = 0; i < a.length; i++) {
-      if (a[i] != b[i]) return false;
+    if (a is Map && b is Map) {
+      if (a.length != b.length) return false;
+      for (final entry in a.entries) {
+        if (!b.containsKey(entry.key)) return false;
+        if (!_sameJson(entry.value, b[entry.key])) return false;
+      }
+      return true;
     }
-    return true;
+    if (a is List && b is List) {
+      if (a.length != b.length) return false;
+      for (var i = 0; i < a.length; i++) {
+        if (!_sameJson(a[i], b[i])) return false;
+      }
+      return true;
+    }
+    return a == b;
   }
 
   static const _truncationMarker =
