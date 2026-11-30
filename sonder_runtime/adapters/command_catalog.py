@@ -1937,10 +1937,16 @@ def http_catalog() -> tuple[CatalogCommand, ...]:
         canonical = command.name if command.name in direct else spellings[0]
         aliases = tuple(name for name in spellings if name != canonical)
         entry = replace(command, name=canonical, aliases=aliases)
-        if canonical == "/image":
-            # Over HTTP /image generates an image (serve.py); the console
-            # treats it as an alias of /inspectimage. Describe each surface
-            # accurately instead of sharing the console wording.
+        if canonical == "/image" and "/inspectimage" in aliases:
+            # Over HTTP /image generates an image (serve.py) while the console
+            # treats it as an alias of /inspectimage. Split them so each
+            # surface describes its own behaviour; /inspectimage stays
+            # listed because the HTTP dispatcher still answers it.
+            commands.append(replace(
+                entry,
+                name="/inspectimage",
+                aliases=tuple(n for n in aliases if n != "/inspectimage"),
+            ))
             entry = replace(
                 entry,
                 aliases=tuple(n for n in aliases if n != "/inspectimage"),
@@ -2432,6 +2438,26 @@ def help_command(name: str) -> str:
         return _UNAVAILABLE_TEXT % exc
 
 
+def http_help_command(name: str) -> Optional[str]:
+    """Full usage for ``name`` as the HTTP surface describes it, else None.
+
+    Looks the spelling up in ``http_catalog()`` so rows the HTTP surface
+    words differently from the console (``/image``) render their own text.
+    """
+    wanted = str(name or "").strip()
+    if not wanted:
+        return None
+    if not wanted.startswith("/"):
+        wanted = "/" + wanted
+    if not wanted.isascii():
+        return None
+    wanted = wanted.lower()
+    for command in http_catalog():
+        if wanted in (n.lower() for n in command.all_names):
+            return _render_command_help(command)
+    return None
+
+
 def _help_command(name: str) -> str:
     command = by_name(name)
     if not command:
@@ -2443,6 +2469,10 @@ def _help_command(name: str) -> str:
         lines = ["no exact command '%s'. did you mean:" % name, ""]
         width = max(len(c.name) for c in matches)
         return "\n".join(lines + [_line(c, width) for c in matches])
+    return _render_command_help(command)
+
+
+def _render_command_help(command: CatalogCommand) -> str:
     lines = [
         command.usage(),
         "",

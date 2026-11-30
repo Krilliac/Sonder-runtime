@@ -236,7 +236,7 @@ COMMANDS = [
         "name": "/gif",
         "category": "creative",
         "risk": "ask",
-        "summary": "Generate an animated GIF inline via the configured image model.",
+        "summary": "Generate an animated GIF inline via the configured image model (procedural GIF89a fallback if it fails).",
     },
     {
         "name": "/3d",

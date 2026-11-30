@@ -41,10 +41,12 @@ def test_command_registry_exposes_restart_safe_agent_controls():
     assert "/agentretry" in agents
 
 
-def test_command_registry_describes_image_slash_as_inspection_and_img_gif_without_procedural():
+def test_command_registry_describes_image_slash_as_inspection_and_img_gif_fallback_wording():
     by_name = {entry["name"]: entry for entry in command_registry.COMMANDS}
     image_entry = by_name["/image"]
     assert image_entry["category"] == "inspect"
     assert "inspect a guarded image" in image_entry["summary"].lower()
-    for name in ("/img", "/gif"):
-        assert "procedural" not in by_name[name]["summary"].lower()
+    # /img has no procedural fallback (image_generation.py: used_fallback=False);
+    # /gif does fall back to a procedural GIF and must say so.
+    assert "procedural" not in by_name["/img"]["summary"].lower()
+    assert "procedural" in by_name["/gif"]["summary"].lower()
