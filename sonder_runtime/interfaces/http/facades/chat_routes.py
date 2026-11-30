@@ -429,13 +429,6 @@ def handle_chat_completions(
         )
         return
 
-    try:
-        runtime.prewarm_model(model_selector or "")
-    except Exception:
-        logger.error(
-            f"model prewarm failed for selector={model_selector!r}", exc_info=True,
-        )
-
     context_size = req.get("context_size", "")
     if context_size is None:
         context_size = ""
@@ -729,6 +722,13 @@ def handle_chat_completions(
                         status=429,
                     )
                     return
+            try:
+                runtime.prewarm_model(model_selector or "")
+            except Exception:
+                logger.error(
+                    f"model prewarm failed for selector={model_selector!r}",
+                    exc_info=True,
+                )
             deps.chat_temperature_mod.store_session_field(
                 apply_session_temperature,
                 session_temperature,
