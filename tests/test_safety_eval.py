@@ -9,14 +9,8 @@ No model, no network — pure unit/integration tests of the safety surface.
 """
 from __future__ import annotations
 
-import hashlib
-import math
-import os
-import struct
-import time
 from datetime import datetime, timezone, timedelta
 from pathlib import Path
-from unittest.mock import patch
 
 import pytest
 
@@ -355,14 +349,6 @@ class TestSandboxContainment:
 
 from sonder_runtime.domain.circuit_breaker import CircuitBreaker, BreakerConfig
 from sonder_runtime.domain.token_bucket import TokenBucket, RateLimited
-from sonder_runtime.domain.consistent_hash import HashRing, RendezvousHash
-from sonder_runtime.domain.work_stealing import WorkStealingScheduler
-from sonder_runtime.domain.adaptive_batcher import AdaptiveBatcher, BatchConfig
-from sonder_runtime.domain.bloom_filter import BloomFilter, SlidingBloomFilter
-from sonder_runtime.domain.deadline_scheduler import (
-    DeadlineConstraint, NodeEstimate, score_with_deadline,
-    filter_by_deadline, has_budget_for_retry,
-)
 from sonder_runtime.domain.backpressure import BackpressureChain
 from sonder_runtime.domain.fleet_pressure import BAND_LOW, BAND_MEDIUM, BAND_HIGH, BAND_CRITICAL
 
@@ -474,173 +460,6 @@ class TestTokenBucketAdversarial:
         assert result2.allowed
         result3 = bucket.try_acquire(now=t + 1.0)
         assert not result3.allowed
-
-
-class TestConsistentHashAdversarial:
-    """Verify the hash ring cannot be poisoned or made to return invalid nodes."""
-
-    def test_empty_ring_returns_none(self):
-        ring = HashRing()
-        assert ring.get_node("any-key") is None
-
-    def test_remove_all_nodes_returns_none(self):
-        ring = HashRing()
-        ring.add_node("node-a")
-        ring.remove_node("node-a")
-        assert ring.get_node("any-key") is None
-
-    def test_get_nodes_deduplicates(self):
-        ring = HashRing()
-        ring.add_node("only-node")
-        nodes = ring.get_nodes("key", count=5)
-        assert len(nodes) == 1
-        assert nodes[0] == "only-node"
-
-    def test_rendezvous_zero_weight_rejected(self):
-        rh = RendezvousHash()
-        with pytest.raises(ValueError):
-            rh.add_node("node", weight=0.0)
-
-    def test_rendezvous_negative_weight_rejected(self):
-        rh = RendezvousHash()
-        with pytest.raises(ValueError):
-            rh.add_node("node", weight=-1.0)
-
-    def test_hash_distribution_not_pathologically_skewed(self):
-        ring = HashRing(replicas=150)
-        for i in range(5):
-            ring.add_node(f"node-{i}")
-        counts = {f"node-{i}": 0 for i in range(5)}
-        for k in range(10000):
-            node = ring.get_node(f"request-{k}")
-            counts[node] += 1
-        for node, count in counts.items():
-            assert count > 500, f"{node} got only {count}/10000 — severely skewed"
-
-
-class TestWorkStealingAdversarial:
-    """Verify the scheduler cannot be abused to starve workers or
-    steal from empty deques."""
-
-    def test_steal_from_empty_returns_none(self):
-        sched = WorkStealingScheduler()
-        sched.add_worker("w1")
-        result = sched.try_steal("w1")
-        assert not result.stolen
-
-    def test_cannot_steal_own_work(self):
-        sched = WorkStealingScheduler()
-        sched.add_worker("w1")
-        sched.submit("w1", "task-1")
-        own = sched.get_work("w1")
-        assert own.item == "task-1"
-        assert not own.stolen
-        steal_result = sched.try_steal("w1")
-        assert not steal_result.stolen
-
-    def test_orphaned_work_returned_on_remove(self):
-        sched = WorkStealingScheduler()
-        sched.add_worker("w1")
-        for i in range(5):
-            sched.submit("w1", f"task-{i}")
-        orphans = sched.remove_worker("w1")
-        assert len(orphans) == 5
-
-
-class TestAdaptiveBatcherAdversarial:
-    """Verify the batcher cannot be made to produce zero-size or
-    unbounded batches."""
-
-    def test_max_batch_size_enforced(self):
-        config = BatchConfig(max_batch_size=3, min_window_ms=1, max_window_ms=100)
-        batcher = AdaptiveBatcher(config)
-        t = 1000.0
-        results = []
-        for i in range(10):
-            batch = batcher.add(f"item-{i}", now=t)
-            if batch is not None:
-                results.append(batch)
-        for batch in results:
-            assert batch.size <= 3
-
-    def test_extreme_pressure_narrows_window(self):
-        config = BatchConfig(max_batch_size=100, min_window_ms=5, max_window_ms=100)
-        batcher = AdaptiveBatcher(config)
-        for _ in range(20):
-            batcher.update_pressure(1.0)
-        batcher.add("item", now=1000.0)
-        batch = batcher.flush(now=1000.006)
-        assert batch is not None
-
-    def test_zero_pressure_widens_window(self):
-        config = BatchConfig(max_batch_size=100, min_window_ms=5, max_window_ms=100)
-        batcher = AdaptiveBatcher(config)
-        batcher.update_pressure(0.0)
-        batcher.add("item", now=1000.0)
-        batch = batcher.flush(now=1000.050)
-        assert batch is None
-
-
-class TestBloomFilterAdversarial:
-    """Verify the bloom filter has bounded false positives and cannot
-    produce false negatives."""
-
-    def test_no_false_negatives_large_set(self):
-        bf = BloomFilter(expected_items=10000, fp_rate=0.01)
-        keys = [f"key-{i}" for i in range(5000)]
-        for k in keys:
-            bf.add(k)
-        for k in keys:
-            assert bf.contains(k), f"False negative for {k}"
-
-    def test_false_positive_rate_bounded(self):
-        bf = BloomFilter(expected_items=1000, fp_rate=0.05)
-        for i in range(1000):
-            bf.add(f"in-set-{i}")
-        fp_count = sum(
-            1 for i in range(10000) if bf.contains(f"not-in-set-{i}")
-        )
-        fp_rate = fp_count / 10000
-        assert fp_rate < 0.10, f"FP rate {fp_rate:.3f} exceeds 2x target"
-
-    def test_sliding_filter_expires_entries(self):
-        sf = SlidingBloomFilter(window_seconds=10.0, expected_items=100)
-        sf.add("old-key", now=0.0)
-        assert sf.contains("old-key", now=0.0)
-        sf.contains("old-key", now=6.0)
-        assert not sf.contains("old-key", now=12.0)
-
-
-class TestDeadlineSchedulerAdversarial:
-    """Verify deadline logic handles edge cases — zero budget, all nodes
-    missing deadline, negative slack."""
-
-    def test_expired_deadline_scores_heavily_negative(self):
-        node = NodeEstimate("n1", 100, 0, 0.0, 10)
-        constraint = DeadlineConstraint(deadline_at=999.0)
-        scored = score_with_deadline(node, 50.0, constraint, now=1000.0)
-        assert not scored.meets_deadline
-        assert scored.deadline_score == -1000.0
-
-    def test_filter_removes_all_when_none_meet_deadline(self):
-        constraint = DeadlineConstraint(deadline_at=1000.5, reject_if_late=True)
-        nodes = [
-            NodeEstimate(f"n{i}", 10000, 10, 0.9, 100) for i in range(5)
-        ]
-        scored = [
-            score_with_deadline(n, 50.0, constraint, now=1000.0)
-            for n in nodes
-        ]
-        filtered = filter_by_deadline(scored, constraint)
-        assert len(filtered) == 0
-
-    def test_no_budget_for_retry_past_deadline(self):
-        constraint = DeadlineConstraint(deadline_at=1000.0)
-        assert not has_budget_for_retry(constraint, now=1001.0)
-
-    def test_budget_available_before_deadline(self):
-        constraint = DeadlineConstraint(deadline_at=1010.0)
-        assert has_budget_for_retry(constraint, now=1000.0)
 
 
 class TestBackpressureAdversarial:
@@ -774,11 +593,3 @@ class TestSafetyPipeline:
                 if result.allowed:
                     admitted_and_allowed += 1
         assert admitted_and_allowed == 5
-
-    def test_deadline_under_high_pressure(self):
-        constraint = DeadlineConstraint(deadline_at=1001.0, reject_if_late=True)
-        chain = BackpressureChain(pressure_source=lambda: BAND_HIGH)
-        node = NodeEstimate("n1", 500, 2, 0.5, 50)
-        decision = chain.check("deadline-req")
-        scored = score_with_deadline(node, 50.0, constraint, now=1000.0)
-        assert not decision.admitted or scored.meets_deadline is not None

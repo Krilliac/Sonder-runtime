@@ -1933,39 +1933,6 @@ def all_lessons(conn):
     return [dict(r) for r in rows]
 
 
-def lessons_without_embeddings(conn, limit=100):
-    limit = max(1, min(int(limit or 100), 500))
-    rows = conn.execute(
-        "SELECT id, text, source_interaction, ts FROM lessons "
-        "WHERE embedding IS NULL ORDER BY ts ASC, rowid ASC LIMIT ?",
-        (limit,),
-    ).fetchall()
-    return [dict(row) for row in rows]
-
-
-def set_lesson_embedding(
-    conn, lesson_id, embedding, model=None, revision=None, dimension=None,
-):
-    """Set one missing embedding without overwriting an existing vector."""
-    actual_dimension, blob_error = _embedding_blob_integrity(embedding)
-    if blob_error is not None:
-        raise ValueError("embedding must be a finite non-zero float32 vector")
-    if dimension is None and len(embedding) % 4 == 0:
-        dimension = actual_dimension
-    stored_dimension, metadata_error = _stored_embedding_dimension(dimension)
-    if metadata_error is not None or stored_dimension != actual_dimension:
-        raise ValueError("embedding dimension does not match blob")
-    dimension = stored_dimension
-    cur = conn.execute(
-        "UPDATE lessons SET embedding=?, embedding_model=?, "
-        "embedding_revision=?, embedding_dim=? "
-        "WHERE id=? AND embedding IS NULL",
-        (embedding, model, revision, dimension, lesson_id),
-    )
-    conn.commit()
-    return cur.rowcount > 0
-
-
 def _embedding_blob_integrity(blob):
     """Return ``(actual_dimension, error)`` for a stored float32 vector.
 

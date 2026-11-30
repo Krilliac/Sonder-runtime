@@ -20,6 +20,7 @@ from .extensions import dispatch_extension_route
 from .host_tools import dispatch_tool_inventory_refresh
 from .model_request import ModelFacadeError, ModelRequestFacade
 from .observatory_routes import admit_chat_caller
+from .saas_admin_routes import handle_saas_admin
 
 
 def handle_admin_drain(
@@ -630,6 +631,9 @@ def dispatch_post_account_and_policy_routes(
             admin_auth=serve_mod.admin_auth,
             extra_fields=serve_mod._auth_response_extra_fields,
         )
+        return True
+    if path == "/v1/sonder/admin/saas":
+        handle_saas_admin(handler, serve_mod, req, context)
         return True
     if path == "/v1/sonder/admin/account":
         if not context["authorized"]:

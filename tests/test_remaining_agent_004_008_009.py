@@ -110,3 +110,39 @@ def test_result_integration_rejects_mismatched_lineage(tmp_path):
     )
     with pytest.raises(IntegrationError, match="does not match"):
         DelegationService(_Provider()).integrate(request, result)
+
+
+def test_delegation_service_publishes_spawn_digest_and_terminal_facts(tmp_path):
+    import hashlib
+
+    provider = _Provider()
+    events = _Events()
+    service = DelegationService(provider, events)
+    request = _request(tmp_path / "repo")
+    context = local_owner_context(correlation_id="corr-3", workspace_roots=(tmp_path / "repo",))
+    service.dispatch(request, context)
+    code, kwargs = events.rows[0]
+    assert code == "agent.delegation.accepted"
+    detail = kwargs["detail"]
+    assert detail["parent_id"] == "parent-1" and detail["role"] == "explorer"
+    assert detail["work_digest"] == hashlib.sha256(b"explorer:research the change").hexdigest()
+    assert "research the change" not in repr(kwargs)
+
+    result = SubagentResult(
+        "child-1", "parent-1", SubagentStatus.FAILED,
+        error=SubagentError("WORKER_CRASH", "crashed at C:/secret/path"),
+        usage=SubagentUsage(steps=2),
+    )
+    service.integrate(request, result)
+    service.integrate(request, result)  # re-integrating must not report terminal twice
+    terminals = [row for row in events.rows if row[0] == "agent.delegation.terminal"]
+    assert len(terminals) == 1
+    code, kwargs = events.rows[-1]
+    assert kwargs["correlation_id"] == "corr-3"
+    assert code == "agent.delegation.terminal"
+    assert kwargs["detail"] == {
+        "delegation_id": "delegation-1", "child_id": "child-1", "parent_id": "parent-1",
+        "status": "failed", "error_code": "WORKER_CRASH", "steps": 2,
+    }
+    assert kwargs["severity"] == "WARNING"
+    assert "secret" not in repr(kwargs)

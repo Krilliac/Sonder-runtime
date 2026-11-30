@@ -22763,7 +22763,7 @@
       "type": "bool"
     },
     {
-      "default": false,
+      "default": true,
       "field": "source_modification",
       "section": "features",
       "type": "bool"
@@ -22775,13 +22775,13 @@
       "type": "bool"
     },
     {
-      "default": false,
+      "default": true,
       "field": "training",
       "section": "features",
       "type": "bool"
     },
     {
-      "default": false,
+      "default": true,
       "field": "npu",
       "section": "features",
       "type": "bool"
@@ -23737,7 +23737,7 @@
     "schemas": 4,
     "tools": 273
   },
-  "digest": "446f2fc2194966fae74e6f7ee211fc839a0d30fb621cc67e82c5ff74fc373627",
+  "digest": "7604d74147f09d1ab58ef8e2bd9992f6cb2fea0e97350b1caa16cf0375278fde",
   "events": [
     {
       "name": "session.started",
@@ -60397,13 +60397,13 @@
   },
   "sources": {
     "runtime/command_catalog.py": "55f0c863b38e1801b0bc5c60b0c997f4c2d6df7251e56798667394652e68e914",
-    "runtime/server.py": "73574f571a544833d8cd409a63b9a2e42b645c6f4f237120659770cce2a4163d",
+    "runtime/server.py": "3845861b5002b21843053fb6827a20e66623e4fdc085abe8c778907cb2f4f402",
     "sonder_runtime/application/tools/generated_catalogs.py": "332f23bad788ee427203c64a35f9e36affa2ec11af0ea08889ac9aaa821b0d89",
-    "sonder_runtime/bootstrap/native_mcp.py": "a91fb2598788ed5f175431983f33e3b9f97d8ab8bdf50123248335d065cc1e93",
+    "sonder_runtime/bootstrap/native_mcp.py": "77a4e11595e5adbd784dcc67c050b549fd66b063514d3efb63a1735a3a5bc744",
     "sonder_runtime/domain/common/events.py": "00cef1ef3a8f1add797633486103af8de9864f53a451447133a792422d52a208",
     "sonder_runtime/domain/operational_capabilities.py": "6f8f2083343ac1b0de076cd4d545b5f99602a9916c185bd15d965ffa0c405fe6",
     "sonder_runtime/interfaces/sdk/discovery.py": "db8aeca8dd84d06cbbf834495db30b211956393375676f23899a28685aea015b",
-    "sonder_runtime/platform/config.py": "4f46b000ad0ca19a2276593c266760743d5744cebc88bf4efd9e3aa816bdc00d",
+    "sonder_runtime/platform/config.py": "240f1f46589bde68a5a987ad78ba57c39525b0ff213c9ecd99db2ebd6c0f274a",
     "sonder_runtime/platform/memory_replication_config.py": "f9fc0a642812bdc456ac082f0f8c52f051822f0160e16882b634895feb0cea61"
   },
   "tool_source": "server.mcp._tool_manager.list_tools",

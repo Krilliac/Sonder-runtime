@@ -228,10 +228,15 @@ def prefill_payload(model: str, system: str, *, options: Mapping[str, Any],
     ``options`` must be the ones the real turn will send (``num_ctx`` in
     particular): Ollama reloads the runner, discarding the cache, when the
     runner-shaping options differ.
+
+    The empty user turn after ``system`` is required: Sonder Inference refuses a
+    chat whose last message is not from the user or a tool (400
+    ``invalid_messages``), and real turns put the user message after the same
+    system prefix, so the cached prefix is unchanged.
     """
     return {
         "model": model,
-        "messages": [{"role": "system", "content": system}],
+        "messages": [{"role": "system", "content": system}, {"role": "user", "content": ""}],
         "stream": False,
         "keep_alive": keep_alive,
         "options": {**dict(options), "num_predict": 1},

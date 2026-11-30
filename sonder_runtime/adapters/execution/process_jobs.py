@@ -28,7 +28,9 @@ from .durable_output import DurableExecutionOutput
 from .output_batching import OutputBatcher, OutputBatchPolicy
 from ...application.ports.jobs import JobStatus
 from ...platform import logging as runtime_logging
-from ..process_liveness import PROCESS_ALIVE, probe_process, process_identity
+from ..process_liveness import (
+    PROCESS_ALIVE, current_process_owner, probe_process, process_identity,
+)
 from ..extensions.memory_limits import (
     PreparedProcessContainment,
     ProcessContainmentResult,
@@ -338,6 +340,10 @@ class SubprocessJobProvider:
             "launch_state": "reserved",
             "require_job_scope": "1" if request.require_job_scope else "0",
         })
+        # Who created this job (pid, instance identity, host, pid namespace):
+        # startup recovery acts only when this exact owner is provably gone.
+        # The same resolver probes it later, so the two can never disagree.
+        persisted_metadata.update(current_process_owner())
         if prepared_scope is not None:
             persisted_metadata.update(dict(prepared_scope.metadata))
         record = self._registry.start(
@@ -1130,10 +1136,19 @@ class SubprocessJobProvider:
             self._schedule_deadline_at(record.identity.job_id, raw_deadline)
 
     def _mark_interrupted(self, job_id: str, detail: str) -> None:
+        """Mark a job INTERRUPTED once; an already-interrupted job is left as is.
+
+        Startup recovery may have settled the record with its own evidence
+        text; a later deadline timer must not overwrite it or bump the revision.
+        """
+        current = self._registry.poll(job_id)
+        if current.status is JobStatus.INTERRUPTED:
+            return
         record = self._registry.transition(
             job_id,
             JobStatus.INTERRUPTED,
             error=detail,
+            expected_status=current.status,
         )
         if self._jobs._lifecycle is not None:
             self._jobs._lifecycle.record(record)
