@@ -13,10 +13,26 @@ class _ExtensionRegistrySection extends StatelessWidget {
     String action,
   ) async {
     final projectId = record is ScopedExtensionRecord ? record.projectId : null;
+    // The server's `repair` action re-evaluates the extension's health; it
+    // does not fix anything, and it disables an extension it finds
+    // unhealthy. The dialog says so.
     final title = switch (action) {
       'enable' => 'Enable extension?',
       'disable' => 'Disable extension?',
-      _ => 'Repair extension?',
+      _ => 'Re-check extension health?',
+    };
+    final verb = switch (action) {
+      'enable' => 'Enable',
+      'disable' => 'Disable',
+      _ => 'Re-check health',
+    };
+    final what = '${record.extensionId} (v${record.version})';
+    final body = switch (action) {
+      'enable' => 'Enable $what? An extension that is not healthy stays '
+          'disabled.',
+      'disable' => 'Disable $what?',
+      _ => 'Re-check the health of $what? Nothing is repaired or '
+          'reinstalled. If the extension is found unhealthy, it is disabled.',
     };
     final scopeLine = projectId == null || projectId.isEmpty
         ? 'Scope: ${record.scope.isEmpty ? 'global' : record.scope}'
@@ -26,10 +42,7 @@ class _ExtensionRegistrySection extends StatelessWidget {
       builder: (context) => AlertDialog(
         key: const Key('ext-confirm-dialog'),
         title: Text(title),
-        content: Text(
-          '${action[0].toUpperCase()}${action.substring(1)} '
-          '${record.extensionId} (v${record.version})?\n$scopeLine',
-        ),
+        content: Text('$body\n$scopeLine'),
         actions: [
           TextButton(
             onPressed: () => Navigator.of(context).pop(false),
@@ -38,7 +51,7 @@ class _ExtensionRegistrySection extends StatelessWidget {
           FilledButton(
             key: const Key('ext-confirm-submit'),
             onPressed: () => Navigator.of(context).pop(true),
-            child: Text('${action[0].toUpperCase()}${action.substring(1)}'),
+            child: Text(verb),
           ),
         ],
       ),
@@ -76,6 +89,10 @@ class _ExtensionRegistrySection extends StatelessWidget {
               final busy = s?._extensionBusy.contains(rowKey) ?? false;
               final outcome = s?._extensionOutcomes[rowKey];
               final toggleAction = record.enabled ? 'disable' : 'enable';
+              // The same extension can be installed globally and in one or
+              // more projects, so the id alone does not name a row.
+              final keySuffix = '${record.extensionId}@'
+                  '${projectId == null || projectId.isEmpty ? (record.scope.isEmpty ? 'global' : record.scope) : '${record.scope}:$projectId'}';
               return RuntimeRow(
                 kind: record.enabled && record.healthState == 'healthy'
                     ? StatusKind.ok
@@ -96,7 +113,7 @@ class _ExtensionRegistrySection extends StatelessWidget {
                     ? const []
                     : [
                         OutlinedButton(
-                          key: Key('ext-toggle-${record.extensionId}'),
+                          key: Key('ext-toggle-$keySuffix'),
                           onPressed: busy
                               ? null
                               : () => _confirmAndRun(
@@ -104,12 +121,12 @@ class _ExtensionRegistrySection extends StatelessWidget {
                           child: Text(record.enabled ? 'Disable' : 'Enable'),
                         ),
                         OutlinedButton(
-                          key: Key('ext-repair-${record.extensionId}'),
+                          key: Key('ext-repair-$keySuffix'),
                           onPressed: busy
                               ? null
                               : () => _confirmAndRun(
                                   context, s, record, 'repair'),
-                          child: const Text('Repair'),
+                          child: const Text('Re-check health'),
                         ),
                       ],
                 below: outcome == null

@@ -4328,9 +4328,13 @@ class SaasConfig {
 }
 
 /// Extension record that also preserves the server's `project_id` field for
-/// scoped enable/disable/repair requests.
+/// scoped enable/disable/repair requests, and `health_reasons` so a health
+/// re-check can say why an extension is not healthy.
 class ScopedExtensionRecord extends ExtensionRecord {
   final String? projectId;
+
+  /// Why the extension is not healthy (`health_reasons`); empty when it is.
+  final List<String> healthReasons;
 
   const ScopedExtensionRecord({
     required super.extensionId,
@@ -4341,11 +4345,13 @@ class ScopedExtensionRecord extends ExtensionRecord {
     super.memoryLimitBytes,
     super.artifactDigest,
     this.projectId,
+    this.healthReasons = const [],
   });
 
   factory ScopedExtensionRecord.fromJson(Map<String, dynamic> json) {
     final base = ExtensionRecord.fromJson(json);
     final rawProject = json['project_id']?.toString().trim() ?? '';
+    final rawReasons = json['health_reasons'];
     return ScopedExtensionRecord(
       extensionId: base.extensionId,
       scope: base.scope,
@@ -4355,6 +4361,13 @@ class ScopedExtensionRecord extends ExtensionRecord {
       memoryLimitBytes: base.memoryLimitBytes,
       artifactDigest: base.artifactDigest,
       projectId: rawProject.isEmpty ? null : rawProject,
+      healthReasons: rawReasons is List
+          ? rawReasons
+              .take(8)
+              .map((r) => boundedResponseMetadata(r, 160))
+              .where((r) => r.isNotEmpty)
+              .toList(growable: false)
+          : const [],
     );
   }
 }

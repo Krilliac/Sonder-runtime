@@ -307,7 +307,13 @@ abstract interface class OperationsEventsDataSource {
 /// Optional admin extension registry control capability implemented by
 /// [HttpRuntimeDataSource].
 abstract interface class ExtensionControlDataSource {
-  Future<void> controlExtension(
+  /// `POST /v1/extensions/registry/<id>/<action>` for `enable`, `disable`
+  /// or `repair`. Returns the record the server sends back, which is the
+  /// action's real result: `repair` is a health re-evaluation that clears
+  /// `enabled` when the extension is not healthy, and `enable` leaves an
+  /// unhealthy extension off, both with a 200. Null when the response
+  /// carries no readable record.
+  Future<ScopedExtensionRecord?> controlExtension(
     String extensionId,
     String action, {
     required String scope,
@@ -1058,7 +1064,7 @@ class HttpRuntimeDataSource
   }
 
   @override
-  Future<void> controlExtension(
+  Future<ScopedExtensionRecord?> controlExtension(
     String extensionId,
     String action, {
     required String scope,
@@ -1074,7 +1080,7 @@ class HttpRuntimeDataSource
     }
     final cleanScope = scope.trim().isEmpty ? 'global' : scope.trim();
     final cleanProject = projectId?.trim() ?? '';
-    await _send(
+    final decoded = await _send(
       'POST',
       _uri('/v1/extensions/registry/${Uri.encodeComponent(cleanId)}/$cleanAction'),
       'Could not $cleanAction extension $cleanId',
@@ -1083,6 +1089,9 @@ class HttpRuntimeDataSource
         if (cleanProject.isNotEmpty) 'project_id': cleanProject,
       },
     );
+    final raw = decoded is Map ? decoded['extension'] : null;
+    if (raw is! Map || raw['extension_id'] == null) return null;
+    return ScopedExtensionRecord.fromJson(Map<String, dynamic>.from(raw));
   }
 
   static String _encodedFanoutId(String runId) {

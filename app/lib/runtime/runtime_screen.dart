@@ -284,7 +284,8 @@ class _RuntimeScreenState extends State<RuntimeScreen>
   final Set<String> _stopping = {};
   final Map<String, ActionOutcome> _runOutcomes = {};
 
-  /// Extension registry rows with an enable/disable/repair action in flight.
+  /// Extension registry rows with an enable, disable or health re-check
+  /// (the server's `repair`) in flight.
   final Set<String> _extensionBusy = {};
   final Map<String, ActionOutcome> _extensionOutcomes = {};
 
@@ -1846,6 +1847,69 @@ class _RuntimeScreenState extends State<RuntimeScreen>
     setState(() => _extensionOutcomes.remove(rowKey));
   }
 
+  /// What an extension action did, read from the record the server sent
+  /// back ([updated]) rather than from the 200 alone: a health re-check can
+  /// disable the extension, and Enable leaves an unhealthy one off.
+  ActionOutcome _extensionOutcome(
+      ExtensionRecord before, String action, ScopedExtensionRecord? updated) {
+    final id = before.extensionId;
+    if (updated == null) {
+      return ActionOutcome.ok(
+        switch (action) {
+          'enable' => 'Enable sent for $id.',
+          'disable' => 'Disable sent for $id.',
+          _ => 'Health re-checked for $id.',
+        },
+        detail: 'The server did not return the updated record; the list '
+            'shows its current state.',
+        word: 'done',
+      );
+    }
+    final healthy = updated.healthState == 'healthy';
+    final why = updated.healthReasons.isEmpty
+        ? null
+        : updated.healthReasons.join('; ');
+    switch (action) {
+      case 'disable':
+        return updated.enabled
+            ? ActionOutcome(StatusKind.warn, 'Not disabled: $id is still on.')
+            : ActionOutcome.ok('Disabled $id.', word: 'done');
+      case 'enable':
+        if (updated.enabled) {
+          return ActionOutcome.ok('Enabled $id.', word: 'done');
+        }
+        return ActionOutcome(
+          StatusKind.warn,
+          'Not enabled: $id is ${updated.healthState}.',
+          detail: [
+            if (why != null) '$why.',
+            'An extension must be healthy before it can be enabled. Use '
+                'Re-check health after fixing it.',
+          ].join(' '),
+        );
+      default:
+        if (healthy) {
+          return ActionOutcome.ok(
+            updated.enabled
+                ? 'Healthy, still enabled.'
+                : 'Healthy. It is still disabled; use Enable to turn it on.',
+            word: 'done',
+          );
+        }
+        return ActionOutcome(
+          StatusKind.warn,
+          before.enabled && !updated.enabled
+              ? 'Still unhealthy (${updated.healthState}); it has been '
+                  'disabled.'
+              : updated.enabled
+                  ? 'Still unhealthy (${updated.healthState}).'
+                  : 'Still unhealthy (${updated.healthState}); it stays '
+                      'disabled.',
+          detail: why == null ? null : '$why.',
+        );
+    }
+  }
+
   Future<void> _runExtensionAction(
       ExtensionRecord record, String action) async {
     final control = _data is ExtensionControlDataSource
@@ -1861,24 +1925,38 @@ class _RuntimeScreenState extends State<RuntimeScreen>
       _extensionOutcomes.remove(rowKey);
     });
     try {
-      await control.controlExtension(
+      final updated = await control.controlExtension(
         record.extensionId,
         action,
         scope: record.scope,
         projectId: projectId,
       );
       if (!mounted || generation != _statusGeneration) return;
-      final refreshed = await _api.fetchExtensionRegistry();
+      // The action is done. Refreshing the list is a separate read: when it
+      // fails, the action's result still stands and is what gets reported.
+      ExtensionRegistryStatus? refreshed;
+      var listRefreshed = true;
+      try {
+        refreshed = await _api.fetchExtensionRegistry();
+      } catch (_) {
+        listRefreshed = false;
+      }
       if (!mounted || generation != _statusGeneration) return;
-      final verb = switch (action) {
-        'enable' => 'Enabled',
-        'disable' => 'Disabled',
-        _ => 'Repaired',
-      };
+      final result = _extensionOutcome(record, action, updated);
       setState(() {
         if (refreshed != null) _extensionRegistry = refreshed;
-        _extensionOutcomes[rowKey] =
-            ActionOutcome.ok('$verb ${record.extensionId}.', word: 'done');
+        _extensionOutcomes[rowKey] = listRefreshed
+            ? result
+            : ActionOutcome(
+                result.kind,
+                result.title,
+                detail: [
+                  if (result.detail != null) result.detail!,
+                  'The extension list could not be refreshed, so the row '
+                      'above may be out of date. Use Refresh to reload it.',
+                ].join(' '),
+                word: result.word,
+              );
       });
     } on SonderException catch (e) {
       if (!mounted || generation != _statusGeneration) return;
