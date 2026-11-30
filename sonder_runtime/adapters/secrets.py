@@ -59,7 +59,8 @@ def _write_private(path: Path, content: str) -> None:
     single-link regular file, and its ACL restriction confirmed, all before a
     secret byte is written; any failure raises :class:`RotationError` and
     writes nothing.  The rename keeps the file's own security descriptor, and
-    the ACL is re-applied to ``path`` and confirmed afterwards.
+    the ACL is re-applied to ``path`` best-effort afterwards (a failure is
+    logged, not raised, because ``path`` is already committed on disk).
     """
     path = Path(path)
     path.parent.mkdir(parents=True, exist_ok=True)

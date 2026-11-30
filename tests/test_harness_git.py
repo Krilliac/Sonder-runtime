@@ -422,3 +422,56 @@ def test_git_stash_pop_applies_by_commit_sha_and_uses_cross_process_lock(tmp_pat
     # Cross-process lock file exists in git common dir.
     common = git_tools._git_common_dir(repo_a)
     assert (common / ".sonder-stash.lock").exists()
+
+
+def test_git_stash_lock_timeout_returns_structured_refusal(tmp_path, monkeypatch):
+    import contextlib
+    import git_tools
+
+    _init_repo(tmp_path)
+
+    @contextlib.contextmanager
+    def timing_out_lock(root, *, timeout=10):
+        raise TimeoutError("timed out waiting for shared git stash lock")
+        yield  # pragma: no cover - makes this a generator
+
+    monkeypatch.setattr(git_tools, "shared_stash_lock", timing_out_lock)
+    result = harness_tools.git_stash(root=str(tmp_path), action="push")
+    assert result["ok"] is False
+    assert "refusing git stash push: could not inspect repository stash state" in result["error"]
+    assert result["guard"] == harness_tools.SHARED_STASH_GUARD
+
+    popped = harness_tools.git_stash(root=str(tmp_path), action="pop")
+    assert popped["ok"] is False
+    assert popped["guard"] == harness_tools.RECOVERY_STASH_GUARD
+
+
+def test_git_stash_non_repo_returns_structured_refusal(tmp_path):
+    plain = tmp_path / "not_a_repo"
+    plain.mkdir()
+    result = harness_tools.git_stash(root=str(plain), action="push")
+    assert result["ok"] is False
+    assert "could not inspect repository stash state" in result["error"]
+    assert result["guard"] == harness_tools.SHARED_STASH_GUARD
+
+
+def test_git_stash_pop_reports_failed_drop(tmp_path, monkeypatch):
+    import git_tools
+
+    root = _init_repo(tmp_path)
+    (root / "hello.txt").write_text("changed\n", encoding="utf-8")
+    assert harness_tools.git_stash(root=str(root), action="push", message="m")["ok"] is True
+
+    real_run_git = harness_tools._run_git
+
+    def failing_drop(r, args, timeout=10):
+        if args[:2] == ["stash", "drop"]:
+            return {"ok": False, "returncode": 1, "stderr": "drop boom", "stdout": ""}
+        return real_run_git(r, args, timeout=timeout)
+
+    monkeypatch.setattr(harness_tools, "_run_git", failing_drop)
+    result = harness_tools.git_stash(root=str(root), action="pop")
+    assert result["ok"] is False
+    assert result["applied"] is True
+    assert "drop failed" in result["error"]
+    assert len(git_tools.stash_entries(root)) == 1

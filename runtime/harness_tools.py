@@ -1770,8 +1770,11 @@ def git_stash(root=".", action="push", message="", include_untracked=True, timeo
     if refused:
         return refused
     probe_timeout = _bounded_int(timeout, 10, 1, git_tools.MAX_TIMEOUT)
+    # shared_stash_lock is a generator context manager: the common-dir probe and
+    # both lock acquisitions run on __enter__, so enter it inside the ``try``.
+    stash_lock = contextlib.ExitStack()
     try:
-        stash_lock = git_tools.shared_stash_lock(root, timeout=probe_timeout)
+        stash_lock.enter_context(git_tools.shared_stash_lock(root, timeout=probe_timeout))
     except (OSError, ValueError, PermissionError, TimeoutError) as exc:
         guard_name = RECOVERY_STASH_GUARD if action in ("pop", "drop") else SHARED_STASH_GUARD
         return {
@@ -1832,7 +1835,20 @@ def git_stash(root=".", action="push", message="", include_untracked=True, timeo
                     if current_ref and git_tools.stash_commit_at(
                         root, selector=current_ref, timeout=probe_timeout,
                     ) == expected_commit:
-                        _run_git(root, ["stash", "drop", current_ref], timeout=probe_timeout)
+                        # Residual window: a non-Sonder ``git stash push`` landing between
+                        # stash_commit_at and this drop shifts the index, so
+                        # ``current_ref`` could name a different entry. The SHA re-check
+                        # narrows but does not fully close that window.
+                        dropped = _run_git(root, ["stash", "drop", current_ref], timeout=probe_timeout)
+                        if not dropped.get("ok"):
+                            return {
+                                "ok": False,
+                                "error": "git stash apply succeeded but git stash drop failed; "
+                                         "the stash entry %s remains: %s"
+                                         % (current_ref, dropped.get("error") or dropped.get("stderr") or ""),
+                                "applied": True,
+                                "guard": SHARED_STASH_GUARD,
+                            }
                     git_tools.forget_worktree_stash(root, expected_commit, timeout=probe_timeout)
                 except (OSError, ValueError, PermissionError, TimeoutError):
                     pass
