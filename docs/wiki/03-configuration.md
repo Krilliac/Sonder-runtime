@@ -264,7 +264,7 @@ work_wait_seconds = 240             # routed chat work: wait before answering wi
 work_budget_seconds = 1800          # routed chat work: wall-clock budget, then effects are refused
 work_max_running = 2                # concurrent routed work runs
 work_max_live = 0                   # all live routed work runs, parked-on-approval ones included; 0 = max(8, work_max_running) (SONDER_HTTP_WORK_MAX_LIVE)
-stream_heartbeat_seconds = 15       # SSE keep-alive interval while a streamed turn generates
+stream_heartbeat_seconds = 10       # SSE keep-alive interval while a streamed turn generates (ServerConfig default: 10)
 prewarm_on_start = true             # load the default chat model once the listener is bound (SONDER_PREWARM_ON_START); needs prewarm enabled, goes through GPU admission
 
 [state]
@@ -274,9 +274,21 @@ minimum_free_disk_bytes = 5368709120
 auto_workspace = true               # console work with no folder gets a dated folder in default_workspace_root (SONDER_AUTO_WORKSPACE)
 default_workspace_root = ""         # "" = %USERPROFILE%\Sonder\workspaces or ~/Sonder/workspaces; granted to managed console work (SONDER_DEFAULT_WORKSPACE_ROOT)
 
+[inference]
+url = "http://127.0.0.1:11437"      # canonical Sonder Inference origin (default 127.0.0.1:11437)
+allow_remote = false                # remote-inference consent gate
+model = "default"
+max_inflight = 1
+startup_timeout_seconds = 60
+request_timeout_seconds = 300
+health_ttl_seconds = 5.0
+health_timeout_seconds = 5.0
+health_stale_seconds = 120.0
+
 [ollama]
-url = "http://127.0.0.1:11434"      # explicit port required; a remote URL needs allow_remote and https
-allow_remote = false                # remote-Ollama consent gate
+# Legacy compatibility section; defaults also point to Sonder Inference (:11437).
+url = "http://127.0.0.1:11437"      # explicit port required; a remote URL needs allow_remote and https
+allow_remote = false                # remote-inference consent gate
 
 # Optional multi-PC inference pool. Keep model tags installed on every host.
 # Each worker is an https origin with an explicit port. Behind a Caddy reverse
@@ -331,6 +343,31 @@ retention_daily = 7
 retention_weekly = 4
 retention_monthly = 6
 ```
+
+### Additional `sonder.toml` sections
+
+In addition to the core sections above (`[server]`, `[state]`, `[inference]`, `[ollama]`, `[compute]`, `[features]`, `[capacity]`, `[observability]`, `[backup]`, and `[memory_replication]`), `SonderConfig` (`sonder_runtime/platform/config.py`) accepts the following typed sections (all optional; defaults shown):
+
+| Section | Purpose | Key defaults |
+|---|---|---|
+| `[context]` | Explicit read-only roots for live instruction and skill discovery | `instruction_bundled_roots = []`, `instruction_global_roots = []`, `instruction_configured_roots = []`, `skill_bundled_roots = []`, `skill_global_roots = []`, `skill_configured_roots = []` |
+| `[deployment]` | Deployment topology profile and takeover posture | `profile = "single-host"`, `preferred_primary = ""`, `automatic_takeover = false`, `automatic_failback = false` |
+| `[artifact_transfer]` | Peer artifact transfer grants, store directory, and quotas | `enabled = false`, `store_dir = ""`, `grant_revision = 1`, `can_read = false`, `can_write = false`, `max_object_bytes = 268435456`, `quota_bytes = 1073741824`, `total_bytes = 2147483648`, `ttl_seconds = 3600`, `max_rows = 4096`, `terminal_retention_seconds = 604800` |
+| `[artifact_mobility_source]` | Source store and bounds for outbound artifact mobility | `enabled = false`, `store_dir = ""`, `principal_id = ""`, `project_id = ""`, `source_owner_id = ""`, `max_object_bytes = 268435456`, `total_bytes = 2147483648`, `ttl_seconds = 86400` |
+| `[artifact_mobility]` | Destination endpoint, TLS/attestation pins, and lease limits | `enabled = false`, `destination_label = ""`, `destination_origin = ""`, `max_object_bytes = 268435456`, `attempt_timeout_seconds = 30`, `attempt_lease_seconds = 90`, `receipt_ttl_seconds = 604800`, `max_live_operations = 64` |
+| `[child_storage]` | Optional child-aggregate storage backend (`sqlite` or Postgres) | `backend = "sqlite"`, `binding_file = ""`, `owner_id = ""`, `durability = "primary"`, `required_standby = ""`, `pool_size = 2`, `operation_timeout_seconds = 5`, `cancel_timeout_seconds = 1` |
+| `[app_control]` | Server-managed conversation bindings for `/v1/app-control` | `enabled = false`, `runtime_id = ""`, `catalog_file = ""`, `allow_numeric_loopback_native = false`, `app_origins = []`, `proxy_cidrs = []`, `proxy_only_backend = false`, `session_ttl_seconds = 900`, `binding_ttl_seconds = 3600`, `account_session_cap = 4`, `global_session_cap = 64`, `account_binding_cap = 16`, `global_binding_cap = 256`, `command_cap = 4096`, `page_cap = 100` |
+| `[computer_use]` | Desktop UI automation allowlists and rate/step ceilings | `enabled = false`, `allowed_apps = []`, `session_ttl_seconds = 900`, `max_actions_per_minute = 60`, `max_actions_per_session = 500`, `max_task_steps = 25`, `verify_clicks = true` |
+| `[health_alerts]` | Doctor/scheduled-job alert notifications (`doctor --alert`) | `toast = true`, `ntfy = false`, `rate_limit_seconds = 21600`, `watched_jobs = []`, `default_window_hours = 26.0`, `known_off = []`, `include_warn = false`, `state_file = ""`, `timeout_seconds = 10.0` |
+| `[membership]` | Cluster membership mode (`static` or `external`) and signed snapshot pins | `mode = "static"`, `cluster_id = ""`, `issuer_id = ""`, `protocol_version = 0`, `source_origin = ""`, `refresh_interval_seconds = 0`, `snapshot_max_advertisements = 0`, `snapshot_max_bytes = 0`, `member_policies = []` |
+| `[control_state_rehearsal]` | Control-state failover/fencing rehearsal target | `enabled = false`, `cluster_id = ""`, `node_id = ""`, `witness_id = ""`, `provider_id = ""`, `origin = ""`, `timeout_seconds = 5`, `allow_insecure_loopback = false` |
+| `[spanda]` | Multi-sample consistency verification (`spanda`) | `enabled = false`, `k = 3`, `threshold = 0.35`, `block = false`, `alpha = 0.5`, `sample_temperature = 0.2` |
+| `[playbooks]` | Operational playbook approval, categories, size caps, and staleness windows | `approval = "required"`, `max_entry_bytes = 8192`, `max_topic_bytes = 131072`, `max_index_bytes = 4096`, `max_topics = 64`, `max_topics_per_turn = 3`, `max_context_bytes = 12288`, `environment_stale_days = 30`, `measurement_stale_days = 90` |
+| `[batch_jobs]` | Durable multi-stage batch job limits and retention | `enabled = true`, `max_items_per_job = 5000`, `max_stages = 8`, `max_items_per_add = 500`, `max_item_input_chars = 32000`, `max_rendered_prompt_chars = 32000`, `answer_max_chars = 64000`, `default_item_timeout_seconds = 300`, `max_item_timeout_seconds = 900`, `max_active_jobs = 4`, `max_consecutive_failures = 5`, `eta_window = 20`, `eta_min_samples = 3`, `order = "stage_major"`, `retention_ttl_seconds = 1209600` |
+| `[claim_check]` | Grounded code claim verification windows and cache bounds | `symbol_window_lines = 10`, `guard_window_lines = 15`, `caller_window_lines = 8`, `duplicate_window_lines = 10`, `max_file_bytes = 2000000`, `max_callers = 10`, `max_caller_files = 2000`, `max_cache_bytes = 64000000`, `max_evidence = 20`, `max_batch_claims = 10000`, `symbol_match = "all"` |
+| `[build_tools]` | Operator settings for `build_model` / `build_job` / `build_fix` (`SONDER_BUILD_*`) | `profiles_file = ""`, `env_passthrough = []`, `network = "default"`, `max_timeout_seconds = 7200`, `utility_targets = []`, `user_presets = true`, `clangd_config = false`, `fix_model_route = "codegen"`, `fix_propose_only_ok = false` |
+| `[security_eval]` | Security evaluation dataset, sampling, and indexing bounds | `dataset = ""`, `repo_roots = []`, `model = ""`, `context = "both"`, `num_predict = 768`, `temperature = 0.0`, `item_timeout_seconds = 300`, `call_budget_seconds = 1500`, `allow_remote_ollama = false`, `max_context_chars = 6000`, `max_records = 20000`, `chunk_chars = 9500` |
+| `[gpu_admission]` | Local GPU slot admission, memory floors, and context-conflict handling | `mode = "enforce"`, `store_path = ""`, `gpu_slots = 1`, `embed_slots = 1`, `probe_slots = 2`, `probe_wait_ms = 2000`, `max_queue_depth = 64`, `max_queue_wait_seconds = 300`, `poll_interval_ms = 100`, `min_available_ram_mb = 4096`, `min_commit_headroom_mb = 4096`, `on_host_floor = "queue"`, `ctx_conflict = "serve_pinned"`, `max_repins_per_model = 2`, `repin_window_seconds = 600` |
 
 ### The bind-security rule
 
@@ -1696,24 +1733,25 @@ this sizing policy.
 
 `/hardware` and `hardware_profile` report live free VRAM when the platform
 probe can obtain it, but keep driver detection, provider readiness, and model
-fit as separate facts. The built-in Qwen3-Coder 30B-A3B planning profile is
-equivalent to:
+fit as separate facts. The built-in Qwen3-Coder 30B-A3B planning profile is an
+advisory sizing model (not a `sonder.toml` section) with these reference
+parameters:
 
-```toml
-[models.sonder_30b]
-name = "qwen3-coder:30b-a3b-q4_K_M"
-quantization = "Q4_K_M"
-backend = "ollama"
-gpu_layers = "auto"
-context_size = 8192
-```
+| Parameter | Value |
+|---|---|
+| Model | `qwen3-coder:30b-a3b-q4_K_M` |
+| Quantization | `Q4_K_M` |
+| Local backend | Sonder Inference |
+| GPU layers | `auto` |
+| Reference context size | `8192` |
 
 Its fit estimate includes quantized weights, KV-cache growth, runtime
 overhead, and a safety margin. A 16 GB card therefore receives an explicit
 `gpu+ram-hybrid`/fallback warning for this profile; Sonder does not claim full
 GPU residency until both the measured fit and backend readiness are present.
-The profile is advisory and does not change Ollama settings or download a
-model. CPU fallback remains available when GPU state is unknown or unsafe.
+The profile is advisory and does not change inference server settings or
+download a model. CPU fallback remains available when GPU state is unknown or
+unsafe.
 
 Behavior toggles: `SONDER_SPECULATION` (0 disables speculative execution),
 `SONDER_METRICS`, `OLLAMA_HOST`.

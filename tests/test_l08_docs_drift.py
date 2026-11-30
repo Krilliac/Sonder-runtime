@@ -119,6 +119,30 @@ def test_ag_drift_026_requirement_audit_next_python_paths_exist():
     assert missing == [], f"broken paths in REQUIREMENT-AUDIT-NEXT.md: {missing}"
 
 
+def test_ag_drift_018_configuration_wiki_defaults_and_all_sonder_config_sections():
+    import dataclasses
+    import re
+    from sonder_runtime.platform.config import ServerConfig, OllamaConfig, SonderConfig
+
+    doc = _read("docs/wiki/03-configuration.md")
+    assert f"stream_heartbeat_seconds = {ServerConfig().stream_heartbeat_seconds}" in doc
+    assert "stream_heartbeat_seconds = 15" not in doc
+    assert f'url = "{OllamaConfig().url}"' in doc
+    assert 'url = "http://127.0.0.1:11434"' not in doc
+    assert "[models.sonder_30b]" not in doc
+
+    cfg = SonderConfig()
+    sections = [
+        f.name
+        for f in dataclasses.fields(SonderConfig)
+        if f.name != "secrets" and dataclasses.is_dataclass(getattr(cfg, f.name))
+    ]
+    documented = set(re.findall(r"\[([a-z][a-z0-9_]*)\]", doc))
+    missing = [s for s in sections if s not in documented]
+    assert missing == [], f"missing SonderConfig sections in 03-configuration.md: {missing}"
+
+
+
 
 
 
