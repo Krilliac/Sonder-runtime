@@ -1267,6 +1267,18 @@ def analyze_argv_command(
     return "", ""
 
 
+# A Windows drive letter and colon with no separator after it (`C:x`) inside a
+# switch.  It is read as a drive-relative path start only where an option value
+# can begin: the switch body itself (`-C:x`, `/D:x=1`), right after a one- or
+# two-letter option name (`-oC:x`, `/FoC:x`), or right after a separator inside
+# the body (`/OUT:C:x`, `-p:x=C:y`, `/p:z=a.b;C:y`, `-x.C:y`).  A letter and
+# colon that end a longer word (`/arch:AVX2`, `/SUBSYSTEM:CONSOLE`,
+# `-Xlint:all`, `--pretty=format:%h`) close a switch or value name instead.
+_GLUED_DRIVE_RE = re.compile(r"[A-Za-z]:(?![\\/])")
+_SHORT_OPTION_NAME_RE = re.compile(r"[A-Za-z]{0,2}")
+_DRIVE_VALUE_LEADERS = frozenset("=:;,.@+- \t")
+
+
 def expand_argv_path_candidates(
     raw_item: object, *, is_windows: bool,
 ) -> tuple[bool, tuple[str, ...]]:
@@ -1302,8 +1314,15 @@ def expand_argv_path_candidates(
                 glued = [raw[start:] for start in range(1, stop.start() + 2)]
                 candidates = ([raw] if switch and "=" not in raw else []) + glued
             if is_windows:
-                for drive_rel in re.finditer(r"[A-Za-z]:(?![\\/:])", raw[1:]):
-                    glued_drive = raw[1 + drive_rel.start():]
+                body = raw.lstrip("-/")
+                for drive_rel in _GLUED_DRIVE_RE.finditer(body):
+                    at = drive_rel.start()
+                    if not (
+                        _SHORT_OPTION_NAME_RE.fullmatch(body[:at])
+                        or body[at - 1] in _DRIVE_VALUE_LEADERS
+                    ):
+                        continue
+                    glued_drive = body[at:]
                     if glued_drive not in candidates:
                         candidates.append(glued_drive)
         if any(_network_spelling.is_network_spelling(value) for value in candidates):

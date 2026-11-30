@@ -906,6 +906,73 @@ def test_workspace_run_admits_msbuild_and_dotnet_property_switches(project, prog
     assert OUTSIDE in _guard(project, "type", [value])
 
 
+# A letter and colon that end a switch or value name are not a drive: the glued
+# drive-relative reading applies only where a value can start.  Program names
+# are compared without `.exe` and without their directory.
+@pytest.mark.skipif(os.name != "nt", reason="Windows drive-relative path")
+@pytest.mark.parametrize(("program", "args"), [
+    ("cl", ["/arch:AVX2"]),
+    ("cl", ["/Zc:preprocessor"]),
+    ("cl.exe", ["/std:c++20"]),
+    ("link", ["/SUBSYSTEM:CONSOLE"]),
+    ("link", ["/MACHINE:X64"]),
+    ("link", ["/OPT:REF"]),
+    ("msbuild", ["/t:Build"]),
+    ("msbuild", ["/nr:false", "/m:4", "/v:m"]),
+    ("MSBuild.exe", ["/p:Configuration=Release"]),
+    (
+        "C:/Program Files/Microsoft Visual Studio/2022/Community/MSBuild/Current/Bin/MSBuild.exe",
+        ["/p:Configuration=Release"],
+    ),
+    ("cmake", ["--build", "b", "--", "/p:Configuration=Release"]),
+    ("dotnet", ["test", "--logger:trx"]),
+    ("javac", ["-Xlint:all"]),
+    ("java", ["-XX:+UseG1GC"]),
+    ("git", ["log", "--pretty=format:%h"]),
+    ("git", ["log", "--format=%h:%s"]),
+    ("curl", ["--host=localhost:8080"]),
+    ("ruby", ["-W:no-deprecated", "src/run.py"]),
+])
+def test_workspace_run_admits_windows_switch_names_ending_in_a_letter_colon(
+    project, program, args,
+):
+    assert _guard(project, program, args) == ""
+
+
+@pytest.mark.skipif(os.name != "nt", reason="Windows drive-relative path")
+@pytest.mark.parametrize("command", [
+    "cl /arch:AVX2 /Zc:preprocessor src/run.py",
+    "msbuild /t:Build /p:Configuration=Release",
+    "cmake --build b -- /p:Configuration=Release",
+])
+def test_build_run_admits_windows_switch_names_ending_in_a_letter_colon(project, command):
+    assert _build_run_guard(project, command) == ""
+
+
+# The switch body itself, a one- or two-letter option name and every value after
+# a separator are still read drive-relative, whatever the drive letter's case and
+# whether or not the program has a short-switch exemption.
+@pytest.mark.skipif(os.name != "nt", reason="Windows drive-relative path")
+@pytest.mark.parametrize(("program", "value"), [
+    ("7z", "-x.C:y"),
+    ("msbuild", "-x.C:y"),
+    ("7z", "-oc:evil"),
+    ("cl", "/Foc:evil"),
+    ("7z", "--C:evil"),
+    ("msbuild", "/p:z=a.b;C:secret"),
+    ("MSBuild.exe", "/p:z=a.b;C:secret"),
+    ("msbuild", "/p:a=b,C:secret"),
+    ("msbuild", "/t:C:secret"),
+    ("cl", "/Zc:C:secret"),
+    ("link", "/OUT:c:evil"),
+    ("ruby", "-W:C:secret"),
+    ("type", "/p:Configuration=Release"),
+    ("type", "/t:Build"),
+])
+def test_workspace_run_refuses_glued_drive_relative_value_starts(project, program, value):
+    assert OUTSIDE in _guard(project, program, [value])
+
+
 # An absolute path (a drive, a colon and a separator) inside the root is not
 # drive-relative and stays admitted, with either separator.
 @pytest.mark.skipif(os.name != "nt", reason="Windows drive-absolute path")
