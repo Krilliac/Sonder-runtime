@@ -145,6 +145,9 @@ from sonder_runtime.platform import debug_dump
 
 from . import authority_contract as tool_contract
 
+_AUTH_THROTTLE_LOG_WINDOW_SECONDS = _read_routes.AUTH_THROTTLE_LOG_WINDOW_SECONDS
+_AUTH_THROTTLE_LOG_MAX_CLIENTS = _read_routes.AUTH_THROTTLE_LOG_MAX_CLIENTS
+_reset_auth_throttle_log = _read_routes.reset_auth_throttle_log
 _SERVE_MOD = sys.modules[__name__]
 _LEGACY_RUNTIME = None
 
@@ -2737,7 +2740,11 @@ class Handler(BaseHTTPRequestHandler):
         if (lifecycle.reserve_auth_attempt(client) if reserve
                 else lifecycle.auth_attempt_allowed(client)):
             return False
-        _serve_logger.error(f"auth rate limit exceeded for client={client!r}")
+        _read_routes.log_auth_rate_limited(
+            client, _serve_logger, now=time.monotonic(),
+            window_seconds=_AUTH_THROTTLE_LOG_WINDOW_SECONDS,
+            max_clients=_AUTH_THROTTLE_LOG_MAX_CLIENTS,
+        )
         _serve_logger.debug(f"_auth_rate_limited: rate-limited client={client!r}")
         if (
             self.command == "POST"

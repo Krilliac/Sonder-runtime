@@ -11,7 +11,9 @@ and non-IO stdlib modules.
 """
 from __future__ import annotations
 
+from collections import OrderedDict
 import hashlib
+import threading
 import time
 from collections.abc import Callable
 from pathlib import Path
@@ -35,6 +37,51 @@ from .host_tools import dispatch_tool_inventory
 from .observability import dispatch_trace_route
 from .operations_events import dispatch_operations_events_route
 from .session import dispatch_session_route
+
+AUTH_THROTTLE_LOG_WINDOW_SECONDS = 60.0
+AUTH_THROTTLE_LOG_MAX_CLIENTS = 1024
+_AUTH_THROTTLE_LOG_LOCK = threading.Lock()
+_AUTH_THROTTLE_LOG: OrderedDict[str, tuple[float, int]] = OrderedDict()
+
+
+def reset_auth_throttle_log() -> None:
+    """Clear per-client auth-throttle log dedupe state (for tests)."""
+    with _AUTH_THROTTLE_LOG_LOCK:
+        _AUTH_THROTTLE_LOG.clear()
+
+
+def log_auth_rate_limited(
+    client: str,
+    logger: Any,
+    *,
+    now: float,
+    window_seconds: float = AUTH_THROTTLE_LOG_WINDOW_SECONDS,
+    max_clients: int = AUTH_THROTTLE_LOG_MAX_CLIENTS,
+) -> None:
+    """Emit at most one WARNING per client per *window_seconds*, tracking suppressed count."""
+    key = str(client or "")
+    suppressed_to_report: int | None = None
+    with _AUTH_THROTTLE_LOG_LOCK:
+        entry = _AUTH_THROTTLE_LOG.get(key)
+        if entry is None:
+            while len(_AUTH_THROTTLE_LOG) >= max(1, int(max_clients)):
+                _AUTH_THROTTLE_LOG.popitem(last=False)
+            _AUTH_THROTTLE_LOG[key] = (now, 0)
+            suppressed_to_report = 0
+        else:
+            last_logged, suppressed = entry
+            if now - last_logged < window_seconds:
+                _AUTH_THROTTLE_LOG[key] = (last_logged, suppressed + 1)
+                return
+            _AUTH_THROTTLE_LOG.pop(key, None)
+            _AUTH_THROTTLE_LOG[key] = (now, 0)
+            suppressed_to_report = suppressed
+    if suppressed_to_report:
+        logger.warning(
+            f"auth rate limit exceeded for client={client!r} (suppressed={suppressed_to_report})"
+        )
+    else:
+        logger.warning(f"auth rate limit exceeded for client={client!r}")
 
 
 def handle_lifecycle_get(
@@ -905,6 +952,8 @@ def dispatch_authenticated_get(
 
 
 __all__ = [
+    "AUTH_THROTTLE_LOG_MAX_CLIENTS",
+    "AUTH_THROTTLE_LOG_WINDOW_SECONDS",
     "dispatch_authenticated_get",
     "handle_commands_get",
     "handle_compute_inventory_read",
@@ -912,4 +961,6 @@ __all__ = [
     "handle_lifecycle_get",
     "handle_ollama_pool_admin",
     "handle_tool_inventory_read",
+    "log_auth_rate_limited",
+    "reset_auth_throttle_log",
 ]
