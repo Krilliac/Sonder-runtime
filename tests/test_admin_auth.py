@@ -214,7 +214,7 @@ def test_rate_limit_is_atomic_across_concurrent_connections(monkeypatch, tmp_pat
             "SELECT count FROM account_rate WHERE username=?",
             (account["username"],),
         ).fetchone()
-        assert row["count"] == attempts
+        assert row["count"] == admin_auth.DEFAULT_RATE_LIMIT
     finally:
         check.close()
 
@@ -386,5 +386,75 @@ def test_l03_legacy_pbkdf2_hashes_remain_verifiable():
                 admin_auth.login(conn, username, "WrongLegacy#999")
             with pytest.raises(PermissionError):
                 admin_auth.reauthenticate(conn, token, "WrongLegacy#999")
+    finally:
+        conn.close()
+
+
+def test_rate_limit_prunes_expired_windows_and_skips_writes_when_over_limit(monkeypatch):
+    conn = memory_store.connect(":memory:")
+    try:
+        alice = admin_auth.register(conn, "alice", "password123")
+        bob = admin_auth.register(conn, "bob", "password123")
+        now = [1_700_000_000]
+        monkeypatch.setattr(admin_auth, "_now", lambda: now[0])
+
+        # Record historical rate buckets for alice and bob in earlier minutes.
+        assert admin_auth.rate_limit(conn, alice) == (True, "")
+        assert admin_auth.rate_limit(conn, bob) == (True, "")
+        now[0] += admin_auth.RATE_WINDOW_SECONDS * 10
+
+        # Advancing past retention window prunes old account_rate buckets.
+        assert admin_auth.rate_limit(conn, alice) == (True, "")
+        windows = [
+            row["window_start"]
+            for row in conn.execute("SELECT window_start FROM account_rate").fetchall()
+        ]
+        current_window = (now[0] // admin_auth.RATE_WINDOW_SECONDS) * admin_auth.RATE_WINDOW_SECONDS
+        assert windows == [current_window]
+
+        # Fill alice up to DEFAULT_RATE_LIMIT, then confirm rejected calls do not write.
+        assert admin_auth.rate_limit(
+            conn, alice, cost=admin_auth.DEFAULT_RATE_LIMIT - 1
+        ) == (True, "")
+        for _ in range(5):
+            ok, msg = admin_auth.rate_limit(conn, alice)
+            assert ok is False
+            assert "rate limit" in msg
+        count = conn.execute(
+            "SELECT count FROM account_rate WHERE username=? AND window_start=?",
+            (alice["username"], current_window),
+        ).fetchone()["count"]
+        assert count == admin_auth.DEFAULT_RATE_LIMIT
+    finally:
+        conn.close()
+
+
+def test_login_prunes_expired_and_old_revoked_sessions(monkeypatch):
+    conn = memory_store.connect(":memory:")
+    try:
+        now = [1_700_000_000]
+        monkeypatch.setattr(admin_auth, "_now", lambda: now[0])
+        admin_auth.register(conn, "alice", "password123")
+
+        # 1. Session that will expire naturally.
+        expired_tok, _ = admin_auth.login(conn, "alice", "password123")
+        now[0] += admin_auth.SESSION_TTL_SECONDS + 60
+        # 2. Session revoked past grace period (still well before SESSION_TTL_SECONDS).
+        old_revoked_tok, _ = admin_auth.login(conn, "alice", "password123")
+        admin_auth.revoke_session(conn, old_revoked_tok)
+        now[0] += admin_auth.SESSION_REVOKED_GRACE_SECONDS + 60
+        # 3. Recently revoked session within grace period before logging in again.
+        recent_revoked_tok, _ = admin_auth.login(conn, "alice", "password123")
+        admin_auth.revoke_session(conn, recent_revoked_tok)
+
+        live_tok, _ = admin_auth.login(conn, "alice", "password123")
+        hashes = {
+            row["token_hash"]
+            for row in conn.execute("SELECT token_hash FROM account_sessions").fetchall()
+        }
+        assert admin_auth._hash_token(expired_tok) not in hashes
+        assert admin_auth._hash_token(old_revoked_tok) not in hashes
+        assert admin_auth._hash_token(recent_revoked_tok) in hashes
+        assert admin_auth._hash_token(live_tok) in hashes
     finally:
         conn.close()
