@@ -82,8 +82,10 @@ const _removedElements = <String>{
 };
 
 /// Attributes that name a resource. Dropped unless the value is a `data:`
-/// URI (or, for `href`/`xlink:href`, a same-document `#fragment`, which
-/// loads nothing). `srcset` is always dropped: one `data:` candidate can be
+/// URI (or, for `href`/`xlink:href` on an SVG element other than `image` and
+/// `feImage`, a `#fragment`, which `use`, gradients and patterns resolve in
+/// the document). `href`/`xlink:href` outside SVG (MathML included) are
+/// always dropped. `srcset` is always dropped: one `data:` candidate can be
 /// followed by network ones; `attributionsrc` is always dropped too. On `a`
 /// and `area` `href`/`xlink:href` are always dropped (fragments included: in
 /// an `about:srcdoc` frame `#x` resolves against the app's URL, so a click
@@ -105,6 +107,13 @@ const _urlAttributes = <String>{
 
 /// Attributes dropped whatever their value.
 const _alwaysDropped = <String>{'srcset', 'attributionsrc'};
+
+const _svgNamespace = 'http://www.w3.org/2000/svg';
+
+/// SVG elements for which a `#fragment` href is still a fetch: in an
+/// `about:srcdoc` frame it resolves against the app's URL, and these load
+/// that URL as an image.
+const _fetchesFragment = <String>{'image', 'feimage'};
 
 /// What the URL parser strips from both ends of a value (U+0000..U+0020),
 /// and the tab and newlines it removes anywhere. Dart's `trim()` also strips
@@ -148,11 +157,13 @@ void _cleanTree(_Queryable root) {
       _cleanTree(_Queryable((element as web.HTMLTemplateElement).content));
     }
     final isLink = name == 'a' || name == 'area';
+    final isSvg = element.namespaceURI == _svgNamespace;
     for (final attribute in element.getAttributeNames().toDart) {
       final key = attribute.toDart.toLowerCase();
       if (!_urlAttributes.contains(key)) continue;
       final isHref = key == 'href' || key == 'xlink:href';
-      if (_alwaysDropped.contains(key) || (isLink && isHref)) {
+      if (_alwaysDropped.contains(key) ||
+          (isHref && (isLink || !isSvg))) {
         element.removeAttribute(attribute.toDart);
         continue;
       }
@@ -160,7 +171,9 @@ void _cleanTree(_Queryable root) {
           .replaceAll(_urlEdgeSpace, '')
           .replaceAll(_urlInnerSpace, '')
           .toLowerCase();
-      final fragmentOnly = isHref && value.startsWith('#');
+      final fragmentOnly = isHref &&
+          value.startsWith('#') &&
+          !_fetchesFragment.contains(name);
       if (fragmentOnly || value.startsWith('data:')) continue;
       element.removeAttribute(attribute.toDart);
     }

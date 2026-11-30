@@ -186,7 +186,9 @@ void main() {
           '<svg><image id=i href="http://s.example/i.png"/>'
           '<image id=j xlink:href="http://s.example/j.png"/>'
           '<image id=k href="data:image/svg+xml;base64,AAAA"/>'
-          '<use id=l href="#shape"/><a id=m xlink:href="http://s.example/a"><text>t</text></a></svg>');
+          '<use id=l href="#shape"/><a id=m xlink:href="http://s.example/a"><text>t</text></a>'
+          '<image id=n href="#frag"/></svg>'
+          '<math id=o href="data:text/html,x"><mi id=p href="#x">m</mi></math>');
       web.Element el(String id) => doc.getElementById(id)!;
       expect(el('a').hasAttribute('src'), isFalse);
       expect(el('b').getAttribute('src'), startsWith('data:image/png'));
@@ -204,6 +206,11 @@ void main() {
       expect(el('l').getAttribute('href'), '#shape');
       expect(el('m').getAttributeNames().toDart.map((n) => n.toDart),
           isNot(contains('xlink:href')));
+      // A fragment on an svg image still fetches (the app URL), and MathML
+      // keeps no href at all.
+      expect(el('n').hasAttribute('href'), isFalse);
+      expect(el('o').hasAttribute('href'), isFalse);
+      expect(el('p').hasAttribute('href'), isFalse);
     });
 
     test('links lose every href, fragments included', () {
