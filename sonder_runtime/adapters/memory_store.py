@@ -2864,11 +2864,24 @@ def interaction_outcome_evidence(conn, *, limit=200_001, field_limit=32_769):
 
 # --- conversation sessions -------------------------------------------------
 
-def session_turns(conn, session_id):
+def session_turns(conn, session_id, *, limit=None):
     """All turns for a session, oldest-first, as {id, task, response} dicts.
 
     ts has only second resolution, so rowid is the tiebreaker for same-second turns.
+    When ``limit`` is provided, fetches only the latest ``limit`` turns in SQL
+    (ORDER BY ts DESC, rowid DESC LIMIT ?) and returns them oldest-first.
     """
+    if limit is not None:
+        bounded = max(0, int(limit))
+        if bounded == 0:
+            return []
+        rows = conn.execute(
+            "SELECT id, task, response FROM interactions WHERE session_id=? "
+            "ORDER BY ts DESC, rowid DESC LIMIT ?",
+            (session_id, bounded),
+        ).fetchall()
+        rows.reverse()
+        return [dict(r) for r in rows]
     rows = conn.execute(
         "SELECT id, task, response FROM interactions WHERE session_id=? "
         "ORDER BY ts ASC, rowid ASC",
@@ -3911,27 +3924,53 @@ def current_fact_params(now=None):
     return CURRENT_FACT_PREDICATE, (instant, instant)
 
 
-def facts_for_project(conn, project, *, include_history=False, now=None):
-    """Facts for ``project`` in chronological order.
+def facts_for_project(
+    conn,
+    project,
+    *,
+    include_history=False,
+    now=None,
+    limit=None,
+    newest_first=False,
+    include_embedding=True,
+):
+    """Facts for ``project`` in chronological order (or newest-first).
 
     By default only facts whose validity interval contains ``now`` are
     returned, with the same ``{id, project, text, embedding}`` shape as
     always; legacy rows carry no interval and are always returned.
     ``include_history=True`` returns every row plus its ``valid_from``,
-    ``valid_to`` and ``superseded_by``.
+    ``valid_to`` and ``superseded_by``.  Pass ``newest_first=True``,
+    ``include_embedding=False`` and/or ``limit=N`` to push ordering,
+    column pruning and bounding into SQL.
     """
+    if limit is not None:
+        bounded = max(0, int(limit))
+        if bounded == 0:
+            return []
+    else:
+        bounded = None
+    cols = "id, project, text, embedding" if include_embedding else "id, project, text"
     if include_history:
+        cols += ", valid_from, valid_to, superseded_by"
+    order = "ORDER BY ts DESC, rowid DESC" if newest_first else "ORDER BY ts ASC, rowid ASC"
+    limit_sql = " LIMIT ?" if bounded is not None else ""
+    if include_history:
+        params = [project]
+        if bounded is not None:
+            params.append(bounded)
         rows = conn.execute(
-            "SELECT id, project, text, embedding, valid_from, valid_to, superseded_by "
-            "FROM facts WHERE project=? ORDER BY ts ASC, rowid ASC",
-            (project,),
+            f"SELECT {cols} FROM facts WHERE project=? {order}{limit_sql}",
+            tuple(params),
         ).fetchall()
         return [dict(r) for r in rows]
-    predicate, params = current_fact_params(now)
+    predicate, pred_params = current_fact_params(now)
+    params = [project, *pred_params]
+    if bounded is not None:
+        params.append(bounded)
     rows = conn.execute(
-        "SELECT id, project, text, embedding FROM facts WHERE project=? AND "
-        + predicate + " ORDER BY ts ASC, rowid ASC",
-        (project, *params),
+        f"SELECT {cols} FROM facts WHERE project=? AND {predicate} {order}{limit_sql}",
+        tuple(params),
     ).fetchall()
     return [dict(r) for r in rows]
 

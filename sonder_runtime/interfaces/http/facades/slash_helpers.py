@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import contextlib
 import hashlib
+import inspect
 import json
 from collections.abc import Callable, Iterator, Mapping, Sequence
 from typing import Any
@@ -242,12 +243,30 @@ def durable_session_history(
     return messages
 
 
+def _accepts_keyword(fn: Any, name: str) -> bool:
+    try:
+        params = inspect.signature(fn).parameters.values()
+    except (TypeError, ValueError):
+        return False
+    return any(
+        param.kind is inspect.Parameter.VAR_KEYWORD
+        or (
+            param.name == name
+            and param.kind in (
+                inspect.Parameter.POSITIONAL_OR_KEYWORD,
+                inspect.Parameter.KEYWORD_ONLY,
+            )
+        )
+        for param in params
+    )
+
+
 def server_side_history(
     serve_mod: Any,
     storage_session: Any,
     limit: int = SERVER_SIDE_HISTORY_TURNS,
     *,
-    session_turns_fn: Callable[[Any, Any], Sequence[Mapping[str, Any]]],
+    session_turns_fn: Callable[..., Sequence[Mapping[str, Any]]],
 ) -> list[dict[str, str]]:
     """Rebuild prior turns from durable or legacy session storage for thin clients."""
     if not (storage_session or "").strip():
@@ -266,7 +285,10 @@ def server_side_history(
         session_id = serve_mod.server._resolve_session(storage_session)
         conn = serve_mod.server._open_db()
         try:
-            turns = session_turns_fn(conn, session_id)
+            if _accepts_keyword(session_turns_fn, "limit"):
+                turns = session_turns_fn(conn, session_id, limit=bounded)
+            else:
+                turns = session_turns_fn(conn, session_id)
         finally:
             conn.close()
     except Exception:

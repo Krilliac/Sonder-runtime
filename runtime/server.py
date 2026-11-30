@@ -3981,7 +3981,12 @@ def _answer(conn, prompt, model, effective_system, temperature, num_predict,
         # newest. A fact someone just stored is the newest row in the project
         # by definition, so oldest-first makes recency the thing that loses.
         project_facts = (
-            [f["text"] for f in reversed(memory_store.facts_for_project(conn, project))]
+            [
+                f["text"]
+                for f in memory_store.facts_for_project(
+                    conn, project, newest_first=True, include_embedding=False,
+                )
+            ]
             if project else []
         )
         retrieve_fn = retriever.retrieve
@@ -6403,7 +6408,9 @@ def _session_messages_light(
     msgs = []
     limit = MAX_TURNS if max_turns is None else max_turns
     if project is _ALL_PROJECTS:
-        turns = memory_store.session_turns(conn, session_id)
+        turns = memory_store.session_turns(
+            conn, session_id, limit=limit if (limit and limit > 0) else None,
+        )
     else:
         turns = memory_store.session_turns_for_project(conn, session_id, project)
     if limit and limit > 0:
