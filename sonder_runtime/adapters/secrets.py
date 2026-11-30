@@ -46,24 +46,35 @@ def _hash_key(key: str) -> str:
 
 
 def _write_private(path: Path, content: str) -> None:
+    """Atomically replace ``path`` with ``content`` readable only by its owner.
+
+    The content goes to a fresh, randomly named temporary file next to
+    ``path`` and is renamed over it.  On POSIX the temporary file is created
+    ``O_EXCL | O_NOFOLLOW`` with mode ``0600``.  On Windows a mode is
+    meaningless, so the temporary file is created with a protected
+    owner/SYSTEM/Administrators DACL, opened, checked to be that same
+    single-link regular file, and its ACL restriction confirmed, all before a
+    secret byte is written; any failure raises :class:`RotationError` and
+    writes nothing.  The rename keeps the file's own security descriptor, and
+    the ACL is re-applied to ``path`` and confirmed afterwards.
+    """
     path = Path(path)
     path.parent.mkdir(parents=True, exist_ok=True)
     tmp = path.with_name(f".{path.name}.{_secrets.token_hex(8)}.tmp")
-    created_windows_acl = False
+    data = content.encode("utf-8")
     if os.name == "nt":
         try:
             private_files.create_private_windows_file(tmp)
-            created_windows_acl = True
-        except FileExistsError:
-            raise
-        except OSError:
-            created_windows_acl = False
+        except OSError as exc:
+            # Raised before the cleanup block: a FileExistsError names a file
+            # this call did not create, and it must not be unlinked.
+            raise RotationError(
+                f"could not create a private temporary secret file next to {path}: "
+                f"{type(exc).__name__}"
+            ) from exc
     try:
-        if created_windows_acl:
-            info = os.lstat(tmp)
-            if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1:
-                raise RotationError(f"temporary secret path is not an unlinked regular file: {tmp}")
-            fd = os.open(tmp, os.O_WRONLY | getattr(os, "O_BINARY", 0))
+        if os.name == "nt":
+            fd = _open_private_windows_tmp(tmp)
         else:
             flags = (
                 os.O_WRONLY
@@ -74,21 +85,51 @@ def _write_private(path: Path, content: str) -> None:
             )
             fd = os.open(tmp, flags, 0o600)
         try:
-            os.write(fd, content.encode("utf-8"))
+            os.write(fd, data)
             os.fsync(fd)
         finally:
             os.close(fd)
-        if os.name == "nt":
-            private_files.restrict_private_file_acl(tmp)
         os.replace(tmp, path)
-        if os.name == "nt":
-            private_files.restrict_private_file_acl(path)
+        if os.name == "nt" and not private_files.restrict_private_file_acl(path):
+            raise RotationError(f"could not restrict the ACL of secret file {path}")
     except BaseException:
         try:
             tmp.unlink()
         except OSError:
             pass
         raise
+
+
+def _open_private_windows_tmp(tmp: Path) -> int:
+    """Open the just-created private ``tmp`` for writing, or raise RotationError.
+
+    The returned descriptor is the caller's to close.  It is checked to name
+    the same single-link regular file as ``tmp`` both before and after the
+    owner-only ACL is applied, so the restriction confirmed here is the one
+    on the file the secret will be written to.
+    """
+    info = os.lstat(tmp)
+    if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1:
+        raise RotationError(f"temporary secret path is not an unlinked regular file: {tmp}")
+    fd = os.open(tmp, os.O_WRONLY | getattr(os, "O_BINARY", 0))
+    try:
+        opened = os.fstat(fd)
+        if (
+            not stat.S_ISREG(opened.st_mode)
+            or opened.st_nlink != 1
+            or (opened.st_dev, opened.st_ino) != (info.st_dev, info.st_ino)
+            or opened.st_size != 0
+        ):
+            raise RotationError(f"temporary secret file changed before it was written: {tmp}")
+        if not private_files.restrict_private_file_acl(tmp):
+            raise RotationError(f"could not restrict the ACL of temporary secret file {tmp}")
+        after = os.lstat(tmp)
+        if (after.st_dev, after.st_ino) != (opened.st_dev, opened.st_ino):
+            raise RotationError(f"temporary secret file changed before it was written: {tmp}")
+    except BaseException:
+        os.close(fd)
+        raise
+    return fd
 
 
 def _create_private_if_missing(path: Path, content: str) -> bool:
