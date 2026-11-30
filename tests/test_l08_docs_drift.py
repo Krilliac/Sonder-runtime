@@ -67,3 +67,21 @@ def test_ag_drift_007_si_provider_docs_cover_capability_gated_embeddings_and_rer
     assert "configure an embedding model on Sonder Inference" in normalized_provider
 
 
+def test_ag_drift_009_readme_and_architecture_present_sonder_inference_as_local_server():
+    readme = _read("README.md")
+    arch = _read("ARCHITECTURE.md")
+
+    assert "wraps an\n[Ollama]" not in readme
+    assert "wraps an [Ollama]" not in readme
+    assert "Ollama is the local model server" not in readme
+    assert "optional generation provider the runtime can use in place of Ollama" not in readme
+    assert "Sonder Inference" in readme
+
+    assert "## What Ollama does" not in arch
+    assert "Ollama is the local model server used by Sonder" not in arch
+    assert "Ollama local model server" not in arch
+    assert "Local-first orchestration around an Ollama model server" not in arch
+    assert "Sonder Inference" in arch
+
+
+

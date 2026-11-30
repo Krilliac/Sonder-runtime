@@ -15,13 +15,15 @@
 [![macOS prerelease](https://img.shields.io/badge/macOS-prerelease-000000?style=for-the-badge&logo=apple&logoColor=white)](https://github.com/Krilliac/Sonder-runtime/releases/download/app-latest/sonder-runtime-macos.zip)
 <!-- ci-artifact-badges:end -->
 
-Sonder Runtime is a local-first AI runtime written in Python. It wraps an
-[Ollama](https://ollama.com) model server with a policy layer, SQLite-backed
-memory, guarded host tools, agent orchestration, and optional adapter
-training, and exposes them through a terminal REPL, an OpenAI-compatible HTTP
-API, an MCP server, and a Flutter client app. Sonder is a runtime, not a
-foundation model: it ships no model weights, and names such as `sonder:latest`
-are local Ollama aliases. Ollama is the local model server.
+Sonder Runtime is a local-first AI runtime written in Python. It wraps a
+[Sonder Inference](https://github.com/Krilliac/Sonder-Inference)
+(`sonder-infer serve`) model server with a policy layer, SQLite-backed memory,
+guarded host tools, agent orchestration, and optional adapter training, and
+exposes them through a terminal REPL, an OpenAI-compatible HTTP API, an MCP
+server, and a Flutter client app. Sonder is a runtime, not a foundation model:
+it ships no model weights, and names such as `sonder:latest` are logical tier
+aliases routed to your configured inference server. Sonder Inference is the
+local model server.
 
 Website: <https://sondercore.si>
 
@@ -33,8 +35,9 @@ Website: <https://sondercore.si>
   `backup`, `restore`, `drain`, `smoke`, `update`). See the
   [CLI reference](docs/wiki/04-cli-and-entrypoint.md).
 - **Model tiers.** Local `fast`, `code`, and `general` aliases routed to
-  loopback Ollama; hosted/cloud tiers are available only after explicit
-  opt-in. See [model tiers and gateway](docs/wiki/08-model-tiers-and-gateway.md).
+  loopback Sonder Inference (`127.0.0.1:11437`); hosted/cloud tiers are
+  available only after explicit opt-in. See
+  [model tiers and gateway](docs/wiki/08-model-tiers-and-gateway.md).
 - **Memory and learning.** Hybrid retrieval over SQLite FTS5 and local
   embeddings; lessons are distilled from outcomes a caller records with
   `record_outcome`. See [memory and learning](docs/wiki/06-memory-and-learning.md).
@@ -114,7 +117,7 @@ To serve the OpenAI-compatible API on loopback (Linux/macOS shown; on Windows
 use `.\venv\Scripts\python.exe`):
 
 ```bash
-./venv/bin/python -m sonder_runtime preflight --skip-ollama
+./venv/bin/python -m sonder_runtime preflight
 ./venv/bin/python -m sonder_runtime serve
 curl http://127.0.0.1:11435/v1/chat/completions \
   -H "Content-Type: application/json" \
@@ -212,9 +215,9 @@ vulnerabilities privately through the repository's GitHub Security tab.
   bounded transformations, and review its work.
 - Learning is grounded only when a caller records a real outcome; self-graded
   success is not treated as proof.
-- Multi-PC inference (`SONDER_OLLAMA_WORKERS`) is request-level pooling, not
-  model-weight sharding or shared-memory GPU federation. Each host runs its
-  own Ollama and model store.
+- Multi-PC inference (`SONDER_INFERENCE_PRIVATE_WORKERS`) is request-level
+  pooling, not model-weight sharding or shared-memory GPU federation. Each host
+  runs its own Sonder Inference server and model store.
 - The optional [NPU path](NPU.md) is a utility accelerator for routing and
   embeddings; token generation remains on the model server's CPU/GPU path.
 - The [unsafe lab](docs/runbooks/unsafe-lab.md) removes model-loop host-tool
@@ -232,9 +235,9 @@ Unfinished implementation work is tracked only in the
 | Terminal REPL, OpenAI-compatible API, MCP server, and thin client | Implemented | Local by default; remote access only through the documented TLS profile. |
 | `app-latest` desktop and mobile app builds | Experimental | Mutable prerelease snapshot that may lag `main`; not a versioned, release-ready build. |
 | Missing optional models (embedding, reasoning, or vision) | Degraded | Chat keeps working; semantic recall or the unbound tier stays unavailable until configured. |
-| Multi-PC Ollama request pooling (`SONDER_OLLAMA_WORKERS`) | Implemented | Opt-in request-level scheduling with bounded transport failover. |
-| Model-weight sharding or shared-memory GPU federation across PCs | Unsupported | Each host runs its own Ollama model store. |
-| Speech or reranker tags without a provider-backed integration | Unsupported | Installing a tag in Ollama does not by itself enable a Sonder feature. |
+| Multi-PC Sonder Inference private-worker pooling (`SONDER_INFERENCE_PRIVATE_WORKERS`) | Implemented | Opt-in request-level scheduling with bounded transport failover. |
+| Model-weight sharding or shared-memory GPU federation across PCs | Unsupported | Each host runs its own Sonder Inference server and model store. |
+| Speech or unconfigured model tags without a provider-backed integration | Unsupported | Registering weights in a local model store does not by itself enable a Sonder feature. |
 | Unsafe lab mode ([runbook](docs/runbooks/unsafe-lab.md)) | Experimental | Exact acknowledgement and disposable isolated hosts only; it provides no OS isolation. |
 | Tested helper-process update activation on Windows and macOS | Proposed | UPDATE-002 tracks completing activation and self-replacement beyond Linux. |
 
@@ -275,9 +278,9 @@ workflow.
 
 ## Related projects
 
-- [Sonder Inference](https://github.com/Krilliac/Sonder-Inference): an
-  optional generation provider the runtime can use in place of Ollama
-  ([runbook](docs/runbooks/sonder-inference.md)).
+- [Sonder Inference](https://github.com/Krilliac/Sonder-Inference): the local
+  model server that loads and runs local models (and optional Ollama Cloud
+  routing) for the runtime ([runbook](docs/runbooks/sonder-inference.md)).
 - [Sonder Observatory](https://github.com/Krilliac/Sonder-Observatory): a
   viewer for the runtime's live telemetry export, launchable from the app.
 - Website: <https://sondercore.si>
