@@ -624,6 +624,7 @@ class SQLiteDurableJobRegistry(SQLiteWorkerCapacity):
         batch = validated_output_batch(entries)
         encoded = [len(entry.data.encode("utf-8")) for entry in batch]
         with self._lock, self._connect() as connection:
+            connection.execute("BEGIN IMMEDIATE")
             row = self._row(connection, job_id)
             if row is None:
                 raise KeyError(f"unknown job {job_id!r}")

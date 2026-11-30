@@ -124,3 +124,53 @@ def test_subprocess_job_provider_publishes_running_state_after_start(tmp_path, d
     waited = provider.wait("spawned-running")
     assert waited.record.status is JobStatus.SUCCEEDED
 
+
+def test_concurrent_registry_instances_serialize_output_sequence_allocation(tmp_path):
+    import threading
+    from sonder_runtime.adapters.persistence.owned_sqlite import connect as owned_connect
+    from sonder_runtime.application.execution.world_control import OutputStream, OutputWatermark
+    from sonder_runtime.platform.runtime_threads import Thread
+
+    database = tmp_path / "jobs.db"
+    seed = SQLiteDurableJobRegistry(database)
+    seed.start(_identity("shared-output"))
+
+    pre_insert_barrier = threading.Barrier(2, timeout=0.25)
+
+    class _RendezvousConnection(sqlite3.Connection):
+        def executemany(self, sql, seq_of_parameters, /):
+            if "INSERT INTO durable_job_output" in sql:
+                try:
+                    pre_insert_barrier.wait()
+                except threading.BrokenBarrierError:
+                    pass
+            return super().executemany(sql, seq_of_parameters)
+
+    def connect_with_rendezvous(path: str, **kwargs):
+        conn = owned_connect(path, factory=_RendezvousConnection, **kwargs)
+        return conn
+
+    reg_a = SQLiteDurableJobRegistry(database, connect_factory=connect_with_rendezvous)
+    reg_b = SQLiteDurableJobRegistry(database, connect_factory=connect_with_rendezvous)
+    errors: list[BaseException] = []
+    start_gate = threading.Barrier(2)
+
+    def writer(reg: SQLiteDurableJobRegistry, label: str) -> None:
+        try:
+            start_gate.wait(timeout=5)
+            reg.append_output("shared-output", OutputStream.STDOUT, f"line-{label}")
+        except BaseException as exc:
+            errors.append(exc)
+
+    t1 = Thread(target=writer, args=(reg_a, "a"))
+    t2 = Thread(target=writer, args=(reg_b, "b"))
+    t1.start()
+    t2.start()
+    t1.join(timeout=10)
+    t2.join(timeout=10)
+
+    assert errors == []
+    page = seed.stream("shared-output", after=OutputWatermark(0), max_events=10)
+    assert [event.watermark.sequence for event in page.events] == [1, 2]
+    assert {event.data for event in page.events} == {"line-a", "line-b"}
+
