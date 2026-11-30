@@ -50,12 +50,132 @@ class JobSummary {
     this.updatedAt,
   });
 
+  bool get isTerminal => const {
+        'completed',
+        'succeeded',
+        'done',
+        'failed',
+        'error',
+        'cancelled',
+        'interrupted',
+      }.contains(status);
+
   factory JobSummary.fromJson(Map<String, dynamic> json) => JobSummary(
         id: _text(json['job_id'], 80),
         kind: _text(json['kind'], 48),
         status: _text(json['status'], 32).toLowerCase(),
         updatedAt: _epoch(json['updated_at']),
       );
+}
+
+/// One bounded output event from `GET /v1/jobs/<id>/stream`.
+class JobOutputEvent {
+  final int sequence;
+  final String stream;
+  final String data;
+  final String? spillPreview;
+  final int? spillSize;
+
+  const JobOutputEvent({
+    required this.sequence,
+    required this.stream,
+    required this.data,
+    this.spillPreview,
+    this.spillSize,
+  });
+
+  factory JobOutputEvent.fromJson(Map<String, dynamic> json) {
+    final spill = json['spill'] is Map
+        ? Map<String, dynamic>.from(json['spill'] as Map)
+        : null;
+    final rawData = json['data']?.toString() ?? '';
+    return JobOutputEvent(
+      sequence: _int(json['sequence']) ?? 0,
+      stream: _text(json['stream'], 24),
+      data: rawData.length <= 4096 ? rawData : '${rawData.substring(0, 4096)}…',
+      spillPreview: spill == null ? null : _text(spill['preview'], 512),
+      spillSize: spill == null ? null : _int(spill['size']),
+    );
+  }
+}
+
+/// One bounded page of job output from `GET /v1/jobs/<id>/stream`.
+class JobStreamPage {
+  final String jobId;
+  final List<JobOutputEvent> events;
+  final int nextWatermark;
+  final bool hasMore;
+  final bool truncated;
+
+  const JobStreamPage({
+    required this.jobId,
+    this.events = const [],
+    this.nextWatermark = 0,
+    this.hasMore = false,
+    this.truncated = false,
+  });
+
+  factory JobStreamPage.fromJson(Map<String, dynamic> json) {
+    final rawEvents = json['events'];
+    final events = rawEvents is List
+        ? rawEvents
+            .whereType<Map>()
+            .map((e) => JobOutputEvent.fromJson(Map<String, dynamic>.from(e)))
+            .toList(growable: false)
+        : const <JobOutputEvent>[];
+    return JobStreamPage(
+      jobId: _text(json['job_id'], 80),
+      events: events,
+      nextWatermark: _int(json['next_watermark']) ?? 0,
+      hasMore: json['has_more'] == true,
+      truncated: json['truncated'] == true,
+    );
+  }
+}
+
+/// Terminal result payload from `GET /v1/jobs/<id>/result`.
+class JobResultSnapshot {
+  final String jobId;
+  final String status;
+  final Object? result;
+  final String? error;
+  final JobSummary? job;
+
+  const JobResultSnapshot({
+    required this.jobId,
+    required this.status,
+    this.result,
+    this.error,
+    this.job,
+  });
+
+  factory JobResultSnapshot.fromJson(Map<String, dynamic> json) {
+    final rawJob = json['job'];
+    final rawError = json['error'];
+    return JobResultSnapshot(
+      jobId: _text(json['job_id'], 80),
+      status: _text(json['status'], 32).toLowerCase(),
+      result: json['result'],
+      error: rawError == null ? null : _text(rawError, 1024),
+      job: rawJob is Map
+          ? JobSummary.fromJson(Map<String, dynamic>.from(rawJob))
+          : null,
+    );
+  }
+}
+
+/// Optional job detail capability implemented by [HttpRuntimeDataSource].
+abstract interface class JobDetailDataSource {
+  Future<JobStreamPage> jobStream(
+    String jobId, {
+    int after = 0,
+    int maxEvents = 100,
+    int maxBytes = 65536,
+  });
+
+  Future<JobResultSnapshot> jobResult(String jobId);
+
+  Future<JobSummary?> cancelJob(String jobId, {required String reason});
 }
 
 /// One non-sensitive fanout history row from `GET /v1/fanout`.
@@ -203,7 +323,8 @@ abstract interface class RuntimeDataSource {
 }
 
 /// Direct HTTP reads bound to the configured server only (no fallback).
-class HttpRuntimeDataSource implements RuntimeDataSource {
+class HttpRuntimeDataSource
+    implements RuntimeDataSource, JobDetailDataSource {
   final String baseUrl;
   final String apiKey;
   final AccountSession? accountSession;
@@ -240,7 +361,13 @@ class HttpRuntimeDataSource implements RuntimeDataSource {
     return headers;
   }
 
-  Future<Object?> _send(String method, Uri uri, String fallback) async {
+  Future<Object?> _send(
+    String method,
+    Uri uri,
+    String fallback, {
+    Map<String, dynamic>? body,
+    Map<String, String>? extraHeaders,
+  }) async {
     try {
       // One deadline covers headers and body, redirects are not followed,
       // and the body is capped: an endless or oversized response ends the
@@ -251,8 +378,9 @@ class HttpRuntimeDataSource implements RuntimeDataSource {
         headers: {
           ..._headers,
           if (method == 'POST') 'Content-Type': 'application/json',
+          ...?extraHeaders,
         },
-        body: method == 'POST' ? '{}' : null,
+        body: method == 'POST' ? jsonEncode(body ?? const {}) : null,
         timeout: timeout,
         maxBodyBytes: runtimeResponseMaxBytes,
       );
@@ -324,6 +452,73 @@ class HttpRuntimeDataSource implements RuntimeDataSource {
           'data')
       .map(JobSummary.fromJson)
       .toList();
+
+  static String _encodedJobId(String jobId) {
+    final trimmed = jobId.trim();
+    if (trimmed.isEmpty || trimmed.contains('/')) {
+      throw ArgumentError.value(jobId, 'jobId', 'invalid job id');
+    }
+    return Uri.encodeComponent(trimmed);
+  }
+
+  @override
+  Future<JobStreamPage> jobStream(
+    String jobId, {
+    int after = 0,
+    int maxEvents = 100,
+    int maxBytes = 65536,
+  }) async {
+    final encoded = _encodedJobId(jobId);
+    final decoded = await _send(
+      'GET',
+      _uri('/v1/jobs/$encoded/stream', {
+        'after': '$after',
+        'max_events': '$maxEvents',
+        'max_bytes': '$maxBytes',
+      }),
+      'Could not load job output',
+    );
+    if (decoded is! Map) {
+      throw SonderException('Could not load job output: unreadable response.');
+    }
+    return JobStreamPage.fromJson(Map<String, dynamic>.from(decoded));
+  }
+
+  @override
+  Future<JobResultSnapshot> jobResult(String jobId) async {
+    final encoded = _encodedJobId(jobId);
+    final decoded = await _send(
+      'GET',
+      _uri('/v1/jobs/$encoded/result'),
+      'Could not load job result',
+    );
+    if (decoded is! Map) {
+      throw SonderException('Could not load job result: unreadable response.');
+    }
+    return JobResultSnapshot.fromJson(Map<String, dynamic>.from(decoded));
+  }
+
+  @override
+  Future<JobSummary?> cancelJob(String jobId, {required String reason}) async {
+    final encoded = _encodedJobId(jobId);
+    final cleanReason = reason.trim();
+    final boundedReason = cleanReason.isEmpty
+        ? 'Cancelled from Runtime UI'
+        : (cleanReason.length <= 256
+            ? cleanReason
+            : cleanReason.substring(0, 256));
+    final decoded = await _send(
+      'POST',
+      _uri('/v1/jobs/$encoded/cancel'),
+      'Could not cancel job',
+      body: {'reason': boundedReason},
+    );
+    if (decoded is Map && decoded['job'] is Map) {
+      return JobSummary.fromJson(
+          Map<String, dynamic>.from(decoded['job'] as Map));
+    }
+    return null;
+  }
 
   @override
   Future<List<FanoutSummary>> fanoutRuns() async => _rows(
