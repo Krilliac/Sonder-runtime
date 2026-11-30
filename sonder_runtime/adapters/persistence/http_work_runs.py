@@ -304,6 +304,12 @@ def _redact_for_storage(text: str) -> str:
         return redaction.REDACTION_FAILED
 
 
+def sanitize_terminal_output(output: str) -> tuple[str, bool]:
+    """Redact and truncate terminal output identically to ``finish``."""
+    text = _redact_for_storage(output) if isinstance(output, str) else ""
+    return text[:MAX_OUTPUT_CHARS], len(text) > MAX_OUTPUT_CHARS
+
+
 def finish(run_id: str, status: str, output: str = "", *, now: float | None = None) -> None:
     """Record the terminal status and bounded answer of a running run."""
     if status not in TERMINAL_STATUSES:
@@ -614,6 +620,35 @@ def reconcile(
         conn.close()
 
 
+def reconcile_local(
+    process_id: str, active_run_ids: tuple[str, ...] | list[str] | set[str],
+    *, now: float | None = None,
+) -> int:
+    """Mark same-process ``running`` rows with no live runner entry as ``interrupted``."""
+    check_now = time.time() if now is None else float(now)
+    active = tuple(str(rid) for rid in active_run_ids if rid)
+    conn = _connect()
+    try:
+        conn.execute("BEGIN IMMEDIATE")
+        if active:
+            placeholders = ", ".join("?" for _ in active)
+            changed = conn.execute(
+                f"UPDATE http_work_runs SET status = 'interrupted', updated_ts = ? "
+                f"WHERE status = 'running' AND process_id = ? AND run_id NOT IN ({placeholders})",
+                (check_now, process_id, *active),
+            ).rowcount
+        else:
+            changed = conn.execute(
+                "UPDATE http_work_runs SET status = 'interrupted', updated_ts = ? "
+                "WHERE status = 'running' AND process_id = ?",
+                (check_now, process_id),
+            ).rowcount
+        conn.commit()
+        return int(changed or 0)
+    finally:
+        conn.close()
+
+
 def reset_for_tests() -> None:
     with _LOCK:
         _INITIALIZED.clear()
@@ -622,6 +657,7 @@ def reset_for_tests() -> None:
 __all__ = [
     "HEARTBEAT_STALE_SECONDS", "MAX_OUTPUT_CHARS", "STATUSES", "TERMINAL_STATUSES",
     "cancel_requested", "database_path", "finish", "get", "heartbeat", "recent",
-    "reconcile", "request_cancel", "reset_for_tests", "retention_seconds",
-    "row_limit", "stale_seconds", "start", "set_narration", "link_run", "links",
+    "reconcile", "reconcile_local", "request_cancel", "reset_for_tests",
+    "retention_seconds", "row_limit", "sanitize_terminal_output", "stale_seconds",
+    "start", "set_narration", "link_run", "links",
 ]

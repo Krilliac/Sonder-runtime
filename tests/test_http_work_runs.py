@@ -261,6 +261,80 @@ def test_live_work_runner_refreshes_owner_heartbeat_against_peer_reconcile(work_
     assert record["output"] == "peer survived"
 
 
+def test_finish_persistence_retries_transient_store_failure(work_env, monkeypatch):
+    real_finish = http_work_runs.finish
+    calls = []
+
+    def flaky_finish(run_id, status, output="", **kwargs):
+        calls.append((run_id, status))
+        if len(calls) == 1:
+            raise RuntimeError("transient sqlite busy")
+        return real_finish(run_id, status, output, **kwargs)
+
+    monkeypatch.setattr(http_work_runs, "finish", flaky_finish)
+    monkeypatch.setattr(server, "route_work_request", lambda prompt, **_k: "recovered on retry")
+    result = _work()
+    record = _wait_finished(result.work_run_id)
+    assert len(calls) >= 2
+    assert record["status"] == "returned"
+    assert record["output"] == "recovered on retry"
+
+
+def test_exhausted_finish_retries_keep_terminal_fallback_and_flush_when_store_recovers(
+    work_env, monkeypatch,
+):
+    import sqlite3
+
+    real_finish = http_work_runs.finish
+    fail_writes = [True]
+
+    def failing_finish(run_id, status, output="", **kwargs):
+        if fail_writes[0]:
+            raise RuntimeError("persistent disk failure")
+        return real_finish(run_id, status, output, **kwargs)
+
+    monkeypatch.setattr(work_runs, "FINISH_RETRY_DELAYS", (0.01, 0.01), raising=False)
+    monkeypatch.setattr(http_work_runs, "finish", failing_finish)
+    monkeypatch.setattr(server, "route_work_request", lambda prompt, **_k: "fallback answer")
+
+    pending = _work(context=ALICE)
+    alice_principal = serve._state_principal(ALICE)
+    bob_principal = serve._state_principal(BOB)
+
+    # Detached caller still gets the terminal answer from in-memory fallback,
+    # while capacity slots drain and other principals cannot read it.
+    record = _wait_finished(pending.work_run_id, ALICE)
+    assert record["status"] == "returned"
+    assert record["output"] == "fallback answer"
+    assert serve._WORK_RUNNER.get(pending.work_run_id, bob_principal) is None
+    assert serve._WORK_RUNNER.running_count() == 0
+
+    # Once the store recovers, reading/reconciling flushes the durable row out of 'running'.
+    fail_writes[0] = False
+    flushed = serve._WORK_RUNNER.get(pending.work_run_id, alice_principal)
+    assert flushed["status"] == "returned"
+    with sqlite3.connect(http_work_runs.database_path()) as conn:
+        db_status = conn.execute(
+            "SELECT status FROM http_work_runs WHERE run_id = ?",
+            (pending.work_run_id,),
+        ).fetchone()[0]
+    assert db_status == "returned"
+
+
+def test_same_process_reconcile_sweeps_stranded_local_running_row(work_env):
+    import time
+
+    stranded = "wr-" + "9" * 32
+    http_work_runs.start(
+        stranded,
+        owner_scope="wo-local",
+        process_id=work_env._process_id,
+        deadline_ts=time.time() + 60,
+    )
+    assert work_env.reconcile() == 1
+    assert http_work_runs.get(stranded, owner_scope="wo-local")["status"] == "interrupted"
+
+
 def test_work_run_http_routes(work_env, monkeypatch):
     monkeypatch.setattr(server, "route_work_request", lambda prompt, **_k: "answer")
     result = _work()
