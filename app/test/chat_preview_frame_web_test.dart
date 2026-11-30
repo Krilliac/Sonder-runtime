@@ -10,6 +10,7 @@ library;
 
 import 'dart:js_interop';
 
+import 'package:flutter/gestures.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:sonder_runtime/chat/preview/preview_frame_web.dart';
@@ -661,6 +662,68 @@ void main() {
       expect(frameFinder, findsOneWidget);
       expect(scrollPreviewParent(tester.element(frameFinder), -1000), isFalse);
       expect(controller.offset, 3000);
+    });
+
+    group('user input wins', () {
+      late DateTime now;
+      late VoidCallback release;
+      final realNow = previewNow;
+
+      setUp(() {
+        now = DateTime(2026, 1, 1);
+        previewNow = () => now;
+        release = trackPreviewUserInput();
+      });
+
+      tearDown(() {
+        release();
+        previewNow = realNow;
+      });
+
+      testWidgets('a step right after a drag is dropped, one after the window '
+          'goes through', (tester) async {
+        final controller = ScrollController(initialScrollOffset: 300);
+        addTearDown(controller.dispose);
+        await tester.pumpWidget(listWith(controller: controller));
+        final gesture = await tester.startGesture(const Offset(50, 300));
+        await gesture.moveBy(const Offset(0, -10));
+        await gesture.up();
+        await tester.pump();
+        final after = controller.offset;
+        expect(scrollPreviewParent(probe.currentContext!, 50), isFalse);
+        expect(controller.offset, after);
+        now = now.add(previewUserInputQuiet - const Duration(milliseconds: 1));
+        expect(scrollPreviewParent(probe.currentContext!, 50), isFalse);
+        now = now.add(const Duration(milliseconds: 1));
+        expect(scrollPreviewParent(probe.currentContext!, 50), isTrue);
+        expect(controller.offset, after + 50);
+      });
+
+      testWidgets('a step right after a wheel over the chat is dropped',
+          (tester) async {
+        final controller = ScrollController(initialScrollOffset: 300);
+        addTearDown(controller.dispose);
+        await tester.pumpWidget(listWith(controller: controller));
+        final pointer = TestPointer(1, PointerDeviceKind.mouse);
+        await tester.sendEventToBinding(pointer.hover(const Offset(50, 300)));
+        await tester.sendEventToBinding(pointer.scroll(const Offset(0, 20)));
+        await tester.pump();
+        final after = controller.offset;
+        expect(scrollPreviewParent(probe.currentContext!, 50), isFalse);
+        expect(controller.offset, after);
+        now = now.add(previewUserInputQuiet);
+        expect(scrollPreviewParent(probe.currentContext!, 50), isTrue);
+        expect(controller.offset, after + 50);
+      });
+
+      testWidgets('with no user input a step goes through at once',
+          (tester) async {
+        final controller = ScrollController(initialScrollOffset: 300);
+        addTearDown(controller.dispose);
+        await tester.pumpWidget(listWith(controller: controller));
+        expect(scrollPreviewParent(probe.currentContext!, 50), isTrue);
+        expect(controller.offset, 350);
+      });
     });
 
     testWidgets('the state is disposed when the key changes or the entry goes',

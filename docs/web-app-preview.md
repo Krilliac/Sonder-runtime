@@ -74,7 +74,9 @@ What Run isolates from the app:
   focus, so this costs nothing legitimate. Without it, a run scrolled out of
   view (kept alive, see below) could post `dy` in a timer and hold the chat in
   place: every applied step stops the reader's own scroll, drag or "Latest"
-  animation. While the frame is visible, hostile code can still cancel
+  animation. For the same reason a step is also dropped for 400 ms after Flutter
+  last saw the user's own pointer activity on the chat (a frame under the pointer
+  gets none, so this costs nothing legitimate). While the frame is visible, hostile code can still cancel
   in-flight scroll animations and drags and toggle the transcript's
   auto-follow, by scrolling.
 - A scripted run is kept alive while it scrolls out of the list (so scrolling
@@ -138,8 +140,10 @@ after dispatch has finished, because the sandbox's listener is added before the 
 code, so it fires first and could not see a later listener's `preventDefault()` at
 dispatch time. Keys are ignored for typing targets (input, textarea, select,
 contenteditable, found through shadow roots with `composedPath()`), and Space is also
-left alone on elements it activates (buttons, `summary`, inputs, links with `href`,
-media with controls). `deltaY` is normalised to pixels (line x16, page x frame
+left alone on elements where it has its own meaning (buttons, `summary`, and media with
+controls); links with `href` are excluded too, so the run's page handles them (browsers
+scroll on Space over a focused link). The scroll-chain check walks out of shadow roots
+through their hosts. `deltaY` is normalised to pixels (line x16, page x frame
 height); the parent clamps `dy` to +-1000 and, subject to the on-screen rule above,
 scrolls the nearest vertical scrollable, so the transcript's detach and "Latest" logic
 sees an upward scroll.

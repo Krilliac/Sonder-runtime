@@ -1,6 +1,7 @@
 import 'dart:async';
 import 'dart:js_interop';
 
+import 'package:flutter/gestures.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter/rendering.dart';
 import 'package:web/web.dart' as web;
@@ -420,6 +421,46 @@ class PreviewFrame extends StatefulWidget {
   State<PreviewFrame> createState() => _PreviewFrameState();
 }
 
+/// Now, for the quiet window after user input. Replaceable so tests can use a
+/// fake clock.
+@visibleForTesting
+DateTime Function() previewNow = DateTime.now;
+
+/// How long forwarded steps are dropped after Flutter last saw the user's own
+/// pointer activity (down, move, wheel).
+const previewUserInputQuiet = Duration(milliseconds: 400);
+
+DateTime? _lastUserInput;
+int _userInputTrackers = 0;
+
+void _noteUserPointer(PointerEvent event) {
+  _lastUserInput = previewNow();
+}
+
+/// Starts noting the time of every pointer event Flutter dispatches (taps,
+/// drags, hover moves and wheel signals anywhere in the app), and returns the
+/// function that stops it. A frame under the pointer gets no events in
+/// Flutter, so only the user's own input on the rest of the chat counts. While
+/// any is tracked, [scrollPreviewParent] ignores steps for
+/// [previewUserInputQuiet] after the last event: the user's own wheel, drag or
+/// "Latest" animation wins over a page that keeps posting steps.
+@visibleForTesting
+VoidCallback trackPreviewUserInput() {
+  if (_userInputTrackers++ == 0) {
+    GestureBinding.instance.pointerRouter.addGlobalRoute(_noteUserPointer);
+  }
+  var released = false;
+  return () {
+    if (released) return;
+    released = true;
+    if (--_userInputTrackers == 0) {
+      GestureBinding.instance.pointerRouter
+          .removeGlobalRoute(_noteUserPointer);
+      _lastUserInput = null;
+    }
+  };
+}
+
 /// Scrolls the nearest vertical [Scrollable] above [frameContext] (the chat
 /// in the main transcript, or the agent and work-run lists) by [dy] pixels
 /// (positive = down) when the scripted frame has hit the end of its own
@@ -433,11 +474,16 @@ class PreviewFrame extends StatefulWidget {
 /// box must be laid out, must not be a kept-alive (off-stage) child of its
 /// list, and must overlap the scrollable's viewport. A zero step is ignored,
 /// and the scrollable's physics must accept user scrolling, as for a real
-/// wheel. `pointerScroll` clamps to the extents and sends the scroll
+/// wheel, and the user must not have used the chat's own pointer input in the
+/// last [previewUserInputQuiet]. `pointerScroll` clamps to the extents and sends the scroll
 /// notifications, so the transcript's "Latest" logic sees an upward scroll.
 @visibleForTesting
 bool scrollPreviewParent(BuildContext frameContext, double dy) {
   if (dy == 0 || dy.isNaN) return false;
+  final last = _lastUserInput;
+  if (last != null && previewNow().difference(last) < previewUserInputQuiet) {
+    return false;
+  }
   final scrollable = Scrollable.maybeOf(frameContext, axis: Axis.vertical);
   final position = scrollable?.position;
   if (scrollable == null || position == null || !position.hasPixels) {
@@ -468,6 +514,7 @@ class _PreviewFrameState extends State<PreviewFrame>
     with AutomaticKeepAliveClientMixin {
   web.HTMLIFrameElement? _frame;
   JSFunction? _listener;
+  VoidCallback? _releaseInput;
   late final PreviewHeightGate _gate = PreviewHeightGate(
       initial: 220,
       apply: (height) {
@@ -490,6 +537,7 @@ class _PreviewFrameState extends State<PreviewFrame>
   void initState() {
     super.initState();
     if (widget.scripted) {
+      _releaseInput = trackPreviewUserInput();
       final handler = PreviewMessageHandler(
         frameWindow: () => _frame?.contentWindow,
         kind: widget.kind,
@@ -520,6 +568,7 @@ class _PreviewFrameState extends State<PreviewFrame>
   @override
   void dispose() {
     _gate.dispose();
+    _releaseInput?.call();
     final listener = _listener;
     if (listener != null) web.window.removeEventListener('message', listener);
     super.dispose();

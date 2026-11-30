@@ -96,7 +96,9 @@
         if (dy > 0 && node.scrollTop + node.clientHeight < node.scrollHeight - 1) { return true; }
         if (dy < 0 && node.scrollTop > 0) { return true; }
       }
-      node = node.parentElement;
+      // Out of a shadow root, continue at its host.
+      var top = node.getRootNode ? node.getRootNode() : null;
+      node = node.parentElement || (top && top.host) || null;
     }
     if (!root || !rootScrolls) { return false; }
     if (dy > 0) { return root.scrollTop + root.clientHeight < root.scrollHeight - 1; }
@@ -126,12 +128,11 @@
     return tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT' || el.isContentEditable;
   }
 
-  // Elements that Space activates.
+  // Elements where Space has its own meaning (a link is left to the run's page).
   function activatedBySpace(el) {
     if (!el || el.nodeType !== 1) { return false; }
     var tag = el.tagName;
     if (tag === 'BUTTON' || tag === 'SUMMARY') { return true; }
-    if (tag === 'INPUT') { return true; }
     if ((tag === 'A' || tag === 'AREA') && el.hasAttribute('href')) { return true; }
     return (tag === 'VIDEO' || tag === 'AUDIO') && el.hasAttribute('controls');
   }

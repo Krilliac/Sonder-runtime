@@ -71,7 +71,7 @@ function run(f, lang, code) {
   f.contentWindow.postMessage({type: 'sonder-preview-run', lang: lang, code: code}, '*');
 }
 var html = frame(), twice = frame(), js = frame(), cookie = frame(), pdoc = frame(), sib = frame(),
-    wheel = frame(), plain = frame(), prevjs = frame(), prevhtml = frame();
+    wheel = frame(), plain = frame(), prevjs = frame(), prevhtml = frame(), shadow = frame();
 wheel.style.cssText = 'position:fixed;left:0;top:0;width:300px;height:200px;z-index:9;border:0';
 [plain, prevjs, prevhtml].forEach(function (f, i) {
   f.style.cssText = 'position:fixed;left:320px;top:' + (i * 200) + 'px;width:300px;height:180px;' +
@@ -108,6 +108,14 @@ watch('prevhtml', prevhtml, function (f) {
     'parent.postMessage({type: "sonder-preview-error", message: "seen-key"}, "*"); });' +
     'window.addEventListener("wheel", function (e) { e.preventDefault(); }, {passive: false});' +
     '});<\/script>');
+});
+// Shadow content inside a scrollable div: the div can still scroll, so nothing is forwarded.
+shadow.style.cssText = 'position:fixed;left:640px;top:0;width:150px;height:180px;z-index:9;border:0';
+watch('shadow', shadow, function (f) {
+  run(f, 'js', 'var host = document.createElement("my-list"); ' +
+    'host.attachShadow({mode: "open"}).innerHTML = "<div style=\\"height:300px\\">x</div>"; ' +
+    'var box = document.createElement("div"); box.style.cssText = "height:100px;overflow:auto"; ' +
+    'box.appendChild(host); document.body.appendChild(box);');
 });
 // A sibling frame (not the sandbox's parent) tries to run code in the last frame.
 var sibling = document.createElement('iframe');
@@ -266,6 +274,15 @@ def _drive_wheel_and_keys(cdp: "_Cdp") -> None:
             cdp.call("Input.dispatchKeyEvent", type="keyUp", key="ArrowDown", code="ArrowDown",
                      windowsVirtualKeyCode=40)
             time.sleep(0.05)
+    # Shadow content inside a scrollable div (x=640.., y=0): wheel only.
+    end = time.monotonic() + 30
+    while time.monotonic() < end and not any(
+            m["d"].get("type") == "sonder-preview-size" for m in messages("shadow")):
+        time.sleep(0.3)
+    time.sleep(0.5)
+    for _ in range(3):
+        cdp.call("Input.dispatchMouseEvent", type="mouseWheel", x=690, y=50, deltaX=0, deltaY=30)
+        time.sleep(0.05)
     time.sleep(1.0)
 
 
@@ -408,3 +425,10 @@ def test_input_the_page_handled_in_its_own_listener_is_not_forwarded(results):
 def test_listener_added_on_load_in_an_html_run_is_respected(results):
     assert "seen-key" in _errors(results, "prevhtml")  # the key did reach the page
     assert _wheel_msgs(results, "prevhtml") == []
+
+
+def test_scrollable_ancestor_of_a_shadow_host_counts_as_scrollable(results):
+    # The wheel lands on shadow content with no scroller of its own; its host sits in a div
+    # that can still scroll, so the browser scrolls that div and nothing is forwarded.
+    assert "sonder-preview-size" in _types(results, "shadow")
+    assert _wheel_msgs(results, "shadow") == []
