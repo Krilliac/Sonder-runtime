@@ -124,6 +124,32 @@ def test_expect_100_continue_body_trickle_is_cut_at_body_deadline(port):
     assert elapsed is not None and elapsed < 4.0
 
 
+def test_http10_body_trickle_is_cut_at_body_deadline(port, monkeypatch):
+    # The production Handler declares no protocol_version, so it speaks HTTP/1.0.
+    monkeypatch.setattr(_Echo, "protocol_version", "HTTP/1.0")
+    sock = _connect(port)
+    sock.sendall(b"POST /x HTTP/1.0\r\nContent-Length: 1000\r\n\r\n")
+    elapsed = _trickle_until_closed(sock, [b"a"] * 60)
+    sock.close()
+    assert elapsed is not None and elapsed < 4.0
+
+
+def test_deadline_passed_with_empty_buffer_expires_and_restores_timeout():
+    left, right = socket.socketpair()
+    try:
+        left.settimeout(7.0)
+        reader = request_deadline.DeadlineReader(left)
+        reader.arm(0.05, "body")
+        time.sleep(0.2)
+        with pytest.raises(TimeoutError):
+            reader.readinto(bytearray(8))
+        assert reader.expired
+        assert left.gettimeout() == 7.0
+    finally:
+        left.close()
+        right.close()
+
+
 def test_read_after_expiry_raises_at_once():
     left, right = socket.socketpair()
     try:

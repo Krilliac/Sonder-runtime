@@ -4,15 +4,15 @@ Settings (read once at import; see ``REQUEST_TIMEOUT_SECONDS`` in serve.py for
 the per-recv idle timeout these sit on top of).  Both reset for every request
 on a keep-alive connection and stop applying once the response begins:
 
-These bound how long ONE connection can be held; they do not by themselves stop
-a peer that reconnects fast enough to occupy every connection slot.  Per-peer
-limits belong at the proxy or tunnel.
-
 * ``SONDER_REQUEST_HEADER_DEADLINE_SECONDS`` (default 10, min 2): request line
   plus headers (the served Handler is HTTP/1.0, so no keep-alive wait).
 * ``SONDER_REQUEST_BODY_DEADLINE_SECONDS`` (default 60, min 5): the declared
   body, raised to ``content_length / 16 KiB/s`` (capped at 16 MiB) so large
   artifact uploads still finish.
+
+These bound how long ONE connection can be held; they do not by themselves stop
+a peer that reconnects fast enough to occupy every connection slot.  Per-peer
+limits belong at the proxy or tunnel.
 
 ``socket`` timeouts bound each ``recv``; a peer that sends one byte just
 inside the idle window keeps a connection (and a ``BoundedConnectionsMixin``
@@ -37,6 +37,7 @@ from typing import Any
 
 _log = logging.getLogger("sonder_runtime.http.deadline")
 
+
 def _env_seconds(name: str, default: int, minimum: int) -> int:
     try:
         return max(minimum, int(os.environ.get(name, "") or default))
@@ -46,10 +47,10 @@ def _env_seconds(name: str, default: int, minimum: int) -> int:
 
 REQUEST_HEADER_DEADLINE_SECONDS = _env_seconds("SONDER_REQUEST_HEADER_DEADLINE_SECONDS", 10, 2)
 REQUEST_BODY_DEADLINE_SECONDS = _env_seconds("SONDER_REQUEST_BODY_DEADLINE_SECONDS", 60, 5)
-# Slowest sustained upload rate the body deadline tolerates, in bytes/second.
 # Windows' monotonic clock ticks about every 15.6 ms; a recv timeout that fires
 # within one tick of the deadline is the deadline.
 _CLOCK_SLACK_SECONDS = 0.02
+# Slowest sustained upload rate the body deadline tolerates, in bytes/second.
 MIN_BODY_RATE_BYTES_PER_SECOND = 16 * 1024
 MAX_SCALED_BODY_BYTES = 16 * 1024 * 1024
 
@@ -178,7 +179,9 @@ class DeadlineRequestMixin:
     def send_response_only(self, code: int, message: str | None = None) -> None:
         # The deadline covers reading the request, never generating or
         # streaming the response.
-        # An interim 1xx (Expect: 100-continue) invites the body, so it stays armed.
+        # Defensive: a 1xx sent by route code outside parse_request would invite
+        # the body, so it must not disarm.  (stdlib's 100-continue is sent inside
+        # parse_request, which re-arms the body deadline afterwards.)
         if self._deadline_reader is not None and code >= 200:
             self._deadline_reader.disarm()
         super().send_response_only(code, message)  # type: ignore[misc]
