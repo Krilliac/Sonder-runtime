@@ -14,6 +14,7 @@ from sonder_runtime.bootstrap.work_narration import (
 from sonder_runtime.adapters.observability import activity_tracker
 from sonder_runtime.application.agents import delegation_runtime
 from sonder_runtime.application.chat.handoff_receipts import ChatWorkResult
+from sonder_runtime.domain.execution_route_formatting import split_route_header
 
 _LOG = logging.getLogger(__name__)
 
@@ -42,6 +43,13 @@ def classify_output(output) -> str:
     text = output.strip() if isinstance(output, str) else ""
     if not text:
         return "unknown"
+    # A routed lane reply opens with the host's execution-decision header; the
+    # lane's own outcome is the first line after it, never the header itself.
+    header, body = split_route_header(text)
+    if header:
+        text = body.strip()
+        if not text:
+            return "unknown"
     first = text.splitlines()[0]
     if first.lower().startswith("refused"):
         return "refused"

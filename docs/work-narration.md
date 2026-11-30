@@ -28,6 +28,10 @@ replacing the existing answer with a deferred work-run admission.
 - `progress_complete`: whether the parent and its linked children have stopped.
 - `final_summary`: recorded output/location, failures and actual validation
   evidence where available. A returned agent response alone is not validation.
+  A run whose lane refused, failed or stopped never reads "Agent complete":
+  its summary is `Work <status>; the lane did not complete.` with the lane's
+  first output line as the reason. The status comes from the lane's own output
+  after the `sonder execution decision` header, not from the header.
 - `acknowledgement` and `narration`: the persisted acknowledgement and bounded
   links to host-created source IDs. Progress itself is projected, not stored.
 - `result_receipt`: the existing source/admission/return provenance fields once

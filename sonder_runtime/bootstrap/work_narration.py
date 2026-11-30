@@ -13,7 +13,10 @@ import time
 from sonder_runtime.application.ports import work_narration as port
 from sonder_runtime.adapters.observability import activity_tracker
 from sonder_runtime.adapters.persistence import autopilot_store, fleet_store, fanout_store
-from sonder_runtime.domain.work_narration import acknowledgement, bounded_progress, progress
+from sonder_runtime.domain.work_narration import (
+    COMPLETED_WORK_STATUSES, acknowledgement, bounded_progress, progress,
+    unsuccessful_work_summary,
+)
 from sonder_runtime.adapters.observability.work_narration_facts import configured_host
 from sonder_runtime.platform.runtime_threads import Thread
 
@@ -42,7 +45,13 @@ def prepare_ack(runtime, goal, mode, project="", reason="", run_id="", agents=No
         if orchestrator is not None:
             infer_cap = getattr(orchestrator, "requested_worker_cap", None)
             worker_cap = worker_cap or (infer_cap(goal) if callable(infer_cap) else None)
-            agents = agents or worker_cap or orchestrator.max_agents()
+            # Without an explicit count the fleet queues the capacity-bounded
+            # default breadth (fleet_agent_count), not the max_agents ceiling;
+            # announcing the ceiling promised e.g. 48 agents for a 3-agent run.
+            default_breadth = getattr(orchestrator, "fleet_agent_count", None)
+            agents = agents or worker_cap or (
+                default_breadth() if callable(default_breadth) else orchestrator.max_agents()
+            )
             capacity = (orchestrator.capacity(agents, worker_cap=worker_cap)
                         if worker_cap else orchestrator.capacity(agents))
             slots = capacity.get("worker_slots")
@@ -140,12 +149,20 @@ def enrich_work_record(record, *, include_detail=False):
     active |= any(row.get("status") not in {"completed", "cancelled", "interrupted"}
                   for row in fanout["runs"])
     complete = record.get("status") != "running" and not active and not missing
+    status = record.get("status", "unknown")
+    if status != "running" and status not in COMPLETED_WORK_STATUSES:
+        # The request's activity span closes as "complete" even when the lane
+        # refused or failed; its "Agent complete" line must not narrate it.
+        lines = [line for line in lines
+                 if not (line.get("kind") == "final" and line.get("run_id") in activity_ids)]
     summary = ""
     if complete:
         final_rows = [line for line in lines if line.get("kind") in {"final", "summary"}]
         durable_finals = [line for line in final_rows if line.get("run_id") not in activity_ids]
         finals = [line["text"] for line in (durable_finals or final_rows)]
         summary = "\n".join(dict.fromkeys(finals))
+        if not summary and status not in COMPLETED_WORK_STATUSES and status != "unknown":
+            summary = unsuccessful_work_summary(status, record.get("output", ""))
         if not summary:
             summary = "Work %s. %s" % (record.get("status", "unknown"),
                 "Result is available in this conversation; no validation receipt was recorded."

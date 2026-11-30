@@ -590,7 +590,7 @@
       ]
     },
     {
-      "file_count": 459,
+      "file_count": 460,
       "name": "application",
       "python_files": [
         "sonder_runtime/application/__init__.py",
@@ -649,6 +649,7 @@
         "sonder_runtime/application/chat/handle_chat.py",
         "sonder_runtime/application/chat/handoff_receipts.py",
         "sonder_runtime/application/chat/honesty.py",
+        "sonder_runtime/application/chat/lane_followups.py",
         "sonder_runtime/application/chat/lanes.py",
         "sonder_runtime/application/chat/model_fitness.py",
         "sonder_runtime/application/chat/provider_bridge.py",

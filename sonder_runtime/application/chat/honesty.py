@@ -9,7 +9,7 @@ from __future__ import annotations
 import re
 from bisect import bisect_left, bisect_right
 from collections import deque
-from collections.abc import Iterable, Iterator
+from collections.abc import Callable, Iterable, Iterator
 from itertools import chain
 
 from .tool_intent import classify_file_intent
@@ -662,8 +662,50 @@ def no_verification_claims_system(system: str) -> str:
     return f"{system}\n\n{_NO_VERIFICATION_GUIDANCE}" if system else _NO_VERIFICATION_GUIDANCE
 
 
+# A plain chat turn never starts work: only the host's work-lane admission
+# creates a ``wr-`` run and its acknowledgement.  Ids are ``wr-`` + uuid4 hex.
+_WORK_RUN_ID_RE = re.compile(r"\bwr-[0-9a-f]{32}\b")
+# Anchored at a line start and bounded, so each attempt is linear in one line.
+_WORK_ACK_RE = re.compile(r"(?m)^I will work on: [^\n]{0,4000}?\bMode: ")
+_UNBACKED_WORK_CLAIM = (
+    "No work was started. This reply came from plain chat, which cannot start "
+    "a work run, and it imitated a work-run acknowledgement{detail}. Send the "
+    "work request again (or say \"try again\" right after a work-lane reply) "
+    "so the host can route it to a work lane."
+)
+
+
+def guard_unbacked_work_run_claim(
+    reply: str,
+    run_exists: Callable[[str], bool],
+) -> str:
+    """Withhold a plain-chat reply that claims a work run the host never started.
+
+    *run_exists(run_id)* is the caller's owner-scoped work-run lookup.  A reply
+    that imitates the lane acknowledgement, or names a ``wr-`` id that lookup
+    does not find, is replaced by an honest notice; a reply that only cites
+    the caller's real runs is returned unchanged.
+    """
+    if not isinstance(reply, str) or not reply:
+        return reply
+    unknown = []
+    for run_id in dict.fromkeys(_WORK_RUN_ID_RE.findall(reply)):
+        try:
+            found = bool(run_exists(run_id))
+        except Exception:
+            found = False
+        if not found:
+            unknown.append(run_id)
+    imitated_ack = _WORK_ACK_RE.search(reply) is not None
+    if not unknown and not imitated_ack:
+        return reply
+    detail = (" naming work run %s, which does not exist" % unknown[0]) if unknown else ""
+    return _UNBACKED_WORK_CLAIM.format(detail=detail)
+
+
 __all__ = [
     "guard_chat_turn_hallucinations",
+    "guard_unbacked_work_run_claim",
     "guard_unsaved_file_claim",
     "guard_unverified_read_claim",
     "guard_unverified_run_claim",
