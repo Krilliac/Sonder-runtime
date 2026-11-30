@@ -3,7 +3,9 @@ import 'dart:async';
 import 'package:flutter/foundation.dart';
 import 'package:flutter/material.dart';
 
+import '../account_session.dart';
 import '../agent_screen.dart';
+import '../api/transport.dart' show CleartextKeyPolicy;
 import '../chat/connection.dart';
 import '../chat/transcript.dart' show announceToScreenReader;
 import '../chat_screen.dart';
@@ -129,10 +131,13 @@ class _AppShellState extends State<AppShell>
   String? _projectFilter;
   int _identityGeneration = 0;
 
-  /// Set once the shell has sent the person to sign in for the current run
-  /// of rejected credentials; cleared when the server accepts again, so it
-  /// never loops and never pins anyone to Settings.
-  bool _signInRequested = false;
+  /// The identity generation ([ChatSession.identityGeneration]) the shell
+  /// last sent the person to sign in for; null once the server accepts
+  /// again. A rejection under that generation, or under the one the shell's
+  /// own drop of the session created, never prompts twice, so it never loops
+  /// and never pins anyone to Settings. A new sign-in or key is a new
+  /// generation, so its own rejection prompts again.
+  int? _signInPromptedFor;
 
   DateTime _now() => widget.clock?.call() ?? DateTime.now();
 
@@ -229,63 +234,131 @@ class _AppShellState extends State<AppShell>
   // -- Rejected credentials ---------------------------------------------------
 
   /// The server stopped accepting this app's credentials (HTTP 401): a sign-in
-  /// that expired or was revoked, or a browser reload that dropped the
-  /// memory-only session. Once per such run, forget the dead account session
-  /// and send the person to sign in, with nothing modal left over the app.
+  /// that expired or was revoked, a browser reload that dropped the
+  /// memory-only session, or a missing or wrong API key. Once per identity,
+  /// forget an account session the server rejected and send the person to
+  /// the Settings page that can fix it, with nothing modal left over the app.
   void _connectionChanged() {
     final connection = _session.chat.connection.value;
     if (connection.isConnected) {
-      _signInRequested = false;
+      _signInPromptedFor = null;
       return;
     }
-    if (!connection.needsSignIn || _signInRequested || !mounted) return;
-    _signInRequested = true;
+    final generation = _session.identityGeneration;
+    if (!connection.needsSignIn ||
+        _signInPromptedFor == generation ||
+        !mounted) {
+      return;
+    }
+    _signInPromptedFor = generation;
+    // The controller reports only reads made under the session's current
+    // identity, so these are the credentials the rejected request carried.
+    final sent = _session.settings;
+    final account = sent.accountSession;
+    final rejected = _RejectedCredentials(
+      generation: generation,
+      host: connection.host,
+      session:
+          account != null && account.matches(sent.serverUrl) ? account : null,
+      keySent: sent.apiKey.trim().isNotEmpty &&
+          CleartextKeyPolicy.allows(sent.serverUrl),
+    );
     // The notifier may fire inside a settings sync (a build); act after it.
     scheduleMicrotask(() {
-      if (mounted) unawaited(_requireSignIn(connection.host));
+      if (mounted) unawaited(_requireSignIn(rejected));
     });
   }
 
-  Future<void> _requireSignIn(String host) async {
-    // Read before the session reset below clears the controller's copy.
-    final keyOnly = _session.chat.capabilities?.authMode == 'api-key';
-    final settings = widget.settings;
-    final account = settings.accountSession;
-    final dropped = account != null && account.matches(settings.serverUrl);
-    if (dropped) {
-      // The shared settings object, as Settings edits it in place, so no
-      // later sync can bring the rejected token back.
-      settings.accountSession = null;
-      _session.syncSettings(settings);
-      _identityChanged();
-      _settingsSaved(settings.copyWith());
+  Future<void> _requireSignIn(_RejectedCredentials rejected) async {
+    if (_session.chat.capabilities == null) {
+      await _session.chat.refreshCapabilities();
+      if (!mounted) return;
+    }
+    // A new sign-in or key arrived meanwhile: its own reads decide, and a
+    // late answer about the old credentials must not touch it.
+    if (_session.identityGeneration != rejected.generation) return;
+    // Null while the server's policy is unknown (older server, not loaded).
+    final mode = _session.chat.capabilities?.authMode;
+    final host = rejected.host;
+    final session = rejected.session;
+    var dropped = false;
+    // Only where a sign-in alone authorizes is a 401 proof that the session
+    // is dead. In "both" a rejected or withheld key 401s a working session
+    // too, and with the mode unknown it may be "both".
+    if (session != null && (mode == 'account' || mode == 'either')) {
+      dropped = _dropSession(session.token);
       try {
-        await Settings.clearAccountSession();
+        await Settings.clearAccountSessionIfToken(session.token);
       } catch (_) {
-        // A keyring that cannot delete still holds a token the server
-        // refuses; the next load reads it, gets a 401 and lands here again.
+        // A keyring that cannot be read or written keeps the token; the next
+        // load sends it, gets a 401 and lands here again.
       }
       if (!mounted) return;
     }
-    _dismissPopups();
-    if (_current == WorkspaceDestination.settings) {
-      _closeDrawer();
-    } else {
-      await _navigate(WorkspaceDestination.settings,
-          section:
-              keyOnly ? SettingsCategory.connection : SettingsCategory.account);
-      if (!mounted) return;
-    }
-    showSonderToast(
-      context,
-      keyOnly
-          ? '$host did not accept the API key.'
-          : dropped
+    final (section, message) = switch (mode) {
+      'api-key' => (
+          SettingsCategory.connection,
+          rejected.keySent
+              ? '$host did not accept the API key.'
+              : 'Enter the API key for $host.',
+        ),
+      // The key went and no sign-in did: the sign-in is certainly missing.
+      'both' when session == null && rejected.keySent => (
+          SettingsCategory.account,
+          '$host needs a sign-in as well as the API key.',
+        ),
+      'both' => (
+          SettingsCategory.connection,
+          rejected.keySent
+              ? '$host did not accept the API key or the sign-in.'
+              : '$host needs its API key as well as a sign-in.',
+        ),
+      'account' || 'either' => (
+          SettingsCategory.account,
+          dropped
               ? 'Your sign-in ended. Sign in again to continue.'
               : 'Sign in to use $host.',
-      kind: StatusKind.warn,
-      duration: const Duration(seconds: 6),
-    );
+        ),
+      _ => (
+          SettingsCategory.account,
+          rejected.keySent || session != null
+              ? '$host did not accept the API key or the sign-in.'
+              : 'Sign in or add an API key to use $host.',
+        ),
+    };
+    // A leave guard is asking the person something mid-navigation: leave its
+    // dialog and the navigation to them; the toast says what happened.
+    if (!_leaving) {
+      _dismissPopups();
+      if (_current == WorkspaceDestination.settings) {
+        _closeDrawer();
+      } else {
+        await _navigate(WorkspaceDestination.settings, section: section);
+        if (!mounted) return;
+      }
+    }
+    showSonderToast(context, message,
+        kind: StatusKind.warn, duration: const Duration(seconds: 6));
+  }
+
+  /// Forget the account session [token] if it is still the current one in
+  /// the latest settings: a newer sign-in is never replaced or removed.
+  bool _dropSession(String token) {
+    final settings = widget.settings;
+    if (settings.accountSession?.token != token ||
+        _session.settings.accountSession?.token != token) {
+      return false;
+    }
+    // The shared settings object, as Settings edits it in place, so no later
+    // sync can bring the rejected token back.
+    settings.accountSession = null;
+    _session.syncSettings(settings);
+    _identityChanged();
+    // The identity just created has no session: its first read 401s again,
+    // and that answer is expected, not news.
+    _signInPromptedFor = _session.identityGeneration;
+    _settingsSaved(settings.copyWith());
+    return true;
   }
 
   /// Close dialogs, sheets and menus in every navigator the shell owns, so
@@ -793,6 +866,26 @@ class _AppShellState extends State<AppShell>
       );
     });
   }
+}
+
+/// What a request the server answered 401 carried, read when the answer
+/// arrived (the session's identity at that moment).
+class _RejectedCredentials {
+  final int generation;
+  final String host;
+
+  /// The account session the request sent, or null when it sent none.
+  final AccountSession? session;
+
+  /// Whether the request carried the deployment API key.
+  final bool keySent;
+
+  const _RejectedCredentials({
+    required this.generation,
+    required this.host,
+    required this.session,
+    required this.keySent,
+  });
 }
 
 /// The always-mounted Chat page. While another destination is shown it
