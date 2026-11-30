@@ -148,6 +148,10 @@ from . import authority_contract as tool_contract
 _AUTH_THROTTLE_LOG_WINDOW_SECONDS = _read_routes.AUTH_THROTTLE_LOG_WINDOW_SECONDS
 _AUTH_THROTTLE_LOG_MAX_CLIENTS = _read_routes.AUTH_THROTTLE_LOG_MAX_CLIENTS
 _reset_auth_throttle_log = _read_routes.reset_auth_throttle_log
+_ACCOUNT_READ_BURST = _read_routes.ACCOUNT_READ_BURST
+_ACCOUNT_READ_REFILL_PER_SECOND = _read_routes.ACCOUNT_READ_REFILL_PER_SECOND
+_ACCOUNT_READ_MAX_ACCOUNTS = _read_routes.ACCOUNT_READ_MAX_ACCOUNTS
+_reset_account_read_rate_limit = _read_routes.reset_account_read_rate_limit
 _SERVE_MOD = sys.modules[__name__]
 _LEGACY_RUNTIME = None
 
@@ -351,55 +355,6 @@ def _local_server_log_tail():
 def _request_route(path) -> str:
     """Return a normalized routing path while preserving query data elsewhere."""
     return urllib.parse.urlsplit(str(path or "")).path.rstrip("/") or "/"
-
-
-def _strip_url_query(target: str) -> str:
-    """Drop URL query, fragment, and userinfo before writing access logs."""
-    if not target:
-        return target
-    if any(ch in target for ch in "\t\r\n"):
-        head = target.split("?", 1)[0].split("#", 1)[0]
-        scheme, sep, rest = head.partition("://")
-        if sep:
-            authority, slash, path = rest.partition("/")
-            if "@" in authority:
-                authority = authority.rsplit("@", 1)[1]
-            return f"{scheme}://{authority}{slash}{path}"
-        return head
-    try:
-        parts = urllib.parse.urlsplit(target)
-    except ValueError:
-        return target.split("?", 1)[0].split("#", 1)[0]
-    netloc = parts.netloc
-    if "@" in netloc:
-        netloc = netloc.rsplit("@", 1)[1]
-    return urllib.parse.urlunsplit((parts.scheme, netloc, parts.path, "", ""))
-
-
-def _requestline_target(requestline: str) -> str:
-    """Extract the request-target portion of a raw HTTP request line."""
-    if not requestline:
-        return ""
-    _method, sep, rest = requestline.partition(" ")
-    if not sep:
-        return requestline
-    target_part, rsep, tail = rest.rpartition(" ")
-    if rsep and tail.startswith("HTTP/"):
-        return target_part
-    return rest
-
-
-def _sanitize_requestline(requestline: str) -> str:
-    """Rebuild an HTTP request line without URL query, fragment, or userinfo."""
-    if not requestline:
-        return requestline
-    method, sep, rest = requestline.partition(" ")
-    if not sep:
-        return _strip_url_query(requestline)
-    target_part, rsep, tail = rest.rpartition(" ")
-    if rsep and tail.startswith("HTTP/"):
-        return f"{method} {_strip_url_query(target_part)} {tail}"
-    return f"{method} {_strip_url_query(rest)}"
 
 
 _job_record_payload = _config_wiring.job_record_payload
@@ -2550,71 +2505,22 @@ class Handler(BaseHTTPRequestHandler):
         super().send_error(code, message, explain)
 
     def log_message(self, fmt, *args):
-        candidates = [getattr(self, "path", "")]
-        raw_requestline = getattr(self, "requestline", "")
-        if isinstance(raw_requestline, str) and raw_requestline:
-            candidates.append(_requestline_target(raw_requestline))
-        if fmt == '"%s" %s %s' and args and isinstance(args[0], str):
-            candidates.append(_requestline_target(args[0]))
-        for candidate in candidates:
-            if not isinstance(candidate, str) or not candidate:
-                continue
-            stripped = _strip_url_query(candidate)
-            if (
-                is_artifact_route(candidate)
-                or is_artifact_route(stripped)
-                or is_memory_replication_route(candidate)
-                or is_memory_replication_route(stripped)
-                or is_app_control_route(candidate)
-                or is_app_control_route(stripped)
-            ):
-                sys.stderr.write("[sonder_serve] private transfer response\n")
-                return
-        if fmt == '"%s" %s %s' and args and isinstance(args[0], str):
-            args = (_sanitize_requestline(args[0]), *args[1:])
-        message = fmt % args
-        if isinstance(raw_requestline, str) and raw_requestline:
-            clean_req = _sanitize_requestline(raw_requestline)
-            if clean_req != raw_requestline:
-                message = (
-                    message
-                    .replace(raw_requestline, clean_req)
-                    .replace(repr(raw_requestline), repr(clean_req))
-                )
-        raw_path = getattr(self, "path", "")
-        if isinstance(raw_path, str) and raw_path:
-            clean_path = _strip_url_query(raw_path)
-            if clean_path != raw_path:
-                message = (
-                    message
-                    .replace(raw_path, clean_path)
-                    .replace(repr(raw_path), repr(clean_path))
-                )
-        sys.stderr.write(
-            "[sonder_serve] %s\n" % message.translate(self._control_char_table)
-        )
+        sys.stderr.write(_read_routes.format_serve_log_line(
+            self, fmt, args, urlsplit=urllib.parse.urlsplit, urlunsplit=urllib.parse.urlunsplit,
+            private_route_fns=(is_artifact_route, is_memory_replication_route, is_app_control_route),
+        ))
 
     def do_OPTIONS(self):
-        # BaseHTTPRequestHandler may reuse this Handler for several HTTP/1.1
-        # requests. A correlation ID is a request receipt, never a socket
-        # receipt, so discard the prior request's cached value first.
+        # Reset per-request state across HTTP/1.1 keep-alive reuse.
         self._correlation_id = ""
-        # Nor may the prior request's principal declaration survive it.
         _bind_request_build_principal(None)
-        self._operation_context = None
+        self._operation_context = self._spanda_headers = None
         self._request_started = time.monotonic()
-        self._request_body_consumed = False
-        self._app_control_request = False
-        self._memory_replication_request = False
-        self._spanda_headers = None
-        if self._reject_disallowed_host():
-            return
-        if handle_memory_replication(
-                self, "OPTIONS", _MEMORY_REPLICATION_RECEIVER):
+        self._request_body_consumed = self._app_control_request = self._memory_replication_request = False
+        if self._reject_disallowed_host() or handle_memory_replication(self, "OPTIONS", _MEMORY_REPLICATION_RECEIVER):
             return
         if handle_app_control(self, "OPTIONS", _APP_CONTROL_BINDING,
-                deployment_authorized=_app_control_deployment_authorized,
-                work_binding=_app_managed_work_binding):
+                deployment_authorized=_app_control_deployment_authorized, work_binding=_app_managed_work_binding):
             return
         if handle_artifact_transfer(self, "OPTIONS", _ARTIFACT_TRANSFER_BINDING, max_request_bytes=MAX_REQUEST_BYTES):
             return
@@ -2684,11 +2590,17 @@ class Handler(BaseHTTPRequestHandler):
         return True
 
     def _request_auth_context(self):
-        return _request_security.bind_request_auth_context(
-            self, _SERVE_MOD,
-            role_tool_policy=role_tool_policy,
-            permission_policy=permission_policy,
+        context = _request_security.bind_request_auth_context(
+            self, _SERVE_MOD, role_tool_policy=role_tool_policy, permission_policy=permission_policy,
         )
+        if getattr(self, "_check_get_account_rate_limit", False):
+            self._check_get_account_rate_limit = False
+            _read_routes.check_get_account_rate_limit(
+                context, account_identity_fn=_request_security.account_identity,
+                now=time.monotonic(), burst=_ACCOUNT_READ_BURST,
+                refill_per_second=_ACCOUNT_READ_REFILL_PER_SECOND, max_accounts=_ACCOUNT_READ_MAX_ACCOUNTS,
+            )
+        return context
 
     def _peer(self):
         return self.client_address[0] if self.client_address else ""
@@ -3000,30 +2912,22 @@ class Handler(BaseHTTPRequestHandler):
 
     def do_PUT(self):
         with contextlib.ExitStack() as stack:
-            self._turn_stack = stack
-            self._mode_scope_bound = False
+            self._turn_stack, self._mode_scope_bound = stack, False
             try:
                 self._handle_put_request()
             finally:
-                self._turn_stack = None
-                self._mode_scope_bound = False
+                self._turn_stack, self._mode_scope_bound = None, False
 
     def _handle_put_request(self):
         self._correlation_id = ""
         _bind_request_build_principal(None)
         self._request_started = time.monotonic()
-        self._request_body_consumed = False
-        self._app_control_request = False
-        self._memory_replication_request = False
+        self._request_body_consumed = self._app_control_request = self._memory_replication_request = False
         self._spanda_headers = None
-        if self._reject_disallowed_host():
-            return
-        if handle_memory_replication(
-                self, "PUT", _MEMORY_REPLICATION_RECEIVER):
+        if self._reject_disallowed_host() or handle_memory_replication(self, "PUT", _MEMORY_REPLICATION_RECEIVER):
             return
         if handle_app_control(self, "PUT", _APP_CONTROL_BINDING,
-                deployment_authorized=_app_control_deployment_authorized,
-                work_binding=_app_managed_work_binding):
+                deployment_authorized=_app_control_deployment_authorized, work_binding=_app_managed_work_binding):
             return
         if not handle_artifact_transfer(self, "PUT", _ARTIFACT_TRANSFER_BINDING, max_request_bytes=MAX_REQUEST_BYTES):
             self._send_not_found()
@@ -3032,9 +2936,7 @@ class Handler(BaseHTTPRequestHandler):
         _read_routes.handle_ollama_pool_admin(
             self, _SERVE_MOD, method,
             parse_query=lambda raw_path, max_fields: urllib.parse.parse_qs(
-                urllib.parse.urlsplit(raw_path).query,
-                keep_blank_values=True, max_num_fields=max_fields,
-            ),
+                urllib.parse.urlsplit(raw_path).query, keep_blank_values=True, max_num_fields=max_fields),
         )
 
     def end_headers(self):
@@ -3058,55 +2960,47 @@ class Handler(BaseHTTPRequestHandler):
 
     def do_GET(self):
         with contextlib.ExitStack() as stack:
-            self._turn_stack = stack
-            self._mode_scope_bound = False
+            self._turn_stack, self._mode_scope_bound = stack, False
+            self._check_get_account_rate_limit = True
             try:
                 self._handle_get_request()
+            except _read_routes.AccountReadRateLimited as limited:
+                self._send_json_payload(
+                    {"error": {"message": "read rate limit exceeded; retry later",
+                               "type": "rate_limit", "code": "RATE_LIMITED"}},
+                    status=429, headers={"Retry-After": str(limited.retry_after)},
+                )
             finally:
-                self._turn_stack = None
-                self._mode_scope_bound = False
+                self._check_get_account_rate_limit = False
+                self._turn_stack, self._mode_scope_bound = None, False
 
     def _handle_get_request(self):
         self._correlation_id = ""
         _bind_request_build_principal(None)
         self._request_started = time.monotonic()
-        self._request_body_consumed = False
-        self._app_control_request = False
-        self._memory_replication_request = False
+        self._request_body_consumed = self._app_control_request = self._memory_replication_request = False
         self._spanda_headers = None
-        if self._reject_disallowed_host():
+        if self._reject_disallowed_host() or handle_memory_replication(self, "GET", _MEMORY_REPLICATION_RECEIVER):
             return
-        if handle_memory_replication(self, "GET", _MEMORY_REPLICATION_RECEIVER):
-            return
-        if handle_app_control(
-            self, "GET", _APP_CONTROL_BINDING,
-            deployment_authorized=_app_control_deployment_authorized,
-            work_binding=_app_managed_work_binding,
-        ):
+        if handle_app_control(self, "GET", _APP_CONTROL_BINDING,
+                deployment_authorized=_app_control_deployment_authorized, work_binding=_app_managed_work_binding):
             return
         if handle_artifact_transfer(self, "GET", _ARTIFACT_TRANSFER_BINDING, max_request_bytes=MAX_REQUEST_BYTES):
             return
-        if web_app.handle_web_app(self, _WEB_APP):
-            return
-        if self._reject_disallowed_origin():
+        if web_app.handle_web_app(self, _WEB_APP) or self._reject_disallowed_origin():
             return
         path = _request_route(self.path)
         if path == "/v1/sonder/ollama-pool":
             self._handle_ollama_pool_admin("GET")
             return
         _serve_logger.debug(f"do_GET: path={path!r}, peer={self._peer()!r}")
-        log_page_allowed = (
-            getattr(self, "_host_trusted", True)
-            and _local_log_dashboard_allowed(self._peer())
-        )
+        log_page_allowed = getattr(self, "_host_trusted", True) and _local_log_dashboard_allowed(self._peer())
         if path == "/" and log_page_allowed:
             self._send_local_log_page()
             return
         if path == "/v1/local/server-log":
-            if not log_page_allowed:
-                self._send_not_found()
-            else:
-                self._send_json_payload({"log": _local_server_log_tail()})
+            (self._send_json_payload({"log": _local_server_log_tail()})
+             if log_page_allowed else self._send_not_found())
             return
         if self._handle_lifecycle_get(path):
             return
@@ -3116,11 +3010,8 @@ class Handler(BaseHTTPRequestHandler):
                 self._send_not_found()
                 return
             port = int(getattr(self.server, "server_port", self.server.server_address[1]))
-            self._send_json_payload(
-                sonder_health.response_payload(
-                    LAUNCHER_HEALTH_TOKEN, nonce, port, role=RUNTIME_ROLE,
-                )
-            )
+            self._send_json_payload(sonder_health.response_payload(
+                LAUNCHER_HEALTH_TOKEN, nonce, port, role=RUNTIME_ROLE))
             return
         if self._auth_rate_limited():
             return
@@ -3129,11 +3020,9 @@ class Handler(BaseHTTPRequestHandler):
             parse_query=lambda raw_path: urllib.parse.parse_qs(urllib.parse.urlsplit(raw_path).query),
         ):
             return
-        if self._handle_agent_lane_request("GET", path):
-            return
-        if self._handle_build_request("GET", path):
-            return
-        if self._handle_test_tools_request("GET", path):
+        if (self._handle_agent_lane_request("GET", path)
+                or self._handle_build_request("GET", path)
+                or self._handle_test_tools_request("GET", path)):
             return
         if path == "/v1/compute/nodes":
             self._with_compute_inventory_admission(self._handle_compute_inventory_read)
@@ -3153,21 +3042,15 @@ class Handler(BaseHTTPRequestHandler):
             return sonder_update_engine.UpdateManager().status()
 
         _read_routes.dispatch_authenticated_get(
-            self, _SERVE_MOD, path,
-            default_app_fn=_default_app,
-            update_status_fn=_update_status,
+            self, _SERVE_MOD, path, default_app_fn=_default_app, update_status_fn=_update_status,
             parse_query=lambda raw_path: urllib.parse.parse_qs(
-                urllib.parse.urlsplit(raw_path).query, keep_blank_values=True,
-            ),
+                urllib.parse.urlsplit(raw_path).query, keep_blank_values=True),
             raw_query_of=lambda raw_path: urllib.parse.urlsplit(raw_path).query,
-            error_envelope_fn=sonder_lifecycle.error_envelope,
-            lifecycle_get=sonder_lifecycle.get,
-            personas_mod=_personas,
-            default_home_fn=runtime_paths.default_home,
+            error_envelope_fn=sonder_lifecycle.error_envelope, lifecycle_get=sonder_lifecycle.get,
+            personas_mod=_personas, default_home_fn=runtime_paths.default_home,
             build_operational_capabilities_fn=build_operational_capabilities,
             narrated_status_fn=_narrated_status,
-            not_found_errors=(NotFound, KeyError),
-            invalid_input_errors=(InvalidInput, ValueError, TypeError),
+            not_found_errors=(NotFound, KeyError), invalid_input_errors=(InvalidInput, ValueError, TypeError),
         )
 
     def _send_local_log_page(self):

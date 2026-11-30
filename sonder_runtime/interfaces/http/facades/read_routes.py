@@ -13,6 +13,7 @@ from __future__ import annotations
 
 from collections import OrderedDict
 import hashlib
+import math
 import threading
 import time
 from collections.abc import Callable
@@ -125,6 +126,195 @@ def handle_head_request(
         status=405,
         headers={"Allow": "GET, POST, OPTIONS"},
     )
+
+
+def strip_url_query(
+    target: str,
+    *,
+    urlsplit: Callable[[str], Any],
+    urlunsplit: Callable[[tuple[str, str, str, str, str]], str],
+) -> str:
+    """Drop URL query, fragment, and userinfo before writing access logs."""
+    if not target:
+        return target
+    if any(ch in target for ch in "\t\r\n"):
+        head = target.split("?", 1)[0].split("#", 1)[0]
+        scheme, sep, rest = head.partition("://")
+        if sep:
+            authority, slash, path = rest.partition("/")
+            if "@" in authority:
+                authority = authority.rsplit("@", 1)[1]
+            return f"{scheme}://{authority}{slash}{path}"
+        return head
+    try:
+        parts = urlsplit(target)
+    except ValueError:
+        return target.split("?", 1)[0].split("#", 1)[0]
+    netloc = parts.netloc
+    if "@" in netloc:
+        netloc = netloc.rsplit("@", 1)[1]
+    return urlunsplit((parts.scheme, netloc, parts.path, "", ""))
+
+
+def _requestline_target(requestline: str) -> str:
+    if not requestline:
+        return ""
+    _method, sep, rest = requestline.partition(" ")
+    if not sep:
+        return requestline
+    target_part, rsep, tail = rest.rpartition(" ")
+    if rsep and tail.startswith("HTTP/"):
+        return target_part
+    return rest
+
+
+def sanitize_requestline(
+    requestline: str,
+    *,
+    urlsplit: Callable[[str], Any],
+    urlunsplit: Callable[[tuple[str, str, str, str, str]], str],
+) -> str:
+    """Rebuild an HTTP request line without URL query, fragment, or userinfo."""
+    if not requestline:
+        return requestline
+    method, sep, rest = requestline.partition(" ")
+    if not sep:
+        return strip_url_query(requestline, urlsplit=urlsplit, urlunsplit=urlunsplit)
+    target_part, rsep, tail = rest.rpartition(" ")
+    if rsep and tail.startswith("HTTP/"):
+        clean = strip_url_query(target_part, urlsplit=urlsplit, urlunsplit=urlunsplit)
+        return f"{method} {clean} {tail}"
+    clean = strip_url_query(rest, urlsplit=urlsplit, urlunsplit=urlunsplit)
+    return f"{method} {clean}"
+
+
+def format_serve_log_line(
+    handler: Any,
+    fmt: str,
+    args: tuple[Any, ...],
+    *,
+    urlsplit: Callable[[str], Any],
+    urlunsplit: Callable[[tuple[str, str, str, str, str]], str],
+    private_route_fns: tuple[Callable[[str], bool], ...],
+) -> str:
+    """Format one sanitized stderr log line for ``Handler.log_message``."""
+    candidates = [getattr(handler, "path", "")]
+    raw_requestline = getattr(handler, "requestline", "")
+    if isinstance(raw_requestline, str) and raw_requestline:
+        candidates.append(_requestline_target(raw_requestline))
+    if fmt == '"%s" %s %s' and args and isinstance(args[0], str):
+        candidates.append(_requestline_target(args[0]))
+    for candidate in candidates:
+        if not isinstance(candidate, str) or not candidate:
+            continue
+        stripped = strip_url_query(candidate, urlsplit=urlsplit, urlunsplit=urlunsplit)
+        if any(fn(candidate) or fn(stripped) for fn in private_route_fns):
+            return "[sonder_serve] private transfer response\n"
+    if fmt == '"%s" %s %s' and args and isinstance(args[0], str):
+        args = (
+            sanitize_requestline(args[0], urlsplit=urlsplit, urlunsplit=urlunsplit),
+            *args[1:],
+        )
+    message = fmt % args
+    if isinstance(raw_requestline, str) and raw_requestline:
+        clean_req = sanitize_requestline(
+            raw_requestline, urlsplit=urlsplit, urlunsplit=urlunsplit
+        )
+        if clean_req != raw_requestline:
+            message = message.replace(raw_requestline, clean_req).replace(
+                repr(raw_requestline), repr(clean_req)
+            )
+    raw_path = getattr(handler, "path", "")
+    if isinstance(raw_path, str) and raw_path:
+        clean_path = strip_url_query(raw_path, urlsplit=urlsplit, urlunsplit=urlunsplit)
+        if clean_path != raw_path:
+            message = message.replace(raw_path, clean_path).replace(
+                repr(raw_path), repr(clean_path)
+            )
+    return "[sonder_serve] %s\n" % message.translate(handler._control_char_table)
+
+
+ACCOUNT_READ_BURST = 600.0
+ACCOUNT_READ_REFILL_PER_SECOND = 10.0
+ACCOUNT_READ_MAX_ACCOUNTS = 4096
+_ACCOUNT_READ_LOCK = threading.Lock()
+_ACCOUNT_READ_BUCKETS: OrderedDict[str, tuple[float, float]] = OrderedDict()
+
+
+class AccountReadRateLimited(BaseException):
+    """Raised when an authenticated account exhausts its in-memory GET read budget."""
+
+    def __init__(self, retry_after: int) -> None:
+        super().__init__("account read rate limit exceeded")
+        self.retry_after = int(retry_after)
+
+
+def reset_account_read_rate_limit() -> None:
+    """Clear per-account GET read rate-limit buckets (for tests)."""
+    with _ACCOUNT_READ_LOCK:
+        _ACCOUNT_READ_BUCKETS.clear()
+
+
+def consume_account_read_token(
+    account_id: str,
+    *,
+    now: float,
+    burst: float = ACCOUNT_READ_BURST,
+    refill_per_second: float = ACCOUNT_READ_REFILL_PER_SECOND,
+    max_accounts: int = ACCOUNT_READ_MAX_ACCOUNTS,
+) -> tuple[bool, int]:
+    """Spend one read token for *account_id*; return ``(allowed, retry_after_s)``."""
+    key = str(account_id or "").strip()
+    if not key:
+        return True, 0
+    cap = max(1.0, float(burst))
+    rate = max(0.0, float(refill_per_second))
+    with _ACCOUNT_READ_LOCK:
+        entry = _ACCOUNT_READ_BUCKETS.get(key)
+        if entry is None:
+            tokens = cap
+        else:
+            prev_tokens, updated = entry
+            tokens = min(cap, prev_tokens + max(0.0, now - updated) * rate)
+        if tokens < 1.0:
+            _ACCOUNT_READ_BUCKETS[key] = (tokens, now)
+            _ACCOUNT_READ_BUCKETS.move_to_end(key)
+            retry = 1 if rate <= 0.0 else max(1, int(math.ceil((1.0 - tokens) / rate)))
+            return False, retry
+        _ACCOUNT_READ_BUCKETS[key] = (tokens - 1.0, now)
+        _ACCOUNT_READ_BUCKETS.move_to_end(key)
+        while len(_ACCOUNT_READ_BUCKETS) > max(1, int(max_accounts)):
+            _ACCOUNT_READ_BUCKETS.popitem(last=False)
+        return True, 0
+
+
+def check_get_account_rate_limit(
+    context: Any,
+    *,
+    account_identity_fn: Callable[[Any], str],
+    now: float,
+    burst: float = ACCOUNT_READ_BURST,
+    refill_per_second: float = ACCOUNT_READ_REFILL_PER_SECOND,
+    max_accounts: int = ACCOUNT_READ_MAX_ACCOUNTS,
+) -> None:
+    """Enforce the in-memory per-account read budget for an authenticated GET."""
+    if not isinstance(context, dict) or not context.get("authorized"):
+        return
+    account = context.get("account")
+    if not account:
+        return
+    owner = account_identity_fn(account)
+    if not owner:
+        return
+    allowed, retry_after = consume_account_read_token(
+        owner,
+        now=now,
+        burst=burst,
+        refill_per_second=refill_per_second,
+        max_accounts=max_accounts,
+    )
+    if not allowed:
+        raise AccountReadRateLimited(retry_after)
 
 
 def handle_lifecycle_get(
@@ -995,9 +1185,16 @@ def dispatch_authenticated_get(
 
 
 __all__ = [
+    "ACCOUNT_READ_BURST",
+    "ACCOUNT_READ_MAX_ACCOUNTS",
+    "ACCOUNT_READ_REFILL_PER_SECOND",
     "AUTH_THROTTLE_LOG_MAX_CLIENTS",
     "AUTH_THROTTLE_LOG_WINDOW_SECONDS",
+    "AccountReadRateLimited",
+    "check_get_account_rate_limit",
+    "consume_account_read_token",
     "dispatch_authenticated_get",
+    "format_serve_log_line",
     "handle_commands_get",
     "handle_compute_inventory_read",
     "handle_generated_model_get",
@@ -1006,5 +1203,8 @@ __all__ = [
     "handle_ollama_pool_admin",
     "handle_tool_inventory_read",
     "log_auth_rate_limited",
+    "reset_account_read_rate_limit",
     "reset_auth_throttle_log",
+    "sanitize_requestline",
+    "strip_url_query",
 ]
