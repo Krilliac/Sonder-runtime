@@ -3827,11 +3827,13 @@ def add_fact(conn, fact_id, project, text, embedding=None, *, validity=None, now
     _reject_authoritative_fact_bypass(conn, project)
     safe_text = _redact_text_for_storage(text)
     if validity is None or validity.is_empty:
+        nested = conn.in_transaction
         conn.execute(
             "INSERT INTO facts(id, project, text, embedding) VALUES(?, ?, ?, ?)",
             (fact_id, project, safe_text, embedding),
         )
-        conn.commit()
+        if not nested:
+            conn.commit()
         return
     from sonder_runtime.domain.memory.fact_validity import utc_now_text
 
@@ -3863,7 +3865,8 @@ def add_fact(conn, fact_id, project, text, embedding=None, *, validity=None, now
         raise
     if nested:
         conn.execute("RELEASE sonder_add_fact")
-    conn.commit()
+    else:
+        conn.commit()
 
 
 def _close_superseded_fact(conn, old_id, project, closed_at, successor_id):
