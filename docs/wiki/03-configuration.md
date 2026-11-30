@@ -436,6 +436,16 @@ Security model:
   cross-origin opener/resource isolation and a denying Permissions-Policy.
   Files get `Cache-Control: no-cache` plus an `ETag`, because Flutter's output
   names are not content-hashed.
+  The one framing exception is `frame-src 'self'`, which lets the app embed
+  its own chat live-preview page; every other path keeps
+  `frame-ancestors 'none'` and `X-Frame-Options: DENY`.
+- **Chat live preview.** After the user presses Run, `/app/preview/sandbox.html`
+  (exactly that path, case sensitive) runs the model's code. It is served with its own policy: CSP `sandbox allow-scripts`
+  (opaque origin), `frame-ancestors 'self'`, no `X-Frame-Options`, and CDN
+  script hosts so Python (Pyodide) can load from `cdn.jsdelivr.net`. It holds
+  no credentials and the app embeds it only in an
+  `<iframe sandbox="allow-scripts">`. The code is isolated from the app but can
+  still reach the network (see the threat model), so Run is the user's consent. See `docs/web-app-preview.md`.
 - **Credentials stay in memory.** In a browser the app keeps API keys and
   account sessions in memory only, so a reload means signing in again.
   Account sign-in needs HTTPS or a numeric loopback address (existing rule),
@@ -783,6 +793,7 @@ The opt-in overflow above is decided first.
 | `SONDER_LONG_CONTEXT_TIER=<tier>` | override it for this process; an invalid value is ignored and reported |
 | `SONDER_OLLAMA_TIER_OPTIONS='{"code": {"num_ctx": 32768}}'` | an Ollama tier's request window (512..1048576), also the length the check measures it against; an explicit request context size still wins |
 | `SONDER_INFERENCE_PROFILE_TTL_SECONDS` | how long `/v1/models` profile metadata is cached per endpoint (default 60, 0..3600) |
+| `SONDER_SI_TOKENIZE=0` | turn off the exact token count: by default, for a long turn near a Sonder Inference tier's window, the prompt text is POSTed to the local Sonder Inference `/v1/tokenize` (local-only, never for cloud models or non-loopback endpoints) so the routing check uses the model's own count instead of characters / 4. Default on; any failure keeps the estimate |
 
 `runtime_policy_status` lists the long-context tier and each tier's
 effective context. Details and an example:

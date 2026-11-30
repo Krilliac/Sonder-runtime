@@ -28,8 +28,7 @@ def test_provider_job_reopens_and_reconciles_after_owner_restart(tmp_path):
             cwd=tmp_path,
             max_descendants=4,
         ))
-        assert first_registry.poll(job_id).status is JobStatus.PENDING
-        first_registry.transition(job_id, JobStatus.RUNNING)
+        assert first_registry.poll(job_id).status is JobStatus.RUNNING
 
         # A new registry/provider owner sees only the durable record and the
         # persisted process identity, which models a process restart.
