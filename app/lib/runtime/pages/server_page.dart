@@ -104,6 +104,17 @@ class _LocalServerSection extends StatelessWidget {
                 onPressed: blocked ? null : () => s._serverLifecycle('stop'),
                 onError: (_, __) {},
               ),
+              if (s._hostAdminAllowed)
+                AsyncActionButton(
+                  buttonKey: const Key('drain-restart-server'),
+                  label: 'Drain, then restart',
+                  icon: Icons.hourglass_bottom_outlined,
+                  busyLabel: 'Draining…',
+                  doneLabel: null,
+                  busy: running('drain-restart'),
+                  onPressed: blocked ? null : s._drainThenRestart,
+                  onError: (_, __) {},
+                ),
               if (launcher)
                 AsyncActionButton(
                   buttonKey: const Key('restart-server'),
@@ -125,18 +136,43 @@ class _LocalServerSection extends StatelessWidget {
                 ),
             ],
           ),
-          below: _trackedView(
-            s,
-            'server',
-            busyLabel: switch (action) {
-              'start' => 'Starting server…',
-              'stop' => 'Stopping server…',
-              'restart' => 'Restarting server…',
-              _ => 'Host operation in progress…',
-            },
-            busyKey: const Key('runtime-busy'),
-            failureKey: const Key('runtime-failure'),
-          ),
+          below: () {
+            final tracked = _trackedView(
+              s,
+              'server',
+              busyLabel: switch (action) {
+                'start' => 'Starting server…',
+                'stop' => 'Stopping server…',
+                'restart' => 'Restarting server…',
+                'drain-restart' => 'Draining server…',
+                _ => 'Host operation in progress…',
+              },
+              busyKey: const Key('runtime-busy'),
+              failureKey: const Key('runtime-failure'),
+            );
+            final showFallback = s._drainTimedOut && !busy;
+            if (tracked == null && !showFallback) return null;
+            if (!showFallback) return tracked;
+            return Column(
+              crossAxisAlignment: CrossAxisAlignment.stretch,
+              children: [
+                if (tracked != null) tracked,
+                Padding(
+                  padding: const EdgeInsets.only(top: SonderSpace.sm),
+                  child: Align(
+                    alignment: Alignment.centerLeft,
+                    child: OutlinedButton.icon(
+                      key: const Key('drain-fallback-stop'),
+                      onPressed:
+                          blocked ? null : () => s._serverLifecycle('stop'),
+                      icon: const Icon(Icons.stop_circle_outlined, size: 18),
+                      label: const Text('Stop now'),
+                    ),
+                  ),
+                ),
+              ],
+            );
+          }(),
         ),
       ],
     );

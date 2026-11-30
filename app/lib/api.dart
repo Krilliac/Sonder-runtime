@@ -1505,6 +1505,50 @@ class SonderApi implements SonderApiPort {
     }
   }
 
+  /// Requests a graceful admin drain (`POST /v1/admin/drain`), idempotent via
+  /// `Idempotency-Key`. Administrator-only on the server.
+  Future<DrainReceipt> drain({String? idempotencyKey}) async {
+    final http.Response resp;
+    try {
+      resp = await requestPost(
+        _uri('/v1/admin/drain'),
+        headers: {
+          ..._headers(),
+          'Idempotency-Key': idempotencyKey ?? newIdempotencyKey('drain'),
+        },
+        body: '{}',
+        timeout: const Duration(seconds: 15),
+      );
+    } catch (e) {
+      throw SonderException('Cannot reach server: $e',
+          cause: e, code: SonderException.unreachableCode, retryable: true);
+    }
+    if (resp.statusCode == 401) {
+      throw _failure(resp, fallback: 'Unauthorized - check the API key.');
+    }
+    if (resp.statusCode == 403) {
+      throw responseException(resp, adminRequiredMessage)
+          .copyWith(message: adminRequiredMessage);
+    }
+    if (resp.statusCode != 200 && resp.statusCode != 202) {
+      throw _failure(resp, action: 'drain the server');
+    }
+    return DrainReceipt.fromJson(decodeJsonObject(resp, 'admin drain'));
+  }
+
+  /// Reads the lifecycle health probe (`GET /health`).
+  Future<ServerHealth> health() async {
+    final resp = await _get(_uri('/health'), const Duration(seconds: 5));
+    if (resp.statusCode == 401 || resp.statusCode == 403) {
+      throw responseException(resp, adminRequiredMessage)
+          .copyWith(message: adminRequiredMessage);
+    }
+    if (resp.statusCode != 200) {
+      throw _failure(resp, action: 'read server health');
+    }
+    return ServerHealth.fromJson(decodeJsonObject(resp, 'server health'));
+  }
+
   /// The server's whole published command surface (GET /v1/commands).
   ///
   /// Fetched once and cached by the caller: the catalog is a few hundred
@@ -4133,6 +4177,57 @@ class SystemModel {
     return SystemModel(
       id: json['id']?.toString() ?? '',
       ownedBy: json['owned_by']?.toString() ?? '',
+    );
+  }
+}
+
+class DrainReceipt {
+  final bool draining;
+  final String correlationId;
+
+  const DrainReceipt({required this.draining, this.correlationId = ''});
+
+  factory DrainReceipt.fromJson(Map<String, dynamic> json) {
+    return DrainReceipt(
+      draining: _asBool(json['draining']),
+      correlationId: json['correlation_id']?.toString() ?? '',
+    );
+  }
+}
+
+class ServerHealth {
+  final String state;
+  final bool draining;
+  final int activeMutations;
+  final bool live;
+  final bool ready;
+
+  const ServerHealth({
+    this.state = '',
+    this.draining = false,
+    this.activeMutations = 0,
+    this.live = true,
+    this.ready = false,
+  });
+
+  bool get isIdleForRestart =>
+      !live ||
+      state == 'stopping' ||
+      state == 'stopped' ||
+      (draining && activeMutations == 0);
+
+  factory ServerHealth.fromJson(Map<String, dynamic> json) {
+    final typed = json['typed_health'] is Map
+        ? Map<String, dynamic>.from(json['typed_health'] as Map)
+        : const <String, dynamic>{};
+    final rawState =
+        (json['process'] ?? json['state'] ?? '').toString().trim().toLowerCase();
+    return ServerHealth(
+      state: rawState,
+      draining: _asBool(json['draining']) || _asBool(typed['draining']),
+      activeMutations: _asInt(json['active_mutations']),
+      live: typed.containsKey('live') ? _asBool(typed['live']) : true,
+      ready: _asBool(typed['ready']),
     );
   }
 }

@@ -125,6 +125,12 @@ class RuntimeScreen extends StatefulWidget {
   /// it the page explains where the mode is changed.
   final VoidCallback? onChangePermissionMode;
 
+  /// Poll interval while waiting for `/v1/admin/drain` to finish active work.
+  final Duration drainPollInterval;
+
+  /// Maximum time to wait for graceful drain before offering a Stop fallback.
+  final Duration drainTimeout;
+
   const RuntimeScreen({
     super.key,
     required this.settings,
@@ -136,6 +142,8 @@ class RuntimeScreen extends StatefulWidget {
     this.observatoryLauncher,
     this.initialCategory,
     this.onChangePermissionMode,
+    this.drainPollInterval = const Duration(milliseconds: 500),
+    this.drainTimeout = const Duration(seconds: 30),
   });
 
   @override
@@ -263,8 +271,11 @@ class _RuntimeScreenState extends State<RuntimeScreen>
   /// Every tracked action by id ("server", "setup", "autopilot", …).
   final Map<String, _Tracked> _tracked = {};
 
-  /// Which server lifecycle action is running: start, stop or restart.
+  /// Which server lifecycle action is running: start, stop, restart or drain-restart.
   String _serverActionId = '';
+
+  /// Set when a graceful drain timed out so the Server page offers a plain Stop.
+  bool _drainTimedOut = false;
 
   /// Work runs with a Stop request in flight: a second confirm while the
   /// first POST is pending must not send another one.
@@ -342,6 +353,7 @@ class _RuntimeScreenState extends State<RuntimeScreen>
       _console.clear();
       _tracked.clear();
       _commandOf.clear();
+      _drainTimedOut = false;
       _loading = false;
       _polling = false;
       _pollCount = 0;
@@ -1823,8 +1835,90 @@ class _RuntimeScreenState extends State<RuntimeScreen>
       'stop' => ('Stop server', _stopServer),
       _ => ('Restart server', _restartServer),
     };
-    setState(() => _serverActionId = actionId);
+    setState(() {
+      _serverActionId = actionId;
+      _drainTimedOut = false;
+    });
     return _runLocal('server', label, run);
+  }
+
+  Future<void> _drainThenRestart() {
+    setState(() {
+      _serverActionId = 'drain-restart';
+      _drainTimedOut = false;
+    });
+    return _runLocal(
+      'server',
+      'Drain and restart',
+      _runDrainThenRestart,
+      progress: 'Requesting graceful drain…',
+    );
+  }
+
+  Future<LocalActionResult> _runDrainThenRestart() async {
+    final generation = _statusGeneration;
+    await _api.drain();
+    if (!mounted || generation != _statusGeneration) {
+      return const LocalActionResult(false, 'Server changed during drain.');
+    }
+    _setProgress('server', 'Draining active work…', generation: generation);
+
+    final deadline = DateTime.now().add(widget.drainTimeout);
+    var elapsed = Duration.zero;
+    var idle = false;
+    while (mounted && generation == _statusGeneration) {
+      try {
+        final probe = await _api.health();
+        if (!mounted || generation != _statusGeneration) {
+          return const LocalActionResult(false, 'Server changed during drain.');
+        }
+        if (probe.isIdleForRestart) {
+          idle = true;
+          break;
+        }
+        final count = probe.activeMutations;
+        final label = count > 0
+            ? 'Draining ($count active ${count == 1 ? 'request' : 'requests'})…'
+            : 'Waiting for server to settle…';
+        _setProgress('server', label, generation: generation);
+      } catch (e) {
+        if (_unreachable(e)) {
+          // The server's drain flush hooks closed the listener cleanly.
+          idle = true;
+          break;
+        }
+        rethrow;
+      }
+      if (elapsed >= widget.drainTimeout || !DateTime.now().isBefore(deadline)) {
+        break;
+      }
+      await Future<void>.delayed(widget.drainPollInterval);
+      elapsed += widget.drainPollInterval;
+    }
+
+    if (!mounted || generation != _statusGeneration) {
+      return const LocalActionResult(false, 'Server changed during drain.');
+    }
+    if (!idle) {
+      setState(() => _drainTimedOut = true);
+      return const LocalActionResult(
+        false,
+        'Drain timed out while work was still active. Use Stop to force-stop.',
+      );
+    }
+
+    if (widget.settings.usesHostLauncher || widget.settings.hasHostLauncher) {
+      _setProgress('server', 'Restarting server…', generation: generation);
+      return _restartServer();
+    }
+    _setProgress('server', 'Stopping server…', generation: generation);
+    final stopped = await _stopServer();
+    if (!stopped.ok) return stopped;
+    if (!mounted || generation != _statusGeneration) {
+      return const LocalActionResult(false, 'Server changed during restart.');
+    }
+    _setProgress('server', 'Starting server…', generation: generation);
+    return _startServer();
   }
 
   // -- Observatory and copy ------------------------------------------------
