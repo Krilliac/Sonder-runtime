@@ -113,7 +113,6 @@ from sonder_runtime.domain.common.errors import (
     InvalidInput,
     NotFound,
 )
-from sonder_runtime.domain.launcher_health import token_is_configured
 from sonder_runtime.domain.operational_capabilities import (
     build_operational_capabilities,
 )
@@ -2697,16 +2696,13 @@ class Handler(BaseHTTPRequestHandler):
         )
 
     def _sonder_health_nonce(self):
-        """Return a valid private challenge without revealing why one failed."""
-        nonce = self.headers.get(sonder_health.NONCE_HEADER, "")
-        if (
-            not self._peer_is_loopback()
-            or not token_is_configured(LAUNCHER_HEALTH_TOKEN)
-            or RUNTIME_ROLE != sonder_health.MANAGED_ROLE
-            or not sonder_health.nonce_is_valid(nonce)
-        ):
-            return ""
-        return nonce
+        """Return a valid private challenge without revealing why one failed (``admitted_nonce``)."""
+        return sonder_health.admitted_nonce(
+            token=LAUNCHER_HEALTH_TOKEN, role=RUNTIME_ROLE, nonce=self.headers.get(sonder_health.NONCE_HEADER, ""),
+            proofs=self.headers.get_all(sonder_health.REQUEST_PROOF_HEADER) or (),
+            local_peer=getattr(self, "_host_trusted", True) and _is_loopback_host(self._peer()),
+            proxy_declared=TLS_TERMINATED_BY_PROXY,
+        )
 
     def _unread_request_body_bytes(self):
         return _request_security.unread_request_body_bytes(self)
