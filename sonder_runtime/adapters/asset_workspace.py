@@ -38,7 +38,7 @@ def _inside_checkout(path: str) -> bool:
     A plain git repository elsewhere does not count: only a directory with a
     ``.git`` entry AND a Sonder marker (``sonder_runtime/`` or a runtime
     ``server.py``) is a source checkout.  This mirrors
-    ``creation_workspace.under_source_checkout`` without importing it (that
+    ``creation_workspace._under_source_checkout`` without importing it (that
     module sits in an import cycle with the file tools).
     """
     resolved = Path(path).resolve(strict=False)
@@ -112,6 +112,33 @@ def _inside_projects_root(candidate: str) -> bool:
     return target == projects or file_ops._is_inside(target, projects)
 
 
+def _check_override_breadth(candidate: str, label: str) -> None:
+    """Refuse an override that is too broad to be a read grant.
+
+    SONDER_ASSET_WORKSPACE grants read access to the five asset tools, so it
+    may not be a drive or filesystem root, the user's home directory itself,
+    or a folder that contains ``<default workspace root>/projects``.
+    """
+    resolved = file_ops._resolve_best_effort(Path(candidate))
+    if resolved.parent == resolved:
+        raise AssetWorkspaceError("%s cannot be a drive or filesystem root: %s" % (label, candidate))
+    homes = {os.path.expanduser("~")}
+    for name in ("USERPROFILE", "HOME"):
+        value = os.environ.get(name, "").strip()
+        if value:
+            homes.add(value)
+    for home in homes:
+        if home != "~" and file_ops._resolve_best_effort(Path(home)) == resolved:
+            raise AssetWorkspaceError("%s cannot be the user home directory: %s" % (label, candidate))
+    base = paths.default_workspace_root()
+    if base is not None:
+        projects = file_ops._resolve_best_effort(Path(base) / "projects")
+        if projects == resolved or file_ops._is_inside(projects, resolved):
+            raise AssetWorkspaceError(
+                "%s cannot contain the projects folder: %s" % (label, candidate)
+            )
+
+
 def _check_root(candidate: str, label: str) -> str:
     """Absolute, link-free below the anchor, outside any checkout; creates nothing.
 
@@ -166,8 +193,10 @@ def workspace_root(*, create: bool = True) -> str:
     absolute directory, with no component below the user home (or below the
     drive root) that is a symlink, junction or reparse point, outside this
     checkout and any Sonder source checkout (a plain git repository elsewhere
-    is fine), and clear of credential-store names, the projects folder, network
-    spellings and ``os.pathsep``. An invalid override raises
+    is fine), and clear of credential-store names, the projects folder (neither
+    inside it nor containing it), network spellings and ``os.pathsep``, and may
+    not be a drive or filesystem root or the user home itself. The override is
+    a read grant for the five asset tools, so it is kept narrow. An invalid override raises
     AssetWorkspaceError naming the variable; it never falls back to the
     default, so a typo cannot silently move or widen where packs are written.
     """
@@ -175,6 +204,7 @@ def workspace_root(*, create: bool = True) -> str:
     if override:
         label = "SONDER_ASSET_WORKSPACE"
         candidate = _check_root(os.path.expanduser(override), label)
+        _check_override_breadth(candidate, label)
         if not os.path.isdir(candidate):
             raise AssetWorkspaceError("%s is not an existing directory: %s" % (label, override))
         return candidate
@@ -199,7 +229,11 @@ def register_root_provider(provider: Callable[[], str] | None) -> None:
 
 
 def read_root(root_fn: Callable[[], str] | None = None) -> str:
-    """The workspace root for a read: never creates anything."""
+    """The workspace root for a read: never creates anything.
+
+    ``root_fn``/the registered provider must be the non-creating variant
+    (``assetgen.read_workspace_root``); with neither, ``workspace_root(create=False)``.
+    """
     source = root_fn or _PROVIDER
     return source() if source is not None else workspace_root(create=False)
 

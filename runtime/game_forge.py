@@ -276,15 +276,15 @@ def _new_run_dir(parent: str) -> str:
     current = workspace
     for part in [piece for piece in relative.split(os.sep) if piece and piece != "."]:
         current = os.path.join(current, part)
-        if os.path.lexists(current):
-            if assetgen._is_link(Path(current)):
-                raise ValueError("forge project path is a link or junction: %s" % current)
-            if not os.path.isdir(current):
-                raise ValueError("forge project path is not a directory: %s" % current)
-        else:
-            os.mkdir(current)
-            if assetgen._is_link(Path(current)):
-                raise ValueError("forge project path is a link or junction: %s" % current)
+        if not os.path.lexists(current):
+            try:
+                os.mkdir(current)
+            except FileExistsError:
+                pass  # a concurrent prepare_project made it; re-checked below
+        if assetgen._is_link(Path(current)):
+            raise ValueError("forge project path is a link or junction: %s" % current)
+        if not os.path.isdir(current):
+            raise ValueError("forge project path is not a directory: %s" % current)
     real_workspace = os.path.realpath(workspace)
     try:
         inside = os.path.commonpath([real_workspace, os.path.realpath(parent)]) == real_workspace
@@ -297,7 +297,46 @@ def _new_run_dir(parent: str) -> str:
         secrets.token_hex(4),
     ))
     os.mkdir(run)
+    _prune_old_runs(parent, run)
     return run
+
+
+RUN_KEEP = 5
+
+
+def _prune_old_runs(parent: str, current_run: str, keep: int = RUN_KEEP) -> None:
+    """Delete all but the newest ``keep`` ``run-*`` siblings of ``current_run``.
+
+    Newest is by name (the UTC stamp sorts).
+    Never follows links: a link or reparse point is skipped, never deleted or
+    entered. The run just created is always kept. A concurrent deleter is
+    tolerated (FileNotFoundError ignored); other OS errors are ignored too,
+    pruning is best effort and must not fail a prepare.
+    """
+    try:
+        names = [n for n in os.listdir(parent) if n.startswith("run-")]
+    except OSError:
+        return
+    keep_name = os.path.basename(current_run)
+    candidates = []
+    for name in names:
+        if name == keep_name:
+            continue
+        path = os.path.join(parent, name)
+        try:
+            if assetgen._is_link(Path(path)) or not os.path.isdir(path):
+                continue
+            candidates.append((name, path))
+        except OSError:
+            continue
+    candidates.sort(reverse=True)
+    for _name, path in candidates[max(keep - 1, 0):]:
+        try:
+            shutil.rmtree(path)
+        except FileNotFoundError:
+            continue
+        except OSError:
+            continue
 
 
 def prepare_project(name: str, language: str, dimension: str, theme: str = "arcane",

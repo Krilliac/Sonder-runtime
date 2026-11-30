@@ -14743,7 +14743,7 @@ def artifact_verify(path: str) -> str:
     try:
         # Refuse a UNC/device spelling before any filesystem call (NTLM leak);
         # PermissionError is an OSError, so the handler below reports it.
-        target = str(asset_workspace.require_read(path, root_fn=assetgen.workspace_root))
+        target = str(asset_workspace.require_read(path, root_fn=assetgen.read_workspace_root))
         if not os.path.exists(target):
             return "ERROR: artifact path not found: %s" % target
         if not os.path.isdir(target):
@@ -15864,7 +15864,7 @@ def artifact_ground(
     started = time.time()
     try:
         resolved = asset_workspace.require_read(
-            path, extra_roots=extra_roots, root_fn=assetgen.workspace_root,
+            path, extra_roots=extra_roots, root_fn=assetgen.read_workspace_root,
             bypass=_file_bypass_allowed(token, approval),
             developer_authorized=_file_developer_allowed(token),
         )

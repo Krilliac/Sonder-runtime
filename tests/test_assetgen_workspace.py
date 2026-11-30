@@ -439,3 +439,52 @@ def test_check_root_refuses_projects_credential_pathsep_and_network_overrides(ho
     monkeypatch.setenv("SONDER_ASSET_WORKSPACE", "\\\\server\\share\\ws")
     with pytest.raises(assetgen.AssetWorkspaceError):
         assetgen.workspace_root()
+
+
+def test_override_refuses_a_drive_root(home, monkeypatch):
+    monkeypatch.setenv("SONDER_ASSET_WORKSPACE", os.path.abspath(os.sep))
+    with pytest.raises(assetgen.AssetWorkspaceError, match="root"):
+        assetgen.workspace_root()
+    if os.name == "nt":
+        monkeypatch.setenv("SONDER_ASSET_WORKSPACE", os.path.splitdrive(os.getcwd())[0] + "\\")
+        with pytest.raises(assetgen.AssetWorkspaceError, match="root"):
+            assetgen.workspace_root()
+
+
+def test_override_refuses_the_user_home_itself_but_not_a_folder_in_it(home, tmp_path, monkeypatch):
+    fake_home = tmp_path / "fakehome"
+    (fake_home / "stuff").mkdir(parents=True)
+    monkeypatch.setenv("USERPROFILE", str(fake_home))
+    monkeypatch.setenv("HOME", str(fake_home))
+    monkeypatch.setenv("SONDER_ASSET_WORKSPACE", str(fake_home))
+    with pytest.raises(assetgen.AssetWorkspaceError, match="home"):
+        assetgen.workspace_root()
+    monkeypatch.setenv("SONDER_ASSET_WORKSPACE", str(fake_home / "stuff"))
+    assert assetgen.workspace_root() == str(fake_home / "stuff")
+
+
+def test_override_refuses_a_folder_that_contains_the_projects_folder(home, monkeypatch):
+    (home / "projects").mkdir(parents=True)
+    for override in (home, home.parent):
+        monkeypatch.setenv("SONDER_ASSET_WORKSPACE", str(override))
+        with pytest.raises(assetgen.AssetWorkspaceError, match="projects"):
+            assetgen.workspace_root()
+    sibling = home / "assetgen-elsewhere"
+    sibling.mkdir()
+    monkeypatch.setenv("SONDER_ASSET_WORKSPACE", str(sibling))
+    assert assetgen.workspace_root() == str(sibling)
+
+
+def test_reads_never_create_the_default_workspace(home, monkeypatch):
+    monkeypatch.delenv("SONDER_ASSET_WORKSPACE", raising=False)
+    root = assetgen.read_workspace_root()
+    assert root == str(home / "assetgen")
+    assert not (home / "assetgen").exists() and not home.exists()
+    assert asset_workspace.read_root() == root
+    assert not (home / "assetgen").exists()
+    assert asset_workspace.rebase("artifacts/generated/x.png") == os.path.join(
+        root, "artifacts", "generated", "x.png"
+    )
+    assert not (home / "assetgen").exists()
+    assetgen.workspace_root()
+    assert (home / "assetgen").is_dir()

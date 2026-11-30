@@ -131,7 +131,12 @@ def workspace_root() -> str:
     return asset_workspace.workspace_root()
 
 
-asset_workspace.register_root_provider(lambda: workspace_root())
+def read_workspace_root() -> str:
+    """Same root as workspace_root() but a read never creates the default directory."""
+    return asset_workspace.workspace_root(create=False)
+
+
+asset_workspace.register_root_provider(read_workspace_root)
 
 
 def default_asset_root() -> str:

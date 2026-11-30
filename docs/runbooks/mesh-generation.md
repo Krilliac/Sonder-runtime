@@ -55,7 +55,8 @@ Useful arguments: `candidates` (1-6, default 3), `rounds` (1-6, default 3), `tie
   default). The asset workspace is `%USERPROFILE%\Sonder\workspaces\assetgen` (`~/Sonder/workspaces/assetgen`
   elsewhere), never the source checkout; `SONDER_ASSET_WORKSPACE` overrides it and must be an existing absolute
   directory outside any Sonder checkout with no link or junction in its path, otherwise the tool returns an error
-  naming the variable. `output_dir` must stay inside the asset workspace. Each round of each
+  naming the variable. The override is a read grant for the five asset tools, so it may not be a drive root, the
+  user home itself, or a folder containing the projects folder. `output_dir` must stay inside the asset workspace. Each round of each
   candidate keeps its script, model and renders in `c<candidate>_r<round>/`.
 - The result is compact JSON: the winner (paths, triangle count, size, score), per-candidate
   attempts (status, triangles, score, issues, seconds) and the `vision` state. Code bodies are

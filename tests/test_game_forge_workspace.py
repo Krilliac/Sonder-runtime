@@ -165,3 +165,113 @@ def test_assets_dir_junction_and_source_link_are_refused_and_rerun_overwrites(tm
     game_forge.save_source(second, "second = 2")
     assert Path(second["source"]).read_text(encoding="utf-8").strip() == "second = 2"
     assert not [p for p in Path(second["root"]).iterdir() if p.name.endswith(".tmp")]
+
+
+def _race_new_run_dirs(tmp_path, monkeypatch, iterations=30, threads=3):
+    import threading
+
+    failures = []
+    pairs = [("python", "2d"), ("javascript", "2d"), ("python", "3d")][:threads]
+    for index in range(iterations):
+        fresh = tmp_path / ("ws%d" % index)
+        fresh.mkdir()
+        monkeypatch.setenv("SONDER_ASSET_WORKSPACE", str(fresh))
+        barrier = threading.Barrier(len(pairs))
+
+        def work(language, dimension, barrier=barrier):
+            parent = game_forge.project_dir("l1-race", language, dimension)
+            barrier.wait()
+            try:
+                run = game_forge._new_run_dir(parent)
+                assert os.path.isdir(run)
+            except Exception as exc:  # noqa: BLE001 - collected for the assertion
+                failures.append(repr(exc))
+
+        workers = [threading.Thread(target=work, args=pair) for pair in pairs]
+        for worker in workers:
+            worker.start()
+        for worker in workers:
+            worker.join()
+    return failures
+
+
+def test_concurrent_new_run_dir_under_a_shared_parent_does_not_collide(tmp_path, monkeypatch):
+    assert _race_new_run_dirs(tmp_path, monkeypatch) == []
+
+
+def test_reference_suite_prepares_in_parallel_without_mkdir_races(tmp_path, monkeypatch):
+    monkeypatch.setattr(
+        game_forge, "run_project", lambda project, source, timeout: {"ok": True, "root": project["root"]}
+    )
+    for index in range(15):
+        fresh = tmp_path / ("suite%d" % index)
+        fresh.mkdir()
+        # assetgen's own realpath containment check can misjudge a path whose
+        # tail does not exist yet (an unrelated, pre-existing race); pre-create
+        # the pack root so this test isolates the forge directory race.
+        (fresh / "artifacts" / "generated").mkdir(parents=True)
+        monkeypatch.setenv("SONDER_ASSET_WORKSPACE", str(fresh))
+        result = game_forge.run_reference_suite("l1-suite-race", max_workers=4)
+        errors = [row for row in result["results"] if "ERROR" in str(row.get("output", ""))]
+        assert errors == [] and result["ok"], result
+
+
+def test_a_link_planted_in_the_mkdir_race_window_is_still_refused(tmp_path, monkeypatch):
+    outside = tmp_path / "outside"
+    outside.mkdir()
+    parent = game_forge.project_dir("l1-race-link", "python", "2d")
+    victim = os.path.dirname(parent)
+    real_mkdir = os.mkdir
+
+    def racing_mkdir(path, *args, **kwargs):
+        if os.path.abspath(path) == os.path.abspath(victim):
+            make_link(Path(victim), outside)  # the other thread "won" with a link
+            raise FileExistsError(path)
+        return real_mkdir(path, *args, **kwargs)
+
+    monkeypatch.setattr(game_forge.os, "mkdir", racing_mkdir)
+    with pytest.raises(ValueError, match="link"):
+        game_forge._new_run_dir(parent)
+    assert list(outside.iterdir()) == []
+
+
+def test_old_run_dirs_are_pruned_to_the_newest_five_and_links_are_left_alone(tmp_path):
+    parent = game_forge.project_dir("l1-prune", "python", "2d")
+    os.makedirs(parent)
+    names = ["run-20200101T00000%dZ-aaaa000%d" % (n, n) for n in range(8)]
+    for name in names:
+        os.makedirs(os.path.join(parent, name, "assets"))
+    target = tmp_path / "link-target"
+    target.mkdir()
+    (target / "keep.txt").write_text("x", encoding="utf-8")
+    link = Path(parent) / "run-00-link"  # sorts oldest, would be pruned if it were a real dir
+    make_link(link, target)
+    plain = os.path.join(parent, "notes.txt")
+    with open(plain, "w", encoding="utf-8") as handle:
+        handle.write("x")
+    run = game_forge._new_run_dir(parent)
+    left = sorted(n for n in os.listdir(parent) if n.startswith("run-") and n != "run-00-link")
+    assert os.path.basename(run) in left
+    assert len(left) == game_forge.RUN_KEEP
+    assert left[:-1] == names[-(game_forge.RUN_KEEP - 1):]
+    assert (target / "keep.txt").is_file()
+    assert os.path.lexists(link)
+    assert os.path.isfile(plain)
+
+
+def test_pruning_tolerates_a_concurrent_deleter(tmp_path, monkeypatch):
+    import shutil
+
+    parent = game_forge.project_dir("l1-prune-race", "python", "2d")
+    os.makedirs(parent)
+    for n in range(8):
+        os.makedirs(os.path.join(parent, "run-20200101T00000%dZ-bbbb000%d" % (n, n)))
+    real_rmtree = shutil.rmtree
+
+    def vanishing(path, *args, **kwargs):
+        real_rmtree(path, *args, **kwargs)
+        raise FileNotFoundError(path)
+
+    monkeypatch.setattr(game_forge.shutil, "rmtree", vanishing)
+    run = game_forge._new_run_dir(parent)
+    assert os.path.isdir(run)
