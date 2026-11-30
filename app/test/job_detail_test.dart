@@ -211,6 +211,7 @@ void main() {
       lines: 250,
       status: 'failed',
       error: 'process exited with code 2',
+      result: {'exit_code': 2},
       lastLine: 'fatal: link error LNK2019 in pso_cache.obj',
     );
     await tester.pumpWidget(_jobPage(
