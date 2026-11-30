@@ -697,11 +697,15 @@ class ChatToolTurn:
             summary=f"calling {name}",
         )
         preapproved = getattr(self.permission_policy, "preapproved_scope", None)
-        preapproved_ctx = (
-            preapproved(name, decision)
-            if (callable(preapproved) and decision is not None and getattr(decision, "allowed", False))
-            else nullcontext()
-        )
+        can_preapprove = callable(preapproved) and decision is not None and getattr(decision, "allowed", False)
+
+        def _make_preapproved_ctx() -> Any:
+            if can_preapprove:
+                ctx = preapproved(name, decision)
+                if ctx is not None:
+                    return ctx
+            return nullcontext()
+
         is_safe_retryable = bool(builtin_traits(name).is_read_only) and name not in _EXECUTION_CAP_TOOLS
         exec_result = None
         last_exc: Exception | None = None
@@ -717,7 +721,7 @@ class ChatToolTurn:
                 # during its back-off is never sent, so it is never exported.
                 report_turn_event("retry.scheduled", {"scope": "tool", "tool": self._exportable_tool(name), "attempt": 2, "reason_code": "transient_tool_error"})
             try:
-                with preapproved_ctx:
+                with _make_preapproved_ctx():
                     exec_result = self.backend.execute(name, args)
                 last_exc = None
                 if (

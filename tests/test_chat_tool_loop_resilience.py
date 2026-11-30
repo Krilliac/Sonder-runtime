@@ -10,6 +10,7 @@ from typing import Any
 
 import pytest
 
+import permission_modes as pm
 from sonder_runtime.adapters.chat_run_backend import ToolExecutionResult, run_chat_tool_turn
 from sonder_runtime.application.chat.tool_loop import ChatToolTurn, build_tool_turn_manifest
 from sonder_runtime.domain.chat_tools import (
@@ -33,6 +34,7 @@ class _AllowPolicy:
         self.source = source
         self.call_id = call_id
         self.decide_calls: list[tuple[str, dict[str, Any]]] = []
+        self.preapproved_entries: list[str] = []
 
     def decide(self, tool_name: str, **kwargs: Any) -> Any:
         self.decide_calls.append((tool_name, dict(kwargs.get("arguments") or {})))
@@ -44,6 +46,10 @@ class _AllowPolicy:
             source=self.source,
             reason="operator approval required" if not self.allowed else "",
         )
+
+    def preapproved_scope(self, tool_name: str, decision: Any) -> Any:
+        self.preapproved_entries.append(tool_name)
+        return pm.preapproved_scope(tool_name, decision)
 
 
 class _StubBackend:
@@ -757,3 +763,41 @@ def test_run_code_alias_deduplicates_auto_verify():
     outcome = turn.run(lambda _m, _t: next(steps), system="sys", prompt="solve")
     assert "42" in outcome.content
     assert executed == ["run_code"]  # Alias resolved & recorded hash -> auto-verify did not re-run!
+
+
+def test_readonly_tool_retry_recreates_preapproved_scope_across_attempts():
+    policy = _AllowPolicy()
+    consumed_decisions: list[Any] = []
+    attempts = {"n": 0}
+
+    def flaky_locked_tool(name: str, _args: dict[str, Any]) -> ToolExecutionResult:
+        attempts["n"] += 1
+        consumed_decisions.append(pm.consume_preapproved_decision(name))
+        if attempts["n"] == 1:
+            return ToolExecutionResult(
+                ok=False,
+                output="ERROR: sqlite3.OperationalError: database is locked",
+                backend="workspace",
+                duration_ms=2,
+                exit_code=1,
+            )
+        return _ok_result("recovered rows")
+
+    manifest = build_tool_turn_manifest(admitted_tools=("file_read",), user_run_command=False, mode="auto")
+    turn = ChatToolTurn(
+        manifest=manifest,
+        tools_payload=[],
+        backend=_StubBackend(flaky_locked_tool),
+        permission_policy=policy,
+    )
+    obs, _ = turn._run_tool_call(
+        {"function": {"name": "file_read", "arguments": '{"path": "db.sqlite"}'}},
+        run_count=0,
+    )
+    assert attempts["n"] == 2
+    assert obs == "recovered rows"
+    assert policy.preapproved_entries == ["file_read", "file_read"]
+    assert len(consumed_decisions) == 2
+    assert all(d is not None and getattr(d, "allowed", False) for d in consumed_decisions)
+    assert [r.status for r in turn.records] == ["ok"]
+
