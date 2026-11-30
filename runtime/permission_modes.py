@@ -635,6 +635,20 @@ NATIVE_MCP_WORK = {
     "crash_triage": "safe",
     "profile_digest": "safe",
     "debug_run_result": "safe",
+    # Multi-file projects (design 7.1, 7.2). Classification only: the four model
+    # tools and the five user-only actions. ``project_play``/``project_stop``/
+    # ``project_open``/``project_download``/``project_delete`` are never model
+    # tools (Q4); they are named here so the HTTP and REPL routes grade them.
+    # Native-only names, so they cannot sit in ``EXECUTION_TOOLS``.
+    "project_write": "mutation",
+    "project_read": "safe",
+    "project_list": "safe",
+    "project_verify": "execution",
+    "project_play": "execution",
+    "project_stop": "safe",
+    "project_open": "safe",
+    "project_download": "safe",
+    "project_delete": "dangerous",
 }
 
 # Native-only tools that start a host process. ``risk_of`` grades them
@@ -869,7 +883,7 @@ EXECUTION_TOOLS = frozenset({
 # Entries here are the stand-in names ``command_catalog._UNREGISTERED_BRANCH_WORK``
 # maps such branches to, and a drift test requires that correspondence in both
 # directions, so this cannot drift into a free-floating list of strings.
-EXECUTION_COMMANDS = frozenset({"runwindow"})
+EXECUTION_COMMANDS = frozenset({"runwindow", "play"})
 
 # Registered tools that mutate persistent state (outside _WORK_MUTATION_TOOLS)
 # and must grade ``mutation`` rather than ``ask`` so unattended callers cannot
