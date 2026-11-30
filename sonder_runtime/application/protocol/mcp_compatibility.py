@@ -7,6 +7,7 @@ decision onto the negotiated MCP transport.
 """
 from __future__ import annotations
 
+import threading
 from dataclasses import dataclass
 from typing import Any, Callable, Mapping
 
@@ -135,35 +136,47 @@ NotificationCallback = Callable[[str, Mapping[str, Any]], None]
 
 
 class SubscriptionNotificationRouter:
-    """Routes negotiated notifications to local subscribers only."""
+    """Routes negotiated notifications to local subscribers only.
+
+    Thread-safe: subscriptions change on a transport's serve thread while
+    ``publish`` runs on whatever thread produced the event.  The lock guards
+    only the subscription table; callbacks always run outside it so a callback
+    may itself subscribe or unsubscribe.
+    """
 
     def __init__(self) -> None:
+        self._lock = threading.Lock()
         self._subscriptions: dict[str, dict[str, NotificationCallback]] = {}
 
     def subscribe(self, connection_id: str, event: str, callback: NotificationCallback) -> None:
         if not connection_id or not event or not callable(callback):
             raise ValueError("connection, event, and callback are required")
-        self._subscriptions.setdefault(connection_id, {})[event] = callback
+        with self._lock:
+            self._subscriptions.setdefault(connection_id, {})[event] = callback
 
     def unsubscribe(self, connection_id: str, event: str | None = None) -> None:
-        if event is None:
-            self._subscriptions.pop(connection_id, None)
-        else:
-            events = self._subscriptions.get(connection_id)
-            if events is not None:
-                events.pop(event, None)
-                if not events:
-                    self._subscriptions.pop(connection_id, None)
+        with self._lock:
+            if event is None:
+                self._subscriptions.pop(connection_id, None)
+            else:
+                events = self._subscriptions.get(connection_id)
+                if events is not None:
+                    events.pop(event, None)
+                    if not events:
+                        self._subscriptions.pop(connection_id, None)
 
     def publish(self, event: str, payload: Mapping[str, Any]) -> int:
         """Deliver one notification and return the number of local recipients."""
-        delivered = 0
-        for events in tuple(self._subscriptions.values()):
-            callback = events.get(event)
-            if callback is not None:
-                callback(event, payload)
-                delivered += 1
-        return delivered
+        with self._lock:
+            callbacks = [
+                events[event] for events in self._subscriptions.values() if event in events
+            ]
+        for callback in callbacks:
+            callback(event, payload)
+        return len(callbacks)
 
     def subscriber_count(self, event: str | None = None) -> int:
-        return sum(1 for events in self._subscriptions.values() if event is None or event in events)
+        with self._lock:
+            return sum(
+                1 for events in self._subscriptions.values() if event is None or event in events
+            )

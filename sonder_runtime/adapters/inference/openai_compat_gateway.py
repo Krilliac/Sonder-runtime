@@ -1498,6 +1498,26 @@ class OpenAICompatibleGateway:
             healthy=None,
             detail="configured (%s; not probed)" % ("loopback" if loopback else "remote"),
         )
+        if self._metered(cfg):
+            # Same key names as the Anthropic gateway's provider_status. The
+            # snapshot takes a cross-process file lock and reads disk, so it is
+            # skipped for an unmetered gateway and a ledger fault never fails status.
+            try:
+                snapshot = self.spend_snapshot()
+                if snapshot is not None:
+                    spent = Decimal(str(snapshot["usd"]))
+                    entry.update(
+                        daily_cap_usd=str(cfg.daily_usd),
+                        spent_today_usd=str(spent),
+                        day_utc=snapshot["day_utc"],
+                        calls_today=snapshot["calls"],
+                        key_slot_calls_today=snapshot["key_slot_calls"],
+                        cap_reached=spent >= cfg.daily_usd,
+                    )
+            except (SonderError, OSError, InvalidOperation, KeyError, TypeError, ValueError) as exc:
+                entry["detail"] = self._bounded_status_detail(
+                    exc if isinstance(exc, SonderError) else type(exc).__name__
+                )
         return {self._provider_id: entry}
 
     # -- configuration & consent ------------------------------------------
@@ -2448,6 +2468,8 @@ class OpenAICompatibleGateway:
                     left = self._check_liveness(context, phase="after local admission")
                     if left is not None:
                         timeout = left if timeout is None else min(timeout, left)
+                    # Recompute per-call headers (the deadline header) from what is left now.
+                    headers.update(self._headers(cfg, context))
                 if path == "/v1/chat/completions":
                     data = dispatch_provider(
                         self._provider_label, path, payload,
