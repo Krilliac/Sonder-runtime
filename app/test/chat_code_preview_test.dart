@@ -4,6 +4,7 @@ import 'package:flutter_test/flutter_test.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 import 'package:sonder_runtime/chat/code_edit_store.dart';
 import 'package:sonder_runtime/chat/markdown.dart';
+import 'package:sonder_runtime/chat/preview/preview_frame.dart';
 import 'package:sonder_runtime/chat/preview/previewable.dart';
 import 'package:sonder_runtime/theme.dart';
 
@@ -131,6 +132,26 @@ void main() {
       expect(await store.load('py', 'code${CodeEditStore.maxEntries + 2}'),
           'edit${CodeEditStore.maxEntries + 2}');
     });
+
+    test('keeps the stored JSON under the total cap, newest edit first',
+        () async {
+      const store = CodeEditStore();
+      // 6 edits of ~200 KB each is over the 1 MiB total.
+      for (var i = 0; i < 6; i++) {
+        expect(await store.save('py', 'big$i', '$i' * 200000), isTrue);
+        await Future<void>.delayed(const Duration(milliseconds: 2));
+      }
+      final prefs = await SharedPreferences.getInstance();
+      var total = 0;
+      for (final k in prefs.getKeys()) {
+        if (k.startsWith(CodeEditStore.prefix)) {
+          total += prefs.getString(k)!.length;
+        }
+      }
+      expect(total, lessThanOrEqualTo(CodeEditStore.maxTotalChars));
+      expect(await store.load('py', 'big0'), isNull);
+      expect(await store.load('py', 'big5'), '5' * 200000);
+    });
   });
 
   group('CodeBlockView editing', () {
@@ -230,10 +251,25 @@ void main() {
       expect(find.byKey(const Key('code-block-edit')), findsNothing);
       expect(find.byKey(const Key('code-block-preview')), findsNothing);
     });
+
+    testWidgets('ConversationContent shows Edit only when asked to',
+        (tester) async {
+      const md = '```cpp\nint a;\n```';
+      await tester.pumpWidget(_app(const ConversationContent(content: md)));
+      await tester.pumpAndSettle();
+      expect(find.byKey(const Key('code-block-edit')), findsNothing);
+      await tester.pumpWidget(
+          _app(const ConversationContent(content: md, editable: true)));
+      await tester.pumpAndSettle();
+      expect(find.byKey(const Key('code-block-edit')), findsOneWidget);
+    });
   });
 
   group('CodeBlockView preview', () {
-    testWidgets('only previewable kinds, only with livePreview',
+    PreviewFrame frame(WidgetTester tester) =>
+        tester.widget<PreviewFrame>(find.byType(PreviewFrame));
+
+    testWidgets('Run exists only for previewable kinds with livePreview',
         (tester) async {
       Future<void> pumpBlock(String lang, String code,
           {required bool live}) async {
@@ -243,49 +279,98 @@ void main() {
       }
 
       await pumpBlock('cpp', 'int a;', live: true);
+      expect(find.byKey(const Key('code-block-run')), findsNothing);
       expect(find.byKey(const Key('code-block-preview')), findsNothing);
       await pumpBlock('html', '<p>x</p>', live: false);
-      expect(find.byKey(const Key('code-block-preview')), findsNothing);
-      expect(find.byKey(const Key('code-preview-unavailable')), findsNothing);
-      await pumpBlock('html', '<p>x</p>', live: true);
-      expect(find.byKey(const Key('code-block-preview')), findsOneWidget);
-      await pumpBlock('python', 'print(1)', live: true);
-      expect(find.byKey(const Key('code-block-preview')), findsOneWidget);
+      expect(find.byKey(const Key('code-block-run')), findsNothing);
+      expect(find.byType(PreviewFrame), findsNothing);
+      for (final lang in ['html', 'svg', 'js', 'python']) {
+        await pumpBlock(lang, lang == 'svg' ? '<svg/>' : 'x', live: true);
+        expect(find.byKey(const Key('code-block-run')), findsOneWidget,
+            reason: lang);
+      }
     });
 
-    testWidgets('html shows on its own; Hide, Preview and Run again work',
+    testWidgets('html shows static on its own and never scripted without Run',
         (tester) async {
       await tester.pumpWidget(_app(const CodeBlockView(
           code: '<p>x</p>', language: 'html', livePreview: true)));
       await tester.pumpAndSettle();
-      // On the VM the frame is the "runs in the web app" note.
-      expect(find.byKey(const Key('code-preview-unavailable')), findsOneWidget);
+      expect(frame(tester).scripted, isFalse);
+      expect(frame(tester).code, '<p>x</p>');
+      expect(find.text('Static preview'), findsOneWidget);
       expect(find.text('Hide'), findsOneWidget);
-      expect(find.byKey(const Key('code-block-rerun')), findsOneWidget);
 
       await tester.tap(find.byKey(const Key('code-block-preview')));
       await tester.pumpAndSettle();
-      expect(find.byKey(const Key('code-preview-unavailable')), findsNothing);
+      expect(find.byType(PreviewFrame), findsNothing);
       expect(find.text('Preview'), findsOneWidget);
-      expect(find.byKey(const Key('code-block-rerun')), findsNothing);
 
       await tester.tap(find.byKey(const Key('code-block-preview')));
       await tester.pumpAndSettle();
-      expect(find.byKey(const Key('code-preview-unavailable')), findsOneWidget);
-      await tester.tap(find.byKey(const Key('code-block-rerun')));
-      await tester.pumpAndSettle();
-      expect(find.byKey(const Key('code-preview-unavailable')), findsOneWidget);
+      expect(frame(tester).scripted, isFalse);
     });
 
-    testWidgets('python waits for Run', (tester) async {
+    testWidgets('Run switches to the scripted frame; Hide returns to static',
+        (tester) async {
+      await tester.pumpWidget(_app(const CodeBlockView(
+          code: '<p>x</p>', language: 'html', livePreview: true)));
+      await tester.pumpAndSettle();
+      await tester.tap(find.byKey(const Key('code-block-run')));
+      await tester.pumpAndSettle();
+      expect(frame(tester).scripted, isTrue);
+      expect(find.byKey(const Key('code-preview-static-strip')), findsNothing);
+      expect(find.byKey(const Key('code-block-run')), findsNothing);
+      expect(find.byKey(const Key('code-block-rerun')), findsOneWidget);
+
+      await tester.tap(find.byKey(const Key('code-block-rerun')));
+      await tester.pumpAndSettle();
+      expect(frame(tester).scripted, isTrue);
+
+      await tester.tap(find.byKey(const Key('code-block-preview')));
+      await tester.pumpAndSettle();
+      expect(find.byType(PreviewFrame), findsNothing);
+      await tester.tap(find.byKey(const Key('code-block-preview')));
+      await tester.pumpAndSettle();
+      expect(frame(tester).scripted, isFalse);
+    });
+
+    testWidgets('js and python have no static view: nothing until Run',
+        (tester) async {
       await tester.pumpWidget(_app(const CodeBlockView(
           code: 'print(1)', language: 'python', livePreview: true)));
       await tester.pumpAndSettle();
-      expect(find.byKey(const Key('code-preview-unavailable')), findsNothing);
-      expect(find.text('Run'), findsOneWidget);
-      await tester.tap(find.byKey(const Key('code-block-preview')));
+      expect(find.byType(PreviewFrame), findsNothing);
+      expect(find.byKey(const Key('code-block-preview')), findsNothing);
+      await tester.tap(find.byKey(const Key('code-block-run')));
       await tester.pumpAndSettle();
-      expect(find.byKey(const Key('code-preview-unavailable')), findsOneWidget);
+      expect(frame(tester).scripted, isTrue);
+      expect(frame(tester).kind, PreviewKind.python);
+    });
+
+    testWidgets('static note says scripts are off when the code has any',
+        (tester) async {
+      await tester.pumpWidget(_app(const CodeBlockView(
+          code: '<button onclick="x()">a</button>',
+          language: 'html',
+          livePreview: true)));
+      await tester.pumpAndSettle();
+      expect(find.text('Scripts are off \u2014 press Run to run them'),
+          findsOneWidget);
+      expect(find.text('Static preview'), findsNothing);
+    });
+
+    testWidgets('Expand grows the static view from 360 to 720', (tester) async {
+      await tester.pumpWidget(_app(const CodeBlockView(
+          code: '<p>x</p>', language: 'html', livePreview: true)));
+      await tester.pumpAndSettle();
+      expect(frame(tester).staticHeight, 360);
+      await tester.tap(find.byKey(const Key('code-preview-expand')));
+      await tester.pumpAndSettle();
+      expect(frame(tester).staticHeight, 720);
+      await tester.tap(find.byKey(const Key('code-preview-expand')));
+      await tester.pumpAndSettle();
+      expect(frame(tester).staticHeight, 360);
     });
 
     testWidgets('ConversationContent passes livePreview through',
@@ -293,13 +378,13 @@ void main() {
       const md = '```svg\n<svg/>\n```';
       await tester.pumpWidget(_app(const ConversationContent(content: md)));
       await tester.pumpAndSettle();
-      expect(find.byKey(const Key('code-block-preview')), findsNothing);
-      expect(find.byKey(const Key('code-block-edit')), findsOneWidget);
+      expect(find.byType(PreviewFrame), findsNothing);
+      expect(find.byKey(const Key('code-block-run')), findsNothing);
 
       await tester.pumpWidget(
           _app(const ConversationContent(content: md, livePreview: true)));
       await tester.pumpAndSettle();
-      expect(find.byKey(const Key('code-block-preview')), findsOneWidget);
+      expect(find.byType(PreviewFrame), findsOneWidget);
     });
 
     testWidgets('a saved edit re-runs the preview with the new code',
@@ -307,10 +392,41 @@ void main() {
       await tester.pumpWidget(_app(const CodeBlockView(
           code: '<p>a</p>', language: 'html', livePreview: true)));
       await tester.pumpAndSettle();
+      expect(frame(tester).code, '<p>a</p>');
+      final before = tester.element(find.byType(PreviewFrame));
       await _edit(tester, '<p>b</p>');
       await _save(tester);
       expect(_shown(tester), '<p>b</p>');
-      expect(find.byKey(const Key('code-preview-unavailable')), findsOneWidget);
+      expect(frame(tester).code, '<p>b</p>');
+      // A new frame element (a new iframe on web), not the old one updated.
+      expect(tester.element(find.byType(PreviewFrame)), isNot(same(before)));
     });
+
+    testWidgets('a changed block code replaces the preview and drops scripts',
+        (tester) async {
+      Widget block(String code) =>
+          _app(CodeBlockView(code: code, language: 'html', livePreview: true));
+      await tester.pumpWidget(block('<p>one</p>'));
+      await tester.pumpAndSettle();
+      await tester.tap(find.byKey(const Key('code-block-run')));
+      await tester.pumpAndSettle();
+      expect(frame(tester).scripted, isTrue);
+      final before = tester.element(find.byType(PreviewFrame));
+
+      await tester.pumpWidget(block('<p>two</p>'));
+      await tester.pumpAndSettle();
+      expect(frame(tester).code, '<p>two</p>');
+      expect(frame(tester).scripted, isFalse);
+      expect(tester.element(find.byType(PreviewFrame)), isNot(same(before)));
+    });
+  });
+
+  test('codeHasScripts', () {
+    expect(codeHasScripts('<p>hi</p>'), isFalse);
+    expect(codeHasScripts('<svg><rect fill="red"/></svg>'), isFalse);
+    expect(codeHasScripts('<SCRIPT>x</SCRIPT>'), isTrue);
+    expect(codeHasScripts('<a href="javascript:x">'), isTrue);
+    expect(codeHasScripts('<img src=x onerror = "y">'), isTrue);
+    expect(codeHasScripts('<svg onload=x>'), isTrue);
   });
 }

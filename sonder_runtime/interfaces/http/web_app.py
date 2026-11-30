@@ -28,6 +28,8 @@ from pathlib import Path
 from typing import Any, Mapping
 
 __all__ = [
+    "SANDBOX_HEADERS",
+    "SANDBOX_RELPATH",
     "SECURITY_HEADERS",
     "BundleLoad",
     "FileEntry",
@@ -102,7 +104,8 @@ SANDBOX_HEADERS: tuple[tuple[str, str], ...] = (
     ("Referrer-Policy", "no-referrer"),
     ("Cross-Origin-Resource-Policy", "same-origin"),
     ("Permissions-Policy",
-     "camera=(), microphone=(), geolocation=(), usb=(), payment=(), clipboard-read=()"),
+     "camera=(), microphone=(), geolocation=(), usb=(), payment=(), "
+     "clipboard-read=(), clipboard-write=()"),
 )
 
 # Explicit table: the Windows registry can map .js to text/plain.

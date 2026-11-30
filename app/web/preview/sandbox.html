@@ -19,6 +19,9 @@
     {type:'sonder-preview-ready'}
     {type:'sonder-preview-size', height:<int>}
     {type:'sonder-preview-error', message:<short string>}
+  Run is click-only in the app. The code runs on this page's main thread, so a synchronous
+  endless loop (while(1){}) cannot be stopped from inside; the user closes or reloads the
+  frame. There is deliberately no watchdog: none can interrupt the main thread.
   parent -> frame: {type:'sonder-preview-run', lang:'html'|'svg'|'js'|'python', code:<string>}
 -->
 <script>
@@ -26,6 +29,10 @@
   'use strict';
 
   var PYODIDE_VERSION = '314.0.8';
+  // SRI for pyodide.js only: sha384 of the file at PYODIDE_BASE + 'pyodide.js'. The files it
+  // loads next (pyodide.asm.js, the wasm, python_stdlib.zip, the lock file, packages) are
+  // fetched by the loader without integrity checks.
+  var PYODIDE_SRI = 'sha384-0Tw0jFeRF+UzB1HbzjzDi5ZNMyMclQPHmYkEquv9V+lAj/rZBHxu1c35Uq28kDPo';
   var PYODIDE_BASE = 'https://cdn.jsdelivr.net/pyodide/v' + PYODIDE_VERSION + '/full/';
   var MAX_CODE = 512 * 1024;
   var MAX_ERROR = 200;
@@ -205,6 +212,8 @@
 
     var loader = document.createElement('script');
     loader.src = PYODIDE_BASE + 'pyodide.js';
+    loader.integrity = PYODIDE_SRI;
+    loader.crossOrigin = 'anonymous';
     loader.onerror = function () { fail('Could not load Python runtime from cdn.jsdelivr.net'); };
     loader.onload = function () {
       window.loadPyodide({ indexURL: PYODIDE_BASE }).then(function (pyodide) {

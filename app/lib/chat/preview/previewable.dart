@@ -13,11 +13,19 @@ enum PreviewKind {
   final String lang;
   const PreviewKind(this.lang);
 
-  /// html and svg show their result on their own once the answer is final;
-  /// js and python wait for the person to press Run (Python downloads
-  /// Pyodide on first use).
-  bool get autoShow => this == html || this == svg;
+  /// html and svg have a static view (no scripts run, nothing is fetched)
+  /// that needs no click. Running scripts, for every kind, takes a click on
+  /// Run; js and python have no static view.
+  bool get hasStaticView => this == html || this == svg;
 }
+
+final _scriptMarkers =
+    RegExp(r'<script|\bon\w+\s*=|javascript:', caseSensitive: false);
+
+/// Whether [code] contains anything a script run would execute (a script
+/// element, an event-handler attribute, a `javascript:` URL), so the static
+/// view looks different from the running one.
+bool codeHasScripts(String code) => _scriptMarkers.hasMatch(code);
 
 /// The preview kind of a block, or null when it has none.
 PreviewKind? previewKindOf(String? language, String code) {

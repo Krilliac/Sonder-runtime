@@ -19,6 +19,10 @@ class CodeEditStore {
   /// Largest edited text kept, in UTF-8 bytes.
   static const maxEditBytes = 256 * 1024;
 
+  /// Most stored JSON kept across all edits, in characters (about 1 MiB), so
+  /// a browser's localStorage quota is never used up by edits.
+  static const maxTotalChars = 1024 * 1024;
+
   const CodeEditStore();
 
   /// The storage key of a block: a stable 64-bit hash (two 32-bit FNV-1a
@@ -57,21 +61,38 @@ class CodeEditStore {
   }
 
   /// Saves [edited] for a block. Returns false when it is over
-  /// [maxEditBytes] or storage failed; the edit then lives only in memory.
+  /// [maxEditBytes] or storage failed (including a full browser quota); the
+  /// key is then removed so the preferences cache never holds an edit that
+  /// was not stored, and the edit lives only in memory.
   Future<bool> save(String language, String originalCode, String edited) async {
     if (utf8.encode(edited).length > maxEditBytes) return false;
+    final key = keyOf(language, originalCode);
+    SharedPreferences? prefs;
     try {
-      final prefs = await SharedPreferences.getInstance();
-      await prefs.setString(
-          keyOf(language, originalCode),
+      prefs = await SharedPreferences.getInstance();
+      final stored = await prefs.setString(
+          key,
           jsonEncode(<String, Object>{
             't': edited,
             'at': DateTime.now().millisecondsSinceEpoch,
           }));
-      await _trim(prefs);
+      if (!stored) {
+        await _forget(prefs, key);
+        return false;
+      }
+      await _trim(prefs, key);
       return true;
     } catch (_) {
+      if (prefs != null) await _forget(prefs, key);
       return false;
+    }
+  }
+
+  Future<void> _forget(SharedPreferences prefs, String key) async {
+    try {
+      await prefs.remove(key);
+    } catch (_) {
+      // Nothing more can be done when storage is failing.
     }
   }
 
@@ -85,23 +106,35 @@ class CodeEditStore {
     }
   }
 
-  Future<void> _trim(SharedPreferences prefs) async {
+  /// Keeps at most [maxEntries] edits and [maxTotalChars] characters of
+  /// stored JSON, dropping the oldest saves first and never [keep] (the edit
+  /// just saved).
+  Future<void> _trim(SharedPreferences prefs, String keep) async {
     final keys = prefs.getKeys().where((k) => k.startsWith(prefix)).toList();
-    if (keys.length <= maxEntries) return;
-    int savedAt(String key) {
+    final sizes = <String, int>{};
+    final ages = <String, int>{};
+    var total = 0;
+    for (final key in keys) {
+      final raw = prefs.getString(key) ?? '';
+      sizes[key] = raw.length;
+      total += raw.length;
       try {
-        final decoded = jsonDecode(prefs.getString(key) ?? '');
+        final decoded = jsonDecode(raw);
         final at = decoded is Map ? decoded['at'] : null;
-        return at is int ? at : 0;
+        ages[key] = at is int ? at : 0;
       } catch (_) {
-        return 0;
+        ages[key] = 0;
       }
     }
-
-    final byAge = <String, int>{for (final k in keys) k: savedAt(k)};
-    keys.sort((x, y) => byAge[x]!.compareTo(byAge[y]!));
-    for (final key in keys.take(keys.length - maxEntries)) {
+    if (keys.length <= maxEntries && total <= maxTotalChars) return;
+    final oldestFirst = keys.where((k) => k != keep).toList()
+      ..sort((x, y) => ages[x]!.compareTo(ages[y]!));
+    var count = keys.length;
+    for (final key in oldestFirst) {
+      if (count <= maxEntries && total <= maxTotalChars) break;
       await prefs.remove(key);
+      count--;
+      total -= sizes[key]!;
     }
   }
 }

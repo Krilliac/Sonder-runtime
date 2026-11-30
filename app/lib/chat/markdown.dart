@@ -33,8 +33,9 @@ import 'syntax_highlight.dart';
 /// the content out inside one. Code blocks always span the width they get.
 ///
 /// [livePreview] (final answers only) lets previewable code blocks run in
-/// the sandboxed frame; [editable] shows Edit on every block and is turned
-/// off for text that is still streaming.
+/// the sandboxed frame; [editable] shows Edit on every block and is meant for
+/// the assistant final answer only (off for streaming text, user bubbles,
+/// agent and work-card text).
 class ConversationContent extends StatelessWidget {
   final String content;
   final Color? color;
@@ -47,7 +48,7 @@ class ConversationContent extends StatelessWidget {
       this.color,
       this.fullWidthCode = false,
       this.livePreview = false,
-      this.editable = true});
+      this.editable = false});
 
   @override
   Widget build(BuildContext context) {
@@ -203,6 +204,11 @@ class _CodeBlockViewState extends State<CodeBlockView> {
   late List<CodeToken> _tokens = tokenizeCode(_code, widget.language);
   TextEditingController? _editor;
   bool _showPreview = false;
+
+  /// Whether the preview is the scripted run (after a click on Run) rather
+  /// than the static, script-free view.
+  bool _scripted = false;
+  bool _expanded = false;
   int _run = 0;
   bool _copied = false;
   Timer? _reset;
@@ -215,7 +221,7 @@ class _CodeBlockViewState extends State<CodeBlockView> {
   @override
   void initState() {
     super.initState();
-    _showPreview = _kind?.autoShow ?? false;
+    _showPreview = _kind?.hasStaticView ?? false;
     unawaited(_loadEdit());
   }
 
@@ -239,12 +245,19 @@ class _CodeBlockViewState extends State<CodeBlockView> {
         oldWidget.language != widget.language) {
       _edited = null;
       _tokens = tokenizeCode(_code, widget.language);
+      // A different block: the old run must not outlive its code, and
+      // scripts start off again.
+      _run++;
+      _scripted = false;
+      _showPreview = _kind?.hasStaticView ?? false;
       unawaited(_loadEdit());
     }
     if (!oldWidget.livePreview && widget.livePreview) {
-      _showPreview = _kind?.autoShow ?? false;
+      _showPreview = _kind?.hasStaticView ?? false;
+      _scripted = false;
     } else if (oldWidget.livePreview && !widget.livePreview) {
       _showPreview = false;
+      _scripted = false;
     }
     if (oldWidget.editable && !widget.editable) _closeEditor();
   }
@@ -323,7 +336,16 @@ class _CodeBlockViewState extends State<CodeBlockView> {
 
   void _togglePreview() => setState(() {
         _showPreview = !_showPreview;
-        if (_showPreview) _run++;
+        // Showing again starts from the static view; scripts need a click.
+        _scripted = false;
+        _run++;
+      });
+
+  /// The only way scripts run: the person pressed Run.
+  void _runScripts() => setState(() {
+        _showPreview = true;
+        _scripted = true;
+        _run++;
       });
 
   void _rerun() => setState(() => _run++);
@@ -365,29 +387,33 @@ class _CodeBlockViewState extends State<CodeBlockView> {
           ),
         ] else ...[
           if (kind != null) ...[
-            QuietAction(
-              key: const Key('code-block-preview'),
-              icon: _showPreview
-                  ? Icons.visibility_off_outlined
-                  : (kind.autoShow
-                      ? Icons.visibility_outlined
-                      : Icons.play_arrow_outlined),
-              label: _showPreview
-                  ? 'Hide'
-                  : (kind.autoShow ? 'Preview' : 'Run'),
-              semanticLabel: _showPreview
-                  ? 'Hide preview'
-                  : (kind.autoShow ? 'Show preview' : 'Run code'),
-              alignment: onBar,
-              onPressed: _togglePreview,
-            ),
-            if (_showPreview)
+            if (kind.hasStaticView || _showPreview)
+              QuietAction(
+                key: const Key('code-block-preview'),
+                icon: _showPreview
+                    ? Icons.visibility_off_outlined
+                    : Icons.visibility_outlined,
+                label: _showPreview ? 'Hide' : 'Preview',
+                semanticLabel: _showPreview ? 'Hide preview' : 'Show preview',
+                alignment: onBar,
+                onPressed: _togglePreview,
+              ),
+            if (_showPreview && _scripted)
               QuietAction(
                 key: const Key('code-block-rerun'),
                 icon: Icons.replay,
                 tooltip: 'Run again',
                 alignment: onBar,
                 onPressed: _rerun,
+              )
+            else
+              QuietAction(
+                key: const Key('code-block-run'),
+                icon: Icons.play_arrow_outlined,
+                label: 'Run',
+                semanticLabel: 'Run code',
+                alignment: onBar,
+                onPressed: _runScripts,
               ),
           ],
           if (_edited != null)
@@ -418,6 +444,36 @@ class _CodeBlockViewState extends State<CodeBlockView> {
           ),
         ],
       ],
+    );
+  }
+
+  /// Under the static view: whether scripts are off, and the expand toggle.
+  Widget _staticStrip(SonderTokens tokens) {
+    final note = codeHasScripts(_code)
+        ? 'Scripts are off \u2014 press Run to run them'
+        : 'Static preview';
+    return Container(
+      key: const Key('code-preview-static-strip'),
+      color: tokens.sunken,
+      padding: const EdgeInsets.only(left: SonderSpace.lg),
+      child: Row(
+        children: [
+          Expanded(
+            child: Text(note,
+                key: const Key('code-preview-static-note'),
+                maxLines: 1,
+                overflow: TextOverflow.ellipsis,
+                style: tokens.mono(12, color: tokens.muted)),
+          ),
+          QuietAction(
+            key: const Key('code-preview-expand'),
+            icon: _expanded ? Icons.unfold_less : Icons.unfold_more,
+            label: _expanded ? 'Collapse' : 'Expand',
+            semanticLabel: _expanded ? 'Collapse preview' : 'Expand preview',
+            onPressed: () => setState(() => _expanded = !_expanded),
+          ),
+        ],
+      ),
     );
   }
 
@@ -503,8 +559,21 @@ class _CodeBlockViewState extends State<CodeBlockView> {
                   child: ClipRRect(
                     borderRadius: const BorderRadius.vertical(
                         bottom: Radius.circular(SonderRadius.menu - 1)),
-                    child: PreviewFrame(
-                        key: ValueKey<int>(_run), kind: kind, code: _code),
+                    child: Column(
+                      crossAxisAlignment: CrossAxisAlignment.stretch,
+                      mainAxisSize: MainAxisSize.min,
+                      children: [
+                        PreviewFrame(
+                            key: ValueKey<String>('$_run/$_scripted'),
+                            kind: kind,
+                            code: _code,
+                            scripted: _scripted,
+                            staticHeight: _expanded
+                                ? previewStaticHeightExpanded
+                                : previewStaticHeight),
+                        if (!_scripted) _staticStrip(tokens),
+                      ],
+                    ),
                   ),
                 ),
             ],
@@ -514,10 +583,13 @@ class _CodeBlockViewState extends State<CodeBlockView> {
             left: 0,
             right: SonderSpace.xs,
             child: Row(
+              // Top-aligned: the label shares the centre line of the
+              // buttons (the pill sits at y = 19 in its 48 dp target).
+              crossAxisAlignment: CrossAxisAlignment.start,
               children: [
                 Expanded(
                   child: SizedBox(
-                    height: SonderSpace.x4,
+                    height: 38,
                     child: Padding(
                       padding: const EdgeInsets.only(
                           left: SonderSpace.lg, right: SonderSpace.sm),

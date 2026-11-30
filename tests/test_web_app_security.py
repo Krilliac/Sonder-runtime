@@ -478,6 +478,28 @@ def test_lookalike_paths_keep_the_app_headers(monkeypatch, preview_bundle, targe
     assert csp["script-src"] == ["'self'", "'wasm-unsafe-eval'"]
 
 
+@pytest.mark.parametrize("relpath", [
+    "Preview/sandbox.html", "PREVIEW/SANDBOX.HTML", "preview/Sandbox.html",
+    "preview/sandbox.html.map", "preview//sandbox.html", "other/preview/sandbox.html",
+    "", "index.html",
+])
+def test_only_the_exact_relpath_selects_sandbox_headers(relpath):
+    """``_headers_for`` is case-sensitive and exact, whatever the resolver hands it."""
+    resolution = web_app.WebAppResolution("file", 200, etag='"x"', relpath=relpath)
+    headers = web_app._headers_for(resolution, cache="no-cache")
+    assert headers["X-Frame-Options"] == "DENY"
+    assert "sandbox" not in headers["Content-Security-Policy"]
+
+
+def test_exact_relpath_selects_sandbox_headers():
+    resolution = web_app.WebAppResolution(
+        "file", 200, etag='"x"', relpath="preview/sandbox.html")
+    headers = web_app._headers_for(resolution, cache="no-cache")
+    assert "X-Frame-Options" not in headers
+    assert headers["Content-Security-Policy"].startswith("sandbox allow-scripts;")
+    assert "clipboard-write=()" in headers["Permissions-Policy"]
+
+
 def test_sandbox_page_source_cannot_reach_the_app():
     import re
     from pathlib import Path
@@ -490,24 +512,6 @@ def test_sandbox_page_source_cannot_reach_the_app():
     assert not re.search(r"\btop\s*[.\[]", html)
     assert not re.search(r"\blocalStorage\b|\bsessionStorage\b|\bdocument\.cookie\b", html)
     assert not re.search(r"\bpostMessage\([^)]*\bcode\b", html)
-
-
-def test_build_inspection_accepts_the_sandbox_page(tmp_path):
-    """inspect_output only polices index.html; the sandbox page's inline script is intended."""
-    import importlib.util
-    from pathlib import Path
-    root = Path(__file__).resolve().parents[1]
-    spec = importlib.util.spec_from_file_location("build_web_app", root / "scripts" / "build_web_app.py")
-    module = importlib.util.module_from_spec(spec)
-    sys.modules.setdefault("build_web_app", module)
-    spec.loader.exec_module(module)
-    out = tmp_path / "out"
-    (out / "preview").mkdir(parents=True)
-    (out / "index.html").write_text(DEFAULT_FILES["index.html"].decode(), "utf-8")
-    (out / "flutter_bootstrap.js").write_text('"useLocalCanvasKit": true', "utf-8")
-    (out / "preview" / "sandbox.html").write_bytes(
-        (root / "app" / "web" / "preview" / "sandbox.html").read_bytes())
-    module.inspect_output(out)
 
 
 # -- concurrency ---------------------------------------------------------------

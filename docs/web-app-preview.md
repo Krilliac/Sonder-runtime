@@ -1,8 +1,16 @@
 # Web app chat live preview (server half)
 
-The chat in the web app can run renderable code blocks (HTML, SVG, JavaScript,
-Python) inline. The code is written by a model, so it runs in a sandboxed
-frame that holds nothing but that block's code.
+The chat in the web app shows renderable code blocks (HTML, SVG, JavaScript,
+Python) two ways. The code is written by a model, so it never runs without a
+click.
+
+- **Zero-click static render.** HTML and SVG blocks auto-show as a static,
+  script-free `sandbox=""` srcdoc frame (client side). No scripts, no requests
+  beyond the app's own CSP.
+- **Run.** Only after the user presses Run does the client load
+  `preview/sandbox.html` and post the code to it. Run is the user's consent to
+  run the model's code. SVG `<script>` elements run under Run too: SVG is not
+  harmless.
 
 ## Pieces
 
@@ -15,10 +23,12 @@ frame that holds nothing but that block's code.
 
 ## Threat model
 
+What Run isolates from the app:
+
 - The app embeds the page as `<iframe sandbox="allow-scripts">` and the page's
   own CSP carries `sandbox allow-scripts`, so it has an opaque origin even if
   opened top-level: no cookies, no `localStorage`, no app token, no access to
-  the parent DOM, no same-origin fetches to the Sonder API (requests from an
+  the parent DOM, no credentialed calls to the Sonder API (requests from an
   opaque origin are cross-origin and carry no credentials).
 - No `allow-same-origin`, `allow-top-navigation`, `allow-popups` or
   `allow-forms` anywhere.
@@ -29,14 +39,25 @@ frame that holds nothing but that block's code.
   (`sonder-preview-ready`, `sonder-preview-size` with `height`,
   `sonder-preview-error` with `message`). No HTML from the frame is rendered by
   the app.
-- Previewed code can still use the network allowed by the page CSP:
-  `connect-src` is `https://cdn.jsdelivr.net` only (Pyodide runtime and
-  packages); scripts and styles may load from jsdelivr, unpkg and cdnjs, fonts
-  from Google Fonts, images and media only from `data:` and `blob:`. There is no
-  `https:` wildcard. Code can therefore not exfiltrate to an arbitrary host
-  through fetch, images or forms.
 - Path match is exact (no prefix, no case folding, no `//`): anything else
   keeps the app headers with `X-Frame-Options: DENY`.
+
+What Run does NOT prevent: the running code can reach the network.
+
+- The CSP has no navigation directive, and `allow-scripts` enables automatic
+  features, so the code can navigate its own frame (`location = ...`, meta
+  refresh) to any URL, carrying data in the URL. That sends whatever the code
+  can see (the block's own code and anything it computes) to an arbitrary host.
+- It can use WebRTC (STUN) and DNS prefetch, which the CSP `connect-src` does not
+  govern.
+- Scripts and styles load from jsdelivr, unpkg and cdnjs; fonts from Google
+  Fonts; `connect-src` is `https://cdn.jsdelivr.net` only. Images and media are
+  limited to `data:` and `blob:`. These limits stop fetch, image and form
+  exfiltration, not navigation or WebRTC.
+- The code runs on the page's main thread, so a synchronous endless loop cannot
+  be interrupted from inside; the user closes or reloads the frame.
+- The sandbox page holds nothing secret, so what can leak is the model's own
+  code and whatever it computes, not the user's credentials or chat.
 
 ## Python
 
@@ -45,6 +66,13 @@ Python runs in Pyodide 314.0.8 (pinned in `sandbox.html`), loaded from
 10 MB (more with packages such as matplotlib); an offline or air-gapped server
 cannot run Python previews. `matplotlib` figures are rendered with the AGG
 backend and shown as PNG images when `plt.show()` is called.
+
+`pyodide.js` is loaded with Subresource Integrity (`integrity="sha384-0Tw0jFeRF+UzB1HbzjzDi5ZNMyMclQPHmYkEquv9V+lAj/rZBHxu1c35Uq28kDPo"`,
+`crossorigin="anonymous"`), computed as `openssl dgst -sha384 -binary pyodide.js | openssl base64 -A`
+on the file downloaded from the URL above (two downloads gave the same hash).
+The files it then loads (`pyodide.asm.js`, the wasm, `python_stdlib.zip`, the lock
+file and packages) are fetched by the Pyodide loader and cannot carry SRI here.
+Bumping the version means recomputing the hash.
 
 ## Protocol
 

@@ -1018,7 +1018,10 @@ class _TranscriptTurnState extends State<TranscriptTurn> {
               child: _DetailsBar(details: above),
             ),
           ConversationContent(
-              content: parsed.answer, fullWidthCode: true, livePreview: true),
+              content: parsed.answer,
+              fullWidthCode: true,
+              livePreview: true,
+              editable: true),
           if (footer != null || showActions || below.isNotEmpty)
             Padding(
               padding: const EdgeInsets.only(top: SonderSpace.xs),

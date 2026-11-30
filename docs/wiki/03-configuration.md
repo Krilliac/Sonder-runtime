@@ -425,17 +425,18 @@ Security model:
   `nosniff`, `X-Frame-Options: DENY`, `Referrer-Policy: same-origin` (not
   `no-referrer`, which would make browsers send `Origin: null` on POSTs),
   cross-origin opener/resource isolation and a denying Permissions-Policy.
+  Files get `Cache-Control: no-cache` plus an `ETag`, because Flutter's output
+  names are not content-hashed.
   The one framing exception is `frame-src 'self'`, which lets the app embed
   its own chat live-preview page; every other path keeps
   `frame-ancestors 'none'` and `X-Frame-Options: DENY`.
-- **Chat live preview.** `/app/preview/sandbox.html` (exactly that path, case
-  sensitive) is served with its own policy: CSP `sandbox allow-scripts`
+- **Chat live preview.** After the user presses Run, `/app/preview/sandbox.html`
+  (exactly that path, case sensitive) runs the model's code. It is served with its own policy: CSP `sandbox allow-scripts`
   (opaque origin), `frame-ancestors 'self'`, no `X-Frame-Options`, and CDN
   script hosts so Python (Pyodide) can load from `cdn.jsdelivr.net`. It holds
   no credentials and the app embeds it only in an
-  `<iframe sandbox="allow-scripts">`. See `docs/web-app-preview.md`.
-  Files get `Cache-Control: no-cache` plus an `ETag`, because Flutter's output
-  names are not content-hashed.
+  `<iframe sandbox="allow-scripts">`. The code is isolated from the app but can
+  still reach the network (see the threat model), so Run is the user's consent. See `docs/web-app-preview.md`.
 - **Credentials stay in memory.** In a browser the app keeps API keys and
   account sessions in memory only, so a reload means signing in again.
   Account sign-in needs HTTPS or a numeric loopback address (existing rule),
