@@ -140,3 +140,47 @@ def test_conformance_identity_probe_uses_the_served_id(monkeypatch):
     with pytest.raises(ValueError):
         OllamaConformanceProbe("http://127.0.0.1:11437", "qwen:latest").read_identity()
     assert queries == ["/v1/sonder/identity?model=qwen"]
+
+
+@pytest.mark.parametrize(
+    ("runtime_model", "configured", "echoed"),
+    [
+        # The stable alias is sent as the configured SI model; SI echoes that id.
+        ("sonder:latest", "D:/models/Big-27B.gguf", "D:/models/Big-27B.gguf"),
+        # No SI model configured: the alias goes out as "default" and SI echoes
+        # whichever model that resolved to.
+        ("sonder:latest", "", "D:/models/Big-27B.gguf"),
+        ("qwen:latest", "", "qwen"),
+    ],
+)
+def test_conformance_chat_accepts_the_served_id_echo(monkeypatch, runtime_model, configured, echoed):
+    sent: list[str] = []
+
+    def request(self, path, payload, timeout=None):
+        sent.append(payload["model"])
+        return {"model": echoed, "choices": []}
+
+    # SI's own config default is "default" when SONDER_INFERENCE_MODEL is unset.
+    monkeypatch.setattr(
+        gateway_module, "config_from_env",
+        lambda env=None: SimpleNamespace(model=configured or gateway_module.DEFAULT_MODEL),
+    )
+    monkeypatch.setattr(OllamaConformanceProbe, "_request", request)
+    monkeypatch.setattr(OllamaConformanceProbe, "_check_identity", lambda self: None)
+    probe = OllamaConformanceProbe("http://127.0.0.1:11437", runtime_model)
+    probe._deadline = float("inf")
+    assert probe._chat(messages=[{"role": "user", "content": "hi"}])["model"] == echoed
+    expected_sent = (configured or "default") if runtime_model == "sonder:latest" else "qwen"
+    assert sent == [expected_sent]
+
+
+def test_conformance_chat_rejects_a_different_model_echo(monkeypatch):
+    monkeypatch.setattr(
+        OllamaConformanceProbe, "_request",
+        lambda self, path, payload, timeout=None: {"model": "other-model", "choices": []},
+    )
+    monkeypatch.setattr(OllamaConformanceProbe, "_check_identity", lambda self: None)
+    probe = OllamaConformanceProbe("http://127.0.0.1:11437", "qwen:latest")
+    probe._deadline = float("inf")
+    with pytest.raises(ValueError, match="model mismatch"):
+        probe._chat(messages=[{"role": "user", "content": "hi"}])
