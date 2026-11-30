@@ -3948,3 +3948,59 @@ def test_responses_endpoint_does_not_execute_slash_control_commands(monkeypatch)
     assert mutated == []
     assert seen_prompts == ["/selfmod disable"]
 
+
+
+_PROXY_STRONG_API = "k" * runtime_config.MIN_API_KEY_LENGTH
+_PROXY_STRONG_ACCOUNT = "s" * ts.MIN_ACCOUNT_SECRET_LENGTH
+
+
+@pytest.mark.parametrize(
+    ("mode", "api_key", "secret"),
+    [
+        ("api-key", "short", ""),
+        ("account", "", "short"),
+        ("both", _PROXY_STRONG_API, "short"),
+        ("both", "short", _PROXY_STRONG_ACCOUNT),
+        ("either", _PROXY_STRONG_API, ""),
+        ("local-open", "", ""),
+        ("local-open", _PROXY_STRONG_API, _PROXY_STRONG_ACCOUNT),
+    ],
+)
+@pytest.mark.parametrize("host", ["127.0.0.1", "::1", "localhost"])
+def test_loopback_behind_tls_proxy_requires_strong_credentials(host, mode, api_key, secret):
+    with pytest.raises(RuntimeError, match="tls_terminated_by_proxy requires"):
+        ts._validate_bind_security(
+            host, api_key=api_key, auth_mode=mode, auth_secret=secret,
+            tls_terminated_by_proxy=True,
+        )
+
+
+@pytest.mark.parametrize(
+    ("mode", "api_key", "secret"),
+    [
+        ("api-key", _PROXY_STRONG_API, ""),
+        ("account", "", _PROXY_STRONG_ACCOUNT),
+        ("both", _PROXY_STRONG_API, _PROXY_STRONG_ACCOUNT),
+        ("either", _PROXY_STRONG_API, _PROXY_STRONG_ACCOUNT),
+    ],
+)
+def test_loopback_behind_tls_proxy_accepts_strong_credentials(mode, api_key, secret):
+    ts._validate_bind_security(
+        "127.0.0.1", api_key=api_key, auth_mode=mode, auth_secret=secret,
+        tls_terminated_by_proxy=True,
+    )
+
+
+@pytest.mark.parametrize(
+    ("mode", "api_key", "secret"),
+    [
+        ("api-key", "short", ""),
+        ("account", "", "short"),
+        ("local-open", "", ""),
+    ],
+)
+def test_loopback_without_tls_proxy_keeps_local_dev_credentials(mode, api_key, secret):
+    ts._validate_bind_security(
+        "127.0.0.1", api_key=api_key, auth_mode=mode, auth_secret=secret,
+        tls_terminated_by_proxy=False,
+    )

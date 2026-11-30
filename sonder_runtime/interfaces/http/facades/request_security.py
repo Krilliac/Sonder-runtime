@@ -1111,7 +1111,30 @@ def validate_bind_security(
             f"host={host!r}, has_api_key={bool(resolved_api_key)}, has_auth_secret={bool(resolved_secret)}"
         )
         raise RuntimeError("both auth mode requires API key and account auth secret")
-    if serve_mod._is_loopback_host(host):
+    loopback = serve_mod._is_loopback_host(host)
+    if loopback and tls_terminated_by_proxy is not True:
+        return
+    strong_api = len(resolved_api_key) >= min_api_key_length
+    strong_account = len(resolved_secret) >= min_account_secret_length
+    secure = {
+        "api-key": strong_api,
+        "account": strong_account,
+        "both": strong_api and strong_account,
+        "either": strong_api and strong_account,
+        "local-open": False,
+    }.get(mode, False)
+    if loopback:
+        # A TLS-terminating proxy makes every remote caller arrive from a
+        # loopback socket, so loopback is no evidence of a local-only caller.
+        if not secure:
+            logger.critical(
+                f"bind security violation: loopback host={host!r} behind a TLS proxy "
+                f"with auth_mode={mode!r} lacks strong credentials, refusing to start"
+            )
+            raise RuntimeError(
+                "tls_terminated_by_proxy requires explicitly configured strong "
+                "authentication; local-open is never allowed behind a proxy"
+            )
         return
     logger.warning(
         f"non-loopback bind requested, host={host!r}: verifying TLS proxy and strong auth requirements"
@@ -1124,15 +1147,6 @@ def validate_bind_security(
             "non-loopback bind requires SONDER_TLS_TERMINATED_BY_PROXY=1 "
             "for a TLS-terminating reverse proxy"
         )
-    strong_api = len(resolved_api_key) >= min_api_key_length
-    strong_account = len(resolved_secret) >= min_account_secret_length
-    secure = {
-        "api-key": strong_api,
-        "account": strong_account,
-        "both": strong_api and strong_account,
-        "either": strong_api and strong_account,
-        "local-open": False,
-    }.get(mode, False)
     if not secure:
         logger.critical(
             f"bind security violation: non-loopback host={host!r} with auth_mode={mode!r} "
