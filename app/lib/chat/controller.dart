@@ -109,6 +109,20 @@ bool isWorkCapacityError(SonderException e) =>
 bool isWorkCapacityMessage(ChatMessage m) =>
     m.error && m.diagnostic.contains(workCapacityCode);
 
+/// True when two transcripts differ in length or at any position's role,
+/// content, or error state.
+bool transcriptsDiffer(List<ChatMessage> a, List<ChatMessage> b) {
+  if (a.length != b.length) return true;
+  for (var i = 0; i < a.length; i++) {
+    if (a[i].role != b[i].role ||
+        a[i].content != b[i].content ||
+        a[i].error != b[i].error) {
+      return true;
+    }
+  }
+  return false;
+}
+
 /// Outcome of a mode change request, for the shell to report.
 enum ModeChangeOutcome { changed, declined, readOnly, failed, unchanged }
 
@@ -991,9 +1005,7 @@ class ChatController extends ChangeNotifier {
       final localKept = existing.messages.where((m) => !m.pending).toList();
       final differs = replayed.length > localKept.length ||
           (replayed.length == localKept.length &&
-              localKept.isNotEmpty &&
-              (replayed.last.content != localKept.last.content ||
-                  (localKept.last.error && !replayed.last.error)));
+              transcriptsDiffer(localKept, replayed));
       if (!differs) return;
 
       var title = existing.title;

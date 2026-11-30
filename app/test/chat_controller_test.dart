@@ -713,6 +713,81 @@ void main() {
     expect(loopingBackend.requestedCursors, ['', 'same-cursor']);
     c.dispose();
   });
+
+  testWidgets(
+      'syncThreadFromServer merges same-length replay when an earlier message changed',
+      (tester) async {
+    final backend = FakeChatBackend();
+    final c = await _start(tester, backend);
+    final t1 = c.send('first question');
+    await tester.pump();
+    backend.lastTurn.done('old first answer');
+    await t1;
+    final t2 = c.send('second question');
+    await tester.pump();
+    backend.lastTurn.done('same final answer');
+    await t2;
+
+    final threadId = c.currentThreadId;
+    backend.serverReplays[threadId] = SessionReplay(
+      sessionId: threadId,
+      integrityValid: true,
+      crashSafe: true,
+      transcript: const [
+        ReplayMessage(role: 'user', content: 'first question', sequence: 1),
+        ReplayMessage(
+            role: 'assistant', content: 'regenerated first answer', sequence: 2),
+        ReplayMessage(role: 'user', content: 'second question', sequence: 3),
+        ReplayMessage(
+            role: 'assistant', content: 'same final answer', sequence: 4),
+      ],
+    );
+
+    await c.syncThreadFromServer(threadId);
+    await tester.pump();
+    expect(c.messages, hasLength(4));
+    expect(c.messages[1].content, 'regenerated first answer');
+    c.dispose();
+  });
+
+  test('transcriptsDiffer checks every message role, content, and error state',
+      () {
+    const base = [
+      ChatMessage(role: Role.user, content: 'q1'),
+      ChatMessage(role: Role.assistant, content: 'a1'),
+      ChatMessage(role: Role.user, content: 'q2'),
+      ChatMessage(role: Role.assistant, content: 'a2'),
+    ];
+    expect(transcriptsDiffer(base, base), isFalse);
+    expect(
+      transcriptsDiffer(base, [
+        base[0],
+        const ChatMessage(role: Role.assistant, content: 'a1 edited'),
+        base[2],
+        base[3],
+      ]),
+      isTrue,
+    );
+    expect(
+      transcriptsDiffer(base, [
+        base[0],
+        const ChatMessage(role: Role.user, content: 'a1'),
+        base[2],
+        base[3],
+      ]),
+      isTrue,
+    );
+    expect(
+      transcriptsDiffer(base, [
+        base[0],
+        const ChatMessage(role: Role.assistant, content: 'a1', error: true),
+        base[2],
+        base[3],
+      ]),
+      isTrue,
+    );
+    expect(transcriptsDiffer(base, base.sublist(0, 3)), isTrue);
+  });
 }
 
 class _DelayedModeWriteBackend extends FakeChatBackend {
