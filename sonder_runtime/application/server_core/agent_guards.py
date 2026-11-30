@@ -281,30 +281,36 @@ def check_project_scope_paths(
     return ""
 
 
+_PROPERTY_SWITCH_PROGRAMS = frozenset({"msbuild", "dotnet"})
+_PROPERTY_SWITCH_RE = re.compile(
+    r"^[-/](?:p|property):[A-Za-z_][A-Za-z0-9_.]*=(.*)$",
+    re.IGNORECASE,
+)
+_CL_STD_SWITCH_PROGRAMS = frozenset({"cl", "clang-cl"})
+_CL_STD_SWITCH_RE = re.compile(
+    r"^[-/]std:(?:c|c\+\+)(?:[0-9]{2}|latest)$",
+    re.IGNORECASE,
+)
+_RUBY_WARN_SWITCH_RE = re.compile(
+    r"^-W:(?:no-)?(?:deprecated|experimental|performance)$",
+)
+
+
 def argv_value_outside_root(
     raw: str, base: Path, root: Path, *, switch_body: bool = False,
 ) -> bool:
     """Return whether one argv value names a path outside ``root``.
 
-    ``switch_body`` marks ``raw`` as the argv token minus its leading ``-``
-    (or Windows ``/``), one of the glued-option readings of a switch.
+    ``switch_body`` is retained for caller compatibility; Windows drive-relative
+    candidates (``[A-Za-z]:`` without a separator) are refused unconditionally.
     """
-    if (
-        os.name == "nt"
-        and re.match(r"[A-Za-z]:(?![\\/])", raw)
-        and not (switch_body and "=" in raw)
-    ):
+    _ = switch_body
+    if os.name == "nt" and re.match(r"[A-Za-z]:(?![\\/])", raw):
         # A drive letter and colon with no separator after it (`C:`,
         # `C:secret`, `C:secret::$DATA`, `D:x:stream`, `C:a=b`) is
         # drive-relative: Windows resolves it against that drive's
         # per-process current directory, not `base`, and pathlib's join
-        # would fold it into `base` when both are on the same drive.  It is
-        # never admitted.  A one-letter name with a stream (`a:stream`) is
-        # read by Windows as drive A: and is refused the same way.  The one
-        # exception is a switch of the `/p:Name=Value` shape: its body
-        # `p:Name=Value` is a property assignment the program receives with
-        # its prefix, and every value after `=` is checked as its own
-        # candidate.
+        # would fold it into `base` when both are on the same drive.
         return True
     drive_match = re.search(r"[A-Za-z]:[\\/]", raw)
     if drive_match:
@@ -501,6 +507,11 @@ def check_project_execution_arguments(
         )
         if prog_err:
             return prog_err
+    program_names = frozenset(
+        name
+        for tok in program_tokens
+        if (name := _interpreter_argv.program_name(tok))
+    )
     for raw_item in argv:
         net_bad, candidates = _interpreter_argv.expand_argv_path_candidates(
             raw_item, is_windows=is_windows,
@@ -510,8 +521,29 @@ def check_project_execution_arguments(
                 "agent project execution rejected: an argv path uses a %s"
                 % _network_spelling.REFUSAL
             )
-        # The token as expand_argv_path_candidates reads it, minus a switch prefix.
         token = str(raw_item or "").strip().strip("\"'").lstrip("@=,;")
+        if is_windows and token:
+            if (
+                program_names & _CL_STD_SWITCH_PROGRAMS
+                and _CL_STD_SWITCH_RE.fullmatch(token)
+            ):
+                continue
+            if "ruby" in program_names and _RUBY_WARN_SWITCH_RE.fullmatch(token):
+                continue
+            if program_names & _PROPERTY_SWITCH_PROGRAMS:
+                prop_match = _PROPERTY_SWITCH_RE.match(token)
+                if prop_match:
+                    prop_net_bad, prop_candidates = (
+                        _interpreter_argv.expand_argv_path_candidates(
+                            prop_match.group(1), is_windows=is_windows,
+                        )
+                    )
+                    if prop_net_bad:
+                        return (
+                            "agent project execution rejected: an argv path uses a %s"
+                            % _network_spelling.REFUSAL
+                        )
+                    candidates = prop_candidates
         is_switch = token.startswith("-") or (is_windows and token.startswith("/"))
         body = token[1:] if is_switch else ""
         if root is not None and any(

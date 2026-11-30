@@ -1301,6 +1301,11 @@ def expand_argv_path_candidates(
             if stop:
                 glued = [raw[start:] for start in range(1, stop.start() + 2)]
                 candidates = ([raw] if switch and "=" not in raw else []) + glued
+            if is_windows:
+                for drive_rel in re.finditer(r"[A-Za-z]:(?![\\/:])", raw[1:]):
+                    glued_drive = raw[1 + drive_rel.start():]
+                    if glued_drive not in candidates:
+                        candidates.append(glued_drive)
         if any(_network_spelling.is_network_spelling(value) for value in candidates):
             return True, ()
         for candidate in candidates:

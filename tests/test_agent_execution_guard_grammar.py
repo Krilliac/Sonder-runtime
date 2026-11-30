@@ -853,29 +853,57 @@ def test_workspace_run_refuses_every_windows_drive_relative_argv(project, value)
 
 
 # A switch's glued body is still read drive-relative, and so is every value after
-# its `=`, except the `/p:Name=Value` property shape itself.
+# its `=`, except the `/p:Name=Value` property shape on msbuild/dotnet.
 @pytest.mark.skipif(os.name != "nt", reason="Windows drive-relative path")
 @pytest.mark.parametrize("value", [
     "-C:secret.txt",
+    "-C:a=b",
+    "-D:secret=1",
+    "/D:x=1",
+    "-oC:evil",
+    "/FoC:evil",
+    "/OUT:C:evil",
     "/p:x=C:secret",
     "-p:x=D:secret::$DATA",
 ])
 def test_workspace_run_refuses_drive_relative_switch_values(project, value):
     assert OUTSIDE in _guard(project, "msbuild", [value])
+    assert OUTSIDE in _guard(project, "7z", [value])
 
 
-# Controls: a stream on a multi-letter name, a plain relative path and an
-# msbuild property switch stay admitted.
+@pytest.mark.skipif(os.name != "nt", reason="Windows drive-relative path")
+@pytest.mark.parametrize("command", [
+    "cmake -C:a=b -B build",
+    "cl /D:x=1 src/run.py",
+    "7z x archive.7z -oC:evil",
+])
+def test_build_run_refuses_glued_windows_drive_relative_switches(project, command):
+    assert OUTSIDE in _build_run_guard(project, command)
+
+
+# Controls: a stream on a multi-letter name and a plain relative path stay
+# admitted; msbuild/dotnet property switches stay admitted only on those tools.
 @pytest.mark.skipif(os.name != "nt", reason="Windows drive-relative path")
 @pytest.mark.parametrize("value", [
     "file:stream",
     "a.txt:stream",
     "src/a.txt",
-    "/p:Configuration=Release",
-    "-p:Configuration=Release",
 ])
 def test_workspace_run_admits_windows_stream_and_relative_argv(project, value):
     assert _guard(project, "type", [value]) == ""
+
+
+@pytest.mark.skipif(os.name != "nt", reason="Windows drive-relative path")
+@pytest.mark.parametrize(("program", "value"), [
+    ("msbuild", "/p:Configuration=Release"),
+    ("msbuild", "-p:Configuration=Release"),
+    ("msbuild", "/property:Configuration=Release"),
+    ("dotnet", "-p:Configuration=Release"),
+    ("dotnet", "/property:Platform=x64"),
+])
+def test_workspace_run_admits_msbuild_and_dotnet_property_switches(project, program, value):
+    assert _guard(project, program, [value]) == ""
+    assert OUTSIDE in _guard(project, "type", [value])
 
 
 # An absolute path (a drive, a colon and a separator) inside the root is not
