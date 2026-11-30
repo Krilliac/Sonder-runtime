@@ -103,7 +103,7 @@ class ProcessTreeSupervisor:
                     None, request.process_identity,
                 ):
                     return self._identity_refusal(request, state, observed_identity)
-            return self._confirm_exited_group(request)
+            return self._confirm_exited_group(request, signal=request.signal_survivors)
         if request.process_identity is not None:
             state, observed_identity = self._process_probe(
                 request.process_id,
@@ -114,7 +114,7 @@ class ProcessTreeSupervisor:
                 and observed_identity in (None, request.process_identity)
                 and self._platform == "posix"
             ):
-                return self._confirm_exited_group(request)
+                return self._confirm_exited_group(request, signal=request.signal_survivors)
             if state != PROCESS_ALIVE or observed_identity != request.process_identity:
                 return self._identity_refusal(request, state, observed_identity)
         # Reaching here with an identity means the probe confirmed it alive.
@@ -192,9 +192,14 @@ class ProcessTreeSupervisor:
         )
 
     def _confirm_exited_group(
-        self, request: ProcessTreeCleanupRequest
+        self, request: ProcessTreeCleanupRequest, *, signal: bool = True,
     ) -> ProcessTreeCleanupReceipt:
-        """Prove absence after root reaping; kill surviving group members."""
+        """Prove absence after root reaping; kill surviving group members.
+
+        With ``signal=False`` a surviving group is only reported (nothing is
+        sent): the caller cannot bound how long ago the root exited, so the
+        group id may now belong to an unrelated leader.
+        """
         if request.process_group_id != request.process_id:
             return ProcessTreeCleanupReceipt(
                 request.job_id, False, complete=False,
@@ -215,6 +220,11 @@ class ProcessTreeSupervisor:
                 request.job_id, False, complete=False,
                 detail="root exited but process-group absence is unproven",
                 root_state=RootState.DEAD,
+            )
+        if not signal:
+            return ProcessTreeCleanupReceipt(
+                request.job_id, False, complete=False,
+                detail="root exited but its process group still exists; not signalled",
             )
         if request.process_identity is None:
             return ProcessTreeCleanupReceipt(

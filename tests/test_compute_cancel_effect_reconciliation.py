@@ -542,8 +542,15 @@ class _ManualTimer:
 
 
 def _live_worker(root: Path, journal, epoch: int, scope):
+    from types import SimpleNamespace
+
     from tests.test_job004_process_provider import _Process, _ScopedLimiter
+    from sonder_runtime.adapters.process_liveness import PROCESS_DEAD
     from sonder_runtime.adapters.process_termination import ProcessTreeSupervisor
+
+    def _absent_group(_group, _sig):
+        # The fake pid is not a real group: never consult the host OS for it.
+        raise ProcessLookupError(_group)
 
     class _Running(_Process):
         """Runs until the containment scope is forcibly emptied."""
@@ -561,7 +568,13 @@ def _live_worker(root: Path, journal, epoch: int, scope):
     registry = SQLiteDurableJobRegistry(root / "jobs.db")
     limiter = _ScopedLimiter(scope)
     provider = SubprocessJobProvider(
-        registry, process_cleanup=ProcessTreeSupervisor(platform_name="posix"),
+        registry,
+        process_cleanup=ProcessTreeSupervisor(
+            os_module=SimpleNamespace(name="posix", killpg=_absent_group),
+            signal_module=SimpleNamespace(SIGKILL=9),
+            platform_name="posix",
+            process_probe=lambda _pid, _identity: (PROCESS_DEAD, None),
+        ),
         memory_limiter=limiter, platform_name="posix",
         launcher=lambda *a, **kw: _Running(),
         process_identity_resolver=lambda _pid: "stable",
@@ -585,7 +598,7 @@ def _envelope() -> RemoteJobEnvelope:
     )
 
 
-def test_live_cancel_binds_the_journaled_digest_before_the_provider_cancels(tmp_path, monkeypatch):
+def test_live_cancel_binds_the_journaled_digest_before_the_provider_cancels(tmp_path, monkeypatch, no_real_process_signals):
     monkeypatch.setattr(
         ComputeJobWorker, "_artifact_stage_base",
         staticmethod(lambda: tmp_path / "artifact-stages"),
@@ -620,7 +633,7 @@ def _lose_receipt_after_cancel(monkeypatch, provider) -> None:
     monkeypatch.setattr(provider, "cancel", cancel_then_lose)
 
 
-def test_cancel_crash_after_cleanup_is_proven_on_restart(tmp_path, monkeypatch):
+def test_cancel_crash_after_cleanup_is_proven_on_restart(tmp_path, monkeypatch, no_real_process_signals):
     """The effect ran; its receipt did not publish.  Restart proves it."""
     monkeypatch.setattr(
         ComputeJobWorker, "_artifact_stage_base",
@@ -653,7 +666,7 @@ def test_cancel_crash_after_cleanup_is_proven_on_restart(tmp_path, monkeypatch):
         restarted.cancel(job_id, REASON)
 
 
-def test_pending_cleanup_stays_fenced_until_the_provider_finishes_cleanup(tmp_path, monkeypatch):
+def test_pending_cleanup_stays_fenced_until_the_provider_finishes_cleanup(tmp_path, monkeypatch, no_real_process_signals):
     monkeypatch.setattr(
         ComputeJobWorker, "_artifact_stage_base",
         staticmethod(lambda: tmp_path / "artifact-stages"),
@@ -685,7 +698,7 @@ def test_pending_cleanup_stays_fenced_until_the_provider_finishes_cleanup(tmp_pa
     assert journal.get(intent_id).state is EffectState.COMPLETED
 
 
-def test_cancel_of_a_job_already_cancelled_by_another_path_stays_fenced(tmp_path, monkeypatch):
+def test_cancel_of_a_job_already_cancelled_by_another_path_stays_fenced(tmp_path, monkeypatch, no_real_process_signals):
     """A deadline cancel that finished first is not proof of the operator cancel.
 
     The live worker reports ``cancellation_requested`` for this request, not a

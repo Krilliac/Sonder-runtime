@@ -155,6 +155,8 @@ class ProcessTreeCleanupRequest:
     process_identity: str | None = None
     root_exited: bool = False
     live_handle: bool = field(default=False, kw_only=True)
+    # False: when the exited root's group still exists, report it and never signal it.
+    signal_survivors: bool = field(default=True, kw_only=True)
 
     def __post_init__(self) -> None:
         if not self.job_id.strip() or self.process_id <= 0:
@@ -171,6 +173,8 @@ class ProcessTreeCleanupRequest:
             raise ValueError("root_exited must be a Boolean")
         if type(self.live_handle) is not bool:
             raise ValueError("live_handle must be a Boolean")
+        if type(self.signal_survivors) is not bool:
+            raise ValueError("signal_survivors must be a Boolean")
 
 
 @dataclass(frozen=True, slots=True)
@@ -241,6 +245,9 @@ class JobRecoveryReport:
     cleanup_receipts: tuple[ProcessTreeCleanupReceipt, ...]
     interrupted_job_ids: tuple[str, ...]
     uncontained_job_ids: tuple[str, ...] = ()
+    deferred_cleanups: int = 0
+    # Records the proof-mode scan examined (0 in blanket mode).
+    scanned_records: int = 0
 
 
 class ProcessTreeCleanupContract(Protocol):
