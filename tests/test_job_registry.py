@@ -63,3 +63,64 @@ def test_job_registry_read_is_not_blocked_by_a_writer_holding_the_database(tmp_p
         writer.execute("ROLLBACK")
         writer.close()
     assert registry.get("held-read") is not None
+
+
+class _FakeSpawnedProcess:
+    pid = 4242
+
+    def __init__(self) -> None:
+        self._done = False
+
+    def poll(self):
+        return 0 if self._done else None
+
+    def wait(self, timeout=None):
+        self._done = True
+        return 0
+
+    def kill(self):
+        self._done = True
+
+
+class _NoopCleanup:
+    def cleanup(self, request):
+        from sonder_runtime.application.jobs.durable_registry import ProcessTreeCleanupReceipt
+
+        return ProcessTreeCleanupReceipt(request.job_id, True, complete=True)
+
+
+class _NoopMemoryLimiter:
+    def apply(self, process, limit_bytes):
+        raise AssertionError("unexpected memory limit")
+
+
+@pytest.mark.parametrize("durable", [True, False], ids=["sqlite", "in_memory"])
+def test_subprocess_job_provider_publishes_running_state_after_start(tmp_path, durable):
+    from sonder_runtime.adapters.execution.process_jobs import SubprocessJobProvider
+    from sonder_runtime.application.execution.process_jobs import ProcessJobRequest
+    from sonder_runtime.application.jobs.durable_registry import DurableJobRegistry
+
+    registry = SQLiteDurableJobRegistry(tmp_path / "jobs.db") if durable else DurableJobRegistry()
+    proc = _FakeSpawnedProcess()
+    provider = SubprocessJobProvider(
+        registry,
+        process_cleanup=_NoopCleanup(),
+        launcher=lambda *_a, **_kw: proc,
+        platform_name="posix",
+        memory_limiter=_NoopMemoryLimiter(),
+        process_identity_resolver=lambda _pid: "child-fingerprint",
+    )
+    started = provider.start(
+        ProcessJobRequest(
+            _identity("spawned-running"),
+            ("python", "-c", "pass"),
+            max_descendants=4,
+        )
+    )
+
+    assert started.record.status is JobStatus.RUNNING
+    assert registry.poll("spawned-running").status is JobStatus.RUNNING
+
+    waited = provider.wait("spawned-running")
+    assert waited.record.status is JobStatus.SUCCEEDED
+
