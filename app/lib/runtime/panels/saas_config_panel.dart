@@ -22,8 +22,8 @@ class SaasConfigPanel extends StatelessWidget {
           const SizedBox(height: SonderSpace.md),
           const Text(
             'SaaS mode, usage metering and per-feature toggles are set on the '
-            'server. This app cannot read or change them yet, so nothing here '
-            'is editable.',
+            'server with POST /v1/sonder/admin/saas (admin session). This app '
+            'does not call that route yet, so nothing here is editable.',
           ),
         ],
       ),

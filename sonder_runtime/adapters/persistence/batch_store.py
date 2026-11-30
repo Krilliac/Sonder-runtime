@@ -77,7 +77,7 @@ def create_job(*, name: str, request_owner: str, request_role: str, spec: JobSpe
 
 def get_job(job_id: str) -> JobRecord | None:
     """Return the job after reconciling dead owners, or ``None``."""
-    fanout_store.reconcile_stale_runs()
+    fanout_store.reconcile_for_read()
     conn = fanout_store._connect()
     try:
         row = conn.execute("SELECT * FROM batch_jobs WHERE id=?", (str(job_id),)).fetchone()
@@ -281,7 +281,7 @@ def _state(row: sqlite3.Row) -> StepState:
 
 def step_states(job_id: str) -> dict[tuple[str, str], StepState]:
     """Every step that has a child run, read from its single result row."""
-    fanout_store.reconcile_stale_runs()
+    fanout_store.reconcile_for_read()
     conn = fanout_store._connect()
     try:
         rows = conn.execute(_STEP_COLUMNS + "r.batch_job_id=?", (str(job_id),)).fetchall()
@@ -303,7 +303,7 @@ def step_state_for_run(run_id: str) -> StepState | None:
 def recent_jobs(*, request_owner: str | None, include_finished: bool, limit: int) -> list[dict[str, Any]]:
     """A content-free job history: ids, states and counts only (no names or inputs)."""
     limit = max(1, min(int(limit), 100))
-    fanout_store.reconcile_stale_runs()
+    fanout_store.reconcile_for_read()
     clauses, values = [], []
     if request_owner is not None:
         clauses.append("j.request_owner=?")

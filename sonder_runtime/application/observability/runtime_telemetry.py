@@ -473,6 +473,7 @@ class _Attempt:
     error_code: str | None = None
     finished: bool = False
     timings: dict[str, object] = field(default_factory=dict)
+    upstream_request_id: str | None = None
 
 
 @dataclass
@@ -880,7 +881,7 @@ class RuntimeTelemetry:
 
     def provider_send_finished(
         self, handle, *, model=None, prompt_tokens=None, completion_tokens=None,
-        error_code=None, timings=None,
+        error_code=None, timings=None, upstream_request_id=None,
     ) -> None:
         """Observer hook: emit ``route.changed`` (if any) and ``route.selected``."""
         if handle is None:
@@ -895,6 +896,7 @@ class RuntimeTelemetry:
             attempt.completion_tokens = clean_completion
             attempt.error_code = bounded_label(error_code)
             attempt.timings = clean_timings
+            attempt.upstream_request_id = sanitize_correlation_id(upstream_request_id)
             attempt.finished = True
         previous = turn._previous(attempt)
         target = turn.owner if isinstance(turn.owner, RuntimeTelemetry) else self
@@ -918,6 +920,7 @@ class RuntimeTelemetry:
             "attempt": attempt.number,
             "status": "error" if attempt.error_code else "ok",
             "error_code": attempt.error_code,
+            "upstream_request_id": attempt.upstream_request_id,
         }
         if clean_timings:
             route_fields.update(_export_timing_attributes(clean_timings))
