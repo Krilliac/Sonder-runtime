@@ -45,6 +45,29 @@ void main() {
         WorkRun.fromJson({'id': _runId, 'status': 'bogus'}).status, 'unknown');
   });
 
+  test('delegated runs with output report hasAnswer; busy runs do not', () {
+    expect(
+      const WorkRun(
+        id: _runId,
+        status: 'delegated',
+        output: 'autopilot started',
+      ).hasAnswer,
+      isTrue,
+    );
+    expect(
+      const WorkRun(id: _runId, status: 'delegated').hasAnswer,
+      isFalse,
+    );
+    expect(
+      const WorkRun(
+        id: _runId,
+        status: 'busy',
+        output: 'autopilot not started: capacity reached',
+      ).hasAnswer,
+      isFalse,
+    );
+  });
+
   test('the runs panel names busy and delegated runs', () {
     const delegated = WorkRun(id: _runId, status: 'delegated');
     const busy = WorkRun(id: _runId, status: 'busy');

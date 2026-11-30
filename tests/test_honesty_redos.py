@@ -335,6 +335,10 @@ def test_negated_claim_does_not_mask_later_unnegated_web_or_read_claim():
 _ACK_HEAD = "I will work on: "
 _WATCH = " watch GET /v1/work-runs/"
 _RUN_HEX = "0123456789abcdef" * 2
+_VALID_ACK = (
+    f"{_ACK_HEAD}task. Mode: autopilot.{_WATCH}wr-{_RUN_HEX}; "
+    f"cancel with POST /v1/work-runs/wr-{_RUN_HEX}/cancel."
+)
 
 
 def _work_claim_inputs(n: int) -> dict[str, str]:
@@ -369,15 +373,43 @@ def test_work_run_claim_guard_stays_linear_on_adversarial_replies(name):
     assert large_time / small_time < 8
 
 
+def test_work_run_claim_guard_stays_linear_on_large_user_text_with_repeated_quoted_ids():
+    from sonder_runtime.application.chat.honesty import guard_unbacked_work_run_claim
+
+    run_id = "wr-" + _RUN_HEX
+    small_user = "u" * 25_000 + " " + run_id
+    large_user = "u" * 100_000 + " " + run_id
+    small_reply = (run_id + " ") * 600
+    large_reply = (run_id + " ") * 2_400
+
+    assert _best_cpu_time(
+        lambda: guard_unbacked_work_run_claim(large_reply, lambda _rid: False, user_text=large_user),
+        _FAST_SECONDS,
+    ) < _FAST_SECONDS
+    small_time, large_time = _measure_scaling_pair(
+        lambda: guard_unbacked_work_run_claim(small_reply, lambda _rid: False, user_text=small_user),
+        lambda: guard_unbacked_work_run_claim(large_reply, lambda _rid: False, user_text=large_user),
+    )
+    assert large_time / small_time < 8
+    assert guard_unbacked_work_run_claim(
+        small_reply, lambda _rid: False, user_text=small_user,
+    ) == small_reply
+
+
 def _lane_inputs(n: int) -> dict[str, str]:
+    from sonder_runtime.application.chat.lane_followups import HOST_RECORD_MARKER
+
+    ack_tail_para = _ACK_HEAD + "x. Mode: y." + (_WATCH + "wr-" + _RUN_HEX + "; ") * 40
+    mode_para = _ACK_HEAD + ". Mode: " * 200 + _WATCH + "wr-" + _RUN_HEX + "; cancel with POST /v1/work-runs/wr-" + _RUN_HEX + "/cancel."
     return {
-        "ack-tail-run": _ACK_HEAD + ("x. Mode: y." + _WATCH + "wr-" + _RUN_HEX + "; ") * n,
-        "mode-run": _ACK_HEAD + ". Mode: " * n,
-        "narration-like": "\n\n".join(["Agent " + "a" * 30 + ". Result: x"] * n),
-        "work-lane-like": "\n\n".join(["Work " + "z" * 30 + "; the lane did not complete."] * n),
-        "header-like": "\n\n".join(
+        "ack-tail-run": _VALID_ACK + "\n\n" + "\n\n".join([ack_tail_para] * max(1, n // 40)),
+        "mode-run": "\n\n".join([mode_para] * max(1, n // 40)),
+        "narration-like": _VALID_ACK + "\n\n" + "\n\n".join(["Agent " + "a" * 30 + ". Result: x"] * n),
+        "work-lane-like": _VALID_ACK + "\n\n" + "\n\n".join(["Work " + "z" * 30 + "; the lane did not complete."] * n),
+        "header-like": _VALID_ACK + "\n\n" + "\n\n".join(
             ["sonder execution decision\n  mode: x\n  source: y\n  reason: z"] * n),
-        "run-lines": "\n\n".join(["Work run wr-" + _RUN_HEX + " was"] * n),
+        "run-lines": _VALID_ACK + "\n\n" + "\n\n".join(["Work run wr-" + _RUN_HEX + " was"] * n),
+        "nested-marker": HOST_RECORD_MARKER[:12] * n + HOST_RECORD_MARKER[12:] * n,
     }
 
 
@@ -390,11 +422,13 @@ def test_lane_follow_up_parsing_stays_linear_on_adversarial_history(name):
 
     def parse(text: str) -> object:
         history = [{"role": "user", "content": text}, {"role": "assistant", "content": text}]
-        lane_followups.mark_lane_records(history, owns_everything)
+        marked = lane_followups.mark_lane_records(history, owns_everything)
+        if name == "nested-marker":
+            assert all(lane_followups.HOST_RECORD_MARKER not in item["content"] for item in marked)
         return lane_followups.lane_retry_objective("try again", history, owns_everything)
 
-    small = _lane_inputs(500)[name]
-    large = _lane_inputs(2_000)[name]
+    small = _lane_inputs(400)[name]
+    large = _lane_inputs(1_600)[name]
     assert _best_cpu_time(lambda: parse(large), _FAST_SECONDS) < _FAST_SECONDS
     small_time, large_time = _measure_scaling_pair(lambda: parse(small), lambda: parse(large))
     assert large_time / small_time < 8
@@ -411,3 +445,24 @@ def test_retry_detection_is_bounded_on_long_prompts(text):
 
     assert _best_cpu_time(lambda: is_retry_request(text), _FAST_SECONDS) < _FAST_SECONDS
     assert is_retry_request(text) is False
+
+
+def test_lane_followup_and_work_run_regexes_directly_stay_linear():
+    from sonder_runtime.application.chat import honesty, lane_followups
+
+    cases = [
+        ("work-run-id", honesty._WORK_RUN_ID_RE.findall, lambda n: ("wr-" + "a" * 31 + "z ") * n),
+        ("ack-tail", lane_followups._ACK_TAIL.search, lambda n: (_WATCH + "wr-" + _RUN_HEX + "; ") * n),
+        ("ack-mode", lane_followups._ACK_MODE.search, lambda n: ". Mode: " * n),
+        ("narration-line", lane_followups._NARRATION_LINE.match, lambda n: "Agent " + "a" * n),
+        ("retry-regex", lane_followups._RETRY.fullmatch, lambda n: "again" + " " * n + "x"),
+    ]
+    for _label, fn, build in cases:
+        small = build(2_000)
+        large = build(8_000)
+        assert _best_cpu_time(lambda fn=fn, large=large: fn(large), _FAST_SECONDS) < _FAST_SECONDS
+        small_time, large_time = _measure_scaling_pair(
+            lambda fn=fn, small=small: fn(small),
+            lambda fn=fn, large=large: fn(large),
+        )
+        assert large_time / small_time < 8

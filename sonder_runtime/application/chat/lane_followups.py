@@ -141,15 +141,36 @@ def _verified_ack(paragraphs: Sequence[str], run_exists: RunExists) -> bool:
     return False
 
 
+_HOST_RECORD_MARKER_BYTES = HOST_RECORD_MARKER.encode("utf-8")
+
+
 def _without_marker(text: str) -> str:
-    return text.replace(HOST_RECORD_MARKER, "") if HOST_RECORD_MARKER in text else text
+    """Remove every occurrence of :data:`HOST_RECORD_MARKER`, including nested ones, in O(n)."""
+    if HOST_RECORD_MARKER not in text:
+        return text
+    marker = _HOST_RECORD_MARKER_BYTES
+    n = len(marker)
+    buf = bytearray()
+    for piece in text.split(HOST_RECORD_MARKER):
+        raw = piece.encode("utf-8", errors="surrogatepass")
+        for offset in range(0, len(raw), n):
+            chunk = raw[offset : offset + n]
+            buf.extend(chunk)
+            start = max(0, len(buf) - len(chunk) - n + 1)
+            while True:
+                idx = buf.find(marker, start)
+                if idx < 0:
+                    break
+                del buf[idx : idx + n]
+                start = max(0, idx - n + 1)
+    return buf.decode("utf-8", errors="surrogatepass")
 
 
 def is_lane_record(content: object, run_exists: RunExists) -> bool:
     """True when *content* is the host text of one of this caller's lane turns."""
     if not isinstance(content, str) or len(content) > _MAX_RECORD_CHARS:
         return False
-    return _verified_ack(_paragraphs(content), run_exists)
+    return _verified_ack(_paragraphs(_without_marker(content)), run_exists)
 
 
 def host_lane_record(content: object, run_exists: RunExists) -> str | None:

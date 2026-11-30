@@ -36,7 +36,10 @@ _BUSY = re.compile(
 # is retryable (busy); the operator's unattended-verifier policy declining the
 # run is a refusal; any other start failure is failed.
 _AUTOPILOT_BUSY = "autopilot not started: capacity reached"
-_AUTOPILOT_REFUSED = "autopilot not started: no verifier tool is allowed unattended"
+_AUTOPILOT_REFUSED = (
+    "autopilot not started: no verifier tool is allowed unattended",
+    "autopilot request rejected:",
+)
 _AUTOPILOT_FAILED = ("autopilot request failed:", "autopilot not started")
 _DELEGATING_LINKS = frozenset({"fleet", "autopilot"})
 
@@ -58,15 +61,16 @@ def classify_output(output) -> str:
         if not text:
             return "unknown"
     first = text.splitlines()[0]
-    if first.lower().startswith("refused"):
+    first_lower = first.lower()
+    if first_lower.startswith("refused"):
         return "refused"
     if _FAILURE.match(first):
         return "busy" if _BUSY.search(first) else "failed"
-    if first.startswith(_AUTOPILOT_BUSY):
+    if first_lower.startswith(_AUTOPILOT_BUSY):
         return "busy"
-    if first.startswith(_AUTOPILOT_REFUSED):
+    if first_lower.startswith(_AUTOPILOT_REFUSED):
         return "refused"
-    if first.startswith(_AUTOPILOT_FAILED):
+    if first_lower.startswith(_AUTOPILOT_FAILED):
         return "failed"
     return "returned"
 

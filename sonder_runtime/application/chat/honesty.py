@@ -673,7 +673,7 @@ _ACK_PARTS = ("I will work on: ", " Mode: ", " watch GET /v1/work-runs/")
 def _imitates_work_ack(text: str) -> bool:
     start, mode, watch = _ACK_PARTS
     return any(
-        line.startswith(start) and mode in line and watch in line
+        line.lstrip().startswith(start) and mode in line and watch in line
         for line in text.splitlines()
     )
 
@@ -711,10 +711,11 @@ def guard_unbacked_work_run_claim(
     if not isinstance(reply, str) or not reply:
         return reply
     quoted = user_text if isinstance(user_text, str) else ""
+    quoted_ids = frozenset(_WORK_RUN_ID_RE.findall(quoted)) if "wr-" in quoted else frozenset()
     unknown, checked = "", set()
     for match in _WORK_RUN_ID_RE.finditer(reply):
         run_id = match.group(0)
-        if run_id in checked or run_id in quoted:
+        if run_id in checked or run_id in quoted_ids:
             continue
         if len(checked) >= MAX_WORK_RUN_CLAIM_LOOKUPS:
             unknown = run_id
@@ -727,8 +728,9 @@ def guard_unbacked_work_run_claim(
         if not found:
             unknown = run_id
             break
+    user_pasted_ack = all(part in quoted for part in _ACK_PARTS)
     imitated_ack = (
-        not unknown and _ACK_PARTS[0] not in quoted and _imitates_work_ack(reply)
+        not unknown and not user_pasted_ack and _imitates_work_ack(reply)
     )
     if not unknown and not imitated_ack:
         return reply

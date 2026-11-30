@@ -103,7 +103,8 @@ class WorkRun {
   bool get narrationComplete => progressComplete;
 
   /// True when [output] is the answer the chat turn was waiting for.
-  bool get hasAnswer => status == 'returned' && output.isNotEmpty;
+  bool get hasAnswer =>
+      (status == 'returned' || status == 'delegated') && output.isNotEmpty;
 
   /// `wr-7c1e…` style short id for rows and titles; the full id stays in
   /// semantics and copy actions.
