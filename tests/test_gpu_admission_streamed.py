@@ -829,9 +829,13 @@ def test_the_transport_timeout_is_what_is_left_after_the_wait(tmp_path, monkeypa
 
     gateway = OpenAICompatibleGateway(
         OpenAICompatibleConfig(BACKEND, model="giant-moe"), transport=transport)
+    # A generous deadline: a loaded CI runner can delay the waiting thread by seconds, and
+    # the test only needs the transport timeout to be shorter by at least the time queued.
+    timeout = 30.0
     _generate_while_slot_is_held(
-        service, gateway, token=_Token(), timeout=5.0, hold_seconds=0.6, on_release=lambda: None)
-    assert len(seen) == 1 and seen[0] < 5.0 - 0.4
+        service, gateway, token=_Token(), timeout=timeout, hold_seconds=0.6,
+        on_release=lambda: None)
+    assert len(seen) == 1 and seen[0] < timeout - 0.4
 
 
 def test_a_streamed_placement_error_names_the_variable_and_model():
