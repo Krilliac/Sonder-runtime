@@ -12,6 +12,7 @@ import contextlib
 import hashlib
 import inspect
 import json
+import uuid
 from collections.abc import Callable, Iterator, Mapping, Sequence
 from typing import Any
 
@@ -480,6 +481,27 @@ def served_control_guard_for(
     )
 
 
+def _slash_error_correlation_id(serve_mod: Any, context: Any) -> str:
+    if isinstance(context, Mapping):
+        cid = str(context.get("correlation_id") or "").strip()
+        if cid:
+            return cid
+    lifecycle = getattr(serve_mod, "sonder_lifecycle", None)
+    if lifecycle is not None:
+        current_fn = getattr(lifecycle, "current_context", None)
+        if callable(current_fn):
+            ambient = current_fn()
+            cid = str(getattr(ambient, "correlation_id", "") or "").strip()
+            if cid:
+                return cid
+        new_fn = getattr(lifecycle, "new_correlation_id", None)
+        if callable(new_fn):
+            cid = str(new_fn() or "").strip()
+            if cid:
+                return cid
+    return uuid.uuid4().hex[:12]
+
+
 def run_catalogued_tool_gated(
     serve_mod: Any,
     line: str,
@@ -569,6 +591,7 @@ def run_catalogued_tool_gated(
                 stack.enter_context(serve_mod.server.served_control_guard(control_guard))
             return str(handler(**kwargs))
 
+    redact_errors = context is not None and context.get("mode") != "local-open"
     try:
         if (
             tool_name in serve_mod._SCOPED_TASK_TOOLS
@@ -577,8 +600,22 @@ def run_catalogued_tool_gated(
             return str(serve_mod._served_task_tool(tool_name, kwargs, context))
         return str(serve_mod._narrate_http_command(tool_name, kwargs, _run_handler, context))
     except TypeError as error:
+        if redact_errors:
+            correlation_id = _slash_error_correlation_id(serve_mod, context)
+            serve_mod._serve_logger.error(
+                f"catalogued tool execution failed: tool={tool_name!r}, correlation={correlation_id!r}",
+                exc_info=True,
+            )
+            return "%s failed (correlation id %s)" % (tool_name, correlation_id)
         return "%s: %s" % (tool_name, error)
     except Exception as error:
+        if redact_errors:
+            correlation_id = _slash_error_correlation_id(serve_mod, context)
+            serve_mod._serve_logger.error(
+                f"catalogued tool execution failed: tool={tool_name!r}, correlation={correlation_id!r}",
+                exc_info=True,
+            )
+            return "%s failed (correlation id %s)" % (tool_name, correlation_id)
         serve_mod._serve_logger.error(
             f"catalogued tool execution failed: tool={tool_name!r}", exc_info=True,
         )
