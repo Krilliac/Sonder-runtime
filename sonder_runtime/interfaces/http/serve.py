@@ -2786,10 +2786,9 @@ class Handler(BaseHTTPRequestHandler):
 
     def _sonder_health_nonce(self):
         """Return a valid private challenge without revealing why one failed."""
-        client_host = self.client_address[0] if self.client_address else ""
         nonce = self.headers.get(sonder_health.NONCE_HEADER, "")
         if (
-            not _is_loopback_host(client_host)
+            not self._peer_is_loopback()
             or not token_is_configured(LAUNCHER_HEALTH_TOKEN)
             or RUNTIME_ROLE != sonder_health.MANAGED_ROLE
             or not sonder_health.nonce_is_valid(nonce)
