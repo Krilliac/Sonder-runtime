@@ -555,6 +555,46 @@ _IMAGE_DRAW_VERB_RE = re.compile(
     r"(?:\s+(?:me|us))?\s+(?P<rest>\S.*)$",
     re.I,
 )
+# A request that names the picture without a verb: "image of anything random",
+# "a picture of a red fox", "i'd like a drawing of a castle".  Measured
+# 2026-11-30: "image of anything random" reached plain chat, whose model could
+# only tell the user to type /image themselves.
+_IMAGE_NOUN_LEAD_RE = re.compile(
+    r"^(?:(?:please|can you|could you|would you|will you)\s+)*"
+    r"(?:(?:i\s+(?:want|need)|i(?:'d|\s+would)\s+like|give\s+me|get\s+me|"
+    r"(?:can|could|may)\s+i\s+(?:get|have))\s+)?"
+    r"(?P<prompt>(?:(?:a|an|one|some|another)\s+)?"
+    r"(?:(?:new|cool|nice|pretty|cute|funny|random|quick)\s+)*"
+    r"(?:image|picture|pic|photo|photograph|illustration|drawing|painting|"
+    r"sketch|wallpaper|portrait)\s+"
+    r"(?:of|showing|depicting)\s+(?P<rest>\S.*))$",
+    re.I,
+)
+# "image of this", "picture of my screen", "photo of what?" point at something
+# that already exists (or ask about it); nothing can be generated from them.
+_IMAGE_NOUN_REFERENCE_RE = re.compile(
+    r"^(?:this|that|these|those|it|them|what|which|who|whom|whose|where|when|"
+    r"why|how|me|my|mine|us|our|ours|you|your|yours)\b",
+    re.I,
+)
+# A statement or report about an existing image rather than a request for one:
+# "image of the dashboard is attached", "picture of the error I uploaded".
+# A relative clause ("a cat that is asleep") still describes the picture.
+_IMAGE_NOUN_STATEMENT_RE = re.compile(
+    r"\b(?:attached|uploaded|enclosed|below|above|i\s+(?:sent|shared|posted|took|"
+    r"have|had|got|saw|found|made|drew))\b"
+    r"|(?<!\bthat\s)(?<!\bwhich\s)(?<!\bwho\s)"
+    r"\b(?:is|are|was|were|isn't|aren't|wasn't|won't|doesn't|didn't|can't|cannot|"
+    r"looks|seems|shows|says|means|fails|failed)\b",
+    re.I,
+)
+# "image" is also a disk/container artefact: "image of ubuntu", "an image of the vm".
+_IMAGE_NOUN_SYSTEM_RE = re.compile(
+    r"\b(?:docker|container|podman|kubernetes|k8s|iso|disk|drive|partition|"
+    r"firmware|kernel|vm|virtual\s+machine|backup|registry|ubuntu|debian|"
+    r"linux|windows\s+\d+)\b",
+    re.I,
+)
 _IMAGE_GEN_EXCLUDE_RE = re.compile(
     r"\b(?:script|python|javascript|typescript|dart|rust|java|c\+\+|c#|golang|"
     r"code|function|class|method|module|package|library|api|endpoint|server|"
@@ -583,7 +623,7 @@ def classify_image_generation(text):
         return None
     match = _IMAGE_GEN_LEAD_RE.match(value) or _IMAGE_DRAW_VERB_RE.match(value)
     if not match:
-        return None
+        return _noun_led_image_prompt(value)
     rest = (match.group("rest") or "").strip()
     if _CONTENT_ONLY_FOLLOWUP_RE.search(rest.lower()) or _CONTENT_ONLY_PERSIST_RE.search(rest.lower()):
         return None
@@ -598,6 +638,31 @@ def classify_image_generation(text):
         flags=re.I,
     ).strip(" .!?")
     return cleaned or value
+
+
+def _noun_led_image_prompt(value):
+    """The prompt of a verbless image request ("image of X"), or ``None``.
+
+    Kept narrow on purpose: the picture must be named first and described
+    after "of", and anything that points at an existing image, reports on one,
+    asks a question, or means a system image stays with chat.
+    """
+    match = _IMAGE_NOUN_LEAD_RE.match(value)
+    if not match:
+        return None
+    if "?" in value and not re.match(r"(?:can|could|may|would|will)\b", value, re.I):
+        return None
+    rest = match.group("rest").strip()
+    lowered_rest = rest.lower()
+    if (
+        _IMAGE_NOUN_REFERENCE_RE.match(rest)
+        or _IMAGE_NOUN_STATEMENT_RE.search(rest)
+        or _IMAGE_NOUN_SYSTEM_RE.search(rest)
+        or _CONTENT_ONLY_FOLLOWUP_RE.search(lowered_rest)
+        or _CONTENT_ONLY_PERSIST_RE.search(lowered_rest)
+    ):
+        return None
+    return match.group("prompt").strip(" .!?") or None
 
 
 _GIF_SLASH_RE = re.compile(r"^/gif(?:\s+(?P<arg>.*))?$", re.I)

@@ -82,9 +82,9 @@ class ImageModelDiscoveryTests(unittest.TestCase):
         self.assertFalse(image_generation.is_image_generation_model_name("qwen3-coder:30b"))
         self.assertFalse(image_generation.is_image_generation_model_name("nomic-embed-text"))
 
-    def test_auto_discovers_ollama_image_model_and_calls_generate(self):
-        # Local Ollama /api/generate image synthesis is retired; without SONDER_IMAGE_API_URL
-        # discovery falls back cleanly to local assetgen.
+    def test_discovered_ollama_image_model_is_not_a_backend(self):
+        # Local Ollama /api/generate image synthesis is retired; without
+        # SONDER_IMAGE_API_URL nothing can draw, and no stand-in is drawn.
         def fake_open_url(req, timeout=30, **_kwargs):
             return _FakeResponse({
                 "models": [
@@ -97,52 +97,45 @@ class ImageModelDiscoveryTests(unittest.TestCase):
         with TemporaryDirectory() as tmp:
             with mock.patch.dict(os.environ, {"SONDER_IMAGE_API_URL": "", "SONDER_IMAGE_MODEL": ""}, clear=False), \
                  mock.patch.object(image_generation.ollama_endpoint, "open_url", side_effect=fake_open_url):
-                result = image_generation.generate_chat_image(
-                    "neon cyberpunk fox",
-                    state_home=tmp,
-                    ollama_endpoints=("http://127.0.0.1:11434",),
-                )
-            self.assertEqual(result.backend_kind, "assetgen")
-            self.assertEqual(result.model_id, "sonder-assetgen")
-            self.assertTrue(result.used_fallback)
-            self.assertIn("](data:image/png;base64,", result.markdown)
-            self.assertTrue(Path(result.saved_path).is_file())
+                with self.assertRaises(image_generation.ImageBackendUnavailable):
+                    image_generation.generate_chat_image(
+                        "neon cyberpunk fox",
+                        state_home=tmp,
+                        ollama_endpoints=("http://127.0.0.1:11434",),
+                    )
+            self.assertFalse((Path(tmp) / "generated-images").exists())
 
-    def test_falls_back_cleanly_to_assetgen_when_no_image_model_installed(self):
+    def test_no_image_backend_raises_instead_of_drawing_a_placeholder(self):
         def fake_open_url(req, timeout=30, **_kwargs):
             return _FakeResponse({"models": [{"name": "qwen3-vl:8b-instruct"}, {"name": "sonder:latest"}]})
 
         with TemporaryDirectory() as tmp:
             with mock.patch.dict(os.environ, {"SONDER_IMAGE_API_URL": "", "SONDER_IMAGE_MODEL": ""}, clear=False), \
                  mock.patch.object(image_generation.ollama_endpoint, "open_url", side_effect=fake_open_url):
-                result = image_generation.generate_chat_image(
-                    "a random image",
-                    state_home=tmp,
-                    ollama_endpoints=("http://127.0.0.1:11434",),
-                )
-            self.assertEqual(result.backend_kind, "assetgen")
-            self.assertEqual(result.model_id, "sonder-assetgen")
-            self.assertTrue(result.used_fallback)
-            self.assertEqual((result.width, result.height), (512, 320))
-            self.assertIn("](data:image/png;base64,", result.markdown)
-            self.assertIn("SONDER_IMAGE_API_URL", result.markdown)
-            saved = Path(result.saved_path)
-            self.assertTrue(saved.is_file())
-            self.assertTrue(saved.read_bytes().startswith(b"\x89PNG\r\n\x1a\n"))
+                with self.assertRaises(image_generation.ImageBackendUnavailable) as raised:
+                    image_generation.generate_chat_image(
+                        "a random image",
+                        state_home=tmp,
+                        ollama_endpoints=("http://127.0.0.1:11434",),
+                    )
+            # The exception carries the operator detail; chat surfaces reword it.
+            self.assertIn("SONDER_IMAGE_API_URL", str(raised.exception))
+            self.assertIsInstance(raised.exception, RuntimeError)
+            self.assertFalse((Path(tmp) / "generated-images").exists())
 
     def test_uses_default_home_when_state_home_omitted(self):
-        def fake_open_url(req, timeout=30, **_kwargs):
-            return _FakeResponse({"models": []})
-
         with TemporaryDirectory() as tmp:
             image_generation.runtime_paths.configure_home(tmp)
             try:
-                with mock.patch.dict(os.environ, {"SONDER_IMAGE_API_URL": "", "SONDER_IMAGE_MODEL": ""}, clear=False), \
-                     mock.patch.object(image_generation.ollama_endpoint, "open_url", side_effect=fake_open_url):
-                    result = image_generation.generate_chat_image(
-                        "a random image",
-                        ollama_endpoints=("http://127.0.0.1:11434",),
-                    )
+                with mock.patch.dict(
+                    os.environ,
+                    {"SONDER_IMAGE_API_URL": "http://127.0.0.1:11440", "SONDER_IMAGE_MODEL": "sdxl-turbo"},
+                    clear=False,
+                ), mock.patch.object(
+                    image_generation, "_call_openai_image_api", return_value=(_TINY_PNG, "image/png"),
+                ):
+                    result = image_generation.generate_chat_image("a random image")
+                self.assertFalse(result.used_fallback)
                 self.assertTrue(Path(result.saved_path).is_relative_to(Path(tmp) / "generated-images"))
             finally:
                 image_generation.runtime_paths.reset_home()

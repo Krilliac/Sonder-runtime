@@ -278,7 +278,7 @@ Sonder includes dedicated chat media routing (`sonder_runtime/application/image_
 1. **OpenAI-compatible Image API (`SONDER_IMAGE_API_URL`):** Loopback HTTP or remote HTTPS endpoint implementing `POST /v1/images/generations` (`response_format: "b64_json"`).
 2. **Explicit image model (`SONDER_IMAGE_MODEL` or selecting an image model directly in chat):** Routed to the configured image API or Ollama `/api/generate`.
 3. **Auto-discovered Ollama image models:** Scans `/api/tags` for image-generation models (`z-image`, `flux`, `sdxl`, `stable-diffusion`, `sd3`, `diffusion`, etc., excluding image-to-text vision models like `-vl`, `llava`, `moondream`).
-4. **Built-in instant fallback (`sonder-assetgen`):** Pure-Python procedural PNG (for `/image`) or animated GIF89a (for `/gif`) synthesis so chat renders inline media immediately even if no diffusion backend is active.
+4. **No backend configured:** `/image`, `/gif` and plain-language image requests reply that image generation isn't set up on this server and draw nothing. A stand-in picture is never returned as the answer to a prompt. (If a configured backend fails while animating a GIF, the reply is a procedural animation labelled as a placeholder that was not generated from the prompt.)
 
 **Recommended cross-platform local setup (`stable-diffusion.cpp` `sd-server`):**
 Because Ollama's experimental image runner currently requires Apple MLX on macOS, Windows and Linux hosts can run `sd-server` (from `stable-diffusion.cpp`) with a fast single-file checkpoint such as SDXL-Turbo quantized to `q8_0` at load time and bounded to a secondary GPU / integrated GPU so primary LLM VRAM stays untouched:

@@ -1,0 +1,423 @@
+"""Web-chat image requests: plain-language routing and honest no-backend replies.
+
+Regression for a hosted web-chat session (2026-11-30): "image of anything
+random" went to tool-less chat, whose model told the user to type ``/image``
+themselves; ``/image ...`` then drew a generic procedural scene (moon, hills,
+diamonds) unrelated to the prompt, captioned it with the prompt, and appended
+an operator note about ``SONDER_IMAGE_API_URL``.
+"""
+from __future__ import annotations
+
+import base64
+import json
+import logging
+from types import SimpleNamespace
+
+import pytest
+
+import intents
+import server
+from sonder_runtime.adapters import image_generation
+from sonder_runtime.adapters.persistence import session_repository
+from sonder_runtime.bootstrap import app as bootstrap_app
+from sonder_runtime.interfaces.http import media_routes, serve
+
+DEVELOPER = {"mode": "account", "authorized": True, "api_key": False,
+             "account": {"username": "alice", "role": "developer"}}
+HOSTED_USER = {"mode": "account", "authorized": True, "api_key": False,
+               "account": {"username": "bob", "role": "user"}}
+REPORTED_PROMPT = "image of anything random"
+NOT_SET_UP = "Image generation isn't set up on this server, so no image was made."
+_TINY_PNG = base64.b64decode(
+    "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8DwHwAFBQIAX8jx0gAAAABJRU5ErkJggg=="
+)
+_IMAGE_DATA_URL = (
+    "data:image/png;base64," + base64.b64encode(_TINY_PNG).decode("ascii")
+)
+
+
+def _generated_files(state):
+    out_dir = state.out_dir
+    return sorted(path.name for path in out_dir.glob("*")) if out_dir.is_dir() else []
+
+
+def _no_backend(monkeypatch):
+    monkeypatch.setenv("SONDER_IMAGE_API_URL", "")
+    monkeypatch.setenv("SONDER_IMAGE_MODEL", "")
+
+
+def _fake_backend(monkeypatch, calls):
+    monkeypatch.setenv("SONDER_IMAGE_API_URL", "http://127.0.0.1:11440")
+    monkeypatch.setenv("SONDER_IMAGE_MODEL", "sdxl-turbo")
+    monkeypatch.setattr(
+        image_generation, "_call_openai_image_api",
+        lambda _backend, prompt, *, timeout: calls.append(prompt) or (_TINY_PNG, "image/png"),
+    )
+
+
+# 1. Which sentences ask for an image ------------------------------------------
+
+@pytest.mark.parametrize("text, prompt", [
+    (REPORTED_PROMPT, "image of anything random"),
+    ("Image of anything random.", "Image of anything random"),
+    ("an image of a red fox in the snow", "an image of a red fox in the snow"),
+    ("picture of a castle at sunset", "picture of a castle at sunset"),
+    ("a photo of a cat that is sleeping", "a photo of a cat that is sleeping"),
+    ("i want a picture of a dragon", "a picture of a dragon"),
+    ("I'd like an image of a lighthouse", "an image of a lighthouse"),
+    ("give me an image of a neon city", "an image of a neon city"),
+    ("can i get a picture of a mountain lake?", "a picture of a mountain lake"),
+    ("draw a cat", "a cat"),
+    ("generate a picture of a cat", "a picture of a cat"),
+])
+def test_plain_language_image_requests_are_classified_for_generation(text, prompt):
+    assert intents.classify_image_generation(text) == prompt
+
+
+@pytest.mark.parametrize("text", [
+    "describe this image",
+    "what's in the image",
+    "what is in this picture?",
+    "is this an image of a cat?",
+    "image of what?",
+    "image of a cat?",
+    "image of this",
+    "picture of my screen",
+    "why is the image of the cat blurry",
+    "can you describe the picture of the fox",
+    "tell me about the image of god in genesis",
+    "look at this image of a cat",
+    "i have an image of a cat",
+    "image of the dashboard is attached",
+    "picture of the error I uploaded",
+    "photo of the build failed",
+    "the image of the company matters",
+    "image of ubuntu 22.04",
+    "a docker image of the api",
+    "image processing of signals",
+    "image of a cat and then save it to the repo",
+    "/image a cat",
+])
+def test_questions_and_statements_about_images_are_not_generation_requests(text):
+    assert intents.classify_image_generation(text) is None
+
+
+# 2. The adapter never draws a stand-in ----------------------------------------
+
+def test_no_backend_raises_and_writes_nothing(monkeypatch, tmp_path):
+    _no_backend(monkeypatch)
+    with pytest.raises(image_generation.ImageBackendUnavailable):
+        image_generation.generate_chat_image("a red fox", state_home=tmp_path)
+    with pytest.raises(image_generation.ImageBackendUnavailable):
+        image_generation.generate_chat_gif("a red fox", state_home=tmp_path)
+    assert not (tmp_path / "generated-images").exists()
+
+
+def test_model_name_without_an_image_api_is_still_no_backend(monkeypatch, tmp_path):
+    # Local Ollama image generation is retired, so a model name alone cannot draw.
+    monkeypatch.setenv("SONDER_IMAGE_API_URL", "")
+    monkeypatch.setenv("SONDER_IMAGE_MODEL", "sdxl-turbo")
+    with pytest.raises(image_generation.ImageBackendUnavailable):
+        image_generation.generate_chat_image("a red fox", state_home=tmp_path)
+    assert not (tmp_path / "generated-images").exists()
+
+
+def test_failed_image_api_raises_instead_of_drawing_a_stand_in(monkeypatch, tmp_path):
+    monkeypatch.setenv("SONDER_IMAGE_API_URL", "http://127.0.0.1:11440")
+
+    def refuse(_backend, _prompt, *, timeout):
+        raise OSError("connection refused")
+
+    monkeypatch.setattr(image_generation, "_call_openai_image_api", refuse)
+    with pytest.raises(RuntimeError) as raised:
+        image_generation.generate_chat_image("a red fox", state_home=tmp_path)
+    assert not isinstance(raised.value, image_generation.ImageBackendUnavailable)
+    assert list((tmp_path / "generated-images").glob("*")) == []
+
+
+def test_configured_backend_image_is_captioned_with_the_prompt(monkeypatch, tmp_path):
+    calls = []
+    _fake_backend(monkeypatch, calls)
+    result = image_generation.generate_chat_image("a red fox", state_home=tmp_path)
+    assert calls == ["a red fox"]
+    assert result.markdown.startswith("![a red fox](" + _IMAGE_DATA_URL + ")")
+    assert result.used_fallback is False and result.backend_kind == "openai_api"
+
+
+def test_gif_stand_in_after_a_backend_failure_is_labelled_and_never_carries_the_prompt(
+    monkeypatch, tmp_path,
+):
+    monkeypatch.setenv("SONDER_IMAGE_API_URL", "http://127.0.0.1:11440")
+
+    def refuse(_backend, _prompt, *, timeout):
+        raise OSError("connection refused")
+
+    monkeypatch.setattr(image_generation, "_call_openai_image_api", refuse)
+    result = image_generation.generate_chat_gif("aurora borealis", state_home=tmp_path)
+    assert result.used_fallback is True
+    alt = result.markdown[2:result.markdown.index("](")]
+    assert alt == "Placeholder animation, not generated from your prompt"
+    text = image_generation.strip_inline_data_images(result.markdown)
+    assert "aurora" not in text.lower().replace(str(tmp_path).lower(), "").split("saved to")[0]
+    assert "Placeholder animated GIF" in text
+    assert "not generated from your prompt" in text
+    assert "Generated animated GIF via" not in text
+
+
+def test_unavailable_reply_is_worded_for_a_hosted_user(caplog):
+    logger = logging.getLogger("test_chat_image_route")
+    exc = image_generation.ImageBackendUnavailable("set SONDER_IMAGE_API_URL")
+    with caplog.at_level(logging.WARNING, logger=logger.name):
+        image_reply = media_routes.format_media_generation_error("image", exc, logger=logger)
+        gif_reply = media_routes.format_media_generation_error("gif", exc, logger=logger)
+    assert image_reply.startswith(NOT_SET_UP)
+    assert gif_reply.startswith("GIF generation isn't set up on this server, so no animation was made.")
+    for reply in (image_reply, gif_reply):
+        assert "SONDER_" not in reply and "server logs" not in reply and "data:image" not in reply
+        assert len(reply) < 200
+    # The operator detail is still in the server log.
+    assert "SONDER_IMAGE_API_URL" in caplog.text
+
+
+# 3. Attachments and authority at the route ------------------------------------
+
+def _route(prompt, **overrides):
+    calls = []
+    generator = SimpleNamespace(
+        generate_chat_image=lambda p, **kw: calls.append(("image", p))
+        or SimpleNamespace(markdown="IMG", model_id="sdxl"),
+        generate_chat_gif=lambda p, **kw: calls.append(("gif", p))
+        or SimpleNamespace(markdown="GIF", model_id="sdxl"),
+    )
+    model3d = SimpleNamespace(
+        generate_chat_3d_model=lambda p, **kw: calls.append(("3d", p))
+        or SimpleNamespace(markdown="3D", model_id="hunyuan3d"),
+    )
+    kwargs = dict(
+        prompt=prompt, model="sonder", allow_media_route=True, explicit_image_model=False,
+        intents=intents, image_generation=generator, model3d_generation=model3d,
+        logger=logging.getLogger("test_chat_image_route"),
+    )
+    kwargs.update(overrides)
+    return media_routes.run_chat_media_route(**kwargs), calls
+
+
+def test_route_generates_for_a_permitted_plain_language_request():
+    (reply, model, tier), calls = _route(REPORTED_PROMPT)
+    assert (reply, model, tier) == ("IMG", "sdxl", "image")
+    assert calls == [("image", REPORTED_PROMPT)]
+
+
+@pytest.mark.parametrize("prompt", [
+    REPORTED_PROMPT, "draw a box around the cat", "make a gif of a cat",
+    "generate a 3d model of a lantern",
+])
+def test_route_never_generates_for_a_turn_that_carries_an_image(prompt):
+    (reply, _model, tier), calls = _route(prompt, has_image_attachment=True)
+    assert reply is None and tier == "" and calls == []
+
+
+@pytest.mark.parametrize("prompt", [
+    REPORTED_PROMPT, "make a gif of a cat", "generate a 3d model of a lantern",
+])
+def test_route_never_generates_without_media_permission(prompt):
+    (reply, _model, _tier), calls = _route(prompt, media_permitted=False)
+    assert reply is None and calls == []
+    (refusal, _model, _tier), calls = _route(
+        prompt, media_permitted=False, explicit_image_model=True, model="sdxl-turbo",
+    )
+    assert "developer" in refusal and calls == []
+
+
+def test_only_the_latest_user_message_counts_as_an_attachment():
+    image_part = {"type": "image_url", "image_url": {"url": _IMAGE_DATA_URL}}
+    with_image = {"role": "user", "content": [{"type": "text", "text": "what is this?"}, image_part]}
+    assert media_routes.request_has_image_attachment([with_image]) is True
+    assert media_routes.request_has_image_attachment([
+        with_image,
+        {"role": "assistant", "content": "A cat."},
+        {"role": "user", "content": "image of a dog"},
+    ]) is False
+    assert media_routes.request_has_image_attachment([{"role": "user", "content": "hi"}]) is False
+    assert media_routes.request_has_image_attachment(None) is False
+
+
+# 4. Through the real HTTP chat route ------------------------------------------
+
+@pytest.fixture
+def http_chat(tmp_path, monkeypatch):
+    from sonder_runtime.application.session.capture import SessionCaptureService
+    from tests.test_serve_auth import _http_server
+
+    repository = session_repository.SQLiteSessionRepository(tmp_path / "http-chat.sqlite")
+    capture = SessionCaptureService(repository)
+    monkeypatch.setattr(
+        bootstrap_app, "default_app",
+        lambda: SimpleNamespace(
+            session_capture_service=lambda: capture,
+            session_repository=lambda: repository,
+        ),
+    )
+    state = SimpleNamespace(
+        context=dict(DEVELOPER), model=[], answer="MODEL ANSWER",
+        out_dir=tmp_path / "generated-images",
+    )
+    # The suite shares one state home; give this test its own image folder so
+    # "nothing was drawn" is checked against an empty directory.
+    monkeypatch.setattr(image_generation, "_output_dir", lambda _state_home: state.out_dir)
+    monkeypatch.setattr(serve, "API_KEY", "")
+    monkeypatch.setattr(serve, "AUTH_MODE", "local-open")
+    monkeypatch.setattr(serve, "REQUIRE_ACCOUNT", False)
+    monkeypatch.setattr(serve.Handler, "_request_auth_context", lambda _self: dict(state.context))
+    monkeypatch.setattr(serve.admin_auth, "rate_limit", lambda *_a, **_kw: (True, ""))
+    monkeypatch.setattr(serve.admin_auth, "meter_usage", lambda *_a, **_kw: (True, ""))
+    monkeypatch.setattr(serve._legacy_runtime(), "prewarm_model", lambda _model: None)
+    monkeypatch.setattr(serve._legacy_runtime(), "resolve_discovered_model", lambda _model: None)
+    monkeypatch.setattr(serve._legacy_runtime(), "chat_web_response", lambda *_a, **_k: None)
+    monkeypatch.setattr(serve, "_handle_intent", lambda *_a, **_k: None)
+    monkeypatch.setattr(serve, "_handle_feedback", lambda *_a, **_k: None)
+    monkeypatch.setattr(serve, "_handle_work_intent", lambda *_a, **_k: None)
+    monkeypatch.setattr(serve, "_server_side_history", lambda _session: [])
+    monkeypatch.setattr(server, "_maybe_live_reload", lambda: None)
+    monkeypatch.setattr(server, "_refresh_live_cloud_tiers", lambda: None)
+
+    def model_answer(prompt, history, *, tier=None, **_kwargs):
+        from sonder_runtime.application.session.provider_attempts import dispatch_provider
+        state.model.append(prompt)
+        return dispatch_provider(
+            "ollama", "/api/chat", {"model": tier or "policy-chat"},
+            lambda: state.answer,
+        )
+
+    monkeypatch.setattr(serve._legacy_runtime(), "answer_with_history", model_answer)
+    with _http_server(monkeypatch) as port:
+        state.port = port
+        yield state
+
+
+def _post_raw(port, content, session="web-chat"):
+    from tests.test_serve_auth import _request
+
+    body = json.dumps({
+        "model": "sonder", "session": session,
+        "messages": [{"role": "user", "content": content}],
+    }).encode("utf-8")
+    status, _, payload = _request(
+        port, "POST", "/v1/chat/completions", body=body,
+        headers={"Content-Type": "application/json"}, timeout=30,
+    )
+    return status, json.loads(payload)
+
+
+def _post_chat(port, content, session="web-chat"):
+    status, payload = _post_raw(port, content, session)
+    assert status == 200, payload
+    return payload["choices"][0]["message"]["content"]
+
+
+def test_http_plain_language_image_request_reaches_the_image_route(http_chat, monkeypatch):
+    calls = []
+    _fake_backend(monkeypatch, calls)
+
+    reply = _post_chat(http_chat.port, REPORTED_PROMPT)
+
+    assert calls == [REPORTED_PROMPT]
+    assert http_chat.model == [], "the request must not fall through to plain chat"
+    assert reply.startswith("![image of anything random](" + _IMAGE_DATA_URL + ")")
+    assert "/image" not in reply
+    assert len(_generated_files(http_chat)) == 1
+
+
+def test_http_plain_language_image_request_without_a_backend_says_so_and_draws_nothing(
+    http_chat, monkeypatch,
+):
+    _no_backend(monkeypatch)
+
+    reply = _post_chat(http_chat.port, REPORTED_PROMPT)
+
+    assert reply.startswith(NOT_SET_UP)
+    assert "data:image" not in reply and "![" not in reply
+    assert "SONDER_IMAGE_API_URL" not in reply
+    assert http_chat.model == []
+    assert _generated_files(http_chat) == []
+
+
+def test_http_slash_image_without_a_backend_says_so_and_draws_nothing(http_chat, monkeypatch):
+    _no_backend(monkeypatch)
+
+    reply = _post_chat(http_chat.port, "/image a tiny octopus astronaut on Mars")
+
+    assert reply.startswith(NOT_SET_UP)
+    assert "data:image" not in reply and "![" not in reply
+    assert "octopus" not in reply, "nothing may be captioned with the prompt"
+    assert "SONDER_IMAGE_API_URL" not in reply and "Generated via" not in reply
+    assert http_chat.model == []
+    assert _generated_files(http_chat) == []
+
+
+def test_http_slash_gif_without_a_backend_says_so_and_draws_nothing(http_chat, monkeypatch):
+    _no_backend(monkeypatch)
+
+    reply = _post_chat(http_chat.port, "/gif neon waves")
+
+    assert reply.startswith("GIF generation isn't set up on this server")
+    assert "data:image" not in reply and "neon" not in reply
+    assert _generated_files(http_chat) == []
+
+
+@pytest.mark.parametrize("prompt", [
+    "describe this image",
+    "what's in the image",
+    "is this an image of a cat?",
+    "why is the image of the cat blurry",
+])
+def test_http_questions_about_images_stay_in_chat(http_chat, monkeypatch, prompt):
+    calls = []
+    _fake_backend(monkeypatch, calls)
+
+    reply = _post_chat(http_chat.port, prompt)
+
+    assert calls == []
+    assert http_chat.model == [prompt]
+    assert "MODEL ANSWER" in reply
+    assert _generated_files(http_chat) == []
+
+
+def test_http_request_with_an_image_attachment_is_not_routed_to_generation(http_chat, monkeypatch):
+    # This endpoint is text-only today: a turn that carries an image is turned
+    # away before any route runs.  The route-level guard above covers the day
+    # that changes; either way nothing is generated for it.
+    calls = []
+    _fake_backend(monkeypatch, calls)
+    content = [
+        {"type": "text", "text": "draw a box around the cat"},
+        {"type": "image_url", "image_url": {"url": _IMAGE_DATA_URL}},
+    ]
+
+    status, payload = _post_raw(http_chat.port, content)
+
+    assert status == 400
+    assert "multimodal content is not supported" in payload["error"]["message"]
+    assert calls == []
+    assert http_chat.model == []
+    assert _generated_files(http_chat) == []
+
+
+def test_http_user_role_account_never_reaches_the_image_generator(http_chat, monkeypatch):
+    calls = []
+    _fake_backend(monkeypatch, calls)
+    http_chat.context = dict(HOSTED_USER)
+
+    verb_led = "generate an image of a cat"
+    natural = _post_chat(http_chat.port, REPORTED_PROMPT, session="u-1")
+    explicit = _post_chat(http_chat.port, verb_led, session="u-2")
+    slash_status, slash = _post_raw(http_chat.port, "/image a red fox", session="u-3")
+
+    # The plain-language route asks for the same authority /image does.
+    assert slash_status == 403
+    assert slash["error"]["type"] == "forbidden_command"
+    assert calls == []
+    assert _generated_files(http_chat) == []
+    assert http_chat.model == [REPORTED_PROMPT, verb_led]
+    for reply in (natural, explicit):
+        assert "MODEL ANSWER" in reply and "data:image" not in reply
