@@ -2,11 +2,15 @@ import 'dart:convert';
 import 'dart:math';
 import 'dart:typed_data';
 
+import 'package:flutter/foundation.dart' show visibleForTesting;
+
 const launcherHealthPath = '/v1/sonder/launcher-health';
 const launcherHealthTokenEnvironment = 'SONDER_LAUNCHER_HEALTH_TOKEN';
 const launcherHealthRoleEnvironment = 'SONDER_RUNTIME_ROLE';
 const launcherHealthManagedRole = 'managed-host';
 const launcherHealthNonceHeader = 'X-Sonder-Launcher-Health-Nonce';
+const launcherHealthRequestProofHeader =
+    'X-Sonder-Launcher-Health-Request-Proof';
 
 String newLauncherHealthToken() =>
     base64UrlEncode(_randomBytes(32)).replaceAll('=', '');
@@ -38,17 +42,44 @@ bool launcherHealthPayloadMatches(
       !RegExp(r'^[0-9a-f]{64}$').hasMatch(decoded['proof'] as String)) {
     return false;
   }
-  final message = 'contract=sonder-launcher-health-hmac-sha256\n'
-      'identity=${decoded['identity']}\n'
-      'service=${decoded['service']}\n'
-      'version=${decoded['version']}\n'
-      'role=${decoded['role']}\n'
-      'pid=${decoded['pid']}\n'
-      'port=${decoded['port']}\n'
-      'nonce=${decoded['nonce']}';
-  final expected = _hex(_hmacSha256(utf8.encode(token), utf8.encode(message)));
-  return _constantTimeEquals(expected, decoded['proof'] as String);
+  return _constantTimeEquals(
+      launcherHealthResponseProof(decoded, token), decoded['proof'] as String);
 }
+
+/// The runtime's `proof` over a payload's identity fields (the contract the
+/// Python `canonical_message` defines). Public only so tests can fake a runtime.
+@visibleForTesting
+String launcherHealthResponseProof(Map<String, dynamic> payload, String token) {
+  final message = 'contract=sonder-launcher-health-hmac-sha256\n'
+      'identity=${payload['identity']}\n'
+      'service=${payload['service']}\n'
+      'version=${payload['version']}\n'
+      'role=${payload['role']}\n'
+      'pid=${payload['pid']}\n'
+      'port=${payload['port']}\n'
+      'nonce=${payload['nonce']}';
+  return _hex(_hmacSha256(utf8.encode(token), utf8.encode(message)));
+}
+
+/// Hex HMAC-SHA256 of [nonce] under the launcher token, under its own contract
+/// line (Python `launcher_health.request_proof`): proves the prober holds the
+/// token without sending it. A runtime behind a declared TLS proxy signs only
+/// for a probe that sends it.
+String launcherHealthRequestProof(String token, String nonce) {
+  if (token.length < 32 || !RegExp(r'^[0-9a-f]{64}$').hasMatch(nonce)) {
+    throw ArgumentError('launcher health token or nonce is invalid');
+  }
+  final message = 'contract=sonder-launcher-health-request-hmac-sha256\n'
+      'identity=sonder-launcher-health-v3\n'
+      'nonce=$nonce';
+  return _hex(_hmacSha256(utf8.encode(token), utf8.encode(message)));
+}
+
+/// Headers for one launcher-health probe: the challenge and its request proof.
+Map<String, String> launcherHealthProbeHeaders(String token, String nonce) => {
+      launcherHealthNonceHeader: nonce,
+      launcherHealthRequestProofHeader: launcherHealthRequestProof(token, nonce),
+    };
 
 const _payloadKeys = <String>{
   'identity',
