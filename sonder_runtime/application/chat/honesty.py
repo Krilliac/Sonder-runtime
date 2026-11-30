@@ -665,8 +665,19 @@ def no_verification_claims_system(system: str) -> str:
 # A plain chat turn never starts work: only the host's work-lane admission
 # creates a ``wr-`` run and its acknowledgement.  Ids are ``wr-`` + uuid4 hex.
 _WORK_RUN_ID_RE = re.compile(r"\bwr-[0-9a-f]{32}\b")
-# Anchored at a line start and bounded, so each attempt is linear in one line.
-_WORK_ACK_RE = re.compile(r"(?m)^I will work on: [^\n]{0,4000}?\bMode: ")
+# The lane acknowledgement's fixed parts (domain.work_narration.acknowledgement
+# bound by run_ack).  Checked per line with plain substring tests: linear.
+_ACK_PARTS = ("I will work on: ", " Mode: ", " watch GET /v1/work-runs/")
+
+
+def _imitates_work_ack(text: str) -> bool:
+    start, mode, watch = _ACK_PARTS
+    return any(
+        line.lstrip().startswith(start) and mode in line and watch in line
+        for line in text.splitlines()
+    )
+
+
 _UNBACKED_WORK_CLAIM = (
     "No work was started. This reply came from plain chat, which cannot start "
     "a work run, and it imitated a work-run acknowledgement{detail}. Send the "
@@ -675,35 +686,60 @@ _UNBACKED_WORK_CLAIM = (
 )
 
 
+# Most distinct work-run ids one reply may make us look up; past it the reply
+# is withheld (a plain-chat reply naming that many runs is not a citation).
+MAX_WORK_RUN_CLAIM_LOOKUPS = 16
+
+
 def guard_unbacked_work_run_claim(
     reply: str,
     run_exists: Callable[[str], bool],
+    *,
+    user_text: str = "",
 ) -> str:
     """Withhold a plain-chat reply that claims a work run the host never started.
 
     *run_exists(run_id)* is the caller's owner-scoped work-run lookup.  A reply
     that imitates the lane acknowledgement, or names a ``wr-`` id that lookup
     does not find, is replaced by an honest notice; a reply that only cites
-    the caller's real runs is returned unchanged.
+    the caller's real runs is returned unchanged.  Ids (and an acknowledgement)
+    that appear in *user_text*, the user's own message this turn, are the
+    user's to ask about and are not checked.  The scan stops at the first
+    unknown id, and at most :data:`MAX_WORK_RUN_CLAIM_LOOKUPS` ids are looked
+    up; more than that counts as unknown.
     """
     if not isinstance(reply, str) or not reply:
         return reply
-    unknown = []
-    for run_id in dict.fromkeys(_WORK_RUN_ID_RE.findall(reply)):
+    quoted = user_text if isinstance(user_text, str) else ""
+    quoted_ids = frozenset(_WORK_RUN_ID_RE.findall(quoted)) if "wr-" in quoted else frozenset()
+    unknown, checked = "", set()
+    for match in _WORK_RUN_ID_RE.finditer(reply):
+        run_id = match.group(0)
+        if run_id in checked or run_id in quoted_ids:
+            continue
+        if len(checked) >= MAX_WORK_RUN_CLAIM_LOOKUPS:
+            unknown = run_id
+            break
+        checked.add(run_id)
         try:
             found = bool(run_exists(run_id))
         except Exception:
             found = False
         if not found:
-            unknown.append(run_id)
-    imitated_ack = _WORK_ACK_RE.search(reply) is not None
+            unknown = run_id
+            break
+    user_pasted_ack = all(part in quoted for part in _ACK_PARTS)
+    imitated_ack = (
+        not unknown and not user_pasted_ack and _imitates_work_ack(reply)
+    )
     if not unknown and not imitated_ack:
         return reply
-    detail = (" naming work run %s, which does not exist" % unknown[0]) if unknown else ""
+    detail = (" naming work run %s, which does not exist" % unknown) if unknown else ""
     return _UNBACKED_WORK_CLAIM.format(detail=detail)
 
 
 __all__ = [
+    "MAX_WORK_RUN_CLAIM_LOOKUPS",
     "guard_chat_turn_hallucinations",
     "guard_unbacked_work_run_claim",
     "guard_unsaved_file_claim",
