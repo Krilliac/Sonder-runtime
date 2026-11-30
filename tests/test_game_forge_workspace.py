@@ -129,3 +129,39 @@ def test_legacy_notice_is_in_forge_outputs(tmp_path, monkeypatch):
         "root": "", "model_ok": True, "fallback_used": False,
     })
     assert "older forge output is in" in server.game_generate_and_test("demo", "a game")
+
+
+def test_assets_dir_junction_and_source_link_are_refused_and_rerun_overwrites(tmp_path, monkeypatch):
+    victim = tmp_path / "victim"
+    victim.mkdir()
+    parent = Path(game_forge.project_dir("l1-toctou", "python", "2d"))
+    parent.mkdir(parents=True)
+    prepared = parent / "run-prepared"
+    prepared.mkdir()
+    make_link(prepared / "assets", victim)  # pre-planted before forge copies assets
+    monkeypatch.setattr(game_forge, "_new_run_dir", lambda _parent: str(prepared))
+    with pytest.raises((ValueError, OSError)):
+        game_forge.prepare_project("l1-toctou", "python", "2d")
+    assert list(victim.iterdir()) == []  # nothing was written through the junction
+
+    monkeypatch.undo()
+    project = game_forge.prepare_project("l1-toctou", "python", "2d")
+    keep = victim / "keep.txt"
+    keep.write_text("keep")
+    source = Path(project["source"])
+    if source.exists():
+        source.unlink()
+    make_link(source, victim)  # the source name is a junction/symlink to a directory
+    with pytest.raises(ValueError, match="link|regular"):
+        game_forge.save_source(project, "x = 1")
+    assert keep.read_text() == "keep" and sorted(p.name for p in victim.iterdir()) == ["keep.txt"]
+
+    if os.path.isdir(source) and not os.path.islink(source):
+        os.rmdir(source)  # remove the junction itself (never its target)
+    else:
+        source.unlink()
+    second = game_forge.prepare_project("l1-toctou", "python", "2d")
+    game_forge.save_source(second, "first = 1")
+    game_forge.save_source(second, "second = 2")
+    assert Path(second["source"]).read_text(encoding="utf-8").strip() == "second = 2"
+    assert not [p for p in Path(second["root"]).iterdir() if p.name.endswith(".tmp")]

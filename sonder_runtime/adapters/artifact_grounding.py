@@ -54,39 +54,6 @@ GLB_ACCESSOR_FIXED_SLOTS = 5
 MAX_GLB_TOTAL_ACCESSOR_SLOTS = 11_000_000
 
 
-_ASSET_WORKSPACE_PROVIDER = None
-
-
-def register_asset_workspace(provider) -> None:
-    """Register the callable returning the asset workspace root (assetgen does this)."""
-    global _ASSET_WORKSPACE_PROVIDER
-    _ASSET_WORKSPACE_PROVIDER = provider
-
-
-def resolve_asset_relative(path, workspace_root=None) -> str:
-    """Resolve ``artifacts/generated/...`` against the asset workspace.
-
-    Generated packs live in the asset workspace, not the process working
-    directory.  A relative path under ``artifacts/generated`` is joined to
-    ``workspace_root()`` (default: the registered provider; a callable, so
-    other paths never touch it).  Absolute paths, anything else, and every
-    path when no workspace is registered are returned unchanged.  The
-    provider may raise ValueError, which the tools report as an error.  All
-    of artifact_verify, artifact_ground, image_inspect, document_extract and
-    media_inspect resolve through here, so one relative path names one file.
-    """
-    text = str(path or "")
-    if not text or os.path.isabs(os.path.expanduser(text)):
-        return text
-    normalized = os.path.normpath(text)
-    posix = normalized.replace(os.sep, "/")
-    if posix == "artifacts/generated" or posix.startswith("artifacts/generated/"):
-        root = workspace_root or _ASSET_WORKSPACE_PROVIDER
-        if root is not None:
-            return os.path.join(root(), normalized)
-    return text
-
-
 def _is_reparse_point(path: Path) -> bool:
     """Return whether *path* is a symlink or Windows reparse point.
 

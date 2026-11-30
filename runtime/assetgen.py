@@ -23,6 +23,7 @@ import zlib
 from pathlib import Path
 
 import sonder_runtime.adapters.artifact_grounding as artifact_grounding
+import sonder_runtime.adapters.asset_workspace as asset_workspace
 from sonder_runtime.adapters.filesystem.file_ops import _reject_network_path
 from sonder_runtime.domain.security.redaction import redact_text
 import media_assets
@@ -117,135 +118,20 @@ GENERATOR_ID = "sonder-artifact-forge-stdlib"
 _SLUG = re.compile(r"^[a-z0-9][a-z0-9_-]{0,47}$")
 
 
-artifact_grounding.register_asset_workspace(lambda: workspace_root())
-
-
-class AssetWorkspaceError(ValueError):
-    """The asset workspace cannot be established safely (tools report it as ERROR)."""
-
-
-def _checkout_root() -> str:
-    return os.path.abspath(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
-
-
-def _inside_checkout(path: str) -> bool:
-    """True inside this checkout, or inside any ancestor carrying Sonder markers.
-
-    A plain git repository elsewhere does not count: the marker test of
-    ``under_source_checkout`` only runs when no explicit source root is given.
-    """
-    from sonder_runtime.adapters import creation_workspace
-
-    resolved = Path(path).resolve(strict=False)
-    here = Path(_checkout_root()).resolve(strict=False)
-    if resolved == here or here in resolved.parents:
-        return True
-    return creation_workspace.under_source_checkout(resolved)
-
-
-def _is_link(path: Path) -> bool:
-    is_junction = getattr(os.path, "isjunction", lambda value: False)
-    return bool(
-        path.is_symlink()
-        or is_junction(str(path))
-        or artifact_grounding._is_reparse_point(path)
-    )
-
-
-def _link_component(path: str) -> str | None:
-    """First link, junction or reparse point in ``path``, checked before resolving.
-
-    The anchor is the user's home: links at or above it (a home moved behind a
-    junction, a OneDrive placeholder, Silverblue's /home) are the user's own
-    arrangement and are tolerated; every component below it, and the leaf, is
-    checked. Outside home the anchor is the drive or filesystem root, and only
-    a link directly under it (macOS /tmp, /var) is tolerated; the leaf is
-    always checked.
-    """
-    current = os.path.abspath(path)
-    home = os.path.abspath(os.path.expanduser("~"))
-    try:
-        under_home = (
-            not home.startswith("~")
-            and os.path.commonpath([os.path.normcase(home), os.path.normcase(current)])
-            == os.path.normcase(home)
-        )
-    except ValueError:
-        under_home = False
-    if under_home:
-        start, tolerate_first = home, False
-    else:
-        drive, rest = os.path.splitdrive(current)
-        start, tolerate_first = drive + os.sep, True
-    parts = [piece for piece in os.path.relpath(current, start).split(os.sep) if piece and piece != "."]
-    candidate = start
-    for index, part in enumerate(parts):
-        candidate = os.path.join(candidate, part)
-        if tolerate_first and index == 0 and index != len(parts) - 1:
-            continue
-        if _is_link(Path(candidate)):
-            return candidate
-    return None
-
-
-def _check_root(candidate: str, label: str) -> str:
-    """Absolute, link-free below the anchor, outside any checkout; creates nothing."""
-    if not os.path.isabs(candidate):
-        raise AssetWorkspaceError("%s must be an absolute path: %s" % (label, candidate))
-    candidate = os.path.abspath(candidate)
-    link = _link_component(candidate)
-    if link:
-        raise AssetWorkspaceError("%s uses a link, junction or reparse point: %s" % (label, link))
-    if _inside_checkout(candidate):
-        raise AssetWorkspaceError("%s cannot be inside a Sonder source checkout: %s" % (label, candidate))
-    return candidate
-
-
-def _default_workspace() -> str:
-    """App-owned default: <Sonder workspaces root>/assetgen; nothing is created."""
-    from sonder_runtime.platform import paths
-
-    base = paths.default_workspace_root()
-    if base is None:
-        raise AssetWorkspaceError(
-            "no user home is known to hold the asset workspace; "
-            "set SONDER_DEFAULT_WORKSPACE_ROOT or SONDER_ASSET_WORKSPACE"
-        )
-    label = "default asset workspace"
-    base_text = _check_root(str(base), label)
-    return _check_root(os.path.join(base_text, "assetgen"), label)
+AssetWorkspaceError = asset_workspace.AssetWorkspaceError
+_is_link = asset_workspace._is_link
+_inside_checkout = asset_workspace._inside_checkout
+_link_component = asset_workspace._link_component
+_check_root = asset_workspace._check_root
+_default_workspace = asset_workspace._default_workspace
 
 
 def workspace_root() -> str:
-    r"""Root that generated asset packs must stay inside.
+    """Root that generated asset packs must stay inside (see asset_workspace.workspace_root)."""
+    return asset_workspace.workspace_root()
 
-    Defaults to ``<Sonder workspaces root>/assetgen``
-    (``%USERPROFILE%/Sonder/workspaces/assetgen`` on Windows,
-    ``~/Sonder/workspaces/assetgen`` elsewhere), created on first use; never
-    inside the runtime checkout. It fails closed when no user home is known,
-    or when the default root is relative, a link, or inside a checkout.
-    SONDER_ASSET_WORKSPACE overrides it. A set override must be an existing
-    absolute directory, with no component below the user home (or below the
-    drive root) that is a symlink, junction or reparse point, outside this checkout and any Sonder source checkout (a
-    plain git repository elsewhere is fine). An invalid override raises
-    AssetWorkspaceError naming the variable; it never falls back to the
-    default, so a typo cannot silently move or widen where packs are written.
-    """
-    override = os.environ.get("SONDER_ASSET_WORKSPACE", "").strip()
-    if override:
-        label = "SONDER_ASSET_WORKSPACE"
-        candidate = _check_root(os.path.expanduser(override), label)
-        if not os.path.isdir(candidate):
-            raise AssetWorkspaceError("%s is not an existing directory: %s" % (label, override))
-        return candidate
-    default = _default_workspace()
-    try:
-        os.makedirs(default, exist_ok=True)
-    except OSError as exc:
-        raise AssetWorkspaceError(
-            "cannot create the default asset workspace %s: %s" % (default, exc)
-        ) from exc
-    return default
+
+asset_workspace.register_root_provider(lambda: workspace_root())
 
 
 def default_asset_root() -> str:

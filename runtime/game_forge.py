@@ -203,14 +203,42 @@ def autofix_standard_library(code: str, language: str) -> str:
     return fixed
 
 
+def _require_real_dir(path: str, parent: str) -> None:
+    """Refuse ``path`` unless it is a real directory directly inside ``parent``.
+
+    Not a link, junction or reparse point, a directory, and its resolved
+    location is exactly ``realpath(parent)/<basename>``; this catches a swap
+    between the check and the use as well as a pre-planted link.
+    """
+    if assetgen._is_link(Path(path)):
+        raise ValueError("forge path is a link or junction: %s" % path)
+    if not os.path.isdir(path):
+        raise ValueError("forge path is not a directory: %s" % path)
+    expected = os.path.join(os.path.realpath(parent), os.path.basename(path))
+    if os.path.normcase(os.path.realpath(path)) != os.path.normcase(expected):
+        raise ValueError("forge path resolves outside its parent: %s" % path)
+
+
+def _copy_one(source: str, target: str) -> None:
+    flags = (
+        os.O_WRONLY | os.O_CREAT | os.O_EXCL
+        | getattr(os, "O_BINARY", 0) | getattr(os, "O_NOFOLLOW", 0)
+    )
+    descriptor = os.open(target, flags, 0o644)
+    with os.fdopen(descriptor, "wb") as out, open(source, "rb") as src:
+        shutil.copyfileobj(src, out)
+
+
 def _copy_assets(pack: dict, destination: str) -> None:
-    os.makedirs(destination, exist_ok=True)
+    os.mkdir(destination)
+    _require_real_dir(destination, os.path.dirname(destination))
     for row in pack.get("files", []):
         filename = row["path"]
-        source = os.path.join(pack["root"], filename)
-        target = os.path.join(destination, filename)
-        shutil.copy2(source, target)
-    shutil.copy2(pack["manifest"], os.path.join(destination, "manifest.json"))
+        if not assetgen._manifest_row_name_is_safe(filename):
+            raise ValueError("unsafe asset name in pack: %r" % (filename,))
+        _copy_one(os.path.join(pack["root"], filename), os.path.join(destination, filename))
+    _copy_one(pack["manifest"], os.path.join(destination, "manifest.json"))
+    _require_real_dir(destination, os.path.dirname(destination))
 
 
 def _pack_name(name: str, language: str, dimension: str) -> str:
@@ -487,9 +515,30 @@ def save_source(project: dict, code: str) -> str:
     forbidden = validate_in_house(code, project["language"])
     if forbidden:
         raise ValueError("third-party dependency token(s): %s" % ", ".join(forbidden))
-    with open(project["source"], "w", encoding="utf-8") as handle:
-        handle.write(code.rstrip() + "\n")
-    return project["source"]
+    root = project["root"]
+    source = project["source"]
+    _require_real_dir(root, os.path.dirname(root))
+    if os.path.dirname(source) != root:
+        raise ValueError("forge source must sit directly in its run directory")
+    if os.path.lexists(source) and (assetgen._is_link(Path(source)) or not os.path.isfile(source)):
+        raise ValueError("forge source is a link or not a regular file: %s" % source)
+    temporary = os.path.join(root, ".%s.%s.tmp" % (os.path.basename(source), secrets.token_hex(4)))
+    descriptor = os.open(
+        temporary,
+        os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_BINARY", 0) | getattr(os, "O_NOFOLLOW", 0),
+        0o644,
+    )
+    try:
+        with os.fdopen(descriptor, "w", encoding="utf-8") as handle:
+            handle.write(code.rstrip() + "\n")
+        os.replace(temporary, source)
+    except BaseException:
+        try:
+            os.unlink(temporary)
+        except OSError:
+            pass
+        raise
+    return source
 
 
 def _valid_frame(path: str) -> bool:
@@ -507,8 +556,8 @@ _CPP_COMPILE_ERROR_RE = re.compile(r"\berror\s*:|\berror C\d{4}\b|\bfatal error\
 def _run_project_once(project: dict, code: str, timeout: int) -> dict:
     save_source(project, code)
     # Delete any frame left by a previous attempt, an earlier campaign, or the
-    # reference fallback -- the project root and frame path are deterministic
-    # and reused. Without this, _valid_frame below tests "does SOME frame
+    # reference fallback -- the frame path is fixed inside this run's own
+    # directory and reused across its repair attempts. Without this, _valid_frame below tests "does SOME frame
     # exist", not "did THIS run render one": a program that prints GAME_OK and
     # exits 0 but crashes before writing (or writes the frame to stdout, which
     # the prompt forbids) reads the stale frame, is graded PASS, and banks a

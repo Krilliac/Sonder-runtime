@@ -167,13 +167,13 @@ def test_forge_root_follows(home):
 
 def test_relative_artifact_path_resolves_against_asset_workspace(home):
     import server
-    from sonder_runtime.adapters import artifact_grounding
+    from sonder_runtime.adapters import asset_workspace
 
     pack = assetgen.generate_pack("l1-pack", "2d", "arcane", 7)
     assert _inside(pack["root"], home / "assetgen")
-    assert artifact_grounding.resolve_asset_relative("artifacts/generated/l1-pack", assetgen.workspace_root) == os.path.join(
+    assert asset_workspace.rebase("artifacts/generated/l1-pack") == os.path.join(
         assetgen.workspace_root(), "artifacts", "generated", "l1-pack")
-    assert artifact_grounding.resolve_asset_relative("notes/readme.md", assetgen.workspace_root) == "notes/readme.md"
+    assert asset_workspace.rebase("notes/readme.md") == "notes/readme.md"
     assert "artifact verification: PASS" in server.artifact_verify("artifacts/generated/l1-pack")
 
 
@@ -220,24 +220,222 @@ def test_default_root_uses_the_same_link_rule(tmp_path, monkeypatch):
     with pytest.raises(assetgen.AssetWorkspaceError, match="link"):
         assetgen.workspace_root()
 
+# --- one read chokepoint for the asset workspace (round 4) -------------------------
 
-def test_one_relative_path_names_one_file_in_every_artifact_tool(home, tmp_path, monkeypatch):
+import hashlib  # noqa: E402
+import json  # noqa: E402
+import types  # noqa: E402
+
+from sonder_runtime.adapters import asset_workspace  # noqa: E402
+from sonder_runtime.adapters.filesystem import file_ops  # noqa: E402
+
+REL = "artifacts/generated/"
+
+
+def _sha(path) -> str:
+    return hashlib.sha256(Path(path).read_bytes()).hexdigest()
+
+
+@pytest.fixture
+def pack(home, monkeypatch):
+    """A generated pack in the default workspace, with no broad read root configured."""
+    monkeypatch.delenv("SONDER_FILE_ROOTS", raising=False)
+    monkeypatch.delenv("SONDER_FILE_ROOTS_FILE", raising=False)
+    return Path(assetgen.generate_pack("l1-pack", "2d", "arcane", 7)["root"])
+
+
+@pytest.fixture
+def evil(home, tmp_path, monkeypatch):
+    """A junction under artifacts/generated pointing at a .ssh folder holding real files."""
+    monkeypatch.setenv("SONDER_FILE_ROOTS", str(tmp_path))
+    source = Path(assetgen.generate_pack("l1-src", "2d", "arcane", 7)["root"])
+    ssh = tmp_path / ".ssh"
+    ssh.mkdir()
+    for name in ("tiles.png", "pickup.wav", "document.docx"):
+        shutil.copyfile(source / name, ssh / name)
+    link = Path(assetgen.workspace_root()) / "artifacts" / "generated" / "evil"
+    make_link(link, ssh)
+    return types.SimpleNamespace(link=link, ssh=ssh, sha=_sha(ssh / "tiles.png"))
+
+
+def test_junction_to_credential_folder_refused_through_the_server(evil):
     import server
 
-    pack = assetgen.generate_pack("l1-same", "2d", "arcane", 7)
-    monkeypatch.setenv("SONDER_FILE_ROOTS", str(home / "assetgen"))
-    assert _inside(pack["root"], home / "assetgen")
-    # A stale decoy at the same relative path under the process working directory.
-    decoy = tmp_path / "cwd" / "artifacts" / "generated" / "l1-same"
+    with pytest.raises(PermissionError):  # control: the guard refuses the real location
+        file_ops.require_read_access(str(evil.ssh / "tiles.png"))
+    out = server.image_inspect(REL + "evil/tiles.png")
+    assert out.startswith("ERROR") and "credential store" in out
+    assert evil.sha not in out
+
+
+def test_junction_to_credential_folder_refused_through_the_executor(evil):
+    from sonder_runtime.adapters.tool_executor import ToolExecutorAdapter
+    from sonder_runtime.application.context import local_owner_context
+    from sonder_runtime.application.ports.tool_executor import ToolCall
+
+    executor = ToolExecutorAdapter()
+    context = local_owner_context(correlation_id="l1")
+    for arguments in ({"path": REL + "evil/tiles.png"},
+                      {"path": REL + "evil/tiles.png", "developer_authorized": True}):
+        result = executor.execute(ToolCall(tool="image_inspect", arguments=arguments), context)
+        assert result.ok is False
+        assert evil.sha not in (result.output or "")
+        assert evil.sha not in json.dumps(result.evidence or {}, default=str)
+
+
+def _tool_calls(server, spelling):
+    return {
+        "image_inspect": lambda: server.image_inspect(spelling + "/tiles.png"),
+        "media_inspect": lambda: server.media_inspect(spelling + "/pickup.wav"),
+        "document_extract": lambda: server.document_extract(spelling + "/document.docx"),
+        "artifact_ground": lambda: server.artifact_ground(spelling),
+        "artifact_verify": lambda: server.artifact_verify(spelling),
+    }
+
+
+def _refused(out: str) -> bool:
+    lowered = out.lower()
+    return any(word in lowered for word in ("error", "refused", "rejected", "outside"))
+
+
+def test_junction_refused_by_all_five_tools_without_a_broad_root(evil, monkeypatch):
+    import server
+
+    monkeypatch.delenv("SONDER_FILE_ROOTS")
+    good = Path(assetgen.generate_pack("l1-good", "2d", "arcane", 7)["root"])
+    assert "PNG" in server.image_inspect(REL + good.name + "/tiles.png")  # control: the workspace itself is readable
+    for spelling in (REL + "evil", str(evil.link)):
+        for tool, call in _tool_calls(server, spelling).items():
+            out = call()
+            assert evil.sha not in out, (tool, spelling)
+            assert _refused(out) and "verification: pass" not in out.lower(), (tool, spelling, out)
+
+
+def test_default_config_all_five_tools_read_the_pack_and_prefer_it_to_a_checkout_decoy(
+    pack, tmp_path, monkeypatch
+):
+    import server
+
+    assert not file_ops.inside_allowed_roots(pack)  # the pack is NOT a general read root
+    fake = tmp_path / "fake-checkout"
+    decoy = fake / "artifacts" / "generated" / pack.name
     decoy.mkdir(parents=True)
-    for name in ("tiles.png", "pickup.wav", "document.docx"):
-        (decoy / name).write_bytes(b"decoy")
-    monkeypatch.chdir(tmp_path / "cwd")
-    rel = "artifacts/generated/l1-same/"
-    assert "artifact verification: PASS" in server.artifact_verify(rel[:-1])
-    image = server.image_inspect(rel + "tiles.png")
-    assert "PNG" in image and "unknown" not in image
-    media = server.media_inspect(rel + "pickup.wav")
-    assert "refused" not in media and "wav" in media.lower()
-    document = server.document_extract(rel + "document.docx")
-    assert "refused" not in document
+    for name in ("tiles.png", "pickup.wav", "document.docx", "manifest.json"):
+        (decoy / name).write_bytes(b"decoy-" + name.encode())
+    monkeypatch.setattr(file_ops, "workspace_root", lambda: fake)
+    real = {name: _sha(pack / name) for name in ("tiles.png", "pickup.wav", "document.docx")}
+    for spelling in (REL + pack.name, str(pack)):
+        verified = server.artifact_verify(spelling)
+        assert "artifact verification: PASS" in verified and str(pack) in verified
+        ground = server.artifact_ground(spelling)
+        assert not ground.startswith("ERROR") and "decoy" not in ground.lower(), ground
+        image = server.image_inspect(spelling + "/tiles.png")
+        assert real["tiles.png"] in image and "PNG" in image
+        assert real["pickup.wav"] in server.media_inspect(spelling + "/pickup.wav")
+        assert real["document.docx"] in server.document_extract(spelling + "/document.docx")
+
+
+def test_workspace_is_readable_but_never_writable_or_generally_readable(pack):
+    import sqlite3
+
+    import server
+    import sqlite_mutate
+
+    import_ok = server.image_inspect(REL + pack.name + "/tiles.png")  # positive control: readable
+    assert "PNG" in import_ok
+    with pytest.raises(PermissionError, match="outside allowed roots"):
+        file_ops.write_file(str(pack / "x.txt"), "x")
+    with pytest.raises(PermissionError, match="outside allowed roots"):
+        file_ops.read_file(str(pack / "manifest.json"))
+    database = pack / "data.db"
+    connection = sqlite3.connect(str(database))
+    connection.execute("create table t (a)")
+    connection.commit()
+    connection.close()
+    with pytest.raises(Exception, match="outside allowed roots"):
+        sqlite_mutate.mutate_sqlite(str(database), "INSERT INTO t (a) VALUES (?)", "[1]", mode="preview")
+    (pack / ".env").write_text("SECRET=1")  # regression guard, not a RED proof
+    assert server.image_inspect(str(pack / ".env")).startswith("ERROR")
+
+
+def test_native_executor_matches_the_server_without_importing_assetgen(pack, tmp_path):
+    import server
+
+    expected = _sha(pack / "tiles.png")
+    relative = REL + pack.name + "/tiles.png"
+    assert expected in server.image_inspect(relative)
+    script = "\n".join([
+        "import sys, json",
+        "sys.path.insert(0, %r)" % str(ROOT),
+        "from sonder_runtime.adapters.tool_executor import ToolExecutorAdapter",
+        "from sonder_runtime.application.context import local_owner_context",
+        "from sonder_runtime.application.ports.tool_executor import ToolCall",
+        "assert 'assetgen' not in sys.modules",
+        "r = ToolExecutorAdapter().execute(ToolCall(tool='image_inspect', arguments={'path': %r}),"
+        " local_owner_context(correlation_id='n'))" % relative,
+        "assert 'assetgen' not in sys.modules",
+        "print(json.dumps({'ok': r.ok, 'out': r.output}))",
+    ])
+    done = subprocess.run([sys.executable, "-c", script], capture_output=True, text=True,
+                          cwd=str(tmp_path), env=dict(os.environ))
+    assert done.returncode == 0, done.stderr
+    payload = json.loads(done.stdout.strip().splitlines()[-1])
+    assert payload["ok"] is True and expected in payload["out"]
+
+
+def test_rebase_fails_closed_and_names_the_legacy_location(home, tmp_path, monkeypatch):
+    import server
+    from sonder_runtime.platform import paths
+
+    monkeypatch.delenv("SONDER_FILE_ROOTS", raising=False)
+    fake = tmp_path / "fake-checkout"
+    legacy = fake / "artifacts" / "generated" / "old-pack"
+    legacy.mkdir(parents=True)
+    (legacy / "tiles.png").write_bytes(b"old")
+    monkeypatch.setattr(file_ops, "workspace_root", lambda: fake)
+    for out in (server.artifact_verify(REL + "old-pack"), server.image_inspect(REL + "old-pack/tiles.png")):
+        assert out.startswith("ERROR") and "older pack" in out
+        assert str(legacy) in out and str(home / "assetgen") in out
+    assert asset_workspace.rebase("notes/a.md") == "notes/a.md"
+    monkeypatch.setattr(paths, "default_workspace_root", lambda **_: None)
+    with pytest.raises(assetgen.AssetWorkspaceError):
+        asset_workspace.rebase(REL + "x")
+    for tool, call in _tool_calls(server, REL + "x").items():
+        assert _refused(call()), tool
+
+
+def test_absolute_paths_keep_the_roots_rule(home, tmp_path, monkeypatch):
+    import server
+
+    allowed = tmp_path / "roots"
+    (allowed / "ws").mkdir(parents=True)
+    monkeypatch.setenv("SONDER_FILE_ROOTS", str(allowed))
+    monkeypatch.setenv("SONDER_ASSET_WORKSPACE", str(allowed / "ws"))
+    inside = Path(assetgen.generate_pack("l1-abs", "2d", "arcane", 7)["root"])
+    for tool, call in _tool_calls(server, str(inside)).items():
+        out = call()
+        assert not _refused(out), (tool, out)
+    outside = tmp_path / "outside"
+    outside.mkdir()
+    for name in ("tiles.png", "pickup.wav", "document.docx", "manifest.json"):
+        shutil.copyfile(inside / name, outside / name)
+    for tool, call in _tool_calls(server, str(outside)).items():
+        out = call()
+        assert _refused(out) and "verification: pass" not in out.lower(), (tool, out)
+
+
+def test_check_root_refuses_projects_credential_pathsep_and_network_overrides(home, tmp_path, monkeypatch):
+    bad = [
+        home / "projects" / "ws",
+        tmp_path / ".ssh" / "ws",
+        tmp_path / ("a" + os.pathsep + "b"),
+    ]
+    for path in bad:
+        path.mkdir(parents=True, exist_ok=True)
+    for path in bad:
+        monkeypatch.setenv("SONDER_ASSET_WORKSPACE", str(path))
+        with pytest.raises(assetgen.AssetWorkspaceError):
+            assetgen.workspace_root()
+    monkeypatch.setenv("SONDER_ASSET_WORKSPACE", "\\\\server\\share\\ws")
+    with pytest.raises(assetgen.AssetWorkspaceError):
+        assetgen.workspace_root()

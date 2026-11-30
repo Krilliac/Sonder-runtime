@@ -26,7 +26,7 @@ import xml.etree.ElementTree as ET
 import zipfile
 from typing import Any
 
-import sonder_runtime.adapters.artifact_grounding as artifact_grounding
+import sonder_runtime.adapters.asset_workspace as asset_workspace
 import sonder_runtime.adapters.filesystem.file_ops as file_ops
 
 
@@ -89,33 +89,37 @@ def _resolve_target(
     bypass: bool = False,
     developer_authorized: bool = False,
 ) -> Path:
-    path = artifact_grounding.resolve_asset_relative(path)
-    requested = file_ops._requested_path(str(path or ""))
-    if file_ops._is_reparse_point(requested):
-        raise DocumentExtractError("document target must not be a symlink or junction")
     try:
-        target = file_ops.require_read_access(
-            str(path or ""),
-            extra_roots=extra_roots,
-            bypass=bypass,
-            developer_authorized=developer_authorized,
-        )
+        path = asset_workspace.rebase(file_ops._reject_network_path(str(path or "")))
     except (OSError, PermissionError, TypeError, ValueError) as exc:
         raise DocumentExtractError("document path rejected: %s" % exc) from exc
-    if not target.exists() or not target.is_file():
-        raise DocumentExtractError("document target must be an existing regular file")
-    for root in file_ops.allowed_roots(extra_roots if bypass else ""):
-        resolved_root = file_ops._resolve_best_effort(root)
-        if target == resolved_root or file_ops._is_inside(target, resolved_root):
-            relative = target.relative_to(resolved_root)
-            if any(
-                part.lower() in file_ops.SENSITIVE_READ_DIRECTORIES
-                for part in relative.parts
-            ):
-                raise DocumentExtractError(
-                    "document path is secret or repository control state"
-                )
-            break
+    with asset_workspace.read_reach():
+        requested = file_ops._requested_path(str(path or ""))
+        if file_ops._is_reparse_point(requested):
+            raise DocumentExtractError("document target must not be a symlink or junction")
+        try:
+            target = file_ops.require_read_access(
+                str(path or ""),
+                extra_roots=extra_roots,
+                bypass=bypass,
+                developer_authorized=developer_authorized,
+            )
+        except (OSError, PermissionError, TypeError, ValueError) as exc:
+            raise DocumentExtractError("document path rejected: %s" % exc) from exc
+        if not target.exists() or not target.is_file():
+            raise DocumentExtractError("document target must be an existing regular file")
+        for root in file_ops.allowed_roots(extra_roots if bypass else ""):
+            resolved_root = file_ops._resolve_best_effort(root)
+            if target == resolved_root or file_ops._is_inside(target, resolved_root):
+                relative = target.relative_to(resolved_root)
+                if any(
+                    part.lower() in file_ops.SENSITIVE_READ_DIRECTORIES
+                    for part in relative.parts
+                ):
+                    raise DocumentExtractError(
+                        "document path is secret or repository control state"
+                    )
+                break
     size = target.stat().st_size
     if size > MAX_FILE_BYTES:
         raise DocumentExtractError(

@@ -1,5 +1,5 @@
-# Grow this list; removing a module whose file still exists fails the gate.
 # Modules that pass `mypy --strict` and must keep passing (see scripts/check_typing_ratchet.py).
+# Grow this list; removing a module whose file still exists fails the gate.
 sonder_runtime/__init__.py
 sonder_runtime/adapters/__init__.py
 sonder_runtime/adapters/accelerators/__init__.py
@@ -10,6 +10,7 @@ sonder_runtime/adapters/admin_formatting.py
 sonder_runtime/adapters/agent_generation_budget.py
 sonder_runtime/adapters/agent_outcomes.py
 sonder_runtime/adapters/application_lifecycle.py
+sonder_runtime/adapters/asset_workspace.py
 sonder_runtime/adapters/build/__init__.py
 sonder_runtime/adapters/build/candidates.py
 sonder_runtime/adapters/build/fix_effect_verifier.py
@@ -93,6 +94,7 @@ sonder_runtime/adapters/inference/gpu_admission_store.py
 sonder_runtime/adapters/inference/injected.py
 sonder_runtime/adapters/inference/launch_profile_cache.py
 sonder_runtime/adapters/inference/log_safe.py
+sonder_runtime/adapters/inference/model_context_probe.py
 sonder_runtime/adapters/inference/model_gateway_factory.py
 sonder_runtime/adapters/inference/ollama.py
 sonder_runtime/adapters/inference/ollama_cloud_metadata.py
@@ -107,7 +109,6 @@ sonder_runtime/adapters/inference/rpc_cluster.py
 sonder_runtime/adapters/inference/rpc_split_policy.py
 sonder_runtime/adapters/inference/runner_footprint.py
 sonder_runtime/adapters/inference/served_tier_models.py
-sonder_runtime/adapters/inference/model_context_probe.py
 sonder_runtime/adapters/inference/si_chat_codec.py
 sonder_runtime/adapters/inference/si_pool_headers.py
 sonder_runtime/adapters/inference/si_response_meta.py
@@ -209,6 +210,7 @@ sonder_runtime/adapters/persistence/sqlite/updates.py
 sonder_runtime/adapters/persistence/sqlite/workflow_checkpoints.py
 sonder_runtime/adapters/persistence/sqlite_factory.py
 sonder_runtime/adapters/playbook_search.py
+sonder_runtime/adapters/preflight.py
 sonder_runtime/adapters/preflight_executor.py
 sonder_runtime/adapters/process_liveness.py
 sonder_runtime/adapters/process_probe.py

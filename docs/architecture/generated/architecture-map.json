@@ -38,7 +38,7 @@
   ],
   "layers": [
     {
-      "file_count": 545,
+      "file_count": 546,
       "name": "adapters",
       "python_files": [
         "sonder_runtime/adapters/__init__.py",
@@ -67,6 +67,7 @@
         "sonder_runtime/adapters/artifact_fetch.py",
         "sonder_runtime/adapters/artifact_grounding.py",
         "sonder_runtime/adapters/artifact_risk.py",
+        "sonder_runtime/adapters/asset_workspace.py",
         "sonder_runtime/adapters/autopilot_reality.py",
         "sonder_runtime/adapters/backup.py",
         "sonder_runtime/adapters/backup_gateway.py",
