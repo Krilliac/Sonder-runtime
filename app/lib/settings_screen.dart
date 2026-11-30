@@ -135,8 +135,9 @@ class _SettingsScreenState extends State<SettingsScreen> {
   /// profile or type another server and the key is held back from it until
   /// it is confirmed there or another key is entered from scratch.
   ///
-  /// Typing never binds, and editing the bound key never frees it (see
-  /// [_SecretBinding]). A key entered from scratch is bound nowhere and is
+  /// Typing never binds, editing a bound key never frees it, and every
+  /// key that was ever bound keeps its own origin (see [_SecretBinding]).
+  /// A key entered from scratch is bound nowhere and is
   /// not sent by the probes that follow each keystroke in the server field;
   /// Test connection, Save and "Use this key" bind it to the address on
   /// screen at that moment.
@@ -1868,41 +1869,64 @@ class _SettingsScreenState extends State<SettingsScreen> {
 /// held to, so that it is never sent anywhere else without the person's
 /// word.
 ///
-/// A binding is set only by [bind]: on load, Save, an explicit test or an
-/// explicit confirmation. Editing never binds, and editing never releases:
+/// The model is a record per secret, not one current binding: every secret
+/// that was ever bound ([bind]: on load, Save, an explicit test or an
+/// explicit confirmation) keeps the origin it was bound to, and binding
+/// another secret changes nothing about the earlier ones. The origin of the
+/// staged text is then decided from what the text is, in this order:
 ///
-/// * The bound text is held to [origin] however the field got to it:
-///   typed back, undone or redone.
-/// * So is every text reached by editing the bound text in place (a
-///   character added or removed), and every such text the field returns
-///   to later while it still shows most of the secret.
-/// * Text is bound nowhere only when it was entered from scratch: the
-///   field was emptied first, or the whole of it was replaced, and what
-///   was typed is not one of the texts above. Pasting over the whole field
-///   is the one way to enter the bound text itself anew, because a paste
-///   is a deliberate act that no undo can produce.
+/// 1. Text pasted over the whole field is bound nowhere. A paste is a
+///    deliberate act that no undo can produce, and it is the one way to
+///    enter a bound secret anew.
+/// 2. Text that is a bound secret, or contains one whole, is held to that
+///    secret's origin, however the field got to it: typed, undone, redone,
+///    or put there in one step by an input method.
+/// 3. Text made by editing held text in place is held too, and recorded.
+///    It is held to the secret it still shares at least half of (as one
+///    run of characters, anywhere), otherwise to the origin of the text it
+///    was edited from. A recorded text is held again whenever the field
+///    returns to it, whatever its length.
+/// 4. Anything else was entered from scratch and is bound nowhere.
+///
+/// One allowance, for a recorded text that shares less than half of every
+/// secret (the first letters left after deleting the rest): it is not
+/// taken for the secret when the field was emptied or wholly replaced
+/// first, nor while text bound nowhere is typed on or trimmed and merely
+/// passes through it. A new key that starts like the old one would
+/// otherwise be held from its first characters on. Undoing a replacement
+/// still lands on the recorded text and is held.
+///
+/// Editing never binds and never releases; only [bind] moves a secret to
+/// another origin, and only for that exact text.
 ///
 /// Owned by the screen state together with [_controller], which it does not
-/// dispose. UI isolate only.
+/// dispose. One per controller. UI isolate only. The bound secrets and the
+/// recorded edits stay in memory for the life of the screen, as the
+/// controller's own undo history does.
 class _SecretBinding {
   _SecretBinding(this._controller, {required String origin})
-      : _secret = _controller.text.trim(),
-        _origin = origin,
-        _last = _controller.value {
-    _held = {if (_secret.isNotEmpty) _secret};
-    _derived = _secret.isNotEmpty;
+      : _last = _controller.value {
+    final secret = _controller.text.trim();
+    if (secret.isNotEmpty) {
+      _origins[secret] = origin;
+      _current = origin;
+    }
   }
 
   final TextEditingController _controller;
-  String _secret;
-  String _origin;
   TextEditingValue _last;
 
-  /// The bound secret and every text edited in place from it.
-  late Set<String> _held;
+  /// Every secret that was ever bound, and the origin it is bound to, in
+  /// the order they were first bound.
+  final Map<String, String> _origins = {};
 
-  /// Whether the staged text descends from the bound secret.
-  late bool _derived;
+  /// Every text reached by editing held text in place, and the origin it
+  /// was held to then.
+  final Map<String, String> _edits = {};
+
+  /// The origin the text in [_last] is held to, or null when it is bound
+  /// nowhere.
+  String? _current;
 
   /// Text pasted over the whole field since the last [bind].
   String? _pasted;
@@ -1911,18 +1935,33 @@ class _SecretBinding {
   /// or it is bound nowhere.
   String? get origin {
     final staged = _controller.text.trim();
-    return staged.isNotEmpty && _derived && staged != _pasted ? _origin : null;
+    return staged.isEmpty || staged == _pasted ? null : _current;
   }
 
-  /// Binds [secret] (the staged text when omitted) to [origin]. Text staged
-  /// beside a different [secret] is taken to descend from it.
+  /// Binds [secret] (the staged text when omitted) to [origin], and leaves
+  /// every other bound secret with its own origin. Text staged beside a
+  /// different [secret] is taken for an edit of it, unless it is, or
+  /// resembles, a secret bound earlier.
   void bind(String origin, {String? secret}) {
-    _secret = (secret ?? _controller.text).trim();
-    _origin = origin;
-    _held = {if (_secret.isNotEmpty) _secret};
-    _derived = _secret.isNotEmpty;
+    final bound = (secret ?? _controller.text).trim();
+    final staged = _controller.text.trim();
     _pasted = null;
     _last = _controller.value;
+    if (bound.isNotEmpty) {
+      _origins[bound] = origin;
+      _edits.remove(bound);
+    }
+    if (staged.isEmpty) {
+      _current = null;
+    } else if (staged == bound) {
+      _current = origin;
+    } else {
+      final held = _match(staged)?.origin ??
+          _edits[staged] ??
+          (bound.isEmpty ? null : origin);
+      _current = held;
+      if (held != null) _edits[staged] = held;
+    }
   }
 
   static bool _coversAll(TextEditingValue value) {
@@ -1932,27 +1971,53 @@ class _SecretBinding {
         selection.end == value.text.length;
   }
 
-  /// Whether [text] still shows at least half of the bound secret, counted
-  /// from both ends. A remnant shorter than that (the first letter left
-  /// after deleting the rest) is not the secret any more, so a new key
-  /// that happens to start the same way is not taken for the old one.
-  bool _resembles(String text) {
-    final most = text.length < _secret.length ? text.length : _secret.length;
-    var prefix = 0;
-    while (prefix < most && text[prefix] == _secret[prefix]) {
-      prefix++;
+  /// The length of the longest run of characters [a] and [b] share.
+  /// O(a * b) time and O(b) space; both are a key's length.
+  static int _sharedRun(String a, String b) {
+    var best = 0;
+    var row = List<int>.filled(b.length + 1, 0);
+    for (var i = 0; i < a.length; i++) {
+      final next = List<int>.filled(b.length + 1, 0);
+      final unit = a.codeUnitAt(i);
+      for (var j = 0; j < b.length; j++) {
+        if (unit == b.codeUnitAt(j)) {
+          final run = row[j] + 1;
+          next[j + 1] = run;
+          if (run > best) best = run;
+        }
+      }
+      row = next;
     }
-    var suffix = 0;
-    while (suffix < most - prefix &&
-        text[text.length - 1 - suffix] ==
-            _secret[_secret.length - 1 - suffix]) {
-      suffix++;
-    }
-    return (prefix + suffix) * 2 >= _secret.length;
+    return best;
   }
 
-  /// The controller's listener: follows whether the staged text still
-  /// descends from the bound secret.
+  /// The bound secret [text] is closest to, when it is one, contains one
+  /// whole (`whole`), or shares at least half of one. The exact secret
+  /// wins, then the longest one contained, then the longest shared run;
+  /// the secret bound first wins a tie.
+  ({String origin, bool whole})? _match(String text) {
+    final exact = _origins[text];
+    if (exact != null) return (origin: exact, whole: true);
+    String? origin;
+    var whole = false;
+    var best = 0;
+    for (final entry in _origins.entries) {
+      final secret = entry.key;
+      final contained = text.contains(secret);
+      if (whole && !contained) continue;
+      final run = contained ? secret.length : _sharedRun(text, secret);
+      if (!contained && run * 2 < secret.length) continue;
+      if (origin == null || (contained && !whole) || run > best) {
+        origin = entry.value;
+        whole = contained;
+        best = run;
+      }
+    }
+    return origin == null ? null : (origin: origin, whole: whole);
+  }
+
+  /// The controller's listener: decides which origin the staged text is
+  /// held to after each change.
   void edited() {
     final before = _last;
     _last = _controller.value;
@@ -1960,22 +2025,34 @@ class _SecretBinding {
     final staged = _last.text.trim();
     final previous = before.text.trim();
     if (staged.isEmpty || staged == _pasted) {
-      _derived = false;
+      _current = null;
       return;
     }
-    // Back at the secret, or at an edit of it: held again, whatever came
-    // in between (undo and redo land here).
-    if (_held.contains(staged) && (staged == _secret || _resembles(staged))) {
-      _derived = true;
-      return;
-    }
+    final match = _match(staged);
+    final edit = _edits[staged];
     if (previous.isEmpty || previous == _pasted || _coversAll(before)) {
-      // Typed from scratch.
-      _derived = false;
+      // The field was emptied or wholly replaced first. Held only as a
+      // secret, as text around one, or as a recorded edit that still shows
+      // half of one.
+      _current = match != null && (match.whole || edit != null)
+          ? match.origin
+          : null;
       return;
     }
-    // An edit in place keeps whatever the text before it was.
-    if (_derived) _held.add(staged);
+    // A change in place: a keystroke, an undo or redo, or text an input
+    // method put there in one step.
+    var held = _current;
+    // Text bound nowhere that only grew or shrank is being typed.
+    final typing = held == null &&
+        (staged.contains(previous) || previous.contains(staged));
+    if (match != null && (match.whole || held != null || edit != null)) {
+      held = match.origin;
+    } else if (edit != null && !typing) {
+      held = edit;
+    }
+    // Otherwise it keeps whatever the text before it was held to.
+    _current = held;
+    if (held != null) _edits[staged] = held;
   }
 
   /// A paste is starting. Pasting over the whole field, or into an empty

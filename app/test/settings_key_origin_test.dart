@@ -154,6 +154,42 @@ Future<void> _pickProfile(WidgetTester tester, String name) async {
   await tester.pumpAndSettle();
 }
 
+/// Puts the caret in a Settings field and returns its controller.
+Future<TextEditingController> _focusField(
+    WidgetTester tester, String field) async {
+  final finder = settingsField(field);
+  await tester.ensureVisible(finder);
+  await tester.tap(finder);
+  // Past the pause after which the field records an undo step.
+  await tester.pump(const Duration(seconds: 1));
+  return tester.widget<TextField>(finder).controller!;
+}
+
+/// What the keyboard or an input method reports: the whole of the focused
+/// field is now [text], with the caret at its end.
+Future<void> _inputSays(WidgetTester tester, String text) async {
+  tester.testTextInput.updateEditingValue(TextEditingValue(
+      text: text, selection: TextSelection.collapsed(offset: text.length)));
+  await tester.pump(const Duration(seconds: 1));
+}
+
+/// Selects everything in the focused field and types [text] over it.
+Future<void> _typeOverAll(
+    WidgetTester tester, TextEditingController controller, String text) async {
+  controller.selection =
+      TextSelection(baseOffset: 0, extentOffset: controller.text.length);
+  await tester.pump(const Duration(seconds: 1));
+  await _inputSays(tester, text);
+}
+
+/// Ctrl+Z in the focused field.
+Future<void> _undo(WidgetTester tester) async {
+  await tester.sendKeyDownEvent(LogicalKeyboardKey.controlLeft);
+  await tester.sendKeyEvent(LogicalKeyboardKey.keyZ);
+  await tester.sendKeyUpEvent(LogicalKeyboardKey.controlLeft);
+  await tester.pumpAndSettle();
+}
+
 void main() {
   setUp(() {
     SharedPreferences.setMockInitialValues({});
@@ -878,6 +914,204 @@ void main() {
     await tester.ensureVisible(button);
     await tester.tap(button);
     await tester.pumpAndSettle();
+    expect(connection.launcherChecks, isEmpty);
+    await tester.pumpWidget(const SizedBox());
+  });
+
+  testWidgets(
+      'a key tested on the new server does not lend its binding to the '
+      'saved key when an undo brings that back', (tester) async {
+    final connection = _RecordingConnection();
+    await _pump(tester, connection);
+    await _pickProfile(tester, 'Laptop');
+    final held = find.byKey(const Key('settings-key-held-back'));
+    final unbound = find.byKey(const Key('settings-key-unbound'));
+    expect(held, findsOneWidget);
+    // The warning leads with the confirmation, not with retyping.
+    expect(find.textContaining('choose "Use this key for laptop.example"'),
+        findsOneWidget);
+
+    // Select all, type another key: entered from scratch, bound nowhere.
+    final controller = await _focusField(tester, 'api-key');
+    await _typeOverAll(tester, controller, 'z');
+    expect(controller.text, 'z');
+    expect(held, findsNothing);
+    expect(unbound, findsOneWidget);
+
+    // The explicit test sends it, and binds it to the laptop.
+    connection.calls.clear();
+    await tapTest(tester);
+    expect(connection.to(_laptop).map((c) => c.key).toSet(), {'z'});
+
+    // Ctrl+Z: the saved key is back, and it still belongs to home only.
+    await _focusField(tester, 'api-key');
+    await _undo(tester);
+    expect(controller.text, 'home-key');
+    expect(held, findsOneWidget);
+    expect(unbound, findsNothing);
+    connection.calls.clear();
+    await tapTest(tester);
+    expect(connection.to(_laptop), isNotEmpty);
+    expect(connection.calls.where((c) => c.key.isNotEmpty), isEmpty);
+    expect(held, findsOneWidget);
+    await tester.pumpWidget(const SizedBox());
+  });
+
+  testWidgets(
+      'the saved key put back in one step over a key tested on the new '
+      'server (no selection, as an input method does) stays held',
+      (tester) async {
+    final connection = _RecordingConnection();
+    await _pump(tester, connection);
+    await _pickProfile(tester, 'Laptop');
+    final held = find.byKey(const Key('settings-key-held-back'));
+    final controller = await _focusField(tester, 'api-key');
+    await _typeOverAll(tester, controller, 'z');
+    await tapTest(tester);
+
+    // The whole text changes with nothing selected: not a keystroke the
+    // field can tell from an edit of "z".
+    await _focusField(tester, 'api-key');
+    await _inputSays(tester, 'home-key');
+    expect(controller.text, 'home-key');
+    expect(held, findsOneWidget);
+    expect(find.byKey(const Key('settings-key-unbound')), findsNothing);
+    connection.calls.clear();
+    await tapTest(tester);
+    expect(connection.to(_laptop), isNotEmpty);
+    expect(connection.calls.where((c) => c.key.isNotEmpty), isEmpty);
+
+    // Nor does text that only contains the saved key, or most of it.
+    for (final text in ['my-home-key-2', 'ome-key']) {
+      await _focusField(tester, 'api-key');
+      await _inputSays(tester, 'z');
+      await _inputSays(tester, text);
+      expect(controller.text, text);
+      expect(held, findsOneWidget, reason: text);
+      connection.calls.clear();
+      await tapTest(tester);
+      expect(connection.calls.where((c) => c.key.isNotEmpty), isEmpty,
+          reason: text);
+    }
+    await tester.pumpWidget(const SizedBox());
+  });
+
+  testWidgets(
+      'the saved key with a character added at both ends is held again '
+      'after it is replaced and the replacement undone', (tester) async {
+    final connection = _RecordingConnection();
+    await _pump(tester, connection);
+    await _pickProfile(tester, 'Laptop');
+    final held = find.byKey(const Key('settings-key-held-back'));
+    final controller = await _focusField(tester, 'api-key');
+    await _inputSays(tester, 'xhome-key');
+    await _inputSays(tester, 'xhome-keyq');
+    expect(held, findsOneWidget);
+
+    await _typeOverAll(tester, controller, 'z');
+    expect(held, findsNothing);
+    await _undo(tester);
+    expect(controller.text, 'xhome-keyq');
+    expect(held, findsOneWidget);
+    expect(find.byKey(const Key('settings-key-unbound')), findsNothing);
+    connection.calls.clear();
+    await tapTest(tester);
+    expect(connection.to(_laptop), isNotEmpty);
+    expect(connection.calls.where((c) => c.key.isNotEmpty), isEmpty);
+    await tester.pumpWidget(const SizedBox());
+  });
+
+  testWidgets(
+      'what is left of the saved key after deleting most of it is held '
+      'again after it is replaced and the replacement undone',
+      (tester) async {
+    final connection = _RecordingConnection();
+    await _pump(tester, connection);
+    await _pickProfile(tester, 'Laptop');
+    final held = find.byKey(const Key('settings-key-held-back'));
+    final controller = await _focusField(tester, 'api-key');
+    await _inputSays(tester, 'hom');
+    expect(held, findsOneWidget);
+
+    await _typeOverAll(tester, controller, 'z');
+    await _undo(tester);
+    expect(controller.text, 'hom');
+    expect(held, findsOneWidget);
+    connection.calls.clear();
+    await tapTest(tester);
+    expect(connection.calls.where((c) => c.key.isNotEmpty), isEmpty);
+    await tester.pumpWidget(const SizedBox());
+  });
+
+  testWidgets(
+      'a new key typed into the emptied field is not held for starting '
+      'like the saved one', (tester) async {
+    final connection = _RecordingConnection();
+    await _pump(tester, connection);
+    await _pickProfile(tester, 'Laptop');
+    final held = find.byKey(const Key('settings-key-held-back'));
+    await _focusField(tester, 'api-key');
+    // Backspace through the saved key, then type one with the same start.
+    for (final text in ['home-k', 'hom', 'h', '', 'h', 'ho', 'hom', 'homer']) {
+      await _inputSays(tester, text);
+    }
+    expect(held, findsNothing);
+    expect(find.byKey(const Key('settings-key-unbound')), findsOneWidget);
+    connection.calls.clear();
+    await tapTest(tester);
+    expect(connection.to(_laptop).map((c) => c.key).toSet(), {'homer'});
+    await tester.pumpWidget(const SizedBox());
+  });
+
+  testWidgets(
+      'a launcher token tested on the new launcher does not lend its '
+      'binding to the saved token when an undo brings that back',
+      (tester) async {
+    final connection = _RecordingConnection();
+    await _pump(tester, connection,
+        settings: Settings(
+          serverUrl: _home,
+          launcherUrl: _launcher,
+          launcherToken: _launcherToken,
+        ));
+    Future<void> testLauncher() async {
+      final button = find.byKey(const Key('settings-test-launcher'));
+      await tester.ensureVisible(button);
+      await tester.tap(button);
+      await tester.pumpAndSettle();
+    }
+
+    await tester.enterText(settingsField('launcher-url'), _otherLauncher);
+    await tester.pumpAndSettle();
+    final held = find.byKey(const Key('settings-launcher-token-held-back'));
+    expect(held, findsOneWidget);
+    expect(find.textContaining('choose "Use this token for other.example"'),
+        findsOneWidget);
+
+    // Select all, type the other launcher's token, and test it there.
+    const other = 'zzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzz';
+    final controller = await _focusField(tester, 'launcher-token');
+    await _typeOverAll(tester, controller, other);
+    expect(held, findsNothing);
+    await testLauncher();
+    expect(connection.launcherChecks, [(url: _otherLauncher, token: other)]);
+
+    // Ctrl+Z: the saved token is back, and still belongs to its launcher.
+    await _focusField(tester, 'launcher-token');
+    await _undo(tester);
+    expect(controller.text, _launcherToken);
+    expect(held, findsOneWidget);
+    connection.launcherChecks.clear();
+    await testLauncher();
+    expect(connection.launcherChecks, isEmpty);
+
+    // The same when it comes back in one step with nothing selected.
+    await _focusField(tester, 'launcher-token');
+    await _inputSays(tester, other);
+    expect(held, findsNothing);
+    await _inputSays(tester, _launcherToken);
+    expect(held, findsOneWidget);
+    await testLauncher();
     expect(connection.launcherChecks, isEmpty);
     await tester.pumpWidget(const SizedBox());
   });

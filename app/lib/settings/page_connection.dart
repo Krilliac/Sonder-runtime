@@ -290,9 +290,10 @@ extension _ConnectionPage on _SettingsScreenState {
         FieldNote(
           StatusKind.warn,
           'This API key was entered for ${_keyBinding.origin}, so it is not '
-          'sent to '
-          '$here. Type the key for $here, or confirm that this one belongs '
-          'here too. Save waits for one of those.',
+          'sent to $here. If it is the key for $here too, choose "Use this '
+          'key for $here". For a different key, clear this one and enter '
+          'the other, or paste it over the whole field. Save waits for one '
+          'of those.',
           key: const Key('settings-key-held-back'),
         ),
         const SizedBox(height: SonderSpace.xs),
@@ -327,8 +328,10 @@ extension _ConnectionPage on _SettingsScreenState {
         FieldNote(
           StatusKind.warn,
           'This token was entered for ${_launcherBinding.origin}, so it is '
-          'not sent to $here. Type the token for $here, or confirm that '
-          'this one belongs there too. Save waits for one of those.',
+          'not sent to $here. If it is the token for $here too, choose '
+          '"Use this token for $here". For a different token, clear this '
+          'one and enter the other, or paste it over the whole field. Save '
+          'waits for one of those.',
           key: const Key('settings-launcher-token-held-back'),
         ),
         const SizedBox(height: SonderSpace.xs),
