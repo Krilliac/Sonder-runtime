@@ -1,7 +1,6 @@
 """Execution backend for ``ChatToolTurn`` tool calls (``run_code``, ``tool_search``, workspace)."""
 from __future__ import annotations
 
-import inspect
 import math
 import os
 import re
@@ -12,6 +11,7 @@ from typing import Any
 
 from sonder_runtime.adapters.security import role_tool_policy
 from sonder_runtime.application.agents.delegation_runtime import can_delegate
+from sonder_runtime.application.chat.tool_loop import _accepts_kwarg
 from sonder_runtime.domain.agents.delegation import DELEGATION_TOOLS
 from sonder_runtime.domain.agents.tool_help import match_catalog_tools, tool_help_text
 from sonder_runtime.domain.chat_tools import catalog_entry_to_ollama_tool, tool_backend_label
@@ -338,19 +338,6 @@ def _extract_finish_reason(out: Any) -> str:
             if norm in _KNOWN_FINISH_REASONS:
                 return norm
     return ""
-
-
-def _accepts_kwarg(fn: Callable[..., Any], name: str) -> bool:
-    try:
-        params = inspect.signature(fn).parameters
-    except (TypeError, ValueError):
-        return False
-    if name in params:
-        return params[name].kind in (
-            inspect.Parameter.POSITIONAL_OR_KEYWORD,
-            inspect.Parameter.KEYWORD_ONLY,
-        )
-    return any(p.kind == inspect.Parameter.VAR_KEYWORD for p in params.values())
 
 
 def run_chat_tool_turn(

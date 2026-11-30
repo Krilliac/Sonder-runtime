@@ -8,7 +8,8 @@ an empty-model chat request makes), so tier resolution, the cloud /
 other-provider skip, the prewarm gate and GPU admission are exactly the normal ones: nothing here lifts an
 admission floor or loads a model by another route.
 
-``prewarm_model`` only *starts* the weight load on its own worker and returns,
+``prewarm_model`` only *starts* the weight load on its own worker and returns
+(that worker retries SI's start-up 503 / refused window with bounded backoff),
 so the load's outcome is reported by that worker through :func:`load_finished`
 and :func:`load_failed` (one log line each, admission refusals with their typed
 reason).
@@ -101,7 +102,7 @@ def probe_inference_ready(
         with active_opener.open(req, timeout=max(0.1, float(timeout))) as resp:
             raw = resp.read(16_384)
         doc = json.loads(raw.decode("utf-8", errors="replace")) if raw else {}
-        if isinstance(doc, dict) and str(doc.get("status") or "").strip().lower() == "starting":
+        if isinstance(doc, dict) and str(doc.get("status") or "").strip().lower() in ("starting", "loading"):
             return "starting"
         return "ready"
     except urllib.error.HTTPError as exc:
@@ -201,31 +202,18 @@ def load_failed(model: str, error: BaseException, *, announce: bool = True) -> N
         logger.log(level, "prewarm: %s not loaded (%s)", model, _describe_prewarm_error(error))
 
 
-def run_default_model_prewarm(
-    prewarm: Callable[[str], bool],
-    *,
-    readiness_probe: Callable[[], str] | None = None,
-    max_attempts: int = 4,
-    initial_backoff: float = 0.25,
-    max_backoff: float = 2.0,
-    sleep_fn: Callable[[float], None] = time.sleep,
-) -> str:
+def run_default_model_prewarm(prewarm: Callable[[str], bool]) -> str:
     """Start the default model's prewarm; return the outcome word that was logged.
 
     Runs on the starter thread, after :func:`start_default_model_prewarm` has
-    already found prewarm enabled. Never raises. ``started`` means the load was
-    handed to its worker (its own result is logged later); ``skipped`` means
+    already found prewarm enabled. Never raises. ``prewarm`` only hands the load
+    to its own worker, which retries SI's 503 / connection-refused start-up
+    window itself (see :func:`run_with_prewarm_retry`). ``started`` means the load
+    was handed to its worker (its own result is logged later); ``skipped`` means
     there was nothing to load.
     """
     try:
-        started = run_with_prewarm_retry(
-            lambda: prewarm(""),
-            readiness_probe=readiness_probe,
-            max_attempts=max_attempts,
-            initial_backoff=initial_backoff,
-            max_backoff=max_backoff,
-            sleep_fn=sleep_fn,
-        )
+        started = prewarm("")
         if started:
             logger.info("prewarm: default chat model load started")
             return "started"
@@ -241,7 +229,6 @@ def run_default_model_prewarm(
 def start_default_model_prewarm(
     *, setting: bool, prewarm: Callable[[str], bool], enabled: Callable[[], bool],
     thread_factory: Callable[..., Any],
-    readiness_probe: Callable[[], str] | None = None,
 ) -> bool:
     """Spawn the starter thread when prewarm is on; ``True`` if it was started.
 
@@ -266,17 +253,10 @@ def start_default_model_prewarm(
         logger.info("prewarm: skipped at start (prewarm is disabled)")
         return False
     try:
-        if readiness_probe is None:
-            thread = thread_factory(
-                target=run_default_model_prewarm, args=(prewarm,),
-                name="sonder-startup-prewarm", daemon=True,
-            )
-        else:
-            thread = thread_factory(
-                target=lambda: run_default_model_prewarm(prewarm, readiness_probe=readiness_probe),
-                args=(),
-                name="sonder-startup-prewarm", daemon=True,
-            )
+        thread = thread_factory(
+            target=run_default_model_prewarm, args=(prewarm,),
+            name="sonder-startup-prewarm", daemon=True,
+        )
         thread.start()
     except Exception:
         logger.warning("prewarm: could not start the start-up prewarm thread", exc_info=True)

@@ -145,23 +145,41 @@ def test_run_with_prewarm_retry_and_starter_backoff_on_503_and_refused(
     assert calls_404["n"] == 1
     assert sleeps_404 == []
 
-    # run_default_model_prewarm also retries transient 503 and logs HTTP status if exhausted.
-    starter_attempts = {"n": 0}
-    starter_sleeps: list[float] = []
-
-    def always_503(_tier: str) -> bool:
-        starter_attempts["n"] += 1
-        err = _http_error(503, "Service Starting")
-        try:
-            raise err
-        finally:
-            err.close()
+    # run_default_model_prewarm hands off once (the worker retries); a raise is logged, never propagated.
+    def boom(_tier: str) -> bool:
+        raise _http_error(503, "Service Starting")
 
     with caplog.at_level(logging.WARNING, logger="sonder.prewarm"):
-        outcome = startup_prewarm.run_default_model_prewarm(
-            always_503, max_attempts=3, initial_backoff=0.05, sleep_fn=starter_sleeps.append,
-        )
-    assert outcome == "failed"
-    assert starter_attempts["n"] == 3
-    assert len(starter_sleeps) == 2
+        assert startup_prewarm.run_default_model_prewarm(boom) == "failed"
     assert any("HTTP 503" in r.getMessage() for r in caplog.records)
+    assert startup_prewarm.run_default_model_prewarm(lambda _t: True) == "started"
+    assert startup_prewarm.run_default_model_prewarm(lambda _t: False) == "skipped"
+
+
+def test_probe_treats_loading_status_and_503_as_starting() -> None:
+    class _Resp:
+        def __init__(self, body: bytes) -> None:
+            self._b = body
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *a):
+            return False
+
+        def read(self, _n: int = -1) -> bytes:
+            return self._b
+
+    class _Opener:
+        def __init__(self, result) -> None:
+            self._r = result
+
+        def open(self, req, timeout=None):
+            if isinstance(self._r, BaseException):
+                raise self._r
+            return _Resp(self._r)
+
+    url = "http://127.0.0.1:11437"
+    assert startup_prewarm.probe_inference_ready(url, opener=_Opener(b'{"status":"loading"}')) == "starting"
+    assert startup_prewarm.probe_inference_ready(url, opener=_Opener(b'{"status":"ready"}')) == "ready"
+    assert startup_prewarm.probe_inference_ready(url, opener=_Opener(_http_error(503))) == "starting"

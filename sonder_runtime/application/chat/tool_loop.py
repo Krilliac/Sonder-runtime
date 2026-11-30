@@ -906,6 +906,9 @@ class ChatToolTurn:
             if retry_attempt is not None:
                 report_turn_event("retry.scheduled", {"scope": "model_call", "attempt": retry_attempt, "reason_code": "transient"})
                 retry_attempt = None
+            if remaining_calls is not None and remaining_calls - attempt <= 1:
+                # The last budgeted call must produce the answer: send it without tools.
+                cur_tools = None
             try:
                 if call_counter is not None:
                     call_counter[0] += 1
@@ -1058,6 +1061,8 @@ class ChatToolTurn:
                             break
                         if self._wall_exceeded(started):
                             wall_exceeded = True
+                            if step_exc is not None and not self.records:
+                                raise step_exc
                             if step_exc is not None and self.records:
                                 GLOBAL_TELEMETRY.record("graceful_degraded_summary", detail=str(step_exc)[:160])
                                 ok_summary = ", ".join(
