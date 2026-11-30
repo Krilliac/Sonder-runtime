@@ -850,6 +850,7 @@ sonder_runtime/interfaces/http/facades/operations_events.py
 sonder_runtime/interfaces/http/facades/permission_mode_post.py
 sonder_runtime/interfaces/http/facades/read_routes.py
 sonder_runtime/interfaces/http/facades/request_security.py
+sonder_runtime/interfaces/http/facades/saas_admin_routes.py
 sonder_runtime/interfaces/http/facades/saas_auth.py
 sonder_runtime/interfaces/http/facades/slash_helpers.py
 sonder_runtime/interfaces/http/media_routes.py
