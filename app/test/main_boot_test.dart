@@ -7,6 +7,7 @@ import 'package:shared_preferences/shared_preferences.dart';
 import 'package:sonder_runtime/main.dart';
 import 'package:sonder_runtime/shell/app_shell.dart';
 import 'package:sonder_runtime/shell/splash.dart';
+import 'package:sonder_runtime/theme.dart';
 
 const _prefsChannel = MethodChannel('plugins.flutter.io/shared_preferences');
 
@@ -104,5 +105,80 @@ void main() {
       );
       await tester.pumpWidget(const SizedBox());
     }, () => client);
+  });
+
+  testWidgets(
+      'startup applies persisted textScale, highContrast and reduceMotion '
+      'to MediaQuery and theme tokens', (tester) async {
+    SharedPreferences.setMockInitialValues(<String, Object>{
+      'sonder_theme_mode': 'dark',
+      'sonder_text_scale': 1.3,
+      'sonder_high_contrast': 'on',
+      'sonder_reduce_motion': 'on',
+    });
+
+    final client = MockClient((request) async => http.Response('{}', 200));
+    await http.runWithClient(() async {
+      await tester.pumpWidget(const SonderRuntimeApp(manageLocalServer: false));
+      await tester.pumpAndSettle();
+
+      final shellContext = tester.element(find.byType(AppShell));
+      final media = MediaQuery.of(shellContext);
+      expect(media.textScaler.scale(10.0), closeTo(13.0, 0.01));
+      expect(media.disableAnimations, isTrue);
+      expect(media.highContrast, isTrue);
+      expect(SonderMotion.of(shellContext, SonderMotion.slow), Duration.zero);
+      expect(
+        SonderTokens.of(shellContext).text,
+        SonderTokens.darkHighContrast.text,
+      );
+      expect(
+        SonderTokens.of(shellContext).hairline,
+        SonderTokens.darkHighContrast.hairline,
+      );
+      await tester.pumpWidget(const SizedBox());
+    }, () => client);
+  });
+
+  test('high-contrast token sets meet WCAG contrast across surfaces', () {
+    for (final tokens in [
+      SonderTokens.darkHighContrast,
+      SonderTokens.lightHighContrast,
+    ]) {
+      final surfaces = [
+        tokens.canvas,
+        tokens.sunken,
+        tokens.panel,
+        tokens.raised,
+        tokens.bubble,
+      ];
+      final texts = [
+        tokens.text,
+        tokens.text2,
+        tokens.muted,
+        tokens.accentText,
+        tokens.ok,
+        tokens.info,
+        tokens.warn,
+        tokens.danger,
+        tokens.auto,
+        tokens.mutation,
+        tokens.execution,
+      ];
+      for (final fg in texts) {
+        for (final bg in surfaces) {
+          expect(
+            SonderContrast.ratio(fg, bg),
+            greaterThanOrEqualTo(SonderContrast.text),
+          );
+        }
+      }
+      for (final bg in surfaces) {
+        expect(
+          SonderContrast.ratio(tokens.hairlineStrong, bg),
+          greaterThanOrEqualTo(SonderContrast.control),
+        );
+      }
+    }
   });
 }

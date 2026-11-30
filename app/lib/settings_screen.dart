@@ -525,6 +525,9 @@ class _SettingsScreenState extends State<SettingsScreen> {
         accountSession:
             _account?.matches(_server.text) == true ? _account : null,
         themeMode: _saved.themeMode,
+        textScale: _saved.textScale,
+        reduceMotion: _saved.reduceMotion,
+        highContrast: _saved.highContrast,
         allowHosted: _allowHosted,
         contextSize: canonicalContextSize(_contextSize.text),
         temperature: _temperature,
@@ -1215,6 +1218,54 @@ class _SettingsScreenState extends State<SettingsScreen> {
     } catch (_) {
       if (mounted) {
         showSonderToast(context, "The theme changed but couldn't be saved.",
+            kind: StatusKind.warn);
+      }
+    }
+  }
+
+  Future<void> _setTextScale(double scale) async {
+    final normalized = Settings.normalizeTextScale(scale);
+    if (normalized == _saved.textScale) return;
+    setState(() => _saved = _saved.copyWith(textScale: normalized));
+    widget.onChanged(_saved.copyWith());
+    try {
+      await Settings.saveTextScale(normalized);
+    } catch (_) {
+      if (mounted) {
+        showSonderToast(
+            context, "Text size changed but couldn't be saved.",
+            kind: StatusKind.warn);
+      }
+    }
+  }
+
+  Future<void> _setHighContrast(String mode) async {
+    final normalized = Settings.normalizeAccessibilityMode(mode);
+    if (normalized == _saved.highContrast) return;
+    setState(() => _saved = _saved.copyWith(highContrast: normalized));
+    widget.onChanged(_saved.copyWith());
+    try {
+      await Settings.saveHighContrast(normalized);
+    } catch (_) {
+      if (mounted) {
+        showSonderToast(
+            context, "High contrast changed but couldn't be saved.",
+            kind: StatusKind.warn);
+      }
+    }
+  }
+
+  Future<void> _setReduceMotion(String mode) async {
+    final normalized = Settings.normalizeAccessibilityMode(mode);
+    if (normalized == _saved.reduceMotion) return;
+    setState(() => _saved = _saved.copyWith(reduceMotion: normalized));
+    widget.onChanged(_saved.copyWith());
+    try {
+      await Settings.saveReduceMotion(normalized);
+    } catch (_) {
+      if (mounted) {
+        showSonderToast(
+            context, "Reduce motion changed but couldn't be saved.",
             kind: StatusKind.warn);
       }
     }

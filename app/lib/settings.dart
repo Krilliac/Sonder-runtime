@@ -131,6 +131,9 @@ class Settings {
   static const _kAccount = 'sonder_account_session';
   static const _kDark = 'sonder_dark_mode';
   static const _kThemeMode = 'sonder_theme_mode';
+  static const _kTextScale = 'sonder_text_scale';
+  static const _kReduceMotion = 'sonder_reduce_motion';
+  static const _kHighContrast = 'sonder_high_contrast';
   static const _kModel = 'sonder_model';
   static const _kAllowHosted = 'sonder_allow_hosted';
   static const _kContextSize = 'sonder_context_size';
@@ -208,6 +211,17 @@ class Settings {
   /// install follows the platform ([defaultThemeMode]) until Appearance
   /// says otherwise. [darkMode] is derived for older call sites.
   String themeMode;
+
+  /// Multiplier layered on top of the OS text scale, clamped to
+  /// [textScaleMin]..[textScaleMax] (`1.0` keeps the OS scale unchanged).
+  double textScale;
+
+  /// `system` or `on`. `on` forces reduced motion across [SonderMotion] and
+  /// `MediaQuery.disableAnimations`.
+  String reduceMotion;
+
+  /// `system` or `on`. `on` selects the high-contrast token palette.
+  String highContrast;
   // Inference route/model identifier exposed by the Sonder Runtime server.
   String model;
   bool allowHosted;
@@ -276,6 +290,9 @@ class Settings {
     this.apiKey = '',
     this.accountSession,
     this.themeMode = defaultThemeMode,
+    double textScale = defaultTextScale,
+    String reduceMotion = defaultAccessibilityMode,
+    String highContrast = defaultAccessibilityMode,
     this.model = defaultModel,
     this.allowHosted = false,
     this.contextSize = '8192',
@@ -296,6 +313,9 @@ class Settings {
     this.clientAgentUrl = defaultClientAgentUrl,
     this.clientAgentToken = '',
   })  : clientExecEnabled = clientExecEnabled ?? defaultClientExecEnabled,
+        textScale = normalizeTextScale(textScale),
+        reduceMotion = normalizeAccessibilityMode(reduceMotion),
+        highContrast = normalizeAccessibilityMode(highContrast),
         temperature = normalizeTemperature(temperature),
         reasoningEffort = normalizeEffort(reasoningEffort),
         _persona = normalizePersona(persona),
@@ -317,6 +337,9 @@ class Settings {
     AccountSession? accountSession,
     bool withoutAccountSession = false,
     String? themeMode,
+    double? textScale,
+    String? reduceMotion,
+    String? highContrast,
     String? model,
     bool? allowHosted,
     String? contextSize,
@@ -351,6 +374,9 @@ class Settings {
             ? null
             : accountSession ?? this.accountSession,
         themeMode: themeMode ?? this.themeMode,
+        textScale: textScale ?? this.textScale,
+        reduceMotion: reduceMotion ?? this.reduceMotion,
+        highContrast: highContrast ?? this.highContrast,
         model: model ?? this.model,
         allowHosted: allowHosted ?? this.allowHosted,
         contextSize: contextSize ?? this.contextSize,
@@ -383,6 +409,22 @@ class Settings {
 
   /// What a new install uses, and what an unreadable value falls back to.
   static const defaultThemeMode = 'system';
+
+  static const textScaleMin = 0.9;
+  static const textScaleMax = 1.5;
+  static const defaultTextScale = 1.0;
+
+  static const accessibilityModes = ['system', 'on'];
+  static const defaultAccessibilityMode = 'system';
+
+  static double normalizeTextScale(double? value) {
+    if (value == null || !value.isFinite) return defaultTextScale;
+    final clamped = value.clamp(textScaleMin, textScaleMax);
+    return (clamped * 20).round() / 20.0;
+  }
+
+  static String normalizeAccessibilityMode(String? value) =>
+      value == 'on' ? 'on' : defaultAccessibilityMode;
 
   bool get darkMode => themeMode != 'light';
 
@@ -498,6 +540,9 @@ class Settings {
       connectionProfiles: _connectionProfilesFrom(p),
       apiKey: apiKey,
       themeMode: _themeModeFrom(p),
+      textScale: _textScaleFrom(p),
+      reduceMotion: _accessibilityModeFrom(p, _kReduceMotion),
+      highContrast: _accessibilityModeFrom(p, _kHighContrast),
       model: p.getString(_kModel) ?? defaultModel,
       allowHosted: p.getBool(_kAllowHosted) ?? false,
       contextSize: p.getString(_kContextSize) ?? '8192',
@@ -584,6 +629,22 @@ class Settings {
     final dark = p.getBool(_kDark);
     if (dark == null) return defaultThemeMode;
     return dark ? 'dark' : 'light';
+  }
+
+  static double _textScaleFrom(SharedPreferences p) {
+    try {
+      return normalizeTextScale(p.getDouble(_kTextScale));
+    } catch (_) {
+      return defaultTextScale;
+    }
+  }
+
+  static String _accessibilityModeFrom(SharedPreferences p, String key) {
+    try {
+      return normalizeAccessibilityMode(p.getString(key));
+    } catch (_) {
+      return defaultAccessibilityMode;
+    }
   }
 
   /// Writes bearer credentials only to the platform credential store.
@@ -680,6 +741,11 @@ class Settings {
         themeModes.contains(themeMode) ? themeMode : defaultThemeMode);
     // Kept for builds that still read the boolean.
     await p.setBool(_kDark, darkMode);
+    await p.setDouble(_kTextScale, normalizeTextScale(textScale));
+    await p.setString(
+        _kReduceMotion, normalizeAccessibilityMode(reduceMotion));
+    await p.setString(
+        _kHighContrast, normalizeAccessibilityMode(highContrast));
     await p.setString(_kModel, model);
     await p.setBool(_kAllowHosted, allowHosted);
     await p.setString(
@@ -744,6 +810,24 @@ class Settings {
     await p.setString(_kThemeMode, mode);
     // Kept for builds that still read the boolean.
     await p.setBool(_kDark, mode != 'light');
+  }
+
+  /// Persists only the in-app text scale multiplier.
+  static Future<void> saveTextScale(double textScale) async {
+    final p = await SharedPreferences.getInstance();
+    await p.setDouble(_kTextScale, normalizeTextScale(textScale));
+  }
+
+  /// Persists only the reduced-motion preference (`system` or `on`).
+  static Future<void> saveReduceMotion(String mode) async {
+    final p = await SharedPreferences.getInstance();
+    await p.setString(_kReduceMotion, normalizeAccessibilityMode(mode));
+  }
+
+  /// Persists only the high-contrast preference (`system` or `on`).
+  static Future<void> saveHighContrast(String mode) async {
+    final p = await SharedPreferences.getInstance();
+    await p.setString(_kHighContrast, normalizeAccessibilityMode(mode));
   }
 
   /// Persists only the named connection profile list. Profiles carry no

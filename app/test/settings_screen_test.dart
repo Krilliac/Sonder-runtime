@@ -691,4 +691,56 @@ void main() {
       await tester.pumpWidget(const SizedBox());
     }, () => client);
   });
+
+  testWidgets(
+      'appearance exposes text size, high contrast and reduced motion '
+      'controls that apply and persist immediately', (tester) async {
+    _surface(tester, const Size(1200, 1400));
+    final updates = <Settings>[];
+    await tester.pumpWidget(MaterialApp(
+      theme: SonderTheme.dark,
+      home: SettingsScreen(
+        settings: Settings(),
+        onChanged: updates.add,
+        connection: FakeConnection(),
+        initialCategory: SettingsCategory.appearance,
+      ),
+    ));
+    await tester.pumpAndSettle();
+
+    expect(find.byKey(const Key('settings-text-size-slider')), findsOneWidget);
+    expect(find.byKey(const Key('settings-high-contrast')), findsOneWidget);
+    expect(find.byKey(const Key('settings-reduce-motion')), findsOneWidget);
+
+    // Toggle High contrast -> On.
+    await tester.tap(find.descendant(
+      of: find.byKey(const Key('settings-high-contrast')),
+      matching: find.text('On'),
+    ));
+    await tester.pumpAndSettle();
+
+    // Toggle Reduce motion -> On.
+    await tester.tap(find.descendant(
+      of: find.byKey(const Key('settings-reduce-motion')),
+      matching: find.text('On'),
+    ));
+    await tester.pumpAndSettle();
+
+    // Drag/tap text size slider toward the right (larger text).
+    final slider = find.byKey(const Key('settings-text-size-slider'));
+    final rect = tester.getRect(slider);
+    await tester.tapAt(Offset(rect.right - 8, rect.center.dy));
+    await tester.pumpAndSettle();
+
+    // Appearance controls apply immediately without activating the Save bar.
+    expect(find.byKey(const Key('settings-save')), findsNothing);
+    expect(updates.length, greaterThanOrEqualTo(3));
+
+    final prefs = await SharedPreferences.getInstance();
+    expect(prefs.getString('sonder_high_contrast'), 'on');
+    expect(prefs.getString('sonder_reduce_motion'), 'on');
+    expect(prefs.getDouble('sonder_text_scale'), greaterThan(1.0));
+
+    await tester.pumpWidget(const SizedBox());
+  });
 }

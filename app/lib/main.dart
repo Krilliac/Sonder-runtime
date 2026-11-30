@@ -134,18 +134,40 @@ class _SonderRuntimeAppState extends State<SonderRuntimeApp>
   @override
   Widget build(BuildContext context) {
     final settings = _settings;
+    final forceHighContrast = settings?.highContrast == 'on';
 
     return MaterialApp(
       title: 'Sonder Runtime',
       debugShowCheckedModeBanner: false,
-      theme: SonderTheme.light,
-      darkTheme: SonderTheme.dark,
+      theme: forceHighContrast ? SonderTheme.highContrastLight : SonderTheme.light,
+      darkTheme: forceHighContrast ? SonderTheme.highContrastDark : SonderTheme.dark,
+      highContrastTheme: SonderTheme.highContrastLight,
+      highContrastDarkTheme: SonderTheme.highContrastDark,
       // Light and dark are both first-class: the app follows the platform
       // until Settings > Appearance picks one.
       themeMode: switch (settings?.themeMode) {
         'light' => ThemeMode.light,
         'dark' => ThemeMode.dark,
         _ => ThemeMode.system,
+      },
+      builder: (context, child) {
+        final media = MediaQuery.of(context);
+        final scaleMultiplier =
+            settings?.textScale ?? Settings.defaultTextScale;
+        final textScaler = scaleMultiplier == 1.0
+            ? media.textScaler
+            : TextScaler.linear(media.textScaler.scale(1.0) * scaleMultiplier);
+        final disableAnimations =
+            media.disableAnimations || settings?.reduceMotion == 'on';
+        final highContrast = media.highContrast || forceHighContrast;
+        return MediaQuery(
+          data: media.copyWith(
+            textScaler: textScaler,
+            disableAnimations: disableAnimations,
+            highContrast: highContrast,
+          ),
+          child: child ?? const SizedBox.shrink(),
+        );
       },
       // `/app/#/c/<session id>` opens that chat (see chat_link.dart).
       onGenerateRoute: chatLinkRoute,
