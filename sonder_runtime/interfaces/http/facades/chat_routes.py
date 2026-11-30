@@ -52,7 +52,13 @@ from ...orchestration_commands import reply_receipt_fields
 from .approvals import turn_refusal_receipt
 from .config_wiring import HTTPRequestError, LiveSessionCaptureFailure
 from .observatory_routes import is_legacy_error_reply
-from .saas_auth import rate_limit_and_meter
+from .saas_auth import (
+    meter_account_usage,
+    rate_limit_account,
+    rate_limit_and_meter,
+)
+
+_DEFAULT_RATE_LIMIT_AND_METER = rate_limit_and_meter
 
 
 @dataclass
@@ -327,9 +333,13 @@ def handle_chat_completions(
         )
         return
 
+    meter_after_admission = rate_limit_and_meter is _DEFAULT_RATE_LIMIT_AND_METER
     conn = runtime._open_db()
     try:
-        ok, msg = rate_limit_and_meter(conn, account, serve_mod.admin_auth)
+        if meter_after_admission:
+            ok, msg = rate_limit_account(conn, account, serve_mod.admin_auth)
+        else:
+            ok, msg = rate_limit_and_meter(conn, account, serve_mod.admin_auth)
     finally:
         conn.close()
     if not ok:
@@ -699,6 +709,26 @@ def handle_chat_completions(
             state.lock,
             contextlib.ExitStack() as early_scope,
         ):
+            if meter_after_admission:
+                conn = runtime._open_db()
+                try:
+                    ok, msg = meter_account_usage(
+                        conn, account, serve_mod.admin_auth,
+                    )
+                finally:
+                    conn.close()
+                if not ok:
+                    record_early_chat_metric("rate_limited")
+                    handler._record_chat_completion_metric(
+                        lifecycle,
+                        "rate_limited",
+                        getattr(handler, "_request_started", request_started_inner),
+                    )
+                    handler._send_json_payload(
+                        {"error": {"message": msg, "type": "rate_limit"}},
+                        status=429,
+                    )
+                    return
             deps.chat_temperature_mod.store_session_field(
                 apply_session_temperature,
                 session_temperature,

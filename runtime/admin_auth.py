@@ -775,8 +775,9 @@ def rate_limit(conn: sqlite3.Connection, account: dict | None, cost: int = 1) ->
 # turns one on per deployment; nothing here reads the environment.
 
 # Fixed charge per chat request while ``usage_metering_enabled`` is on.  It is
-# charged when the request is admitted, before inference, because per-response
-# token accounting does not exist yet; with metering off it is never charged.
+# charged after request validation and chat-slot admission, before inference,
+# because per-response token accounting does not exist yet; with metering off
+# it is never charged.
 CHAT_REQUEST_TOKEN_ESTIMATE = 500
 _USAGE_PERIOD_SECONDS = 30 * 24 * 60 * 60
 
