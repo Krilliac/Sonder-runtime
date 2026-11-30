@@ -10,6 +10,8 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Callable, Iterable, Mapping, Sequence
 
+from sonder_runtime.application.server_core.web_code_gate import run_web_code_gate
+
 
 @dataclass(frozen=True)
 class ContextPackResult:
@@ -457,6 +459,49 @@ def extract_session_replay_turns(events: Iterable[Any]) -> list[dict[str, str]]:
 
 
 def run_code_gate(
+    reply: str,
+    *,
+    web_targets_fn: Callable[[str], Sequence[tuple[str, str]]] | None = None,
+    web_check_fn: Callable[..., Mapping[str, Any]] | None = None,
+    **python_gate: Any,
+) -> tuple[str, bool | None, bool]:
+    """Gate a reply's Python block, then its JavaScript/HTML/SVG blocks.
+
+    The Python gate is unchanged.  When the reply also (or only) carries web
+    blocks and ``web_targets_fn`` / ``web_check_fn`` are supplied, they run
+    through the same bounded repair loop.  One result per answer: ``verified``
+    is ``True`` only when every checked block passed by execution, ``False``
+    when any gate ended in failure (banner), otherwise ``None``.
+    """
+    gated, verified, repaired = _run_python_code_gate(reply, **python_gate)
+    if web_targets_fn is None or web_check_fn is None or verified is False:
+        return gated, verified, repaired
+    if not web_targets_fn(gated):
+        return gated, verified, repaired
+    had_python = (
+        python_gate["code_gate_target"](reply) is not None
+        or python_gate["code_gate_compile_only_target"](reply) is not None
+    )
+    web_reply, web_verified, web_repaired = run_web_code_gate(
+        gated,
+        interaction_id=python_gate["interaction_id"],
+        regenerate=python_gate["regenerate"],
+        allow_execution=python_gate["allow_execution"],
+        timeout=python_gate["timeout"],
+        max_repairs=python_gate["max_repairs"],
+        targets_fn=web_targets_fn,
+        check_fn=web_check_fn,
+        redact_fn=python_gate["redact_fn"],
+        record_unavailable_fn=python_gate["record_unavailable_fn"],
+        record_failure_fn=python_gate["record_failure_fn"],
+    )
+    if web_verified is False:
+        return web_reply, False, repaired or web_repaired
+    combined = (verified is True and web_verified is True) if had_python else web_verified
+    return web_reply, (True if combined is True else None), repaired or web_repaired
+
+
+def _run_python_code_gate(
     reply: str,
     *,
     interaction_id: Any,

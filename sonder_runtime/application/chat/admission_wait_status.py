@@ -88,6 +88,17 @@ class AdmissionWaitReporter:
         self._sent = True
         return True
 
+    def announce(self, line: str) -> None:
+        """Emit ``line`` now (a named phase, not a rate-limited wait)."""
+        if self._dead:
+            return
+        try:
+            self._emit(line)
+        except Exception:
+            self._dead = True
+            return
+        self._sent = True
+
     def admitted(self) -> None:
         """The wait is over; later waits of the same turn start a fresh cadence.
 
@@ -118,6 +129,24 @@ def armed(reporter: AdmissionWaitReporter | None) -> Iterator[AdmissionWaitRepor
         _REPORTER.reset(token)
 
 
+@contextlib.contextmanager
+def phase(line: str) -> Iterator[None]:
+    """Show ``line`` as the turn's status while the enclosed work runs.
+
+    A no-op unless a reporter is armed (a streamed turn).  The status is
+    cleared afterwards; a model call inside the phase that waits in admission
+    clears it early, which is harmless.
+    """
+    reporter = _REPORTER.get()
+    if reporter is not None:
+        reporter.announce(line)
+    try:
+        yield
+    finally:
+        if reporter is not None:
+            reporter.admitted()
+
+
 def report_wait(model: str, free_bytes: int | None = None, needed_bytes: int | None = None,
                 detail: str = "", *, reason: str = "", floor_bytes: int | None = None) -> bool:
     """Called by admission on every queued iteration; a no-op unless armed."""
@@ -137,5 +166,5 @@ def report_admitted() -> None:
 
 __all__ = [
     "AdmissionWaitReporter", "CLEAR", "DEFAULT_INTERVAL_SECONDS", "armed", "describe_wait",
-    "report_admitted", "report_wait",
+    "phase", "report_admitted", "report_wait",
 ]
