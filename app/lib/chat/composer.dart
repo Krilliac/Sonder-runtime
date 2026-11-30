@@ -1362,7 +1362,6 @@ class CommandPalette extends StatelessWidget {
   Widget _list(List<_PaletteRow> rows, TextTheme text) {
     return ListView.builder(
       key: const Key('command-palette'),
-      shrinkWrap: true,
       padding: const EdgeInsets.symmetric(vertical: SonderSpace.xs),
       itemCount: rows.length,
       itemBuilder: (context, i) {
@@ -1525,12 +1524,16 @@ class _CommandBrowserState extends State<CommandBrowser> {
               const SizedBox(height: SonderSpace.md),
               Flexible(
                 child: showingCategories
-                    ? ListView(
-                        key: const Key('command-browser-categories'),
-                        shrinkWrap: true,
-                        children: [
-                          for (final entry in grouped.entries)
-                            ListTile(
+                    ? Builder(builder: (context) {
+                        final categoryEntries = grouped.entries.toList(
+                          growable: false,
+                        );
+                        return ListView.builder(
+                          key: const Key('command-browser-categories'),
+                          itemCount: categoryEntries.length,
+                          itemBuilder: (context, i) {
+                            final entry = categoryEntries[i];
+                            return ListTile(
                               key: Key('command-category-${entry.key}'),
                               dense: true,
                               leading: const Icon(Icons.folder_outlined),
@@ -1544,12 +1547,12 @@ class _CommandBrowserState extends State<CommandBrowser> {
                                   style: tokens.mono(12, color: tokens.muted)),
                               onTap: () =>
                                   setState(() => _category = entry.key),
-                            ),
-                        ],
-                      )
+                            );
+                          },
+                        );
+                      })
                     : ListView.builder(
                         key: const Key('command-browser-commands'),
-                        shrinkWrap: true,
                         itemCount: results.length,
                         itemBuilder: (context, i) => CommandRow(
                           command: results[i],

@@ -415,12 +415,20 @@ class _ModelPickerPanelState extends State<_ModelPickerPanel> {
   /// Keep the keyboard highlight on screen as it moves.
   void _revealHighlight() {
     WidgetsBinding.instance.addPostFrameCallback((_) {
+      if (!mounted) return;
       final target = _highlightKey.currentContext;
-      if (target == null || !mounted) return;
-      Scrollable.ensureVisible(target,
-          alignment: 0.5,
-          duration: SonderMotion.of(context, SonderMotion.fast),
-          curve: SonderMotion.standard);
+      if (target != null) {
+        Scrollable.ensureVisible(target,
+            alignment: 0.5,
+            duration: SonderMotion.of(context, SonderMotion.fast),
+            curve: SonderMotion.standard);
+        return;
+      }
+      if (_list.hasClients) {
+        final estimated = (_highlight * 48.0)
+            .clamp(0.0, _list.position.maxScrollExtent);
+        _list.jumpTo(estimated);
+      }
     });
   }
 
@@ -457,23 +465,14 @@ class _ModelPickerPanelState extends State<_ModelPickerPanel> {
     final groups = _groups;
     final visible = [for (final g in groups) ...g.models];
     var index = 0;
-    final rows = <Widget>[];
+    final entries = <_PickerEntry>[];
     for (final group in groups) {
-      rows.add(_GroupHeading(kind: group.kind));
+      entries.add(_PickerEntry.heading(group.kind));
       for (final id in group.models) {
-        final i = index++;
-        rows.add(_ModelRow(
-          key: i == _highlight ? _highlightKey : null,
+        entries.add(_PickerEntry.model(
+          kind: group.kind,
           id: id,
-          routing: widget.routing,
-          // Under a model heading the heading already names the host; routes
-          // and image models keep their binding/endpoint summary.
-          showBinding: group.kind == ModelGroupKind.routes ||
-              group.kind == ModelGroupKind.image,
-          isImage: group.kind == ModelGroupKind.image,
-          selected: id == widget.current,
-          highlighted: i == _highlight,
-          onTap: () => _pick(id),
+          modelIndex: index++,
         ));
       }
     }
@@ -525,19 +524,57 @@ class _ModelPickerPanelState extends State<_ModelPickerPanel> {
                       style: text.bodySmall,
                     ),
                   )
-                : ListView(
+                : ListView.builder(
                     key: const Key('model-picker-list'),
                     controller: _list,
-                    shrinkWrap: true,
                     padding:
                         const EdgeInsets.symmetric(vertical: SonderSpace.xs),
-                    children: rows,
+                    itemCount: entries.length,
+                    itemBuilder: (context, i) {
+                      final entry = entries[i];
+                      final id = entry.id;
+                      if (id == null) {
+                        return _GroupHeading(kind: entry.kind);
+                      }
+                      return _ModelRow(
+                        key: entry.modelIndex == _highlight
+                            ? _highlightKey
+                            : null,
+                        id: id,
+                        routing: widget.routing,
+                        // Under a model heading the heading already names the
+                        // host; routes and image models keep their
+                        // binding/endpoint summary.
+                        showBinding: entry.kind == ModelGroupKind.routes ||
+                            entry.kind == ModelGroupKind.image,
+                        isImage: entry.kind == ModelGroupKind.image,
+                        selected: id == widget.current,
+                        highlighted: entry.modelIndex == _highlight,
+                        onTap: () => _pick(id),
+                      );
+                    },
                   ),
           ),
         ],
       ),
     );
   }
+}
+
+class _PickerEntry {
+  final ModelGroupKind kind;
+  final String? id;
+  final int modelIndex;
+
+  const _PickerEntry.heading(this.kind)
+      : id = null,
+        modelIndex = -1;
+
+  const _PickerEntry.model({
+    required this.kind,
+    required this.id,
+    required this.modelIndex,
+  });
 }
 
 class _GroupHeading extends StatelessWidget {

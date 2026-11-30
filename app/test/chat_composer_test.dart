@@ -559,4 +559,55 @@ void main() {
     expect(tester.widget<Text>(summaryFinder).softWrap, isTrue);
     expect(tester.widget<Text>(summaryFinder).overflow, isNull);
   });
+
+  group('lazy list viewports (no shrinkWrap)', () {
+    testWidgets(
+        'command palette, command browser, and model picker disable shrinkWrap '
+        'inside bounded parents', (tester) async {
+      final manyModels = <String>[
+        'sonder',
+        for (var i = 0; i < 60; i++) 'local-model-$i:7b',
+      ];
+      final backend = FakeChatBackend()..models = manyModels;
+      await pumpChat(tester, backend, size: const Size(1440, 900));
+      await _settle(tester);
+
+      // Command palette disables shrinkWrap.
+      await tester.enterText(find.byType(TextField), '/');
+      await _settle(tester);
+      final paletteList =
+          tester.widget<ListView>(find.byKey(const Key('command-palette')));
+      expect(paletteList.shrinkWrap, isFalse);
+
+      // Command browser categories and commands lists disable shrinkWrap.
+      await tester.tap(find.byKey(const Key('command-palette-browse')));
+      await _settle(tester);
+      final categoriesList = tester.widget<ListView>(
+          find.byKey(const Key('command-browser-categories')));
+      expect(categoriesList.shrinkWrap, isFalse);
+
+      await tester.enterText(
+          find.byKey(const Key('command-browser-search')), 'help');
+      await _settle(tester);
+      final commandsList = tester.widget<ListView>(
+          find.byKey(const Key('command-browser-commands')));
+      expect(commandsList.shrinkWrap, isFalse);
+
+      await tester.sendKeyEvent(LogicalKeyboardKey.escape);
+      await _settle(tester);
+
+      // Model picker disables shrinkWrap and renders lazily for large lists.
+      await tester.tap(_picker);
+      await _settle(tester);
+      final modelList =
+          tester.widget<ListView>(find.byKey(const Key('model-picker-list')));
+      expect(modelList.shrinkWrap, isFalse);
+      // Lazy builder: the 60th off-screen model is not eagerly mounted.
+      expect(
+          find.byKey(const Key('model-option-local-model-59:7b')), findsNothing);
+      expect(tester.takeException(), isNull);
+
+      await unmountChat(tester);
+    });
+  });
 }
