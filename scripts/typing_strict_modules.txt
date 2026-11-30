@@ -247,6 +247,7 @@ sonder_runtime/adapters/security_eval/output_store.py
 sonder_runtime/adapters/security_eval/repo_reader.py
 sonder_runtime/adapters/selfmod/__init__.py
 sonder_runtime/adapters/selfmod/backup_restore.py
+sonder_runtime/adapters/selfmod/feature_refusal.py
 sonder_runtime/adapters/selfmod/store_guard.py
 sonder_runtime/adapters/selfmod/verification.py
 sonder_runtime/adapters/selfmod/workspace.py
@@ -873,6 +874,7 @@ sonder_runtime/platform/batch_jobs_config.py
 sonder_runtime/platform/child_environment_policy.py
 sonder_runtime/platform/claim_check_config.py
 sonder_runtime/platform/config_environment.py
+sonder_runtime/platform/feature_gates.py
 sonder_runtime/platform/gpu_admission_config.py
 sonder_runtime/platform/hardware_identity.py
 sonder_runtime/platform/health_alerts_config.py
