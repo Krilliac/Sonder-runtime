@@ -96,5 +96,17 @@ def test_ag_drift_014_local_server_stack_removes_nonexistent_allowed_origins_and
     assert "127.0.0.1:11437" in stack
 
 
+def test_ag_drift_015_no_unread_embed_keep_alive_or_num_ctx_in_docs():
+    for rel in (
+        "docs/wiki/03-configuration.md",
+        "docs/runbooks/assemble-model-collection.md",
+        "docs/runbooks/multi-pc-ollama.md",
+    ):
+        text = _read(rel)
+        assert "SONDER_EMBED_KEEP_ALIVE" not in text, rel
+        assert "SONDER_EMBED_NUM_CTX" not in text, rel
+
+
+
 
 
