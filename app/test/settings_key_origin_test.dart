@@ -190,6 +190,14 @@ Future<void> _undo(WidgetTester tester) async {
   await tester.pumpAndSettle();
 }
 
+/// Presses "Test launcher".
+Future<void> _testLauncher(WidgetTester tester) async {
+  final button = find.byKey(const Key('settings-test-launcher'));
+  await tester.ensureVisible(button);
+  await tester.tap(button);
+  await tester.pumpAndSettle();
+}
+
 void main() {
   setUp(() {
     SharedPreferences.setMockInitialValues({});
@@ -1113,6 +1121,232 @@ void main() {
     expect(held, findsOneWidget);
     await testLauncher();
     expect(connection.launcherChecks, isEmpty);
+    await tester.pumpWidget(const SizedBox());
+  });
+
+  // -- Round 4: a secret bound elsewhere always holds the text ---------------
+
+  /// The saved pair is home / home-key and the Laptop profile is picked.
+  /// Types [other] over the whole key, tests it on the laptop (which binds
+  /// it there), and brings the saved key back with Ctrl+Z.
+  Future<TextEditingController> laptopKeyTestedThenUndone(
+      WidgetTester tester, _RecordingConnection connection, String other,
+      {ValueChanged<Settings>? onChanged}) async {
+    await _pump(tester, connection, onChanged: onChanged);
+    await _pickProfile(tester, 'Laptop');
+    final controller = await _focusField(tester, 'api-key');
+    await _typeOverAll(tester, controller, other);
+    connection.calls.clear();
+    await tapTest(tester);
+    expect(connection.to(_laptop).map((c) => c.key).toSet(), {other});
+    await _focusField(tester, 'api-key');
+    await _undo(tester);
+    expect(controller.text, 'home-key');
+    expect(find.byKey(const Key('settings-key-held-back')), findsOneWidget);
+    return controller;
+  }
+
+  /// The staged key is held back from the laptop: the warning shows, and
+  /// Test connection sends no key anywhere.
+  Future<void> expectKeyHeld(
+      WidgetTester tester, _RecordingConnection connection) async {
+    expect(find.byKey(const Key('settings-key-held-back')), findsOneWidget);
+    expect(find.byKey(const Key('settings-key-unbound')), findsNothing);
+    expect(find.textContaining('This API key was entered for $_home,'),
+        findsOneWidget);
+    connection.calls.clear();
+    await tapTest(tester);
+    expect(connection.to(_laptop), isNotEmpty);
+    expect(connection.calls.where((c) => c.key.isNotEmpty), isEmpty);
+    expect(find.byKey(const Key('settings-key-held-back')), findsOneWidget);
+  }
+
+  testWidgets(
+      'scenario A: the saved key followed by a longer key bound to this '
+      'server is still held to the saved server', (tester) async {
+    final connection = _RecordingConnection();
+    Settings? saved;
+    final controller = await laptopKeyTestedThenUndone(
+        tester, connection, 'laptop-key-longer',
+        onChanged: (s) => saved = s);
+    // The laptop key entered again without selecting the saved one first.
+    await _inputSays(tester, 'home-keylaptop-key-longer');
+    expect(controller.text, 'home-keylaptop-key-longer');
+    await expectKeyHeld(tester, connection);
+
+    // Save refuses it too, and names the ways out that still work.
+    await saveSettings(tester);
+    expect(saved, isNull);
+    final p = await SharedPreferences.getInstance();
+    expect(p.containsKey('sonder_server_url'), isFalse);
+    expect(find.textContaining('choose "Use this key for laptop.example"'),
+        findsAtLeastNWidgets(2));
+    expect(find.textContaining('Re-enter'), findsNothing);
+
+    // The explicit confirmation is what releases it, for that exact text.
+    await tester.ensureVisible(find.byKey(const Key('settings-key-use-here')));
+    await tester.tap(find.byKey(const Key('settings-key-use-here')));
+    await tester.pumpAndSettle();
+    expect(find.byKey(const Key('settings-key-held-back')), findsNothing);
+    connection.calls.clear();
+    await tapTest(tester);
+    expect(
+        connection.to(_laptop).where((c) => c.what == 'models').map((c) => c.key),
+        ['home-keylaptop-key-longer']);
+    await tester.pumpWidget(const SizedBox());
+  });
+
+  testWidgets(
+      'the equal-length control: the saved key beside a key of the same '
+      'length bound to this server is held, in either order', (tester) async {
+    final connection = _RecordingConnection();
+    await laptopKeyTestedThenUndone(tester, connection, 'lapt-key');
+    await _inputSays(tester, 'home-keylapt-key');
+    await expectKeyHeld(tester, connection);
+    await _inputSays(tester, 'home-key');
+    await _inputSays(tester, 'lapt-keyhome-key');
+    await expectKeyHeld(tester, connection);
+    await tester.pumpWidget(const SizedBox());
+  });
+
+  testWidgets(
+      'scenario B: the saved key edited in place until it contains a short '
+      'key bound to this server is still held to the saved server',
+      (tester) async {
+    final connection = _RecordingConnection();
+    final controller = await laptopKeyTestedThenUndone(tester, connection, 'z');
+    await _inputSays(tester, 'home-ke');
+    await _inputSays(tester, 'home-kez');
+    expect(controller.text, 'home-kez');
+    await expectKeyHeld(tester, connection);
+    await tester.pumpWidget(const SizedBox());
+  });
+
+  testWidgets(
+      'the two-insert remnant: the saved key with two characters inserted '
+      'is held again when Ctrl+Z brings it back into the cleared field',
+      (tester) async {
+    final connection = _RecordingConnection();
+    await _pump(tester, connection);
+    await _pickProfile(tester, 'Laptop');
+    final controller = await _focusField(tester, 'api-key');
+    await _inputSays(tester, 'homxe-key');
+    await _inputSays(tester, 'homxe-kxey');
+    expect(find.byKey(const Key('settings-key-held-back')), findsOneWidget);
+
+    await _inputSays(tester, '');
+    expect(find.byKey(const Key('settings-key-held-back')), findsNothing);
+    await _undo(tester);
+    expect(controller.text, 'homxe-kxey');
+    await expectKeyHeld(tester, connection);
+    await tester.pumpWidget(const SizedBox());
+  });
+
+  testWidgets(
+      'the two-insert remnant deleted one character at a time and brought '
+      'back one character at a time is held again', (tester) async {
+    final connection = _RecordingConnection();
+    await _pump(tester, connection);
+    await _pickProfile(tester, 'Laptop');
+    final controller = await _focusField(tester, 'api-key');
+    await _inputSays(tester, 'homxe-key');
+    await _inputSays(tester, 'homxe-kxey');
+    const edited = 'homxe-kxey';
+    // Backspace to nothing, then each step back (as undo walks them, or as
+    // the same characters typed again: the field cannot tell the two apart).
+    for (var n = edited.length - 1; n >= 0; n--) {
+      await _inputSays(tester, edited.substring(0, n));
+    }
+    expect(find.byKey(const Key('settings-key-held-back')), findsNothing);
+    for (var n = 1; n <= edited.length; n++) {
+      await _inputSays(tester, edited.substring(0, n));
+    }
+    expect(controller.text, edited);
+    await expectKeyHeld(tester, connection);
+    await tester.pumpWidget(const SizedBox());
+  });
+
+  /// The saved pair is the home launcher and its token, and the other
+  /// launcher's URL is staged. Types [other] over the whole token, tests it
+  /// on the other launcher (which binds it there), and brings the saved
+  /// token back with Ctrl+Z.
+  Future<TextEditingController> otherTokenTestedThenUndone(
+      WidgetTester tester, _RecordingConnection connection, String other) async {
+    await _pump(tester, connection,
+        settings: Settings(
+          serverUrl: _home,
+          launcherUrl: _launcher,
+          launcherToken: _launcherToken,
+        ));
+    await tester.enterText(settingsField('launcher-url'), _otherLauncher);
+    await tester.pumpAndSettle();
+    final controller = await _focusField(tester, 'launcher-token');
+    await _typeOverAll(tester, controller, other);
+    await _testLauncher(tester);
+    expect(connection.launcherChecks, [(url: _otherLauncher, token: other)]);
+    await _focusField(tester, 'launcher-token');
+    await _undo(tester);
+    expect(controller.text, _launcherToken);
+    expect(find.byKey(const Key('settings-launcher-token-held-back')),
+        findsOneWidget);
+    connection.launcherChecks.clear();
+    return controller;
+  }
+
+  /// The staged token is held back from the other launcher: the warning
+  /// shows, the explicit test sends nothing, and Save stores nothing.
+  Future<void> expectTokenHeld(
+      WidgetTester tester, _RecordingConnection connection) async {
+    expect(find.byKey(const Key('settings-launcher-token-held-back')),
+        findsOneWidget);
+    expect(find.textContaining('This token was entered for $_launcher,'),
+        findsOneWidget);
+    await _testLauncher(tester);
+    expect(connection.launcherChecks, isEmpty);
+    expect(find.textContaining('nothing was sent to other.example'),
+        findsOneWidget);
+    expect(find.textContaining('Re-enter'), findsNothing);
+    await saveSettings(tester);
+    final p = await SharedPreferences.getInstance();
+    expect(p.containsKey('sonder_launcher_url'), isFalse);
+    expect(
+        find.textContaining(
+            'The host launcher token was entered for $_launcher'),
+        findsWidgets);
+    expect(find.textContaining('Re-enter'), findsNothing);
+  }
+
+  testWidgets(
+      'scenario A, launcher token: the saved token followed by a longer '
+      'token bound to this launcher is still held to the saved launcher',
+      (tester) async {
+    final connection = _RecordingConnection();
+    const other = 'zzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzz';
+    expect(other.length, greaterThan(_launcherToken.length));
+    final controller =
+        await otherTokenTestedThenUndone(tester, connection, other);
+    await _inputSays(tester, '$_launcherToken$other');
+    expect(controller.text, '$_launcherToken$other');
+    await expectTokenHeld(tester, connection);
+    await tester.pumpWidget(const SizedBox());
+  });
+
+  testWidgets(
+      'scenario B, launcher token: the saved token edited in place until it '
+      'contains a token bound to this launcher is still held to the saved '
+      'launcher', (tester) async {
+    final connection = _RecordingConnection();
+    const other = 'zzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzz';
+    final controller =
+        await otherTokenTestedThenUndone(tester, connection, other);
+    // More than half of the saved token stays, and the end is typed over.
+    const kept = 'launcher-token-0123';
+    expect(_launcherToken.startsWith(kept), isTrue);
+    expect(kept.length * 2, greaterThan(_launcherToken.length));
+    await _inputSays(tester, kept);
+    await _inputSays(tester, '$kept$other');
+    expect(controller.text, '$kept$other');
+    await expectTokenHeld(tester, connection);
     await tester.pumpWidget(const SizedBox());
   });
 }

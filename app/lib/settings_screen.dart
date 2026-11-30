@@ -391,23 +391,28 @@ class _SettingsScreenState extends State<SettingsScreen> {
   /// or the two are the saved pair the app already uses.
   bool _keyBelongsTo(String server) {
     final origin = _originKey(server);
-    return origin == _keyBinding.origin ||
+    return _keyBinding.belongsTo(origin) ||
         (origin == _originKey(_saved.serverUrl) &&
             _key.text.trim() == _saved.apiKey.trim());
   }
 
-  /// A key is staged, and it is bound to another origin than the staged
-  /// server: it needs the person's word before it goes anywhere new.
+  /// A key is staged, and it is held to another origin than the staged
+  /// server (or to more than one): it needs the person's word before it
+  /// goes anywhere new.
   bool get _keyHeldBack =>
       _key.text.trim().isNotEmpty &&
-      _keyBinding.origin != null &&
+      _keyBinding.origins.isNotEmpty &&
       !_keyBelongsTo(_server.text);
+
+  /// The origin a held-back key was entered for, for a sentence.
+  String get _keyHeldFor =>
+      _keyBinding.heldFrom(_originKey(_server.text)) ?? 'another server';
 
   /// A key is staged that is bound nowhere yet (entered from scratch).
   /// It is not sent until Test connection or Save binds it.
   bool get _keyUnbound =>
       _key.text.trim().isNotEmpty &&
-      _keyBinding.origin == null &&
+      _keyBinding.origins.isEmpty &&
       !_keyBelongsTo(_server.text);
 
   /// The key to send to [server]: the staged key when it belongs there,
@@ -431,20 +436,28 @@ class _SettingsScreenState extends State<SettingsScreen> {
   /// is bound to that origin, or the two are the saved pair.
   bool _launcherTokenBelongsTo(String url) {
     final origin = _originKey(url);
-    return origin == _launcherBinding.origin ||
+    return _launcherBinding.belongsTo(origin) ||
         (origin == _originKey(_saved.launcherUrl) &&
             _launcherToken.text.trim() == _saved.launcherToken.trim());
   }
 
-  /// The staged launcher token is bound to another launcher than the one
-  /// staged. A token saved without any launcher URL was bound to none.
-  bool get _launcherTokenHeldBack {
-    final bound = _launcherBinding.origin;
-    return _launcherUrl.text.trim().isNotEmpty &&
-        bound != null &&
-        bound.isNotEmpty &&
-        !_launcherTokenBelongsTo(_launcherUrl.text);
+  /// The launcher, other than the one staged, that the staged token is
+  /// held to, or null. A token saved without any launcher URL was bound to
+  /// none.
+  String? get _launcherTokenHeldFor {
+    final here = _originKey(_launcherUrl.text);
+    for (final origin in _launcherBinding.origins) {
+      if (origin.isNotEmpty && origin != here) return origin;
+    }
+    return null;
   }
+
+  /// The staged launcher token is held to another launcher than the one
+  /// staged.
+  bool get _launcherTokenHeldBack =>
+      _launcherUrl.text.trim().isNotEmpty &&
+      _launcherTokenHeldFor != null &&
+      !_launcherTokenBelongsTo(_launcherUrl.text);
 
   /// The person confirmed the staged token for the staged launcher.
   void _useLauncherTokenHere() => _stage(() {
@@ -1018,17 +1031,18 @@ class _SettingsScreenState extends State<SettingsScreen> {
       final there = _hostOr(_launcherUrl.text, 'this launcher');
       setState(() => _launcherOutcome = ActionOutcome(
             StatusKind.warn,
-            'The launcher token was entered for ${_launcherBinding.origin}, '
+            'The launcher token was entered for $_launcherTokenHeldFor, '
             'so nothing was sent to $there.',
-            detail: 'Re-enter the token for $there, or confirm that this '
-                'one belongs there too.',
+            detail: 'If it is the token for $there too, choose "Use this '
+                'token for $there". For a different token, clear this one '
+                'and enter the other, or paste it over the whole field.',
           ));
       return;
     }
     setState(() {
       _launcherOutcome = null;
       // An explicit test is the first use of a token bound nowhere yet.
-      if (_launcherBinding.origin == null) {
+      if (_launcherBinding.origins.isEmpty) {
         _launcherBinding.bind(_originKey(_launcherUrl.text));
       }
     });
@@ -1360,19 +1374,22 @@ class _SettingsScreenState extends State<SettingsScreen> {
     if (_keyHeldBack) {
       // One key, one server: it is never stored beside a server it was not
       // entered or confirmed for.
+      final here = _hostOr(_server.text, 'this server');
       refuse(
-          'The API key was entered for ${_keyBinding.origin}, not this '
-          'server. Re-enter it, confirm it for this server, or clear it, '
-          'then save.',
+          'The API key was entered for $_keyHeldFor, not this server. To '
+          'save, choose "Use this key for $here", or clear it and enter a '
+          'different one, or paste a key over the whole field.',
           page: SettingsCategory.connection);
       return;
     }
     if (_launcherTokenHeldBack) {
       // The same for the launcher token and the launcher it was saved with.
+      final here = _hostOr(_launcherUrl.text, 'this launcher');
       refuse(
-          'The host launcher token was entered for '
-          '${_launcherBinding.origin}, not this launcher. Re-enter it, '
-          'confirm it for this launcher, or clear it, then save.',
+          'The host launcher token was entered for $_launcherTokenHeldFor, '
+          'not this launcher. To save, choose "Use this token for $here", '
+          'or clear it and enter a different one, or paste a token over '
+          'the whole field.',
           page: SettingsCategory.connection);
       return;
     }
@@ -1865,39 +1882,54 @@ class _SettingsScreenState extends State<SettingsScreen> {
   }
 }
 
-/// Which origin a staged secret (the API key, the host launcher token) is
+/// Which origins a staged secret (the API key, the host launcher token) is
 /// held to, so that it is never sent anywhere else without the person's
 /// word.
 ///
 /// The model is a record per secret, not one current binding: every secret
 /// that was ever bound ([bind]: on load, Save, an explicit test or an
 /// explicit confirmation) keeps the origin it was bound to, and binding
-/// another secret changes nothing about the earlier ones. The origin of the
-/// staged text is then decided from what the text is, in this order:
+/// another secret changes nothing about the earlier ones.
 ///
-/// 1. Text pasted over the whole field is bound nowhere. A paste is a
+/// The staged text is held to the origin of every bound secret it comes
+/// from, and the rule for that set is a union: nothing ever picks one
+/// secret over another. The text may go to an origin only when that is
+/// the one origin in the set ([belongsTo]); text that involves secrets of
+/// two origins is held back from both. The text comes from:
+///
+/// 1. No secret, when it was pasted over the whole field. A paste is a
 ///    deliberate act that no undo can produce, and it is the one way to
 ///    enter a bound secret anew.
-/// 2. Text that is a bound secret, or contains one whole, is held to that
-///    secret's origin, however the field got to it: typed, undone, redone,
-///    or put there in one step by an input method.
-/// 3. Text made by editing held text in place is held too, and recorded.
-///    It is held to the secret it still shares at least half of (as one
-///    run of characters, anywhere), otherwise to the origin of the text it
-///    was edited from. A recorded text is held again whenever the field
-///    returns to it, whatever its length.
-/// 4. Anything else was entered from scratch and is bound nowhere.
+/// 2. Itself and nothing else, when it is exactly a bound secret: [bind]
+///    spoke for that exact text.
+/// 3. Every bound secret it contains whole, however the field got to it:
+///    typed, undone, redone, or put there in one step by an input method.
+/// 4. When it was made by editing held text in place: every secret the
+///    text it was edited from came from, and every bound secret it still
+///    shares at least half of (as one run of characters, anywhere). Such
+///    a text is recorded with its secrets, and comes from them again
+///    whenever the field returns to it.
 ///
-/// One allowance, for a recorded text that shares less than half of every
-/// secret (the first letters left after deleting the rest): it is not
-/// taken for the secret when the field was emptied or wholly replaced
-/// first, nor while text bound nowhere is typed on or trimmed and merely
-/// passes through it. A new key that starts like the old one would
-/// otherwise be held from its first characters on. Undoing a replacement
-/// still lands on the recorded text and is held.
+/// Anything else was entered from scratch and is bound nowhere.
 ///
-/// Editing never binds and never releases; only [bind] moves a secret to
-/// another origin, and only for that exact text.
+/// So editing never releases. Text stops being held only through [bind]
+/// (the confirmation, for that exact text), a paste over the whole field,
+/// or by the field being emptied or wholly replaced and then holding text
+/// that is none of the above.
+///
+/// One allowance, for a recorded text that is shorter than half of every
+/// bound secret (the first letters left after deleting the rest): it is
+/// not held when it is reached by a single character typed into, or
+/// deleted from, text bound nowhere or an emptied field. A new key that
+/// starts like the old one would otherwise be held from its first
+/// character on. A text freed this way is shorter than half of any
+/// secret, and the same text arriving in one step (an undo or a redo) is
+/// held.
+///
+/// Short bound secrets make for holds that look unfounded: once "z" is
+/// bound, every edited text with a "z" in it is held to its origin, and
+/// the allowance above no longer applies to anything. That is accepted;
+/// the confirmation settles it.
 ///
 /// Owned by the screen state together with [_controller], which it does not
 /// dispose. One per controller. UI isolate only. The bound secrets and the
@@ -1909,39 +1941,54 @@ class _SecretBinding {
     final secret = _controller.text.trim();
     if (secret.isNotEmpty) {
       _origins[secret] = origin;
-      _current = origin;
+      _sources = {secret};
     }
   }
 
   final TextEditingController _controller;
   TextEditingValue _last;
 
-  /// Every secret that was ever bound, and the origin it is bound to, in
-  /// the order they were first bound.
+  /// Every secret that was ever bound, and the origin it is bound to.
+  /// Secrets are never removed; [bind] alone moves one to another origin.
   final Map<String, String> _origins = {};
 
-  /// Every text reached by editing held text in place, and the origin it
-  /// was held to then.
-  final Map<String, String> _edits = {};
+  /// Every text that was held without being a bound secret, and the bound
+  /// secrets it came from then. The sets are never changed once stored.
+  final Map<String, Set<String>> _edits = {};
 
-  /// The origin the text in [_last] is held to, or null when it is bound
-  /// nowhere.
-  String? _current;
+  /// The bound secrets the text in [_last] comes from; empty when it is
+  /// bound nowhere. Never changed in place.
+  Set<String> _sources = const {};
 
   /// Text pasted over the whole field since the last [bind].
   String? _pasted;
 
-  /// The origin the staged text is held to, or null when there is no text
+  /// The origins the staged text is held to: empty when there is no text
   /// or it is bound nowhere.
-  String? get origin {
+  Set<String> get origins {
     final staged = _controller.text.trim();
-    return staged.isEmpty || staged == _pasted ? null : _current;
+    if (staged.isEmpty || staged == _pasted) return const {};
+    return {for (final secret in _sources) _origins[secret]!};
+  }
+
+  /// Whether the staged text is held to [origin] and to nothing else.
+  bool belongsTo(String origin) {
+    final held = origins;
+    return held.length == 1 && held.contains(origin);
+  }
+
+  /// An origin other than [origin] that the staged text is held to, or
+  /// null when there is none.
+  String? heldFrom(String origin) {
+    for (final held in origins) {
+      if (held != origin) return held;
+    }
+    return null;
   }
 
   /// Binds [secret] (the staged text when omitted) to [origin], and leaves
   /// every other bound secret with its own origin. Text staged beside a
-  /// different [secret] is taken for an edit of it, unless it is, or
-  /// resembles, a secret bound earlier.
+  /// different [secret] is taken for an edit of it.
   void bind(String origin, {String? secret}) {
     final bound = (secret ?? _controller.text).trim();
     final staged = _controller.text.trim();
@@ -1952,15 +1999,10 @@ class _SecretBinding {
       _edits.remove(bound);
     }
     if (staged.isEmpty) {
-      _current = null;
-    } else if (staged == bound) {
-      _current = origin;
+      _sources = const {};
     } else {
-      final held = _match(staged)?.origin ??
-          _edits[staged] ??
-          (bound.isEmpty ? null : origin);
-      _current = held;
-      if (held != null) _edits[staged] = held;
+      _sources = _sourcesOf(staged,
+          from: bound.isEmpty ? const {} : {bound}, edited: true);
     }
   }
 
@@ -1991,33 +2033,68 @@ class _SecretBinding {
     return best;
   }
 
-  /// The bound secret [text] is closest to, when it is one, contains one
-  /// whole (`whole`), or shares at least half of one. The exact secret
-  /// wins, then the longest one contained, then the longest shared run;
-  /// the secret bound first wins a tie.
-  ({String origin, bool whole})? _match(String text) {
-    final exact = _origins[text];
-    if (exact != null) return (origin: exact, whole: true);
-    String? origin;
-    var whole = false;
-    var best = 0;
-    for (final entry in _origins.entries) {
-      final secret = entry.key;
-      final contained = text.contains(secret);
-      if (whole && !contained) continue;
-      final run = contained ? secret.length : _sharedRun(text, secret);
-      if (!contained && run * 2 < secret.length) continue;
-      if (origin == null || (contained && !whole) || run > best) {
-        origin = entry.value;
-        whole = contained;
-        best = run;
-      }
+  /// Whether [to] is [from] with one character inserted or one removed.
+  static bool _oneCharacterApart(String from, String to) {
+    final String shorter;
+    final String longer;
+    if (from.length < to.length) {
+      shorter = from;
+      longer = to;
+    } else {
+      shorter = to;
+      longer = from;
     }
-    return origin == null ? null : (origin: origin, whole: whole);
+    if (longer.length - shorter.length != 1) return false;
+    var same = 0;
+    while (same < shorter.length &&
+        shorter.codeUnitAt(same) == longer.codeUnitAt(same)) {
+      same++;
+    }
+    return shorter.substring(same) == longer.substring(same + 1);
   }
 
-  /// The controller's listener: decides which origin the staged text is
-  /// held to after each change.
+  /// The bound secrets [text] (trimmed, not empty) comes from, recorded
+  /// when there are any. [from] is what the text it was edited from came
+  /// from (empty when that text was bound nowhere, or the field was
+  /// emptied or wholly replaced first). [edited] is for text known to be
+  /// an edit of a secret; [typed] for text one character away from what
+  /// was there.
+  ///
+  /// Only ever adds: [from], every secret contained, and, for an edit or
+  /// a recorded text, every secret half shared and the recorded secrets.
+  /// The one thing left out is the allowance described on the class.
+  Set<String> _sourcesOf(
+    String text, {
+    Set<String> from = const {},
+    bool edited = false,
+    bool typed = false,
+  }) {
+    if (_origins.containsKey(text)) return {text};
+    final sources = <String>{...from};
+    final halfShared = <String>[];
+    var remnant = true;
+    for (final secret in _origins.keys) {
+      if (text.length * 2 >= secret.length) remnant = false;
+      if (text.contains(secret)) {
+        sources.add(secret);
+      } else if (_sharedRun(text, secret) * 2 >= secret.length) {
+        halfShared.add(secret);
+      }
+    }
+    final recorded = _edits[text];
+    if (from.isNotEmpty ||
+        edited ||
+        (recorded != null && !(typed && remnant))) {
+      sources.addAll(halfShared);
+      if (recorded != null) sources.addAll(recorded);
+    }
+    if (sources.isEmpty) return const {};
+    _edits[text] = sources;
+    return sources;
+  }
+
+  /// The controller's listener: decides which secrets the staged text
+  /// comes from after each change.
   void edited() {
     final before = _last;
     _last = _controller.value;
@@ -2025,34 +2102,18 @@ class _SecretBinding {
     final staged = _last.text.trim();
     final previous = before.text.trim();
     if (staged.isEmpty || staged == _pasted) {
-      _current = null;
+      _sources = const {};
       return;
     }
-    final match = _match(staged);
-    final edit = _edits[staged];
-    if (previous.isEmpty || previous == _pasted || _coversAll(before)) {
-      // The field was emptied or wholly replaced first. Held only as a
-      // secret, as text around one, or as a recorded edit that still shows
-      // half of one.
-      _current = match != null && (match.whole || edit != null)
-          ? match.origin
-          : null;
-      return;
-    }
-    // A change in place: a keystroke, an undo or redo, or text an input
-    // method put there in one step.
-    var held = _current;
-    // Text bound nowhere that only grew or shrank is being typed.
-    final typing = held == null &&
-        (staged.contains(previous) || previous.contains(staged));
-    if (match != null && (match.whole || held != null || edit != null)) {
-      held = match.origin;
-    } else if (edit != null && !typing) {
-      held = edit;
-    }
-    // Otherwise it keeps whatever the text before it was held to.
-    _current = held;
-    if (held != null) _edits[staged] = held;
+    // Emptied or wholly selected first: what comes next starts from nothing.
+    final cleared = previous.isEmpty || _coversAll(before);
+    // Pasted text is bound nowhere, so an edit of it inherits nothing.
+    final inPlace = !cleared && previous != _pasted;
+    _sources = _sourcesOf(
+      staged,
+      from: inPlace ? _sources : const {},
+      typed: _oneCharacterApart(cleared ? '' : previous, staged),
+    );
   }
 
   /// A paste is starting. Pasting over the whole field, or into an empty

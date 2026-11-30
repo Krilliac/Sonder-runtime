@@ -289,7 +289,7 @@ extension _ConnectionPage on _SettingsScreenState {
       children: [
         FieldNote(
           StatusKind.warn,
-          'This API key was entered for ${_keyBinding.origin}, so it is not '
+          'This API key was entered for $_keyHeldFor, so it is not '
           'sent to $here. If it is the key for $here too, choose "Use this '
           'key for $here". For a different key, clear this one and enter '
           'the other, or paste it over the whole field. Save waits for one '
@@ -327,7 +327,7 @@ extension _ConnectionPage on _SettingsScreenState {
       children: [
         FieldNote(
           StatusKind.warn,
-          'This token was entered for ${_launcherBinding.origin}, so it is '
+          'This token was entered for $_launcherTokenHeldFor, so it is '
           'not sent to $here. If it is the token for $here too, choose '
           '"Use this token for $here". For a different token, clear this '
           'one and enter the other, or paste it over the whole field. Save '
