@@ -65,7 +65,14 @@ class _SaasConfigPanelState extends State<SaasConfigPanel> {
     super.dispose();
   }
 
-  void _syncControllers(SaasConfig config) {
+  /// Brings the text fields in line with [config].
+  ///
+  /// A load ([savedKey] null) overwrites every field: Reload is how edits
+  /// are discarded. A save passes the key it wrote (`tier:<name>`, `ttl` or
+  /// `feature:<name>`) and only that field takes the server's value, so
+  /// unsaved edits in the other fields survive. Fields for tiers the server
+  /// newly reports are always filled; fields for tiers it dropped go away.
+  void _syncControllers(SaasConfig config, {String? savedKey}) {
     final activeTiers = config.tierLimits.keys.toSet();
     final stale = _tierControllers.keys
         .where((k) => !activeTiers.contains(k))
@@ -74,17 +81,20 @@ class _SaasConfigPanelState extends State<SaasConfigPanel> {
       _tierControllers.remove(key)?.dispose();
     }
     for (final entry in config.tierLimits.entries) {
-      final controller = _tierControllers.putIfAbsent(
-        entry.key,
-        () => TextEditingController(),
-      );
+      final existing = _tierControllers[entry.key];
+      final controller = existing ??
+          (_tierControllers[entry.key] = TextEditingController());
+      final overwrite = existing == null ||
+          savedKey == null ||
+          savedKey == 'tier:${entry.key}';
       final next = '${entry.value}';
-      if (controller.text != next) {
+      if (overwrite && controller.text != next) {
         controller.text = next;
       }
     }
     final ttlText = '${config.apiKeyTtlSeconds}';
-    if (_ttlController.text != ttlText) {
+    if ((savedKey == null || savedKey == 'ttl') &&
+        _ttlController.text != ttlText) {
       _ttlController.text = ttlText;
     }
   }
@@ -143,7 +153,7 @@ class _SaasConfigPanelState extends State<SaasConfigPanel> {
       if (!mounted || gen != _generation) return;
       setState(() {
         _config = updated;
-        _syncControllers(updated);
+        _syncControllers(updated, savedKey: key);
         _saveNote = successMessage;
       });
     } on SonderException catch (e) {

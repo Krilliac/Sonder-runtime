@@ -79,6 +79,80 @@ void main() {
     }, () => client);
   });
 
+  testWidgets('saving one tier keeps unsaved edits in the other fields',
+      (tester) async {
+    var tierLimits = <String, int>{'free': 100, 'pro': 1000};
+    final writes = <Map<String, dynamic>>[];
+    // `POST /v1/sonder/admin/saas` answers every write with the whole
+    // snapshot, saved values only.
+    final client = MockClient((request) async {
+      final body = jsonDecode(request.body) as Map<String, dynamic>;
+      if (body.isNotEmpty) writes.add(body);
+      if (body.containsKey('tier')) {
+        tierLimits = {
+          ...tierLimits,
+          body['tier'] as String: body['limit'] as int,
+        };
+      }
+      return http.Response(
+        jsonEncode({
+          'ok': true,
+          'features': {'metering': false, 'saas_mode': true},
+          'tier_limits': tierLimits,
+          'api_key_ttl_seconds': 86400,
+        }),
+        200,
+      );
+    });
+
+    await http.runWithClient(() async {
+      final api = SonderApi(baseUrl: 'http://127.0.0.1:11435');
+      await tester.pumpWidget(MaterialApp(
+        theme: SonderTheme.dark,
+        home: Scaffold(body: SaasConfigPanel(api: api)),
+      ));
+      await tester.pumpAndSettle();
+
+      String field(String key) =>
+          tester.widget<TextField>(find.byKey(Key(key))).controller!.text;
+
+      // Three edits, then only one of them is saved.
+      await tester.enterText(
+          find.byKey(const Key('saas-tier-input-free')), '250');
+      await tester.enterText(
+          find.byKey(const Key('saas-tier-input-pro')), '5000');
+      await tester.ensureVisible(find.byKey(const Key('saas-ttl-input')));
+      await tester.enterText(find.byKey(const Key('saas-ttl-input')), '7200');
+      await tester.ensureVisible(find.byKey(const Key('saas-tier-save-free')));
+      await tester.tap(find.byKey(const Key('saas-tier-save-free')));
+      await tester.pumpAndSettle();
+
+      expect(writes, [
+        {'tier': 'free', 'limit': 250}
+      ]);
+      expect(field('saas-tier-input-free'), '250');
+      expect(field('saas-tier-input-pro'), '5000',
+          reason: 'the unsaved pro limit must survive saving free');
+      expect(field('saas-ttl-input'), '7200',
+          reason: 'the unsaved lifetime must survive saving free');
+
+      // Toggling a feature keeps them as well.
+      await tester.ensureVisible(find.byKey(const Key('saas-feature-metering')));
+      await tester.tap(find.byKey(const Key('saas-feature-metering')));
+      await tester.pumpAndSettle();
+      expect(field('saas-tier-input-pro'), '5000');
+      expect(field('saas-ttl-input'), '7200');
+
+      // Reload is the explicit way to discard edits.
+      await tester.drag(find.byType(ListView), const Offset(0, 2000));
+      await tester.pumpAndSettle();
+      await tester.tap(find.byKey(const Key('saas-refresh')));
+      await tester.pumpAndSettle();
+      expect(field('saas-tier-input-pro'), '1000');
+      expect(field('saas-ttl-input'), '86400');
+    }, () => client);
+  });
+
   testWidgets('handles 403 for non-admins quietly without editable controls',
       (tester) async {
     final client = MockClient((request) async {
