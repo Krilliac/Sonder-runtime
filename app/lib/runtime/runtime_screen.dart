@@ -681,8 +681,12 @@ class _RuntimeScreenState extends State<RuntimeScreen>
     setState(() => _tracked.remove(id));
   }
 
-  void _setProgress(String id, String progress) {
-    if (!mounted || _tracked[id]?.busy != true) return;
+  void _setProgress(String id, String progress, {int? generation}) {
+    if (!mounted ||
+        _tracked[id]?.busy != true ||
+        (generation != null && generation != _statusGeneration)) {
+      return;
+    }
     setState(() => _tracked[id] = _Tracked.busy(progress));
   }
 
@@ -692,6 +696,7 @@ class _RuntimeScreenState extends State<RuntimeScreen>
   Future<void> _track(String id, Future<ActionOutcome> Function() action,
       {String? progress}) async {
     if (_busy(id)) return;
+    final generation = _statusGeneration;
     setState(() => _tracked[id] = _Tracked.busy(progress));
     ActionOutcome outcome;
     try {
@@ -702,7 +707,7 @@ class _RuntimeScreenState extends State<RuntimeScreen>
       outcome = ActionOutcome.failed(
           RequestFailure.read(error, resource: 'runtime action').message);
     }
-    if (!mounted) return;
+    if (!mounted || generation != _statusGeneration) return;
     setState(() => _tracked[id] = _Tracked.done(outcome));
     if (outcome.kind == StatusKind.fail) throw const _ActionFailed();
   }
@@ -750,6 +755,7 @@ class _RuntimeScreenState extends State<RuntimeScreen>
   Future<void> _runConsole(String command) async {
     final text = command.trim();
     if (text.isEmpty) return;
+    final generation = _statusGeneration;
     final entry =
         _ConsoleEntry(id: ++_consoleSeq, command: text, at: DateTime.now());
     setState(() {
@@ -757,7 +763,7 @@ class _RuntimeScreenState extends State<RuntimeScreen>
       _trimConsole();
     });
     final outcome = await _command(text);
-    if (!mounted) return;
+    if (!mounted || generation != _statusGeneration) return;
     setState(() {
       final index = _console.indexWhere((e) => e.id == entry.id);
       if (index >= 0) _console[index] = _console[index].done(outcome);
@@ -1587,6 +1593,7 @@ class _RuntimeScreenState extends State<RuntimeScreen>
   /// before this page opened), with its progress under the server controls.
   Future<void> _followLauncherOperation(LauncherOperation operation) async {
     final actionEpoch = ++_launcherActionEpoch;
+    final generation = _statusGeneration;
     _stopLauncherWait = false;
     _stoppedWaitingByUser = false;
     setState(() {
@@ -1603,15 +1610,25 @@ class _RuntimeScreenState extends State<RuntimeScreen>
             !mounted ||
             !_appActive ||
             actionEpoch != _launcherActionEpoch ||
+            generation != _statusGeneration ||
             _stopLauncherWait,
         onProgress: (status) {
-          if (!mounted || actionEpoch != _launcherActionEpoch) return;
+          if (!mounted ||
+              actionEpoch != _launcherActionEpoch ||
+              generation != _statusGeneration) {
+            return;
+          }
           setState(() => _recordLauncherStatus(status));
           final current = status.currentOperation;
-          if (current != null) _setProgress('server', current.displayMessage);
+          if (current != null) {
+            _setProgress('server', current.displayMessage,
+                generation: generation);
+          }
         },
       );
-      if (mounted && actionEpoch == _launcherActionEpoch) {
+      if (mounted &&
+          actionEpoch == _launcherActionEpoch &&
+          generation == _statusGeneration) {
         setState(() => _recordLauncherStatus(result));
         final message = result.currentOperation?.displayMessage ??
             (result.message.isEmpty
@@ -1623,13 +1640,17 @@ class _RuntimeScreenState extends State<RuntimeScreen>
             : ActionOutcome.failed(message);
       }
     } on SonderException catch (error) {
-      if (mounted && actionEpoch == _launcherActionEpoch) {
+      if (mounted &&
+          actionEpoch == _launcherActionEpoch &&
+          generation == _statusGeneration) {
         outcome = _stoppedWaitingByUser
             ? _stoppedWaitingOutcome
             : ActionOutcome.failed('Host operation', detail: error.message);
       }
     } finally {
-      if (mounted && actionEpoch == _launcherActionEpoch) {
+      if (mounted &&
+          actionEpoch == _launcherActionEpoch &&
+          generation == _statusGeneration) {
         setState(() {
           _waitingForLauncherOperation = false;
           _tracked['server'] = _Tracked.done(outcome ??
@@ -1637,6 +1658,7 @@ class _RuntimeScreenState extends State<RuntimeScreen>
                   StatusKind.unknown, 'Stopped following the host operation.'));
         });
       } else if (mounted &&
+          generation == _statusGeneration &&
           !_waitingForLauncherOperation &&
           !_launcherActionInFlight &&
           _busy('server')) {
@@ -1664,6 +1686,7 @@ class _RuntimeScreenState extends State<RuntimeScreen>
       );
     }
     final actionEpoch = ++_launcherActionEpoch;
+    final generation = _statusGeneration;
     _stopLauncherWait = false;
     _stoppedWaitingByUser = false;
     _ignoredLauncherOperationId = '';
@@ -1676,9 +1699,14 @@ class _RuntimeScreenState extends State<RuntimeScreen>
             !mounted ||
             !_appActive ||
             actionEpoch != _launcherActionEpoch ||
+            generation != _statusGeneration ||
             _stopLauncherWait,
         onProgress: (status) {
-          if (!mounted || actionEpoch != _launcherActionEpoch) return;
+          if (!mounted ||
+              actionEpoch != _launcherActionEpoch ||
+              generation != _statusGeneration) {
+            return;
+          }
           final operation = status.currentOperation;
           setState(() {
             _recordLauncherStatus(status);
@@ -1686,11 +1714,14 @@ class _RuntimeScreenState extends State<RuntimeScreen>
                 operation != null && !operation.isTerminal;
           });
           if (operation != null) {
-            _setProgress('server', operation.displayMessage);
+            _setProgress('server', operation.displayMessage,
+                generation: generation);
           }
         },
       );
-      if (mounted && actionEpoch == _launcherActionEpoch) {
+      if (mounted &&
+          actionEpoch == _launcherActionEpoch &&
+          generation == _statusGeneration) {
         setState(() => _recordLauncherStatus(result));
       }
       return LocalActionResult(
@@ -1753,6 +1784,7 @@ class _RuntimeScreenState extends State<RuntimeScreen>
       String id, String label, Future<LocalActionResult> Function() action,
       {String? progress}) async {
     if (_busy(id)) return;
+    final generation = _statusGeneration;
     setState(() => _tracked[id] = _Tracked.busy(progress));
     LocalActionResult result;
     try {
@@ -1763,7 +1795,7 @@ class _RuntimeScreenState extends State<RuntimeScreen>
       result = LocalActionResult(
           false, RequestFailure.read(error, resource: label.toLowerCase()).message);
     }
-    if (!mounted) return;
+    if (!mounted || generation != _statusGeneration) return;
     final stopped = !result.ok && _stoppedWaitingByUser && id == 'server';
     final ActionOutcome outcome;
     if (result.ok) {
@@ -1779,7 +1811,7 @@ class _RuntimeScreenState extends State<RuntimeScreen>
         _Tracked.done(outcome, local: result.ok || stopped ? null : result));
     if (result.ok) {
       await Future<void>.delayed(const Duration(seconds: 1));
-      if (mounted) unawaited(_refresh());
+      if (mounted && generation == _statusGeneration) unawaited(_refresh());
       return;
     }
     if (!stopped) throw const _ActionFailed();
