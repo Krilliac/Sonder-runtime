@@ -101,7 +101,7 @@ from sonder_runtime.interfaces.http import client_tools as _client_tools_http
 from sonder_runtime.interfaces.http import media_routes as _media_routes
 def _format_media_generation_error(kind, exc): return _media_routes.format_media_generation_error(kind, exc, logger=_serve_logger)
 from sonder_runtime.application.extensions.facade import ExtensionAuthority
-from sonder_runtime.application.context import bind_operation_context
+from sonder_runtime.application.context import bind_operation_context, inbound_trace_kwargs
 from sonder_runtime.adapters import image_generation as _image_generation
 from sonder_runtime.adapters import model3d_generation as _model3d_generation
 import sonder_runtime.adapters.reference_lookup_lanes as _reference_lookup_lanes
@@ -3409,7 +3409,7 @@ class Handler(BaseHTTPRequestHandler):
         lifecycle = sonder_lifecycle.get()
         operation_context = getattr(lifecycle, "operation_context", None)
         self._operation_context = (
-            operation_context(self._correlation(), context)
+            operation_context(self._correlation(), context, **inbound_trace_kwargs(self.headers))
             if callable(operation_context) else None
         )
         if self._handle_agent_lane_request("POST", path, req):

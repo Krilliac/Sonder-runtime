@@ -155,6 +155,11 @@ def _bridge_epochs(sonder_home: Path) -> dict[str, int | None]:
     return epochs
 
 
+def preflight_bridge_migration(sonder_home: Path) -> None:
+    """Refuse future or unreadable bridge stores before creating lock or backup files."""
+    refuse_future_schema(_bridge_epochs(sonder_home))
+
+
 class _BackupCopyVerifier:
     """Port adapter: every source database has a readable copy in the backup.
 
