@@ -288,8 +288,9 @@ jobs:
           if-no-files-found: error
 
   web:
-    # Build smoke only: the browser build must keep compiling (conditional
-    # platform imports, fetch-based HTTP). Nothing is published.
+    # Browser build smoke plus compiled dart2js execution of the web-only probes
+    # (conditional platform imports, fetch-based HTTP, JS-safe command IDs).
+    # Nothing is published.
     runs-on: ubuntu-latest
     timeout-minutes: 20
     defaults:
@@ -312,6 +313,22 @@ jobs:
       - name: Install Sonder app branding
         run: python ../scripts/install_app_branding.py . --platforms web
       - run: flutter pub get --enforce-lockfile
+      - name: Run compiled web probes (dart2js + Node)
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p "$RUNNER_TEMP/web-probes"
+          for probe in test/agent_command_id_web.dart test/local_manager_web_probe.dart; do
+            name="$(basename "$probe" .dart)"
+            out="$RUNNER_TEMP/web-probes/${name}.js"
+            dart compile js -O2 "$probe" -o "$out"
+            output="$(node --unhandled-rejections=throw -e "globalThis.self = globalThis; require(process.argv[1]);" "$out")"
+            printf '%s\n' "$output"
+            printf '%s\n' "$output" | grep -q '^PASS:' || {
+              echo "Web probe $probe did not print a PASS: line" >&2
+              exit 1
+            }
+          done
       - run: flutter build web --release
 
   integrity:
