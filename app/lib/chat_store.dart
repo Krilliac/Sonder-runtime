@@ -126,6 +126,14 @@ class ChatStore {
   /// changed.
   static final Map<String, String> _written = <String, String>{};
 
+  /// Snapshot of the [ChatThread] last written per id, so unchanged threads
+  /// skip capping and JSON encoding entirely.
+  static final Map<String, ChatThread> _writtenThreads = <String, ChatThread>{};
+
+  /// Rough character count above which thread capping + JSON encoding moves off
+  /// the UI isolate via [compute].
+  static const _isolateEncodeThresholdChars = 64 * 1024;
+
   /// Store one JSON file per thread under [path] (native only). Returns
   /// false where files are unavailable (web), leaving the prefs backend.
   static bool useDirectory(String path) {
@@ -133,12 +141,14 @@ class ChatStore {
     if (b == null) return false;
     backend = b;
     _written.clear();
+    _writtenThreads.clear();
     return true;
   }
 
   /// Forget per-process caches (tests swap the backend between cases).
   static void resetCache() {
     _written.clear();
+    _writtenThreads.clear();
     _wroteThisSession.clear();
     _protectedNames.clear();
     _migrationPending = false;
@@ -179,6 +189,7 @@ class ChatStore {
 
   static Future<List<ChatThread>> load() async {
     _written.clear();
+    _writtenThreads.clear();
     keepUnknownFiles = false;
     _wroteThisSession.clear();
     _protectedNames.clear();
@@ -207,7 +218,10 @@ class ChatStore {
         final thread = _redactThread(parsed);
         threads.add(thread);
         // A thread that needed redaction is rewritten on the next save.
-        if (identical(thread, parsed)) _written[thread.id] = raw;
+        if (identical(thread, parsed)) {
+          _written[thread.id] = raw;
+          _writtenThreads[thread.id] = thread;
+        }
       } catch (_) {
         await _trySetAside(name);
       }
@@ -276,7 +290,7 @@ class ChatStore {
           continue;
         }
         try {
-          await backend.write(name, jsonEncode(capThread(t).toJson()));
+          await backend.write(name, _capAndEncodeThread(t).$2);
           _wroteThisSession.add(name);
         } catch (_) {
           unsaved.add(t);
@@ -330,29 +344,58 @@ class ChatStore {
   /// the serialized thread fits [maxThreadBytes]. The newest user+assistant
   /// pair (the last two messages) is always kept; if it alone is too large
   /// its text is truncated with a visible marker.
-  static ChatThread capThread(ChatThread thread) {
-    var messages = thread.messages
-        .where((m) => !m.pending)
-        .map(redactAccountSecret)
-        .toList();
-    if (messages.length > maxMessages) {
-      messages = messages.sublist(messages.length - maxMessages);
+  static ChatThread capThread(ChatThread thread) =>
+      _capAndEncodeThread(thread).$1;
+
+  static bool _shouldOffloadEncode(ChatThread thread) {
+    if (thread.messages.length > maxMessages) return true;
+    var chars = thread.title.length;
+    for (final m in thread.messages) {
+      if (m.pending) continue;
+      chars += m.content.length + m.reasoning.length + m.diagnostic.length;
+      if (chars >= _isolateEncodeThresholdChars) return true;
     }
-    int sizeOf(List<ChatMessage> ms) =>
-        utf8.encode(jsonEncode(thread.copyWith(messages: ms).toJson())).length;
-    var size = sizeOf(messages);
-    while (size > maxThreadBytes && messages.length > 2) {
-      // Drop in chunks proportional to the overshoot, at least one.
-      final drop = (messages.length * (size - maxThreadBytes) / size)
-          .ceil()
-          .clamp(1, messages.length - 2);
-      messages = messages.sublist(drop);
-      size = sizeOf(messages);
+    return false;
+  }
+
+  static bool _samePersistedThread(ChatThread a, ChatThread b) {
+    if (identical(a, b)) return true;
+    if (a.id != b.id ||
+        a.title != b.title ||
+        a.project != b.project ||
+        a.createdAt != b.createdAt ||
+        a.updatedAt != b.updatedAt) {
+      return false;
     }
-    if (size > maxThreadBytes) {
-      messages = _truncateToFit(messages, size, sizeOf);
+    final aMsgs = a.messages;
+    final bMsgs = b.messages;
+    if (identical(aMsgs, bMsgs)) return true;
+    var i = 0;
+    var j = 0;
+    while (true) {
+      while (i < aMsgs.length && aMsgs[i].pending) {
+        i++;
+      }
+      while (j < bMsgs.length && bMsgs[j].pending) {
+        j++;
+      }
+      if (i == aMsgs.length || j == bMsgs.length) {
+        return i == aMsgs.length && j == bMsgs.length;
+      }
+      if (!_sameMessage(aMsgs[i], bMsgs[j])) return false;
+      i++;
+      j++;
     }
-    return thread.copyWith(messages: messages);
+  }
+
+  static bool _sameMessage(ChatMessage a, ChatMessage b) {
+    if (identical(a, b)) return true;
+    return a.role == b.role &&
+        a.content == b.content &&
+        a.error == b.error &&
+        a.reasoning == b.reasoning &&
+        a.diagnostic == b.diagnostic &&
+        identical(a.responseMetadata, b.responseMetadata);
   }
 
   static const _truncationMarker =
@@ -459,17 +502,31 @@ class ChatStore {
       if (_protectedNames.contains(name)) {
         ok = false;
         _written.remove(thread.id);
+        _writtenThreads.remove(thread.id);
+        continue;
+      }
+      final cachedThread = _writtenThreads[thread.id];
+      if (cachedThread != null &&
+          _written.containsKey(thread.id) &&
+          _samePersistedThread(cachedThread, thread)) {
         continue;
       }
       try {
-        final data = jsonEncode(capThread(thread).toJson());
-        if (_written[thread.id] == data) continue;
+        final data = _shouldOffloadEncode(thread)
+            ? await compute(_encodeCappedThreadJson, thread)
+            : _capAndEncodeThread(thread).$2;
+        if (_written[thread.id] == data) {
+          _writtenThreads[thread.id] = thread;
+          continue;
+        }
         await backend.write(name, data);
         _wroteThisSession.add(name);
         _written[thread.id] = data;
+        _writtenThreads[thread.id] = thread;
       } catch (_) {
         ok = false;
         _written.remove(thread.id);
+        _writtenThreads.remove(thread.id);
       }
     }
     try {
@@ -491,6 +548,7 @@ class ChatStore {
       ok = false;
     }
     _written.removeWhere((id, _) => !keepNames.contains(_nameFor(id)));
+    _writtenThreads.removeWhere((id, _) => !keepNames.contains(_nameFor(id)));
     return ok;
   }
 
@@ -513,3 +571,45 @@ class ChatStore {
   static Future<void> saveSessions(Map<String, int> sessions) =>
       backend.write(_sessionsName, jsonEncode(sessions));
 }
+
+(ChatThread, String) _capAndEncodeThread(ChatThread thread) {
+  var messages = thread.messages
+      .where((m) => !m.pending)
+      .map(redactAccountSecret)
+      .toList();
+  if (messages.length > ChatStore.maxMessages) {
+    messages = messages.sublist(messages.length - ChatStore.maxMessages);
+  }
+  var currentThread = thread.copyWith(messages: messages);
+  var encoded = jsonEncode(currentThread.toJson());
+
+  int byteLength(String json) {
+    // Each UTF-16 code unit encodes to at most 3 UTF-8 bytes, so when the
+    // upper bound is already within the cap we avoid utf8.encode entirely.
+    if (json.length * 3 <= ChatStore.maxThreadBytes) return json.length;
+    return utf8.encode(json).length;
+  }
+
+  var size = byteLength(encoded);
+  while (size > ChatStore.maxThreadBytes && messages.length > 2) {
+    // Drop in chunks proportional to the overshoot, at least one.
+    final drop = (messages.length * (size - ChatStore.maxThreadBytes) / size)
+        .ceil()
+        .clamp(1, messages.length - 2);
+    messages = messages.sublist(drop);
+    currentThread = thread.copyWith(messages: messages);
+    encoded = jsonEncode(currentThread.toJson());
+    size = byteLength(encoded);
+  }
+  if (size > ChatStore.maxThreadBytes) {
+    messages = ChatStore._truncateToFit(messages, size, (ms) {
+      currentThread = thread.copyWith(messages: ms);
+      encoded = jsonEncode(currentThread.toJson());
+      return utf8.encode(encoded).length;
+    });
+  }
+  return (currentThread, encoded);
+}
+
+String _encodeCappedThreadJson(ChatThread thread) =>
+    _capAndEncodeThread(thread).$2;

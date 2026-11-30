@@ -82,6 +82,44 @@ class _RejectingPrefs implements SharedPreferences {
   dynamic noSuchMethod(Invocation invocation) => super.noSuchMethod(invocation);
 }
 
+class _CountingThread extends ChatThread {
+  final List<String> encodeLog;
+
+  _CountingThread(
+    this.encodeLog, {
+    required super.id,
+    required super.title,
+    required super.project,
+    required super.createdAt,
+    required super.updatedAt,
+    required super.messages,
+  });
+
+  @override
+  ChatThread copyWith({
+    String? title,
+    String? project,
+    DateTime? updatedAt,
+    List<ChatMessage>? messages,
+  }) {
+    return _CountingThread(
+      encodeLog,
+      id: id,
+      title: title ?? this.title,
+      project: project ?? this.project,
+      createdAt: createdAt,
+      updatedAt: updatedAt ?? this.updatedAt,
+      messages: messages ?? this.messages,
+    );
+  }
+
+  @override
+  Map<String, Object> toJson() {
+    encodeLog.add(id);
+    return super.toJson();
+  }
+}
+
 void main() {
   setUp(() {
     SharedPreferences.setMockInitialValues(<String, Object>{});
@@ -316,5 +354,68 @@ void main() {
       backend.rename('thread-b.json', 'thread-b.json.corrupt'),
       throwsA(isA<StateError>()),
     );
+  });
+
+  test('save encodes each thread once and skips unchanged threads', () async {
+    final log = <String>[];
+    final t1 = _CountingThread(
+      log,
+      id: 'chat-1',
+      title: 'one',
+      project: 'default',
+      createdAt: DateTime(2026, 9, 25, 12, 1),
+      updatedAt: DateTime(2026, 9, 25, 12, 1),
+      messages: [_user('alpha')],
+    );
+    final t2 = _CountingThread(
+      log,
+      id: 'chat-2',
+      title: 'two',
+      project: 'default',
+      createdAt: DateTime(2026, 9, 25, 12, 2),
+      updatedAt: DateTime(2026, 9, 25, 12, 2),
+      messages: [_user('beta')],
+    );
+
+    expect(await ChatStore.save([t1, t2]), isTrue);
+    // Each thread must be encoded at most once (no capThread + _saveNow double encode).
+    expect(log.where((id) => id == 'chat-1'), hasLength(1));
+    expect(log.where((id) => id == 'chat-2'), hasLength(1));
+
+    // Re-saving with only chat-2 modified must not re-encode unchanged chat-1.
+    log.clear();
+    final t2Updated = t2.copyWith(
+      updatedAt: DateTime(2026, 9, 25, 12, 3),
+      messages: [_user('beta'), _user('gamma')],
+    );
+    expect(await ChatStore.save([t1, t2Updated]), isTrue);
+    expect(log, ['chat-2']);
+
+    // Editing a message without changing updatedAt or message count must still save.
+    log.clear();
+    final t1EditedSameTimestamp = t1.copyWith(
+      messages: [_user('alpha-edited')],
+    );
+    expect(await ChatStore.save([t1EditedSameTimestamp, t2Updated]), isTrue);
+    expect(log, ['chat-1']);
+    final loaded = await ChatStore.load();
+    final reloadedT1 = loaded.firstWhere((t) => t.id == 'chat-1');
+    expect(reloadedT1.messages.single.content, 'alpha-edited');
+  });
+
+  test('large thread encodes off-isolate and round-trips within cap', () async {
+    final big = 'a' * 20000;
+    final heavy = _thread(
+      'chat-heavy',
+      [for (var i = 0; i < 150; i++) _user('$i $big')],
+      minute: 10,
+    );
+    expect(await ChatStore.save([heavy]), isTrue);
+    final raw = await ChatStore.backend.read('thread-chat-heavy.json');
+    expect(raw, isNotNull);
+    expect(utf8.encode(raw!).length, lessThanOrEqualTo(ChatStore.maxThreadBytes));
+    final loaded = await ChatStore.load();
+    expect(loaded.single.id, 'chat-heavy');
+    expect(loaded.single.messages.last.content, startsWith('149 '));
   });
 }
