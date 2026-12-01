@@ -105,6 +105,15 @@ abstract class ChatBackend {
   void dispose() {}
 }
 
+/// Optional cursor-pagination capability for [ChatBackend] implementations
+/// that support `GET /v1/sessions?limit&after`.
+abstract interface class PaginatedServerSessionsBackend implements ChatBackend {
+  Future<SessionPage?> listServerSessionsPage({
+    int limit = 50,
+    String after = '',
+  });
+}
+
 /// What to send for one turn.
 class TurnRequest {
   final List<ChatMessage> history;
@@ -251,7 +260,8 @@ class ApprovalOutcome {
 ///  * Live progress: the stream's own milestones (headers, first text) and
 ///    the activity in each status reading the controller already polls
 ///    during a turn become [TurnPhase]s ([TurnProgress]).
-class SonderApiChatBackend implements ChatBackend {
+class SonderApiChatBackend
+    implements ChatBackend, PaginatedServerSessionsBackend {
   final SonderApiPort api;
 
   /// Turns still streaming; status readings report progress to them.
@@ -418,13 +428,19 @@ class SonderApiChatBackend implements ChatBackend {
   Future<List<WorkRun>> listWorkRuns() => _workRuns((r) => r.list());
 
   @override
-  Future<SessionPage?> listServerSessions({int limit = 50}) async {
+  Future<SessionPage?> listServerSessions(
+      {int limit = 50, String after = ''}) async {
     try {
-      return await api.sessions.list(limit: limit);
+      return await api.sessions.list(limit: limit, after: after);
     } catch (_) {
       return null;
     }
   }
+
+  @override
+  Future<SessionPage?> listServerSessionsPage(
+          {int limit = 50, String after = ''}) =>
+      listServerSessions(limit: limit, after: after);
 
   @override
   Future<SessionReplay?> replayServerSession(String sessionId) async {

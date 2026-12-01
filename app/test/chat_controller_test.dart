@@ -4,6 +4,7 @@ import 'package:flutter/widgets.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 import 'package:sonder_runtime/api.dart';
+import 'package:sonder_runtime/chat/backend.dart';
 import 'package:sonder_runtime/chat/connection.dart';
 import 'package:sonder_runtime/chat/controller.dart';
 import 'package:sonder_runtime/chat_store.dart';
@@ -634,6 +635,324 @@ void main() {
     expect(c.status.value?.context?.estimatedTokens, tokensAfterTurn);
     c.dispose();
   });
+
+  testWidgets('syncServerSessions follows pagination cursors across pages',
+      (tester) async {
+    final backend = _PaginatedSessionsBackend({
+      '': SessionPage(
+        sessions: [
+          SessionSummary(
+            id: 'srv-1',
+            title: 'First page session',
+            turns: 1,
+            updatedAt: DateTime.utc(2026, 11, 22, 12, 3),
+          ),
+        ],
+        next: 'cur-2',
+      ),
+      'cur-2': SessionPage(
+        sessions: [
+          SessionSummary(
+            id: 'srv-2',
+            title: 'Second page session',
+            turns: 1,
+            updatedAt: DateTime.utc(2026, 11, 22, 12, 2),
+          ),
+        ],
+        next: 'cur-3',
+      ),
+      'cur-3': SessionPage(
+        sessions: [
+          SessionSummary(
+            id: 'srv-3',
+            title: 'Third page session',
+            turns: 1,
+            updatedAt: DateTime.utc(2026, 11, 22, 12, 1),
+          ),
+        ],
+        next: '',
+      ),
+    });
+
+    final c = await _start(tester, backend);
+    backend.requestedCursors.clear();
+    await c.syncServerSessions(force: true);
+    await tester.pump();
+
+    expect(backend.requestedCursors, ['', 'cur-2', 'cur-3']);
+    final ids = c.threads.map((t) => t.id).toSet();
+    expect(ids, containsAll(['srv-1', 'srv-2', 'srv-3']));
+    c.dispose();
+  });
+
+  testWidgets('syncServerSessions stops on repeating cursor and generation change',
+      (tester) async {
+    final page2Gate = Completer<SessionPage?>();
+    final backend = _PaginatedSessionsBackend(
+      {
+        '': SessionPage(
+          sessions: [
+            SessionSummary(
+              id: 'srv-old',
+              title: 'Old server session',
+              turns: 1,
+              updatedAt: DateTime.utc(2026, 11, 22, 12, 0),
+            ),
+          ],
+          next: 'cur-2',
+        ),
+      },
+      delayedCursors: {'cur-2': page2Gate.future},
+    );
+
+    final c = await _start(tester, backend);
+    // The startup sync is already awaiting page2Gate; switch identity before it resolves.
+    final nextBackend = FakeChatBackend(serverUrl: 'http://127.0.0.1:11436');
+    c.updateBackend(nextBackend, identityChanged: true);
+    page2Gate.complete(SessionPage(
+      sessions: [
+        SessionSummary(
+          id: 'srv-stale-page2',
+          title: 'Stale',
+          turns: 1,
+          updatedAt: DateTime.utc(2026, 11, 22, 12, 1),
+        ),
+      ],
+    ));
+    await tester.pump();
+    expect(c.threads.any((t) => t.id == 'srv-stale-page2'), isFalse);
+
+    // Repeating cursor must not loop forever.
+    final loopingBackend = _PaginatedSessionsBackend({
+      '': const SessionPage(
+        sessions: [SessionSummary(id: 'srv-loop', title: 'Loop', turns: 1)],
+        next: 'same-cursor',
+      ),
+      'same-cursor': const SessionPage(
+        sessions: [SessionSummary(id: 'srv-loop-2', title: 'Loop2', turns: 1)],
+        next: 'same-cursor',
+      ),
+    });
+    c.updateBackend(loopingBackend, identityChanged: true);
+    await tester.pump();
+    loopingBackend.requestedCursors.clear();
+    await c.syncServerSessions(force: true);
+    expect(loopingBackend.requestedCursors, ['', 'same-cursor']);
+    c.dispose();
+  });
+
+  testWidgets(
+      'syncThreadFromServer merges same-length replay when an earlier message changed',
+      (tester) async {
+    final backend = FakeChatBackend();
+    final c = await _start(tester, backend);
+    final t1 = c.send('first question');
+    await tester.pump();
+    backend.lastTurn.done('old first answer');
+    await t1;
+    final t2 = c.send('second question');
+    await tester.pump();
+    backend.lastTurn.done('same final answer');
+    await t2;
+
+    final threadId = c.currentThreadId;
+    backend.serverReplays[threadId] = SessionReplay(
+      sessionId: threadId,
+      integrityValid: true,
+      crashSafe: true,
+      transcript: const [
+        ReplayMessage(role: 'user', content: 'first question', sequence: 1),
+        ReplayMessage(
+            role: 'assistant', content: 'regenerated first answer', sequence: 2),
+        ReplayMessage(role: 'user', content: 'second question', sequence: 3),
+        ReplayMessage(
+            role: 'assistant', content: 'same final answer', sequence: 4),
+      ],
+    );
+
+    await c.syncThreadFromServer(threadId);
+    await tester.pump();
+    expect(c.messages, hasLength(4));
+    expect(c.messages[1].content, 'regenerated first answer');
+    c.dispose();
+  });
+
+  test('transcriptsDiffer checks every message role, content, and error state',
+      () {
+    const base = [
+      ChatMessage(role: Role.user, content: 'q1'),
+      ChatMessage(role: Role.assistant, content: 'a1'),
+      ChatMessage(role: Role.user, content: 'q2'),
+      ChatMessage(role: Role.assistant, content: 'a2'),
+    ];
+    expect(transcriptsDiffer(base, base), isFalse);
+    expect(
+      transcriptsDiffer(base, [
+        base[0],
+        const ChatMessage(role: Role.assistant, content: 'a1 edited'),
+        base[2],
+        base[3],
+      ]),
+      isTrue,
+    );
+    expect(
+      transcriptsDiffer(base, [
+        base[0],
+        const ChatMessage(role: Role.user, content: 'a1'),
+        base[2],
+        base[3],
+      ]),
+      isTrue,
+    );
+    expect(
+      transcriptsDiffer(base, [
+        base[0],
+        const ChatMessage(role: Role.assistant, content: 'a1', error: true),
+        base[2],
+        base[3],
+      ]),
+      isTrue,
+    );
+    expect(transcriptsDiffer(base, base.sublist(0, 3)), isTrue);
+  });
+
+  testWidgets(
+      'tool-call cards persist across thread switch and restart without approval tokens',
+      (tester) async {
+    final backend = FakeChatBackend();
+    final c = await _start(tester, backend);
+    final originalThreadId = c.currentThreadId;
+
+    final sent = c.send('run tools');
+    await tester.pump();
+    backend.lastTurn.tool(const ChatStreamToolEvent(
+      id: 'call-done-1',
+      callId: 'aaaa1111bbbb2222',
+      digest:
+          '1111111111111111111111111111111111111111111111111111111111111111',
+      tool: 'run_code',
+      language: 'python',
+      preview: 'print(42)',
+      backend: 'isolated',
+      state: 'done',
+      ok: true,
+      result: ToolRunResult(ok: true, output: '42'),
+    ));
+    backend.lastTurn.tool(const ChatStreamToolEvent(
+      id: 'call-client-2',
+      callId: 'cccc3333dddd4444',
+      digest:
+          '2222222222222222222222222222222222222222222222222222222222222222',
+      tool: 'write_file',
+      preview: 'path=notes.txt',
+      backend: 'client',
+      executionTarget: 'client',
+      phase: 'awaiting_client_result',
+      state: 'awaiting_client_approval',
+      risk: 'high',
+      companionApprovalToken: 'secret-approval-token-never-store',
+      companionArgsDigest: 'secret-args-digest',
+    ));
+    backend.lastTurn.done('Finished tool turn.');
+    await tester.pump();
+    await sent;
+    await tester.pump();
+
+    expect(c.entries.last.toolCalls, hasLength(2));
+
+    // Switch away and back: tool cards must survive.
+    c.newChat();
+    await tester.pump();
+    final originalThread =
+        c.threads.firstWhere((t) => t.id == originalThreadId);
+    c.switchThread(originalThread);
+    await tester.pump();
+
+    expect(c.entries.last.toolCalls, hasLength(2));
+    expect(c.entries.last.toolCalls[0].tool, 'run_code');
+    expect(c.entries.last.toolCalls[0].state, 'done');
+    expect(c.entries.last.toolCalls[0].result?.output, '42');
+    expect(c.entries.last.toolCalls[1].tool, 'write_file');
+    expect(c.entries.last.toolCalls[1].state, 'expired');
+    expect(c.entries.last.toolCalls[1].companionApprovalToken, isEmpty);
+
+    // Persisted storage must never contain approval tokens.
+    final stored = await storedChatText();
+    expect(stored, isNot(contains('secret-approval-token-never-store')));
+    expect(stored, isNot(contains('secret-args-digest')));
+
+    // Simulate app restart with a brand-new controller.
+    c.dispose();
+    ChatStore.resetCache();
+    final restarted = ChatController(backend, model: 'sonder');
+    await restarted.loadThreads();
+    await tester.pump();
+    final reloadedThread =
+        restarted.threads.firstWhere((t) => t.id == originalThreadId);
+    restarted.switchThread(reloadedThread);
+    await tester.pump();
+
+    expect(restarted.entries.last.toolCalls, hasLength(2));
+    expect(restarted.entries.last.toolCalls[0].tool, 'run_code');
+    expect(restarted.entries.last.toolCalls[0].state, 'done');
+    expect(
+      restarted.entries.last.toolCalls[0].digest,
+      '1111111111111111111111111111111111111111111111111111111111111111',
+    );
+    expect(restarted.entries.last.toolCalls[0].preview, 'print(42)');
+    expect(restarted.entries.last.toolCalls[1].tool, 'write_file');
+    expect(restarted.entries.last.toolCalls[1].state, 'expired');
+    expect(restarted.entries.last.toolCalls[1].error, isNotEmpty);
+    restarted.dispose();
+  });
+
+  testWidgets(
+      'failed session rotation write retries, surfaces failure, keeps counter, and flushes on recovery',
+      (tester) async {
+    final storeBackend = _FailingSessionsStoreBackend();
+    SharedPreferences.setMockInitialValues(<String, Object>{});
+    ChatStore.backend = storeBackend;
+    ChatStore.resetCache();
+
+    final chatBackend = FakeChatBackend();
+    final c = ChatController(chatBackend, model: 'sonder');
+    await c.start();
+    await tester.pump();
+    final threadId = c.currentThreadId;
+
+    // Fail writes to sessions.json, then cancel a first turn to trigger rotation.
+    storeBackend.failSessionsWrites = true;
+    final announcements = <String>[];
+    c.onAnnounce = announcements.add;
+    final sent = c.send('first prompt');
+    await tester.pump();
+    c.cancel();
+    await sent;
+    await tester.pump();
+
+    expect(c.sessionFor(threadId), '$threadId-1');
+    expect(storeBackend.sessionWriteAttempts, greaterThanOrEqualTo(2));
+    expect(c.sessionRotationPersistFailed, isTrue);
+    expect(c.sessionRotationNotice, isNotNull);
+    expect(ChatStore.persistFailed.value, isTrue);
+    expect(announcements.any((a) => a.toLowerCase().contains('session')), isTrue);
+
+    // Recovering storage flushes the pending counter on the next turn save.
+    storeBackend.failSessionsWrites = false;
+    final second = c.send('retry prompt');
+    await tester.pump();
+    expect(chatBackend.lastTurn.request.sessionId, '$threadId-1');
+    chatBackend.lastTurn.done('ok');
+    await tester.pump();
+    await second;
+    await tester.pump();
+
+    expect(await ChatStore.loadSessions(), {threadId: 1});
+    expect(c.sessionRotationPersistFailed, isFalse);
+    expect(c.sessionRotationNotice, isNull);
+    expect(ChatStore.persistFailed.value, isFalse);
+    c.dispose();
+  });
 }
 
 class _DelayedModeWriteBackend extends FakeChatBackend {
@@ -664,4 +983,64 @@ class _GatedBackend extends FakeChatBackend {
 
   @override
   Future<List<String>> listModels() => modelsGate.future;
+}
+
+class _PaginatedSessionsBackend extends FakeChatBackend
+    implements PaginatedServerSessionsBackend {
+  final Map<String, SessionPage> pages;
+  final Map<String, Future<SessionPage?>> delayedCursors;
+  final List<String> requestedCursors = <String>[];
+
+  _PaginatedSessionsBackend(
+    this.pages, {
+    this.delayedCursors = const <String, Future<SessionPage?>>{},
+  });
+
+  @override
+  Future<SessionPage?> listServerSessions({int limit = 50}) =>
+      listServerSessionsPage(limit: limit);
+
+  @override
+  Future<SessionPage?> listServerSessionsPage({
+    int limit = 50,
+    String after = '',
+  }) async {
+    listServerSessionsCalls++;
+    requestedCursors.add(after);
+    final delayed = delayedCursors[after];
+    if (delayed != null) return delayed;
+    return pages[after];
+  }
+}
+
+class _FailingSessionsStoreBackend implements ChatStoreBackend {
+  final Map<String, String> files = <String, String>{};
+  bool failSessionsWrites = false;
+  int sessionWriteAttempts = 0;
+
+  @override
+  Future<List<String>> list() async => files.keys.toList();
+
+  @override
+  Future<String?> read(String name) async => files[name];
+
+  @override
+  Future<void> write(String name, String data) async {
+    if (name == 'sessions.json') {
+      sessionWriteAttempts++;
+      if (failSessionsWrites) {
+        throw StateError('sessions.json write rejected');
+      }
+    }
+    files[name] = data;
+  }
+
+  @override
+  Future<void> delete(String name) async => files.remove(name);
+
+  @override
+  Future<void> rename(String from, String to) async {
+    final v = files.remove(from);
+    if (v != null) files[to] = v;
+  }
 }
