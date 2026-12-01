@@ -103,7 +103,8 @@ class LaneNotificationPolicy:
         reader = getattr(store, "parent_grant_state", None)
         if not callable(reader):
             return None
-        return reader(parent)
+        state = reader(parent)
+        return state if isinstance(state, Mapping) else None
 
     def _scope_is_live(self, scope: Any) -> bool:
         if isinstance(scope, GrantScope):
