@@ -1297,6 +1297,7 @@ def build_tool_turn_manifest(
     mode: str,
     container_active: bool = False,
     dynamic_discovery: bool = False,
+    image_generation_configured: bool | None = None,
 ) -> TurnToolManifest:
     """Build the authoritative ``TurnToolManifest`` for an active chat-tool turn."""
     callable_entries: list[CallableTool] = []
@@ -1338,6 +1339,7 @@ def build_tool_turn_manifest(
         tuple(callable_entries),
         user_run_command=bool(user_run_command),
         dynamic_discovery=bool(dynamic_discovery),
+        image_generation_configured=image_generation_configured,
     )
 
 

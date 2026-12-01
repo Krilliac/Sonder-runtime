@@ -9,6 +9,7 @@ import os
 import platform
 import re
 import subprocess
+import threading
 from dataclasses import asdict, dataclass
 from pathlib import Path
 
@@ -162,12 +163,41 @@ def _write_path(path):
     return live_path()
 
 
+_PROFILE_CACHE_LOCK = threading.Lock()
+_PROFILE_CACHE = {}  # norm_path -> ((st_dev, st_ino, st_mtime_ns, st_size), text)
+_PROFILE_CACHE_MAX = 32
+
+
+def _invalidate_profile_cache(path):
+    key = os.path.normcase(os.path.abspath(path))
+    with _PROFILE_CACHE_LOCK:
+        _PROFILE_CACHE.pop(key, None)
+
+
 def read_profile(path=None):
     path = _read_path(path)
-    if not os.path.exists(path):
+    key = os.path.normcase(os.path.abspath(path))
+    try:
+        st = os.stat(path)
+    except FileNotFoundError:
+        with _PROFILE_CACHE_LOCK:
+            _PROFILE_CACHE.pop(key, None)
         return ""
+    stat_sig = (st.st_dev, st.st_ino, st.st_mtime_ns, st.st_size)
+    with _PROFILE_CACHE_LOCK:
+        cached = _PROFILE_CACHE.get(key)
+        if cached is not None and cached[0] == stat_sig:
+            return cached[1]
     with open(path, "r", encoding="utf-8") as f:
-        return f.read().strip()
+        text = f.read().strip()
+    with _PROFILE_CACHE_LOCK:
+        if key in _PROFILE_CACHE:
+            del _PROFILE_CACHE[key]
+        _PROFILE_CACHE[key] = (stat_sig, text)
+        while len(_PROFILE_CACHE) > _PROFILE_CACHE_MAX:
+            oldest = next(iter(_PROFILE_CACHE))
+            del _PROFILE_CACHE[oldest]
+    return text
 
 
 def ensure_profile(path=None):
@@ -176,6 +206,7 @@ def ensure_profile(path=None):
         path = _write_path(path)
         with open(path, "w", encoding="utf-8") as f:
             f.write(DEFAULT_TEXT)
+        _invalidate_profile_cache(path)
     return read_profile(path), path
 
 
@@ -183,6 +214,7 @@ def write_profile(text, path=None):
     path = _write_path(path)
     with open(path, "w", encoding="utf-8") as f:
         f.write((text or "").rstrip() + "\n")
+    _invalidate_profile_cache(path)
     return path
 
 
@@ -199,7 +231,7 @@ def system_prompt():
     path = default_path()
     try:
         text = read_profile(path)
-        if not os.path.exists(_read_path(path)):
+        if not text and not os.path.exists(_read_path(path)):
             text, _ = ensure_profile(path)
     except (OSError, ValueError):
         # A read-only install should still be usable; diagnostics reports the

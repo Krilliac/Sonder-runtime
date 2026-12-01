@@ -582,6 +582,7 @@ _UNREGISTERED_BRANCH_WORK = {
     "/runwindow": "runwindow",
     "/runnew": "runwindow",
     "/runconsole": "runwindow",
+    "/play": "play",
     "/training": "training",
     "/weighttraining": "training",
     "/hardware": "hardware",

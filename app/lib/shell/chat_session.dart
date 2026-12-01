@@ -155,8 +155,8 @@ class ChatSession {
     if (changed) {
       api = _apiFor(next);
       _identityGeneration++;
+      chat.updateBackend(_backendFor(next), identityChanged: true);
     }
-    chat.updateBackend(_backendFor(next), identityChanged: changed);
     chat.syncModel(next.model);
     chat.syncPersona(next.persona);
     chat.syncExecutionMode(next.executionMode);
