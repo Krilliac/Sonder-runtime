@@ -106,7 +106,7 @@ start because Inference is down.
   and at least 1 s of the call deadline remains after the wait (the same floor applies to the
   single `busy_timeout` retry). A retry keeps the same priority class; a priority boost needs an
   SI-side header (tracked as a follow-up). It is not an outage: the health cache is not marked
-  unavailable, no circuit opens and there is no fallback to Ollama. Seeing the error means three
+  unavailable, no circuit opens and no other backend is tried. Seeing the error means three
   retries lost again (`retries=3`), the call deadline left too little time for another try
   (`retries<3`, `mid_stream=False`), or the stream had already produced output
   (`mid_stream=True`, never replayed). Frequent occurrences mean the server is oversubscribed: check its KV pressure and
