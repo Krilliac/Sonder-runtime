@@ -47,7 +47,7 @@ not create ledger records or checkboxes.
 |---|---|---|
 | SESSION-001 | PROVEN-CONTRACT | `WP2-SESSION-001.md`; `sonder_runtime/domain/common/ids.py`; `tests/test_domain_ids.py`. |
 | SESSION-002 | PROVEN-CONTRACT | `REMAINING-SESSION-002-006.md`, `SESSION-CANONICAL-WIRING.md`; `tests/test_remaining_session_002_006.py` and `tests/test_session_application_integration.py` cover SQLite append-only capture, application-graph wiring, and restart-visible replay. |
-| SESSION-003 | PROVEN-CONTRACT | `WP2-SESSION-003.md`; `sonder_runtime/domain/session/events.py`; `tests/test_session_event_schema.py`. |
+| SESSION-003 | PROVEN-CONTRACT | `WP2-SESSION-003.md`; `sonder_runtime/domain/common/events.py`; `tests/test_session_event_schema.py`. |
 | SESSION-004 | PROVEN-CONTRACT | `REMAINING-SESSION-002-006.md`; `tests/test_remaining_session_002_006.py` directly covers request, UI, tool, and model-visible event capture. |
 | SESSION-005 | PROVEN-CONTRACT | `REMAINING-SESSION-002-006.md`, `REMAINING-SESSION-008-SEAM-006.md`, `SESSION-CANONICAL-WIRING.md`, `HTTP-SESSION-FACADE-2026-08-21.md`; focused tests cover deterministic replay, application-graph restart reconstruction, bounded HTTP reads/exports, transcript projection, redaction, and integrity. |
 | SESSION-006 | PROVEN-CONTRACT | `WP2-SESSION-006.md`; `sonder_runtime/application/session/fork.py`; `sonder_runtime/application/session/continuity.py`; `tests/production/test_session_continuity_wiring.py`. Durable source verification and HTTP fork planning are focused-tested; child materialization remains deliberately outside this slice and prevents formal promotion. |
@@ -60,10 +60,10 @@ not create ledger records or checkboxes.
 
 | ID | Finding | Current evidence or missing proof |
 |---|---|---|
-| LOOP-001 | PROVEN-CONTRACT | `WP2-LOOP-001-003.md`; `sonder_runtime/application/loop/contract.py`; `tests/test_loop_contract.py`. |
+| LOOP-001 | PROVEN-CONTRACT | `WP2-LOOP-001-003.md`; `sonder_runtime/application/loop_contract.py`; `tests/test_loop_contract.py`. |
 | LOOP-002 | PROVEN-CONTRACT | `WP2-LOOP-001-003.md`; loop step contract and focused tests. |
 | LOOP-003 | PROVEN-CONTRACT | `WP2-LOOP-001-003.md`; typed interception events and focused tests. |
-| LOOP-004 | PROVEN-CONTRACT | `WP2-LOOP-004.md`; `sonder_runtime/application/loop/events.py`; `tests/test_loop_event_classification.py`. |
+| LOOP-004 | PROVEN-CONTRACT | `WP2-LOOP-004.md`; `sonder_runtime/application/loop_event_classification.py`; `tests/test_loop_event_classification.py`. |
 | LOOP-005 | PROVEN-CONTRACT | `WP2-LOOP-005.md`; `tests/test_loop_steering.py`. |
 | LOOP-006 | PROVEN-CONTRACT | `REMAINING-LOOP-006-008.md`, `REMAINING-JOB-004-LOOP-006-PROCESS-TREE.md`, `LOOP-006-PROVIDER-CLEANUP-INTEGRATION-2026-08-21.md`; provider-wide cleanup fan-out, typed process supervision, unsupported-provider receipts, and aggregate incomplete truth are focused-tested. |
 | LOOP-007 | PROVEN-CONTRACT | `REMAINING-LOOP-007-008.md`, `LOOP-007-TRANSPORT-RETRY-2026-08-21.md`; typed transport retry execution adds bounded attempts/backoff, durable idempotency/evidence, cancellation, reconciliation, and fail-closed untyped failures. |
