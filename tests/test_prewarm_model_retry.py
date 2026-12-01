@@ -37,7 +37,7 @@ def _arrange(monkeypatch, outcomes):
     monkeypatch.setattr(server, "_auto_model_context", lambda model: 8192)
     monkeypatch.setattr(server, "owned_runtime_thread", _Immediate)
     sleeps: list[float] = []
-    monkeypatch.setattr(server, "_prewarm_retry_sleep", sleeps.append)
+    monkeypatch.setattr(startup_prewarm, "_retry_sleep", sleeps.append)
     monkeypatch.setattr(startup_prewarm, "probe_inference_ready", lambda base, **kw: "ready")
     posts: list[str] = []
     script = iter(outcomes)
@@ -102,7 +102,7 @@ def test_prewarm_model_caller_is_not_blocked_by_retries(monkeypatch):
             self._t.start()
 
     monkeypatch.setattr(server, "owned_runtime_thread", _Threaded)
-    monkeypatch.setattr(server, "_prewarm_retry_sleep", lambda s: time.sleep(0.2))
+    monkeypatch.setattr(startup_prewarm, "_retry_sleep", lambda s: time.sleep(0.2))
     t0 = time.monotonic()
     assert server.prewarm_model("general") is True
     assert time.monotonic() - t0 < 0.15

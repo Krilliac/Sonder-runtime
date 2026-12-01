@@ -26,7 +26,8 @@ import re
 import time
 import urllib.error
 import urllib.request
-from typing import Any, Callable, TypeVar
+from http.client import HTTPMessage
+from typing import IO, Any, Callable, TypeVar
 from urllib.parse import urlsplit
 
 from sonder_runtime.adapters.inference.gpu_admission import GpuAdmissionRefused
@@ -40,7 +41,10 @@ _WS_RE = re.compile(r"\s+")
 
 
 class _NoRedirect(urllib.request.HTTPRedirectHandler):
-    def redirect_request(self, req, fp, code, msg, headers, newurl):  # type: ignore[override]
+    def redirect_request(
+        self, req: urllib.request.Request, fp: IO[bytes], code: int, msg: str,
+        headers: HTTPMessage, newurl: str,
+    ) -> urllib.request.Request | None:
         return None
 
 
@@ -205,6 +209,29 @@ def run_with_prewarm_retry(
     raise AssertionError("unreachable")
 
 
+_retry_sleep: Callable[[float], None] = time.sleep  # seam: tests replace it so retries do not wait
+
+
+def load_with_startup_retry(
+    run_as_prewarm: Callable[[Callable[[], _T]], _T],
+    post: Callable[[float], _T],
+    base_url: str,
+    max_total_seconds: float,
+) -> _T:
+    """Send the prewarm request, retrying SI's start-up 503 / refused window.
+
+    Runs on the prewarm worker thread (never the request path). ``post`` takes the
+    request timeout; ``run_as_prewarm`` is the prewarm gate's wrapper. Retries are
+    bounded by ``max_total_seconds`` and the error is re-raised once they are spent.
+    """
+    return run_with_prewarm_retry(
+        lambda: run_as_prewarm(lambda: post(max_total_seconds)),
+        readiness_probe=lambda: probe_inference_ready(base_url),
+        sleep_fn=_retry_sleep,
+        max_total_seconds=max_total_seconds,
+    )
+
+
 def load_finished(model: str, *, announce: bool = True) -> None:
     """The prewarm worker's load request completed.
 
@@ -290,6 +317,7 @@ __all__ = [
     "is_retryable_prewarm_error",
     "load_failed",
     "load_finished",
+    "load_with_startup_retry",
     "probe_inference_ready",
     "run_default_model_prewarm",
     "run_with_prewarm_retry",

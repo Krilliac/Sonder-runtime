@@ -5419,8 +5419,6 @@ def _post(
 # Bounds the background weight load so a wedged Ollama cannot hold the slot forever.
 _PREWARM_LOAD_TIMEOUT = 60
 
-_prewarm_retry_sleep = time.sleep  # seam: tests replace it so retries do not wait
-
 
 def prewarm_model(tier: str = "", *, announce: bool = False) -> bool:
     """Speculatively load the tier's local model while context is assembled.
@@ -5456,14 +5454,7 @@ def prewarm_model(tier: str = "", *, announce: bool = False) -> bool:
                 _build_system("", False, "", model=model, cloud=False),
                 _platform_local_model_options(0.2, 1, _auto_model_context(model),
                     native_context=context_policy.native, environ=os.environ)))
-            # SI answers 503 / connection refused while it starts; retry that on this
-            # background thread (bounded) and report failure only once retries are spent.
-            _startup_prewarm.run_with_prewarm_retry(
-                lambda: prewarm_gate.run_as_prewarm(lambda: _post(path, body, timeout=_PREWARM_LOAD_TIMEOUT)),
-                readiness_probe=lambda: _startup_prewarm.probe_inference_ready(BASE),
-                sleep_fn=_prewarm_retry_sleep,
-                max_total_seconds=_PREWARM_LOAD_TIMEOUT,
-            )
+            _startup_prewarm.load_with_startup_retry(prewarm_gate.run_as_prewarm, lambda t: _post(path, body, timeout=t), BASE, _PREWARM_LOAD_TIMEOUT)
             _startup_prewarm.load_finished(model, announce=announce)
         except Exception as exc:
             _startup_prewarm.load_failed(model, exc, announce=announce)

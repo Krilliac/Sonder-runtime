@@ -30,6 +30,7 @@ from sonder_runtime.adapters.inference.sonder_responses_client import (
     ResponsesMessageInput,
     ResponsesNamedToolChoice,
     ResponsesRequest,
+    ResponsesResult,
     ResponsesStreamEvent,
     ResponsesTextFormat,
     ResponsesTextPart,

@@ -726,7 +726,7 @@ class ChatToolTurn:
         can_preapprove = callable(preapproved) and decision is not None and getattr(decision, "allowed", False)
 
         def _make_preapproved_ctx() -> Any:
-            if can_preapprove:
+            if can_preapprove and preapproved is not None:
                 ctx = preapproved(name, decision)
                 if ctx is not None:
                     return ctx
