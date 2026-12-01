@@ -879,6 +879,82 @@ void main() {
     }, () => client);
   });
 
+  group('the swarm outcome goes with the account context', () {
+    // Alice refreshes Swarm Status, [change] moves the screen to another
+    // account or server, and her result must not sit under the new one.
+    Future<void> swarmOutcomeGoes(
+      WidgetTester tester,
+      Future<void> Function() change,
+    ) async {
+      SharedPreferences.setMockInitialValues(
+          {'sonder_server_url': 'https://host.test'});
+      _surface(tester, const Size(1200, 1400));
+      final client = MockClient((r) async {
+        if (r.url.path.endsWith('/swarm/status')) {
+          return http.Response('{"ok":true,"agents":[]}', 200);
+        }
+        if (r.url.path.endsWith('/login')) {
+          return http.Response('{"ok":true,"token":"token-bob"}', 200);
+        }
+        return http.Response('{"ok":true}', 200);
+      });
+
+      await http.runWithClient(() async {
+        await tester.pumpWidget(_accountScreen('token-alice'));
+        await tester.pumpAndSettle();
+
+        final section = find.byKey(const Key('settings-swarm-status-section'));
+        final outcome =
+            find.descendant(of: section, matching: find.byType(OutcomeView));
+        final refresh = find.text('Refresh Swarm Status');
+        await tester.ensureVisible(refresh);
+        await tester.tap(refresh);
+        await tester.pumpAndSettle();
+        expect(outcome, findsOneWidget);
+
+        await change();
+        await tester.pumpAndSettle();
+
+        // The section is still on screen, so an empty find means the
+        // outcome went, not that there was nowhere to look.
+        expect(section, findsOneWidget);
+        expect(outcome, findsNothing);
+
+        await tester.pumpWidget(const SizedBox());
+      }, () => client);
+    }
+
+    testWidgets('another account handed to the open screen', (tester) async {
+      await swarmOutcomeGoes(tester, () async {
+        await tester.pumpWidget(_accountScreen('token-bob'));
+      });
+    });
+
+    testWidgets('sign out, then sign in as someone else', (tester) async {
+      await swarmOutcomeGoes(tester, () async {
+        final signOut = find.byKey(const Key('settings-sign-out'));
+        await tester.ensureVisible(signOut);
+        await tester.tap(signOut);
+        await tester.pumpAndSettle();
+        await tester.enterText(
+            find.byKey(const Key('settings-username')), 'bob');
+        await tester.enterText(
+            find.byKey(const Key('settings-password')), 'password123');
+        await tester.tap(find.byKey(const Key('settings-login')));
+      });
+    });
+
+    testWidgets('a different server address', (tester) async {
+      await swarmOutcomeGoes(tester, () async {
+        await openSettingsPage(tester, SettingsCategory.connection);
+        await tester.enterText(
+            settingsField('server-url'), 'https://other.test');
+        await tester.pumpAndSettle();
+        await openSettingsPage(tester, SettingsCategory.account);
+      });
+    });
+  });
+
   testWidgets(
       'appearance exposes text size, high contrast and reduced motion '
       'controls that apply and persist immediately', (tester) async {
