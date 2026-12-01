@@ -447,7 +447,8 @@ def test_http_chat_auto_ensemble_emits_execution_route_and_ensemble_events(monke
     producer, telemetry = live_telemetry
     monkeypatch.setenv(ENV_AUTO_EXECUTION_MODE, "auto")
     monkeypatch.setattr(chat_routes, "run_chat_media_route", lambda **_kw: (None, None, None))
-    monkeypatch.setattr(chat_routes, "rate_limit_and_meter", lambda *_a, **_kw: (True, None))
+    monkeypatch.setattr(chat_routes, "rate_limit_account", lambda *_a, **_kw: (True, ""))
+    monkeypatch.setattr(chat_routes, "meter_account_usage", lambda *_a, **_kw: (True, ""))
 
     handler, serve_mod, deps, payloads, ens_calls, _, _ = _make_chat_harness()
     prompt = (
@@ -517,7 +518,8 @@ def test_http_chat_auto_fanout_emits_execution_route_and_fanout_events(monkeypat
     producer, telemetry = live_telemetry
     monkeypatch.setenv(ENV_AUTO_EXECUTION_MODE, "auto")
     monkeypatch.setattr(chat_routes, "run_chat_media_route", lambda **_kw: (None, None, None))
-    monkeypatch.setattr(chat_routes, "rate_limit_and_meter", lambda *_a, **_kw: (True, None))
+    monkeypatch.setattr(chat_routes, "rate_limit_account", lambda *_a, **_kw: (True, ""))
+    monkeypatch.setattr(chat_routes, "meter_account_usage", lambda *_a, **_kw: (True, ""))
 
     handler, serve_mod, deps, payloads, _, fan_calls, _ = _make_chat_harness()
     prompt = (
@@ -568,7 +570,8 @@ def test_http_chat_ensemble_error_reply_emits_ensemble_failed(monkeypatch, live_
     producer, telemetry = live_telemetry
     monkeypatch.setenv(ENV_AUTO_EXECUTION_MODE, "auto")
     monkeypatch.setattr(chat_routes, "run_chat_media_route", lambda **_kw: (None, None, None))
-    monkeypatch.setattr(chat_routes, "rate_limit_and_meter", lambda *_a, **_kw: (True, None))
+    monkeypatch.setattr(chat_routes, "rate_limit_account", lambda *_a, **_kw: (True, ""))
+    monkeypatch.setattr(chat_routes, "meter_account_usage", lambda *_a, **_kw: (True, ""))
 
     handler, serve_mod, deps, _, _, _, _ = _make_chat_harness()
     deps.run_natural_ensemble = lambda _nm, _proj: f"ERROR: backend timeout {SECRET_PROMPT}"
@@ -768,7 +771,8 @@ def test_http_chat_natural_model_ensemble_emits_events_without_execution_route(m
     producer, telemetry = live_telemetry
     monkeypatch.setenv(ENV_AUTO_EXECUTION_MODE, "off")
     monkeypatch.setattr(chat_routes, "run_chat_media_route", lambda **_kw: (None, None, None))
-    monkeypatch.setattr(chat_routes, "rate_limit_and_meter", lambda *_a, **_kw: (True, None))
+    monkeypatch.setattr(chat_routes, "rate_limit_account", lambda *_a, **_kw: (True, ""))
+    monkeypatch.setattr(chat_routes, "meter_account_usage", lambda *_a, **_kw: (True, ""))
 
     handler, serve_mod, deps, payloads, ens_calls, _, _ = _make_chat_harness()
     serve_mod.server.natural_model_request = lambda _prompt: {
