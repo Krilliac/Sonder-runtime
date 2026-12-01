@@ -28,6 +28,8 @@ from pathlib import Path
 from typing import Any, Mapping
 
 __all__ = [
+    "SANDBOX_HEADERS",
+    "SANDBOX_RELPATH",
     "SECURITY_HEADERS",
     "BundleLoad",
     "FileEntry",
@@ -74,13 +76,36 @@ SECURITY_HEADERS: tuple[tuple[str, str], ...] = (
      "style-src 'self' 'unsafe-inline'; img-src 'self' data: blob:; "
      "font-src 'self' data:; connect-src 'self'; manifest-src 'self'; "
      "worker-src 'self' blob:; base-uri 'self'; form-action 'none'; "
-     "frame-ancestors 'none'; object-src 'none'"),
+     "frame-src 'self'; frame-ancestors 'none'; object-src 'none'"),
     ("X-Content-Type-Options", "nosniff"),
     ("X-Frame-Options", "DENY"),
     ("Referrer-Policy", "same-origin"),
     ("Cross-Origin-Opener-Policy", "same-origin"),
     ("Cross-Origin-Resource-Policy", "same-origin"),
     ("Permissions-Policy", "camera=(), microphone=(), geolocation=(), usb=()"),
+)
+
+# The chat live-preview page (app/web/preview/sandbox.html) runs model-written
+# code, so it gets its own policy: the CSP ``sandbox`` directive keeps it in an
+# opaque origin (no cookies, storage or app access) even if opened top-level.
+# Used for exactly SANDBOX_RELPATH; every other path keeps SECURITY_HEADERS.
+SANDBOX_RELPATH = "preview/sandbox.html"
+_SANDBOX_CDNS = "https://cdn.jsdelivr.net https://unpkg.com https://cdnjs.cloudflare.com"
+SANDBOX_HEADERS: tuple[tuple[str, str], ...] = (
+    ("Content-Security-Policy",
+     "sandbox allow-scripts; default-src 'none'; "
+     "script-src 'unsafe-inline' 'unsafe-eval' 'wasm-unsafe-eval' " + _SANDBOX_CDNS + "; "
+     "style-src 'unsafe-inline' " + _SANDBOX_CDNS + " https://fonts.googleapis.com; "
+     "font-src data: https://fonts.gstatic.com https://cdn.jsdelivr.net; "
+     "img-src data: blob:; media-src data: blob:; "
+     "connect-src https://cdn.jsdelivr.net; worker-src blob:; "
+     "base-uri 'none'; form-action 'none'; frame-ancestors 'self'; object-src 'none'"),
+    ("X-Content-Type-Options", "nosniff"),
+    ("Referrer-Policy", "no-referrer"),
+    ("Cross-Origin-Resource-Policy", "same-origin"),
+    ("Permissions-Policy",
+     "camera=(), microphone=(), geolocation=(), usb=(), payment=(), "
+     "clipboard-read=(), clipboard-write=()"),
 )
 
 # Explicit table: the Windows registry can map .js to text/plain.
@@ -347,6 +372,7 @@ class WebAppResolution:
     code: str = ""
     remedy: str = ""
     message: str = ""
+    relpath: str = ""
 
 
 def _etag_matches(header: str | None, etag: str) -> bool:
@@ -418,10 +444,10 @@ def resolve_request(raw_target: str, load: BundleLoad,
         return _not_found()
     etag = '"' + entry.sha256 + '"'
     if _etag_matches(if_none_match, etag):
-        return WebAppResolution("not_modified", 304, etag=etag)
+        return WebAppResolution("not_modified", 304, etag=etag, relpath=relpath)
     return WebAppResolution(
         "file", 200, path=target, content_type=content_type_for(relpath),
-        etag=etag, size=entry.size)
+        etag=etag, size=entry.size, relpath=relpath)
 
 
 def _not_found() -> WebAppResolution:
@@ -473,7 +499,8 @@ def same_origin_request(headers: Any, *, https_declared: bool) -> bool:
 
 
 def _headers_for(resolution: WebAppResolution, *, cache: str) -> dict[str, str]:
-    headers = dict(SECURITY_HEADERS)
+    sandbox = resolution.kind in ("file", "not_modified") and resolution.relpath == SANDBOX_RELPATH
+    headers = dict(SANDBOX_HEADERS if sandbox else SECURITY_HEADERS)
     headers["Cache-Control"] = cache
     if resolution.etag:
         headers["ETag"] = resolution.etag

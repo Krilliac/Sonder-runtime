@@ -845,7 +845,8 @@ class _TranscriptTurnState extends State<TranscriptTurn> {
             child: ConversationContent(
                 key: const Key('streaming-text'),
                 content: message.content,
-                fullWidthCode: true),
+                fullWidthCode: true,
+                editable: false),
           ),
         ValueListenableBuilder<LiveTurn?>(
           valueListenable: widget.live,
@@ -1035,7 +1036,11 @@ class _TranscriptTurnState extends State<TranscriptTurn> {
               padding: const EdgeInsets.only(bottom: SonderSpace.xs),
               child: _DetailsBar(details: above),
             ),
-          ConversationContent(content: parsed.answer, fullWidthCode: true),
+          ConversationContent(
+              content: parsed.answer,
+              fullWidthCode: true,
+              livePreview: true,
+              editable: true),
           if (footer != null || showActions || below.isNotEmpty)
             Padding(
               padding: const EdgeInsets.only(top: SonderSpace.xs),
