@@ -228,24 +228,18 @@ Take a clean snapshot first and destroy the environment after the test. See
 
 ### Loopback (default, recommended)
 
-The default posture binds Ollama to `127.0.0.1` and keeps the runtime local.
+The default posture binds Sonder Inference to `127.0.0.1` (`11437`) and keeps the runtime local.
 Nothing is exposed to the network. If you are evaluating Sonder, stay here.
 
 ### Local development service (`deploy_sonder.sh --serve`)
 
-**Currently broken; use `packaging/install_sonder.sh` instead.** As of
-2026-11-20 `deploy_sonder.sh` fails at startup with `ModuleNotFoundError: No
-module named 'ollama_endpoint'`: it runs `import ollama_endpoint` from the repository
-root (in `deploy_sonder.sh`), but it now lives at
-`sonder_runtime/adapters/inference/ollama_endpoint.py`. The script must run as
-root on Ubuntu (apt) or dnf/yum hosts and writes systemd units.
-
-Its intended behavior is a loopback-only systemd service: it generates a random
-`SONDER_API_KEY`, stores it in `/etc/sonder/sonder-local.env` with mode 0600,
-and **prints the key to the terminal** at the end (the `API key:` line), so it
-lands in your scrollback and any captured log. `install_sonder.sh` never prints
-the key. The service is not a supported remote deployment and must not be
-port-forwarded. Use
+`deploy_sonder.sh` must run as root on Ubuntu (apt) or dnf/yum hosts and writes
+systemd units. It provisions a loopback-only development service: it generates a
+random `SONDER_API_KEY`, stores it in `/etc/sonder/sonder-local.env` with mode
+0600, and **prints the key to the terminal** at the end (the `API key:` line),
+so it lands in your scrollback and any captured log. `packaging/install_sonder.sh`
+never prints the key. The service is not a supported remote deployment and must
+not be port-forwarded. Use
 [install-server-private](docs/runbooks/install-server-private.md), which runs
 `packaging/install_sonder.sh`.
 
@@ -289,12 +283,11 @@ TLS and key checks because they carry the key. The key is in the log redaction
 set, is never logged, and is sent only as `Authorization: Bearer`. Inference
 traffic ignores `HTTP(S)_PROXY`/`ALL_PROXY` and OS proxy settings, never
 follows a redirect (a 3xx is an error, so the key is never re-sent to another
-host), and bounds every exchange by one wall-clock budget. `SONDER_INFERENCE_FALLBACK=ollama` sends a request
-to local Ollama only when Inference provably never received it. The fallback
-call runs with cloud and remote-Ollama consent withdrawn, so Ollama's own
-consent gate refuses a hosted (`-cloud`) or remote target even when the
-original request allowed cloud; the fallback cannot widen where a prompt
-goes. See [the provider reference](docs/architecture/sonder-inference-provider.md).
+host), and bounds every exchange by one wall-clock budget. Local Ollama
+fallback is retired (`SONDER_INFERENCE_FALLBACK` accepts only `none` or empty
+and rejects `ollama` at startup); requests requiring capabilities the endpoint
+does not support fail with HTTP 400 rather than switching providers. See
+[the provider reference](docs/architecture/sonder-inference-provider.md).
 
 Approved private workers (`SONDER_INFERENCE_PRIVATE_WORKERS`) are a separate,
 explicit lane: each entry must be an `https://` private-network IP literal with
