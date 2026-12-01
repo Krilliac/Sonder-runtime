@@ -578,19 +578,22 @@ def test_http_user_role_account_is_gated_on_streaming_responses_and_all_media_sl
             http_chat.port, "POST", "/v1/chat/completions", body=body,
             headers={"Content-Type": "application/json"}, timeout=30,
         )
+        if expect_refusal:
+            # Main's early gate (#1007): an explicit image model without
+            # developer authority is refused 403 before metering or streaming.
+            assert status == 403, raw
+            assert json.loads(raw)["error"]["type"] == "forbidden_command"
+            continue
         assert status == 200, raw
         sse = raw.decode("utf-8", errors="replace")
         assert "data:image" not in sse
-        if expect_refusal:
-            assert "developer" in sse.lower()
-        else:
-            assert "MODEL ANSWER" in sse
+        assert "MODEL ANSWER" in sse
 
     # 2. /v1/responses: plain-language image, GIF, explicit image model, and /image slash.
     for model_name, text, expect_status, expect_refusal in (
         ("sonder", REPORTED_PROMPT, 200, False),
         ("sonder", "make a gif of a cat", 200, False),
-        ("sdxl-turbo", "a neon fox", 200, True),
+        ("sdxl-turbo", "a neon fox", 403, False),
         ("sonder", "/image a red fox", 403, False),
     ):
         body = json.dumps({"model": model_name, "input": text}).encode("utf-8")
