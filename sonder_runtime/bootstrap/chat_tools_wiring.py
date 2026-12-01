@@ -8,6 +8,7 @@ import uuid
 from collections.abc import Callable, Iterable, Mapping
 from typing import Any
 
+import sonder_runtime.adapters.image_generation as _image_generation
 from sonder_runtime.adapters.chat_run_backend import ChatRunBackend, resolve_agent_project_scope
 from sonder_runtime.adapters.persistence import http_work_runs
 from sonder_runtime.adapters.security import permission_receipts, role_tool_policy
@@ -588,6 +589,7 @@ def build_http_chat_tool_turn(
         mode=("manual" if use_client_exec and not authorized_tools else (mode or "manual")),
         container_active=container_active,
         dynamic_discovery=bool(authorized_tools and "tool_search" in admitted),
+        image_generation_configured=_image_generation.is_image_generation_configured(),
     )
     resolved_project_root = ""
     if authorized_tools and project:
@@ -1102,6 +1104,7 @@ def maybe_open_mcp_chat_tool_turn(
         mode=mode or "manual",
         container_active=container_active,
         dynamic_discovery=("tool_search" in admitted),
+        image_generation_configured=_image_generation.is_image_generation_configured(),
     )
     resolved_project_root, _ = resolve_agent_project_scope(project)
     blocked_tools = _dynamic_blocked_tools(server)
