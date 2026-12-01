@@ -631,6 +631,8 @@ def test_serve_exports_validated_config_before_migrations(
         "SONDER_TLS_TERMINATED_BY_PROXY",
     ):
         monkeypatch.setenv(name, os.environ.get(name, ""))
+    # Loopback behind a TLS proxy still needs a strong API key.
+    monkeypatch.setenv("SONDER_API_KEY", "k" * 32)
 
     seen: dict[str, str] = {}
 

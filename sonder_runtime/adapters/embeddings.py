@@ -161,6 +161,22 @@ def canonical_model_name(model):
     return value
 
 
+def wire_model_name(model):
+    """Model id to put on the wire to Sonder Inference.
+
+    SI serves a model under the exact id it was started with and does not strip
+    Ollama's ``:latest`` tag, so the canonical identity (used for cache keys and
+    comparisons) must not be sent as-is. The caller's spelling is kept (the
+    configured embedder is stored casefolded, so substituting it would rewrite
+    case) and one trailing ``:latest`` is dropped. Ollama treats ``name`` and
+    ``name:latest`` alike, so this is safe there too.
+    """
+    value = str(model or "").strip()
+    if value.casefold().endswith(":latest"):
+        return value[: -len(":latest")]
+    return value
+
+
 EMBED_IDENTITY = canonical_model_name(EMBED_MODEL)
 _REVISION_PREFIX = "si-model-sha256:"
 _TAGS_RESPONSE_LIMIT = 1024 * 1024
@@ -240,7 +256,7 @@ def serving_model_revision(model=None, base=None, timeout=0.5):
         except ValueError:
             return ""
         queries = []
-        for candidate in (raw_model, identity):
+        for candidate in (wire_model_name(raw_model), raw_model, identity):
             if candidate and candidate not in queries:
                 queries.append(candidate)
         for query_model in queries:
@@ -658,7 +674,7 @@ def _embed_at(text, timeout=30, base=None, model=None, force_cpu=False):
             if _npu_prefer_active():
                 _EMBED_STATE.fallback_reason = "npu_unavailable"
                 npu_fallback_pending = True
-        body = {"model": selected_model, "input": prompt, "encoding_format": "float"}
+        body = {"model": wire_model_name(selected_model), "input": prompt, "encoding_format": "float"}
         try:
             with _admitted_embeddings_response(body, selected_base, timeout) as resp:
                 raw = _read_bounded_response(resp, _EMBED_RESPONSE_LIMIT)

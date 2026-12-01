@@ -56,6 +56,13 @@ class AgentLane {
         'completed',
         'awaiting_input',
       }.contains(status);
+  /// Server archive requires a terminal lane; an archived lane is final.
+  bool get canArchive => const {
+        'completed',
+        'failed',
+        'cancelled',
+        'interrupted',
+      }.contains(status);
   bool get canInterrupt => const {'queued', 'running'}.contains(status);
   bool get canCancel => const {
         'queued',

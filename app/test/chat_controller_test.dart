@@ -41,6 +41,33 @@ void main() {
     c.dispose();
   });
 
+  testWidgets('switching to a non-admin identity drops server-only exports',
+      (tester) async {
+    final admin = FakeChatBackend()
+      ..serverSessions = const SessionPage(
+          sessions: [SessionSummary(id: 'x', title: 'Server chat')]);
+    final c = ChatController(admin, model: 'sonder');
+    await c.syncServerSessions(force: true);
+    await tester.pump();
+    expect(c.isServerSession('x'), isTrue);
+    // The next identity gets a 403, which the backend reports as null.
+    c.updateBackend(FakeChatBackend(serverUrl: 'https://other.example'),
+        identityChanged: true);
+    expect(c.isServerSession('x'), isFalse);
+    await tester.pump();
+    expect(c.isServerSession('x'), isFalse);
+    // The new identity lists sessions, then is refused (null) or empty.
+    final other = FakeChatBackend(serverUrl: 'https://other.example')
+      ..serverSessions = admin.serverSessions;
+    c.updateBackend(other, identityChanged: false);
+    await c.syncServerSessions(force: true);
+    expect(c.isServerSession('x'), isTrue);
+    other.serverSessions = null;
+    await c.syncServerSessions(force: true);
+    expect(c.isServerSession('x'), isFalse);
+    c.dispose();
+  });
+
   testWidgets('control commands use runtime model despite concrete selection', (
     tester,
   ) async {

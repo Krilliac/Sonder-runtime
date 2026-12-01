@@ -318,3 +318,45 @@ def test_the_shipped_head_loads_and_carries_no_user_data():
 
     meta = json.loads(adapter._SHIPPED_HEAD.read_text(encoding="utf-8"))
     assert set(meta["trained_on"]) <= {"bank", "synthetic"}
+
+
+def test_production_path_sends_the_bare_model_id_on_the_wire(monkeypatch):
+    """SI does not strip ``:latest``: the canonical name must not reach the body."""
+    import json
+
+    _bank(monkeypatch)
+    sent = []
+
+    class _Response:
+        def __init__(self, payload):
+            self._payload = payload
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *_exc):
+            return False
+
+        def read(self, *_size):
+            return self._payload
+
+    def fake_open_url(request, timeout=30, **_kwargs):
+        body = json.loads(request.data.decode("utf-8"))
+        sent.append(body["model"])
+        vector = [1.0, 0.0] if "code" in body["input"] else [0.0, 1.0]
+        return _Response(json.dumps({"data": [{"index": 0, "embedding": vector}]}).encode("utf-8"))
+
+    emb = adapter.embeddings
+    monkeypatch.setattr(emb, "BASE", "http://127.0.0.1:11434")
+    monkeypatch.setattr(emb, "endpoint_is_loopback", lambda _base: True)
+    monkeypatch.setattr(emb, "EMBED_MODEL", "nomic-embed-text:latest")
+    monkeypatch.setattr(emb, "expected_dimension", lambda *a, **k: None)
+    monkeypatch.setattr(emb, "current_revision", lambda **k: "rev-test")
+    monkeypatch.setattr(emb, "refresh_runtime_revision", lambda **k: "rev-test")
+    monkeypatch.setattr(adapter.ollama_endpoint, "_default_embedding_operation", lambda: _allowed())
+    monkeypatch.setattr(adapter.ollama_endpoint, "configured_origin", lambda *a, **k: "http://127.0.0.1:11434")
+    monkeypatch.setattr(adapter.ollama_endpoint, "open_url", fake_open_url)
+
+    assert adapter.semantic_signal("code query") is not None
+    assert sent
+    assert set(sent) == {"nomic-embed-text"}
