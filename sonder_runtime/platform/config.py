@@ -474,6 +474,9 @@ class FeaturesConfig:
     allow_private_cot: bool = False
     location_consent: bool = False
     semantic_tier_routing: bool = False
+    # Lane-native context_compact/context_recall tools (model-directed
+    # compaction). Off: neither tool is granted to or advertised in a lane.
+    model_directed_compaction: bool = False
 
 
 @dataclass(frozen=True)
@@ -1908,6 +1911,11 @@ def _apply_environment(
     if "SONDER_SEMANTIC_TIER_ROUTING" in env:
         features = replace(
             features, semantic_tier_routing=_env_bool(env["SONDER_SEMANTIC_TIER_ROUTING"])
+        )
+    if "SONDER_MODEL_DIRECTED_COMPACTION" in env:
+        features = replace(
+            features,
+            model_directed_compaction=_env_bool(env["SONDER_MODEL_DIRECTED_COMPACTION"]),
         )
     if env.get("SONDER_API_KEY", "").strip():
         secrets = replace(secrets, api_key=env["SONDER_API_KEY"].strip())
