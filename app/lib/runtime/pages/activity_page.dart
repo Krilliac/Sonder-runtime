@@ -40,6 +40,7 @@ class _ActivityPage extends StatelessWidget {
           totalToolCalls: info!.activity!.totalToolCalls,
         ),
       JobsList(source: s._data, now: s.widget.now),
+      AuditLogPanel(source: s._data, now: s.widget.now),
     ]);
   }
 }
