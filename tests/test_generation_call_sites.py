@@ -94,7 +94,6 @@ def test_gap_entries_are_only_the_allowed_ones():
     assert calls.ALLOWED_GAPS <= gaps, "stale ALLOWED_GAPS:\n" + _fmt(calls.ALLOWED_GAPS - gaps)
 
 
-@pytest.mark.skipif(not calls.DECLARATIONS_ENFORCED, reason="inventory mode: text_only not yet threaded")
 def test_text_sites_declare_text_only_and_exec_sites_do_not(scan):
     problems = []
     for key, entry in calls.REGISTRY.items():
@@ -109,7 +108,6 @@ def test_text_sites_declare_text_only_and_exec_sites_do_not(scan):
     assert not problems, "\n".join(problems) + "\n" + HOW
 
 
-@pytest.mark.skipif(not calls.DECLARATIONS_ENFORCED, reason="inventory mode: text_only not yet threaded")
 def test_every_text_only_declaration_is_registered(scan):
     text_scopes = {
         (path, qualname) for (path, qualname, callee), entry in calls.REGISTRY.items()

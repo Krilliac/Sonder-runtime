@@ -266,6 +266,7 @@ sonder_runtime/adapters/training/alias_lifecycle.py
 sonder_runtime/adapters/training/artifacts.py
 sonder_runtime/adapters/training/deployment.py
 sonder_runtime/adapters/training_model_catalog.py
+sonder_runtime/adapters/turn_db.py
 sonder_runtime/adapters/typed_tool_executor.py
 sonder_runtime/adapters/updates/__init__.py
 sonder_runtime/adapters/updates/activation_journal.py
@@ -286,6 +287,7 @@ sonder_runtime/application/agents/durable_lineage.py
 sonder_runtime/application/agents/fleet_breadth.py
 sonder_runtime/application/agents/history_text.py
 sonder_runtime/application/agents/lane_action_keys.py
+sonder_runtime/application/agents/lane_context_tools.py
 sonder_runtime/application/agents/lineage_delegation.py
 sonder_runtime/application/agents/presets.py
 sonder_runtime/application/agents/recursive_delegation.py
@@ -326,6 +328,7 @@ sonder_runtime/application/command_surface/natural_intents.py
 sonder_runtime/application/compaction/append_service.py
 sonder_runtime/application/compaction/engine.py
 sonder_runtime/application/compaction/legacy.py
+sonder_runtime/application/compaction/model_summary.py
 sonder_runtime/application/compute_fabric/__init__.py
 sonder_runtime/application/compute_fabric/capacity.py
 sonder_runtime/application/compute_fabric/deployment_admission.py
@@ -750,6 +753,14 @@ sonder_runtime/domain/profiling/__init__.py
 sonder_runtime/domain/profiling/frames.py
 sonder_runtime/domain/profiling/model.py
 sonder_runtime/domain/profiling/perf_text.py
+sonder_runtime/domain/projects/__init__.py
+sonder_runtime/domain/projects/browser_refs.py
+sonder_runtime/domain/projects/content.py
+sonder_runtime/domain/projects/exe_rules.py
+sonder_runtime/domain/projects/manifest.py
+sonder_runtime/domain/projects/paths.py
+sonder_runtime/domain/projects/play_plan.py
+sonder_runtime/domain/projects/verification.py
 sonder_runtime/domain/promotion/__init__.py
 sonder_runtime/domain/promotion/measured.py
 sonder_runtime/domain/prompt_composition.py

@@ -38,7 +38,7 @@
   ],
   "layers": [
     {
-      "file_count": 547,
+      "file_count": 548,
       "name": "adapters",
       "python_files": [
         "sonder_runtime/adapters/__init__.py",
@@ -563,6 +563,7 @@
         "sonder_runtime/adapters/training/artifacts.py",
         "sonder_runtime/adapters/training/deployment.py",
         "sonder_runtime/adapters/training_model_catalog.py",
+        "sonder_runtime/adapters/turn_db.py",
         "sonder_runtime/adapters/typed_tool_executor.py",
         "sonder_runtime/adapters/unit_of_work.py",
         "sonder_runtime/adapters/updates/__init__.py",
@@ -591,7 +592,7 @@
       ]
     },
     {
-      "file_count": 459,
+      "file_count": 461,
       "name": "application",
       "python_files": [
         "sonder_runtime/application/__init__.py",
@@ -609,6 +610,7 @@
         "sonder_runtime/application/agents/host_turns.py",
         "sonder_runtime/application/agents/interactive_lanes.py",
         "sonder_runtime/application/agents/lane_action_keys.py",
+        "sonder_runtime/application/agents/lane_context_tools.py",
         "sonder_runtime/application/agents/lane_continuation.py",
         "sonder_runtime/application/agents/lineage_delegation.py",
         "sonder_runtime/application/agents/presets.py",
@@ -666,6 +668,7 @@
         "sonder_runtime/application/compaction/append_service.py",
         "sonder_runtime/application/compaction/engine.py",
         "sonder_runtime/application/compaction/legacy.py",
+        "sonder_runtime/application/compaction/model_summary.py",
         "sonder_runtime/application/compaction/session_service.py",
         "sonder_runtime/application/compaction_retention.py",
         "sonder_runtime/application/compute_fabric/__init__.py",
@@ -1157,7 +1160,7 @@
       ]
     },
     {
-      "file_count": 343,
+      "file_count": 351,
       "name": "domain",
       "python_files": [
         "sonder_runtime/domain/__init__.py",
@@ -1392,6 +1395,14 @@
         "sonder_runtime/domain/profiling/tabular_csv.py",
         "sonder_runtime/domain/profiling/tracy_csv.py",
         "sonder_runtime/domain/project_scope_keys.py",
+        "sonder_runtime/domain/projects/__init__.py",
+        "sonder_runtime/domain/projects/browser_refs.py",
+        "sonder_runtime/domain/projects/content.py",
+        "sonder_runtime/domain/projects/exe_rules.py",
+        "sonder_runtime/domain/projects/manifest.py",
+        "sonder_runtime/domain/projects/paths.py",
+        "sonder_runtime/domain/projects/play_plan.py",
+        "sonder_runtime/domain/projects/verification.py",
         "sonder_runtime/domain/promotion/__init__.py",
         "sonder_runtime/domain/promotion/measured.py",
         "sonder_runtime/domain/prompt_composition.py",
