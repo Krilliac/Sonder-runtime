@@ -228,7 +228,7 @@ class ToolSchemaSelection:
             "selection_id": self.selection_id,
             "summary_first": self.summary_first,
             "on_demand": self.on_demand,
-            "visible_names": tuple(sorted(self.visible_names)),
+            "visible_names": sorted(self.visible_names),
         }
 
 
