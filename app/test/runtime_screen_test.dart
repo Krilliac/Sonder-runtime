@@ -1808,6 +1808,64 @@ void main() {
       await tester.pumpWidget(const SizedBox());
     }, () => client);
   });
+
+  testWidgets(
+      'late tracked action result from previous server does not populate new server',
+      (tester) async {
+    final chatGate = Completer<http.Response>();
+    final client = MockClient((request) async {
+      if (request.url.path == '/v1/chat/completions') {
+        return chatGate.future;
+      }
+      return http.Response('{}', 404);
+    });
+    tester.view.physicalSize = const Size(1280, 1000);
+    tester.view.devicePixelRatio = 1;
+    addTearDown(() {
+      tester.view.resetPhysicalSize();
+      tester.view.resetDevicePixelRatio();
+    });
+
+    Widget screenFor(String serverUrl) => MaterialApp(
+          theme: SonderTheme.dark,
+          home: RuntimeScreen(
+            settings: Settings(serverUrl: serverUrl),
+            initialInfo: healthySystemInfo(),
+            liveUpdates: false,
+            dataSource: FakeRuntimeData(),
+            now: runtimeNow,
+            initialCategory: 'memory',
+          ),
+        );
+
+    await http.runWithClient(() async {
+      await tester.pumpWidget(screenFor('http://127.0.0.1:11435'));
+      await tester.pumpAndSettle();
+
+      await tester.ensureVisible(find.byKey(const Key('practice-run')));
+      await tester.tap(find.byKey(const Key('practice-run')));
+      await tester.pump();
+
+      // Switch to server B while server A's tracked action is still in flight.
+      await tester.pumpWidget(screenFor('http://127.0.0.2:11435'));
+      await tester.pumpAndSettle();
+
+      chatGate.complete(http.Response(
+        jsonEncode({
+          'choices': [
+            {
+              'message': {'role': 'assistant', 'content': 'SERVER-A-STALE-RESULT'}
+            }
+          ]
+        }),
+        200,
+      ));
+      await tester.pumpAndSettle();
+
+      expect(find.textContaining('SERVER-A-STALE-RESULT'), findsNothing);
+      expect(find.textContaining('/train'), findsNothing);
+    }, () => client);
+  });
 }
 
 class _GatedRuntimeData extends FakeRuntimeData {
