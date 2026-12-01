@@ -243,6 +243,28 @@ def test_failed_supersede_inside_caller_transaction_keeps_caller_writes(conn):
     assert ids == ["v1", "pending"]
 
 
+def test_add_fact_with_validity_inside_caller_transaction_does_not_commit(conn):
+    memory_store.add_fact(conn, "v1", "p", "a")
+    conn.execute("BEGIN")
+    conn.execute("INSERT INTO facts(id, project, text) VALUES('pending', 'p', 'caller row')")
+    memory_store.add_fact(
+        conn, "v2", "p", "b", validity=FactValidity(supersedes="v1"), now=T0,
+    )
+    assert conn.in_transaction
+    conn.rollback()
+    rows = memory_store.facts_for_project(conn, "p", include_history=True)
+    assert [(r["id"], r["valid_to"], r["superseded_by"]) for r in rows] == [("v1", None, None)]
+
+
+def test_add_fact_plain_inside_caller_transaction_does_not_commit(conn):
+    conn.execute("BEGIN")
+    conn.execute("INSERT INTO facts(id, project, text) VALUES('pending', 'p', 'caller row')")
+    memory_store.add_fact(conn, "v2", "p", "b")
+    assert conn.in_transaction
+    conn.rollback()
+    assert memory_store.facts_for_project(conn, "p", include_history=True) == []
+
+
 def test_validity_rejects_malformed_bounds():
     with pytest.raises(ValueError, match="timezone"):
         FactValidity(valid_from="2026-01-01T00:00:00")

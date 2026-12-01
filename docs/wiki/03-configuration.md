@@ -302,8 +302,18 @@ probe_timeout_ms = 2000
 [features]
 cloud = false                       # hosted-model consent gate
 web = false                         # web tools consent gate
-training = false
-npu = false
+training = true                     # false refuses starting a training run (not dry runs)
+npu = true                          # false forces NPU accelerator mode off and refuses enabling it
+source_modification = true          # false refuses self-mod plan, candidate edit and deploy
+model_directed_compaction = false   # lane context_compact/context_recall tools
+# training, npu and source_modification default to true (today's behaviour).
+# These three switches are enforced at the point of action. SONDER_TRAINING, SONDER_NPU and
+# SONDER_SOURCE_MODIFICATION are overwritten from this table at startup; when they are unset (for example
+# selfmod_forever.py, nightly_*.py or adaptive_training.py run directly) the same sonder.toml is read.
+# They are checked at the point of action and refused with a `feature_disabled`
+# error naming the key; rollback, restore, cancel, training deploy/rollback and
+# status stay available. Changing them needs a restart of the server; standalone
+# lanes (selfmod_forever, nightly_*, adaptive_training) re-read the file on every check.
 
 [capacity]
 http_requests = 4
@@ -427,6 +437,16 @@ Security model:
   cross-origin opener/resource isolation and a denying Permissions-Policy.
   Files get `Cache-Control: no-cache` plus an `ETag`, because Flutter's output
   names are not content-hashed.
+  The one framing exception is `frame-src 'self'`, which lets the app embed
+  its own chat live-preview page; every other path keeps
+  `frame-ancestors 'none'` and `X-Frame-Options: DENY`.
+- **Chat live preview.** After the user presses Run, `/app/preview/sandbox.html`
+  (exactly that path, case sensitive) runs the model's code. It is served with its own policy: CSP `sandbox allow-scripts`
+  (opaque origin), `frame-ancestors 'self'`, no `X-Frame-Options`, and CDN
+  script hosts so Python (Pyodide) can load from `cdn.jsdelivr.net`. It holds
+  no credentials and the app embeds it only in an
+  `<iframe sandbox="allow-scripts">`. The code is isolated from the app but can
+  still reach the network (see the threat model), so Run is the user's consent. See `docs/web-app-preview.md`.
 - **Credentials stay in memory.** In a browser the app keeps API keys and
   account sessions in memory only, so a reload means signing in again.
   Account sign-in needs HTTPS or a numeric loopback address (existing rule),
@@ -545,6 +565,11 @@ hosted models. Remote compute also requires per-workload consent. See
 [Private Compute Fabric](../runbooks/compute-fabric.md). Also: `SONDER_FILE_ROOTS`,
 `SONDER_LOCATION_CONSENT`, `SONDER_EXPOSE_REASONING`, `SONDER_ALLOW_PRIVATE_COT`,
 `SONDER_ALLOW_SECURITY_MODEL_TOOLS`, `SONDER_ALLOW_NON_LOOPBACK_PROXY_BACKEND`.
+
+`SONDER_MODEL_DIRECTED_COMPACTION=1` (or `[features] model_directed_compaction
+= true`) gives interactive lanes the `context_compact` and `context_recall`
+tools, which let a lane's model summarise and recall its own history. It is off
+by default; see [Model-directed compaction](../model-directed-compaction.md).
 
 Chat call knobs (read by `server.py` at import): `SONDER_KEEP_ALIVE` (default
 `2m`, legacy `keep_alive` hint) and `SONDER_TIMEOUT` (default `300`
@@ -774,6 +799,7 @@ The opt-in overflow above is decided first.
 | `SONDER_LONG_CONTEXT_TIER=<tier>` | override it for this process; an invalid value is ignored and reported |
 | `SONDER_OLLAMA_TIER_OPTIONS='{"code": {"num_ctx": 32768}}'` | an Ollama tier's request window (512..1048576), also the length the check measures it against; an explicit request context size still wins |
 | `SONDER_INFERENCE_PROFILE_TTL_SECONDS` | how long `/v1/models` profile metadata is cached per endpoint (default 60, 0..3600) |
+| `SONDER_SI_TOKENIZE=0` | turn off the exact token count: by default, for a long turn near a Sonder Inference tier's window, the prompt text is POSTed to the local Sonder Inference `/v1/tokenize` (local-only, never for cloud models or non-loopback endpoints) so the routing check uses the model's own count instead of characters / 4. Default on; any failure keeps the estimate |
 
 `runtime_policy_status` lists the long-context tier and each tier's
 effective context. Details and an example:

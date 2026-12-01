@@ -95,8 +95,17 @@ class CompactionSummary:
     tool_outcomes: tuple[str, ...] = ()
     modalities: tuple[SessionHistoryEvent, ...] = ()
     confidence: float | None = None
+    # Free text written by the lane's own model (model-directed compaction).
+    # ``None`` for every engine-derived summary; when set, the summary is
+    # persisted with ``summary_author: "model"`` and replay validates it
+    # without trusting the text itself (see ``compaction.model_summary``).
+    narrative: str | None = None
 
     def __post_init__(self) -> None:
+        if self.narrative is not None and (
+            not isinstance(self.narrative, str) or not self.narrative.strip()
+        ):
+            raise CompactionValidationError("summary narrative must be non-empty text")
         for name in ("facts", "decisions", "unresolved_tasks", "artifacts", "tool_outcomes"):
             values = tuple(getattr(self, name))
             if any(not isinstance(value, str) or not value.strip() for value in values):

@@ -966,10 +966,6 @@ FLAGGED_CHOKE_POINTS = (
     "_generate_text",
 )
 
-# The literal-flag checks (TEXT passes text_only=True, EXEC never does, and no
-# undeclared text_only=True anywhere) are on.
-DECLARATIONS_ENFORCED = True
-
 _UNLOAD = "unloads a model (keep_alive 0); generates nothing"
 _LABEL = "route or metric label for this path; generates nothing"
 _OWN_CHAT = "Sonder's own OpenAI-compatible chat surface (route matching); answers chat"
@@ -991,6 +987,8 @@ _ENTRIES = [
     ("scripts/eval_duel.py", "mk", "_make_generate", 1, EXEC, "duel answers are run against task checks"),
     ("scripts/eval_harness.py", "OllamaProvider.__init__", "_make_generate", 1, EXEC,
      "harness answers are scored by running them"),
+    ("scripts/eval_model_directed_compaction.py", "Endpoint.chat", "/v1/chat/completions", 1, TEXT,
+     "the reply is parsed for a compaction tool call and scored; never run"),
     ("scripts/eval_retrieval.py", "baseline_generate", "_make_generate", 1, EXEC,
      "the baseline answer's code is run against the task check"),
     ("scripts/eval_retrieval.py", "run_task", "sonder", 1, EXEC,

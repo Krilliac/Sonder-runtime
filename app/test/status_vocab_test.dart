@@ -38,15 +38,29 @@ const _styleModeRoles = {
   'auto': ['warning', 'strong'],
 };
 
-File? _styleFile() {
-  for (final path in [
+File? _styleFile([
+  List<String> candidates = const [
     '../sonder_runtime/interfaces/repl/style.py',
     'sonder_runtime/interfaces/repl/style.py',
-  ]) {
+  ],
+]) {
+  for (final path in candidates) {
     final file = File(path);
     if (file.existsSync()) return file;
   }
   return null;
+}
+
+File _requireStyleFile([List<String>? candidates]) {
+  final file = candidates == null ? _styleFile() : _styleFile(candidates);
+  if (file == null) {
+    fail(
+      'style.py not found from ${Directory.current.path}; '
+      'update _styleFile() if sonder_runtime/interfaces/repl/style.py moved '
+      '(or set SONDER_SKIP_STYLE_PARITY=1 for standalone app-only checkouts).',
+    );
+  }
+  return file;
 }
 
 Map<String, String> _parseDict(String source, String name) {
@@ -99,11 +113,11 @@ void main() {
   });
 
   test('the copy still matches style.py in this checkout', () {
-    final file = _styleFile();
-    if (file == null) {
-      markTestSkipped('style.py is not in this checkout');
+    if (Platform.environment['SONDER_SKIP_STYLE_PARITY'] == '1') {
+      markTestSkipped('SONDER_SKIP_STYLE_PARITY=1');
       return;
     }
+    final file = _requireStyleFile();
     final source = file.readAsStringSync();
     expect(_parseDict(source, '_UNICODE_GLYPHS'), _styleUnicode);
     expect(_parseDict(source, '_ASCII_GLYPHS'), _styleAscii);
@@ -118,6 +132,14 @@ void main() {
     expect(roles, contains('"acceptEdits": ("warning",)'));
     expect(roles, contains('"auto": ("warning", "strong")'));
     expect(roles, contains('return ("danger", "reverse")'));
+  });
+
+  test('missing style.py fails instead of silently skipping', () {
+    expect(
+      () => _requireStyleFile(const ['nonexistent/style.py']),
+      throwsA(isA<TestFailure>()
+          .having((e) => e.message, 'message', contains('style.py not found'))),
+    );
   });
 
   test('every kind has a distinct glyph+word and a themed colour', () {

@@ -60,6 +60,8 @@ USER_RUN_LINE = (
     "- The user can run a fenced code block from your answer themselves by "
     "sending /run (outside auto mode it first needs their approval)."
 )
+IMAGE_GENERATION_CONFIGURED_LINE = "- Image generation: configured."
+IMAGE_GENERATION_NOT_CONFIGURED_LINE = "- Image generation: not configured."
 
 _SECTION_BREAK = "\n\n"
 _SECTION_SEP = re.compile(r"\r?\n(?:[ \t]*\r?\n)+")
@@ -106,6 +108,7 @@ class TurnToolManifest:
     tools: tuple[CallableTool, ...] = ()
     user_run_command: bool = False
     dynamic_discovery: bool = False
+    image_generation_configured: bool | None = None
 
     def __post_init__(self) -> None:
         if not isinstance(self.tools, tuple) or not all(
@@ -119,6 +122,10 @@ class TurnToolManifest:
             raise TypeError("user_run_command must be a bool")
         if not isinstance(self.dynamic_discovery, bool):
             raise TypeError("dynamic_discovery must be a bool")
+        if self.image_generation_configured is not None and not isinstance(
+            self.image_generation_configured, bool
+        ):
+            raise TypeError("image_generation_configured must be a bool or None")
 
     def render(self) -> str:
         """The block: the header, then one line per statement, no blank line."""
@@ -134,6 +141,10 @@ class TurnToolManifest:
             lines.append(NO_TOOLS_LINE)
         if self.user_run_command:
             lines.append(USER_RUN_LINE)
+        if self.image_generation_configured is True:
+            lines.append(IMAGE_GENERATION_CONFIGURED_LINE)
+        elif self.image_generation_configured is False:
+            lines.append(IMAGE_GENERATION_NOT_CONFIGURED_LINE)
         return "\n".join(lines)
 
 
@@ -212,6 +223,8 @@ __all__ = [
     "CallableTool",
     "DYNAMIC_DISCOVERY_LINE",
     "HEADER",
+    "IMAGE_GENERATION_CONFIGURED_LINE",
+    "IMAGE_GENERATION_NOT_CONFIGURED_LINE",
     "NO_TOOLS_LINE",
     "PROACTIVE_TOOL_LINE",
     "TurnToolManifest",
