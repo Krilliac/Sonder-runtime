@@ -1,10 +1,8 @@
 """Regression tests for lane L08 item 4 (ag-drift-003): bootstrap_engine and setup_alias."""
 from __future__ import annotations
 
-import io
 import json
 from pathlib import Path
-from types import SimpleNamespace
 
 import bootstrap_engine
 import setup_alias
