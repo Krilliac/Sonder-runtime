@@ -1543,22 +1543,52 @@ startup_notice_pending = False
 _banner_prefetch = {"slot": None}
 
 
-def _read_banner_source():
+def _no_banner_source(**_kwargs):
+    return {}
+
+
+def _banner_source_reader():
+    """Resolve the runtime's source-status reader on the calling thread.
+
+    The legacy runtime proxy imports the whole ``server`` module on first
+    access. That import must never run on the prefetch worker: it overlaps
+    the main thread's ``bootstrap.app`` import, and since Python 3.14 a thread
+    importing ``pkg.sub`` while another thread is still initializing ``pkg``
+    takes the ``pkg.sub`` lock and then waits for ``pkg``'s lock, the reverse
+    of the main thread's order (``_DeadlockError`` at REPL startup). Any
+    failure yields a reader that returns an empty status, so the worker never
+    touches the proxy.
+    """
     try:
-        source = server.runtime_source_update_status_data(refresh=False)
+        reader = server.runtime_source_update_status_data
+    except Exception:
+        return _no_banner_source
+    return reader if callable(reader) else _no_banner_source
+
+
+def _read_banner_source(reader=None):
+    try:
+        if reader is None:
+            reader = server.runtime_source_update_status_data
+        source = reader(refresh=False)
         return source if isinstance(source, dict) else {}
     except Exception:
         return {}
 
 
 def prefetch_banner_source():
-    """Start the banner's Git status read in the background (once)."""
+    """Start the banner's Git status read in the background (once).
+
+    The runtime is resolved here, on the caller's thread, before the worker
+    starts; the worker only runs the Git reads.
+    """
     if _banner_prefetch["slot"] is not None:
         return _banner_prefetch["slot"]["thread"]
     slot = {"thread": None, "value": None}
+    reader = _banner_source_reader()
 
     def read():
-        slot["value"] = _read_banner_source()
+        slot["value"] = _read_banner_source(reader)
 
     thread = owned_runtime_thread(target=read, daemon=True, name="sonder-banner-source")
     slot["thread"] = thread
@@ -5070,7 +5100,7 @@ def main(*, machine_output=False):
                                 _emit(out)
                     elif cmd in (
                         "/report", "/endreport", "/checklist", "/plan",
-                        "/inventory", "/workspace",
+                        "/inventory",
                         "/tree", "/folders", "/search", "/grep",
                         "/programs", "/programfind", "/scripts", "/scriptfind",
                         "/image", "/inspectimage", "/doc", "/document_extract",

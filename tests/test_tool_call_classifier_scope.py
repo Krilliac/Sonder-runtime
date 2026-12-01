@@ -461,8 +461,7 @@ def test_adversarial_command_text_classifies_in_bounded_time(shape, size, limit)
 
 # A space str.strip() drops but shlex keeps (\xa0) at each end: the command is read as
 # given and stripped, each split both ways (``_client_texts``), and as the desktop client
-# splits it (``_dart_words``, its POSIX and Windows variants): up to six linear readings
-# (deduplicated per text).
+# splits it (``_dart_words`` on each platform, ``_lenient_dart_words``): up to eight linear readings (deduplicated per text).
 @pytest.mark.parametrize("shape", sorted(_ADVERSARIAL))
 def test_padded_command_text_classifies_in_bounded_time(shape):
     _language, unit, head, tail = _ADVERSARIAL[shape]
@@ -474,7 +473,7 @@ def test_padded_command_text_classifies_in_bounded_time(shape):
 
 
 # Blanks Dart trims and splits at (U+FEFF, which str.strip keeps; U+3000) at each end and as
-# every space of the shape: the desktop client's split (``_dart_words``) is one more linear reading.
+# every space of the shape: the desktop client's split (``_dart_words``, ``_lenient_dart_words``) are three more linear readings.
 @pytest.mark.parametrize("pad", ["\ufeff", "\u3000"], ids=["U+FEFF", "U+3000"])
 @pytest.mark.parametrize("shape", sorted(_ADVERSARIAL))
 def test_dart_padded_command_text_classifies_in_bounded_time(shape, pad):
