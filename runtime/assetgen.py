@@ -151,20 +151,38 @@ def _safe_slug(value: str, label: str = "name") -> str:
     return slug
 
 
-def _inside_workspace(path: str) -> bool:
-    root = os.path.realpath(workspace_root())
+def _canonical(path: str) -> str:
+    """realpath, normalised so two resolutions of one location compare equal.
+
+    On Windows, os.path.realpath returns a verbatim-prefixed form (backslash,
+    backslash, question mark, backslash) for a path whose parent directories
+    were just created, possibly by another thread, and the plain form
+    otherwise, so one location can resolve two ways. Strip the prefix and
+    fold case before comparing.
+    """
+    resolved = os.path.realpath(path)
+    verbatim = "\\\\?\\"
+    if resolved.startswith(verbatim + "UNC\\"):
+        resolved = "\\\\" + resolved[len(verbatim) + 4:]
+    elif resolved.startswith(verbatim):
+        resolved = resolved[len(verbatim):]
+    return os.path.normcase(resolved)
+
+
+def _contained(root: str, path: str) -> bool:
+    root = _canonical(root)
     try:
-        return os.path.commonpath([root, os.path.realpath(path)]) == root
+        return os.path.commonpath([root, _canonical(path)]) == root
     except ValueError:
         return False
+
+
+def _inside_workspace(path: str) -> bool:
+    return _contained(workspace_root(), path)
 
 
 def _inside_asset_root(path: str) -> bool:
-    root = os.path.realpath(default_asset_root())
-    try:
-        return os.path.commonpath([root, os.path.realpath(path)]) == root
-    except ValueError:
-        return False
+    return _contained(default_asset_root(), path)
 
 
 def resolve_pack_dir(name: str, output_dir: str = "") -> str:
