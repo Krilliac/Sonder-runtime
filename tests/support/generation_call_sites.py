@@ -966,10 +966,6 @@ FLAGGED_CHOKE_POINTS = (
     "_generate_text",
 )
 
-# The literal-flag checks (TEXT passes text_only=True, EXEC never does, and no
-# undeclared text_only=True anywhere) are on.
-DECLARATIONS_ENFORCED = True
-
 _UNLOAD = "unloads a model (keep_alive 0); generates nothing"
 _LABEL = "route or metric label for this path; generates nothing"
 _OWN_CHAT = "Sonder's own OpenAI-compatible chat surface (route matching); answers chat"
