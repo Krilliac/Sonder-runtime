@@ -207,6 +207,24 @@ void main() {
     );
   });
 
+  test('only terminal lanes can be archived', () {
+    bool can(String status) =>
+        AgentLane.fromJson({'id': 'a', 'status': status}).canArchive;
+    for (final s in ['completed', 'failed', 'cancelled', 'interrupted']) {
+      expect(can(s), isTrue, reason: s);
+    }
+    for (final s in [
+      'queued',
+      'running',
+      'interrupt_requested',
+      'cancel_requested',
+      'awaiting_input',
+      'archived',
+    ]) {
+      expect(can(s), isFalse, reason: s);
+    }
+  });
+
   test('execution summary uses only server-owned public lane fields', () {
     final lane = AgentLane.fromJson({
       'id': 'a',
@@ -283,4 +301,51 @@ void main() {
       expect(receipt.lane!.status, 'running');
     },
   );
+
+  test('agentDelegate posts the task to the delegate route', () async {
+    final client = MockClient((request) async {
+      expect(request.url.path, '/v1/agent-lanes/delegate');
+      expect(jsonDecode(request.body), {
+        'task': 'Write the parser',
+        'command_id': 'cmd-1',
+        'project': 'demo',
+      });
+      return http.Response(
+        jsonEncode({
+          'command_id': 'cmd-1',
+          'lane': {'id': 'lane-x', 'status': 'queued'},
+          'delegation': {'lane_id': 'lane-x'},
+        }),
+        202,
+      );
+    });
+    final receipt = await http.runWithClient(
+      () => SonderApi(baseUrl: 'http://test').agentDelegate(
+        'Write the parser',
+        commandId: 'cmd-1',
+        project: ' demo ',
+      ),
+      () => client,
+    );
+    expect(receipt.lane!.id, 'lane-x');
+  });
+
+  test('agentCommand accepts archive and still rejects unknown actions',
+      () async {
+    final client = MockClient((request) async {
+      expect(request.url.path, '/v1/agent-lanes/a/archive');
+      expect(jsonDecode(request.body), {'command_id': 'c'});
+      return http.Response(jsonEncode({'command_id': 'c'}), 202);
+    });
+    await http.runWithClient(
+      () => SonderApi(baseUrl: 'http://test')
+          .agentCommand('a', 'archive', commandId: 'c'),
+      () => client,
+    );
+    expect(
+      () => SonderApi(baseUrl: 'http://test')
+          .agentCommand('a', 'delete', commandId: 'c'),
+      throwsArgumentError,
+    );
+  });
 }

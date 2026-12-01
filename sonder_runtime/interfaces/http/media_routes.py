@@ -71,8 +71,17 @@ def run_chat_media_route(
     image_generation: Any,
     model3d_generation: Any,
     logger: logging.Logger,
+    media_permitted: bool = True,
 ) -> tuple[str | None, str, str]:
     """Dispatch natural-language 3D, GIF, or image chat requests safely."""
+    if not media_permitted:
+        if explicit_image_model:
+            return (
+                "Image generation requires developer or admin authentication.",
+                model,
+                "image",
+            )
+        return None, model, ""
     model3d_prompt = intents.classify_3d_model_generation(prompt) if allow_media_route else None
     gif_prompt = (
         None

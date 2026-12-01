@@ -494,3 +494,47 @@ def test_gateway_refuses_mismatched_settled_replay_without_invoking_tool(tmp_pat
     # The invoker must never be called when settled receipt verification rejects.
     assert ports.calls == 1
     assert ports.target.read_text() == "x"
+
+
+def _selected(request_id, names, content="x"):
+    return replace(
+        _request(request_id, content),
+        schema_selection=ToolSchemaSelection(frozenset(names), selection_id="turn-1"),
+    )
+
+
+def _record_selected_then_reopen(tmp_path, names):
+    journal_path = tmp_path / "effects.db"
+    audit_path = tmp_path / "audit.jsonl"
+    journal = SQLiteEffectJournal(journal_path)
+    audit = DurableToolAuditRepository(audit_path)
+    ports = _Ports(tmp_path / "append.txt")
+    binding = JournalBinding(journal, "child-run", "worker", 1, "/workspace")
+    with bound(binding), gateway_calls.bound(_sequence()):
+        first = _gateway(ports, audit).execute(_selected("first", names))
+    before = journal.effects_since("child-run", 0).records
+    journal = SQLiteEffectJournal(journal_path)
+    audit = DurableToolAuditRepository(audit_path)
+    journal.claim_owner("child-run", "worker", 2)
+    receipts = {record.idempotency_key: record.receipt_key for record in before}
+    return first, ports, audit, replace(binding, journal=journal, owner_epoch=2), receipts
+
+
+def test_settled_output_with_schema_selection_replays_after_json_round_trip(tmp_path):
+    names = ["write_file", "read_file"]
+    first, ports, audit, binding, receipts = _record_selected_then_reopen(tmp_path, names)
+    with bound(binding), settled_receipts(receipts), gateway_calls.bound(_sequence()):
+        replay = _gateway(ports, audit).execute(_selected("resumed", names))
+    assert replay.output == first.output
+    assert replay.evidence["replayed_from"] == "first"
+    assert ports.calls == 1
+
+
+def test_settled_output_with_different_schema_selection_is_refused(tmp_path):
+    _first, ports, audit, binding, receipts = _record_selected_then_reopen(
+        tmp_path, ["write_file", "read_file"],
+    )
+    with bound(binding), settled_receipts(receipts), gateway_calls.bound(_sequence()):
+        with pytest.raises(EffectJournalError, match="does not match its durable receipt"):
+            _gateway(ports, audit).execute(_selected("resumed", ["write_file", "list_dir"]))
+    assert ports.calls == 1

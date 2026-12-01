@@ -82,6 +82,10 @@ abstract class ChatBackend {
   /// unavailable.
   Future<SessionReplay?> replayServerSession(String sessionId) async => null;
 
+  /// Export one server session as JSON (`GET /v1/sessions/<id>/export`,
+  /// admin), or null when unavailable. Throws [SonderException] on refusal.
+  Future<SessionExport?> exportServerSession(String sessionId) async => null;
+
   /// The server's own record of the pending call [callId]
   /// (`GET /v1/approvals`): its tool, digest and redacted arguments. The
   /// approval sheet is drawn only from this, never from reply text.
@@ -446,6 +450,10 @@ class SonderApiChatBackend
       return null;
     }
   }
+
+  @override
+  Future<SessionExport?> exportServerSession(String sessionId) =>
+      api.sessions.export(sessionId);
 
   @override
   Future<PendingCallLookup> lookupPendingCall(String callId) async {

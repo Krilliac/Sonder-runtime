@@ -6,6 +6,8 @@ import logging
 from types import SimpleNamespace
 from typing import Any
 
+import admin_auth
+import memory_store
 from sonder_runtime.application.routing.execution_mode_service import (
     ENV_AUTO_ENSEMBLE_TIERS,
     ENV_AUTO_EXECUTION_MODE,
@@ -327,7 +329,10 @@ def _make_chat_harness(
     runtime = SimpleNamespace(
         ModelCallError=FakeModelCallError,
         _format_model_call_error=str,
-        _open_db=lambda: SimpleNamespace(close=lambda: None),
+        # A real (throwaway) SQLite connection: billing must never be fed a
+        # stand-in object, which admin_auth now rejects instead of waving
+        # through as unlimited.
+        _open_db=lambda: memory_store.connect(":memory:"),
         natural_model_request=lambda _p: None,
         activity_tracker=SimpleNamespace(
             span=lambda *_a, **_kw: contextlib.nullcontext(),
@@ -354,7 +359,12 @@ def _make_chat_harness(
         InvalidInput=ValueError,
         PUBLIC_HOSTING=False,
         _SPANDA_CONFIG=None,
-        admin_auth=SimpleNamespace(role_allows=lambda *_a: True),
+        admin_auth=SimpleNamespace(
+            role_allows=lambda *_a: True,
+            CHAT_REQUEST_TOKEN_ESTIMATE=admin_auth.CHAT_REQUEST_TOKEN_ESTIMATE,
+            rate_limit=admin_auth.rate_limit,
+            meter_usage=admin_auth.meter_usage,
+        ),
         permission_policy=SimpleNamespace(mode_scope=lambda *_a: contextlib.nullcontext()),
         _CHAT_HISTORY_SOURCES=("auto", "client"),
         _CHAT_REFUSALS=FakeContextVar(),
@@ -478,7 +488,8 @@ def _make_chat_harness(
 def test_http_chat_routes_auto_ensemble_and_validation(monkeypatch):
     monkeypatch.setenv(ENV_AUTO_EXECUTION_MODE, "auto")
     monkeypatch.setattr(chat_routes, "run_chat_media_route", lambda **_kw: (None, None, None))
-    monkeypatch.setattr(chat_routes, "rate_limit_and_meter", lambda *_a, **_kw: (True, None))
+    monkeypatch.setattr(chat_routes, "rate_limit_account", lambda *_a, **_kw: (True, ""))
+    monkeypatch.setattr(chat_routes, "meter_account_usage", lambda *_a, **_kw: (True, ""))
 
     # 1. Invalid execution_mode -> HTTP 400
     handler, serve_mod, deps, payloads, _, _, _ = _make_chat_harness()
