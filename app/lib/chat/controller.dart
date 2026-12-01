@@ -1,4 +1,5 @@
 import 'dart:async';
+import 'dart:typed_data' show Uint16List;
 
 import 'package:flutter/foundation.dart';
 import 'package:flutter/widgets.dart' show AppLifecycleState;
@@ -109,6 +110,649 @@ bool isWorkCapacityError(SonderException e) =>
 bool isWorkCapacityMessage(ChatMessage m) =>
     m.error && m.diagnostic.contains(workCapacityCode);
 
+/// True when two transcripts differ in length or at any position's role,
+/// content, or error state.
+bool transcriptsDiffer(List<ChatMessage> a, List<ChatMessage> b) {
+  if (a.length != b.length) return true;
+  for (var i = 0; i < a.length; i++) {
+    if (a[i].role != b[i].role ||
+        a[i].content != b[i].content ||
+        a[i].error != b[i].error) {
+      return true;
+    }
+  }
+  return false;
+}
+
+/// Above this many table cells [_alignTranscripts] stops computing an exact
+/// longest common subsequence and matches greedily instead (1000 x 1000
+/// messages that differ in the middle; a stored thread holds at most 500).
+const int _maxAlignCells = 1000000;
+
+/// The (local index, server index) pairs of messages that are the same on
+/// both sides (same role and content), ascending on both. Exact (a longest
+/// common subsequence) while the differing middle is small enough; beyond
+/// [_maxAlignCells] each server message takes the earliest equal local
+/// message after the previous pair, which is still a valid alignment.
+///
+/// Pure function; allocates one `Uint16List` of (n+1)*(m+1) cells for the
+/// middle that is left after the common head and tail are peeled off, so
+/// the usual replay (equal head, new turns at the end) allocates nothing.
+List<(int, int)> _alignTranscripts(List<ChatMessage> a, List<ChatMessage> b) {
+  bool same(int i, int j) =>
+      a[i].role == b[j].role && a[i].content == b[j].content;
+
+  var head = 0;
+  while (head < a.length && head < b.length && same(head, head)) {
+    head++;
+  }
+  var tailA = a.length;
+  var tailB = b.length;
+  while (tailA > head && tailB > head && same(tailA - 1, tailB - 1)) {
+    tailA--;
+    tailB--;
+  }
+  final pairs = <(int, int)>[for (var i = 0; i < head; i++) (i, i)];
+  final n = tailA - head;
+  final m = tailB - head;
+  if (n > 0 && m > 0) {
+    if (n * m <= _maxAlignCells) {
+      // lcs[i][j]: the longest common subsequence of a[head+i..] and
+      // b[head+j..]. At most min(n, m) <= 1000, so 16 bits hold it.
+      final width = m + 1;
+      final lcs = Uint16List((n + 1) * width);
+      for (var i = n - 1; i >= 0; i--) {
+        for (var j = m - 1; j >= 0; j--) {
+          if (same(head + i, head + j)) {
+            lcs[i * width + j] = lcs[(i + 1) * width + j + 1] + 1;
+          } else {
+            final down = lcs[(i + 1) * width + j];
+            final right = lcs[i * width + j + 1];
+            lcs[i * width + j] = down >= right ? down : right;
+          }
+        }
+      }
+      var i = 0;
+      var j = 0;
+      while (i < n && j < m) {
+        if (same(head + i, head + j)) {
+          pairs.add((head + i, head + j));
+          i++;
+          j++;
+        } else if (lcs[(i + 1) * width + j] >= lcs[i * width + j + 1]) {
+          i++;
+        } else {
+          j++;
+        }
+      }
+    } else {
+      final byMessage = <(Role, String), List<int>>{};
+      for (var i = head; i < tailA; i++) {
+        byMessage.putIfAbsent((a[i].role, a[i].content), () => <int>[]).add(i);
+      }
+      var cursor = head;
+      for (var j = head; j < tailB; j++) {
+        final candidates = byMessage[(b[j].role, b[j].content)];
+        if (candidates == null) continue;
+        // First candidate at or after the cursor (the list is ascending).
+        var low = 0;
+        var high = candidates.length;
+        while (low < high) {
+          final mid = (low + high) >> 1;
+          if (candidates[mid] < cursor) {
+            low = mid + 1;
+          } else {
+            high = mid;
+          }
+        }
+        if (low < candidates.length) {
+          pairs.add((candidates[low], j));
+          cursor = candidates[low] + 1;
+        }
+      }
+    }
+  }
+  for (var i = tailA, j = tailB; i < a.length; i++, j++) {
+    pairs.add((i, j));
+  }
+  return pairs;
+}
+
+/// The local answer [local] with the server's finished text for the same
+/// turn: the local reasoning, response metadata and tool runs are kept, the
+/// error flag is cleared, and a diagnostic that described the local failure
+/// goes with it (a diagnostic on an answer that had not failed stays).
+ChatMessage _withServerAnswer(ChatMessage local, ChatMessage server) {
+  if (local.content == server.content) return local;
+  return local.copyWith(
+    content: server.content,
+    error: false,
+    diagnostic: local.error ? '' : null,
+  );
+}
+
+/// [server] (a replayed transcript, role and content only) merged with
+/// [local], so a replay never wipes what only the app keeps (tool cards,
+/// reasoning, response metadata, diagnostics) and never attaches it to a
+/// different message.
+///
+/// The two transcripts are aligned on the messages they share (same role
+/// and same content, in order; see [_alignTranscripts]), not by position:
+/// either side may start later, end earlier or hold turns the other lacks.
+///
+/// * A shared message is the local object, untouched, so every local-only
+///   field stays on the message it belongs to.
+/// * Between two shared messages (or before the first / after the last):
+///   * when the stretch directly follows a shared user message and both
+///     sides continue with an assistant message, those two are the answer
+///     to the same turn: the result has the server's content with the
+///     local fields carried over (see [_withServerAnswer]). This is how a
+///     local error bubble or a partial answer becomes the finished answer;
+///   * every other local message is kept as it is, in its local order. The
+///     server lacking it is not evidence that it should go: an error
+///     bubble, a turn that never reached the server, or history the server
+///     has trimmed exist nowhere else;
+///   * every other server message is added bare (role and content only),
+///     after the local messages of the same stretch. It carries no local
+///     fields, because nothing shows which local message it would match.
+///
+/// Nothing is ever dropped: every non-pending local message and every
+/// server message is in the result, as itself or as one side of a
+/// same-turn answer pair. A user message whose text differs between the
+/// two sides therefore shows twice (the local wording, then the server's),
+/// once: after the merge the server's wording is a shared message.
+///
+/// Pending rows in [local] are skipped (they are never persisted). When
+/// nothing changes, the result holds exactly the local objects, in order.
+List<ChatMessage> mergeReplayedTranscript(
+    List<ChatMessage> local, List<ChatMessage> server) {
+  final kept = local.where((m) => !m.pending).toList(growable: false);
+  if (server.isEmpty) return kept;
+  final merged = <ChatMessage>[];
+  var li = 0;
+  var si = 0;
+  var afterSharedUser = false;
+
+  void closeStretch(int localEnd, int serverEnd) {
+    if (afterSharedUser &&
+        li < localEnd &&
+        si < serverEnd &&
+        kept[li].role == Role.assistant &&
+        server[si].role == Role.assistant) {
+      merged.add(_withServerAnswer(kept[li], server[si]));
+      li++;
+      si++;
+    }
+    while (li < localEnd) {
+      merged.add(kept[li++]);
+    }
+    while (si < serverEnd) {
+      merged.add(server[si++]);
+    }
+  }
+
+  for (final (l, s) in _alignTranscripts(kept, server)) {
+    closeStretch(l, s);
+    merged.add(kept[l]);
+    li = l + 1;
+    si = s + 1;
+    afterSharedUser = kept[l].role == Role.user;
+  }
+  closeStretch(kept.length, server.length);
+  return merged;
+}
+
+final RegExp _sensitiveArgKey = RegExp(
+  r'token|secret|password|passwd|api[_-]?key|auth|bearer|cookie|credential|private[_-]?key',
+  caseSensitive: false,
+);
+
+// -- Credential redaction ---------------------------------------------------
+//
+// Every pattern below is written so that a scan is linear in the text: a
+// run of key characters can only be entered at its first character (a
+// one-character lookbehind refuses a start inside the run), no pattern
+// nests one unbounded repeat inside another, and whether a key names a
+// credential is decided in Dart ([_isSecretKey]), not by alternation
+// inside the pattern. test/chat_review_round2_test.dart holds each to
+// under 100 ms on 64 KB of adversarial input.
+
+/// Substrings that make a key name a credential label wherever they occur:
+/// `password`, `DB_PASSWORD`, `api_key`, `OPENAI_API_KEY`, `client_secret`,
+/// `Authorization`, `set-cookie`, ...
+const List<String> _secretKeyWords = [
+  'password',
+  'passwd',
+  'passphrase',
+  'secret',
+  'apikey',
+  'api_key',
+  'api-key',
+  'api key',
+  'accesskey',
+  'access_key',
+  'access-key',
+  'access key',
+  'privatekey',
+  'private_key',
+  'private-key',
+  'private key',
+  'credential',
+  'authorization',
+  'cookie',
+];
+
+/// Substrings that count only when no letter follows: `token`, `auth`,
+/// `GITHUB_TOKEN`, `authToken`; not `tokens`, `tokenizer`, `author`.
+const List<String> _secretKeyStems = ['token', 'auth'];
+
+/// Names too short to match as substrings (`pass` is in `bypass`, `pwd` in
+/// nothing useful): they count only as a whole `_`/`-`/`.`-separated part
+/// of the key, as in `pass`, `db_pass`, `Pwd`.
+const List<String> _secretKeyParts = ['pass', 'pwd'];
+
+final RegExp _keyPartSeparator = RegExp(r'[^a-z0-9]+');
+
+bool _hasStem(String lowerKey, String stem) {
+  var at = lowerKey.indexOf(stem);
+  while (at >= 0) {
+    final next = at + stem.length;
+    if (next >= lowerKey.length) return true;
+    final c = lowerKey.codeUnitAt(next);
+    if (c < 0x61 || c > 0x7a) return true; // not a-z
+    at = lowerKey.indexOf(stem, at + 1);
+  }
+  return false;
+}
+
+/// Whether [key] labels a credential. Linear in the key: a fixed number of
+/// substring searches plus one split.
+///
+/// The short names in [_secretKeyParts] are honoured for a quoted key
+/// (`"pass": ...`, JSON and dict literals) and for `key=value`
+/// ([assignment]; `DB_PASS=x`, `Pwd=x;`), but not for a bare `key: value`,
+/// which is how prose and test summaries read (`pass: 12`), and never for
+/// the shell's own `PWD` / `OLDPWD` working-directory variables.
+bool _isSecretKey(String key,
+    {required bool quoted, required bool assignment}) {
+  final lower = key.toLowerCase();
+  for (final word in _secretKeyWords) {
+    if (lower.contains(word)) return true;
+  }
+  for (final stem in _secretKeyStems) {
+    if (_hasStem(lower, stem)) return true;
+  }
+  if (!quoted) {
+    if (!assignment) return false;
+    if (key == 'PWD' || key == 'OLDPWD') return false;
+  }
+  for (final part in lower.split(_keyPartSeparator)) {
+    if (_secretKeyParts.contains(part)) return true;
+  }
+  return false;
+}
+
+/// `"key":`, `'key' =` or a bare `key=` / `key:`: a key and its separator,
+/// nothing of the value. Group 1 is the quote of a quoted key (group 2), or
+/// null for a bare key (group 3); group 4 is the separator.
+///
+/// A bare key is one run of `[\w.-]` and can only start where the previous
+/// character is not one of those, so a run is scanned once however long it
+/// is. A quoted key may also hold spaces and ends at the first quote.
+final RegExp _keyAndSeparator = RegExp(
+  r'''(?:(["'])([\w .-]+)\1|(?<![\w.-])([\w.-]+))([ \t]*[:=]\s*)''',
+);
+
+/// `--flag value` / `-flag value`: a command-line flag (group 1), the
+/// blanks after it, and a next word that is not itself a flag. The value is
+/// read by [_secretValue], not by this pattern.
+final RegExp _flagAndBlank = RegExp(
+  r'(?<![\w.-])(--?[A-Za-z][\w.-]*)[ \t]+(?=[^\s-])',
+);
+
+/// A flag whose next word is not the credential itself: it names where the
+/// credential comes from (`--password-stdin`, `--token-file path`).
+const List<String> _flagSourceSuffixes = ['stdin', 'file', 'path', 'prompt'];
+
+bool _isSecretFlag(String flag) {
+  final lower = flag.toLowerCase();
+  for (final suffix in _flagSourceSuffixes) {
+    if (lower.endsWith(suffix)) return false;
+  }
+  return _isSecretKey(flag, quoted: false, assignment: true);
+}
+
+/// An unquoted value: an optional auth scheme (`Bearer x`, `Basic x`,
+/// `token x`) and a run of characters up to a blank or a separator.
+final RegExp _bareValue = RegExp(
+  r'(?:(?:bearer|basic|token)[ \t]+)?[^\s,;}\]]+',
+  caseSensitive: false,
+);
+
+/// An unquoted command-line word.
+final RegExp _bareWord = RegExp(r'\S+');
+
+const String _redacted = '[redacted]';
+const int _doubleQuote = 0x22;
+const int _singleQuote = 0x27;
+const int _backslash = 0x5c;
+
+/// The index after the quote that closes the string opened at [open], or -1
+/// when it is never closed. A backslash escapes the next character.
+int _quotedEnd(String text, int open) {
+  final quote = text.codeUnitAt(open);
+  for (var i = open + 1; i < text.length; i++) {
+    final c = text.codeUnitAt(i);
+    if (c == _backslash) {
+      i++;
+    } else if (c == quote) {
+      return i + 1;
+    }
+  }
+  return -1;
+}
+
+/// The index after the bracket that closes the `{` or `[` at [open],
+/// skipping brackets inside quoted strings; the end of [text] when it is
+/// never closed (a preview cut at its bound) or a string inside it is not.
+int _bracketedEnd(String text, int open) {
+  var depth = 0;
+  for (var i = open; i < text.length; i++) {
+    final c = text.codeUnitAt(i);
+    if (c == _doubleQuote || c == _singleQuote) {
+      final end = _quotedEnd(text, i);
+      if (end < 0) return text.length;
+      i = end - 1;
+    } else if (c == 0x7b || c == 0x5b) {
+      depth++;
+    } else if (c == 0x7d || c == 0x5d) {
+      depth--;
+      if (depth <= 0) return i + 1;
+    }
+  }
+  return text.length;
+}
+
+int _lineEnd(String text, int from) {
+  final at = text.indexOf('\n', from);
+  return at < 0 ? text.length : at;
+}
+
+/// The credential value that starts at [at]: where it ends and what to put
+/// in its place, or null when there is no value (end of text, or it is
+/// already `[redacted]`).
+///
+/// * a quoted string becomes the same quotes around `[redacted]`; one that
+///   is never closed is redacted to the end of its line;
+/// * with [structured], a `{...}` / `[...]` value is redacted whole, nested
+///   objects included (to the end of the text when it is never closed), as
+///   `"[redacted]"` when [quotedKey] (so JSON stays JSON);
+/// * anything else is the run matched by [bare]; a closing quote at its end
+///   belongs to an enclosing string (`'password=x'`) and is left in place.
+///
+/// Each character of the value is read once, except that a quote which is
+/// never closed costs one scan to the end of the text; that can happen at
+/// most once per quote character, because any later opening quote of the
+/// same kind would have closed it.
+(int, String)? _secretValue(String text, int at,
+    {required RegExp bare,
+    required bool structured,
+    bool quotedKey = false}) {
+  if (at >= text.length) return null;
+  if (text.startsWith(_redacted, at)) return null;
+  final first = text.codeUnitAt(at);
+  if (first == _doubleQuote || first == _singleQuote) {
+    final quote = text[at];
+    final end = _quotedEnd(text, at);
+    if (end < 0) return (_lineEnd(text, at), _redacted);
+    if (text.startsWith(_redacted, at + 1) &&
+        end == at + _redacted.length + 2) {
+      return null;
+    }
+    return (end, '$quote$_redacted$quote');
+  }
+  if (structured && (first == 0x7b || first == 0x5b)) {
+    return (
+      _bracketedEnd(text, at),
+      quotedKey ? '"$_redacted"' : _redacted
+    );
+  }
+  final run = bare.matchAsPrefix(text, at);
+  if (run == null) return null;
+  var end = run.end;
+  final last = text.codeUnitAt(end - 1);
+  if (end - at > 1 && (last == _doubleQuote || last == _singleQuote)) end--;
+  return (end, _redacted);
+}
+
+/// [text] with the value behind every match of [keyPattern] that [isSecret]
+/// accepts replaced. One left-to-right pass: the next key is searched from
+/// the end of the previous key (not a credential) or of its redacted value,
+/// so a key inside an ordinary value (`error: password=x`) is still seen.
+/// Allocates only when something is redacted.
+String _redactValues(
+  String text,
+  RegExp keyPattern, {
+  required bool Function(RegExpMatch key) isSecret,
+  required (int, String)? Function(RegExpMatch key) valueOf,
+}) {
+  StringBuffer? out;
+  var copied = 0;
+  var from = 0;
+  while (from < text.length) {
+    final matches = keyPattern.allMatches(text, from).iterator;
+    if (!matches.moveNext()) break;
+    final key = matches.current;
+    // A key match is never empty, so this always advances.
+    from = key.end > from ? key.end : from + 1;
+    if (!isSecret(key)) continue;
+    final value = valueOf(key);
+    if (value == null) continue;
+    final (end, replacement) = value;
+    (out ??= StringBuffer())
+      ..write(text.substring(copied, key.end))
+      ..write(replacement);
+    copied = end;
+    from = end;
+  }
+  if (out == null) return text;
+  out.write(text.substring(copied));
+  return out.toString();
+}
+
+/// A MySQL/MariaDB client on the line: `mysql`, `mysqldump`, `mysqladmin`,
+/// `mariadb`, `mariadb-dump`, ...
+final RegExp _mysqlCommand =
+    RegExp(r'\b(?:mysql|mariadb)[\w-]*', caseSensitive: false);
+
+/// Their attached short password option: `-pSECRET`, `-p"two words"`. `-p`
+/// followed by a blank prompts for the password and names none.
+final RegExp _mysqlPassword = RegExp(
+  r'''(?<=\s)-p(?:"[^"\n]*"|'[^'\n]*'|["'][^\n]*|[^\s"'-]\S*)''',
+);
+
+/// `-pSECRET` redacted on lines that run a MySQL/MariaDB client, after the
+/// command name. Only there: elsewhere `-p2222` is a port and `-print` a
+/// flag. Splits into lines only when the text names such a client at all.
+String _redactMysqlPasswords(String text) {
+  if (!_mysqlCommand.hasMatch(text)) return text;
+  final lines = text.split('\n');
+  for (var i = 0; i < lines.length; i++) {
+    final line = lines[i];
+    final command = _mysqlCommand.firstMatch(line);
+    if (command == null) continue;
+    lines[i] = line.substring(0, command.end) +
+        line.substring(command.end).replaceAll(_mysqlPassword, '-p$_redacted');
+  }
+  return lines.join('\n');
+}
+
+/// A private key block, to its END line or the end of the text.
+final RegExp _privateKeyBlock = RegExp(r'-----BEGIN [A-Z ]*PRIVATE KEY-----'
+    r'[\s\S]*?(?:-----END [A-Z ]*PRIVATE KEY-----|$)');
+
+/// Credential shapes recognisable without a key name.
+final List<(RegExp, String)> _secretShapes = [
+  (RegExp(r'\bbearer\s+[A-Za-z0-9._~+/=-]+', caseSensitive: false),
+    'Bearer [redacted]'),
+  // A JWT. It may not start inside a run of its own characters, so a long
+  // dotless run is scanned once.
+  (RegExp(r'(?<![\w-])eyJ[\w-]{6,}\.[\w-]{6,}\.[\w-]{6,}'), _redacted),
+  (RegExp(r'\bsk-[\w-]{16,}'), _redacted),
+  (RegExp(r'\bgh[pousr]_[A-Za-z0-9]{20,}'), _redacted),
+  (RegExp(r'\bgithub_pat_\w{20,}'), _redacted),
+  (RegExp(r'\bglpat-[\w-]{20,}'), _redacted),
+  (RegExp(r'\bnpm_[A-Za-z0-9]{30,}'), _redacted),
+  (RegExp(r'\bhf_[A-Za-z0-9]{30,}'), _redacted),
+  (RegExp(r'\bAIza[\w-]{30,}'), _redacted),
+  (RegExp(r'\bxox[abposr]-[A-Za-z0-9-]{10,}'), _redacted),
+  (RegExp(r'\bAKIA[0-9A-Z]{16}\b'), _redacted),
+];
+
+/// `scheme://user:password@host`: keeps the user, drops the password. Tried
+/// only at a `://`, and the user and password cannot contain a `/`, so no
+/// attempt reads past the next `://`.
+final RegExp _urlCredentials = RegExp(
+  r'(?<=[a-z0-9+.-])(://[^\s/:@]+:)[^\s/@]+@',
+  caseSensitive: false,
+);
+
+/// [text] with credentials replaced by `[redacted]`:
+///
+/// * private key blocks;
+/// * the value behind a key that names a credential ([_isSecretKey]):
+///   quoted JSON/dict keys and bare `KEY=value` / `Key: value` forms, with
+///   a `{...}` / `[...]` value redacted whole;
+/// * the word after a credential flag (`--password x`, `--token "x y"`),
+///   unless that word is another flag or the flag names a source
+///   (`--password-stdin`);
+/// * `-pSECRET` on a MySQL/MariaDB command line;
+/// * the password in `scheme://user:password@host`;
+/// * auth headers and well-known token shapes (JWT, `sk-`, GitHub, GitLab,
+///   npm, Hugging Face, Google `AIza`, Slack, AWS key ids).
+///
+/// Best-effort pattern matching for text persisted to disk; it is not a
+/// guarantee, and it errs towards redacting (the word after `--password`
+/// goes even in a sentence about the flag). Pure and synchronous; linear in
+/// [text] (see the note above), and returns [text] itself when nothing
+/// matched the key/value passes.
+String redactCredentials(String text) {
+  if (text.isEmpty) return text;
+  var out = text.replaceAll(_privateKeyBlock, '[redacted private key]');
+  out = _redactValues(
+    out,
+    _keyAndSeparator,
+    isSecret: (key) {
+      final quoted = key[1] != null;
+      return _isSecretKey(
+        quoted ? key[2]! : key[3]!,
+        quoted: quoted,
+        assignment: key[4]!.contains('='),
+      );
+    },
+    valueOf: (key) => _secretValue(key.input, key.end,
+        bare: _bareValue, structured: true, quotedKey: key[1] != null),
+  );
+  out = _redactValues(
+    out,
+    _flagAndBlank,
+    isSecret: (flag) => _isSecretFlag(flag[1]!),
+    valueOf: (flag) =>
+        _secretValue(flag.input, flag.end, bare: _bareWord, structured: false),
+  );
+  out = _redactMysqlPasswords(out);
+  out = out.replaceAllMapped(_urlCredentials, (m) => '${m[1]}$_redacted@');
+  for (final (pattern, replacement) in _secretShapes) {
+    out = out.replaceAll(pattern, replacement);
+  }
+  return out;
+}
+
+String _boundedRedacted(String text, int max) {
+  // Bound first so the redaction work is bounded too; a value cut at the
+  // limit still sits behind its key and is redacted.
+  final bounded = text.length > max ? '${text.substring(0, max)}...' : text;
+  return redactCredentials(bounded);
+}
+
+String _redactToolSummary(ChatStreamToolEvent e) {
+  String raw;
+  if (e.preview.trim().isNotEmpty) {
+    raw = e.preview.trim();
+  } else if (e.args.isNotEmpty) {
+    raw = e.args.entries
+        .map((kv) => _sensitiveArgKey.hasMatch(kv.key)
+            ? '${kv.key}=[redacted]'
+            : '${kv.key}=${kv.value}')
+        .join(' ');
+  } else if (e.detail.trim().isNotEmpty) {
+    raw = e.detail.trim();
+  } else if (e.code.trim().isNotEmpty) {
+    raw = e.code.trim();
+  } else {
+    return '';
+  }
+  return _boundedRedacted(raw, 1024);
+}
+
+/// Convert a live [ChatStreamToolEvent] into a persisted [ChatToolRun].
+///
+/// Approval tokens, companion argument digests and the raw argument map are
+/// never stored. The summary (the preview, or the arguments rendered as
+/// `key=value` with credential-named keys blanked), the error and the first
+/// 4096 characters of the output all pass through [redactCredentials].
+ChatToolRun toolRunFromEvent(ChatStreamToolEvent e) {
+  final resultText = (e.result?.output ?? '').isNotEmpty
+      ? e.result!.output
+      : (e.result?.stdoutTail ?? '');
+  return ChatToolRun(
+    id: e.id.isNotEmpty ? e.id : e.callId,
+    callId: e.callId,
+    name: e.tool,
+    state: e.state,
+    digest: e.digest,
+    summary: _redactToolSummary(e),
+    language: e.language,
+    backend: e.backend,
+    executionTarget: e.executionTarget,
+    risk: e.risk,
+    ok: e.ok,
+    denied: e.denied,
+    error: _boundedRedacted(e.error ?? '', 1024),
+    output: _boundedRedacted(resultText, 4096),
+  );
+}
+
+/// Rebuild a [ChatStreamToolEvent] for display from a persisted [ChatToolRun].
+/// Pending approvals are restored as `expired` because the server-side pending
+/// call may no longer exist and approval tokens are never persisted.
+ChatStreamToolEvent toolEventFromRun(ChatToolRun run) {
+  final expired = ChatToolRun.isPendingApprovalState(run.state);
+  final state = expired ? 'expired' : run.state;
+  final error = expired && run.error.isEmpty
+      ? ChatToolRun.expiredApprovalMessage
+      : (run.error.isEmpty ? null : run.error);
+  return ChatStreamToolEvent(
+    id: run.id.isNotEmpty ? run.id : run.callId,
+    callId: run.callId,
+    digest: run.digest,
+    tool: run.name,
+    language: run.language,
+    preview: run.summary,
+    backend: run.backend,
+    executionTarget: run.executionTarget,
+    phase: state,
+    risk: run.risk,
+    ok: run.ok,
+    denied: run.denied,
+    state: state,
+    error: error,
+    result: run.output.isNotEmpty
+        ? ToolRunResult(ok: run.ok ?? (state == 'done'), output: run.output)
+        : null,
+  );
+}
+
 /// Outcome of a mode change request, for the shell to report.
 enum ModeChangeOutcome { changed, declined, readOnly, failed, unchanged }
 
@@ -182,7 +826,17 @@ class ChatController extends ChangeNotifier {
   /// warning is about unread history, not a refused write).
   bool get historyUnread => ChatStore.keepUnknownFiles;
 
-  Map<String, int> _sessions = <String, int>{};
+  final Map<String, int> _sessions = <String, int>{};
+  bool _sessionsDirty = false;
+  bool _sessionRotationPersistFailed = false;
+
+  /// True while session-rotation counters failed to persist or were unreadable.
+  bool get sessionRotationPersistFailed => _sessionRotationPersistFailed;
+
+  String? _sessionRotationNotice;
+
+  /// Human-readable notice when session-rotation persistence failed, or null.
+  String? get sessionRotationNotice => _sessionRotationNotice;
 
   // -- Turn ---------------------------------------------------------------
   ChatTurn? _turn;
@@ -373,6 +1027,8 @@ class ChatController extends ChangeNotifier {
       _backendGeneration++;
       _pollInFlight = false;
       _modeInFlight = false;
+      _syncingSessions = false;
+      _syncSessionsFuture = null;
       _modeReadOnly = false;
       _mode = null;
       _lastKnownMode = null;
@@ -822,7 +1478,18 @@ class ChatController extends ChangeNotifier {
     List<ChatThread> loaded;
     try {
       loaded = await ChatStore.load();
-      _sessions = await ChatStore.loadSessions();
+      final loadedSessions = await ChatStore.loadSessions();
+      for (final entry in loadedSessions.entries) {
+        final currentCount = _sessions[entry.key] ?? 0;
+        if (entry.value > currentCount) {
+          _sessions[entry.key] = entry.value;
+        }
+      }
+      if (ChatStore.sessionsCorrupt) {
+        _sessionRotationPersistFailed = true;
+        _sessionRotationNotice =
+            'Session rotation state could not be read and was set aside.';
+      }
     } catch (e) {
       // History could not be read at all: start fresh rather than leave the
       // chat stuck loading, and say so.
@@ -862,20 +1529,90 @@ class ChatController extends ChangeNotifier {
     return future;
   }
 
+  static const int maxServerSessionPages = 20;
+
+  /// The most threads kept in memory (and so listed in the sidebar). A
+  /// server can list up to [maxServerSessionPages] pages of sessions, each
+  /// of which would otherwise stay as a placeholder for the whole run.
+  /// Well above [ChatStore.maxThreads], so the cap never removes a thread
+  /// the store would have kept on disk.
+  static const int maxThreadsInMemory = 200;
+
+  /// [threads] cut down to [maxThreadsInMemory], or [threads] itself when
+  /// it already fits. The oldest (by `updatedAt`) go first, and threads
+  /// without messages (server sessions that were only listed, untouched new
+  /// chats: a later sync lists them again) go before any thread that holds
+  /// messages. The thread [keepId] (the open one) and the thread of a turn
+  /// in flight are never let go, however old. The order of what stays is
+  /// unchanged. O(n log n) and one index list, only when over the cap.
+  List<ChatThread> _cappedThreads(List<ChatThread> threads,
+      {required String keepId}) {
+    final excess = threads.length - maxThreadsInMemory;
+    if (excess <= 0) return threads;
+    bool pinned(ChatThread t) =>
+        t.id == keepId || (sending && t.id == _turnThreadId);
+    final oldestFirst = List<int>.generate(threads.length, (i) => i)
+      ..sort((a, b) {
+        final byAge = threads[a].updatedAt.compareTo(threads[b].updatedAt);
+        // Ties: the one later in the list goes first.
+        return byAge != 0 ? byAge : b.compareTo(a);
+      });
+    final dropped = <int>{};
+    for (final wantEmpty in const [true, false]) {
+      for (final i in oldestFirst) {
+        if (dropped.length == excess) break;
+        final thread = threads[i];
+        if (pinned(thread) || thread.messages.isEmpty != wantEmpty) continue;
+        dropped.add(i);
+      }
+    }
+    return [
+      for (var i = 0; i < threads.length; i++)
+        if (!dropped.contains(i)) threads[i],
+    ];
+  }
+
+  Future<SessionPage?> _fetchServerSessionsPage(
+    ChatBackend backend, {
+    required int limit,
+    required String after,
+  }) {
+    if (backend is PaginatedServerSessionsBackend) {
+      return backend.listServerSessionsPage(limit: limit, after: after);
+    }
+    if (after.isNotEmpty) return Future<SessionPage?>.value(null);
+    return backend.listServerSessions(limit: limit);
+  }
+
   Future<void> _runSyncServerSessions() async {
     _syncingSessions = true;
     final generation = _backendGeneration;
+    final backend = _backend;
     try {
-      final page = await _backend.listServerSessions(limit: 50);
-      if (_disposed || generation != _backendGeneration) return;
+      final sessions = <SessionSummary>[];
+      final seenCursors = <String>{};
+      var cursor = '';
+      for (var pageCount = 0; pageCount < maxServerSessionPages; pageCount++) {
+        final page = await _fetchServerSessionsPage(
+          backend,
+          limit: 50,
+          after: cursor,
+        );
+        if (_disposed || generation != _backendGeneration) return;
+        if (page == null) break;
+        sessions.addAll(page.sessions);
+        final nextCursor = page.next.trim();
+        if (nextCursor.isEmpty || !seenCursors.add(nextCursor)) break;
+        cursor = nextCursor;
+      }
       _lastSessionSync = DateTime.now();
-      if (page == null || page.sessions.isEmpty) return;
+      if (sessions.isEmpty) return;
 
       final updatedThreads = List<ChatThread>.of(_threads);
       var changed = false;
       var shouldReplayCurrent = false;
 
-      for (final summary in page.sessions) {
+      for (final summary in sessions) {
         if (summary.id.isEmpty) continue;
         final existingIdx = updatedThreads.indexWhere(
           (t) => t.id == summary.id || sessionFor(t.id) == summary.id,
@@ -922,9 +1659,18 @@ class ChatController extends ChangeNotifier {
 
       if (changed) {
         updatedThreads.sort((a, b) => b.updatedAt.compareTo(a.updatedAt));
-        _threads = updatedThreads;
-        _notify();
-        unawaited(ChatStore.save(_threads));
+        final next = _cappedThreads(updatedThreads, keepId: _currentThreadId);
+        // Sessions beyond the cap are listed again by every sync and let go
+        // again: that is not a change, so it must not notify or save.
+        var same = next.length == _threads.length;
+        for (var i = 0; i < next.length && same; i++) {
+          same = identical(next[i], _threads[i]);
+        }
+        if (!same) {
+          _threads = next;
+          _notify();
+          unawaited(ChatStore.save(_threads));
+        }
       }
       if (shouldReplayCurrent) {
         await syncThreadFromServer(_currentThreadId);
@@ -932,8 +1678,10 @@ class ChatController extends ChangeNotifier {
     } catch (_) {
       // Offline, 403 for non-admin, or older server: leave local threads intact.
     } finally {
-      _syncingSessions = false;
-      _syncSessionsFuture = null;
+      if (generation == _backendGeneration) {
+        _syncingSessions = false;
+        _syncSessionsFuture = null;
+      }
     }
   }
 
@@ -956,12 +1704,20 @@ class ChatController extends ChangeNotifier {
       if (sending && _turnThreadId == threadId) return;
 
       final localKept = existing.messages.where((m) => !m.pending).toList();
-      final differs = replayed.length > localKept.length ||
-          (replayed.length == localKept.length &&
-              localKept.isNotEmpty &&
-              (replayed.last.content != localKept.last.content ||
-                  (localKept.last.error && !replayed.last.error)));
-      if (!differs) return;
+      // The merge never drops a local message, so it is safe (and needed)
+      // for a server transcript of any length: a shorter one can still hold
+      // the finished answer to a turn that only failed locally.
+      final merged = mergeReplayedTranscript(localKept, replayed);
+      // Nothing new from the server (the same turns, fewer of them, or only
+      // a local error flag on an otherwise identical message): keep
+      // everything, and do not notify or save.
+      if (merged.length == localKept.length) {
+        var same = true;
+        for (var i = 0; i < merged.length && same; i++) {
+          same = identical(merged[i], localKept[i]);
+        }
+        if (same) return;
+      }
 
       var title = existing.title;
       if (title.trim().isEmpty || title == 'New chat' || title == existing.id) {
@@ -977,11 +1733,11 @@ class ChatController extends ChangeNotifier {
       final nextThreads = List<ChatThread>.of(_threads);
       nextThreads[idx] = existing.copyWith(
         title: title,
-        messages: replayed,
+        messages: merged,
       );
       _threads = nextThreads;
       if (threadId == _currentThreadId) {
-        _setEntries(replayed);
+        _setEntries(merged);
         _refreshLocalContextMeter();
       }
       _notify();
@@ -994,7 +1750,15 @@ class ChatController extends ChangeNotifier {
   void _setEntries(List<ChatMessage> messages) {
     _entries
       ..clear()
-      ..addAll(messages.map((m) => ChatEntry(_nextId++, m)));
+      ..addAll(messages.map((m) => ChatEntry(
+            _nextId++,
+            m,
+            toolCalls: m.toolRuns.isEmpty
+                ? const []
+                : List<ChatStreamToolEvent>.unmodifiable(
+                    m.toolRuns.map(toolEventFromRun),
+                  ),
+          )));
     // The status line's tier is the last reply's route.
     for (final m in messages.reversed) {
       final tier = m.responseMetadata?.tier ?? '';
@@ -1052,11 +1816,14 @@ class ChatController extends ChangeNotifier {
     if (isCurrent) _refreshLocalContextMeter();
     _notify();
     await ChatStore.save(_threads);
+    if (_sessionsDirty && !_disposed) {
+      await _persistSessions(retries: 0);
+    }
   }
 
   void newChat() {
     final fresh = ChatThread.fresh(project: _project);
-    _threads = [fresh, ..._threads];
+    _threads = _cappedThreads([fresh, ..._threads], keepId: fresh.id);
     _currentThreadId = fresh.id;
     _project = fresh.project;
     _entries.clear();
@@ -1105,9 +1872,8 @@ class ChatController extends ChangeNotifier {
     _notify();
     await ChatStore.save(next);
     if (session != null) {
-      try {
-        await ChatStore.saveSessions(_sessions);
-      } catch (_) {}
+      _sessionsDirty = true;
+      await _persistSessions(retries: 1);
     }
     return DeletedThread._(stored, index < 0 ? 0 : index, wasCurrent,
         session, placeholder?.id);
@@ -1134,9 +1900,8 @@ class ChatController extends ChangeNotifier {
     _notify();
     await ChatStore.save(next);
     if (deleted._session != null) {
-      try {
-        await ChatStore.saveSessions(_sessions);
-      } catch (_) {}
+      _sessionsDirty = true;
+      await _persistSessions(retries: 1);
     }
   }
 
@@ -1162,11 +1927,39 @@ class ChatController extends ChangeNotifier {
     return null;
   }
 
+  Future<void> _persistSessions({int retries = 1}) async {
+    Object? lastError;
+    for (var attempt = 0; attempt <= retries; attempt++) {
+      if (_disposed) return;
+      try {
+        await ChatStore.saveSessions(_sessions);
+        _sessionsDirty = false;
+        final hadError =
+            _sessionRotationPersistFailed || _sessionRotationNotice != null;
+        _sessionRotationPersistFailed = false;
+        _sessionRotationNotice = null;
+        if (hadError) _notify();
+        return;
+      } catch (e) {
+        lastError = e;
+      }
+    }
+    if (_disposed) return;
+    _sessionsDirty = true;
+    _sessionRotationPersistFailed = true;
+    const notice =
+        'Could not save session rotation state. Cancelled turns stay isolated '
+        'for this session; saving will retry automatically.';
+    _sessionRotationNotice = notice;
+    debugPrint('Failed to persist session rotation counters: $lastError');
+    onAnnounce?.call(notice);
+    _notify();
+  }
+
   Future<void> _rotateSession(String threadId) async {
     _sessions[threadId] = (_sessions[threadId] ?? 0) + 1;
-    try {
-      await ChatStore.saveSessions(_sessions);
-    } catch (_) {}
+    _sessionsDirty = true;
+    await _persistSessions(retries: 1);
   }
 
   // -- Local toggles -------------------------------------------------------
@@ -1572,12 +2365,22 @@ class ChatController extends ChangeNotifier {
       if (idx >= 0) {
         final nextTools = List<ChatStreamToolEvent>.of(tools);
         nextTools[idx] = update(nextTools[idx]);
+        final unmodifiableTools =
+            List<ChatStreamToolEvent>.unmodifiable(nextTools);
+        final nextMessage = _entries[i].message.copyWith(
+              toolRuns: List<ChatToolRun>.unmodifiable(
+                unmodifiableTools.map(toolRunFromEvent),
+              ),
+            );
         _entries[i] =
-            _entries[i].withMessage(_entries[i].message, toolCalls: List.unmodifiable(nextTools));
+            _entries[i].withMessage(nextMessage, toolCalls: unmodifiableTools);
         changed = true;
       }
     }
-    if (changed) _notify();
+    if (changed) {
+      _notify();
+      unawaited(saveCurrentThread());
+    }
   }
 
   /// Execute a paused `execution_target="client"` tool on the user's PC and
@@ -1597,6 +2400,13 @@ class ChatController extends ChangeNotifier {
     if (ev == null) {
       return const ApprovalOutcome(ApprovalStatus.failed,
           message: 'Client tool call is no longer active.');
+    }
+    // Defence in depth: only a call paused for this person's decision runs.
+    // A settled (done, denied, error, expired) or already running call is
+    // never executed again by a stale or repeated approve.
+    if (!ev.isAwaitingClientApproval) {
+      return const ApprovalOutcome(ApprovalStatus.failed,
+          message: 'Client tool call is not awaiting approval.');
     }
     final expectedTool = ev.tool.trim();
     final suppliedTool = toolName.trim();
@@ -1927,11 +2737,18 @@ class ChatController extends ChangeNotifier {
             expectedGeneration != _backendGeneration)) {
       return;
     }
+    final persistedMessage = toolCalls.isNotEmpty && message.toolRuns.isEmpty
+        ? message.copyWith(
+            toolRuns: List<ChatToolRun>.unmodifiable(
+              toolCalls.map(toolRunFromEvent),
+            ),
+          )
+        : message;
     final threadId = _turnThreadId;
     if (threadId == _currentThreadId) {
       _replace(
           _pendingId,
-          (e) => ChatEntry(e.id, message,
+          (e) => ChatEntry(e.id, persistedMessage,
               retryable: retryable,
               elapsedMs: elapsedMs,
               toolCalls: toolCalls));
@@ -1941,7 +2758,7 @@ class ChatController extends ChangeNotifier {
       // thread that asked.
       final thread = _threads.where((t) => t.id == threadId).firstOrNull;
       if (thread != null) {
-        await _saveThread(threadId, [...thread.messages, message]);
+        await _saveThread(threadId, [...thread.messages, persistedMessage]);
       }
     }
   }
