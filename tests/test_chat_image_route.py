@@ -11,6 +11,7 @@ from __future__ import annotations
 import base64
 import json
 import logging
+import re
 import time
 from types import SimpleNamespace
 
@@ -374,7 +375,9 @@ def test_http_plain_language_image_request_reaches_the_image_route(http_chat, mo
     assert calls == [REPORTED_PROMPT]
     assert http_chat.model == [], "the request must not fall through to plain chat"
     assert reply.startswith("![image of anything random](" + _IMAGE_DATA_URL + ")")
-    assert "/image" not in reply
+    # A leaked slash command is "/image" standing alone; the saved-file path in the
+    # caption legitimately contains "/image-of-..." on POSIX temp dirs.
+    assert not re.search(r"(?<![\w/.-])/image(?![\w-])", reply)
     assert len(_generated_files(http_chat)) == 1
 
 
