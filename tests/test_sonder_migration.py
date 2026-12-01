@@ -66,10 +66,11 @@ def test_documentation_keeps_runtime_and_model_server_boundaries_explicit():
     )
 
     assert "Sonder is a runtime, not a foundation model" in readme
-    assert "Ollama is the local model server" in readme
+    assert "Sonder Inference is the local model server" in readme
     assert "Sonder is an AI runtime and orchestration system" in architecture
     assert "It is not a foundation model" in architecture
-    assert "Ollama is the local model server used by Sonder" in architecture
+    assert "is the local model server used by Sonder" in architecture
+    assert "Sonder Inference (`sonder-infer serve`)" in architecture
 
 
 def test_user_facing_terminology_never_presents_runtime_as_model_weights():

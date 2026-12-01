@@ -11,7 +11,9 @@ probe happened to succeed.  This tracker remembers, per model:
 * which never-probed models were already reported, so the log fires once.
 
 Thread-safe: every method takes the tracker's own lock.  Cloud names are never
-tracked or probed.
+tracked or probed.  Each per-model table is bounded (``max_entries``, oldest
+first evicted), so a long-lived process that sees many model names cannot grow
+it without limit; an evicted model is simply probed (and logged) afresh.
 """
 
 import logging
@@ -21,6 +23,17 @@ import sonder_runtime.platform.context_policy as context_policy
 import sonder_runtime.platform.declared_context as declared_context
 
 _LOG = logging.getLogger("sonder.server")
+
+DEFAULT_MAX_ENTRIES = 256
+
+
+def _bounded_put(table, key, value, max_entries):
+    """Insert ``key`` with oldest-first eviction once ``table`` exceeds the cap."""
+    if key in table:
+        del table[key]
+    table[key] = value
+    while len(table) > max_entries:
+        del table[next(iter(table))]
 
 
 def model_key(name) -> str:
@@ -36,11 +49,13 @@ def model_key(name) -> str:
 
 
 class ModelContextMemory:
-    def __init__(self):
+    def __init__(self, max_entries=DEFAULT_MAX_ENTRIES):
         self._lock = threading.Lock()
+        self._max_entries = max(1, int(max_entries))
         self._last_success = {}
         self._declared = {}
-        self._unprobed_logged = set()
+        # Insertion-ordered dict used as a set so the oldest entry can be evicted.
+        self._unprobed_logged = {}
 
     def clear(self) -> None:
         with self._lock:
@@ -74,10 +89,12 @@ class ModelContextMemory:
         key = model_key(model)
         with self._lock:
             if declared is not False:
-                self._last_success[key] = (context_length, parameter_size)
+                _bounded_put(
+                    self._last_success, key, (context_length, parameter_size), self._max_entries,
+                )
                 resolved = declared_context.resolve_declared_context(declared, context_length)
                 if resolved:
-                    self._declared[key] = resolved
+                    _bounded_put(self._declared, key, resolved, self._max_entries)
                 else:
                     self._declared.pop(key, None)
                 return context_length, parameter_size
@@ -101,7 +118,7 @@ class ModelContextMemory:
                 return False
             first = key not in self._unprobed_logged and not pinned
             if first:  # a pin skips the log, so the line still appears once unpinned
-                self._unprobed_logged.add(key)
+                _bounded_put(self._unprobed_logged, key, None, self._max_entries)
         if first:
             _LOG.info(
                 "model %r has no successful metadata probe yet; context is capped at %d",
@@ -146,3 +163,49 @@ class ModelContextMemory:
         if cloud or pinned:
             return auto
         return declared_context.apply_declared_ceiling(auto, self.declared_for(model))
+
+
+MODEL_METADATA_CACHE_MAX_SIZE = DEFAULT_MAX_ENTRIES
+
+
+def bounded_cache_put(cache, key, value, max_size=MODEL_METADATA_CACHE_MAX_SIZE):
+    """Insert ``key`` into ``cache`` with oldest-first eviction at ``max_size``."""
+    if key in cache:
+        del cache[key]
+    cache[key] = value
+    cap = max(1, int(max_size))
+    while len(cache) > cap:
+        oldest = next(iter(cache))
+        del cache[oldest]
+
+
+class RecencySet(set):
+    """A set that evicts its oldest-added member once it holds more than ``max_size``.
+
+    ``add`` records recency; members that arrive by ``update`` (or leave by
+    ``clear``/``discard``) are tolerated: eviction falls back to an arbitrary
+    member when no recency is known. Callers hold their own lock.
+    """
+
+    def __init__(self, iterable=(), max_size=MODEL_METADATA_CACHE_MAX_SIZE):
+        super().__init__(iterable)
+        self._max_size = max_size
+        self._order = {}
+
+    def add(self, name):
+        order = self._order
+        if len(order) > len(self):
+            for stale in [k for k in order if k not in self]:
+                del order[stale]
+        if name in order:
+            del order[name]
+        order[name] = None
+        super().add(name)
+        cap = max(1, int(self._max_size))
+        while len(self) > cap:
+            if order:
+                oldest = next(iter(order))
+                del order[oldest]
+                self.discard(oldest)
+            else:
+                self.pop()
