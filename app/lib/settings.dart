@@ -777,6 +777,28 @@ class Settings {
       _deleteCredential(
           credentialStore ?? testingCredentialStore ?? _credentials, _kAccount);
 
+  /// Removes the stored account session only while it is still [token], so
+  /// a newer sign-in stored meanwhile survives a late rejection of the old
+  /// one. An unreadable record is removed (it could never be restored);
+  /// returns whether anything was removed.
+  static Future<bool> clearAccountSessionIfToken(String token,
+      {CredentialStore? credentialStore}) async {
+    final credentials =
+        credentialStore ?? testingCredentialStore ?? _credentials;
+    final raw = await credentials.read(_kAccount);
+    if (raw == null) return false;
+    Object? stored;
+    try {
+      final data = jsonDecode(raw);
+      stored = data is Map ? data['token'] : null;
+    } catch (_) {
+      stored = null;
+    }
+    if (stored is String && stored != token) return false;
+    await _deleteCredential(credentials, _kAccount);
+    return true;
+  }
+
   /// Removes only the deployment API credential from this device.
   static Future<void> clearApiKey({CredentialStore? credentialStore}) =>
       _deleteCredential(

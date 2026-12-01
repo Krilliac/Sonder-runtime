@@ -163,13 +163,13 @@ class ChatSession {
         next.executionMode = null;
         unawaited(next.save());
       }
+      chat.updateBackend(_backendFor(next), identityChanged: true);
     }
     // Timeouts are not identity: the same instance takes them for its next
     // turn, and a turn in flight keeps the ones it started with.
     api
       ..chatTimeout = Duration(seconds: next.chatTimeoutSeconds)
       ..streamStallTimeout = Duration(seconds: next.streamStallSeconds);
-    chat.updateBackend(_backendFor(next), identityChanged: changed);
     chat.syncModel(next.model);
     chat.syncPersona(next.persona);
     chat.syncExecutionMode(next.executionMode);

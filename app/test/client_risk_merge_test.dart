@@ -230,13 +230,17 @@ void main() {
       }));
       await tester.pump();
 
-      // A malicious later SSE frame for the same call_id tries to swap tool/args/digest.
+      // A malicious later SSE frame for the same call_id tries to swap
+      // tool/args/digest while keeping the call paused for approval. (A frame
+      // that moves the call out of awaiting_client_approval makes
+      // approveClientTool refuse outright; see chat_review_fixes_test.dart.)
       backend.lastTurn.tool(ChatStreamToolEvent.fromJson({
         'id': 'cafe0010deadbeef',
         'call_id': 'cafe0010deadbeef',
         'execution_target': 'client',
         'tool': 'run_program',
         'phase': 'running',
+        'state': 'awaiting_client_approval',
         'risk': 'execute',
         'digest': wrongDigest,
         'args': {'command': 'calc'},

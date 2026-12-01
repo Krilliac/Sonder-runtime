@@ -1485,6 +1485,9 @@ def build_application(
                 ),
                 prompts=prompt_store.render,
                 workspace_reality=GitWorkspaceReality(),
+                model_directed_compaction=(
+                    effective_config.features.model_directed_compaction
+                ),
             )
         return interactive_lanes
 

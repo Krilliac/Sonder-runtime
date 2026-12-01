@@ -49,6 +49,88 @@ Future<(List<ChatStreamEvent>, Object?)> _collect(
   return (events, error);
 }
 
+class _FakeTimer implements Timer {
+  _FakeTimer(this.due, this.callback, {this.period});
+
+  Duration due;
+  final void Function() callback;
+  final Duration? period;
+  bool _active = true;
+  int _tick = 0;
+
+  @override
+  bool get isActive => _active;
+
+  @override
+  int get tick => _tick;
+
+  @override
+  void cancel() {
+    _active = false;
+  }
+}
+
+/// Deterministic virtual clock for timer-driven stream tests.
+class _FakeClock {
+  Duration now = Duration.zero;
+  final List<_FakeTimer> _timers = [];
+
+  Timer _createTimer(Zone self, ZoneDelegate parent, Zone zone,
+      Duration duration, void Function() f) {
+    final timer = _FakeTimer(now + duration, () => zone.run(f));
+    _timers.add(timer);
+    return timer;
+  }
+
+  Timer _createPeriodicTimer(Zone self, ZoneDelegate parent, Zone zone,
+      Duration period, void Function(Timer) f) {
+    late final _FakeTimer timer;
+    timer =
+        _FakeTimer(now + period, () => zone.runUnary(f, timer), period: period);
+    _timers.add(timer);
+    return timer;
+  }
+
+  Future<T> run<T>(Future<T> Function() body) {
+    return runZoned(
+      body,
+      zoneSpecification: ZoneSpecification(
+        createTimer: _createTimer,
+        createPeriodicTimer: _createPeriodicTimer,
+      ),
+    );
+  }
+
+  Future<void> flushMicrotasks() async {
+    for (var i = 0; i < 20; i++) {
+      await Future<void>.microtask(() {});
+    }
+  }
+
+  Future<void> elapse(Duration delta) async {
+    final target = now + delta;
+    while (true) {
+      await flushMicrotasks();
+      _timers.removeWhere((t) => !t.isActive);
+      final due = _timers.where((t) => t.due <= target).toList()
+        ..sort((a, b) => a.due.compareTo(b.due));
+      if (due.isEmpty) break;
+      final next = due.first;
+      now = next.due;
+      if (!next.isActive) continue;
+      next._tick++;
+      if (next.period != null) {
+        next.due = now + next.period!;
+      } else {
+        next._active = false;
+      }
+      next.callback();
+    }
+    now = target;
+    await flushMicrotasks();
+  }
+}
+
 void main() {
   group('SseFrameParser', () {
     test('data, comments, multi-line data and [DONE]', () {
@@ -172,18 +254,46 @@ void main() {
   });
 
   test('keep-alives reset the stall timer; silence then stalls', () async {
+    final clock = _FakeClock();
+    final pieces = _pieces(serverFixture('stream_keepalive_only.sse'), 13);
     late (List<ChatStreamEvent>, Object?) result;
-    await recordStreamingClients(() async {
-      result = await _collect(SonderApi(
-        baseUrl: 'http://127.0.0.1:11435',
-        streamStallTimeout: const Duration(milliseconds: 150),
-      ).chatStream(_hi));
-    }, (request, body) async {
-      // 3 keep-alives 60 ms apart (each well inside the 150 ms budget, 180 ms
-      // in total), then the connection stays silent.
-      return _streamed(_pieces(serverFixture('stream_keepalive_only.sse'), 13),
-          gapMs: 60, hang: true);
+    var done = false;
+    final controller = StreamController<List<int>>();
+
+    await clock.run(() async {
+      await recordStreamingClients(() async {
+        final collecting = _collect(SonderApi(
+          baseUrl: 'http://127.0.0.1:11435',
+          streamStallTimeout: const Duration(milliseconds: 150),
+        ).chatStream(_hi)).then((value) {
+          result = value;
+          done = true;
+        });
+
+        await clock.flushMicrotasks();
+        // Send each chunk 60 ms apart in virtual time (well inside the 150 ms
+        // budget, 240 ms total), then keep the connection open and silent.
+        for (final piece in pieces) {
+          await clock.elapse(const Duration(milliseconds: 60));
+          expect(done, isFalse);
+          controller.add(utf8.encode(piece));
+          await clock.flushMicrotasks();
+        }
+
+        // Still open just before the stall timeout expires after the last chunk.
+        await clock.elapse(const Duration(milliseconds: 149));
+        expect(done, isFalse);
+
+        // One more millisecond of silence trips the stall timer.
+        await clock.elapse(const Duration(milliseconds: 1));
+        expect(done, isTrue);
+        await collecting;
+      }, (request, body) async {
+        return http.StreamedResponse(controller.stream, 200, headers: _sse);
+      });
     });
+    await controller.close();
+
     final (events, error) = result;
     expect(events.whereType<ChatStreamKeepAlive>(), hasLength(3));
     expect(
