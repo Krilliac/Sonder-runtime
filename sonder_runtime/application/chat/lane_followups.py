@@ -185,7 +185,8 @@ def host_lane_record(content: object, run_exists: RunExists) -> str | None:
     paragraphs = _paragraphs(_without_marker(content))
     if not _verified_ack(paragraphs, run_exists):
         return None
-    mode, kept = "", []
+    mode = ""
+    kept: list[str] = []
     for paragraph in paragraphs:
         if _ack_run_id(paragraph):
             found = _ACK_MODE.search(paragraph)

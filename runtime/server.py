@@ -20656,8 +20656,7 @@ def _route_work_request(
 
     from sonder_runtime.application.tasks.account_scope import active_task_account_scope
     active_scope = active_task_account_scope()
-    if mode == "fleet" and active_scope is not None:  # fleet state is operator-global: never announce then refuse it
-        mode, reason, selected_tier = hosted_fleet_lane(reason, lambda lane: runtime_policy.route_tier(lane, _RUNTIME_POLICY, fallback="code"))
+    mode, reason, selected_tier = hosted_fleet_lane(reason, lambda lane: runtime_policy.route_tier(lane, _RUNTIME_POLICY, fallback="code")) if mode == "fleet" and active_scope is not None else (mode, reason, selected_tier)  # fleet state is operator-global: never announce then refuse it
     selected_tier, reason = _capability_refined_tier(prompt, selected_tier, reason)
     resolved_project = _resolve_project(handoff.project) or ""
     if mode == "inspection" or (mode == handoff.requested_mode == "workbench"

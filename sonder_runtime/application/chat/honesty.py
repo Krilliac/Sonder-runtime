@@ -712,7 +712,8 @@ def guard_unbacked_work_run_claim(
         return reply
     quoted = user_text if isinstance(user_text, str) else ""
     quoted_ids = frozenset(_WORK_RUN_ID_RE.findall(quoted)) if "wr-" in quoted else frozenset()
-    unknown, checked = "", set()
+    unknown = ""
+    checked: set[str] = set()
     for match in _WORK_RUN_ID_RE.finditer(reply):
         run_id = match.group(0)
         if run_id in checked or run_id in quoted_ids:
