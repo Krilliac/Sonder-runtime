@@ -87,7 +87,6 @@ Keep the small, constantly-used tiers warm and let the large specialists swap in
 
 ```bash
 export SONDER_KEEP_ALIVE=30m          # hold warm generative models longer
-export SONDER_EMBED_KEEP_ALIVE=30m    # hold the embedder warm too
 export OLLAMA_MAX_LOADED_MODELS=2     # if memory allows more than one resident
 ```
 

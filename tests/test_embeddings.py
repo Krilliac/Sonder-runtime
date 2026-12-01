@@ -138,9 +138,9 @@ def test_serving_digest_is_authoritative_over_loopback_filesystem(
 _REMOTE_EMBED_BASE = "https://example.test:11437"
 # One fenced embed: read the serving digest, request the vector, read it again.
 _FENCED_EMBED = [
-    _REMOTE_EMBED_BASE + "/v1/sonder/identity?model=nomic-embed-text%3Alatest",
+    _REMOTE_EMBED_BASE + "/v1/sonder/identity?model=nomic-embed-text",
     _REMOTE_EMBED_BASE + "/v1/embeddings",
-    _REMOTE_EMBED_BASE + "/v1/sonder/identity?model=nomic-embed-text%3Alatest",
+    _REMOTE_EMBED_BASE + "/v1/sonder/identity?model=nomic-embed-text",
 ]
 
 
@@ -322,3 +322,60 @@ def test_local_manifest_revision_without_user_home_uses_only_configured_models(m
     monkeypatch.delenv("OLLAMA_MODELS", raising=False)
     assert e.local_manifest_revision("nomic-embed-text") == ""
     assert e.local_manifest_revision("nomic-embed-text", tmp_path) == ""
+
+
+def _capture_embed_body(monkeypatch):
+    import json
+
+    sent = []
+
+    def fake_open_url(request, timeout=30, **kwargs):
+        sent.append(json.loads(request.data.decode("utf-8")))
+        return FakeResponse(json.dumps({"data": [{"index": 0, "embedding": [0.1, 0.2]}]}).encode("utf-8"))
+
+    monkeypatch.setattr(e.ollama_endpoint, "open_url", fake_open_url)
+    monkeypatch.setattr(e.ollama_endpoint, "configured_origin", lambda *a, **k: "http://127.0.0.1:11437")
+    monkeypatch.setattr(e, "current_revision", lambda **k: "rev-test")
+    monkeypatch.setattr(e, "refresh_runtime_revision", lambda **k: "rev-test")
+    monkeypatch.setattr(e, "EMBED_MODEL", "nomic-embed-text")
+    monkeypatch.setattr(e, "expected_dimension", lambda *a, **k: None)
+    return sent
+
+
+def test_wire_model_name_keeps_caller_spelling_and_strips_latest(monkeypatch):
+    monkeypatch.setattr(e, "EMBED_MODEL", "nomic-embed-text")
+
+    assert e.wire_model_name("nomic-embed-text") == "nomic-embed-text"
+    assert e.wire_model_name("NOMIC-embed-text:latest") == "NOMIC-embed-text"
+    assert e.wire_model_name("foo:latest") == "foo"
+    assert e.wire_model_name("Foo:LATEST") == "Foo"
+    assert e.wire_model_name("foo:7b") == "foo:7b"
+    assert e.wire_model_name("") == ""
+
+    # configure_model() casefolds EMBED_MODEL; it must not rewrite the caller's case.
+    monkeypatch.setattr(e, "EMBED_MODEL", "foo-embed:latest")
+    assert e.wire_model_name("Foo-Embed") == "Foo-Embed"
+    assert e.wire_model_name("foo-embed:latest") == "foo-embed"
+
+
+def test_embed_puts_bare_id_on_the_wire_but_keeps_canonical_identity(monkeypatch):
+    sent = _capture_embed_body(monkeypatch)
+
+    for requested in ("nomic-embed-text", "NOMIC-embed-text:latest", "nomic-embed-text:latest"):
+        vector = e.embed("hello " + requested, base="http://127.0.0.1:11437", model=requested)
+        assert vector is not None
+        assert e.provenance(vector)["model"] == "nomic-embed-text:latest"
+
+    assert [body["model"] for body in sent] == [
+        "nomic-embed-text", "NOMIC-embed-text", "nomic-embed-text",
+    ]
+
+
+def test_embed_strips_latest_from_an_unrelated_model_on_the_wire(monkeypatch):
+    sent = _capture_embed_body(monkeypatch)
+
+    vector = e.embed("unrelated", base="http://127.0.0.1:11437", model="foo:latest")
+
+    assert vector is not None
+    assert sent[0]["model"] == "foo"
+    assert e.provenance(vector)["model"] == "foo:latest"

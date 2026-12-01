@@ -47,7 +47,9 @@ from ...application.build.ports import (
 )
 from ...application.context import OperationContext
 from ...application.execution.process_jobs import ProcessJobRequest
-from ...application.ports.jobs import JobIdentity, JobRecord, JobStatus
+from ...application.ports.jobs import (
+    JobIdentity, JobRecord, JobStatus, process_tree_not_contained,
+)
 from ...platform import runtime_threads
 from ...platform.private_files import ensure_private_dir
 
@@ -531,10 +533,17 @@ class ProcessBuildLauncher:
         return record, exit_code, pending
 
     def cancel(self, job_id: str, reason: str) -> bool:
-        """Cancel the job's process tree; True once cleanup is proven."""
+        """Cancel the job's process tree; True once cleanup is proven.
+
+        A bounded wait for a terminal record is the proof, unless that record
+        carries the "process tree not contained" marker.  An ``uncontained``
+        result is final and returns False without waiting.
+        """
         result = self._provider_getter().cancel(job_id, reason=reason)
         if getattr(result, "cleanup_completed", False):
             cleaned = True
+        elif getattr(result, "uncontained", False):
+            cleaned = False  # final: no retry can prove this tree gone; skip the poll
         else:
             deadline = time.monotonic() + _CANCEL_PROOF_SECONDS
             pause = threading.Event()
@@ -542,7 +551,7 @@ class ProcessBuildLauncher:
             while time.monotonic() < deadline:
                 record = self.poll(job_id)
                 if record is not None and record.is_terminal:
-                    cleaned = True
+                    cleaned = not process_tree_not_contained(record)
                     break
                 pause.wait(0.1)
         with self._lock:

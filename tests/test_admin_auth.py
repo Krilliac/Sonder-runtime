@@ -214,7 +214,7 @@ def test_rate_limit_is_atomic_across_concurrent_connections(monkeypatch, tmp_pat
             "SELECT count FROM account_rate WHERE username=?",
             (account["username"],),
         ).fetchone()
-        assert row["count"] == attempts
+        assert row["count"] == admin_auth.DEFAULT_RATE_LIMIT
     finally:
         check.close()
 
@@ -386,5 +386,131 @@ def test_l03_legacy_pbkdf2_hashes_remain_verifiable():
                 admin_auth.login(conn, username, "WrongLegacy#999")
             with pytest.raises(PermissionError):
                 admin_auth.reauthenticate(conn, token, "WrongLegacy#999")
+    finally:
+        conn.close()
+
+
+def test_rate_limit_prunes_expired_windows_and_skips_writes_when_over_limit(monkeypatch):
+    conn = memory_store.connect(":memory:")
+    try:
+        alice = admin_auth.register(conn, "alice", "password123")
+        bob = admin_auth.register(conn, "bob", "password123")
+        now = [1_700_000_000]
+        monkeypatch.setattr(admin_auth, "_now", lambda: now[0])
+
+        # Record historical rate buckets for alice and bob in earlier minutes.
+        assert admin_auth.rate_limit(conn, alice) == (True, "")
+        assert admin_auth.rate_limit(conn, bob) == (True, "")
+        now[0] += admin_auth.RATE_WINDOW_SECONDS * 10
+
+        # Advancing past retention window prunes old account_rate buckets.
+        assert admin_auth.rate_limit(conn, alice) == (True, "")
+        windows = [
+            row["window_start"]
+            for row in conn.execute("SELECT window_start FROM account_rate").fetchall()
+        ]
+        current_window = (now[0] // admin_auth.RATE_WINDOW_SECONDS) * admin_auth.RATE_WINDOW_SECONDS
+        assert windows == [current_window]
+
+        # Fill alice up to DEFAULT_RATE_LIMIT, then confirm rejected calls do not write.
+        assert admin_auth.rate_limit(
+            conn, alice, cost=admin_auth.DEFAULT_RATE_LIMIT - 1
+        ) == (True, "")
+        for _ in range(5):
+            ok, msg = admin_auth.rate_limit(conn, alice)
+            assert ok is False
+            assert "rate limit" in msg
+        count = conn.execute(
+            "SELECT count FROM account_rate WHERE username=? AND window_start=?",
+            (alice["username"], current_window),
+        ).fetchone()["count"]
+        assert count == admin_auth.DEFAULT_RATE_LIMIT
+    finally:
+        conn.close()
+
+
+def test_login_prunes_expired_and_old_revoked_sessions(monkeypatch):
+    conn = memory_store.connect(":memory:")
+    try:
+        now = [1_700_000_000]
+        monkeypatch.setattr(admin_auth, "_now", lambda: now[0])
+        admin_auth.register(conn, "alice", "password123")
+
+        # 1. Session that will expire naturally.
+        expired_tok, _ = admin_auth.login(conn, "alice", "password123")
+        now[0] += admin_auth.SESSION_TTL_SECONDS + 60
+        # 2. Session revoked past grace period (still well before SESSION_TTL_SECONDS).
+        old_revoked_tok, _ = admin_auth.login(conn, "alice", "password123")
+        admin_auth.revoke_session(conn, old_revoked_tok)
+        now[0] += admin_auth.SESSION_REVOKED_GRACE_SECONDS + 60
+        # 3. Recently revoked session within grace period before logging in again.
+        recent_revoked_tok, _ = admin_auth.login(conn, "alice", "password123")
+        admin_auth.revoke_session(conn, recent_revoked_tok)
+
+        live_tok, _ = admin_auth.login(conn, "alice", "password123")
+        hashes = {
+            row["token_hash"]
+            for row in conn.execute("SELECT token_hash FROM account_sessions").fetchall()
+        }
+        assert admin_auth._hash_token(expired_tok) not in hashes
+        assert admin_auth._hash_token(old_revoked_tok) not in hashes
+        assert admin_auth._hash_token(recent_revoked_tok) in hashes
+        assert admin_auth._hash_token(live_tok) in hashes
+    finally:
+        conn.close()
+
+
+@pytest.mark.parametrize("bad_conn", [object(), None, "accounts.db"])
+def test_billing_fails_closed_on_a_connection_that_cannot_execute(bad_conn):
+    """A wrong connection type is a bug, never an unlimited, unmetered account."""
+    account = {"username": "alice", "role": "user", "tier": "free", "dev_flags": ""}
+    with pytest.raises(AttributeError):
+        admin_auth.rate_limit(bad_conn, account)
+    with pytest.raises(AttributeError):
+        admin_auth.meter_usage(bad_conn, account, admin_auth.CHAT_REQUEST_TOKEN_ESTIMATE)
+
+
+def test_login_prune_keeps_a_session_authenticate_still_accepts(monkeypatch):
+    """Prune and authenticate share one expiry rule: ``expires_ts < now`` is expired."""
+    conn = memory_store.connect(":memory:")
+    try:
+        now = [1_700_000_000]
+        monkeypatch.setattr(admin_auth, "_now", lambda: now[0])
+        admin_auth.register(conn, "alice", "password123")
+        boundary_tok, _ = admin_auth.login(conn, "alice", "password123")
+        now[0] += admin_auth.SESSION_TTL_SECONDS  # expires_ts == now: still live
+        assert admin_auth.authenticate(conn, boundary_tok)["username"] == "alice"
+        admin_auth.login(conn, "alice", "password123")
+        assert admin_auth.authenticate(conn, boundary_tok)["username"] == "alice"
+        now[0] += 1
+        admin_auth.login(conn, "alice", "password123")
+        assert admin_auth.authenticate(conn, boundary_tok) is None
+        hashes = {
+            row["token_hash"]
+            for row in conn.execute("SELECT token_hash FROM account_sessions").fetchall()
+        }
+        assert admin_auth._hash_token(boundary_tok) not in hashes
+    finally:
+        conn.close()
+
+
+def test_session_prune_statements_use_an_index(monkeypatch):
+    conn = memory_store.connect(":memory:")
+    try:
+        admin_auth.init(conn)
+        statements: list[str] = []
+        conn.set_trace_callback(statements.append)
+        monkeypatch.setattr(admin_auth, "_now", lambda: 1_700_000_000)
+        admin_auth.register(conn, "alice", "password123")
+        admin_auth.login(conn, "alice", "password123")
+        conn.set_trace_callback(None)
+        prunes = [s for s in statements if s.lstrip().upper().startswith("DELETE FROM ACCOUNT_SESSIONS")]
+        assert prunes, statements
+        for statement in prunes:
+            plan = " ".join(
+                str(row[-1]) for row in conn.execute("EXPLAIN QUERY PLAN " + statement).fetchall()
+            )
+            assert "USING INDEX" in plan or "USING COVERING INDEX" in plan, (statement, plan)
+            assert "SCAN account_sessions" not in plan, (statement, plan)
     finally:
         conn.close()

@@ -1,8 +1,9 @@
 """One-click local engine bootstrap for bundled Sonder Runtime installs.
 
-The lightweight path uses host Python/Ollama and may download missing pieces.
-A sealed platform engine bundle supplies Python, Ollama, and model weights for a
-strictly offline setup. Both paths create the stable ``sonder:latest`` alias.
+The lightweight path uses host Python and a local Sonder Inference server
+(``sonder-infer serve``). A sealed platform engine bundle supplies Python and
+model weights for a strictly offline setup. Both paths verify Python runtime
+dependencies, Sonder Inference reachability, and served models.
 """
 from __future__ import annotations
 
@@ -176,6 +177,93 @@ def ensure_ollama_running(
     )
 
 
+def _served_model_ids(payload: object) -> list[str]:
+    if not isinstance(payload, dict):
+        return []
+    ids: list[str] = []
+    for key in ("data", "models"):
+        entries = payload.get(key)
+        if not isinstance(entries, list):
+            continue
+        for item in entries:
+            if isinstance(item, str) and item.strip():
+                ids.append(item.strip())
+            elif isinstance(item, dict):
+                raw = item.get("id") or item.get("name") or item.get("model")
+                if isinstance(raw, str) and raw.strip():
+                    ids.append(raw.strip())
+    return list(dict.fromkeys(ids))
+
+
+def check_inference_models(
+    model: str,
+    *,
+    explicit_model: bool = False,
+    model_dir: str = "",
+    env: dict[str, str] | None = None,
+) -> tuple[bool, str]:
+    """Verify Sonder Inference's model store and advertised ``/v1/models`` list."""
+    import json
+    import urllib.error
+    import urllib.request
+
+    if model_dir:
+        directory = Path(model_dir).expanduser()
+        if not directory.is_dir():
+            return False, (
+                f"Model directory {model_dir!r} does not exist; import models with "
+                "`sonder-infer models import-ollama` or pass a valid `--model-dir`."
+            )
+        has_gguf = any(directory.glob("*.gguf")) or any(directory.glob("*/*.gguf"))
+        has_manifests = (directory / "manifests").is_dir()
+        if not (has_gguf or has_manifests):
+            return False, (
+                f"Model directory {model_dir!r} contains no .gguf models or manifests; "
+                "import models with `sonder-infer models import-ollama` or point "
+                "`--model-dir` at your GGUF directory."
+            )
+
+    process_env = dict(os.environ if env is None else env)
+    try:
+        client_env = ollama_endpoint.client_environment(process_env)
+    except ValueError as exc:
+        return False, "Sonder Inference endpoint blocked: %s" % exc
+    from sonder_runtime.adapters.inference.sonder_inference_gateway import si_auth_headers
+    from sonder_runtime.domain import ollama_policy
+
+    origin = client_env["SONDER_INFERENCE_BASE_URL"].rstrip("/")
+    headers: dict[str, str] = {"Accept": "application/json", **si_auth_headers(origin, env=process_env)}
+    allow_remote = ollama_policy.remote_allowed(process_env)
+    try:
+        req = urllib.request.Request(origin + "/v1/models", headers=headers, method="GET")
+        with ollama_endpoint.open_url(req, timeout=5, allow_remote=allow_remote) as resp:
+            raw = resp.read(1_048_576)
+        payload = json.loads(raw.decode("utf-8"))
+    except (OSError, TimeoutError, ValueError, urllib.error.URLError) as exc:
+        return False, (
+            f"Could not query Sonder Inference /v1/models at {origin}: {exc}; "
+            "verify `sonder-infer serve` is running."
+        )
+
+    served = _served_model_ids(payload)
+    if not served:
+        return False, (
+            f"Sonder Inference at {origin} serves no models; register models with "
+            "`sonder-infer models import-ollama` or start `sonder-infer serve --model-dir <dir>`."
+        )
+    if explicit_model and model not in served:
+        preview = ", ".join(served[:5])
+        return False, (
+            f"Requested model {model!r} is not listed by Sonder Inference at {origin} "
+            f"(available: {preview}); register it with `sonder-infer models import-ollama` "
+            "or start `sonder-infer serve --model-dir <dir>`."
+        )
+    if model in served:
+        return True, f"Sonder Inference at {origin} serves {model!r}."
+    preview = ", ".join(served[:5])
+    return True, f"Sonder Inference at {origin} serves {len(served)} model(s): {preview}."
+
+
 def ensure_python_deps(
     python_executable: str | os.PathLike[str] | None = None,
     *,
@@ -293,6 +381,11 @@ def main(argv=None):
         "--bundle",
         default="",
         help=f"explicit directory containing {engine_bundle.MANIFEST_NAME}",
+    )
+    parser.add_argument(
+        "--model-dir",
+        default="",
+        help="local GGUF / Sonder Inference model directory to verify",
     )
     args = parser.parse_args(argv)
 
@@ -422,7 +515,7 @@ def main(argv=None):
         return 3
 
     ok, msg = ensure_ollama_running(ollama, env=process_env)
-    print("  ollama: %s" % msg)
+    print("  inference: %s" % msg)
     if not ok:
         return 2
 
@@ -430,22 +523,15 @@ def main(argv=None):
     process_env.setdefault("SONDER_NUM_THREAD", str(os.cpu_count() or 4))
     process_env.setdefault("SONDER_NUM_GPU", "999")
     process_env.setdefault("SONDER_NUM_BATCH", "512")
-    process_env.setdefault("OLLAMA_FLASH_ATTENTION", "1")
-    command = [
-        str(python_executable),
-        str(ROOT / "scripts" / "setup_alias.py"),
-        "--model",
+    explicit_model = bool(requested)
+    ok, msg = check_inference_models(
         model,
-        "--embed-model",
-        process_env.get("SONDER_EMBED_MODEL", _list_values()["default_embedding_model"]),
-        "--ollama",
-        ollama,
-    ]
-    if offline:
-        command.append("--offline")
-    setup_env = ollama_endpoint.client_environment(process_env)
-    result = _run(command, env=setup_env, cwd=str(ROOT))
-    return result.returncode
+        explicit_model=explicit_model,
+        model_dir=args.model_dir.strip(),
+        env=process_env,
+    )
+    print("  models: %s" % msg)
+    return 0 if ok else 2
 
 
 if __name__ == "__main__":

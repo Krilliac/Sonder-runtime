@@ -1,4 +1,10 @@
-"""Create Sonder Runtime's stable Ollama alias safely online or offline."""
+"""Retired Ollama alias setup stub.
+
+Local Ollama alias creation (``ollama pull`` / ``ollama create sonder:latest``)
+is retired under RET-05. Register and serve models through Sonder Inference
+(``sonder-infer models import-ollama`` or ``sonder-infer serve --model-dir``).
+This module is retained as a clear refusal stub and for pure helper utilities.
+"""
 from __future__ import annotations
 
 import sys as _sonder_sys
