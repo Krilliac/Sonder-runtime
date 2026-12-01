@@ -1806,6 +1806,7 @@ The tables below group additional `SONDER_*` variables read directly by `sonder_
 | `SONDER_HTTP_WORK_RUNS_DB` | `<state>/http_work_runs.db` | Override path for the durable routed HTTP work-runs SQLite database. |
 | `SONDER_HTTP_WORK_RUN_LIMIT` | `512` | Maximum stored HTTP work-run rows (clamped `16..100000`). |
 | `SONDER_HTTP_WORK_RUN_RETENTION_SECONDS` | `604800` (7 d) | Retention window for finished HTTP work runs (clamped `3600..2592000`). |
+| `SONDER_HTTP_WORK_RUN_STALE_SECONDS` | `60` | Seconds a `running` HTTP work-run row may go without a heartbeat before a peer process can mark it `interrupted`; a provably live owner's rows are never touched (clamped `5..86400`; `adapters/persistence/http_work_runs.py`). |
 | `SONDER_OWNER_MAX_INFLIGHT` | `2` | Per-owner concurrent request cap in HTTP lifecycle admission (`adapters/web/lifecycle.py`). |
 | `SONDER_SERVED_RECEIPT_LIMIT` | `4096` | Maximum persisted served-action receipts (clamped `1..1000000`). |
 | `SONDER_SERVED_RECEIPT_OWNER_LIMIT` | `512` | Per-owner served-action receipt cap (clamped `1..1000000`). |
@@ -1892,6 +1893,8 @@ The tables below group additional `SONDER_*` variables read directly by `sonder_
 | `SONDER_NPU_PROBE`, `SONDER_NPU_DETECTED`, `SONDER_NPU_VENDOR`, `SONDER_NPU_NAME` | probed | Hardware-profile NPU probe toggle and NPU detection overrides (`platform/system_profile.py`). |
 | `SONDER_NPU_MIN_FREE_RAM_GB`, `SONDER_NPU_MAX_RSS_MB`, `SONDER_NPU_IDLE_UNLOAD_S`, `SONDER_NPU_CIRCUIT_COOLDOWN_S` | broker defaults | Resource guardrails, idle unload timeout, and circuit-breaker cooldown for the NPU worker (`npu_broker.py`). |
 | `SONDER_NPU_TEST_HOOKS` | `0` | Test-only gate enabling deterministic NPU simulator hooks (`npu_broker.py`). |
+| `SONDER_SMOKE` | unset | Not read by the runtime. The only `SONDER_*` key a project manifest's `smoke.env` may set (alongside `SDL_*` / `PYGAME_*` engine settings); it is passed to the project's own smoke run, which can use it to switch to a headless smoke mode (`domain/projects/manifest.py`). |
+| `SONDER_SMOKE_OK` | `SONDER_SMOKE_OK` | Default marker a project's smoke run must print; the value of `smoke.expect` in `sonder-project.json` when omitted (non-empty plain text, at most 200 characters). Not an environment variable the runtime reads (`domain/projects/manifest.py`). |
 
 ## One user-global file
 
