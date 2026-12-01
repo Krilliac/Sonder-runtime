@@ -161,6 +161,10 @@ def _sensitive_directory(path: Path) -> str:
     even with ``include_ignored``, on purpose: repository metadata (config,
     packed refs, logs, hooks) is control state, not workspace text.
     """
+    if file_ops.is_protected_projects_path(path):
+        # A project folder the user has not listed is managed by project
+        # tools; a search from a parent folder never enters it.
+        return "project_folder"
     name = path.name.casefold()
     if name not in file_ops.SENSITIVE_READ_DIRECTORIES:
         return ""
@@ -171,6 +175,8 @@ def _sensitive_directory(path: Path) -> str:
 
 def _credential_directory(path: Path) -> str:
     """Skip reason for a credential-store directory a listing walk must not enter."""
+    if file_ops.is_protected_projects_path(path):
+        return "project_folder"
     return "credential_store" if file_ops.is_credential_store(path) else ""
 
 
