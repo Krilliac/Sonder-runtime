@@ -48,6 +48,49 @@ void main() {
     expect(riskColor(dark, 'safe'), isNot(riskColor(dark, 'ask')));
   });
 
+  test('risk and mode tones follow the high-contrast palette when given it',
+      () {
+    final dark = ColorScheme.fromSeed(
+      seedColor: Colors.teal,
+      brightness: Brightness.dark,
+    );
+    for (final tokens in [
+      SonderTokens.darkHighContrast,
+      SonderTokens.lightHighContrast,
+    ]) {
+      expect(riskColor(dark, 'safe', tokens: tokens), tokens.ok);
+      expect(riskColor(dark, 'ask', tokens: tokens), tokens.warn);
+      expect(riskColor(dark, 'mutation', tokens: tokens), tokens.mutation);
+      expect(riskColor(dark, 'execution', tokens: tokens), tokens.execution);
+      expect(riskColor(dark, 'dangerous', tokens: tokens), tokens.danger);
+      expect(riskColor(dark, 'unclassified', tokens: tokens), tokens.muted);
+      expect(permissionModeColor(dark, 'plan', tokens: tokens), tokens.muted);
+      expect(permissionModeColor(dark, 'manual', tokens: tokens), tokens.text);
+      expect(permissionModeColor(dark, 'auto', tokens: tokens), tokens.warn);
+      // Unknown values stay neutral whatever the palette.
+      expect(riskColor(dark, 'future-policy', tokens: tokens), dark.outline);
+      expect(permissionModeColor(dark, 'future-mode', tokens: tokens),
+          dark.outline);
+    }
+  });
+
+  testWidgets('the mode chip draws its tone from the high-contrast theme',
+      (tester) async {
+    late Color tone;
+    await tester.pumpWidget(MaterialApp(
+      theme: SonderTheme.highContrastDark,
+      home: Builder(builder: (context) {
+        tone = permissionModeColor(
+          Theme.of(context).colorScheme,
+          'acceptEdits',
+          tokens: SonderTokens.of(context),
+        );
+        return const SizedBox();
+      }),
+    ));
+    expect(tone, SonderTokens.darkHighContrast.warn);
+  });
+
   test('both themes carry the token extension and the bundled faces', () {
     for (final theme in [SonderTheme.dark, SonderTheme.light]) {
       final tokens = theme.extension<SonderTokens>();
