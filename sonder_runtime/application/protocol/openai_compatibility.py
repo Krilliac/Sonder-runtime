@@ -80,6 +80,13 @@ def _messages(value: Any) -> tuple[dict[str, str], ...]:
     return tuple(result)
 
 
+_RESPONSES_CONTINUATION_FIELDS = (
+    "previous_response_id",
+    "conversation",
+    "conversation_id",
+)
+
+
 def _responses_messages(value: Any) -> tuple[dict[str, str], ...]:
     if isinstance(value, str):
         return ({"role": "user", "content": _text(value, "input")},)
@@ -88,6 +95,10 @@ def _responses_messages(value: Any) -> tuple[dict[str, str], ...]:
     messages = []
     for index, raw in enumerate(value):
         item = _object(raw, "input[%d]" % index)
+        if item.get("type") == "item_reference":
+            raise CompatibilityError(
+                "input[%d] item_reference continuation is not supported" % index
+            )
         role = item.get("role", "user")
         content = item.get("content")
         # Support the common Responses input_text part, but not multimodal or
@@ -104,6 +115,74 @@ def _responses_messages(value: Any) -> tuple[dict[str, str], ...]:
             raise CompatibilityError("input[%d].role is unsupported" % index)
         messages.append({"role": role, "content": _text(content, "input[%d].content" % index)})
     return _messages(messages)
+
+
+def _usage_detail(usage: Mapping[str, Any], names: tuple[str, str], field: str) -> int:
+    """One detail count from Responses- or chat-shaped usage; 0 when unreported."""
+    for name in names:
+        details = usage.get(name)
+        if isinstance(details, Mapping) and details.get(field) is not None:
+            return int(details[field])
+    return 0
+
+
+def _responses_usage(usage: Mapping[str, Any]) -> dict[str, Any]:
+    """Map usage to the Responses ``ResponseUsage`` shape.
+
+    ``ResponseUsage`` (openai/openai-openapi) requires ``input_tokens``,
+    ``input_tokens_details.cached_tokens``, ``output_tokens``,
+    ``output_tokens_details.reasoning_tokens`` and ``total_tokens``.  The
+    details come from the Responses names or the chat ``prompt_tokens_details``
+    / ``completion_tokens_details``; an unreported count is 0.  Chat-shaped
+    keys are never forwarded under their chat names.
+    """
+    if not usage:
+        return {}
+    mapped: dict[str, Any] = {}
+    input_tokens = (
+        usage["input_tokens"]
+        if "input_tokens" in usage
+        else usage.get("prompt_tokens")
+    )
+    output_tokens = (
+        usage["output_tokens"]
+        if "output_tokens" in usage
+        else usage.get("completion_tokens")
+    )
+    if input_tokens is not None:
+        mapped["input_tokens"] = int(input_tokens)
+        mapped["input_tokens_details"] = {
+            "cached_tokens": _usage_detail(
+                usage, ("input_tokens_details", "prompt_tokens_details"), "cached_tokens",
+            ),
+        }
+    if output_tokens is not None:
+        mapped["output_tokens"] = int(output_tokens)
+        mapped["output_tokens_details"] = {
+            "reasoning_tokens": _usage_detail(
+                usage, ("output_tokens_details", "completion_tokens_details"), "reasoning_tokens",
+            ),
+        }
+    if "total_tokens" in usage and usage["total_tokens"] is not None:
+        mapped["total_tokens"] = int(usage["total_tokens"])
+    elif "input_tokens" in mapped or "output_tokens" in mapped:
+        mapped["total_tokens"] = int(mapped.get("input_tokens", 0)) + int(
+            mapped.get("output_tokens", 0)
+        )
+    for key, value in usage.items():
+        if key not in {
+            "prompt_tokens",
+            "completion_tokens",
+            "input_tokens",
+            "output_tokens",
+            "total_tokens",
+            "input_tokens_details",
+            "output_tokens_details",
+            "prompt_tokens_details",
+            "completion_tokens_details",
+        }:
+            mapped[key] = value
+    return mapped
 
 
 class OpenAICompatibility:
@@ -130,12 +209,25 @@ class OpenAICompatibility:
         model = _text(payload.get("model"), "model")
         if operation == "chat.completions":
             messages = _messages(payload.get("messages"))
+            reserved = {"model", "messages", "input", "stream"}
         else:
+            for field_name in _RESPONSES_CONTINUATION_FIELDS:
+                if payload.get(field_name) is not None:
+                    raise CompatibilityError(
+                        "%s is not supported on the stateless Responses route"
+                        % field_name
+                    )
             messages = _responses_messages(payload.get("input"))
+            reserved = {
+                "model",
+                "messages",
+                "input",
+                "stream",
+                *_RESPONSES_CONTINUATION_FIELDS,
+            }
         stream = payload.get("stream", False)
         if not isinstance(stream, bool):
             raise CompatibilityError("stream must be a boolean")
-        reserved = {"model", "messages", "input", "stream"}
         options = {key: value for key, value in payload.items() if key not in reserved}
         result = CanonicalRequest(operation, model, messages, stream, options,
                                   payload.get("metadata") if isinstance(payload.get("metadata"), Mapping) else {})
@@ -213,6 +305,10 @@ class OpenAICompatibility:
                     text = "".join(parts)
             text = _text(text, "output_text")
             finish = payload.get("status") or "completed"
+            if finish == "incomplete":
+                details = payload.get("incomplete_details")
+                if isinstance(details, Mapping) and details.get("reason") == "max_output_tokens":
+                    finish = "length"
             response_id = _text(payload.get("id"), "id")
         usage = payload.get("usage") or {}
         if not isinstance(usage, Mapping):
@@ -234,9 +330,24 @@ class OpenAICompatibility:
                                   "finish_reason": response.finish_reason}],
                     "usage": dict(response.usage)}
         if operation == "responses":
-            return {"id": response.response_id, "object": "response", "model": response.model,
-                    "status": "completed", "output_text": response.text,
-                    "output": [{"type": "message", "role": "assistant",
-                                 "content": [{"type": "output_text", "text": response.text}]}],
-                    "usage": dict(response.usage)}
+            is_length = response.finish_reason == "length"
+            is_incomplete = is_length or response.finish_reason == "incomplete"
+            rendered: dict[str, Any] = {
+                "id": response.response_id,
+                "object": "response",
+                "model": response.model,
+                "status": "incomplete" if is_incomplete else "completed",
+                "output_text": response.text,
+                "output": [
+                    {
+                        "type": "message",
+                        "role": "assistant",
+                        "content": [{"type": "output_text", "text": response.text}],
+                    }
+                ],
+                "usage": _responses_usage(response.usage),
+            }
+            if is_length:
+                rendered["incomplete_details"] = {"reason": "max_output_tokens"}
+            return rendered
         raise CompatibilityError("unsupported operation")

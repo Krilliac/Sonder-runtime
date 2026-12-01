@@ -435,9 +435,13 @@ def test_static_default_operations_remain_concurrent_without_holding_policy_lock
     entered = threading.Barrier(3)
     release = threading.Event()
     errors, results = [], []
+    waited = threading.local()
     def opened(*_a, **_kw):
         assert not endpoint._embedding_policy_lock._is_owned()
-        entered.wait(3)
+        # One rendezvous per thread: serving_model_revision may try several id spellings.
+        if not getattr(waited, "done", False):
+            waited.done = True
+            entered.wait(3)
         assert release.wait(3)
         return io.BytesIO(b'{"models":[]}')
     monkeypatch.setattr(endpoint._OPENER, "open", opened)

@@ -10,10 +10,12 @@ import 'ui/status_vocab.dart';
 /// a known safe or permissive value. Every colour here is paired with a
 /// label or a glyph by its callers, so meaning is never carried by colour
 /// alone.
-Color riskColor(ColorScheme scheme, String risk) {
-  final tokens = scheme.brightness == Brightness.dark
-      ? SonderTokens.dark
-      : SonderTokens.light;
+///
+/// Pass the ambient [tokens] (`SonderTokens.of(context)`) so the tone comes
+/// from the palette on screen, high contrast included. Without them the
+/// standard dark or light set is chosen from [scheme]'s brightness.
+Color riskColor(ColorScheme scheme, String risk, {SonderTokens? tokens}) {
+  tokens ??= _standardTokens(scheme);
   switch (risk) {
     case 'safe':
       return tokens.ok;
@@ -78,14 +80,17 @@ String riskLabel(String risk) {
 /// [modeStyle] (lib/ui/status_vocab.dart): plan muted, manual text,
 /// acceptEdits warn, auto warn (drawn strong by callers that show the word;
 /// see [permissionModeIsStrong]). Unknown modes remain neutral rather than
-/// borrowing another meaning.
-Color permissionModeColor(ColorScheme scheme, String mode) {
-  final tokens = scheme.brightness == Brightness.dark
-      ? SonderTokens.dark
-      : SonderTokens.light;
+/// borrowing another meaning. [tokens] as for [riskColor].
+Color permissionModeColor(ColorScheme scheme, String mode,
+    {SonderTokens? tokens}) {
   if (modeRank(mode) < 0) return scheme.outline;
-  return modeStyle(mode).color(tokens);
+  return modeStyle(mode).color(tokens ?? _standardTokens(scheme));
 }
+
+SonderTokens _standardTokens(ColorScheme scheme) =>
+    scheme.brightness == Brightness.dark
+        ? SonderTokens.dark
+        : SonderTokens.light;
 
 /// Whether the mode word is drawn in the strong weight (auto).
 bool permissionModeIsStrong(String mode) => modeStyle(mode).strong;

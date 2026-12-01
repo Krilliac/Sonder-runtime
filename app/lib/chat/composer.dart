@@ -1,3 +1,5 @@
+import 'dart:async';
+
 import 'package:flutter/foundation.dart';
 import 'package:flutter/material.dart';
 
@@ -15,7 +17,8 @@ import '../settings/reasoning_effort.dart'
     show EffortPickerButton, parseEffortInput;
 import '../theme.dart';
 import '../ui/kit.dart' show QuietAction, RingMeter;
-import '../workspace_ui.dart' show conversationWidth;
+import '../workspace_ui.dart' show ReadingWidth;
+import 'context_sheet.dart';
 import 'model_picker.dart';
 
 // ---------------------------------------------------------------------------
@@ -341,6 +344,14 @@ class ChatComposer extends StatelessWidget {
   /// The status poll, for the context ring; null leaves the ring out.
   final ValueListenable<SystemInfo?>? status;
 
+  /// Submits a slash command (such as `/compact` from the context sheet)
+  /// through the composer's normal submit path.
+  final ValueChanged<String>? onSubmitCommand;
+
+  /// Whether a reply is streaming, as something the context sheet can keep
+  /// listening to after this widget rebuilds; null reads as never.
+  final ValueListenable<bool>? replyStreaming;
+
   const ChatComposer({
     super.key,
     required this.controller,
@@ -374,6 +385,8 @@ class ChatComposer extends StatelessWidget {
     this.alwaysShowExecutionMode = false,
     this.executionModeAgentAllowed = false,
     this.status,
+    this.onSubmitCommand,
+    this.replyStreaming,
   });
 
   @override
@@ -387,7 +400,7 @@ class ChatComposer extends StatelessWidget {
             SonderSpace.md, SonderSpace.sm, SonderSpace.md, SonderSpace.sm),
         child: Center(
           child: ConstrainedBox(
-            constraints: const BoxConstraints(maxWidth: conversationWidth),
+            constraints: BoxConstraints(maxWidth: ReadingWidth.of(context)),
             child: Column(
               mainAxisSize: MainAxisSize.min,
               children: [
@@ -461,12 +474,24 @@ class ComposerAction {
   final String label;
   final VoidCallback onSelected;
 
+  /// Optional section heading rendered above a contiguous run of actions in
+  /// the composer's "+" menu.
+  final String? group;
+
+  /// Why the action cannot be used right now, shown under its label; null
+  /// when it can.
+  final String? disabledReason;
+
   const ComposerAction({
     required this.id,
     required this.icon,
     required this.label,
     required this.onSelected,
+    this.group,
+    this.disabledReason,
   });
+
+  bool get enabled => disabledReason == null;
 }
 
 /// The composer's frame: a large rounded surface lifted off the page by a
@@ -627,7 +652,14 @@ class _ControlStrip extends StatelessWidget {
             if (status != null)
               LayoutId(
                 id: _StripSlot.ring,
-                child: _ContextRing(status: status, showPercent: c.desktop),
+                child: _ContextRing(
+                  status: status,
+                  showPercent: c.desktop,
+                  replyStreaming: c.replyStreaming,
+                  onPreviewCompaction: c.onSubmitCommand == null
+                      ? null
+                      : () => c.onSubmitCommand!('/compact'),
+                ),
               ),
             if (c.desktop)
               LayoutId(id: _StripSlot.hint, child: const _KeyboardHint()),
@@ -802,12 +834,34 @@ class _ActionsMenu extends StatelessWidget {
   final List<ComposerAction> actions;
   const _ActionsMenu({required this.actions});
 
+  static const double _groupHeaderHeight = 28;
+  static const double _dividerHeight = 8;
+
   @override
   Widget build(BuildContext context) {
     final tokens = SonderTokens.of(context);
+    final text = Theme.of(context).textTheme;
+    final labelStyle = text.labelSmall?.copyWith(
+      color: tokens.muted,
+      fontWeight: FontWeight.w600,
+    );
+    final reasonStyle = text.bodySmall?.copyWith(color: tokens.muted);
+    var groupHeaders = 0;
+    var dividers = 0;
+    String? seenGroup;
+    for (var i = 0; i < actions.length; i++) {
+      final group = actions[i].group;
+      if (group != seenGroup) {
+        if (i > 0) dividers++;
+        if (group != null) groupHeaders++;
+        seenGroup = group;
+      }
+    }
     // The menu rises from the button, clear of the text being written.
-    final menuHeight =
-        actions.length * kMinInteractiveDimension + 2 * SonderSpace.sm;
+    final menuHeight = actions.length * kMinInteractiveDimension +
+        groupHeaders * _groupHeaderHeight +
+        dividers * _dividerHeight +
+        2 * SonderSpace.sm;
     return PopupMenuButton<ComposerAction>(
       key: const Key('composer-actions'),
       tooltip: 'More actions',
@@ -815,20 +869,58 @@ class _ActionsMenu extends StatelessWidget {
       position: PopupMenuPosition.over,
       offset: Offset(0, -menuHeight),
       onSelected: (action) => action.onSelected(),
-      itemBuilder: (context) => [
-        for (final action in actions)
-          PopupMenuItem<ComposerAction>(
-            key: Key('composer-action-${action.id}'),
-            value: action,
-            child: Row(children: [
-              Icon(action.icon, size: 18, color: tokens.text2),
-              const SizedBox(width: SonderSpace.md),
-              Flexible(
-                child: Text(action.label, overflow: TextOverflow.ellipsis),
-              ),
-            ]),
-          ),
-      ],
+      itemBuilder: (context) {
+        final items = <PopupMenuEntry<ComposerAction>>[];
+        String? currentGroup;
+        for (var i = 0; i < actions.length; i++) {
+          final action = actions[i];
+          if (action.group != currentGroup) {
+            if (items.isNotEmpty) {
+              items.add(const PopupMenuDivider(height: _dividerHeight));
+            }
+            if (action.group != null) {
+              items.add(
+                _MenuGroupHeader<ComposerAction>(
+                  label: action.group!,
+                  style: labelStyle,
+                  height: _groupHeaderHeight,
+                ),
+              );
+            }
+            currentGroup = action.group;
+          }
+          final reason = action.disabledReason;
+          items.add(
+            PopupMenuItem<ComposerAction>(
+              key: Key('composer-action-${action.id}'),
+              value: action,
+              enabled: action.enabled,
+              child: Row(children: [
+                Icon(action.icon,
+                    size: 18,
+                    color: action.enabled ? tokens.text2 : tokens.muted),
+                const SizedBox(width: SonderSpace.md),
+                Flexible(
+                  child: reason == null
+                      ? Text(action.label, overflow: TextOverflow.ellipsis)
+                      : Column(
+                          mainAxisSize: MainAxisSize.min,
+                          crossAxisAlignment: CrossAxisAlignment.start,
+                          children: [
+                            Text(action.label,
+                                overflow: TextOverflow.ellipsis),
+                            Text(reason,
+                                style: reasonStyle,
+                                overflow: TextOverflow.ellipsis),
+                          ],
+                        ),
+                ),
+              ]),
+            ),
+          );
+        }
+        return items;
+      },
       // A 48 dp target around a 36 dp circle, like Send at the other end.
       child: SizedBox.square(
         dimension: SonderSpace.x5,
@@ -841,6 +933,44 @@ class _ActionsMenu extends StatelessWidget {
             child: Icon(Icons.add_rounded, size: 20, color: tokens.text2),
           ),
         ),
+      ),
+    );
+  }
+}
+
+/// A section heading inside a popup menu: read as a heading, not as a
+/// menu item that happens to be disabled, and never focusable or selectable.
+class _MenuGroupHeader<T> extends PopupMenuEntry<T> {
+  final String label;
+  final TextStyle? style;
+
+  @override
+  final double height;
+
+  const _MenuGroupHeader({
+    super.key,
+    required this.label,
+    required this.height,
+    this.style,
+  });
+
+  @override
+  bool represents(T? value) => false;
+
+  @override
+  State<_MenuGroupHeader<T>> createState() => _MenuGroupHeaderState<T>();
+}
+
+class _MenuGroupHeaderState<T> extends State<_MenuGroupHeader<T>> {
+  @override
+  Widget build(BuildContext context) {
+    return Semantics(
+      header: true,
+      child: Container(
+        height: widget.height,
+        alignment: AlignmentDirectional.centerStart,
+        padding: const EdgeInsets.symmetric(horizontal: SonderSpace.lg),
+        child: Text(widget.label, style: widget.style),
       ),
     );
   }
@@ -924,14 +1054,22 @@ String? contextUsageText(ContextHealth? ctx) {
       '($percent%)';
 }
 
-/// How full the session's context is: a small ring (and, on wide layouts,
-/// the percentage) whose tooltip states the numbers. It turns warn at 75%
-/// and danger at 90%. Hidden while the server does not report context (an
-/// account without host-wide status, offline).
+/// How full the session's context is: a focusable button showing a small ring
+/// (and, on wide layouts, the percentage) that opens [ContextSheet] with a
+/// usage breakdown and `/compact` preview. It turns warn at 75% and danger at
+/// 90%. Hidden while the server does not report context (an account without
+/// host-wide status, offline).
 class _ContextRing extends StatelessWidget {
   final ValueListenable<SystemInfo?> status;
   final bool showPercent;
-  const _ContextRing({required this.status, this.showPercent = false});
+  final VoidCallback? onPreviewCompaction;
+  final ValueListenable<bool>? replyStreaming;
+  const _ContextRing({
+    required this.status,
+    this.showPercent = false,
+    this.onPreviewCompaction,
+    this.replyStreaming,
+  });
 
   @override
   Widget build(BuildContext context) {
@@ -949,30 +1087,63 @@ class _ContextRing extends StatelessWidget {
         return Tooltip(
           key: const Key('context-ring'),
           message: words,
-          triggerMode: TooltipTriggerMode.tap,
-          // The ring's own label already says it.
+          // The button's own label already says it.
           excludeFromSemantics: true,
-          child: Padding(
-            padding: const EdgeInsets.symmetric(horizontal: SonderSpace.sm),
-            child: SizedBox(
-              height: 40,
-              child: Row(
-                mainAxisSize: MainAxisSize.min,
-                children: [
-                  RingMeter(value: fraction, semanticLabel: words),
-                  if (showPercent) ...[
-                    const SizedBox(width: SonderSpace.xs + SonderSpace.xxs),
-                    ExcludeSemantics(
-                      child: Text('${(fraction * 100).round()}%',
-                          key: const Key('context-ring-percent'),
-                          style: tokens.mono(11.5,
-                              color: RingMeter.colorFor(tokens, fraction) ==
-                                      tokens.accentText
-                                  ? tokens.muted
-                                  : RingMeter.colorFor(tokens, fraction))),
+          child: Semantics(
+            button: true,
+            label: words,
+            child: Material(
+              type: MaterialType.transparency,
+              child: InkWell(
+                borderRadius: BorderRadius.circular(SonderRadius.pill),
+                onTap: () => unawaited(showContextSheet(
+                  context,
+                  health: ctx,
+                  usageText: words,
+                  onPreviewCompaction: onPreviewCompaction,
+                  replyStreaming: replyStreaming,
+                )),
+                child: Padding(
+                  padding:
+                      const EdgeInsets.symmetric(horizontal: SonderSpace.sm),
+                  // Touch layouts (no percentage beside the ring) get a
+                  // full 48 dp target around the same small ring.
+                  child: ConstrainedBox(
+                    constraints: showPercent
+                        ? const BoxConstraints.tightFor(height: 40)
+                        : const BoxConstraints(
+                            minWidth: kMinInteractiveDimension -
+                                2 * SonderSpace.sm,
+                            minHeight: kMinInteractiveDimension,
+                            maxHeight: kMinInteractiveDimension,
+                          ),
+                    child: Row(
+                      mainAxisSize: MainAxisSize.min,
+                      mainAxisAlignment: MainAxisAlignment.center,
+                      children: [
+                        ExcludeSemantics(
+                          child:
+                              RingMeter(value: fraction, semanticLabel: words),
+                        ),
+                        if (showPercent) ...[
+                          const SizedBox(
+                              width: SonderSpace.xs + SonderSpace.xxs),
+                          ExcludeSemantics(
+                            child: Text('${(fraction * 100).round()}%',
+                                key: const Key('context-ring-percent'),
+                                style: tokens.mono(11.5,
+                                    color:
+                                        RingMeter.colorFor(tokens, fraction) ==
+                                                tokens.accentText
+                                            ? tokens.muted
+                                            : RingMeter.colorFor(
+                                                tokens, fraction))),
+                          ),
+                        ],
+                      ],
                     ),
-                  ],
-                ],
+                  ),
+                ),
               ),
             ),
           ),
@@ -1012,7 +1183,8 @@ class _RiskDot extends StatelessWidget {
                   width: SonderSpace.sm,
                   height: SonderSpace.sm,
                   decoration: BoxDecoration(
-                      color: riskColor(cs, risk), shape: BoxShape.circle),
+                      color: riskColor(cs, risk, tokens: tokens),
+                      shape: BoxShape.circle),
                 ),
               ),
             ),
@@ -1336,6 +1508,7 @@ class CommandPalette extends StatelessWidget {
   Widget _list(List<_PaletteRow> rows, TextTheme text) {
     return ListView.builder(
       key: const Key('command-palette'),
+      // The card is as tall as its matches, up to its maximum height.
       shrinkWrap: true,
       padding: const EdgeInsets.symmetric(vertical: SonderSpace.xs),
       itemCount: rows.length,
@@ -1374,8 +1547,15 @@ class CommandBrowser extends StatefulWidget {
   final CommandCatalog catalog;
   final bool fromServer;
 
-  const CommandBrowser(
-      {super.key, required this.catalog, required this.fromServer});
+  /// Optional category to open directly (when present in [catalog]).
+  final String? initialCategory;
+
+  const CommandBrowser({
+    super.key,
+    required this.catalog,
+    required this.fromServer,
+    this.initialCategory,
+  });
 
   @override
   State<CommandBrowser> createState() => _CommandBrowserState();
@@ -1389,6 +1569,10 @@ class _CommandBrowserState extends State<CommandBrowser> {
   @override
   void initState() {
     super.initState();
+    final initial = widget.initialCategory;
+    if (initial != null && widget.catalog.byCategory.containsKey(initial)) {
+      _category = initial;
+    }
     _search.addListener(() {
       final next = _search.text.trim().toLowerCase();
       if (next == _query) return;
@@ -1487,12 +1671,17 @@ class _CommandBrowserState extends State<CommandBrowser> {
               const SizedBox(height: SonderSpace.md),
               Flexible(
                 child: showingCategories
-                    ? ListView(
-                        key: const Key('command-browser-categories'),
-                        shrinkWrap: true,
-                        children: [
-                          for (final entry in grouped.entries)
-                            ListTile(
+                    ? Builder(builder: (context) {
+                        final categoryEntries = grouped.entries.toList(
+                          growable: false,
+                        );
+                        return ListView.builder(
+                          key: const Key('command-browser-categories'),
+                          shrinkWrap: true,
+                          itemCount: categoryEntries.length,
+                          itemBuilder: (context, i) {
+                            final entry = categoryEntries[i];
+                            return ListTile(
                               key: Key('command-category-${entry.key}'),
                               dense: true,
                               leading: const Icon(Icons.folder_outlined),
@@ -1506,9 +1695,10 @@ class _CommandBrowserState extends State<CommandBrowser> {
                                   style: tokens.mono(12, color: tokens.muted)),
                               onTap: () =>
                                   setState(() => _category = entry.key),
-                            ),
-                        ],
-                      )
+                            );
+                          },
+                        );
+                      })
                     : ListView.builder(
                         key: const Key('command-browser-commands'),
                         shrinkWrap: true,

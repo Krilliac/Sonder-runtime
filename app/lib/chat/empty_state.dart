@@ -41,12 +41,30 @@ class ChatEmptyState extends StatelessWidget {
   final VoidCallback onRetry;
   final VoidCallback onSettings;
 
+  /// Optional count of pending tool approvals waiting for human review
+  /// (reuses [ApprovalsWatch.waiting]). Null or 0 hides the control.
+  final ValueListenable<int?>? pendingApprovals;
+
+  /// Optional count of returned work runs the person has not seen yet
+  /// (their answers sit in other conversations). Null or 0 hides the control.
+  final ValueListenable<int?>? returnedWorkRuns;
+
+  /// Opens the Runtime page, where pending approvals are reviewed.
+  final VoidCallback? onOpenRuntime;
+
+  /// Opens the conversation that holds the newest unseen work-run answer.
+  final VoidCallback? onOpenReturnedWork;
+
   const ChatEmptyState({
     super.key,
     required this.connection,
     required this.onQuick,
     required this.onRetry,
     required this.onSettings,
+    this.pendingApprovals,
+    this.returnedWorkRuns,
+    this.onOpenRuntime,
+    this.onOpenReturnedWork,
   });
 
   @override
@@ -89,6 +107,13 @@ class ChatEmptyState extends StatelessWidget {
                         onSettings: onSettings,
                       ),
                     ),
+                    if (pendingApprovals != null || returnedWorkRuns != null)
+                      _NeedsYouRow(
+                        pendingApprovals: pendingApprovals,
+                        returnedWorkRuns: returnedWorkRuns,
+                        onOpenRuntime: onOpenRuntime,
+                        onOpenReturnedWork: onOpenReturnedWork,
+                      ),
                     const SizedBox(height: SonderSpace.x3),
                     Wrap(
                       alignment: WrapAlignment.center,
@@ -233,6 +258,126 @@ class _Suggestion extends StatelessWidget {
       padding: const EdgeInsets.symmetric(
           horizontal: SonderSpace.sm, vertical: SonderSpace.sm),
       onPressed: () => onQuick(suggestion.text),
+    );
+  }
+}
+
+/// Compact actionable row shown above the starter chips only when pending
+/// approvals or returned work runs need attention.
+class _NeedsYouRow extends StatelessWidget {
+  final ValueListenable<int?>? pendingApprovals;
+  final ValueListenable<int?>? returnedWorkRuns;
+  final VoidCallback? onOpenRuntime;
+  final VoidCallback? onOpenReturnedWork;
+
+  const _NeedsYouRow({
+    required this.pendingApprovals,
+    required this.returnedWorkRuns,
+    required this.onOpenRuntime,
+    required this.onOpenReturnedWork,
+  });
+
+  @override
+  Widget build(BuildContext context) {
+    final listenables = <Listenable>[
+      if (pendingApprovals != null) pendingApprovals!,
+      if (returnedWorkRuns != null) returnedWorkRuns!,
+    ];
+    return ListenableBuilder(
+      listenable: Listenable.merge(listenables),
+      builder: (context, _) {
+        final approvals = pendingApprovals?.value ?? 0;
+        final returned = returnedWorkRuns?.value ?? 0;
+        if (approvals <= 0 && returned <= 0) return const SizedBox.shrink();
+        final tokens = SonderTokens.of(context);
+        final text = Theme.of(context).textTheme;
+        final approvalsLabel =
+            '$approvals ${approvals == 1 ? 'approval' : 'approvals'} waiting';
+        final returnedLabel =
+            '$returned returned work ${returned == 1 ? 'run' : 'runs'}';
+        return Padding(
+          padding: const EdgeInsets.only(top: SonderSpace.xl),
+          child: Column(
+            key: const Key('empty-needs-you'),
+            mainAxisSize: MainAxisSize.min,
+            children: [
+              Text(
+                'Needs you',
+                style: text.labelSmall?.copyWith(color: tokens.muted),
+              ),
+              const SizedBox(height: SonderSpace.sm),
+              Wrap(
+                alignment: WrapAlignment.center,
+                spacing: SonderSpace.sm,
+                runSpacing: SonderSpace.sm,
+                children: [
+                  if (approvals > 0)
+                    _NeedsYouButton(
+                      buttonKey: const Key('empty-needs-approvals'),
+                      icon: Icons.gpp_maybe_outlined,
+                      iconColor: tokens.warn,
+                      label: approvalsLabel,
+                      semanticLabel: '$approvalsLabel — open Runtime',
+                      onPressed: onOpenRuntime,
+                    ),
+                  if (returned > 0)
+                    _NeedsYouButton(
+                      buttonKey: const Key('empty-needs-work-runs'),
+                      icon: Icons.assignment_turned_in_outlined,
+                      iconColor: tokens.accentText,
+                      label: returnedLabel,
+                      semanticLabel: '$returnedLabel — open the conversation',
+                      onPressed: onOpenReturnedWork,
+                    ),
+                ],
+              ),
+            ],
+          ),
+        );
+      },
+    );
+  }
+}
+
+class _NeedsYouButton extends StatelessWidget {
+  final Key buttonKey;
+  final IconData icon;
+  final Color iconColor;
+  final String label;
+  final String semanticLabel;
+  final VoidCallback? onPressed;
+
+  const _NeedsYouButton({
+    required this.buttonKey,
+    required this.icon,
+    required this.iconColor,
+    required this.label,
+    required this.semanticLabel,
+    required this.onPressed,
+  });
+
+  @override
+  Widget build(BuildContext context) {
+    final tokens = SonderTokens.of(context);
+    final text = Theme.of(context).textTheme;
+    return Semantics(
+      label: semanticLabel,
+      child: OutlinedButton.icon(
+        key: buttonKey,
+        onPressed: onPressed,
+        style: OutlinedButton.styleFrom(
+          minimumSize: const Size(0, 44),
+          backgroundColor: tokens.panel,
+          side: BorderSide(color: tokens.hairlineStrong),
+          padding: const EdgeInsets.symmetric(
+              horizontal: SonderSpace.md, vertical: SonderSpace.sm),
+        ),
+        icon: ExcludeSemantics(child: Icon(icon, size: 16, color: iconColor)),
+        label: ExcludeSemantics(
+          child: Text(label,
+              style: text.labelLarge?.copyWith(color: tokens.text)),
+        ),
+      ),
     );
   }
 }

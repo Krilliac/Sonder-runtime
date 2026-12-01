@@ -1044,6 +1044,9 @@ class ChatController extends ChangeNotifier {
       _effortInFlight = null;
       _personaInFlight = null;
       _lastSessionSync = null;
+      // The listing belongs to the old identity; a non-admin must not keep
+      // server-only actions.
+      _serverSessionIds = const {};
       _discardActiveTurn();
       _backendGeneration++;
       _pollInFlight = false;
@@ -1525,7 +1528,9 @@ class ChatController extends ChangeNotifier {
     }
     if (_disposed) return;
     final current = loaded.first;
-    _threads = loaded;
+    // The first thread opens on screen, so its returned work is seen.
+    _threads = _withWorkSeen(loaded, current.id);
+    if (!identical(_threads, loaded)) unawaited(ChatStore.save(_threads));
     _currentThreadId = current.id;
     _project = current.project;
     _setEntries(current.messages);
@@ -1535,6 +1540,15 @@ class ChatController extends ChangeNotifier {
   }
 
   bool _syncingSessions = false;
+
+  /// Session ids the server listed (`GET /v1/sessions`, admin). Empty when the
+  /// caller may not list sessions, which is what hides server-only actions.
+  Set<String> _serverSessionIds = const {};
+
+  /// Whether [threadId]'s server session was listed by the server.
+  bool isServerSession(String threadId) =>
+      _serverSessionIds.contains(threadId) ||
+      _serverSessionIds.contains(sessionFor(threadId));
   Future<void>? _syncSessionsFuture;
   DateTime? _lastSessionSync;
 
@@ -1631,11 +1645,26 @@ class ChatController extends ChangeNotifier {
         cursor = nextCursor;
       }
       _lastSessionSync = DateTime.now();
-      if (sessions.isEmpty) return;
+      if (sessions.isEmpty) {
+        // A 403 (non-admin) or an empty listing: nothing is exportable.
+        if (_serverSessionIds.isNotEmpty) {
+          _serverSessionIds = const {};
+          _notify();
+        }
+        return;
+      }
 
       final updatedThreads = List<ChatThread>.of(_threads);
       var changed = false;
       var shouldReplayCurrent = false;
+      final listed = {
+        for (final summary in sessions)
+          if (summary.id.isNotEmpty) summary.id,
+      };
+      if (!setEquals(listed, _serverSessionIds)) {
+        _serverSessionIds = listed;
+        changed = true;
+      }
 
       for (final summary in sessions) {
         if (summary.id.isEmpty) continue;
@@ -1832,6 +1861,10 @@ class ChatController extends ChangeNotifier {
             : nextProject,
         messages: kept,
         updatedAt: DateTime.now(),
+        // An answer that lands while its thread is on screen is seen; one
+        // that lands in a thread behind another waits to be opened.
+        unseenWorkRuns:
+            isCurrent ? const <String>[] : _unseenAfterSave(thread, kept),
       );
     }).toList()
       ..sort((a, b) => b.updatedAt.compareTo(a.updatedAt));
@@ -1844,6 +1877,59 @@ class ChatController extends ChangeNotifier {
     if (_sessionsDirty && !_disposed) {
       await _persistSessions(retries: 0);
     }
+  }
+
+  /// The ids of the work runs whose answer is in [messages].
+  static Set<String> _returnedWorkRuns(List<ChatMessage> messages) => {
+        for (final m in messages)
+          if (m.responseMetadata case final meta?
+              when meta.workRunId.isNotEmpty && meta.workStatus == 'returned')
+            meta.workRunId,
+      };
+
+  /// [thread]'s unseen runs once [kept] replaces its messages while it is
+  /// not on screen: the ones already waiting plus the newly returned, less
+  /// any whose message is gone.
+  static List<String> _unseenAfterSave(
+      ChatThread thread, List<ChatMessage> kept) {
+    final returned = _returnedWorkRuns(kept);
+    if (returned.isEmpty) return const <String>[];
+    final before = _returnedWorkRuns(thread.messages);
+    return [
+      for (final id in returned)
+        if (thread.unseenWorkRuns.contains(id) || !before.contains(id)) id,
+    ];
+  }
+
+  /// [threads] with thread [id]'s returned work marked seen; the same list
+  /// when nothing was waiting there.
+  static List<ChatThread> _withWorkSeen(List<ChatThread> threads, String id) {
+    if (!threads.any((t) => t.id == id && t.unseenWorkRuns.isNotEmpty)) {
+      return threads;
+    }
+    return [
+      for (final t in threads)
+        t.id == id ? t.copyWith(unseenWorkRuns: const <String>[]) : t,
+    ];
+  }
+
+  /// How many returned work runs wait unseen in threads other than the open
+  /// one. Reads the thread list only, never the messages.
+  int get unseenWorkRunCount {
+    var count = 0;
+    for (final t in _threads) {
+      if (t.id != _currentThreadId) count += t.unseenWorkRuns.length;
+    }
+    return count;
+  }
+
+  /// The most recently updated thread holding an unseen returned work run,
+  /// or null. [threads] is kept newest first.
+  ChatThread? get unseenWorkThread {
+    for (final t in _threads) {
+      if (t.id != _currentThreadId && t.unseenWorkRuns.isNotEmpty) return t;
+    }
+    return null;
   }
 
   void newChat() {
@@ -1864,10 +1950,15 @@ class ChatController extends ChangeNotifier {
     _project = thread.project;
     final latest =
         _threads.firstWhere((t) => t.id == thread.id, orElse: () => thread);
+    // Opening the thread is what acknowledges its returned work.
+    final seen = _withWorkSeen(_threads, thread.id);
+    final acknowledged = !identical(seen, _threads);
+    _threads = seen;
     _setEntries(latest.messages);
     if (sending && _turnThreadId == thread.id) _restorePendingRow();
     _refreshLocalContextMeter();
     _notify();
+    if (acknowledged) unawaited(ChatStore.save(_threads));
     unawaited(syncThreadFromServer(thread.id));
     unawaited(pollStatus());
   }
@@ -1880,8 +1971,10 @@ class ChatController extends ChangeNotifier {
     final remaining = _threads.where((t) => t.id != thread.id).toList();
     final placeholder =
         remaining.isEmpty ? ChatThread.fresh(project: _project) : null;
-    final next = placeholder == null ? remaining : [placeholder];
     final wasCurrent = thread.id == _currentThreadId;
+    final kept = placeholder == null ? remaining : [placeholder];
+    // The thread that takes the deleted one's place is opened by this.
+    final next = wasCurrent ? _withWorkSeen(kept, kept.first.id) : kept;
     final current = wasCurrent ? next.first : currentThread;
     final currentChanged = current.id != _currentThreadId;
     _threads = next;
@@ -1914,10 +2007,14 @@ class ChatController extends ChangeNotifier {
       for (final t in _threads)
         if (t.id != deleted._placeholderId || t.messages.isNotEmpty) t,
     ];
-    next.insert(deleted.index.clamp(0, next.length), thread);
+    final reopened =
+        deleted.wasCurrent || !next.any((t) => t.id == _currentThreadId);
+    next.insert(
+        deleted.index.clamp(0, next.length),
+        reopened ? thread.copyWith(unseenWorkRuns: const <String>[]) : thread);
     _threads = next;
     if (deleted._session case final n?) _sessions[thread.id] = n;
-    if (deleted.wasCurrent || !next.any((t) => t.id == _currentThreadId)) {
+    if (reopened) {
       _currentThreadId = thread.id;
       _project = thread.project;
       _setEntries(thread.messages);

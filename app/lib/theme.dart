@@ -33,10 +33,16 @@ abstract final class SonderTheme {
 
   static ThemeData get dark => _build(Brightness.dark);
   static ThemeData get light => _build(Brightness.light);
+  static ThemeData get highContrastDark =>
+      _build(Brightness.dark, highContrast: true);
+  static ThemeData get highContrastLight =>
+      _build(Brightness.light, highContrast: true);
 
-  static ThemeData _build(Brightness brightness) {
+  static ThemeData _build(Brightness brightness, {bool highContrast = false}) {
     final dark = brightness == Brightness.dark;
-    final tokens = dark ? SonderTokens.dark : SonderTokens.light;
+    final tokens = highContrast
+        ? (dark ? SonderTokens.darkHighContrast : SonderTokens.lightHighContrast)
+        : (dark ? SonderTokens.dark : SonderTokens.light);
     final seeded = ColorScheme.fromSeed(
       seedColor: seed,
       brightness: brightness,
@@ -631,6 +637,60 @@ class SonderTokens extends ThemeExtension<SonderTokens> {
     execution: Color(0xFF71523D),
     shadow: Color(0x1F1F1E1C),
     scrim: Color(0x521F1E1C),
+  );
+
+  static const darkHighContrast = SonderTokens(
+    canvas: Color(0xFF0B0B0A),
+    sunken: Color(0xFF000000),
+    panel: Color(0xFF141412),
+    raised: Color(0xFF23221F),
+    bubble: Color(0xFF1C1B18),
+    hairline: Color(0xFF6B6860),
+    hairlineStrong: Color(0xFFD4D0C8),
+    text: Color(0xFFFFFFFF),
+    text2: Color(0xFFE5E2DA),
+    muted: Color(0xFFC9C5BC),
+    accent: Color(0xFFC8C2FF),
+    accentText: Color(0xFFD8D4FF),
+    onAccent: Color(0xFF0A0826),
+    accentDim: Color(0x40C8C2FF),
+    ok: Color(0xFF90EBAA),
+    info: Color(0xFF8CD9FF),
+    warn: Color(0xFFFFD87A),
+    danger: Color(0xFFFF9B96),
+    dangerDim: Color(0x40FF9B96),
+    auto: Color(0xFFF5B2E6),
+    mutation: Color(0xFFFFB88A),
+    execution: Color(0xFFE4C2A8),
+    shadow: Color(0x99000000),
+    scrim: Color(0xB3000000),
+  );
+
+  static const lightHighContrast = SonderTokens(
+    canvas: Color(0xFFFFFFFF),
+    sunken: Color(0xFFF2F1ED),
+    panel: Color(0xFFFFFFFF),
+    raised: Color(0xFFE2DFD8),
+    bubble: Color(0xFFEBE8E1),
+    hairline: Color(0xFF76736C),
+    hairlineStrong: Color(0xFF2B2926),
+    text: Color(0xFF000000),
+    text2: Color(0xFF1E1D1B),
+    muted: Color(0xFF3A3834),
+    accent: Color(0xFF3932A6),
+    accentText: Color(0xFF2D268C),
+    onAccent: Color(0xFFFFFFFF),
+    accentDim: Color(0x293932A6),
+    ok: Color(0xFF0E542B),
+    info: Color(0xFF0E4D69),
+    warn: Color(0xFF664000),
+    danger: Color(0xFF8A1414),
+    dangerDim: Color(0x298A1414),
+    auto: Color(0xFF731E69),
+    mutation: Color(0xFF7A310A),
+    execution: Color(0xFF543A28),
+    shadow: Color(0x33000000),
+    scrim: Color(0x73000000),
   );
 
   /// The tokens of the ambient theme; the dark set when a caller sits

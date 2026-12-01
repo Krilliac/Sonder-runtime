@@ -64,6 +64,143 @@ class _PendingCommand {
   _PendingCommand(this.action, this.content) : id = newAgentCommandId();
 }
 
+/// The New agent form. It owns its controllers (the fields are still on
+/// screen while the dialog animates out) and the request's command id: a
+/// retry of identical input after an uncertain failure reuses the id, while
+/// edited input or a definite refusal gets a fresh one (the server rejects a
+/// reused id with different input).
+class _NewAgentDialog extends StatefulWidget {
+  final SonderApi api;
+  final String initialProject;
+  const _NewAgentDialog({required this.api, required this.initialProject});
+
+  @override
+  State<_NewAgentDialog> createState() => _NewAgentDialogState();
+}
+
+class _NewAgentDialogState extends State<_NewAgentDialog> {
+  late final TextEditingController _task = TextEditingController();
+  late final TextEditingController _project =
+      TextEditingController(text: widget.initialProject);
+  String _commandId = newAgentCommandId();
+  String? _sentInput;
+  bool _keepId = false;
+  bool _sending = false;
+  String? _error;
+
+  /// The buttons stay live while the dialog animates out; close once.
+  bool _closed = false;
+
+  void _close([AgentReceipt? receipt]) {
+    if (_closed) return;
+    _closed = true;
+    Navigator.of(context).pop(receipt);
+  }
+
+  @override
+  void dispose() {
+    _task.dispose();
+    _project.dispose();
+    super.dispose();
+  }
+
+  Future<void> _start() async {
+    final task = _task.text.trim();
+    final project = _project.text.trim();
+    final input = '$task\u0000$project';
+    if (_sentInput != null && (!_keepId || _sentInput != input)) {
+      _commandId = newAgentCommandId();
+    }
+    _sentInput = input;
+    setState(() {
+      _sending = true;
+      _error = null;
+    });
+    try {
+      final receipt = await widget.api
+          .agentDelegate(task, commandId: _commandId, project: project);
+      if (mounted) _close(receipt);
+    } catch (e) {
+      if (!mounted) return;
+      final definite = e is SonderException &&
+          e.httpStatus != null &&
+          e.httpStatus! >= 400 &&
+          e.httpStatus! < 500 &&
+          !e.retryable;
+      setState(() {
+        _sending = false;
+        _keepId = !definite;
+        _error = e is SonderException
+            ? e.message
+            : 'Could not start the agent. Try again.';
+      });
+    }
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    // While the request is in flight neither the barrier nor Escape may
+    // dismiss the form: the agent could start with nobody watching the result.
+    return PopScope(
+        canPop: !_sending,
+        child: AlertDialog(
+          title: const Text('New agent'),
+          content: SizedBox(
+            width: 420,
+            child: Column(
+              mainAxisSize: MainAxisSize.min,
+              crossAxisAlignment: CrossAxisAlignment.start,
+              children: [
+                TextField(
+                  key: const Key('new-agent-task'),
+                  controller: _task,
+                  autofocus: true,
+                  minLines: 3,
+                  maxLines: 8,
+                  maxLength: 12000,
+                  decoration: const InputDecoration(
+                    labelText: 'Task',
+                    hintText: 'What should this agent do?',
+                  ),
+                  onChanged: (_) => setState(() {}),
+                ),
+                TextField(
+                  key: const Key('new-agent-project'),
+                  controller: _project,
+                  decoration: const InputDecoration(
+                    labelText: 'Project folder (optional)',
+                    helperText:
+                        'Empty starts the agent in a new private folder '
+                        '(owner or administrator).',
+                  ),
+                ),
+                if (_error != null)
+                  Padding(
+                    padding: const EdgeInsets.only(top: SonderSpace.sm),
+                    child: Text(_error!,
+                        key: const Key('new-agent-error'),
+                        style: TextStyle(
+                            color: Theme.of(context).colorScheme.error)),
+                  ),
+              ],
+            ),
+          ),
+          actions: [
+            TextButton(
+              onPressed: _sending ? null : _close,
+              child: const Text('Cancel'),
+            ),
+            FilledButton(
+              key: const Key('new-agent-start'),
+              onPressed:
+                  _sending || _task.text.trim().isEmpty ? null : () => _start(),
+              child: Text(_sending ? 'Starting...' : 'Start agent'),
+            ),
+          ],
+        ));
+  }
+}
+
 /// A control command the server did not confirm; its notice explains.
 class _NotConfirmed implements Exception {
   const _NotConfirmed();
@@ -733,6 +870,55 @@ class _AgentScreenState extends State<AgentScreen> with WidgetsBindingObserver {
     }
   }
 
+  /// "New agent": asks for the task (and an optional project folder), then
+  /// starts it with `POST /v1/agent-lanes/delegate` and opens the new lane.
+  Future<void> _newAgent() async {
+    final started = await showDialog<AgentReceipt>(
+      context: context,
+      builder: (context) => _NewAgentDialog(
+        api: widget.api,
+        initialProject: widget.initialProject.trim(),
+      ),
+    );
+    if (started == null || !mounted) return;
+    final lane = started.lane;
+    if (lane != null) {
+      setState(() {
+        _mergeLane(lane);
+        _filter = AgentFilter.all;
+      });
+      _select(lane.id);
+    }
+    unawaited(_loadLanes(manual: true));
+  }
+
+  Future<bool> _confirmArchive(AgentLane lane) async {
+    final confirmed = await showDialog<bool>(
+      context: context,
+      builder: (context) => AlertDialog(
+        title: Text('Archive ${lane.displayTitle}?'),
+        content: const Text(
+          'Archiving is permanent and cannot be undone. It deletes this '
+          'agent’s delivered messages and acknowledged reports. The server '
+          'only allows it once nothing is queued or unread.',
+        ),
+        actions: [
+          TextButton(
+            autofocus: true,
+            onPressed: () => Navigator.pop(context, false),
+            child: const Text('Keep'),
+          ),
+          TextButton(
+            key: const Key('lane-archive-confirm'),
+            onPressed: () => Navigator.pop(context, true),
+            child: const Text('Archive permanently'),
+          ),
+        ],
+      ),
+    );
+    return confirmed == true && mounted;
+  }
+
   Future<void> _control(String id, String action) async {
     if (!await _command(id, action)) throw const _NotConfirmed();
   }
@@ -1192,16 +1378,28 @@ class _AgentScreenState extends State<AgentScreen> with WidgetsBindingObserver {
           constraints: const BoxConstraints(maxWidth: 480),
           child: EmptyState(
             icon: Icons.account_tree_outlined,
-            title: 'Agents start from Chat with /delegate',
-            message: 'Ask Sonder to delegate a task, or type /delegate <task> '
-                'in Chat. Each agent gets its own conversation here, and it '
-                'stays available after the work finishes.',
-            action: _canNavigate || Navigator.of(context).canPop()
-                ? FilledButton.tonalIcon(
-                    onPressed: () => _navigate(WorkspaceDestination.chat),
-                    icon: const Icon(Icons.chat_bubble_outline, size: 18),
-                    label: const Text('Go to Chat'))
-                : null,
+            title: 'No agents yet',
+            message: 'Start one here with New agent, or ask Sonder in Chat '
+                '(or type /delegate <task>). Each agent gets its own '
+                'conversation here, and it stays available after the work '
+                'finishes.',
+            action: Wrap(
+              spacing: SonderSpace.sm,
+              runSpacing: SonderSpace.sm,
+              alignment: WrapAlignment.center,
+              children: [
+                FilledButton.icon(
+                    key: const Key('agents-empty-new'),
+                    onPressed: _newAgent,
+                    icon: const Icon(Icons.add, size: 18),
+                    label: const Text('New agent')),
+                if (_canNavigate || Navigator.of(context).canPop())
+                  FilledButton.tonalIcon(
+                      onPressed: () => _navigate(WorkspaceDestination.chat),
+                      icon: const Icon(Icons.chat_bubble_outline, size: 18),
+                      label: const Text('Go to Chat')),
+              ],
+            ),
           ),
         ),
       );
@@ -1347,6 +1545,12 @@ class _AgentScreenState extends State<AgentScreen> with WidgetsBindingObserver {
                 onPressed: () =>
                     setState(() => _groupByParent = !_groupByParent),
                 icon: const Icon(Icons.account_tree_outlined, size: 18)),
+          IconButton(
+            key: const Key('agents-new'),
+            tooltip: 'New agent',
+            onPressed: _newAgent,
+            icon: const Icon(Icons.add, size: 18),
+          ),
           _refreshButton(),
         ],
       ),
@@ -1370,8 +1574,7 @@ class _AgentScreenState extends State<AgentScreen> with WidgetsBindingObserver {
         rows.add(Padding(
           padding: const EdgeInsets.fromLTRB(
               SonderSpace.xl, SonderSpace.xs, SonderSpace.md, SonderSpace.md),
-          child: Text(
-              'No agent conversations yet. Start one from Chat with /delegate.',
+          child: Text('No agent conversations yet. Use New agent to start one.',
               style: text.bodySmall?.copyWith(color: tokens.muted)),
         ));
       }
@@ -1553,6 +1756,17 @@ class _AgentScreenState extends State<AgentScreen> with WidgetsBindingObserver {
             confirm: () => _confirmCancel(lane),
             onPressed: idle ? () => _control(lane.id, 'cancel') : null,
           ),
+        if (lane.canArchive)
+          AsyncActionButton(
+            key: const Key('lane-archive'),
+            label: 'Archive',
+            icon: Icons.archive_outlined,
+            style: ActionButtonStyle.text,
+            doneLabel: null,
+            onError: quiet,
+            confirm: () => _confirmArchive(lane),
+            onPressed: idle ? () => _control(lane.id, 'archive') : null,
+          ),
       ],
     );
   }
@@ -1596,7 +1810,7 @@ class _AgentScreenState extends State<AgentScreen> with WidgetsBindingObserver {
           pad, wide ? SonderSpace.lg : SonderSpace.md, pad, SonderSpace.md),
       child: Center(
         child: ConstrainedBox(
-          constraints: const BoxConstraints(maxWidth: conversationWidth),
+          constraints: BoxConstraints(maxWidth: ReadingWidth.of(context)),
           child: Column(
             crossAxisAlignment: CrossAxisAlignment.start,
             children: [
@@ -1833,7 +2047,7 @@ class _AgentScreenState extends State<AgentScreen> with WidgetsBindingObserver {
         children: [
           Center(
             child: ConstrainedBox(
-              constraints: const BoxConstraints(maxWidth: conversationWidth),
+              constraints: BoxConstraints(maxWidth: ReadingWidth.of(context)),
               child: _detailError == null
                   ? const TranscriptSkeleton()
                   : Padding(
@@ -1901,7 +2115,7 @@ class _AgentScreenState extends State<AgentScreen> with WidgetsBindingObserver {
       // left edge instead of being centred.
       Widget readable(Widget child) => Center(
             child: ConstrainedBox(
-              constraints: const BoxConstraints(maxWidth: conversationWidth),
+              constraints: BoxConstraints(maxWidth: ReadingWidth.of(context)),
               child: SizedBox(width: double.infinity, child: child),
             ),
           );
@@ -1975,7 +2189,7 @@ class _AgentScreenState extends State<AgentScreen> with WidgetsBindingObserver {
               SonderSpace.md, SonderSpace.sm, SonderSpace.md, 0),
           child: Center(
             child: ConstrainedBox(
-              constraints: const BoxConstraints(maxWidth: conversationWidth),
+              constraints: BoxConstraints(maxWidth: ReadingWidth.of(context)),
               child: messagePending
                   ? _pendingNotice(lane, pending)
                   : messageError != null
@@ -2152,7 +2366,7 @@ class _AgentScreenState extends State<AgentScreen> with WidgetsBindingObserver {
                 alignment: Alignment.topCenter,
                 child: ConstrainedBox(
                   constraints:
-                      const BoxConstraints(maxWidth: conversationWidth),
+                      BoxConstraints(maxWidth: ReadingWidth.of(context)),
                   child: _listPane(wide: false),
                 ),
               );

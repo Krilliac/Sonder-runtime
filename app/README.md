@@ -5,10 +5,11 @@ builds an **Android APK** and desktop apps for Windows, Linux, and macOS.
 
 **Sonder Runtime is not a standalone foundation model.** It is the runtime and
 orchestration layer: it selects an inference route and supplies prompts, memory,
-tools, grounding, and policy. **Ollama is the local inference host** that loads
-and runs the actual base-model weights. QLoRA/LoRA adapter weight training uses
-the PEFT/Hugging Face toolchain, not Ollama; only validated adapters or merged
-models are deployed to Ollama for inference.
+tools, grounding, and policy. **Sonder Inference** (`sonder-infer serve`) is the
+local inference engine that loads and runs the actual base-model weights.
+QLoRA/LoRA adapter weight training uses the PEFT/Hugging Face toolchain, not
+Sonder Inference; only validated adapters or merged models are deployed to
+Sonder Inference for serving.
 
 The app talks to your own Sonder Runtime server (started with
 `python -m sonder_runtime serve`; the HTTP adapter is
@@ -26,7 +27,7 @@ through Sonder Runtime's bounded authenticated launcher. See
   ┌────────────┐        HTTP /v1/chat/completions        ┌────────────────────┐
   │  this app  │  ───────────────────────────────────►   │   sonder serve     │
   │  (phone /  │       Bearer <api key> (optional)        │ + orchestration     │
-  │   desktop) │  ◄───────────────────────────────────   │ + Ollama inference │
+  │   desktop) │  ◄───────────────────────────────────   │ + Sonder Inference │
   └────────────┘             assistant reply              └────────────────────┘
 ```
 
@@ -140,9 +141,9 @@ on each Runtime refresh and shows:
   measured identity (backend, model, quantization, context; digests shortened,
   each with a copy button). A mock backend carries a **SYNTHETIC** chip: its
   output is not a quality or performance signal;
-- the fallback: without one, requests fail while Sonder Inference is down;
-  with `SONDER_INFERENCE_FALLBACK=ollama`, Ollama serves only requests that
-  never reached Sonder Inference;
+- availability: local Ollama fallback is retired (`SONDER_INFERENCE_FALLBACK`
+  accepts only `none` or empty and rejects `ollama` at startup), so requests
+  fail while Sonder Inference is down;
 - the runtime's Observatory live export: on or off, subscribers, emitted,
   dropped and retained events, allowed origins and any warnings (such as a
   missing CORS origin).
@@ -153,11 +154,15 @@ nor provider status is available); a payload with another schema is shown as
 unsupported instead of failing the page. Every state is spoken as text, never
 by colour alone.
 
-To bind Sonder Inference, set `SONDER_MODEL_BACKEND=sonder-inference` (or a
-per-tier `SONDER_<TIER>_PROVIDER`), `SONDER_EMBEDDING_PROVIDER=ollama` and
-`SONDER_INFERENCE_BASE_URL` on the runtime host, then restart Sonder Runtime.
-The embedding provider must be set explicitly: it defaults to
-`SONDER_MODEL_BACKEND`, and Sonder Inference serves no embeddings.
+Sonder Inference is the default local backend
+(`SONDER_MODEL_BACKEND=sonder-inference`, with `SONDER_INFERENCE_BASE_URL`
+defaulting to `http://127.0.0.1:11437`, plus optional per-tier
+`SONDER_<TIER>_PROVIDER` overrides). Restart Sonder Runtime after changing
+provider bindings. Embeddings default to `SONDER_MODEL_BACKEND`
+(`sonder-inference`) and use Sonder Inference's capability-gated
+`/v1/embeddings` endpoint (select an embedding model with
+`SONDER_INFERENCE_EMBED_MODEL`); setting `SONDER_EMBEDDING_PROVIDER` to
+`ollama` is retired and rejected at startup.
 
 **Open Observatory** (desktop) starts Sonder Observatory with one
 `--connect <url>` per URL the runtime published. The executable is, in order:
@@ -226,11 +231,12 @@ background mode so it can keep serving headless after the GUI exits.
 
 Windows, Linux, and macOS launchers prefer a sealed engine payload under
 `local-system/engine/<platform>-<architecture>/`. Such a payload contains a
-portable Python runtime with `mcp`, an Ollama runtime, and a complete model-store
-subset. **Setup host runtime** verifies all declared sizes, SHA-256 hashes, Ollama
-manifests, and referenced blobs, then runs without pip or model-registry access.
-If no engine payload is included, the app reports **Host runtimes; downloads may
-be needed** and retains the smaller installed-Python/Ollama fallback.
+portable Python runtime with `mcp`, a local Sonder Inference runtime, and a
+complete model-store subset. **Setup host runtime** verifies all declared sizes,
+SHA-256 hashes, model manifests, and referenced files, then runs without pip or
+model-registry access. If no engine payload is included, the app reports
+**Host runtimes; downloads may be needed** and falls back to the installed
+host Python and Sonder Inference binaries.
 
 If an older app build's **Update from Git** button aborts because local files
 would be overwritten, run `sonder-safe-update.cmd` from the bundled
@@ -250,8 +256,9 @@ and credentials before removing an older installation that still contains data
 you need.
 
 Android builds include the same payload as `local-system.zip` inside the APK.
-Android cannot execute that Python/Ollama payload directly, so its System page
-uses the authenticated launcher already running on the configured computer.
+Android cannot execute that desktop Python/inference payload directly, so its
+System page uses the authenticated launcher already running on the configured
+computer.
 
 ### Installing
 
@@ -276,7 +283,7 @@ Checked against the code on 2026-11-20.
 
      ```powershell
      .\sonder-serve.cmd
-     # or, without the sonder_headless.py engine bootstrap step (the Ollama preflight still runs; add --skip-ollama to skip it):
+     # or, without the sonder_headless.py engine bootstrap step (add --skip-preflight to skip startup preflight):
      .\venv\Scripts\python.exe -m sonder_runtime serve
      ```
 

@@ -71,11 +71,16 @@ class SidebarChatState {
   final String? runningThreadId;
   final bool loading;
 
+  /// Ids of the threads whose server session the server listed (admin); only
+  /// these rows offer Export.
+  final Set<String> exportable;
+
   const SidebarChatState({
     required this.threads,
     required this.currentThreadId,
     required this.runningThreadId,
     required this.loading,
+    this.exportable = const {},
   });
 
   static const empty = SidebarChatState(
@@ -87,11 +92,16 @@ class SidebarChatState {
       identical(other.threads, threads) &&
       other.currentThreadId == currentThreadId &&
       other.runningThreadId == runningThreadId &&
-      other.loading == loading;
+      other.loading == loading &&
+      setEquals(other.exportable, exportable);
 
   @override
   int get hashCode => Object.hash(
-      identityHashCode(threads), currentThreadId, runningThreadId, loading);
+      identityHashCode(threads),
+      currentThreadId,
+      runningThreadId,
+      loading,
+      exportable.length);
 }
 
 /// The app's persistent navigation, in the order people know from chat
@@ -132,6 +142,9 @@ class ShellSidebar extends StatelessWidget {
   /// Copy a conversation's link or code; null leaves the rows without the
   /// share menu.
   final void Function(ChatThread thread, ChatShareKind kind)? onShareThread;
+
+  /// Export a server session's JSON; null leaves the rows without Export.
+  final ValueChanged<ChatThread>? onExportThread;
   final VoidCallback onConnection;
 
   const ShellSidebar({
@@ -153,6 +166,7 @@ class ShellSidebar extends StatelessWidget {
     required this.onDeleteThread,
     required this.onConnection,
     this.onShareThread,
+    this.onExportThread,
     this.onToggleCollapsed,
     this.onShowShortcuts,
     this.inDrawer = false,
@@ -267,6 +281,7 @@ class ShellSidebar extends StatelessWidget {
                     onOpenThread: onOpenThread,
                     onDeleteThread: onDeleteThread,
                     onShareThread: onShareThread,
+                    onExportThread: onExportThread,
                   ),
                 ),
               ),
@@ -687,6 +702,7 @@ class _ThreadSection extends StatelessWidget {
   final ValueChanged<ChatThread> onOpenThread;
   final ValueChanged<ChatThread> onDeleteThread;
   final void Function(ChatThread thread, ChatShareKind kind)? onShareThread;
+  final ValueChanged<ChatThread>? onExportThread;
 
   const _ThreadSection({
     required this.state,
@@ -697,6 +713,7 @@ class _ThreadSection extends StatelessWidget {
     required this.onOpenThread,
     required this.onDeleteThread,
     required this.onShareThread,
+    required this.onExportThread,
   });
 
   @override
@@ -746,6 +763,10 @@ class _ThreadSection extends StatelessWidget {
               onShare: onShareThread == null
                   ? null
                   : (kind) => onShareThread!(thread, kind),
+              onExport: onExportThread == null ||
+                      !state.exportable.contains(thread.id)
+                  ? null
+                  : () => onExportThread!(thread),
               onDelete: state.threads.length <= 1
                   ? null
                   : () => onDeleteThread(thread),

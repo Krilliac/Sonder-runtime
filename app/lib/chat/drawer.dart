@@ -157,6 +157,10 @@ class ThreadRow extends StatefulWidget {
   /// with Copy link and Copy chat code; Delete chat joins it when allowed.
   final ValueChanged<ChatShareKind>? onShare;
 
+  /// Export this chat's server session as JSON (admin, server sessions only).
+  /// When set, the row has the context menu even without [onShare].
+  final VoidCallback? onExport;
+
   const ThreadRow({
     super.key,
     required this.thread,
@@ -166,13 +170,14 @@ class ThreadRow extends StatefulWidget {
     this.running = false,
     this.touch = false,
     this.onShare,
+    this.onExport,
   });
 
   @override
   State<ThreadRow> createState() => _ThreadRowState();
 }
 
-enum _RowAction { copyLink, copyCode, delete }
+enum _RowAction { copyLink, copyCode, export, delete }
 
 class _ThreadRowState extends State<ThreadRow> {
   bool _hover = false;
@@ -196,6 +201,11 @@ class _ThreadRowState extends State<ThreadRow> {
               value: _RowAction.copyCode,
               child: Text('Copy chat code')),
         ],
+        if (widget.onExport != null)
+          const PopupMenuItem<_RowAction>(
+              key: Key('thread-menu-export'),
+              value: _RowAction.export,
+              child: Text('Export session (JSON)')),
         if (widget.onDelete != null)
           const PopupMenuItem<_RowAction>(
               key: Key('thread-menu-delete'),
@@ -209,6 +219,8 @@ class _ThreadRowState extends State<ThreadRow> {
         widget.onShare?.call(ChatShareKind.link);
       case _RowAction.copyCode:
         widget.onShare?.call(ChatShareKind.code);
+      case _RowAction.export:
+        widget.onExport?.call();
       case _RowAction.delete:
         widget.onDelete?.call();
       case null:
@@ -216,9 +228,11 @@ class _ThreadRowState extends State<ThreadRow> {
     }
   }
 
+  bool get _hasMenu => widget.onShare != null || widget.onExport != null;
+
   /// The context menu at [globalPosition] (the pointer, or the row's middle).
   Future<void> _openMenuAt(Offset globalPosition) async {
-    if (widget.onShare == null || _menuOpen) return;
+    if (!_hasMenu || _menuOpen) return;
     final overlay = Overlay.of(context).context.findRenderObject() as RenderBox;
     // The row's actions stay drawn while its menu is open, so moving the
     // pointer onto the menu cannot take the "..." button away.
@@ -239,8 +253,10 @@ class _ThreadRowState extends State<ThreadRow> {
 
   /// Screen-reader equivalents of the row's menu items.
   Map<CustomSemanticsAction, VoidCallback>? actionsFor(
-      VoidCallback? onDelete, ValueChanged<ChatShareKind>? onShare) {
-    if (onDelete == null && onShare == null) return null;
+      VoidCallback? onDelete,
+      ValueChanged<ChatShareKind>? onShare,
+      VoidCallback? onExport) {
+    if (onDelete == null && onShare == null && onExport == null) return null;
     return {
       if (onShare != null) ...{
         const CustomSemanticsAction(label: 'Copy link'): () =>
@@ -248,6 +264,8 @@ class _ThreadRowState extends State<ThreadRow> {
         const CustomSemanticsAction(label: 'Copy chat code'): () =>
             onShare(ChatShareKind.code),
       },
+      if (onExport != null)
+        const CustomSemanticsAction(label: 'Export session (JSON)'): onExport,
       if (onDelete != null)
         const CustomSemanticsAction(label: 'Delete chat'): onDelete,
     };
@@ -268,7 +286,7 @@ class _ThreadRowState extends State<ThreadRow> {
     final showDelete = onDelete != null &&
         (_hover || _focused || _revealed || (widget.touch && widget.selected));
     // Touch has no hover, so the menu button is always there.
-    final showMore = onShare != null &&
+    final showMore = _hasMenu &&
         (_hover || _focused || _revealed || _menuOpen || widget.touch);
     final actionCount = (showDelete ? 1 : 0) + (showMore ? 1 : 0);
     final title = widget.thread.displayTitle;
@@ -281,7 +299,7 @@ class _ThreadRowState extends State<ThreadRow> {
     return Semantics(
       container: true,
       selected: widget.selected,
-      customSemanticsActions: actionsFor(onDelete, onShare),
+      customSemanticsActions: actionsFor(onDelete, onShare, widget.onExport),
       child: MouseRegion(
         onEnter: (_) => setState(() => _hover = true),
         onExit: (_) => setState(() => _hover = false),
@@ -314,10 +332,10 @@ class _ThreadRowState extends State<ThreadRow> {
               type: MaterialType.transparency,
               child: InkWell(
                 onTap: widget.onTap,
-                onSecondaryTapDown: onShare == null
+                onSecondaryTapDown: !_hasMenu
                     ? null
                     : (details) => _openMenuAt(details.globalPosition),
-                onLongPress: onShare != null
+                onLongPress: _hasMenu
                     ? _openMenuAtRow
                     : widget.touch && onDelete != null
                         ? () => setState(() => _revealed = true)

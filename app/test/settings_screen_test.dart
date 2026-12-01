@@ -2,10 +2,14 @@
 // instant theme, per-action progress, and the contracts that must survive
 // the redesign (staged key policy, leave guard, shell chrome).
 import 'dart:async';
+import 'dart:convert';
 
 import 'package:flutter/material.dart';
 import 'package:flutter_test/flutter_test.dart';
+import 'package:http/http.dart' as http;
+import 'package:http/testing.dart';
 import 'package:shared_preferences/shared_preferences.dart';
+import 'package:sonder_runtime/account_session.dart';
 import 'package:sonder_runtime/api.dart';
 import 'package:sonder_runtime/settings.dart';
 import 'package:sonder_runtime/settings/context_size.dart';
@@ -683,5 +687,152 @@ void main() {
 
     await tester.pumpWidget(const SizedBox());
     expect(guard, isNull);
+  });
+
+  testWidgets(
+      'in-flight key and account calls are discarded after sign-out and '
+      'subsequent sign-in', (tester) async {
+    SharedPreferences.setMockInitialValues(
+        {'sonder_server_url': 'https://host.test'});
+    _surface(tester, const Size(1200, 1400));
+
+    final generateCompleter = Completer<http.Response>();
+    final swarmCompleter = Completer<http.Response>();
+
+    final client = MockClient((r) async {
+      if (r.url.path.endsWith('/generate')) {
+        return generateCompleter.future;
+      }
+      if (r.url.path.contains('swarm')) {
+        return swarmCompleter.future;
+      }
+      if (r.url.path.endsWith('/logout')) {
+        return http.Response('{"ok":true}', 200);
+      }
+      if (r.url.path.endsWith('/login')) {
+        return http.Response('{"ok":true,"token":"token-bob"}', 200);
+      }
+      return http.Response('{"ok":true}', 200);
+    });
+
+    await http.runWithClient(() async {
+      await tester.pumpWidget(MaterialApp(
+        theme: SonderTheme.dark,
+        home: SettingsScreen(
+          settings: Settings(
+            serverUrl: 'https://host.test',
+            apiKey: 'dep-key',
+            accountSession: AccountSession(
+              token: 'token-alice',
+              origin: 'https://host.test',
+            ),
+          ),
+          onChanged: (_) {},
+          initialCategory: SettingsCategory.account,
+        ),
+      ));
+      await tester.pumpAndSettle();
+
+      // Start generateApiKey and getSwarmStatus under Alice's session.
+      await tester.tap(find.text('Generate New Key'));
+      await _frames(tester);
+      final swarmButton = find.text('Refresh Swarm Status');
+      await tester.ensureVisible(swarmButton);
+      await tester.tap(swarmButton);
+      await _frames(tester);
+
+      // Sign out of Alice's session while both requests are still in flight.
+      final signOutButton = find.byKey(const Key('settings-sign-out'));
+      await tester.ensureVisible(signOutButton);
+      await tester.tap(signOutButton);
+      await _frames(tester);
+
+      // Sign in as Bob on the same SettingsScreen instance.
+      await tester.enterText(
+          find.byKey(const Key('settings-username')), 'bob');
+      await tester.enterText(
+          find.byKey(const Key('settings-password')), 'password123');
+      await tester.tap(find.byKey(const Key('settings-login')));
+      await _frames(tester);
+
+      // Now complete Alice's late responses.
+      generateCompleter.complete(http.Response(
+        jsonEncode({
+          'ok': true,
+          'key': 'sk-alice-leaked-secret',
+          'key_id': 'alice-key-1',
+          'created_ts': 1,
+        }),
+        200,
+      ));
+      swarmCompleter.complete(http.Response(
+        jsonEncode({'ok': true, 'leaked_from': 'alice'}),
+        200,
+      ));
+      await tester.pumpAndSettle();
+
+      // None of Alice's key material, key IDs, or swarm output may render under Bob.
+      expect(find.byKey(const Key('settings-new-api-key')), findsNothing);
+      expect(find.text('sk-alice-leaked-secret'), findsNothing);
+      expect(
+        find.byKey(const Key('settings-revoke-key-alice-key-1')),
+        findsNothing,
+      );
+      expect(find.textContaining('leaked_from'), findsNothing);
+
+      await tester.pumpWidget(const SizedBox());
+    }, () => client);
+  });
+
+  testWidgets(
+      'appearance exposes text size, high contrast and reduced motion '
+      'controls that apply and persist immediately', (tester) async {
+    _surface(tester, const Size(1200, 1400));
+    final updates = <Settings>[];
+    await tester.pumpWidget(MaterialApp(
+      theme: SonderTheme.dark,
+      home: SettingsScreen(
+        settings: Settings(),
+        onChanged: updates.add,
+        connection: FakeConnection(),
+        initialCategory: SettingsCategory.appearance,
+      ),
+    ));
+    await tester.pumpAndSettle();
+
+    expect(find.byKey(const Key('settings-text-size-slider')), findsOneWidget);
+    expect(find.byKey(const Key('settings-high-contrast')), findsOneWidget);
+    expect(find.byKey(const Key('settings-reduce-motion')), findsOneWidget);
+
+    // Toggle High contrast -> On.
+    await tester.tap(find.descendant(
+      of: find.byKey(const Key('settings-high-contrast')),
+      matching: find.text('On'),
+    ));
+    await tester.pumpAndSettle();
+
+    // Toggle Reduce motion -> On.
+    await tester.tap(find.descendant(
+      of: find.byKey(const Key('settings-reduce-motion')),
+      matching: find.text('On'),
+    ));
+    await tester.pumpAndSettle();
+
+    // Drag/tap text size slider toward the right (larger text).
+    final slider = find.byKey(const Key('settings-text-size-slider'));
+    final rect = tester.getRect(slider);
+    await tester.tapAt(Offset(rect.right - 8, rect.center.dy));
+    await tester.pumpAndSettle();
+
+    // Appearance controls apply immediately without activating the Save bar.
+    expect(find.byKey(const Key('settings-save')), findsNothing);
+    expect(updates.length, greaterThanOrEqualTo(3));
+
+    final prefs = await SharedPreferences.getInstance();
+    expect(prefs.getString('sonder_high_contrast'), 'on');
+    expect(prefs.getString('sonder_reduce_motion'), 'on');
+    expect(prefs.getDouble('sonder_text_scale'), greaterThan(1.0));
+
+    await tester.pumpWidget(const SizedBox());
   });
 }
