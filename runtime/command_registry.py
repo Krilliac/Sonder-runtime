@@ -224,7 +224,7 @@ COMMANDS = [
         "name": "/image",
         "category": "inspect",
         "risk": "ask",
-        "summary": "Inspect a guarded image's format, dimensions, size, and digest.",
+        "summary": "Inspect a guarded image's format, dimensions, size, and digest (console); over HTTP, /image generates an inline image instead -- use /inspectimage to inspect.",
     },
     {
         "name": "/img",

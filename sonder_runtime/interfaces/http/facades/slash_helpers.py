@@ -757,17 +757,17 @@ def served_commands(serve_mod: Any, context: Any = None) -> tuple[Any, ...]:
 
 def served_http_commands(serve_mod: Any, context: Any = None) -> tuple[Any, ...]:
     """Return the caller-visible catalog commands the HTTP dispatcher handles."""
+    http_names = {command.name for command in serve_mod.command_catalog.http_catalog()}
     return tuple(
         command
-        for command in serve_mod.command_catalog.http_catalog()
-        if serve_mod._served_command_visible(command, context)
+        for command in serve_mod._served_commands(context)
+        if command.name in http_names
     )
 
 
 def served_help_text(serve_mod: Any, topic: Any, context: Any = None) -> str:
     """Render help from the caller-filtered catalog without leaking misses."""
     commands = serve_mod._served_commands(context)
-    http_rows = serve_mod._served_http_commands(context)
     needle = str(topic or "").strip().lower()
     if not needle:
         categories = sorted({command.category for command in commands})
@@ -784,9 +784,7 @@ def served_help_text(serve_mod: Any, topic: Any, context: Any = None) -> str:
             needle,
             "\n".join("  %s  %s" % (row.name, row.summary) for row in rows),
         )
-    # HTTP rows first: a spelling worded differently on HTTP (``/image``)
-    # must show the HTTP text, not the console row that shares its alias.
-    for command in (*http_rows, *commands):
+    for command in commands:
         if needle == command.name or needle in command.aliases:
             return "%s\nusage: %s\n%s" % (
                 command.name,
@@ -884,9 +882,6 @@ def commands_help_payload(
             }
             if wanted not in http_spellings:
                 return {"text": "no HTTP command '%s'." % requested}
-            surface_text = catalog.http_help_command(requested)
-            if surface_text is not None:
-                return {"text": surface_text}
         return {"text": str(catalog.help_text(topic))}
     try:
         return {"text": str(serve_mod._served_help_text(topic, context))}

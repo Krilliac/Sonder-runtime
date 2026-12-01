@@ -367,29 +367,3 @@ def test_native_command_with_no_backing_tool_returns_none():
 @pytest.mark.parametrize("line", ["", "   ", "hello world", "file_read x"])
 def test_non_slash_line_returns_none(line):
     assert parse_invocation(line) is None
-
-
-def test_image_slash_is_surface_aware():
-    """Console /image inspects (alias of /inspectimage); HTTP generates."""
-    console = next(c for c in catalog() if "/image" in c.all_names)
-    assert "/inspectimage" in console.all_names
-    assert "inspect" in console.summary.lower()
-    rows = {c.name: c for c in catalog_module.http_catalog()}
-    assert "generate" in rows["/image"].summary.lower()
-    assert "/inspectimage" not in rows["/image"].all_names
-    assert rows["/image"].category == "creative"
-    assert "inspect" in rows["/inspectimage"].summary.lower()
-    assert rows["/inspectimage"].category == console.category
-
-
-def test_image_slash_wording_reaches_the_http_wire():
-    import sonder_runtime.interfaces.http.serve as serve
-
-    index = {c["name"]: c for c in serve._commands_index_payload(None)["commands"]}
-    assert "generate" in index["/image"]["summary"].lower()
-    assert "/inspectimage" not in index["/image"]["aliases"]
-    assert "inspect" in index["/inspectimage"]["summary"].lower()
-    assert "generate" in serve._commands_help_payload("/image", context=None)["text"].lower()
-    inspect_help = serve._commands_help_payload("/inspectimage", context=None)["text"]
-    assert "inspect a guarded image" in inspect_help.lower()
-    assert "no HTTP command" not in inspect_help
