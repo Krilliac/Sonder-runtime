@@ -58,6 +58,27 @@ from .ports.compaction import CompactionSummary, SessionHistoryEvent
 # the new value in ``SessionCompactionService.validate_persisted_event``, and
 # add a new golden in ``tests/test_compaction_summary_schema_golden.py``
 # (never edit an existing golden to make it pass).
+#
+# Model-written summaries (``summary_author: "model"``, see
+# ``application/compaction/model_summary.py``) are bound to the same
+# projection: replay accepts them only when ``summary_schema`` equals
+# SUMMARY_SCHEMA_VERSION, and compares every kept event with
+# ``summarized_modality`` and the structured fields with ``canonical_summary``.
+# A bump must therefore also (a) keep the old ``summarized_modality``
+# behaviour reachable for the old schema, (b) make ``model_summary_problems``
+# use the projection of the event's recorded ``summary_schema``, and (c)
+# accept the old value in the model branch of ``validate_persisted_event``,
+# with a test that replays a model summary written under the old schema.
+# Without that, every lane holding a model summary fails closed on its next
+# request after the bump.
+#
+# Not part of the projection (no bump needed when they change): render-time
+# escaping of history lines (``agents/history_text.py``) and which summaries
+# are active (``resolve_active_summaries``: a model summary that completely
+# covers earlier summaries supersedes them). Part of it since supersession: a
+# model summary's source range may contain ``compaction.completed`` events, so
+# their pass-through in ``summarized_modality`` and the fact that they
+# contribute no structured fields to ``canonical_summary`` must stay stable.
 # ---------------------------------------------------------------------------
 SUMMARY_SCHEMA_VERSION = 3
 """Top-level ``summary_schema`` of compaction events written by this engine."""
