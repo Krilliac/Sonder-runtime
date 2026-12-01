@@ -401,7 +401,7 @@ from sonder_runtime.adapters.bounded_cloud_generation import (
 from sonder_runtime.adapters.fanout_health import record_health as _fanout_health_policy
 from sonder_runtime.adapters.fanout_receipt import build_receipt as _fanout_receipt_policy
 from sonder_runtime.adapters import fanout_execution
-from sonder_runtime.adapters.fanout_synthesis import sources as _fanout_sources_policy
+from sonder_runtime.adapters.fanout_synthesis import admit_after_fit as _fanout_admit_after_fit, sources as _fanout_sources_policy
 from sonder_runtime.application.artifacts.candidates import CandidateFanIn
 from sonder_runtime.adapters.agent_work_coverage import (
     BUILD_DRIVERS as _AGENT_BUILD_DRIVERS,
@@ -22338,8 +22338,7 @@ def _fanout_synthesize_run(run, synth_model="", *, admit=None):
     # Resolve the target before vault access: a cloud, stale or non-generative selector builds no sources.
     model = _fanout_synthesis_model(synth_model)
     bundle, source_hashes = _fanout_synthesis_sources(run)
-    if admit is not None and _fanout_synthesis_prompt(bundle, model):  # context fit raises; HTTP charges in admit
-        admit()
+    _fanout_admit_after_fit(admit, _fanout_synthesis_prompt, bundle, model)
     answer = _fanout_synthesis_generate(model, bundle)
     return {
         "run_id": run["id"],
