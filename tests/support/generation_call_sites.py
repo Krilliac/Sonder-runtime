@@ -987,6 +987,8 @@ _ENTRIES = [
     ("scripts/eval_duel.py", "mk", "_make_generate", 1, EXEC, "duel answers are run against task checks"),
     ("scripts/eval_harness.py", "OllamaProvider.__init__", "_make_generate", 1, EXEC,
      "harness answers are scored by running them"),
+    ("scripts/eval_model_directed_compaction.py", "Endpoint.chat", "/v1/chat/completions", 1, TEXT,
+     "the reply is parsed for a compaction tool call and scored; never run"),
     ("scripts/eval_retrieval.py", "baseline_generate", "_make_generate", 1, EXEC,
      "the baseline answer's code is run against the task check"),
     ("scripts/eval_retrieval.py", "run_task", "sonder", 1, EXEC,

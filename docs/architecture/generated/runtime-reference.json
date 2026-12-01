@@ -22811,6 +22811,12 @@
       "type": "bool"
     },
     {
+      "default": false,
+      "field": "model_directed_compaction",
+      "section": "features",
+      "type": "bool"
+    },
+    {
       "default": "enforce",
       "field": "mode",
       "section": "gpu_admission",
@@ -23731,13 +23737,13 @@
   "counts": {
     "capabilities": 273,
     "commands": 397,
-    "configuration": 336,
+    "configuration": 337,
     "events": 43,
     "native_tools": 94,
     "schemas": 4,
     "tools": 273
   },
-  "digest": "2b7640633396e86e307499ddaf820a1bc9318cc9cd0b312de7a29b69b1408bbf",
+  "digest": "acae0dabe83281dae6e84ce33c0fe99da949dc9c047178bfcfce434d19c7ae6a",
   "events": [
     {
       "name": "session.started",
@@ -60397,13 +60403,13 @@
   },
   "sources": {
     "runtime/command_catalog.py": "55f0c863b38e1801b0bc5c60b0c997f4c2d6df7251e56798667394652e68e914",
-    "runtime/server.py": "a454ad93b8deb5be9da42ecc7baeeabd18bb863af7be72f91396633128312446",
+    "runtime/server.py": "c9413341044dbb2600f034c29b7d3c9403f38e6f6df890f3e7cb83db5b9542f7",
     "sonder_runtime/application/tools/generated_catalogs.py": "332f23bad788ee427203c64a35f9e36affa2ec11af0ea08889ac9aaa821b0d89",
     "sonder_runtime/bootstrap/native_mcp.py": "77a4e11595e5adbd784dcc67c050b549fd66b063514d3efb63a1735a3a5bc744",
     "sonder_runtime/domain/common/events.py": "00cef1ef3a8f1add797633486103af8de9864f53a451447133a792422d52a208",
     "sonder_runtime/domain/operational_capabilities.py": "6f8f2083343ac1b0de076cd4d545b5f99602a9916c185bd15d965ffa0c405fe6",
     "sonder_runtime/interfaces/sdk/discovery.py": "db8aeca8dd84d06cbbf834495db30b211956393375676f23899a28685aea015b",
-    "sonder_runtime/platform/config.py": "240f1f46589bde68a5a987ad78ba57c39525b0ff213c9ecd99db2ebd6c0f274a",
+    "sonder_runtime/platform/config.py": "4a183c7a3ea2ce251e2e807b7d479fc853e67637f592e119764ca5496087d950",
     "sonder_runtime/platform/memory_replication_config.py": "f9fc0a642812bdc456ac082f0f8c52f051822f0160e16882b634895feb0cea61"
   },
   "tool_source": "server.mcp._tool_manager.list_tools",
