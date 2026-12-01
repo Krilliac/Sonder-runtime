@@ -74,8 +74,7 @@ from sonder_runtime.adapters.web import login_throttle_http
 import sonder_runtime.platform.config as runtime_config
 import sonder_runtime.platform.paths as runtime_paths
 from sonder_runtime.adapters.command_catalog import command_catalog
-from sonder_runtime.adapters import chat_effort as _chat_effort
-from sonder_runtime.adapters import chat_temperature as _chat_temperature
+from sonder_runtime.adapters import chat_effort as _chat_effort, chat_temperature as _chat_temperature, chat_top_k as _chat_top_k
 from sonder_runtime.adapters.repl_services import (
     command_router as _command_router,
     personas as _personas,
@@ -1992,8 +1991,8 @@ def _handle_slash(content, messages=None, state=None, project="", context=None,
     if cmd == "/temp":
         from sonder_runtime.interfaces.http.serve_policy import serve_lane_temperature
         return _chat_temperature.slash_temp(arg, storage_session, context, _state_principal, serve_lane_temperature())
-    if cmd == "/effort":
-        return _chat_effort.slash_effort(arg, storage_session, context, _state_principal)
+    if cmd in ("/effort", "/topk"):
+        return (_chat_effort.slash_effort if cmd == "/effort" else _chat_top_k.slash_topk)(arg, storage_session, context, _state_principal)
     if cmd == "/persona":
         raw_arg = arg.strip()
         available = list(_personas.MODES) + _personas.names()
@@ -3474,6 +3473,7 @@ class Handler(BaseHTTPRequestHandler):
                 lifecycle_mod=sonder_lifecycle,
                 context_policy_parse_strict=context_policy.parse_strict,
                 chat_temperature_mod=_chat_temperature,
+                chat_top_k_mod=_chat_top_k,
                 chat_effort_mod=_chat_effort,
                 personas_mod=_personas,
                 image_generation_mod=_image_generation,

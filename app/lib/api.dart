@@ -1853,6 +1853,7 @@ class SonderApi implements SonderApiPort {
     required bool allowApproximateLocation,
     required bool stream,
     Object? sessionTemperature,
+    Object? sessionTopK,
     Object? sessionReasoningEffort,
     String? persona,
     String? executionMode,
@@ -1875,6 +1876,9 @@ class SonderApi implements SonderApiPort {
       // A number 0..2 sets the session's temperature, "auto" clears it; an
       // absent field leaves it alone (a typed /temp stays).
       if (sessionTemperature != null) 'session_temperature': sessionTemperature,
+      // An integer 1..200 sets the session's top-k, "auto" clears it; an
+      // absent field leaves it alone (a typed /topk stays).
+      if (sessionTopK != null) 'session_top_k': sessionTopK,
       if (sessionReasoningEffort != null)
         'session_reasoning_effort': sessionReasoningEffort,
       if (trimmedPersona != null && trimmedPersona.isNotEmpty)
@@ -1925,6 +1929,7 @@ class SonderApi implements SonderApiPort {
     String project = '',
     bool allowApproximateLocation = false,
     Object? sessionTemperature,
+    Object? sessionTopK,
     Object? sessionReasoningEffort,
     String? persona,
     String? executionMode,
@@ -1943,6 +1948,7 @@ class SonderApi implements SonderApiPort {
         project: project,
         allowApproximateLocation: allowApproximateLocation,
         sessionTemperature: sessionTemperature,
+        sessionTopK: sessionTopK,
         sessionReasoningEffort: sessionReasoningEffort,
         persona: persona,
         executionMode: executionMode,
@@ -1966,6 +1972,7 @@ class SonderApi implements SonderApiPort {
     required CancelToken cancel,
     required bool allowFallback,
     Object? sessionTemperature,
+    Object? sessionTopK,
     Object? sessionReasoningEffort,
     String? persona,
     String? executionMode,
@@ -1981,6 +1988,7 @@ class SonderApi implements SonderApiPort {
       project: project,
       allowApproximateLocation: allowApproximateLocation,
       sessionTemperature: sessionTemperature,
+      sessionTopK: sessionTopK,
       sessionReasoningEffort: sessionReasoningEffort,
       persona: persona,
       executionMode: executionMode,
@@ -2076,6 +2084,7 @@ class SonderApi implements SonderApiPort {
     String project = '',
     bool allowApproximateLocation = false,
     Object? sessionTemperature,
+    Object? sessionTopK,
     Object? sessionReasoningEffort,
     String? persona,
     String? executionMode,
@@ -2094,6 +2103,7 @@ class SonderApi implements SonderApiPort {
         project: project,
         allowApproximateLocation: allowApproximateLocation,
         sessionTemperature: sessionTemperature,
+        sessionTopK: sessionTopK,
         sessionReasoningEffort: sessionReasoningEffort,
         persona: persona,
         executionMode: executionMode,

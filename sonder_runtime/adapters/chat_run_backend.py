@@ -373,6 +373,7 @@ def maybe_answer_chat_tools(
     system: str,
     prompt: str,
     history: list[dict[str, Any]] | None,
+    top_k: int | None = None,
 ) -> tuple[bool, str | None]:
     """If an active ``ChatToolTurn`` with callable tools is bound, run it and return ``(True, content)``."""
     from sonder_runtime.application.chat import tool_loop as _chat_tool_loop
@@ -383,6 +384,8 @@ def maybe_answer_chat_tools(
         {"num_predict": num_predict, **({} if temperature is None else {"temperature": temperature})}
         if cloud else local_options_fn(temperature, num_predict, num_ctx)
     )
+    if top_k is not None:  # unset: send none, the model default applies
+        tool_opts = {**tool_opts, "top_k": top_k}
     outcome = run_chat_tool_turn(
         active,
         chat_request=chat_request,
