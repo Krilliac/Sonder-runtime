@@ -9,8 +9,9 @@ requests but never claims to terminate an operating-system process itself.
 """
 from __future__ import annotations
 
-from dataclasses import dataclass, replace
+from dataclasses import dataclass, field, replace
 from datetime import datetime, timezone
+from enum import Enum
 from threading import RLock
 from collections.abc import Callable, Iterable, Iterator, Mapping
 from typing import Any, Protocol
@@ -29,6 +30,7 @@ from ..operations.startup_reconciliation import (
     RecordKind,
     StartupObservation,
     build_drain_plan,
+    recorded_process_identity,
 )
 from ..ports.jobs import (
     JobIdentity, JobRecord, JobStatus, MAX_JOB_ATTEMPTS, TERMINAL_JOB_STATUSES,
@@ -71,9 +73,79 @@ def validated_output_batch(entries: Iterable[OutputAppend]) -> tuple[OutputAppen
     return batch
 
 
+class CleanupRefusal(str, Enum):
+    """Typed reason a supervisor sent no signal for a cleanup request.
+
+    Callers decide what to do with a refused request from the receipt's
+    ``disposition``, never from this value alone and never from the free-text
+    ``detail``.  ``is_deterministic`` answers only "can a retry of the
+    identical request change the outcome"; it does not say whether the tree is
+    gone (``NO_PGID`` and ``UNSUPPORTED_PLATFORM`` follow a probe that found
+    the root alive).  ``PROBE_UNKNOWN`` means the process identity could not
+    be checked, so the request must be retried.  ``ROOT_GONE`` means the root
+    was proven gone before any signal could be sent.
+    """
+
+    NO_IDENTITY = "no_identity"
+    IDENTITY_FOREIGN = "identity_foreign"
+    PROBE_UNKNOWN = "probe_unknown"
+    NO_PGID = "no_pgid"
+    UNSUPPORTED_PLATFORM = "unsupported_platform"
+    ROOT_GONE = "root_gone"
+
+    @property
+    def is_deterministic(self) -> bool:
+        """True when retrying the identical request cannot change the outcome."""
+        return self is not CleanupRefusal.PROBE_UNKNOWN
+
+
+class RootState(str, Enum):
+    """What the supervisor knew about the recorded root when it answered.
+
+    ``NOT_PROBED``: no identity probe ran.  ``ALIVE``: the probe confirmed the
+    recorded instance is running.  ``DEAD``: the root is proven exited (probe
+    or an in-process reaped handle).  ``FOREIGN``: the recorded pid now
+    belongs to another process, so the original root is gone.  ``UNKNOWN``:
+    the probe could not tell.
+    """
+
+    NOT_PROBED = "not_probed"
+    ALIVE = "alive"
+    DEAD = "dead"
+    FOREIGN = "foreign"
+    UNKNOWN = "unknown"
+
+
+class CleanupDisposition(str, Enum):
+    """What a caller must do with a cleanup receipt.
+
+    ``COMPLETE``: the tree is proven gone.  ``RETRY``: the outcome may change,
+    keep the job active and ask again.  ``ROOT_GONE``: the root is proven gone
+    but its tree is not proven contained; settle the job as not contained.
+    ``UNCONTAINABLE``: the root may still be alive and no retry of the same
+    request can contain it; park the job without a signal.
+    """
+
+    COMPLETE = "complete"
+    RETRY = "retry"
+    ROOT_GONE = "root_gone"
+    UNCONTAINABLE = "uncontainable"
+
+
 @dataclass(frozen=True, slots=True)
 class ProcessTreeCleanupRequest:
-    """Bounded request handed to a platform process supervisor."""
+    """Bounded request handed to a platform process supervisor.
+
+    By default a request is treated as naming a pid that may have been
+    recycled since it was recorded (restart reconciliation, graceful drain,
+    a cancel of a restored job): a supervisor must refuse to signal it unless
+    ``process_identity`` is present and the probe confirms that exact process
+    instance.  ``live_handle=True`` (keyword-only) is an assertion by the
+    caller that it holds a live, in-process handle to the process (for
+    example the ``Popen`` it launched), so the pid cannot have been reused;
+    only then may the request omit ``process_identity``.  Every construction
+    site is classified in ``tests/test_durable_cleanup_identity.py``.
+    """
 
     job_id: str
     process_id: int
@@ -82,8 +154,9 @@ class ProcessTreeCleanupRequest:
     reason: str = "job cancelled"
     process_identity: str | None = None
     root_exited: bool = False
+    live_handle: bool = field(default=False, kw_only=True)
     # False: when the exited root's group still exists, report it and never signal it.
-    signal_survivors: bool = True
+    signal_survivors: bool = field(default=True, kw_only=True)
 
     def __post_init__(self) -> None:
         if not self.job_id.strip() or self.process_id <= 0:
@@ -98,13 +171,21 @@ class ProcessTreeCleanupRequest:
             raise ValueError("process identity must be non-empty when provided")
         if type(self.root_exited) is not bool:
             raise ValueError("root_exited must be a Boolean")
+        if type(self.live_handle) is not bool:
+            raise ValueError("live_handle must be a Boolean")
         if type(self.signal_survivors) is not bool:
             raise ValueError("signal_survivors must be a Boolean")
 
 
 @dataclass(frozen=True, slots=True)
 class ProcessTreeCleanupReceipt:
-    """Truthful result returned by a platform cleanup adapter."""
+    """Truthful result returned by a platform cleanup adapter.
+
+    ``refusal`` is set only when no signal was sent and says why; ``None`` on
+    an unrequested receipt means the reason is not classified, which callers
+    must treat as retryable.  ``root_state`` records what the supervisor knew
+    about the recorded root.  Callers act on ``disposition``.
+    """
 
     job_id: str
     requested: bool
@@ -112,8 +193,17 @@ class ProcessTreeCleanupReceipt:
     descendants_terminated: int = 0
     complete: bool = False
     detail: str = ""
+    refusal: CleanupRefusal | None = None
+    root_state: RootState = RootState.NOT_PROBED
 
     def __post_init__(self) -> None:
+        if not isinstance(self.root_state, RootState):
+            raise ValueError("root_state must be a RootState")
+        if self.refusal is not None:
+            if not isinstance(self.refusal, CleanupRefusal):
+                raise ValueError("refusal must be a CleanupRefusal")
+            if self.requested:
+                raise ValueError("a refused cleanup cannot also be requested")
         if self.descendants_seen < 0 or self.descendants_terminated < 0:
             raise ValueError("cleanup counts cannot be negative")
         if self.descendants_terminated > self.descendants_seen:
@@ -123,14 +213,42 @@ class ProcessTreeCleanupReceipt:
         if self.complete and self.descendants_terminated != self.descendants_seen:
             raise ValueError("complete cleanup requires every seen descendant terminated")
 
+    @property
+    def disposition(self) -> CleanupDisposition:
+        """Classify this receipt for cancel, reconcile and drain callers."""
+        if self.complete:
+            return CleanupDisposition.COMPLETE
+        if self.requested or self.refusal is None or not self.refusal.is_deterministic:
+            return CleanupDisposition.RETRY
+        if self.root_state in (RootState.DEAD, RootState.FOREIGN):
+            return CleanupDisposition.ROOT_GONE
+        if self.root_state in (RootState.ALIVE, RootState.NOT_PROBED):
+            return CleanupDisposition.UNCONTAINABLE
+        return CleanupDisposition.RETRY
+
 
 @dataclass(frozen=True, slots=True)
 class JobRecoveryReport:
-    """Typed result of bounded restart reconciliation and cleanup."""
+    """Typed result of bounded restart reconciliation and cleanup.
+
+    ``interrupted_job_ids`` lists jobs written as interrupted by recovery.  In
+    proof mode that includes records settled on a refusal or with only the
+    root's death proven (the settlement outcome is recorded on the job);
+    ``uncontained_job_ids`` is always empty there.  In blanket mode
+    ``interrupted_job_ids`` lists jobs whose orphan tree cleanup was proven
+    complete, and ``uncontained_job_ids`` lists jobs settled as interrupted
+    although no signal was sent because the supervisor returned a
+    deterministic ``CleanupRefusal`` (no recorded identity, the recorded pid
+    now belongs to another process, no process group, unsupported platform);
+    their process tree is not proven contained.  A ``PROBE_UNKNOWN`` refusal
+    or an unclassified unrequested receipt leaves the job active so the next
+    pass retries it.
+    """
 
     plan: DrainPlan
     cleanup_receipts: tuple[ProcessTreeCleanupReceipt, ...]
     interrupted_job_ids: tuple[str, ...]
+    uncontained_job_ids: tuple[str, ...] = ()
     deferred_cleanups: int = 0
     # Records the proof-mode scan examined (0 in blanket mode).
     scanned_records: int = 0
@@ -550,6 +668,9 @@ class DurableJobRegistry:
                     retryable=record.status in {JobStatus.PENDING, JobStatus.PAUSED, JobStatus.INTERRUPTED},
                     process_id=process[0] if process else None,
                     process_group_id=process[1] if process else None,
+                    process_identity=recorded_process_identity(
+                        self._metadata.get(record.identity.job_id)
+                    ),
                 ))
             plan = build_drain_plan(observations, max_records=max_records, max_process_descendants=max_process_descendants)
             for result in plan.results:
@@ -572,14 +693,16 @@ class DurableJobRegistry:
         return ProcessTreeCleanupRequest(
             intent.record_id, intent.process_id, intent.process_group_id,
             intent.max_descendants, intent.reason,
+            process_identity=intent.process_identity,
         )
 
 
 __all__ = [
-    "CANCEL_REQUEST_BOUND_STATES", "CANCEL_REQUEST_DIGESTS", "DurableJobRegistry", "DurableJobView", "JobRecoveryReport",
+    "CANCEL_REQUEST_BOUND_STATES", "CANCEL_REQUEST_DIGESTS", "CleanupDisposition", "CleanupRefusal",
+    "DurableJobRegistry", "DurableJobView", "JobRecoveryReport",
     "MAX_CANCEL_REQUEST_BINDINGS", "MAX_OUTPUT_APPEND_BATCH", "OutputAppend",
     "ProcessTreeCleanupContract",
-    "ProcessTreeCleanupReceipt", "ProcessTreeCleanupRequest", "validated_output_batch",
+    "ProcessTreeCleanupReceipt", "ProcessTreeCleanupRequest", "RootState", "validated_output_batch",
 ]
 
 
