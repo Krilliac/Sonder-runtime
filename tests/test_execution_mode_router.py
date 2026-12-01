@@ -441,6 +441,10 @@ def _make_chat_harness(
             store_session_field=lambda *_a: None,
             resolve_turn_temperature=lambda **_kw: None,
         ),
+        chat_top_k_mod=SimpleNamespace(
+            session_field=lambda *_a: (False, None),
+            store_session_field=lambda *_a: None,
+        ),
         chat_effort_mod=SimpleNamespace(
             check_effort=lambda v: v,
             session_field=lambda *_a: (False, None),

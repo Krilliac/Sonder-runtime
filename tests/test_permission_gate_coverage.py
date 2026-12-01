@@ -182,6 +182,7 @@ _DISPLAY_ONLY_BRANCHES = {
     "/trace": "session output toggle (apply_trace)",
     "/strict": "session output toggle (apply_strict)",
     "/temp": "sets this session's sampling temperature in process memory (temperature_settings.STORE); no tool call",
+    "/topk": "sets this session's top-k sampling in process memory (top_k_settings.STORE); no tool call",
     "/effort": "sets this session's reasoning effort in process memory (effort_settings.STORE); no tool call",
     "/model": "chooses which model answers; no tool call",
     "/persona": "chooses the persona; reads personas.names()",
