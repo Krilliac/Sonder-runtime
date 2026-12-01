@@ -32,6 +32,7 @@ from typing import IO, Any, Callable, TypeVar
 from urllib.parse import urlsplit
 
 from sonder_runtime.adapters.inference.gpu_admission import GpuAdmissionRefused
+from sonder_runtime.domain.common.errors import Cancelled
 
 logger = logging.getLogger("sonder.prewarm")
 
@@ -185,7 +186,9 @@ def run_with_prewarm_retry(
     end at or past that many seconds after the call began re-raises instead.
     Once ``stopping()`` is true (the runtime is shutting down) readiness polling
     ends and the last error is re-raised instead of retried, so the worker does
-    not outlive the owner's close deadline.
+    not outlive the owner's close deadline. Already stopping before the first
+    attempt raises :class:`Cancelled` without calling ``load_fn``: that load could
+    otherwise sit in its whole request timeout past the close budget.
     """
     deadline = None if max_total_seconds is None else clock() + max(0.0, float(max_total_seconds))
     attempts = max(1, int(max_attempts))
@@ -200,6 +203,8 @@ def run_with_prewarm_retry(
             sleep_fn=sleep_fn,
             stopping=stopping,
         )
+    if stopping is not None and stopping():
+        raise Cancelled("prewarm not attempted: the runtime is stopping")
     for attempt in range(attempts):
         try:
             return load_fn()
@@ -235,6 +240,11 @@ _serving_stop: threading.Event | None = None
 _serving_stop_lock = threading.Lock()
 
 
+def _wait_for_stop(stop: threading.Event, seconds: float) -> None:
+    """A retry backoff while a serving stop is bound: wakes as soon as it is set."""
+    stop.wait(seconds)  # seam: tests replace it to observe bound backoffs
+
+
 def load_with_startup_retry(
     run_as_prewarm: Callable[[Callable[[], _T]], _T],
     post: Callable[[float], _T],
@@ -256,7 +266,7 @@ def load_with_startup_retry(
         bound = stop
 
         def sleep_until_stopped(seconds: float) -> None:
-            bound.wait(seconds)
+            _wait_for_stop(bound, seconds)
 
         sleep_fn = sleep_until_stopped
         stopping = bound.is_set
