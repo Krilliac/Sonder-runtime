@@ -90,7 +90,7 @@ from sonder_runtime.adapters.web import live_reload
 from sonder_runtime.platform import system_profile
 import emotion_vectors
 import preference_learning
-from sonder_runtime.adapters import process_liveness, loaded_source as _loaded_source
+from sonder_runtime.adapters import process_liveness, loaded_source as _loaded_source, turn_db
 import web_tools
 import local_service_probe as local_probe
 import web_intents
@@ -908,7 +908,7 @@ _THINKING_CAPABILITY_LOCK = threading.Lock()
 # request switch that asks for it.  Keep that transport capability separate
 # from the observed reasoning cache: disabling the request switch must not
 # make the model look non-reasoning for budgeting or output handling.
-_THINK_OPTION_UNSUPPORTED_CACHE = set()
+_THINK_OPTION_UNSUPPORTED_CACHE = model_context_memory.RecencySet()
 def _apply_cloud_thinking_policy(payload, model, *, compact=False):
     """Apply hosted-model thinking controls without changing custom models."""
     return _apply_cloud_thinking_policy_controls(
@@ -929,7 +929,7 @@ def _remember_thinking_model(model):
     if not name:
         return
     with _THINKING_CAPABILITY_LOCK:
-        _THINKING_CAPABILITY_CACHE[name] = True
+        model_context_memory.bounded_cache_put(_THINKING_CAPABILITY_CACHE, name, True)
 
 
 def _known_thinking_model(model) -> bool:
@@ -1264,6 +1264,7 @@ MAX_TURNS = int(os.environ.get("SONDER_MAX_TURNS", "12"))
 _STRUCTURED_UNIQUE_ITEMS_MAX_ITEMS = 256
 
 _DB_PATH = sonder_paths.memory_db_path()
+_turn_db_scope, _TURN_DB, _BorrowedConnection = turn_db.bindings(lambda: _DB_PATH, lambda: _open_db)
 
 from sonder_runtime.adapters.observability.response_formatting import (
     FOOTER_PREFIX,
@@ -1551,7 +1552,7 @@ def _maybe_live_reload(*, create_policy=True):
 
 
 def _open_db():
-    return memory_store.connect(_DB_PATH, check_same_thread=True)
+    return turn_db.borrow_or_open(_DB_PATH, memory_store.connect, check_same_thread=True)
 
 
 # A status surface may wait a moment for a busy store; it may not wait the
@@ -1800,7 +1801,7 @@ def _model_prompt_identity(model):
         tokenizer = template_identity = None
     if not (tokenizer and template_identity):
         with _MODEL_PROMPT_IDENTITY_CACHE_LOCK:
-            _MODEL_PROMPT_IDENTITY_CACHE[key] = (now, tokenizer, template_identity)
+            model_context_memory.bounded_cache_put(_MODEL_PROMPT_IDENTITY_CACHE, key, (now, tokenizer, template_identity))
     return tokenizer, template_identity
 
 
@@ -1830,11 +1831,11 @@ def _model_context_metadata(model):
         from sonder_runtime.adapters.inference.model_context_probe import parse_model_metadata
         context_length, parameter_size, geometry, declared = parse_model_metadata(details, key)
         with _MODEL_CONTEXT_CACHE_LOCK:
-            _MODEL_GEOMETRY_CACHE[key] = geometry
+            model_context_memory.bounded_cache_put(_MODEL_GEOMETRY_CACHE, key, geometry)
     except Exception:
         pass
     with _MODEL_CONTEXT_CACHE_LOCK:
-        _MODEL_CONTEXT_CACHE[key] = (now, None, None) if declared is False else (now, context_length, parameter_size)
+        model_context_memory.bounded_cache_put(_MODEL_CONTEXT_CACHE, key, (now, None, None) if declared is False else (now, context_length, parameter_size))
     return _MODEL_CONTEXT_MEMORY.settle(model, declared, context_length, parameter_size)
 
 
@@ -3981,7 +3982,7 @@ def _answer(conn, prompt, model, effective_system, temperature, num_predict,
         # newest. A fact someone just stored is the newest row in the project
         # by definition, so oldest-first makes recency the thing that loses.
         project_facts = (
-            [f["text"] for f in reversed(memory_store.facts_for_project(conn, project))]
+            [f["text"] for f in memory_store.facts_for_project(conn, project, newest_first=True, include_embedding=False)]
             if project else []
         )
         retrieve_fn = retriever.retrieve
@@ -6412,7 +6413,7 @@ def _session_messages_light(
     msgs = []
     limit = MAX_TURNS if max_turns is None else max_turns
     if project is _ALL_PROJECTS:
-        turns = memory_store.session_turns(conn, session_id)
+        turns = memory_store.session_turns(conn, session_id, limit=limit if (limit and limit > 0) else None)
     else:
         turns = memory_store.session_turns_for_project(conn, session_id, project)
     if limit and limit > 0:
@@ -6624,9 +6625,9 @@ def _sonder_impl_serialized(
         )
 
     interaction_snapshot = None
-    rung_scope = contextlib.ExitStack()
-    conn = _open_db()
+    rung_scope, db_scope = contextlib.ExitStack(), contextlib.ExitStack()
     try:
+        conn = db_scope.enter_context(_turn_db_scope())
         history = None
         is_first = False
         if session_id:
@@ -6727,7 +6728,7 @@ def _sonder_impl_serialized(
         )
     finally:
         rung_scope.close()
-        conn.close()
+        db_scope.close()
 
     replacement = None
     if not explicit_target:
@@ -7006,9 +7007,9 @@ def _answer_with_history_impl(
     interaction_snapshot = None
     # Each rung binds the provider its tier is bound to (None = Ollama); the
     # binding covers every local model step of the rung, including repairs.
-    rung_scope = contextlib.ExitStack()
-    conn = _open_db()
+    rung_scope, db_scope = contextlib.ExitStack(), contextlib.ExitStack()
     try:
+        conn = turn_db.enter_all(db_scope, _stable_system_context(), _turn_db_scope())
         if session_id:
             memory_store.touch_session(conn, session_id, project_id)
         attempt = 0
@@ -7210,7 +7211,7 @@ def _answer_with_history_impl(
         )
     finally:
         rung_scope.close()
-        conn.close()
+        db_scope.close()
     # The serve handler already routes web intents pre-model (no double routing
     # here); this is only the post-hoc net for denial phrasings it missed.
     replacement = _web_denial_guard(prompt, response, history=history)
