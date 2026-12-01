@@ -53,6 +53,7 @@ def test_the_flag_adds_num_gpu_zero_only_when_opted_in(monkeypatch, captured, va
     embeddings.embed("hello", timeout=5, base="http://127.0.0.1:11437", model="nomic-embed-text:latest")
     assert captured, "the embed request was made"
     body = captured[-1]
-    assert body["model"] == "nomic-embed-text:latest" and body["input"] == "hello"
+    # SI serves the id it was started with, so the wire id drops ":latest" (wire_model_name).
+    assert body["model"] == "nomic-embed-text" and body["input"] == "hello"
     # Under RET-05 SI manages CPU/GPU placement on the server; OpenAI /v1/embeddings omits Ollama options.
     assert "options" not in body
