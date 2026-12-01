@@ -11,6 +11,8 @@ import 'package:flutter/material.dart';
 
 import '../api.dart';
 import '../ui/kit.dart';
+import 'fanout_detail.dart';
+import 'job_detail.dart';
 import 'overview.dart';
 import 'runtime_data.dart';
 import 'runtime_rows.dart';
@@ -39,11 +41,20 @@ StatusKind lifecycleStatus(String status) {
 class JobsList extends StatelessWidget {
   final RuntimeDataSource source;
   final DateTime? now;
-  const JobsList({super.key, required this.source, this.now});
+  final Duration detailPollInterval;
+
+  const JobsList({
+    super.key,
+    required this.source,
+    this.now,
+    this.detailPollInterval = const Duration(seconds: 1),
+  });
 
   @override
   Widget build(BuildContext context) {
     final clock = now ?? DateTime.now();
+    final detailSource =
+        source is JobDetailDataSource ? source as JobDetailDataSource : null;
     return SettingsSection(
       title: 'Jobs',
       description: 'Durable background jobs on this server.',
@@ -55,18 +66,40 @@ class JobsList extends StatelessWidget {
           what: 'jobs',
           load: source.jobs,
           empty: 'No jobs',
-          row: (job) => RuntimeRow(
-            kind: lifecycleStatus(job.status),
-            word: job.status.isEmpty ? null : job.status,
-            title: RuntimeRowTitle(job.kind.isEmpty ? 'job' : job.kind),
-            subtitle: RuntimeRowDetail(
-                [
-                  job.id,
-                  if (job.updatedAt != null)
-                    '${compactDuration(clock.difference(job.updatedAt!))} ago',
-                ].join(' · '),
-                mono: true),
-          ),
+          row: (job) {
+            final rowWidget = RuntimeRow(
+              kind: lifecycleStatus(job.status),
+              word: job.status.isEmpty ? null : job.status,
+              title: RuntimeRowTitle(job.kind.isEmpty ? 'job' : job.kind),
+              subtitle: RuntimeRowDetail(
+                  [
+                    job.id,
+                    if (job.updatedAt != null)
+                      '${compactDuration(clock.difference(job.updatedAt!))} ago',
+                  ].join(' · '),
+                  mono: true),
+              actions: detailSource == null
+                  ? const []
+                  : const [Icon(Icons.chevron_right, size: 18)],
+            );
+            if (detailSource == null) return rowWidget;
+            return Material(
+              type: MaterialType.transparency,
+              child: InkWell(
+                key: Key('job-row-${job.id}'),
+                onTap: () => Navigator.of(context).push(
+                  MaterialPageRoute<void>(
+                    builder: (_) => JobDetailPage(
+                      job: job,
+                      source: detailSource,
+                      pollInterval: detailPollInterval,
+                    ),
+                  ),
+                ),
+                child: rowWidget,
+              ),
+            );
+          },
         ),
       ],
     );
@@ -135,6 +168,9 @@ class _FanoutListState extends State<FanoutList> {
 
   @override
   Widget build(BuildContext context) {
+    final detailSource = source is FanoutDetailDataSource
+        ? source as FanoutDetailDataSource
+        : null;
     return SettingsSection(
       title: 'Model fanout',
       description: 'One prompt answered by several models at once.',
@@ -147,31 +183,53 @@ class _FanoutListState extends State<FanoutList> {
           load: source.fanoutRuns,
           reloadToken: _reload,
           empty: 'No fanout runs',
-          row: (run) => RuntimeRow(
-            kind: lifecycleStatus(run.status),
-            word: run.status.isEmpty ? null : run.status,
-            title: RuntimeRowTitle(run.id, mono: true, maxLines: 1),
-            subtitle: RuntimeRowDetail([
-              '${run.answered}/${run.selected} answered',
-              if (run.failed > 0) '${run.failed} failed',
-              if (run.running > 0) '${run.running} running',
-            ].join(' · ')),
-            actions: [
-              if (_running(run))
-                // The Tooltip's message is the button's semantic tooltip; the
-                // TextButton keeps its own tap action and enabled state.
-                Tooltip(
-                  message: 'Cancel fanout run ${run.id}',
-                  child: TextButton(
-                    key: Key('fanout-cancel-${run.id}'),
-                    onPressed: _cancelling.contains(run.id)
-                        ? null
-                        : () => unawaited(_cancel(run)),
-                    child: const Text('Cancel'),
+          row: (run) {
+            final rowWidget = RuntimeRow(
+              kind: lifecycleStatus(run.status),
+              word: run.status.isEmpty ? null : run.status,
+              title: RuntimeRowTitle(run.id, mono: true, maxLines: 1),
+              subtitle: RuntimeRowDetail([
+                '${run.answered}/${run.selected} answered',
+                if (run.failed > 0) '${run.failed} failed',
+                if (run.running > 0) '${run.running} running',
+              ].join(' · ')),
+              actions: [
+                if (_running(run))
+                  // The Tooltip's message is the button's semantic tooltip;
+                  // the TextButton keeps its own tap action and enabled
+                  // state. Inside the row's InkWell the button wins the tap,
+                  // so Cancel never opens the detail page.
+                  Tooltip(
+                    message: 'Cancel fanout run ${run.id}',
+                    child: TextButton(
+                      key: Key('fanout-cancel-${run.id}'),
+                      onPressed: _cancelling.contains(run.id)
+                          ? null
+                          : () => unawaited(_cancel(run)),
+                      child: const Text('Cancel'),
+                    ),
+                  ),
+                if (detailSource != null)
+                  const Icon(Icons.chevron_right, size: 18),
+              ],
+            );
+            if (detailSource == null) return rowWidget;
+            return Material(
+              type: MaterialType.transparency,
+              child: InkWell(
+                key: Key('fanout-row-${run.id}'),
+                onTap: () => Navigator.of(context).push(
+                  MaterialPageRoute<void>(
+                    builder: (_) => FanoutDetailPage(
+                      run: run,
+                      source: detailSource,
+                    ),
                   ),
                 ),
-            ],
-          ),
+                child: rowWidget,
+              ),
+            );
+          },
         ),
       ],
     );
