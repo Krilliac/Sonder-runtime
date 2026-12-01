@@ -167,11 +167,20 @@ def test_direct_fanout_synthesis_retry_runs_once_and_binds_model(monkeypatch):
     sonder_lifecycle.reset_for_tests()
     calls = []
     handler, sent = _fanout_handler(monkeypatch, {"id": "fan-1"})
+    charges = []
     monkeypatch.setattr(serve.admin_auth, "rate_limit", lambda *_args: (True, ""))
+    monkeypatch.setattr(
+        serve.admin_auth, "meter_usage",
+        lambda _conn, account, tokens: charges.append(account["username"]) or (True, ""),
+    )
     monkeypatch.setattr(serve._legacy_runtime(), "_open_db", lambda: SimpleNamespace(close=lambda: None))
     monkeypatch.setattr(
         serve._legacy_runtime(), "_fanout_synthesize_run",
-        lambda run, model: calls.append((run["id"], model)) or {"answer": model},
+        lambda run, model, admit=None: (
+            (admit() if admit is not None else None)
+            or calls.append((run["id"], model))
+            or {"answer": model}
+        ),
     )
 
     for _ in range(2):
@@ -194,6 +203,8 @@ def test_direct_fanout_synthesis_retry_runs_once_and_binds_model(monkeypatch):
     )
     # Same Idempotency-Key, different model: a key-reuse conflict, not a run.
     assert calls == [("fan-1", "local-a")]
+    # The monthly charge is taken inside the guarded action: once, for the run.
+    assert charges == ["alice"]
     payload, status, _headers = sent[-1]
     assert status == 422
     assert payload["error"]["code"] == "IDEMPOTENCY_KEY_REUSED"
@@ -209,6 +220,7 @@ def test_direct_fanout_resume_and_cancel_retries_do_not_repeat_actions(monkeypat
         serve._legacy_runtime(), "fanout_store",
         SimpleNamespace(
             request_cancel=lambda run_id: calls.append(("cancel", run_id)) or {},
+            can_resume=lambda run_id, **kwargs: True,
             resume_run=lambda run_id, **kwargs: calls.append(("resume", run_id, kwargs)) or {},
         ),
     )
