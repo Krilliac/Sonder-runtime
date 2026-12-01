@@ -1266,7 +1266,7 @@ _ENTRIES = [
      _OWN_CHAT),
     ("sonder_runtime/interfaces/http/facades/model_request.py", "ModelRequestFacade.invoke.complete",
      GATEWAY_GENERATE, 1, TEXT, "HTTP model request; the reply is returned to the client"),
-    ("sonder_runtime/interfaces/http/facades/fanout.py", "serve_post", "_fanout_synthesize_run", 1, TEXT,
+    ("sonder_runtime/interfaces/http/facades/fanout.py", "serve_post.synthesize", "_fanout_synthesize_run", 1, TEXT,
      "HTTP fanout synthesis; the text is returned to the client"),
     ("sonder_runtime/interfaces/http/facades/fanout.py", "serve_post.resume", "_execute_fanout_run", 1, TEXT,
      "HTTP fanout resume; each answer is stored and returned"),

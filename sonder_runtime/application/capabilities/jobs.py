@@ -5,32 +5,60 @@ They intentionally do not know about existing persistence stores.
 """
 from __future__ import annotations
 
+from collections.abc import Iterable
 from dataclasses import dataclass
 from typing import Any
 
 from ...domain.common.errors import ConcurrencyConflict, InvalidInput, NotFound
 from ..execution.world_control import OutputPage, OutputStream, OutputWatermark, SpillReference
 from ..jobs.durable_registry import (
+    CleanupDisposition,
     ProcessTreeCleanupContract,
     ProcessTreeCleanupReceipt,
     ProcessTreeCleanupRequest,
 )
 from ..ports.jobs import (
     JobClaim, JobCompletionReceipt, JobIdentity, JobReconciliationReport,
-    JobRecord, JobRegistry, JobStatus, MAX_JOB_ATTEMPTS,
+    JobRecord, JobRegistry, JobStatus, MAX_JOB_ATTEMPTS, PROCESS_TREE_NOT_CONTAINED,
     WorkflowCheckpoint, WorkflowDefinition, WorkflowRepository, WorkflowResume,
 )
 from ..jobs.session_lifecycle import JobRegistryLifecycleAdapter
+from ..operations.startup_reconciliation import recorded_process_identity
+
+
+# Longest cancellation reason kept in front of the not-contained marker.  The
+# reason is clipped; the marker and the job list after it never are.
+_MAX_NOT_CONTAINED_REASON = 200
+_NOT_CONTAINED_SUFFIX = "; " + PROCESS_TREE_NOT_CONTAINED
+
+
+def _not_contained_error(reason: str, entries: list[str]) -> str:
+    """``<reason>; process tree not contained: <job>: <refusal>[; ...]``.
+
+    Retries pass the stored error back as the reason, so any existing marker
+    suffix is stripped first and the marker never repeats.
+    """
+    base = reason.split(_NOT_CONTAINED_SUFFIX, 1)[0].strip() or "cancelled"
+    return (
+        f"{base[:_MAX_NOT_CONTAINED_REASON]}{_NOT_CONTAINED_SUFFIX}: "
+        + "; ".join(entries)
+    )
 
 
 @dataclass(frozen=True, slots=True)
 class JobCancellationResult:
-    """Cancellation plus the bounded process-cleanup proof, if requested."""
+    """Cancellation plus the bounded process-cleanup proof, if requested.
+
+    ``uncontained`` is final: the job was parked (still cancellation-
+    requested) or settled (cancelled) with the not-contained marker in its
+    error, and no retry of the same request can prove the tree gone.
+    """
 
     records: tuple[JobRecord, ...]
     cleanup_receipts: tuple[ProcessTreeCleanupReceipt, ...] = ()
     cleanup_completed: bool = False
     detail: str = ""
+    uncontained: bool = False
 
 
 class JobRegistryService:
@@ -194,6 +222,8 @@ class JobRegistryService:
         *,
         process_cleanup: ProcessTreeCleanupContract | None = None,
         max_descendants: int = 64,
+        live_handle_job_ids: Iterable[str] = (),
+        exited_root_job_ids: Iterable[str] = (),
     ) -> JobCancellationResult:
         """Cancel descendants and request bounded cleanup for known processes.
 
@@ -201,9 +231,31 @@ class JobRegistryService:
         opt-in application capability: when no supervisor or process metadata
         is available, the result explicitly remains incomplete rather than
         claiming that an operating-system process tree was cleaned.
+
+        The pid read from the registry may have been recorded before a
+        restart and since reused.  Each request therefore carries the recorded
+        process identity and asserts no live handle, so the supervisor probes
+        that identity or refuses.  A caller names a job in
+        ``live_handle_job_ids`` when it holds an unreaped in-process handle to
+        that job's process, and in ``exited_root_job_ids`` when it has reaped
+        that handle (the root is proven exited); both assert a live handle.
+
+        Each receipt's ``disposition`` decides the outcome.  ``RETRY`` (and any
+        incomplete receipt for a job in ``live_handle_job_ids``) leaves the job
+        cancellation-requested for the caller to retry.  ``UNCONTAINABLE`` (the
+        root may still be alive) parks it: it stays cancellation-requested with
+        the not-contained marker in its error and ``uncontained=True``.
+        ``ROOT_GONE`` settles it: it is cancelled with the marker,
+        ``cleanup_completed=False`` and ``uncontained=True``.
         """
         if isinstance(max_descendants, bool) or max_descendants < 1:
             raise InvalidInput("max_descendants must be positive")
+        if isinstance(live_handle_job_ids, (str, bytes)):
+            raise InvalidInput("live_handle_job_ids must be a collection of job ids")
+        if isinstance(exited_root_job_ids, (str, bytes)):
+            raise InvalidInput("exited_root_job_ids must be a collection of job ids")
+        live_handles = frozenset(live_handle_job_ids)
+        exited_roots = frozenset(exited_root_job_ids)
         records = self.request_cancellation(
             job_id,
             reason,
@@ -218,6 +270,9 @@ class JobRegistryService:
             return JobCancellationResult(records, detail="job process metadata is not available")
 
         receipts: list[ProcessTreeCleanupReceipt] = []
+        gone: list[str] = []
+        parked: list[str] = []
+        not_contained: list[str] = []
         for record in records:
             try:
                 metadata = view(record.identity.job_id)
@@ -227,15 +282,19 @@ class JobRegistryService:
                         records, tuple(receipts), False,
                         "job process metadata does not contain a process id",
                     )
+                live = record.identity.job_id in live_handles
+                exited = record.identity.job_id in exited_roots
                 receipt = supervisor.cleanup(ProcessTreeCleanupRequest(
                     record.identity.job_id,
                     process_id,
                     getattr(metadata, "process_group_id", None),
                     max_descendants,
                     reason,
-                    (getattr(metadata, "metadata", None) or {}).get(
-                        "process_instance_identity"
-                    ),
+                    # ``""`` (exited before it could be fingerprinted), a
+                    # missing key and malformed values all read as None.
+                    recorded_process_identity(getattr(metadata, "metadata", None)),
+                    root_exited=exited,
+                    live_handle=live or exited,
                 ))
                 if not isinstance(receipt, ProcessTreeCleanupReceipt):
                     return JobCancellationResult(
@@ -248,16 +307,58 @@ class JobRegistryService:
                         "process cleanup receipt identified the wrong job",
                     )
                 receipts.append(receipt)
-                if not receipt.complete:
+                disposition = receipt.disposition
+                if disposition is CleanupDisposition.COMPLETE:
+                    continue
+                if live or disposition is CleanupDisposition.RETRY:
                     return JobCancellationResult(
                         records, tuple(receipts), False,
                         receipt.detail or "process-tree cleanup is incomplete",
                     )
+                refusal = receipt.refusal.value if receipt.refusal is not None else "refused"
+                not_contained.append(f"{record.identity.job_id}: {refusal}")
+                if disposition is CleanupDisposition.ROOT_GONE:
+                    gone.append(record.identity.job_id)
+                else:
+                    parked.append(record.identity.job_id)
             except Exception as exc:
                 return JobCancellationResult(
                     records, tuple(receipts), False,
                     f"process-tree cleanup failed: {type(exc).__name__}",
                 )
+        if parked:
+            text = _not_contained_error(reason, not_contained)
+            detail = f"{PROCESS_TREE_NOT_CONTAINED} (no signal sent; parked): " + "; ".join(not_contained)
+            transition = getattr(self._port, "transition", None)
+            if not callable(transition):
+                return JobCancellationResult(records, tuple(receipts), False, detail)
+            parked_records: list[JobRecord] = []
+            for record in records:
+                if (
+                    record.status is JobStatus.CANCELLATION_REQUESTED
+                    and PROCESS_TREE_NOT_CONTAINED not in (record.error or "")
+                ):
+                    record = transition(
+                        record.identity.job_id,
+                        JobStatus.CANCELLATION_REQUESTED,
+                        error=text,
+                        expected_status=JobStatus.CANCELLATION_REQUESTED,
+                    )
+                    if self._lifecycle is not None:
+                        self._lifecycle.record(record)
+                parked_records.append(record)
+            return JobCancellationResult(
+                tuple(parked_records), tuple(receipts), False, detail, uncontained=True,
+            )
+        if gone:
+            text = _not_contained_error(reason, not_contained)
+            cancelled = self.cancel(job_id, text, max_descendants=max_descendants)
+            return JobCancellationResult(
+                cancelled, tuple(receipts), False,
+                f"{PROCESS_TREE_NOT_CONTAINED} (no signal sent; root gone): "
+                + "; ".join(not_contained),
+                uncontained=True,
+            )
         cancelled = self.cancel(
             job_id,
             reason,
