@@ -10,7 +10,7 @@ Authority: `docs/architecture/SONDER-MASTER-IMPLEMENTATION-SPEC.md`
 |---|---:|
 | `adapters` | 547 |
 | `application` | 461 |
-| `bootstrap` | 95 |
+| `bootstrap` | 96 |
 | `domain` | 351 |
 | `interfaces` | 99 |
 | `platform` | 62 |
