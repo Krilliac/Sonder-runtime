@@ -17,7 +17,7 @@ import '../settings/reasoning_effort.dart'
     show EffortPickerButton, parseEffortInput;
 import '../theme.dart';
 import '../ui/kit.dart' show QuietAction, RingMeter;
-import '../workspace_ui.dart' show conversationWidth;
+import '../workspace_ui.dart' show ReadingWidth;
 import 'context_sheet.dart';
 import 'model_picker.dart';
 
@@ -382,7 +382,7 @@ class ChatComposer extends StatelessWidget {
             SonderSpace.md, SonderSpace.sm, SonderSpace.md, SonderSpace.sm),
         child: Center(
           child: ConstrainedBox(
-            constraints: const BoxConstraints(maxWidth: conversationWidth),
+            constraints: BoxConstraints(maxWidth: ReadingWidth.of(context)),
             child: Column(
               mainAxisSize: MainAxisSize.min,
               children: [
@@ -1139,7 +1139,9 @@ class _RiskDot extends StatelessWidget {
               width: SonderSpace.sm,
               height: SonderSpace.sm,
               decoration: BoxDecoration(
-                  color: riskColor(cs, risk), shape: BoxShape.circle),
+                  color: riskColor(cs, risk,
+                      tokens: SonderTokens.of(context)),
+                  shape: BoxShape.circle),
             ),
           ),
         ),

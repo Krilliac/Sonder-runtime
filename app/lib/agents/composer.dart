@@ -11,7 +11,7 @@ import 'package:flutter/services.dart';
 
 import '../theme.dart';
 import '../ui/status_vocab.dart';
-import '../workspace_ui.dart' show conversationWidth;
+import '../workspace_ui.dart' show ReadingWidth;
 
 /// Whether the platform's primary modifier is Command.
 bool get _apple =>
@@ -111,7 +111,7 @@ class AgentComposer extends StatelessWidget {
             SonderSpace.md, SonderSpace.xs, SonderSpace.md, SonderSpace.sm),
         child: Center(
           child: ConstrainedBox(
-            constraints: const BoxConstraints(maxWidth: conversationWidth),
+            constraints: BoxConstraints(maxWidth: ReadingWidth.of(context)),
             child: Column(
               mainAxisSize: MainAxisSize.min,
               crossAxisAlignment: CrossAxisAlignment.stretch,

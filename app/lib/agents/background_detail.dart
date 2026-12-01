@@ -10,7 +10,7 @@ import '../theme.dart';
 import '../ui/kit.dart';
 import '../ui/status_row.dart';
 import '../ui/status_vocab.dart';
-import '../workspace_ui.dart' show WorkspaceNotice, conversationWidth;
+import '../workspace_ui.dart' show ReadingWidth, WorkspaceNotice;
 import 'agent_status.dart';
 import 'list_pane.dart';
 
@@ -50,7 +50,7 @@ class _DetailFrame extends StatelessWidget {
       children: [
         Center(
           child: ConstrainedBox(
-            constraints: const BoxConstraints(maxWidth: conversationWidth),
+            constraints: BoxConstraints(maxWidth: ReadingWidth.of(context)),
             child: Column(
               crossAxisAlignment: CrossAxisAlignment.stretch,
               children: [

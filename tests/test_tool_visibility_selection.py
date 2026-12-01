@@ -104,7 +104,7 @@ def test_immutable_selection_survives_bounded_context_reset():
 
     assert result.success is True
     assert executor.calls == ["public"]
-    assert selection.marker()["visible_names"] == ("public",)
+    assert selection.marker()["visible_names"] == ["public"]
 
 
 def test_selected_catalog_omits_hidden_schemas_and_changes_digest():

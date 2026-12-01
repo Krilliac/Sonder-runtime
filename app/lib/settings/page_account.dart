@@ -17,86 +17,96 @@ extension _AccountPage on _SettingsScreenState {
         ? validatePublicHostingPassword(_password.text,
             username: _username.text)
         : null;
-    return SettingsSection(
-      title: 'Sign in',
-      description: publicHosting || accountOnly
-          ? 'Sign in or create an account without a shared host API key.'
-          : 'Login keeps your deployment API key.',
-      children: [
-        SettingsFieldRow(
-          label: 'Username',
-          field: LabeledTextField(
-            fieldKey: const Key('settings-username'),
-            label: 'Username',
-            controller: _username,
-          ),
-        ),
-        SettingsFieldRow(
-          label: 'Password',
-          description: publicHosting
-              ? 'At least 12 characters with 3+ classes (upper, lower, digit, '
-                  'symbol), not containing your username.'
-              : 'At least 8 characters. The first account becomes admin.',
-          field: LabeledTextField(
-            fieldKey: const Key('settings-password'),
-            label: 'Password',
-            controller: _password,
-            obscureText: true,
-            onChanged: publicHosting ? (_) => _update(() {}) : null,
-          ),
-          below: pwHint == null
-              ? null
-              : FieldNote(
-                  StatusKind.warn,
-                  pwHint,
-                  key: const Key('settings-public-password-hint'),
-                ),
-        ),
-        if (_needsBootstrap && !publicHosting)
+    return AutofillGroup(
+      child: SettingsSection(
+        title: 'Sign in',
+        description: publicHosting || accountOnly
+            ? 'Sign in or create an account without a shared host API key.'
+            : 'Login keeps your deployment API key.',
+        children: [
           SettingsFieldRow(
-            label: 'Bootstrap secret',
-            description: 'The SONDER_BOOTSTRAP_SECRET value configured on the server. '
-                'Used once, never saved.',
+            label: 'Username',
             field: LabeledTextField(
-              fieldKey: const Key('settings-bootstrap-secret'),
+              fieldKey: const Key('settings-username'),
+              label: 'Username',
+              controller: _username,
+              autofillHints: const [AutofillHints.username],
+            ),
+          ),
+          SettingsFieldRow(
+            label: 'Password',
+            description: publicHosting
+                ? 'At least 12 characters with 3+ classes (upper, lower, digit, '
+                    'symbol), not containing your username.'
+                : 'At least 8 characters. The first account becomes admin.',
+            field: LabeledTextField(
+              fieldKey: const Key('settings-password'),
+              label: 'Password',
+              controller: _password,
+              obscureText: true,
+              // One field serves Login and Register: `password` fills a
+              // saved one, `newPassword` lets a password manager offer to
+              // create and save one when registering.
+              autofillHints: const [
+                AutofillHints.password,
+                AutofillHints.newPassword,
+              ],
+              onChanged: publicHosting ? (_) => _update(() {}) : null,
+            ),
+            below: pwHint == null
+                ? null
+                : FieldNote(
+                    StatusKind.warn,
+                    pwHint,
+                    key: const Key('settings-public-password-hint'),
+                  ),
+          ),
+          if (_needsBootstrap && !publicHosting)
+            SettingsFieldRow(
               label: 'Bootstrap secret',
-              controller: _bootstrapSecret,
-              obscureText: _obscureBootstrap,
-              mono: true,
-              suffix: VisibilityToggle(
-                obscured: _obscureBootstrap,
-                what: 'bootstrap secret',
-                onPressed: () =>
-                    _update(() => _obscureBootstrap = !_obscureBootstrap),
+              description: 'The SONDER_BOOTSTRAP_SECRET value configured on the server. '
+                  'Used once, never saved.',
+              field: LabeledTextField(
+                fieldKey: const Key('settings-bootstrap-secret'),
+                label: 'Bootstrap secret',
+                controller: _bootstrapSecret,
+                obscureText: _obscureBootstrap,
+                mono: true,
+                suffix: VisibilityToggle(
+                  obscured: _obscureBootstrap,
+                  what: 'bootstrap secret',
+                  onPressed: () =>
+                      _update(() => _obscureBootstrap = !_obscureBootstrap),
+                ),
               ),
             ),
+          _ActionRow(
+            buttons: [
+              AsyncActionButton(
+                buttonKey: const Key('settings-login'),
+                label: 'Login',
+                busyLabel: 'Signing in…',
+                doneLabel: null,
+                style: ActionButtonStyle.filled,
+                icon: Icons.login,
+                // Login and Register share the form, so each waits for the
+                // other; the running one keeps its own progress.
+                onPressed: _signInBusy ? null : _login,
+              ),
+              AsyncActionButton(
+                buttonKey: const Key('settings-register'),
+                label: 'Register',
+                busyLabel: 'Registering…',
+                doneLabel: null,
+                icon: Icons.person_add_alt,
+                onPressed: _signInBusy ? null : _register,
+              ),
+            ],
+            outcome: _accountOutcome,
+            onDismiss: () => _update(() => _accountOutcome = null),
           ),
-        _ActionRow(
-          buttons: [
-            AsyncActionButton(
-              buttonKey: const Key('settings-login'),
-              label: 'Login',
-              busyLabel: 'Signing in…',
-              doneLabel: null,
-              style: ActionButtonStyle.filled,
-              icon: Icons.login,
-              // Login and Register share the form, so each waits for the
-              // other; the running one keeps its own progress.
-              onPressed: _signInBusy ? null : _login,
-            ),
-            AsyncActionButton(
-              buttonKey: const Key('settings-register'),
-              label: 'Register',
-              busyLabel: 'Registering…',
-              doneLabel: null,
-              icon: Icons.person_add_alt,
-              onPressed: _signInBusy ? null : _register,
-            ),
-          ],
-          outcome: _accountOutcome,
-          onDismiss: () => _update(() => _accountOutcome = null),
-        ),
-      ],
+        ],
+      ),
     );
   }
 
@@ -175,10 +185,20 @@ extension _AccountPage on _SettingsScreenState {
 
   SonderApi get _accountApi => SonderApi(
         baseUrl: _server.text,
-        apiKey: _key.text,
+        apiKey: _keyFor(_server.text),
         accountSession:
             _account?.matches(_server.text) == true ? _account : null,
       );
+
+  bool _sameAccountContext(
+    int generation,
+    AccountSession? account,
+    String server,
+  ) =>
+      mounted &&
+      _accountGeneration == generation &&
+      _SettingsScreenState._sameSession(_account, account) &&
+      _server.text == server;
 
   /// Runs one account-API call and shows what the server answered. A failure
   /// is shown as a failure, never as success.
@@ -186,15 +206,18 @@ extension _AccountPage on _SettingsScreenState {
     String title,
     Future<Map<String, dynamic>> Function(SonderApi api) call,
   ) async {
+    final generation = _accountGeneration;
+    final account = _account;
+    final server = _server.text;
     try {
       final reply = await call(_accountApi);
-      if (!mounted) return;
+      if (!_sameAccountContext(generation, account, server)) return;
       _update(() => _apiOutcome = ActionOutcome.ok(
             title,
             output: const JsonEncoder.withIndent('  ').convert(reply),
           ));
     } on SonderException catch (e) {
-      if (!mounted) return;
+      if (!_sameAccountContext(generation, account, server)) return;
       _update(() => _apiOutcome = ActionOutcome.failed(title, detail: e.message));
     }
   }
@@ -206,6 +229,7 @@ extension _AccountPage on _SettingsScreenState {
       children: [
         AsyncActionButton(
           label: 'Refresh Swarm Status',
+          doneLabel: null,
           icon: Icons.refresh,
           onPressed: () =>
               _runAccountCall('Swarm status', (api) => api.getSwarmStatus()),
@@ -222,15 +246,18 @@ extension _AccountPage on _SettingsScreenState {
     void Function(Map<String, dynamic> reply) onReply, {
     String? detail,
   }) async {
+    final generation = _accountGeneration;
+    final account = _account;
+    final server = _server.text;
     try {
       final reply = await call(_accountApi);
-      if (!mounted) return;
+      if (!_sameAccountContext(generation, account, server)) return;
       _update(() {
         onReply(reply);
         _apiOutcome = ActionOutcome.ok(title, detail: detail);
       });
     } on SonderException catch (e) {
-      if (!mounted) return;
+      if (!_sameAccountContext(generation, account, server)) return;
       _update(() => _apiOutcome = ActionOutcome.failed(title, detail: e.message));
     }
   }
@@ -248,6 +275,7 @@ extension _AccountPage on _SettingsScreenState {
           buttons: [
             AsyncActionButton(
               label: 'List Keys',
+              doneLabel: null,
               icon: Icons.list,
               onPressed: () => _runKeyCall(
                 'API keys',
@@ -267,6 +295,7 @@ extension _AccountPage on _SettingsScreenState {
             ),
             AsyncActionButton(
               label: 'Generate New Key',
+              doneLabel: null,
               icon: Icons.vpn_key,
               onPressed: () => _runKeyCall(
                 'New API key',
@@ -320,6 +349,7 @@ extension _AccountPage on _SettingsScreenState {
                   AsyncActionButton(
                     buttonKey: Key('settings-revoke-key-$id'),
                     label: 'Revoke $id',
+                    doneLabel: null,
                     icon: Icons.delete_forever,
                     onPressed: () => _runKeyCall(
                       'Revoke API key',

@@ -6,6 +6,7 @@ import 'package:flutter/services.dart';
 
 import '../account_session.dart';
 import '../agent_screen.dart';
+import '../api.dart' show SessionExport, SonderException;
 import '../api/transport.dart' show CleartextKeyPolicy;
 import '../chat/connection.dart';
 import '../chat/transcript.dart' show announceToScreenReader;
@@ -383,6 +384,10 @@ class _AppShellState extends State<AppShell>
       currentThreadId: chat.currentThreadId,
       runningThreadId: chat.turnThreadId,
       loading: chat.loadingThreads,
+      exportable: {
+        for (final t in chat.threads)
+          if (chat.isServerSession(t.id)) t.id,
+      },
     );
     _updateBadges();
     _applyDeepLink();
@@ -643,6 +648,55 @@ class _AppShellState extends State<AppShell>
     );
   }
 
+  /// Copies the server's JSON export of [thread]'s session to the clipboard
+  /// and names the file it would be saved as.
+  Future<void> _exportThread(ChatThread thread) async {
+    final chat = _session.chat;
+    SessionExport? export;
+    try {
+      export =
+          await chat.backend.exportServerSession(chat.sessionFor(thread.id));
+    } on SonderException catch (error) {
+      if (mounted) {
+        showSonderToast(
+          context,
+          error.httpStatus == 403
+              ? 'Exporting a session needs an administrator account.'
+              : error.message,
+          kind: StatusKind.warn,
+        );
+      }
+      return;
+    }
+    if (!mounted) return;
+    if (export == null) {
+      showSonderToast(context, 'This server cannot export that session.',
+          kind: StatusKind.warn);
+      return;
+    }
+    try {
+      await Clipboard.setData(ClipboardData(text: export.json));
+    } catch (error) {
+      if (error is! PlatformException && error is! MissingPluginException) {
+        rethrow;
+      }
+      if (mounted) {
+        showSonderToast(context, 'Could not copy', kind: StatusKind.warn);
+      }
+      return;
+    }
+    if (mounted) {
+      showSonderToast(
+        context,
+        export.truncated
+            ? 'Copied a partial ${export.fileName} (the server cut it at its '
+                'event limit)'
+            : 'Copied ${export.fileName} to the clipboard',
+        kind: export.truncated ? StatusKind.warn : StatusKind.ok,
+      );
+    }
+  }
+
   Future<void> _openSearch() async {
     _closeDrawer();
     final chat = _session.chat;
@@ -853,6 +907,7 @@ class _AppShellState extends State<AppShell>
         onOpenThread: (t) => unawaited(_openThread(t)),
         onDeleteThread: (t) => unawaited(_deleteThread(t)),
         onShareThread: (t, kind) => unawaited(_shareThread(t, kind)),
+        onExportThread: (t) => unawaited(_exportThread(t)),
         onConnection: _openConnection,
       );
 

@@ -1023,6 +1023,9 @@ class ChatController extends ChangeNotifier {
       _effortInFlight = null;
       _personaInFlight = null;
       _lastSessionSync = null;
+      // The listing belongs to the old identity; a non-admin must not keep
+      // server-only actions.
+      _serverSessionIds = const {};
       _discardActiveTurn();
       _backendGeneration++;
       _pollInFlight = false;
@@ -1512,6 +1515,15 @@ class ChatController extends ChangeNotifier {
   }
 
   bool _syncingSessions = false;
+
+  /// Session ids the server listed (`GET /v1/sessions`, admin). Empty when the
+  /// caller may not list sessions, which is what hides server-only actions.
+  Set<String> _serverSessionIds = const {};
+
+  /// Whether [threadId]'s server session was listed by the server.
+  bool isServerSession(String threadId) =>
+      _serverSessionIds.contains(threadId) ||
+      _serverSessionIds.contains(sessionFor(threadId));
   Future<void>? _syncSessionsFuture;
   DateTime? _lastSessionSync;
 
@@ -1608,11 +1620,26 @@ class ChatController extends ChangeNotifier {
         cursor = nextCursor;
       }
       _lastSessionSync = DateTime.now();
-      if (sessions.isEmpty) return;
+      if (sessions.isEmpty) {
+        // A 403 (non-admin) or an empty listing: nothing is exportable.
+        if (_serverSessionIds.isNotEmpty) {
+          _serverSessionIds = const {};
+          _notify();
+        }
+        return;
+      }
 
       final updatedThreads = List<ChatThread>.of(_threads);
       var changed = false;
       var shouldReplayCurrent = false;
+      final listed = {
+        for (final summary in sessions)
+          if (summary.id.isNotEmpty) summary.id,
+      };
+      if (!setEquals(listed, _serverSessionIds)) {
+        _serverSessionIds = listed;
+        changed = true;
+      }
 
       for (final summary in sessions) {
         if (summary.id.isEmpty) continue;

@@ -279,7 +279,13 @@ model + model-digest + suite + suite-version + suite-digest identity — so a
 never trusts "something answered on the port":
 
 - Request: `GET /v1/sonder/launcher-health` with header
-  `X-Sonder-Launcher-Health-Nonce: <64 hex chars>`.
+  `X-Sonder-Launcher-Health-Nonce: <64 hex chars>`, plus
+  `X-Sonder-Launcher-Health-Request-Proof: <hex HMAC-SHA256 of the nonce>`
+  under the same token (`probe_headers`, own contract line). Only a loopback
+  peer with a trusted Host is answered. With the proof the challenge is signed
+  even when `server.tls_terminated_by_proxy` is set; without it only a direct
+  (no declared proxy) caller is, which is the nonce-only probe the desktop app
+  still sends. A wrong or duplicated proof is the same 404 as any refusal.
 - Response payload: identity `sonder-launcher-health-v3`, service
   `sonder-serve`, role `managed-host`, pid, port, echoed nonce, and `proof` =
   HMAC-SHA256 over the canonical contract/identity/service/version/role/pid/

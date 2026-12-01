@@ -1081,8 +1081,7 @@ class _ChatScreenState extends State<ChatScreen>
                               SonderSpace.lg, SonderSpace.md, SonderSpace.lg, 0),
                           child: Center(
                             child: ConstrainedBox(
-                              constraints: const BoxConstraints(
-                                  maxWidth: conversationWidth),
+                              constraints: BoxConstraints(maxWidth: ReadingWidth.of(context)),
                               child: OfflineNotice(
                                 key: const Key('offline-notice'),
                                 status: c,
