@@ -23,6 +23,7 @@ import errno
 import json
 import logging
 import re
+import threading
 import time
 import urllib.error
 import urllib.request
@@ -143,12 +144,18 @@ def wait_for_inference_ready(
     initial_backoff: float = 0.25,
     max_backoff: float = 2.0,
     sleep_fn: Callable[[float], None] = time.sleep,
+    stopping: Callable[[], bool] | None = None,
 ) -> bool:
-    """Poll ``probe`` with bounded backoff while SI reports ``'starting'``."""
+    """Poll ``probe`` with bounded backoff while SI reports ``'starting'``.
+
+    Returns ``False`` without probing again once ``stopping()`` is true.
+    """
     attempts = max(1, int(max_attempts))
     base_delay = max(0.0, float(initial_backoff))
     cap_delay = max(base_delay, float(max_backoff))
     for attempt in range(attempts):
+        if stopping is not None and stopping():
+            return False
         try:
             verdict = probe()
         except Exception:
@@ -170,11 +177,15 @@ def run_with_prewarm_retry(
     sleep_fn: Callable[[float], None] = time.sleep,
     max_total_seconds: float | None = None,
     clock: Callable[[], float] = time.monotonic,
+    stopping: Callable[[], bool] | None = None,
 ) -> _T:
     """Execute ``load_fn`` with optional SI readiness polling and bounded 503/refused backoff.
 
     ``max_total_seconds`` caps the whole retry window: a retry whose backoff would
     end at or past that many seconds after the call began re-raises instead.
+    Once ``stopping()`` is true (the runtime is shutting down) readiness polling
+    ends and the last error is re-raised instead of retried, so the worker does
+    not outlive the owner's close deadline.
     """
     deadline = None if max_total_seconds is None else clock() + max(0.0, float(max_total_seconds))
     attempts = max(1, int(max_attempts))
@@ -187,12 +198,14 @@ def run_with_prewarm_retry(
             initial_backoff=base_delay,
             max_backoff=cap_delay,
             sleep_fn=sleep_fn,
+            stopping=stopping,
         )
     for attempt in range(attempts):
         try:
             return load_fn()
         except Exception as exc:
-            if attempt >= attempts - 1 or not is_retryable_prewarm_error(exc):
+            if (attempt >= attempts - 1 or not is_retryable_prewarm_error(exc)
+                    or (stopping is not None and stopping())):
                 raise
             delay = min(cap_delay, base_delay * (2**attempt))
             if deadline is not None and clock() + delay >= deadline:
@@ -205,11 +218,21 @@ def run_with_prewarm_retry(
                     initial_backoff=base_delay,
                     max_backoff=cap_delay,
                     sleep_fn=sleep_fn,
+                    stopping=stopping,
                 )
+            if stopping is not None and stopping():
+                raise
     raise AssertionError("unreachable")
 
 
 _retry_sleep: Callable[[float], None] = time.sleep  # seam: tests replace it so retries do not wait
+
+# The stop event of the serving loop that started (``serve.main`` sets it when it
+# stops serving); bound by :func:`start_default_model_prewarm`, replaced by the
+# next serve, never cleared, so a load whose worker reaches the retry loop only
+# after the stop still sees it. Guarded by ``_serving_stop_lock``.
+_serving_stop: threading.Event | None = None
+_serving_stop_lock = threading.Lock()
 
 
 def load_with_startup_retry(
@@ -222,13 +245,27 @@ def load_with_startup_retry(
 
     Runs on the prewarm worker thread (never the request path). ``post`` takes the
     request timeout; ``run_as_prewarm`` is the prewarm gate's wrapper. Retries are
-    bounded by ``max_total_seconds`` and the error is re-raised once they are spent.
+    bounded by ``max_total_seconds`` and the error is re-raised once they are spent,
+    or as soon as the bound serving stop event is set.
     """
+    with _serving_stop_lock:
+        stop = _serving_stop
+    sleep_fn = _retry_sleep
+    stopping: Callable[[], bool] | None = None
+    if stop is not None:
+        bound = stop
+
+        def sleep_until_stopped(seconds: float) -> None:
+            bound.wait(seconds)
+
+        sleep_fn = sleep_until_stopped
+        stopping = bound.is_set
     return run_with_prewarm_retry(
         lambda: run_as_prewarm(lambda: post(max_total_seconds)),
         readiness_probe=lambda: probe_inference_ready(base_url),
-        sleep_fn=_retry_sleep,
+        sleep_fn=sleep_fn,
         max_total_seconds=max_total_seconds,
+        stopping=stopping,
     )
 
 
@@ -277,9 +314,14 @@ def run_default_model_prewarm(prewarm: Callable[[str], bool]) -> str:
 
 def start_default_model_prewarm(
     *, setting: bool, prewarm: Callable[[str], bool], enabled: Callable[[], bool],
-    thread_factory: Callable[..., Any],
+    thread_factory: Callable[..., Any], serving_stop: threading.Event | None = None,
 ) -> bool:
     """Spawn the starter thread when prewarm is on; ``True`` if it was started.
+
+    ``serving_stop`` (the serve loop's stop event) is bound first, whatever the
+    setting, for every prewarm load from now on, start-up or per-request: once it
+    is set a load stops retrying and its backoff sleep wakes, so a stopping
+    runtime is never held past its owner's close deadline by a prewarm retry.
 
     ``setting`` is ``[server].prewarm_on_start``; ``enabled`` is the global
     prewarm switch (``sonder_speculation.prewarm_enabled``), which also governs
@@ -289,6 +331,10 @@ def start_default_model_prewarm(
     ``SONDER_PREWARM=0`` override, and the thread would then load a real model
     from the machine's Ollama. Disabled means no thread at all. Never raises.
     """
+    global _serving_stop
+    if serving_stop is not None:
+        with _serving_stop_lock:
+            _serving_stop = serving_stop
     if not setting:
         logger.info("prewarm: start-up prewarm is off ([server].prewarm_on_start)")
         return False

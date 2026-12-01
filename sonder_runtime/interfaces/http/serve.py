@@ -3727,7 +3727,7 @@ def main(
         ).start()
         BOUND_PORT = port
         startup_prewarm.start_default_model_prewarm(
-            setting=PREWARM_ON_START, prewarm=lambda tier: server.prewarm_model(tier, announce=True),
+            setting=PREWARM_ON_START, prewarm=lambda tier: server.prewarm_model(tier, announce=True), serving_stop=cloud_refresh_stop,
             enabled=lambda: server.sonder_speculation.prewarm_enabled(), thread_factory=owned_runtime_thread)
         try:
             cloud_model_refresh_schedule.start_scheduled_refresh(

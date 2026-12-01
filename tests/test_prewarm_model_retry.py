@@ -2,12 +2,14 @@
 from __future__ import annotations
 
 import email.message
+import ast
 import errno
 import io
 import socket
 import threading
 import time
 import urllib.error
+from pathlib import Path
 
 import pytest
 
@@ -38,6 +40,8 @@ def _arrange(monkeypatch, outcomes):
     monkeypatch.setattr(server, "owned_runtime_thread", _Immediate)
     sleeps: list[float] = []
     monkeypatch.setattr(startup_prewarm, "_retry_sleep", sleeps.append)
+    # An in-process serve.main earlier in the session binds (and sets) its stop event.
+    monkeypatch.setattr(startup_prewarm, "_serving_stop", None)
     monkeypatch.setattr(startup_prewarm, "probe_inference_ready", lambda base, **kw: "ready")
     posts: list[str] = []
     script = iter(outcomes)
@@ -158,3 +162,133 @@ def test_retry_window_is_capped_by_max_total_seconds():
             load, max_attempts=10, initial_backoff=1.0, max_backoff=4.0,
             sleep_fn=sleep, max_total_seconds=3.0, clock=lambda: now[0])
     assert len(calls) == 2  # t=0 fail, sleep 1 -> t=1 fail, next sleep 2 would pass 3.0
+
+
+def _bind_serving_stop(stop: threading.Event) -> None:
+    startup_prewarm.start_default_model_prewarm(
+        setting=False, prewarm=lambda tier: False, enabled=lambda: True,
+        thread_factory=_Immediate, serving_stop=stop)
+
+
+@pytest.mark.real_prewarm
+def test_prewarm_started_before_a_stop_ends_its_retries_at_the_stop(monkeypatch):
+    """A managed stop must not wait on a prewarm retrying a server that is going away."""
+    posts, sleeps, failed, finished = _arrange(monkeypatch, [_http_error(503) for _ in range(10)])
+    stop = threading.Event()
+    _bind_serving_stop(stop)
+    real_post = server._post
+
+    def post_then_stop(path, body, timeout=None, **kw):
+        stop.set()  # the runtime starts stopping while the first load is in flight
+        return real_post(path, body, timeout=timeout, **kw)
+
+    monkeypatch.setattr(server, "_post", post_then_stop)
+    t0 = time.monotonic()
+    assert server.prewarm_model("general") is True
+    assert time.monotonic() - t0 < 1.0
+    assert len(posts) == 1
+    assert sleeps == []
+    assert len(failed) == 1 and getattr(failed[0], "code", None) == 503
+    assert finished == []
+
+
+@pytest.mark.real_prewarm
+def test_prewarm_reaching_the_retry_loop_after_the_stop_makes_one_attempt(monkeypatch):
+    posts, sleeps, failed, _finished = _arrange(
+        monkeypatch, [urllib.error.URLError(ConnectionRefusedError("refused")), {}])
+    stop = threading.Event()
+    _bind_serving_stop(stop)
+    stop.set()
+    probes: list[str] = []
+    monkeypatch.setattr(startup_prewarm, "probe_inference_ready",
+                        lambda base, **kw: probes.append(base) or "starting")
+    assert server.prewarm_model("general") is True
+    assert len(posts) == 1
+    assert probes == []
+    assert sleeps == []
+    assert len(failed) == 1
+
+
+@pytest.mark.real_prewarm
+def test_prewarm_backoff_wakes_when_the_serving_stop_is_set(monkeypatch):
+    posts, _sleeps, failed, _finished = _arrange(monkeypatch, [_http_error(503) for _ in range(10)])
+    stop = threading.Event()
+    _bind_serving_stop(stop)
+    started: list[threading.Thread] = []
+
+    class _Threaded:
+        def __init__(self, target, **kwargs):
+            self._t = threading.Thread(target=target, daemon=True)
+
+        def start(self):
+            started.append(self._t)
+            self._t.start()
+
+    monkeypatch.setattr(server, "owned_runtime_thread", _Threaded)
+    first_backoff = threading.Event()
+    woke: list[bool] = []
+    real_wait = stop.wait
+
+    def long_backoff(timeout=None):
+        # Stretch the backoff so only the stop event can end it in time.
+        first_backoff.set()
+        woke.append(real_wait(30.0))
+
+    monkeypatch.setattr(stop, "wait", long_backoff)
+    assert server.prewarm_model("general") is True
+    assert first_backoff.wait(5)
+    t0 = time.monotonic()
+    stop.set()
+    started[0].join(5)
+    assert not started[0].is_alive()
+    assert time.monotonic() - t0 < 5.0
+    assert woke == [True]
+    assert len(posts) == 1
+    assert len(failed) == 1
+
+
+def test_retry_and_readiness_polling_end_once_stopping():
+    calls: list[int] = []
+    sleeps: list[float] = []
+    stopping = [False]
+
+    def load():
+        calls.append(1)
+        stopping[0] = True
+        raise _http_error(503)
+
+    with pytest.raises(urllib.error.HTTPError):
+        startup_prewarm.run_with_prewarm_retry(
+            load, max_attempts=4, sleep_fn=sleeps.append, stopping=lambda: stopping[0])
+    assert calls == [1] and sleeps == []
+
+    probes: list[int] = []
+    assert startup_prewarm.wait_for_inference_ready(
+        lambda: probes.append(1) or "starting", sleep_fn=sleeps.append, stopping=lambda: True) is False
+    assert probes == [] and sleeps == []
+
+
+def test_stop_during_a_backoff_sleep_ends_retries():
+    calls: list[int] = []
+    stopping = [False]
+
+    def load():
+        calls.append(1)
+        raise _http_error(503)
+
+    def sleep(seconds):
+        stopping[0] = True
+
+    with pytest.raises(urllib.error.HTTPError):
+        startup_prewarm.run_with_prewarm_retry(
+            load, max_attempts=4, sleep_fn=sleep, stopping=lambda: stopping[0])
+    assert calls == [1]
+
+
+def test_serve_binds_its_stop_event_for_every_prewarm_load():
+    path = Path(__file__).resolve().parents[1] / "sonder_runtime" / "interfaces" / "http" / "serve.py"
+    tree = ast.parse(path.read_text(encoding="utf-8"))
+    (call,) = [node for node in ast.walk(tree) if isinstance(node, ast.Call)
+               and getattr(node.func, "attr", None) == "start_default_model_prewarm"]
+    keywords = {k.arg: ast.unparse(k.value) for k in call.keywords}
+    assert keywords["serving_stop"] == "cloud_refresh_stop"
