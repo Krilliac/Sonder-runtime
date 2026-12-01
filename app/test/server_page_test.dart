@@ -364,6 +364,14 @@ void main() {
 
   testWidgets('Drain timeout points at Restart, not a force-stop',
       (tester) async {
+    // The drain loop gives up on whichever comes first: the poll intervals it
+    // has waited (fake time, which pump() advances) or the wall clock passing
+    // the same timeout (real time, which pump() does not). With a timeout of
+    // milliseconds the wall clock won before the first assertion could run.
+    // These are whole seconds, stepped with pump(), so only the poll count
+    // decides and the run needs no real waiting.
+    const drainPoll = Duration(seconds: 10);
+    const drainTimeout = Duration(seconds: 40);
     final calls = <String>[];
     final client = MockClient((request) async {
       calls.add('${request.method} ${request.url.path}');
@@ -422,8 +430,8 @@ void main() {
           dataSource: FakeRuntimeData(),
           now: runtimeNow,
           initialCategory: 'server',
-          drainPollInterval: const Duration(milliseconds: 10),
-          drainTimeout: const Duration(milliseconds: 40),
+          drainPollInterval: drainPoll,
+          drainTimeout: drainTimeout,
         ),
       ));
       await tester.pumpAndSettle();
@@ -432,15 +440,28 @@ void main() {
       await tester.pumpAndSettle();
       await tester.tap(find.byKey(const Key('drain-confirm-submit')));
       await tester.pump();
-      await tester.pump(const Duration(milliseconds: 20));
+      // Inside the first poll interval: the first /health probe has answered
+      // and the page is waiting to probe again.
+      await tester.pump(const Duration(seconds: 1));
       // The count is the server's in-flight mutating requests, not all work.
       expect(find.textContaining('Draining (3 requests still running)'),
           findsOneWidget);
       expect(find.textContaining('active requests'), findsNothing);
-      for (var i = 0; i < 10; i++) {
-        await tester.pump(const Duration(milliseconds: 20));
+      expect(find.byKey(const Key('drain-fallback-restart')), findsNothing);
+
+      // Three more probes, one per poll interval, and still inside the
+      // timeout: the page keeps waiting.
+      for (var i = 0; i < 3; i++) {
+        await tester.pump(drainPoll);
       }
+      expect(find.textContaining('Draining (3 requests still running)'),
+          findsOneWidget);
+      expect(find.byKey(const Key('drain-fallback-restart')), findsNothing);
+
+      // The poll that reaches the timeout is the one that gives up.
+      await tester.pump(drainPoll);
       await tester.pumpAndSettle();
+      expect(find.textContaining('Draining ('), findsNothing);
 
       expect(calls, contains('POST /v1/admin/drain'));
       expect(calls, isNot(contains('POST /v1/launcher/restart')));
