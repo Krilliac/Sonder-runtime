@@ -1,20 +1,70 @@
 """Early bounded wire boundary for private app-control metadata."""
 
 from contextlib import ExitStack, contextmanager
+import ipaddress
 import json
+import logging
 import re
 import threading
 import time
 from ...application.ports.app_control_http import ControlError
 
+_LOG = logging.getLogger(__name__)
 _SLOTS = threading.BoundedSemaphore(8)
 _LOCK = threading.Lock()
 _ACTIVE = {}
 _RATE = {}
+_PEER_RATE_LIMIT = 30
+# Failed or unauthenticated replies (4xx other than 429) per 60 s, all clients
+# together; a request that succeeds after authenticating never counts. Once it
+# is spent only clients with a recent authenticated success are admitted, so a
+# few address-rotating clients that never authenticate cannot hold every
+# legitimate session at 429.
+_GLOBAL_RATE_LIMIT = 240
+_GLOBAL_RATE = [0, 0.0]
+_RECENT_OK = {}
+_RECENT_OK_SECONDS = 600
+_RECENT_OK_MAX = 1024
+_RECENT_OK_KEEP_SECONDS = 180
 
 
 def is_app_control_route(path):
     return isinstance(path, str) and path.startswith("/v1/app-control")
+
+
+def _rate_key(client):
+    """Admission key: the address, or its /64 for IPv6 (one host's usual allocation)."""
+    text = str(client or "")
+    try:
+        address = ipaddress.ip_address(text.split("%", 1)[0])
+    except ValueError:
+        return text
+    if address.version == 6 and address.ipv4_mapped is None:
+        return str(ipaddress.IPv6Network((int(address) >> 64 << 64, 64)))
+    return str(getattr(address, "ipv4_mapped", None) or address)
+
+
+def _note_reply(key, status, method):
+    """Charge a failed reply to the global window, or remember an authenticated success."""
+    now = time.monotonic()
+    with _LOCK:
+        if 400 <= status < 500 and status != 429:
+            if _GLOBAL_RATE[1] + 60 <= now:
+                _GLOBAL_RATE[:] = [0, now]
+            _GLOBAL_RATE[0] += 1
+        elif 200 <= status < 300 and method != "OPTIONS" and key is not None:
+            # Every 2xx other than a preflight is answered only after the
+            # deployment key and the account session have been verified.
+            # Oldest success first. A full table never drops an entry younger
+            # than _RECENT_OK_KEEP_SECONDS, so an account spraying /64s cannot
+            # push out sessions that authenticated minutes ago.
+            if key not in _RECENT_OK and len(_RECENT_OK) >= _RECENT_OK_MAX:
+                oldest = next(iter(_RECENT_OK))
+                if _RECENT_OK[oldest] + _RECENT_OK_KEEP_SECONDS > now:
+                    return
+                _RECENT_OK.pop(oldest)
+            _RECENT_OK.pop(key, None)
+            _RECENT_OK[key] = now
 
 
 @contextmanager
@@ -28,10 +78,17 @@ def _admit(peer):
             for key in tuple(_RATE):
                 if _RATE[key][1] + 60 <= now:
                     _RATE.pop(key)
+            if _GLOBAL_RATE[1] + 60 <= now:
+                _GLOBAL_RATE[:] = [0, now]
+            recent_ok = _RECENT_OK.get(peer)
+            if _GLOBAL_RATE[0] >= _GLOBAL_RATE_LIMIT and (
+                recent_ok is None or recent_ok + _RECENT_OK_SECONDS <= now
+            ):
+                raise ControlError(429, "APP_CONTROL_BUSY")
             if peer not in _RATE and len(_RATE) >= 1024:
                 raise ControlError(429, "APP_CONTROL_BUSY")
             count, started = _RATE.get(peer, (0, now))
-            if count >= 30 or _ACTIVE.get(peer, 0) >= 2:
+            if count >= _PEER_RATE_LIMIT or _ACTIVE.get(peer, 0) >= 2:
                 raise ControlError(429, "APP_CONTROL_BUSY")
             _RATE[peer] = (count + 1, started)
             _ACTIVE[peer] = _ACTIVE.get(peer, 0) + 1
@@ -205,6 +262,7 @@ def handle_app_control(
     handler._app_control_request = True
 
     published = False
+    rate_key = None
 
     def reply(status, body):
         nonlocal published
@@ -212,6 +270,20 @@ def handle_app_control(
             handler.close_connection = True
             return False
         published = True
+        try:
+            _note_reply(rate_key, status, method)
+            if status == 401:
+                # Charges the shared per-client auth bucket, so an app polling
+                # with an expired session also throttles that client's other
+                # routes (login included) until it signs in again. Not split
+                # out here: enroll checks a password inside ``perform`` under
+                # the same 401, and guessable secrets must stay charged.
+                record_failure = getattr(handler, "_record_auth_failure", None)
+                if callable(record_failure):
+                    record_failure("app-control-auth-failed")
+        except Exception:
+            # Accounting must never cost the client its response.
+            _LOG.warning("app-control failure accounting raised", exc_info=True)
         try:
             sent = handler._send_json_payload(
                 body,
@@ -232,8 +304,13 @@ def handle_app_control(
             return False
 
     try:
-        peer = handler._peer()
-        with _admit(peer), ExitStack() as scopes:
+        raw_peer = handler._peer()
+        client_ip_fn = getattr(handler, "_client_ip", None)
+        rate_key = _rate_key(client_ip_fn() if callable(client_ip_fn) else raw_peer)
+        auth_rate_limited = getattr(handler, "_auth_rate_limited", None)
+        if callable(auth_rate_limited) and auth_rate_limited():
+            return True
+        with _admit(rate_key), ExitStack() as scopes:
             if binding is None or binding.store is None:
                 raise ControlError(503, "APP_CONTROL_UNAVAILABLE")
             scopes.enter_context(binding._private_inventory_scope())
@@ -249,7 +326,7 @@ def handle_app_control(
             # Validate the actual bound listener, not just a configured label.
             listener = handler.server.server_address[0]
             if not binding.transport_allowed(
-                listener=listener, raw_peer=peer, origin=origin
+                listener=listener, raw_peer=raw_peer, origin=origin
             ):
                 raise ControlError(403, "APP_CONTROL_TRANSPORT_REFUSED")
             if method == "OPTIONS":
