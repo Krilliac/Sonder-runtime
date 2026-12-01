@@ -1,7 +1,7 @@
 """This chat turn's tool manifest, built from the request's authority and mode.
 
 ``application/chat/tool_manifest.py`` owns the manifest and its block; this
-adapter supplies the two facts it needs from host policy:
+adapter supplies the three facts it needs from host policy and configuration:
 
 * the tools callable in this turn: none in phase 0, plain chat calls no tool;
 * whether the user may run a code block with ``/run``. ``/run`` is in
@@ -12,6 +12,8 @@ adapter supplies the two facts it needs from host policy:
   the request it serves (``role_tool_policy``): ``None`` there is exactly
   ``_developer_authorized`` for a served context. An unbound context gets no
   hint (fail closed).
+* whether an image-generation backend is configured, read without live network
+  probes from ``adapters.image_generation.is_image_generation_configured()``.
 
 Only the two served chat routes call ``chat_system``: the plain turn
 (``server._answer_with_history_impl``) and the ``response_format`` turn
@@ -25,8 +27,10 @@ serves the request, where the caller role was bound.
 """
 from __future__ import annotations
 
+import dataclasses
 from typing import Any
 
+import sonder_runtime.adapters.image_generation as _image_generation
 from sonder_runtime.adapters.security import role_tool_policy
 from sonder_runtime.adapters.security.permission_policy import permission_policy
 from sonder_runtime.application.chat import tool_loop, tool_manifest
@@ -44,12 +48,25 @@ def user_may_run_code() -> bool:
     return permission_policy.current_mode() != PLAN_MODE
 
 
+def image_generation_configured() -> bool:
+    """True when the image-generation adapter reports a configured backend."""
+    return _image_generation.is_image_generation_configured()
+
+
 def for_chat_turn() -> tool_manifest.TurnToolManifest:
     """The manifest for one plain or tool-enabled chat turn."""
     active = tool_loop.current_turn()
     if active is not None and isinstance(active.manifest, tool_manifest.TurnToolManifest):
+        if active.manifest.image_generation_configured is None:
+            return dataclasses.replace(
+                active.manifest,
+                image_generation_configured=image_generation_configured(),
+            )
         return active.manifest
-    return tool_manifest.TurnToolManifest(user_run_command=user_may_run_code())
+    return tool_manifest.TurnToolManifest(
+        user_run_command=user_may_run_code(),
+        image_generation_configured=image_generation_configured(),
+    )
 
 
 def chat_system(system: str, prompt: str, *, file_guidance: bool) -> str:
@@ -74,4 +91,11 @@ def manifest_last(before: object, augmented: tuple[Any, Any]) -> tuple[Any, Any]
     return tool_manifest.keep_last(system, tool_manifest.manifest_block(before)), extra
 
 
-__all__ = ["PLAN_MODE", "chat_system", "for_chat_turn", "manifest_last", "user_may_run_code"]
+__all__ = [
+    "PLAN_MODE",
+    "chat_system",
+    "for_chat_turn",
+    "image_generation_configured",
+    "manifest_last",
+    "user_may_run_code",
+]

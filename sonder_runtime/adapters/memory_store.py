@@ -576,7 +576,37 @@ def _migrate(conn):
 # Bump when _migrate()/post-migration indexes gain a step that _SCHEMA's own
 # text does not change.
 # Schema-text edits are picked up automatically -- see _schema_stamp().
-_MIGRATION_REVISION = 5
+_MIGRATION_REVISION = 6
+
+
+# A database-held version of the lesson vectors, so a process-local cache of
+# decoded embeddings (runtime/retriever.py) can tell that ANY connection, in
+# any process, inserted, deleted or re-embedded a lesson: the MCP server and
+# sonder_serve share one memory.db, and an in-place ``UPDATE ... SET
+# embedding`` changes neither the row count nor the ids. Triggers bump the
+# single counter row in the writer's own transaction, so a rolled-back write
+# never bumps it and a committed one always does, whatever code path wrote it.
+# ``epoch`` is random per database file, so a different database copied over
+# the same path cannot collide with a cached (path, version).
+# Created after _migrate() because the UPDATE trigger names migrated columns.
+_LESSON_VECTOR_VERSION_DDL = (
+    "CREATE TABLE IF NOT EXISTS lesson_vector_version ("
+    "id INTEGER PRIMARY KEY CHECK(id = 1), "
+    "epoch TEXT NOT NULL, "
+    "version INTEGER NOT NULL)",
+    "INSERT OR IGNORE INTO lesson_vector_version(id, epoch, version) "
+    "VALUES(1, lower(hex(randomblob(8))), 0)",
+    "CREATE TRIGGER IF NOT EXISTS lesson_vector_version_on_insert "
+    "AFTER INSERT ON lessons BEGIN "
+    "UPDATE lesson_vector_version SET version = version + 1 WHERE id = 1; END",
+    "CREATE TRIGGER IF NOT EXISTS lesson_vector_version_on_delete "
+    "AFTER DELETE ON lessons BEGIN "
+    "UPDATE lesson_vector_version SET version = version + 1 WHERE id = 1; END",
+    "CREATE TRIGGER IF NOT EXISTS lesson_vector_version_on_update "
+    "AFTER UPDATE OF id, embedding, embedding_model, embedding_revision, embedding_dim "
+    "ON lessons BEGIN "
+    "UPDATE lesson_vector_version SET version = version + 1 WHERE id = 1; END",
+)
 
 
 def _schema_stamp():
@@ -614,6 +644,8 @@ def init_db(conn):
         # write lock inside the script before any schema snapshot/migration.
         conn.executescript("BEGIN IMMEDIATE;\n" + _SCHEMA + OUTBOX_DDL)
         _migrate(conn)
+        for statement in _LESSON_VECTOR_VERSION_DDL:
+            conn.execute(statement)
         # Indexes reference migrated columns, so they must come after _migrate.
         conn.execute(
             "CREATE INDEX IF NOT EXISTS idx_interactions_session "
@@ -1933,6 +1965,50 @@ def all_lessons(conn):
     return [dict(r) for r in rows]
 
 
+def lesson_embedding_rows(conn):
+    """Fetch only id and embedding columns for semantic indexing (skips lesson text)."""
+    return conn.execute(
+        "SELECT id, embedding, embedding_model, embedding_revision, embedding_dim "
+        "FROM lessons WHERE embedding IS NOT NULL"
+    ).fetchall()
+
+
+def lessons_cache_fingerprint(conn):
+    """Return ``(db_key, version_token)`` for process-level lesson vector caching.
+
+    The token is the database-held ``lesson_vector_version`` row (see
+    ``_LESSON_VECTOR_VERSION_DDL``), which every committed lesson insert,
+    delete or embedding update bumps, from any connection or process. One
+    primary-key read per call.
+
+    Returns ``None`` (do not cache) while ``conn.in_transaction`` is True, so
+    uncommitted writes stay visible to the active transaction and never
+    pollute the shared cache; for a database with no file (``:memory:`` or
+    temporary), which is private to its connection and has no stable
+    process-wide key (``id(conn)`` is reused after garbage collection); and
+    when the version row is missing or unreadable.
+    """
+    if getattr(conn, "in_transaction", False):
+        return None
+    try:
+        db_file = ""
+        for row in conn.execute("PRAGMA database_list").fetchall():
+            if row[1] == "main":
+                db_file = row[2] or ""
+                break
+        if not db_file:
+            return None
+        version = conn.execute(
+            "SELECT epoch, version FROM lesson_vector_version WHERE id = 1"
+        ).fetchone()
+    except (sqlite3.Error, AttributeError):
+        return None
+    if version is None:
+        return None
+    db_key = ("file", os.path.normcase(os.path.abspath(db_file)))
+    return db_key, (str(version[0]), int(version[1]))
+
+
 def _embedding_blob_integrity(blob):
     """Return ``(actual_dimension, error)`` for a stored float32 vector.
 
@@ -2864,11 +2940,24 @@ def interaction_outcome_evidence(conn, *, limit=200_001, field_limit=32_769):
 
 # --- conversation sessions -------------------------------------------------
 
-def session_turns(conn, session_id):
+def session_turns(conn, session_id, *, limit=None):
     """All turns for a session, oldest-first, as {id, task, response} dicts.
 
     ts has only second resolution, so rowid is the tiebreaker for same-second turns.
+    When ``limit`` is provided, fetches only the latest ``limit`` turns in SQL
+    (ORDER BY ts DESC, rowid DESC LIMIT ?) and returns them oldest-first.
     """
+    if limit is not None:
+        bounded = max(0, int(limit))
+        if bounded == 0:
+            return []
+        rows = conn.execute(
+            "SELECT id, task, response FROM interactions WHERE session_id=? "
+            "ORDER BY ts DESC, rowid DESC LIMIT ?",
+            (session_id, bounded),
+        ).fetchall()
+        rows.reverse()
+        return [dict(r) for r in rows]
     rows = conn.execute(
         "SELECT id, task, response FROM interactions WHERE session_id=? "
         "ORDER BY ts ASC, rowid ASC",
@@ -3827,11 +3916,13 @@ def add_fact(conn, fact_id, project, text, embedding=None, *, validity=None, now
     _reject_authoritative_fact_bypass(conn, project)
     safe_text = _redact_text_for_storage(text)
     if validity is None or validity.is_empty:
+        nested = conn.in_transaction
         conn.execute(
             "INSERT INTO facts(id, project, text, embedding) VALUES(?, ?, ?, ?)",
             (fact_id, project, safe_text, embedding),
         )
-        conn.commit()
+        if not nested:
+            conn.commit()
         return
     from sonder_runtime.domain.memory.fact_validity import utc_now_text
 
@@ -3863,7 +3954,8 @@ def add_fact(conn, fact_id, project, text, embedding=None, *, validity=None, now
         raise
     if nested:
         conn.execute("RELEASE sonder_add_fact")
-    conn.commit()
+    else:
+        conn.commit()
 
 
 def _close_superseded_fact(conn, old_id, project, closed_at, successor_id):
@@ -3908,27 +4000,53 @@ def current_fact_params(now=None):
     return CURRENT_FACT_PREDICATE, (instant, instant)
 
 
-def facts_for_project(conn, project, *, include_history=False, now=None):
-    """Facts for ``project`` in chronological order.
+def facts_for_project(
+    conn,
+    project,
+    *,
+    include_history=False,
+    now=None,
+    limit=None,
+    newest_first=False,
+    include_embedding=True,
+):
+    """Facts for ``project`` in chronological order (or newest-first).
 
     By default only facts whose validity interval contains ``now`` are
     returned, with the same ``{id, project, text, embedding}`` shape as
     always; legacy rows carry no interval and are always returned.
     ``include_history=True`` returns every row plus its ``valid_from``,
-    ``valid_to`` and ``superseded_by``.
+    ``valid_to`` and ``superseded_by``.  Pass ``newest_first=True``,
+    ``include_embedding=False`` and/or ``limit=N`` to push ordering,
+    column pruning and bounding into SQL.
     """
+    if limit is not None:
+        bounded = max(0, int(limit))
+        if bounded == 0:
+            return []
+    else:
+        bounded = None
+    cols = "id, project, text, embedding" if include_embedding else "id, project, text"
     if include_history:
+        cols += ", valid_from, valid_to, superseded_by"
+    order = "ORDER BY ts DESC, rowid DESC" if newest_first else "ORDER BY ts ASC, rowid ASC"
+    limit_sql = " LIMIT ?" if bounded is not None else ""
+    if include_history:
+        params = [project]
+        if bounded is not None:
+            params.append(bounded)
         rows = conn.execute(
-            "SELECT id, project, text, embedding, valid_from, valid_to, superseded_by "
-            "FROM facts WHERE project=? ORDER BY ts ASC, rowid ASC",
-            (project,),
+            f"SELECT {cols} FROM facts WHERE project=? {order}{limit_sql}",
+            tuple(params),
         ).fetchall()
         return [dict(r) for r in rows]
-    predicate, params = current_fact_params(now)
+    predicate, pred_params = current_fact_params(now)
+    params = [project, *pred_params]
+    if bounded is not None:
+        params.append(bounded)
     rows = conn.execute(
-        "SELECT id, project, text, embedding FROM facts WHERE project=? AND "
-        + predicate + " ORDER BY ts ASC, rowid ASC",
-        (project, *params),
+        f"SELECT {cols} FROM facts WHERE project=? AND {predicate} {order}{limit_sql}",
+        tuple(params),
     ).fetchall()
     return [dict(r) for r in rows]
 
