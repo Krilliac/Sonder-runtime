@@ -392,7 +392,16 @@ extension _AccountPage on _SettingsScreenState {
                     doneLabel: null,
                     icon: Icons.delete_forever,
                     onPressed: () async {
+                      // The key belongs to the account that opened the
+                      // dialog. If the account or server changed while it
+                      // was open, the confirmation is for nothing here.
+                      final generation = _accountGeneration;
+                      final account = _account;
+                      final server = _server.text;
                       if (!await _confirmRevokeKey(context, id)) return;
+                      if (!_sameAccountContext(generation, account, server)) {
+                        return;
+                      }
                       await _runKeyCall(
                         'Revoke API key',
                         (api) => api.revokeApiKey(id),
