@@ -266,12 +266,16 @@ class GracefulDrainCoordinator:
 def _cleanup_request(intent: ProcessTreeCleanupIntent) -> ProcessTreeCleanupRequest:
     if intent.process_id is None or intent.process_id <= 0:
         raise ValueError("cleanup intent must contain a positive process id")
+    # Drain intents come from durable observations, never from a live handle:
+    # carry the recorded process identity (no ``live_handle``) so the
+    # supervisor probes it and a recycled pid is not signalled.
     return ProcessTreeCleanupRequest(
         intent.record_id,
         intent.process_id,
         intent.process_group_id,
         intent.max_descendants,
         intent.reason,
+        process_identity=intent.process_identity,
     )
 
 

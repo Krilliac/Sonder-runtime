@@ -2400,3 +2400,70 @@ def test_embeddings_capability_gated_post_and_index_alignment():
     ]
     assert "embeddings" in gw.capabilities
     assert "embeddings" in gw.provider_status()["sonder_inference"]["capabilities"]
+
+
+# -- Ollama-style ids never reach SI -----------------------------------------
+
+
+def _select(gateway, model=None, tier="fast"):
+    options = {} if model is None else {"model": model}
+    request = ModelRequest(prompt="hi", tier=tier, options=options)
+    return gateway.select_model(request, gateway.settings())
+
+
+@pytest.mark.parametrize("alias", ["sonder:latest", "sonder", "SONDER:Latest"])
+def test_stable_alias_is_not_explicit_and_uses_tier_then_default(alias, monkeypatch):
+    monkeypatch.setattr(gateway_module, "configured_stable_alias", lambda: "sonder:latest")
+    gateway = _gateway(FakeInference(), model="general-m", tier_models={"fast": "fast-m"})
+
+    assert _select(gateway, alias, tier="fast") == "fast-m"
+    assert _select(gateway, alias, tier="general") == "general-m"
+
+
+def test_configured_stable_alias_follows_the_config(monkeypatch):
+    monkeypatch.setattr(gateway_module, "configured_stable_alias", lambda: "house:latest")
+    gateway = _gateway(FakeInference(), model="general-m", tier_models={"fast": "fast-m"})
+
+    assert _select(gateway, "house", tier="fast") == "fast-m"
+    assert _select(gateway, "sonder:latest", tier="fast") == "sonder"
+
+
+def test_explicit_latest_maps_to_the_served_bare_id():
+    fake = FakeInference(health=_health(models=("x", "other")))
+    gateway = _gateway(fake, model="general-m")
+    gateway.health()
+
+    assert _select(gateway, "x:latest") == "x"
+
+
+def test_explicit_latest_is_kept_when_that_exact_id_is_served():
+    fake = FakeInference(health=_health(models=("x:latest", "x")))
+    gateway = _gateway(fake, model="general-m")
+    gateway.health()
+
+    assert _select(gateway, "x:latest") == "x:latest"
+
+
+def test_explicit_latest_without_a_snapshot_is_stripped():
+    gateway = _gateway(FakeInference(), model="general-m")
+
+    assert _select(gateway, "x:latest") == "x"
+
+
+def test_plain_explicit_id_is_unchanged_and_still_validated():
+    gateway = _gateway(FakeInference(), model="general-m")
+
+    assert _select(gateway, "qwen3:14b") == "qwen3:14b"
+    assert _select(gateway, "/models/some_model.gguf") == "/models/some_model.gguf"
+    with pytest.raises(InvalidInput):
+        _select(gateway, "bad id")
+
+
+def test_operation_model_strips_latest_for_explicit_embedding_ids():
+    settings = SonderInferenceConfig(model="general-m")
+    resolve = SonderInferenceGateway._resolve_operation_model
+
+    assert resolve(settings, "nomic-embed-text:latest", tier="embedding",
+                   configured="", operation="embed") == "nomic-embed-text"
+    assert resolve(settings, "nomic-embed-text", tier="embedding",
+                   configured="", operation="embed") == "nomic-embed-text"
