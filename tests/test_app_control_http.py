@@ -21,10 +21,16 @@ from sonder_runtime.adapters.security.control_plane_paths import (
 def _reset_test_wire_admission():
     """Keep independent loopback-server fixtures out of one peer rate window."""
     from sonder_runtime.interfaces.http import app_control as wire
+    import sonder_runtime.adapters.web.lifecycle as sonder_lifecycle
 
     with wire._LOCK:
         assert not wire._ACTIVE
         wire._RATE.clear()
+        wire._GLOBAL_RATE[:] = [0, 0.0]
+        wire._RECENT_OK.clear()
+    lifecycle = sonder_lifecycle.get()
+    with lifecycle._auth_lock:
+        lifecycle._auth_buckets.clear()
 
 
 @pytest.fixture
@@ -1337,3 +1343,395 @@ def test_account_source_rejects_unsafe_existing_sidecar(control, kind):
         sidecar.hardlink_to(target)
     with pytest.raises(PermissionError, match="private account sidecar changed"):
         binding._source()
+
+
+def _proxied_http_control(tmp_path, monkeypatch):
+    import ipaddress
+    from http.server import ThreadingHTTPServer
+    from sonder_runtime.application.compute_fabric.artifact_spool import (
+        PrivateDirectoryAnchor,
+    )
+    from sonder_runtime.interfaces.http import serve
+    import sonder_runtime.adapters.web.lifecycle as sonder_lifecycle
+
+    _reset_test_wire_admission()
+    monkeypatch.setenv("SONDER_AUTH_SECRET", "strong-test-key-" + "a" * 48)
+    private = tmp_path / "proxy_private"
+    with PrivateDirectoryAnchor.open_base(private):
+        pass
+    root = tmp_path / "proxy_workspace"
+    root.mkdir()
+    db = private / "accounts.db"
+    fleet = private / "fleet.db"
+    catalog = private / "catalog.json"
+
+    def account_open():
+        conn = sqlite3.connect(db)
+        conn.row_factory = sqlite3.Row
+        return conn
+
+    conn = account_open()
+    admin_auth.register(conn, "alice", "test-password", role="admin")
+    token, _ = admin_auth.login(conn, "alice", "test-password")
+    conn.close()
+    entry = dict(
+        grant_id="grant1",
+        revision=1,
+        project="project1",
+        accounts=["alice"],
+        role="admin",
+        roots=[str(root)],
+        tools=["read_file"],
+        allow_cloud=False,
+        allow_remote=False,
+        expires_at=time.time() + 7200,
+    )
+    catalog.write_text(json.dumps(dict(version=1, grants=[entry])), encoding="utf8")
+    catalog.chmod(0o600)
+    origin = "https://app.sonder.example"
+    base = SonderConfig()
+    config = replace(
+        base,
+        features=FeaturesConfig(host_control=True),
+        state=replace(base.state, workspace_roots=(str(root),)),
+        server=replace(
+            base.server,
+            host="127.0.0.1",
+            auth_mode="both",
+            cors_origins=(origin,),
+            tls_terminated_by_proxy=True,
+            trusted_proxy_cidrs=("127.0.0.1/32",),
+        ),
+        secrets=replace(base.secrets, api_key="deployment-key"),
+        app_control=AppControlConfig(
+            enabled=True,
+            runtime_id="runtime-proxy-1",
+            catalog_file=str(catalog),
+            app_origins=(origin,),
+            proxy_cidrs=("127.0.0.1/32",),
+            proxy_only_backend=True,
+            allow_numeric_loopback_native=False,
+        ),
+    )
+    binding = AppControlBinding(
+        lambda: config,
+        account_open=account_open,
+        account_path=lambda: db,
+        fleet_path=lambda: fleet,
+        private_inventory=lambda: live_control_plane_inventory(
+            additional=lambda: ControlPlanePaths(
+                databases=(db, fleet), files=(catalog,)
+            )
+        ),
+    )
+    binding.start()
+    credential = invoke(
+        binding,
+        token,
+        "enroll",
+        dict(command_id="enroll1", project="project1", password="test-password"),
+    )[1]["control_token"]
+
+    lifecycle = sonder_lifecycle.RuntimeLifecycle()
+    monkeypatch.setattr(sonder_lifecycle, "get", lambda: lifecycle)
+    monkeypatch.setattr(serve, "_APP_CONTROL_BINDING", binding)
+    monkeypatch.setattr(serve, "API_KEY", "deployment-key")
+    monkeypatch.setattr(serve, "AUTH_MODE", "both")
+    monkeypatch.setattr(serve, "CORS_ORIGINS", frozenset((origin,)))
+    monkeypatch.setattr(serve, "TLS_TERMINATED_BY_PROXY", True)
+    monkeypatch.setattr(
+        serve,
+        "_TRUSTED_PROXY_NETWORKS",
+        (ipaddress.ip_network("127.0.0.1/32"),),
+    )
+    server = ThreadingHTTPServer(("127.0.0.1", 0), serve.Handler)
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    return server, thread, token, credential, origin
+
+
+def test_proxied_clients_with_distinct_xff_do_not_starve_each_other(
+    tmp_path, monkeypatch
+):
+    server, thread, token, credential, origin = _proxied_http_control(
+        tmp_path, monkeypatch
+    )
+    try:
+        port = server.server_port
+
+        def headers_for(xff):
+            return {
+                "Origin": origin,
+                "Authorization": "Bearer deployment-key",
+                "X-Sonder-Account-Token": token,
+                "X-Sonder-App-Control": credential,
+                "X-Forwarded-For": xff,
+            }
+
+        for _ in range(30):
+            status, _, _ = request(
+                port, "GET", "/v1/app-control/selection", headers=headers_for("198.51.100.10")
+            )
+            assert status == 200
+        saturated, _, body = request(
+            port, "GET", "/v1/app-control/selection", headers=headers_for("198.51.100.10")
+        )
+        assert saturated == 429
+        assert body["error"]["code"] == "APP_CONTROL_BUSY"
+
+        other_status, _, other_body = request(
+            port, "GET", "/v1/app-control/selection", headers=headers_for("198.51.100.20")
+        )
+        assert other_status == 200
+        assert other_body == {"ok": True, "selection": None}
+    finally:
+        server.shutdown()
+        server.server_close()
+        thread.join(timeout=5)
+        _reset_test_wire_admission()
+
+
+def test_xff_rotation_remains_bounded_by_global_cap(tmp_path, monkeypatch):
+    """Rotating addresses that never authenticate spend one global budget.
+
+    Authenticated successes do not drain it, and a client that authenticated
+    recently is still admitted once address-rotating failures have spent it.
+    """
+    from sonder_runtime.interfaces.http import app_control as wire
+
+    server, thread, token, credential, origin = _proxied_http_control(
+        tmp_path, monkeypatch
+    )
+    try:
+        monkeypatch.setattr(wire, "_GLOBAL_RATE_LIMIT", 5)
+        port = server.server_port
+
+        def get(xff, deployment_key="deployment-key"):
+            return request(
+                port,
+                "GET",
+                "/v1/app-control/selection",
+                headers={
+                    "Origin": origin,
+                    "Authorization": "Bearer " + deployment_key,
+                    "X-Sonder-Account-Token": token,
+                    "X-Sonder-App-Control": credential,
+                    "X-Forwarded-For": xff,
+                },
+            )
+
+        # Twice the global budget in authenticated successes: none is charged.
+        for _ in range(10):
+            assert get("198.51.100.50")[0] == 200
+        for idx in range(1, 6):
+            assert get(f"203.0.113.{idx}", "wrong-deployment-key")[0] == 401
+        capped, _, body = get("203.0.113.6", "wrong-deployment-key")
+        assert capped == 429
+        assert body["error"]["code"] == "APP_CONTROL_BUSY"
+        # A client with no recent authenticated success waits out the window...
+        fresh, _, fresh_body = get("203.0.113.7")
+        assert fresh == 429
+        assert fresh_body["error"]["code"] == "APP_CONTROL_BUSY"
+        # ...but an already-authenticated session is not held at 429.
+        status, _, kept = get("198.51.100.50")
+        assert status == 200
+        assert kept == {"ok": True, "selection": None}
+    finally:
+        server.shutdown()
+        server.server_close()
+        thread.join(timeout=5)
+        _reset_test_wire_admission()
+
+
+def test_ipv6_clients_share_one_peer_bucket_per_64(tmp_path, monkeypatch):
+    server, thread, token, credential, origin = _proxied_http_control(
+        tmp_path, monkeypatch
+    )
+    try:
+        port = server.server_port
+
+        def get(xff):
+            return request(
+                port,
+                "GET",
+                "/v1/app-control/selection",
+                headers={
+                    "Origin": origin,
+                    "Authorization": "Bearer deployment-key",
+                    "X-Sonder-Account-Token": token,
+                    "X-Sonder-App-Control": credential,
+                    "X-Forwarded-For": xff,
+                },
+            )
+
+        for idx in range(1, 31):
+            assert get(f"2001:db8:0:5::{idx:x}")[0] == 200
+        same_64, _, body = get("2001:db8:0:5:ffff::1")
+        assert same_64 == 429
+        assert body["error"]["code"] == "APP_CONTROL_BUSY"
+        assert get("2001:db8:0:6::1")[0] == 200
+    finally:
+        server.shutdown()
+        server.server_close()
+        thread.join(timeout=5)
+        _reset_test_wire_admission()
+
+
+@pytest.mark.parametrize(
+    ("client", "key"),
+    [
+        ("203.0.113.9", "203.0.113.9"),
+        ("2001:db8:0:5:1:2:3:4", "2001:db8:0:5::/64"),
+        ("fe80::1%eth0", "fe80::/64"),
+        ("::ffff:203.0.113.9", "203.0.113.9"),
+        ("not-an-address", "not-an-address"),
+        ("", ""),
+    ],
+)
+def test_rate_key_groups_ipv6_by_64_and_keeps_other_clients_exact(client, key):
+    from sonder_runtime.interfaces.http import app_control as wire
+
+    assert wire._rate_key(client) == key
+
+
+def test_only_failed_replies_spend_the_global_budget():
+    from sonder_runtime.interfaces.http import app_control as wire
+
+    _reset_test_wire_admission()
+    try:
+        for status, method in ((200, "GET"), (201, "POST"), (200, "OPTIONS"),
+                               (429, "GET"), (503, "GET")):
+            wire._note_reply("203.0.113.1", status, method)
+        assert wire._GLOBAL_RATE[0] == 0
+        assert set(wire._RECENT_OK) == {"203.0.113.1"}
+        for status in (400, 401, 403, 404):
+            wire._note_reply("203.0.113.2", status, "GET")
+        assert wire._GLOBAL_RATE[0] == 4
+        assert "203.0.113.2" not in wire._RECENT_OK
+        wire._note_reply("203.0.113.3", 200, "OPTIONS")
+        assert "203.0.113.3" not in wire._RECENT_OK
+    finally:
+        _reset_test_wire_admission()
+
+
+def test_full_recent_success_table_keeps_fresh_sessions(monkeypatch):
+    from sonder_runtime.interfaces.http import app_control as wire
+
+    _reset_test_wire_admission()
+    monkeypatch.setattr(wire, "_RECENT_OK_MAX", 3)
+    try:
+        for key in ("legit", "spray-1", "spray-2"):
+            wire._note_reply(key, 200, "GET")
+        wire._note_reply("spray-3", 200, "GET")
+        # Every entry is younger than the keep window: nobody is displaced.
+        assert list(wire._RECENT_OK) == ["legit", "spray-1", "spray-2"]
+        # Age the oldest success past the keep window.
+        wire._RECENT_OK["legit"] -= wire._RECENT_OK_KEEP_SECONDS + 1
+        wire._note_reply("spray-3", 200, "GET")
+        # Only that stale entry made room.
+        assert list(wire._RECENT_OK) == ["spray-1", "spray-2", "spray-3"]
+    finally:
+        _reset_test_wire_admission()
+
+
+def test_failure_accounting_error_still_sends_the_401(http_control, monkeypatch):
+    from sonder_runtime.interfaces.http import serve
+
+    def broken(self, reason="invalid-credentials"):
+        raise RuntimeError("accounting store unavailable")
+
+    monkeypatch.setattr(serve.Handler, "_record_auth_failure", broken)
+    port, token, _ = http_control
+    status, headers, body = request(
+        port,
+        "GET",
+        "/v1/app-control/selection",
+        headers={"Authorization": "Bearer wrong-deployment-key",
+                 "X-Sonder-Account-Token": token},
+    )
+    assert status == 401
+    assert body == {"ok": False, "error": {"code": "APP_CONTROL_AUTH_REQUIRED"}}
+    assert headers["Cache-Control"] == "no-store"
+
+
+def test_repeated_bad_credentials_trip_shared_auth_limiter(http_control, monkeypatch):
+    import sonder_runtime.adapters.web.lifecycle as sonder_lifecycle
+
+    lifecycle = sonder_lifecycle.RuntimeLifecycle()
+    monkeypatch.setattr(sonder_lifecycle, "get", lambda: lifecycle)
+    port, token, binding = http_control
+    credential = invoke(
+        binding,
+        token,
+        "enroll",
+        dict(command_id="enroll-lim", project="project1", password="test-password"),
+    )[1]["control_token"]
+
+    # 1) deployment_authorized false (3 failures)
+    for _ in range(3):
+        status, _, _ = request(
+            port,
+            "GET",
+            "/v1/app-control/selection",
+            headers={
+                "Authorization": "Bearer wrong-deployment-key",
+                "X-Sonder-Account-Token": token,
+                "X-Sonder-App-Control": credential,
+            },
+        )
+        assert status == 401
+
+    # 2) _token missing/invalid (3 failures)
+    for _ in range(3):
+        status, _, _ = request(
+            port,
+            "GET",
+            "/v1/app-control/selection",
+            headers={
+                "Authorization": "Bearer deployment-key",
+                "X-Sonder-App-Control": credential,
+            },
+        )
+        assert status == 401
+
+    # 3) APP_CONTROL_AUTH_REQUIRED from binding._account (4 failures -> total 10)
+    for _ in range(4):
+        status, _, _ = request(
+            port,
+            "GET",
+            "/v1/app-control/selection",
+            headers={
+                "Authorization": "Bearer deployment-key",
+                "X-Sonder-Account-Token": "invalid-account-session",
+                "X-Sonder-App-Control": credential,
+            },
+        )
+        assert status == 401
+
+    # Shared limiter is now tripped for both /v1/app-control and general HTTP routes.
+    throttled_status, throttled_headers, throttled_body = request(
+        port,
+        "GET",
+        "/v1/app-control/selection",
+        headers={
+            "Authorization": "Bearer deployment-key",
+            "X-Sonder-Account-Token": token,
+            "X-Sonder-App-Control": credential,
+        },
+    )
+    assert throttled_status == 429
+    assert throttled_body["error"]["code"] == "AUTH_RATE_LIMITED"
+    assert throttled_headers["Cache-Control"] == "no-store"
+    assert throttled_headers["Referrer-Policy"] == "no-referrer"
+
+    shared_status, _, shared_body = request(
+        port,
+        "GET",
+        "/v1/models",
+        headers={
+            "Authorization": "Bearer deployment-key",
+            "X-Sonder-Account-Token": token,
+        },
+    )
+    assert shared_status == 429
+    assert shared_body["error"]["code"] == "AUTH_RATE_LIMITED"

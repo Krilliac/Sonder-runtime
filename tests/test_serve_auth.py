@@ -2224,9 +2224,11 @@ def test_http_fanout_synthesis_requires_owned_developer_receipt(monkeypatch):
     calls = []
     monkeypatch.setattr(
         ts._legacy_runtime(), "_fanout_synthesize_run",
-        lambda received, model: calls.append((received, model)) or {
-            "run_id": received["id"], "synth_model": model or "local-code", "answer": "local synthesis",
-        },
+        lambda received, model, admit=None: (
+            (admit() if admit is not None else None)
+            or calls.append((received, model))
+            or {"run_id": received["id"], "synth_model": model or "local-code", "answer": "local synthesis"}
+        ),
     )
 
     with _http_server(monkeypatch) as port:
@@ -2282,7 +2284,7 @@ def test_http_fanout_synthesis_maps_safe_model_failures(monkeypatch):
     monkeypatch.setattr(ts.server.fanout_store, "get_run", lambda _run_id: {"id": "fan-local"})
     monkeypatch.setattr(
         ts._legacy_runtime(), "_fanout_synthesize_run",
-        lambda *_args: (_ for _ in ()).throw(ts.server.ModelCallError(
+        lambda *_args, **_kwargs: (_ for _ in ()).throw(ts.server.ModelCallError(
             "timeout", "local synthesis timed out", retry_after_seconds=0,
         )),
     )

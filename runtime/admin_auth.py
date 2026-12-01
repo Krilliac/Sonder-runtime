@@ -16,8 +16,10 @@ from sonder_runtime.application.config.saas_config import SaaSConfig, feature_ke
 
 
 SESSION_TTL_SECONDS = 60 * 60 * 24 * 14
+SESSION_REVOKED_GRACE_SECONDS = 60 * 60 * 24
 DEFAULT_RATE_LIMIT = 120
 RATE_WINDOW_SECONDS = 60
+RATE_RETENTION_WINDOWS = 2
 BOOTSTRAP_SECRET_MIN_LENGTH = 16
 MAX_USERNAME_CHARS = 128
 MAX_PASSWORD_CHARS = 1_024
@@ -293,12 +295,16 @@ def init(conn: sqlite3.Connection) -> None:
             expires_ts INTEGER,
             revoked INTEGER DEFAULT 0
         );
+        CREATE INDEX IF NOT EXISTS account_sessions_expires_ts ON account_sessions(expires_ts);
+        CREATE INDEX IF NOT EXISTS account_sessions_revoked_created_ts
+            ON account_sessions(revoked, created_ts);
         CREATE TABLE IF NOT EXISTS account_rate (
             username TEXT,
             window_start INTEGER,
             count INTEGER,
             PRIMARY KEY(username, window_start)
         );
+        CREATE INDEX IF NOT EXISTS account_rate_window_start ON account_rate(window_start);
         CREATE TABLE IF NOT EXISTS auth_bootstrap_state (
             singleton INTEGER PRIMARY KEY CHECK(singleton = 1),
             consumed_ts INTEGER,
@@ -469,13 +475,22 @@ def login(
         login_throttle.record_failure(throttle_key)
         raise PermissionError("account is banned")
     login_throttle.record_success(throttle_key, client_ip)
+    now = _now()
     token = _new_token()
+    # Two statements, each served by its own index (an OR across columns is a
+    # full scan).  Expiry matches ``authenticate``: a session whose expires_ts
+    # equals now is still live, so only ``expires_ts < now`` is pruned.
+    conn.execute("DELETE FROM account_sessions WHERE expires_ts < ?", (now,))
+    conn.execute(
+        "DELETE FROM account_sessions WHERE revoked = 1 AND created_ts <= ?",
+        (now - SESSION_REVOKED_GRACE_SECONDS,),
+    )
     conn.execute(
         "INSERT INTO account_sessions(token_hash, username, created_ts, expires_ts) "
         "VALUES(?, ?, ?, ?)",
-        (_hash_token(token), username, _now(), _now() + SESSION_TTL_SECONDS),
+        (_hash_token(token), username, now, now + SESSION_TTL_SECONDS),
     )
-    conn.execute("UPDATE accounts SET last_login_ts=? WHERE username=?", (_now(), username))
+    conn.execute("UPDATE accounts SET last_login_ts=? WHERE username=?", (now, username))
     conn.commit()
     return token, public_account(conn, username)
 
@@ -724,9 +739,11 @@ def rate_limit(conn: sqlite3.Connection, account: dict | None, cost: int = 1) ->
     never limited.  This applies whatever the SaaS switches say; monthly token
     metering is :func:`meter_usage`.
     """
-    init(conn)
     if not account:
         return True, ""
+    # No connection-type check: a wrong ``conn`` must raise, never read as an
+    # unlimited account.
+    init(conn)
     limit = DEFAULT_RATE_LIMIT
     if account.get("tier") == "pro":
         limit = 600
@@ -736,6 +753,7 @@ def rate_limit(conn: sqlite3.Connection, account: dict | None, cost: int = 1) ->
         return True, ""
     username = account["username"]
     window = (_now() // RATE_WINDOW_SECONDS) * RATE_WINDOW_SECONDS
+    cutoff = window - (RATE_RETENTION_WINDOWS * RATE_WINDOW_SECONDS)
     units = max(1, int(cost or 1))
     # Each HTTP request owns a separate SQLite connection.  A plain SELECT
     # followed by UPDATE lets simultaneous requests read the same old count,
@@ -748,7 +766,22 @@ def rate_limit(conn: sqlite3.Connection, account: dict | None, cost: int = 1) ->
             "SELECT count FROM account_rate WHERE username=? AND window_start=?",
             (username, window),
         ).fetchone()
-        count = int(row["count"] if row else 0) + units
+        existing = int(row["count"] or 0) if row else 0
+        count = existing + units
+        if existing >= limit or count > limit:
+            pruned = conn.execute(
+                "DELETE FROM account_rate WHERE window_start < ?",
+                (cutoff,),
+            ).rowcount
+            if pruned:
+                conn.commit()
+            else:
+                conn.rollback()
+            return False, "rate limit exceeded for tier %s (%d/min)" % (account.get("tier"), limit)
+        conn.execute(
+            "DELETE FROM account_rate WHERE window_start < ?",
+            (cutoff,),
+        )
         if row:
             conn.execute(
                 "UPDATE account_rate SET count=? WHERE username=? AND window_start=?",
@@ -763,8 +796,6 @@ def rate_limit(conn: sqlite3.Connection, account: dict | None, cost: int = 1) ->
     except BaseException:
         conn.rollback()
         raise
-    if count > limit:
-        return False, "rate limit exceeded for tier %s (%d/min)" % (account.get("tier"), limit)
     return True, ""
 
 
@@ -775,8 +806,9 @@ def rate_limit(conn: sqlite3.Connection, account: dict | None, cost: int = 1) ->
 # turns one on per deployment; nothing here reads the environment.
 
 # Fixed charge per chat request while ``usage_metering_enabled`` is on.  It is
-# charged when the request is admitted, before inference, because per-response
-# token accounting does not exist yet; with metering off it is never charged.
+# charged after request validation and chat-slot admission, before inference,
+# because per-response token accounting does not exist yet; with metering off
+# it is never charged.
 CHAT_REQUEST_TOKEN_ESTIMATE = 500
 _USAGE_PERIOD_SECONDS = 30 * 24 * 60 * 60
 
