@@ -35,6 +35,14 @@ TIERS = {
 }
 CODE_PROMPT = "fix the failing unit test in module.py and run pytest"
 EMPTY_BLOCK = tm.HEADER + "\n" + tm.NO_TOOLS_LINE
+TURN_EMPTY_BLOCK = EMPTY_BLOCK + "\n" + tm.IMAGE_GENERATION_NOT_CONFIGURED_LINE
+
+
+@pytest.fixture(autouse=True)
+def _clear_image_env(monkeypatch):
+    monkeypatch.delenv("SONDER_IMAGE_API_URL", raising=False)
+    monkeypatch.delenv("SONDER_IMAGE_MODEL", raising=False)
+    monkeypatch.delenv("SONDER_IMAGE_API_KEY", raising=False)
 
 
 def _in_context(role, function, *args, **kwargs):
@@ -92,6 +100,8 @@ def test_a_phase_one_manifest_lists_its_tools_instead():
 @pytest.mark.parametrize("manifest", [
     tm.TurnToolManifest(),
     tm.TurnToolManifest(user_run_command=True),
+    tm.TurnToolManifest(image_generation_configured=False),
+    tm.TurnToolManifest(image_generation_configured=True),
     tm.TurnToolManifest((tm.CallableTool("run_code", "python; container or host"),)),
 ])
 def test_the_block_carries_no_machine_detail(manifest):
@@ -223,8 +233,8 @@ def test_chat_system_keeps_the_file_guidance_before_the_block(monkeypatch):
     guided = chat_tool_manifest.chat_system("BASE", prompt, file_guidance=True)
     plain = chat_tool_manifest.chat_system("BASE", prompt, file_guidance=False)
 
-    assert guided == honesty.no_tools_system("BASE", prompt) + "\n\n" + EMPTY_BLOCK
-    assert plain == "BASE\n\n" + EMPTY_BLOCK
+    assert guided == honesty.no_tools_system("BASE", prompt) + "\n\n" + TURN_EMPTY_BLOCK
+    assert plain == "BASE\n\n" + TURN_EMPTY_BLOCK
 
 
 # --- the served chat route ----------------------------------------------------
@@ -282,7 +292,7 @@ def _install_chat_fakes(monkeypatch, answers, *, target, learn=True):
     return systems
 
 
-def _assert_ends_with_one_block(system, block=EMPTY_BLOCK):
+def _assert_ends_with_one_block(system, block=TURN_EMPTY_BLOCK):
     assert system.endswith("\n\n" + block)
     assert system.count(tm.HEADER) == 1
 
@@ -337,7 +347,12 @@ def test_served_chat_names_run_only_for_a_developer_caller(monkeypatch, role, ex
     _in_context(role, server._answer_with_history_impl, "hello", [], tier="cloud-kimi",
                 raise_model_errors=True)
 
-    block = EMPTY_BLOCK + ("\n" + tm.USER_RUN_LINE if expected else "")
+    block = (
+        EMPTY_BLOCK
+        + ("\n" + tm.USER_RUN_LINE if expected else "")
+        + "\n"
+        + tm.IMAGE_GENERATION_NOT_CONFIGURED_LINE
+    )
     _assert_ends_with_one_block(systems[0][1], block)
     if not expected:
         assert "/run" not in systems[0][1]
@@ -394,7 +409,12 @@ def test_the_structured_chat_turn_ends_with_one_block(monkeypatch, target, tier,
 
     assert result is not None
     assert [model for model, _ in systems] == [target[0]]
-    block = EMPTY_BLOCK + ("\n" + tm.USER_RUN_LINE if expected else "")
+    block = (
+        EMPTY_BLOCK
+        + ("\n" + tm.USER_RUN_LINE if expected else "")
+        + "\n"
+        + tm.IMAGE_GENERATION_NOT_CONFIGURED_LINE
+    )
     system = systems[0][1]
     _assert_ends_with_one_block(system, block)
     assert honesty._NO_TOOLS_GUIDANCE not in system
@@ -498,7 +518,12 @@ def test_a_served_chat_completion_carries_the_block_for_its_caller(monkeypatch, 
     assert status == 200, payload
     assert "plain model answer" in json.loads(payload)["choices"][0]["message"]["content"]
     assert [model for model, _ in systems] == ["m-code"]
-    block = EMPTY_BLOCK + ("\n" + tm.USER_RUN_LINE if expected else "")
+    block = (
+        EMPTY_BLOCK
+        + ("\n" + tm.USER_RUN_LINE if expected else "")
+        + "\n"
+        + tm.IMAGE_GENERATION_NOT_CONFIGURED_LINE
+    )
     _assert_ends_with_one_block(systems[0][1], block)
 
 

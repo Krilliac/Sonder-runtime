@@ -272,6 +272,20 @@ def discover_image_backend(
     return ImageBackend(kind="assetgen", model="sonder-assetgen")
 
 
+def is_image_generation_configured() -> bool:
+    """Return True when a live image-generation backend is configured.
+
+    Uses ``discover_image_backend()`` without live network probes. Only a
+    validated ``openai_api`` backend is active; local Ollama image generation
+    is retired and ``assetgen`` is the unconfigured procedural fallback.
+    """
+    try:
+        backend = discover_image_backend()
+    except Exception:
+        return False
+    return backend.kind == "openai_api"
+
+
 def _decode_base64_image(raw: str) -> tuple[bytes, str]:
     text = str(raw or "").strip()
     mime = ""
