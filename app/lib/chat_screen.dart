@@ -1,5 +1,6 @@
 import 'dart:async';
 
+import 'package:flutter/foundation.dart' show ValueListenable;
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 
@@ -14,6 +15,7 @@ import 'chat/empty_state.dart';
 import 'chat/permission_mode.dart';
 import 'chat/status_strip.dart';
 import 'chat/transcript.dart';
+import 'models.dart';
 import 'settings.dart';
 import 'settings/execution_mode_choice.dart'
     show
@@ -53,12 +55,17 @@ class ChatScreen extends StatefulWidget {
   /// its own, built with [backendFactory].
   final ChatSession? session;
 
+  /// Optional count of pending tool approvals from the shell's shared
+  /// [ApprovalsWatch.waiting] notifier.
+  final ValueListenable<int?>? pendingApprovals;
+
   const ChatScreen({
     super.key,
     required this.settings,
     required this.onSettingsChanged,
     this.backendFactory,
     this.session,
+    this.pendingApprovals,
   });
 
   @override
@@ -84,9 +91,21 @@ class _ChatScreenState extends State<ChatScreen>
   final _scroll = ScrollController();
   final _inputFocus = FocusNode();
 
+  /// Returned work runs waiting unseen in other threads, for the empty
+  /// state's "Needs you" row; null when there are none.
+  final _returnedWorkRuns = ValueNotifier<int?>(null);
+  List<ChatThread>? _countedThreads;
+  String _countedThreadId = '';
+
+  /// Whether a reply is streaming, for surfaces that outlive a rebuild of
+  /// this page (the context sheet).
+  final _replyStreaming = ValueNotifier<bool>(false);
+
   List<SonderCommand> _paletteMatches = const [];
   int _paletteSelected = 0;
   bool _paletteGrouped = false;
+  int? _historyIndex;
+  String? _historyText;
   int _seenEntries = 0;
   int _seenPendingLength = 0;
   String _seenThreadId = '';
@@ -108,6 +127,8 @@ class _ChatScreenState extends State<ChatScreen>
     _appControl.addListener(_controlChanged);
     _chat.addListener(_chatChanged);
     _session.start();
+    _replyStreaming.value = _chat.sending;
+    _updateReturnedWorkRuns();
     _input.addListener(_updatePalette);
   }
 
@@ -137,6 +158,8 @@ class _ChatScreenState extends State<ChatScreen>
     _input.dispose();
     _scroll.dispose();
     _inputFocus.dispose();
+    _returnedWorkRuns.dispose();
+    _replyStreaming.dispose();
     super.dispose();
   }
 
@@ -163,6 +186,8 @@ class _ChatScreenState extends State<ChatScreen>
       // to another conversation (sidebar, search) opens it at its end.
       final switched = _seenThreadId.isNotEmpty;
       _seenThreadId = threadId;
+      _historyIndex = null;
+      _historyText = null;
       if (switched) {
         _seenEntries = entries.length;
         _seenPendingLength = 0;
@@ -180,12 +205,40 @@ class _ChatScreenState extends State<ChatScreen>
     }
     // The palette follows the catalog when it lands.
     if (_input.text.startsWith('/')) _updatePalette(force: true);
+    _replyStreaming.value = _chat.sending;
+    _updateReturnedWorkRuns();
+  }
+
+  /// Recount the unseen returned work runs, but only when the thread list
+  /// or the open thread changed: the controller replaces its list on every
+  /// thread change and leaves it alone while a reply streams.
+  void _updateReturnedWorkRuns() {
+    final threads = _chat.threads;
+    final threadId = _chat.currentThreadId;
+    if (identical(threads, _countedThreads) && threadId == _countedThreadId) {
+      return;
+    }
+    _countedThreads = threads;
+    _countedThreadId = threadId;
+    final count = _chat.unseenWorkRunCount;
+    _returnedWorkRuns.value = count > 0 ? count : null;
+  }
+
+  /// Open the thread that holds the newest unseen returned work run, which
+  /// also marks it seen.
+  void _openReturnedWork() {
+    final thread = _chat.unseenWorkThread;
+    if (thread != null) _chat.switchThread(thread);
   }
 
   // -- Palette ---------------------------------------------------------------
 
   void _updatePalette({bool force = false}) {
     final text = _input.text;
+    if (_historyText != null && text != _historyText) {
+      _historyIndex = null;
+      _historyText = null;
+    }
     List<SonderCommand> matches = const [];
     var grouped = false;
     final catalog = _chat.catalog;
@@ -220,6 +273,8 @@ class _ChatScreenState extends State<ChatScreen>
   }
 
   void _pickCommand(String command) {
+    _historyIndex = null;
+    _historyText = null;
     final insert = command.contains(' ') ? command : '$command ';
     _input.value = TextEditingValue(
       text: insert,
@@ -233,9 +288,57 @@ class _ChatScreenState extends State<ChatScreen>
     _inputFocus.requestFocus();
   }
 
+  List<String> get _userPromptHistory => [
+        for (final e in _chat.entries)
+          if (e.message.role == Role.user && e.message.content.isNotEmpty)
+            e.message.content,
+      ];
+
+  /// The composer still shows a recalled prompt exactly as recalled.
+  bool get _recalledUnchanged =>
+      _historyIndex != null &&
+      _historyText != null &&
+      _input.text == _historyText &&
+      _input.selection.isCollapsed;
+
+  /// The caret's offset; an unset selection reads as the end of the text.
+  int get _caretOffset {
+    final offset = _input.selection.baseOffset;
+    final length = _input.text.length;
+    return offset < 0 || offset > length ? length : offset;
+  }
+
+  /// No line break before the caret. Lines are the typed ones: a long line
+  /// that wraps on screen still counts as one.
+  bool get _caretOnFirstLine =>
+      !_input.text.substring(0, _caretOffset).contains('\n');
+
+  /// No line break after the caret.
+  bool get _caretOnLastLine =>
+      !_input.text.substring(_caretOffset).contains('\n');
+
+  void _setRecalledPrompt(int index, String text) {
+    _historyIndex = index;
+    _historyText = text;
+    _input.value = TextEditingValue(
+      text: text,
+      selection: TextSelection.collapsed(offset: text.length),
+    );
+  }
+
   KeyEventResult _onComposerKey(KeyEvent event) {
     if (event is! KeyDownEvent) return KeyEventResult.ignored;
     final key = event.logicalKey;
+    // An input method is composing: Esc cancels its candidate and the
+    // arrows move through its candidates, so none of them is ours.
+    final composing = _input.value.composing;
+    if (composing.isValid &&
+        !composing.isCollapsed &&
+        (key == LogicalKeyboardKey.escape ||
+            key == LogicalKeyboardKey.arrowUp ||
+            key == LogicalKeyboardKey.arrowDown)) {
+      return KeyEventResult.ignored;
+    }
     // Shift+Tab cycles the permission mode here in the composer only (with
     // the palette closed), so it moves focus backwards everywhere else.
     // Raising the mode still goes through the raise sheet.
@@ -261,7 +364,52 @@ class _ChatScreenState extends State<ChatScreen>
       }
       return KeyEventResult.handled;
     }
-    if (_paletteMatches.isEmpty) return KeyEventResult.ignored;
+    if (_paletteMatches.isEmpty) {
+      if (key == LogicalKeyboardKey.escape) {
+        if (_chat.sending) {
+          _cancelSend();
+          return KeyEventResult.handled;
+        }
+        return KeyEventResult.ignored;
+      }
+      final hw = HardwareKeyboard.instance;
+      final bare = !hw.isShiftPressed &&
+          !hw.isControlPressed &&
+          !hw.isMetaPressed &&
+          !hw.isAltPressed;
+      // History steps only from an empty box or from the edge of a prompt
+      // still as recalled; inside a multi-line one the arrows move the caret.
+      if (bare && key == LogicalKeyboardKey.arrowUp) {
+        final recalling = _recalledUnchanged;
+        if (_input.text.isEmpty || (recalling && _caretOnFirstLine)) {
+          final history = _userPromptHistory;
+          if (history.isEmpty) return KeyEventResult.ignored;
+          final next = recalling
+              ? (_historyIndex! > 0
+                  ? (_historyIndex! - 1).clamp(0, history.length - 1)
+                  : 0)
+              : history.length - 1;
+          _setRecalledPrompt(next, history[next]);
+          return KeyEventResult.handled;
+        }
+      }
+      if (bare &&
+          key == LogicalKeyboardKey.arrowDown &&
+          _recalledUnchanged &&
+          _caretOnLastLine) {
+        final history = _userPromptHistory;
+        final next = _historyIndex! + 1;
+        if (next < history.length) {
+          _setRecalledPrompt(next, history[next]);
+        } else {
+          _historyIndex = null;
+          _historyText = null;
+          _input.clear();
+        }
+        return KeyEventResult.handled;
+      }
+      return KeyEventResult.ignored;
+    }
     if (key == LogicalKeyboardKey.arrowDown) {
       setState(() =>
           _paletteSelected = (_paletteSelected + 1) % _paletteMatches.length);
@@ -292,6 +440,8 @@ class _ChatScreenState extends State<ChatScreen>
   void _submit([String? preset]) {
     final text = (preset ?? _input.text).trim();
     if (text.isEmpty) return;
+    _historyIndex = null;
+    _historyText = null;
     final intercept = classifyIntercept(text);
     if (intercept != null) {
       // Cleared first: a typed password must not linger in the composer.
@@ -577,14 +727,105 @@ class _ChatScreenState extends State<ChatScreen>
 
   // -- Navigation -------------------------------------------------------------
 
-  Future<void> _openCommandBrowser() async {
+  Future<void> _openCommandBrowser({String? initialCategory}) async {
     final picked = await showDialog<String>(
       context: context,
       builder: (_) => CommandBrowser(
-          catalog: _chat.catalog, fromServer: _chat.catalogFromServer),
+        catalog: _chat.catalog,
+        fromServer: _chat.catalogFromServer,
+        initialCategory: initialCategory,
+      ),
     );
     if (picked == null || !mounted) return;
     _pickCommand(picked);
+  }
+
+  bool _catalogHasCommand(Set<String> names) {
+    for (final cmd in _chat.catalog.commands) {
+      final lower = cmd.name.toLowerCase();
+      final head = lower.split(RegExp(r'\s+')).first;
+      if (names.contains(lower) || names.contains(head)) return true;
+    }
+    return false;
+  }
+
+  List<ComposerAction> _composerActions() {
+    // Only the server's own catalog says what it can generate. Without it
+    // (offline, or a server that publishes none) the entries stay visible
+    // but disabled, with the reason, rather than offer what may not exist.
+    final known = _chat.catalogFromServer;
+    final unavailable = known ? null : 'Needs a connected runtime';
+    final hasImage = !known || _catalogHasCommand(const {'/img', '/image'});
+    final hasGif = !known || _catalogHasCommand(const {'/gif'});
+    final has3d = !known || _catalogHasCommand(const {'/3d', '/model3d'});
+    final hasMoreAssets = !known ||
+        _chat.catalog.byCategory.containsKey('creative') ||
+        _catalogHasCommand(
+            const {'/asset', '/assets', '/assetgen', '/artifact'});
+    return [
+      ComposerAction(
+        id: 'commands',
+        icon: Icons.terminal_rounded,
+        label: 'Browse commands',
+        onSelected: () => unawaited(_openCommandBrowser()),
+      ),
+      ComposerAction(
+        id: 'project',
+        icon: Icons.folder_outlined,
+        label: 'Set project',
+        onSelected: () => unawaited(_editProject()),
+      ),
+      ComposerAction(
+        id: 'server-conversations',
+        icon: Icons.link_outlined,
+        label: 'Server conversations',
+        onSelected: () => unawaited(_openAppControl()),
+      ),
+      ComposerAction(
+        id: 'execution-mode',
+        icon: Icons.alt_route_rounded,
+        label:
+            'Execution mode (${executionModeShortLabel(_chat.executionMode)})',
+        onSelected: () => unawaited(_openExecutionModePicker()),
+      ),
+      if (hasImage)
+        ComposerAction(
+          id: 'create-image',
+          icon: Icons.image_outlined,
+          label: 'Image',
+          group: 'Create',
+          disabledReason: unavailable,
+          onSelected: () => _pickCommand('/img'),
+        ),
+      if (hasGif)
+        ComposerAction(
+          id: 'create-gif',
+          icon: Icons.gif_box_outlined,
+          label: 'GIF',
+          group: 'Create',
+          disabledReason: unavailable,
+          onSelected: () => _pickCommand('/gif'),
+        ),
+      if (has3d)
+        ComposerAction(
+          id: 'create-3d',
+          icon: Icons.view_in_ar_outlined,
+          label: '3D model',
+          group: 'Create',
+          disabledReason: unavailable,
+          onSelected: () => _pickCommand('/3d'),
+        ),
+      if (hasMoreAssets)
+        ComposerAction(
+          id: 'create-more-assets',
+          icon: Icons.auto_awesome_outlined,
+          label: 'More assets',
+          group: 'Create',
+          disabledReason: unavailable,
+          onSelected: () =>
+              unawaited(_openCommandBrowser(initialCategory: 'creative')),
+        ),
+    ];
   }
 
   void _selectModel(String m) {
@@ -862,6 +1103,10 @@ class _ChatScreenState extends State<ChatScreen>
                         onRetry: () => unawaited(_chat.retryConnection()),
                         onSettings: () => _go(WorkspaceDestination.settings,
                             section: 'connection'),
+                        pendingApprovals: widget.pendingApprovals,
+                        returnedWorkRuns: _returnedWorkRuns,
+                        onOpenRuntime: () => _go(WorkspaceDestination.runtime),
+                        onOpenReturnedWork: _openReturnedWork,
                       )
                     : Transcript(
                         entries: entries,
@@ -874,6 +1119,7 @@ class _ChatScreenState extends State<ChatScreen>
                 controller: _input,
                 focusNode: _inputFocus,
                 sending: _chat.sending,
+                replyStreaming: _replyStreaming,
                 onSend: () => _submit(),
                 onCancel: _cancelSend,
                 paletteMatches: _paletteMatches,
@@ -884,33 +1130,7 @@ class _ChatScreenState extends State<ChatScreen>
                 onKey: _onComposerKey,
                 modeChip: _modeChip(),
                 onOpenCommands: _openCommandBrowser,
-                actions: [
-                  ComposerAction(
-                    id: 'commands',
-                    icon: Icons.terminal_rounded,
-                    label: 'Browse commands',
-                    onSelected: () => unawaited(_openCommandBrowser()),
-                  ),
-                  ComposerAction(
-                    id: 'project',
-                    icon: Icons.folder_outlined,
-                    label: 'Set project',
-                    onSelected: () => unawaited(_editProject()),
-                  ),
-                  ComposerAction(
-                    id: 'server-conversations',
-                    icon: Icons.link_outlined,
-                    label: 'Server conversations',
-                    onSelected: () => unawaited(_openAppControl()),
-                  ),
-                  ComposerAction(
-                    id: 'execution-mode',
-                    icon: Icons.alt_route_rounded,
-                    label:
-                        'Execution mode (${executionModeShortLabel(_chat.executionMode)})',
-                    onSelected: () => unawaited(_openExecutionModePicker()),
-                  ),
-                ],
+                actions: _composerActions(),
                 desktop: desktop,
                 models: _chat.models,
                 model: _chat.model,
@@ -923,6 +1143,7 @@ class _ChatScreenState extends State<ChatScreen>
                 executionMode: _chat.executionMode,
                 onExecutionModeChanged: _selectExecutionMode,
                 status: _chat.status,
+                onSubmitCommand: _submit,
               ),
               ChatStatusStrip(
                 info: _chat.status,
