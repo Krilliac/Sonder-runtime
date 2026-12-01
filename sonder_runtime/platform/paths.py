@@ -230,6 +230,20 @@ def default_workspace_root(*, env=None, platform_name=None) -> Path | None:
     return Path(profile) / "Sonder" / "workspaces" if profile else None
 
 
+PROJECTS_FOLDER_NAME = "projects"
+
+
+def default_projects_root(*, env=None, platform_name=None) -> Path | None:
+    """``<default_workspace_root>/projects``: where project folders live.
+
+    A fixed subdirectory of the default workspace root, with no setting of its
+    own.  Only a path is returned: nothing is created or touched.  None when
+    :func:`default_workspace_root` has no user home to build on.
+    """
+    root = default_workspace_root(env=env, platform_name=platform_name)
+    return None if root is None else root / PROJECTS_FOLDER_NAME
+
+
 def _home_needs_candidate_traverse() -> bool:
     """A uid-separated selfmod candidate must traverse the home (0711)."""
     return bool(os.environ.get("SONDER_SELFMOD_CANDIDATE_UID", "").strip())
