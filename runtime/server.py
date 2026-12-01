@@ -237,8 +237,7 @@ from sonder_runtime.domain.master_timeout import (
 from sonder_runtime.domain.distillation_policy import (
     distillation_timeout_seconds as _distillation_timeout_policy,
 )
-from sonder_runtime.application.chat import model_fitness as _chat_model_fitness
-from sonder_runtime.application.chat import code_review as _code_review
+from sonder_runtime.application.chat import code_review as _code_review, model_fitness as _chat_model_fitness
 from sonder_runtime.application.session import event_turns as _event_turns
 from sonder_runtime.domain.fanout_policy import (
     declares_generative_capability as _fanout_declares_generative_capability,
