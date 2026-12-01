@@ -83,4 +83,38 @@ void main() {
     expect(launcherHealthPath, '/v1/sonder/launcher-health');
     expect(launcherHealthNonceHeader, 'X-Sonder-Launcher-Health-Nonce');
   });
+
+  requestProofContract();
+}
+
+// Request proofs from the Python side, so the two implementations cannot drift:
+//   sonder_runtime.domain.launcher_health.request_proof(token, nonce)
+const _requestProof =
+    '1322abd301b42ea5b508228c03ca3e5d66aa4c156c0eb3d0ce5def50353c902c';
+const _longRequestProof =
+    'cccc32511cfe72f39527542852c32c656a5b36781857de76eb92b88eb7642b18';
+
+void requestProofContract() {
+  test('request proof matches the Python runtime (short and long keys)', () {
+    expect(launcherHealthRequestProof(_token, _nonce), _requestProof);
+    expect(launcherHealthRequestProof(_longToken, _nonce), _longRequestProof);
+    // Its own contract line: never the response proof for the same nonce.
+    expect(_requestProof, isNot(_proof));
+  });
+
+  test('probe headers carry the challenge and its request proof', () {
+    expect(launcherHealthRequestProofHeader,
+        'X-Sonder-Launcher-Health-Request-Proof');
+    expect(launcherHealthProbeHeaders(_token, _nonce), {
+      launcherHealthNonceHeader: _nonce,
+      launcherHealthRequestProofHeader: _requestProof,
+    });
+  });
+
+  test('request proof refuses a weak token or a malformed nonce', () {
+    expect(() => launcherHealthRequestProof('short', _nonce),
+        throwsArgumentError);
+    expect(() => launcherHealthRequestProof(_token, 'AB' * 32),
+        throwsArgumentError);
+  });
 }

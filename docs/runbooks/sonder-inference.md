@@ -35,13 +35,24 @@ serves synthetic output; doctor reports it as a warning.
 
 ## Bind tiers to it
 
-Inference API v1 serves no embeddings, so keep embeddings on Ollama:
+Sonder Inference is the default local backend (`SONDER_MODEL_BACKEND=sonder-inference`).
+Embeddings (`/v1/embeddings`) and reranking (`/v1/rerank`) are capability-gated
+and run on Sonder Inference when the server advertises the matching capability
+in `/v1/sonder/health`:
 
 ```text
 SONDER_MODEL_BACKEND=sonder-inference
-SONDER_EMBEDDING_PROVIDER=ollama
 SONDER_INFERENCE_BASE_URL=http://127.0.0.1:11437
+SONDER_INFERENCE_EMBED_MODEL=<embedding-model-id>
+SONDER_INFERENCE_RERANK_MODEL=<rerank-model-id>
 ```
+
+`SONDER_EMBEDDING_PROVIDER` defaults to `SONDER_MODEL_BACKEND`
+(`sonder-inference`) and may also be set to another supported provider such as
+`openai-compatible`; local `ollama` is retired and rejected at startup. If an
+embedding call reaches a server that does not advertise embeddings capability,
+it fails with `DependencyUnavailable` (`does not advertise embeddings
+capability for '<model>'; configure an embedding model on Sonder Inference`).
 
 Or bind only some tiers, e.g. `SONDER_FAST_PROVIDER=sonder-inference`. Map
 tiers to Inference model ids with `SONDER_INFERENCE_TIER_MODELS=fast=a,general=b`;
@@ -52,14 +63,10 @@ otherwise `SONDER_INFERENCE_MODEL` (default `default`, Inference's first
 [variable table](../architecture/sonder-inference-provider.md). Restart the
 runtime after changing bindings (bindings are fixed at startup).
 
-Optional: `SONDER_INFERENCE_FALLBACK=ollama` sends requests Inference never
-received (refused connection, unresolvable host, health not ready, 503
-`not_ready`) to local Ollama once. It also serves chat steps Inference v1
-cannot carry (decoder schemas, native tools, images) on loopback Ollama with
-the tier's policy model, recorded as `served by ollama (ollama-only feature:
-...)` in the turn receipt; without it those steps fail with a 400 naming this
-setting. Leave it unset if a switch of model family is unacceptable for your
-work.
+Local Ollama fallback is retired: `SONDER_INFERENCE_FALLBACK` accepts only
+`none` or empty (setting `ollama` is rejected at startup). Chat steps that
+request capabilities the Inference endpoint does not support (such as
+unsupported decoder schemas, native tools, or images) fail with HTTP 400.
 
 ## Verify
 
@@ -71,11 +78,10 @@ python -m sonder_runtime doctor
 |---|---|
 | `sonder_inference ok` | ready, API version 1 |
 | `sonder_inference warn ... MOCK backend` | synthetic output; not for real work |
-| `sonder_inference warn ... fall back to ollama` | down or not ready, fallback covers requests it never receives |
-| `sonder_inference warn ... connection limit` | server up but at `--max-connections`; requests fail with `CapacityExceeded` until load drops |
-| `sonder_inference fail ... start sonder-infer serve` | down with no fallback |
-| `sonder_inference fail ... the fallback does not apply` | invalid `SONDER_INFERENCE_*` value, remote URL without consent, rejected key or Host, API version mismatch (health or ready file); fix the cause, a fallback cannot help |
-| `sonder_inference_scope ok` | tier-bound agents, autopilot, fleet and helper calls resolve through Sonder Inference; explicit Ollama pins, strict `sonder` aliases and durable fanout remain Ollama-bound |
+| `sonder_inference warn ... over capacity` | server up but at `--max-connections`; requests fail with `CapacityExceeded` until load drops |
+| `sonder_inference fail ... start sonder-infer serve` | server is unreachable or not ready |
+| `sonder_inference fail ... every request fails until this is fixed` | invalid `SONDER_INFERENCE_*` value, remote URL without consent, rejected key or Host, API version mismatch (health or ready file); fix the cause |
+| `sonder_inference_scope ok` | tier-bound REPL, MCP, agents, workbench, autopilot, fleet, ensembles, web research, embeddings, strict aliases, and Ollama Cloud models route through `sonder_inference` |
 
 `--skip-inference` omits both lines. `python -m sonder_runtime preflight`
 reports `sonder_inference` as a non-required check; `serve` never refuses to
@@ -85,13 +91,7 @@ start because Inference is down.
 
 - Chat through a bound tier fails with `DependencyUnavailable: Sonder
   Inference at http://127.0.0.1:11437 is not reachable or not ready
-  (connection refused); start it with sonder-infer serve, or set
-  SONDER_INFERENCE_FALLBACK=ollama and restart the runtime ...`.
-- Runtime log WARNING `provider fallback sonder_inference -> ollama (count=N ...):
-  Sonder Inference at ... is not reachable or not ready (connection refused)`
-  when the fallback is configured. If Ollama then fails too, the error names
-  both causes (`... (fallback to ollama after: ...)`); a tier mapped to a
-  hosted Ollama model is refused with `Forbidden` on the fallback path.
+  (connection refused); start it with \`sonder-infer serve\``.
 - `CapacityExceeded: sonder-inference server is at its connection limit`
   under load; it clears by itself.
 - `Forbidden: sonder-inference endpoint <scheme://host> is not loopback; remote
@@ -138,11 +138,8 @@ env | grep -E '^SONDER_(MODEL_BACKEND|.*_PROVIDER|INFERENCE_|ALLOW_REMOTE_INFERE
 1. Start or restart `sonder-infer serve` (above). A restart gives it a new
    instance id; the runtime's health cache refreshes within the TTL, with no
    runtime restart.
-2. If the server cannot come back soon, either set
-   `SONDER_INFERENCE_FALLBACK=ollama` and restart the runtime, or rebind the
-   affected tiers to `ollama`.
-3. On an API version mismatch, upgrade the older side; the runtime refuses
-   any major version other than 1 and never falls back for it.
+2. On an API version mismatch, upgrade the older side; the runtime refuses
+   any major version other than 1.
 
 ## Remote Inference
 
@@ -169,10 +166,12 @@ the runtime host:
 
    ```powershell
    $env:SONDER_MODEL_BACKEND = "sonder-inference"
-   $env:SONDER_EMBEDDING_PROVIDER = "ollama"
    $env:SONDER_ALLOW_REMOTE_INFERENCE = "1"
    $env:SONDER_INFERENCE_BASE_URL = "https://sonder.example.com"
    $env:SONDER_INFERENCE_API_KEY = "<the server's --token-file contents>"
+   # Optional, when the server advertises /v1/embeddings or /v1/rerank:
+   # $env:SONDER_INFERENCE_EMBED_MODEL = "<embedding-model-id>"
+   # $env:SONDER_INFERENCE_RERANK_MODEL = "<rerank-model-id>"
    ```
 
    - The base URL is the proxy's root, matching the Caddy recipe, which has
@@ -187,7 +186,7 @@ the runtime host:
    - Prompt-bearing calls also need an operation context that allows cloud
      (`SONDER_ALLOW_CLOUD` enables it for the runtime's general request
      surfaces; some internal contexts always refuse it, for example A2A
-     JSON-RPC, security evaluation and the provider-fallback path); others are refused
+     JSON-RPC and security evaluation); others are refused
      with `Forbidden` before any byte is sent (`:936-946`). Health and
      identity probes do not need it.
 3. Restart the runtime, then run `python -m sonder_runtime doctor`; expect
@@ -210,7 +209,7 @@ with a 3xx is a failure, not a hop. Rollback: unset
 | `sonder-inference base URL must be http(s)://host[:port][/path] without credentials, query or fragment` | Remove userinfo, `?query` or `#fragment` (`:440-443`). |
 | `sonder-inference rejected the credentials (HTTP 401 ...); check SONDER_INFERENCE_API_KEY` | Key differs from the server's token file (`:999-1002`). |
 | `sonder-inference refused the request's Host (HTTP 403 forbidden_host); the base URL host must be 127.0.0.1, localhost or [::1]` | The proxy forwards its public Host to a loopback-bound server; rewrite Host in the proxy (`:993-998`). |
-| Doctor detail `<endpoint>: health probe failed: cannot reach endpoint` (`:1125-1126`, `:1224`) | A TLS verification error (untrusted or stale certificate, see step 1) is reported this way, as is any other transport failure the gateway does not classify as a refused or unresolvable connection. The result is `fail` without `SONDER_INFERENCE_FALLBACK` and `warn` with it. Check `SSL_CERT_FILE` and the OS store, and compare with `curl`. |
+| Doctor detail `<endpoint>: health probe failed: cannot reach endpoint` (`:1125-1126`, `:1224`) | A TLS verification error (untrusted or stale certificate, see step 1) is reported this way, as is any other transport failure the gateway does not classify as a refused or unresolvable connection. The result is `fail`. Check `SSL_CERT_FILE` and the OS store, and compare with `curl`. |
 | Doctor detail `<endpoint>: health returned HTTP ...` | Wrong path prefix or a proxy answering instead of Inference (`:1138-1176`). |
 
 ### Private workers (a second PC)
@@ -243,6 +242,3 @@ identity is never recorded; `--protocol-probes` refuses it.
 ## Aftermath
 
 - `doctor` shows `sonder_inference ok`.
-- If the fallback fired, check the WARNING count in the log and
-  `fallback_count` in provider status; answers served by Ollama came from a
-  different model.

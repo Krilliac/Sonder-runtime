@@ -28,17 +28,18 @@ Sonder owns the behavior around a model:
 - attended adapter training, validation, deployment, and rollback;
 - the OpenAI-compatible API, MCP server, REPL, and mobile/desktop clients.
 
-## What Ollama does
+## What Sonder Inference does
 
-Ollama is the local model server used by Sonder. Ollama manages model manifests
-and blobs, loads the selected model weights into system RAM and GPU VRAM, runs
-token inference, and returns model output to the Sonder runtime.
+Sonder Inference (`sonder-infer serve`) is the local model server used by
+Sonder. Sonder Inference manages its local model store, loads the selected model
+weights into system RAM and GPU VRAM, runs token inference (and capability-gated
+embeddings and reranking), and returns model output to the Sonder runtime.
 
-An Ollama name such as `sonder:latest` is an alias/model entry in Ollama's model
-store. It is not a model implemented inside this repository. The default alias
-can point to a supported Qwen2.5-Coder size selected for the detected hardware,
-but the runtime is designed to route among compatible local or explicitly
-enabled hosted models.
+A name such as `sonder:latest` is a logical tier alias resolved by Sonder
+Runtime to a model served by Sonder Inference (or an explicitly enabled hosted
+provider). It is not a model implemented inside this repository. The runtime is
+designed to route among compatible local models served by Sonder Inference or
+explicitly enabled hosted models.
 
 ```text
 Apps / API clients / REPL / MCP clients
@@ -48,7 +49,7 @@ Sonder Runtime
 policy | memory | retrieval | tools | grounding | validation
                   |
                   v
-Ollama local model server
+Sonder Inference local model server
 model storage | RAM/VRAM residency | inference
                   |
                   v
@@ -95,29 +96,30 @@ hot path; restart or reload hashes all bytes again. See [NPU.md](NPU.md).
 
 1. Sonder detects system RAM, GPU runtime, VRAM, and workload settings.
 2. The runtime recommends an inference model independently from a training plan.
-3. Ollama installs or imports the selected inference model and serves it.
+3. Sonder Inference loads the selected inference model from its model store and
+   serves it.
 4. Normal learning stores grounded interactions, outcomes, memories, and lessons;
    this changes runtime context, not base weights.
 5. Only an explicit attended training command launches QLoRA/LoRA through the
    Hugging Face Transformers, PEFT, and bitsandbytes training stack.
 6. The training stack freezes the base and updates real adapter weights.
-7. llama.cpp tooling converts the validated adapter to an Ollama-supported GGUF
-   artifact.
-8. Sonder creates and validates `sonder-personal:latest`, then updates runtime
+7. llama.cpp tooling converts the validated adapter to a GGUF artifact
+   compatible with Sonder Inference.
+8. Sonder registers and validates `sonder-personal:latest`, then updates runtime
    tiers only after loading and inference checks pass.
 9. Rollback returns routing to `sonder:latest`; checkpoints and installed models
    are preserved.
 
-Ollama serves the deployed result, but it does not perform adapter training. The
-QLoRA optimization loop is supervised by Sonder Runtime and executed by the
-Hugging Face/PEFT training stack.
+Sonder Inference serves the deployed result, but it does not perform adapter
+training. The QLoRA optimization loop is supervised by Sonder Runtime and
+executed by the Hugging Face/PEFT training stack.
 
 ## Storage boundaries
 
 - Source code: this Git repository.
 - Runtime state, memory, ledgers, and backups: the per-user Sonder state home.
-- Base model and embedding artifacts: Ollama's model store or a separately built
-  sealed engine bundle.
+- Base model and embedding artifacts: Sonder Inference's model store or a
+  separately built sealed engine bundle.
 - Training checkpoints and adapters: the configured Sonder training output
   directory.
 - Secrets: environment/configuration and private per-user state, never model
@@ -134,12 +136,12 @@ implementation work is tracked only in the
 
 | Behavior | Status | Boundary |
 |---|---|---|
-| Local-first orchestration around an Ollama model server | Implemented | Sonder is not a foundation model and ships no base weights (CORE-001). |
+| Local-first orchestration around a Sonder Inference model server | Implemented | Sonder is not a foundation model and ships no base weights (CORE-001). |
 | Hosted or cloud model tiers | Implemented | Opt-in only; a cloud-tier prompt leaves the machine only after `SONDER_ALLOW_CLOUD=1` (CORE-004). |
 | NPU utility accelerator (`npu` modes `shadow` and `prefer`) | Experimental | Default off, below the generative tiers, and every miss falls back to the local path (MODEL-010). |
 | AMD VitisAI NPU execution | Degraded | Target-unverified; not labeled NPU acceleration without effective-device evidence. |
 | Windows ML or DirectML as NPU execution | Unsupported | Windows ML is descriptor-only and DirectML is not claimed as an NPU. |
-| Adapter training inside Ollama | Unsupported | Ollama serves the deployed result; the Hugging Face/PEFT stack trains the adapter. |
-| HTTP chat and A2A turns served by a non-Ollama provider binding | Experimental | Local model steps go through the model gateway; REPL, MCP, autopilot and fleet stay on Ollama, as do HTTP work intents, ensemble and fanout; HTTP web research on a bound tier returns 503 ([observatory-telemetry](docs/architecture/observatory-telemetry.md)). |
+| Adapter training inside Sonder Inference | Unsupported | Sonder Inference serves the deployed result; the Hugging Face/PEFT stack trains the adapter. |
+| Tier-bound generation and capability-gated embeddings through Sonder Inference | Implemented | Default local backend for REPL, HTTP, A2A, MCP, agents, workbench, autopilot, fleet, ensembles, web research, and embeddings; local Ollama backend is retired ([sonder-inference-provider](docs/architecture/sonder-inference-provider.md)). |
 | Observatory live telemetry producer and ecosystem status routes | Experimental | Admin-gated, content-free, bounded ring; browser origins only via `SONDER_OBSERVATORY_ORIGINS`. |
 | One packaged implementation path with no root-level business modules or compatibility shims | Proposed | ARCH-002, ARCH-003, and CORE-005 track removal of the remaining root modules and aliases. |
