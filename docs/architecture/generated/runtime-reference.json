@@ -22811,6 +22811,12 @@
       "type": "bool"
     },
     {
+      "default": false,
+      "field": "model_directed_compaction",
+      "section": "features",
+      "type": "bool"
+    },
+    {
       "default": "enforce",
       "field": "mode",
       "section": "gpu_admission",
@@ -23731,13 +23737,13 @@
   "counts": {
     "capabilities": 273,
     "commands": 397,
-    "configuration": 336,
+    "configuration": 337,
     "events": 43,
     "native_tools": 94,
     "schemas": 4,
     "tools": 273
   },
-  "digest": "7a2644225b5e96b547fc0ebd555ac9e92e3f79eed6130b6f3ce9ead57e9aae3e",
+  "digest": "4d3d8fc041a985e85cc7c2b0aacf7e0ffd52b5a835869e5a5d6261f0b93e2a53",
   "events": [
     {
       "name": "session.started",
@@ -60403,7 +60409,7 @@
     "sonder_runtime/domain/common/events.py": "00cef1ef3a8f1add797633486103af8de9864f53a451447133a792422d52a208",
     "sonder_runtime/domain/operational_capabilities.py": "6f8f2083343ac1b0de076cd4d545b5f99602a9916c185bd15d965ffa0c405fe6",
     "sonder_runtime/interfaces/sdk/discovery.py": "db8aeca8dd84d06cbbf834495db30b211956393375676f23899a28685aea015b",
-    "sonder_runtime/platform/config.py": "240f1f46589bde68a5a987ad78ba57c39525b0ff213c9ecd99db2ebd6c0f274a",
+    "sonder_runtime/platform/config.py": "4a183c7a3ea2ce251e2e807b7d479fc853e67637f592e119764ca5496087d950",
     "sonder_runtime/platform/memory_replication_config.py": "f9fc0a642812bdc456ac082f0f8c52f051822f0160e16882b634895feb0cea61"
   },
   "tool_source": "server.mcp._tool_manager.list_tools",

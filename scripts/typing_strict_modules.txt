@@ -286,6 +286,7 @@ sonder_runtime/application/agents/durable_lineage.py
 sonder_runtime/application/agents/fleet_breadth.py
 sonder_runtime/application/agents/history_text.py
 sonder_runtime/application/agents/lane_action_keys.py
+sonder_runtime/application/agents/lane_context_tools.py
 sonder_runtime/application/agents/lineage_delegation.py
 sonder_runtime/application/agents/presets.py
 sonder_runtime/application/agents/recursive_delegation.py
@@ -326,6 +327,7 @@ sonder_runtime/application/command_surface/natural_intents.py
 sonder_runtime/application/compaction/append_service.py
 sonder_runtime/application/compaction/engine.py
 sonder_runtime/application/compaction/legacy.py
+sonder_runtime/application/compaction/model_summary.py
 sonder_runtime/application/compute_fabric/__init__.py
 sonder_runtime/application/compute_fabric/capacity.py
 sonder_runtime/application/compute_fabric/deployment_admission.py
