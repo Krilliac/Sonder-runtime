@@ -814,10 +814,8 @@ def test_extract_agent_json_hostile_blobs_stay_in_budget_and_typed():
 def test_extract_agent_json_deeply_nested_object_regression():
     """Deep nesting makes json.loads raise RecursionError; it must surface as a ValueError."""
     for text in ('{"a":' * 3000, "[" * 3000, '{"a":' * 3000 + "1" + "}" * 3000):
-        try:
+        with pytest.raises(ValueError, match="agent response was not JSON"):
             extract_agent_json(text)
-        except ValueError:
-            pass
 
 
 # --------------------------------------------------------------------------- agents.tool_args
