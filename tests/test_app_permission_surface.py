@@ -57,7 +57,21 @@ def _dart_switch_cases(source, function_name):
     function's and let a missing branch pass.
     """
     start = source.index(function_name + "(")
-    open_brace = source.index("{", start)
+    # Skip the parameter list first: a signature with named parameters
+    # (`{SonderTokens? tokens}`) has a brace of its own before the body's.
+    open_paren = start + len(function_name)
+    depth = 0
+    for index in range(open_paren, len(source)):
+        if source[index] == "(":
+            depth += 1
+        elif source[index] == ")":
+            depth -= 1
+            if depth == 0:
+                close_paren = index
+                break
+    else:  # pragma: no cover - unbalanced source is a syntax error upstream
+        raise AssertionError("unbalanced parentheses after %s" % function_name)
+    open_brace = source.index("{", close_paren)
     depth = 0
     for index in range(open_brace, len(source)):
         if source[index] == "{":

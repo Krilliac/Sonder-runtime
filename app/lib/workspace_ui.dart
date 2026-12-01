@@ -302,4 +302,37 @@ class RequestFailure {
   }
 }
 
+/// The default reading width of a conversation column.
 const conversationWidth = 760.0;
+
+/// Named reading widths (Settings > Appearance > Reading width) and the
+/// column width each one gives. `full` removes the cap.
+const readingWidths = <String, double>{
+  'narrow': 620.0,
+  'default': conversationWidth,
+  'wide': 960.0,
+  'full': double.infinity,
+};
+
+/// The column width of a named reading width; an unknown name is the default.
+double readingWidthFor(String? name) =>
+    readingWidths[name] ?? conversationWidth;
+
+/// The reading width chosen in Settings, for every conversation column
+/// below it. Immutable; the app root owns it and rebuilds dependents when
+/// the setting changes. A subtree with none (a bare widget test) reads
+/// [conversationWidth].
+class ReadingWidth extends InheritedWidget {
+  /// Maximum column width in logical pixels; `double.infinity` is uncapped.
+  final double maxWidth;
+
+  const ReadingWidth({super.key, required this.maxWidth, required super.child});
+
+  static double of(BuildContext context) =>
+      context.dependOnInheritedWidgetOfExactType<ReadingWidth>()?.maxWidth ??
+      conversationWidth;
+
+  @override
+  bool updateShouldNotify(ReadingWidth oldWidget) =>
+      oldWidget.maxWidth != maxWidth;
+}

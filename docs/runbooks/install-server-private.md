@@ -8,8 +8,9 @@ Linux host for this revision.
 
 Prerequisites: Linux with systemd, `python3` with `venv`, root (`sudo`), a git
 checkout of a reviewed tag or commit, internet access to PyPI for the
-dependency install, and Ollama (installed separately, see
-[Provision models](#5-provision-models)).
+dependency install, and a Sonder Inference server (`sonder-infer`, the only
+local inference engine; installed separately, see
+[Provision models](#5-provision-models) and [sonder-inference.md](sonder-inference.md)).
 
 ## Directory layout
 
@@ -221,9 +222,15 @@ required, which does not fail the run (`adapters/preflight.py:80-83`). A config
 error such as `secrets file unreadable` makes the preflight exit 2
 (`sonder_runtime/__main__.py:392-396`); a failed required check exits 1
 (`:400`). Only `install_sonder.sh` collapses both into its own exit 1.
-`--skip-ollama` is correct until you
-have installed Ollama (next step); the service runs the full preflight (with
-the Ollama probe) itself before it starts (`packaging/systemd/sonder.service:21`).
+`--skip-ollama` is a legacy flag name that is kept: the preflight still probes
+the configured inference server by default (`check_ollama=not args.skip_ollama`,
+`sonder_runtime/__main__.py:422`), so it is passed here because no Sonder
+Inference server is provisioned yet (next step, section 5; see
+[sonder-inference.md](sonder-inference.md)). The service runs the full preflight
+(with the inference probe) itself before it starts
+(`packaging/systemd/sonder.service:21`). The unit still declares `After=network-online.target ollama.service`
+(`packaging/systemd/sonder.service:11`) as a legacy leftover; the ordering has no
+effect when Ollama is not installed.
 
 A fresh state home is stamped at epoch 2 by `serve`, `migrate`, `repl` and
 `mcp` before they create any store, so running `migrate` first is safe
@@ -236,41 +243,37 @@ not run `smoke` on a fresh home before the first `serve`; if you did, follow
 
 ## 5. Provision models
 
-Sonder needs a local Ollama and a base model aliased to `sonder:latest`.
+Sonder needs a running Sonder Inference server (`sonder-infer serve`, default
+`http://127.0.0.1:11437`) with at least one model registered in its model store.
+Local Ollama alias creation (`scripts/setup_alias.py`) is retired and exits 2.
 
-1. Install and start Ollama from its own documentation (<https://ollama.com>);
-   Sonder does not install it. The unit orders itself after `ollama.service`
-   (`After=` in `packaging/systemd/sonder.service`).
-2. Unless you deliberately consent to a remote inference host, it must be the
-   loopback one: `[inference].url` / `SONDER_INFERENCE_BASE_URL` unset or
-   `127.0.0.1:11437`. A non-loopback inference endpoint is blocked without
-   remote consent (`SONDER_ALLOW_REMOTE_INFERENCE`; `SONDER_ALLOW_REMOTE_OLLAMA`
-   is a deprecated alias with a warning, `domain/ollama_policy.py`; applied in
-   `adapters/inference/ollama_endpoint.py`) and `setup_alias.py` then
-   exits 4. `sudo` normally resets the environment, so a shell-level
-   `OLLAMA_HOST` rarely reaches `sudo -u sonder` anyway. For a remote worker
-   see [Remote Ollama behind Caddy](remote-ollama-caddy.md).
-3. Pull the base model and create the alias, from the release as the
-   `sonder` user:
+1. Install and start `sonder-infer serve` on loopback port `11437` following
+   [sonder-inference.md](sonder-inference.md) (and the Inference repository's
+   `docs/SETUP.md`).
+2. Unless you deliberately consent to a remote inference host, keep it on
+   loopback: `[inference].url` / `SONDER_INFERENCE_BASE_URL` unset or
+   `http://127.0.0.1:11437`. A non-loopback inference endpoint is blocked
+   without remote consent (`SONDER_ALLOW_REMOTE_INFERENCE=1`, HTTPS, and
+   `SONDER_INFERENCE_API_KEY`; `SONDER_ALLOW_REMOTE_OLLAMA` is a deprecated
+   alias with a warning, `domain/ollama_policy.py`; applied in
+   `adapters/inference/ollama_endpoint.py`).
+3. Register your local GGUF models in Sonder Inference's model store (for
+   example with `sonder-infer models import-ollama` or by starting
+   `sonder-infer serve --model-dir <dir>`), and configure
+   `SONDER_INFERENCE_MODEL` / `SONDER_INFERENCE_TIER_MODELS` (plus optional
+   `SONDER_INFERENCE_EMBED_MODEL` when the server advertises `/v1/embeddings`)
+   in `/etc/sonder/sonder.env`. Verify the served model catalog as the `sonder`
+   user:
 
    ```bash
-   cd /opt/sonder/current
-   sudo -u sonder /opt/sonder/current/venv/bin/python /opt/sonder/current/setup_alias.py
+   curl -s http://127.0.0.1:11437/v1/models
+   sudo -u sonder /opt/sonder/current/venv/bin/python -m sonder_runtime doctor \
+       --config /etc/sonder/sonder.toml --secrets /etc/sonder/sonder.env
    ```
 
-   `setup_alias.py` is part of the release package
-   (`scripts/package_local_system.py:169`). It picks a `qwen2.5-coder` size from
-   the host's live RAM unless you pass `--model <name>` (or set
-   `SONDER_BASE_MODEL`), pulls the embedding model (`--embed-model`, env
-   `SONDER_EMBED_MODEL`, default `nomic-embed-text`; `--no-embedding` skips
-   it), and creates the alias `sonder:latest`. Other flags: `--ollama <exe>`,
-   `--offline` (use only models already present), `--gguf <file>` and
-   `--from-usb` / `--usb-root <dir>` (import a local GGUF)
-   (`setup_alias.py:198-235`). Exit codes: 4 endpoint blocked, 2 failed base
-   pull or no GGUF found, 3 alias creation failed
-   (`setup_alias.py:243,286,307`).
-4. Check: `ollama list` shows `sonder:latest`. Then run the full preflight
-   (without `--skip-ollama`) as in step 4; it must now pass.
+4. Check: `/v1/models` lists your configured model(s) and `doctor` reports
+   `sonder_inference ok`. Then run the full preflight as in step 4; it must now
+   pass.
 
 Do not use `deploy_sonder.sh` for this profile: it is the separate
 alias-and-loopback-service script (it writes `/etc/sonder/sonder-local.env`, not

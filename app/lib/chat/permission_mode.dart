@@ -33,7 +33,9 @@ class PermissionModeChip extends StatelessWidget {
   @override
   Widget build(BuildContext context) {
     final tokens = SonderTokens.of(context);
-    final tone = permissionModeColor(Theme.of(context).colorScheme, state.mode);
+    final tone = permissionModeColor(
+        Theme.of(context).colorScheme, state.mode,
+        tokens: tokens);
     final modeLabel = state.displayLabel;
     final modeDescription = state.blurb.trim().isEmpty
         ? 'Autonomy mode ${state.displayLabel}'
@@ -253,7 +255,8 @@ class PermissionModeDialog extends StatelessWidget {
                           padding: const EdgeInsets.only(top: SonderSpace.xxs),
                           child: Icon(permissionModeIcon(option.name),
                               size: 16,
-                              color: permissionModeColor(cs, option.name)),
+                              color: permissionModeColor(cs, option.name,
+                                  tokens: SonderTokens.of(context))),
                         ),
                         const SizedBox(width: SonderSpace.snug),
                         Expanded(
@@ -266,7 +269,8 @@ class PermissionModeDialog extends StatelessWidget {
                                   fontWeight: option.name == state.mode
                                       ? FontWeight.w700
                                       : FontWeight.w500,
-                                  color: permissionModeColor(cs, option.name),
+                                  color: permissionModeColor(cs, option.name,
+                                  tokens: SonderTokens.of(context)),
                                 ),
                               ),
                               if (option.blurb.trim().isNotEmpty)

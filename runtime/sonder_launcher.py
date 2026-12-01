@@ -600,7 +600,7 @@ class LauncherController:
             url_host = "[%s]" % url_host
         request = urllib.request.Request(
             "http://%s:%s%s" % (url_host, self.server_port, sonder_health.PATH),
-            headers={sonder_health.NONCE_HEADER: nonce},
+            headers=sonder_health.probe_headers(self.health_token, nonce),
             method="GET",
         )
         try:

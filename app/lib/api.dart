@@ -988,7 +988,8 @@ class SonderApi implements SonderApiPort {
     required String commandId,
     String? content,
   }) async {
-    if (!const {'messages', 'interrupt', 'resume', 'cancel'}.contains(action)) {
+    if (!const {'messages', 'interrupt', 'resume', 'cancel', 'archive'}
+        .contains(action)) {
       throw ArgumentError.value(action);
     }
     return AgentReceipt.fromJson(
@@ -1001,6 +1002,26 @@ class SonderApi implements SonderApiPort {
       ),
     );
   }
+
+  /// `POST /v1/agent-lanes/delegate`: the route behind chat's `/delegate`.
+  /// Starts one agent on [task]. With no [project] the server makes a private
+  /// creation folder, which only an owner or administrator may do (403
+  /// otherwise). [commandId] makes a retry the same request.
+  Future<AgentReceipt> agentDelegate(
+    String task, {
+    required String commandId,
+    String project = '',
+  }) async =>
+      AgentReceipt.fromJson(
+        await _agentRequest(
+          '/delegate',
+          body: {
+            'task': task,
+            'command_id': commandId,
+            if (project.trim().isNotEmpty) 'project': project.trim(),
+          },
+        ),
+      );
 
   Future<AgentReportPage> agentReports(
     String parentSessionId, {
@@ -1498,12 +1519,105 @@ class SonderApi implements SonderApiPort {
       );
     }
     try {
-      return ExtensionRegistryStatus.fromJson(
-          decodeJsonObject(resp, 'extension registry status'));
+      final raw = decodeJsonObject(resp, 'extension registry status');
+      final persistence = raw['persistence']?.toString() ?? 'unknown';
+      final records = ((raw['records'] as List<dynamic>?) ?? const [])
+          .whereType<Map<String, dynamic>>()
+          .map(ScopedExtensionRecord.fromJson)
+          .toList(growable: false);
+      return ExtensionRegistryStatus(
+        persistence: persistence,
+        records: records,
+      );
     } catch (_) {
       throw SonderException('Could not parse extension registry status.');
     }
   }
+
+  /// Requests a graceful admin drain (`POST /v1/admin/drain`), idempotent via
+  /// `Idempotency-Key`. Administrator-only on the server.
+  Future<DrainReceipt> drain({String? idempotencyKey}) async {
+    final http.Response resp;
+    try {
+      resp = await requestPost(
+        _uri('/v1/admin/drain'),
+        headers: {
+          ..._headers(),
+          'Idempotency-Key': idempotencyKey ?? newIdempotencyKey('drain'),
+        },
+        body: '{}',
+        timeout: const Duration(seconds: 15),
+      );
+    } catch (e) {
+      throw SonderException('Cannot reach server: $e',
+          cause: e, code: SonderException.unreachableCode, retryable: true);
+    }
+    if (resp.statusCode == 401) {
+      throw _failure(resp, fallback: 'Unauthorized - check the API key.');
+    }
+    if (resp.statusCode == 403) {
+      throw responseException(resp, adminRequiredMessage)
+          .copyWith(message: adminRequiredMessage);
+    }
+    if (resp.statusCode != 200 && resp.statusCode != 202) {
+      throw _failure(resp, action: 'drain the server');
+    }
+    return DrainReceipt.fromJson(decodeJsonObject(resp, 'admin drain'));
+  }
+
+  /// Reads the lifecycle health probe (`GET /health`).
+  Future<ServerHealth> health() async {
+    final resp = await _get(_uri('/health'), const Duration(seconds: 5));
+    if (resp.statusCode == 401 || resp.statusCode == 403) {
+      throw responseException(resp, adminRequiredMessage)
+          .copyWith(message: adminRequiredMessage);
+    }
+    if (resp.statusCode != 200) {
+      throw _failure(resp, action: 'read server health');
+    }
+    return ServerHealth.fromJson(decodeJsonObject(resp, 'server health'));
+  }
+
+  /// Reads or writes one SaaS admin setting (`POST /v1/sonder/admin/saas`).
+  ///
+  /// The route accepts an empty body to read, or exactly one setting group per
+  /// write (`feature`+`enabled`, `tier`+`limit`, or `api_key_ttl_seconds`).
+  Future<SaasConfig> _saasAdminRequest(Map<String, dynamic> body) async {
+    final http.Response resp;
+    try {
+      resp = await requestPost(
+        _uri('/v1/sonder/admin/saas'),
+        headers: _headers(),
+        body: jsonEncode(body),
+        timeout: const Duration(seconds: 15),
+      );
+    } catch (e) {
+      throw SonderException('Cannot reach server: $e',
+          cause: e, code: SonderException.unreachableCode, retryable: true);
+    }
+    if (resp.statusCode == 401) {
+      throw _failure(resp, fallback: 'Unauthorized - check the API key.');
+    }
+    if (resp.statusCode == 403) {
+      throw responseException(resp, adminRequiredMessage)
+          .copyWith(message: adminRequiredMessage);
+    }
+    if (resp.statusCode != 200) {
+      throw _failure(resp, action: 'update SaaS settings');
+    }
+    return SaasConfig.fromJson(decodeJsonObject(resp, 'SaaS settings'));
+  }
+
+  Future<SaasConfig> fetchSaasConfig() => _saasAdminRequest(const {});
+
+  Future<SaasConfig> setSaasFeature(String feature, bool enabled) =>
+      _saasAdminRequest({'feature': feature, 'enabled': enabled});
+
+  Future<SaasConfig> setSaasTierLimit(String tier, int limit) =>
+      _saasAdminRequest({'tier': tier, 'limit': limit});
+
+  Future<SaasConfig> setSaasApiKeyTtl(int seconds) =>
+      _saasAdminRequest({'api_key_ttl_seconds': seconds});
 
   /// The server's whole published command surface (GET /v1/commands).
   ///
@@ -4143,6 +4257,148 @@ class SystemModel {
     return SystemModel(
       id: json['id']?.toString() ?? '',
       ownedBy: json['owned_by']?.toString() ?? '',
+    );
+  }
+}
+
+class DrainReceipt {
+  final bool draining;
+  final String correlationId;
+
+  const DrainReceipt({required this.draining, this.correlationId = ''});
+
+  factory DrainReceipt.fromJson(Map<String, dynamic> json) {
+    return DrainReceipt(
+      draining: _asBool(json['draining']),
+      correlationId: json['correlation_id']?.toString() ?? '',
+    );
+  }
+}
+
+class ServerHealth {
+  final String state;
+  final bool draining;
+  final int activeMutations;
+  final bool live;
+  final bool ready;
+
+  const ServerHealth({
+    this.state = '',
+    this.draining = false,
+    this.activeMutations = 0,
+    this.live = true,
+    this.ready = false,
+  });
+
+  bool get isIdleForRestart =>
+      !live ||
+      state == 'stopping' ||
+      state == 'stopped' ||
+      (draining && activeMutations == 0);
+
+  /// Parses `GET /health`. The server sends the process state as
+  /// `process_state` (`StateSnapshot.as_dict`) and `typed_health` as
+  /// `{states: [...], dependencies, detail}` (`HealthSnapshot.as_dict`),
+  /// where `states` lists the flags that hold: `live`, `ready`, `draining`,
+  /// `degraded`, `dependency_unhealthy`, `recovery_required`. The older
+  /// `process` / `state` keys and boolean `typed_health` flags are still
+  /// read as fallbacks.
+  factory ServerHealth.fromJson(Map<String, dynamic> json) {
+    final typed = json['typed_health'] is Map
+        ? Map<String, dynamic>.from(json['typed_health'] as Map)
+        : const <String, dynamic>{};
+    final rawStates = typed['states'];
+    final states = rawStates is List
+        ? rawStates.map((s) => s.toString().trim().toLowerCase()).toSet()
+        : null;
+    bool flag(String name, {required bool absent}) {
+      if (states != null) return states.contains(name);
+      return typed.containsKey(name) ? _asBool(typed[name]) : absent;
+    }
+
+    final rawState =
+        (json['process_state'] ?? json['process'] ?? json['state'] ?? '')
+            .toString()
+            .trim()
+            .toLowerCase();
+    return ServerHealth(
+      state: rawState,
+      draining: _asBool(json['draining']) || flag('draining', absent: false),
+      activeMutations: _asInt(json['active_mutations']),
+      live: flag('live', absent: true),
+      ready: flag('ready', absent: false),
+    );
+  }
+}
+
+class SaasConfig {
+  final Map<String, bool> features;
+  final Map<String, int> tierLimits;
+  final int apiKeyTtlSeconds;
+
+  const SaasConfig({
+    this.features = const {},
+    this.tierLimits = const {},
+    this.apiKeyTtlSeconds = 0,
+  });
+
+  factory SaasConfig.fromJson(Map<String, dynamic> json) {
+    final rawFeatures = json['features'];
+    final features = <String, bool>{};
+    if (rawFeatures is Map) {
+      for (final entry in rawFeatures.entries) {
+        features[entry.key.toString()] = _asBool(entry.value);
+      }
+    }
+    return SaasConfig(
+      features: Map.unmodifiable(features),
+      tierLimits: _intMap(json['tier_limits']),
+      apiKeyTtlSeconds: _asInt(json['api_key_ttl_seconds']),
+    );
+  }
+}
+
+/// Extension record that also preserves the server's `project_id` field for
+/// scoped enable/disable/repair requests, and `health_reasons` so a health
+/// re-check can say why an extension is not healthy.
+class ScopedExtensionRecord extends ExtensionRecord {
+  final String? projectId;
+
+  /// Why the extension is not healthy (`health_reasons`); empty when it is.
+  final List<String> healthReasons;
+
+  const ScopedExtensionRecord({
+    required super.extensionId,
+    required super.scope,
+    required super.version,
+    required super.enabled,
+    required super.healthState,
+    super.memoryLimitBytes,
+    super.artifactDigest,
+    this.projectId,
+    this.healthReasons = const [],
+  });
+
+  factory ScopedExtensionRecord.fromJson(Map<String, dynamic> json) {
+    final base = ExtensionRecord.fromJson(json);
+    final rawProject = json['project_id']?.toString().trim() ?? '';
+    final rawReasons = json['health_reasons'];
+    return ScopedExtensionRecord(
+      extensionId: base.extensionId,
+      scope: base.scope,
+      version: base.version,
+      enabled: base.enabled,
+      healthState: base.healthState,
+      memoryLimitBytes: base.memoryLimitBytes,
+      artifactDigest: base.artifactDigest,
+      projectId: rawProject.isEmpty ? null : rawProject,
+      healthReasons: rawReasons is List
+          ? rawReasons
+              .take(8)
+              .map((r) => boundedResponseMetadata(r, 160))
+              .where((r) => r.isNotEmpty)
+              .toList(growable: false)
+          : const [],
     );
   }
 }
