@@ -3508,7 +3508,7 @@ class Handler(BaseHTTPRequestHandler):
             self._send_json(_chat_completion_object(text, "sonder"))
 
     def _send_json(self, obj, elapsed_ms=None):
-        self._send_json_payload(obj, elapsed_ms=elapsed_ms)
+        return self._send_json_payload(obj, elapsed_ms=elapsed_ms)
 
     def _send_stream(self, content, model, iid=None, elapsed_ms=None, receipt=None,
                      usage=None, activity_response=None):
