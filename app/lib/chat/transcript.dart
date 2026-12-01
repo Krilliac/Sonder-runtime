@@ -116,6 +116,8 @@ class _TranscriptState extends State<Transcript> {
   int _lastLiveToolsCount = 0;
   bool _wasStreaming = false;
   bool _detached = false;
+  Map<int, int>? _entryIndexById;
+  List<ChatEntry>? _indexedEntries;
 
   /// Entries that should enter with motion when their row is first built.
   final Set<int> _entering = <int>{};
@@ -139,6 +141,8 @@ class _TranscriptState extends State<Transcript> {
   @override
   void didUpdateWidget(covariant Transcript oldWidget) {
     super.didUpdateWidget(oldWidget);
+    _entryIndexById = null;
+    _indexedEntries = null;
     if (!identical(oldWidget.live, widget.live)) {
       oldWidget.live.removeListener(_onLiveChanged);
       widget.live.addListener(_onLiveChanged);
@@ -261,6 +265,20 @@ class _TranscriptState extends State<Transcript> {
     _maxSeen = maxId;
   }
 
+  int? _indexOfEntryId(List<ChatEntry> entries, int id) {
+    var map = _entryIndexById;
+    if (map == null ||
+        !identical(_indexedEntries, entries) ||
+        map.length != entries.length) {
+      map = <int, int>{
+        for (var i = 0; i < entries.length; i++) entries[i].id: i,
+      };
+      _indexedEntries = entries;
+      _entryIndexById = map;
+    }
+    return map[id];
+  }
+
   @override
   Widget build(BuildContext context) {
     final entries = widget.entries;
@@ -276,8 +294,8 @@ class _TranscriptState extends State<Transcript> {
         itemCount: entries.length + offset,
         findChildIndexCallback: (key) {
           if (key is! ValueKey<int>) return null;
-          final i = entries.indexWhere((e) => e.id == key.value);
-          return i < 0 ? null : i + offset;
+          final i = _indexOfEntryId(entries, key.value);
+          return i == null ? null : i + offset;
         },
         itemBuilder: (_, i) {
           if (i < offset) return header!;
@@ -827,7 +845,8 @@ class _TranscriptTurnState extends State<TranscriptTurn> {
             child: ConversationContent(
                 key: const Key('streaming-text'),
                 content: message.content,
-                fullWidthCode: true),
+                fullWidthCode: true,
+                editable: false),
           ),
         ValueListenableBuilder<LiveTurn?>(
           valueListenable: widget.live,
@@ -975,6 +994,7 @@ class _TranscriptTurnState extends State<TranscriptTurn> {
             ToolRunCard(
               event: tool,
               turnEnded: true,
+              turnFailed: message.error,
               onApprove:
                   tool.isClientTarget ? actions.onApproveClient : null,
               onDeny: tool.isClientTarget ? actions.onDenyClient : null,
@@ -1016,7 +1036,11 @@ class _TranscriptTurnState extends State<TranscriptTurn> {
               padding: const EdgeInsets.only(bottom: SonderSpace.xs),
               child: _DetailsBar(details: above),
             ),
-          ConversationContent(content: parsed.answer, fullWidthCode: true),
+          ConversationContent(
+              content: parsed.answer,
+              fullWidthCode: true,
+              livePreview: true,
+              editable: true),
           if (footer != null || showActions || below.isNotEmpty)
             Padding(
               padding: const EdgeInsets.only(top: SonderSpace.xs),
