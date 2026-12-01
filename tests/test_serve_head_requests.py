@@ -64,9 +64,18 @@ def test_head_app_root_and_preview_sandbox_match_get_headers_with_empty_body(mon
                 head_headers["content-security-policy"]
                 == get_headers["content-security-policy"]
             )
-            for sec_name, _sec_val in web_app.SECURITY_HEADERS:
+            route_headers = (
+                web_app.SANDBOX_HEADERS
+                if route == "/app/preview/sandbox.html"
+                else web_app.SECURITY_HEADERS
+            )
+            for sec_name, _sec_val in route_headers:
                 key = sec_name.lower()
                 assert head_headers[key] == get_headers[key], (route, sec_name)
+            if route == "/app/preview/sandbox.html":
+                # Deliberate: the sandbox page is framed (frame-ancestors 'self').
+                assert "x-frame-options" not in head_headers
+                assert "x-frame-options" not in get_headers
 
 
 def test_head_keepalive_does_not_leak_body_bytes_onto_connection(monkeypatch, bundle):
