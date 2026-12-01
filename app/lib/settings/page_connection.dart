@@ -12,6 +12,28 @@ extension _ConnectionPage on _SettingsScreenState {
     final hosts = ({..._saved.cleartextKeyHosts, ..._cleartextKeyHosts}
             .toList())
       ..sort();
+    final profiles = _saved.connectionProfiles;
+    final activeProfile = _matchingConnectionProfile();
+    final profileNote = _profileNote;
+    final keyNotes = <Widget>[
+      if (_keyHeldBack) _heldBackKeyChoice(context),
+      if (_keyUnbound)
+        FieldNote(
+          StatusKind.note,
+          'This key is not sent to '
+          '${_SettingsScreenState._hostOr(_server.text, 'this server')} yet. '
+          'Test connection or Save starts using it there; until then '
+          'Login, Register and the model picker go without it.',
+          key: const Key('settings-key-unbound'),
+        ),
+      if (_cleartextKeyAtRisk) _cleartextKeyChoice(context),
+      if (_keyringWarning != null)
+        FieldNote(
+          StatusKind.warn,
+          _keyringWarning!,
+          key: const Key('settings-keyring-warning'),
+        ),
+    ];
     final launcherOutcome = _launcherOutcome;
     final runtimeLink = _runtimeLink('Open Runtime');
     return Column(
@@ -26,6 +48,78 @@ extension _ConnectionPage on _SettingsScreenState {
                   'use http://127.0.0.1:11435.'
               : null,
           children: [
+            if (Settings.pageOrigin == null)
+              SettingsFieldRow(
+                label: 'Saved profiles',
+                description:
+                    'Switch between named runtimes such as Home PC or Laptop. '
+                    'A profile stores a name and URL only: the API key is '
+                    'not saved per profile.',
+                field: profiles.isEmpty
+                    ? Text(
+                        'No saved profiles yet.',
+                        style: Theme.of(context).textTheme.bodySmall,
+                      )
+                    : InputDecorator(
+                        decoration: const InputDecoration(
+                          isDense: true,
+                          contentPadding: EdgeInsets.symmetric(
+                            horizontal: SonderSpace.md,
+                            vertical: SonderSpace.xs,
+                          ),
+                        ),
+                        child: DropdownButtonHideUnderline(
+                          child: DropdownButton<String>(
+                            key: const Key(
+                                'settings-connection-profile-dropdown'),
+                            isExpanded: true,
+                            isDense: true,
+                            value: activeProfile?.name,
+                            hint: const Text('Choose a saved profile'),
+                            items: [
+                              for (final profile in profiles)
+                                DropdownMenuItem<String>(
+                                  value: profile.name,
+                                  child: Text(
+                                    profile.name,
+                                    overflow: TextOverflow.ellipsis,
+                                  ),
+                                ),
+                            ],
+                            onChanged: _selectConnectionProfile,
+                          ),
+                        ),
+                      ),
+                action: Wrap(
+                  spacing: SonderSpace.xs,
+                  runSpacing: SonderSpace.xs,
+                  children: [
+                    OutlinedButton.icon(
+                      key: const Key('settings-save-profile'),
+                      icon: const Icon(Icons.bookmark_add_outlined, size: 18),
+                      label: const Text('Save as profile…'),
+                      onPressed: _server.text.trim().isEmpty
+                          ? null
+                          : _promptSaveConnectionProfile,
+                    ),
+                    if (activeProfile != null)
+                      IconButton(
+                        key: const Key('settings-delete-profile'),
+                        tooltip: 'Delete profile ${activeProfile.name}',
+                        icon: const Icon(Icons.delete_outline, size: 18),
+                        onPressed: () =>
+                            _deleteConnectionProfile(activeProfile),
+                      ),
+                  ],
+                ),
+                below: profileNote == null
+                    ? null
+                    : FieldNote(
+                        StatusKind.warn,
+                        profileNote,
+                        key: const Key('settings-profile-note'),
+                      ),
+              ),
             SettingsFieldRow(
               label: 'Server URL',
               description: Settings.pageOrigin != null
@@ -85,26 +179,22 @@ extension _ConnectionPage on _SettingsScreenState {
                 controller: _key,
                 obscureText: _obscureKey,
                 mono: true,
+                onPaste: () => _observePaste(_keyBinding, _server),
                 suffix: VisibilityToggle(
                   obscured: _obscureKey,
                   what: 'API key',
                   onPressed: () => _update(() => _obscureKey = !_obscureKey),
                 ),
               ),
-              below: !_cleartextKeyAtRisk && _keyringWarning == null
+              below: keyNotes.isEmpty
                   ? null
                   : Column(
                       crossAxisAlignment: CrossAxisAlignment.stretch,
                       children: [
-                        if (_cleartextKeyAtRisk) _cleartextKeyChoice(context),
-                        if (_cleartextKeyAtRisk && _keyringWarning != null)
-                          const SizedBox(height: SonderSpace.md),
-                        if (_keyringWarning != null)
-                          FieldNote(
-                            StatusKind.warn,
-                            _keyringWarning!,
-                            key: const Key('settings-keyring-warning'),
-                          ),
+                        for (var i = 0; i < keyNotes.length; i++) ...[
+                          if (i > 0) const SizedBox(height: SonderSpace.md),
+                          keyNotes[i],
+                        ],
                       ],
                     ),
             ),
@@ -158,6 +248,8 @@ extension _ConnectionPage on _SettingsScreenState {
                 controller: _launcherToken,
                 obscureText: _obscureLauncherToken,
                 mono: true,
+                onPaste: () =>
+                    _observePaste(_launcherBinding, _launcherUrl),
                 suffix: VisibilityToggle(
                   obscured: _obscureLauncherToken,
                   what: 'launcher token',
@@ -165,6 +257,9 @@ extension _ConnectionPage on _SettingsScreenState {
                       () => _obscureLauncherToken = !_obscureLauncherToken),
                 ),
               ),
+              below: _launcherTokenHeldBack
+                  ? _heldBackLauncherTokenChoice(context)
+                  : null,
             ),
             _ActionRow(
               buttons: [
@@ -179,6 +274,81 @@ extension _ConnectionPage on _SettingsScreenState {
               ],
               outcome: launcherOutcome,
               onDismiss: () => _update(() => _launcherOutcome = null),
+            ),
+          ],
+        ),
+      ],
+    );
+  }
+
+  /// The staged key belongs to another server: say it is held back, and
+  /// offer the explicit ways to settle it.
+  Widget _heldBackKeyChoice(BuildContext context) {
+    final here = _SettingsScreenState._hostOr(_server.text, 'this server');
+    return Column(
+      crossAxisAlignment: CrossAxisAlignment.stretch,
+      children: [
+        FieldNote(
+          StatusKind.warn,
+          'This API key was entered for $_keyHeldFor, so it is not '
+          'sent to $here. If it is the key for $here too, choose "Use this '
+          'key for $here". For a different key, clear this one and enter '
+          'the other, or paste it over the whole field. Save waits for one '
+          'of those.',
+          key: const Key('settings-key-held-back'),
+        ),
+        const SizedBox(height: SonderSpace.xs),
+        Wrap(
+          spacing: SonderSpace.sm,
+          runSpacing: SonderSpace.xs,
+          children: [
+            OutlinedButton(
+              key: const Key('settings-key-use-here'),
+              onPressed: _useKeyHere,
+              child: Text('Use this key for $here'),
+            ),
+            TextButton(
+              key: const Key('settings-key-clear'),
+              onPressed: _key.clear,
+              child: const Text('Clear key'),
+            ),
+          ],
+        ),
+      ],
+    );
+  }
+
+  /// The staged launcher token belongs to another launcher: say it is held
+  /// back, and offer the explicit ways to settle it.
+  Widget _heldBackLauncherTokenChoice(BuildContext context) {
+    final here =
+        _SettingsScreenState._hostOr(_launcherUrl.text, 'this launcher');
+    return Column(
+      crossAxisAlignment: CrossAxisAlignment.stretch,
+      children: [
+        FieldNote(
+          StatusKind.warn,
+          'This token was entered for $_launcherTokenHeldFor, so it is '
+          'not sent to $here. If it is the token for $here too, choose '
+          '"Use this token for $here". For a different token, clear this '
+          'one and enter the other, or paste it over the whole field. Save '
+          'waits for one of those.',
+          key: const Key('settings-launcher-token-held-back'),
+        ),
+        const SizedBox(height: SonderSpace.xs),
+        Wrap(
+          spacing: SonderSpace.sm,
+          runSpacing: SonderSpace.xs,
+          children: [
+            OutlinedButton(
+              key: const Key('settings-launcher-token-use-here'),
+              onPressed: _useLauncherTokenHere,
+              child: Text('Use this token for $here'),
+            ),
+            TextButton(
+              key: const Key('settings-launcher-token-clear'),
+              onPressed: _launcherToken.clear,
+              child: const Text('Clear token'),
             ),
           ],
         ),
@@ -346,6 +516,80 @@ class _HostRow extends StatelessWidget {
           ]),
         ),
       ),
+    );
+  }
+}
+
+/// Dialog that asks for a friendly name for a saved runtime connection profile.
+class _SaveProfileDialog extends StatefulWidget {
+  final String url;
+  final String initialName;
+
+  const _SaveProfileDialog({required this.url, required this.initialName});
+
+  @override
+  State<_SaveProfileDialog> createState() => _SaveProfileDialogState();
+}
+
+class _SaveProfileDialogState extends State<_SaveProfileDialog> {
+  late final TextEditingController _controller =
+      TextEditingController(text: widget.initialName);
+  String? _errorText;
+
+  @override
+  void dispose() {
+    _controller.dispose();
+    super.dispose();
+  }
+
+  void _submit() {
+    final value = _controller.text.trim();
+    if (value.isEmpty) {
+      setState(() => _errorText = 'Enter a profile name.');
+      return;
+    }
+    Navigator.of(context).pop(value);
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    return AlertDialog(
+      title: const Text('Save connection profile'),
+      content: Column(
+        mainAxisSize: MainAxisSize.min,
+        crossAxisAlignment: CrossAxisAlignment.stretch,
+        children: [
+          Text(
+            'Save ${widget.url} under a name you recognize. The profile '
+            "stores this name and URL only; the API key isn't saved per "
+            'profile.',
+            style: Theme.of(context).textTheme.bodySmall,
+          ),
+          const SizedBox(height: SonderSpace.md),
+          TextField(
+            key: const Key('settings-profile-name-field'),
+            controller: _controller,
+            autofocus: true,
+            decoration: InputDecoration(
+              labelText: 'Profile name',
+              hintText: 'Home PC, Laptop…',
+              errorText: _errorText,
+            ),
+            onSubmitted: (_) => _submit(),
+          ),
+        ],
+      ),
+      actions: [
+        TextButton(
+          onPressed: () => Navigator.of(context).pop(),
+          child: const Text('Cancel'),
+        ),
+        FilledButton(
+          key: const Key('settings-profile-save-confirm'),
+          onPressed: _submit,
+          child: const Text('Save profile'),
+        ),
+      ],
     );
   }
 }
