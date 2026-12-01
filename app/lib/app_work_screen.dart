@@ -145,7 +145,7 @@ class _AppWorkScreenState extends State<AppWorkScreen> {
                     alignment: Alignment.topCenter,
                     child: ConstrainedBox(
                         constraints:
-                            const BoxConstraints(maxWidth: conversationWidth),
+                            BoxConstraints(maxWidth: ReadingWidth.of(context)),
                         child: ListView(
                             padding: const EdgeInsets.all(SonderSpace.xl),
                             children: [

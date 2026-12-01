@@ -1810,7 +1810,7 @@ class _AgentScreenState extends State<AgentScreen> with WidgetsBindingObserver {
           pad, wide ? SonderSpace.lg : SonderSpace.md, pad, SonderSpace.md),
       child: Center(
         child: ConstrainedBox(
-          constraints: const BoxConstraints(maxWidth: conversationWidth),
+          constraints: BoxConstraints(maxWidth: ReadingWidth.of(context)),
           child: Column(
             crossAxisAlignment: CrossAxisAlignment.start,
             children: [
@@ -2047,7 +2047,7 @@ class _AgentScreenState extends State<AgentScreen> with WidgetsBindingObserver {
         children: [
           Center(
             child: ConstrainedBox(
-              constraints: const BoxConstraints(maxWidth: conversationWidth),
+              constraints: BoxConstraints(maxWidth: ReadingWidth.of(context)),
               child: _detailError == null
                   ? const TranscriptSkeleton()
                   : Padding(
@@ -2115,7 +2115,7 @@ class _AgentScreenState extends State<AgentScreen> with WidgetsBindingObserver {
       // left edge instead of being centred.
       Widget readable(Widget child) => Center(
             child: ConstrainedBox(
-              constraints: const BoxConstraints(maxWidth: conversationWidth),
+              constraints: BoxConstraints(maxWidth: ReadingWidth.of(context)),
               child: SizedBox(width: double.infinity, child: child),
             ),
           );
@@ -2189,7 +2189,7 @@ class _AgentScreenState extends State<AgentScreen> with WidgetsBindingObserver {
               SonderSpace.md, SonderSpace.sm, SonderSpace.md, 0),
           child: Center(
             child: ConstrainedBox(
-              constraints: const BoxConstraints(maxWidth: conversationWidth),
+              constraints: BoxConstraints(maxWidth: ReadingWidth.of(context)),
               child: messagePending
                   ? _pendingNotice(lane, pending)
                   : messageError != null
@@ -2366,7 +2366,7 @@ class _AgentScreenState extends State<AgentScreen> with WidgetsBindingObserver {
                 alignment: Alignment.topCenter,
                 child: ConstrainedBox(
                   constraints:
-                      const BoxConstraints(maxWidth: conversationWidth),
+                      BoxConstraints(maxWidth: ReadingWidth.of(context)),
                   child: _listPane(wide: false),
                 ),
               );
