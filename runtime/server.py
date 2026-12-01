@@ -401,7 +401,7 @@ from sonder_runtime.adapters.bounded_cloud_generation import (
 from sonder_runtime.adapters.fanout_health import record_health as _fanout_health_policy
 from sonder_runtime.adapters.fanout_receipt import build_receipt as _fanout_receipt_policy
 from sonder_runtime.adapters import fanout_execution
-from sonder_runtime.adapters.fanout_synthesis import sources as _fanout_sources_policy
+from sonder_runtime.adapters.fanout_synthesis import admit_after_fit as _fanout_admit_after_fit, sources as _fanout_sources_policy
 from sonder_runtime.application.artifacts.candidates import CandidateFanIn
 from sonder_runtime.adapters.agent_work_coverage import (
     BUILD_DRIVERS as _AGENT_BUILD_DRIVERS,
@@ -22327,7 +22327,7 @@ def model_fanout_synthesize(run_id: str, synth_model: StrictStr = "", token: str
         return render_model_error(exc)
 
 
-def _fanout_synthesize_run(run, synth_model=""):
+def _fanout_synthesize_run(run, synth_model="", *, admit=None):
     """Synthesize an already-authorized fanout run without changing its receipt.
 
     HTTP lifecycle routes authenticate and scope ownership before calling this
@@ -22335,10 +22335,10 @@ def _fanout_synthesize_run(run, synth_model=""):
     account principal from being reinterpreted as a direct-MCP token, while
     retaining the exact local-only, no-persistence synthesis contract.
     """
-    # Resolve the explicit/default target before vault access so a cloud,
-    # stale, or non-generative selector cannot cause source construction.
+    # Resolve the target before vault access: a cloud, stale or non-generative selector builds no sources.
     model = _fanout_synthesis_model(synth_model)
     bundle, source_hashes = _fanout_synthesis_sources(run)
+    _fanout_admit_after_fit(admit, _fanout_synthesis_prompt, bundle, model)
     answer = _fanout_synthesis_generate(model, bundle)
     return {
         "run_id": run["id"],

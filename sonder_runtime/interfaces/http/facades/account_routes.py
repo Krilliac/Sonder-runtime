@@ -550,6 +550,9 @@ def normalize_model_post_route(
     updated["messages"] = [dict(message) for message in normalized.messages]
     updated["stream"] = normalized.stream
     updated.pop("input", None)
+    if normalized.operation == "responses":
+        for continuation_key in ("previous_response_id", "conversation", "conversation_id"):
+            updated.pop(continuation_key, None)
     try:
         request_temperature = extract_request_temperature(
             normalized.options, serve_mod.server.validate_request_temperature,
