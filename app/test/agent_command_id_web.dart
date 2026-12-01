@@ -1,7 +1,10 @@
-// Browser-only probe: dart compile js test/agent_command_id_web.dart -o probe.js
-// Load probe.js after <body> in a local HTML page. A passing run writes PASS.
+// Browser/JS probe: dart compile js -O2 test/agent_command_id_web.dart -o probe.js
+// Runs in a browser (writes PASS into document.body) or Node (prints PASS).
 import 'dart:js_interop';
 import 'package:sonder_runtime/agent_command_id.dart';
+
+@JS('globalThis.document')
+external JSObject? get _document;
 
 @JS('document.body.textContent')
 external set resultText(String text);
@@ -15,5 +18,10 @@ void main() {
       throw StateError('Invalid or duplicate command identity');
     }
   }
-  resultText = 'PASS: 1000 web command identities generated without errors.';
+  const message =
+      'PASS: 1000 web command identities generated without errors.';
+  if (_document != null) {
+    resultText = message;
+  }
+  print(message);
 }

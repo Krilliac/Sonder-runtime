@@ -265,6 +265,7 @@ sonder_runtime/adapters/training/alias_lifecycle.py
 sonder_runtime/adapters/training/artifacts.py
 sonder_runtime/adapters/training/deployment.py
 sonder_runtime/adapters/training_model_catalog.py
+sonder_runtime/adapters/turn_db.py
 sonder_runtime/adapters/typed_tool_executor.py
 sonder_runtime/adapters/updates/__init__.py
 sonder_runtime/adapters/updates/activation_journal.py

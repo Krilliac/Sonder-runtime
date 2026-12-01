@@ -635,6 +635,25 @@ NATIVE_MCP_WORK = {
     "crash_triage": "safe",
     "profile_digest": "safe",
     "debug_run_result": "safe",
+    # Multi-file projects (design 7.1, 7.2). Classification only: the four model
+    # tools and the five user-only actions. ``project_play``/``project_stop``/
+    # ``project_open``/``project_download``/``project_delete`` are never model
+    # tools (Q4); they are named here so the HTTP and REPL routes grade them.
+    # Native-only names, so they cannot sit in ``EXECUTION_TOOLS``.
+    "project_write": "mutation",
+    "project_read": "safe",
+    "project_list": "safe",
+    "project_verify": "execution",
+    "project_play": "execution",
+    "project_stop": "safe",
+    "project_open": "safe",
+    "project_download": "safe",
+    "project_delete": "dangerous",
+    # Link / Unlink folder (design 6.1a, 7.2). Link writes the manifest and a
+    # state-home grant that outlives the call; it also confirms once per folder
+    # in every mode (``ALWAYS_ASK_TOOLS``). Unlink only drops that grant.
+    "project_link": "mutation",
+    "project_unlink": "safe",
 }
 
 # Native-only tools that start a host process. ``risk_of`` grades them
@@ -869,7 +888,7 @@ EXECUTION_TOOLS = frozenset({
 # Entries here are the stand-in names ``command_catalog._UNREGISTERED_BRANCH_WORK``
 # maps such branches to, and a drift test requires that correspondence in both
 # directions, so this cannot drift into a free-floating list of strings.
-EXECUTION_COMMANDS = frozenset({"runwindow"})
+EXECUTION_COMMANDS = frozenset({"runwindow", "play"})
 
 # Registered tools that mutate persistent state (outside _WORK_MUTATION_TOOLS)
 # and must grade ``mutation`` rather than ``ask`` so unattended callers cannot
@@ -2304,7 +2323,9 @@ def _unattended_reason(name: str, active: str, risk: str, call: str = "",
             remedies.append(http_approval_text(call))
     noun = _EFFECT_NOUNS.get(risk, "is graded %s" % risk)
     if always_ask:
-        noun = "deletes files, which always asks in every mode"
+        noun = ("links a folder, which always asks in every mode"
+                if name in ALWAYS_ASK_TOOLS
+                else "deletes files, which always asks in every mode")
     text = (
         "%s %s and nobody is here to answer %s's ask, so it is refused "
         "rather than assumed; %s"
@@ -2316,10 +2337,22 @@ def _unattended_reason(name: str, active: str, risk: str, call: str = "",
     return text
 
 
+# Tools that ask on every call in every mode, including ``auto`` and ``bypass``,
+# though they are not file deletions. ``project_link`` is the one-time
+# confirmation per folder of design 6.1a. This is deliberately not
+# ``DURABLE_AUTHORITY_TOOLS``: that class refuses an unattended caller outright
+# before the approval ledger is consulted, which would leave the HTTP 409 ->
+# ``POST /v1/approvals/{call_id}`` flow with no way to succeed. ``always_ask``
+# keeps the ask in bypass AND lets a one-shot approval bound to the exact call
+# satisfy it. Grants nothing standing: an allow rule cannot waive it.
+ALWAYS_ASK_TOOLS = frozenset({"project_link"})
+
+
 def always_asks(tool_name: str, arguments=None) -> bool:
     """Whether this call asks every time, in every mode (including bypass).
 
-    Deleting files: the ``file_delete`` tool, and a host program or code
+    ``ALWAYS_ASK_TOOLS`` (``project_link``: the grant outlives the call), and
+    deleting files: the ``file_delete`` tool, and a host program or code
     (``git rm``, ``rm``, ``del``, ``Remove-Item``, ``os.remove``...) run
     through a host-program tool (``delete_calls.HOST_PROGRAM_TOOLS``). The
     ask is answered per call: an approval is one-shot and bound to the exact
@@ -2330,6 +2363,8 @@ def always_asks(tool_name: str, arguments=None) -> bool:
     from sonder_runtime.domain.security import delete_calls
 
     name = str(tool_name or "").strip().lstrip("/")
+    if name in ALWAYS_ASK_TOOLS:
+        return True
     try:
         return delete_calls.deletes_files(name, arguments)
     except Exception:
@@ -2503,7 +2538,8 @@ def _decide(tool_name: str, *, interactive: bool, mode: str | None,
     if opaque_powershell and mode_action == ALLOW:
         mode_action = ASK
 
-    # 2c. Deleting files asks every time in every mode (including bypass): no
+    # 2c. ALWAYS_ASK_TOOLS (project_link) and deleting files ask every time in
+    #     every mode (including bypass): no
     #     mode or allow rule can waive it; unattended requires a one-shot
     #     approval bound to the exact call. ``plan`` keeps denying it outright.
     always_ask = always_asks(name, arguments)
@@ -2623,7 +2659,9 @@ def _decide(tool_name: str, *, interactive: bool, mode: str | None,
     )
     reason = mode_reason(action, active, risk)
     if always_ask and action == ASK:
-        reason = "deleting files asks every time, in every mode (%s)" % reason
+        reason = ("%s every time, in every mode (%s)"
+                  % ("linking a folder asks" if name in ALWAYS_ASK_TOOLS
+                     else "deleting files asks", reason))
     return Decision(action, active, risk, reason, name,
                     source=decision_source, call_id=call)
 

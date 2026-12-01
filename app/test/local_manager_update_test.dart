@@ -106,6 +106,32 @@ void main() {
     expect(await marker.exists(), isFalse);
   }, skip: Platform.isWindows);
 
+  test('a timed-out Windows updater cannot leave a child running', () async {
+    final ready = File('${tmp.path}${Platform.pathSeparator}child_ready.txt');
+    final marker = File('${tmp.path}${Platform.pathSeparator}orphan.txt');
+    const child = 'import sys,time; '
+        'open(sys.argv[1], "w").write("ready"); '
+        'time.sleep(2.5); '
+        'open(sys.argv[2], "w").write("orphaned")';
+    const parent = 'import os,subprocess,sys,time; '
+        'subprocess.Popen([sys.executable, "-c", sys.argv[3], sys.argv[1], sys.argv[2]]); '
+        'deadline = time.monotonic() + 5.0; '
+        'exec("while not os.path.exists(sys.argv[1]) and time.monotonic() < deadline: time.sleep(0.02)"); '
+        'print("child started", flush=True); '
+        'time.sleep(30)';
+    final result = await LocalManager.runBoundedProcess(
+      'python',
+      ['-c', parent, ready.path, marker.path, child],
+      workingDirectory: tmp.path,
+      timeout: const Duration(seconds: 2),
+    );
+    expect(result.timedOut, isTrue);
+    expect(result.stdout, contains('child started'));
+    expect(await ready.exists(), isTrue);
+    await Future<void>.delayed(const Duration(milliseconds: 3500));
+    expect(await marker.exists(), isFalse);
+  }, skip: !Platform.isWindows);
+
   test('a process that finishes in time reports its output and exit code',
       () async {
     final result = await LocalManager.runBoundedProcess(
