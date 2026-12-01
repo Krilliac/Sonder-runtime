@@ -371,6 +371,7 @@ class _SettingsScreenState extends State<SettingsScreen> {
       _newApiKey = null;
       _apiKeyIds = const <String>[];
       _apiOutcome = null;
+      _swarmOutcome = null;
       _accountOutcome = null;
       _profileNote = null;
       if (_needsBootstrap || _bootstrapSecret.text.isNotEmpty) {
@@ -578,6 +579,7 @@ class _SettingsScreenState extends State<SettingsScreen> {
         _newApiKey = null;
         _apiKeyIds = const <String>[];
         _apiOutcome = null;
+        _swarmOutcome = null;
         // Who the last identity was says nothing about this one.
         _whoami = null;
       }
@@ -1311,6 +1313,7 @@ class _SettingsScreenState extends State<SettingsScreen> {
         _newApiKey = null;
         _apiKeyIds = const <String>[];
         _apiOutcome = null;
+        _swarmOutcome = null;
         _accountOutcome = ActionOutcome.ok('Signed in to $origin.',
             detail: 'Save to keep this session with the new server URL.');
       });
@@ -1323,6 +1326,7 @@ class _SettingsScreenState extends State<SettingsScreen> {
       _newApiKey = null;
       _apiKeyIds = const <String>[];
       _apiOutcome = null;
+      _swarmOutcome = null;
       _saved = _saved.copyWith(accountSession: session);
       _accountOutcome = result.blocked
           ? ActionOutcome(StatusKind.warn,
@@ -1353,6 +1357,7 @@ class _SettingsScreenState extends State<SettingsScreen> {
     _newApiKey = null;
     _apiKeyIds = const <String>[];
     _apiOutcome = null;
+    _swarmOutcome = null;
     _whoami = null;
     _password.clear();
     _saved = _saved.copyWith(withoutAccountSession: true);

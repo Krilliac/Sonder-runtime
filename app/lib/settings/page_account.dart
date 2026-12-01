@@ -301,6 +301,7 @@ extension _AccountPage on _SettingsScreenState {
   Widget _apiAccessSection(BuildContext context) {
     final newKey = _newApiKey;
     return SettingsSection(
+      key: const Key('settings-api-access-section'),
       title: 'API Access',
       description: 'Manage your assigned API keys for Sonder API usage. '
           'A key you generate stands for this account, with no admin authority.',
