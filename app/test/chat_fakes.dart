@@ -126,6 +126,10 @@ class FakeChatBackend implements ChatBackend {
   Map<String, SessionReplay> serverReplays = <String, SessionReplay>{};
   int listServerSessionsCalls = 0;
   final List<String> replayServerSessionCalls = <String>[];
+  final List<String> exportServerSessionCalls = <String>[];
+  Object? exportServerSessionError;
+  String? exportJson;
+  bool exportTruncated = false;
   ApprovalOutcome approvalOutcome =
       const ApprovalOutcome(ApprovalStatus.approved, nonce: 'n_c41a');
   ApprovalOutcome denialOutcome =
@@ -159,6 +163,15 @@ class FakeChatBackend implements ChatBackend {
   Future<SessionReplay?> replayServerSession(String sessionId) async {
     replayServerSessionCalls.add(sessionId);
     return serverReplays[sessionId];
+  }
+
+  @override
+  Future<SessionExport?> exportServerSession(String sessionId) async {
+    exportServerSessionCalls.add(sessionId);
+    if (exportServerSessionError != null) throw exportServerSessionError!;
+    return SessionExport(
+        fileName: 'sonder-session-$sessionId.json', json: exportJson ?? '{"id":"$sessionId"}',
+        truncated: exportTruncated);
   }
 
   @override

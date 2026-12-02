@@ -31,16 +31,30 @@ normalize to `sonder_inference`, in `SONDER_MODEL_BACKEND` and in every
 refused as an unknown provider because it names the chat tier and the local
 model alias; the error points at `sonder-inference`.
 
-Inference API v1 serves no embeddings, so a deployment that binds generation
-to Inference binds embeddings elsewhere:
+Embeddings (`/v1/embeddings`) and reranking (`/v1/rerank`) are **capability-gated**:
+the gateway executes them on Sonder Inference when the server's health document
+advertises the matching capability (`embeddings`/`embedding` via
+`embeddings_supported()`, or `rerank`/`reranking`/`cross_encoder` via
+`rerank_supported()`):
 
 ```text
 SONDER_MODEL_BACKEND=sonder-inference
-SONDER_EMBEDDING_PROVIDER=ollama
+SONDER_INFERENCE_EMBED_MODEL=<embedding-model-id>
+SONDER_INFERENCE_RERANK_MODEL=<rerank-model-id>
 ```
 
-An embedding call routed to Inference raises `DependencyUnavailable` telling
-the operator to set `SONDER_EMBEDDING_PROVIDER=ollama`.
+`SONDER_EMBEDDING_PROVIDER` defaults to `SONDER_MODEL_BACKEND`
+(`sonder_inference`) and may also be pointed at another supported provider
+(such as `openai-compatible`); local `ollama` is retired and rejected at
+startup. If an embedding call reaches a Sonder Inference endpoint that does not
+advertise embeddings capability for the target model, the gateway raises
+`DependencyUnavailable`: `"sonder-inference at <url> does not advertise
+embeddings capability for '<model>'; configure an embedding model on Sonder
+Inference"` (or `"does not serve requested embedding model '<model>'"`). A
+rerank call against an endpoint that does not advertise rerank capability
+raises `UnsupportedProviderFeature`: `"rerank is not supported by
+sonder-inference at <url> (endpoint does not advertise rerank capability for
+'<model>')"`.
 
 ## Configuration
 
@@ -53,18 +67,26 @@ task does not switch thinking or sampling modes between decisions.
 | `SONDER_INFERENCE_BASE_URL` | `http://127.0.0.1:11437` | Server origin: `http(s)://host[:port][/path]` with no credentials, query or fragment (otherwise `InvalidInput`). A path prefix is kept (the gateway requests `<prefix>/v1/...`, so the proxy must serve that prefix or strip it) and a trailing `/` is removed. `0.0.0.0`/`::` are rewritten to `127.0.0.1`/`::1`. Wins over the ready file, which wins over the default. |
 | `SONDER_INFERENCE_READY_FILE` | unset | Used only when the base URL is unset: the `url` field of a `serve --ready-file`. A missing file means the server is not listening yet and raises `SonderInferenceUnreachable`; a malformed file is a configuration error. The file is a JSON document with a `url` field, at most 65536 bytes (larger is `InvalidInput`). |
 | `SONDER_INFERENCE_MODEL` | `default` | Model id sent when no tier mapping applies. |
+| `SONDER_INFERENCE_EMBED_MODEL` | unset | Explicit embedding model id sent to `/v1/embeddings` when the endpoint advertises embeddings capability (overridden by a per-call `model`, otherwise falls back to the `embedding` tier mapping or `SONDER_INFERENCE_MODEL`). |
+| `SONDER_INFERENCE_RERANK_MODEL` | unset | Explicit rerank model id sent to `/v1/rerank` when the endpoint advertises rerank capability (overridden by a per-call `model`, otherwise falls back to the `rerank` tier mapping or `SONDER_INFERENCE_MODEL`). |
 | `SONDER_INFERENCE_TIER_MODELS` | unset | `fast=a,general=b`; keys must be provider tiers. |
 | `SONDER_INFERENCE_API_KEY` | unset | Sent as `Authorization: Bearer`; in the log redaction set. Required for any non-loopback base URL; set it to the server's `--token-file` value. |
+| `SONDER_INFERENCE_API_KEY_FILE` | unset | Path to a file holding the bearer token (`[inference].api_key_file`, used when `SONDER_INFERENCE_API_KEY` is unset); path is redacted in diagnostics. |
+| `SONDER_INFERENCE_CA_BUNDLE` | unset | Path to a custom CA bundle PEM (`[inference].ca_bundle`) for TLS verification on remote Inference endpoints. |
 | `SONDER_ALLOW_REMOTE_INFERENCE` | `0` | `1` permits a non-loopback base URL (see consent). Accepted values are `0`, `1` and empty (treated as `0`) after stripping whitespace; anything else is `InvalidInput`. |
 | `SONDER_INFERENCE_MAX_INFLIGHT` | `1` | The primary's parallel capacity (1-16): the most requests the runtime sends it at once. Further callers queue in the gateway for a free slot (cancellation and deadline still apply), with or without private workers. |
 | `SONDER_INFERENCE_PRIVATE_WORKERS` | unset | JSON array of approved private workers, `[{"url": "https://10.0.0.2:8443", "ca_bundle": "<sonder-home>/certs/worker1-ca.pem", "token_env": "SONDER_INFERENCE_WORKER1_TOKEN", "max_inflight": 2}]` (1-8 workers, at most 16384 characters; see Private workers). Requires `SONDER_ALLOW_REMOTE_INFERENCE=1`. |
 | `SONDER_INFERENCE_TIMEOUT_SECONDS` | `300` | Per-call ceiling, never beyond the operation deadline. |
+| `SONDER_INFERENCE_STARTUP_TIMEOUT_SECONDS` | `60` | Startup readiness wait timeout (`[inference].startup_timeout_seconds`). |
 | `SONDER_INFERENCE_STREAM_IDLE_TIMEOUT_SECONDS` | `0` (off) | Streaming only: abort when no bytes (keep-alive comments count) arrive for this long once the response has started; `0`-`86400`. Inside the total timeout above. Off by default because a long prefill can legitimately be silent. The error names the idle timeout and the elapsed seconds. |
 | `SONDER_INFERENCE_STREAM_FIRST_CONTENT_TIMEOUT_SECONDS` | `0` (off) | Streaming only: abort when no content, reasoning or tool-call delta has arrived this long after the request started (empty keep-alive deltas do not count); `0`-`86400`. Pair a long `SONDER_INFERENCE_TIMEOUT_SECONDS` with these for a slow large model that must still fail fast when it stalls. The `openai_compatible` provider reads `SONDER_OPENAI_STREAM_IDLE_TIMEOUT_SECONDS` and `SONDER_OPENAI_STREAM_FIRST_CONTENT_TIMEOUT_SECONDS` (same meaning); it streams only when the caller streams. The idle clock resets per complete line received, so one line trickling in for longer than the limit counts as idle. If the endpoint answers a stream request with a single JSON body, the idle limit bounds the whole body read after the headers, and the first-content limit then acts as a cap on time-to-headers. Streamed turns on `openai_compatible` tiers now send `"stream": true` and `stream_options: {"include_usage": true}`; an endpoint that rejects either field fails with "endpoint rejected request (HTTP 400)". |
 | `SONDER_INFERENCE_HEALTH_TTL_SECONDS` | `5` | How long a health observation is reused. |
 | `SONDER_INFERENCE_HEALTH_TIMEOUT_SECONDS` | `5` | Probe budget in seconds, greater than zero and at most 6. Generation retries a timeout/overloaded probe once with twice this budget, capped at 6 seconds and the operation's remaining budget. |
 | `SONDER_INFERENCE_HEALTH_STALE_SECONDS` | `120` | Maximum age of healthy evidence usable when a probe times out or reports overloaded (0 disables reuse; maximum 3600). Status/detail reports `busy`; reuse never renews the healthy observation's age. |
-| `SONDER_INFERENCE_FALLBACK` | `none` | `none` or `ollama`; anything else fails composition. |
+| `SONDER_INFERENCE_PROFILE_TTL_SECONDS` | `60` | Cache TTL in seconds (`0`-`3600`) for `/v1/models` launch-profile metadata (`launch_profile_cache.py`). |
+| `SONDER_INFERENCE_NATIVE_TOOLS` | `auto` | Native OpenAI function-calling gate: `auto` (when health advertises `tool_calling`/`tools`/`native_tools`), `on`, or `off`. |
+| `SONDER_INFERENCE_ALLOW_TEXT_CAPTURE` | `0` (off) | Unless set to `1`/`on`/`true`/`yes`, every call sends `X-Sonder-No-Capture: 1` so the server does not capture request text into telemetry (`si_text_capture.py`). |
+| `SONDER_INFERENCE_FALLBACK` | `none` | Only `none` or empty is valid (local Ollama fallback is retired and rejected at startup). |
 | `SONDER_INFERENCE_THINKING` | `auto` | Forward `think` as `chat_template_kwargs.enable_thinking`: `auto` (when the health document advertises it), `on`, `off`. |
 | `SONDER_INFERENCE_SAMPLING_DEFAULTS` | `0` | `1` fills the model family's recommended sampling values for fields the caller left unset. |
 | `SONDER_INFERENCE_SAMPLING_TABLE` | unset | JSON list replacing the built-in sampling family table. |
@@ -372,7 +394,8 @@ Inference gateway in `PreSendFallbackGateway`:
 These never generate.
 
 - `capability_health()` → `CapabilityHealth(provider="sonder_inference",
-  capabilities={GENERATION}, healthy=<state is ready>, checked_at, detail)`.
+  capabilities={GENERATION} | ({EMBEDDINGS} when ready health advertises embeddings),
+  healthy=<state is ready>, checked_at, detail)`.
 - `backend_identity(model=None)` → `BackendIdentity | None` from
   `GET /v1/sonder/identity[?model=]` (schema `sonder.inference.identity/1`).
   `backend_identity` must carry exactly the nine `BackendIdentity` keys with

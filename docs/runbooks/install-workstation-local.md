@@ -42,19 +42,20 @@ Parameters (`install_workstation_local.ps1:58-65`):
 | `-VenvPath <path>` | Venv location. Default: `<repo>\venv`, which is where the launcher scripts look. |
 | `-Force` | Delete and recreate an existing venv. Refused unless the target is a real venv (`pyvenv.cfg` present; the default `venv\` is exempt so a half-created one can be rebuilt), and always refused for the checkout, any folder containing it, drive roots, profile/system folders and links. |
 | `-ManagedRuntime` | Also build `venv-managed\` (see below). Requires Windows CPython 3.12 or 3.14 (`:158-162`). |
-| `-SkipModelAlias` | Skip the `sonder:latest` alias step. |
-| `-BaseModel <tag>` | Base Ollama model for the alias; forwarded to `setup_alias.py --model`. Default: `setup_alias.py` chooses from live host memory. |
+| `-SkipModelAlias` | Skip the legacy `setup_alias.py` step (recommended: `setup_alias.py` is retired; manage models in Sonder Inference). |
+| `-BaseModel <tag>` | Legacy compatibility flag forwarded to the retired `setup_alias.py` stub; configure models in Sonder Inference instead (`sonder-infer models import-ollama` or `sonder-infer serve --model-dir`). |
 
 What it does, in order: find an interpreter and check it is 3.11+; create the
 venv (an existing one is reused unless `-Force`); upgrade pip with
 `python -m pip`; install `requirements-runtime.txt`; run `pip check`
 (`requirements-runtime.txt` pins only top-level releases and transitive
 dependencies resolve at install time without hashes, so an inconsistent
-resolution fails the install); optionally provision `venv-managed\`; run
-`setup_alias.py` (a failure is a warning, not an error: start Ollama and rerun
-it); run `preflight --skip-ollama`; run `migrate`. Each step prints
-`[sonder] ...`; any non-alias failure stops the script with the failing command
-line.
+resolution fails the install); optionally provision `venv-managed\`; run the
+legacy `setup_alias.py` compatibility step unless `-SkipModelAlias` is passed
+(its refusal is treated as a warning, not an error — manage models in Sonder
+Inference instead); run `preflight --skip-ollama`; run `migrate`. Each step
+prints `[sonder] ...`; any non-alias failure stops the script with the failing
+command line.
 
 Observe: it ends with `Install complete.` and a "Next steps" block.
 
@@ -106,7 +107,7 @@ git clone <your-fork-or-release> Sonder-runtime && cd Sonder-runtime
 python3 -m venv venv
 ./venv/bin/python -m pip install -r requirements-runtime.txt
 ./venv/bin/python -m pip check
-./venv/bin/python setup_alias.py          # needs Ollama running
+./venv/bin/python -m sonder_runtime doctor # verifies Sonder Inference at 127.0.0.1:11437
 ```
 
 ```powershell
@@ -115,7 +116,7 @@ git clone <your-fork-or-release> Sonder-runtime; Set-Location Sonder-runtime
 python -m venv venv
 .\venv\Scripts\python.exe -m pip install -r requirements-runtime.txt
 .\venv\Scripts\python.exe -m pip check
-.\venv\Scripts\python.exe setup_alias.py   # needs Ollama running
+.\venv\Scripts\python.exe -m sonder_runtime doctor # verifies Sonder Inference at 127.0.0.1:11437
 ```
 
 On Debian and Ubuntu, `python3 -m venv venv` fails with `ensurepip is not
@@ -127,11 +128,12 @@ Observe: `pip check` prints `No broken requirements found.`. Use
 `python -m pip`, not `pip.exe install --upgrade pip`, on Windows: a running
 `pip.exe` cannot replace itself.
 
-`setup_alias.py` creates the `sonder:latest` Ollama alias and also tries to
-pull the `nomic-embed-text` embedding model; without the embedding model chat
-works but semantic recall is unavailable. Its flags (`--model`,
-`--embed-model`, `--no-embedding`, `--ollama`, `--offline`, `--gguf`,
-`--from-usb`, `--usb-root`; `setup_alias.py:195-235`) are documented in
+Register local models in Sonder Inference (`sonder-infer models import-ollama`
+or `sonder-infer serve --model-dir <dir>`) and start `sonder-infer serve --port 11437`;
+see [sonder-inference.md](sonder-inference.md). For semantic recall and lessons,
+also configure an embedding model on Sonder Inference (`SONDER_INFERENCE_EMBED_MODEL`);
+without one, chat works but semantic recall is unavailable. `scripts/setup_alias.py`
+is retired and exits 2 as a refusal stub. See
 [CLI reference: launchers and setup scripts](../wiki/04-cli-and-entrypoint.md#launchers-and-setup-scripts).
 
 Optional configuration: the defaults (loopback, `workstation-local` profile)

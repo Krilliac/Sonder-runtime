@@ -29,6 +29,7 @@ import 'host_tools_panel.dart';
 import 'jobs_panel.dart';
 import 'model_routing.dart';
 import 'overview.dart';
+import 'panels/audit_log_panel.dart';
 import 'panels/saas_config_panel.dart';
 import 'runtime_data.dart';
 import 'runtime_rows.dart';
@@ -125,6 +126,12 @@ class RuntimeScreen extends StatefulWidget {
   /// it the page explains where the mode is changed.
   final VoidCallback? onChangePermissionMode;
 
+  /// Poll interval while waiting for `/v1/admin/drain` to finish active work.
+  final Duration drainPollInterval;
+
+  /// Maximum time to wait for graceful drain before pointing at Start/Restart.
+  final Duration drainTimeout;
+
   const RuntimeScreen({
     super.key,
     required this.settings,
@@ -136,6 +143,8 @@ class RuntimeScreen extends StatefulWidget {
     this.observatoryLauncher,
     this.initialCategory,
     this.onChangePermissionMode,
+    this.drainPollInterval = const Duration(milliseconds: 500),
+    this.drainTimeout = const Duration(seconds: 30),
   });
 
   @override
@@ -263,13 +272,22 @@ class _RuntimeScreenState extends State<RuntimeScreen>
   /// Every tracked action by id ("server", "setup", "autopilot", …).
   final Map<String, _Tracked> _tracked = {};
 
-  /// Which server lifecycle action is running: start, stop or restart.
+  /// Which server lifecycle action is running: start, stop, restart or drain-restart.
   String _serverActionId = '';
+
+  /// Set when a graceful drain timed out so the Server page offers Restart
+  /// (or Start server without a host launcher) right under the message.
+  bool _drainTimedOut = false;
 
   /// Work runs with a Stop request in flight: a second confirm while the
   /// first POST is pending must not send another one.
   final Set<String> _stopping = {};
   final Map<String, ActionOutcome> _runOutcomes = {};
+
+  /// Extension registry rows with an enable, disable or health re-check
+  /// (the server's `repair`) in flight.
+  final Set<String> _extensionBusy = {};
+  final Map<String, ActionOutcome> _extensionOutcomes = {};
 
   /// Approvals: call ids being checked, call ids being approved (after the
   /// sheet), nonces being revoked, bulk flags, and each one's outcome.
@@ -339,9 +357,12 @@ class _RuntimeScreenState extends State<RuntimeScreen>
       _updateStatus = null;
       _extensionRegistry = null;
       _runOutcomes.clear();
+      _extensionBusy.clear();
+      _extensionOutcomes.clear();
       _console.clear();
       _tracked.clear();
       _commandOf.clear();
+      _drainTimedOut = false;
       _loading = false;
       _polling = false;
       _pollCount = 0;
@@ -681,8 +702,12 @@ class _RuntimeScreenState extends State<RuntimeScreen>
     setState(() => _tracked.remove(id));
   }
 
-  void _setProgress(String id, String progress) {
-    if (!mounted || _tracked[id]?.busy != true) return;
+  void _setProgress(String id, String progress, {int? generation}) {
+    if (!mounted ||
+        _tracked[id]?.busy != true ||
+        (generation != null && generation != _statusGeneration)) {
+      return;
+    }
     setState(() => _tracked[id] = _Tracked.busy(progress));
   }
 
@@ -692,6 +717,7 @@ class _RuntimeScreenState extends State<RuntimeScreen>
   Future<void> _track(String id, Future<ActionOutcome> Function() action,
       {String? progress}) async {
     if (_busy(id)) return;
+    final generation = _statusGeneration;
     setState(() => _tracked[id] = _Tracked.busy(progress));
     ActionOutcome outcome;
     try {
@@ -702,7 +728,7 @@ class _RuntimeScreenState extends State<RuntimeScreen>
       outcome = ActionOutcome.failed(
           RequestFailure.read(error, resource: 'runtime action').message);
     }
-    if (!mounted) return;
+    if (!mounted || generation != _statusGeneration) return;
     setState(() => _tracked[id] = _Tracked.done(outcome));
     if (outcome.kind == StatusKind.fail) throw const _ActionFailed();
   }
@@ -750,6 +776,7 @@ class _RuntimeScreenState extends State<RuntimeScreen>
   Future<void> _runConsole(String command) async {
     final text = command.trim();
     if (text.isEmpty) return;
+    final generation = _statusGeneration;
     final entry =
         _ConsoleEntry(id: ++_consoleSeq, command: text, at: DateTime.now());
     setState(() {
@@ -757,7 +784,7 @@ class _RuntimeScreenState extends State<RuntimeScreen>
       _trimConsole();
     });
     final outcome = await _command(text);
-    if (!mounted) return;
+    if (!mounted || generation != _statusGeneration) return;
     setState(() {
       final index = _console.indexWhere((e) => e.id == entry.id);
       if (index >= 0) _console[index] = _console[index].done(outcome);
@@ -1587,6 +1614,7 @@ class _RuntimeScreenState extends State<RuntimeScreen>
   /// before this page opened), with its progress under the server controls.
   Future<void> _followLauncherOperation(LauncherOperation operation) async {
     final actionEpoch = ++_launcherActionEpoch;
+    final generation = _statusGeneration;
     _stopLauncherWait = false;
     _stoppedWaitingByUser = false;
     setState(() {
@@ -1603,15 +1631,25 @@ class _RuntimeScreenState extends State<RuntimeScreen>
             !mounted ||
             !_appActive ||
             actionEpoch != _launcherActionEpoch ||
+            generation != _statusGeneration ||
             _stopLauncherWait,
         onProgress: (status) {
-          if (!mounted || actionEpoch != _launcherActionEpoch) return;
+          if (!mounted ||
+              actionEpoch != _launcherActionEpoch ||
+              generation != _statusGeneration) {
+            return;
+          }
           setState(() => _recordLauncherStatus(status));
           final current = status.currentOperation;
-          if (current != null) _setProgress('server', current.displayMessage);
+          if (current != null) {
+            _setProgress('server', current.displayMessage,
+                generation: generation);
+          }
         },
       );
-      if (mounted && actionEpoch == _launcherActionEpoch) {
+      if (mounted &&
+          actionEpoch == _launcherActionEpoch &&
+          generation == _statusGeneration) {
         setState(() => _recordLauncherStatus(result));
         final message = result.currentOperation?.displayMessage ??
             (result.message.isEmpty
@@ -1623,13 +1661,17 @@ class _RuntimeScreenState extends State<RuntimeScreen>
             : ActionOutcome.failed(message);
       }
     } on SonderException catch (error) {
-      if (mounted && actionEpoch == _launcherActionEpoch) {
+      if (mounted &&
+          actionEpoch == _launcherActionEpoch &&
+          generation == _statusGeneration) {
         outcome = _stoppedWaitingByUser
             ? _stoppedWaitingOutcome
             : ActionOutcome.failed('Host operation', detail: error.message);
       }
     } finally {
-      if (mounted && actionEpoch == _launcherActionEpoch) {
+      if (mounted &&
+          actionEpoch == _launcherActionEpoch &&
+          generation == _statusGeneration) {
         setState(() {
           _waitingForLauncherOperation = false;
           _tracked['server'] = _Tracked.done(outcome ??
@@ -1637,6 +1679,7 @@ class _RuntimeScreenState extends State<RuntimeScreen>
                   StatusKind.unknown, 'Stopped following the host operation.'));
         });
       } else if (mounted &&
+          generation == _statusGeneration &&
           !_waitingForLauncherOperation &&
           !_launcherActionInFlight &&
           _busy('server')) {
@@ -1664,6 +1707,7 @@ class _RuntimeScreenState extends State<RuntimeScreen>
       );
     }
     final actionEpoch = ++_launcherActionEpoch;
+    final generation = _statusGeneration;
     _stopLauncherWait = false;
     _stoppedWaitingByUser = false;
     _ignoredLauncherOperationId = '';
@@ -1676,9 +1720,14 @@ class _RuntimeScreenState extends State<RuntimeScreen>
             !mounted ||
             !_appActive ||
             actionEpoch != _launcherActionEpoch ||
+            generation != _statusGeneration ||
             _stopLauncherWait,
         onProgress: (status) {
-          if (!mounted || actionEpoch != _launcherActionEpoch) return;
+          if (!mounted ||
+              actionEpoch != _launcherActionEpoch ||
+              generation != _statusGeneration) {
+            return;
+          }
           final operation = status.currentOperation;
           setState(() {
             _recordLauncherStatus(status);
@@ -1686,11 +1735,14 @@ class _RuntimeScreenState extends State<RuntimeScreen>
                 operation != null && !operation.isTerminal;
           });
           if (operation != null) {
-            _setProgress('server', operation.displayMessage);
+            _setProgress('server', operation.displayMessage,
+                generation: generation);
           }
         },
       );
-      if (mounted && actionEpoch == _launcherActionEpoch) {
+      if (mounted &&
+          actionEpoch == _launcherActionEpoch &&
+          generation == _statusGeneration) {
         setState(() => _recordLauncherStatus(result));
       }
       return LocalActionResult(
@@ -1753,6 +1805,7 @@ class _RuntimeScreenState extends State<RuntimeScreen>
       String id, String label, Future<LocalActionResult> Function() action,
       {String? progress}) async {
     if (_busy(id)) return;
+    final generation = _statusGeneration;
     setState(() => _tracked[id] = _Tracked.busy(progress));
     LocalActionResult result;
     try {
@@ -1763,7 +1816,7 @@ class _RuntimeScreenState extends State<RuntimeScreen>
       result = LocalActionResult(
           false, RequestFailure.read(error, resource: label.toLowerCase()).message);
     }
-    if (!mounted) return;
+    if (!mounted || generation != _statusGeneration) return;
     final stopped = !result.ok && _stoppedWaitingByUser && id == 'server';
     final ActionOutcome outcome;
     if (result.ok) {
@@ -1779,10 +1832,148 @@ class _RuntimeScreenState extends State<RuntimeScreen>
         _Tracked.done(outcome, local: result.ok || stopped ? null : result));
     if (result.ok) {
       await Future<void>.delayed(const Duration(seconds: 1));
-      if (mounted) unawaited(_refresh());
+      if (mounted && generation == _statusGeneration) unawaited(_refresh());
       return;
     }
     if (!stopped) throw const _ActionFailed();
+  }
+
+  String _extensionRowKey(ExtensionRecord record) {
+    final projectId = record is ScopedExtensionRecord ? record.projectId : null;
+    return '${record.extensionId}|${record.scope}|${projectId ?? ''}';
+  }
+
+  void _dismissExtensionOutcome(String rowKey) {
+    setState(() => _extensionOutcomes.remove(rowKey));
+  }
+
+  /// What an extension action did, read from the record the server sent
+  /// back ([updated]) rather than from the 200 alone: a health re-check can
+  /// disable the extension, and Enable leaves an unhealthy one off.
+  ActionOutcome _extensionOutcome(
+      ExtensionRecord before, String action, ScopedExtensionRecord? updated) {
+    final id = before.extensionId;
+    if (updated == null) {
+      return ActionOutcome.ok(
+        switch (action) {
+          'enable' => 'Enable sent for $id.',
+          'disable' => 'Disable sent for $id.',
+          _ => 'Health re-checked for $id.',
+        },
+        detail: 'The server did not return the updated record; the list '
+            'shows its current state.',
+        word: 'done',
+      );
+    }
+    final healthy = updated.healthState == 'healthy';
+    final why = updated.healthReasons.isEmpty
+        ? null
+        : updated.healthReasons.join('; ');
+    switch (action) {
+      case 'disable':
+        return updated.enabled
+            ? ActionOutcome(StatusKind.warn, 'Not disabled: $id is still on.')
+            : ActionOutcome.ok('Disabled $id.', word: 'done');
+      case 'enable':
+        if (updated.enabled) {
+          return ActionOutcome.ok('Enabled $id.', word: 'done');
+        }
+        return ActionOutcome(
+          StatusKind.warn,
+          'Not enabled: $id is ${updated.healthState}.',
+          detail: [
+            if (why != null) '$why.',
+            'An extension must be healthy before it can be enabled. Use '
+                'Re-check health after fixing it.',
+          ].join(' '),
+        );
+      default:
+        if (healthy) {
+          return ActionOutcome.ok(
+            updated.enabled
+                ? 'Healthy, still enabled.'
+                : 'Healthy. It is still disabled; use Enable to turn it on.',
+            word: 'done',
+          );
+        }
+        return ActionOutcome(
+          StatusKind.warn,
+          before.enabled && !updated.enabled
+              ? 'Still unhealthy (${updated.healthState}); it has been '
+                  'disabled.'
+              : updated.enabled
+                  ? 'Still unhealthy (${updated.healthState}).'
+                  : 'Still unhealthy (${updated.healthState}); it stays '
+                      'disabled.',
+          detail: why == null ? null : '$why.',
+        );
+    }
+  }
+
+  Future<void> _runExtensionAction(
+      ExtensionRecord record, String action) async {
+    final control = _data is ExtensionControlDataSource
+        ? _data as ExtensionControlDataSource
+        : null;
+    if (control == null || !_hostAdminAllowed) return;
+    final rowKey = _extensionRowKey(record);
+    if (_extensionBusy.contains(rowKey)) return;
+    final projectId = record is ScopedExtensionRecord ? record.projectId : null;
+    final generation = _statusGeneration;
+    setState(() {
+      _extensionBusy.add(rowKey);
+      _extensionOutcomes.remove(rowKey);
+    });
+    try {
+      final updated = await control.controlExtension(
+        record.extensionId,
+        action,
+        scope: record.scope,
+        projectId: projectId,
+      );
+      if (!mounted || generation != _statusGeneration) return;
+      // The action is done. Refreshing the list is a separate read: when it
+      // fails, the action's result still stands and is what gets reported.
+      ExtensionRegistryStatus? refreshed;
+      var listRefreshed = true;
+      try {
+        refreshed = await _api.fetchExtensionRegistry();
+      } catch (_) {
+        listRefreshed = false;
+      }
+      if (!mounted || generation != _statusGeneration) return;
+      final result = _extensionOutcome(record, action, updated);
+      setState(() {
+        if (refreshed != null) _extensionRegistry = refreshed;
+        _extensionOutcomes[rowKey] = listRefreshed
+            ? result
+            : ActionOutcome(
+                result.kind,
+                result.title,
+                detail: [
+                  if (result.detail != null) result.detail!,
+                  'The extension list could not be refreshed, so the row '
+                      'above may be out of date. Use Refresh to reload it.',
+                ].join(' '),
+                word: result.word,
+              );
+      });
+    } on SonderException catch (e) {
+      if (!mounted || generation != _statusGeneration) return;
+      setState(() {
+        _extensionOutcomes[rowKey] = ActionOutcome.failed(e.message);
+      });
+    } catch (e) {
+      if (!mounted || generation != _statusGeneration) return;
+      setState(() {
+        _extensionOutcomes[rowKey] = ActionOutcome.failed(
+            RequestFailure.read(e, resource: 'extension $action').message);
+      });
+    } finally {
+      if (mounted && generation == _statusGeneration) {
+        setState(() => _extensionBusy.remove(rowKey));
+      }
+    }
   }
 
   Future<void> _serverLifecycle(String actionId) {
@@ -1791,8 +1982,139 @@ class _RuntimeScreenState extends State<RuntimeScreen>
       'stop' => ('Stop server', _stopServer),
       _ => ('Restart server', _restartServer),
     };
-    setState(() => _serverActionId = actionId);
+    setState(() {
+      _serverActionId = actionId;
+      _drainTimedOut = false;
+    });
     return _runLocal('server', label, run);
+  }
+
+  /// The server's own graceful-drain deadline in seconds
+  /// (`drain_deadline_seconds` in sonder_runtime/adapters/web/lifecycle.py).
+  /// Once it passes the server runs its flush hooks and stops listening
+  /// whether or not work settled. This is the server's default: neither
+  /// `GET /health` nor the drain receipt reports the configured value, so
+  /// the copy below says "about".
+  static const _serverDrainDeadlineSeconds = 25;
+
+  /// Asked by the Drain button before anything is posted. A drain cannot be
+  /// undone from here: the server refuses new work from the moment the
+  /// request lands.
+  Future<bool?> _confirmDrain() {
+    return showDialog<bool>(
+      context: context,
+      builder: (context) => AlertDialog(
+        key: const Key('drain-confirm-dialog'),
+        title: const Text('Drain, then restart?'),
+        content: const Text(
+          'The server stops accepting new work as soon as you confirm. '
+          'Chat and run requests already in progress get about '
+          '$_serverDrainDeadlineSeconds seconds to finish, and the server '
+          'restarts once they are done. Background jobs, fanout runs and '
+          'builds are not waited for and may be interrupted. Anything sent '
+          'in the meantime is refused until the server is back.',
+        ),
+        actions: [
+          TextButton(
+            key: const Key('drain-confirm-cancel'),
+            onPressed: () => Navigator.of(context).pop(false),
+            child: const Text('Keep serving'),
+          ),
+          FilledButton(
+            key: const Key('drain-confirm-submit'),
+            onPressed: () => Navigator.of(context).pop(true),
+            child: const Text('Drain and restart'),
+          ),
+        ],
+      ),
+    );
+  }
+
+  Future<void> _drainThenRestart() {
+    setState(() {
+      _serverActionId = 'drain-restart';
+      _drainTimedOut = false;
+    });
+    return _runLocal(
+      'server',
+      'Drain and restart',
+      _runDrainThenRestart,
+      progress: 'Requesting graceful drain…',
+    );
+  }
+
+  Future<LocalActionResult> _runDrainThenRestart() async {
+    final generation = _statusGeneration;
+    await _api.drain();
+    if (!mounted || generation != _statusGeneration) {
+      return const LocalActionResult(false, 'Server changed during drain.');
+    }
+    _setProgress('server', 'Waiting for chat and run requests to finish…',
+        generation: generation);
+
+    final deadline = DateTime.now().add(widget.drainTimeout);
+    var elapsed = Duration.zero;
+    var idle = false;
+    while (mounted && generation == _statusGeneration) {
+      try {
+        final probe = await _api.health();
+        if (!mounted || generation != _statusGeneration) {
+          return const LocalActionResult(false, 'Server changed during drain.');
+        }
+        if (probe.isIdleForRestart) {
+          idle = true;
+          break;
+        }
+        final count = probe.activeMutations;
+        final label = count > 0
+            ? 'Draining ($count ${count == 1 ? 'request' : 'requests'} '
+                'still running)…'
+            : 'Waiting for server to settle…';
+        _setProgress('server', label, generation: generation);
+      } catch (e) {
+        if (_unreachable(e)) {
+          // The server's drain flush hooks closed the listener cleanly.
+          idle = true;
+          break;
+        }
+        rethrow;
+      }
+      if (elapsed >= widget.drainTimeout || !DateTime.now().isBefore(deadline)) {
+        break;
+      }
+      await Future<void>.delayed(widget.drainPollInterval);
+      elapsed += widget.drainPollInterval;
+    }
+
+    if (!mounted || generation != _statusGeneration) {
+      return const LocalActionResult(false, 'Server changed during drain.');
+    }
+    if (!idle) {
+      setState(() => _drainTimedOut = true);
+      final restartHint = widget.settings.usesHostLauncher ||
+              widget.settings.hasHostLauncher
+          ? 'Use Restart to bring it back.'
+          : 'Use Start server to bring it back.';
+      return LocalActionResult(
+        false,
+        'The server did not report idle in time. Its own drain deadline is '
+        'about $_serverDrainDeadlineSeconds seconds, after which it stops '
+        'listening, so it has usually exited by now. $restartHint',
+      );
+    }
+
+    if (widget.settings.usesHostLauncher || widget.settings.hasHostLauncher) {
+      _setProgress('server', 'Restarting server…', generation: generation);
+      return _restartServer();
+    }
+    _setProgress('server', 'Stopping server…', generation: generation);
+    final stopped = await _stopServer();
+    if (!stopped.ok) return stopped;
+    if (!mounted || generation != _statusGeneration) {
+      return const LocalActionResult(false, 'Server changed during restart.');
+    }
+    _setProgress('server', 'Starting server…', generation: generation);
+    return _startServer();
   }
 
   // -- Observatory and copy ------------------------------------------------
@@ -2069,8 +2391,8 @@ class _RuntimeScreenState extends State<RuntimeScreen>
           label: 'SaaS Config',
           group: 'Advanced',
           icon: Icons.settings_applications_outlined,
-          description: 'Where SaaS mode and metering are configured.',
-          builder: (context) => const SaasConfigPanel(),
+          description: 'Feature flags, tier limits and API-key lifetime.',
+          builder: (context) => SaasConfigPanel(api: _api),
         ),
       SonderCategory(
         id: RuntimeCategories.about,
