@@ -1801,6 +1801,8 @@ The tables below group additional `SONDER_*` variables read directly by `sonder_
 | `SONDER_STREAM_IDLE_TIMEOUT_SECONDS` | `60` | Stream idle timeout exported from `[server].stream_idle_timeout_seconds`. |
 | `SONDER_REASONING_AUDIENCE` | `[server].reasoning_audience` | Controls reasoning exposure audience on HTTP responses. |
 | `SONDER_HTTP_MAX_CONNECTIONS` | `256` | Maximum concurrent HTTP sockets accepted by the stdlib server (clamped `16..4096`). |
+| `SONDER_REQUEST_HEADER_DEADLINE_SECONDS` | `10` (min `2`) | Total time to read one request's line and headers, independent of the per-`recv` idle timeout (`adapters/http_request_deadline.py`). |
+| `SONDER_REQUEST_BODY_DEADLINE_SECONDS` | `60` (min `5`) | Total time to read one request's declared body; raised to `content_length / 16 KiB/s` (capped at 16 MiB) so large uploads still finish. |
 | `SONDER_HTTP_SESSION_STATE_LIMIT` | `[server].session_state_limit` | Global cap on in-memory HTTP session states. |
 | `SONDER_HTTP_SESSION_STATE_OWNER_LIMIT` | `[server].session_state_owner_limit` | Per-owner cap on in-memory HTTP session states. |
 | `SONDER_HTTP_WORK_RUNS_DB` | `<state>/http_work_runs.db` | Override path for the durable routed HTTP work-runs SQLite database. |
