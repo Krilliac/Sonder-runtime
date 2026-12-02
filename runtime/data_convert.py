@@ -168,6 +168,10 @@ def _resolve_output(path, extra_roots):
         or any(part.lower() in file_ops.SENSITIVE_READ_DIRECTORIES for part in relative.parts)
     ):
         raise DataConvertError("output path is secret or control state")
+    try:
+        file_ops.require_not_project_folder(target, mutation=True)
+    except PermissionError as exc:
+        raise DataConvertError(str(exc)) from exc
     if target.exists() or target.is_symlink():
         raise DataConvertError("output path already exists; conversion never overwrites")
     if not target.parent.exists() or not target.parent.is_dir():

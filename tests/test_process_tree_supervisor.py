@@ -9,7 +9,10 @@ from sonder_runtime.application.jobs.durable_registry import ProcessTreeCleanupR
 
 
 def _request(*, group: int | None = 22) -> ProcessTreeCleanupRequest:
-    return ProcessTreeCleanupRequest("job-1", 11, group, max_descendants=8)
+    # These cases exercise the platform paths for a caller that holds the
+    # Popen it launched; identity-less requests without a live handle are
+    # refused (tests/test_durable_cleanup_identity.py).
+    return ProcessTreeCleanupRequest("job-1", 11, group, max_descendants=8, live_handle=True)
 
 
 def test_posix_requires_process_group_to_prove_tree_cleanup() -> None:
