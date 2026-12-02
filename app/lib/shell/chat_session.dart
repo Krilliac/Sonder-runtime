@@ -45,6 +45,7 @@ class ChatSession {
     chat = ChatController(_backendFor(settings), model: settings.model)
       ..contextSize = settings.contextSize
       ..temperature = settings.temperature
+      ..topK = settings.topK
       ..reasoningEffort = settings.reasoningEffort
       ..persona = settings.persona
       ..executionMode = settings.executionMode
@@ -140,6 +141,7 @@ class ChatSession {
     chat
       ..contextSize = next.contextSize
       ..temperature = next.temperature
+      ..topK = next.topK
       ..reasoningEffort = next.reasoningEffort
       ..allowApproximateLocation = next.allowApproximateLocation
       ..clientExecEnabled = next.clientExecEnabled

@@ -12,7 +12,7 @@ import '../ui/kit.dart' show QuietAction, SonderReveal, showSonderToast;
 import '../ui/status_line.dart';
 import '../ui/status_vocab.dart' show statusGlyphs;
 import '../workspace_ui.dart'
-    show ConversationContent, StatusKind, conversationWidth;
+    show ConversationContent, ReadingWidth, StatusKind;
 import 'backend.dart';
 import 'classify.dart';
 import 'controller.dart';
@@ -304,7 +304,7 @@ class _TranscriptState extends State<Transcript> {
           return Center(
             key: ValueKey<int>(entry.id),
             child: ConstrainedBox(
-              constraints: const BoxConstraints(maxWidth: conversationWidth),
+              constraints: BoxConstraints(maxWidth: ReadingWidth.of(context)),
               child: _EnterOnce(
                 animate: _entering.remove(entry.id),
                 child: TranscriptTurn(
