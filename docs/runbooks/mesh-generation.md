@@ -51,8 +51,12 @@ Useful arguments: `candidates` (1-6, default 3), `rounds` (1-6, default 3), `tie
   for the replay; a script only ever *names* its functions). Without `api_doc_path` the prompt carries a digest of the
   kit's exposed functions and first docstring lines. Which kit names are exposed is a policy, see
   "Kit exposure" below.
-- Output goes under the asset workspace (`artifacts/generated/meshgen/<name>-<UTC stamp>` by
-  default; `output_dir` must stay inside `SONDER_ASSET_WORKSPACE`/the checkout). Each round of each
+- Output goes under the asset workspace (`<asset workspace>/artifacts/generated/meshgen/<name>-<UTC stamp>` by
+  default). The asset workspace is `%USERPROFILE%\Sonder\workspaces\assetgen` (`~/Sonder/workspaces/assetgen`
+  elsewhere), never the source checkout; `SONDER_ASSET_WORKSPACE` overrides it and must be an existing absolute
+  directory outside any Sonder checkout with no link or junction in its path, otherwise the tool returns an error
+  naming the variable. The override is a read grant for the five asset tools, so it may not be a drive root, the
+  user home itself, or a folder containing the projects folder. `output_dir` must stay inside the asset workspace. Each round of each
   candidate keeps its script, model and renders in `c<candidate>_r<round>/`.
 - The result is compact JSON: the winner (paths, triangle count, size, score), per-candidate
   attempts (status, triangles, score, issues, seconds) and the `vision` state. Code bodies are

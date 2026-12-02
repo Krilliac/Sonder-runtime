@@ -1,5 +1,5 @@
-# Grow this list; removing a module whose file still exists fails the gate.
 # Modules that pass `mypy --strict` and must keep passing (see scripts/check_typing_ratchet.py).
+# Grow this list; removing a module whose file still exists fails the gate.
 sonder_runtime/__init__.py
 sonder_runtime/adapters/__init__.py
 sonder_runtime/adapters/accelerators/__init__.py
@@ -10,6 +10,7 @@ sonder_runtime/adapters/admin_formatting.py
 sonder_runtime/adapters/agent_generation_budget.py
 sonder_runtime/adapters/agent_outcomes.py
 sonder_runtime/adapters/application_lifecycle.py
+sonder_runtime/adapters/asset_workspace.py
 sonder_runtime/adapters/build/__init__.py
 sonder_runtime/adapters/build/candidates.py
 sonder_runtime/adapters/build/fix_effect_verifier.py
@@ -17,6 +18,7 @@ sonder_runtime/adapters/chat_effort.py
 sonder_runtime/adapters/chat_observers.py
 sonder_runtime/adapters/chat_run_backend.py
 sonder_runtime/adapters/chat_temperature.py
+sonder_runtime/adapters/chat_top_k.py
 sonder_runtime/adapters/chat_tool_manifest.py
 sonder_runtime/adapters/claim_checker.py
 sonder_runtime/adapters/cli_options.py
@@ -93,6 +95,7 @@ sonder_runtime/adapters/inference/gpu_admission_store.py
 sonder_runtime/adapters/inference/injected.py
 sonder_runtime/adapters/inference/launch_profile_cache.py
 sonder_runtime/adapters/inference/log_safe.py
+sonder_runtime/adapters/inference/model_context_probe.py
 sonder_runtime/adapters/inference/model_gateway_factory.py
 sonder_runtime/adapters/inference/ollama.py
 sonder_runtime/adapters/inference/ollama_cloud_metadata.py
@@ -107,7 +110,6 @@ sonder_runtime/adapters/inference/rpc_cluster.py
 sonder_runtime/adapters/inference/rpc_split_policy.py
 sonder_runtime/adapters/inference/runner_footprint.py
 sonder_runtime/adapters/inference/served_tier_models.py
-sonder_runtime/adapters/inference/model_context_probe.py
 sonder_runtime/adapters/inference/si_chat_codec.py
 sonder_runtime/adapters/inference/si_pool_headers.py
 sonder_runtime/adapters/inference/si_response_meta.py
@@ -210,6 +212,7 @@ sonder_runtime/adapters/persistence/sqlite/updates.py
 sonder_runtime/adapters/persistence/sqlite/workflow_checkpoints.py
 sonder_runtime/adapters/persistence/sqlite_factory.py
 sonder_runtime/adapters/playbook_search.py
+sonder_runtime/adapters/preflight.py
 sonder_runtime/adapters/preflight_executor.py
 sonder_runtime/adapters/process_liveness.py
 sonder_runtime/adapters/process_probe.py
@@ -314,6 +317,7 @@ sonder_runtime/application/chat/bidi.py
 sonder_runtime/application/chat/handle_chat.py
 sonder_runtime/application/chat/handoff_receipts.py
 sonder_runtime/application/chat/honesty.py
+sonder_runtime/application/chat/lane_followups.py
 sonder_runtime/application/chat/model_fitness.py
 sonder_runtime/application/chat/reference_lookup.py
 sonder_runtime/application/chat/stream_sink.py
@@ -541,6 +545,7 @@ sonder_runtime/application/session/event_turns.py
 sonder_runtime/application/session/projections.py
 sonder_runtime/application/session/query_export.py
 sonder_runtime/application/session/temperature_settings.py
+sonder_runtime/application/session/top_k_settings.py
 sonder_runtime/application/session/transcript_export.py
 sonder_runtime/application/session/transcript_view.py
 sonder_runtime/application/skill_discovery/__init__.py
@@ -802,6 +807,7 @@ sonder_runtime/domain/runtime_model_configuration.py
 sonder_runtime/domain/runtime_policy/__init__.py
 sonder_runtime/domain/runtime_update_parsing.py
 sonder_runtime/domain/sampling_temperature.py
+sonder_runtime/domain/sampling_top_k.py
 sonder_runtime/domain/scheduler_partition.py
 sonder_runtime/domain/security/__init__.py
 sonder_runtime/domain/security/credential_egress.py

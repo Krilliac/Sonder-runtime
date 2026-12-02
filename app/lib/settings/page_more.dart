@@ -7,35 +7,155 @@ const _appVersion = String.fromEnvironment('SONDER_APP_VERSION');
 /// Appearance, Privacy, Desktop, Observatory and About.
 extension _MorePages on _SettingsScreenState {
   Widget _appearancePage(BuildContext context) {
-    return SettingsSection(children: [
-      SettingRow(
-        label: 'Theme',
-        description: 'Applies right away.',
-        trailing: SegmentedButton<String>(
-          key: const Key('settings-theme-mode'),
-          showSelectedIcon: false,
-          segments: const [
-            ButtonSegment(
-              value: 'light',
-              icon: Icon(Icons.light_mode_outlined, size: 16),
-              label: Text('Light'),
+    final scale = _saved.textScale;
+    final pct = (scale * 100).round();
+    final tokens = SonderTokens.of(context);
+    return Column(
+      crossAxisAlignment: CrossAxisAlignment.stretch,
+      children: [
+        SettingsSection(children: [
+          SettingRow(
+            label: 'Theme',
+            description: 'Applies right away.',
+            trailing: SegmentedButton<String>(
+              key: const Key('settings-theme-mode'),
+              showSelectedIcon: false,
+              segments: const [
+                ButtonSegment(
+                  value: 'light',
+                  icon: Icon(Icons.light_mode_outlined, size: 16),
+                  label: Text('Light'),
+                ),
+                ButtonSegment(
+                  value: 'dark',
+                  icon: Icon(Icons.dark_mode_outlined, size: 16),
+                  label: Text('Dark'),
+                ),
+                ButtonSegment(
+                  value: 'system',
+                  icon: Icon(Icons.contrast, size: 16),
+                  label: Text('System'),
+                ),
+              ],
+              selected: {_saved.themeMode},
+              onSelectionChanged: (selection) => _setTheme(selection.first),
             ),
-            ButtonSegment(
-              value: 'dark',
-              icon: Icon(Icons.dark_mode_outlined, size: 16),
-              label: Text('Dark'),
+          ),
+        ]),
+        SettingsSection(
+          title: 'Reading & accessibility',
+          description:
+              'Applies right away and layers on top of your system settings.',
+          children: [
+            SettingsFieldRow(
+              label: 'Text size',
+              description:
+                  'Scales text on top of your system text size ($pct%).',
+              field: Row(
+                children: [
+                  Expanded(
+                    child: Slider(
+                      key: const Key('settings-text-size-slider'),
+                      value: scale,
+                      min: Settings.textScaleMin,
+                      max: Settings.textScaleMax,
+                      divisions: 6,
+                      label: '$pct%',
+                      onChanged: _setTextScale,
+                    ),
+                  ),
+                  SizedBox(
+                    width: 48,
+                    child: Text(
+                      '$pct%',
+                      key: const Key('settings-text-size-value'),
+                      textAlign: TextAlign.end,
+                      style: tokens.mono(13, color: tokens.text2),
+                    ),
+                  ),
+                ],
+              ),
+              action: scale == Settings.defaultTextScale
+                  ? null
+                  : TextButton(
+                      key: const Key('settings-text-size-reset'),
+                      onPressed: () => _setTextScale(Settings.defaultTextScale),
+                      child: const Text('Reset'),
+                    ),
             ),
-            ButtonSegment(
-              value: 'system',
-              icon: Icon(Icons.contrast, size: 16),
-              label: Text('System'),
+            SettingsFieldRow(
+              label: 'Reading width',
+              description:
+                  'How wide conversations may grow on a large window.',
+              field: Align(
+                alignment: AlignmentDirectional.centerStart,
+                child: SingleChildScrollView(
+                  scrollDirection: Axis.horizontal,
+                  child: SegmentedButton<String>(
+                    key: const Key('settings-reading-width'),
+                    showSelectedIcon: false,
+                    segments: const [
+                      ButtonSegment(value: 'narrow', label: Text('Narrow')),
+                      ButtonSegment(value: 'default', label: Text('Default')),
+                      ButtonSegment(value: 'wide', label: Text('Wide')),
+                      ButtonSegment(value: 'full', label: Text('Full')),
+                    ],
+                    selected: {_saved.readingWidth},
+                    onSelectionChanged: (selection) =>
+                        _setReadingWidth(selection.first),
+                  ),
+                ),
+              ),
+            ),
+            SettingRow(
+              label: 'High contrast',
+              description:
+                  'Stronger borders and higher-contrast text and status colours.',
+              trailing: SegmentedButton<String>(
+                key: const Key('settings-high-contrast'),
+                showSelectedIcon: false,
+                segments: const [
+                  ButtonSegment(
+                    value: 'system',
+                    label: Text('System'),
+                  ),
+                  ButtonSegment(
+                    value: 'on',
+                    label: Text('On'),
+                  ),
+                ],
+                selected: {_saved.highContrast},
+                onSelectionChanged: (selection) =>
+                    _setHighContrast(selection.first),
+              ),
+            ),
+            SettingRow(
+              label: 'Reduce motion',
+              description:
+                  'Turns off transitions and animated reveals. Live status '
+                  'updates still run.',
+              trailing: SegmentedButton<String>(
+                key: const Key('settings-reduce-motion'),
+                showSelectedIcon: false,
+                segments: const [
+                  ButtonSegment(
+                    value: 'system',
+                    label: Text('System'),
+                  ),
+                  ButtonSegment(
+                    value: 'on',
+                    label: Text('On'),
+                  ),
+                ],
+                selected: {_saved.reduceMotion},
+                onSelectionChanged: (selection) =>
+                    _setReduceMotion(selection.first),
+              ),
             ),
           ],
-          selected: {_saved.themeMode},
-          onSelectionChanged: (selection) => _setTheme(selection.first),
         ),
-      ),
-    ]);
+      ],
+    );
   }
 
   Widget _privacyPage(BuildContext context) {

@@ -119,6 +119,9 @@ void main() {
       'token="',
       '{"auth":{',
       'eyJaaaaaa-',
+      '-eyJ',
+      'curl -u ',
+      'api key ',
       'bearer',
       'sk-',
       r'token="\',
@@ -133,6 +136,18 @@ void main() {
           expect(input.length, greaterThanOrEqualTo(size));
           expect(_bestMs(input), lessThan(100),
               reason: '${input.length} chars of repeated "$unit"');
+        }
+      });
+    }
+
+    for (final unit in const [' -u a', ' -u "a', ' -uа']) {
+      test('linear on curl then repeated ${unit.trim()}', () {
+        redactCredentials('curl${unit * 8}');
+        for (final size in const [4 * 1024, 64 * 1024]) {
+          final input = 'curl${unit * (size ~/ unit.length + 1)}';
+          expect(input.length, greaterThanOrEqualTo(size));
+          expect(_bestMs(input), lessThan(100),
+              reason: '${input.length} chars of curl then "$unit"');
         }
       });
     }
@@ -237,6 +252,47 @@ void main() {
       ]) {
         expect(redactCredentials(text), text, reason: text);
       }
+    });
+
+    test('curl -u / --user user:pass redacts only the password', () {
+      expect(
+        redactCredentials('curl -u alice:s3cretPw https://api.example.com'),
+        'curl -u alice:[redacted] https://api.example.com',
+      );
+      expect(
+        redactCredentials('curl --user bob:hunter2 https://api.example.com'),
+        'curl --user bob:[redacted] https://api.example.com',
+      );
+      expect(
+        redactCredentials('curl --user=bob:hunter2 https://api.example.com'),
+        'curl --user=bob:[redacted] https://api.example.com',
+      );
+      expect(
+        redactCredentials('curl -ualice:s3cretPw https://api.example.com'),
+        'curl -ualice:[redacted] https://api.example.com',
+      );
+      expect(
+        redactCredentials('curl -u "alice:two words" https://api.example.com'),
+        'curl -u "alice:[redacted]" https://api.example.com',
+      );
+      expect(
+        redactCredentials('curl -u alice https://api.example.com'),
+        'curl -u alice https://api.example.com',
+      );
+    });
+
+    test('bare api key / access key / private key labels redact values', () {
+      expect(redactCredentials('api key: secret-val-123'), 'api key: [redacted]');
+      expect(redactCredentials('API Key: secret-val-456'), 'API Key: [redacted]');
+      expect(redactCredentials('api key=secret-val-789'), 'api key=[redacted]');
+      expect(redactCredentials('access key: secret-acc-123'), 'access key: [redacted]');
+      expect(redactCredentials('private key: secret-prv-123'), 'private key: [redacted]');
+    });
+
+    test('JWT preceded by a hyphen is redacted', () {
+      const jwt = 'eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxMjM0NTY3OCJ9.SflKxwRJSMeKKF2QT4fwpMeJf36POk6yJV';
+      expect(redactCredentials('prefix-$jwt'), 'prefix-[redacted]');
+      expect(redactCredentials('-$jwt done'), '-[redacted] done');
     });
   });
 

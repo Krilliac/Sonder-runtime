@@ -4,6 +4,42 @@ from __future__ import annotations
 import logging
 from typing import Any, Callable
 
+from sonder_runtime.application.image_generation import ImageBackendUnavailable
+
+_IMAGE_PART_TYPES = ("image_url", "image", "input_image")
+
+
+def media_backend_unavailable_message(kind: str) -> str:
+    """What a chat user is told when no image backend is configured: nothing was drawn."""
+    if kind == "gif":
+        made, what = "GIF generation", "animation"
+    else:
+        made, what = "Image generation", "image"
+    return (
+        f"{made} isn't set up on this server, so no {what} was made. "
+        "Whoever runs this server can turn it on by connecting an image model."
+    )
+
+
+def request_has_image_attachment(messages: Any) -> bool:
+    """True when the latest user message carries an image part.
+
+    Such a turn is about the attached image (vision), so it is never read as a
+    request to generate a new one.  Earlier turns do not count: a client that
+    resends history must still be able to ask for a fresh image later.
+    """
+    if not isinstance(messages, (list, tuple)):
+        return False
+    for item in reversed(messages):
+        if not isinstance(item, dict) or item.get("role") != "user":
+            continue
+        content = item.get("content")
+        return isinstance(content, list) and any(
+            isinstance(part, dict) and part.get("type") in _IMAGE_PART_TYPES
+            for part in content
+        )
+    return False
+
 
 def format_media_generation_error(
     kind: str,
@@ -11,7 +47,16 @@ def format_media_generation_error(
     *,
     logger: logging.Logger,
 ) -> str:
-    """Log media generation failures server-side and return a sanitized chat message."""
+    """Log media generation failures server-side and return a sanitized chat message.
+
+    The reply is read by a hosted chat user, who has no server log to check:
+    it says what happened and nothing about how to operate the server.  The
+    exception detail goes to the log only.
+    """
+    if isinstance(exc, ImageBackendUnavailable):
+        # The operator detail (which settings to change) stays in the log.
+        logger.warning("Chat %s generation unavailable: %s", kind, exc)
+        return media_backend_unavailable_message(kind)
     logger.warning("Chat %s generation failed (%s)", kind, type(exc).__name__, exc_info=True)
     lowered = str(exc or "").lower()
     if kind == "3d":
@@ -26,24 +71,15 @@ def format_media_generation_error(
                 "3D model generation produced a payload exceeding the configured safety "
                 "size limit. Try a simpler prompt or lower face count."
             )
-        return (
-            "3D model generation failed before a model could be produced. "
-            "Check the server logs for details and try again."
-        )
+        return "3D model generation failed on the server, so no model was made. Try again."
     if kind == "gif":
-        return (
-            "GIF generation failed before an animation could be produced. "
-            "Check the server logs for details and try again."
-        )
+        return "GIF generation failed on the server, so no animation was made. Try again."
     if "inline byte budget" in lowered or "byte limit" in lowered:
         return (
-            "Image generation produced an image exceeding the inline size budget. "
-            "Try again or configure a smaller output resolution."
+            "The image came back larger than the inline size budget, so it can't be "
+            "shown in chat. Try again."
         )
-    return (
-        "Image generation failed before an image could be produced. "
-        "Check the server logs for details and try again."
-    )
+    return "Image generation failed on the server, so no image was made. Try again."
 
 
 def run_media_slash(
@@ -72,8 +108,15 @@ def run_chat_media_route(
     model3d_generation: Any,
     logger: logging.Logger,
     media_permitted: bool = False,
+    has_image_attachment: bool = False,
 ) -> tuple[str | None, str, str]:
-    """Dispatch natural-language 3D, GIF, or image chat requests safely."""
+    """Dispatch natural-language 3D, GIF, or image chat requests safely.
+
+    ``media_permitted`` is the caller's authority decision (the same developer
+    authority and role policy the ``/image``, ``/gif`` and ``/3d`` commands
+    need); without it nothing is generated.  ``has_image_attachment`` marks a
+    turn that carries an image for vision, which the classifiers never claim.
+    """
     if not media_permitted:
         if explicit_image_model:
             return (
@@ -81,6 +124,8 @@ def run_chat_media_route(
                 model,
                 "image",
             )
+        return None, model, ""
+    if has_image_attachment and not explicit_image_model:
         return None, model, ""
     model3d_prompt = intents.classify_3d_model_generation(prompt) if allow_media_route else None
     gif_prompt = (

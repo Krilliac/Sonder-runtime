@@ -9,6 +9,7 @@ import 'package:http/http.dart' as http;
 import 'package:sonder_runtime/api.dart';
 import 'package:sonder_runtime/chat/backend.dart';
 import 'package:sonder_runtime/chat/session_temperature.dart';
+import 'package:sonder_runtime/chat/session_top_k.dart';
 import 'package:sonder_runtime/models.dart';
 
 import 'fixtures/server_fixtures.dart';
@@ -49,12 +50,15 @@ String _lastUser(String body) =>
     ((_body(body)['messages'] as List).last as Map)['content'] as String;
 
 TurnRequest _turn(String text,
-        {String? historyMode, Object? sessionTemperature}) =>
+        {String? historyMode,
+        Object? sessionTemperature,
+        Object? sessionTopK}) =>
     TurnRequest(
       history: [ChatMessage(role: Role.user, content: text)],
       model: 'sonder',
       sessionId: 's1',
       sessionTemperature: sessionTemperature,
+      sessionTopK: sessionTopK,
       historyMode: historyMode,
     );
 
@@ -135,6 +139,59 @@ void main() {
     expect(bodies[0].containsKey('session_temperature'), isFalse);
     expect(bodies[1]['session_temperature'], 0.7);
     expect(bodies[2]['session_temperature'], 'auto');
+  });
+
+  test('session_top_k is absent unless the request carries one', () async {
+    final bodies = <Map<String, dynamic>>[];
+    await recordStreamingClients(() async {
+      final backend = SonderApiChatBackend(baseUrl: 'http://127.0.0.1:11435');
+      await _collect(backend.startTurn(_turn('a')));
+      await _collect(backend.startTurn(_turn('b', sessionTopK: 40)));
+      await _collect(backend.startTurn(_turn('c', sessionTopK: 'auto')));
+    }, (request, body) async {
+      bodies.add(_body(await body.bytesToString()));
+      return _json('ok');
+    });
+    expect(bodies, hasLength(3));
+    expect(bodies[0].containsKey('session_top_k'), isFalse);
+    expect(bodies[1]['session_top_k'], 40);
+    expect(bodies[2]['session_top_k'], 'auto');
+  });
+
+  group('SessionTopKSync', () {
+    test('the first request sends the value, "auto" when Auto', () {
+      final sync = SessionTopKSync();
+      expect(sync.pending('s1', null), 'auto');
+      expect(sync.pending('s2', 40), 40);
+    });
+
+    test('pending records nothing: an unconfirmed value is resent', () {
+      final sync = SessionTopKSync();
+      expect(sync.pending('s1', 40), 40);
+      expect(sync.pending('s1', 40), 40);
+      sync.confirm('s1', 40);
+      sync.forget('s1');
+      expect(sync.pending('s1', 40), 40);
+    });
+
+    test('after confirm an unchanged value is omitted; a change is sent', () {
+      final sync = SessionTopKSync()..confirm('s1', 40);
+      expect(sync.pending('s1', 40), isNull);
+      expect(sync.pending('s1', 20), 20);
+      sync.confirm('s1', 20);
+      expect(sync.pending('s1', null), 'auto');
+      sync.confirm('s2', 'auto');
+      expect(sync.pending('s2', null), isNull);
+    });
+
+    test('reset makes every session resend', () {
+      final sync = SessionTopKSync()
+        ..confirm('s1', 40)
+        ..confirm('s2', 40);
+      sync.reset();
+      expect(sync.pending('s1', 40), 40);
+      expect(sync.pending('s2', 40), 40);
+    });
   });
 
   group('SessionTemperatureSync', () {
