@@ -30,7 +30,7 @@ _ACCOUNT_UNSCOPED_NESTED_SLASH_COMMANDS = frozenset({
     "/preference", "/preferences", "/privacy", "/privacyfix", "/privacyreview",
     "/prompts", "/quality", "/qualityfix", "/report", "/retryagent", "/run",
     "/runproject", "/stats", "/task", "/tasks", "/temp", "/thoughts", "/todo",
-    "/todos", "/vectors", "/work", "/workbench_agent",
+    "/todos", "/topk", "/vectors", "/work", "/workbench_agent",
 })
 
 # Catalogued tools that require top-level HTTP scoping or read operator-global

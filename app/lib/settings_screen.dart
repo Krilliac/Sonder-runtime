@@ -18,6 +18,7 @@ import 'settings/execution_mode_choice.dart';
 import 'settings/persona_choice.dart';
 import 'settings/reasoning_effort.dart';
 import 'settings/temperature.dart';
+import 'settings/top_k.dart';
 import 'settings/model_picker.dart';
 import 'settings/widgets.dart';
 import 'theme.dart';
@@ -157,6 +158,9 @@ class _SettingsScreenState extends State<SettingsScreen> {
   /// Staged sampling temperature; null is Auto.
   double? _temperature;
 
+  /// Staged top-k; null is Auto.
+  int? _topK;
+
   /// Staged reasoning effort; null is Auto.
   String? _reasoningEffort;
 
@@ -256,6 +260,7 @@ class _SettingsScreenState extends State<SettingsScreen> {
     _username = TextEditingController(text: widget.initialUsername ?? '');
     _allowHosted = s.allowHosted;
     _temperature = s.temperature;
+    _topK = s.topK;
     _reasoningEffort = s.reasoningEffort;
     _persona = s.persona;
     _executionMode = s.executionMode;
@@ -554,6 +559,7 @@ class _SettingsScreenState extends State<SettingsScreen> {
     follow(_clientAgentToken, (s) => s.clientAgentToken);
     if (_allowHosted == before.allowHosted) _allowHosted = next.allowHosted;
     if (_temperature == before.temperature) _temperature = next.temperature;
+    if (_topK == before.topK) _topK = next.topK;
     if (_reasoningEffort == before.reasoningEffort) {
       _reasoningEffort = next.reasoningEffort;
     }
@@ -620,6 +626,7 @@ class _SettingsScreenState extends State<SettingsScreen> {
   }
 
   bool get _temperatureChanged => _temperature != _saved.temperature;
+  bool get _topKChanged => _topK != _saved.topK;
   bool get _effortChanged => _reasoningEffort != _saved.reasoningEffort;
   bool get _personaChanged => _persona != _saved.persona;
   bool get _executionModeChanged => _executionMode != _saved.executionMode;
@@ -651,6 +658,7 @@ class _SettingsScreenState extends State<SettingsScreen> {
         SettingsCategory.general: _modelChanged ||
             _contextChanged ||
             _temperatureChanged ||
+            _topKChanged ||
             _effortChanged ||
             _personaChanged ||
             _executionModeChanged ||
@@ -712,6 +720,7 @@ class _SettingsScreenState extends State<SettingsScreen> {
         allowHosted: _allowHosted,
         contextSize: canonicalContextSize(_contextSize.text),
         temperature: _temperature,
+        topK: _topK,
         reasoningEffort: _reasoningEffort,
         persona: _persona,
         executionMode: _executionMode,
@@ -786,6 +795,8 @@ class _SettingsScreenState extends State<SettingsScreen> {
   void _setTemperature(double? value) =>
       _stage(() => _temperature = normalizeTemperature(value));
 
+  void _setTopK(int? value) => _stage(() => _topK = normalizeTopK(value));
+
   void _setReasoningEffort(String? value) =>
       _stage(() => _reasoningEffort = normalizeEffort(value));
 
@@ -813,6 +824,7 @@ class _SettingsScreenState extends State<SettingsScreen> {
     setState(() {
       _allowHosted = _saved.allowHosted;
       _temperature = _saved.temperature;
+      _topK = _saved.topK;
       _reasoningEffort = _saved.reasoningEffort;
       _persona = _saved.persona;
       _executionMode = _saved.executionMode;

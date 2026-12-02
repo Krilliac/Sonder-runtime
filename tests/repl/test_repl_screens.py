@@ -299,6 +299,12 @@ def test_ctrl_c_once_clears_twice_exits(session):
     session.send(b"half typed")
     session.send(b"\x03")
     session.wait_for(b"Ctrl-C again", mark)
+    # The hint prints before the REPL has drawn the next prompt.  A Ctrl-C sent
+    # in that gap can reach it between its last signal check and the blocking
+    # read, and is then lost, leaving the REPL waiting at the prompt.  Send the
+    # second press only once the prompt is actually back (the quit window
+    # reopens when it is drawn, so the press still lands inside it).
+    session.wait_prompt(mark)
     session.send(b"\x03")
     session.child.expect(pexpect.EOF, timeout=90)
 

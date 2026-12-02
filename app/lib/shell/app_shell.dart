@@ -715,6 +715,53 @@ class _AppShellState extends State<AppShell>
     _session.page?.openCommandBrowser();
   }
 
+  /// Move to Chat (if elsewhere) and put keyboard focus in the composer,
+  /// even on narrow widths because the user explicitly pressed the shortcut.
+  Future<void> _focusComposer() async {
+    if (_current == WorkspaceDestination.chat) {
+      _session.page?.focusComposer();
+      return;
+    }
+    await _navigate(WorkspaceDestination.chat);
+    if (!mounted || _current != WorkspaceDestination.chat) return;
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      if (mounted && _current == WorkspaceDestination.chat) {
+        _session.page?.focusComposer();
+      }
+    });
+  }
+
+  Future<void> _copyLastAnswer() async {
+    final entries = _session.chat.entries;
+    String? answer;
+    for (var i = entries.length - 1; i >= 0; i--) {
+      final msg = entries[i].message;
+      if (msg.role == Role.assistant &&
+          !msg.pending &&
+          !msg.error &&
+          msg.content.trim().isNotEmpty) {
+        answer = msg.content;
+        break;
+      }
+    }
+    if (answer == null) {
+      showSonderToast(context, 'No answer to copy yet.', kind: StatusKind.note);
+      return;
+    }
+    try {
+      await Clipboard.setData(ClipboardData(text: answer));
+    } catch (_) {
+      // The platform refused the clipboard (no permission, no focus).
+      if (mounted) {
+        showSonderToast(context, "Couldn't copy the last answer.",
+            kind: StatusKind.fail);
+      }
+      return;
+    }
+    if (!mounted) return;
+    showSonderToast(context, 'Last answer copied.');
+  }
+
   /// Runtime's "Change mode": the composer's mode picker owns mode changes
   /// (and the raise sheet), so go to Chat and open it there.
   Future<void> _changePermissionMode() async {
@@ -807,6 +854,7 @@ class _AppShellState extends State<AppShell>
           onSettingsChanged: widget.onSettingsChanged,
           backendFactory: widget.backendFactory,
           session: _session,
+          pendingApprovals: _approvals.waiting,
         ),
       ),
     );
@@ -876,6 +924,10 @@ class _AppShellState extends State<AppShell>
             onInvoke: (_) => _toggleSidebar()),
         ShowShortcutsIntent: CallbackAction<ShowShortcutsIntent>(
             onInvoke: (_) => unawaited(showShortcutGuide(context))),
+        FocusComposerIntent: CallbackAction<FocusComposerIntent>(
+            onInvoke: (_) => unawaited(_focusComposer())),
+        CopyLastAnswerIntent: CallbackAction<CopyLastAnswerIntent>(
+            onInvoke: (_) => unawaited(_copyLastAnswer())),
       };
 
   @override

@@ -27,6 +27,7 @@ from sonder_runtime.application.chat.handoff_receipts import (
 from sonder_runtime.application.chat.lanes import (
     ChatHandoffProvenance,
     ChatLaneService,
+    hosted_account_intent,
 )
 from sonder_runtime.application.ports.model_gateway import ModelRequest
 from sonder_runtime.application.session.provider_attempts import (
@@ -201,6 +202,21 @@ def handle_work_intent(
         return None
     action = "natural-work\0%s\0%s" % (project, content)
     task_scope = None if context is None else serve_mod._task_account_scope(context)
+    if task_scope is not None:
+        # Choose the hosted account's lane before the acknowledgement is built:
+        # a fleet it cannot run must never be announced and then refused.
+        requested_intent = (
+            {
+                "mode": "fleet",
+                "reason": "explicit bounded worker-count request",
+                "plan_only": False,
+            }
+            if worker_cap
+            else classified_intent
+        )
+        hosted_intent = hosted_account_intent(requested_intent)
+        if hosted_intent is not requested_intent:
+            worker_cap, classified_intent = None, hosted_intent
 
     def _route_work(**extra: Any) -> Any:
         scope_ctx = (

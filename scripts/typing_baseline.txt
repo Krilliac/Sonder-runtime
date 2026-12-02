@@ -218,7 +218,6 @@ sonder_runtime/adapters/playbook_store.py
 sonder_runtime/adapters/playbook_telemetry.py
 sonder_runtime/adapters/preference_adapters.py
 sonder_runtime/adapters/preference_codec.py
-sonder_runtime/adapters/preflight.py
 sonder_runtime/adapters/process_risk.py
 sonder_runtime/adapters/prompt_store.py
 sonder_runtime/adapters/recall.py

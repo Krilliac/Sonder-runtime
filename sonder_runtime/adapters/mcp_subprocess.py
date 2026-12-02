@@ -641,6 +641,8 @@ class McpSubprocessProvider:
                     process_id=getattr(process, "pid", 0),
                     process_group_id=getattr(process, "pid", None) if self._platform == "posix" else None,
                     reason=reason,
+                    # This adapter launched ``process`` and still holds it.
+                    live_handle=True,
                 )
                 try:
                     self._cleanup.cleanup(request)
@@ -678,6 +680,8 @@ class McpSubprocessProvider:
             process_id=getattr(process, "pid", 0),
             process_group_id=getattr(process, "pid", None) if self._platform == "posix" else None,
             reason=reason,
+            # This adapter launched ``process`` and still holds it.
+            live_handle=True,
         )
         if not reap and not self._cleanup_provided:
             receipt = ProcessTreeCleanupReceipt(
