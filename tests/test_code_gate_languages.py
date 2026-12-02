@@ -220,10 +220,19 @@ def test_other_toolchains_when_installed(language, tool, bad, good):
     ("lua", "x = 1"), ("java", "class A {}"), ("yaml", "a: 1"),
 ])
 def test_missing_toolchain_is_typed_unavailable_and_gate_is_inconclusive(
-    monkeypatch, language, code,
+    monkeypatch, tmp_path, language, code,
 ):
     monkeypatch.setattr(web_code_checks.shutil, "which", lambda name: None)
-    monkeypatch.setitem(__import__("sys").modules, "yaml", None)
+    # YAML is parsed in the worker subprocess: hide PyYAML there, then run the real worker.
+    no_yaml = tmp_path / "worker_without_yaml.py"
+    no_yaml.write_text(
+        "import runpy, sys\n"
+        "sys.modules['yaml'] = None\n"
+        "sys.argv[0] = %r\n"
+        "runpy.run_path(sys.argv[0], run_name='__main__')\n" % web_code_checks._WORKER,
+        encoding="utf-8",
+    )
+    monkeypatch.setattr(web_code_checks, "_WORKER", str(no_yaml))
     with pytest.raises(web_code_checks.WebCheckUnavailable):
         web_code_checks.check_block(language, code, allow_execution=False)
     reply = fence(language, code)

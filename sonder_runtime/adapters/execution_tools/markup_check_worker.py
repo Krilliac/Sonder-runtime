@@ -159,7 +159,8 @@ def _data(kind: str, code: str) -> dict[str, Any]:
     except (ValueError, RecursionError, tomllib.TOMLDecodeError) as exc:
         return _data_failure(kind, code, exc)
     except Exception as exc:
-        if type(exc).__name__.endswith("YAMLError"):
+        # PyYAML raises ParserError / ScannerError / ComposerError ..., all YAMLError subclasses.
+        if any(cls.__name__ == "YAMLError" for cls in type(exc).__mro__):
             return _data_failure(kind, code, exc)
         raise
     return {"error": None}
