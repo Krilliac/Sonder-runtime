@@ -5,7 +5,7 @@ import '../api.dart';
 import '../theme.dart';
 import '../ui/status_line.dart';
 import '../ui/status_vocab.dart';
-import '../workspace_ui.dart' show conversationWidth;
+import '../workspace_ui.dart' show ReadingWidth;
 import 'live_line.dart' show monoCellWidth;
 
 /// Build the REPL status state from what chat knows.
@@ -80,7 +80,7 @@ class ChatStatusStrip extends StatelessWidget {
             top: false,
             child: Center(
               child: ConstrainedBox(
-                constraints: const BoxConstraints(maxWidth: conversationWidth),
+                constraints: BoxConstraints(maxWidth: ReadingWidth.of(context)),
                 child: Padding(
                   padding:
                       const EdgeInsets.symmetric(horizontal: SonderSpace.lg),

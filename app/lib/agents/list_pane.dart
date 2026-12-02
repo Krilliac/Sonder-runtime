@@ -208,6 +208,7 @@ class _SegmentState extends State<_Segment> {
       button: true,
       selected: selected,
       inMutuallyExclusiveGroup: true,
+      onTap: widget.onTap,
       label: widget.semanticCount == null
           ? widget.label
           : '${widget.label}, ${widget.semanticCount}',

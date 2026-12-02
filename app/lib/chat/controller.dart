@@ -20,6 +20,7 @@ import 'permission_rules.dart';
 import 'session_effort.dart';
 import 'session_persona.dart';
 import 'session_temperature.dart';
+import 'session_top_k.dart';
 
 /// One transcript row: a stored [message] plus client-only facts that are
 /// never persisted or sent (a stable id for keys, whether Retry applies,
@@ -400,7 +401,7 @@ bool _isSecretKey(String key,
 /// character is not one of those, so a run is scanned once however long it
 /// is. A quoted key may also hold spaces and ends at the first quote.
 final RegExp _keyAndSeparator = RegExp(
-  r'''(?:(["'])([\w .-]+)\1|(?<![\w.-])([\w.-]+))([ \t]*[:=]\s*)''',
+  r'''(?:(["'])([\w .-]+)\1|(?<![\w.-])((?:[Aa][Pp][Ii]|[Aa][Cc][Cc][Ee][Ss][Ss]|[Pp][Rr][Ii][Vv][Aa][Tt][Ee])[ \t]+[Kk][Ee][Yy]|[\w.-]+))([ \t]*[:=]\s*)''',
 );
 
 /// `--flag value` / `-flag value`: a command-line flag (group 1), the
@@ -587,6 +588,161 @@ String _redactMysqlPasswords(String text) {
   return lines.join('\n');
 }
 
+/// A `curl` invocation on the line.
+final RegExp _curlCommand = RegExp(r'\bcurl(?:\.exe)?\b', caseSensitive: false);
+
+/// `curl` basic-auth flags: `-u user:pass`, `-uuser:pass`, `--user user:pass`,
+/// `--user=user:pass`, `-U` / `--proxy-user`.
+final RegExp _curlUserFlag = RegExp(
+  r'(?<=\s)(?:--(?:proxy-)?user(?:=|[ \t]+)|-[uU][ \t]*)',
+);
+
+/// Index of the first `:` in [text] within `[from, to)`, or -1. Bounded to the
+/// value's own span so a run of colon-less `-u` flags stays linear.
+int _colonWithin(String text, int from, int to) {
+  for (var i = from; i < to; i++) {
+    if (text.codeUnitAt(i) == 0x3a) return i;
+  }
+  return -1;
+}
+
+// Known, accepted gaps: a curl command continued over lines with a trailing
+// backslash, and bundled short flags such as `-sSu user:pass`, are not
+// matched here.
+String _redactCurlUserPasswords(String text) {
+  if (!_curlCommand.hasMatch(text)) return text;
+  final lines = text.split('\n');
+  for (var idx = 0; idx < lines.length; idx++) {
+    final line = lines[idx];
+    final command = _curlCommand.firstMatch(line);
+    if (command == null) continue;
+    final tail = line.substring(command.end);
+    StringBuffer? out;
+    var copied = 0;
+    var from = 0;
+    while (from < tail.length) {
+      final matches = _curlUserFlag.allMatches(tail, from).iterator;
+      if (!matches.moveNext()) break;
+      final match = matches.current;
+      final start = match.end;
+      from = start > from ? start : from + 1;
+      if (start >= tail.length) break;
+      final first = tail.codeUnitAt(start);
+      if (first == _doubleQuote || first == _singleQuote) {
+        final quote = tail[start];
+        final end = _quotedEnd(tail, start);
+        final innerEnd = end < 0 ? tail.length : end - 1;
+        final colon = _colonWithin(tail, start + 1, innerEnd);
+        if (colon < 0) {
+          from = end < 0 ? tail.length : end;
+          continue;
+        }
+        (out ??= StringBuffer())
+          ..write(tail.substring(copied, colon + 1))
+          ..write(_redacted)
+          ..write(end < 0 ? '' : quote);
+        copied = end < 0 ? tail.length : end;
+        from = copied;
+      } else {
+        var valEnd = start;
+        while (valEnd < tail.length) {
+          final c = tail.codeUnitAt(valEnd);
+          if (c == 0x20 || c == 0x09 || c == 0x0d) break;
+          valEnd++;
+        }
+        final colon = _colonWithin(tail, start, valEnd);
+        if (colon < 0 || colon + 1 >= valEnd) {
+          from = valEnd;
+          continue;
+        }
+        var end = valEnd;
+        final last = tail.codeUnitAt(end - 1);
+        if (end - (colon + 1) > 1 &&
+            (last == _doubleQuote || last == _singleQuote)) {
+          end--;
+        }
+        (out ??= StringBuffer())
+          ..write(tail.substring(copied, colon + 1))
+          ..write(_redacted);
+        copied = end;
+        from = end;
+      }
+    }
+    if (out != null) {
+      out.write(tail.substring(copied));
+      lines[idx] = line.substring(0, command.end) + out.toString();
+    }
+  }
+  return lines.join('\n');
+}
+
+bool _isWordChar(int c) =>
+    (c >= 0x30 && c <= 0x39) ||
+    (c >= 0x41 && c <= 0x5a) ||
+    (c >= 0x61 && c <= 0x7a) ||
+    c == 0x5f;
+
+bool _isJwtChar(int c) => _isWordChar(c) || c == 0x2d;
+
+/// Linear-time JWT redaction that allows a preceding hyphen (`prefix-eyJ...`)
+/// without backtracking on long dotless runs (`-eyJ-eyJ-...`).
+String _redactJwts(String text) {
+  if (!text.contains('eyJ')) return text;
+  StringBuffer? out;
+  var copied = 0;
+  var pos = 0;
+  while (pos < text.length) {
+    final start = text.indexOf('eyJ', pos);
+    if (start < 0) break;
+    if (start > 0 && _isWordChar(text.codeUnitAt(start - 1))) {
+      pos = start + 3;
+      continue;
+    }
+    var i = start + 3;
+    while (i < text.length && _isJwtChar(text.codeUnitAt(i))) {
+      i++;
+    }
+    if (i >= text.length || text.codeUnitAt(i) != 0x2e) {
+      pos = i;
+      continue;
+    }
+    final dot1 = i;
+    if (dot1 - (start + 3) < 6) {
+      pos = dot1 + 1;
+      continue;
+    }
+    i = dot1 + 1;
+    while (i < text.length && _isJwtChar(text.codeUnitAt(i))) {
+      i++;
+    }
+    if (i >= text.length || text.codeUnitAt(i) != 0x2e) {
+      pos = dot1 + 1;
+      continue;
+    }
+    final dot2 = i;
+    if (dot2 - (dot1 + 1) < 6) {
+      pos = dot1 + 1;
+      continue;
+    }
+    i = dot2 + 1;
+    while (i < text.length && _isJwtChar(text.codeUnitAt(i))) {
+      i++;
+    }
+    if (i - (dot2 + 1) < 6) {
+      pos = dot1 + 1;
+      continue;
+    }
+    (out ??= StringBuffer())
+      ..write(text.substring(copied, start))
+      ..write(_redacted);
+    copied = i;
+    pos = i;
+  }
+  if (out == null) return text;
+  out.write(text.substring(copied));
+  return out.toString();
+}
+
 /// A private key block, to its END line or the end of the text.
 final RegExp _privateKeyBlock = RegExp(r'-----BEGIN [A-Z ]*PRIVATE KEY-----'
     r'[\s\S]*?(?:-----END [A-Z ]*PRIVATE KEY-----|$)');
@@ -595,9 +751,6 @@ final RegExp _privateKeyBlock = RegExp(r'-----BEGIN [A-Z ]*PRIVATE KEY-----'
 final List<(RegExp, String)> _secretShapes = [
   (RegExp(r'\bbearer\s+[A-Za-z0-9._~+/=-]+', caseSensitive: false),
     'Bearer [redacted]'),
-  // A JWT. It may not start inside a run of its own characters, so a long
-  // dotless run is scanned once.
-  (RegExp(r'(?<![\w-])eyJ[\w-]{6,}\.[\w-]{6,}\.[\w-]{6,}'), _redacted),
   (RegExp(r'\bsk-[\w-]{16,}'), _redacted),
   (RegExp(r'\bgh[pousr]_[A-Za-z0-9]{20,}'), _redacted),
   (RegExp(r'\bgithub_pat_\w{20,}'), _redacted),
@@ -661,7 +814,9 @@ String redactCredentials(String text) {
         _secretValue(flag.input, flag.end, bare: _bareWord, structured: false),
   );
   out = _redactMysqlPasswords(out);
+  out = _redactCurlUserPasswords(out);
   out = out.replaceAllMapped(_urlCredentials, (m) => '${m[1]}$_redacted@');
+  out = _redactJwts(out);
   for (final (pattern, replacement) in _secretShapes) {
     out = out.replaceAll(pattern, replacement);
   }
@@ -1015,6 +1170,7 @@ class ChatController extends ChangeNotifier {
     _backend = next;
     if (identityChanged) {
       _temperatureSync.reset();
+      _topKSync.reset();
       _effortSync.reset();
       _personaSync.reset();
       // A turn still running against the old server must not confirm its
@@ -1023,6 +1179,9 @@ class ChatController extends ChangeNotifier {
       _effortInFlight = null;
       _personaInFlight = null;
       _lastSessionSync = null;
+      // The listing belongs to the old identity; a non-admin must not keep
+      // server-only actions.
+      _serverSessionIds = const {};
       _discardActiveTurn();
       _backendGeneration++;
       _pollInFlight = false;
@@ -1191,6 +1350,7 @@ class ChatController extends ChangeNotifier {
     // Back from offline: the server may have restarted and lost sessions.
     if (wasOffline && !next.isOffline) {
       _temperatureSync.reset();
+      _topKSync.reset();
       _effortSync.reset();
       _personaSync.reset();
     }
@@ -1500,7 +1660,9 @@ class ChatController extends ChangeNotifier {
     }
     if (_disposed) return;
     final current = loaded.first;
-    _threads = loaded;
+    // The first thread opens on screen, so its returned work is seen.
+    _threads = _withWorkSeen(loaded, current.id);
+    if (!identical(_threads, loaded)) unawaited(ChatStore.save(_threads));
     _currentThreadId = current.id;
     _project = current.project;
     _setEntries(current.messages);
@@ -1510,6 +1672,15 @@ class ChatController extends ChangeNotifier {
   }
 
   bool _syncingSessions = false;
+
+  /// Session ids the server listed (`GET /v1/sessions`, admin). Empty when the
+  /// caller may not list sessions, which is what hides server-only actions.
+  Set<String> _serverSessionIds = const {};
+
+  /// Whether [threadId]'s server session was listed by the server.
+  bool isServerSession(String threadId) =>
+      _serverSessionIds.contains(threadId) ||
+      _serverSessionIds.contains(sessionFor(threadId));
   Future<void>? _syncSessionsFuture;
   DateTime? _lastSessionSync;
 
@@ -1606,11 +1777,26 @@ class ChatController extends ChangeNotifier {
         cursor = nextCursor;
       }
       _lastSessionSync = DateTime.now();
-      if (sessions.isEmpty) return;
+      if (sessions.isEmpty) {
+        // A 403 (non-admin) or an empty listing: nothing is exportable.
+        if (_serverSessionIds.isNotEmpty) {
+          _serverSessionIds = const {};
+          _notify();
+        }
+        return;
+      }
 
       final updatedThreads = List<ChatThread>.of(_threads);
       var changed = false;
       var shouldReplayCurrent = false;
+      final listed = {
+        for (final summary in sessions)
+          if (summary.id.isNotEmpty) summary.id,
+      };
+      if (!setEquals(listed, _serverSessionIds)) {
+        _serverSessionIds = listed;
+        changed = true;
+      }
 
       for (final summary in sessions) {
         if (summary.id.isEmpty) continue;
@@ -1807,6 +1993,10 @@ class ChatController extends ChangeNotifier {
             : nextProject,
         messages: kept,
         updatedAt: DateTime.now(),
+        // An answer that lands while its thread is on screen is seen; one
+        // that lands in a thread behind another waits to be opened.
+        unseenWorkRuns:
+            isCurrent ? const <String>[] : _unseenAfterSave(thread, kept),
       );
     }).toList()
       ..sort((a, b) => b.updatedAt.compareTo(a.updatedAt));
@@ -1819,6 +2009,59 @@ class ChatController extends ChangeNotifier {
     if (_sessionsDirty && !_disposed) {
       await _persistSessions(retries: 0);
     }
+  }
+
+  /// The ids of the work runs whose answer is in [messages].
+  static Set<String> _returnedWorkRuns(List<ChatMessage> messages) => {
+        for (final m in messages)
+          if (m.responseMetadata case final meta?
+              when meta.workRunId.isNotEmpty && meta.workStatus == 'returned')
+            meta.workRunId,
+      };
+
+  /// [thread]'s unseen runs once [kept] replaces its messages while it is
+  /// not on screen: the ones already waiting plus the newly returned, less
+  /// any whose message is gone.
+  static List<String> _unseenAfterSave(
+      ChatThread thread, List<ChatMessage> kept) {
+    final returned = _returnedWorkRuns(kept);
+    if (returned.isEmpty) return const <String>[];
+    final before = _returnedWorkRuns(thread.messages);
+    return [
+      for (final id in returned)
+        if (thread.unseenWorkRuns.contains(id) || !before.contains(id)) id,
+    ];
+  }
+
+  /// [threads] with thread [id]'s returned work marked seen; the same list
+  /// when nothing was waiting there.
+  static List<ChatThread> _withWorkSeen(List<ChatThread> threads, String id) {
+    if (!threads.any((t) => t.id == id && t.unseenWorkRuns.isNotEmpty)) {
+      return threads;
+    }
+    return [
+      for (final t in threads)
+        t.id == id ? t.copyWith(unseenWorkRuns: const <String>[]) : t,
+    ];
+  }
+
+  /// How many returned work runs wait unseen in threads other than the open
+  /// one. Reads the thread list only, never the messages.
+  int get unseenWorkRunCount {
+    var count = 0;
+    for (final t in _threads) {
+      if (t.id != _currentThreadId) count += t.unseenWorkRuns.length;
+    }
+    return count;
+  }
+
+  /// The most recently updated thread holding an unseen returned work run,
+  /// or null. [threads] is kept newest first.
+  ChatThread? get unseenWorkThread {
+    for (final t in _threads) {
+      if (t.id != _currentThreadId && t.unseenWorkRuns.isNotEmpty) return t;
+    }
+    return null;
   }
 
   void newChat() {
@@ -1839,10 +2082,15 @@ class ChatController extends ChangeNotifier {
     _project = thread.project;
     final latest =
         _threads.firstWhere((t) => t.id == thread.id, orElse: () => thread);
+    // Opening the thread is what acknowledges its returned work.
+    final seen = _withWorkSeen(_threads, thread.id);
+    final acknowledged = !identical(seen, _threads);
+    _threads = seen;
     _setEntries(latest.messages);
     if (sending && _turnThreadId == thread.id) _restorePendingRow();
     _refreshLocalContextMeter();
     _notify();
+    if (acknowledged) unawaited(ChatStore.save(_threads));
     unawaited(syncThreadFromServer(thread.id));
     unawaited(pollStatus());
   }
@@ -1855,8 +2103,10 @@ class ChatController extends ChangeNotifier {
     final remaining = _threads.where((t) => t.id != thread.id).toList();
     final placeholder =
         remaining.isEmpty ? ChatThread.fresh(project: _project) : null;
-    final next = placeholder == null ? remaining : [placeholder];
     final wasCurrent = thread.id == _currentThreadId;
+    final kept = placeholder == null ? remaining : [placeholder];
+    // The thread that takes the deleted one's place is opened by this.
+    final next = wasCurrent ? _withWorkSeen(kept, kept.first.id) : kept;
     final current = wasCurrent ? next.first : currentThread;
     final currentChanged = current.id != _currentThreadId;
     _threads = next;
@@ -1889,10 +2139,14 @@ class ChatController extends ChangeNotifier {
       for (final t in _threads)
         if (t.id != deleted._placeholderId || t.messages.isNotEmpty) t,
     ];
-    next.insert(deleted.index.clamp(0, next.length), thread);
+    final reopened =
+        deleted.wasCurrent || !next.any((t) => t.id == _currentThreadId);
+    next.insert(
+        deleted.index.clamp(0, next.length),
+        reopened ? thread.copyWith(unseenWorkRuns: const <String>[]) : thread);
     _threads = next;
     if (deleted._session case final n?) _sessions[thread.id] = n;
-    if (deleted.wasCurrent || !next.any((t) => t.id == _currentThreadId)) {
+    if (reopened) {
       _currentThreadId = thread.id;
       _project = thread.project;
       _setEntries(thread.messages);
@@ -2056,6 +2310,8 @@ class ChatController extends ChangeNotifier {
     final tempSession = sessionFor(_currentThreadId);
     final tempSent = _temperatureSync.pending(tempSession, temperature);
     _tempInFlight = tempSent == null ? null : (tempSession, tempSent);
+    final topKSent = _topKSync.pending(tempSession, topK);
+    _topKInFlight = topKSent == null ? null : (tempSession, topKSent);
     final effortSent = _effortSync.pending(tempSession, reasoningEffort);
     _effortInFlight = effortSent == null ? null : (tempSession, effortSent);
     final personaSent = _personaSync.pending(tempSession, persona);
@@ -2068,6 +2324,7 @@ class ChatController extends ChangeNotifier {
       project: _project,
       allowApproximateLocation: allowApproximateLocation,
       sessionTemperature: tempSent,
+      sessionTopK: topKSent,
       sessionReasoningEffort: effortSent,
       persona: personaSent,
       executionMode: normalizeExecutionMode(executionMode),
@@ -2593,6 +2850,12 @@ class ChatController extends ChangeNotifier {
   /// confirmed when the turn succeeds and forgotten when it does not.
   (String, Object)? _tempInFlight;
 
+  /// Top-k (1..200; null is Auto). Sent as `session_top_k` under the same
+  /// rules as [temperature].
+  int? topK;
+  final SessionTopKSync _topKSync = SessionTopKSync();
+  (String, Object)? _topKInFlight;
+
   /// Reasoning effort (`off`, `minimal`, `low`, `medium`, `high`, `xhigh`),
   /// or null for Auto (server/model default).
   String? reasoningEffort;
@@ -2707,6 +2970,9 @@ class ChatController extends ChangeNotifier {
     final unconfirmed = _tempInFlight;
     _tempInFlight = null;
     if (unconfirmed != null) _temperatureSync.forget(unconfirmed.$1);
+    final unconfirmedTopK = _topKInFlight;
+    _topKInFlight = null;
+    if (unconfirmedTopK != null) _topKSync.forget(unconfirmedTopK.$1);
     final unconfirmedEffort = _effortInFlight;
     _effortInFlight = null;
     if (unconfirmedEffort != null) _effortSync.forget(unconfirmedEffort.$1);
@@ -2769,6 +3035,9 @@ class ChatController extends ChangeNotifier {
     final sent = _tempInFlight;
     if (sent != null) _temperatureSync.confirm(sent.$1, sent.$2);
     _tempInFlight = null;
+    final sentTopK = _topKInFlight;
+    if (sentTopK != null) _topKSync.confirm(sentTopK.$1, sentTopK.$2);
+    _topKInFlight = null;
     final sentEffort = _effortInFlight;
     if (sentEffort != null) _effortSync.confirm(sentEffort.$1, sentEffort.$2);
     _effortInFlight = null;
@@ -2912,6 +3181,7 @@ class ChatController extends ChangeNotifier {
     // A transport failure says nothing about what the server kept.
     if (e is! SonderException || e.httpStatus == null) {
       _temperatureSync.reset();
+      _topKSync.reset();
       _effortSync.reset();
       _personaSync.reset();
     }

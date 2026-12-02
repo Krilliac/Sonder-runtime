@@ -115,6 +115,44 @@ class FakeAgents extends SonderApi {
   }
 }
 
+class RejectingArchive extends FakeAgents {
+  @override
+  Future<AgentReceipt> agentCommand(String id, String action,
+      {required String commandId, String? content}) async {
+    if (action == 'archive') {
+      throw SonderException('acknowledge reports and drain messages',
+          httpStatus: 400, code: 'INVALID_INPUT');
+    }
+    return super.agentCommand(id, action,
+        commandId: commandId, content: content);
+  }
+}
+
+class DelegatingAgents extends EmptyAgents {
+  final delegated = <String>[];
+  Object? failure;
+  Completer<void>? gate;
+  final failures = <Object>[];
+  bool created = false;
+  @override
+  Future<AgentLanePage> agentLanes(
+          {int cursor = 0, String? parentSessionId}) async =>
+      AgentLanePage.fromJson({
+        'lanes': created ? [lane('a')] : const [],
+        'has_more': false
+      });
+  @override
+  Future<AgentReceipt> agentDelegate(String task,
+      {required String commandId, String project = ''}) async {
+    if (failure != null) throw failure!;
+    await gate?.future;
+    delegated.add('$task|$commandId|$project');
+    if (failures.isNotEmpty) throw failures.removeAt(0);
+    created = true;
+    return AgentReceipt.fromJson({'command_id': commandId, 'lane': lane('a')});
+  }
+}
+
 class MetadataAgents extends FakeAgents {
   @override
   Map<String, dynamic> lane(String id) => {
@@ -710,12 +748,12 @@ void main() {
         home: AgentScreen(
             api: EmptyAgents(), onNavigate: (value) => destination = value)));
     await tester.pumpAndSettle();
-    expect(find.text('Agents start from Chat with /delegate'), findsOneWidget);
+    expect(find.text('No agents yet'), findsOneWidget);
     expect(find.text('Select an agent conversation'), findsNothing);
     expect(find.byKey(const Key('agent-search')), findsNothing);
     expect(find.byTooltip('Find conversation (Ctrl+Shift+F)'), findsNothing);
     final top = tester
-        .getTopLeft(find.text('Agents start from Chat with /delegate'))
+        .getTopLeft(find.text('No agents yet'))
         .dy;
     expect(top, lessThan(200));
     await tester.tap(find.text('Go to Chat'));
@@ -1068,6 +1106,188 @@ void main() {
     await tester.tap(find.text('Cancel work').last);
     await tester.pumpAndSettle();
     expect(api.calls.single, matches(r'^a/cancel/ui-[0-9a-f]{32}$'));
+    await tester.pumpWidget(const SizedBox());
+    tester.view.resetPhysicalSize();
+    tester.view.resetDevicePixelRatio();
+  });
+
+  testWidgets('New agent delegates the task and opens the new lane',
+      (tester) async {
+    final api = DelegatingAgents();
+    tester.view.physicalSize = const Size(1200, 800);
+    tester.view.devicePixelRatio = 1;
+    await tester.pumpWidget(MaterialApp(
+        theme: SonderTheme.dark, home: AgentScreen(api: api)));
+    await tester.pumpAndSettle();
+    await tester.tap(find.byKey(const Key('agents-empty-new')));
+    await tester.pumpAndSettle();
+    expect(
+        tester
+            .widget<FilledButton>(find.byKey(const Key('new-agent-start')))
+            .onPressed,
+        isNull);
+    await tester.enterText(
+        find.byKey(const Key('new-agent-task')), 'Write the parser');
+    await tester.pump();
+    await tester.tap(find.byKey(const Key('new-agent-start')));
+    await tester.pumpAndSettle();
+    expect(api.delegated.single, matches(r'^Write the parser\|ui-[0-9a-f]{32}\|$'));
+    expect(find.text('Parser agent'), findsWidgets);
+    await tester.pumpWidget(const SizedBox());
+    tester.view.resetPhysicalSize();
+    tester.view.resetDevicePixelRatio();
+  });
+
+  testWidgets('a refused New agent keeps the form and shows the server message',
+      (tester) async {
+    final api = DelegatingAgents()
+      ..failure = SonderException('delegated creations require administrator '
+          'authority', httpStatus: 403);
+    tester.view.physicalSize = const Size(1200, 800);
+    tester.view.devicePixelRatio = 1;
+    await tester.pumpWidget(MaterialApp(
+        theme: SonderTheme.dark, home: AgentScreen(api: api)));
+    await tester.pumpAndSettle();
+    await tester.tap(find.byKey(const Key('agents-empty-new')));
+    await tester.pumpAndSettle();
+    await tester.enterText(find.byKey(const Key('new-agent-task')), 'Do it');
+    await tester.pump();
+    await tester.tap(find.byKey(const Key('new-agent-start')));
+    await tester.pumpAndSettle();
+    expect(find.byKey(const Key('new-agent-error')), findsOneWidget);
+    expect(find.textContaining('administrator authority'), findsOneWidget);
+    expect(find.byKey(const Key('new-agent-task')), findsOneWidget);
+    await tester.pumpWidget(const SizedBox());
+    tester.view.resetPhysicalSize();
+    tester.view.resetDevicePixelRatio();
+  });
+
+  Future<void> openNewAgent(WidgetTester tester, DelegatingAgents api) async {
+    tester.view.physicalSize = const Size(1200, 800);
+    tester.view.devicePixelRatio = 1;
+    await tester.pumpWidget(MaterialApp(
+        theme: SonderTheme.dark, home: AgentScreen(api: api)));
+    await tester.pumpAndSettle();
+    await tester.tap(find.byKey(const Key('agents-empty-new')));
+    await tester.pumpAndSettle();
+  }
+
+  Future<void> startAgent(WidgetTester tester) async {
+    await tester.tap(find.byKey(const Key('new-agent-start')));
+    await tester.pumpAndSettle();
+  }
+
+  String idOf(String call) => call.split('|')[1];
+
+  testWidgets('New agent cannot be dismissed while the request is pending',
+      (tester) async {
+    final api = DelegatingAgents()..gate = Completer<void>();
+    await openNewAgent(tester, api);
+    await tester.enterText(find.byKey(const Key('new-agent-task')), 'Do it');
+    await tester.pump();
+    await tester.tap(find.byKey(const Key('new-agent-start')));
+    await tester.pump();
+    // Barrier tap and Escape both ask the route to pop.
+    await tester.tapAt(const Offset(5, 5));
+    await tester.pumpAndSettle();
+    expect(find.byKey(const Key('new-agent-task')), findsOneWidget);
+    await tester.sendKeyEvent(LogicalKeyboardKey.escape);
+    await tester.pumpAndSettle();
+    expect(find.byKey(const Key('new-agent-task')), findsOneWidget);
+    expect(find.byType(AgentScreen), findsOneWidget);
+    api.gate!.complete();
+    await tester.pumpAndSettle();
+    expect(find.byKey(const Key('new-agent-task')), findsNothing);
+    expect(find.byType(AgentScreen), findsOneWidget);
+    expect(api.delegated, hasLength(1));
+    await tester.pumpWidget(const SizedBox());
+    tester.view.resetPhysicalSize();
+    tester.view.resetDevicePixelRatio();
+  });
+
+  testWidgets('a retry after an uncertain failure reuses the command id',
+      (tester) async {
+    final api = DelegatingAgents()..failures.add(TimeoutException('lost'));
+    await openNewAgent(tester, api);
+    await tester.enterText(find.byKey(const Key('new-agent-task')), 'Do it');
+    await tester.pump();
+    await startAgent(tester);
+    expect(find.byKey(const Key('new-agent-error')), findsOneWidget);
+    await startAgent(tester);
+    expect(api.delegated, hasLength(2));
+    expect(idOf(api.delegated[0]), idOf(api.delegated[1]));
+    await tester.pumpWidget(const SizedBox());
+    tester.view.resetPhysicalSize();
+    tester.view.resetDevicePixelRatio();
+  });
+
+  testWidgets('edited input or a definite refusal gets a new command id',
+      (tester) async {
+    final api = DelegatingAgents()
+      ..failures.addAll([
+        TimeoutException('lost'),
+        SonderException('bad', httpStatus: 400),
+      ]);
+    await openNewAgent(tester, api);
+    await tester.enterText(find.byKey(const Key('new-agent-task')), 'Do it');
+    await tester.pump();
+    await startAgent(tester);
+    await tester.enterText(find.byKey(const Key('new-agent-task')), 'Do it v2');
+    await tester.pump();
+    await startAgent(tester);
+    // Identical input after a definite 4xx must not reuse the id either.
+    await startAgent(tester);
+    expect(api.delegated, hasLength(3));
+    expect(idOf(api.delegated[0]), isNot(idOf(api.delegated[1])));
+    expect(idOf(api.delegated[1]), isNot(idOf(api.delegated[2])));
+    await tester.pumpWidget(const SizedBox());
+    tester.view.resetPhysicalSize();
+    tester.view.resetDevicePixelRatio();
+  });
+
+  testWidgets('Archive appears for finished lanes and sends the archive command',
+      (tester) async {
+    final api = FakeAgents()..status = 'completed';
+    await open(tester, api);
+    await tester.tap(find.text('Parser agent'));
+    await tester.pumpAndSettle();
+    await tester.tap(find.byKey(const Key('lane-archive')));
+    await tester.pumpAndSettle();
+    expect(find.textContaining('cannot be undone'), findsOneWidget);
+    await tester.tap(find.text('Keep'));
+    await tester.pumpAndSettle();
+    expect(api.calls, isEmpty);
+    await tester.tap(find.byKey(const Key('lane-archive')));
+    await tester.pumpAndSettle();
+    await tester.tap(find.byKey(const Key('lane-archive-confirm')));
+    await tester.pumpAndSettle();
+    expect(api.calls.single, matches(r'^a/archive/ui-[0-9a-f]{32}$'));
+    await tester.pumpWidget(const SizedBox());
+    tester.view.resetPhysicalSize();
+    tester.view.resetDevicePixelRatio();
+  });
+
+  testWidgets('Archive is hidden while a lane is running', (tester) async {
+    await open(tester, FakeAgents());
+    await tester.tap(find.text('Parser agent'));
+    await tester.pumpAndSettle();
+    expect(find.byKey(const Key('lane-archive')), findsNothing);
+    await tester.pumpWidget(const SizedBox());
+    tester.view.resetPhysicalSize();
+    tester.view.resetDevicePixelRatio();
+  });
+
+  testWidgets('a rejected archive surfaces the server message',
+      (tester) async {
+    final api = RejectingArchive()..status = 'completed';
+    await open(tester, api);
+    await tester.tap(find.text('Parser agent'));
+    await tester.pumpAndSettle();
+    await tester.tap(find.byKey(const Key('lane-archive')));
+    await tester.pumpAndSettle();
+    await tester.tap(find.byKey(const Key('lane-archive-confirm')));
+    await tester.pumpAndSettle();
+    expect(find.textContaining('acknowledge reports'), findsWidgets);
     await tester.pumpWidget(const SizedBox());
     tester.view.resetPhysicalSize();
     tester.view.resetDevicePixelRatio();

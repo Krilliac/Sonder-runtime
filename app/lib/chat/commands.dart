@@ -17,6 +17,7 @@ const quickCommands = <String, String>{
   '/gif': "Generate an animated GIF (needs the server's image model)",
   '/3d': 'Generate a 3D model (.glb) via local Hunyuan3D-2 with studio preview',
   '/temp': "Show or set this session's temperature (0-2, or auto)",
+  '/topk': "Show or set this session's top-k (1-200, or auto)",
   '/effort': "Show or set this session's reasoning effort (off|minimal|low|medium|high|xhigh|auto)",
   '/persona':
       "Show or set this session's persona (auto|off|architect|coder|concise|creative|explainer|mathematician|reviewer|security|teacher)",

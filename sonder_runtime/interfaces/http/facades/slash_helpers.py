@@ -26,7 +26,7 @@ SERVER_SIDE_HISTORY_TURNS = 8
 CHAT_HISTORY_SOURCES = ("auto", "client")
 
 HTTP_NATURAL_COMMANDS = frozenset({
-    "/persona", "/effort", "/temp",
+    "/persona", "/effort", "/temp", "/topk",
     "/stats", "/context", "/contextsize", "/hardware", "/env", "/version",
     "/diagnostics", "/updatecheck", "/tool_manifest", "/commands",
     "/permissions", "/activity", "/agents", "/capacity", "/goal",

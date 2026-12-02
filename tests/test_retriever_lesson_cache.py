@@ -350,3 +350,60 @@ def test_in_memory_databases_are_never_served_from_the_shared_vector_cache():
 
 def test_retriever_has_no_untested_numpy_branch():
     assert not hasattr(retriever, "_np")
+
+
+def test_restore_over_backup_then_write_does_not_collide_with_cached_version(tmp_path):
+    """Restoring a backup and performing the same count of writes must not hit a stale cache."""
+    import shutil
+
+    db = tmp_path / "memory.db"
+    backup = tmp_path / "memory.db.bak"
+
+    conn = memory_store.connect(str(db))
+    try:
+        memory_store.add_lesson(
+            conn, "L1", "one", _blob([1.0, 0.0]), "i1",
+            embedding_model="m1", embedding_revision="r1", embedding_dim=2,
+        )
+        memory_store.add_lesson(
+            conn, "L2", "two", _blob([0.0, 1.0]), "i2",
+            embedding_model="m1", embedding_revision="r1", embedding_dim=2,
+        )
+        # Ensure WAL is checkpointed into the main file before copying backup.
+        conn.execute("PRAGMA wal_checkpoint(TRUNCATE)")
+    finally:
+        conn.close()
+
+    shutil.copy2(db, backup)
+
+    # Branch A (live): flip L1 to match [0, 1] and L2 to match [1, 0], and cache it.
+    conn = memory_store.connect(str(db))
+    try:
+        conn.execute(
+            "UPDATE lessons SET embedding=? WHERE id='L1'", (_blob([0.0, 1.0]),),
+        )
+        conn.commit()
+        fp_live = memory_store.lessons_cache_fingerprint(conn)
+        assert _rank(conn, [1.0, 0.0])[0][0] == "L2"  # cached at fp_live
+    finally:
+        conn.close()
+
+    # Restore backup over live DB, then make 1 different write (same write count!).
+    for suffix in ("-wal", "-shm"):
+        sidecar = tmp_path / ("memory.db" + suffix)
+        if sidecar.exists():
+            sidecar.unlink()
+    shutil.copy2(backup, db)
+
+    conn = memory_store.connect(str(db))
+    try:
+        conn.execute(
+            "UPDATE lessons SET embedding=? WHERE id='L2'", (_blob([0.0, 1.0]),),
+        )
+        conn.commit()
+        fp_restored = memory_store.lessons_cache_fingerprint(conn)
+        assert fp_restored != fp_live
+        # L1 is still [1.0, 0.0] in the restored DB, so L1 MUST rank first (not stale L2).
+        assert _rank(conn, [1.0, 0.0])[0][0] == "L1"
+    finally:
+        conn.close()

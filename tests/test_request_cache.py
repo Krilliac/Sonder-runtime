@@ -272,7 +272,7 @@ def _install_generation_fakes(monkeypatch, *, model, cloud, tier_label,
     def fake_answer(conn, prompt, selected_model, effective_system, temperature,
                     num_predict, num_ctx, session_id, project, history,
                     trace=False, tier="sonder", cloud=False, augment=True,
-                    allow_cloud_fallback=True):
+                    allow_cloud_fallback=True, top_k=None):
         calls.append({"model": selected_model, "temperature": temperature,
                       "learning": True})
         return "learned answer", None, {}

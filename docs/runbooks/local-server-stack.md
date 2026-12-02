@@ -130,7 +130,7 @@ Unbound optional tiers fall back cleanly to general-purpose models so default si
     --set server.web_app_enabled=true
   ```
   This unlocks `auto` permission mode, one-click and bulk Approvals (`Approve all`, `Deny all`, `Revoke all`), and bulk clearing of finished agent lanes/background runs without requiring a hosted account login.
-- **Multi-device LAN (`both` behind a TLS proxy):** Set `server.auth_mode=both`, `server.tls_terminated_by_proxy=true`, `SONDER_ALLOWED_HOSTS`, and `SONDER_CORS_ORIGINS` (plus `SONDER_CLIENT_AGENT_ALLOWED_ORIGINS` if using the Client Companion; see [secure-remote-access.md](secure-remote-access.md)).
+- **Multi-device LAN (`both` behind a TLS proxy):** Set `server.auth_mode=both` (a 24+ character API key and a 32+ character `SONDER_AUTH_SECRET` are required even on loopback once `tls_terminated_by_proxy` is true), `server.tls_terminated_by_proxy=true`, `SONDER_ALLOWED_HOSTS`, and `SONDER_CORS_ORIGINS` (plus `SONDER_CLIENT_AGENT_ALLOWED_ORIGINS` if using the Client Companion; see [secure-remote-access.md](secure-remote-access.md)).
 
 **Serving updated Flutter Web builds:**
 Sonder serves `/app/` from `<sonder-home>/web_app/releases/<release-id>` pointed to by `<sonder-home>/web_app/current.json` (`{"release": "<release-id>"}`). After running `flutter build web --release --base-href /app/`, copy `app/build/web/*` into a new release directory and update `current.json`.
