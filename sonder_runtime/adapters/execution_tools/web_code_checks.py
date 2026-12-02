@@ -14,6 +14,12 @@ environment (``include_str!``, ``env!``, aliased or macro-built), so it is never
 Checker processes are bounded by time (timeout and process-tree kill) but not by
 memory: a Job Object / rlimit cap is not available through the shared helper.
 
+On POSIX, ``run_block``'s ``RunLimits`` rlimits stop ``node`` from starting at all:
+RLIMIT_AS (512 MiB) is below V8's virtual-memory reservation and RLIMIT_NPROC counts
+every thread of the user, so node's worker threads cannot be created.  Such a run
+never executed the block, so ``check_block`` keeps the static verdict instead of
+reporting node's abort as a defect of the model's code.
+
 Every function is synchronous, stateless and safe to call from any thread.
 Subprocesses use the scrubbed child environment and the process-tree kill of
 ``adapters.code_check``.  A missing ``node`` raises ``WebCheckUnavailable`` so
@@ -53,6 +59,12 @@ _MISSING_DEP = re.compile(
     r"package \S+ does not exist|E0432|E0433|E0463|can't find crate|"
     r"ERR_UNSUPPORTED_TYPESCRIPT_SYNTAX|bad option|"
     r"Error occurred during initialization of VM|Could not reserve enough space"
+)
+# The runtime aborted before running the block (node under RunLimits' POSIX rlimits:
+# thread creation refused by RLIMIT_NPROC, V8's reservation refused by RLIMIT_AS).
+_RUNTIME_DID_NOT_START = re.compile(
+    r"Assertion failed: \(0\) == \(uv_thread_create\(|"
+    r"Fatal process out of memory: Failed to reserve virtual memory"
 )
 _WORKER = os.path.join(os.path.dirname(os.path.abspath(__file__)), "markup_check_worker.py")
 # Per-answer checks are cheap only if each tool is bounded; the process-tree kill in
@@ -463,7 +475,11 @@ STATIC_TIER: frozenset[str] = frozenset(STATIC_CHECKERS)
 
 
 def run_block(language: str, code: str, timeout: float = 8) -> dict[str, Any]:
-    """Run one block under hardened limits and report the outcome."""
+    """Run one block under hardened limits and report the outcome.
+
+    A runtime that aborts before running the block (see the module docstring)
+    returns ``{"error": None, "inconclusive": True, "executed": False}``.
+    """
     result = code_runner.run_code(  # type: ignore[no-untyped-call]
         code, language, timeout=int(timeout), limits=code_runner.RunLimits(),
     )
@@ -477,6 +493,8 @@ def run_block(language: str, code: str, timeout: float = 8) -> dict[str, Any]:
     if result.get("ok"):
         return {"error": None, "inconclusive": False, "executed": True}
     raw = str(result.get("stderr") or result.get("stdout") or error or "exited with an error")
+    if _RUNTIME_DID_NOT_START.search(raw):
+        return {"error": None, "inconclusive": True, "executed": False}
     if _MISSING_MODULE.search(raw) or _MISSING_DEP.search(raw):
         return {"error": None, "inconclusive": True, "executed": True}
     return {"error": raw.strip(), "inconclusive": False, "executed": True}
@@ -489,8 +507,10 @@ def check_block(
 
     Returns ``{"error": str | None, "inconclusive": bool, "executed": bool}``.
     ``error`` set means the block fails.  ``executed`` is True only when the
-    code was actually run and exited cleanly.  Raises ``WebCheckUnavailable``
-    when the language's tool is needed and missing.
+    code was actually run and exited cleanly.  When execution is allowed but
+    the runtime could not start under the run limits, the static verdict is
+    returned (``executed`` False).  Raises ``WebCheckUnavailable`` when the
+    language's tool is needed and missing.
     """
     checker = STATIC_CHECKERS.get(language)
     if checker is None:
@@ -505,7 +525,10 @@ def check_block(
         and not result.get("module")
         and policy.runs_on_host(language, code)
     ):
-        return run_block(language, code, timeout)
+        ran = run_block(language, code, timeout)
+        if ran.get("executed") is False:
+            return result  # the runtime never started: the static check is all there is
+        return ran
     return result
 
 

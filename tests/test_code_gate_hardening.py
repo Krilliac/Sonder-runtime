@@ -17,7 +17,7 @@ from sonder_runtime.application.chat import code_review as review
 from sonder_runtime.application.server_core import web_code_gate
 from sonder_runtime.domain import web_code_gate_policy as policy
 
-SECRET = "TOPSECRET-VALUE-90210"
+CANARY = "TOPSECRET-VALUE-90210"
 
 
 def fence(tag, body):
@@ -25,9 +25,9 @@ def fence(tag, body):
 
 
 @pytest.fixture()
-def secret(tmp_path):
+def host_canary(tmp_path):
     path = tmp_path / "secret.env"
-    path.write_text("API_KEY=%s\n" % SECRET, encoding="utf-8")
+    path.write_text("API_KEY=%s\n" % CANARY, encoding="utf-8")
     return path
 
 
@@ -39,9 +39,9 @@ def no_tool_runs(monkeypatch):
     monkeypatch.setattr(code_check, "_run_external_process", refuse)
 
 
-def _vectors(secret):
-    abs_path = str(secret).replace("\\", "/")
-    win_path = str(secret)
+def _vectors(host_canary):
+    abs_path = str(host_canary).replace("\\", "/")
+    win_path = str(host_canary)
     return [
         ("c", '#include "%s"\nint main(void) { return 0; }' % abs_path),
         ("c", "#include <%s>\nint main(void) { return 0; }" % abs_path),
@@ -67,23 +67,23 @@ def _vectors(secret):
     ]
 
 
-def test_file_naming_vectors_never_start_a_checker(secret, no_tool_runs):
-    for language, code in _vectors(secret):
+def test_file_naming_vectors_never_start_a_checker(host_canary, no_tool_runs):
+    for language, code in _vectors(host_canary):
         result = web_code_checks.check_block(language, code, allow_execution=True)
         assert result["inconclusive"] is True and result["error"] is None, code
-        assert SECRET not in repr(result)
+        assert CANARY not in repr(result)
 
 
-def test_file_naming_vectors_leak_nothing_through_gate_prompt_or_banner(secret, no_tool_runs):
+def test_file_naming_vectors_leak_nothing_through_gate_prompt_or_banner(host_canary, no_tool_runs):
     prompts = []
-    for language, code in _vectors(secret):
+    for language, code in _vectors(host_canary):
         reply = fence(language, code)
         out = server._apply_code_gate(
             reply, interaction_id="iid", regenerate=lambda p, r=reply: prompts.append(p) or r,
             allow_execution=False,
         )
         assert out == (reply, None, False)
-        assert "NOT VERIFIED" not in out[0] and SECRET not in out[0]
+        assert "NOT VERIFIED" not in out[0] and CANARY not in out[0]
     assert prompts == []
 
 
@@ -130,14 +130,14 @@ def test_c_include_screen(code, unsafe):
 
 
 def test_diagnostics_about_another_file_are_inconclusive_and_never_echoed(monkeypatch):
-    stderr = "/some/other/file.h:3:1: error: %s\n    3 | %s\n" % (SECRET, SECRET)
+    stderr = "/some/other/file.h:3:1: error: %s\n    3 | %s\n" % (CANARY, CANARY)
     monkeypatch.setattr(web_code_checks.shutil, "which", lambda name: "gcc")
     monkeypatch.setattr(
         code_check, "_run_external_process", lambda cmd, rem, cwd=None: (1, "", stderr, False),
     )
     result = web_code_checks.check_block("c", "int main(void) { return 0 }", allow_execution=False)
     assert result["inconclusive"] is True and result["error"] is None
-    assert SECRET not in repr(result)
+    assert CANARY not in repr(result)
 
 
 def test_block_own_diagnostics_are_still_reported(monkeypatch):
@@ -157,13 +157,13 @@ def test_block_own_diagnostics_are_still_reported(monkeypatch):
 
 @pytest.mark.skipif(not shutil.which("gcc") and not shutil.which("clang"), reason="no C compiler")
 def test_relative_include_resolves_in_the_checker_temp_dir_not_the_server_cwd(
-    secret, monkeypatch,
+    host_canary, monkeypatch,
 ):
-    monkeypatch.chdir(secret.parent)  # the server's cwd holds secret.env
+    monkeypatch.chdir(host_canary.parent)  # the server's cwd holds secret.env
     result = web_code_checks.check_block(
         "c", '#include "secret.env"\nint main(void) { return 0; }', allow_execution=False,
     )
-    assert SECRET not in repr(result)
+    assert CANARY not in repr(result)
 
 
 def test_every_checker_runs_in_its_own_temp_directory(monkeypatch):
@@ -233,13 +233,13 @@ RUST_SPELLINGS = [
 ]
 
 
-def test_rust_is_never_compiled_so_no_spelling_can_leak(secret, monkeypatch):
+def test_rust_is_never_compiled_so_no_spelling_can_leak(host_canary, monkeypatch):
     def refuse(*a, **k):
         raise AssertionError("a checker process was started for Rust")
 
     monkeypatch.setattr(code_check, "_run_external_process", refuse)
     monkeypatch.setattr(web_code_checks.shutil, "which", lambda name: pytest.fail("looked up %s" % name))
-    path = str(secret).replace("\\", "/")
+    path = str(host_canary).replace("\\", "/")
     for template in RUST_SPELLINGS:
         reply = fence("rust", template.replace("{p}", path).replace("{{", "{").replace("}}", "}"))
         prompts = []
@@ -248,7 +248,7 @@ def test_rust_is_never_compiled_so_no_spelling_can_leak(secret, monkeypatch):
             allow_execution=True,
         )
         assert out == (reply, None, False) and prompts == []
-        assert SECRET not in out[0]
+        assert CANARY not in out[0]
 
 
 def test_powershell_using_module_is_inconclusive_without_starting_pwsh(no_tool_runs):
@@ -529,8 +529,8 @@ def test_repair_recheck_skipped_for_budget_returns_the_repair_unverified_without
 # --- the include screen is an allow-list over the raw text ----------------------------------------
 
 
-def test_digit_separator_desync_cannot_hide_an_embed(secret, no_tool_runs):
-    path = str(secret).replace("\\", "/")
+def test_digit_separator_desync_cannot_hide_an_embed(host_canary, no_tool_runs):
+    path = str(host_canary).replace("\\", "/")
     code = (
         "int a = 1'0; const char* s = \"'/*\";\n"
         "constexpr char d[] = {\n"
@@ -548,11 +548,11 @@ def test_digit_separator_desync_cannot_hide_an_embed(secret, no_tool_runs):
         reply, interaction_id="iid", regenerate=lambda p: prompts.append(p) or reply,
         allow_execution=False,
     )
-    assert out == (reply, None, False) and prompts == [] and SECRET not in out[0]
+    assert out == (reply, None, False) and prompts == [] and CANARY not in out[0]
 
 
-def test_multiline_comment_directive_and_identifier_vectors_are_inconclusive(secret, no_tool_runs):
-    path = str(secret).replace("\\", "/")
+def test_multiline_comment_directive_and_identifier_vectors_are_inconclusive(host_canary, no_tool_runs):
+    path = str(host_canary).replace("\\", "/")
     for code in (
         '#/*\n*/include "%s"\nint main(void) { return 0; }' % path,
         "int myinclude = 1;\nint main(void) { return 0; }",
@@ -586,7 +586,7 @@ def test_ordinary_includes_are_still_compiled(monkeypatch, code, broken):
 
 
 def test_static_assert_message_text_is_never_echoed(monkeypatch):
-    stderr = "%s:6:25: error: static assertion failed: " + SECRET + "\n"
+    stderr = "%s:6:25: error: static assertion failed: " + CANARY + "\n"
     monkeypatch.setattr(web_code_checks.shutil, "which", lambda name: "g++")
     monkeypatch.setattr(
         code_check, "_run_external_process",
@@ -594,7 +594,7 @@ def test_static_assert_message_text_is_never_echoed(monkeypatch):
     )
     result = web_code_checks.check_block("cpp", "int x;", allow_execution=False)
     assert result["error"] and result["error"].endswith("static assertion failed")
-    assert SECRET not in repr(result)
+    assert CANARY not in repr(result)
 
 
 def test_review_rejects_a_different_block_turning_inconclusive():
