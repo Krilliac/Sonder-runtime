@@ -1,6 +1,6 @@
 {
   "capabilities": {
-    "catalog_digest": "16d2303ef0dc2dec31ce263ae3e3335c28216fa98e6ceb73e3bb6f0f0fc85af6",
+    "catalog_digest": "c9ef2aed790053da80ea0e915d3723b39f7b5e9f56e52f217d3f474c274dbead",
     "operational": {
       "compute": {
         "configured_peer_count": "integer",
@@ -70,7 +70,7 @@
     "schema": "sonder-runtime-capability-reference-v1",
     "sdk": {
       "authorization": "runtime-evaluated",
-      "catalog_digest": "16d2303ef0dc2dec31ce263ae3e3335c28216fa98e6ceb73e3bb6f0f0fc85af6",
+      "catalog_digest": "c9ef2aed790053da80ea0e915d3723b39f7b5e9f56e52f217d3f474c274dbead",
       "mcp_versions": [
         "2025-11-25",
         "2025-06-18",
@@ -14704,7 +14704,7 @@
       "native": true,
       "params": [],
       "risk": "ask",
-      "summary": "Generate an animated GIF inline via the local image model or procedural GIF89a studio.",
+      "summary": "Generate an animated GIF inline via the configured image model (procedural GIF89a fallback if it fails).",
       "tool": ""
     },
     {
@@ -15130,7 +15130,7 @@
       "native": true,
       "params": [],
       "risk": "ask",
-      "summary": "Inspect a guarded image's format, dimensions, size, and digest.",
+      "summary": "Inspect a guarded image's format, dimensions, size, and digest (console); over HTTP, /image generates an inline image instead -- use /inspectimage to inspect.",
       "tool": ""
     },
     {
@@ -15175,7 +15175,7 @@
       "native": true,
       "params": [],
       "risk": "ask",
-      "summary": "Generate an inline image via the local image model or procedural raster fallback.",
+      "summary": "Generate an inline image via the configured image model.",
       "tool": ""
     },
     {
@@ -23745,7 +23745,7 @@
     "schemas": 4,
     "tools": 273
   },
-  "digest": "8cc9e38f28fc965309599d938546736c3fcdcc5bdbb11273b09f2583a589a53b",
+  "digest": "b6ec3636f13c84b94723fa01f8ca135acaa2f54f763c9329a4c86848466de7ac",
   "events": [
     {
       "name": "session.started",
@@ -27276,9 +27276,9 @@
   ],
   "schema": "sonder-runtime-document-reference-v1",
   "schemas": {
-    "catalog_digest": "16d2303ef0dc2dec31ce263ae3e3335c28216fa98e6ceb73e3bb6f0f0fc85af6",
+    "catalog_digest": "c9ef2aed790053da80ea0e915d3723b39f7b5e9f56e52f217d3f474c274dbead",
     "client": {
-      "digest": "16d2303ef0dc2dec31ce263ae3e3335c28216fa98e6ceb73e3bb6f0f0fc85af6",
+      "digest": "c9ef2aed790053da80ea0e915d3723b39f7b5e9f56e52f217d3f474c274dbead",
       "events": [
         {
           "name": "approval.denied",
