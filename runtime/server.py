@@ -20540,7 +20540,7 @@ def _route_work_request(
     )
     # Classification grants no authority; dispatch retains every lane gate.
     from sonder_runtime.application.chat.lanes import (
-        ChatHandoffProvenance, ChatLaneDecision, ChatLaneService,
+        ChatHandoffProvenance, ChatLaneDecision, ChatLaneService, hosted_fleet_lane,
     )
     if _admitted_decision is not None:
         handoff = _admitted_decision.handoff if type(_admitted_decision) is ChatLaneDecision else None
@@ -20648,11 +20648,11 @@ def _route_work_request(
                     },
                 )
 
-    selected_tier, reason = _capability_refined_tier(prompt, selected_tier, reason)
-
     from sonder_runtime.application.tasks.account_scope import active_task_account_scope
-    resolved_project = _resolve_project(handoff.project) or ""
     active_scope = active_task_account_scope()
+    mode, reason, selected_tier = hosted_fleet_lane(reason, lambda lane: runtime_policy.route_tier(lane, _RUNTIME_POLICY, fallback="code")) if mode == "fleet" and active_scope is not None else (mode, reason, selected_tier)  # fleet state is operator-global: never announce then refuse it
+    selected_tier, reason = _capability_refined_tier(prompt, selected_tier, reason)
+    resolved_project = _resolve_project(handoff.project) or ""
     if mode == "inspection" or (mode == handoff.requested_mode == "workbench"
                                 and intents.classify_file_intent(prompt)):
         from sonder_runtime.adapters.chat_file_routing import route_file_request
@@ -20702,7 +20702,7 @@ def _route_work_request(
                 header=header, current_run=active[0],
             )
         _narration_reason(reason)
-        start_autopilot = (lambda **kw: _autopilot_start(request_owner=active_scope, **kw)) if active_scope is not None else autopilot_start
+        start_autopilot = (lambda **kw: served_project_refusal(kw["project"]) or _autopilot_start(request_owner=active_scope, **kw)) if active_scope is not None else autopilot_start
         output = start_autopilot(
             objective=handoff.objective,
             project=resolved_project,

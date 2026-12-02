@@ -3304,6 +3304,7 @@ class ChatController extends ChangeNotifier {
     final ChatMessage next;
     switch (run.status) {
       case 'returned':
+      case 'delegated':
       case 'refused':
         final acknowledgement = old.responseMetadata?.acknowledgement ?? '';
         final pendingRefusal = run.pendingRefusal;
@@ -3350,6 +3351,7 @@ class ChatController extends ChangeNotifier {
           'budget_exceeded' => 'ran out of time',
           'interrupted' => 'was interrupted',
           'failed' => 'failed',
+          'busy' => 'did not start because the host was busy',
           _ => 'ended with an unknown outcome',
         };
         final acknowledgement = old.responseMetadata?.acknowledgement ?? '';

@@ -4873,9 +4873,13 @@ def main(*, machine_output=False):
                     elif cmd == "/img":
                         from sonder_runtime.adapters import image_generation as _image_gen
 
-                        result = _image_gen.generate_chat_image(
-                            arg.strip() or "a random image",
-                        )
+                        try:
+                            result = _image_gen.generate_chat_image(
+                                arg.strip() or "a random image",
+                            )
+                        except _image_gen.ImageBackendUnavailable as exc:
+                            _emit("no image generated: %s" % exc)
+                            continue
                         _emit(
                             "generated image via %s (%dx%d, %d bytes): %s"
                             % (
@@ -4886,9 +4890,13 @@ def main(*, machine_output=False):
                     elif cmd == "/gif":
                         from sonder_runtime.adapters import image_generation as _image_gen
 
-                        result = _image_gen.generate_chat_gif(
-                            arg.strip() or "a random animated gif",
-                        )
+                        try:
+                            result = _image_gen.generate_chat_gif(
+                                arg.strip() or "a random animated gif",
+                            )
+                        except _image_gen.ImageBackendUnavailable as exc:
+                            _emit("no animated GIF generated: %s" % exc)
+                            continue
                         _emit(
                             "generated animated GIF via %s (%dx%d, %d frames, %d bytes): %s"
                             % (
