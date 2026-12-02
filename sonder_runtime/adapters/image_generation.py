@@ -1,7 +1,7 @@
 """Image-generation model discovery and inline chat image/GIF synthesis adapter.
 
 Handles environment configuration, loopback/HTTPS image API requests, Ollama
-image-model discovery, Pillow/assetgen rendering, and persistence under
+image-model discovery, Pillow rendering, and persistence under
 ``<state_home>/generated-images/``. Pure contracts, model-name matching, and
 inline-image stripping live in ``sonder_runtime.application.image_generation``.
 """
@@ -31,6 +31,7 @@ from sonder_runtime.adapters.repl_services import assetgen
 from sonder_runtime.application.image_generation import (
     GeneratedImageResult,
     ImageBackend,
+    ImageBackendUnavailable as ImageBackendUnavailable,
     ImageGenerationResult as ImageGenerationResult,
     MAX_INLINE_IMAGE_BYTES,
     _DEFAULT_GENERATE_TIMEOUT_SECONDS,
@@ -40,6 +41,7 @@ from sonder_runtime.application.image_generation import (
     _IMAGE_MODEL_EXCLUDE_RE as _IMAGE_MODEL_EXCLUDE_RE,
     _IMAGE_MODEL_INCLUDE_RE as _IMAGE_MODEL_INCLUDE_RE,
     _MAX_HTTP_IMAGE_RESPONSE_BYTES,
+    PLACEHOLDER_ALT_TEXT,
     _PREFERENCE_TOKENS as _PREFERENCE_TOKENS,
     _RANDOM_GIF_STYLES,
     _RANDOM_PROMPT_RE,
@@ -373,12 +375,6 @@ def _fit_inline_budget(data: bytes, mime: str) -> tuple[bytes, str]:
     )
 
 
-def _call_ollama_image(backend: ImageBackend, prompt: str, *, timeout: float) -> tuple[bytes, str]:
-    raise RuntimeError(
-        "local Ollama image generation is retired; configure SONDER_IMAGE_API_URL (openai_api)"
-    )
-
-
 def _call_openai_image_api(backend: ImageBackend, prompt: str, *, timeout: float) -> tuple[bytes, str]:
     headers = {"Content-Type": "application/json", "Accept": "application/json"}
     if backend.api_key:
@@ -405,88 +401,20 @@ def _call_openai_image_api(backend: ImageBackend, prompt: str, *, timeout: float
     return _decode_base64_image(b64)
 
 
-def _render_assetgen_png(prompt: str, out_dir: Path, filename: str) -> tuple[bytes, str]:
-    """Render a crisp 512x320 procedural PNG using Sonder's stdlib assetgen Canvas."""
-    is_random = bool(_RANDOM_PROMPT_RE.match(prompt.strip()))
-    effective_brief = random.choice(_RANDOM_STYLES) if is_random else prompt
-    seed = secrets.randbits(31) if is_random else int(
-        hashlib.sha256(effective_brief.encode("utf-8")).hexdigest()[:8], 16
+def _require_configured_backend(backend: ImageBackend, what: str) -> None:
+    """Raise ``ImageBackendUnavailable`` unless a real image backend is configured.
+
+    Only the OpenAI-compatible image API can produce pixels from a prompt:
+    local Ollama image generation is retired and the ``assetgen`` kind means
+    nothing is configured at all.
+    """
+    if backend.kind == "openai_api":
+        return
+    raise ImageBackendUnavailable(
+        f"no image-generation backend is configured for {what}; set "
+        "SONDER_IMAGE_API_URL (and optionally SONDER_IMAGE_MODEL) to an "
+        "OpenAI-compatible image server"
     )
-    req = assetgen.infer_request(effective_brief, kinds="background", seed=seed)
-    palette = assetgen.palette_from_brief(effective_brief, assetgen.THEMES[req["theme"]])
-    base, accent, bright, trim = palette
-    rng = random.Random(seed)
-    w, h = 512, 320
-    canvas = assetgen.Canvas(w, h)
-
-    # Smooth atmospheric vertical gradient
-    top_col = assetgen._shade(base, -18)
-    mid_col = assetgen._shade(accent, -10)
-    bot_col = assetgen._shade(base, 26)
-    for y in range(h):
-        t = y / float(h - 1)
-        if t < 0.6:
-            u = t / 0.6
-            rgb = tuple(int(top_col[i] * (1.0 - u) + mid_col[i] * u) for i in range(3))
-        else:
-            u = (t - 0.6) / 0.4
-            rgb = tuple(int(mid_col[i] * (1.0 - u) + bot_col[i] * u) for i in range(3))
-        row_px = bytes(rgb + (255,)) * w
-        start = y * w * 4
-        canvas.pixels[start:start + w * 4] = row_px
-
-    # Glowing sun / orb + concentric halo rings
-    orb_x = rng.randint(w // 4, 3 * w // 4)
-    orb_y = rng.randint(h // 5, h // 2)
-    orb_r = rng.randint(36, 62)
-    canvas.circle(orb_x, orb_y, orb_r + 22, assetgen._rgba(assetgen._shade(accent, 22)))
-    canvas.circle(orb_x, orb_y, orb_r + 10, assetgen._rgba(assetgen._shade(bright, -16)))
-    canvas.circle(orb_x, orb_y, orb_r, assetgen._rgba(bright))
-
-    # Stars / particles in upper sky
-    for _ in range(34):
-        sx = rng.randint(8, w - 9)
-        sy = rng.randint(8, int(h * 0.52))
-        sr = 2 if rng.random() > 0.72 else 1
-        canvas.circle(sx, sy, sr, assetgen._rgba(trim))
-
-    # Layered geometric silhouettes / mountain & crystal ridges
-    for layer, (y_base, amp, shade_delta) in enumerate(((212, 54, -22), (242, 38, -36), (272, 24, -48))):
-        col = assetgen._rgba(assetgen._shade(base, shade_delta))
-        peaks = [rng.randint(y_base - amp, y_base + 12) for _ in range(7)]
-        seg_w = w / 6.0
-        for x in range(w):
-            idx = min(5, int(x / seg_w))
-            frac = (x - idx * seg_w) / seg_w
-            ridge_y = int(peaks[idx] * (1.0 - frac) + peaks[idx + 1] * frac)
-            for y in range(max(0, ridge_y), h):
-                canvas.pixel(x, y, col)
-        # Subtle highlight crest on front-most ridge
-        if layer == 1:
-            accent_col = assetgen._rgba(assetgen._shade(accent, 18))
-            for x in range(0, w, 2):
-                idx = min(5, int(x / seg_w))
-                frac = (x - idx * seg_w) / seg_w
-                ridge_y = int(peaks[idx] * (1.0 - frac) + peaks[idx + 1] * frac)
-                canvas.pixel(x, ridge_y, accent_col)
-
-    # Geometric foreground accents (diamonds / monoliths)
-    for _ in range(rng.randint(3, 6)):
-        cx = rng.randint(40, w - 40)
-        cy = rng.randint(int(h * 0.58), h - 28)
-        rx = rng.randint(12, 26)
-        ry = rng.randint(16, 34)
-        canvas.diamond(cx, cy, rx, ry, assetgen._rgba(assetgen._shade(accent, rng.randint(-15, 25))))
-        canvas.diamond(cx, cy, max(4, rx // 2), max(6, ry // 2), assetgen._rgba(trim))
-
-    base_dir = os.path.realpath(str(out_dir))
-    os.makedirs(base_dir, exist_ok=True)
-    fullpath = os.path.normpath(os.path.join(base_dir, os.path.basename(filename)))
-    if not fullpath.startswith(base_dir + os.sep):
-        raise ValueError("Generated assetgen path escapes output directory")
-    canvas.save_png(fullpath)
-    with open(fullpath, "rb") as handle:
-        return handle.read(), "image/png"
 
 
 def _output_dir(state_home: Path | str | None) -> Path:
@@ -514,47 +442,24 @@ def generate_chat_image(
         model_override=model_override,
         ollama_endpoints=ollama_endpoints,
     )
+    # Checked before anything is written: no backend means no image, never a
+    # stand-in drawing presented under the caller's prompt.
+    _require_configured_backend(backend, "images")
     out_dir = _output_dir(state_home)
     out_dir.mkdir(parents=True, exist_ok=True)
     slug = _slug_from_prompt(effective_prompt)
     stamp = time.strftime("%Y%m%d-%H%M%S")
     nonce = secrets.token_hex(3)
 
-    used_fallback = False
-    fallback_note = ""
-    raw_bytes: bytes
-    mime: str
     active_kind = backend.kind
     active_model = backend.model
-
-    if backend.kind == "openai_api":
-        try:
-            raw_bytes, mime = _call_openai_image_api(backend, effective_prompt, timeout=timeout)
-        except Exception as err:
-            logger.warning("OpenAI-compatible image API failed (%s); falling back to assetgen", err)
-            used_fallback = True
-            fallback_note = f"Image API `{backend.model}` failed ({type(err).__name__}); used local raster fallback."
-            active_kind = "assetgen"
-            active_model = "sonder-assetgen"
-            raw_bytes, mime = _render_assetgen_png(effective_prompt, out_dir, f"{slug}-{stamp}-{nonce}.png")
-    elif backend.kind == "ollama":
-        try:
-            raw_bytes, mime = _call_ollama_image(backend, effective_prompt, timeout=timeout)
-        except Exception as err:
-            logger.warning("Ollama image model %r failed (%s); falling back to assetgen", backend.model, err)
-            used_fallback = True
-            fallback_note = f"Ollama image model `{backend.model}` failed ({type(err).__name__}); used local raster fallback."
-            active_kind = "assetgen"
-            active_model = "sonder-assetgen"
-            raw_bytes, mime = _render_assetgen_png(effective_prompt, out_dir, f"{slug}-{stamp}-{nonce}.png")
-    else:
-        used_fallback = True
-        fallback_note = (
-            "No image-generation backend is configured. "
-            "Set `SONDER_IMAGE_API_URL` and `SONDER_IMAGE_MODEL` to route "
-            "image prompts to an OpenAI-compatible image server."
-        )
-        raw_bytes, mime = _render_assetgen_png(effective_prompt, out_dir, f"{slug}-{stamp}-{nonce}.png")
+    try:
+        raw_bytes, mime = _call_openai_image_api(backend, effective_prompt, timeout=timeout)
+    except Exception as err:
+        logger.warning("OpenAI-compatible image API failed (%s); no image produced", err)
+        raise RuntimeError(
+            f"image API `{backend.model}` failed ({type(err).__name__})"
+        ) from err
 
     raw_bytes, mime = _fit_inline_budget(raw_bytes, mime)
     ext = {"image/png": "png", "image/jpeg": "jpg", "image/webp": "webp", "image/gif": "gif"}.get(mime, "png")
@@ -582,8 +487,6 @@ def generate_chat_image(
         "",
         f"Generated via `{active_model}` ({dims}) · saved to `{saved_path}`.",
     ]
-    if fallback_note:
-        lines.append(fallback_note)
 
     return GeneratedImageResult(
         markdown="\n".join(lines),
@@ -594,8 +497,7 @@ def generate_chat_image(
         height=height,
         byte_length=len(raw_bytes),
         saved_path=str(saved_path),
-        used_fallback=used_fallback,
-        fallback_note=fallback_note,
+        used_fallback=False,
     )
 
 
@@ -1405,6 +1307,8 @@ def generate_chat_gif(
         model_override=model_override,
         ollama_endpoints=ollama_endpoints,
     )
+    # No backend means no animation: see generate_chat_image.
+    _require_configured_backend(backend, "animated GIFs")
     out_dir = _output_dir(state_home)
     out_dir.mkdir(parents=True, exist_ok=True)
     slug = _slug_from_prompt(effective_prompt)
@@ -1417,52 +1321,33 @@ def generate_chat_gif(
     active_model = backend.model
     gif_bytes: bytes | None = None
 
-    if backend.kind in ("openai_api", "ollama"):
-        try:
-            if backend.kind == "openai_api":
-                keyframe_bytes, _keyframe_mime = _call_openai_image_api(
-                    backend, effective_prompt, timeout=timeout,
-                )
-            else:
-                keyframe_bytes, _keyframe_mime = _call_ollama_image(
-                    backend, effective_prompt, timeout=timeout,
-                )
-            gif_bytes = _animate_keyframe_pillow(
+    try:
+        keyframe_bytes, _keyframe_mime = _call_openai_image_api(
+            backend, effective_prompt, timeout=timeout,
+        )
+        gif_bytes = _animate_keyframe_pillow(
+            keyframe_bytes,
+            frame_count=clamped_frames,
+            duration_ms=clamped_duration,
+        )
+        if gif_bytes is None:
+            gif_bytes = _animate_keyframe_pure_png(
                 keyframe_bytes,
                 frame_count=clamped_frames,
                 duration_ms=clamped_duration,
             )
-            if gif_bytes is None:
-                gif_bytes = _animate_keyframe_pure_png(
-                    keyframe_bytes,
-                    frame_count=clamped_frames,
-                    duration_ms=clamped_duration,
-                )
-            if gif_bytes is None:
-                used_fallback = True
-                fallback_note = (
-                    f"Keyframe from `{backend.model}` could not be decoded without Pillow; "
-                    "used procedural animated GIF fallback."
-                )
-                active_kind = "assetgen"
-                active_model = "sonder-gifgen"
-        except Exception as err:
-            logger.warning("GIF keyframe backend %r failed (%s); falling back to procedural GIF", backend.model, err)
+        if gif_bytes is None:
             used_fallback = True
             fallback_note = (
-                f"Image backend `{backend.model}` failed ({type(err).__name__}); "
-                "used procedural animated GIF fallback."
+                f"The keyframe from `{backend.model}` could not be decoded without Pillow, "
+                "so this is a placeholder animation that was not generated from your prompt."
             )
-            active_kind = "assetgen"
-            active_model = "sonder-gifgen"
-    else:
+    except Exception as err:
+        logger.warning("GIF keyframe backend %r failed (%s); falling back to procedural GIF", backend.model, err)
         used_fallback = True
-        active_kind = "assetgen"
-        active_model = "sonder-gifgen"
         fallback_note = (
-            "No image-generation backend is configured. "
-            "Set `SONDER_IMAGE_API_URL` and `SONDER_IMAGE_MODEL` "
-            "to animate diffusion keyframes."
+            f"The image backend `{backend.model}` failed ({type(err).__name__}), "
+            "so this is a placeholder animation that was not generated from your prompt."
         )
 
     if gif_bytes is None:
@@ -1475,6 +1360,12 @@ def generate_chat_gif(
 
     # Guarantee GIF strictly fits below MAX_INLINE_IMAGE_BYTES while staying animated GIF89a
     if len(gif_bytes) > MAX_INLINE_IMAGE_BYTES:
+        if not used_fallback:
+            used_fallback = True
+            fallback_note = (
+                f"The animation from `{backend.model}` exceeded the inline size limit, "
+                "so this is a placeholder animation that was not generated from your prompt."
+            )
         gif_bytes = _render_procedural_gif(
             effective_prompt,
             frame_count=min(clamped_frames, 12),
@@ -1496,13 +1387,21 @@ def generate_chat_gif(
     width, height = _sniff_dimensions(gif_bytes)
     actual_frames = count_gif_frames(gif_bytes)
     b64 = base64.b64encode(gif_bytes).decode("ascii")
-    alt = _clean_alt_text(effective_prompt)
     dims = f"{width}x{height}" if width > 0 and height > 0 else f"{len(gif_bytes):,} bytes"
+    if used_fallback:
+        # A stand-in is labelled as one and never carries the prompt as its caption.
+        active_kind = "assetgen"
+        active_model = "sonder-gifgen"
+        alt = PLACEHOLDER_ALT_TEXT
+        headline = "Placeholder animated GIF"
+    else:
+        alt = _clean_alt_text(effective_prompt)
+        headline = f"Generated animated GIF via `{active_model}`"
 
     lines = [
         f"![{alt}](data:image/gif;base64,{b64})",
         "",
-        f"Generated animated GIF via `{active_model}` ({dims}, {actual_frames} frames) · saved to `{saved_path}`.",
+        f"{headline} ({dims}, {actual_frames} frames) · saved to `{saved_path}`.",
     ]
     if fallback_note:
         lines.append(fallback_note)

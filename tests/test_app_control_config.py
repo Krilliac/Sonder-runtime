@@ -313,3 +313,51 @@ def test_toml_catalog_alias_refused_canonical_preserved(tmp_path):
         "[app_control]\ncatalog_file=" + json.dumps(str(canonical)), encoding="utf8"
     )
     assert load_config(config_path, env={}).app_control.catalog_file == str(canonical)
+
+
+def test_native_mode_cannot_be_combined_with_tls_proxy(tmp_path):
+    from sonder_runtime.platform.app_control_config import app_control_errors
+
+    _, state, _, _ = enabled(tmp_path)
+    cfg = state["config"]
+    assert app_control_errors(cfg) == []
+    assert app_control_transport(cfg, raw_peer="127.0.0.1", origin=None)
+
+    proxied = replace(cfg, server=replace(cfg.server, tls_terminated_by_proxy=True))
+    assert any(
+        "allow_numeric_loopback_native cannot be combined with tls_terminated_by_proxy" in e
+        for e in app_control_errors(proxied)
+    )
+    assert not app_control_transport(proxied, raw_peer="127.0.0.1", origin=None)
+
+    # The transport predicate refuses on its own, independent of app_control_errors.
+    import sonder_runtime.platform.app_control_config as acc
+
+    original = acc.app_control_errors
+    acc.app_control_errors = lambda config: []
+    try:
+        assert not app_control_transport(proxied, raw_peer="127.0.0.1", origin=None)
+    finally:
+        acc.app_control_errors = original
+
+
+def test_browser_mode_behind_proxy_still_works_without_native(tmp_path):
+    from sonder_runtime.platform.app_control_config import app_control_errors
+
+    _, state, _, _ = enabled(tmp_path)
+    cfg = state["config"]
+    cfg = replace(
+        cfg,
+        server=replace(
+            cfg.server, cors_origins=("https://app.test",), tls_terminated_by_proxy=True
+        ),
+        app_control=replace(
+            cfg.app_control,
+            app_origins=("https://app.test",),
+            proxy_cidrs=("192.0.2.0/24",),
+            proxy_only_backend=True,
+            allow_numeric_loopback_native=False,
+        ),
+    )
+    assert app_control_errors(cfg) == []
+    assert app_control_transport(cfg, raw_peer="192.0.2.3", origin="https://app.test")

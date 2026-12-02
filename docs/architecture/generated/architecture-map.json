@@ -38,7 +38,7 @@
   ],
   "layers": [
     {
-      "file_count": 548,
+      "file_count": 549,
       "name": "adapters",
       "python_files": [
         "sonder_runtime/adapters/__init__.py",
@@ -67,6 +67,7 @@
         "sonder_runtime/adapters/artifact_fetch.py",
         "sonder_runtime/adapters/artifact_grounding.py",
         "sonder_runtime/adapters/artifact_risk.py",
+        "sonder_runtime/adapters/asset_workspace.py",
         "sonder_runtime/adapters/autopilot_reality.py",
         "sonder_runtime/adapters/backup.py",
         "sonder_runtime/adapters/backup_gateway.py",
@@ -592,7 +593,7 @@
       ]
     },
     {
-      "file_count": 462,
+      "file_count": 463,
       "name": "application",
       "python_files": [
         "sonder_runtime/application/__init__.py",
@@ -652,6 +653,7 @@
         "sonder_runtime/application/chat/handle_chat.py",
         "sonder_runtime/application/chat/handoff_receipts.py",
         "sonder_runtime/application/chat/honesty.py",
+        "sonder_runtime/application/chat/lane_followups.py",
         "sonder_runtime/application/chat/lanes.py",
         "sonder_runtime/application/chat/model_fitness.py",
         "sonder_runtime/application/chat/provider_bridge.py",
