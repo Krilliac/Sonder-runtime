@@ -18,6 +18,12 @@ from dataclasses import dataclass, replace
 from typing import Any
 
 from sonder_runtime.application.chat.handoff_receipts import ChatWorkResult
+from sonder_runtime.application.chat.honesty import guard_unbacked_work_run_claim
+from sonder_runtime.application.chat.lane_followups import (
+    bounded_run_lookup,
+    lane_retry_objective,
+    mark_lane_records,
+)
 from sonder_runtime.application.chat.provider_bridge import degradation_scope
 from sonder_runtime.application.routing.execution_mode_service import (
     VALID_EXECUTION_MODES,
@@ -41,7 +47,7 @@ from ..chat_tool_stream import (
     write_tool_chunk as chat_write_tool_chunk,
 )
 from ..client_tools import merge_client_tool_receipt
-from ..media_routes import run_chat_media_route
+from ..media_routes import request_has_image_attachment, run_chat_media_route
 from ..serve_policy import (
     maybe_temperature_override,
     serve_temperature,
@@ -660,6 +666,19 @@ def handle_chat_completions(
             else item
             for item in history
         ]
+    # A lane turn is recognised only by a work run this caller owns (the
+    # server's record), never by prose; one bounded, memoized lookup per request.
+    work_principal = serve_mod._state_principal(context)
+    owned_work_run = bounded_run_lookup(
+        lambda run_id: serve_mod._WORK_RUNNER.get(run_id, work_principal) is not None,
+    )
+    # A bare "try again" right after a work-lane turn repeats that lane request.
+    lane_retry = lane_retry_objective(prompt, history or (), owned_work_run)
+    # A lane turn's acknowledgement and control text are host output: replayed
+    # as an assistant reply, a tool-less model imitates them (and invents a
+    # work-run id).  Keep the lane output, marked as a host record.
+    if history:
+        history = mark_lane_records(history, owned_work_run)
 
     account_header = handler.headers.get("X-Sonder-Account-Token", "")
     auth_header = handler.headers.get("Authorization", "")
@@ -1117,6 +1136,7 @@ def handle_chat_completions(
                         model3d_generation=deps.model3d_generation_mod,
                         logger=logger,
                         media_permitted=media_permitted,
+                        has_image_attachment=request_has_image_attachment(messages),
                     )
                     if media_reply is not None:
                         reply, response_model, response_tier = (
@@ -1126,10 +1146,11 @@ def handle_chat_completions(
                         )
                 if structured_schema is None and reply is None and allow_control_routes:
                     work_session_ref = session or handler._correlation()
+                    work_prompt = lane_retry or prompt
                     reply = serve_mod._handle_work_intent(
-                        prompt,
+                        work_prompt,
                         project=serve_mod._work_project_for_request(
-                            project, storage_project, prompt, context,
+                            project, storage_project, work_prompt, context,
                         ),
                         authorized=serve_mod._developer_authorized(context),
                         context=context,
@@ -1338,6 +1359,18 @@ def handle_chat_completions(
                         response_model = turn.resolved_model
                         response_tier = turn.resolved_tier
 
+            if (
+                turn is not None
+                and reply is None
+                and structured_schema is None
+                and not execution_routed
+                and isinstance(content, str)
+            ):
+                # Plain chat cannot start work: withhold a reply that claims a
+                # work run this caller does not own (or imitates the lane ack).
+                content = guard_unbacked_work_run_claim(
+                    content, owned_work_run, user_text=prompt,
+                )
             serve_mod._record_chat(
                 "assistant",
                 content,

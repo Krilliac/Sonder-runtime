@@ -11,6 +11,7 @@ import re
 from datetime import datetime
 from typing import Any, Iterable
 
+from sonder_runtime.domain.execution_route_formatting import split_route_header
 from sonder_runtime.domain.security import redaction
 
 _TERMINAL = frozenset({"done", "finished", "completed", "passed", "success", "succeeded", "failed", "error", "cancelled", "canceled", "blocked", "interrupted", "task_drift", "paused"})
@@ -403,6 +404,22 @@ def activity_progress(snapshot: Any, run_id=""):
     return _rate_limit(result, 1000)
 
 
+# Work-run statuses whose lane actually produced its result. Any other terminal
+# status (refused, failed, busy, cancelled, ...) must never be narrated as a
+# completed agent, whatever the request's activity span recorded.
+COMPLETED_WORK_STATUSES = frozenset({"returned", "delegated"})
+
+
+def unsuccessful_work_summary(status: Any, output: Any = "") -> str:
+    """Final narration for a work run that did not complete its lane."""
+    label = _text(status, 40) or "unknown"
+    body = split_route_header(output if isinstance(output, str) else "")[1].strip()
+    reason = _clip(body.splitlines()[0], 220) if body else ""
+    if reason:
+        return "Work %s; the lane did not complete. Reason: %s" % (label, reason)
+    return "Work %s; the lane did not complete. No output was recorded." % label
+
+
 def fanout_progress(snapshot: Any, run_id=""):
     data = snapshot if isinstance(snapshot, dict) else {}
     result = []
@@ -447,4 +464,4 @@ def bounded_progress(rows, run_id="", limit=24):
     return _rate_limit([{**row, "run_id": run_id or row["run_id"]} for row in rows], limit)
 
 
-__all__ = ["acknowledgement", "activity_progress", "autopilot_progress", "fanout_progress", "fleet_progress", "progress", "bounded_progress"]
+__all__ = ["COMPLETED_WORK_STATUSES", "acknowledgement", "activity_progress", "autopilot_progress", "fanout_progress", "fleet_progress", "progress", "bounded_progress", "unsuccessful_work_summary"]
