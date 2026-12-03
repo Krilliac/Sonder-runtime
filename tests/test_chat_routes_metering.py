@@ -350,3 +350,49 @@ def test_meter_refusal_records_one_terminal_metric(tmp_path, monkeypatch):
     assert payloads[-1][0] == 429
     assert metrics == ["rate_limited"]
     assert _used_tokens(db_path) == 0
+
+
+def test_run_chat_media_route_defaults_to_fail_closed():
+    import logging
+    from sonder_runtime.interfaces.http.media_routes import run_chat_media_route
+
+    invoked: list[str] = []
+    intents = SimpleNamespace(
+        classify_3d_model_generation=lambda p: p,
+        classify_gif_generation=lambda p: p,
+        classify_image_generation=lambda p: p,
+    )
+    image_gen = SimpleNamespace(
+        generate_chat_gif=lambda *_a, **_kw: invoked.append("gif"),
+        generate_chat_image=lambda *_a, **_kw: invoked.append("image"),
+    )
+    model3d_gen = SimpleNamespace(
+        generate_chat_3d_model=lambda *_a, **_kw: invoked.append("3d"),
+    )
+
+    reply, model, tier = run_chat_media_route(
+        prompt="draw a sunset",
+        model="sonder",
+        allow_media_route=True,
+        explicit_image_model=False,
+        intents=intents,
+        image_generation=image_gen,
+        model3d_generation=model3d_gen,
+        logger=logging.getLogger("test.media"),
+    )
+    assert (reply, model, tier) == (None, "sonder", "")
+    assert invoked == []
+
+    reply2, model2, tier2 = run_chat_media_route(
+        prompt="draw a sunset",
+        model="flux-schnell",
+        allow_media_route=True,
+        explicit_image_model=True,
+        intents=intents,
+        image_generation=image_gen,
+        model3d_generation=model3d_gen,
+        logger=logging.getLogger("test.media"),
+    )
+    assert "requires developer or admin authentication" in (reply2 or "")
+    assert (model2, tier2) == ("flux-schnell", "image")
+    assert invoked == []

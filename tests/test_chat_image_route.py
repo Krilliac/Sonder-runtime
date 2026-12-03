@@ -248,6 +248,7 @@ def _route(prompt, **overrides):
         prompt=prompt, model="sonder", allow_media_route=True, explicit_image_model=False,
         intents=intents, image_generation=generator, model3d_generation=model3d,
         logger=logging.getLogger("test_chat_image_route"),
+        media_permitted=True,
     )
     kwargs.update(overrides)
     return media_routes.run_chat_media_route(**kwargs), calls
