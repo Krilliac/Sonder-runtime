@@ -143,7 +143,15 @@ def _run_serve_main(monkeypatch, setting, recorded):
     monkeypatch.setattr(ts, "_validate_bind_security", lambda _host, **_kwargs: None)
     monkeypatch.setattr(ts, "_machine_host_names", lambda: None)
     monkeypatch.setattr(ts, "_selected_listener_port", lambda _config: 0)
-    monkeypatch.setattr(ts, "_WORK_RUNNER", SimpleNamespace(reconcile=lambda: None))
+    monkeypatch.setattr(
+        ts,
+        "_WORK_RUNNER",
+        SimpleNamespace(
+            reconcile=lambda: None,
+            start_periodic_reconcile_logged=lambda _logger: None,
+            stop_periodic_reconcile=lambda: None,
+        ),
+    )
     monkeypatch.setattr(ts, "_register_telemetry_drain", lambda *_a, **_k: False)
     monkeypatch.setattr(ts, "_live_telemetry_application", lambda: None)
     monkeypatch.setattr(ts, "_warn_if_local_open", lambda: None)

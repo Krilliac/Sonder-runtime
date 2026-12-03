@@ -3699,10 +3699,7 @@ def main(
             ).start()
         )
         recover_jobs_at_startup(application, guard=job_recovery_guard, logger=_serve_logger)
-        try:
-            _WORK_RUNNER.reconcile()
-        except Exception:
-            _serve_logger.error("HTTP work run reconciliation failed at startup", exc_info=True)
+        _WORK_RUNNER.start_periodic_reconcile_logged(_serve_logger)
 
         def _warm_command_catalog():
             # Without this the first slash command builds the catalog (an AST
@@ -3753,6 +3750,7 @@ def main(
     finally:
         _serve_logger.info("HTTP server shutting down")
         cloud_refresh_stop.set()
+        cleanup("work-reconciler", lambda: _WORK_RUNNER.stop_periodic_reconcile())
         if startup_completed and lifecycle is not None:
             coordinator = getattr(lifecycle, "coordinator", None)
             if not getattr(coordinator, "draining", False):
