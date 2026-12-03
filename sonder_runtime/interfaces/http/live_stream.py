@@ -506,10 +506,20 @@ def write_stream_body(handler, chunk, iid, model, content, elapsed_ms, receipt,
             activity_out["tokens_in"] = receipt_usage["prompt_tokens"]
             activity_out["tokens_out"] = receipt_usage["completion_tokens"]
 
+        raw_finish = (receipt_out or {}).get("finish_reason") or (receipt_out or {}).get("done_reason")
+        norm_finish = raw_finish.strip().lower() if isinstance(raw_finish, str) else ""
+        if norm_finish == "length" and not receipt_out.get("truncated"):
+            receipt_out["truncated"] = True
         final_receipt = receipt_out if receipt_out else receipt
+        if (final_receipt or {}).get("truncated") or norm_finish == "length":
+            stream_finish_reason = "length"
+        elif norm_finish == "content_filter":
+            stream_finish_reason = "content_filter"
+        else:
+            stream_finish_reason = "stop"
         terminal_frame = chunk(
             iid, model, {},
-            finish_reason="length" if (final_receipt or {}).get("truncated") else "stop",
+            finish_reason=stream_finish_reason,
             elapsed_ms=elapsed_ms,
             receipt=final_receipt, activity=activity_out,
         ).encode("utf-8")
