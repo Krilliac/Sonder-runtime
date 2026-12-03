@@ -284,9 +284,13 @@ class RunLimits:
       scope outlives a crashed server by at most that. Per process it keeps
       ``RLIMIT_FSIZE`` and pins ``RLIMIT_STACK`` (hard = soft). Teardown
       SIGKILLs everything still in the scope, so a descendant that called
-      setsid() does not outlive the run. If systemd-run cannot start the
-      scope, the target never runs: the result is a "could not apply run
-      limits" error and the probe is repeated on the next run. Address
+      setsid() does not outlive the run; it always runs, by the run's own
+      random unit name, whatever the target did. If systemd-run cannot
+      start the scope, the target never runs: the result is a "could not
+      apply run limits" error and the probe is repeated on the next run.
+      That label comes from a byte a shim writes on a pipe it closes before
+      exec'ing the target, so the target cannot reach it; it decides only
+      the label, never teardown. Address
       space is not limited, so node, the JVM and Go can start; memory is
       charged when pages are touched, so an untouched calloc does not
       count. A child that reaches the user's systemd bus itself (its
@@ -1110,14 +1114,14 @@ class _ScopeSupport:
     Immutable; computed once per process by ``_linux_scope_support``.
     ``bus_address`` is the user manager's D-Bus address (user scopes only).
     ``cpu_quota`` is whether the probe scope's cpu.max showed CPUQuota.
+    ``shim_python`` runs the start shim (``_SCOPE_SHIM_SOURCE``).
     """
 
     available: bool
     detail: str
     systemd_run: str = ""
     systemctl: str = ""
-    env_program: str = ""
-    shell_program: str = ""
+    shim_python: str = ""
     user_scope: bool = False
     bus_address: str = ""
     cpu_quota: bool = False
@@ -1179,19 +1183,23 @@ def _scope_unit_stem():
 
 def _scope_argv(
     support, unit_stem, argv, *, memory_bytes, task_limit, runtime_max_seconds,
-    marker_path, cpu_quota_percent=None,
+    marker_fd, cpu_quota_percent=None,
 ):
     """systemd-run argv that starts ``argv`` in a new bounded transient scope.
 
     systemd-run creates the scope, moves itself into it and then execs the
     command, so the Popen child keeps its pid and every descendant lands in
-    the scope's cgroup. The first command it execs is a one-line shell shim
-    that creates ``marker_path`` before exec'ing the target: the file means
-    the scope started (whatever the target then did), its absence means
-    systemd-run failed before exec. (A file rather than an inherited pipe:
-    dash cannot redirect to a descriptor above 9.) ``env -u`` drops the bus
-    address the wrapper needed and the scope's INVOCATION_ID from the
-    child's environment. ``cpu_quota_percent`` None omits CPUQuota.
+    the scope's cgroup. ``argv[0]`` must be an absolute path.
+
+    The command systemd-run execs is a Python shim (``_SCOPE_SHIM_SOURCE``)
+    that writes one byte to the inherited pipe ``marker_fd``, closes it,
+    and execs the target without the bus address the wrapper needed or the
+    scope's INVOCATION_ID. The byte only says the scope started; it labels
+    a run whose wrapper failed and resets the probe cache, and never decides
+    teardown. The target cannot reach it: the only write end it could have
+    inherited is closed before exec. (Python rather than sh because dash
+    cannot redirect to a descriptor above 9, and pass_fds keeps the
+    parent's number.) ``cpu_quota_percent`` None omits CPUQuota.
     """
     wrapped = [support.systemd_run]
     if support.user_scope:
@@ -1207,33 +1215,37 @@ def _scope_argv(
     if cpu_quota_percent is not None:
         wrapped.append("--property=CPUQuota=%d%%" % cpu_quota_percent)
     wrapped.extend((
-        "--", support.shell_program, "-c", _SCOPE_SHIM, "sonder-run-scope", marker_path,
-        support.env_program,
-        "-u", "DBUS_SESSION_BUS_ADDRESS", "-u", "INVOCATION_ID", "--",
-        *argv,
+        "--", support.shim_python, "-I", "-S", "-c", _SCOPE_SHIM_SOURCE,
+        str(marker_fd), *argv,
     ))
     return wrapped
 
 
-_SCOPE_SHIM = ': > "$1" || exit 125; shift; exec "$@"'
+# argv: [marker fd, absolute target, target args...]. One line, no imports
+# beyond os and sys, so it starts in a few milliseconds under -I -S.
+_SCOPE_SHIM_SOURCE = (
+    "import os, sys; fd = int(sys.argv[1]); os.write(fd, b'x'); os.close(fd); "
+    "env = {k: v for k, v in os.environ.items() "
+    "if k not in ('DBUS_SESSION_BUS_ADDRESS', 'INVOCATION_ID')}; "
+    "os.execve(sys.argv[2], sys.argv[2:], env)"
+)
 
 
-def _new_scope_marker():
-    """A marker path in a fresh private (0700) directory, not yet created."""
-    return os.path.join(tempfile.mkdtemp(prefix="sonder-scope-"), "started")
+def _scope_marker_seen(read_fd):
+    """Whether the scope shim wrote its byte; always closes ``read_fd``.
 
-
-def _scope_marker_seen(marker_path):
-    """Whether the scope shim created ``marker_path``; removes its directory.
-
-    Checked once the child has exited. Only the shim, which runs after
-    systemd-run started the scope and before the target, creates it; if
-    systemd-run fails nothing runs that could.
+    Called once the child has exited: the parent closed its write end
+    after spawning, the shim closes its copy before exec'ing the target,
+    and a systemd-run that failed has exited. The read is non-blocking in
+    case a write end were somehow still open, which counts as not started.
     """
     try:
-        return os.path.exists(marker_path)
+        os.set_blocking(read_fd, False)
+        return os.read(read_fd, 1) == b"x"
+    except BlockingIOError:
+        return False
     finally:
-        shutil.rmtree(os.path.dirname(marker_path), ignore_errors=True)
+        os.close(read_fd)
 
 
 def _scope_wrapper_environment(support, environment):
@@ -1250,14 +1262,11 @@ def _probe_scope_support():
         return _ScopeSupport(False, "systemd scopes are Linux-only")
     systemd_run = shutil.which("systemd-run")
     systemctl = shutil.which("systemctl")
-    env_program = shutil.which("env")
-    shell_program = shutil.which("sh")
+    shim_python = sys.executable
     if not systemd_run or not systemctl:
         return _ScopeSupport(False, "systemd-run or systemctl is not on PATH")
-    if not env_program or not os.path.isabs(env_program):
-        return _ScopeSupport(False, "no absolute env executable")
-    if not shell_program or not os.path.isabs(shell_program):
-        return _ScopeSupport(False, "no absolute sh executable")
+    if not shim_python or not os.path.isabs(shim_python):
+        return _ScopeSupport(False, "no absolute Python executable for the scope shim")
     user_scope = os.geteuid() != 0
     bus_address = ""
     if user_scope:
@@ -1267,30 +1276,29 @@ def _probe_scope_support():
         bus_address = "unix:path=" + bus_path
     candidate = _ScopeSupport(
         True, "", systemd_run=systemd_run, systemctl=systemctl,
-        env_program=env_program, shell_program=shell_program,
-        user_scope=user_scope, bus_address=bus_address,
+        shim_python=shim_python, user_scope=user_scope, bus_address=bus_address,
     )
     unit_stem = _scope_unit_stem()
+    marker_read, marker_write = os.pipe()
     try:
-        marker_path = _new_scope_marker()
-    except OSError as exc:
-        return _ScopeSupport(False, "scope probe failed: %s" % type(exc).__name__)
-    argv = _scope_argv(
-        candidate, unit_stem, [sys.executable, "-I", "-c", _SCOPE_PROBE_SOURCE],
-        memory_bytes=_SCOPE_PROBE_MEMORY_BYTES, task_limit=_SCOPE_PROBE_TASKS,
-        runtime_max_seconds=15 + _SCOPE_RUNTIME_GRACE_SECONDS,
-        marker_path=marker_path, cpu_quota_percent=_SCOPE_PROBE_CPU_PERCENT,
-    )
-    try:
-        probe = subprocess.run(
-            argv, stdin=subprocess.DEVNULL, capture_output=True, text=True,
-            timeout=15, check=False, close_fds=True,
-            env=_scope_wrapper_environment(candidate, _child_environment()),
+        argv = _scope_argv(
+            candidate, unit_stem, [sys.executable, "-I", "-c", _SCOPE_PROBE_SOURCE],
+            memory_bytes=_SCOPE_PROBE_MEMORY_BYTES, task_limit=_SCOPE_PROBE_TASKS,
+            runtime_max_seconds=15 + _SCOPE_RUNTIME_GRACE_SECONDS,
+            marker_fd=marker_write, cpu_quota_percent=_SCOPE_PROBE_CPU_PERCENT,
         )
+        try:
+            probe = subprocess.run(
+                argv, stdin=subprocess.DEVNULL, capture_output=True, text=True,
+                timeout=15, check=False, close_fds=True, pass_fds=(marker_write,),
+                env=_scope_wrapper_environment(candidate, _child_environment()),
+            )
+        finally:
+            os.close(marker_write)
     except (OSError, subprocess.SubprocessError) as exc:
-        _scope_marker_seen(marker_path)
+        os.close(marker_read)
         return _ScopeSupport(False, "scope probe failed: %s" % type(exc).__name__)
-    started = _scope_marker_seen(marker_path)
+    started = _scope_marker_seen(marker_read)
     fields = (probe.stdout or "").split()
     if probe.returncode != 0 or len(fields) != 6 or not started:
         detail = " ".join((probe.stderr or probe.stdout or "").split())[:240]
@@ -1382,7 +1390,7 @@ def _run_child(cmd, cwd, stdin, timeout, language, limits=None, mechanism=None):
         )
     launch = cmd
     scope = None
-    marker_path = None
+    marker_read = marker_write = None
     scope_started = None
     try:
         popen_kwargs = {
@@ -1409,40 +1417,45 @@ def _run_child(cmd, cwd, stdin, timeout, language, limits=None, mechanism=None):
             popen_kwargs["start_new_session"] = True
             if limits is not None and mechanism == "systemd_scope":
                 support = _linux_scope_support()
-                # Resolve here: inside the wrapper a missing interpreter
-                # would be env's exit 127, not the runner's clean message.
+                # Resolve here: the shim execs an absolute path, and a missing
+                # interpreter should get the runner's clean message.
                 program = shutil.which(cmd[0], path=popen_kwargs["env"].get("PATH")) if cmd else None
                 if program is None:
                     raise FileNotFoundError(cmd[0] if cmd else "(empty)")
                 scope_stem = _scope_unit_stem()
-                marker_path = _new_scope_marker()
+                marker_read, marker_write = os.pipe()
                 launch = _scope_argv(
                     support, scope_stem, [program, *cmd[1:]],
                     memory_bytes=limits.job_memory_bytes,
                     task_limit=limits.effective_task_limit,
                     runtime_max_seconds=int(math.ceil(timeout)) + _SCOPE_RUNTIME_GRACE_SECONDS,
-                    marker_path=marker_path,
+                    marker_fd=marker_write,
                     cpu_quota_percent=limits.cpu_quota_percent if support.cpu_quota else None,
                 )
+                popen_kwargs["pass_fds"] = (marker_write,)
                 popen_kwargs["env"] = _scope_wrapper_environment(support, popen_kwargs["env"])
                 popen_kwargs["preexec_fn"] = _posix_scope_preexec(limits)
                 scope = _scope_token(support, scope_stem)
             elif limits is not None:
                 popen_kwargs["preexec_fn"] = _posix_limit_preexec(limits)
-        proc = subprocess.Popen(
-            launch,
-            **popen_kwargs,
-        )
+        try:
+            proc = subprocess.Popen(
+                launch,
+                **popen_kwargs,
+            )
+        finally:
+            if marker_write is not None:
+                os.close(marker_write)
     except FileNotFoundError:
-        if marker_path is not None:
-            _scope_marker_seen(marker_path)
+        if marker_read is not None:
+            os.close(marker_read)
         missing = SUPPORTED_LANGUAGES.get(language, {}).get(
             "missing", "executable not found: %s" % (cmd[0] if cmd else "(empty)")
         )
         return _error_result(language, cwd, timeout, missing)
     except (OSError, subprocess.SubprocessError) as exc:
-        if marker_path is not None:
-            _scope_marker_seen(marker_path)
+        if marker_read is not None:
+            os.close(marker_read)
         if limits is None:
             raise
         # Missing rlimit support, or the child's preexec_fn failed to set
@@ -1484,17 +1497,19 @@ def _run_child(cmd, cwd, stdin, timeout, language, limits=None, mechanism=None):
                 os.killpg(proc.pid, signal.SIGKILL)
             except (OSError, ProcessLookupError):
                 pass
-        if marker_path is not None:
-            scope_started = _scope_marker_seen(marker_path)
-        if scope is not None and scope_started:
-            # The cgroup also holds descendants that left the process group.
-            # A scope that never started is not ours to kill: its name may
-            # belong to a live unit (that is one way systemd-run fails).
+        if scope is not None:
+            # Always, by our own random unit name: the cgroup also holds
+            # descendants that left the process group. Nothing the target
+            # can write, delete or print decides whether this runs.
             _stop_scope(scope)
+        if marker_read is not None:
+            scope_started = _scope_marker_seen(marker_read)
         _release_job(proc)
     if scope_started is False:
-        # systemd-run exited before exec'ing the shim: the target never ran.
-        # Re-probe next time (the manager may have gone), refuse this run.
+        # No byte from the shim: systemd-run exited before exec'ing it, so the
+        # target never ran (the target cannot reach the pipe, so it cannot
+        # fake this either way). Label the run as refused and re-probe next
+        # time, since the manager may have gone.
         _reset_scope_support()
         detail = " ".join(_decode_child_output(stderr).split())[:240]
         return _error_result(

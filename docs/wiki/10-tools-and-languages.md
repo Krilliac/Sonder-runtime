@@ -80,10 +80,12 @@ its threads and processes (default `max(8 * process_limit, 128)`), `CPUQuota`
 cpu controller apply it (otherwise CPU is bounded only by the timeout, as on
 Windows), `RuntimeMaxSec` of the timeout plus 30 s (so a scope left by a
 crashed server still ends), `RLIMIT_FSIZE`, and a stack limit it cannot raise;
-the scope is SIGKILLed at the end, so a `setsid()` descendant does not outlive
-the run. Address space is not limited, so node, the JVM and Go start. If
-systemd-run cannot start the scope, the target never runs: the run returns a
-"could not apply run limits" error and the next run probes again.
+the scope is always SIGKILLed by its random unit name at the end, so a
+`setsid()` descendant does not outlive the run whatever the target did.
+Address space is not limited, so node, the JVM and Go start. If systemd-run
+cannot start the scope, the target never runs: the run returns a "could not
+apply run limits" error and the next run probes again. That label comes from
+a pipe the target cannot reach and never decides teardown.
 `rlimit` (any other POSIX host): `RLIMIT_NPROC`, `RLIMIT_AS` and
 `RLIMIT_FSIZE` per process, as before; those charge every task of the uid and
 reserved address space, so threaded runtimes usually cannot start there.

@@ -277,17 +277,16 @@ def test_posix_preexec_fails_closed_without_the_resource():
         code_runner._posix_limit_preexec(code_runner.RunLimits(), resource_module=Missing({}))
 
 
-def _play_shim(argv):
-    """Do what the scope shim does: create the marker named after its $0."""
-    if "sonder-run-scope" in argv:
-        with open(argv[argv.index("sonder-run-scope") + 1], "w"):
-            pass
+def _play_shim(kwargs):
+    """Do what the scope shim does: write its byte to the passed pipe."""
+    if kwargs.get("pass_fds"):
+        os.write(kwargs["pass_fds"][0], b"x")
 
 
 def _spawn_spy(monkeypatch, mechanism, *, scope_starts=True, returncode=0, stderr=b""):
     """Run _run_process against a fake Popen; return what it was given.
 
-    For a scope run the fake plays the shim: it creates the start marker
+    For a scope run the fake plays the shim: it writes the start byte
     unless ``scope_starts`` is False (systemd-run failed).
     """
     seen = {}
@@ -300,7 +299,7 @@ def _spawn_spy(monkeypatch, mechanism, *, scope_starts=True, returncode=0, stder
     def fake_popen(cmd, **kwargs):
         seen["cmd"], seen["kwargs"] = cmd, kwargs
         if scope_starts:
-            _play_shim(cmd)
+            _play_shim(kwargs)
         return Proc()
 
     monkeypatch.setattr(code_runner.os, "name", "posix", raising=False)
@@ -362,15 +361,15 @@ def test_runs_without_limits_report_no_mechanism(monkeypatch, tmp_path):
 
 _SUPPORT = code_runner._ScopeSupport(
     True, "test", systemd_run="/usr/bin/systemd-run", systemctl="/usr/bin/systemctl",
-    env_program="/usr/bin/env", shell_program="/bin/sh", user_scope=True,
+    shim_python="/usr/bin/python3", user_scope=True,
     bus_address="unix:path=/run/user/1000/bus", cpu_quota=True,
 )
 
 
-def _argv(support, argv, *, cpu=200, marker="/tmp/m/started", stem="sonder-run-x"):
+def _argv(support, argv, *, cpu=200, marker=17, stem="sonder-run-x"):
     return code_runner._scope_argv(
         support, stem, argv, memory_bytes=1234, task_limit=56,
-        runtime_max_seconds=40, marker_path=marker, cpu_quota_percent=cpu,
+        runtime_max_seconds=40, marker_fd=marker, cpu_quota_percent=cpu,
     )
 
 
@@ -380,8 +379,7 @@ def test_scope_argv_bounds_the_tree_and_strips_the_bus():
         "--collect", "--unit=sonder-run-x", "--property=MemoryMax=1234",
         "--property=MemorySwapMax=0", "--property=TasksMax=56",
         "--property=RuntimeMaxSec=40", "--property=CPUQuota=200%", "--",
-        "/bin/sh", "-c", ': > "$1" || exit 125; shift; exec "$@"', "sonder-run-scope",
-        "/tmp/m/started", "/usr/bin/env", "-u", "DBUS_SESSION_BUS_ADDRESS", "-u", "INVOCATION_ID", "--",
+        "/usr/bin/python3", "-I", "-S", "-c", code_runner._SCOPE_SHIM_SOURCE, "17",
         "/bin/node", "a.js",
     ]
     system = dataclasses.replace(_SUPPORT, user_scope=False)
@@ -390,16 +388,49 @@ def test_scope_argv_bounds_the_tree_and_strips_the_bus():
 
 
 def test_scope_marker_tells_a_started_scope_from_a_wrapper_failure():
-    started = code_runner._new_scope_marker()
-    directory = os.path.dirname(started)
-    assert os.path.isdir(directory) and not os.path.exists(started)
-    with open(started, "w"):
-        pass
-    assert code_runner._scope_marker_seen(started) is True
-    assert not os.path.exists(directory)  # cleaned up either way
-    failed = code_runner._new_scope_marker()
-    assert code_runner._scope_marker_seen(failed) is False
-    assert not os.path.exists(os.path.dirname(failed))
+    read_fd, write_fd = os.pipe()
+    os.write(write_fd, b"x")
+    os.close(write_fd)
+    assert code_runner._scope_marker_seen(read_fd) is True
+    read_fd, write_fd = os.pipe()
+    os.close(write_fd)  # systemd-run exited without exec'ing the shim
+    assert code_runner._scope_marker_seen(read_fd) is False
+    read_fd, write_fd = os.pipe()
+    try:
+        assert code_runner._scope_marker_seen(read_fd) is False  # never blocks
+    finally:
+        os.close(write_fd)
+
+
+@posix_only
+def test_scope_shim_signals_closes_its_fd_and_strips_the_bus(tmp_path):
+    # Run the real shim (no systemd): it writes the byte, closes the fd
+    # before exec, and the target sees neither the fd nor the bus address.
+    read_fd, write_fd = os.pipe()
+    target = [sys.executable, "-c", (
+        "import os; fds = ','.join(sorted(os.listdir('/proc/self/fd'), key=int)) "
+        "if os.path.isdir('/proc/self/fd') else 'nofd'; "
+        "print(fds, 'DBUS_SESSION_BUS_ADDRESS' in os.environ, "
+        "'INVOCATION_ID' in os.environ, os.environ.get('KEEP'))"
+    )]
+    try:
+        done = subprocess.run(
+            [sys.executable, "-I", "-S", "-c", code_runner._SCOPE_SHIM_SOURCE,
+             str(write_fd), *target],
+            pass_fds=(write_fd,), capture_output=True, text=True, timeout=30,
+            env={**os.environ, "DBUS_SESSION_BUS_ADDRESS": "x", "INVOCATION_ID": "y",
+                 "KEEP": "kept"},
+        )
+    finally:
+        os.close(write_fd)
+    assert code_runner._scope_marker_seen(read_fd) is True
+    assert done.returncode == 0, done
+    fds, has_bus, has_invocation, kept = done.stdout.split()
+    assert (has_bus, has_invocation, kept) == ("False", "False", "kept")
+    if fds != "nofd":  # macOS has no /proc
+        # stdio plus the descriptor listdir itself opened: the marker's
+        # write end did not reach the target.
+        assert fds == "0,1,2,3", fds
 
 
 def test_scope_run_wraps_the_command_and_always_stops_the_scope(monkeypatch, tmp_path):
@@ -426,12 +457,11 @@ def test_scope_run_wraps_the_command_and_always_stops_the_scope(monkeypatch, tmp
 
     assert out["limits_mechanism"] == "systemd_scope"
     assert out["ok"] is True, out
-    marker = seen["cmd"][seen["cmd"].index("sonder-run-scope") + 1]
-    assert not os.path.exists(os.path.dirname(marker))
+    marker = seen["kwargs"]["pass_fds"][0]
     assert seen["cmd"] == code_runner._scope_argv(
         _SUPPORT, "sonder-run-test", ["/opt/node/bin/node", "snippet.js"],
         memory_bytes=limits.job_memory_bytes, task_limit=99,
-        runtime_max_seconds=10 + 30, marker_path=marker, cpu_quota_percent=200,
+        runtime_max_seconds=10 + 30, marker_fd=marker, cpu_quota_percent=200,
     )
     assert seen["kwargs"]["preexec_fn"] == "scope-plan"
     assert seen["kwargs"]["start_new_session"] is True
@@ -462,18 +492,17 @@ def test_scope_without_cpu_controller_omits_the_quota(monkeypatch, tmp_path):
 
 
 def test_wrapper_failure_refuses_the_run_and_resets_the_probe(monkeypatch, tmp_path):
-    # systemd-run exits 1 before exec'ing the shim: no marker file. The
-    # result must not look like the target's own exit status 1, and the
-    # unit name (possibly someone else's live scope) must not be killed.
+    # systemd-run exits 1 before exec'ing the shim: no start byte. The
+    # result must not look like the target's own exit status 1. Teardown
+    # still runs: the signal only labels the run.
     _scope_spy(
         monkeypatch, scope_starts=False, returncode=1,
         stderr=b"Failed to connect to bus: No such file or directory\n",
     )
     resets = []
+    stopped = []
     monkeypatch.setattr(code_runner, "_reset_scope_support", lambda: resets.append(1))
-    monkeypatch.setattr(
-        code_runner, "_stop_scope", lambda token: pytest.fail("no scope of ours to stop"),
-    )
+    monkeypatch.setattr(code_runner, "_stop_scope", stopped.append)
 
     out = code_runner._run_process(
         ["node", "a.js"], str(tmp_path), "", 10, "javascript", limits=code_runner.RunLimits(),
@@ -485,10 +514,18 @@ def test_wrapper_failure_refuses_the_run_and_resets_the_probe(monkeypatch, tmp_p
     assert out["error"].startswith("could not apply run limits (systemd scope did not start)")
     assert "Failed to connect to bus" in out["error"]
     assert resets == [1]
+    assert len(stopped) == 1
 
 
 def test_target_exit_one_after_the_scope_started_is_an_ordinary_result(monkeypatch, tmp_path):
-    _scope_spy(monkeypatch, scope_starts=True, returncode=1, stderr=b"boom\n")
+    # Even a target that prints systemd-run's failure text is labelled by
+    # the shim's byte, which it cannot reach, not by its output.
+    _scope_spy(
+        monkeypatch, scope_starts=True, returncode=1,
+        stderr=b"Failed to start transient scope unit: forged\n",
+    )
+    stopped = []
+    monkeypatch.setattr(code_runner, "_stop_scope", stopped.append)
     monkeypatch.setattr(
         code_runner, "_reset_scope_support", lambda: pytest.fail("the probe must stay cached"),
     )
@@ -498,6 +535,7 @@ def test_target_exit_one_after_the_scope_started_is_an_ordinary_result(monkeypat
     assert out["ok"] is False
     assert out["returncode"] == 1
     assert "could not apply" not in (out.get("error") or "")
+    assert len(stopped) == 1
 
 
 def test_wrapper_failure_makes_the_next_run_probe_again(monkeypatch, tmp_path):
@@ -563,6 +601,7 @@ def probe_host(monkeypatch):
     host = {"stdout": "", "returncode": 0, "runs": []}
     monkeypatch.setattr(code_runner, "_SCOPE_SUPPORT", None)
     monkeypatch.setattr(code_runner.sys, "platform", "linux")
+    monkeypatch.setattr(code_runner.sys, "executable", "/usr/bin/python3")
     monkeypatch.setattr(code_runner.os, "geteuid", lambda: 1000, raising=False)
     monkeypatch.setattr(code_runner, "_scope_unit_stem", lambda: "sonder-run-probe")
     monkeypatch.setattr(
@@ -582,7 +621,7 @@ def probe_host(monkeypatch):
     def fake_run(argv, **kwargs):
         host["runs"].append((argv, kwargs))
         if host["marker"]:
-            _play_shim(argv)
+            _play_shim(kwargs)
         return subprocess.CompletedProcess(argv, host["returncode"], host["stdout"], "")
 
     monkeypatch.setattr(code_runner.subprocess, "run", fake_run)
@@ -749,7 +788,10 @@ def test_scope_runs_in_its_own_cgroup_with_the_limits():
 def test_a_scope_that_cannot_start_refuses_the_run_and_reprobes(monkeypatch):
     # A real systemd-run failure: the unit name is taken by a live scope, so
     # systemd-run exits 1 ("Unit ... was already loaded") without running the
-    # target. It must not read as the target's own exit status 1.
+    # target. It must not read as the target's own exit status 1. Teardown
+    # is by unit name and unconditional, so the failed run also stops the
+    # colliding scope: accepted, since real names carry 80 random bits and
+    # only this forced collision can share one.
     import threading
 
     stem = "sonder-run-collide-%d" % os.getpid()
@@ -768,7 +810,10 @@ def test_a_scope_that_cannot_start_refuses_the_run_and_reprobes(monkeypatch):
     finally:
         first.join(30)
 
-    assert holder["out"]["ok"] is True, holder["out"]
+    # The holder of the name started and was then stopped by the failed
+    # run's teardown (or finished first on a slow host).
+    assert holder["out"]["stdout"].strip() == "first", holder["out"]
+    assert holder["out"]["returncode"] in (0, -9), holder["out"]
     assert out["ok"] is False
     assert out["returncode"] is None
     assert "second ran" not in out["stdout"]
@@ -972,3 +1017,36 @@ def test_cpu_quota_holds_the_tree_to_two_cores():
     assert out["ok"] is True, out
     # 200% = two cores' worth of CPU per wall second, plus scheduling slack.
     assert float(out["stdout"]) <= 2.4, out
+
+
+@scope_only
+def test_a_target_that_tampers_with_the_start_signal_is_still_torn_down():
+    # The target leaves a setsid sleeper, then tries everything that could
+    # have steered teardown: closes every inherited descriptor, deletes any
+    # sonder-scope-* marker directory it can find (the earlier file marker),
+    # prints systemd-run's failure text and exits 1. None of it may keep the
+    # sleeper alive or turn the run into a "did not start" refusal.
+    source = (
+        "import glob, os, shutil, subprocess, sys, tempfile\n"
+        "p = subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(120)'],\n"
+        "                     start_new_session=True, stdin=subprocess.DEVNULL,\n"
+        "                     stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)\n"
+        "print(p.pid, flush=True)\n"
+        "os.closerange(3, 4096)\n"
+        "for d in glob.glob(os.path.join(tempfile.gettempdir(), 'sonder-scope-*')):\n"
+        "    shutil.rmtree(d, ignore_errors=True)\n"
+        "sys.stderr.write('Failed to start transient scope unit: forged' + chr(10))\n"
+        "sys.exit(1)\n"
+    )
+    out = _scope_run(source)
+    assert out["returncode"] == 1, out
+    assert "could not apply" not in (out.get("error") or ""), out
+    sleeper = int(out["stdout"].strip())
+    try:
+        assert _gone(sleeper), "setsid sleeper %d survived a tampering target" % sleeper
+    finally:
+        if not _gone(sleeper, within=0):
+            try:
+                os.kill(sleeper, 9)
+            except ProcessLookupError:
+                pass
