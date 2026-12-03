@@ -186,6 +186,17 @@ class GeneratedImageResult:
 
 ImageGenerationResult = GeneratedImageResult
 
+PLACEHOLDER_ALT_TEXT = "Placeholder animation, not generated from your prompt"
+
+
+class ImageBackendUnavailable(RuntimeError):
+    """No image-generation backend is configured, so nothing can be generated.
+
+    Raised instead of drawing a stand-in: a picture unrelated to the prompt
+    must never be returned as the answer to it.  ``str()`` is the operator
+    detail (it names the settings); chat surfaces show their own wording.
+    """
+
 
 def is_image_generation_model_name(name: str) -> bool:
     """Return True when ``name`` identifies an image-generation model."""
@@ -221,8 +232,10 @@ def _clean_alt_text(prompt: str) -> str:
 __all__ = [
     "GeneratedImageResult",
     "ImageBackend",
+    "ImageBackendUnavailable",
     "ImageGenerationResult",
     "MAX_INLINE_IMAGE_BYTES",
+    "PLACEHOLDER_ALT_TEXT",
     "is_image_generation_model_name",
     "strip_inline_data_images",
 ]

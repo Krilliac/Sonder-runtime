@@ -30,9 +30,17 @@ Caddy. To front a remote **Ollama worker** with Caddy, see
   characters (`config.py:128`, `:1974-1989`), whatever the auth mode. The
   direct entrypoint additionally requires, at bind time, an API key of 24+
   characters for `api-key`, an account secret of 32+ (`MIN_ACCOUNT_SECRET_LENGTH`)
-  for `account`, and both for `both`/`either` (`serve.py:2378-2386`). Even then the reference topology
-  keeps loopback. The direct entrypoint also refuses `local-open` on a
+  for `account`, and both for `both`/`either` (`serve.py:2378-2386`). Even then
+  the reference topology keeps loopback. The direct entrypoint also refuses `local-open` on a
   non-loopback address (`sonder_runtime/interfaces/http/serve.py:2342-2393`).
+  A loopback host gets no exemption when `tls_terminated_by_proxy = true`: the
+  proxy makes every remote caller arrive from `127.0.0.1`, so the same strong
+  credentials are required per auth mode. The configuration loader requires an
+  API key of 24+ characters for `api-key`, `both` and `either` (except `api-key`
+  with `require_account = true`, which runs as `account`); at bind time `account`
+  needs a 32+ character account secret, `both`/`either` need both, and
+  `local-open` is refused. Loopback without the proxy declaration keeps the
+  local-development behaviour.
   Sonder serves no TLS itself.
 - The proxy terminates TLS 1.2+, enforces body limits, forwards only approved
   paths, and replaces inbound forwarding headers.

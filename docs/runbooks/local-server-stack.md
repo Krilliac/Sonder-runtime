@@ -130,7 +130,7 @@ Unbound optional tiers fall back cleanly to general-purpose models so default si
     --set server.web_app_enabled=true
   ```
   This unlocks `auto` permission mode, one-click and bulk Approvals (`Approve all`, `Deny all`, `Revoke all`), and bulk clearing of finished agent lanes/background runs without requiring a hosted account login.
-- **Multi-device LAN (`both` behind a TLS proxy):** Set `server.auth_mode=both`, `server.tls_terminated_by_proxy=true`, `SONDER_ALLOWED_HOSTS`, and `SONDER_CORS_ORIGINS` (plus `SONDER_CLIENT_AGENT_ALLOWED_ORIGINS` if using the Client Companion; see [secure-remote-access.md](secure-remote-access.md)).
+- **Multi-device LAN (`both` behind a TLS proxy):** Set `server.auth_mode=both` (a 24+ character API key and a 32+ character `SONDER_AUTH_SECRET` are required even on loopback once `tls_terminated_by_proxy` is true), `server.tls_terminated_by_proxy=true`, `SONDER_ALLOWED_HOSTS`, and `SONDER_CORS_ORIGINS` (plus `SONDER_CLIENT_AGENT_ALLOWED_ORIGINS` if using the Client Companion; see [secure-remote-access.md](secure-remote-access.md)).
 
 **Serving updated Flutter Web builds:**
 Sonder serves `/app/` from `<sonder-home>/web_app/releases/<release-id>` pointed to by `<sonder-home>/web_app/current.json` (`{"release": "<release-id>"}`). After running `flutter build web --release --base-href /app/`, copy `app/build/web/*` into a new release directory and update `current.json`.
@@ -256,7 +256,7 @@ Sonder includes dedicated chat media routing (`sonder_runtime/application/image_
 1. **OpenAI-compatible Image API (`SONDER_IMAGE_API_URL`):** Loopback HTTP or remote HTTPS endpoint implementing `POST /v1/images/generations` (`response_format: "b64_json"`).
 2. **Explicit image model (`SONDER_IMAGE_MODEL` or selecting an image model directly in chat):** Routed to the configured image API or Ollama `/api/generate`.
 3. **Auto-discovered Ollama image models:** Scans `/api/tags` for image-generation models (`z-image`, `flux`, `sdxl`, `stable-diffusion`, `sd3`, `diffusion`, etc., excluding image-to-text vision models like `-vl`, `llava`, `moondream`).
-4. **Built-in instant fallback (`sonder-assetgen`):** Pure-Python procedural PNG (for `/image`) or animated GIF89a (for `/gif`) synthesis so chat renders inline media immediately even if no diffusion backend is active.
+4. **No backend configured:** `/image`, `/gif` and plain-language image requests reply that image generation isn't set up on this server and draw nothing. A stand-in picture is never returned as the answer to a prompt. (If a configured backend fails while animating a GIF, the reply is a procedural animation labelled as a placeholder that was not generated from the prompt.)
 
 **Recommended cross-platform local setup (`stable-diffusion.cpp` `sd-server`):**
 Because Ollama's experimental image runner currently requires Apple MLX on macOS, Windows and Linux hosts can run `sd-server` (from `stable-diffusion.cpp`) with a fast single-file checkpoint such as SDXL-Turbo quantized to `q8_0` at load time and bounded to a secondary GPU / integrated GPU so primary LLM VRAM stays untouched:

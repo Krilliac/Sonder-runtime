@@ -316,6 +316,15 @@ def _temp_action(match):
     return None
 
 
+def _topk_action(match):
+    raw = (match.groupdict().get("arg") or "").strip().lower()
+    if raw in ("auto", "default"):
+        return "/topk auto"
+    if raw.isascii() and raw.isdigit() and 1 <= int(raw) <= 200:
+        return "/topk %s" % raw
+    return None
+
+
 def _todo_add_action(match):
     arg = (match.group("arg") or "").strip()
     if not arg or arg.endswith("?"):
@@ -721,6 +730,17 @@ _RULES = [
     _rule(r"^(?:(?:please|can\s+you|could\s+you)\s+)?(?:show|what(?:'s|\s+is))\s+"
           r"(?:the\s+|my\s+|your\s+)?(?:current\s+)?(?:sampling|model)\s+temp(?:erature)?\s*[?!.]*$",
           _fixed("/temp")),
+    _rule(r"^(?:(?:please|can\s+you|could\s+you)\s+)?(?:set|change)\s+"
+          r"(?:the\s+|my\s+|your\s+)?(?:sampling\s+|model\s+)?top[\s-]?k\s+to\s+"
+          r"(?P<arg>auto|default|\d+)\s*[?!.]*$",
+          _topk_action),
+    _rule(r"^(?:(?:please|can\s+you|could\s+you)\s+)?(?:reset|clear)\s+"
+          r"(?:the\s+|my\s+|your\s+)?(?:sampling\s+|model\s+)?top[\s-]?k"
+          r"(?:\s+to\s+auto)?\s*[?!.]*$",
+          _fixed("/topk auto")),
+    _rule(r"^(?:(?:please|can\s+you|could\s+you)\s+)?(?:show|what(?:'s|\s+is))\s+"
+          r"(?:the\s+|my\s+|your\s+)?(?:current\s+)?(?:sampling\s+|model\s+)?top[\s-]?k\s*[?!.]*$",
+          _fixed("/topk")),
 
     # --- capability / self-report discovery (read-only) ---
     #

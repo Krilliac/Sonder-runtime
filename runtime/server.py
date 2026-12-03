@@ -169,6 +169,7 @@ from sonder_runtime.adapters.model_inventory_formatting import (
 )
 import assetgen
 import sonder_runtime.adapters.artifact_grounding as artifact_grounding
+import sonder_runtime.adapters.asset_workspace as asset_workspace
 import game_forge
 import sonder_runtime.adapters.filesystem.workbench as workbench
 from sonder_runtime.bootstrap.work_narration import narrated as _narrated_work
@@ -179,7 +180,7 @@ import sonder_runtime.adapters.model_tool_policy as _model_tool_policy
 from sonder_runtime.adapters import model_list_consumers as _model_list_consumers, model_lists_editor as _model_lists_editor
 import sonder_runtime.adapters.runtime_policy as runtime_policy
 from sonder_runtime.adapters import tool_lane_guard as _tool_lane_guard, model_tool_grants as _model_tool_grants, model_tool_policy_editor as _model_tool_policy_editor, restricted_tool_lane as _restricted_tool_lane
-from sonder_runtime.adapters import chat_effort as _chat_effort, chat_observers as _chat_observers, chat_temperature as _chat_temperature, chat_tool_manifest as _chat_tool_manifest, reference_lookup_lanes as _reference_lookup_lanes, reference_lookup_multi as _reference_lookup_multi
+from sonder_runtime.adapters import chat_effort as _chat_effort, chat_observers as _chat_observers, chat_temperature as _chat_temperature, chat_top_k as _chat_top_k, chat_tool_manifest as _chat_tool_manifest, reference_lookup_lanes as _reference_lookup_lanes, reference_lookup_multi as _reference_lookup_multi
 import sonder_runtime.adapters.accelerators.npu.contract as npu_contract
 import sonder_runtime.adapters.accelerators.npu.service as npu_service
 import calibration
@@ -1111,7 +1112,7 @@ def _redact_code_gate_text(text: str) -> str:
 
 
 def _gate_answer_code(response, *, iid, prompt, history, model, system,
-                      temperature, num_predict, num_ctx, cloud, tier_label):
+                      temperature, num_predict, num_ctx, cloud, tier_label, top_k=None):
     """Run the code gate on one chat answer with a repair bound to its model."""
     from sonder_runtime.application.chat import tool_loop as _chat_tool_loop
     active_turn = _chat_tool_loop.current_turn()
@@ -1126,7 +1127,7 @@ def _gate_answer_code(response, *, iid, prompt, history, model, system,
         nonlocal captured
         gen = _make_generate(
             model, system, temperature, num_predict, num_ctx, cloud=cloud,
-            allow_cloud_fallback=_allow_cloud_fallback_for_target(tier_label),
+            allow_cloud_fallback=_allow_cloud_fallback_for_target(tier_label), top_k=top_k,
         )
         repair_history = list(history or []) + [
             {"role": "user", "content": prompt},
@@ -1901,7 +1902,7 @@ def _make_generate(
     cancel_check=None, accept_native_tool_calls=False,
     compact_cloud_reasoning=False, schema=None, allow_cloud_fallback=True,
     think=None, reasoning_continuation=False, reasoning_total_tokens=None,
-    single_send=False, text_only=False,
+    single_send=False, text_only=False, top_k=None,
 ):
     """Build a generate(prompt, history) closure for `model`.
 
@@ -1916,7 +1917,7 @@ def _make_generate(
     the decoder is not the same as verifying the result -- see
     `_require_schema_match`, which callers apply to the returned text.
     """
-    validate_request_temperature(temperature)
+    top_k = _chat_top_k.check_sampling(temperature, top_k)  # None: send none, the model default applies
     cloud = bool(cloud or (_provider_bridge.active_rung() is None and _is_cloud_model_name(model)))
     if think is not None and not isinstance(think, bool):
         raise ValueError("think must be a boolean when supplied")
@@ -1978,7 +1979,7 @@ def _make_generate(
                 remote=not ollama_endpoint.is_loopback(target_origin),
             )
         payload = {"model": model, "messages": messages, "stream": False,
-                   "options": options}
+                   "options": options if top_k is None else {**options, "top_k": top_k}}
         if think is not None:
             payload["think"] = think
         if schema is not None:
@@ -3504,8 +3505,8 @@ def control_command(prompt: str, history=None, session="", project="",
         return activity_status()
     if cmd == "/temp":
         return _chat_temperature.temp_command(arg, session, lane=temperature_lane)  # lane: the serve route's default
-    if cmd == "/effort":
-        return _chat_effort.effort_command(arg, session, lane=_chat_effort.lane_default_effort())
+    if cmd in ("/effort", "/topk"):
+        return _chat_effort.effort_command(arg, session, lane=_chat_effort.lane_default_effort()) if cmd == "/effort" else _chat_top_k.top_k_command(arg, session)
     if cmd in ("/autopilot", "/auto"):
         return _autopilot_command(arg, project=project, request_owner=autopilot_request_owner)
     if cmd in ("/runtime", "/models"):
@@ -3918,7 +3919,7 @@ def _capture_preferences(conn, text, source_interaction=None, scope="global"):
 def _answer(conn, prompt, model, effective_system, temperature, num_predict,
             num_ctx, session_id, project, history, trace=False,
             tier="sonder", cloud=False, augment=True,
-            allow_cloud_fallback=True):
+            allow_cloud_fallback=True, top_k=None):
     """Core answer path shared by the tool and serve: (optionally) augment
     (facts/lessons/recall), generate with `history`, capture. Returns
     (response, interaction_id, trace_ctx).
@@ -3934,7 +3935,7 @@ def _answer(conn, prompt, model, effective_system, temperature, num_predict,
         chat_request=_chat_request, model=model, cloud=cloud, temperature=temperature,
         num_predict=num_predict, num_ctx=num_ctx, keep_alive=_keep_alive_for(model),
         local_options_fn=lambda t, np, nc: _platform_local_model_options(t, np, nc, native_context=context_policy.native, environ=os.environ),
-        system=effective_system, prompt=prompt, history=history,
+        system=effective_system, prompt=prompt, history=history, top_k=top_k,
     )
     if handled:
         return tool_reply, None, None
@@ -3943,7 +3944,7 @@ def _answer(conn, prompt, model, effective_system, temperature, num_predict,
     ))
     gen = _reference_lookup_lanes.chat_generate(  # passages frame the user turn; the stored task stays raw
         _make_generate, prompt, model, effective_system, temperature, num_predict, num_ctx,
-        cloud=cloud, allow_cloud_fallback=allow_cloud_fallback, text_only=True,
+        cloud=cloud, allow_cloud_fallback=allow_cloud_fallback, text_only=True, top_k=top_k,
     )
     qv = embeddings.embed(prompt)
     if not embeddings.valid_vector(qv):
@@ -6592,7 +6593,7 @@ def _sonder_impl_serialized(
     )
 
     session_id = _resolve_session(session)
-    temperature = (resolved_temperature := _chat_temperature.resolve_turn_temperature(request=temperature, session=session)).value
+    temperature, top_k_kw = (resolved_temperature := _chat_temperature.resolve_turn_temperature(request=temperature, session=session)).value, _chat_top_k.top_k_kwargs(session=session)
     project_id = _resolve_project(project)
     explicit_context = bool(str(context_size or "").strip()) or int(num_ctx or 0) > 0 or _SESSION_NUM_CTX_PINNED
     if explicit_context:
@@ -6655,7 +6656,7 @@ def _sonder_impl_serialized(
                     conn, prompt, tgt_model, effective_system, temperature, num_predict,
                     num_ctx_eff, session_id, project_id, history, trace=trace,
                     tier=tier_label, cloud=cloud, augment=augment,
-                    allow_cloud_fallback=_allow_cloud_fallback_for_target(tier_label),
+                    allow_cloud_fallback=_allow_cloud_fallback_for_target(tier_label), **top_k_kw,
                 )
             except ModelCallError as error:
                 reason = (
@@ -6686,7 +6687,7 @@ def _sonder_impl_serialized(
                             response, iid=iid, prompt=prompt, history=history,
                             model=tgt_model, system=effective_system,
                             temperature=_chat_temperature.repair_temperature(temperature), num_predict=num_predict,
-                            num_ctx=num_ctx_eff, cloud=cloud, tier_label=tier_label,
+                            num_ctx=num_ctx_eff, cloud=cloud, tier_label=tier_label, **top_k_kw,
                         )
                     )
                     reason = (
@@ -6987,7 +6988,7 @@ def _answer_with_history_impl(
     escalation_plan, overflow = _overflow_route.plan(
         sys.modules[__name__], prompt, history, escalation_plan, context_size=context_size)
     overflow_failure = ""
-    temperature = (resolved_temperature := _chat_temperature.resolve_turn_temperature(request=_serve_temperature_request(), session=session, lane=_serve_lane_temperature())).value
+    temperature, top_k_kw = (resolved_temperature := _chat_temperature.resolve_turn_temperature(request=_serve_temperature_request(), session=session, lane=_serve_lane_temperature())).value, _chat_top_k.top_k_kwargs(session=session)
     pinned_ctx = (
         _platform_requested_context(context_size, default_value=SESSION_NUM_CTX)
         if str(context_size or "").strip()
@@ -7056,7 +7057,7 @@ def _answer_with_history_impl(
                     chat_request=_chat_request, model=model, cloud=cloud, temperature=temperature,
                     num_predict=reply_num_predict, num_ctx=req_ctx, keep_alive=_keep_alive_for(model),
                     local_options_fn=lambda t, np, nc: _platform_local_model_options(t, np, nc, native_context=context_policy.native, environ=os.environ),
-                    system=effective_system, prompt=prompt, history=history,
+                    system=effective_system, prompt=prompt, history=history, **top_k_kw,
                 )
                 if _handled_tools:
                     response, iid, trace_ctx = _tool_resp, None, None
@@ -7074,7 +7075,7 @@ def _answer_with_history_impl(
                         # disabled.
                         tier=tier_label, cloud=cloud,
                         augment=bool(augment and model_augment),
-                        allow_cloud_fallback=_allow_cloud_fallback_for_target(tier_label),
+                        allow_cloud_fallback=_allow_cloud_fallback_for_target(tier_label), **top_k_kw,
                     )
                     _capture_turn(model, tier_label, trace_ctx, prompt, response, iid)
                     if iid is not None:
@@ -7128,7 +7129,7 @@ def _answer_with_history_impl(
                             effective_system = thinking_turn.resolve_deferred()
                         gen = _reference_lookup_lanes.chat_generate(
                             _make_generate, prompt, model, effective_system, temperature, reply_num_predict, req_ctx,
-                            cloud=cloud, text_only=True,
+                            cloud=cloud, text_only=True, **top_k_kw,
                             allow_cloud_fallback=_allow_cloud_fallback_for_target(tier_label),
                         )
                         response = gen(prompt, history or None)
@@ -7165,7 +7166,7 @@ def _answer_with_history_impl(
                             response, iid=iid, prompt=prompt, history=history,
                             model=model, system=effective_system,
                             temperature=_chat_temperature.repair_temperature(temperature), num_predict=reply_num_predict,
-                            num_ctx=req_ctx, cloud=cloud, tier_label=tier_label,
+                            num_ctx=req_ctx, cloud=cloud, tier_label=tier_label, **top_k_kw,
                         )
                     )
                     reason = (
@@ -13103,16 +13104,11 @@ def image_inspect(
     started = time.time()
     args = {"path": path}
     try:
-        # image_inspect lives in workbench; apply the same secret/control-plane
-        # read guard the in-module read tools now enforce, before touching it.
-        file_ops.require_read_access(
-            path, extra_roots=extra_roots,
-            bypass=_file_bypass_allowed(token, approval),
-            developer_authorized=_file_developer_allowed(token),
-        )
+        # The primitive rebases and guards one and the same path itself.
         data = workbench.image_inspect(
             path, extra_roots=extra_roots,
             bypass=_file_bypass_allowed(token, approval),
+            developer_authorized=_file_developer_allowed(token),
         )
     except Exception as exc:
         _record_direct_tool("image_inspect", args, ok=False, started=started, summary=str(exc))
@@ -14748,14 +14744,13 @@ def artifact_verify(path: str) -> str:
     try:
         # Refuse a UNC/device spelling before any filesystem call (NTLM leak);
         # PermissionError is an OSError, so the handler below reports it.
-        path = file_ops._reject_network_path(str(path or ""))
-        target = os.path.abspath(os.path.expanduser(path))
+        target = str(asset_workspace.require_read(path, root_fn=assetgen.read_workspace_root))
         if not os.path.exists(target):
             return "ERROR: artifact path not found: %s" % target
         if not os.path.isdir(target):
             return ("ERROR: artifact path is not a pack directory (expected a "
                     "directory containing manifest.json): %s" % target)
-        result = assetgen.verify_pack(path)
+        result = assetgen.verify_pack(target)
     except FileNotFoundError as exc:
         missing = getattr(exc, "filename", None) or os.path.basename(str(exc)) or "a required file"
         return "ERROR: artifact pack is incomplete (missing %s)" % missing
@@ -14975,7 +14970,7 @@ def game_generate_and_test(
             ok=False, started=started, summary=str(exc),
         )
         return "ERROR: %s" % exc
-    output = _campaign_helpers_core.format_game_generate_report(result)
+    output = _campaign_helpers_core.format_game_generate_report(result) + game_forge.legacy_forge_notice_line()
     if result.get("root"):
         activity_tracker.record_file_change(
             "create", result["root"], summary="generated persistent game project",
@@ -15869,9 +15864,8 @@ def artifact_ground(
     _maybe_live_reload()
     started = time.time()
     try:
-        resolved = file_ops.require_read_access(
-            path,
-            extra_roots=extra_roots,
+        resolved = asset_workspace.require_read(
+            path, extra_roots=extra_roots, root_fn=assetgen.read_workspace_root,
             bypass=_file_bypass_allowed(token, approval),
             developer_authorized=_file_developer_allowed(token),
         )
@@ -20546,7 +20540,7 @@ def _route_work_request(
     )
     # Classification grants no authority; dispatch retains every lane gate.
     from sonder_runtime.application.chat.lanes import (
-        ChatHandoffProvenance, ChatLaneDecision, ChatLaneService,
+        ChatHandoffProvenance, ChatLaneDecision, ChatLaneService, hosted_fleet_lane,
     )
     if _admitted_decision is not None:
         handoff = _admitted_decision.handoff if type(_admitted_decision) is ChatLaneDecision else None
@@ -20654,11 +20648,11 @@ def _route_work_request(
                     },
                 )
 
-    selected_tier, reason = _capability_refined_tier(prompt, selected_tier, reason)
-
     from sonder_runtime.application.tasks.account_scope import active_task_account_scope
-    resolved_project = _resolve_project(handoff.project) or ""
     active_scope = active_task_account_scope()
+    mode, reason, selected_tier = hosted_fleet_lane(reason, lambda lane: runtime_policy.route_tier(lane, _RUNTIME_POLICY, fallback="code")) if mode == "fleet" and active_scope is not None else (mode, reason, selected_tier)  # fleet state is operator-global: never announce then refuse it
+    selected_tier, reason = _capability_refined_tier(prompt, selected_tier, reason)
+    resolved_project = _resolve_project(handoff.project) or ""
     if mode == "inspection" or (mode == handoff.requested_mode == "workbench"
                                 and intents.classify_file_intent(prompt)):
         from sonder_runtime.adapters.chat_file_routing import route_file_request
@@ -20708,7 +20702,7 @@ def _route_work_request(
                 header=header, current_run=active[0],
             )
         _narration_reason(reason)
-        start_autopilot = (lambda **kw: _autopilot_start(request_owner=active_scope, **kw)) if active_scope is not None else autopilot_start
+        start_autopilot = (lambda **kw: served_project_refusal(kw["project"]) or _autopilot_start(request_owner=active_scope, **kw)) if active_scope is not None else autopilot_start
         output = start_autopilot(
             objective=handoff.objective,
             project=resolved_project,

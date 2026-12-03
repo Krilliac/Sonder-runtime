@@ -1482,4 +1482,72 @@ void main() {
     await expectHeldElsewhere();
     await tester.pumpWidget(const SizedBox());
   });
+
+  testWidgets(
+      'SecretBinding.originsAt is pure and leftOrigin explicitly forgets paste',
+      (tester) async {
+    _clipboard(tester, 'saved-secret');
+    final controller = TextEditingController(text: 'saved-secret');
+    addTearDown(controller.dispose);
+    final binding = SecretBinding(controller, origin: _home);
+
+    // Select all and paste over the whole field while beside _laptop.
+    controller.selection =
+        TextSelection(baseOffset: 0, extentOffset: controller.text.length);
+    final pasting = binding.pasting(_laptop);
+    controller.value = const TextEditingValue(
+      text: 'saved-secret',
+      selection: TextSelection.collapsed(offset: 12),
+    );
+    binding.edited();
+    expect(await pasting, isTrue);
+
+    // Pure query for _laptop sees the paste release.
+    expect(binding.originsAt(_laptop), isEmpty);
+    // Pure query for a third origin must NOT mutate or erase the paste release.
+    expect(binding.originsAt('https://third.example'), {_home});
+    expect(binding.originsAt(_laptop), isEmpty);
+
+    // Explicit leftOrigin() forgets the paste release for good.
+    binding.leftOrigin();
+    expect(binding.originsAt(_laptop), {_home});
+  });
+
+  testWidgets(
+      'editing the launcher URL clears stale launcher outcome and forgets '
+      'a pasted launcher token there and back', (tester) async {
+    final connection = _RecordingConnection();
+    _clipboard(tester, _launcherToken);
+    await _pump(tester, connection,
+        settings: Settings(
+          serverUrl: _home,
+          launcherUrl: _launcher,
+          launcherToken: _launcherToken,
+        ));
+
+    // Test launcher at saved URL so _launcherOutcome is populated.
+    await _testLauncher(tester);
+    expect(find.textContaining('Cannot reach host launcher'), findsOneWidget);
+    // Changing the launcher URL must clear the stale launcher outcome immediately.
+    await tester.enterText(settingsField('launcher-url'), _otherLauncher);
+    await tester.pumpAndSettle();
+    expect(find.textContaining('Cannot reach host launcher'), findsNothing);
+
+    // Paste token while beside _otherLauncher -> released for _otherLauncher.
+    final held = find.byKey(const Key('settings-launcher-token-held-back'));
+    await _pasteOver(tester, 'launcher-token');
+    expect(held, findsNothing);
+
+    // Leave _otherLauncher for a third launcher, then come back to _otherLauncher:
+    // _launcherUrlEdited called leftOrigin(), so the paste is forgotten for good.
+    await tester.enterText(
+        settingsField('launcher-url'), 'https://third-launcher.example');
+    await tester.pumpAndSettle();
+    expect(held, findsOneWidget);
+
+    await tester.enterText(settingsField('launcher-url'), _otherLauncher);
+    await tester.pumpAndSettle();
+    expect(held, findsOneWidget);
+    await tester.pumpWidget(const SizedBox());
+  });
 }
