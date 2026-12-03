@@ -247,13 +247,29 @@ def test_git_stash_does_not_take_the_recorded_recovery_stash(runtime_repo, tmp_p
     assert _tracked(runtime_repo) == "first\n" and _tracked(worktree) == "first\n"
 
 
-def test_git_stash_still_takes_an_unrecorded_entry_above_the_recovery_stash(runtime_repo, tmp_path):
+def test_git_stash_takes_only_its_own_recorded_entry_above_the_recovery_stash(runtime_repo, tmp_path):
     _save(runtime_repo, "recovery\n")
     recorded = _stash_ids(runtime_repo)
-    _plant_from_a_worktree(runtime_repo, tmp_path, "planted\n")
-    assert harness_tools.git_stash(str(tmp_path / "wt"), action="drop")["ok"] is True
+    worktree = tmp_path / "wt"
+    _git(runtime_repo, "worktree", "add", "-q", "--detach", str(worktree), "HEAD")
+    # Raw unrecorded stash in a multi-worktree repo is refused even by the worktree that ran git.
+    (worktree / "tracked.txt").write_text("unrecorded\n", encoding="utf-8")
+    _git(worktree, "stash", "push", "-q", "--message", "raw")
+    for action in ("pop", "drop"):
+        refused = harness_tools.git_stash(str(worktree), action=action)
+        assert refused["ok"] is False and refused.get("guard") == "shared_worktree_stash", refused
+    _git(worktree, "stash", "drop", "-q", "stash@{0}")
     assert _stash_ids(runtime_repo) == recorded
-    _refused_as_recovery(harness_tools.git_stash(str(tmp_path / "wt"), action="drop"))
+    # A stash pushed through git_stash in wt is recorded for wt only, not for another worktree.
+    _plant_from_a_worktree(runtime_repo, tmp_path, "planted\n")
+    other_wt = tmp_path / "wt2"
+    _git(runtime_repo, "worktree", "add", "-q", "--detach", str(other_wt), "HEAD")
+    for action in ("pop", "drop"):
+        other_refused = harness_tools.git_stash(str(other_wt), action=action)
+        assert other_refused["ok"] is False and other_refused.get("guard") == "shared_worktree_stash", other_refused
+    assert harness_tools.git_stash(str(worktree), action="drop")["ok"] is True
+    assert _stash_ids(runtime_repo) == recorded
+    _refused_as_recovery(harness_tools.git_stash(str(worktree), action="drop"))
 
 
 def test_a_ledger_in_a_linked_worktree_protects_its_stash_from_the_main_checkout(runtime_repo, tmp_path):

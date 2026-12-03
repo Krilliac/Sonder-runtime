@@ -44,7 +44,12 @@ from ..platform.app_control_config import app_control_errors, app_control_transp
 from ..platform import paths as runtime_paths
 from .app_control import AppProjectGrantCatalog
 
-from ..application.ports.app_control_http import ControlError
+from ..application.ports.app_control_http import (
+    ControlError,
+    note_app_control_auth_failure,
+    note_app_control_authenticated,
+    note_app_control_stale_session,
+)
 
 
 _LOG = logging.getLogger(__name__)
@@ -779,7 +784,10 @@ class AppControlBinding:
             or expected is not None
             and account != expected
         ):
+            if account is None and admin_auth.is_stale_session(conn, token):
+                note_app_control_stale_session()
             raise ControlError(401, "APP_CONTROL_AUTH_REQUIRED")
+        note_app_control_authenticated(_principal(account))
         return account
 
     def _grant(self, account, project):
@@ -799,17 +807,18 @@ class AppControlBinding:
                 principal_id=_principal(account), control_session_id=sid
             )
         )
+        if session is None or not hmac.compare_digest(
+            session.verifier, _verifier(session.salt, secret)
+        ):
+            raise ControlError(401, "APP_CONTROL_AUTH_REQUIRED")
         if (
-            session is None
-            or session.account_session_ref != account.reference
+            session.account_session_ref != account.reference
             or session.account_expires_at != account.expires_at
             or session.runtime_id != self._config().app_control.runtime_id
             or session.revoked_at is not None
             or not session.issued_at <= self._clock() < session.expires_at
-            or not hmac.compare_digest(
-                session.verifier, _verifier(session.salt, secret)
-            )
         ):
+            note_app_control_stale_session()
             raise ControlError(401, "APP_CONTROL_AUTH_REQUIRED")
         session = self.store.atomic(
             lambda tx: tx.require_session(
@@ -917,9 +926,14 @@ class AppControlBinding:
             # low-entropy command receipt. Identity binds account and project.
             arguments = {k: v for k, v in payload.items() if k != "password"}
             argument_digest = canonical_digest(arguments)
-            with password_admission(conn, _principal(account)):
-                checked = admin_auth.reauthenticate(conn, token, payload["password"])
+            try:
+                with password_admission(conn, _principal(account)):
+                    checked = admin_auth.reauthenticate(conn, token, payload["password"])
+            except Exception:
+                note_app_control_auth_failure()
+                raise
             if checked["username"] != account.username or checked["role"] != "admin":
+                note_app_control_auth_failure()
                 raise ControlError(401, "APP_CONTROL_AUTH_REQUIRED")
             self._current(conn, token, account, grant)
             prior = self.store.atomic(

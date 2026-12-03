@@ -1188,7 +1188,7 @@ _ENTRIES = [
     ("sonder_runtime/adapters/inference/residency_feedback.py", "record_dispatched_context",
      "/v1/chat/completions", 1, CHOKE, _LABEL),
     ("sonder_runtime/adapters/inference/sonder_inference_gateway.py",
-     "SonderInferenceGateway._post_with_busy_retry", "/v1/chat/completions", 1, CHOKE, _TRANSPORT),
+     "SonderInferenceGateway._post_with_transient_retry", "/v1/chat/completions", 1, CHOKE, _TRANSPORT),
     ("sonder_runtime/adapters/inference/sonder_inference_gateway.py",
      "SonderInferenceGateway._generate_here", "/v1/chat/completions", 1, CHOKE,
      _TRANSPORT + "; the one non-thinking retry re-reads the served model, and the response reports it"),
