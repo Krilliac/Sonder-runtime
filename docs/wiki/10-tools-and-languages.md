@@ -75,9 +75,15 @@ and committed memory for the tree (fail closed if it cannot be set).
 probed once per process): the child runs in its own transient scope with
 `MemoryMax` and `MemorySwapMax=0` for the whole tree (heap, shared memory and
 stacks all count; past it the kernel kills inside the scope), `TasksMax` for
-its threads and processes, `RLIMIT_FSIZE`, and a stack limit it cannot raise;
+its threads and processes (default `max(8 * process_limit, 128)`), `CPUQuota`
+(`cpu_quota_percent`, default 200%, i.e. two cores) when the probe saw the
+cpu controller apply it (otherwise CPU is bounded only by the timeout, as on
+Windows), `RuntimeMaxSec` of the timeout plus 30 s (so a scope left by a
+crashed server still ends), `RLIMIT_FSIZE`, and a stack limit it cannot raise;
 the scope is SIGKILLed at the end, so a `setsid()` descendant does not outlive
-the run. Address space is not limited, so node, the JVM and Go start.
+the run. Address space is not limited, so node, the JVM and Go start. If
+systemd-run cannot start the scope, the target never runs: the run returns a
+"could not apply run limits" error and the next run probes again.
 `rlimit` (any other POSIX host): `RLIMIT_NPROC`, `RLIMIT_AS` and
 `RLIMIT_FSIZE` per process, as before; those charge every task of the uid and
 reserved address space, so threaded runtimes usually cannot start there.

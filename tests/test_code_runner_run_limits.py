@@ -27,14 +27,15 @@ linux_only = pytest.mark.skipif(
 )
 
 
-def _scope_available():
+def _scope_support():
     if not sys.platform.startswith("linux"):
-        return False
-    return code_runner._linux_scope_support().available
+        return code_runner._ScopeSupport(False, "not Linux")
+    return code_runner._linux_scope_support()
 
 
 scope_only = pytest.mark.skipif(
-    not _scope_available(), reason="no usable systemd scope on this host",
+    not _scope_support().available,
+    reason="no usable systemd scope on this host: %s" % _scope_support().detail,
 )
 _node = pytest.mark.skipif(shutil.which("node") is None, reason="node not on PATH")
 
@@ -47,7 +48,8 @@ def test_run_limits_defaults_match_the_design():
     assert limits.capture_bytes_per_stream == 64 * 1024
     assert limits.kill_after_total_bytes == 8 * 1024 * 1024
     assert limits.task_limit is None
-    assert limits.effective_task_limit == 256
+    assert limits.effective_task_limit == 128
+    assert limits.cpu_quota_percent == 200
     with pytest.raises(dataclasses.FrozenInstanceError):
         limits.process_limit = 99
     with pytest.raises(ValueError):
@@ -55,9 +57,11 @@ def test_run_limits_defaults_match_the_design():
 
 
 def test_task_limit_is_derived_from_process_limit_or_set_explicitly():
-    assert code_runner.RunLimits(process_limit=4).effective_task_limit == 256
-    assert code_runner.RunLimits(process_limit=32).effective_task_limit == 512
+    assert code_runner.RunLimits(process_limit=4).effective_task_limit == 128
+    assert code_runner.RunLimits(process_limit=32).effective_task_limit == 256
     assert code_runner.RunLimits(task_limit=8).effective_task_limit == 8
+    with pytest.raises(ValueError, match="cpu_quota_percent"):
+        code_runner.RunLimits(cpu_quota_percent=0)
     for bad in (0, -1, True, 2.0, "8"):
         with pytest.raises(ValueError, match="task_limit"):
             code_runner.RunLimits(task_limit=bad)
@@ -224,7 +228,6 @@ def test_windows_job_requests_process_and_memory_limits(monkeypatch):
 class _FakeResource:
     RLIMIT_NPROC = 6
     RLIMIT_AS = 9
-    RLIMIT_DATA = 2
     RLIMIT_FSIZE = 1
     RLIMIT_STACK = 3
     RLIM_INFINITY = -1
@@ -274,16 +277,30 @@ def test_posix_preexec_fails_closed_without_the_resource():
         code_runner._posix_limit_preexec(code_runner.RunLimits(), resource_module=Missing({}))
 
 
-def _spawn_spy(monkeypatch, mechanism):
-    """Run _run_process against a fake Popen; return what it was given."""
+def _play_shim(argv):
+    """Do what the scope shim does: create the marker named after its $0."""
+    if "sonder-run-scope" in argv:
+        with open(argv[argv.index("sonder-run-scope") + 1], "w"):
+            pass
+
+
+def _spawn_spy(monkeypatch, mechanism, *, scope_starts=True, returncode=0, stderr=b""):
+    """Run _run_process against a fake Popen; return what it was given.
+
+    For a scope run the fake plays the shim: it creates the start marker
+    unless ``scope_starts`` is False (systemd-run failed).
+    """
     seen = {}
 
     class Proc:
         pid = 4242
-        returncode = 0
+
+    Proc.returncode = returncode
 
     def fake_popen(cmd, **kwargs):
         seen["cmd"], seen["kwargs"] = cmd, kwargs
+        if scope_starts:
+            _play_shim(cmd)
         return Proc()
 
     monkeypatch.setattr(code_runner.os, "name", "posix", raising=False)
@@ -291,7 +308,7 @@ def _spawn_spy(monkeypatch, mechanism):
     monkeypatch.setattr(code_runner.subprocess, "Popen", fake_popen)
     monkeypatch.setattr(code_runner, "_attach_windows_job", lambda proc, **kwargs: None)
     monkeypatch.setattr(
-        code_runner, "_collect_output", lambda proc, data, timeout, **kw: (b"", b"", None),
+        code_runner, "_collect_output", lambda proc, data, timeout, **kw: (b"", stderr, None),
     )
     return seen
 
@@ -345,21 +362,44 @@ def test_runs_without_limits_report_no_mechanism(monkeypatch, tmp_path):
 
 _SUPPORT = code_runner._ScopeSupport(
     True, "test", systemd_run="/usr/bin/systemd-run", systemctl="/usr/bin/systemctl",
-    env_program="/usr/bin/env", user_scope=True, bus_address="unix:path=/run/user/1000/bus",
+    env_program="/usr/bin/env", shell_program="/bin/sh", user_scope=True,
+    bus_address="unix:path=/run/user/1000/bus", cpu_quota=True,
 )
 
 
+def _argv(support, argv, *, cpu=200, marker="/tmp/m/started", stem="sonder-run-x"):
+    return code_runner._scope_argv(
+        support, stem, argv, memory_bytes=1234, task_limit=56,
+        runtime_max_seconds=40, marker_path=marker, cpu_quota_percent=cpu,
+    )
+
+
 def test_scope_argv_bounds_the_tree_and_strips_the_bus():
-    argv = code_runner._scope_argv(_SUPPORT, "sonder-run-x", 1234, 56, ["/bin/node", "a.js"])
-    assert argv == [
+    assert _argv(_SUPPORT, ["/bin/node", "a.js"]) == [
         "/usr/bin/systemd-run", "--user", "--no-ask-password", "--scope", "--quiet",
         "--collect", "--unit=sonder-run-x", "--property=MemoryMax=1234",
-        "--property=MemorySwapMax=0", "--property=TasksMax=56", "--",
-        "/usr/bin/env", "-u", "DBUS_SESSION_BUS_ADDRESS", "-u", "INVOCATION_ID", "--",
+        "--property=MemorySwapMax=0", "--property=TasksMax=56",
+        "--property=RuntimeMaxSec=40", "--property=CPUQuota=200%", "--",
+        "/bin/sh", "-c", ': > "$1" || exit 125; shift; exec "$@"', "sonder-run-scope",
+        "/tmp/m/started", "/usr/bin/env", "-u", "DBUS_SESSION_BUS_ADDRESS", "-u", "INVOCATION_ID", "--",
         "/bin/node", "a.js",
     ]
     system = dataclasses.replace(_SUPPORT, user_scope=False)
-    assert "--user" not in code_runner._scope_argv(system, "u", 1, 1, ["/x"])
+    assert "--user" not in _argv(system, ["/x"])
+    assert not any("CPUQuota" in arg for arg in _argv(_SUPPORT, ["/x"], cpu=None))
+
+
+def test_scope_marker_tells_a_started_scope_from_a_wrapper_failure():
+    started = code_runner._new_scope_marker()
+    directory = os.path.dirname(started)
+    assert os.path.isdir(directory) and not os.path.exists(started)
+    with open(started, "w"):
+        pass
+    assert code_runner._scope_marker_seen(started) is True
+    assert not os.path.exists(directory)  # cleaned up either way
+    failed = code_runner._new_scope_marker()
+    assert code_runner._scope_marker_seen(failed) is False
+    assert not os.path.exists(os.path.dirname(failed))
 
 
 def test_scope_run_wraps_the_command_and_always_stops_the_scope(monkeypatch, tmp_path):
@@ -385,14 +425,103 @@ def test_scope_run_wraps_the_command_and_always_stops_the_scope(monkeypatch, tmp
     )
 
     assert out["limits_mechanism"] == "systemd_scope"
+    assert out["ok"] is True, out
+    marker = seen["cmd"][seen["cmd"].index("sonder-run-scope") + 1]
+    assert not os.path.exists(os.path.dirname(marker))
     assert seen["cmd"] == code_runner._scope_argv(
-        _SUPPORT, "sonder-run-test", limits.job_memory_bytes, 99,
-        ["/opt/node/bin/node", "snippet.js"],
+        _SUPPORT, "sonder-run-test", ["/opt/node/bin/node", "snippet.js"],
+        memory_bytes=limits.job_memory_bytes, task_limit=99,
+        runtime_max_seconds=10 + 30, marker_path=marker, cpu_quota_percent=200,
     )
     assert seen["kwargs"]["preexec_fn"] == "scope-plan"
     assert seen["kwargs"]["start_new_session"] is True
     assert seen["kwargs"]["env"]["DBUS_SESSION_BUS_ADDRESS"] == _SUPPORT.bus_address
     assert stopped == [("token", "sonder-run-test")]
+
+
+def _scope_spy(monkeypatch, **spy):
+    seen = _spawn_spy(monkeypatch, "systemd_scope", **spy)
+    monkeypatch.setattr(code_runner, "_linux_scope_support", lambda: _SUPPORT)
+    monkeypatch.setattr(code_runner, "_posix_scope_preexec", lambda limits: None)
+    monkeypatch.setattr(code_runner, "_scope_token", lambda support, stem: stem)
+    monkeypatch.setattr(code_runner, "_stop_scope", lambda token: None)
+    monkeypatch.setattr(code_runner.shutil, "which", lambda name, path=None: "/usr/bin/" + name)
+    return seen
+
+
+def test_scope_without_cpu_controller_omits_the_quota(monkeypatch, tmp_path):
+    seen = _scope_spy(monkeypatch)
+    monkeypatch.setattr(
+        code_runner, "_linux_scope_support",
+        lambda: dataclasses.replace(_SUPPORT, cpu_quota=False),
+    )
+    code_runner._run_process(
+        ["node", "a.js"], str(tmp_path), "", 10, "javascript", limits=code_runner.RunLimits(),
+    )
+    assert not any("CPUQuota" in arg for arg in seen["cmd"])
+
+
+def test_wrapper_failure_refuses_the_run_and_resets_the_probe(monkeypatch, tmp_path):
+    # systemd-run exits 1 before exec'ing the shim: no marker file. The
+    # result must not look like the target's own exit status 1, and the
+    # unit name (possibly someone else's live scope) must not be killed.
+    _scope_spy(
+        monkeypatch, scope_starts=False, returncode=1,
+        stderr=b"Failed to connect to bus: No such file or directory\n",
+    )
+    resets = []
+    monkeypatch.setattr(code_runner, "_reset_scope_support", lambda: resets.append(1))
+    monkeypatch.setattr(
+        code_runner, "_stop_scope", lambda token: pytest.fail("no scope of ours to stop"),
+    )
+
+    out = code_runner._run_process(
+        ["node", "a.js"], str(tmp_path), "", 10, "javascript", limits=code_runner.RunLimits(),
+    )
+
+    assert out["ok"] is False
+    assert out["returncode"] is None
+    assert out["limits_mechanism"] == "systemd_scope"
+    assert out["error"].startswith("could not apply run limits (systemd scope did not start)")
+    assert "Failed to connect to bus" in out["error"]
+    assert resets == [1]
+
+
+def test_target_exit_one_after_the_scope_started_is_an_ordinary_result(monkeypatch, tmp_path):
+    _scope_spy(monkeypatch, scope_starts=True, returncode=1, stderr=b"boom\n")
+    monkeypatch.setattr(
+        code_runner, "_reset_scope_support", lambda: pytest.fail("the probe must stay cached"),
+    )
+    out = code_runner._run_process(
+        ["node", "a.js"], str(tmp_path), "", 10, "javascript", limits=code_runner.RunLimits(),
+    )
+    assert out["ok"] is False
+    assert out["returncode"] == 1
+    assert "could not apply" not in (out.get("error") or "")
+
+
+def test_wrapper_failure_makes_the_next_run_probe_again(monkeypatch, tmp_path):
+    seen = _spawn_spy(monkeypatch, "systemd_scope", scope_starts=False, returncode=1)
+    monkeypatch.setattr(code_runner, "_SCOPE_SUPPORT", None)
+    probes = []
+
+    def probe():
+        probes.append(1)
+        return _SUPPORT
+
+    monkeypatch.setattr(code_runner, "_probe_scope_support", probe)
+    monkeypatch.setattr(code_runner, "_posix_scope_preexec", lambda limits: None)
+    monkeypatch.setattr(code_runner, "_scope_token", lambda support, stem: stem)
+    monkeypatch.setattr(code_runner, "_stop_scope", lambda token: None)
+    monkeypatch.setattr(code_runner.shutil, "which", lambda name, path=None: "/usr/bin/" + name)
+    limits = code_runner.RunLimits()
+
+    code_runner._run_process(["node", "a.js"], str(tmp_path), "", 10, "javascript", limits=limits)
+    assert probes == [1]
+    assert code_runner._SCOPE_SUPPORT is None  # forgotten after the failure
+    code_runner._run_process(["node", "a.js"], str(tmp_path), "", 10, "javascript", limits=limits)
+    assert probes == [1, 1]
+    assert "cmd" in seen
 
 
 def test_scope_run_reports_a_missing_interpreter_cleanly(monkeypatch, tmp_path):
@@ -448,15 +577,20 @@ def probe_host(monkeypatch):
         lambda path: path == "/run/user/1000/bus" or real_exists(path),
     )
 
+    host["marker"] = True
+
     def fake_run(argv, **kwargs):
         host["runs"].append((argv, kwargs))
+        if host["marker"]:
+            _play_shim(argv)
         return subprocess.CompletedProcess(argv, host["returncode"], host["stdout"], "")
 
     monkeypatch.setattr(code_runner.subprocess, "run", fake_run)
     return host
 
 
-_GOOD = "/user.slice/app.slice/sonder-run-probe.scope %d 7 0 1\n" % (64 * 1024 * 1024)
+_MEM = 64 * 1024 * 1024
+_GOOD = "/user.slice/app.slice/sonder-run-probe.scope %d 7 0 1 150000:100000\n" % _MEM
 
 
 def test_probe_accepts_a_scope_that_really_has_the_limits(probe_host):
@@ -464,9 +598,12 @@ def test_probe_accepts_a_scope_that_really_has_the_limits(probe_host):
     support = code_runner._linux_scope_support()
     assert support.available, support.detail
     assert support.user_scope and support.bus_address == "unix:path=/run/user/1000/bus"
+    assert support.cpu_quota is True and "CPUQuota enforced" in support.detail
     argv, kwargs = probe_host["runs"][0]
     assert "--property=MemoryMax=%d" % (64 * 1024 * 1024) in argv
     assert "--property=TasksMax=7" in argv
+    assert "--property=CPUQuota=150%" in argv
+    assert "--property=RuntimeMaxSec=45" in argv
     assert kwargs["env"]["DBUS_SESSION_BUS_ADDRESS"] == "unix:path=/run/user/1000/bus"
     # Cached: a second lookup does not probe again; a reset does.
     code_runner._linux_scope_support()
@@ -478,11 +615,11 @@ def test_probe_accepts_a_scope_that_really_has_the_limits(probe_host):
 
 @pytest.mark.parametrize("stdout, returncode, reason", [
     ("", 1, "probe failed"),
-    ("/init.scope %d 7 0 1\n" % (64 * 1024 * 1024), 0, "did not run in its scope"),
-    ("/x/sonder-run-probe.scope max 7 0 1\n", 0, "not enforced"),
-    ("/x/sonder-run-probe.scope %d max 0 1\n" % (64 * 1024 * 1024), 0, "not enforced"),
-    ("/x/sonder-run-probe.scope %d 7 max 1\n" % (64 * 1024 * 1024), 0, "swap"),
-    ("/x/sonder-run-probe.scope %d 7 absent 1\n" % (64 * 1024 * 1024), 0, "swap"),
+    ("/init.scope %d 7 0 1 max:100000\n" % _MEM, 0, "did not run in its scope"),
+    ("/x/sonder-run-probe.scope max 7 0 1 max:100000\n", 0, "not enforced"),
+    ("/x/sonder-run-probe.scope %d max 0 1 max:100000\n" % _MEM, 0, "not enforced"),
+    ("/x/sonder-run-probe.scope %d 7 max 1 max:100000\n" % _MEM, 0, "swap"),
+    ("/x/sonder-run-probe.scope %d 7 absent 1 max:100000\n" % _MEM, 0, "swap"),
 ])
 def test_probe_rejects_a_scope_that_does_not_bound(probe_host, stdout, returncode, reason):
     probe_host["stdout"], probe_host["returncode"] = stdout, returncode
@@ -492,8 +629,22 @@ def test_probe_rejects_a_scope_that_does_not_bound(probe_host, stdout, returncod
 
 
 def test_probe_accepts_no_swap_accounting_only_without_swap(probe_host):
-    probe_host["stdout"] = "/x/sonder-run-probe.scope %d 7 absent 0\n" % (64 * 1024 * 1024)
+    probe_host["stdout"] = "/x/sonder-run-probe.scope %d 7 absent 0 150000:100000\n" % _MEM
     assert code_runner._linux_scope_support().available
+
+
+def test_probe_rejects_a_scope_whose_shim_never_ran(probe_host):
+    probe_host["stdout"], probe_host["marker"] = _GOOD, False
+    assert code_runner._linux_scope_support().available is False
+
+
+@pytest.mark.parametrize("cpu_max", ["absent", "max:100000", "200000:100000"])
+def test_probe_without_the_cpu_controller_keeps_the_scope_without_a_quota(probe_host, cpu_max):
+    probe_host["stdout"] = _GOOD.replace("150000:100000", cpu_max)
+    support = code_runner._linux_scope_support()
+    assert support.available is True
+    assert support.cpu_quota is False
+    assert "CPU bounded only by the timeout" in support.detail
 
 
 def test_probe_needs_linux_tools_and_a_user_bus(probe_host, monkeypatch):
@@ -570,16 +721,63 @@ def test_scope_runs_in_its_own_cgroup_with_the_limits():
         "import os\n"
         "cg = open('/proc/self/cgroup').read().strip().split('::', 1)[-1]\n"
         "base = '/sys/fs/cgroup' + cg\n"
-        "print(cg.rsplit('/', 1)[-1], *(open(os.path.join(base, n)).read().strip()\n"
-        "      for n in ('memory.max', 'memory.swap.max', 'pids.max')),\n"
-        "      'DBUS_SESSION_BUS_ADDRESS' in os.environ)\n"
+        "def read(n):\n"
+        "    try:\n"
+        "        return open(os.path.join(base, n)).read().strip().replace(' ', ':')\n"
+        "    except OSError:\n"
+        "        return 'absent'\n"
+        "print(cg.rsplit('/', 1)[-1], *(read(n)\n"
+        "      for n in ('memory.max', 'memory.swap.max', 'pids.max', 'cpu.max')),\n"
+        "      'DBUS_SESSION_BUS_ADDRESS' in os.environ, sorted(os.listdir('/proc/self/fd')))\n"
     )
-    out = _scope_run(source, limits=code_runner.RunLimits(task_limit=40))
+    out = _scope_run(source, limits=code_runner.RunLimits(task_limit=40, cpu_quota_percent=125))
     assert out["ok"] is True, out
-    unit, memory_max, swap_max, pids_max, has_bus = out["stdout"].split()
+    unit, memory_max, swap_max, pids_max, cpu_max, has_bus, fds = out["stdout"].split(None, 6)
     assert unit.startswith("sonder-run-") and unit.endswith(".scope")
     assert (memory_max, swap_max, pids_max) == (str(512 * 1024 * 1024), "0", "40")
+    if code_runner._linux_scope_support().cpu_quota:
+        assert cpu_max == "125000:100000"
+    else:
+        assert not cpu_max.startswith("125000")
     assert has_bus == "False"
+    # No extra descriptor reaches the target: stdio plus the one listdir
+    # itself opened.
+    assert fds.strip() == "['0', '1', '2', '3']", fds
+
+
+@scope_only
+def test_a_scope_that_cannot_start_refuses_the_run_and_reprobes(monkeypatch):
+    # A real systemd-run failure: the unit name is taken by a live scope, so
+    # systemd-run exits 1 ("Unit ... was already loaded") without running the
+    # target. It must not read as the target's own exit status 1.
+    import threading
+
+    stem = "sonder-run-collide-%d" % os.getpid()
+    monkeypatch.setattr(code_runner, "_scope_unit_stem", lambda: stem)
+    holder = {}
+    first = threading.Thread(target=lambda: holder.setdefault("out", code_runner.run_code(
+        "import time\nprint('first', flush=True)\ntime.sleep(4)\n",
+        timeout=30, limits=code_runner.RunLimits(),
+    )))
+    first.start()
+    try:
+        time.sleep(1.5)  # the first scope is up
+        out = code_runner.run_code(
+            "print('second ran')", timeout=30, limits=code_runner.RunLimits(),
+        )
+    finally:
+        first.join(30)
+
+    assert holder["out"]["ok"] is True, holder["out"]
+    assert out["ok"] is False
+    assert out["returncode"] is None
+    assert "second ran" not in out["stdout"]
+    assert out["error"].startswith("could not apply run limits (systemd scope did not start)"), out
+    assert "Failed to start transient scope unit" in out["error"], out
+    assert code_runner._SCOPE_SUPPORT is None  # the next run probes again
+    monkeypatch.undo()
+    again = code_runner.run_code("print('ran')", timeout=30, limits=code_runner.RunLimits())
+    assert again["ok"] is True and again["limits_mechanism"] == "systemd_scope", again
 
 
 @scope_only
@@ -739,3 +937,38 @@ def test_a_setsid_descendant_does_not_outlive_the_run_or_shrink_the_next():
             except ProcessLookupError:
                 pass
     assert _fork_flood(8) == before
+
+
+_CPU_BURN = (
+    # Four busy children for 1.5 s of wall time; prints their CPU seconds
+    # per wall second (about 4 unbounded on a 4+ core host).
+    "import os, time\n"
+    "start = time.monotonic()\n"
+    "pids = []\n"
+    "for _ in range(4):\n"
+    "    pid = os.fork()\n"
+    "    if pid == 0:\n"
+    "        end = time.monotonic() + 1.5\n"
+    "        while time.monotonic() < end:\n"
+    "            pass\n"
+    "        os._exit(0)\n"
+    "    pids.append(pid)\n"
+    "cpu = 0.0\n"
+    "for pid in pids:\n"
+    "    _pid, _status, usage = os.wait4(pid, 0)\n"
+    "    cpu += usage.ru_utime + usage.ru_stime\n"
+    "print('%.2f' % (cpu / (time.monotonic() - start)))\n"
+)
+
+
+@scope_only
+@pytest.mark.skipif(
+    (os.cpu_count() or 1) < 4, reason="needs 4 cores to show a 200% quota",
+)
+def test_cpu_quota_holds_the_tree_to_two_cores():
+    if not code_runner._linux_scope_support().cpu_quota:
+        pytest.skip("cpu controller not applied: %s" % code_runner._linux_scope_support().detail)
+    out = _scope_run(_CPU_BURN, timeout=30)
+    assert out["ok"] is True, out
+    # 200% = two cores' worth of CPU per wall second, plus scheduling slack.
+    assert float(out["stdout"]) <= 2.4, out
