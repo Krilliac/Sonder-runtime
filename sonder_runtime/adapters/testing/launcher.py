@@ -22,7 +22,7 @@ from typing import Any, Callable, Mapping
 
 from ...application.context import OperationContext
 from ...application.execution.process_jobs import ProcessJobRequest
-from ...application.ports.jobs import JobIdentity, JobRecord
+from ...application.ports.jobs import JobIdentity, JobRecord, process_tree_not_contained
 from ...application.testing.ports import JOB_KIND, TestRunPlan
 from ...platform import runtime_threads
 from ...platform.private_files import ensure_private_dir
@@ -257,12 +257,16 @@ class ProcessTestLauncher:
         """Cancel the run's process tree; True once cleanup is proven.
 
         The provider reports incomplete cleanup honestly (a root whose exit is
-        not yet observed) and retries it; the job becomes terminal only when
-        the tree is gone. A bounded wait for that terminal state is the proof.
+        not yet observed) and retries it.  A bounded wait for a terminal state
+        is the proof, unless that record carries the "process tree not
+        contained" marker: a job can be cancelled with its tree unproven.  An
+        ``uncontained`` result is final and returns False without waiting.
         """
         result = self._provider_getter().cancel(job_id, reason=reason)
         if getattr(result, "cleanup_completed", False):
             cleaned = True
+        elif getattr(result, "uncontained", False):
+            cleaned = False  # final: no retry can prove this tree gone; skip the poll
         else:
             deadline = time.monotonic() + _CANCEL_PROOF_SECONDS
             pause = threading.Event()
@@ -270,7 +274,7 @@ class ProcessTestLauncher:
             while time.monotonic() < deadline:
                 record = self.poll(job_id)
                 if record is not None and record.is_terminal:
-                    cleaned = True
+                    cleaned = not process_tree_not_contained(record)
                     break
                 pause.wait(0.1)
         with self._lock:

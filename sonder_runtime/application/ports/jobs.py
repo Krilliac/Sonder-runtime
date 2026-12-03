@@ -30,6 +30,16 @@ TERMINAL_JOB_STATUSES = frozenset({
     JobStatus.SUCCEEDED, JobStatus.FAILED, JobStatus.CANCELLED,
 })
 
+# Marker carried in ``JobRecord.error`` when a job was cancelled, parked or
+# settled while its process tree was not proven contained.  A terminal record
+# carrying it is not proof that the tree is gone.
+PROCESS_TREE_NOT_CONTAINED = "process tree not contained"
+
+
+def process_tree_not_contained(record: JobRecord) -> bool:
+    """True when ``record.error`` carries the not-contained marker."""
+    return PROCESS_TREE_NOT_CONTAINED in (getattr(record, "error", "") or "")
+
 
 @dataclass(frozen=True)
 class JobIdentity:
@@ -226,6 +236,8 @@ class WorkflowEngine(Protocol):
 __all__ = [
     "JobClaim", "JobCompletionReceipt", "JobIdentity", "JobReconciliationReport",
     "JobRecord", "JobRegistry", "JobStatus",
-    "MAX_JOB_ATTEMPTS", "TERMINAL_JOB_STATUSES", "WorkflowCheckpoint", "WorkflowDefinition",
+    "MAX_JOB_ATTEMPTS", "PROCESS_TREE_NOT_CONTAINED", "TERMINAL_JOB_STATUSES",
+    "WorkflowCheckpoint", "WorkflowDefinition",
     "WorkflowEngine", "WorkflowRepository", "WorkflowResume", "WorkflowStep",
+    "process_tree_not_contained",
 ]

@@ -22,17 +22,18 @@ from sonder_runtime.application.execution.world_control import (
     BoundedOutputBuffer, OutputPage, OutputStream, OutputWatermark, SpillReference,
 )
 from sonder_runtime.application.jobs.durable_registry import (
-    DurableJobView, JobRecoveryReport, OutputAppend, ProcessTreeCleanupContract,
-    ProcessTreeCleanupReceipt, ProcessTreeCleanupRequest, _bind_cancel_request_metadata,
+    CleanupDisposition, DurableJobView, JobRecoveryReport, OutputAppend, ProcessTreeCleanupContract,
+    ProcessTreeCleanupReceipt, ProcessTreeCleanupRequest, RootState, _bind_cancel_request_metadata,
     validated_output_batch,
 )
 from sonder_runtime.application.operations.startup_reconciliation import (
     DrainAction, DrainPlan, ProcessTreeCleanupIntent, ReconciliationClass, ReconciliationResult,
     RecordKind, StartupObservation, build_drain_plan, reconcile_observation,
+    recorded_process_identity,
 )
 from sonder_runtime.application.ports.jobs import (
     JobClaim, JobCompletionReceipt, JobIdentity, JobReconciliationReport,
-    JobRecord, JobStatus, MAX_JOB_ATTEMPTS, TERMINAL_JOB_STATUSES,
+    JobRecord, JobStatus, MAX_JOB_ATTEMPTS, PROCESS_TREE_NOT_CONTAINED, TERMINAL_JOB_STATUSES,
 )
 from sonder_runtime.domain.common.errors import (
     CapacityExceeded,
@@ -1239,6 +1240,7 @@ class SQLiteDurableJobRegistry(SQLiteWorkerCapacity):
                 checkpoint_available=record.status in {JobStatus.PAUSED, JobStatus.INTERRUPTED},
                 retryable=record.status in {JobStatus.PENDING, JobStatus.PAUSED, JobStatus.INTERRUPTED},
                 process_id=view.process_id, process_group_id=view.process_group_id,
+                process_identity=recorded_process_identity(view.metadata),
             ))
         plan = build_drain_plan(observations, max_records=max_records,
                                 max_process_descendants=max_process_descendants)
@@ -1483,6 +1485,7 @@ class SQLiteDurableJobRegistry(SQLiteWorkerCapacity):
             intents.append(ProcessTreeCleanupIntent(
                 target.row.job_id, target.row.process_id, target.row.process_group_id,
                 max_process_descendants, target.reason,
+                process_identity=_child_identity(target.row),
             ))
         plan = DrainPlan(
             False, False, tuple(results[:max_records]), tuple(intents),
@@ -1556,7 +1559,10 @@ class SQLiteDurableJobRegistry(SQLiteWorkerCapacity):
             proof = self._tree_proof(row, reused=False)
             if proof is not None:  # a POSIX group is confirmed by the next start
                 settle(target, proof, receipt.requested)
-        return JobRecoveryReport(scan.plan, tuple(receipts), tuple(interrupted), deferred, scan.scanned)
+        return JobRecoveryReport(
+            scan.plan, tuple(receipts), tuple(interrupted),
+            deferred_cleanups=deferred, scanned_records=scan.scanned,
+        )
 
     def reconcile_with_cleanup(
         self, supervisor: ProcessTreeCleanupContract, *, max_seconds: float = 30.0,
@@ -1617,29 +1623,46 @@ class SQLiteDurableJobRegistry(SQLiteWorkerCapacity):
         deadline = time.monotonic() + max_seconds
         receipts: list[ProcessTreeCleanupReceipt] = []
         interrupted: list[str] = []
+        uncontained: list[str] = []
         deferred = 0
         for intent in plan.cleanup_intents:
             if time.monotonic() >= deadline:
                 deferred += 1
                 continue
-            metadata = self.view(intent.record_id).metadata or {}
-            identity = metadata.get("process_instance_identity")
-            if not isinstance(identity, str) or not identity:
-                continue
-            if metadata.get("recovery_cleanup_identity") == identity:
+            # The identity comes from the durable record (same key main's
+            # recovery reads).  It is never inferred: a missing identity is
+            # handed to the supervisor, which refuses without signalling, and
+            # the refusal below settles the record instead of retrying forever.
+            identity = intent.process_identity
+            root_exited = False
+            if identity is not None and (self.view(intent.record_id).metadata or {}).get(
+                    "recovery_cleanup_identity") == identity:
                 state, _observed = process_probe(intent.process_id, identity)
-                if state != PROCESS_ALIVE:
+                if state == PROCESS_DEAD:
+                    # Cleanup was requested earlier but never proven complete
+                    # (every taskkill receipt, a failed killpg).  The root is
+                    # gone, so re-ask only for proof or a refusal that settles
+                    # the job: never re-send a signal to a dead root's group.
+                    root_exited = True
+                elif state != PROCESS_ALIVE:
                     continue
-            request = ProcessTreeCleanupRequest(intent.record_id, intent.process_id,
-                                                intent.process_group_id, intent.max_descendants, intent.reason,
-                                                process_identity=identity)
+            # Rebuilt from the durable record: the pid may have been recycled
+            # since it was recorded.  No live handle is asserted, so the
+            # supervisor requires the recorded identity and probes it.
+            request = ProcessTreeCleanupRequest(
+                intent.record_id, intent.process_id, intent.process_group_id,
+                intent.max_descendants, intent.reason,
+                process_identity=identity,
+                root_exited=root_exited, signal_survivors=not root_exited,
+            )
             receipt = supervisor.cleanup(request)
             if not isinstance(receipt, ProcessTreeCleanupReceipt):
                 raise TypeError("process supervisor returned an invalid receipt")
             if receipt.job_id != intent.record_id:
                 raise ValueError("process supervisor returned a receipt for the wrong job")
             receipts.append(receipt)
-            self.record_cleanup_attempt(intent.record_id, process_identity=identity)
+            if identity is not None and receipt.requested:
+                self.record_cleanup_attempt(intent.record_id, process_identity=identity)
             if receipt.complete:
                 record = self.poll(intent.record_id)
                 if record.status is JobStatus.CANCELLATION_REQUESTED:
@@ -1647,7 +1670,49 @@ class SQLiteDurableJobRegistry(SQLiteWorkerCapacity):
                 elif not record.is_terminal:
                     self.transition(intent.record_id, JobStatus.INTERRUPTED, error="orphan process tree cleaned")
                     interrupted.append(intent.record_id)
-        return JobRecoveryReport(plan, tuple(receipts), tuple(interrupted), deferred)
+                continue
+            disposition = receipt.disposition
+            if disposition is CleanupDisposition.ROOT_GONE or (
+                disposition is CleanupDisposition.UNCONTAINABLE
+                and receipt.root_state is RootState.NOT_PROBED
+            ):
+                # No signal was sent and none can be: the root is proven gone
+                # (probed dead, or the pid now belongs to another process), or
+                # there is no recorded identity to probe.  Repeating the same
+                # request on every restart cannot change that, so settle the
+                # orphan as interrupted with an explicit not-contained error.
+                record = self.poll(intent.record_id)
+                if (
+                    not record.is_terminal
+                    and record.status is not JobStatus.INTERRUPTED
+                    and record.status is not JobStatus.CANCELLATION_REQUESTED
+                ):
+                    detail = (receipt.detail or "process-tree cleanup refused")[:200]
+                    settled = self.transition(
+                        intent.record_id, JobStatus.INTERRUPTED,
+                        error=f"orphan {PROCESS_TREE_NOT_CONTAINED}: {detail}",
+                        expected_status=record.status,
+                    )
+                    if settled.status is JobStatus.INTERRUPTED:
+                        uncontained.append(intent.record_id)
+            elif disposition is CleanupDisposition.UNCONTAINABLE:
+                # The probe confirmed the recorded root alive but its tree
+                # cannot be contained (no process group, unsupported
+                # platform).  It is not gone, so it is not settled: the job
+                # stays active and unlisted and the next pass plans again.
+                logger.warning(
+                    "orphan process tree is alive but cannot be contained; "
+                    "leaving the job active: job_id=%r refusal=%s",
+                    intent.record_id,
+                    receipt.refusal.value if receipt.refusal is not None else None,
+                )
+            # A RETRY disposition (PROBE_UNKNOWN, an unclassified unrequested
+            # receipt, a signal without proof) leaves the job active so the
+            # next pass plans cleanup again.
+        return JobRecoveryReport(
+            plan, tuple(receipts), tuple(interrupted),
+            uncontained_job_ids=tuple(uncontained), deferred_cleanups=deferred,
+        )
 
 
 def initialize_schema(connection: sqlite3.Connection) -> None:

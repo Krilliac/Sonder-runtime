@@ -103,6 +103,7 @@ class _CountingThread extends ChatThread {
     required super.createdAt,
     required super.updatedAt,
     required super.messages,
+    super.unseenWorkRuns,
   });
 
   @override
@@ -111,6 +112,7 @@ class _CountingThread extends ChatThread {
     String? project,
     DateTime? updatedAt,
     List<ChatMessage>? messages,
+    List<String>? unseenWorkRuns,
   }) {
     return _CountingThread(
       encodeLog,
@@ -120,6 +122,7 @@ class _CountingThread extends ChatThread {
       createdAt: createdAt,
       updatedAt: updatedAt ?? this.updatedAt,
       messages: messages ?? this.messages,
+      unseenWorkRuns: unseenWorkRuns ?? this.unseenWorkRuns,
     );
   }
 
@@ -145,6 +148,7 @@ class _ExtraFieldThread extends ChatThread {
     required super.createdAt,
     required super.updatedAt,
     required super.messages,
+    super.unseenWorkRuns,
   });
 
   @override
@@ -153,6 +157,7 @@ class _ExtraFieldThread extends ChatThread {
     String? project,
     DateTime? updatedAt,
     List<ChatMessage>? messages,
+    List<String>? unseenWorkRuns,
   }) =>
       _ExtraFieldThread(
         extra,
@@ -162,6 +167,7 @@ class _ExtraFieldThread extends ChatThread {
         createdAt: createdAt,
         updatedAt: updatedAt ?? this.updatedAt,
         messages: messages ?? this.messages,
+        unseenWorkRuns: unseenWorkRuns ?? this.unseenWorkRuns,
       );
 
   @override

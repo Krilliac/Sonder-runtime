@@ -17,6 +17,10 @@ from urllib.parse import urlsplit
 import sonder_runtime.adapters.inference.gpu_admission as gpu_admission
 from sonder_runtime.adapters.inference.ollama_endpoint import open_url
 from sonder_runtime.adapters.inference.si_text_capture import no_capture_headers
+from sonder_runtime.adapters.inference.sonder_inference_gateway import (
+    DEFAULT_MODEL as _SI_DEFAULT_MODEL,
+    si_served_model as _si_served_model,
+)
 from sonder_runtime.domain.gpu_admission import CtxPolicy
 from sonder_runtime.application.routing.backend_conformance import (
     PROTOCOL_CASES,
@@ -29,6 +33,19 @@ from sonder_runtime.domain.routing.backend_conformance import (
     ProbeResult,
 )
 from sonder_runtime.domain.routing.model_names import tagged_ollama_model as _tagged
+
+
+
+def _echoes_sent_model(echoed: object, sent: str) -> bool:
+    """Whether a chat reply names the model the probe asked SI for.
+
+    SI echoes its own served id, so a request for its ``default`` alias comes
+    back naming whichever model ``default`` resolved to; any served id is a match.
+    """
+    if not isinstance(echoed, str) or not echoed.strip():
+        return False
+    return sent == _SI_DEFAULT_MODEL or _tagged(echoed) == _tagged(sent)
+
 
 _MAX_RESPONSE_BYTES = 1_048_576
 _MAX_TEXT_BYTES = 4096
@@ -117,7 +134,7 @@ class OllamaConformanceProbe:
 
         if not self._running:
             self._deadline = time.monotonic() + 5.0
-        query = "/v1/sonder/identity?model=" + urllib.parse.quote(self.model, safe="")
+        query = "/v1/sonder/identity?model=" + urllib.parse.quote(_si_served_model(self.model), safe="")
         payload = self._request(query, None, timeout=5)
         raw = payload.get("backend_identity")
         if not isinstance(raw, dict):
@@ -158,12 +175,13 @@ class OllamaConformanceProbe:
 
     def _chat(self, *, messages: list[dict], **options: object) -> dict:
         self._check_identity()
-        payload = {"model": self.model, "messages": messages, "stream": False,
+        sent = _si_served_model(self.model)
+        payload = {"model": sent, "messages": messages, "stream": False,
                    "options": {"temperature": 0, "num_ctx": self.context_tokens,
                                "num_predict": 128}}
         payload.update(options)
         response = self._request("/v1/chat/completions", payload, timeout=max(0.1, self._deadline - time.monotonic()))
-        if not isinstance(response.get("model"), str) or _tagged(response["model"]) != _tagged(self.model):
+        if not _echoes_sent_model(response.get("model"), sent):
             raise ValueError("Ollama response model mismatch")
         self._check_identity()
         return response

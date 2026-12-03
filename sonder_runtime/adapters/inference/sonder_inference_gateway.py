@@ -46,6 +46,7 @@ import logging
 import math
 import numbers
 import os
+import random as random_module
 import re
 import secrets
 import socket
@@ -55,7 +56,7 @@ import threading
 import time
 import urllib.error
 import urllib.request
-from collections.abc import Callable, Mapping
+from collections.abc import Callable, Collection, Mapping
 from contextlib import contextmanager
 from dataclasses import dataclass, field, replace
 from datetime import datetime, timezone
@@ -150,7 +151,7 @@ from .openai_compat_gateway import (
 )
 from .request_tuning import thinking_supported, tune_request
 from .si_response_meta import WarningDeduper, complete_counts_from_total, parse_si_meta
-from .sse_stream import post_streaming, stall_limits
+from .sse_stream import StreamErrorEvent, post_streaming, stall_limits
 from .telemetry import from_openai_compatible
 
 logger = logging.getLogger(__name__)
@@ -175,6 +176,17 @@ HEALTH_PROBE_TIMEOUT_SECONDS = 5.0
 MODELS_PROBE_TIMEOUT_SECONDS = 2.0
 DEFAULT_HEALTH_STALE_SECONDS = 120.0
 BUSY_RETRY_SECONDS = 5.0
+# A ``preempted`` answer (HTTP 503, or a mid-stream error event) means a
+# higher-priority request took the slot; the same request is simply re-sent.
+PREEMPT_MAX_RETRIES = 3
+PREEMPT_RETRY_MIN_SECONDS = 0.25
+PREEMPT_RETRY_MAX_SECONDS = 5.0
+PREEMPT_RETRY_DEFAULT_SECONDS = 1.0
+# Fraction of the clamped delay added at most as jitter, so victims preempted
+# together do not all re-send at the same instant.
+PREEMPT_RETRY_JITTER_FRACTION = 0.25
+# A re-send needs at least this much deadline left after the wait.
+RETRY_MIN_BUDGET_SECONDS = 1.0
 READY_FILE_LIMIT = 65_536
 # The only host names Inference's Host check accepts on a loopback bind
 # (contract 2.3); any other loopback alias would be refused with 403.
@@ -271,6 +283,75 @@ STATUS_KEYS = (
 
 _BIND_ADDRESS_REWRITES = {"0.0.0.0": "127.0.0.1", "::": "::1"}
 _MODEL_ID = re.compile(r"[^\s]{1,128}\Z")
+_LATEST_SUFFIX = ":latest"
+_FALLBACK_STABLE_ALIAS = "sonder:latest"
+
+
+def _strip_latest(name: str) -> str:
+    """``name`` without one trailing ``:latest`` (any case), original case kept."""
+    if name.casefold().endswith(_LATEST_SUFFIX):
+        return name[: -len(_LATEST_SUFFIX)]
+    return name
+
+
+def configured_stable_alias() -> str:
+    """The runtime's Ollama-only stable alias (model lists ``stable_alias``)."""
+    try:
+        from ..model_lists import load as load_model_lists
+
+        alias = str(load_model_lists().values["stable_alias"] or "").strip()
+    except Exception:
+        alias = ""
+    return alias or _FALLBACK_STABLE_ALIAS
+
+
+def is_stable_alias(model: object, alias: str | None = None) -> bool:
+    """True when ``model`` is the stable alias, with or without ``:latest``."""
+    if not isinstance(model, str):
+        return False
+    wanted = _strip_latest((alias or configured_stable_alias()).strip()).casefold()
+    return bool(wanted) and _strip_latest(model.strip()).casefold() == wanted
+
+
+def si_wire_model_id(model: str, served_ids: Collection[str] | None = None) -> str:
+    """Id to send Sonder Inference for ``model``.
+
+    SI serves a model under the exact id it was started with and does not strip
+    Ollama's ``:latest``. An id that SI lists verbatim is kept; otherwise one
+    trailing ``:latest`` is dropped (SI ids never carry Ollama tags).
+    """
+    name = model.strip()
+    if not name.casefold().endswith(_LATEST_SUFFIX):
+        return name
+    if served_ids and name in served_ids:
+        return name
+    return _strip_latest(name)
+
+
+def si_served_model(model: object) -> str:
+    """Id Sonder Inference serves for the runtime's Ollama-style ``model``.
+
+    The stable alias is Ollama-only, so it maps to the configured SI model.
+    Never raises: an unreadable config sends ``default`` for the alias.
+    """
+    name = str(model or "").strip()
+    if not name:
+        return name
+    if is_stable_alias(name):
+        try:
+            return config_from_env(os.environ).model
+        except Exception:
+            return DEFAULT_MODEL
+    return si_wire_model_id(name)
+
+
+def body_with_served_model(body: object) -> object:
+    """``body`` with a string ``model`` mapped through :func:`si_served_model`."""
+    if isinstance(body, dict) and isinstance(body.get("model"), str):
+        body["model"] = si_served_model(body["model"])
+    return body
+
+
 # Ollama option name -> OpenAI/Sonder request field.  Only options that the
 # caller actually set are forwarded; Inference applies its own defaults.
 _FORWARDED_OPTIONS = {
@@ -327,6 +408,29 @@ class SonderInferenceBusyTimeout(DependencyUnavailable):
     """A backend read timeout; retry here once, never on another provider."""
 
     kind = "busy_timeout"
+
+
+class SonderInferencePreempted(DependencyUnavailable):
+    """The request was preempted by higher-priority work on a healthy endpoint.
+
+    Never ``SonderInferenceUnreachable`` (no provider fallback: the endpoint is
+    up) and never ``SonderInferenceOverloaded`` (placement would move the
+    request away from its prefix cache).  ``retry_after`` is the endpoint's
+    ``Retry-After`` in seconds when it sent a usable one; ``mid_stream`` is
+    true when the error arrived on an already-accepted stream (chat path: only
+    after a delta was delivered; Responses client: every in-stream error frame),
+    so replaying could duplicate output; ``retries`` is how many re-sends were made before this
+    error was raised.
+    """
+
+    kind = "preempted"
+
+    def __init__(self, message: str, *, retry_after: float | None = None,
+                 mid_stream: bool = False, retries: int = 0) -> None:
+        super().__init__(message)
+        self.retry_after = retry_after
+        self.mid_stream = bool(mid_stream)
+        self.retries = int(retries)
 
 
 class SonderInferenceOverloaded(CapacityExceeded):
@@ -1748,6 +1852,8 @@ class SonderInferenceGateway(OpenAICompatibleGateway):
         env: Mapping[str, str] | None = None,
         monotonic: Callable[[], float] = time.monotonic,
         wall_clock: Callable[[], datetime] | None = None,
+        sleep: Callable[[float], None] = time.sleep,
+        random: Callable[[], float] = random_module.random,
         ollama_pool=None,
         profile_cache: launch_profile_cache.ProfileCache | None = None,
         residency_probe: ResidencyProbe | None = None,
@@ -1771,6 +1877,8 @@ class SonderInferenceGateway(OpenAICompatibleGateway):
         self._settings_override = config
         self._env = env
         self._monotonic = monotonic
+        self._sleep = sleep
+        self._random = random
         self._wall_clock = wall_clock or (lambda: datetime.now(timezone.utc))
         self._ollama_pool = ollama_pool
         self._lock = threading.Lock()
@@ -2024,10 +2132,12 @@ class SonderInferenceGateway(OpenAICompatibleGateway):
     def select_model(self, request: ModelRequest, settings: SonderInferenceConfig) -> str:
         """Explicit option, else the tier map, else the configured default."""
         explicit = (request.options or {}).get("model")
-        if explicit is not None:
+        # The stable alias is Ollama-only: SI does not serve it, so it falls
+        # through to the tier map exactly like an absent model.
+        if explicit is not None and not is_stable_alias(explicit):
             if not isinstance(explicit, str) or not _MODEL_ID.fullmatch(explicit.strip()):
                 raise InvalidInput("model option must be a 1-128 character model id")
-            return explicit.strip()
+            return si_wire_model_id(explicit, self._served_ids(self._peek_health(settings)))
         return settings.tier_models.get(request.tier or "", settings.model)
 
     @staticmethod
@@ -2104,6 +2214,14 @@ class SonderInferenceGateway(OpenAICompatibleGateway):
             return self.unreachable_error(settings, detail)
         if status == 503 and code == "overloaded":
             return SonderInferenceOverloaded("sonder-inference is at its connection limit (%s)" % label)
+        if status == 503 and code == "preempted":
+            # The endpoint is healthy: no health-cache mark, no circuit.
+            raw = next((value for key, value in (headers or {}).items()
+                        if str(key).lower() == "retry-after"), None)
+            return SonderInferencePreempted(
+                "sonder-inference preempted the request (%s)%s" % (label, suffix),
+                retry_after=self._retry_after_seconds(raw),
+            )
         if busy_timeout:
             return SonderInferenceBusyTimeout(
                 "sonder-inference busy_timeout (%s)%s" % (label, suffix)
@@ -2940,20 +3058,69 @@ class SonderInferenceGateway(OpenAICompatibleGateway):
             delay = BUSY_RETRY_SECONDS
         return min(delay, BUSY_RETRY_SECONDS)
 
-    def _post_with_busy_retry(self, payload, cfg, settings, context, live) -> dict:
-        # Both attempts and the backoff share one transport budget. Only an
-        # HTTP error before SSE content can reach this classifier in production.
-        deadline = time.monotonic() + self._call_timeout(settings, context)
-        # The due retry's reason code and back-off, reported where it is sent:
-        # after the wait, the liveness check and the budget check.
+    def _retry_after_seconds(self, raw: object) -> float | None:
+        """Seconds from a ``Retry-After`` value (delta or HTTP date); ``None`` if unusable."""
+        if raw is None:
+            return None
+        try:
+            value = float(raw)
+        except (ValueError, TypeError):
+            try:
+                value = (parsedate_to_datetime(str(raw)) - self._wall_clock()).total_seconds()
+            except (ValueError, TypeError, OverflowError):
+                return None
+        if not math.isfinite(value) or value < 0:
+            return None
+        return value
+
+    def _preempt_delay(self, error: SonderInferencePreempted, attempt: int) -> float:
+        """Wait before re-send ``attempt`` (0-based): the clamped ``Retry-After``
+        doubled per attempt, re-clamped, plus 0-25% jitter."""
+        delay = error.retry_after
+        if delay is None:
+            delay = PREEMPT_RETRY_DEFAULT_SECONDS
+        delay = min(PREEMPT_RETRY_MAX_SECONDS, max(PREEMPT_RETRY_MIN_SECONDS, delay))
+        delay = min(PREEMPT_RETRY_MAX_SECONDS, delay * (2 ** attempt))
+        jitter = min(1.0, max(0.0, float(self._random())))
+        return delay * (1.0 + PREEMPT_RETRY_JITTER_FRACTION * jitter)
+
+    @staticmethod
+    def _nothing_delivered(live) -> bool:
+        """True when no delta has reached (or been held for) the caller yet."""
+        if live is None:
+            return True
+        if live.cancelled:
+            return False
+        return not (
+            getattr(live, "generated", "")
+            or getattr(live, "reasoning_generated", "")
+            or getattr(live, "any_forwarded", False)
+        )
+
+    def _post_with_transient_retry(self, payload, cfg, settings, context, live) -> dict:
+        # All attempts and the backoffs share one transport budget. ``busy_timeout``
+        # gets one retry; ``preempted`` up to PREEMPT_MAX_RETRIES with a doubling,
+        # jittered wait (same priority class). Only an HTTP error before SSE content, or an
+        # error event before any delta, is ever replayed.
+        deadline = self._monotonic() + self._call_timeout(settings, context)
+        busy_retried = False
+        preempt_retries = 0
+        # 1-based number of the send being made; the due retry's reason code and
+        # back-off are reported where it is sent (after the wait, the liveness
+        # check and the budget check), so a retry cancelled mid-backoff is never
+        # reported.
+        attempt = 0
         retry: tuple[str, float] | None = None
-        for attempt in range(2):
-            timeout = min(self._call_timeout(settings, context), deadline - time.monotonic())
+        while True:
+            timeout = min(self._call_timeout(settings, context), deadline - self._monotonic())
             if timeout <= 0:
                 raise DeadlineExceeded("sonder-inference retry budget exhausted")
+            attempt += 1
             if retry is not None:
-                report_provider_retry(self._provider_label, attempt=attempt + 1,
+                report_provider_retry(self._provider_label, attempt=attempt,
                                       reason_code=retry[0], delay_ms=int(retry[1] * 1000))
+                retry = None
+            failure: SonderInferenceBusyTimeout | SonderInferencePreempted
             try:
                 with trust_scope(settings.ca_bundle), stall_limits(
                     settings.stream_idle_seconds, settings.stream_first_content_seconds,
@@ -2961,18 +3128,39 @@ class SonderInferenceGateway(OpenAICompatibleGateway):
                 ):
                     return self._post("/v1/chat/completions", payload, cfg, timeout, context=context)
             except SonderInferenceBusyTimeout as exc:
-                if attempt or (live is not None and (live.generated or live.cancelled)):
+                failure = exc
+            except SonderInferencePreempted as exc:
+                failure = exc
+            except StreamErrorEvent as exc:
+                if exc.code != "preempted":
                     raise
-                delay = self._retry_delay(exc)
-                if deadline - time.monotonic() <= delay:
-                    raise
-                retry = (exc.code, delay)
-                if context.cancellation is not None:
-                    context.cancellation.wait(delay)
-                else:
-                    time.sleep(delay)
-                self._check_liveness(context, phase="during busy retry")
-        raise AssertionError("bounded retry exhausted")
+                failure = SonderInferencePreempted(str(exc), mid_stream=exc.mid_stream)
+                failure.__cause__ = exc
+            if isinstance(failure, SonderInferenceBusyTimeout):
+                if busy_retried or not self._nothing_delivered(live):
+                    raise failure
+                busy_retried = True
+                delay = self._retry_delay(failure)
+            else:
+                failure.retries = preempt_retries
+                if (failure.mid_stream or preempt_retries >= PREEMPT_MAX_RETRIES
+                        or not self._nothing_delivered(live)):
+                    raise failure
+                delay = self._preempt_delay(failure, preempt_retries)
+            if deadline - self._monotonic() - delay < RETRY_MIN_BUDGET_SECONDS:
+                raise failure
+            retry = (failure.code, delay)
+            if context.cancellation is not None:
+                context.cancellation.wait(delay)
+            else:
+                self._sleep(delay)
+            self._check_liveness(
+                context,
+                phase=("during busy retry" if isinstance(failure, SonderInferenceBusyTimeout)
+                       else "during preempted retry"),
+            )
+            if isinstance(failure, SonderInferencePreempted):
+                preempt_retries += 1
 
     def _call_timeout(self, settings: SonderInferenceConfig, context: OperationContext) -> float:
         remaining = self._check_liveness(context)
@@ -3032,6 +3220,7 @@ class SonderInferenceGateway(OpenAICompatibleGateway):
             worker, transport=transport, get_transport=get_transport,
             request_admission=self._request_admission, env=self._env,
             monotonic=self._monotonic, wall_clock=self._wall_clock,
+            sleep=self._sleep, random=self._random,
             residency_probe=self._residency_probe,
         )
         with self._lock:
@@ -3047,6 +3236,19 @@ class SonderInferenceGateway(OpenAICompatibleGateway):
         if self._monotonic() - cached.checked_monotonic >= settings.health_ttl_seconds and not cached.busy:
             return None
         return cached
+
+    @staticmethod
+    def _served_ids(snapshot: HealthSnapshot | None) -> frozenset[str] | None:
+        """Ids in the health snapshot's model list, or None when it has none."""
+        if snapshot is None or snapshot.document is None:
+            return None
+        models = snapshot.document.get("models")
+        if not isinstance(models, list):
+            return None
+        return frozenset(
+            item["id"] for item in models
+            if isinstance(item, dict) and isinstance(item.get("id"), str)
+        )
 
     @staticmethod
     def _serves(snapshot: HealthSnapshot | None, model: str) -> bool:
@@ -3832,7 +4034,7 @@ class SonderInferenceGateway(OpenAICompatibleGateway):
                 merged["reasoning_effort"] = reasoning_effort
                 payload["chat_template_kwargs"] = merged
         started = time.monotonic()
-        data = self._post_with_busy_retry(payload, cfg, settings, context, live)
+        data = self._post_with_transient_retry(payload, cfg, settings, context, live)
         self._check_liveness(context, phase="during model call")
 
         def served_model(result: dict) -> str:
@@ -3998,7 +4200,7 @@ class SonderInferenceGateway(OpenAICompatibleGateway):
                 raise InvalidInput(
                     "sonder-inference %s model must be a non-empty string" % operation
                 )
-            return explicit_model.strip()
+            return si_wire_model_id(explicit_model)
         tier_candidate = str(settings.tier_models.get(tier, "") or "").strip()
         if tier_candidate:
             return tier_candidate
@@ -4188,7 +4390,8 @@ class SonderInferenceGateway(OpenAICompatibleGateway):
             model=target_model,
             predicate=lambda doc: embeddings_supported(doc, model=target_model),
             runner=lambda gateway: gateway._embed_here(
-                items, context, settings=gateway.settings(), model=target_model, explicit_model=model,
+                items, context, settings=gateway.settings(), model=target_model,
+                explicit_model=None if model is None else target_model,
             ),
         )
 
@@ -4387,7 +4590,7 @@ class SonderInferenceGateway(OpenAICompatibleGateway):
                 resolved_context,
                 settings=gateway.settings(),
                 model=target_model,
-                explicit_model=model,
+                explicit_model=None if model is None else target_model,
                 top_n=top_n,
                 chunk_size=chunk_size,
                 return_documents=return_documents,
@@ -4427,6 +4630,7 @@ __all__ = [
     "SonderInferenceConfig",
     "SonderInferenceGateway",
     "SonderInferenceOverloaded",
+    "SonderInferencePreempted",
     "SonderInferenceResponse",
     "SonderInferenceUnreachable",
     "WORKLOAD_BY_SOURCE",

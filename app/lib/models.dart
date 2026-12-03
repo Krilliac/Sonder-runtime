@@ -905,6 +905,11 @@ class ChatThread {
   final DateTime updatedAt;
   final List<ChatMessage> messages;
 
+  /// Ids of work runs whose answer arrived in this thread while another
+  /// thread was open, so the person has not seen it yet. Cleared when the
+  /// thread is opened; persisted with the thread.
+  final List<String> unseenWorkRuns;
+
   const ChatThread({
     required this.id,
     required this.title,
@@ -912,6 +917,7 @@ class ChatThread {
     required this.createdAt,
     required this.updatedAt,
     required this.messages,
+    this.unseenWorkRuns = const <String>[],
   });
 
   /// The last timestamp [ChatThread.fresh] issued as an id.
@@ -947,6 +953,7 @@ class ChatThread {
     String? project,
     DateTime? updatedAt,
     List<ChatMessage>? messages,
+    List<String>? unseenWorkRuns,
   }) {
     return ChatThread(
       id: id,
@@ -955,6 +962,7 @@ class ChatThread {
       createdAt: createdAt,
       updatedAt: updatedAt ?? this.updatedAt,
       messages: messages ?? this.messages,
+      unseenWorkRuns: unseenWorkRuns ?? this.unseenWorkRuns,
     );
   }
 
@@ -965,6 +973,7 @@ class ChatThread {
         'created_at': createdAt.toIso8601String(),
         'updated_at': updatedAt.toIso8601String(),
         'messages': messages.map((m) => m.toJson()).toList(),
+        if (unseenWorkRuns.isNotEmpty) 'unseen_work_runs': unseenWorkRuns,
       };
 
   factory ChatThread.fromJson(Map<String, dynamic> json) {
@@ -982,6 +991,10 @@ class ChatThread {
       updatedAt: DateTime.tryParse(json['updated_at']?.toString() ?? '') ??
           DateTime.now(),
       messages: messages,
+      unseenWorkRuns: [
+        for (final id in (json['unseen_work_runs'] as List? ?? const []))
+          if (id is String && id.isNotEmpty) id,
+      ],
     );
   }
 
