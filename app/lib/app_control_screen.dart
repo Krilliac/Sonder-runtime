@@ -235,7 +235,7 @@ class _AppControlScreenState extends State<AppControlScreen> {
           child: Align(
               alignment: Alignment.topCenter,
               child: ConstrainedBox(
-                constraints: const BoxConstraints(maxWidth: conversationWidth),
+                constraints: BoxConstraints(maxWidth: ReadingWidth.of(context)),
                 child: ListView(padding: const EdgeInsets.all(SonderSpace.xl), children: [
                   SizedBox(
                       height: 4,

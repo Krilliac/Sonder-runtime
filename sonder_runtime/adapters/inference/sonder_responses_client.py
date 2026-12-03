@@ -82,6 +82,7 @@ from .exchange_transport import (
 )
 from .log_safe import UNSENDABLE_URL_CHARS, redact_url, urlsplit_or_none
 from .si_text_capture import no_capture_headers
+from .sonder_inference_gateway import SonderInferencePreempted
 
 API_VERSION = 1
 DEFAULT_BASE_URL = "http://127.0.0.1:11437"
@@ -1768,10 +1769,13 @@ def _parse_sse_frame(event_name: str, data_text: str) -> ResponsesStreamEvent:
     )
     if effective_type == "error" or ("error" in parsed_obj and "response" not in parsed_obj):
         code, message = _error_document_fields(parsed_obj)
-        raise DependencyUnavailable(
-            "sonder-inference /v1/responses failed while streaming (%s)%s"
-            % (code or "error", ": %s" % message if message else "")
+        text = "sonder-inference /v1/responses failed while streaming (%s)%s" % (
+            code or "error", ": %s" % message if message else ""
         )
+        if code == "preempted":
+            # The stream was already accepted: never replayable here.
+            raise SonderInferencePreempted(text, mid_stream=True)
+        raise DependencyUnavailable(text)
 
     if effective_type == "response.failed":
         resp_obj = parsed_obj.get("response")
@@ -1928,6 +1932,11 @@ def _classify_http_error(
 
     if status in (408, 504):
         return DeadlineExceeded("sonder-inference deadline exceeded (%s)%s" % (label, suffix))
+
+    if status == 503 and code == "preempted":
+        return SonderInferencePreempted(
+            "sonder-inference preempted the request (%s)%s" % (label, suffix)
+        )
 
     if status == 429 or (status == 503 and code == "overloaded"):
         return CapacityExceeded("sonder-inference is overloaded (%s)%s" % (label, suffix))

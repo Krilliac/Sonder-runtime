@@ -758,7 +758,7 @@ def test_direct_catalogued_autopilot_mission_goal_and_report_respect_account_sco
 
 
 def test_route_work_request_and_autopilot_enforce_account_isolation(tmp_path, monkeypatch):
-    """Account-scoped route_work_request refuses fleet, scopes autopilot snapshot/start, and propagates scope."""
+    """Account-scoped route_work_request never runs a fleet, scopes autopilot snapshot/start, and propagates scope."""
     monkeypatch.setattr(server, "_DB_PATH", str(tmp_path / "memory.db"))
     monkeypatch.setattr(server, "_maybe_live_reload", lambda: None)
     monkeypatch.setattr(server.intents, "containment_egress_refusal", lambda _t: None)
@@ -769,19 +769,6 @@ def test_route_work_request_and_autopilot_enforce_account_isolation(tmp_path, mo
     alice_scope = serve._task_account_scope(_account("alice"))
     bob_scope = serve._task_account_scope(_account("bob"))
 
-    # 1. Fleet mode under account scope is refused without calling master_orchestrate.
-    master_calls = []
-    monkeypatch.setattr(server, "master_orchestrate", lambda **kw: master_calls.append(kw) or "fleet")
-    monkeypatch.setattr(
-        server.intents, "classify_execution",
-        lambda _t: {"mode": "fleet", "reason": "multi-agent", "plan_only": False},
-    )
-    with server.scoped_task_account_boundary(alice_scope):
-        fleet_reply = server._route_work_request("audit the codebase in parallel")
-    assert "account-scoped task state" in fleet_reply
-    assert master_calls == []
-
-    # 2. Autopilot mode scopes snapshot and _autopilot_start to Alice's owner key.
     snapshot_owners = []
     started_calls = []
 
@@ -796,6 +783,28 @@ def test_route_work_request_and_autopilot_enforce_account_isolation(tmp_path, mo
         server, "_autopilot_start",
         lambda *a, **kw: started_calls.append((a, kw)) or "autopilot started",
     )
+
+    # 1. Fleet mode under account scope never calls master_orchestrate: it
+    # runs as account-scoped Autopilot under Alice's owner key instead.
+    master_calls = []
+    monkeypatch.setattr(server, "master_orchestrate", lambda **kw: master_calls.append(kw) or "fleet")
+    monkeypatch.setattr(
+        server.intents, "classify_execution",
+        lambda _t: {"mode": "fleet", "reason": "multi-agent", "plan_only": False},
+    )
+    with server.scoped_task_account_boundary(alice_scope):
+        fleet_reply = server._route_work_request("audit the codebase in parallel")
+    assert master_calls == []
+    assert "persistent Autopilot" in fleet_reply
+    assert "operator-only" in fleet_reply
+    assert "autopilot started" in fleet_reply
+    assert "Bob secret" not in fleet_reply
+    assert snapshot_owners == [alice_scope]
+    assert started_calls and started_calls[0][1]["request_owner"] == alice_scope
+    snapshot_owners.clear()
+    started_calls.clear()
+
+    # 2. Autopilot mode scopes snapshot and _autopilot_start to Alice's owner key.
     monkeypatch.setattr(
         server.intents, "classify_execution",
         lambda _t: {"mode": "autopilot", "reason": "multi-step", "plan_only": False},

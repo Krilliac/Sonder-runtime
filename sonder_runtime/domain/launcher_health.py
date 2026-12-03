@@ -12,6 +12,8 @@ TOKEN_ENV = "SONDER_LAUNCHER_HEALTH_TOKEN"
 ROLE_ENV = "SONDER_RUNTIME_ROLE"
 MANAGED_ROLE = "managed-host"
 NONCE_HEADER = "X-Sonder-Launcher-Health-Nonce"
+# HMAC(launcher token, nonce): proves the prober holds the launcher token.
+REQUEST_PROOF_HEADER = "X-Sonder-Launcher-Health-Request-Proof"
 MIN_TOKEN_LENGTH = 32
 NONCE_BYTES = 32
 IDENTITY = "sonder-launcher-health-v3"
@@ -72,3 +74,49 @@ def payload_matches(payload, *, token: str, nonce: str, port: int | None = None,
     except (TypeError, ValueError):
         return False
     return hmac.compare_digest(payload["proof"], expected)
+
+def _request_message(nonce: str) -> bytes:
+    # Its own contract line, so it can never equal a response ``canonical_message``:
+    # a signed response is not a request proof, nor the reverse.
+    return ("contract=sonder-launcher-health-request-hmac-sha256\nidentity=%s\nnonce=%s" % (IDENTITY, nonce)).encode("ascii")
+
+def request_proof(token: str, nonce: str) -> str:
+    """Hex HMAC-SHA256 of *nonce* under the launcher token, sent with the challenge."""
+    if not token_is_configured(token):
+        raise ValueError("launcher health proof token is not configured")
+    if not nonce_is_valid(nonce):
+        raise ValueError("invalid launcher health nonce")
+    return hmac.new(token.encode("utf-8"), _request_message(nonce), hashlib.sha256).hexdigest()
+
+def request_proof_matches(token: str, nonce: str, proof) -> bool:
+    if not token_is_configured(token) or not nonce_is_valid(nonce) or not isinstance(proof, str) or _PROOF.fullmatch(proof) is None:
+        return False
+    return hmac.compare_digest(proof, request_proof(token, nonce))
+
+def probe_headers(token: str, nonce: str) -> dict:
+    """Challenge headers for a launcher probe; with a configured token they also
+    prove the prober holds it, which a runtime behind a declared TLS proxy requires."""
+    headers = {NONCE_HEADER: nonce}
+    if token_is_configured(token):
+        headers[REQUEST_PROOF_HEADER] = request_proof(token, nonce)
+    return headers
+
+def admitted_nonce(*, token: str, role: str, nonce: str, proofs, local_peer: bool, proxy_declared: bool) -> str:
+    """Return the challenge nonce to sign, or ``""`` for the generic 404.
+
+    *local_peer* is the raw socket peer being loopback with a trusted Host. With
+    exactly one valid request proof the challenge is signed whatever the proxy
+    declaration, so a launcher probing its own runtime over loopback works
+    behind the documented TLS proxy. Without a proof, only a direct loopback
+    caller with no declared proxy is answered: that is the nonce-only probe the
+    desktop app still sends, and behind a proxy the loopback peer may be relaying
+    a remote client. Any proof that is present must verify, proxy or not.
+    """
+    if not local_peer or not token_is_configured(token) or role != MANAGED_ROLE or not nonce_is_valid(nonce):
+        return ""
+    proofs = tuple(proofs or ())
+    if not proofs:
+        return "" if proxy_declared else nonce
+    if len(proofs) != 1 or not request_proof_matches(token, nonce, proofs[0]):
+        return ""
+    return nonce

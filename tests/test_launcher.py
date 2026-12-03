@@ -1183,6 +1183,12 @@ def test_health_token_is_persistent_private_and_passed_without_proxy(
     assert sonder_launcher.sonder_health.NONCE_HEADER.lower() in header_values
     assert "x-sonder-launcher-health-token" not in header_values
     assert controller.health_token not in header_values.values()
+    # The probe proves it holds the token without sending it.
+    assert sonder_launcher.sonder_health.request_proof_matches(
+        controller.health_token,
+        seen["nonce"],
+        header_values[sonder_launcher.sonder_health.REQUEST_PROOF_HEADER.lower()],
+    )
 
 
 def test_health_probe_uses_configured_ipv6_loopback(monkeypatch, tmp_path):

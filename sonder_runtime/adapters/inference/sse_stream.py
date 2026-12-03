@@ -509,6 +509,23 @@ class _CancelWatch:
             self._thread.join(timeout=CANCEL_POLL_SECONDS + 1.0)
 
 
+class StreamErrorEvent(DependencyUnavailable):
+    """An error event inside an otherwise accepted event stream.
+
+    ``code`` and ``message`` are the endpoint's own fields (empty when it sent
+    none); ``mid_stream`` is true when content, reasoning or tool-call deltas
+    had already been read from this stream, so the request cannot be replayed
+    without duplicating output.  ``str()`` keeps the historical text.
+    """
+
+    def __init__(self, text: str, *, code: str = "", message: str = "",
+                 mid_stream: bool = False) -> None:
+        super().__init__(text)
+        self.code = code
+        self.message = message
+        self.mid_stream = bool(mid_stream)
+
+
 def _malformed(detail: str, label: str = "sonder-inference") -> DependencyUnavailable:
     return DependencyUnavailable("%s sent a malformed event stream (%s)" % (label, detail))
 
@@ -542,9 +559,11 @@ class _Aggregate:
             raise _malformed("an event is not an object", self._label)
         if "error" in chunk and chunk.get("object") != "chat.completion.chunk":
             code, message = error_fields(chunk)
-            raise DependencyUnavailable(
+            raise StreamErrorEvent(
                 "%s failed the request while streaming (%s)%s"
-                % (self._label, code or "error", ": %s" % message if message else "")
+                % (self._label, code or "error", ": %s" % message if message else ""),
+                code=code or "", message=message or "",
+                mid_stream=bool(self.parts or self.reasoning_parts or self._tool_calls),
             )
         for key, attr in (("model", "model"), ("id", "ident")):
             if chunk.get(key) is not None and getattr(self, attr) is None:
@@ -845,6 +864,6 @@ def post_streaming(
 
 
 __all__ = [
-    "StallLimits", "StreamTimeout", "consume_event_stream", "current_stall_limits",
+    "StallLimits", "StreamErrorEvent", "StreamTimeout", "consume_event_stream", "current_stall_limits",
     "post_streaming", "stall_limits",
 ]

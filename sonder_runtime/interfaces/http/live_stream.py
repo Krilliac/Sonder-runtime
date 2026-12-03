@@ -33,6 +33,10 @@ _logger = logging.getLogger("sonder.serve")
 # The chat code gate verifies fenced code after generation; code is held
 # back until then instead of streamed (see stream_sink).
 CODE_FENCE = "```"
+# A plain-chat answer that opens like the work-lane acknowledgement is held
+# back: the turn's honesty guard may withhold it, and the client should not
+# have seen it stream first.
+WORK_ACK_OPENING = "I will work on: "
 _MAX_TOKEN_COUNT = 1_000_000_000
 _MAX_DETAIL_KEYS = 16
 _MAX_DETAIL_KEY_LEN = 64
@@ -308,6 +312,7 @@ def arm(handler, chunk, *, hold_code: bool, expose_reasoning: bool = False) -> s
         write_tool_call=write_tool_call,
         client_gone=lambda: early.client_gone,
         hold_marker=CODE_FENCE if hold_code else None,
+        hold_prefix=WORK_ACK_OPENING,
     )
     usage_lock = threading.Lock()
     live.upstream_usage = None  # type: ignore[attr-defined]

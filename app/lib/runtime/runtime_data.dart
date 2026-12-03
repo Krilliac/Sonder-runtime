@@ -726,6 +726,11 @@ abstract interface class RuntimeDataSource {
   Future<WorkRun?> cancelWorkRun(String id);
   Future<List<JobSummary>> jobs();
   Future<List<FanoutSummary>> fanoutRuns();
+
+  /// `POST /v1/fanout/<runId>/cancel` (owner or admin, idempotent).
+  /// [HttpRuntimeDataSource] answers this and
+  /// [FanoutDetailDataSource.cancelFanout] with one method.
+  Future<void> cancelFanout(String runId);
   Future<List<ComputeNode>> computeNodes();
 
   /// `GET /v1/approvals`. The approve flow reads it again ([limit] 200)

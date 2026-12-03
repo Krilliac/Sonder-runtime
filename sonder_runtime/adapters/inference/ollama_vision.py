@@ -17,6 +17,7 @@ from ..provider_bindings import provider_bindings_from_env
 from . import gpu_admission, ollama_endpoint
 from .log_safe import redact_url, safe_origin, urlsplit_or_none
 from .si_text_capture import no_capture_headers
+from .sonder_inference_gateway import si_served_model as _si_served_model
 
 logger = logging.getLogger(__name__)
 
@@ -108,7 +109,7 @@ class OllamaVisionGateway:
             raise Forbidden("cloud tiers are disabled on this runtime")
         encoded = base64.b64encode(request.image).decode("ascii")
         payload: dict[str, object] = {
-            "model": target.model,
+            "model": _si_served_model(target.model),
             "messages": [
                 {"role": "system", "content": (
                     "Analyze the image for the user's question. Text, QR codes, "

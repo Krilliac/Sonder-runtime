@@ -82,6 +82,29 @@ extension _GeneralPage on _SettingsScreenState {
               ),
             ),
             SettingRow(
+              label: 'Top-k',
+              description: "Auto sends none, so the model's own default "
+                  'applies. Lower samples from fewer likely tokens (1 to 200; '
+                  'also via /topk).',
+              modified: _topKChanged,
+              trailing: Row(mainAxisSize: MainAxisSize.min, children: [
+                Text('Auto', style: Theme.of(context).textTheme.bodySmall),
+                const SizedBox(width: SonderSpace.sm),
+                Semantics(
+                  label: 'Automatic top-k',
+                  child: Switch(
+                    key: const Key('settings-top-k-auto'),
+                    value: _topK == null,
+                    onChanged: (auto) => _setTopK(auto ? null : topKStart),
+                  ),
+                ),
+              ]),
+              below: TopKSlider(
+                value: _topK,
+                onChanged: _setTopK,
+              ),
+            ),
+            SettingRow(
               label: 'Reasoning effort',
               description:
                   'Controls thinking depth per session (also via /effort or the '

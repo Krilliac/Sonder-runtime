@@ -76,3 +76,20 @@ def sources(
             % max_source_chars,
         )
     return bundle, hashes
+
+
+def admit_after_fit(
+    admit: Callable[[], object] | None,
+    fit: Callable[[str, str], object],
+    bundle: str,
+    model: str,
+) -> None:
+    """Run the HTTP admission hook only once the source bundle fits the context.
+
+    ``fit`` raises a configuration ``ModelCallError`` when the bundle does not
+    fit, so a configuration rejection never reaches ``admit`` (is never charged).
+    Without an ``admit`` hook (direct MCP callers) nothing is evaluated here.
+    """
+    if admit is not None:
+        fit(bundle, model)
+        admit()

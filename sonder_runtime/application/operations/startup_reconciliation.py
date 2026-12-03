@@ -10,7 +10,30 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 from enum import Enum
-from typing import Iterable
+from typing import Any, Iterable, Mapping
+
+
+# Durable job-metadata key under which a process adapter records the
+# fingerprint of the exact process instance it launched (see
+# ``adapters.execution.process_jobs``).  Cleanup rebuilt from durable state
+# must carry it so a recycled pid is never mistaken for the job's process.
+PROCESS_INSTANCE_IDENTITY_KEY = "process_instance_identity"
+
+
+def recorded_process_identity(metadata: Mapping[str, Any] | None) -> str | None:
+    """Return the recorded process-instance identity, or ``None``.
+
+    Records written before the identity was persisted, records whose launcher
+    could not fingerprint the process (stored as ``None`` or ``""``), and
+    malformed values all read as ``None``: an unknown identity, never a
+    wildcard.
+    """
+    if not isinstance(metadata, Mapping):
+        return None
+    value = metadata.get(PROCESS_INSTANCE_IDENTITY_KEY)
+    if isinstance(value, str) and value.strip():
+        return value
+    return None
 
 
 class RecordKind(str, Enum):
@@ -52,6 +75,7 @@ class StartupObservation:
     published: bool = True
     process_id: int | None = None
     process_group_id: int | None = None
+    process_identity: str | None = None
 
     def __post_init__(self) -> None:
         if not self.record_id.strip() or not self.status.strip():
@@ -60,6 +84,11 @@ class StartupObservation:
             raise ValueError("process_id must be positive")
         if self.process_group_id is not None and self.process_group_id <= 0:
             raise ValueError("process_group_id must be positive")
+        if self.process_identity is not None and (
+            not isinstance(self.process_identity, str)
+            or not self.process_identity.strip()
+        ):
+            raise ValueError("process_identity must be non-empty when provided")
 
 
 @dataclass(frozen=True, slots=True)
@@ -73,13 +102,19 @@ class ReconciliationResult:
 
 @dataclass(frozen=True, slots=True)
 class ProcessTreeCleanupIntent:
-    """Bounded, non-executing intent for a later platform supervisor."""
+    """Bounded, non-executing intent for a later platform supervisor.
+
+    ``process_identity`` is the recorded fingerprint of the launched process
+    instance; ``None`` means none was recorded, and a supervisor must then
+    refuse to signal the pid because it may since have been reused.
+    """
 
     record_id: str
     process_id: int
     process_group_id: int | None
     max_descendants: int
     reason: str
+    process_identity: str | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -153,6 +188,7 @@ def build_drain_plan(
             result.observation.process_group_id,
             max_process_descendants,
             result.reason,
+            result.observation.process_identity,
         )
         for result in results
         if result.action is DrainAction.CLEANUP_PROCESS_TREE
@@ -162,7 +198,8 @@ def build_drain_plan(
 
 
 __all__ = [
-    "DrainAction", "DrainPlan", "ProcessTreeCleanupIntent", "RecordKind",
+    "DrainAction", "DrainPlan", "PROCESS_INSTANCE_IDENTITY_KEY",
+    "ProcessTreeCleanupIntent", "RecordKind",
     "ReconciliationClass", "ReconciliationResult", "StartupObservation",
-    "build_drain_plan", "reconcile_observation",
+    "build_drain_plan", "recorded_process_identity", "reconcile_observation",
 ]
