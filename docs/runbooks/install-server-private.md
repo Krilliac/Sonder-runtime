@@ -24,7 +24,7 @@ local inference engine; installed separately, see
 | `/var/backups/sonder/` | `sonder`, 0700 | Backups (`[backup].target`; not encrypted) |
 | `/srv/sonder/workspaces/` | `sonder`, 0750 | The default `[state].workspace_roots` entry |
 
-Source: `packaging/install_sonder.sh:65,84-87,176`.
+Source: `packaging/install_sonder.sh:65,84-87,184`.
 
 ## 1. Build the audited package
 
@@ -72,24 +72,25 @@ pipefail` at `:16`):
    release is committed (`:65-80,94-95`).
 3. Copies the manifest-verified payload into it, builds the release
    virtualenv, runs `pip check` and writes `INSTALLED-REQUIREMENTS.txt`
-   (`:126-136`).
+   (`:126-144`).
 4. Writes `/etc/sonder/sonder.toml` from `packaging/sonder.toml.example` if it
-   is absent (`:139-142`), generates `/etc/sonder/sonder.env` if it is absent
-   (`:143-153`) and sets it to `sonder:sonder`, mode 0600, on every run
-   (`:160-161`).
+   is absent (`:147-150`), generates `/etc/sonder/sonder.env` if it is absent
+   (`:151-161`) and sets it to `sonder:sonder`, mode 0600, on every run
+   (`:168-169`).
 5. Runs `preflight --skip-ollama` as `sonder` from the release directory
-   (`:169-173`). A failure prints `preflight reported problems` and exits 1;
+   (`:177-181`). A failure prints `preflight reported problems` and exits 1;
    the previous release, if any, stays current.
 6. Only then flips `/opt/sonder/current` and marks the release committed
-   (`:176-177`), copies the five systemd units and runs
-   `systemctl daemon-reload` (`:178-183`).
+   (`:184-185`), copies the five systemd units and runs
+   `systemctl daemon-reload` (`:186-191`).
 
 It never starts or enables anything.
 
 The release payload includes the files the installer needs from
-`$RELEASE_DIR/packaging/`: `sonder.toml.example`, `sonder.env.example` and the
-systemd units under `packaging/systemd/` (the packager's allow-list is
-`_included()` in `scripts/package_local_system.py`). The installer copies
+`$RELEASE_DIR/packaging/`: `sonder.toml.example` and the systemd units under
+`packaging/systemd/`. `sonder.env.example` ships too, as a reference only: the
+installer generates `sonder.env` itself (`:151-161`). The packager's allow-list is
+`_included()` in `scripts/package_local_system.py`. The installer copies
 `sonder.toml.example` to `/etc/sonder/sonder.toml` only if that file is absent,
 and installs the five units from `$RELEASE_DIR/packaging/systemd` after
 `/opt/sonder/current` flips (`install_sonder.sh:147-149,184-190`). The installer
@@ -99,13 +100,15 @@ A `dist/local-system` built before this fix has no `packaging/` directory and
 cannot be installed: rebuild it with `scripts/package_local_system.py`. The
 manifest verifier now lists the installer's `packaging/` files as required, so
 it rejects such a package with `package manifest is missing required files`
-before the installer changes anything.
+before the release is built or `current` changes. The `sonder` user and the
+directories from step 1 remain, and the EXIT trap removes the empty release
+directory.
 
 Other failure modes:
 
 - `release ... already exists; refusing to overwrite in place`: pick a new
   `--version-tag`.
-- `preflight reported problems` (installer exit 1, `:169-173`): fix what it
+- `preflight reported problems` (installer exit 1, `:177-181`): fix what it
   names and rerun; the release is removed and the previous one stays current.
   The installer turns any non-zero preflight exit into 1; step 4 lists what the
   preflight itself returns.
@@ -127,21 +130,21 @@ one exists the installer:
 Compare that file between installs (or against the CI run for the same
 revision) before trusting a new host; install from an internal mirror or
 wheelhouse if you need a byte-identical closure. (Re-checked 2026-11-20:
-`install_sonder.sh:127-136`.)
+`install_sonder.sh:127-144`.)
 
 ## 3. Configuration and secrets
 
 The installer leaves the
 default loopback configuration in `/etc/sonder/sonder.toml` and generates
 `/etc/sonder/sonder.env` with `SONDER_API_KEY` and `SONDER_AUTH_SECRET` (mode
-0600, never printed; `install_sonder.sh:139-153`). Read the API key from that
+0600, never printed; `install_sonder.sh:147-161`). Read the API key from that
 file when configuring a client. Edit `/etc/sonder/sonder.toml` for the host.
 
 Checklist before first start:
 
 1. **Secrets ownership.** The installer creates `sonder.env` owned by
    `sonder:sonder`, mode 0600, and repairs an older root-owned file on every run
-   (`install_sonder.sh:154-161`). Keep it that way: the loader rejects any
+   (`install_sonder.sh:168-169`). Keep it that way: the loader rejects any
    group or world permission bit (so 0640 `root:sonder` is not a fix), and any
    command you run as `sonder` with `--secrets /etc/sonder/sonder.env` needs to
    read it. systemd reads it as root (`EnvironmentFile=`) regardless of owner.
