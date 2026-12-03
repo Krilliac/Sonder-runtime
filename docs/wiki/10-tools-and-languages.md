@@ -69,9 +69,13 @@ Child output is drained into bounded buffers while the run is live, and a
 spawn failure (for example stdin that cannot be encoded) never leaves the
 child or its Windows job running. In code, `code_runner.run_code(...,
 limits=RunLimits())` opts into a hardened host run: a Windows Job Object
-process and memory cap (fail closed if they cannot be set), `RLIMIT_NPROC`,
-`RLIMIT_AS` and `RLIMIT_FSIZE` on POSIX, Python run with `-I -X utf8`, and a
-total-output kill threshold. No production caller passes limits yet, so the
+process and memory cap (fail closed if they cannot be set); on Linux
+`RLIMIT_DATA` (committed private memory, so node, the JVM and Go can still
+reserve address space), an `RLIMIT_NPROC` set to the uid's current task count
+plus a task headroom (the run is refused if the count cannot be taken), and
+`RLIMIT_FSIZE`; on other POSIX hosts `RLIMIT_AS`, an absolute `RLIMIT_NPROC`
+and `RLIMIT_FSIZE`; Python run with `-I -X utf8`; and a total-output kill
+threshold. No production caller passes limits yet, so the
 `/run` handlers keep the behaviour described above.
 
 Related: `run_project` (bounded multi-file temp project with optional

@@ -259,15 +259,40 @@ class RunLimits:
     follow-up work.
 
     Immutable, so one instance may be shared across threads. Callers that
-    pass nothing keep today's behaviour exactly. With limits the child is
-    started suspended and placed in a Job Object capped at ``process_limit``
-    active processes and ``job_memory_bytes`` of committed memory before it
-    runs (Windows; the run is refused if the job cannot be configured), or
-    runs under RLIMIT_NPROC / RLIMIT_AS / RLIMIT_FSIZE (POSIX). Python runs
-    with -I when ``isolated_python``. Each output stream keeps at most
+    pass nothing keep today's behaviour exactly. Python runs with -I when
+    ``isolated_python``. Each output stream keeps at most
     ``capture_bytes_per_stream`` bytes, and the tree is killed once the two
     streams together pass ``kill_after_total_bytes``. This is not a sandbox:
     there is no network or filesystem confinement beyond the temp cwd.
+
+    What the process and memory limits bound depends on the platform:
+
+    * Windows: the child starts suspended in a Job Object capped at
+      ``process_limit`` active processes and ``job_memory_bytes`` of
+      committed memory for the whole tree; the run is refused if the job
+      cannot be configured.
+    * Linux: ``RLIMIT_DATA`` = ``job_memory_bytes`` per process. Since
+      Linux 4.7 it counts every private writable mapping (heap, anonymous
+      mmap, thread stacks) but not PROT_NONE reservations, so it caps what
+      a process can commit, like the Job Object, while V8, the JVM and Go
+      can still reserve their large address ranges (``RLIMIT_AS`` made
+      them abort at start). Kernels before 4.7 keep ``RLIMIT_AS``.
+      ``RLIMIT_NPROC`` is charged against every task (thread or process)
+      of the real uid, not this tree, so it is set relative: the uid's task
+      count at launch plus ``effective_task_headroom``. The run and its
+      descendants can add at most that many tasks beyond what the uid
+      already ran (fewer if the uid's other work grows meanwhile, or if
+      the uid has tasks in other pid namespaces, which /proc does not
+      show); a fork bomb stops there instead of exhausting the host. The
+      run is refused if the uid's tasks cannot be counted.
+    * Other POSIX (macOS, BSD): ``RLIMIT_AS`` = ``job_memory_bytes`` (macOS
+      does not enforce it) and ``RLIMIT_NPROC`` = ``process_limit``, which
+      those kernels charge per process of the uid, so it is stricter than
+      intended on a busy account.
+
+    ``RLIMIT_FSIZE`` = ``file_size_bytes`` on every POSIX host.
+    ``task_headroom`` None derives the Linux task budget from
+    ``process_limit`` (see ``effective_task_headroom``).
     """
 
     process_limit: int = 16
@@ -276,6 +301,7 @@ class RunLimits:
     isolated_python: bool = True
     capture_bytes_per_stream: int = 64 * 1024
     kill_after_total_bytes: int = 8 * 1024 * 1024
+    task_headroom: int | None = None
 
     def __post_init__(self):
         for name in (
@@ -287,6 +313,22 @@ class RunLimits:
                 raise ValueError("RunLimits.%s must be a positive int" % name)
         if type(self.isolated_python) is not bool:
             raise ValueError("RunLimits.isolated_python must be a bool")
+        headroom = self.task_headroom
+        if headroom is not None and (type(headroom) is not int or headroom < 1):
+            raise ValueError("RunLimits.task_headroom must be None or a positive int")
+
+    @property
+    def effective_task_headroom(self):
+        """Tasks a Linux run may add above the uid's count at launch.
+
+        Each of the ``process_limit`` processes gets a budget of 16 tasks
+        (node alone starts about ten threads: the libuv pool, V8 platform
+        workers, signal and inspector threads), with a floor of 256 so a
+        JVM or Go runtime that sizes its thread pools by CPU count fits.
+        """
+        if self.task_headroom is not None:
+            return self.task_headroom
+        return max(self.process_limit * 16, 256)
 DEFAULT_LOOP_ITERATIONS = 5
 MAX_LOOP_ITERATIONS = 50
 MAX_LOOP_DELAY_SECONDS = 10.0
@@ -970,24 +1012,108 @@ def _limited_windows_job(proc, limits):
     )
 
 
-def _posix_limit_preexec(limits, resource_module=None):
+_PROC_ROOT = "/proc"
+
+
+def _linux_kernel_at_least(release, major, minor):
+    """Whether a ``uname -r`` string is at least ``major.minor`` (False if unparsable)."""
+    match = re.match(r"(\d+)\.(\d+)", release or "")
+    if match is None:
+        return False
+    return (int(match.group(1)), int(match.group(2))) >= (major, minor)
+
+
+def _linux_uid_task_count(uid=None, proc_root=None):
+    """Tasks (threads) Linux charges to real uid ``uid``, or None if unknown.
+
+    Sums ``Threads:`` over every ``/proc/<pid>/status`` whose real uid
+    matches. A process that exits between the listing and the read is
+    skipped, and one started after the listing is missed: both only move
+    the count by the uid's churn during the scan, which the task headroom
+    absorbs. Tasks of the uid in other pid namespaces (other WSL distros,
+    containers sharing the user namespace) are charged by the kernel but
+    not visible here, so they also come out of the headroom (about 45 on
+    a WSL 2 host measured 2026-12-02). None when /proc cannot be listed or
+    no task of the uid is visible (this process is one, so a zero count is
+    a wrong count).
+    """
+    if uid is None:
+        getuid = getattr(os, "getuid", None)
+        if getuid is None:
+            return None
+        uid = getuid()
+    root = _PROC_ROOT if proc_root is None else proc_root
+    try:
+        entries = os.listdir(root)
+    except OSError:
+        return None
+    total = 0
+    for entry in entries:
+        if not entry.isdigit():
+            continue
+        try:
+            with open(os.path.join(root, entry, "status"), "rb") as handle:
+                text = handle.read(16384)
+        except OSError:
+            continue
+        real_uid = None
+        threads = 1
+        for line in text.splitlines():
+            fields = line.split()
+            if len(fields) < 2 or not fields[1].isdigit():
+                continue
+            if fields[0] == b"Uid:":
+                real_uid = int(fields[1])
+            elif fields[0] == b"Threads:":
+                threads = int(fields[1])
+        if real_uid == uid:
+            total += threads
+    return total or None
+
+
+def _posix_limit_preexec(
+    limits, resource_module=None, *, platform_name=None, kernel_release=None,
+    task_counter=None,
+):
     """Build the preexec_fn that applies RunLimits' rlimits in the child.
 
     Everything that can fail is resolved here, in the parent: a missing
-    RLIMIT_* raises OSError and the run is refused. The returned function
-    only calls getrlimit/setrlimit (C calls, no Python locks), which keeps
-    it safe to run between fork and exec in this multi-threaded server. A
-    hard limit already below the requested one is kept, since an
-    unprivileged process cannot raise it. RLIMIT_NPROC counts every process
-    of the user, not only this tree, so it is stricter on a busy account.
+    RLIMIT_* raises OSError and the run is refused, and on Linux so does a
+    uid task count that cannot be taken. The returned function only calls
+    getrlimit/setrlimit (C calls, no Python locks), which keeps it safe to
+    run between fork and exec in this multi-threaded server. A hard limit
+    already below the requested one is kept, since an unprivileged process
+    cannot raise it.
+
+    On Linux the plan is RLIMIT_NPROC = the uid's tasks now (from
+    ``task_counter``, default ``_linux_uid_task_count``) +
+    ``limits.effective_task_headroom``, RLIMIT_DATA = job_memory_bytes
+    (RLIMIT_AS before kernel 4.7, whose RLIMIT_DATA ignored mmap) and
+    RLIMIT_FSIZE. Elsewhere it is RLIMIT_NPROC = process_limit, RLIMIT_AS
+    and RLIMIT_FSIZE. ``platform_name`` (a ``sys.platform`` value) and
+    ``kernel_release`` (a ``uname -r`` string) default to this host's.
     """
     module = _resource if resource_module is None else resource_module
     if module is None:
         raise OSError("resource limits are not available on this platform")
+    platform_name = sys.platform if platform_name is None else platform_name
+    if platform_name.startswith("linux"):
+        release = os.uname().release if kernel_release is None else kernel_release
+        counter = _linux_uid_task_count if task_counter is None else task_counter
+        in_use = counter()
+        if type(in_use) is not int or in_use < 1:
+            raise OSError(
+                "cannot count the uid's tasks that RLIMIT_NPROC is charged against"
+            )
+        task_limit = in_use + limits.effective_task_headroom
+        memory_rlimit = "RLIMIT_DATA" if _linux_kernel_at_least(release, 4, 7) else "RLIMIT_AS"
+    else:
+        task_limit = limits.process_limit
+        memory_rlimit = "RLIMIT_AS"
     plan = []
     for name, value in (
-        ("RLIMIT_NPROC", limits.process_limit),
-        ("RLIMIT_AS", limits.job_memory_bytes),
+        ("RLIMIT_NPROC", task_limit),
+        (memory_rlimit, limits.job_memory_bytes),
         ("RLIMIT_FSIZE", limits.file_size_bytes),
     ):
         which = getattr(module, name, None)
