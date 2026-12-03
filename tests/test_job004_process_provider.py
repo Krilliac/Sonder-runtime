@@ -22,7 +22,9 @@ from sonder_runtime.application.jobs.durable_registry import (
     DurableJobRegistry,
     ProcessTreeCleanupReceipt,
 )
-from sonder_runtime.application.ports.jobs import JobIdentity, JobStatus
+from sonder_runtime.application.ports.jobs import (
+    JobIdentity, JobStatus, process_tree_not_contained,
+)
 from sonder_runtime.adapters.process_liveness import PROCESS_ALIVE, PROCESS_DEAD
 
 
@@ -1243,12 +1245,17 @@ def test_provider_rehydrates_persisted_deadline_after_owner_restart(tmp_path, mo
         assert "deadline" in reopened.poll(job_id).error
         assert process.poll() is not None
         if os.name == "nt":
-            # A raw taskkill return code cannot prove the tree empty. Repeat
-            # recovery after root exit: pending cleanup must not be discarded.
+            # A raw taskkill return code cannot prove the tree empty, so the
+            # first cancel stays requested.  Repeat recovery after root exit:
+            # the probe now reads the root dead, no pid is left to signal, so
+            # the job settles as cancelled with the not-contained marker
+            # (never as cleaned) and no retry timer loops on it.
             second._discard_deadline(job_id)
             second._expire_deadline_owned(job_id)
-            assert reopened.poll(job_id).status is JobStatus.CANCELLATION_REQUESTED
-            assert job_id in second._deadline_timers
+            settled = reopened.poll(job_id)
+            assert settled.status is JobStatus.CANCELLED
+            assert process_tree_not_contained(settled)
+            assert job_id not in second._deadline_timers
         else:
             assert job_id not in second._deadline_timers
     finally:

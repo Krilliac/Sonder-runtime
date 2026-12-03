@@ -170,3 +170,48 @@ class ChatLaneService:
                 provenance=provenance,
             ),
         )
+
+
+# The fleet lane's agent registry, retries and children are process-global
+# operator state; it has no per-account task boundary.  A hosted account's
+# fleet request therefore runs as Autopilot, whose plan, tasks and runs are
+# keyed to the account scope, and the acknowledgement says so before admission.
+HOSTED_FLEET_FALLBACK = (
+    "fleets are operator-only, so this hosted account runs it as an "
+    "account-scoped Autopilot task plan"
+)
+
+
+def hosted_account_intent(
+    intent: Mapping[str, object] | None,
+) -> Mapping[str, object] | None:
+    """Return the lane intent an account-scoped principal may be offered.
+
+    Only the fleet lane changes: it becomes Autopilot with the original reason
+    plus :data:`HOSTED_FLEET_FALLBACK`.  Every other intent (and ``None``) is
+    returned unchanged, as the same object, so callers can test identity.
+    """
+    if not isinstance(intent, Mapping) or intent.get("mode") != "fleet":
+        return intent
+    reason = intent.get("reason")
+    reason = reason.strip() if isinstance(reason, str) and reason.strip() else "fleet request"
+    plan_only = intent.get("plan_only", False)
+    return {
+        "mode": "autopilot",
+        "reason": ("%s; %s" % (reason, HOSTED_FLEET_FALLBACK))[:_MAX_ITEM_CHARS],
+        "plan_only": plan_only if isinstance(plan_only, bool) else False,
+    }
+
+
+def hosted_fleet_lane(
+    reason: str, route_tier: Callable[[str], str],
+) -> tuple[str, str, str]:
+    """``(mode, reason, tier)`` for a fleet chosen under an account task scope.
+
+    Used where the lane was decided after admission (the mode router's
+    ``decide`` path, or a direct route call): the fleet becomes Autopilot with
+    the hosted reason and the tier the runtime policy maps to Autopilot.
+    """
+    hosted = hosted_account_intent({"mode": "fleet", "reason": reason, "plan_only": False}) or {}
+    mode, hosted_reason = str(hosted.get("mode", "autopilot")), str(hosted.get("reason", reason))
+    return mode, hosted_reason, route_tier(mode)

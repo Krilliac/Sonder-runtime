@@ -485,16 +485,23 @@ class Sweep:
         "assetgen",
         "self_heal",
         "sonder_runtime.adapters.execution_tools.code_runner",
+        "sonder_runtime.adapters.asset_workspace",
     )
+
+    # ``asset_workspace`` serves reads for the asset tools and ``assetgen`` serves
+    # writes: both must land in one directory, so they share a root.
+    ROOT_DIRS = {"asset_workspace": "assetgen"}
 
     def _redirect_module_roots(self) -> None:
         import importlib
 
         for module_name in self.MODULE_ROOTS:
             module = importlib.import_module(module_name)
-            root = os.path.join(self.paths["home"], "roots", module_name.rsplit(".", 1)[-1])
+            leaf = module_name.rsplit(".", 1)[-1]
+            root = os.path.join(self.paths["home"], "roots", self.ROOT_DIRS.get(leaf, leaf))
             os.makedirs(root, exist_ok=True)
-            module.workspace_root = lambda root=root: root
+            # ``asset_workspace.workspace_root`` also takes ``create=``.
+            module.workspace_root = lambda *_args, root=root, **_kwargs: root
 
     def audit_checkout(self) -> list:
         """Record every path the sweep changed in the checkout as a harness

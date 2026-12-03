@@ -1,4 +1,5 @@
-/// Read-only jobs, fanout and compute views (plan P1-10). Each list loads
+/// Jobs, fanout and compute views (plan P1-10). Jobs and compute are
+/// read-only; running fanout rows offer a confirmed Cancel. Each list loads
 /// only when its disclosure is opened, so a phone never pays for admin reads
 /// it did not ask for. 403 and 404 read as off-by-design (`– n/a`), not as
 /// failures.
@@ -105,10 +106,65 @@ class JobsList extends StatelessWidget {
   }
 }
 
-/// Model fanout history (`GET /v1/fanout`), behind a disclosure.
-class FanoutList extends StatelessWidget {
+/// Model fanout history (`GET /v1/fanout`), behind a disclosure. A row still
+/// running offers Cancel (`POST /v1/fanout/<run>/cancel`, owner or admin).
+class FanoutList extends StatefulWidget {
   final RuntimeDataSource source;
   const FanoutList({super.key, required this.source});
+
+  @override
+  State<FanoutList> createState() => _FanoutListState();
+}
+
+class _FanoutListState extends State<FanoutList> {
+  int _reload = 0;
+  final Set<String> _cancelling = {};
+
+  RuntimeDataSource get source => widget.source;
+
+  static bool _running(FanoutSummary run) =>
+      run.running > 0 || lifecycleStatus(run.status) == StatusKind.running;
+
+  Future<void> _cancel(FanoutSummary run) async {
+    final confirmed = await showDialog<bool>(
+      context: context,
+      builder: (context) => AlertDialog(
+        title: const Text('Cancel this fanout run?'),
+        content: Text('Stops the models still answering run ${run.id}. '
+            'Answers already received are kept.'),
+        actions: [
+          TextButton(
+            autofocus: true,
+            onPressed: () => Navigator.pop(context, false),
+            child: const Text('Keep running'),
+          ),
+          TextButton(
+            key: const Key('fanout-cancel-confirm'),
+            onPressed: () => Navigator.pop(context, true),
+            child: const Text('Cancel run'),
+          ),
+        ],
+      ),
+    );
+    if (confirmed != true || !mounted || !_cancelling.add(run.id)) return;
+    setState(() {});
+    String? failure;
+    try {
+      await source.cancelFanout(run.id);
+    } on SonderException catch (error) {
+      failure = error.message;
+    } on ArgumentError {
+      failure = 'Could not cancel ${run.id}: unknown id.';
+    } finally {
+      _cancelling.remove(run.id);
+    }
+    if (!mounted) return;
+    setState(() => _reload++);
+    if (failure != null) {
+      ScaffoldMessenger.maybeOf(context)
+          ?.showSnackBar(SnackBar(content: Text(failure)));
+    }
+  }
 
   @override
   Widget build(BuildContext context) {
@@ -125,6 +181,7 @@ class FanoutList extends StatelessWidget {
           title: 'Recent fanout runs',
           what: 'fanout runs',
           load: source.fanoutRuns,
+          reloadToken: _reload,
           empty: 'No fanout runs',
           row: (run) {
             final rowWidget = RuntimeRow(
@@ -136,9 +193,25 @@ class FanoutList extends StatelessWidget {
                 if (run.failed > 0) '${run.failed} failed',
                 if (run.running > 0) '${run.running} running',
               ].join(' · ')),
-              actions: detailSource == null
-                  ? const []
-                  : const [Icon(Icons.chevron_right, size: 18)],
+              actions: [
+                if (_running(run))
+                  // The Tooltip's message is the button's semantic tooltip;
+                  // the TextButton keeps its own tap action and enabled
+                  // state. Inside the row's InkWell the button wins the tap,
+                  // so Cancel never opens the detail page.
+                  Tooltip(
+                    message: 'Cancel fanout run ${run.id}',
+                    child: TextButton(
+                      key: Key('fanout-cancel-${run.id}'),
+                      onPressed: _cancelling.contains(run.id)
+                          ? null
+                          : () => unawaited(_cancel(run)),
+                      child: const Text('Cancel'),
+                    ),
+                  ),
+                if (detailSource != null)
+                  const Icon(Icons.chevron_right, size: 18),
+              ],
             );
             if (detailSource == null) return rowWidget;
             return Material(
@@ -216,6 +289,10 @@ class LazyRuntimeList<T> extends StatefulWidget {
   /// Identity of the backing data source; changing it resets cached rows.
   final Object? sourceKey;
 
+  /// Changing this reloads an opened list in place (rows stay until the new
+  /// read lands).
+  final Object? reloadToken;
+
   const LazyRuntimeList({
     super.key,
     required this.title,
@@ -224,6 +301,7 @@ class LazyRuntimeList<T> extends StatefulWidget {
     required this.empty,
     required this.row,
     this.sourceKey,
+    this.reloadToken,
   });
 
   @override
@@ -240,6 +318,14 @@ class _LazyRuntimeListState<T> extends State<LazyRuntimeList<T>> {
   @override
   void didUpdateWidget(covariant LazyRuntimeList<T> oldWidget) {
     super.didUpdateWidget(oldWidget);
+    if (widget.reloadToken != oldWidget.reloadToken &&
+        widget.sourceKey == oldWidget.sourceKey &&
+        _expanded &&
+        !_loading) {
+      WidgetsBinding.instance.addPostFrameCallback((_) {
+        if (mounted) unawaited(_fetch());
+      });
+    }
     if (widget.sourceKey != null && widget.sourceKey != oldWidget.sourceKey) {
       _generation++;
       _items = null;

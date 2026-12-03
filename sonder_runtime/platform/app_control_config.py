@@ -131,6 +131,11 @@ def app_control_errors(config):
             errors.append(
                 "[app_control] requires host_control, runtime_id and private catalog"
             )
+        if c.allow_numeric_loopback_native and config.server.tls_terminated_by_proxy:
+            errors.append(
+                "[app_control] allow_numeric_loopback_native cannot be combined with "
+                "tls_terminated_by_proxy: proxied callers arrive from loopback"
+            )
         if c.app_origins and (
             not config.server.tls_terminated_by_proxy
             or not c.proxy_cidrs
@@ -158,6 +163,10 @@ def app_control_transport(config, *, raw_peer, origin):
         if str(peer) != raw_peer:
             return False
         if origin is None and c.allow_numeric_loopback_native:
+            # Behind a TLS proxy every caller is a loopback peer, so the
+            # loopback-peer test proves nothing about the real caller.
+            if config.server.tls_terminated_by_proxy:
+                return False
             if "%" in config.server.host:
                 return False
             listener = ipaddress.ip_address(config.server.host)

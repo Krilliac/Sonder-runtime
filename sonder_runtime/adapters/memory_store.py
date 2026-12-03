@@ -576,7 +576,7 @@ def _migrate(conn):
 # Bump when _migrate()/post-migration indexes gain a step that _SCHEMA's own
 # text does not change.
 # Schema-text edits are picked up automatically -- see _schema_stamp().
-_MIGRATION_REVISION = 6
+_MIGRATION_REVISION = 7
 
 
 # A database-held version of the lesson vectors, so a process-local cache of
@@ -584,11 +584,34 @@ _MIGRATION_REVISION = 6
 # any process, inserted, deleted or re-embedded a lesson: the MCP server and
 # sonder_serve share one memory.db, and an in-place ``UPDATE ... SET
 # embedding`` changes neither the row count nor the ids. Triggers bump the
-# single counter row in the writer's own transaction, so a rolled-back write
-# never bumps it and a committed one always does, whatever code path wrote it.
+# single counter row by a random positive step in the writer's own transaction,
+# so a rolled-back write never bumps it, a committed one always does, and
+# restoring a backup then making divergent writes cannot collide with a cached
+# (epoch, version) from before the restore.
 # ``epoch`` is random per database file, so a different database copied over
 # the same path cannot collide with a cached (path, version).
 # Created after _migrate() because the UPDATE trigger names migrated columns.
+LESSON_VECTOR_VERSION_TRIGGERS = {
+    "lesson_vector_version_on_insert": (
+        "CREATE TRIGGER lesson_vector_version_on_insert "
+        "AFTER INSERT ON lessons BEGIN "
+        "UPDATE lesson_vector_version "
+        "SET version = version + 1 + (random() & 1073741823) WHERE id = 1; END"
+    ),
+    "lesson_vector_version_on_delete": (
+        "CREATE TRIGGER lesson_vector_version_on_delete "
+        "AFTER DELETE ON lessons BEGIN "
+        "UPDATE lesson_vector_version "
+        "SET version = version + 1 + (random() & 1073741823) WHERE id = 1; END"
+    ),
+    "lesson_vector_version_on_update": (
+        "CREATE TRIGGER lesson_vector_version_on_update "
+        "AFTER UPDATE OF id, embedding, embedding_model, embedding_revision, embedding_dim "
+        "ON lessons BEGIN "
+        "UPDATE lesson_vector_version "
+        "SET version = version + 1 + (random() & 1073741823) WHERE id = 1; END"
+    ),
+}
 _LESSON_VECTOR_VERSION_DDL = (
     "CREATE TABLE IF NOT EXISTS lesson_vector_version ("
     "id INTEGER PRIMARY KEY CHECK(id = 1), "
@@ -596,16 +619,12 @@ _LESSON_VECTOR_VERSION_DDL = (
     "version INTEGER NOT NULL)",
     "INSERT OR IGNORE INTO lesson_vector_version(id, epoch, version) "
     "VALUES(1, lower(hex(randomblob(8))), 0)",
-    "CREATE TRIGGER IF NOT EXISTS lesson_vector_version_on_insert "
-    "AFTER INSERT ON lessons BEGIN "
-    "UPDATE lesson_vector_version SET version = version + 1 WHERE id = 1; END",
-    "CREATE TRIGGER IF NOT EXISTS lesson_vector_version_on_delete "
-    "AFTER DELETE ON lessons BEGIN "
-    "UPDATE lesson_vector_version SET version = version + 1 WHERE id = 1; END",
-    "CREATE TRIGGER IF NOT EXISTS lesson_vector_version_on_update "
-    "AFTER UPDATE OF id, embedding, embedding_model, embedding_revision, embedding_dim "
-    "ON lessons BEGIN "
-    "UPDATE lesson_vector_version SET version = version + 1 WHERE id = 1; END",
+    "DROP TRIGGER IF EXISTS lesson_vector_version_on_insert",
+    LESSON_VECTOR_VERSION_TRIGGERS["lesson_vector_version_on_insert"],
+    "DROP TRIGGER IF EXISTS lesson_vector_version_on_delete",
+    LESSON_VECTOR_VERSION_TRIGGERS["lesson_vector_version_on_delete"],
+    "DROP TRIGGER IF EXISTS lesson_vector_version_on_update",
+    LESSON_VECTOR_VERSION_TRIGGERS["lesson_vector_version_on_update"],
 )
 
 

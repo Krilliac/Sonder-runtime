@@ -935,4 +935,68 @@ void main() {
 
     expect(source.cancelledIds, ['fan-42']);
   });
+
+  testWidgets(
+      'Cancel on a running row with a detail source cancels without '
+      'opening the detail page', (tester) async {
+    final source = _FakeFanoutSource(
+      fanoutList: const [
+        FanoutSummary(
+          id: 'fan-run',
+          status: 'running',
+          selected: 3,
+          answered: 1,
+          running: 2,
+        ),
+      ],
+      receipt: const FanoutReceipt(
+        runId: 'fan-run',
+        status: 'running',
+        selected: 3,
+        answered: 1,
+        failed: 0,
+        answers: [
+          FanoutAnswer(model: 'alpha:7b', answer: 'Alpha says yes.', elapsedMs: 420),
+        ],
+        failures: [],
+      ),
+    );
+
+    await tester.pumpWidget(MaterialApp(
+      theme: SonderTheme.dark,
+      home: Scaffold(
+        body: ListView(children: [FanoutList(source: source)]),
+      ),
+    ));
+    await tester.pumpAndSettle();
+    await tester.tap(find.text('Recent fanout runs'));
+    await tester.pumpAndSettle();
+
+    // Both sides of the row: the tappable row with its chevron, and Cancel.
+    final row = find.byKey(const Key('fanout-row-fan-run'));
+    final cancel = find.byKey(const Key('fanout-cancel-fan-run'));
+    expect(row, findsOneWidget);
+    expect(cancel, findsOneWidget);
+    expect(find.descendant(of: row, matching: cancel), findsOneWidget);
+    expect(
+      find.descendant(of: row, matching: find.byIcon(Icons.chevron_right)),
+      findsOneWidget,
+    );
+
+    // Cancel sits inside the row's InkWell; its tap must not navigate.
+    await tester.tap(cancel);
+    await tester.pumpAndSettle();
+    expect(find.byKey(const Key('fanout-detail-page')), findsNothing);
+    expect(find.text('Cancel this fanout run?'), findsOneWidget);
+
+    await tester.tap(find.byKey(const Key('fanout-cancel-confirm')));
+    await tester.pumpAndSettle();
+    expect(source.cancelledIds, ['fan-run']);
+    expect(find.byKey(const Key('fanout-detail-page')), findsNothing);
+
+    // The rest of the row still opens the detail page.
+    await tester.tap(find.text('fan-run'));
+    await tester.pumpAndSettle();
+    expect(find.byKey(const Key('fanout-detail-page')), findsOneWidget);
+  });
 }

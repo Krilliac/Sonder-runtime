@@ -77,13 +77,14 @@ class ToolExecutorAdapter:
             if call.tool == "image_inspect":
                 import sonder_runtime.adapters.filesystem.workbench as workbench
 
-                _require_read(args["path"], args, context)
-                res = workbench.image_inspect(**args)
+                res = workbench.image_inspect(
+                    **args,
+                    developer_authorized=context.auth_level in ("developer", "admin"),
+                )
                 return ToolResult(ok=True, output=json.dumps(res, sort_keys=True), evidence=res)
             if call.tool == "document_extract":
                 import sonder_runtime.adapters.inspection.document_extract as document_extract
 
-                _require_read(args["path"], args, context)
                 res = document_extract.extract_document(
                     **args,
                     developer_authorized=context.auth_level in ("developer", "admin"),
@@ -96,7 +97,6 @@ class ToolExecutorAdapter:
             if call.tool == "media_inspect":
                 import sonder_runtime.adapters.inspection.media_inspect as media_inspect
 
-                _require_read(args["path"], args, context)
                 res = media_inspect.inspect_media(
                     **args,
                     developer_authorized=context.auth_level in ("developer", "admin"),

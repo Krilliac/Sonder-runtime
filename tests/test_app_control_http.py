@@ -947,6 +947,16 @@ def test_proxy_only_backend_cannot_use_native_option_as_bypass(control):
             proxy_only_backend=True,
         ),
     )
+    from sonder_runtime.application.ports.app_control_http import ControlError
+
+    # Native loopback mode combined with a TLS proxy is refused outright.
+    binding._initial = None
+    with pytest.raises(ControlError):
+        binding.start()
+    state["config"] = replace(
+        state["config"],
+        app_control=replace(state["config"].app_control, allow_numeric_loopback_native=False),
+    )
     binding._initial = None
     binding.start()
     assert not binding.transport_allowed(
