@@ -1127,9 +1127,13 @@ def _open_staging(part, append):
     before = None
     if append:
         before = _os_lstat(part)
-        if not stat.S_ISREG(before.st_mode) or file_ops.is_reparse_point(part):
+        if (
+            not stat.S_ISREG(before.st_mode)
+            or before.st_nlink != 1
+            or file_ops.is_reparse_point(part)
+        ):
             raise PermissionError(
-                f"refusing to resume onto a staging path that is not a regular file: {part}"
+                f"refusing to resume onto a staging path that is not an unlinked regular file: {part}"
             )
         fd = _os_open(part, _RESUME_FLAGS)
         mode = "r+b"
@@ -1142,6 +1146,7 @@ def _open_staging(part, append):
         opened = _os_fstat(fd)
         named = _os_lstat(part)
         if (not stat.S_ISREG(opened.st_mode) or not stat.S_ISREG(named.st_mode)
+                or opened.st_nlink != 1 or named.st_nlink != 1
                 or file_ops.is_reparse_point(part)
                 or not _same_file(opened, named)
                 or (before is not None and not _same_file(before, opened))):
@@ -1164,16 +1169,32 @@ def _download(url, part, *, max_bytes, timeout, resume, expect_type, dest_name):
     binary_expected = bool(wanted) and not set(wanted) & _TEXTY_TYPES
 
     offset = 0
-    # The staging name is predictable from dest and URL, so a symlink or
-    # junction planted there is removed (the link, never its target) whatever
-    # resume says; only a regular file is ever resumed.
-    if file_ops.is_reparse_point(part):
-        _discard(part)
-    if resume and part.is_file() and not file_ops.is_reparse_point(part):
-        offset = part.stat().st_size
-        if offset >= max_bytes:
-            offset = 0
+    # The staging name is predictable from dest and URL, so a symlink,
+    # junction, or hard link planted there is removed (the link, never its
+    # target) whatever resume says; only an unlinked regular file is resumed.
+    try:
+        if file_ops.is_reparse_point(part):
             _discard(part)
+        else:
+            try:
+                part_stat = _os_lstat(part)
+            except FileNotFoundError:
+                part_stat = None
+            if part_stat is not None:
+                if not stat.S_ISREG(part_stat.st_mode) or part_stat.st_nlink != 1:
+                    _discard(part)
+                elif resume:
+                    offset = part_stat.st_size
+                    if offset >= max_bytes:
+                        offset = 0
+                        _discard(part)
+    except OSError as exc:
+        checks.append(_check("write", False, "%s" % exc))
+        return {
+            "ok": False, "checks": checks, "redirect_chain": chain,
+            "final_url": current, "status": 0, "content_type": "",
+            "bytes": 0, "sha256": "", "resumed_from": 0, "block": None,
+        }
 
     deadline = time.monotonic() + float(timeout)
     response = None

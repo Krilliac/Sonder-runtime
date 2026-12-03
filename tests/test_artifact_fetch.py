@@ -1214,3 +1214,64 @@ def test_resume_still_appends_to_a_regular_partial_after_hardening(
     assert result["ok"], result["failures"]
     assert result["resumed_from"] == 64
     assert dest.read_bytes() == ZIP_BODY
+
+
+@pytest.mark.parametrize("resume", [False, True])
+def test_hard_linked_staging_file_is_never_written_through(
+    fixture_server, tmp_path, outside_dir, resume,
+):
+    url = fixture_server.route("/hardlink.zip", body=ZIP_BODY)
+    dest = tmp_path / "hardlink.zip"
+    victim = outside_dir / "hardlink-victim.bin"
+    initial_bytes = ZIP_BODY[:64]
+    victim.write_bytes(initial_bytes)
+    part = artifact_fetch._part_path(dest, url)
+    try:
+        os.link(str(victim), str(part))
+    except (OSError, NotImplementedError, AttributeError) as exc:
+        pytest.skip("platform cannot create hard links here: %s" % exc)
+
+    if resume:
+        with pytest.raises(PermissionError):
+            artifact_fetch._open_staging(part, append=True)
+        assert victim.read_bytes() == initial_bytes
+
+    download = artifact_fetch._download(
+        url,
+        part,
+        max_bytes=1024 * 1024,
+        timeout=10.0,
+        resume=resume,
+        expect_type="zip",
+        dest_name=dest.name,
+    )
+
+    assert victim.read_bytes() == initial_bytes
+    assert download["ok"], download["checks"]
+    assert download["resumed_from"] == 0
+    assert part.read_bytes() == ZIP_BODY
+    assert part.stat().st_nlink == 1
+
+
+def test_download_staging_lstat_error_returns_failed_write_check(
+    fixture_server, tmp_path, monkeypatch,
+):
+    url = fixture_server.route("/lstat-fail.zip", body=ZIP_BODY)
+    dest = tmp_path / "lstat-fail.zip"
+    part = artifact_fetch._part_path(dest, url)
+    real_is_reparse = artifact_fetch.file_ops.is_reparse_point
+
+    def _boom_on_part(candidate):
+        if Path(candidate) == part:
+            raise PermissionError("forced lstat metadata error on staging path")
+        return real_is_reparse(candidate)
+
+    monkeypatch.setattr(artifact_fetch.file_ops, "is_reparse_point", _boom_on_part)
+
+    result = artifact_fetch.fetch_artifact(url, str(dest), expect_type="zip")
+
+    assert result["ok"] is False
+    assert any(
+        row["check"] == "write" and row["ok"] is False
+        for row in result["checks"]
+    ), result["checks"]
