@@ -68,14 +68,21 @@ block from the previous response.
 Child output is drained into bounded buffers while the run is live, and a
 spawn failure (for example stdin that cannot be encoded) never leaves the
 child or its Windows job running. In code, `code_runner.run_code(...,
-limits=RunLimits())` opts into a hardened host run: a Windows Job Object
-process and memory cap (fail closed if they cannot be set); on Linux
-`RLIMIT_DATA` (committed private memory, so node, the JVM and Go can still
-reserve address space), an `RLIMIT_NPROC` set to the uid's current task count
-plus a task headroom (the run is refused if the count cannot be taken), and
-`RLIMIT_FSIZE`; on other POSIX hosts `RLIMIT_AS`, an absolute `RLIMIT_NPROC`
-and `RLIMIT_FSIZE`; Python run with `-I -X utf8`; and a total-output kill
-threshold. No production caller passes limits yet, so the
+limits=RunLimits())` opts into a hardened host run, and the result names the
+`limits_mechanism` it used. `windows_job`: a Job Object caps active processes
+and committed memory for the tree (fail closed if it cannot be set).
+`systemd_scope` (Linux whose systemd manager really applies the limits,
+probed once per process): the child runs in its own transient scope with
+`MemoryMax` and `MemorySwapMax=0` for the whole tree (heap, shared memory and
+stacks all count; past it the kernel kills inside the scope), `TasksMax` for
+its threads and processes, `RLIMIT_FSIZE`, and a stack limit it cannot raise;
+the scope is SIGKILLed at the end, so a `setsid()` descendant does not outlive
+the run. Address space is not limited, so node, the JVM and Go start.
+`rlimit` (any other POSIX host): `RLIMIT_NPROC`, `RLIMIT_AS` and
+`RLIMIT_FSIZE` per process, as before; those charge every task of the uid and
+reserved address space, so threaded runtimes usually cannot start there.
+Python runs with `-I -X utf8`, and a total-output kill threshold applies on
+every path. No production caller passes limits yet, so the
 `/run` handlers keep the behaviour described above.
 
 Related: `run_project` (bounded multi-file temp project with optional

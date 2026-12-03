@@ -21,7 +21,7 @@ import sys
 import tempfile
 import threading
 import time
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from sonder_runtime.platform import logging as sonder_logging
 from sonder_runtime.platform import paths as sonder_paths
 from sonder_runtime.platform.runtime_threads import Thread as owned_runtime_thread
@@ -263,36 +263,33 @@ class RunLimits:
     ``isolated_python``. Each output stream keeps at most
     ``capture_bytes_per_stream`` bytes, and the tree is killed once the two
     streams together pass ``kill_after_total_bytes``. This is not a sandbox:
-    there is no network or filesystem confinement beyond the temp cwd.
+    there is no network or filesystem confinement beyond the temp cwd. The
+    mechanism a run used is reported as its ``limits_mechanism``:
 
-    What the process and memory limits bound depends on the platform:
-
-    * Windows: the child starts suspended in a Job Object capped at
+    * ``windows_job``: the child starts suspended in a Job Object capped at
       ``process_limit`` active processes and ``job_memory_bytes`` of
       committed memory for the whole tree; the run is refused if the job
       cannot be configured.
-    * Linux: ``RLIMIT_DATA`` = ``job_memory_bytes`` per process. Since
-      Linux 4.7 it counts every private writable mapping (heap, anonymous
-      mmap, thread stacks) but not PROT_NONE reservations, so it caps what
-      a process can commit, like the Job Object, while V8, the JVM and Go
-      can still reserve their large address ranges (``RLIMIT_AS`` made
-      them abort at start). Kernels before 4.7 keep ``RLIMIT_AS``.
-      ``RLIMIT_NPROC`` is charged against every task (thread or process)
-      of the real uid, not this tree, so it is set relative: the uid's task
-      count at launch plus ``effective_task_headroom``. The run and its
-      descendants can add at most that many tasks beyond what the uid
-      already ran (fewer if the uid's other work grows meanwhile, or if
-      the uid has tasks in other pid namespaces, which /proc does not
-      show); a fork bomb stops there instead of exhausting the host. The
-      run is refused if the uid's tasks cannot be counted.
-    * Other POSIX (macOS, BSD): ``RLIMIT_AS`` = ``job_memory_bytes`` (macOS
-      does not enforce it) and ``RLIMIT_NPROC`` = ``process_limit``, which
-      those kernels charge per process of the uid, so it is stricter than
-      intended on a busy account.
-
-    ``RLIMIT_FSIZE`` = ``file_size_bytes`` on every POSIX host.
-    ``task_headroom`` None derives the Linux task budget from
-    ``process_limit`` (see ``effective_task_headroom``).
+    * ``systemd_scope`` (Linux with a systemd manager that delegates the
+      memory and pids controllers, probed once per process): the child
+      runs in its own transient scope with ``MemoryMax`` =
+      ``job_memory_bytes`` and ``MemorySwapMax`` = 0 for the whole tree
+      (heap, shared memory, stacks and tmpfs pages all count; the kernel
+      OOM-kills inside the scope past it) and ``TasksMax`` =
+      ``effective_task_limit`` threads and processes for the whole tree.
+      Per process it keeps ``RLIMIT_FSIZE`` and pins ``RLIMIT_STACK`` (hard
+      = soft). Teardown SIGKILLs everything still in the scope, so a
+      descendant that called setsid() does not outlive the run. Address
+      space is not limited, so node, the JVM and Go can start; memory is
+      charged when pages are touched, so an untouched calloc does not
+      count. A child that reaches the user's systemd bus itself (its
+      socket path is well known) can still start units outside the scope,
+      as it could escape the rlimits before.
+    * ``rlimit`` (any other POSIX host): ``RLIMIT_NPROC`` =
+      ``process_limit``, ``RLIMIT_AS`` = ``job_memory_bytes`` and
+      ``RLIMIT_FSIZE`` per process. RLIMIT_NPROC is charged against every
+      task of the uid, not this tree, and RLIMIT_AS counts reserved address
+      space, so threaded runtimes usually cannot start here.
     """
 
     process_limit: int = 16
@@ -301,7 +298,7 @@ class RunLimits:
     isolated_python: bool = True
     capture_bytes_per_stream: int = 64 * 1024
     kill_after_total_bytes: int = 8 * 1024 * 1024
-    task_headroom: int | None = None
+    task_limit: int | None = None
 
     def __post_init__(self):
         for name in (
@@ -313,21 +310,23 @@ class RunLimits:
                 raise ValueError("RunLimits.%s must be a positive int" % name)
         if type(self.isolated_python) is not bool:
             raise ValueError("RunLimits.isolated_python must be a bool")
-        headroom = self.task_headroom
-        if headroom is not None and (type(headroom) is not int or headroom < 1):
-            raise ValueError("RunLimits.task_headroom must be None or a positive int")
+        task_limit = self.task_limit
+        if task_limit is not None and (type(task_limit) is not int or task_limit < 1):
+            raise ValueError("RunLimits.task_limit must be None or a positive int")
 
     @property
-    def effective_task_headroom(self):
-        """Tasks a Linux run may add above the uid's count at launch.
+    def effective_task_limit(self):
+        """The scope's TasksMax: threads plus processes of the whole tree.
 
-        Each of the ``process_limit`` processes gets a budget of 16 tasks
-        (node alone starts about ten threads: the libuv pool, V8 platform
-        workers, signal and inspector threads), with a floor of 256 so a
-        JVM or Go runtime that sizes its thread pools by CPU count fits.
+        ``task_limit`` when set; otherwise 16 tasks for each of the
+        ``process_limit`` processes (node alone starts about ten threads:
+        the libuv pool, V8 platform workers, signal and inspector threads),
+        with a floor of 256 so a JVM or Go runtime that sizes its thread
+        pools by CPU count fits. Memory is capped for the tree as a whole,
+        so more tasks do not mean more memory.
         """
-        if self.task_headroom is not None:
-            return self.task_headroom
+        if self.task_limit is not None:
+            return self.task_limit
         return max(self.process_limit * 16, 256)
 DEFAULT_LOOP_ITERATIONS = 5
 MAX_LOOP_ITERATIONS = 50
@@ -1012,110 +1011,46 @@ def _limited_windows_job(proc, limits):
     )
 
 
-_PROC_ROOT = "/proc"
+def _posix_limit_preexec(limits, resource_module=None):
+    """Build the preexec_fn for a POSIX RunLimits run without a scope.
 
-
-def _linux_kernel_at_least(release, major, minor):
-    """Whether a ``uname -r`` string is at least ``major.minor`` (False if unparsable)."""
-    match = re.match(r"(\d+)\.(\d+)", release or "")
-    if match is None:
-        return False
-    return (int(match.group(1)), int(match.group(2))) >= (major, minor)
-
-
-def _linux_uid_task_count(uid=None, proc_root=None):
-    """Tasks (threads) Linux charges to real uid ``uid``, or None if unknown.
-
-    Sums ``Threads:`` over every ``/proc/<pid>/status`` whose real uid
-    matches. A process that exits between the listing and the read is
-    skipped, and one started after the listing is missed: both only move
-    the count by the uid's churn during the scan, which the task headroom
-    absorbs. Tasks of the uid in other pid namespaces (other WSL distros,
-    containers sharing the user namespace) are charged by the kernel but
-    not visible here, so they also come out of the headroom (about 45 on
-    a WSL 2 host measured 2026-12-02). None when /proc cannot be listed or
-    no task of the uid is visible (this process is one, so a zero count is
-    a wrong count).
-    """
-    if uid is None:
-        getuid = getattr(os, "getuid", None)
-        if getuid is None:
-            return None
-        uid = getuid()
-    root = _PROC_ROOT if proc_root is None else proc_root
-    try:
-        entries = os.listdir(root)
-    except OSError:
-        return None
-    total = 0
-    for entry in entries:
-        if not entry.isdigit():
-            continue
-        try:
-            with open(os.path.join(root, entry, "status"), "rb") as handle:
-                text = handle.read(16384)
-        except OSError:
-            continue
-        real_uid = None
-        threads = 1
-        for line in text.splitlines():
-            fields = line.split()
-            if len(fields) < 2 or not fields[1].isdigit():
-                continue
-            if fields[0] == b"Uid:":
-                real_uid = int(fields[1])
-            elif fields[0] == b"Threads:":
-                threads = int(fields[1])
-        if real_uid == uid:
-            total += threads
-    return total or None
-
-
-def _posix_limit_preexec(
-    limits, resource_module=None, *, platform_name=None, kernel_release=None,
-    task_counter=None,
-):
-    """Build the preexec_fn that applies RunLimits' rlimits in the child.
+    This is the fallback (Linux without a usable systemd scope, macOS, BSD):
+    RLIMIT_NPROC = process_limit, RLIMIT_AS = job_memory_bytes and
+    RLIMIT_FSIZE = file_size_bytes, unchanged from before the scope path.
+    RLIMIT_NPROC is charged against every task (thread or process) of the
+    real uid on Linux, and every process on BSD and macOS, not only this
+    tree, and RLIMIT_AS counts reserved address space; so threaded runtimes
+    (node, the JVM, Go) usually cannot start here. That is deliberate: the
+    fallback keeps the old ceilings rather than loosening them.
 
     Everything that can fail is resolved here, in the parent: a missing
-    RLIMIT_* raises OSError and the run is refused, and on Linux so does a
-    uid task count that cannot be taken. The returned function only calls
-    getrlimit/setrlimit (C calls, no Python locks), which keeps it safe to
-    run between fork and exec in this multi-threaded server. A hard limit
-    already below the requested one is kept, since an unprivileged process
-    cannot raise it.
+    RLIMIT_* raises OSError and the run is refused. The returned function
+    only calls getrlimit/setrlimit (C calls, no Python locks), which keeps
+    it safe to run between fork and exec in this multi-threaded server. A
+    hard limit already below the requested one is kept, since an
+    unprivileged process cannot raise it.
+    """
+    return _rlimit_preexec(
+        (
+            ("RLIMIT_NPROC", limits.process_limit),
+            ("RLIMIT_AS", limits.job_memory_bytes),
+            ("RLIMIT_FSIZE", limits.file_size_bytes),
+        ),
+        resource_module,
+    )
 
-    On Linux the plan is RLIMIT_NPROC = the uid's tasks now (from
-    ``task_counter``, default ``_linux_uid_task_count``) +
-    ``limits.effective_task_headroom``, RLIMIT_DATA = job_memory_bytes
-    (RLIMIT_AS before kernel 4.7, whose RLIMIT_DATA ignored mmap) and
-    RLIMIT_FSIZE. Elsewhere it is RLIMIT_NPROC = process_limit, RLIMIT_AS
-    and RLIMIT_FSIZE. ``platform_name`` (a ``sys.platform`` value) and
-    ``kernel_release`` (a ``uname -r`` string) default to this host's.
+
+def _rlimit_preexec(requested, resource_module=None):
+    """A fork-safe preexec_fn setting each (RLIMIT name, value) soft = hard.
+
+    Values are clamped to an existing finite hard limit in the child. A
+    name this platform lacks raises OSError here, in the parent.
     """
     module = _resource if resource_module is None else resource_module
     if module is None:
         raise OSError("resource limits are not available on this platform")
-    platform_name = sys.platform if platform_name is None else platform_name
-    if platform_name.startswith("linux"):
-        release = os.uname().release if kernel_release is None else kernel_release
-        counter = _linux_uid_task_count if task_counter is None else task_counter
-        in_use = counter()
-        if type(in_use) is not int or in_use < 1:
-            raise OSError(
-                "cannot count the uid's tasks that RLIMIT_NPROC is charged against"
-            )
-        task_limit = in_use + limits.effective_task_headroom
-        memory_rlimit = "RLIMIT_DATA" if _linux_kernel_at_least(release, 4, 7) else "RLIMIT_AS"
-    else:
-        task_limit = limits.process_limit
-        memory_rlimit = "RLIMIT_AS"
     plan = []
-    for name, value in (
-        ("RLIMIT_NPROC", task_limit),
-        (memory_rlimit, limits.job_memory_bytes),
-        ("RLIMIT_FSIZE", limits.file_size_bytes),
-    ):
+    for name, value in requested:
         which = getattr(module, name, None)
         if which is None:
             raise OSError("%s is not available on this platform" % name)
@@ -1133,7 +1068,234 @@ def _posix_limit_preexec(
     return apply_limits
 
 
+def _posix_scope_preexec(limits, resource_module=None):
+    """The preexec_fn for a run inside a systemd scope.
+
+    The scope's cgroup bounds tasks and memory for the whole tree, so only
+    per-process limits the cgroup does not cover remain: RLIMIT_FSIZE =
+    file_size_bytes, and RLIMIT_STACK pinned (hard = the current soft
+    limit) so a child cannot raise it and exec into a huge main stack;
+    stack pages are charged to the cgroup either way. RLIMIT_NPROC and
+    RLIMIT_AS are not set: TasksMax replaces the first, and MemoryMax the
+    second (node reserves about 750 MB of address space at start and the
+    JVM a quarter of RAM for its heap, so an RLIMIT_AS low enough to bound
+    anything would stop them starting).
+    """
+    module = _resource if resource_module is None else resource_module
+    if module is None:
+        raise OSError("resource limits are not available on this platform")
+    requested = [("RLIMIT_FSIZE", limits.file_size_bytes)]
+    which_stack = getattr(module, "RLIMIT_STACK", None)
+    if which_stack is None:
+        raise OSError("RLIMIT_STACK is not available on this platform")
+    stack_soft, _stack_hard = module.getrlimit(which_stack)
+    if stack_soft != module.RLIM_INFINITY:
+        requested.append(("RLIMIT_STACK", stack_soft))
+    return _rlimit_preexec(requested, module)
+
+
+@dataclass(frozen=True)
+class _ScopeSupport:
+    """Whether this host can run RunLimits children in a systemd scope.
+
+    Immutable; computed once per process by ``_linux_scope_support``.
+    ``bus_address`` is the user manager's D-Bus address (user scopes only).
+    """
+
+    available: bool
+    detail: str
+    systemd_run: str = ""
+    systemctl: str = ""
+    env_program: str = ""
+    user_scope: bool = False
+    bus_address: str = ""
+
+
+_SCOPE_SUPPORT = None
+_SCOPE_SUPPORT_LOCK = threading.Lock()
+_SCOPE_PROBE_MEMORY_BYTES = 64 * 1024 * 1024
+_SCOPE_PROBE_TASKS = 7
+# Run inside the probe scope: print the cgroup and the limits it really has,
+# so a manager that accepts the properties without delegating the memory or
+# pids controller is caught. memory.swap.max is absent only without swap
+# accounting, which is acceptable only when no swap is active.
+_SCOPE_PROBE_SOURCE = r"""
+import os
+cg = open('/proc/self/cgroup').read().strip().split('::', 1)[-1]
+base = '/sys/fs/cgroup' + cg
+def read(name):
+    try:
+        return open(os.path.join(base, name)).read().strip()
+    except OSError:
+        return 'absent'
+try:
+    swaps = len(open('/proc/swaps').read().strip().splitlines()) - 1
+except OSError:
+    swaps = 0
+print(cg, read('memory.max'), read('pids.max'), read('memory.swap.max'), swaps)
+"""
+
+
+def _reset_scope_support():
+    """Forget the cached scope probe (tests, or after the host changed)."""
+    global _SCOPE_SUPPORT
+    with _SCOPE_SUPPORT_LOCK:
+        _SCOPE_SUPPORT = None
+
+
+def _linux_scope_support():
+    """The cached ``_ScopeSupport`` for this process; probes on first use.
+
+    Thread-safe: the first caller probes under a lock (one short-lived
+    probe scope, bounded by a 15 s timeout) and later callers reuse it.
+    """
+    global _SCOPE_SUPPORT
+    with _SCOPE_SUPPORT_LOCK:
+        if _SCOPE_SUPPORT is None:
+            _SCOPE_SUPPORT = _probe_scope_support()
+        return _SCOPE_SUPPORT
+
+
+def _scope_unit_stem():
+    return "sonder-run-" + os.urandom(10).hex()
+
+
+def _scope_argv(support, unit_stem, memory_bytes, task_limit, argv):
+    """systemd-run argv that starts ``argv`` in a new bounded transient scope.
+
+    systemd-run creates the scope, moves itself into it and then execs the
+    command, so the Popen child keeps its pid and every descendant lands in
+    the scope's cgroup. ``env -u`` drops the bus address the wrapper needed
+    and the scope's INVOCATION_ID from the child's environment.
+    """
+    wrapped = [support.systemd_run]
+    if support.user_scope:
+        wrapped.append("--user")
+    wrapped.extend((
+        "--no-ask-password", "--scope", "--quiet", "--collect",
+        "--unit=" + unit_stem,
+        "--property=MemoryMax=%d" % memory_bytes,
+        "--property=MemorySwapMax=0",
+        "--property=TasksMax=%d" % task_limit,
+        "--", support.env_program,
+        "-u", "DBUS_SESSION_BUS_ADDRESS", "-u", "INVOCATION_ID", "--",
+        *argv,
+    ))
+    return wrapped
+
+
+def _scope_wrapper_environment(support, environment):
+    """The child environment plus what systemd-run needs to reach its manager."""
+    environment = dict(environment)
+    if support.user_scope:
+        environment["DBUS_SESSION_BUS_ADDRESS"] = support.bus_address
+    return environment
+
+
+def _probe_scope_support():
+    """Probe once whether a transient scope really bounds memory and tasks."""
+    if not sys.platform.startswith("linux"):
+        return _ScopeSupport(False, "systemd scopes are Linux-only")
+    systemd_run = shutil.which("systemd-run")
+    systemctl = shutil.which("systemctl")
+    env_program = shutil.which("env")
+    if not systemd_run or not systemctl:
+        return _ScopeSupport(False, "systemd-run or systemctl is not on PATH")
+    if not env_program or not os.path.isabs(env_program):
+        return _ScopeSupport(False, "no absolute env executable")
+    user_scope = os.geteuid() != 0
+    bus_address = ""
+    if user_scope:
+        bus_path = "/run/user/%d/bus" % os.geteuid()
+        if not os.path.exists(bus_path):
+            return _ScopeSupport(False, "no systemd user manager bus at %s" % bus_path)
+        bus_address = "unix:path=" + bus_path
+    candidate = _ScopeSupport(
+        True, "", systemd_run=systemd_run, systemctl=systemctl,
+        env_program=env_program, user_scope=user_scope, bus_address=bus_address,
+    )
+    unit_stem = _scope_unit_stem()
+    argv = _scope_argv(
+        candidate, unit_stem, _SCOPE_PROBE_MEMORY_BYTES, _SCOPE_PROBE_TASKS,
+        [sys.executable, "-I", "-c", _SCOPE_PROBE_SOURCE],
+    )
+    try:
+        probe = subprocess.run(
+            argv, stdin=subprocess.DEVNULL, capture_output=True, text=True,
+            timeout=15, check=False, close_fds=True,
+            env=_scope_wrapper_environment(candidate, _child_environment()),
+        )
+    except (OSError, subprocess.SubprocessError) as exc:
+        return _ScopeSupport(False, "scope probe failed: %s" % type(exc).__name__)
+    fields = (probe.stdout or "").split()
+    if probe.returncode != 0 or len(fields) != 5:
+        detail = " ".join((probe.stderr or probe.stdout or "").split())[:240]
+        return _ScopeSupport(False, "scope probe failed: %s" % (detail or probe.returncode))
+    cgroup, memory_max, pids_max, swap_max, active_swaps = fields
+    if not cgroup.endswith("/%s.scope" % unit_stem):
+        return _ScopeSupport(False, "probe did not run in its scope (%s)" % cgroup)
+    if memory_max != str(_SCOPE_PROBE_MEMORY_BYTES) or pids_max != str(_SCOPE_PROBE_TASKS):
+        return _ScopeSupport(
+            False, "scope limits not enforced (memory.max=%s pids.max=%s)" % (memory_max, pids_max),
+        )
+    if swap_max != "0" and not (swap_max == "absent" and active_swaps == "0"):
+        return _ScopeSupport(False, "scope swap is not capped (memory.swap.max=%s)" % swap_max)
+    return replace(candidate, detail="systemd %s scope" % ("user" if user_scope else "system"))
+
+
+def _scope_token(support, unit_stem):
+    """A teardown handle for one run's scope (memory_limits' scope token)."""
+    from sonder_runtime.adapters.extensions.memory_limits import _SystemdScopeToken
+
+    environment = None
+    if support.user_scope:
+        environment = {**os.environ, "DBUS_SESSION_BUS_ADDRESS": support.bus_address}
+
+    def runner(command, **kwargs):
+        return subprocess.run(command, env=environment, **kwargs)
+
+    return _SystemdScopeToken(
+        unit_name=unit_stem + ".scope", systemctl=support.systemctl,
+        user_scope=support.user_scope, runner=runner,
+        monotonic=time.monotonic, sleeper=time.sleep,
+    )
+
+
+def _stop_scope(token):
+    """SIGKILL whatever is left in the run's scope and wait until it is gone.
+
+    This is what ends descendants that left the process group with setsid():
+    the scope's cgroup still holds them. Logged, not raised, if systemd does
+    not confirm within the token's timeout.
+    """
+    result = token.quiesce(force=True)
+    if not result.complete:
+        logging.getLogger(__name__).warning(
+            "run scope %s was not torn down: %s", token.unit_name, result.detail,
+        )
+
+
+def _limits_mechanism():
+    """How RunLimits are enforced here: windows_job, systemd_scope or rlimit."""
+    if os.name == "nt":
+        return "windows_job"
+    if _linux_scope_support().available:
+        return "systemd_scope"
+    return "rlimit"
+
+
 def _run_process(cmd, cwd, stdin, timeout, language, limits=None):
+    """Run ``cmd``; with ``limits`` the result also names ``limits_mechanism``."""
+    if limits is None:
+        return _run_child(cmd, cwd, stdin, timeout, language)
+    mechanism = _limits_mechanism()
+    result = _run_child(
+        cmd, cwd, stdin, timeout, language, limits=limits, mechanism=mechanism,
+    )
+    return {**result, "limits_mechanism": mechanism}
+
+
+def _run_child(cmd, cwd, stdin, timeout, language, limits=None, mechanism=None):
     if language == "bash" and not sonder_paths.bash_executable():
         return _error_result(language, cwd, timeout, SUPPORTED_LANGUAGES[language]["missing"])
     # Encode before anything is spawned: a failure here (an unpaired surrogate
@@ -1145,6 +1307,8 @@ def _run_process(cmd, cwd, stdin, timeout, language, limits=None):
         return _error_result(
             language, cwd, timeout, "stdin is not encodable as UTF-8: %s" % exc,
         )
+    launch = cmd
+    scope = None
     try:
         popen_kwargs = {
             "cwd": cwd,
@@ -1168,10 +1332,25 @@ def _run_process(cmd, cwd, stdin, timeout, language, limits=None):
             )
         else:
             popen_kwargs["start_new_session"] = True
-            if limits is not None:
+            if limits is not None and mechanism == "systemd_scope":
+                support = _linux_scope_support()
+                # Resolve here: inside the wrapper a missing interpreter
+                # would be env's exit 127, not the runner's clean message.
+                program = shutil.which(cmd[0], path=popen_kwargs["env"].get("PATH")) if cmd else None
+                if program is None:
+                    raise FileNotFoundError(cmd[0] if cmd else "(empty)")
+                scope_stem = _scope_unit_stem()
+                launch = _scope_argv(
+                    support, scope_stem, limits.job_memory_bytes,
+                    limits.effective_task_limit, [program, *cmd[1:]],
+                )
+                popen_kwargs["env"] = _scope_wrapper_environment(support, popen_kwargs["env"])
+                popen_kwargs["preexec_fn"] = _posix_scope_preexec(limits)
+                scope = _scope_token(support, scope_stem)
+            elif limits is not None:
                 popen_kwargs["preexec_fn"] = _posix_limit_preexec(limits)
         proc = subprocess.Popen(
-            cmd,
+            launch,
             **popen_kwargs,
         )
     except FileNotFoundError:
@@ -1221,6 +1400,9 @@ def _run_process(cmd, cwd, stdin, timeout, language, limits=None):
                 os.killpg(proc.pid, signal.SIGKILL)
             except (OSError, ProcessLookupError):
                 pass
+        if scope is not None:
+            # The cgroup also holds descendants that left the process group.
+            _stop_scope(scope)
         _release_job(proc)
     if status == "output":
         return {
