@@ -18,6 +18,15 @@
 # even if the runtime died. JoinsNamespaceOf=sonder.service with PrivateTmp=
 # on both units shares the runtime's private /tmp, where run_code writes its
 # snippets.
+#
+# PrivateUsers=true puts the run in its own user namespace. It keeps the
+# sonder uid (C1), so it can still signal the runtime, but the ptrace-mode
+# access checks on any process outside that namespace now need CAP_SYS_PTRACE
+# in the host namespace: the run cannot open the runtime's /proc/<pid>/root,
+# environ, fd or mem, which would otherwise reach /var/lib/sonder,
+# /etc/sonder/sonder.env and /run/sonder/run.sock past InaccessiblePaths=.
+# HOME is a per-instance RuntimeDirectory (removed when the run ends) and
+# /dev/shm is a private tmpfs, so runs do not share files with each other.
 
 [Unit]
 Description=Sonder bounded code run (%i)
@@ -42,10 +51,13 @@ OOMPolicy=continue
 KillMode=control-group
 KillSignal=SIGKILL
 TimeoutStopSec=5
-CacheDirectory=sonder-run
+RuntimeDirectory=sonder-run/%i
+RuntimeDirectoryMode=0700
 UMask=0077
 NoNewPrivileges=true
+PrivateUsers=true
 PrivateTmp=true
+TemporaryFileSystem=/dev/shm:mode=1777
 PrivateDevices=true
 ProtectSystem=strict
 ProtectHome=true

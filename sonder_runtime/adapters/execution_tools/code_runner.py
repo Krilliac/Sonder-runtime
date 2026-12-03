@@ -18,6 +18,7 @@ import re
 import shutil
 import signal
 import socket
+import struct
 import subprocess
 import sys
 import tempfile
@@ -289,9 +290,12 @@ class RunLimits:
       instance's cgroup, and systemd kills the cgroup when the instance
       ends. It runs as the service user (C1) in its own sandbox, the one
       unit without MemoryDenyWriteExecute, so node and the JVM start. If
-      the runner refuses the header or does not confirm the start, the
-      target never runs: the result is a "could not apply run limits
-      (runner)" error.
+      the worker answers with an error before starting anything (the
+      target never ran), the run falls back to the next mechanism; if the
+      connection fails or the start is not confirmed within 5 s, the run
+      is refused with a "could not apply run limits (runner)" error. If the
+      worker does not confirm teardown, the server SIGKILLs the instance's
+      cgroup itself.
     * ``systemd_scope`` (Linux with a systemd manager that delegates the
       memory and pids controllers, probed once per process): the child
       runs in its own transient scope with ``MemoryMax`` =
@@ -1397,15 +1401,23 @@ _RUNNER_CLOSE_SECONDS = 10.0
 _RUNNER_IO_SECONDS = 5.0
 _RUNNER_READ_BYTES = 65536
 _RUNNER_DETAIL_CHARS = 240
-_RUNNER_REFUSALS_LOGGED = set()
+# Reason -> monotonic time it was last logged; at most _RUNNER_REFUSALS_MAX
+# reasons are remembered (the oldest is dropped first).
+_RUNNER_REFUSALS_LOGGED = {}
 _RUNNER_REFUSALS_LOCK = threading.Lock()
 _RUNNER_REFUSALS_MAX = 64
+_RUNNER_REFUSAL_LOG_SECONDS = 600.0
 _DECIMAL_LIMIT_RE = re.compile(r"[0-9]{1,20}")
 _CPU_MAX_RE = re.compile(r"([0-9]{1,20}):([0-9]{1,20})")
 
 
 class _RunnerRefused(Exception):
     """The runner did not start the target; the run is refused, not retried."""
+
+
+class _RunnerFallback(Exception):
+    """The worker answered ``error`` before starting anything: the target
+    never ran, so the run takes the next mechanism instead."""
 
 
 def _runner_socket_path():
@@ -1433,12 +1445,34 @@ def _connect_runner(path):
     return sock
 
 
-def _note_runner_refusal(detail):
-    """Log why the runner was not used, once per distinct reason (bounded)."""
+def _runner_peer_uid(sock):
+    """The uid of the process that listens on the runner socket (SO_PEERCRED).
+
+    With ``Accept=yes`` that is systemd (PID 1, uid 0); anything else is
+    not the packaged socket unit.
+    """
+    creds = sock.getsockopt(socket.SOL_SOCKET, socket.SO_PEERCRED, struct.calcsize("3i"))
+    try:
+        _pid, uid, _gid = struct.unpack("3i", creds)
+    except struct.error as exc:
+        raise OSError("unreadable SO_PEERCRED: %s" % exc) from None
+    return uid
+
+
+def _note_runner_refusal(detail, now=None):
+    """Log why the runner was not used: each reason at most every 10 minutes.
+
+    Thread-safe; remembers at most ``_RUNNER_REFUSALS_MAX`` reasons.
+    """
+    now = time.monotonic() if now is None else now
     with _RUNNER_REFUSALS_LOCK:
-        if detail in _RUNNER_REFUSALS_LOGGED or len(_RUNNER_REFUSALS_LOGGED) >= _RUNNER_REFUSALS_MAX:
+        last = _RUNNER_REFUSALS_LOGGED.get(detail)
+        if last is not None and now - last < _RUNNER_REFUSAL_LOG_SECONDS:
             return
-        _RUNNER_REFUSALS_LOGGED.add(detail)
+        if last is None and len(_RUNNER_REFUSALS_LOGGED) >= _RUNNER_REFUSALS_MAX:
+            oldest = min(_RUNNER_REFUSALS_LOGGED, key=_RUNNER_REFUSALS_LOGGED.__getitem__)
+            del _RUNNER_REFUSALS_LOGGED[oldest]
+        _RUNNER_REFUSALS_LOGGED[detail] = now
     logging.getLogger(__name__).warning(
         "systemd runner not used, falling back: %s", detail,
     )
@@ -1534,8 +1568,10 @@ def _read_runner_hello(sock, seconds):
 def _open_runner(limits):
     """A verified ``_RunnerSession``, or None to use the next mechanism.
 
-    Linux only; the socket must exist (no connect attempt otherwise). The
-    worker's hello must arrive within 5 s and its limits must pass
+    Linux only; the socket must exist (no connect attempt otherwise), and
+    its listener must be root (SO_PEERCRED: systemd owns an ``Accept=yes``
+    socket), so a socket some other user put at that path is never used.
+    The worker's hello must arrive within 5 s and its limits must pass
     ``_runner_limits_acceptable``; any failure closes the connection (the
     worker then exits without starting anything) and returns None.
     """
@@ -1550,6 +1586,11 @@ def _open_runner(limits):
         _note_runner_refusal("cannot connect to %s: %s" % (path, type(exc).__name__))
         return None
     try:
+        peer_uid = _runner_peer_uid(sock)
+        if peer_uid != 0:
+            sock.close()
+            _note_runner_refusal("runner socket %s is served by uid %s, not root" % (path, peer_uid))
+            return None
         report, rest = _read_runner_hello(sock, _RUNNER_HELLO_SECONDS)
         ok, cpu_enforced, detail = _runner_limits_acceptable(report, limits)
         if not ok:
@@ -1557,7 +1598,10 @@ def _open_runner(limits):
             _note_runner_refusal(detail)
             return None
         sock.settimeout(_RUNNER_IO_SECONDS)
-        return _RunnerSession(sock, rest, cpu_quota_enforced=cpu_enforced, detail=detail)
+        return _RunnerSession(
+            sock, rest, cpu_quota_enforced=cpu_enforced, detail=detail,
+            cgroup=report["cgroup"],
+        )
     except (OSError, ValueError) as exc:
         sock.close()
         _note_runner_refusal("runner handshake failed: %s" % (
@@ -1577,12 +1621,16 @@ class _RunnerSession:
     ``send_kill`` and ``close`` are called from the run's thread; one daemon
     reader thread receives the worker's lines. Only the reader closes the
     socket, and it does so under ``_send_lock``, so a send never reaches a
-    reused fd; worker state lives under ``_cond``.
+    reused fd; worker state lives under ``_cond``. ``cgroup`` is the
+    instance's cgroup from the hello, which ``_runner_limits_acceptable``
+    validated before any untrusted code ran; ``close`` kills it from here if
+    the worker does not confirm teardown.
     """
 
-    def __init__(self, sock, pending=b"", *, cpu_quota_enforced=False, detail=""):
+    def __init__(self, sock, pending=b"", *, cpu_quota_enforced=False, detail="", cgroup=""):
         self.cpu_quota_enforced = cpu_quota_enforced
         self.detail = detail
+        self.cgroup = cgroup
         self._sock = sock
         self._send_lock = threading.Lock()
         self._sock_closed = False
@@ -1690,9 +1738,11 @@ class _RunnerSession:
     def start(self, argv, *, cwd, env, timeout, file_size_bytes):
         """Send the header and the target's pipes; a ``_RunnerProcess`` once started.
 
-        Raises ``_RunnerRefused`` when the worker reports an error, the
-        connection fails, or no start is confirmed within 5 s; the target
-        has then not run (or, if it started late, is killed by ``close``).
+        Raises ``_RunnerFallback`` when the worker answers ``error`` before
+        starting anything (bad header, spawn failure): the target never ran.
+        Raises ``_RunnerRefused`` when the connection fails or no start is
+        confirmed within 5 s: the target may have started late (``close``
+        kills it), so that run is refused rather than retried elsewhere.
         """
         try:
             frame = _encode_runner_header({
@@ -1746,7 +1796,10 @@ class _RunnerSession:
             if self._started_pid is not None:
                 return self._started_pid
             if self._error is not None:
-                raise _RunnerRefused(self._error)
+                # The worker sends error only before it spawns (and closes
+                # the connection); an error after a start is a protocol
+                # violation and ends as a lost worker instead.
+                raise _RunnerFallback(self._error)
         raise _RunnerRefused("the runner closed the connection before starting the program")
 
     @property
@@ -1786,9 +1839,12 @@ class _RunnerSession:
     def close(self):
         """End the run: kill, half-close, wait up to 10 s for ``gone`` or EOF.
 
-        Idempotent. Logs a warning when a started target's cgroup was not
-        confirmed empty (``KillMode=control-group`` still ends it when the
-        instance stops).
+        Idempotent. When a target was started and the worker did not
+        confirm an empty cgroup (the target may have stopped or killed its
+        worker), this process SIGKILLs every pid still in the instance's
+        cgroup, worker included, so the instance ends and systemd's
+        ``KillMode=control-group`` is not left waiting on a frozen worker.
+        Logs a warning if the cgroup is still not empty after that.
         """
         with self._cond:
             if self._closed:
@@ -1817,9 +1873,30 @@ class _RunnerSession:
                     pass
         self._reader.join(2.0)
         if started is not None and gone is not True:
+            emptied = _kill_runner_cgroup(self.cgroup)
             logging.getLogger(__name__).warning(
-                "runner did not confirm teardown of pid %s (gone=%r)", started, gone,
+                "runner did not confirm teardown of pid %s (gone=%r); the server %s %s",
+                started, gone,
+                "emptied its cgroup" if emptied else "could not empty its cgroup",
+                self.cgroup,
             )
+
+
+def _kill_runner_cgroup(cgroup):
+    """SIGKILL every pid in a runner instance's cgroup from the server.
+
+    ``cgroup`` comes from the worker's hello, recorded before any untrusted
+    code ran; ``kill_cgroup_members`` refuses anything that is not a runner
+    unit cgroup and checks each pid's membership through a pidfd before the
+    kill. Nothing is excluded: the worker goes too. True once empty.
+    """
+    try:
+        return _run_worker.kill_cgroup_members(cgroup or "")
+    except ValueError:
+        logging.getLogger(__name__).warning(
+            "not killing %r: not a runner unit cgroup", str(cgroup)[:_RUNNER_DETAIL_CHARS],
+        )
+        return False
 
 
 def _close_fd_list(fds):
@@ -1884,17 +1961,31 @@ def _run_process(cmd, cwd, stdin, timeout, language, limits=None):
     """Run ``cmd``; with ``limits`` the result also names ``limits_mechanism``.
 
     On Linux a usable runner unit comes first (``systemd_runner``), then
-    ``_limits_mechanism()``'s choice.
+    ``_limits_mechanism()``'s choice. A worker that answers ``error``
+    before starting anything (the target never ran) also hands the run to
+    the next mechanism.
     """
     if limits is None:
         return _run_child(cmd, cwd, stdin, timeout, language)
     runner = _open_runner(limits) if os.name != "nt" else None
     try:
-        mechanism = "systemd_runner" if runner is not None else _limits_mechanism()
-        result = _run_child(
-            cmd, cwd, stdin, timeout, language, limits=limits, mechanism=mechanism,
-            runner=runner,
-        )
+        result = None
+        if runner is not None:
+            mechanism = "systemd_runner"
+            try:
+                result = _run_child(
+                    cmd, cwd, stdin, timeout, language, limits=limits, mechanism=mechanism,
+                    runner=runner,
+                )
+            except _RunnerFallback as exc:
+                runner.close()
+                runner = None
+                _note_runner_refusal("runner could not start the program: %s" % exc)
+        if result is None:
+            mechanism = _limits_mechanism()
+            result = _run_child(
+                cmd, cwd, stdin, timeout, language, limits=limits, mechanism=mechanism,
+            )
     finally:
         if runner is not None:
             # _run_child already closed it past the spawn; this covers its
@@ -1988,8 +2079,9 @@ def _run_child(cmd, cwd, stdin, timeout, language, limits=None, mechanism=None, 
             if marker_write is not None:
                 os.close(marker_write)
     except _RunnerRefused as exc:
-        # The worker refused the header or never confirmed the start: the
-        # target did not run. Refuse; do not fall back to a looser path.
+        # The connection failed or the start was not confirmed in time: the
+        # target may have started (close() kills it). Refuse; do not run it
+        # a second time elsewhere.
         return _error_result(
             language, cwd, timeout,
             "could not apply run limits (runner): %s; refusing to run" % exc,

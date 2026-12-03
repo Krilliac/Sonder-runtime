@@ -74,7 +74,8 @@ and committed memory for the tree (fail closed if it cannot be set).
 `systemd_runner` (Linux with the packaged `sonder-run.socket` enabled;
 tried first): the run goes over `/run/sonder/run.sock`
 (`SONDER_RUNNER_SOCKET` overrides it) to its own instance of the system unit
-`sonder-run@.service`, started by socket activation. That unit's cgroup files
+`sonder-run@.service`, started by socket activation (the socket's listener
+must be root, i.e. systemd). That unit's cgroup files
 are root-owned, so the child cannot loosen its `MemoryMax`,
 `MemorySwapMax=0` or `TasksMax` or leave the cgroup. The limits are the
 unit's (admins size them; `sonder-runs.slice` caps all runs together): the
@@ -85,11 +86,14 @@ is bounded only by the timeout); anything else falls back to the next
 mechanism. Per process it sets `RLIMIT_FSIZE` and pins the stack. Teardown
 SIGKILLs everything left in the instance's cgroup, and systemd kills the
 cgroup when the instance ends (`RuntimeMaxSec=300` ends it even if the
-server died). The instance runs as the service user in its own sandbox, the
-one Sonder unit without `MemoryDenyWriteExecute`, so node and the JVM start
-on the packaged service. If the worker refuses the header or does not
-confirm the start, the target never runs and the result is a "could not
-apply run limits (runner)" error.
+server died). The instance runs as the service user in its own sandbox and
+user namespace (`PrivateUsers=true`), the one Sonder unit without
+`MemoryDenyWriteExecute`, so node and the JVM start on the packaged service.
+More concurrent runs than the socket's `MaxConnections` fall back. A worker that answers with an error before starting
+anything (the target never ran) hands the run to the next mechanism; if the
+connection fails or the start is not confirmed, the run is refused with a
+"could not apply run limits (runner)" error. If the worker does not confirm
+teardown, the server SIGKILLs the instance's cgroup itself.
 `systemd_scope` (Linux whose systemd manager really applies the limits,
 probed once per process): the child runs in its own transient scope with
 `MemoryMax` and `MemorySwapMax=0` for the whole tree (heap, shared memory and

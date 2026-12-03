@@ -330,10 +330,23 @@ runtime checks each instance's real limits and falls back to its other
 mechanisms if they are looser than the run asked for, so keep `MemoryMax`,
 `MemorySwapMax=0` and `TasksMax` set in any drop-in. That unit is the only
 one without `MemoryDenyWriteExecute` (node and the JVM need it);
-`sonder.service` keeps its hardening. The run unit cannot see `/run/sonder`,
-`/var/lib/sonder`, `/var/log/sonder`, `/var/backups/sonder` or `/etc/sonder`,
-but it runs as the `sonder` user, so it can still signal the runtime and
-read its process environment, as any child of the runtime can.
+`sonder.service` keeps its hardening. In the run unit, `/run/sonder`,
+`/var/lib/sonder`, `/var/log/sonder`, `/var/backups/sonder` and `/etc/sonder`
+are inaccessible, HOME is a per-run directory removed when the run ends, and
+`/dev/shm` is private to the run. `PrivateUsers=true` gives each run its own
+user namespace, so it cannot open the runtime's `/proc/<pid>/root`,
+`environ`, `fd` or `mem` (the route around those hidden paths and to the
+secrets in the runtime's environment). It still runs as the `sonder` uid, so
+it can send signals to the runtime and to other `sonder` processes; keep
+`PrivateUsers=true` in any drop-in.
+
+The runner applies only to runs that get it. A run on a fallback path
+(`systemd_scope` or `rlimit`, for example when the socket is not enabled) is
+a child of the runtime in the runtime's own namespaces: it can reach
+`run.sock` like the runtime can, though every run it starts there is still
+bounded by the unit. More concurrent runs than `MaxConnections=8` in
+`sonder-run.socket` fall back too; the result's `limits_mechanism` shows
+which path a run took.
 
 ## Unsafe lab
 

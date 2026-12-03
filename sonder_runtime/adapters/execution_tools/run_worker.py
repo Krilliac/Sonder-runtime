@@ -342,11 +342,12 @@ def _limit_plan(file_size_bytes: int) -> Callable[[], None]:
 def _target_environment(header: RunHeader) -> dict[str, str]:
     env = dict(header.env)
     # /var/lib/sonder (the service user's home) is inaccessible in the
-    # runner; the unit's CacheDirectory= is the writable home instead.
-    cache = os.environ.get("CACHE_DIRECTORY", "").split(":", 1)[0]
-    if cache and posixpath.isabs(cache):
-        env["HOME"] = cache
-        env["XDG_CACHE_HOME"] = cache
+    # runner; the unit's per-instance RuntimeDirectory= (removed when the
+    # instance stops) is the writable home instead.
+    home = os.environ.get("RUNTIME_DIRECTORY", "").split(":", 1)[0]
+    if home and posixpath.isabs(home):
+        env["HOME"] = home
+        env["XDG_CACHE_HOME"] = home
     return env
 
 
@@ -409,8 +410,8 @@ def _pid_cgroup(pid: int) -> str:
     return _own_cgroup("/proc/%d/cgroup" % pid)
 
 
-def _kill_member(pid: int, cgroup: str) -> None:
-    """SIGKILL ``pid`` if it is still in ``cgroup``.
+def _kill_member(pid: int, cgroup: str, pid_cgroup: Callable[[int], str]) -> None:
+    """SIGKILL ``pid`` if ``pid_cgroup`` still places it in ``cgroup``.
 
     With pidfds the process is pinned first and its membership checked
     after, so a pid that exited and was reused outside the cgroup is never
@@ -426,7 +427,7 @@ def _kill_member(pid: int, cgroup: str) -> None:
     except (AttributeError, OSError):
         pidfd = None
     try:
-        if _pid_cgroup(pid) != cgroup:
+        if pid_cgroup(pid) != cgroup:
             return
         if pidfd is not None:
             signal.pidfd_send_signal(pidfd, signal.SIGKILL)
@@ -439,12 +440,51 @@ def _kill_member(pid: int, cgroup: str) -> None:
             os.close(pidfd)
 
 
-def _cgroup_pids(cgroup: str) -> set[int] | None:
+def _cgroup_pids(procs_path: str) -> set[int] | None:
     try:
-        with open(_CGROUP_ROOT + cgroup + "/cgroup.procs", encoding="ascii") as handle:
+        with open(procs_path, encoding="ascii") as handle:
             return {int(line) for line in handle.read().split()}
     except (OSError, ValueError):
         return None
+
+
+def kill_cgroup_members(
+    cgroup: str,
+    *,
+    exclude: frozenset[int] = frozenset(),
+    seconds: float = KILL_WAIT_SECONDS,
+    cgroup_root: str = _CGROUP_ROOT,
+    pid_cgroup: Callable[[int], str] = _pid_cgroup,
+    between_rounds: Callable[[], object] | None = None,
+) -> bool:
+    """SIGKILL every process in a runner unit's cgroup; True once it is empty.
+
+    Reads ``<cgroup_root><cgroup>/cgroup.procs`` each round and kills every
+    listed pid not in ``exclude`` that ``pid_cgroup`` still places in
+    ``cgroup``, until no such pid is listed or ``seconds`` pass. Used by the
+    worker (excluding itself) and by the server when a worker did not
+    confirm teardown (excluding nothing). Raises ValueError for a cgroup that
+    is not a runner unit, so it never acts on anything else. ``cgroup_root``
+    and ``pid_cgroup`` exist for tests.
+    """
+    if not is_runner_cgroup(cgroup):
+        raise ValueError("refusing to kill outside a runner unit cgroup: %r" % (cgroup[:200],))
+    procs_path = cgroup_root + cgroup + "/cgroup.procs"
+    end = time.monotonic() + seconds
+    while True:
+        pids = _cgroup_pids(procs_path)
+        if pids is None:
+            return False
+        targets = pids - exclude
+        if not targets:
+            return True
+        for pid in sorted(targets):
+            _kill_member(pid, cgroup, pid_cgroup)
+        if between_rounds is not None:
+            between_rounds()
+        if time.monotonic() >= end:
+            return False
+        time.sleep(_KILL_RETRY_SECONDS)
 
 
 def kill_run(proc: subprocess.Popen[bytes], cgroup: str) -> bool:
@@ -460,29 +500,21 @@ def kill_run(proc: subprocess.Popen[bytes], cgroup: str) -> bool:
     """
     if sys.platform == "win32":
         return False
-    end = time.monotonic() + KILL_WAIT_SECONDS
-    own_pid = os.getpid()
-    runner_cgroup = is_runner_cgroup(cgroup)
     gone = False
-    if runner_cgroup and proc.returncode is None:
-        # Not reaped yet, so the target's pid (its process group: it is a
-        # session leader and cannot leave it) is still ours to signal.
-        try:
-            os.killpg(proc.pid, signal.SIGKILL)
-        except OSError:
-            pass
-    while True:
-        if runner_cgroup:
-            pids = _cgroup_pids(cgroup)
-            if pids is None:
-                break
-            others = pids - {own_pid}
-            if not others:
-                gone = True
-                break
-            for pid in others:
-                _kill_member(pid, cgroup)
-        else:
+    if is_runner_cgroup(cgroup):
+        if proc.returncode is None:
+            # Not reaped yet, so the target's pid (its process group: it is
+            # a session leader and cannot leave it) is still ours to signal.
+            try:
+                os.killpg(proc.pid, signal.SIGKILL)
+            except OSError:
+                pass
+        gone = kill_cgroup_members(
+            cgroup, exclude=frozenset({os.getpid()}), between_rounds=proc.poll,
+        )
+    else:
+        end = time.monotonic() + KILL_WAIT_SECONDS
+        while True:
             try:
                 os.killpg(proc.pid, signal.SIGKILL)
             except ProcessLookupError:
@@ -490,10 +522,10 @@ def kill_run(proc: subprocess.Popen[bytes], cgroup: str) -> bool:
                 break
             except OSError:
                 break
-        proc.poll()
-        if time.monotonic() >= end:
-            break
-        time.sleep(_KILL_RETRY_SECONDS)
+            proc.poll()
+            if time.monotonic() >= end:
+                break
+            time.sleep(_KILL_RETRY_SECONDS)
     try:
         proc.wait(timeout=1)
     except subprocess.TimeoutExpired:

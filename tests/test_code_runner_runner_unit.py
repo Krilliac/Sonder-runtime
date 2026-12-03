@@ -10,6 +10,7 @@ accepted by hand; the real-host test with installed units is separate.
 """
 import json
 import os
+import signal
 import socket
 import subprocess
 import sys
@@ -228,14 +229,238 @@ def test_without_the_socket_the_run_keeps_the_old_mechanism(monkeypatch, tmp_pat
     assert seen["cmd"] == cmd
 
 
-def test_a_refused_runner_is_logged_once_per_reason(monkeypatch, caplog):
-    monkeypatch.setattr(code_runner, "_RUNNER_REFUSALS_LOGGED", set())
+def _refusal_messages(caplog):
+    return [r.getMessage() for r in caplog.records if "systemd runner" in r.getMessage()]
+
+
+def test_a_refusal_reason_is_logged_again_at_most_every_ten_minutes(monkeypatch, caplog):
+    monkeypatch.setattr(code_runner, "_RUNNER_REFUSALS_LOGGED", {})
+    note = code_runner._note_runner_refusal
     with caplog.at_level("WARNING", logger=code_runner.__name__):
-        code_runner._note_runner_refusal("memory.max 1 is looser")
-        code_runner._note_runner_refusal("memory.max 1 is looser")
-        code_runner._note_runner_refusal("pids.max 2 is looser")
-    messages = [r.getMessage() for r in caplog.records if "systemd runner" in r.getMessage()]
-    assert len(messages) == 2
+        note("memory.max 1 is looser", now=1000.0)
+        note("memory.max 1 is looser", now=1000.0 + 599)
+        note("pids.max 2 is looser", now=1000.0 + 599)
+        note("memory.max 1 is looser", now=1000.0 + 601)
+    assert _refusal_messages(caplog) == [
+        "systemd runner not used, falling back: memory.max 1 is looser",
+        "systemd runner not used, falling back: pids.max 2 is looser",
+        "systemd runner not used, falling back: memory.max 1 is looser",
+    ]
+
+
+def test_the_refusal_log_remembers_a_bounded_number_of_reasons(monkeypatch, caplog):
+    monkeypatch.setattr(code_runner, "_RUNNER_REFUSALS_LOGGED", {})
+    monkeypatch.setattr(code_runner, "_RUNNER_REFUSALS_MAX", 3)
+    with caplog.at_level("WARNING", logger=code_runner.__name__):
+        for index in range(10):
+            code_runner._note_runner_refusal("reason %d" % index, now=float(index))
+    assert len(_refusal_messages(caplog)) == 10
+    assert sorted(code_runner._RUNNER_REFUSALS_LOGGED) == ["reason 7", "reason 8", "reason 9"]
+
+
+class _FakeSock:
+    def __init__(self):
+        self.closed = False
+
+    def close(self):
+        self.closed = True
+
+
+def test_a_runner_socket_not_served_by_root_is_never_used(monkeypatch, tmp_path):
+    present = tmp_path / "run.sock"
+    present.write_text("")
+    sock = _FakeSock()
+    monkeypatch.setattr(code_runner, "_RUNNER_REFUSALS_LOGGED", {})
+    monkeypatch.setattr(code_runner, "_runner_supported", lambda: True)
+    monkeypatch.setattr(code_runner, "_runner_socket_path", lambda: str(present))
+    monkeypatch.setattr(code_runner, "_connect_runner", lambda path: sock)
+    monkeypatch.setattr(code_runner, "_runner_peer_uid", lambda s: 1000)
+    monkeypatch.setattr(
+        code_runner, "_read_runner_hello",
+        lambda s, seconds: pytest.fail("the hello of an untrusted listener must not be read"),
+    )
+    assert code_runner._open_runner(code_runner.RunLimits()) is None
+    assert sock.closed is True
+    assert any("uid 1000" in reason for reason in code_runner._RUNNER_REFUSALS_LOGGED)
+
+
+@linux_only
+def test_peer_uid_reads_the_listener_credentials():
+    ours, theirs = socket.socketpair(socket.AF_UNIX, socket.SOCK_STREAM)
+    try:
+        assert code_runner._runner_peer_uid(ours) == os.getuid()
+    finally:
+        ours.close()
+        theirs.close()
+
+
+def test_a_worker_error_before_the_start_falls_back(monkeypatch, tmp_path):
+    """The worker could not start the target, so it never ran: next mechanism."""
+    events = []
+
+    class Session:
+        def start(self, argv, **kwargs):
+            events.append("start")
+            raise code_runner._RunnerFallback("could not start /opt/x/python: Permission denied")
+
+        def close(self):
+            events.append("close")
+
+    class Proc:
+        pid = 4242
+        returncode = 0
+
+    monkeypatch.setattr(code_runner, "_RUNNER_REFUSALS_LOGGED", {})
+    monkeypatch.setattr(code_runner.os, "name", "posix", raising=False)
+    monkeypatch.setattr(code_runner, "_open_runner", lambda limits: Session())
+    monkeypatch.setattr(code_runner, "_limits_mechanism", lambda: "rlimit")
+    monkeypatch.setattr(code_runner.subprocess, "Popen", lambda cmd, **kw: events.append("popen") or Proc())
+    monkeypatch.setattr(code_runner, "_posix_limit_preexec", lambda limits: "old-plan")
+    monkeypatch.setattr(code_runner, "_attach_windows_job", lambda proc, **kwargs: None)
+    monkeypatch.setattr(
+        code_runner, "_collect_output", lambda proc, data, timeout, **kw: (b"ran", b"", None),
+    )
+    out = code_runner._run_process(
+        [sys.executable, "-c", "pass"], str(tmp_path), "", 10, "python",
+        limits=code_runner.RunLimits(),
+    )
+    assert out["limits_mechanism"] == "rlimit"
+    assert out["ok"] is True
+    assert events == ["start", "close", "popen"]
+    assert any("Permission denied" in reason for reason in code_runner._RUNNER_REFUSALS_LOGGED)
+
+
+def test_a_worker_error_reply_raises_fallback_not_refusal():
+    session, worker = _session_pair()
+    try:
+        worker.sendall(b'{"error": "could not start /x: No such file or directory"}\n')
+        with pytest.raises(code_runner._RunnerFallback, match="could not start"):
+            session._wait_started(5)
+    finally:
+        worker.close()
+        session.close()
+
+
+def test_an_error_after_the_start_is_a_lost_worker_not_a_fallback():
+    session, worker = _session_pair()
+    try:
+        worker.sendall(b'{"started": 77}\n{"error": "late"}\n')
+        assert session._wait_started(5) == 77
+        assert session.wait_exit(5, ["x"]) == -9
+        assert session.lost is True
+    finally:
+        worker.close()
+        session.close()
+
+
+def test_target_home_is_the_per_instance_runtime_directory(monkeypatch):
+    header = run_worker.parse_header(json.dumps(_header(env={"HOME": "/var/lib/sonder"})).encode())
+    monkeypatch.setenv("RUNTIME_DIRECTORY", "/run/sonder-run/3-1234-998")
+    env = run_worker._target_environment(header)
+    assert env["HOME"] == env["XDG_CACHE_HOME"] == "/run/sonder-run/3-1234-998"
+    monkeypatch.setenv("RUNTIME_DIRECTORY", "relative")
+    assert run_worker._target_environment(header)["HOME"] == "/var/lib/sonder"
+    monkeypatch.delenv("RUNTIME_DIRECTORY")
+    monkeypatch.setenv("CACHE_DIRECTORY", "/var/cache/sonder-run")
+    assert run_worker._target_environment(header) == {"HOME": "/var/lib/sonder"}
+
+
+# --- server-side teardown of a runner cgroup -----------------------------------
+
+
+def test_cgroup_kill_refuses_anything_but_a_runner_unit(tmp_path):
+    for cgroup in ("/init.scope", "/system.slice/sonder.service", "", "/sonder-run@x.service/../x"):
+        with pytest.raises(ValueError):
+            run_worker.kill_cgroup_members(cgroup, cgroup_root=str(tmp_path))
+
+
+def _fake_cgroup(tmp_path, pids, cgroup="/sonder.slice/sonder-runs.slice/sonder-run@7-1-998.service"):
+    directory = tmp_path / cgroup.lstrip("/")
+    directory.mkdir(parents=True, exist_ok=True)
+    (directory / "cgroup.procs").write_text("".join("%d\n" % pid for pid in pids))
+    return cgroup
+
+
+def test_cgroup_kill_is_done_once_the_cgroup_is_empty(tmp_path):
+    cgroup = _fake_cgroup(tmp_path, [])
+    assert run_worker.kill_cgroup_members(cgroup, cgroup_root=str(tmp_path)) is True
+
+
+def test_cgroup_kill_without_a_readable_procs_file_is_not_done(tmp_path):
+    assert run_worker.kill_cgroup_members(
+        "/system.slice/sonder-run@9.service", cgroup_root=str(tmp_path), seconds=0.1,
+    ) is False
+
+
+def _session_with_frozen_worker(monkeypatch, gone_line=b""):
+    kills = []
+    monkeypatch.setattr(code_runner, "_RUNNER_CLOSE_SECONDS", 0.2)
+    monkeypatch.setattr(code_runner, "_kill_runner_cgroup", lambda cgroup: kills.append(cgroup) or True)
+    ours, worker = socket.socketpair()
+    ours.settimeout(5)
+    session = code_runner._RunnerSession(ours, cgroup=_UNIT_CGROUP)
+    session._header_sent = True
+    worker.sendall(b'{"started": 77}\n' + gone_line)
+    session._wait_started(5)
+    return session, worker, kills
+
+
+def test_a_frozen_worker_makes_the_server_kill_the_hello_cgroup(monkeypatch):
+    session, worker, kills = _session_with_frozen_worker(monkeypatch)
+    try:
+        session.close()  # the worker never answers: no exit, no gone
+    finally:
+        worker.close()
+    assert kills == [_UNIT_CGROUP]
+
+
+def test_a_confirmed_teardown_needs_no_server_kill(monkeypatch):
+    session, worker, kills = _session_with_frozen_worker(
+        monkeypatch, b'{"exit": 0}\n{"gone": true}\n',
+    )
+    session.wait_exit(5, ["x"])
+    try:
+        session.close()
+    finally:
+        worker.close()
+    assert kills == []
+
+
+def test_the_server_kill_refuses_an_unvalidated_cgroup(caplog):
+    with caplog.at_level("WARNING", logger=code_runner.__name__):
+        assert code_runner._kill_runner_cgroup("/init.scope") is False
+        assert code_runner._kill_runner_cgroup("") is False
+    assert sum("not a runner unit cgroup" in r.getMessage() for r in caplog.records) == 2
+
+
+@linux_only
+def test_frozen_worker_teardown_kills_every_listed_member_and_nothing_else(tmp_path):
+    worker = subprocess.Popen(["sleep", "60"])
+    target = subprocess.Popen(["sleep", "60"])
+    outsider = subprocess.Popen(["sleep", "60"])
+    try:
+        worker.send_signal(signal.SIGSTOP)  # what the target did to its worker
+        cgroup = _fake_cgroup(tmp_path, [worker.pid, target.pid, outsider.pid])
+        members = {worker.pid, target.pid}
+
+        def membership(pid):
+            # The outsider is listed (a stale or forged entry) but is not in
+            # the cgroup: it must not be signalled.
+            return cgroup if pid in members else "/user.slice/elsewhere.scope"
+
+        # The fake cgroup.procs never empties, so the call reports failure
+        # after its deadline; what matters is who was killed.
+        assert run_worker.kill_cgroup_members(
+            cgroup, cgroup_root=str(tmp_path), pid_cgroup=membership, seconds=0.3,
+        ) is False
+        assert worker.wait(5) == -signal.SIGKILL
+        assert target.wait(5) == -signal.SIGKILL
+        assert outsider.poll() is None
+    finally:
+        for proc in (worker, target, outsider):
+            if proc.poll() is None:
+                proc.kill()
+                proc.wait(5)
 
 
 # --- header framing ---------------------------------------------------------
@@ -492,6 +717,8 @@ def runner_worker(monkeypatch, tmp_path):
         return ours
 
     monkeypatch.setattr(code_runner, "_connect_runner", connect)
+    # A socketpair's peer is this test, not root: stand in for systemd.
+    monkeypatch.setattr(code_runner, "_runner_peer_uid", lambda sock: 0)
     state = types.SimpleNamespace(workers=workers, tmp_path=tmp_path)
 
     def accept():
@@ -634,20 +861,33 @@ def test_runner_kills_an_output_flood(runner_worker):
 
 
 @linux_only
-def test_a_worker_error_refuses_the_run(runner_worker, monkeypatch):
+def test_a_worker_error_falls_back_without_running_the_target_twice(runner_worker, monkeypatch):
     runner_worker.accept()
-    # A relative argv[0] reaches the worker, which must refuse it.
+    monkeypatch.setattr(code_runner, "_RUNNER_REFUSALS_LOGGED", {})
+    monkeypatch.setattr(code_runner, "_limits_mechanism", lambda: "rlimit")
+    # A relative argv[0] reaches the worker, which refuses it before spawning.
     monkeypatch.setattr(
         code_runner, "shutil", types.SimpleNamespace(which=lambda name, path=None: "python3"),
     )
-    out = _run("print('never')")
-    assert out["limits_mechanism"] == "systemd_runner"
-    assert out["ok"] is False
-    assert out["returncode"] is None
-    assert out["error"].startswith("could not apply run limits (runner): "), out
-    assert "absolute" in out["error"]
-    assert out["error"].endswith("; refusing to run")
-    assert out["stdout"] == ""
+    marker = runner_worker.tmp_path / "runs"
+    out = _run("open(%r, 'a').write('x')\nprint('ran')" % str(marker))
+    assert out["limits_mechanism"] == "rlimit", out
+    assert out["ok"] is True, out
+    assert out["stdout"] == "ran\n"
+    assert marker.read_text() == "x"  # once, on the fallback path
+    assert runner_worker.workers[0].wait(10) == 2
+    assert any("absolute" in reason for reason in code_runner._RUNNER_REFUSALS_LOGGED)
+
+
+@linux_only
+def test_runner_target_home_is_the_runtime_directory(runner_worker, monkeypatch, tmp_path):
+    runner_worker.accept()
+    home = tmp_path / "instance-home"
+    home.mkdir()
+    monkeypatch.setenv("RUNTIME_DIRECTORY", str(home))  # the worker inherits it
+    out = _run("import os\nprint(os.environ['HOME'], os.environ['XDG_CACHE_HOME'])")
+    assert out["ok"] is True, out
+    assert out["stdout"].split() == [str(home), str(home)]
 
 
 @linux_only
