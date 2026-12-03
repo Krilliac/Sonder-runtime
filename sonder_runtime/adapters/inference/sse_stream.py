@@ -637,7 +637,11 @@ class _Aggregate:
                     dst_fn = entry["function"]
                     if isinstance(dst_fn, dict):
                         if isinstance(fn.get("name"), str) and fn["name"]:
-                            dst_fn["name"] = fn["name"]
+                            cur_name = str(dst_fn.get("name") or "")
+                            if not cur_name:
+                                dst_fn["name"] = fn["name"]
+                            elif fn["name"] != cur_name:
+                                dst_fn["name"] = cur_name + fn["name"]
                         if isinstance(fn.get("arguments"), str) and fn["arguments"]:
                             dst_fn["arguments"] = str(dst_fn.get("arguments") or "") + fn["arguments"]
                 if self._live is not None:

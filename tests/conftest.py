@@ -210,6 +210,20 @@ def _no_incidental_prewarm(request, monkeypatch):
 
 
 @pytest.fixture(autouse=True)
+def _no_bound_serving_stop(monkeypatch):
+    """Start every test with no serving stop bound for prewarm loads.
+
+    An in-process ``serve.main`` binds its stop event in ``startup_prewarm`` and
+    leaves it bound (and set) after it returns, which would end the retries of a
+    later test's prewarm load. Only a module some test already imported can hold
+    a binding, so nothing is imported here.
+    """
+    module = sys.modules.get("sonder_runtime.adapters.inference.startup_prewarm")
+    if module is not None:
+        monkeypatch.setattr(module, "_serving_stop", None)
+
+
+@pytest.fixture(autouse=True)
 def _no_live_exact_token_count(request, monkeypatch):
     """Keep context-fit routing from POSTing to a live Sonder Inference.
 

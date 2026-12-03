@@ -203,3 +203,36 @@ def test_connection_cap_rejects_excess_concurrent_sockets(tmp_path: Path):
         srv.shutdown()
         srv.server_close()
         thread.join(timeout=3.0)
+
+
+def test_failed_auth_applies_per_failure_delay_while_valid_token_does_not(tmp_path):
+    from io import BytesIO
+    from sonder_runtime.interfaces.client_agent.executor import ClientAgentPolicy
+    from sonder_runtime.interfaces.client_agent.server import build_wsgi_app
+
+    token = "valid-client-agent-token-" + "x" * 20
+    sleeps: list[float] = []
+    app = build_wsgi_app(
+        policy=ClientAgentPolicy(workspace_root=tmp_path),
+        token=token,
+        sleep=sleeps.append,
+    )
+
+    def _call(supplied: str) -> int:
+        status_holder: list[str] = []
+        env = {
+            "REQUEST_METHOD": "GET",
+            "PATH_INFO": "/v1/client-agent/status",
+            "HTTP_HOST": "127.0.0.1:11439",
+            "SERVER_PROTOCOL": "HTTP/1.1",
+            "HTTP_X_SONDER_CLIENT_AGENT_TOKEN": supplied,
+            "wsgi.input": BytesIO(b""),
+        }
+        list(app(env, lambda status, _headers: status_holder.append(status)))
+        return int(status_holder[0].split()[0])
+
+    assert _call("wrong-token") == 401
+    assert len(sleeps) == 1 and sleeps[0] > 0.0
+
+    assert _call(token) == 200
+    assert len(sleeps) == 1
