@@ -16,7 +16,11 @@ guard).  Three rules keep what the client saw honest:
 * **Unverified code is held back.**  With ``hold_marker`` set (the adapter
   sets it to a code fence while the chat code gate is enabled), forwarding
   stops at the first fence; the rest reaches the client only after the turn,
-  so code the gate would repair is never shown as if it stood.
+  so code the gate would repair is never shown as if it stood.  With
+  ``hold_prefix`` set, an answer that *opens* with that prefix is held the
+  same way (the adapter uses it for the work-lane acknowledgement, which a
+  plain-chat turn may only imitate); any other opening streams after at most
+  ``len(hold_prefix)`` characters.
 * **The final answer wins.**  :meth:`LiveTurnStream.reconcile` compares the
   turn's final text with what was forwarded: a continuation is sent as the
   remaining delta; anything else is announced as a revision followed by the
@@ -58,6 +62,7 @@ class LiveTurnStream:
         write_tool_call: Callable[[dict[str, object]], bool] | None = None,
         client_gone: Callable[[], bool] | None = None,
         hold_marker: str | None = None,
+        hold_prefix: str | None = None,
         clock: Callable[[], float] = time.monotonic,
     ) -> None:
         self._write = write
@@ -65,6 +70,7 @@ class LiveTurnStream:
         self._write_tool_call = write_tool_call
         self._client_gone = client_gone
         self._hold_marker = hold_marker or None
+        self._hold_prefix = hold_prefix or None
         self._clock = clock
         self._claimed = False
         self._claim_lock = threading.Lock()
@@ -116,6 +122,14 @@ class LiveTurnStream:
 
     def _safe_end(self, text: str) -> int:
         """End of the forwardable prefix of ``text`` under the hold rule."""
+        prefix = self._hold_prefix
+        if prefix is not None and not self.forwarded:
+            head = text.lstrip()
+            if head.startswith(prefix):
+                self._held = True
+                return 0
+            if prefix.startswith(head):
+                return 0  # could still become the held opening
         marker = self._hold_marker
         if marker is None:
             return len(text)

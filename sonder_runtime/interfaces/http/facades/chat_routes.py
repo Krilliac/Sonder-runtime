@@ -18,6 +18,12 @@ from dataclasses import dataclass, replace
 from typing import Any
 
 from sonder_runtime.application.chat.handoff_receipts import ChatWorkResult
+from sonder_runtime.application.chat.honesty import guard_unbacked_work_run_claim
+from sonder_runtime.application.chat.lane_followups import (
+    bounded_run_lookup,
+    lane_retry_objective,
+    mark_lane_records,
+)
 from sonder_runtime.application.chat.provider_bridge import degradation_scope
 from sonder_runtime.application.routing.execution_mode_service import (
     VALID_EXECUTION_MODES,
@@ -41,7 +47,7 @@ from ..chat_tool_stream import (
     write_tool_chunk as chat_write_tool_chunk,
 )
 from ..client_tools import merge_client_tool_receipt
-from ..media_routes import run_chat_media_route
+from ..media_routes import request_has_image_attachment, run_chat_media_route
 from ..serve_policy import (
     maybe_temperature_override,
     serve_temperature,
@@ -52,7 +58,7 @@ from ...orchestration_commands import reply_receipt_fields
 from .approvals import turn_refusal_receipt
 from .config_wiring import HTTPRequestError, LiveSessionCaptureFailure
 from .observatory_routes import is_legacy_error_reply
-from .saas_auth import rate_limit_and_meter
+from .saas_auth import meter_account_usage, rate_limit_account
 
 
 @dataclass
@@ -62,6 +68,7 @@ class ChatTurnDeps:
     lifecycle_mod: Any
     context_policy_parse_strict: Callable[[Any], Any]
     chat_temperature_mod: Any
+    chat_top_k_mod: Any
     chat_effort_mod: Any
     personas_mod: Any
     image_generation_mod: Any
@@ -327,17 +334,50 @@ def handle_chat_completions(
         )
         return
 
-    conn = runtime._open_db()
-    try:
-        ok, msg = rate_limit_and_meter(conn, account, serve_mod.admin_auth)
-    finally:
-        conn.close()
-    if not ok:
-        record_early_chat_metric("rate_limited")
+    # An explicit image-generation model (``model`` or a natural "use model X"
+    # selection) is media generation, which needs the same authority as the
+    # later media gate (developer authority and an unrestricted tool role).
+    # Refuse it here, before the rate limit and the monthly meter, so a
+    # forbidden request is neither charged nor answered as a 200 refusal.
+    # The media gate in the turn below stays as defence in depth.
+    requested_model = (
+        natural_model["model"]
+        if natural_model and natural_model["kind"] == "model"
+        else model
+    )
+    if deps.image_generation_mod.is_image_generation_model_name(requested_model) and not (
+        serve_mod._restricted_tool_role(context) is None
+        and serve_mod._developer_authorized(context)
+    ):
+        record_early_chat_metric("forbidden_command")
         handler._send_json_payload(
-            {"error": {"message": msg, "type": "rate_limit"}}, status=429,
+            {
+                "error": {
+                    "message": "developer or admin authentication is required for image generation models",
+                    "type": "forbidden_command",
+                }
+            },
+            status=403,
         )
         return
+
+    # The per-minute rate limit is spent here, before the remaining request
+    # validation: an anti-abuse budget, so a stream of invalid requests still
+    # spends it.  The monthly SaaS meter is charged only after validation and
+    # chat-slot admission (below), so an invalid or unadmitted request is
+    # never metered.
+    if account:
+        conn = runtime._open_db()
+        try:
+            ok, msg = rate_limit_account(conn, account, serve_mod.admin_auth)
+        finally:
+            conn.close()
+        if not ok:
+            record_early_chat_metric("rate_limited")
+            handler._send_json_payload(
+                {"error": {"message": msg, "type": "rate_limit"}}, status=429,
+            )
+            return
 
     stream: Any = req.get("stream", False)
     if stream is None:
@@ -419,13 +459,6 @@ def handle_chat_completions(
         )
         return
 
-    try:
-        runtime.prewarm_model(model_selector or "")
-    except Exception:
-        logger.error(
-            f"model prewarm failed for selector={model_selector!r}", exc_info=True,
-        )
-
     context_size = req.get("context_size", "")
     if context_size is None:
         context_size = ""
@@ -490,6 +523,24 @@ def handle_chat_completions(
             {
                 "error": {
                     "message": "session_temperature: %s" % error,
+                    "type": "invalid_request",
+                }
+            },
+            status=400,
+        )
+        return
+    try:
+        apply_session_top_k, session_top_k = (
+            deps.chat_top_k_mod.session_field(
+                req.get("session_top_k"), storage_session,
+            )
+        )
+    except invalid_input_cls as error:
+        record_early_chat_metric("invalid_session_top_k")
+        handler._send_json_payload(
+            {
+                "error": {
+                    "message": "session_top_k: %s" % error,
                     "type": "invalid_request",
                 }
             },
@@ -615,6 +666,19 @@ def handle_chat_completions(
             else item
             for item in history
         ]
+    # A lane turn is recognised only by a work run this caller owns (the
+    # server's record), never by prose; one bounded, memoized lookup per request.
+    work_principal = serve_mod._state_principal(context)
+    owned_work_run = bounded_run_lookup(
+        lambda run_id: serve_mod._WORK_RUNNER.get(run_id, work_principal) is not None,
+    )
+    # A bare "try again" right after a work-lane turn repeats that lane request.
+    lane_retry = lane_retry_objective(prompt, history or (), owned_work_run)
+    # A lane turn's acknowledgement and control text are host output: replayed
+    # as an assistant reply, a tool-less model imitates them (and invents a
+    # work-run id).  Keep the lane output, marked as a host record.
+    if history:
+        history = mark_lane_records(history, owned_work_run)
 
     account_header = handler.headers.get("X-Sonder-Account-Token", "")
     auth_header = handler.headers.get("Authorization", "")
@@ -699,9 +763,38 @@ def handle_chat_completions(
             state.lock,
             contextlib.ExitStack() as early_scope,
         ):
+            if account:
+                conn = runtime._open_db()
+                try:
+                    ok, msg = meter_account_usage(
+                        conn, account, serve_mod.admin_auth,
+                    )
+                finally:
+                    conn.close()
+                if not ok:
+                    record_early_chat_metric("rate_limited")
+                    handler._send_json_payload(
+                        {"error": {"message": msg, "type": "rate_limit"}},
+                        status=429,
+                    )
+                    return
+            try:
+                runtime.prewarm_model(model_selector or "")
+            except Exception:
+                logger.error(
+                    f"model prewarm failed for selector={model_selector!r}",
+                    exc_info=True,
+                )
             deps.chat_temperature_mod.store_session_field(
                 apply_session_temperature,
                 session_temperature,
+                storage_session,
+                context,
+                serve_mod._state_principal,
+            )
+            deps.chat_top_k_mod.store_session_field(
+                apply_session_top_k,
+                session_top_k,
                 storage_session,
                 context,
                 serve_mod._state_principal,
@@ -1027,6 +1120,9 @@ def handle_chat_completions(
                     explicit_image_model = (
                         deps.image_generation_mod.is_image_generation_model_name(model)
                     )
+                    media_permitted = bool(
+                        role_runs_tools and serve_mod._developer_authorized(context)
+                    )
                     allow_media_route = allow_control_routes or serve_mod._model_to_tier(
                         model
                     ) in ("general", "code", "fast", "creative")
@@ -1039,6 +1135,8 @@ def handle_chat_completions(
                         image_generation=deps.image_generation_mod,
                         model3d_generation=deps.model3d_generation_mod,
                         logger=logger,
+                        media_permitted=media_permitted,
+                        has_image_attachment=request_has_image_attachment(messages),
                     )
                     if media_reply is not None:
                         reply, response_model, response_tier = (
@@ -1048,10 +1146,11 @@ def handle_chat_completions(
                         )
                 if structured_schema is None and reply is None and allow_control_routes:
                     work_session_ref = session or handler._correlation()
+                    work_prompt = lane_retry or prompt
                     reply = serve_mod._handle_work_intent(
-                        prompt,
+                        work_prompt,
                         project=serve_mod._work_project_for_request(
-                            project, storage_project, prompt, context,
+                            project, storage_project, work_prompt, context,
                         ),
                         authorized=serve_mod._developer_authorized(context),
                         context=context,
@@ -1260,6 +1359,18 @@ def handle_chat_completions(
                         response_model = turn.resolved_model
                         response_tier = turn.resolved_tier
 
+            if (
+                turn is not None
+                and reply is None
+                and structured_schema is None
+                and not execution_routed
+                and isinstance(content, str)
+            ):
+                # Plain chat cannot start work: withhold a reply that claims a
+                # work run this caller does not own (or imitates the lane ack).
+                content = guard_unbacked_work_run_claim(
+                    content, owned_work_run, user_text=prompt,
+                )
             serve_mod._record_chat(
                 "assistant",
                 content,
@@ -1523,30 +1634,56 @@ def handle_chat_completions(
     else:
         try:
             if model_operation == "responses":
-                handler._send_json(
-                    facade.render_text(
-                        model_operation,
-                        content,
-                        response_model or model,
-                        receipt=receipt,
-                    ),
-                    elapsed_ms=elapsed_ms,
+                finish_reason = (
+                    "length"
+                    if isinstance(receipt, dict) and receipt.get("truncated")
+                    else "stop"
+                )
+                payload = facade.render_text(
+                    model_operation,
+                    content,
+                    response_model or model,
+                    receipt=receipt,
+                    usage=deps.chat_formatting_mod.chat_usage(activity_response),
+                    finish_reason=finish_reason,
                 )
             else:
-                handler._send_json(
-                    serve_mod._chat_completion_object(
-                        content,
-                        model,
-                        iid=response_iid,
-                        reasoning=response_reasoning,
-                        elapsed_ms=elapsed_ms,
-                        receipt=receipt,
-                        activity_response=activity_response,
-                    ),
+                payload = serve_mod._chat_completion_object(
+                    content,
+                    model,
+                    iid=response_iid,
+                    reasoning=response_reasoning,
                     elapsed_ms=elapsed_ms,
+                    receipt=receipt,
+                    activity_response=activity_response,
                 )
-        finally:
-            handler._record_chat_completion_metric(lifecycle, "ok", request_started)
+            delivered = _deliver_chat_json(handler, payload, elapsed_ms=elapsed_ms)
+        except BaseException:
+            handler._record_chat_completion_metric(lifecycle, "error", request_started)
+            raise
+        handler._record_chat_completion_metric(
+            lifecycle,
+            "ok" if delivered else "cancelled",
+            request_started,
+        )
+
+
+def _deliver_chat_json(
+    handler: Any,
+    payload: dict[str, Any],
+    *,
+    elapsed_ms: int | float | None = None,
+) -> bool:
+    """Write a nonstreaming JSON completion and return False on client disconnect.
+
+    ``Handler._send_json`` returns the transport's delivery result; a handler
+    that returns nothing (a test double) is treated as delivered.
+    """
+    try:
+        delivered = handler._send_json(payload, elapsed_ms=elapsed_ms)
+    except (BrokenPipeError, ConnectionAbortedError, ConnectionResetError):
+        return False
+    return delivered is not False
 
 
 def send_stream(

@@ -188,17 +188,24 @@ class LocalManager {
     };
   }
 
-  static Future<bool> defaultServerReachable() async {
-    final token = await _readLauncherHealthToken();
+  static Future<bool> defaultServerReachable() async =>
+      probeLauncherHealth(await _readLauncherHealthToken());
+
+  /// One signed-identity probe of the managed runtime on loopback [port].
+  @visibleForTesting
+  static Future<bool> probeLauncherHealth(String token,
+      {int port = 11435}) async {
     if (token.length < 32) return false;
     final nonce = newLauncherHealthNonce();
     final client = HttpClient()..findProxy = (_) => 'DIRECT';
     client.connectionTimeout = const Duration(milliseconds: 350);
     try {
       final request = await client
-          .getUrl(Uri.parse('http://127.0.0.1:11435$launcherHealthPath'))
+          .getUrl(Uri.parse('http://127.0.0.1:$port$launcherHealthPath'))
           .timeout(const Duration(milliseconds: 800));
-      request.headers.set(launcherHealthNonceHeader, nonce);
+      // The request proof lets a runtime behind a declared TLS proxy answer
+      // its own app; without it that runtime returns the generic 404.
+      launcherHealthProbeHeaders(token, nonce).forEach(request.headers.set);
       final response = await request.close().timeout(
             const Duration(milliseconds: 800),
           );
@@ -221,7 +228,7 @@ class LocalManager {
         payload,
         token: token,
         nonce: nonce,
-        port: 11435,
+        port: port,
       );
     } catch (_) {
       return false;

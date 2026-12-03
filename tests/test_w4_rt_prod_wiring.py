@@ -315,7 +315,8 @@ def test_resolve_local_tier_health_reads_fanout_cooldown_and_latency(tmp_path, m
 def test_chat_routes_wires_tier_health_and_route_summary_line_headers(monkeypatch, caplog):
     monkeypatch.setenv(ENV_AUTO_EXECUTION_MODE, "auto")
     monkeypatch.setattr(chat_routes, "run_chat_media_route", lambda **_kw: (None, None, None))
-    monkeypatch.setattr(chat_routes, "rate_limit_and_meter", lambda *_a, **_kw: (True, None))
+    monkeypatch.setattr(chat_routes, "rate_limit_account", lambda *_a, **_kw: (True, ""))
+    monkeypatch.setattr(chat_routes, "meter_account_usage", lambda *_a, **_kw: (True, ""))
 
     handler, serve_mod, deps, payloads, ens_calls, _, _ = _make_chat_harness()
     # Provide an injected tier_health callback marking reasoning unavailable so ensemble degrades cleanly.

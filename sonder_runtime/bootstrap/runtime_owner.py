@@ -23,7 +23,7 @@ from ..application.compute_fabric.artifact_spool import PrivateDirectoryAnchor
 from ..adapters.filesystem.atomic_json import file_lock
 from ..adapters.persistence.runtime_owner import SQLiteRuntimeOwnerJournal
 from ..adapters.execution.runtime_owner import WindowsOwnedRuntimeProcess
-from ..application.ports.jobs import JobStatus
+from ..application.ports.jobs import JobStatus, process_tree_not_contained
 
 _ISSUER = object()
 
@@ -249,6 +249,10 @@ class DisposableRuntimeOwner:
                     }:
                         raise OwnerRefused(
                             "owned process cleanup has no terminal proof"
+                        )
+                    if process_tree_not_contained(waited.record):
+                        raise OwnerRefused(
+                            "owned process tree is not contained"
                         )
                     self._stopped = (
                         "STOPPED_CLEAN" if clean else "STOPPED_UNCLEAN",

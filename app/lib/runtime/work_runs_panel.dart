@@ -16,8 +16,9 @@ export 'runtime_rows.dart' show RuntimePanelNote;
 
 StatusKind workRunStatus(WorkRun run) => switch (run.status) {
       'running' => StatusKind.running,
-      'returned' => StatusKind.ok,
+      'returned' || 'delegated' => StatusKind.ok,
       'refused' => StatusKind.refused,
+      'busy' => StatusKind.warn,
       'cancelled' => StatusKind.skipped,
       'failed' || 'budget_exceeded' || 'interrupted' => StatusKind.fail,
       _ => StatusKind.unknown,
@@ -26,7 +27,9 @@ StatusKind workRunStatus(WorkRun run) => switch (run.status) {
 String workRunWord(WorkRun run) => switch (run.status) {
       'running' => run.cancelRequested ? 'stopping' : 'working',
       'returned' => 'done',
+      'delegated' => 'handed off',
       'refused' => 'refused',
+      'busy' => 'busy',
       'cancelled' => 'cancelled',
       'budget_exceeded' => 'over budget',
       'interrupted' => 'interrupted',

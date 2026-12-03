@@ -114,7 +114,7 @@ def test_run_project_recovers_from_missing_header_compile_error(monkeypatch, tmp
     project = game_forge.prepare_project("headerfix", "cpp", "2.5d")
     calls = []
 
-    def fake_run_code(code, language=None, timeout=None, cwd=None):
+    def fake_run_code(code, language=None, timeout=None, cwd=None, allowed_root=None):
         calls.append(code)
         if "#include <cassert>" not in code:
             return {
@@ -146,7 +146,7 @@ def test_run_project_distills_compile_errors_for_repair_note(monkeypatch, tmp_pa
     _local_roots(monkeypatch, tmp_path)
     project = game_forge.prepare_project("distill", "cpp", "2.5d")
 
-    def fake_run_code(code, language=None, timeout=None, cwd=None):
+    def fake_run_code(code, language=None, timeout=None, cwd=None, allowed_root=None):
         return {
             "ok": False,
             "stdout": "",
@@ -279,7 +279,7 @@ def test_stale_frame_does_not_pass_a_run_that_renders_nothing(monkeypatch, tmp_p
     with open(project["frame"], "wb") as handle:
         handle.write(b"P6\n8 8\n255\n" + b"\x00" * 2048)
 
-    def fake_run_code(code, language=None, timeout=None, cwd=None):
+    def fake_run_code(code, language=None, timeout=None, cwd=None, allowed_root=None):
         # Exits clean, prints the success banner, writes NO frame this run.
         return {"ok": True, "stdout": "GAME_OK language=cpp dimension=2.5d", "stderr": ""}
 

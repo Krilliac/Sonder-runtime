@@ -23,6 +23,7 @@ import zlib
 from pathlib import Path
 
 import sonder_runtime.adapters.artifact_grounding as artifact_grounding
+import sonder_runtime.adapters.asset_workspace as asset_workspace
 from sonder_runtime.adapters.filesystem.file_ops import _reject_network_path
 from sonder_runtime.domain.security.redaction import redact_text
 import media_assets
@@ -117,24 +118,25 @@ GENERATOR_ID = "sonder-artifact-forge-stdlib"
 _SLUG = re.compile(r"^[a-z0-9][a-z0-9_-]{0,47}$")
 
 
-def workspace_root() -> str:
-    """Root that generated asset packs must stay inside.
+AssetWorkspaceError = asset_workspace.AssetWorkspaceError
+_is_link = asset_workspace._is_link
+_inside_checkout = asset_workspace._inside_checkout
+_link_component = asset_workspace._link_component
+_check_root = asset_workspace._check_root
+_default_workspace = asset_workspace._default_workspace
 
-    Defaults to this file's own directory, which is what it has always been.
-    SONDER_ASSET_WORKSPACE overrides it so a caller can stage packs somewhere
-    else -- e.g. alongside the project the assets are for, rather than inside
-    the runtime checkout. The override must be an existing absolute directory;
-    anything else is ignored and the default stands, so a typo cannot silently
-    widen where packs may be written.
-    """
-    override = os.environ.get("SONDER_ASSET_WORKSPACE", "").strip()
-    if override:
-        if not os.path.isabs(override):
-            return os.path.abspath(os.path.dirname(os.path.dirname(__file__)))
-        candidate = os.path.abspath(os.path.expanduser(override))
-        if os.path.isdir(candidate):
-            return candidate
-    return os.path.abspath(os.path.dirname(os.path.dirname(__file__)))
+
+def workspace_root() -> str:
+    """Root that generated asset packs must stay inside (see asset_workspace.workspace_root)."""
+    return asset_workspace.workspace_root()
+
+
+def read_workspace_root() -> str:
+    """Same root as workspace_root() but a read never creates the default directory."""
+    return asset_workspace.workspace_root(create=False)
+
+
+asset_workspace.register_root_provider(read_workspace_root)
 
 
 def default_asset_root() -> str:

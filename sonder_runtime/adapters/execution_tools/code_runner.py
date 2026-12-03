@@ -354,7 +354,7 @@ def normalize_language(language):
     )
 
 
-def resolve_cwd(cwd=None):
+def resolve_cwd(cwd=None, *, allowed_root=None):
     # Resolve symlinks on both the workspace root and the candidate cwd before
     # the containment check (via os.path.realpath), mirroring file_ops.resolve_path
     # which uses Path.resolve(). Without this, a symlink living inside the
@@ -362,7 +362,10 @@ def resolve_cwd(cwd=None):
     # place the child process's cwd outside the tree. This is a tidiness boundary,
     # not a sandbox (see module docstring); for non-symlinked paths the result is
     # identical to the previous os.path.abspath behavior.
-    root = os.path.realpath(workspace_root())
+    # ``allowed_root`` is an explicit per-call containment root (game_forge
+    # runs inside the asset workspace, not the checkout); None keeps the
+    # workspace_root() default for every other caller.
+    root = os.path.realpath(allowed_root if allowed_root else workspace_root())
     if not cwd:
         return root
     path = cwd
@@ -1629,7 +1632,7 @@ def _clamp_delay(delay_seconds):
 
 def run_code(
     code, language="python", stdin="", timeout=DEFAULT_TIMEOUT, cwd=None, *,
-    limits=None,
+    limits=None, allowed_root=None,
 ):
     """Run a snippet and return a result dict.
 
@@ -1642,6 +1645,8 @@ def run_code(
       returncode: int or None on timeout/unavailable
       stdout/stderr: trimmed process streams
       language/cwd/timeout: resolved execution metadata
+    ``allowed_root`` (keyword-only) replaces workspace_root() as the cwd
+    containment root for this call only.
       error: runner-level error text, when applicable
     """
     if not (code or "").strip():
@@ -1665,7 +1670,7 @@ def run_code(
     ) as tmp:
         # The ungated default previously executed beside the runtime's own
         # control-plane modules, making a relative write a live self-modification.
-        cwd = resolve_cwd(cwd) if cwd else os.path.realpath(tmp)
+        cwd = resolve_cwd(cwd, allowed_root=allowed_root) if cwd else os.path.realpath(tmp)
         path = os.path.join(tmp, "snippet" + cfg["suffix"])
         with open(path, "w", encoding="utf-8") as f:
             f.write(code)
