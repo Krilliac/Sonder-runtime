@@ -195,6 +195,42 @@ def _yaml_importable():
     return True
 
 
+def _worker_with_yaml(monkeypatch, tmp_path, setup):
+    """Point the gate at a wrapper that runs ``setup`` and then the real markup worker."""
+    wrapper = tmp_path / "markup_worker_wrapper.py"
+    wrapper.write_text(
+        "import runpy, sys, types\n" + setup
+        + "sys.argv[0] = %r\n" % web_code_checks._WORKER
+        + "runpy.run_path(sys.argv[0], run_name='__main__')\n",
+        encoding="utf-8",
+    )
+    monkeypatch.setattr(web_code_checks, "_WORKER", str(wrapper))
+
+
+# PyYAML's shape: parse failures are ParserError / ScannerError, subclasses of YAMLError.
+_STUB_YAML = """\
+yaml = types.ModuleType('yaml')
+class YAMLError(Exception): pass
+class MarkedYAMLError(YAMLError): pass
+class ParserError(MarkedYAMLError): pass
+def safe_load_all(text):
+    if text.count('[') != text.count(']'):
+        raise ParserError('while parsing a flow sequence')
+    return iter([{}])
+yaml.YAMLError, yaml.ParserError, yaml.safe_load_all = YAMLError, ParserError, safe_load_all
+sys.modules['yaml'] = yaml
+"""
+
+
+def test_yaml_error_subclass_is_reported_without_pyyaml_installed(monkeypatch, tmp_path):
+    _worker_with_yaml(monkeypatch, tmp_path, _STUB_YAML)
+    bad = web_code_checks.check_block("yaml", "a: [1, 2", allow_execution=False)
+    assert bad["error"].startswith("YAML error: while parsing a flow sequence")
+    assert web_code_checks.check_block("yaml", "a: 1", allow_execution=False) == {
+        "error": None, "inconclusive": False, "executed": False,
+    }
+
+
 @pytest.mark.skipif(not _yaml_importable(), reason="PyYAML not installed")
 def test_yaml_error_is_found():
     assert web_code_checks.check_block("yaml", "a: [1, 2", allow_execution=False)["error"]
@@ -224,15 +260,7 @@ def test_missing_toolchain_is_typed_unavailable_and_gate_is_inconclusive(
 ):
     monkeypatch.setattr(web_code_checks.shutil, "which", lambda name: None)
     # YAML is parsed in the worker subprocess: hide PyYAML there, then run the real worker.
-    no_yaml = tmp_path / "worker_without_yaml.py"
-    no_yaml.write_text(
-        "import runpy, sys\n"
-        "sys.modules['yaml'] = None\n"
-        "sys.argv[0] = %r\n"
-        "runpy.run_path(sys.argv[0], run_name='__main__')\n" % web_code_checks._WORKER,
-        encoding="utf-8",
-    )
-    monkeypatch.setattr(web_code_checks, "_WORKER", str(no_yaml))
+    _worker_with_yaml(monkeypatch, tmp_path, "sys.modules['yaml'] = None\n")
     with pytest.raises(web_code_checks.WebCheckUnavailable):
         web_code_checks.check_block(language, code, allow_execution=False)
     reply = fence(language, code)

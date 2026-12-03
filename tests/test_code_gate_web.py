@@ -15,16 +15,58 @@ from sonder_runtime.application.server_core import web_code_gate
 from sonder_runtime.domain import web_code_gate_policy as policy
 
 needs_node = pytest.mark.skipif(shutil.which("node") is None, reason="node not installed")
-# Real JS execution runs under code_runner.RunLimits: a Job Object on Windows; on POSIX
-# its rlimits (512 MiB RLIMIT_AS, per-user RLIMIT_NPROC) keep node from starting.
-windows_job_limits = pytest.mark.skipif(
-    os.name != "nt", reason="node only starts under RunLimits' Windows Job Object",
-)
-posix_rlimits = pytest.mark.skipif(os.name == "nt", reason="RunLimits uses rlimits only on POSIX")
+ABORT_STDERR = {
+    "threads": (
+        "#  node[4677]: std::unique_ptr<long unsigned int> "
+        "node::WorkerThreadsTaskRunner::DelayedTaskScheduler::Start() at "
+        "../src/node_platform.cc:109\n"
+        "  #  Assertion failed: (0) == (uv_thread_create(t.get(), start_thread, this))\n"
+    ),
+    "address-space": "#\n# Fatal process out of memory: Failed to reserve virtual memory for CodeRange\n#\n",
+}
 
 
 def setup_function():
     server.activity_tracker.reset_for_tests()
+    web_code_checks.reset_start_probes_for_tests()
+
+
+def teardown_function():
+    web_code_checks.reset_start_probes_for_tests()
+
+
+@pytest.fixture()
+def node_starts():
+    """Whether real node starts under RunLimits here (Windows Job Object: yes; POSIX
+    rlimits: usually not, since 512 MiB RLIMIT_AS and per-user RLIMIT_NPROC abort it)."""
+    web_code_checks.reset_start_probes_for_tests()
+    starts = web_code_checks.runtime_starts("javascript")
+    if os.name == "nt":
+        assert starts, "node must start under RunLimits' Windows Job Object"
+    return starts
+
+
+def _fake_runner(block_result, calls=None, probe_result=None):
+    """A ``code_runner.run_code`` stand-in: the do-nothing probe gets ``probe_result``
+    (a clean exit by default), every other program gets ``block_result``."""
+    clean = {"ok": True, "returncode": 0, "stdout": "", "stderr": "", "error": ""}
+
+    def run_code(code, language, **kwargs):
+        if calls is not None:
+            calls.append(code)
+        if code == "0":
+            return dict(probe_result or clean)
+        return dict(block_result)
+
+    return run_code
+
+
+def _static_pass(monkeypatch):
+    monkeypatch.setattr(
+        web_code_checks, "check_js_syntax",
+        lambda code, **kw: {"error": None, "inconclusive": False, "module": False},
+    )
+    monkeypatch.setattr(web_code_checks.shutil, "which", lambda name: "/usr/bin/" + name)
 
 
 def _verdict(result):
@@ -143,8 +185,9 @@ def test_real_node_accepts_esm_and_top_level_await():
 
 
 @needs_node
-@windows_job_limits
-def test_real_node_runs_non_dom_js_only_when_execution_is_allowed():
+def test_real_node_runs_non_dom_js_only_when_execution_is_allowed(node_starts):
+    if not node_starts:
+        pytest.skip("node aborts under RunLimits on this host (start probe)")
     fails_when_run = "const o = {};\nprocess.exit(3);"
     assert web_code_checks.check_block(
         "javascript", fails_when_run, allow_execution=False)["error"] is None
@@ -157,10 +200,14 @@ def test_real_node_runs_non_dom_js_only_when_execution_is_allowed():
 
 
 @needs_node
-@posix_rlimits
-def test_real_node_that_cannot_start_under_posix_limits_keeps_the_static_verdict():
-    # RunLimits' RLIMIT_AS / per-user RLIMIT_NPROC abort node before it runs anything;
-    # that abort used to be reported as the block's own error.
+def test_real_node_that_cannot_start_keeps_the_static_verdict(node_starts, monkeypatch):
+    if node_starts:
+        pytest.skip("node starts under RunLimits on this host (start probe)")
+    # The probe found node aborting under RunLimits (POSIX rlimits); blocks are never run.
+    monkeypatch.setattr(
+        web_code_checks.code_runner, "run_code",
+        lambda *a, **k: pytest.fail("a block ran although node cannot start"),
+    )
     static_only = {"error": None, "inconclusive": False, "executed": False}
     for code in ("console.log(6 * 7);", "const o = {};\nprocess.exit(3);"):
         assert _verdict(web_code_checks.check_block(
@@ -170,42 +217,65 @@ def test_real_node_that_cannot_start_under_posix_limits_keeps_the_static_verdict
     assert broken["error"] is not None and broken["executed"] is False
 
 
-@pytest.mark.parametrize(
-    "stderr",
-    [
-        "#  node[4677]: std::unique_ptr<long unsigned int> "
-        "node::WorkerThreadsTaskRunner::DelayedTaskScheduler::Start() at "
-        "../src/node_platform.cc:109\n"
-        "  #  Assertion failed: (0) == (uv_thread_create(t.get(), start_thread, this))\n",
-        "#\n# Fatal process out of memory: Failed to reserve virtual memory for CodeRange\n#\n",
-    ],
-)
-def test_runtime_that_never_started_is_not_reported_as_a_code_error(monkeypatch, stderr):
-    monkeypatch.setattr(
-        web_code_checks, "check_js_syntax",
-        lambda code, **kw: {"error": None, "inconclusive": False, "module": False},
-    )
+@pytest.mark.parametrize("abort", sorted(ABORT_STDERR))
+def test_start_probe_abort_is_cached_and_no_block_is_run(monkeypatch, abort):
+    _static_pass(monkeypatch)
+    calls = []
+    aborted = {"ok": False, "returncode": -6, "stdout": "", "stderr": ABORT_STDERR[abort], "error": ""}
     monkeypatch.setattr(
         web_code_checks.code_runner, "run_code",
-        lambda *a, **k: {"ok": False, "returncode": -6, "stdout": "", "stderr": stderr, "error": ""},
+        _fake_runner({"ok": True, "returncode": 0}, calls, probe_result=aborted),
     )
-    assert web_code_checks.run_block("javascript", "console.log(1);") == {
+    for _ in range(3):
+        assert _verdict(web_code_checks.check_block(
+            "javascript", "console.log(1);", allow_execution=True,
+        )) == {"error": None, "inconclusive": False, "executed": False}
+    assert web_code_checks.run_block("typescript", "let n: number = 1;") == {
         "error": None, "inconclusive": True, "executed": False,
     }
-    assert _verdict(web_code_checks.check_block(
-        "javascript", "console.log(1);", allow_execution=True,
-    )) == {"error": None, "inconclusive": False, "executed": False}
+    assert calls == ["0"]  # one probe for node (JS and TS), and no block ever ran
+
+
+def test_block_printing_the_abort_text_is_still_an_error(monkeypatch):
+    # The abort messages are matched only on the probe's output: a block cannot spoof
+    # them to turn its own failure into a static pass.
+    _static_pass(monkeypatch)
+    calls = []
+    spoof = {
+        "ok": False, "returncode": 1, "stdout": "",
+        "stderr": ABORT_STDERR["address-space"] + ABORT_STDERR["threads"], "error": "",
+    }
+    monkeypatch.setattr(web_code_checks.code_runner, "run_code", _fake_runner(spoof, calls))
+    code = (
+        "console.error('Fatal process out of memory: Failed to reserve virtual memory');\n"
+        "process.exit(1);"
+    )
+    result = web_code_checks.check_block("javascript", code, allow_execution=True)
+    assert result["executed"] is True and "Fatal process out of memory" in result["error"]
+    assert calls == ["0", code]
+
+
+def test_unrecognised_probe_failure_is_not_cached_and_the_block_runs(monkeypatch):
+    _static_pass(monkeypatch)
+    calls = []
+    odd = {"ok": False, "returncode": 1, "stdout": "", "stderr": "something else", "error": ""}
+    monkeypatch.setattr(
+        web_code_checks.code_runner, "run_code",
+        _fake_runner({"ok": True, "returncode": 0}, calls, probe_result=odd),
+    )
+    for _ in range(2):
+        assert web_code_checks.check_block(
+            "javascript", "console.log(1);", allow_execution=True,
+        )["executed"] is True
+    assert calls == ["0", "console.log(1);", "0", "console.log(1);"]
 
 
 def test_a_block_that_really_fails_when_run_is_still_an_error(monkeypatch):
-    monkeypatch.setattr(
-        web_code_checks, "check_js_syntax",
-        lambda code, **kw: {"error": None, "inconclusive": False, "module": False},
-    )
+    _static_pass(monkeypatch)
     stderr = "Error: Assertion failed: totals differ\n    at Object.<anonymous> (snippet.js:3:9)\n"
     monkeypatch.setattr(
         web_code_checks.code_runner, "run_code",
-        lambda *a, **k: {"ok": False, "returncode": 1, "stdout": "", "stderr": stderr, "error": ""},
+        _fake_runner({"ok": False, "returncode": 1, "stdout": "", "stderr": stderr, "error": ""}),
     )
     result = web_code_checks.check_block(
         "javascript", "console.assert(false);", allow_execution=True,
@@ -320,8 +390,9 @@ def test_js_still_broken_after_max_repairs_gets_a_javascript_banner(monkeypatch)
 
 
 @needs_node
-@posix_rlimits
-def test_node_that_cannot_start_never_banners_or_repairs_a_js_answer():
+def test_node_that_cannot_start_never_banners_or_repairs_a_js_answer(node_starts):
+    if node_starts:
+        pytest.skip("node starts under RunLimits on this host (start probe)")
     clean = fence("js", "const items = [];\nitems.push(1);\nconsole.log(items.length);")
     fails_when_run = fence("js", "const items = [];\nitems.push(1);\nprocess.exit(2);")
     for reply in (clean, fails_when_run):
@@ -334,8 +405,9 @@ def test_node_that_cannot_start_never_banners_or_repairs_a_js_answer():
 
 
 @needs_node
-@windows_job_limits
-def test_executing_js_failure_is_repaired_when_execution_is_allowed():
+def test_executing_js_failure_is_repaired_when_execution_is_allowed(node_starts):
+    if not node_starts:
+        pytest.skip("node aborts under RunLimits on this host (start probe)")
     broken = fence("js", "const items = [];\nitems.push(1);\nprocess.exit(2);")
     fixed = fence("js", "const items = [];\nitems.push(1);\nconsole.log(items.length);")
     reply, verified, repaired = server._apply_code_gate(

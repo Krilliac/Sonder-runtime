@@ -14,13 +14,17 @@ environment (``include_str!``, ``env!``, aliased or macro-built), so it is never
 Checker processes are bounded by time (timeout and process-tree kill) but not by
 memory: a Job Object / rlimit cap is not available through the shared helper.
 
-On POSIX, ``run_block``'s ``RunLimits`` rlimits stop ``node`` from starting at all:
-RLIMIT_AS (512 MiB) is below V8's virtual-memory reservation and RLIMIT_NPROC counts
-every thread of the user, so node's worker threads cannot be created.  Such a run
-never executed the block, so ``check_block`` keeps the static verdict instead of
-reporting node's abort as a defect of the model's code.
+On POSIX, ``run_block``'s ``RunLimits`` rlimits can stop ``node`` from starting at
+all: RLIMIT_AS (512 MiB) is below V8's virtual-memory reservation and RLIMIT_NPROC
+counts every thread of the user, so node's worker threads cannot be created.  Before
+the first JavaScript/TypeScript run, ``runtime_starts`` runs a trivial probe program
+under the same limits; when node aborts on it, execution is skipped on this host and
+``check_block`` keeps the static verdict.  Only the probe's own output is ever
+matched against node's abort messages, never a block's.
 
-Every function is synchronous, stateless and safe to call from any thread.
+Every function is synchronous and safe to call from any thread.  The only state is
+the per-process probe cache (``_START_PROBES``, guarded by ``_PROBE_LOCK``; reset
+with ``reset_start_probes_for_tests``).
 Subprocesses use the scrubbed child environment and the process-tree kill of
 ``adapters.code_check``.  A missing ``node`` raises ``WebCheckUnavailable`` so
 the gate can record it and treat the block as inconclusive.
@@ -33,6 +37,7 @@ import re
 import shutil
 import sys
 import tempfile
+import threading
 from collections.abc import Callable
 from typing import Any
 
@@ -60,12 +65,21 @@ _MISSING_DEP = re.compile(
     r"ERR_UNSUPPORTED_TYPESCRIPT_SYNTAX|bad option|"
     r"Error occurred during initialization of VM|Could not reserve enough space"
 )
-# The runtime aborted before running the block (node under RunLimits' POSIX rlimits:
-# thread creation refused by RLIMIT_NPROC, V8's reservation refused by RLIMIT_AS).
+# node aborting before it runs anything (RunLimits' POSIX rlimits: thread creation
+# refused by RLIMIT_NPROC, V8's reservation refused by RLIMIT_AS).  Matched only
+# against the start probe's output.
 _RUNTIME_DID_NOT_START = re.compile(
     r"Assertion failed: \(0\) == \(uv_thread_create\(|"
     r"Fatal process out of memory: Failed to reserve virtual memory"
 )
+# Languages whose runtime is probed once before a block runs: language -> (runtime
+# language, executable, program that does nothing).  TypeScript runs on node too.
+_START_PROBE_PROGRAMS: dict[str, tuple[str, str, str]] = {
+    "javascript": ("javascript", "node", "0"),
+    "typescript": ("javascript", "node", "0"),
+}
+_START_PROBES: dict[tuple[str, str], bool] = {}
+_PROBE_LOCK = threading.Lock()
 _WORKER = os.path.join(os.path.dirname(os.path.abspath(__file__)), "markup_check_worker.py")
 # Per-answer checks are cheap only if each tool is bounded; the process-tree kill in
 # ``code_check`` enforces the timeout.
@@ -474,12 +488,60 @@ STATIC_CHECKERS: dict[str, Callable[[str, float], dict[str, Any]]] = {
 STATIC_TIER: frozenset[str] = frozenset(STATIC_CHECKERS)
 
 
+def reset_start_probes_for_tests() -> None:
+    """Forget every cached start-probe result."""
+    with _PROBE_LOCK:
+        _START_PROBES.clear()
+
+
+def runtime_starts(language: str, timeout: float = SYNTAX_TIMEOUT_SECONDS) -> bool:
+    """False only when ``language``'s runtime is known to abort under ``RunLimits``.
+
+    Runs a do-nothing program once per runtime executable under the same limits
+    as ``run_block`` and caches a clean exit (True) or a recognised start-up
+    abort (False) for the process.  Anything else (no probe for the language,
+    executable missing, probe timed out, an unrecognised failure) returns True
+    uncached, so the block runs and ``run_block`` reports as before.  The lock
+    is held across the probe so concurrent requests start at most one.
+    """
+    probe = _START_PROBE_PROGRAMS.get(language)
+    if probe is None:
+        return True
+    runtime, executable, program = probe
+    path = shutil.which(executable)
+    if not path:
+        return True
+    key = (runtime, os.path.normcase(path))
+    with _PROBE_LOCK:
+        cached = _START_PROBES.get(key)
+        if cached is not None:
+            return cached
+        result = code_runner.run_code(  # type: ignore[no-untyped-call]
+            program, runtime, timeout=max(1, int(timeout)), limits=code_runner.RunLimits(),
+        )
+        if result.get("ok"):
+            _START_PROBES[key] = True
+            return True
+        returncode = result.get("returncode")
+        aborted = (
+            isinstance(returncode, int) and returncode != 0
+            and _RUNTIME_DID_NOT_START.search(str(result.get("stderr") or "")) is not None
+        )
+        if aborted:
+            _START_PROBES[key] = False
+            return False
+        return True
+
+
 def run_block(language: str, code: str, timeout: float = 8) -> dict[str, Any]:
     """Run one block under hardened limits and report the outcome.
 
-    A runtime that aborts before running the block (see the module docstring)
-    returns ``{"error": None, "inconclusive": True, "executed": False}``.
+    When ``runtime_starts`` says the runtime aborts under the limits, the block
+    is not run and ``{"error": None, "inconclusive": True, "executed": False}``
+    is returned.
     """
+    if not runtime_starts(language, min(float(timeout), SYNTAX_TIMEOUT_SECONDS)):
+        return {"error": None, "inconclusive": True, "executed": False}
     result = code_runner.run_code(  # type: ignore[no-untyped-call]
         code, language, timeout=int(timeout), limits=code_runner.RunLimits(),
     )
@@ -493,8 +555,6 @@ def run_block(language: str, code: str, timeout: float = 8) -> dict[str, Any]:
     if result.get("ok"):
         return {"error": None, "inconclusive": False, "executed": True}
     raw = str(result.get("stderr") or result.get("stdout") or error or "exited with an error")
-    if _RUNTIME_DID_NOT_START.search(raw):
-        return {"error": None, "inconclusive": True, "executed": False}
     if _MISSING_MODULE.search(raw) or _MISSING_DEP.search(raw):
         return {"error": None, "inconclusive": True, "executed": True}
     return {"error": raw.strip(), "inconclusive": False, "executed": True}
@@ -508,8 +568,8 @@ def check_block(
     Returns ``{"error": str | None, "inconclusive": bool, "executed": bool}``.
     ``error`` set means the block fails.  ``executed`` is True only when the
     code was actually run and exited cleanly.  When execution is allowed but
-    the runtime could not start under the run limits, the static verdict is
-    returned (``executed`` False).  Raises ``WebCheckUnavailable`` when the
+    the runtime's start probe aborts under the run limits, the block is not run
+    and the static verdict is returned (``executed`` False).  Raises ``WebCheckUnavailable`` when the
     language's tool is needed and missing.
     """
     checker = STATIC_CHECKERS.get(language)
@@ -534,5 +594,6 @@ def check_block(
 
 __all__ = [
     "STATIC_CHECKERS", "STATIC_TIER", "WebCheckUnavailable", "check_block", "check_html",
-    "check_js_syntax", "check_svg", "run_block", "web_code_gate_targets",
+    "check_js_syntax", "check_svg", "reset_start_probes_for_tests", "run_block",
+    "runtime_starts", "web_code_gate_targets",
 ]
