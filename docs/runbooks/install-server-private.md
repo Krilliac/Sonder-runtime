@@ -86,55 +86,20 @@ pipefail` at `:16`):
 
 It never starts or enables anything.
 
-**Known gap (checked 2026-11-21 by reading the code and the packager's own
-filter, not by a Linux install): on a fresh host the installer stops at item 4
-of the list above until you work around it.** The payload is limited to the
-manifest, which is filtered by `_included()` in
-`scripts/package_local_system.py:350`. `packaging` is not in `ALLOWED_DIRS`
-(`:24-45`) and `.example`, `.service` and `.timer` are not in
-`ALLOWED_SUFFIXES` (`:46-57`), so the release contains none of
-`packaging/sonder.toml.example`, `packaging/sonder.env.example` or
-`packaging/systemd/*`. The script reads them from `$RELEASE_DIR/packaging/`
-(`install_sonder.sh:140,178-182`), so without a pre-existing
-`/etc/sonder/sonder.toml` it dies at the `sonder.toml` copy with:
+The release payload includes the files the installer needs from
+`$RELEASE_DIR/packaging/`: `sonder.toml.example`, `sonder.env.example` and the
+systemd units under `packaging/systemd/` (the packager's allow-list is
+`_included()` in `scripts/package_local_system.py`). The installer copies
+`sonder.toml.example` to `/etc/sonder/sonder.toml` only if that file is absent,
+and installs the five units from `$RELEASE_DIR/packaging/systemd` after
+`/opt/sonder/current` flips (`install_sonder.sh:147-149,184-190`). The installer
+scripts themselves are not part of the payload; run them from the checkout.
 
-```text
-install: cannot stat '/opt/sonder/releases/<tag>/packaging/sonder.toml.example': No such file or directory
-```
-
-The `EXIT` trap then prints `install failed; removing incomplete release` and
-deletes the half-built release, so no release directory or `current` link is
-left behind (the `sonder` user and the directories from item 1 remain, which is
-harmless) and a rerun, with the same or a new tag, is fine.
-
-Workaround (**derived from the script, not yet run on a host**): install
-`/etc/sonder/sonder.toml` from the checkout before running the installer, run
-the installer, and then install the units by hand. With `sonder.toml` present
-the installer skips the copy, generates `sonder.env`, passes the preflight and
-flips `current`; it then stops at the first unit copy (`:178`) with the same
-`cannot stat` error, and because the release is already committed the trap
-leaves it in place.
-
-```bash
-cd Sonder-runtime            # the checkout from step 1
-# Before the installer: the configuration (skip if /etc/sonder/sonder.toml exists and is yours)
-sudo install -d -m 0755 /etc/sonder
-sudo install -m 0644 packaging/sonder.toml.example /etc/sonder/sonder.toml
-# Now run the installer as above. It is expected to stop at the first unit copy.
-# After it: the five units, then reload
-for u in sonder.service sonder-backup.service sonder-backup.timer \
-         sonder-restore-smoke.service sonder-restore-smoke.timer; do
-  sudo install -m 0644 "packaging/systemd/$u" /etc/systemd/system/
-done
-sudo systemctl daemon-reload
-```
-
-Then continue at step 3 (review the configuration); the installer has already
-passed the preflight, and step 4 re-runs it. Every later install of a new tag
-stops at the same first unit copy, after the new release is already current:
-reinstall the units from the checkout if they changed. When the packager
-allowlist is fixed this section will be replaced by the installer's own
-behaviour.
+A `dist/local-system` built before this fix has no `packaging/` directory and
+cannot be installed: rebuild it with `scripts/package_local_system.py`. The
+manifest verifier now lists the installer's `packaging/` files as required, so
+it rejects such a package with `package manifest is missing required files`
+before the installer changes anything.
 
 Other failure modes:
 
@@ -166,7 +131,7 @@ wheelhouse if you need a byte-identical closure. (Re-checked 2026-11-20:
 
 ## 3. Configuration and secrets
 
-The installer (with the `sonder.toml` workaround from step 2) leaves the
+The installer leaves the
 default loopback configuration in `/etc/sonder/sonder.toml` and generates
 `/etc/sonder/sonder.env` with `SONDER_API_KEY` and `SONDER_AUTH_SECRET` (mode
 0600, never printed; `install_sonder.sh:139-153`). Read the API key from that
