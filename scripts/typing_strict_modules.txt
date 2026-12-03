@@ -55,6 +55,7 @@ sonder_runtime/adapters/execution/output_batching.py
 sonder_runtime/adapters/execution/persistent_terminal.py
 sonder_runtime/adapters/execution/sandbox.py
 sonder_runtime/adapters/execution/subagent_dispatch_verifier.py
+sonder_runtime/adapters/execution_tools/run_worker.py
 sonder_runtime/adapters/external_mcp.py
 sonder_runtime/adapters/fanout_execution.py
 sonder_runtime/adapters/fanout_synthesis.py
