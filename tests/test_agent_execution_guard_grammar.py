@@ -1023,3 +1023,20 @@ def test_workbench_refuse_inline_code_covers_wave2_bypasses(project):
                 exe, argv, has_stdin=has_stdin, allow_cmd_script=False,
                 script_args_start=None, working=project,
             )
+
+
+@pytest.mark.parametrize("command", [
+    "clang -isystemC:secret main.c",
+    "gcc -isystemc:secret main.c",
+    "clang -iquoteD:secret main.c",
+    "gcc -includeC:foo.h main.c",
+    "clang -idirafterC:inc main.c",
+    "cl -customFlagC:secret main.c",
+])
+def test_glued_long_options_with_drive_relative_paths_are_refused(project, command):
+    import os
+
+    if os.name != "nt":
+        pytest.skip("Windows drive-relative path semantics")
+    error = _build_run_guard(project, command)
+    assert error != "", f"expected glued long-option drive-relative path to be refused: {command!r}"

@@ -7,6 +7,7 @@ a large diff cannot grow the runtime process without bound.
 """
 from __future__ import annotations
 
+import contextlib
 import os
 from pathlib import Path
 import re
@@ -660,16 +661,80 @@ def _git_common_dir(root, *, timeout=DEFAULT_TIMEOUT):
     return Path(common)
 
 
+_STASH_LOCK_FILE = ".sonder-stash.lock"
+
+
+@contextlib.contextmanager
+def _cross_process_stash_file_lock(lock_path: Path, *, timeout: float = DEFAULT_TIMEOUT):
+    """Acquire an OS file lock on *lock_path* across processes sharing a git common dir."""
+    deadline = time.monotonic() + max(0.1, float(timeout))
+    fd = os.open(str(lock_path), os.O_CREAT | os.O_RDWR, 0o600)
+    locked = False
+    try:
+        if os.name == "nt":
+            import msvcrt
+
+            # Ensure at least 1 byte exists for msvcrt.locking region [0, 1).
+            if os.fstat(fd).st_size == 0:
+                os.write(fd, b"\0")
+            while True:
+                os.lseek(fd, 0, os.SEEK_SET)
+                try:
+                    msvcrt.locking(fd, msvcrt.LK_NBLCK, 1)
+                    locked = True
+                    break
+                except OSError:
+                    if time.monotonic() >= deadline:
+                        raise TimeoutError("timed out waiting for shared git stash lock") from None
+                    time.sleep(0.02)
+        else:
+            import fcntl
+
+            while True:
+                try:
+                    fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                    locked = True
+                    break
+                except OSError:
+                    if time.monotonic() >= deadline:
+                        raise TimeoutError("timed out waiting for shared git stash lock") from None
+                    time.sleep(0.02)
+        yield
+    finally:
+        if locked:
+            try:
+                if os.name == "nt":
+                    import msvcrt
+
+                    os.lseek(fd, 0, os.SEEK_SET)
+                    msvcrt.locking(fd, msvcrt.LK_UNLCK, 1)
+                else:
+                    import fcntl
+
+                    fcntl.flock(fd, fcntl.LOCK_UN)
+            except OSError:
+                pass
+        os.close(fd)
+
+
+@contextlib.contextmanager
 def shared_stash_lock(root, *, timeout=DEFAULT_TIMEOUT):
-    """Return an in-process lock keyed on the repository's shared git common directory."""
+    """Serialize stash mutations across threads and processes sharing a git common dir."""
     common = _git_common_dir(root, timeout=timeout)
-    key = os.path.normcase(str(common.resolve()))
+    resolved = common.resolve()
+    key = os.path.normcase(str(resolved))
     with _SHARED_STASH_LOCKS_GUARD:
         lock = _SHARED_STASH_LOCKS.get(key)
         if lock is None:
             lock = threading.Lock()
             _SHARED_STASH_LOCKS[key] = lock
-        return lock
+    if not lock.acquire(timeout=max(0.1, float(timeout))):
+        raise TimeoutError("timed out waiting for in-process git stash lock")
+    try:
+        with _cross_process_stash_file_lock(resolved / _STASH_LOCK_FILE, timeout=timeout):
+            yield
+    finally:
+        lock.release()
 
 
 def _worktree_stash_ledger(root, *, timeout=DEFAULT_TIMEOUT):
