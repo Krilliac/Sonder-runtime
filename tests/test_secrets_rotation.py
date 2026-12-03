@@ -142,3 +142,55 @@ def test_write_private_restricts_windows_acl_before_writing_secret_bytes(
     first_name, first_size = seen[0]
     assert first_name != target.name and first_name.endswith(".tmp")
     assert first_size == 0
+
+
+@pytest.mark.skipif(os.name != "nt", reason="Windows DACL check")
+def test_write_private_does_not_raise_after_replace_when_post_acl_fails(tmp_path: Path, monkeypatch):
+    from sonder_runtime.platform import private_files
+
+    target = tmp_path / "sonder.env"
+    target.write_text("SONDER_API_KEY=initial-fake-key-0000000000000000\n", encoding="utf-8")
+    real_restrict = private_files.restrict_private_file_acl
+    calls: list[str] = []
+
+    def _fail_only_on_final_target(path):
+        name = os.path.basename(os.fspath(path))
+        calls.append(name)
+        if name == target.name:
+            return False
+        return real_restrict(path)
+
+    monkeypatch.setattr(private_files, "restrict_private_file_acl", _fail_only_on_final_target)
+    state_path = tmp_path / "rotation.json"
+    report = sonder_secrets.rotate_api_key(
+        target,
+        overlap_seconds=3600,
+        state_path=state_path,
+        new_key="rotated-fake-key-11111111111111111111",
+    )
+    assert report["previous_accepted_until"] is not None
+    assert state_path.exists()
+    assert "rotated-fake-key-11111111111111111111" in target.read_text(encoding="utf-8")
+
+
+@pytest.mark.skipif(os.name != "nt", reason="Windows DACL check")
+def test_create_private_if_missing_applies_windows_private_dacl(tmp_path: Path, monkeypatch):
+    from sonder_runtime.platform import private_files
+
+    target = tmp_path / "session-hmac.key"
+    assert sonder_secrets._create_private_if_missing(target, "first-secret\n") is True
+    assert sonder_secrets._create_private_if_missing(target, "second-secret\n") is False
+    assert target.read_text(encoding="utf-8") == "first-secret\n"
+
+    sddl = private_files._windows_sddl(str(target), private_files._DACL_SECURITY_INFORMATION)
+    user_sid = private_files._windows_user_sid()
+    assert sddl.startswith("D:P("), sddl
+    assert private_files._windows_owner_sid(str(target)) == user_sid
+    assert user_sid in sddl or ";FA;;;OW)" in sddl, sddl
+
+    # Fail closed when Windows private-file creation is unavailable.
+    target2 = tmp_path / "session-hmac-2.key"
+    monkeypatch.setattr(private_files, "_windows_api", lambda: None)
+    with pytest.raises(sonder_secrets.RotationError):
+        sonder_secrets._create_private_if_missing(target2, "secret-value\n")
+    assert not target2.exists()
