@@ -8,6 +8,7 @@ otherwise falls back to the scope or rlimit path. The end-to-end tests run the
 real worker without systemd, over a socketpair, with the limits check
 accepted by hand; the real-host test with installed units is separate.
 """
+import errno
 import json
 import os
 import signal
@@ -386,23 +387,86 @@ def test_cgroup_kill_is_done_once_the_cgroup_is_empty(tmp_path):
     assert run_worker.kill_cgroup_members(cgroup, cgroup_root=str(tmp_path)) is True
 
 
-def test_cgroup_kill_without_a_readable_procs_file_is_not_done(tmp_path):
+def test_a_cgroup_that_is_already_gone_counts_as_emptied(tmp_path):
+    # systemd removes the cgroup when the unit ends: cgroup.procs is ENOENT.
     assert run_worker.kill_cgroup_members(
         "/system.slice/sonder-run@9.service", cgroup_root=str(tmp_path), seconds=0.1,
-    ) is False
+    ) is True
 
 
-def _session_with_frozen_worker(monkeypatch, gone_line=b""):
+def test_an_unreadable_procs_file_is_a_failure(tmp_path):
+    cgroup = "/system.slice/sonder-run@9.service"
+    (tmp_path / "system.slice" / "sonder-run@9.service" / "cgroup.procs").mkdir(parents=True)
+    assert run_worker.kill_cgroup_members(cgroup, cgroup_root=str(tmp_path), seconds=0.1) is False
+    garbage = _fake_cgroup(tmp_path, [], cgroup="/system.slice/sonder-run@10.service")
+    (tmp_path / garbage.lstrip("/") / "cgroup.procs").write_text("not a pid\n")
+    assert run_worker.kill_cgroup_members(garbage, cgroup_root=str(tmp_path), seconds=0.1) is False
+
+
+@linux_only
+def test_a_pid_that_cannot_be_pinned_is_never_signalled(tmp_path, monkeypatch):
+    member = subprocess.Popen(["sleep", "60"])
+    try:
+        cgroup = _fake_cgroup(tmp_path, [member.pid])
+
+        def no_pidfd(pid):
+            raise OSError(errno.EMFILE, "Too many open files")
+
+        monkeypatch.setattr(run_worker.os, "pidfd_open", no_pidfd)
+        assert run_worker.kill_cgroup_members(
+            cgroup, cgroup_root=str(tmp_path), pid_cgroup=lambda pid: cgroup, seconds=0.2,
+        ) is False
+        assert member.poll() is None  # skipped, not killed unpinned
+    finally:
+        member.kill()
+        member.wait(5)
+
+
+def _session_with_frozen_worker(monkeypatch, gone_line=b"", *, started=True):
     kills = []
     monkeypatch.setattr(code_runner, "_RUNNER_CLOSE_SECONDS", 0.2)
     monkeypatch.setattr(code_runner, "_kill_runner_cgroup", lambda cgroup: kills.append(cgroup) or True)
     ours, worker = socket.socketpair()
     ours.settimeout(5)
     session = code_runner._RunnerSession(ours, cgroup=_UNIT_CGROUP)
-    session._header_sent = True
-    worker.sendall(b'{"started": 77}\n' + gone_line)
-    session._wait_started(5)
+    session._header_sent = True  # the header and the target's pipes went out
+    if started:
+        worker.sendall(b'{"started": 77}\n' + gone_line)
+        session._wait_started(5)
     return session, worker, kills
+
+
+def test_a_worker_frozen_before_it_reports_the_start_is_killed_too(monkeypatch):
+    # The target can SIGSTOP its worker between exec and {"started": pid}:
+    # the run is refused for want of a start, and close() must still kill.
+    session, worker, kills = _session_with_frozen_worker(monkeypatch, started=False)
+    try:
+        with pytest.raises(code_runner._RunnerRefused):
+            session._wait_started(0.2)
+        session.close()
+    finally:
+        worker.close()
+    assert kills == [_UNIT_CGROUP]
+
+
+def test_a_worker_error_means_nothing_ran_and_nothing_is_killed(monkeypatch):
+    session, worker, kills = _session_with_frozen_worker(monkeypatch, started=False)
+    worker.sendall(b'{"error": "could not start /x: No such file or directory"}\n')
+    worker.close()  # the worker exits after an error
+    with pytest.raises(code_runner._RunnerFallback):
+        session._wait_started(5)
+    session.close()
+    assert kills == []
+
+
+def test_no_header_means_nothing_is_killed(monkeypatch):
+    session, worker, kills = _session_with_frozen_worker(monkeypatch, started=False)
+    session._header_sent = False
+    try:
+        session.close()
+    finally:
+        worker.close()
+    assert kills == []
 
 
 def test_a_frozen_worker_makes_the_server_kill_the_hello_cgroup(monkeypatch):
@@ -911,3 +975,45 @@ def test_failed_verification_closes_the_worker_and_falls_back(runner_worker):
     assert out["ok"] is True, out
     assert int(out["stdout"]) not in {w.pid for w in runner_worker.workers}
     assert runner_worker.workers[1].wait(10) == 0
+
+
+# --- the packaged units ---------------------------------------------------------
+
+_UNITS = Path(__file__).resolve().parents[1] / "packaging" / "systemd"
+
+
+def _directives(name):
+    """``{key: [values]}`` of a unit file, every occurrence kept."""
+    found = {}
+    for raw in (_UNITS / name).read_text(encoding="utf-8").splitlines():
+        line = raw.strip()
+        if not line or line.startswith(("#", ";", "[")):
+            continue
+        key, _sep, value = line.partition("=")
+        found.setdefault(key.strip(), []).append(value.strip())
+    return found
+
+
+def test_the_run_unit_keeps_its_security_directives():
+    unit = _directives("sonder-run@.service")
+    for key, value in (
+        ("PrivateUsers", "true"), ("NoNewPrivileges", "true"),
+        ("ProtectControlGroups", "true"), ("RestrictNamespaces", "true"),
+        ("ProtectSystem", "strict"), ("ProtectHome", "true"),
+        ("MemorySwapMax", "0"), ("KillMode", "control-group"), ("User", "sonder"),
+    ):
+        assert unit.get(key) == [value], key
+    hidden = {path.lstrip("-") for value in unit["InaccessiblePaths"] for path in value.split()}
+    assert {"/run/sonder", "/var/lib/sonder", "/etc/sonder"} <= hidden
+    # Only the run unit drops it (node/JVM JITs); the runtime keeps it.
+    assert "MemoryDenyWriteExecute" not in unit
+    assert _directives("sonder.service").get("MemoryDenyWriteExecute") == ["true"]
+
+
+def test_the_worker_refuses_to_serve_when_it_cannot_be_made_undumpable(monkeypatch):
+    monkeypatch.setattr(run_worker, "_make_undumpable", lambda: False)
+    monkeypatch.setattr(
+        run_worker, "adopt_connection", lambda: pytest.fail("no hello may be sent"),
+    )
+    monkeypatch.setattr(run_worker.sys, "platform", "linux")
+    assert run_worker.main() == 2

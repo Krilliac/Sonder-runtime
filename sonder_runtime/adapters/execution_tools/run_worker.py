@@ -413,37 +413,41 @@ def _pid_cgroup(pid: int) -> str:
 def _kill_member(pid: int, cgroup: str, pid_cgroup: Callable[[int], str]) -> None:
     """SIGKILL ``pid`` if ``pid_cgroup`` still places it in ``cgroup``.
 
-    With pidfds the process is pinned first and its membership checked
+    The process is pinned with a pidfd first and its membership checked
     after, so a pid that exited and was reused outside the cgroup is never
-    signalled.
+    signalled. A pid that cannot be pinned is not signalled at all: ESRCH
+    means it is already gone, and any other failure (EMFILE, or ENOSYS on a
+    kernel before 5.3) skips it for this round; the caller's next round
+    tries again. On a kernel without pidfd_open nothing is ever killed
+    here, and only the unit's KillMode=control-group (when the worker
+    exits) or RuntimeMaxSec ends the run.
     """
     if sys.platform == "win32":
         return
-    pidfd = None
     try:
         pidfd = os.pidfd_open(pid)
-    except ProcessLookupError:
-        return
     except (AttributeError, OSError):
-        pidfd = None
+        return
     try:
-        if pid_cgroup(pid) != cgroup:
-            return
-        if pidfd is not None:
+        if pid_cgroup(pid) == cgroup:
             signal.pidfd_send_signal(pidfd, signal.SIGKILL)
-        else:
-            os.kill(pid, signal.SIGKILL)
     except OSError:
         pass
     finally:
-        if pidfd is not None:
-            os.close(pidfd)
+        os.close(pidfd)
 
 
 def _cgroup_pids(procs_path: str) -> set[int] | None:
+    """The pids listed in ``procs_path``; None when it cannot be read.
+
+    A missing file means the cgroup is gone (systemd removes it when the
+    unit ends), so it is empty; any other error is a failure.
+    """
     try:
         with open(procs_path, encoding="ascii") as handle:
             return {int(line) for line in handle.read().split()}
+    except FileNotFoundError:
+        return set()
     except (OSError, ValueError):
         return None
 
@@ -461,7 +465,9 @@ def kill_cgroup_members(
 
     Reads ``<cgroup_root><cgroup>/cgroup.procs`` each round and kills every
     listed pid not in ``exclude`` that ``pid_cgroup`` still places in
-    ``cgroup``, until no such pid is listed or ``seconds`` pass. Used by the
+    ``cgroup``, until no such pid is listed or ``seconds`` pass. A missing
+    cgroup.procs (the unit already ended) counts as empty; any other read
+    error returns False at once. Used by the
     worker (excluding itself) and by the server when a worker did not
     confirm teardown (excluding nothing). Raises ValueError for a cgroup that
     is not a runner unit, so it never acts on anything else. ``cgroup_root``
@@ -589,12 +595,13 @@ def supervise(
     channel.send({"gone": gone})
 
 
-def _make_undumpable() -> None:
+def _make_undumpable() -> bool:
     """PR_SET_DUMPABLE 0: the target (same uid) cannot ptrace this worker.
 
     Without it a target could attach to its parent and write protocol lines
     (a fake exit status or teardown report). Dumpable resets to 1 on exec,
-    so the target itself is unaffected. Best effort: logged on failure.
+    so the target itself is unaffected. False (and logged) on failure:
+    ``main`` then exits before the hello, and the server falls back.
     """
     global _set_dumpable
     try:
@@ -605,12 +612,13 @@ def _make_undumpable() -> None:
             raise OSError(ctypes.get_errno(), "prctl(PR_SET_DUMPABLE) failed")
     except (ImportError, OSError, AttributeError) as exc:
         print("run_worker: could not make the worker undumpable: %s" % exc, file=sys.stderr)
-        return
+        return False
 
     def set_dumpable(value: int) -> object:
         return prctl(_PR_SET_DUMPABLE, value, 0, 0, 0)
 
     _set_dumpable = set_dumpable
+    return True
 
 
 def adopt_connection() -> socket.socket:
@@ -664,7 +672,8 @@ def main() -> int:
     if sys.platform != "linux":
         print("run_worker: Linux only", file=sys.stderr)
         return 2
-    _make_undumpable()
+    if not _make_undumpable():
+        return 2  # fail closed: no hello, so the server uses another mechanism
     try:
         sock = adopt_connection()
     except OSError as exc:

@@ -332,21 +332,28 @@ mechanisms if they are looser than the run asked for, so keep `MemoryMax`,
 one without `MemoryDenyWriteExecute` (node and the JVM need it);
 `sonder.service` keeps its hardening. In the run unit, `/run/sonder`,
 `/var/lib/sonder`, `/var/log/sonder`, `/var/backups/sonder` and `/etc/sonder`
-are inaccessible, HOME is a per-run directory removed when the run ends, and
-`/dev/shm` is private to the run. `PrivateUsers=true` gives each run its own
-user namespace, so it cannot open the runtime's `/proc/<pid>/root`,
+are inaccessible, HOME is a per-run directory under `/run/sonder-run/`
+removed when the run ends, and `/dev/shm` is a per-run tmpfs. Runs are not
+isolated from each other's files: `/tmp` is the runtime's private `/tmp`,
+shared by every run and the runtime, and what a run writes there outlives it
+(on a host whose `/tmp` is tmpfs it stays charged to `sonder-runs.slice`);
+another run's HOME is readable by the same uid (read-only inside a run,
+because of `ProtectSystem=strict`). `PrivateUsers=true` gives each run its
+own user namespace, so it cannot open the runtime's `/proc/<pid>/root`,
 `environ`, `fd` or `mem` (the route around those hidden paths and to the
-secrets in the runtime's environment). It still runs as the `sonder` uid, so
-it can send signals to the runtime and to other `sonder` processes; keep
-`PrivateUsers=true` in any drop-in.
+secrets in the runtime's environment); keep `PrivateUsers=true` in any
+drop-in. A run still has the `sonder` uid, so it can stop or kill the
+runtime and other runs with signals; a PID namespace (`PrivatePIDs=`) that
+would hide them needs systemd 257 or later.
 
 The runner applies only to runs that get it. A run on a fallback path
 (`systemd_scope` or `rlimit`, for example when the socket is not enabled) is
 a child of the runtime in the runtime's own namespaces: it can reach
 `run.sock` like the runtime can, though every run it starts there is still
-bounded by the unit. More concurrent runs than `MaxConnections=8` in
-`sonder-run.socket` fall back too; the result's `limits_mechanism` shows
-which path a run took.
+bounded by the unit. When all `MaxConnections=8` slots of
+`sonder-run.socket` are busy, further runs fall back, which on the packaged
+service means the `rlimit` path; the result's `limits_mechanism` shows which
+path a run took.
 
 ## Unsafe lab
 

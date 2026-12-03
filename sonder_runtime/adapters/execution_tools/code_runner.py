@@ -1741,8 +1741,10 @@ class _RunnerSession:
         Raises ``_RunnerFallback`` when the worker answers ``error`` before
         starting anything (bad header, spawn failure): the target never ran.
         Raises ``_RunnerRefused`` when the connection fails or no start is
-        confirmed within 5 s: the target may have started late (``close``
-        kills it), so that run is refused rather than retried elsewhere.
+        confirmed within 5 s: the target may be running anyway (it can stop
+        its worker between exec and the ``started`` report), so that run is
+        refused rather than retried elsewhere, and ``close`` kills the
+        instance's cgroup from this process whether or not ``started`` came.
         """
         try:
             frame = _encode_runner_header({
@@ -1839,12 +1841,15 @@ class _RunnerSession:
     def close(self):
         """End the run: kill, half-close, wait up to 10 s for ``gone`` or EOF.
 
-        Idempotent. When a target was started and the worker did not
-        confirm an empty cgroup (the target may have stopped or killed its
-        worker), this process SIGKILLs every pid still in the instance's
-        cgroup, worker included, so the instance ends and systemd's
-        ``KillMode=control-group`` is not left waiting on a frozen worker.
-        Logs a warning if the cgroup is still not empty after that.
+        Idempotent. Once the header (and the target's pipes) went out, a
+        target may be running even if ``started`` never arrived: it can stop
+        or kill its worker right after exec. So unless the worker answered
+        ``error`` (nothing was started) or confirmed an empty cgroup
+        (``gone`` true), this process SIGKILLs every pid still in the
+        instance's cgroup, worker included, so the instance ends and its
+        MaxConnections slot frees instead of lasting until RuntimeMaxSec.
+        The cgroup is the hello's, validated before the header was sent.
+        Logs a warning when it had to do that, and whether it emptied.
         """
         with self._cond:
             if self._closed:
@@ -1864,7 +1869,7 @@ class _RunnerSession:
                 if remaining <= 0:
                     break
                 self._cond.wait(remaining)
-            started, gone = self._started_pid, self._gone
+            started, gone, error = self._started_pid, self._gone, self._error
         with self._send_lock:
             if not self._sock_closed:
                 try:
@@ -1872,11 +1877,11 @@ class _RunnerSession:
                 except OSError:
                     pass
         self._reader.join(2.0)
-        if started is not None and gone is not True:
+        if self._header_sent and error is None and gone is not True:
             emptied = _kill_runner_cgroup(self.cgroup)
             logging.getLogger(__name__).warning(
-                "runner did not confirm teardown of pid %s (gone=%r); the server %s %s",
-                started, gone,
+                "runner did not confirm teardown (target pid %s, gone=%r); the server %s %s",
+                started if started is not None else "unreported", gone,
                 "emptied its cgroup" if emptied else "could not empty its cgroup",
                 self.cgroup,
             )
@@ -2080,8 +2085,9 @@ def _run_child(cmd, cwd, stdin, timeout, language, limits=None, mechanism=None, 
                 os.close(marker_write)
     except _RunnerRefused as exc:
         # The connection failed or the start was not confirmed in time: the
-        # target may have started (close() kills it). Refuse; do not run it
-        # a second time elsewhere.
+        # target may be running with its worker frozen. Refuse (do not run
+        # it a second time elsewhere); _run_process's close() kills the
+        # instance's cgroup from here, started report or not.
         return _error_result(
             language, cwd, timeout,
             "could not apply run limits (runner): %s; refusing to run" % exc,

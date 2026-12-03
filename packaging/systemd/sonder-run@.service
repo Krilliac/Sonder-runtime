@@ -25,8 +25,12 @@
 # in the host namespace: the run cannot open the runtime's /proc/<pid>/root,
 # environ, fd or mem, which would otherwise reach /var/lib/sonder,
 # /etc/sonder/sonder.env and /run/sonder/run.sock past InaccessiblePaths=.
-# HOME is a per-instance RuntimeDirectory (removed when the run ends) and
-# /dev/shm is a private tmpfs, so runs do not share files with each other.
+# HOME is a per-instance RuntimeDirectory (/run/sonder-run/<instance>, removed
+# when the run ends) and /dev/shm is a per-instance tmpfs. Runs still share
+# files: /tmp is the runtime's PrivateTmp, shared by every run and the
+# runtime, and files a run writes there outlive it (on a host whose /tmp is
+# tmpfs they stay charged to sonder-runs.slice); and another run's HOME is
+# readable by the same uid (read-only here, because of ProtectSystem=strict).
 
 [Unit]
 Description=Sonder bounded code run (%i)
