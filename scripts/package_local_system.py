@@ -57,6 +57,22 @@ ALLOWED_SUFFIXES = {
     ".yaml",
     ".yml",
 }
+# packaging/ ships because packaging/install_sonder.sh installs the systemd
+# units and sonder.toml.example from the verified release directory; a payload
+# without them cannot be installed. It has its own, narrower suffix set so
+# .service/.timer/.socket/.slice/.example are accepted only here, never
+# globally. The Windows workstation script (.ps1) and reverse-proxy templates
+# (.conf, Caddyfile.*) are not used by an install from a release and stay out.
+PACKAGING_DIR = "packaging"
+PACKAGING_SUFFIXES = {
+    ".example",
+    ".service",
+    ".sh",
+    ".slice",
+    ".socket",
+    ".timer",
+    ".toml",
+}
 PRIVATE_FILES = {
     "emotion_vectors.json",
     "file_roots.local",
@@ -368,6 +384,8 @@ def _included(rel: Path) -> bool:
         return False
     if len(parts) == 1 and name == "license":
         return True
+    if len(parts) > 1 and parts[0] == PACKAGING_DIR:
+        return rel.suffix.lower() in PACKAGING_SUFFIXES
     if rel.suffix.lower() not in ALLOWED_SUFFIXES:
         return False
     return len(parts) == 1 or parts[0] in ALLOWED_DIRS

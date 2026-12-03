@@ -494,3 +494,77 @@ def test_shipped_model_tool_policy_ships_in_the_desktop_payload():
     # The exemption is exact: other JSON stays out of the payload.
     assert not package._included(Path("sonder_runtime/adapters/data/other.json"))
     assert not package._included(Path("permissions.json"))
+
+
+PACKAGING_SHIPPED = (
+    "packaging/systemd/sonder.service",
+    "packaging/systemd/sonder-backup.service",
+    "packaging/systemd/sonder-backup.timer",
+    "packaging/systemd/sonder-restore-smoke.service",
+    "packaging/systemd/sonder-restore-smoke.timer",
+    "packaging/systemd/sonder-run.socket",
+    "packaging/systemd/sonder-run@.service",
+    "packaging/systemd/sonder-runs.slice",
+    "packaging/sonder.toml.example",
+    "packaging/sonder.env.example",
+)
+
+
+@pytest.mark.parametrize("rel", PACKAGING_SHIPPED)
+def test_included_ships_installer_inputs_under_packaging(rel):
+    assert package._included(Path(rel))
+
+
+@pytest.mark.parametrize(
+    "rel",
+    (
+        "packaging/sonder.env",
+        "packaging/sonder.json",
+        "packaging/state.db",
+        "packaging/file_roots.local",
+        "packaging/notes.jsonl",
+        "packaging/.hidden.service",
+        "packaging/.git/sonder.service",
+        "packaging/Modelfile.personal",
+        "packaging/systemd/permissions.json",
+        "packaging/install_workstation_local.ps1",
+        "packaging/reverse-proxy/nginx-sonder.conf",
+        "packaging/reverse-proxy/Caddyfile.sonder-api",
+        "contrib/x.service",
+        "runtime/x.example",
+        "docs/x.timer",
+        "scripts/x.socket",
+        "x.service",
+        "x.example",
+        "other/sonder.service",
+    ),
+)
+def test_included_rejects_private_and_misplaced_packaging_material(rel):
+    assert not package._included(Path(rel))
+
+
+def test_every_installer_release_path_is_tracked_and_shipped():
+    import re
+    import subprocess
+
+    repo = Path(__file__).resolve().parents[1]
+    script = (repo / "packaging" / "install_sonder.sh").read_text(encoding="utf-8")
+    refs = set(re.findall(r'\$\{?RELEASE_DIR\}?/(packaging/[^\s"\'`;|&)]+)', script))
+    assert refs, "installer no longer references any release packaging path"
+    tracked = {
+        Path(raw.decode()).as_posix()
+        for raw in subprocess.run(
+            ["git", "-C", str(repo), "ls-files", "-z", "--", "packaging"],
+            check=True,
+            capture_output=True,
+        ).stdout.split(b"\0")
+        if raw
+    }
+    for ref in sorted(refs):
+        matches = (
+            {p for p in tracked if Path(p).match(ref)} if any(c in ref for c in "*?[") else
+            ({ref} & tracked)
+        )
+        assert matches, f"installer references untracked {ref}"
+        for match in matches:
+            assert package._included(Path(match)), f"installer needs {match} but payload drops it"
