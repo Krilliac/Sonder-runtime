@@ -13,10 +13,14 @@ if [ "$(id -u)" -ne 0 ]; then
   exit 1
 fi
 
-systemctl disable --now sonder.service sonder-backup.timer sonder-restore-smoke.timer 2>/dev/null || true
+systemctl disable --now sonder.service sonder-backup.timer sonder-restore-smoke.timer \
+  sonder-run.socket 2>/dev/null || true
+systemctl stop sonder-runs.slice 2>/dev/null || true
 rm -f /etc/systemd/system/sonder.service \
       /etc/systemd/system/sonder-backup.service /etc/systemd/system/sonder-backup.timer \
-      /etc/systemd/system/sonder-restore-smoke.service /etc/systemd/system/sonder-restore-smoke.timer
+      /etc/systemd/system/sonder-restore-smoke.service /etc/systemd/system/sonder-restore-smoke.timer \
+      /etc/systemd/system/sonder-run.socket /etc/systemd/system/sonder-run@.service \
+      /etc/systemd/system/sonder-runs.slice
 systemctl daemon-reload
 
 rm -rf /opt/sonder

@@ -1,0 +1,66 @@
+# One bounded code run, started per connection by sonder-run.socket.
+# Install to /etc/systemd/system/sonder-run@.service.
+#
+# Why it exists: RunLimits needs a cgroup the run cannot loosen. A user scope's
+# limit files belong to its user, so a child can raise its own memory.max and
+# pids.max there; this system unit's cgroup files are root-owned, and the run
+# cannot raise them or leave the cgroup. The worker (run_worker.py) reports the
+# limits its cgroup really has before anything is sent, and the runtime refuses
+# to use a runner whose limits are looser than the run asked for (it falls back
+# to its other mechanisms). Keep every limit below set: removing MemoryMax,
+# MemorySwapMax or TasksMax, or raising one above what a run asks for (the
+# RunLimits defaults are 512M and 128 tasks), makes those runs fall back.
+#
+# This is the only Sonder unit without MemoryDenyWriteExecute=: the node and JVM
+# JITs need writable+executable memory. The main sonder.service keeps it.
+# KillMode=control-group with SIGKILL ends everything a run left (setsid()
+# descendants included) when the worker exits, and RuntimeMaxSec ends a run
+# even if the runtime died. JoinsNamespaceOf=sonder.service with PrivateTmp=
+# on both units shares the runtime's private /tmp, where run_code writes its
+# snippets.
+
+[Unit]
+Description=Sonder bounded code run (%i)
+JoinsNamespaceOf=sonder.service
+CollectMode=inactive-or-failed
+
+[Service]
+Type=simple
+User=sonder
+Group=sonder
+ExecStart=/opt/sonder/current/venv/bin/python -I -S /opt/sonder/current/sonder_runtime/adapters/execution_tools/run_worker.py
+StandardInput=socket
+StandardOutput=socket
+StandardError=journal
+Slice=sonder-runs.slice
+MemoryMax=512M
+MemorySwapMax=0
+TasksMax=128
+CPUQuota=200%
+RuntimeMaxSec=300
+OOMPolicy=continue
+KillMode=control-group
+KillSignal=SIGKILL
+TimeoutStopSec=5
+CacheDirectory=sonder-run
+UMask=0077
+NoNewPrivileges=true
+PrivateTmp=true
+PrivateDevices=true
+ProtectSystem=strict
+ProtectHome=true
+ProtectKernelTunables=true
+ProtectKernelModules=true
+ProtectKernelLogs=true
+ProtectControlGroups=true
+ProtectClock=true
+ProtectHostname=true
+RestrictNamespaces=true
+RestrictRealtime=true
+ReadWritePaths=/srv/sonder/workspaces
+InaccessiblePaths=-/run/sonder -/var/lib/sonder -/var/log/sonder -/var/backups/sonder -/etc/sonder
+RestrictSUIDSGID=true
+LockPersonality=true
+RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6
+SystemCallArchitectures=native
+LimitNOFILE=4096

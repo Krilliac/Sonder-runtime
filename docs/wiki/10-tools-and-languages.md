@@ -71,6 +71,25 @@ child or its Windows job running. In code, `code_runner.run_code(...,
 limits=RunLimits())` opts into a hardened host run, and the result names the
 `limits_mechanism` it used. `windows_job`: a Job Object caps active processes
 and committed memory for the tree (fail closed if it cannot be set).
+`systemd_runner` (Linux with the packaged `sonder-run.socket` enabled;
+tried first): the run goes over `/run/sonder/run.sock`
+(`SONDER_RUNNER_SOCKET` overrides it) to its own instance of the system unit
+`sonder-run@.service`, started by socket activation. That unit's cgroup files
+are root-owned, so the child cannot loosen its `MemoryMax`,
+`MemorySwapMax=0` or `TasksMax` or leave the cgroup. The limits are the
+unit's (admins size them; `sonder-runs.slice` caps all runs together): the
+worker reports what its cgroup really has before anything is sent, and the
+runner is used only when that is no looser than the run's `RunLimits`, with
+swap off (`CPUQuota` counts when within `cpu_quota_percent`; otherwise CPU
+is bounded only by the timeout); anything else falls back to the next
+mechanism. Per process it sets `RLIMIT_FSIZE` and pins the stack. Teardown
+SIGKILLs everything left in the instance's cgroup, and systemd kills the
+cgroup when the instance ends (`RuntimeMaxSec=300` ends it even if the
+server died). The instance runs as the service user in its own sandbox, the
+one Sonder unit without `MemoryDenyWriteExecute`, so node and the JVM start
+on the packaged service. If the worker refuses the header or does not
+confirm the start, the target never runs and the result is a "could not
+apply run limits (runner)" error.
 `systemd_scope` (Linux whose systemd manager really applies the limits,
 probed once per process): the child runs in its own transient scope with
 `MemoryMax` and `MemorySwapMax=0` for the whole tree (heap, shared memory and
@@ -85,7 +104,10 @@ the scope is always SIGKILLed by its random unit name at the end, so a
 Address space is not limited, so node, the JVM and Go start. If systemd-run
 cannot start the scope, the target never runs: the run returns a "could not
 apply run limits" error and the next run probes again. That label comes from
-a pipe the target cannot reach and never decides teardown.
+a pipe the target cannot reach and never decides teardown. A child can
+raise its own scope's `memory.max` and `pids.max` (a user scope's files are
+its user's), so this path bounds runaway code, not code that loosens the
+limits on purpose.
 `rlimit` (any other POSIX host): `RLIMIT_NPROC`, `RLIMIT_AS` and
 `RLIMIT_FSIZE` per process, as before; those charge every task of the uid and
 reserved address space, so threaded runtimes usually cannot start there.

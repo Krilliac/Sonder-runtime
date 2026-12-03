@@ -318,6 +318,23 @@ comma-separated list that drops `*` and is global, applying to every route
 to the three Observatory GET routes only, so prefer it for a dashboard
 (`serve.py`).
 
+## Bounded code runs (server-private, Linux)
+
+`packaging/install_sonder.sh` installs `sonder-run.socket`,
+`sonder-run@.service` and `sonder-runs.slice` but does not enable them. With
+`systemctl enable --now sonder-run.socket`, a code run with `RunLimits` gets
+its own `sonder-run@<n>.service` instance whose cgroup limits (memory, no
+swap, tasks, CPU) are root-owned, so the run cannot raise them or leave the
+cgroup; the result reports `limits_mechanism: "systemd_runner"`. The
+runtime checks each instance's real limits and falls back to its other
+mechanisms if they are looser than the run asked for, so keep `MemoryMax`,
+`MemorySwapMax=0` and `TasksMax` set in any drop-in. That unit is the only
+one without `MemoryDenyWriteExecute` (node and the JVM need it);
+`sonder.service` keeps its hardening. The run unit cannot see `/run/sonder`,
+`/var/lib/sonder`, `/var/log/sonder`, `/var/backups/sonder` or `/etc/sonder`,
+but it runs as the `sonder` user, so it can still signal the runtime and
+read its process environment, as any child of the runtime can.
+
 ## Unsafe lab
 
 Unsafe lab mode removes the host-tool guardrails and is for disposable,
