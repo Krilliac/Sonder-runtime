@@ -38,7 +38,7 @@
   ],
   "layers": [
     {
-      "file_count": 549,
+      "file_count": 551,
       "name": "adapters",
       "python_files": [
         "sonder_runtime/adapters/__init__.py",
@@ -167,6 +167,8 @@
         "sonder_runtime/adapters/execution/worlds.py",
         "sonder_runtime/adapters/execution_tools/__init__.py",
         "sonder_runtime/adapters/execution_tools/code_runner.py",
+        "sonder_runtime/adapters/execution_tools/markup_check_worker.py",
+        "sonder_runtime/adapters/execution_tools/web_code_checks.py",
         "sonder_runtime/adapters/extensions/host.py",
         "sonder_runtime/adapters/extensions/memory_limits.py",
         "sonder_runtime/adapters/external_mcp.py",
@@ -593,7 +595,7 @@
       ]
     },
     {
-      "file_count": 463,
+      "file_count": 465,
       "name": "application",
       "python_files": [
         "sonder_runtime/application/__init__.py",
@@ -650,6 +652,7 @@
         "sonder_runtime/application/chat/__init__.py",
         "sonder_runtime/application/chat/admission_wait_status.py",
         "sonder_runtime/application/chat/bidi.py",
+        "sonder_runtime/application/chat/code_review.py",
         "sonder_runtime/application/chat/handle_chat.py",
         "sonder_runtime/application/chat/handoff_receipts.py",
         "sonder_runtime/application/chat/honesty.py",
@@ -971,6 +974,7 @@
         "sonder_runtime/application/server_core/memory_backfill.py",
         "sonder_runtime/application/server_core/orchestration_helpers.py",
         "sonder_runtime/application/server_core/slash_commands.py",
+        "sonder_runtime/application/server_core/web_code_gate.py",
         "sonder_runtime/application/server_core/workspace_tools.py",
         "sonder_runtime/application/session/__init__.py",
         "sonder_runtime/application/session/archive.py",
@@ -1163,7 +1167,7 @@
       ]
     },
     {
-      "file_count": 352,
+      "file_count": 353,
       "name": "domain",
       "python_files": [
         "sonder_runtime/domain/__init__.py",
@@ -1515,6 +1519,7 @@
         "sonder_runtime/domain/updates/runtime_update_formatting.py",
         "sonder_runtime/domain/updates/stash_formatting.py",
         "sonder_runtime/domain/verification_progress.py",
+        "sonder_runtime/domain/web_code_gate_policy.py",
         "sonder_runtime/domain/work_narration.py",
         "sonder_runtime/domain/worker_capacity.py",
         "sonder_runtime/domain/worker_epoch_fence.py"
