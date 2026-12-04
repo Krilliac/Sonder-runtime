@@ -95,6 +95,28 @@ BUILTIN_FAMILIES: tuple[Mapping[str, object], ...] = (
             "presence_penalty": 1.5,
         }),
     }),
+    # Orrery (Qwen3-compatible small models, ids ``orrery``, ``orrery-150m-code``,
+    # ``org/orrery:latest``).  Code checkpoints decode cooler; the general row
+    # uses the chat defaults.  Orrery has no thinking mode, so one row serves both.
+    MappingProxyType({
+        "family": "orrery-code",
+        "match": r"(?i)(?:^|[/:])orrery(?![a-z0-9])(?=.*(?:code|coder|fim))",
+        "template_default_thinking": False,
+        "thinking": MappingProxyType({
+            "temperature": 0.2, "top_p": 0.95, "top_k": 40, "repeat_penalty": 1.05,
+        }),
+        "non_thinking": MappingProxyType({
+            "temperature": 0.2, "top_p": 0.95, "top_k": 40, "repeat_penalty": 1.05,
+        }),
+    }),
+    MappingProxyType({
+        "family": "orrery",
+        "match": r"(?i)(?:^|[/:])orrery(?![a-z0-9])",
+        "exclude": r"(?i)code|coder|fim",
+        "template_default_thinking": False,
+        "thinking": MappingProxyType({"temperature": 0.7, "top_p": 0.8}),
+        "non_thinking": MappingProxyType({"temperature": 0.7, "top_p": 0.8}),
+    }),
 )
 
 DECISION_SAMPLING: Mapping[str, Mapping[str, float | int]] = MappingProxyType({

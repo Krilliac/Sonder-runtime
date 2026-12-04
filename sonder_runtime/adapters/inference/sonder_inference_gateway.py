@@ -70,6 +70,7 @@ from ...application.chat import stream_sink
 from ...application.chat.provider_bridge import UnsupportedProviderFeature
 from ...application.context import OperationContext, current_operation_context, local_owner_context
 from ...application.observability.trace_context import child_context, format_traceparent
+from ...application.ports.code_infill import CodeInfillRequest, CodeInfillResponse
 from ...application.ports.model_gateway import (
     Embedding,
     ModelRequest,
@@ -150,6 +151,16 @@ from .openai_compat_gateway import (
     shared_https_context,  # noqa: F401  (re-exported)
 )
 from .request_tuning import thinking_supported, tune_request
+from .si_infill import (
+    COMPLETIONS_PATH,
+    FIM_MARKERS,
+    INFILL_PATH,
+    build_completions_payload,
+    build_infill_payload,
+    parse_completions_response,
+    parse_infill_response,
+    suffix_unsupported,
+)
 from .si_response_meta import WarningDeduper, complete_counts_from_total, parse_si_meta
 from .sse_stream import StreamErrorEvent, post_streaming, stall_limits
 from .telemetry import from_openai_compatible
@@ -590,6 +601,15 @@ def rerank_supported(
 ) -> bool:
     """Whether a ``sonder-inference`` health document advertises ``/v1/rerank``."""
     return _document_advertises_markers(document, RERANK_MARKERS, model=model)
+
+
+def fim_supported(
+    document: Mapping[str, object] | None,
+    *,
+    model: str | None = None,
+) -> bool:
+    """Whether a ``sonder-inference`` health document advertises ``fim`` (code infill)."""
+    return _document_advertises_markers(document, FIM_MARKERS, model=model)
 
 
 def _normalize_tools(raw: object) -> list[dict[str, object]] | None:
@@ -2581,6 +2601,18 @@ class SonderInferenceGateway(OpenAICompatibleGateway):
         """Return True only when a ready endpoint advertises ``/v1/rerank``."""
         return self._supports_capability(
             rerank_supported, tier=tier, model=model, refresh=refresh,
+        )
+
+    def supports_fim(
+        self,
+        *,
+        tier: str | None = None,
+        model: str | None = None,
+        refresh: bool = False,
+    ) -> bool:
+        """Return True only when a ready endpoint advertises ``fim`` (code infill)."""
+        return self._supports_capability(
+            fim_supported, tier=tier, model=model, refresh=refresh,
         )
 
     def prefix_locality_status(self) -> dict[str, object]:
@@ -4597,6 +4629,120 @@ class SonderInferenceGateway(OpenAICompatibleGateway):
             ),
         )
 
+    def _infill_here(
+        self,
+        request: CodeInfillRequest,
+        context: OperationContext,
+        *,
+        settings: SonderInferenceConfig,
+        model: str,
+        explicit_model: str | None,
+    ) -> CodeInfillResponse:
+        cfg = OpenAICompatibleConfig(
+            base_url=settings.base_url, api_key=settings.api_key, model=model,
+        )
+        self._enforce_consent(cfg, context)
+        timeout = self._call_timeout(settings, context)
+        self._call.settings = settings
+        snap = self._require_operation_snapshot(
+            settings, timeout, context, model=model, explicit_model=explicit_model,
+        )
+        self._check_liveness(context, phase="before infill call")
+        if not fim_supported(snap.document, model=model):
+            raise UnsupportedProviderFeature(
+                "code infill is not supported by sonder-inference at %s "
+                "(endpoint does not advertise the 'fim' capability for %r); bind a "
+                "FIM-capable model to the %r tier"
+                % (settings.display_base_url, model, request.tier)
+            )
+        if explicit_model is not None and model != DEFAULT_MODEL and not self._serves(snap, model):
+            raise DependencyUnavailable(
+                "sonder-inference at %s does not serve requested infill model %r"
+                % (settings.display_base_url, model)
+            )
+        body = build_completions_payload(
+            model, request.prefix, request.suffix, max_tokens=request.max_tokens,
+            temperature=request.temperature, stop=request.stop,
+        )
+        tune_request(body, None, snap.document, self._env)
+        with trust_scope(settings.ca_bundle):
+            try:
+                data = self._post(COMPLETIONS_PATH, body, cfg, timeout, context=context)
+            except InvalidInput as exc:
+                # Only a refusal that names the suffix field means "no FIM on
+                # /v1/completions"; any other 400 is the caller's own error.
+                if isinstance(exc, UnsupportedProviderFeature) or not suffix_unsupported(str(exc)):
+                    raise
+                self._check_liveness(context, phase="before infill fallback")
+                fallback = build_infill_payload(
+                    model, request.prefix, request.suffix, max_tokens=request.max_tokens,
+                    temperature=request.temperature, stop=request.stop,
+                )
+                tune_request(fallback, None, snap.document, self._env)
+                fallback_data = self._post(INFILL_PATH, fallback, cfg, timeout, context=context)
+                self._check_liveness(context, phase="during infill call")
+                fallback_served = self._check_served_model(
+                    fallback_data, explicit_model=explicit_model, operation="infill",
+                )
+                result = parse_infill_response(fallback_data, served=fallback_served)
+            else:
+                self._check_liveness(context, phase="during infill call")
+                served = self._check_served_model(
+                    data, explicit_model=explicit_model, operation="infill",
+                )
+                result = parse_completions_response(data, served=served)
+        activity_tracker.record_event(
+            "infill_outcome",
+            provider=PROVIDER_ID,
+            summary=json.dumps(
+                {"model": result.model, "endpoint": result.endpoint,
+                 "chars": len(result.text), "finish_reason": result.finish_reason},
+                sort_keys=True,
+            ),
+            model=result.model,
+            endpoint=result.endpoint,
+            chars=len(result.text),
+        )
+        return result
+
+    def infill(
+        self,
+        request: CodeInfillRequest,
+        context: OperationContext | None = None,
+    ) -> CodeInfillResponse:
+        """Fill the middle between ``request.prefix`` and ``request.suffix``.
+
+        Capability-gated: the bound model (explicit ``request.model``, else the
+        ``request.tier`` model) must be served by an endpoint that advertises
+        ``fim``.  Posts ``/v1/completions`` with ``suffix``; when the server
+        refuses that field it retries once on ``/infill``.  Never falls back to
+        another model.
+        """
+        if not isinstance(request, CodeInfillRequest):
+            raise InvalidInput("sonder-inference infill requires a CodeInfillRequest")
+        resolved_context = (
+            context
+            if context is not None
+            else (current_operation_context() or local_owner_context(correlation_id="sonder-infill"))
+        )
+        settings = self.settings()
+        target_model = self._resolve_operation_model(
+            settings, request.model, tier=request.tier, configured="", operation="infill",
+        )
+        return self._dispatch_capability_operation(
+            settings,
+            resolved_context,
+            model=target_model,
+            predicate=lambda doc: fim_supported(doc, model=target_model),
+            runner=lambda gateway: gateway._infill_here(
+                request,
+                resolved_context,
+                settings=gateway.settings(),
+                model=target_model,
+                explicit_model=None if request.model is None else target_model,
+            ),
+        )
+
 
 __all__ = [
     "API_VERSION",
@@ -4604,6 +4750,7 @@ __all__ = [
     "DEFAULT_BASE_URL",
     "DEFAULT_RERANK_BATCH_SIZE",
     "EMBEDDING_MARKERS",
+    "FIM_MARKERS",
     "ENV_ALLOW_TEXT_CAPTURE",
     "ENV_EMBED_MODEL",
     "ENV_NATIVE_TOOLS",
@@ -4640,6 +4787,7 @@ __all__ = [
     "direct_get_transport",
     "direct_post_transport",
     "embeddings_supported",
+    "fim_supported",
     "is_loopback_url",
     "logprobs_supported",
     "native_tools_supported",

@@ -22,6 +22,7 @@ proxy for remote access) unless it says otherwise.
 - [release-version-policy.md](release-version-policy.md) — version/tag compatibility gate
 - [ollama-outage.md](ollama-outage.md)
 - [sonder-inference.md](sonder-inference.md) — run tiers on `sonder-infer serve`, doctor, fallback
+- [orrery-tier-model.md](orrery-tier-model.md) — run an Orrery checkpoint as a tier model: export, serve, bind, tool calls, `code_infill`
 - [local-server-stack.md](local-server-stack.md) — full local & multi-server stack (Sonder Runtime, `sonder-infer` as the only local inference engine, fast `llama-server`, Client Companion, local image server, private workers) and how they wire together
 - [database-lock-or-corruption.md](database-lock-or-corruption.md)
 - [fault-injection-testing.md](fault-injection-testing.md) — deterministic offline reliability fixtures and contracts
