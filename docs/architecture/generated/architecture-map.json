@@ -38,7 +38,7 @@
   ],
   "layers": [
     {
-      "file_count": 549,
+      "file_count": 551,
       "name": "adapters",
       "python_files": [
         "sonder_runtime/adapters/__init__.py",
@@ -229,6 +229,7 @@
         "sonder_runtime/adapters/inference/anthropic_spend.py",
         "sonder_runtime/adapters/inference/capability_evidence.py",
         "sonder_runtime/adapters/inference/capability_refresh.py",
+        "sonder_runtime/adapters/inference/code_infill_gateway.py",
         "sonder_runtime/adapters/inference/context_fit_route.py",
         "sonder_runtime/adapters/inference/exchange_transport.py",
         "sonder_runtime/adapters/inference/external_membership.py",
@@ -267,6 +268,7 @@
         "sonder_runtime/adapters/inference/runner_footprint.py",
         "sonder_runtime/adapters/inference/served_tier_models.py",
         "sonder_runtime/adapters/inference/si_chat_codec.py",
+        "sonder_runtime/adapters/inference/si_infill.py",
         "sonder_runtime/adapters/inference/si_pool_headers.py",
         "sonder_runtime/adapters/inference/si_response_meta.py",
         "sonder_runtime/adapters/inference/si_text_capture.py",
@@ -593,7 +595,7 @@
       ]
     },
     {
-      "file_count": 463,
+      "file_count": 466,
       "name": "application",
       "python_files": [
         "sonder_runtime/application/__init__.py",
@@ -662,6 +664,8 @@
         "sonder_runtime/application/chat/tool_intent.py",
         "sonder_runtime/application/chat/tool_loop.py",
         "sonder_runtime/application/chat/tool_manifest.py",
+        "sonder_runtime/application/code_infill/__init__.py",
+        "sonder_runtime/application/code_infill/use_cases.py",
         "sonder_runtime/application/command_surface/__init__.py",
         "sonder_runtime/application/command_surface/command_text.py",
         "sonder_runtime/application/command_surface/mcp.py",
@@ -828,6 +832,7 @@
         "sonder_runtime/application/ports/batch_jobs.py",
         "sonder_runtime/application/ports/child_migration.py",
         "sonder_runtime/application/ports/clock.py",
+        "sonder_runtime/application/ports/code_infill.py",
         "sonder_runtime/application/ports/command_catalog.py",
         "sonder_runtime/application/ports/compaction.py",
         "sonder_runtime/application/ports/compute_fabric.py",
@@ -1062,7 +1067,7 @@
       ]
     },
     {
-      "file_count": 96,
+      "file_count": 97,
       "name": "bootstrap",
       "python_files": [
         "sonder_runtime/bootstrap/__init__.py",
@@ -1096,6 +1101,7 @@
         "sonder_runtime/bootstrap/cloud_models_agent_tools.py",
         "sonder_runtime/bootstrap/cloud_models_cli.py",
         "sonder_runtime/bootstrap/code_check_agent_tools.py",
+        "sonder_runtime/bootstrap/code_infill_agent_tools.py",
         "sonder_runtime/bootstrap/computer_use_chat.py",
         "sonder_runtime/bootstrap/computer_use_tools.py",
         "sonder_runtime/bootstrap/config_loading.py",

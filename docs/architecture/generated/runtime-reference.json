@@ -1,6 +1,6 @@
 {
   "capabilities": {
-    "catalog_digest": "16d2303ef0dc2dec31ce263ae3e3335c28216fa98e6ceb73e3bb6f0f0fc85af6",
+    "catalog_digest": "f9561ad49824762e9482b5d77078d92643f833337539f6ef295327326376592c",
     "operational": {
       "compute": {
         "configured_peer_count": "integer",
@@ -70,7 +70,7 @@
     "schema": "sonder-runtime-capability-reference-v1",
     "sdk": {
       "authorization": "runtime-evaluated",
-      "catalog_digest": "16d2303ef0dc2dec31ce263ae3e3335c28216fa98e6ceb73e3bb6f0f0fc85af6",
+      "catalog_digest": "f9561ad49824762e9482b5d77078d92643f833337539f6ef295327326376592c",
       "mcp_versions": [
         "2025-11-25",
         "2025-06-18",
@@ -1791,6 +1791,45 @@
             "type": "object"
           },
           "name": "code_graph"
+        },
+        {
+          "description": "Fill in the middle of code: given the text before the cursor (prefix) and after it (suffix), return the code the bound tier model (default 'code') writes between them using fill-in-the-middle. Read-only: it returns text and never writes files. Fails clearly when the bound model's server does not advertise the 'fim' capability.",
+          "effects": [],
+          "execution_class": "pure",
+          "input_schema": {
+            "properties": {
+              "language": {
+                "default": "",
+                "title": "Language",
+                "type": "string"
+              },
+              "max_tokens": {
+                "default": 128,
+                "title": "Max Tokens",
+                "type": "integer"
+              },
+              "prefix": {
+                "title": "Prefix",
+                "type": "string"
+              },
+              "suffix": {
+                "default": "",
+                "title": "Suffix",
+                "type": "string"
+              },
+              "tier": {
+                "default": "code",
+                "title": "Tier",
+                "type": "string"
+              }
+            },
+            "required": [
+              "prefix"
+            ],
+            "title": "code_infillArguments",
+            "type": "object"
+          },
+          "name": "code_infill"
         },
         {
           "description": "Compute bounded language LOC, TODO/FIXME markers, largest files, and complexity hotspots.",
@@ -11914,6 +11953,47 @@
       "risk": "dangerous",
       "summary": "Show, enable, or revoke process-local hosted/cloud model consent.",
       "tool": "cloud_opt_in"
+    },
+    {
+      "aliases": [],
+      "category": "dev",
+      "name": "/code_infill",
+      "native": false,
+      "params": [
+        {
+          "default": null,
+          "name": "prefix",
+          "required": true,
+          "type": "str"
+        },
+        {
+          "default": "",
+          "name": "suffix",
+          "required": false,
+          "type": "str"
+        },
+        {
+          "default": "",
+          "name": "language",
+          "required": false,
+          "type": "str"
+        },
+        {
+          "default": 128,
+          "name": "max_tokens",
+          "required": false,
+          "type": "int"
+        },
+        {
+          "default": "code",
+          "name": "tier",
+          "required": false,
+          "type": "str"
+        }
+      ],
+      "risk": "ask",
+      "summary": "Fill in the middle of code: given the text before the cursor (prefix) and after it (suffix), return the code the bound tier model (default 'code') writes between them using fill-in-the-middle.",
+      "tool": "code_infill"
     },
     {
       "aliases": [],
@@ -23737,15 +23817,15 @@
   ],
   "configuration_source": "sonder_runtime.platform.config._SECTION_TYPES plus sonder_runtime.platform.memory_replication_config",
   "counts": {
-    "capabilities": 273,
-    "commands": 397,
+    "capabilities": 274,
+    "commands": 398,
     "configuration": 337,
     "events": 43,
     "native_tools": 94,
     "schemas": 4,
-    "tools": 273
+    "tools": 274
   },
-  "digest": "987d68b63a2f809fccc9882ac0fd62b60432369e8b88a9cd918605afc7a9c539",
+  "digest": "17583298910f788c272aea092fb678ce905cdaf883eb24cf8e5a9255fc6c1678",
   "events": [
     {
       "name": "session.started",
@@ -27276,9 +27356,9 @@
   ],
   "schema": "sonder-runtime-document-reference-v1",
   "schemas": {
-    "catalog_digest": "16d2303ef0dc2dec31ce263ae3e3335c28216fa98e6ceb73e3bb6f0f0fc85af6",
+    "catalog_digest": "f9561ad49824762e9482b5d77078d92643f833337539f6ef295327326376592c",
     "client": {
-      "digest": "16d2303ef0dc2dec31ce263ae3e3335c28216fa98e6ceb73e3bb6f0f0fc85af6",
+      "digest": "f9561ad49824762e9482b5d77078d92643f833337539f6ef295327326376592c",
       "events": [
         {
           "name": "approval.denied",
@@ -28493,6 +28573,7 @@
           "cloud_opt_in",
           "code_audit",
           "code_graph",
+          "code_infill",
           "code_metrics",
           "codegen_build_loop",
           "command_registry_list",
@@ -28965,6 +29046,11 @@
             "name": "code_graph",
             "schema_available": true,
             "summary": "Analyze repository module dependencies, circular imports (Tarjan SCC), change blast-radius, and Python call graphs."
+          },
+          {
+            "name": "code_infill",
+            "schema_available": true,
+            "summary": "Fill in the middle of code: given the text before the cursor (prefix) and after it (suffix), return the code the bound tier model (default 'code') writes between them using fill-in-the-middle. Read-only: it returns text and never writes files. Fails clearly when the bound model's server does not advertise the 'fim' capability."
           },
           {
             "name": "code_metrics",
@@ -31801,6 +31887,45 @@
             "type": "object"
           },
           "name": "code_graph"
+        },
+        {
+          "description": "Fill in the middle of code: given the text before the cursor (prefix) and after it (suffix), return the code the bound tier model (default 'code') writes between them using fill-in-the-middle. Read-only: it returns text and never writes files. Fails clearly when the bound model's server does not advertise the 'fim' capability.",
+          "effects": [],
+          "execution_class": "pure",
+          "input_schema": {
+            "properties": {
+              "language": {
+                "default": "",
+                "title": "Language",
+                "type": "string"
+              },
+              "max_tokens": {
+                "default": 128,
+                "title": "Max Tokens",
+                "type": "integer"
+              },
+              "prefix": {
+                "title": "Prefix",
+                "type": "string"
+              },
+              "suffix": {
+                "default": "",
+                "title": "Suffix",
+                "type": "string"
+              },
+              "tier": {
+                "default": "code",
+                "title": "Tier",
+                "type": "string"
+              }
+            },
+            "required": [
+              "prefix"
+            ],
+            "title": "code_infillArguments",
+            "type": "object"
+          },
+          "name": "code_infill"
         },
         {
           "description": "Compute bounded language LOC, TODO/FIXME markers, largest files, and complexity hotspots.",
@@ -42675,6 +42800,43 @@
           "name": "code_graph"
         },
         {
+          "description": "Fill in the middle of code: given the text before the cursor (prefix) and after it (suffix), return the code the bound tier model (default 'code') writes between them using fill-in-the-middle. Read-only: it returns text and never writes files. Fails clearly when the bound model's server does not advertise the 'fim' capability.",
+          "inputSchema": {
+            "properties": {
+              "language": {
+                "default": "",
+                "title": "Language",
+                "type": "string"
+              },
+              "max_tokens": {
+                "default": 128,
+                "title": "Max Tokens",
+                "type": "integer"
+              },
+              "prefix": {
+                "title": "Prefix",
+                "type": "string"
+              },
+              "suffix": {
+                "default": "",
+                "title": "Suffix",
+                "type": "string"
+              },
+              "tier": {
+                "default": "code",
+                "title": "Tier",
+                "type": "string"
+              }
+            },
+            "required": [
+              "prefix"
+            ],
+            "title": "code_infillArguments",
+            "type": "object"
+          },
+          "name": "code_infill"
+        },
+        {
           "description": "Compute bounded language LOC, TODO/FIXME markers, largest files, and complexity hotspots.",
           "inputSchema": {
             "properties": {
@@ -52074,6 +52236,46 @@
                 }
               },
               "title": "code_graphArguments",
+              "type": "object"
+            }
+          },
+          "type": "function"
+        },
+        {
+          "function": {
+            "description": "Fill in the middle of code: given the text before the cursor (prefix) and after it (suffix), return the code the bound tier model (default 'code') writes between them using fill-in-the-middle. Read-only: it returns text and never writes files. Fails clearly when the bound model's server does not advertise the 'fim' capability.",
+            "name": "code_infill",
+            "parameters": {
+              "properties": {
+                "language": {
+                  "default": "",
+                  "title": "Language",
+                  "type": "string"
+                },
+                "max_tokens": {
+                  "default": 128,
+                  "title": "Max Tokens",
+                  "type": "integer"
+                },
+                "prefix": {
+                  "title": "Prefix",
+                  "type": "string"
+                },
+                "suffix": {
+                  "default": "",
+                  "title": "Suffix",
+                  "type": "string"
+                },
+                "tier": {
+                  "default": "code",
+                  "title": "Tier",
+                  "type": "string"
+                }
+              },
+              "required": [
+                "prefix"
+              ],
+              "title": "code_infillArguments",
               "type": "object"
             }
           },
@@ -62025,6 +62227,43 @@
           }
         },
         "title": "code_graphArguments",
+        "type": "object"
+      }
+    },
+    {
+      "description": "Fill in the middle of code: given the text before the cursor (prefix) and after it (suffix), return the code the bound tier model (default 'code') writes between them using fill-in-the-middle. Read-only: it returns text and never writes files. Fails clearly when the bound model's server does not advertise the 'fim' capability.",
+      "name": "code_infill",
+      "parameters": {
+        "properties": {
+          "language": {
+            "default": "",
+            "title": "Language",
+            "type": "string"
+          },
+          "max_tokens": {
+            "default": 128,
+            "title": "Max Tokens",
+            "type": "integer"
+          },
+          "prefix": {
+            "title": "Prefix",
+            "type": "string"
+          },
+          "suffix": {
+            "default": "",
+            "title": "Suffix",
+            "type": "string"
+          },
+          "tier": {
+            "default": "code",
+            "title": "Tier",
+            "type": "string"
+          }
+        },
+        "required": [
+          "prefix"
+        ],
+        "title": "code_infillArguments",
         "type": "object"
       }
     },
