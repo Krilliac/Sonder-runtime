@@ -357,3 +357,27 @@ def test_fallback_never_shadows_an_explicit_branch(monkeypatch):
     )
 
     assert ts._handle_slash("/read README.md") == "explicit branch: README.md"
+
+
+def test_local_open_category_help_hides_console_only_commands(monkeypatch):
+    from sonder_runtime.interfaces.http.facades import slash_helpers
+
+    command_catalog.reset_cache()
+    visible = {n for c in command_catalog.http_catalog() for n in c.all_names}
+    hidden = next(
+        c for c in command_catalog.catalog()
+        if c.native and not any(n in visible for n in c.all_names)
+    )
+    text = slash_helpers.commands_help_payload(ts, hidden.category)["text"]
+    assert hidden.name not in text.split()
+
+
+def test_local_open_help_reports_unavailable_registry(monkeypatch):
+    from sonder_runtime.interfaces.http.facades import slash_helpers
+
+    def boom(*_a, **_k):
+        raise command_catalog.CatalogUnavailable("registry unreadable")
+
+    monkeypatch.setattr(command_catalog, "by_name", boom)
+    text = slash_helpers.commands_help_payload(ts, "/file_read")["text"]
+    assert "Command catalog unavailable" in text

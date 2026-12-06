@@ -863,26 +863,38 @@ def commands_complete_payload(
     return {"matches": matches[: completion_limit_fn(limit)]}
 
 
+def _local_open_help_text(catalog: Any, topic: str) -> str:
+    """``help_text`` with category listings limited to the HTTP catalog."""
+    key = topic.lstrip("/").lower()
+    if key and key in catalog.categories():
+        served = {command.name for command in catalog.http_catalog()}
+        return str(catalog.help_category(topic, only=served))
+    return str(catalog.help_text(topic))
+
+
 def commands_help_payload(
     serve_mod: Any, topic: str = "", context: Any = None,
 ) -> dict[str, str]:
     """Build ``GET /v1/commands/help`` response payload."""
     catalog = serve_mod.command_catalog
     if context is None or context.get("mode") == "local-open":
-        requested = str(topic or "").strip()
-        catalogued = catalog.by_name(requested) if requested else None
-        if catalogued is not None and catalogued.native:
-            wanted = requested.lower()
-            if not wanted.startswith("/"):
-                wanted = "/" + wanted
-            http_spellings = {
-                spelling.lower()
-                for command in catalog.http_catalog()
-                for spelling in command.all_names
-            }
-            if wanted not in http_spellings:
-                return {"text": "no HTTP command '%s'." % requested}
-        return {"text": str(catalog.help_text(topic))}
+        try:
+            requested = str(topic or "").strip()
+            catalogued = catalog.by_name(requested) if requested else None
+            if catalogued is not None and catalogued.native:
+                wanted = requested.lower()
+                if not wanted.startswith("/"):
+                    wanted = "/" + wanted
+                http_spellings = {
+                    spelling.lower()
+                    for command in catalog.http_catalog()
+                    for spelling in command.all_names
+                }
+                if wanted not in http_spellings:
+                    return {"text": "no HTTP command '%s'." % requested}
+            return {"text": _local_open_help_text(catalog, requested)}
+        except catalog.CatalogUnavailable as exc:
+            return {"text": "Command catalog unavailable: %s" % exc}
     try:
         return {"text": str(serve_mod._served_help_text(topic, context))}
     except catalog.CatalogUnavailable as exc:
