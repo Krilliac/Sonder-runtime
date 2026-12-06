@@ -3052,9 +3052,10 @@ class SonderInferenceGateway(OpenAICompatibleGateway):
         self._check_liveness(resolved_context, phase="before score call")
         with trust_scope(settings.ca_bundle):
             try:
-                data = self._post(
-                    SCORE_PATH, payload, cfg, call_timeout, context=resolved_context,
-                )
+                with self._local_slot(settings, resolved_context):
+                    data = self._post(
+                        SCORE_PATH, payload, cfg, call_timeout, context=resolved_context,
+                    )
             except InvalidInput as exc:
                 http_code = getattr(exc.__cause__, "code", None)
                 if http_code in (404, 405, 501):

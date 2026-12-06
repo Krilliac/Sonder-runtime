@@ -39,11 +39,16 @@ _SONDER_REPO_ROOT = _SonderPath(__file__).resolve().parents[1]
 for _sonder_p in (str(_SONDER_REPO_ROOT / "scripts"), str(_SONDER_REPO_ROOT / "runtime"), str(_SONDER_REPO_ROOT)):
     if _sonder_p not in _sonder_sys.path:
         _sonder_sys.path.insert(0, _sonder_p)
+import os as _doctor_os
+import threading as _doctor_threading
+import time as _doctor_time
+from collections import OrderedDict as _DoctorOrderedDict
 from typing import Any, Iterable, Mapping, Sequence
 
 from sonder_runtime.adapters.config_validation import (
     validated_config_check as _validated_config_check,
 )
+from sonder_runtime.domain.inference_profiles import CATALOG_OK
 from sonder_runtime.domain.doctor_result import normalize_result as _normalize_result
 from sonder_runtime.domain.doctor_result import skipped as _skipped_result
 from sonder_runtime.domain.doctor_status import coerce_status as _coerce_status
@@ -805,23 +810,44 @@ def _inference_node_gpu_summary(gateway, *, env=None) -> str:
     return "; " + summary if summary else ""
 
 
+_PLAN_TEXT_MAX_CHARS = 200
+
+
+def _plan_text(value) -> str:
+    """Coerce a pass-through plan field to a length-limited string."""
+    if value is None:
+        return ""
+    return str(value)[:_PLAN_TEXT_MAX_CHARS]
+
+
+def _plan_basename(value) -> str:
+    """Last path component of a GGUF path (never an absolute local path)."""
+    text = str(value or "").replace("\\", "/").rstrip("/")
+    return text.rsplit("/", 1)[-1][:_PLAN_TEXT_MAX_CHARS]
+
+
 def _summarize_placement_plan(plan: dict) -> dict:
-    """Extract a bounded, content-free summary from a ``/v1/sonder/plan`` response."""
+    """Extract a bounded summary from a ``/v1/sonder/plan`` response.
+
+    No prompt content is carried.  ``model`` is reduced to the file basename
+    because Inference reports the GGUF path there, and every free-text field is
+    length-limited.
+    """
     profile = plan.get("profile") if isinstance(plan.get("profile"), dict) else {}
     estimate = plan.get("estimate") if isinstance(plan.get("estimate"), dict) else {}
     summary: dict = {
         "schema": str(plan.get("schema") or ""),
         "profile": str(profile.get("name") or ""),
-        "model": str(profile.get("model") or ""),
+        "model": _plan_basename(profile.get("model")),
         "fits_in_vram": bool(plan.get("fits_in_vram")),
         "fits_in_host_ram": bool(plan.get("fits_in_host_ram")),
         "budget_mib": plan.get("budget_mib"),
         "combined_gpu_vram_mib": plan.get("combined_gpu_vram_mib"),
         "uma_mode": bool(plan.get("uma_mode")),
         "zero_cpu_spill": bool(plan.get("zero_cpu_spill")),
-        "selected_vendor": plan.get("selected_vendor"),
-        "recommended_backend_hint": plan.get("recommended_backend_hint"),
-        "recommended_devices": list(plan.get("recommended_devices") or ()),
+        "selected_vendor": _plan_text(plan.get("selected_vendor")),
+        "recommended_backend_hint": _plan_text(plan.get("recommended_backend_hint")),
+        "recommended_devices": [_plan_text(d) for d in list(plan.get("recommended_devices") or ())[:8]],
         "estimate": {
             "total_mib": estimate.get("total_mib"),
             "max_gpu_mib": estimate.get("max_gpu_mib"),
@@ -829,8 +855,8 @@ def _summarize_placement_plan(plan: dict) -> dict:
             "context": estimate.get("context"),
             "sequences": estimate.get("sequences"),
         },
-        "warnings": list(plan.get("warnings") or ())[:8],
-        "reasons": list(plan.get("reasons") or ())[:8],
+        "warnings": [_plan_text(w) for w in list(plan.get("warnings") or ())[:8]],
+        "reasons": [_plan_text(r) for r in list(plan.get("reasons") or ())[:8]],
     }
     return summary
 
@@ -849,29 +875,16 @@ def _resolve_doctor_plan_target(gw, *, refresh: bool = False) -> tuple[str | Non
     settings = settings_fn() if callable(settings_fn) else None
     configured = str(getattr(settings, "model", "") or "").strip()
 
-    profiles_fn = getattr(gw, "model_profiles", None)
-    if callable(profiles_fn):
-        try:
-            catalog = profiles_fn(refresh=refresh)
-        except TypeError:
-            try:
-                catalog = profiles_fn()
-            except Exception:  # noqa: BLE001 - optional metadata lookup
-                catalog = None
-        except Exception:  # noqa: BLE001 - optional metadata lookup
-            catalog = None
-        if catalog is not None and getattr(catalog, "state", None) == "ok":
-            lookup_fn = getattr(catalog, "lookup", None)
-            found = lookup_fn(configured or "default") if callable(lookup_fn) else None
-            if found is None:
-                models_map = getattr(catalog, "models", None) or {}
-                for entry in models_map.values():
-                    if getattr(entry, "profile", None):
-                        found = entry
-                        break
-            profile_name = getattr(found, "profile", None) if found is not None else None
-            if isinstance(profile_name, str) and profile_name.strip():
-                return profile_name.strip(), None
+    try:
+        catalog = gw.model_profiles(refresh=refresh)
+    except Exception:  # noqa: BLE001 - optional metadata lookup
+        catalog = None
+    if catalog is not None and getattr(catalog, "state", None) == CATALOG_OK:
+        lookup_fn = getattr(catalog, "lookup", None)
+        found = lookup_fn(configured or "default") if callable(lookup_fn) else None
+        profile_name = getattr(found, "profile", None) if found is not None else None
+        if isinstance(profile_name, str) and profile_name.strip():
+            return profile_name.strip(), None
 
     if not configured or configured == "default":
         health_fn = getattr(gw, "health", None)
@@ -899,11 +912,6 @@ _DOCTOR_PLAN_OFF_VALUES = frozenset({"0", "false", "no", "off", "disabled"})
 DOCTOR_PLAN_TTL_SECONDS = 60.0
 DOCTOR_PLAN_FAILURE_TTL_SECONDS = 15.0
 _DOCTOR_PLAN_CACHE_MAX_ENTRIES = 64
-
-import os as _doctor_os
-import threading as _doctor_threading
-import time as _doctor_time
-from collections import OrderedDict as _DoctorOrderedDict
 
 _DOCTOR_PLAN_CACHE_LOCK = _doctor_threading.Lock()
 _DOCTOR_PLAN_CACHE: _DoctorOrderedDict[tuple[str, int, str, str], tuple[float, dict | None]] = (

@@ -43,6 +43,14 @@ from sonder_runtime.domain.common.errors import (
 )
 from sonder_runtime.domain.inference_profiles import NODE_SCHEMA
 
+@pytest.fixture(autouse=True)
+def _clear_doctor_plan_cache():
+    """The doctor's plan cache is module-level; keep tests independent of each other."""
+    sonder_doctor.clear_inference_plan_cache()
+    yield
+    sonder_doctor.clear_inference_plan_cache()
+
+
 PRIMARY = "http://127.0.0.1:18437"
 BOUND_ENV = {"SONDER_MODEL_BACKEND": "sonder-inference"}
 GIB = 1024 * 1024 * 1024
@@ -795,7 +803,7 @@ class _ContextFitHost:
 def test_context_fit_route_wires_detokenize_truncation_preview_behind_opt_in(monkeypatch):
     monkeypatch.delenv("SONDER_LONG_CONTEXT_TIER", raising=False)
     monkeypatch.delenv(context_fit_route.ENV_TRUNCATION_PREVIEW, raising=False)
-    monkeypatch.setenv(si_tokenize.ENV_SWITCH, "0")
+    monkeypatch.setenv(si_tokenize.ENV_SWITCH, "1")
     si_tokenize.clear()
 
     def fixed_window(_host, tier, model, provider, *, pinned=False):
@@ -817,7 +825,8 @@ def test_context_fit_route_wires_detokenize_truncation_preview_behind_opt_in(mon
 
     host = _ContextFitHost()
     escalation = tier_escalation.single(tier_escalation.Rung(tier="code", model="qwen3-80b"))
-    history = [{"role": "user", "content": "x" * 40_000}]
+    # ~25k tokens against an 8k window: beyond REFINE_BAND, so only the preview calls SI.
+    history = [{"role": "user", "content": "x" * 100_000}]
 
     # Default off: rejected turn makes no /v1/detokenize call and sets no preview.
     _plan_off, decision_off = context_fit_route.plan(host, "tail", history, escalation)
@@ -836,7 +845,8 @@ def test_context_fit_route_wires_detokenize_truncation_preview_behind_opt_in(mon
     assert decision_on.truncation_preview == "bounded preview head..."
     assert decision_on.truncation_preview_source == "detokenize"
     assert decision_on.truncation_preview_tokens == context_fit_route.MAX_TRUNCATION_PREVIEW_TOKENS
-    assert "bounded preview head..." in decision_on.error_text()
+    # Raw conversation content is never echoed into the error text.
+    assert "bounded preview head" not in decision_on.error_text()
     # Receipt stays strictly content-free (never carries raw preview text).
     receipt = decision_on.receipt()
     assert receipt["truncation_preview_source"] == "detokenize"
@@ -859,7 +869,7 @@ def test_context_fit_route_wires_detokenize_truncation_preview_behind_opt_in(mon
 def test_context_fit_route_truncation_preview_timeout_falls_back_cleanly(monkeypatch):
     monkeypatch.delenv("SONDER_LONG_CONTEXT_TIER", raising=False)
     monkeypatch.setenv(context_fit_route.ENV_TRUNCATION_PREVIEW, "1")
-    monkeypatch.setenv(si_tokenize.ENV_SWITCH, "0")
+    monkeypatch.setenv(si_tokenize.ENV_SWITCH, "1")
     monkeypatch.setenv("SONDER_INFERENCE_MODEL", "qwen3-80b")
     si_tokenize.clear()
 
@@ -881,10 +891,53 @@ def test_context_fit_route_truncation_preview_timeout_falls_back_cleanly(monkeyp
 
     host = _ContextFitHost()
     escalation = tier_escalation.single(tier_escalation.Rung(tier="code", model="qwen3-80b"))
-    history = [{"role": "user", "content": "a" * 40_000}]
+    history = [{"role": "user", "content": "a" * 100_000}]
 
     _plan, decision = context_fit_route.plan(host, "tail", history, escalation)
     assert decision is not None
     assert decision.status == context_fit.STATUS_REJECTED
     assert decision.truncation_preview_source == "char_fallback"
     assert decision.truncation_preview is not None and decision.truncation_preview.endswith("...")
+
+
+def test_placement_plan_summary_reduces_model_path_to_basename_and_bounds_text():
+    summary = sonder_doctor._summarize_placement_plan(
+        {
+            "profile": {"name": "qwen3-80b", "model": "C:\models\qwen\q4.gguf"},
+            "selected_vendor": "x" * 1000,
+            "warnings": ["w" * 1000],
+        }
+    )
+    assert summary["model"] == "q4.gguf"
+    assert len(summary["selected_vendor"]) <= 200
+    assert len(summary["warnings"][0]) <= 200
+    unix = sonder_doctor._summarize_placement_plan({"profile": {"model": "/srv/m/a.gguf"}})
+    assert unix["model"] == "a.gguf"
+
+
+def test_doctor_plan_target_does_not_borrow_another_models_profile():
+    class _Entry:
+        profile = "other-profile"
+
+    class _Catalog:
+        state = "ok"
+
+        @staticmethod
+        def lookup(name):
+            return None
+
+        models = {"other": _Entry()}
+
+    class _Settings:
+        model = "configured-model"
+
+    class _Gw:
+        @staticmethod
+        def settings():
+            return _Settings()
+
+        @staticmethod
+        def model_profiles(*, refresh=False):
+            return _Catalog()
+
+    assert sonder_doctor._resolve_doctor_plan_target(_Gw()) == ("configured-model", None)

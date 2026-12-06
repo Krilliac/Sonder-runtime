@@ -126,14 +126,6 @@ class FitDecision:
         ]
         if self.reason:
             lines.append(self.reason.rstrip(".") + ".")
-        if self.truncation_preview:
-            lines.append(
-                "Window preview (%d tokens, %s): %s" % (
-                    int(self.truncation_preview_tokens or 0),
-                    self.truncation_preview_source or "preview",
-                    self.truncation_preview,
-                )
-            )
         lines.append(
             "Fix: shorten the conversation (start a new chat or trim history), or "
             "bind a long-context model and set it as the long-context tier "

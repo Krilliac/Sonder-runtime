@@ -343,6 +343,7 @@ sonder_runtime/application/compute_fabric/placement_queue.py
 sonder_runtime/application/config/__init__.py
 sonder_runtime/application/config/saas_config.py
 sonder_runtime/application/context.py
+sonder_runtime/application/context_budget.py
 sonder_runtime/application/context_health.py
 sonder_runtime/application/context_integration.py
 sonder_runtime/application/context_overflow_recovery.py
