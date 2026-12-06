@@ -823,17 +823,15 @@ def commands_index_payload(serve_mod: Any, context: Any = None) -> dict[str, Any
     catalog = serve_mod.command_catalog
     try:
         commands = [command.to_dict() for command in serve_mod._served_http_commands(context)]
+        served_names = {command.name for command in serve_mod._served_commands(context)}
+        popular = [name for name in catalog.POPULAR if name in served_names]
         error = ""
     except catalog.CatalogUnavailable as exc:
-        commands, error = [], str(exc)
+        commands, popular, error = [], [], str(exc)
     payload: dict[str, Any] = {
         "commands": commands,
         "categories": dict(catalog.CATEGORIES),
-        "popular": [
-            name
-            for name in catalog.POPULAR
-            if any(command.name == name for command in serve_mod._served_commands(context))
-        ],
+        "popular": popular,
     }
     if error:
         payload["error"] = error

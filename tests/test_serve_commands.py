@@ -381,3 +381,16 @@ def test_local_open_help_reports_unavailable_registry(monkeypatch):
     monkeypatch.setattr(command_catalog, "by_name", boom)
     text = slash_helpers.commands_help_payload(ts, "/file_read")["text"]
     assert "Command catalog unavailable" in text
+
+
+def test_commands_index_survives_unavailable_registry(monkeypatch):
+    from sonder_runtime.interfaces.http.facades import slash_helpers
+
+    def boom(*_a, **_k):
+        raise command_catalog.CatalogUnavailable("registry unreadable")
+
+    monkeypatch.setattr(command_catalog, "catalog", boom)
+    payload = slash_helpers.commands_index_payload(ts)
+    assert payload["commands"] == []
+    assert payload["popular"] == []
+    assert "registry unreadable" in payload["error"]
