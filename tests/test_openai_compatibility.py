@@ -280,3 +280,55 @@ def test_responses_usage_emits_the_responses_detail_objects():
         "output_tokens_details": {"reasoning_tokens": 0},
         "total_tokens": 2,
     }
+
+
+def test_responses_usage_preserves_cache_write_tokens_in_input_tokens_details():
+    from sonder_runtime.application.protocol.openai_compatibility import CanonicalResponse
+
+    def usage_of(usage):
+        return OpenAICompatibility.render(
+            CanonicalResponse(
+                operation="responses", response_id="resp-cw", model="sonder",
+                text="answer", finish_reason="stop", usage=usage,
+            )
+        )["usage"]
+
+    # Chat-shaped prompt_tokens_details.cache_write_tokens -> input_tokens_details.cache_write_tokens
+    assert usage_of({
+        "prompt_tokens": 20,
+        "completion_tokens": 5,
+        "total_tokens": 25,
+        "prompt_tokens_details": {"cached_tokens": 8, "cache_write_tokens": 6},
+    }) == {
+        "input_tokens": 20,
+        "input_tokens_details": {"cached_tokens": 8, "cache_write_tokens": 6},
+        "output_tokens": 5,
+        "output_tokens_details": {"reasoning_tokens": 0},
+        "total_tokens": 25,
+    }
+    # Responses-shaped input_tokens_details.cache_write_tokens is preserved (including explicit 0).
+    assert usage_of({
+        "input_tokens": 10,
+        "input_tokens_details": {"cached_tokens": 2, "cache_write_tokens": 0},
+        "output_tokens": 3,
+        "output_tokens_details": {"reasoning_tokens": 0},
+        "total_tokens": 13,
+    }) == {
+        "input_tokens": 10,
+        "input_tokens_details": {"cached_tokens": 2, "cache_write_tokens": 0},
+        "output_tokens": 3,
+        "output_tokens_details": {"reasoning_tokens": 0},
+        "total_tokens": 13,
+    }
+    # Top-level cache_write_tokens folds into input_tokens_details without leaking at top level.
+    assert usage_of({
+        "prompt_tokens": 12,
+        "completion_tokens": 4,
+        "cache_write_tokens": 9,
+    }) == {
+        "input_tokens": 12,
+        "input_tokens_details": {"cached_tokens": 0, "cache_write_tokens": 9},
+        "output_tokens": 4,
+        "output_tokens_details": {"reasoning_tokens": 0},
+        "total_tokens": 16,
+    }

@@ -447,6 +447,12 @@ def idempotent_http_action(
             with contextlib.suppress(*storage_errors):
                 receipts_store.finish(cache_key, uncertain=True)
             raise
+        if getattr(result, "unadmitted_idempotent_refusal", False):
+            release_receipt = getattr(receipts_store, "release", None)
+            if callable(release_receipt):
+                with contextlib.suppress(*storage_errors):
+                    release_receipt(cache_key)
+            return result
         try:
             receipts_store.finish(
                 cache_key,
@@ -464,8 +470,11 @@ def idempotent_http_action(
         durable_factory,
         cache_ttl_seconds=receipts_store.completed_ttl_seconds(),
         cache_result=lambda result: not (
-            isinstance(result, IdempotencyRefusal)
-            and result.code in ("IDEMPOTENCY_CAPACITY_EXHAUSTED", "IDEMPOTENCY_KEY_REUSED")
+            (
+                isinstance(result, IdempotencyRefusal)
+                and result.code in ("IDEMPOTENCY_CAPACITY_EXHAUSTED", "IDEMPOTENCY_KEY_REUSED")
+            )
+            or bool(getattr(result, "unadmitted_idempotent_refusal", False))
         ),
     )
 

@@ -301,3 +301,72 @@ def test_peer_rejects_non_bytes_response_body():
     peer._opener = Opener()
     with pytest.raises(TransferError, match="PEER_PROTOCOL"):
         peer.inspect("0" * 32)
+
+
+def test_production_artifact_transfer_enforces_shared_ip_auth_rate_limiter(
+    tmp_path, monkeypatch,
+):
+    import http.client
+    from sonder_runtime.adapters.web import lifecycle as sonder_lifecycle
+    from sonder_runtime.bootstrap.artifact_transfer import ArtifactTransferBinding
+    from sonder_runtime.interfaces.http import serve
+    from sonder_runtime.platform.artifact_transfer_config import ArtifactTransferConfig
+    from sonder_runtime.platform.config import Secrets, SonderConfig, StateConfig
+
+    valid_key = "transfer-" + "k" * 32
+    config = SonderConfig(
+        state=StateConfig(home=str(tmp_path / "home")),
+        secrets=Secrets(api_key="admin-" + "a" * 32, artifact_transfer_key=valid_key),
+        artifact_transfer=ArtifactTransferConfig(
+            enabled=True,
+            store_dir=str(tmp_path / "private"),
+            principal_id="alice",
+            project_id="project-a",
+            peer_node_id="peer-b",
+            receiver_identity_id="receiver-a",
+            grant_id="grant-a",
+            expires_at=int(time.time()) + 3600,
+            can_read=True,
+            can_write=True,
+        ),
+    )
+    binding = ArtifactTransferBinding(lambda: config)
+    monkeypatch.setattr(serve, "_ARTIFACT_TRANSFER_BINDING", binding)
+    lc = sonder_lifecycle.get()
+    with lc._auth_lock:
+        lc._auth_buckets.clear()
+
+    http_server = ThreadingHTTPServer(("127.0.0.1", 0), serve.Handler)
+    http_server.daemon_threads = True
+    thread = threading.Thread(target=http_server.serve_forever, daemon=True)
+    thread.start()
+
+    def _call(token: str) -> int:
+        conn = http.client.HTTPConnection("127.0.0.1", http_server.server_port, timeout=10)
+        try:
+            conn.request(
+                "GET",
+                "/v1/artifact-transfers/recipient-attestation",
+                headers={"Authorization": f"Bearer {token}"},
+            )
+            resp = conn.getresponse()
+            resp.read()
+            return resp.status
+        finally:
+            conn.close()
+
+    try:
+        cap = int(sonder_lifecycle._AUTH_BUCKET_CAPACITY)
+        statuses = [_call("bad-transfer-secret") for _ in range(cap + 2)]
+        assert 401 in statuses
+        assert statuses[-1] == 429
+
+        # While throttled, even a valid artifact transfer key is refused with 429.
+        assert _call(valid_key) == 429
+    finally:
+        with lc._auth_lock:
+            lc._auth_buckets.clear()
+        http_server.shutdown()
+        http_server.server_close()
+        binding.close()
+        thread.join(timeout=5)

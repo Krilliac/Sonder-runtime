@@ -58,6 +58,7 @@
   "cloud": "dangerous",
   "cloud_models_status": "safe",
   "cloud_opt_in": "dangerous",
+  "code_infill": "ask",
   "codegen_build_loop": "execution",
   "command_registry_list": "safe",
   "commands": "safe",

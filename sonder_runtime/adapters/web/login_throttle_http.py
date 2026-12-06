@@ -16,7 +16,10 @@ from collections.abc import Callable, Mapping
 from typing import Any
 
 import sonder_runtime.adapters.web.lifecycle as sonder_lifecycle
-from sonder_runtime.adapters.security.login_throttle import LoginThrottled
+from sonder_runtime.adapters.security.login_throttle import (
+    LoginThrottled,
+    has_forwarded_headers,
+)
 
 # Same logger the routes used while they lived in serve.py.
 _serve_logger = logging.getLogger("sonder_runtime.interfaces.http.serve")
@@ -185,6 +188,7 @@ def handle_login(handler: Any, req: Mapping[str, Any], context: Mapping[str, Any
         token, account = admin_auth.login(
             conn, req.get("username", ""), req.get("password", ""),
             client_ip=handler._client_ip(),
+            forwarded=has_forwarded_headers(getattr(handler, "headers", None)),
         )
         _refund(handler)
         body: dict[str, Any] = {"ok": True, "token": token, "account": account}

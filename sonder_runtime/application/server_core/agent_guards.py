@@ -281,30 +281,67 @@ def check_project_scope_paths(
     return ""
 
 
+# `name:value` switch names a program parses as a switch name, never as the
+# drive of a drive-relative path.  For a listed name only the reading that
+# starts at its last letter (`t:Build` of `/t:Build`, `c:preprocessor` of
+# `/Zc:preprocessor`, `y:Configuration=Release` of `/property:...`) is
+# dropped; the value after the colon and after any `=` is still checked
+# (`/t:C:x`, `/p:x=C:y`, `/p:z=a.b;C:y`).  A one- to three-letter name always
+# yields that reading (interpreter_argv.expand_argv_path_candidates); a longer
+# one only when a `.`, `~`, `/`, `\` or `=` in its value makes every glued
+# prefix a candidate.  cmake is listed because `cmake --build b -- /p:...`
+# hands msbuild switches on.
+_MSBUILD_SWITCHES = frozenset({
+    "t", "p", "m", "v", "r", "l", "q",
+    "tv", "nr", "bl", "fl", "dl", "ds", "pp", "ts", "rp", "tl",
+    "clp", "flp", "dfl", "err", "val", "tlp",
+    "target", "property", "maxcpucount", "verbosity", "toolsversion",
+    "restoreproperty", "logger", "binarylogger", "consoleloggerparameters",
+    "fileloggerparameters", "warnaserror", "warnasmessage", "nowarn",
+})
+_KEYWORD_SWITCH_NAMES: dict[str, frozenset[str]] = {
+    "msbuild": _MSBUILD_SWITCHES,
+    "dotnet": _MSBUILD_SWITCHES,
+    "cmake": _MSBUILD_SWITCHES,
+    "cl": frozenset({"zc", "fp", "std", "zh"}),
+    "clang-cl": frozenset({"zc", "fp", "std", "zh"}),
+    "link": frozenset({"opt", "wx"}),
+    "lld-link": frozenset({"opt", "wx"}),
+    "ruby": frozenset({"w"}),
+    "java": frozenset({"xx", "ea", "da"}),
+    "javaw": frozenset({"xx", "ea", "da"}),
+    "javac": frozenset({"g"}),
+    "csc": frozenset({"t"}),
+    "findstr": frozenset({"c"}),
+    "robocopy": frozenset({"r", "w"}),
+}
+_SWITCH_NAME_RE = re.compile(r"[-/]+([A-Za-z]+):")
+
+
+def _program_stem(token: str) -> str:
+    """Casefolded program basename without a trailing ``.exe``."""
+    name = _interpreter_argv.program_name(token)
+    return name[:-4] if name.endswith(".exe") else name
+
+
 def argv_value_outside_root(
     raw: str, base: Path, root: Path, *, switch_body: bool = False,
 ) -> bool:
     """Return whether one argv value names a path outside ``root``.
 
-    ``switch_body`` marks ``raw`` as the argv token minus its leading ``-``
-    (or Windows ``/``), one of the glued-option readings of a switch.
+    ``switch_body`` is retained for caller compatibility; Windows drive-relative
+    candidates (``[A-Za-z]:`` without a separator) are refused unconditionally.
+    Which glued positions of a switch become candidates is decided by
+    ``interpreter_argv.expand_argv_path_candidates`` and the short-switch
+    table in :func:`check_project_execution_arguments`.
     """
-    if (
-        os.name == "nt"
-        and re.match(r"[A-Za-z]:(?![\\/])", raw)
-        and not (switch_body and "=" in raw)
-    ):
+    _ = switch_body
+    if os.name == "nt" and re.match(r"[A-Za-z]:(?![\\/])", raw):
         # A drive letter and colon with no separator after it (`C:`,
         # `C:secret`, `C:secret::$DATA`, `D:x:stream`, `C:a=b`) is
         # drive-relative: Windows resolves it against that drive's
         # per-process current directory, not `base`, and pathlib's join
-        # would fold it into `base` when both are on the same drive.  It is
-        # never admitted.  A one-letter name with a stream (`a:stream`) is
-        # read by Windows as drive A: and is refused the same way.  The one
-        # exception is a switch of the `/p:Name=Value` shape: its body
-        # `p:Name=Value` is a property assignment the program receives with
-        # its prefix, and every value after `=` is checked as its own
-        # candidate.
+        # would fold it into `base` when both are on the same drive.
         return True
     drive_match = re.search(r"[A-Za-z]:[\\/]", raw)
     if drive_match:
@@ -501,6 +538,9 @@ def check_project_execution_arguments(
         )
         if prog_err:
             return prog_err
+    keyword_switches: frozenset[str] = frozenset().union(
+        *(_KEYWORD_SWITCH_NAMES.get(_program_stem(tok), ()) for tok in program_tokens)
+    )
     for raw_item in argv:
         net_bad, candidates = _interpreter_argv.expand_argv_path_candidates(
             raw_item, is_windows=is_windows,
@@ -510,8 +550,12 @@ def check_project_execution_arguments(
                 "agent project execution rejected: an argv path uses a %s"
                 % _network_spelling.REFUSAL
             )
-        # The token as expand_argv_path_candidates reads it, minus a switch prefix.
         token = str(raw_item or "").strip().strip("\"'").lstrip("@=,;")
+        if is_windows and keyword_switches:
+            name_match = _SWITCH_NAME_RE.match(token)
+            if name_match and name_match.group(1).casefold() in keyword_switches:
+                name_reading = token.lstrip("-/")[len(name_match.group(1)) - 1:]
+                candidates = tuple(c for c in candidates if c != name_reading)
         is_switch = token.startswith("-") or (is_windows and token.startswith("/"))
         body = token[1:] if is_switch else ""
         if root is not None and any(

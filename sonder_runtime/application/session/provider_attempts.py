@@ -422,6 +422,7 @@ MODEL_ERROR_KIND_CODES = {
     "request": "DEPENDENCY_UNAVAILABLE",
     "protocol": "DEPENDENCY_UNAVAILABLE",
     "empty_response": "DEPENDENCY_UNAVAILABLE",
+    "model_output_empty": "MODEL_OUTPUT_EMPTY",
 }
 
 

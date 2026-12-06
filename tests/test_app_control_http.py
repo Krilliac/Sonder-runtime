@@ -1735,3 +1735,151 @@ def test_repeated_bad_credentials_trip_shared_auth_limiter(http_control, monkeyp
     )
     assert shared_status == 429
     assert shared_body["error"]["code"] == "AUTH_RATE_LIMITED"
+
+
+def test_authenticated_sprayer_cannot_hold_new_users_at_429(tmp_path, monkeypatch):
+    """One authenticated account spraying /64s or post-auth 4xx must not lock out new users."""
+    from sonder_runtime.interfaces.http import app_control as wire
+
+    server, thread, token, credential, origin = _proxied_http_control(
+        tmp_path, monkeypatch
+    )
+    try:
+        monkeypatch.setattr(wire, "_GLOBAL_RATE_LIMIT", 5)
+        monkeypatch.setattr(wire, "_RECENT_OK_MAX", 6)
+        monkeypatch.setattr(wire, "_RECENT_OK_PER_ACCOUNT", 2, raising=False)
+        monkeypatch.setattr(wire, "_RATE_MAX", 6, raising=False)
+        port = server.server_port
+
+        def headers_for(xff):
+            return {
+                "Origin": origin,
+                "Authorization": "Bearer deployment-key",
+                "X-Sonder-Account-Token": token,
+                "X-Sonder-App-Control": credential,
+                "X-Forwarded-For": xff,
+            }
+
+        # 1) Sprayer succeeds across more /64s than _RATE_MAX and _RECENT_OK_MAX.
+        for idx in range(1, 10):
+            status, _, _ = request(
+                port, "GET", "/v1/app-control/selection",
+                headers=headers_for(f"2001:db8:1:{idx:x}::1"),
+            )
+            assert status == 200
+
+        # 2) Sprayer also sends >_GLOBAL_RATE_LIMIT post-auth 400 requests.
+        for idx in range(1, 8):
+            status, _, _ = request(
+                port, "POST", "/v1/app-control/select",
+                headers={
+                    **headers_for(f"2001:db8:2:{idx:x}::1"),
+                    "Content-Type": "application/json",
+                },
+                body={"unexpected": True},
+            )
+            assert status == 400
+
+        # 3) A brand-new user IP must still be admitted (200), not held at 429.
+        new_status, _, new_body = request(
+            port, "GET", "/v1/app-control/selection",
+            headers=headers_for("198.51.100.77"),
+        )
+        assert new_status == 200
+        assert new_body == {"ok": True, "selection": None}
+        # And the new user must be recorded in _RECENT_OK (sprayer could not fill all slots).
+        assert "198.51.100.77" in wire._RECENT_OK
+    finally:
+        server.shutdown()
+        server.server_close()
+        thread.join(timeout=5)
+        _reset_test_wire_admission()
+
+
+def test_stale_session_poller_does_not_charge_shared_auth_bucket(http_control, monkeypatch):
+    """Polling /v1/app-control with an expired or revoked real session must not lock out login/models."""
+    import sonder_runtime.adapters.web.lifecycle as sonder_lifecycle
+
+    lifecycle = sonder_lifecycle.RuntimeLifecycle()
+    monkeypatch.setattr(sonder_lifecycle, "get", lambda: lifecycle)
+    port, token, binding = http_control
+    credential = invoke(
+        binding,
+        token,
+        "enroll",
+        dict(command_id="enroll-stale", project="project1", password="test-password"),
+    )[1]["control_token"]
+
+    # Expire the real account session in accounts.db so it becomes a stale session.
+    conn = binding._open()
+    try:
+        conn.execute("UPDATE account_sessions SET expires_ts = 1")
+        conn.commit()
+    finally:
+        conn.close()
+
+    # Poll 12 times (> shared auth bucket threshold of 10).
+    for _ in range(12):
+        status, _, body = request(
+            port,
+            "GET",
+            "/v1/app-control/selection",
+            headers={
+                "Authorization": "Bearer deployment-key",
+                "X-Sonder-Account-Token": token,
+                "X-Sonder-App-Control": credential,
+            },
+        )
+        assert status == 401
+        assert body["error"]["code"] == "APP_CONTROL_AUTH_REQUIRED"
+
+    # Shared auth bucket must NOT be tripped: /v1/models (and login) remain reachable.
+    models_status, _, _ = request(
+        port,
+        "GET",
+        "/v1/models",
+        headers={"Authorization": "Bearer deployment-key"},
+    )
+    assert models_status != 429
+
+
+def test_stale_control_session_poller_does_not_charge_shared_auth_bucket(http_control, monkeypatch):
+    """Polling with a live account session and an expired real control session does not trip shared auth."""
+    import sonder_runtime.adapters.web.lifecycle as sonder_lifecycle
+
+    lifecycle = sonder_lifecycle.RuntimeLifecycle()
+    monkeypatch.setattr(sonder_lifecycle, "get", lambda: lifecycle)
+    port, token, binding = http_control
+    enrolled = invoke(
+        binding,
+        token,
+        "enroll",
+        dict(command_id="enroll-stale-ctrl", project="project1", password="test-password"),
+    )[1]
+    credential = enrolled["control_token"]
+
+    # Advance the binding clock past control session expiry.
+    expired_now = float(enrolled["expires_at"]) + 60.0
+    monkeypatch.setattr(binding, "_clock", lambda: expired_now)
+
+    for _ in range(12):
+        status, _, body = request(
+            port,
+            "GET",
+            "/v1/app-control/selection",
+            headers={
+                "Authorization": "Bearer deployment-key",
+                "X-Sonder-Account-Token": token,
+                "X-Sonder-App-Control": credential,
+            },
+        )
+        assert status == 401
+        assert body["error"]["code"] == "APP_CONTROL_AUTH_REQUIRED"
+
+    models_status, _, _ = request(
+        port,
+        "GET",
+        "/v1/models",
+        headers={"Authorization": "Bearer deployment-key"},
+    )
+    assert models_status != 429
