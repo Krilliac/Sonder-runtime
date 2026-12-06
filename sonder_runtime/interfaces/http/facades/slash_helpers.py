@@ -802,9 +802,24 @@ def served_tool_manifest(serve_mod: Any, context: Any) -> str:
 
 def served_tool_capability_manifest(serve_mod: Any, context: Any) -> str:
     """Fingerprint the served, caller-visible command schema surface only."""
-    rows = [command.to_dict() for command in serve_mod._served_commands(context)]
+    commands = serve_mod._served_commands(context)
+    registered = getattr(serve_mod.server.mcp._tool_manager, "_tools", {})
+    records: dict[str, Any] = {}
+    for command in commands:
+        tool = registered.get(command.tool) if command.tool else None
+        if tool is None:
+            records["command:" + command.name] = command.to_dict()
+        else:
+            records["tool:" + str(command.tool)] = {
+                "name": str(command.tool),
+                "description": str(getattr(tool, "description", "")),
+                "parameters": getattr(tool, "parameters", {}),
+                "output_schema": getattr(tool, "output_schema", {}),
+            }
+    rows = [records[key] for key in sorted(records)]
     canonical = json.dumps(
         rows, ensure_ascii=False, sort_keys=True, separators=(",", ":"),
+        default=str,
     )
     return json.dumps(
         {

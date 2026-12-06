@@ -394,3 +394,15 @@ def test_commands_index_survives_unavailable_registry(monkeypatch):
     assert payload["commands"] == []
     assert payload["popular"] == []
     assert "registry unreadable" in payload["error"]
+
+
+def test_served_capability_digest_covers_full_tool_schema(monkeypatch):
+    context = {"mode": "local-open", "authorized": True, "api_key": False}
+    served = ts._served_commands(context)
+    registered = ts.server.mcp._tool_manager._tools
+    command = next(c for c in served if c.tool in registered)
+    tool = registered[command.tool]
+    before = json.loads(ts._served_tool_capability_manifest(context))["sha256"]
+    monkeypatch.setattr(tool, "description", str(tool.description) + " drifted")
+    after = json.loads(ts._served_tool_capability_manifest(context))["sha256"]
+    assert before != after
