@@ -19445,6 +19445,10 @@ def agent(
         # response to unverified (or terminally failed/cancelled). Completing
         # the nested span must not overwrite that host-observed outcome merely
         # to format an end report.
+        # Format from a copy: ``response`` is the live outer span, which is
+        # still running and must not be published as complete or have its
+        # elapsed time rewritten by this nested call.
+        response = dict(response)
         if response.get("status") in ("", "running"):
             response["status"] = "complete"
         response["elapsed_ms"] = int((time.time() - response["started_at"]) * 1000)
