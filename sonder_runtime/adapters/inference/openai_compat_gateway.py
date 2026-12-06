@@ -109,6 +109,7 @@ from ...domain.common.errors import (
     Forbidden,
     InternalFailure,
     InvalidInput,
+    ModelOutputEmpty,
     SonderError,
 )
 from ...domain.gpu_admission import AdmissionLane, RefusalReason
@@ -2283,9 +2284,10 @@ class OpenAICompatibleGateway:
         else:
             raise DependencyUnavailable("endpoint returned an invalid message")
         text = message.get("content")
+        reasoning = message.get("reasoning_content") or message.get("reasoning")
         try:
-            return require_model_text(text)
-        except DependencyUnavailable as exc:
+            return require_model_text(text, reasoning=reasoning)
+        except (DependencyUnavailable, ModelOutputEmpty) as exc:
             # A thinking-only completion can legitimately contain no visible
             # text when the provider consumed its cap. Preserve the provider's
             # finish reason so the agent decision loop can perform its bounded

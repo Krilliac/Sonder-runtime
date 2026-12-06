@@ -7,6 +7,7 @@ import threading
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from typing import Any
 
+import pytest
 import sonder_doctor
 from sonder_runtime.adapters.inference import exchange_transport, gpu_residency
 from sonder_runtime.adapters.inference.sonder_inference_gateway import (
@@ -28,6 +29,14 @@ from sonder_runtime.domain.inference_profiles import (
 )
 
 PRIMARY = "http://127.0.0.1:18437"
+
+
+@pytest.fixture(autouse=True)
+def _clear_doctor_plan_cache():
+    """The doctor's plan cache is module-level; keep tests independent of each other."""
+    sonder_doctor.clear_inference_plan_cache()
+    yield
+    sonder_doctor.clear_inference_plan_cache()
 NODE1 = "https://192.0.2.20:8443"
 NODE1_TOKEN = "n" * 32
 PRIMARY_KEY = "p" * 32

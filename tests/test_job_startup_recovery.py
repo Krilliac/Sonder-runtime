@@ -890,7 +890,7 @@ def test_missing_application_is_logged_at_info(caplog):
     assert any(r.levelno == logging.INFO and "skipped" in r.getMessage() for r in caplog.records)
 
 
-def _run_serve_main(monkeypatch, tmp_path, application, *, during_shutdown=None):
+def _run_serve_main(monkeypatch, tmp_path, application, *, during_shutdown=None, work_runner=None):
     """Run serve.main to the listener with every heavy collaborator replaced."""
     def drain(_reason):
         if during_shutdown is not None:
@@ -932,7 +932,14 @@ def _run_serve_main(monkeypatch, tmp_path, application, *, during_shutdown=None)
     monkeypatch.setattr(ts, "_validate_bind_security", lambda _host, **_kwargs: None)
     monkeypatch.setattr(ts, "_machine_host_names", lambda: None)
     monkeypatch.setattr(ts, "_selected_listener_port", lambda _config: 0)
-    monkeypatch.setattr(ts, "_WORK_RUNNER", SimpleNamespace(reconcile=lambda: None))
+    if work_runner is None:
+        work_runner = SimpleNamespace(
+            reconcile=lambda: None,
+            start_periodic_reconcile=lambda: 0,
+            start_periodic_reconcile_logged=lambda _logger: None,
+            stop_periodic_reconcile=lambda: None,
+        )
+    monkeypatch.setattr(ts, "_WORK_RUNNER", work_runner)
     monkeypatch.setattr(ts, "_register_telemetry_drain", lambda *_a, **_k: False)
     monkeypatch.setattr(ts, "_live_telemetry_application", lambda: None)
     monkeypatch.setattr(ts, "_warn_if_local_open", lambda: None)
@@ -995,3 +1002,28 @@ def test_instance_lock_is_held_through_drain_and_listener_close(monkeypatch, tmp
     _run_serve_main(monkeypatch, tmp_path, _recording_application(lambda **_k: _EMPTY_REPORT),
                     during_shutdown=probe)
     assert held == {"drain": True, "listener-close": True}
+
+
+def test_shutdown_cleanup_survives_a_runner_without_a_stop_method(monkeypatch, tmp_path):
+    lock = str(tmp_path / "jobs.db.instance.lock")
+    held = {}
+
+    def probe(stage):
+        try:
+            with exclusive_file_lock(lock, timeout=0):
+                held[stage] = False
+        except LockTimeout:
+            held[stage] = True
+
+    runner = SimpleNamespace(
+        reconcile=lambda: None,
+        start_periodic_reconcile=lambda: 0,
+        start_periodic_reconcile_logged=lambda _logger: None,
+    )
+    with pytest.raises(RuntimeError, match="work-reconciler"):
+        _run_serve_main(monkeypatch, tmp_path, _recording_application(lambda **_k: _EMPTY_REPORT),
+                        during_shutdown=probe, work_runner=runner)
+    # Drain and listener close still ran, under the lock, despite the missing method.
+    assert held == {"drain": True, "listener-close": True}
+    with exclusive_file_lock(lock, timeout=1):
+        pass

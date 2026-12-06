@@ -105,12 +105,14 @@ def _isolate_runtime_home():
     that override behind makes later tests write into an earlier test's home
     even when they set their own database environment variables.
     """
-    from sonder_runtime.platform import paths
+    from sonder_runtime.platform import config_files, paths
 
     previous = paths._configured_home()
+    config_files.reset_config_paths()
     try:
         yield
     finally:
+        config_files.reset_config_paths()
         if previous is None:
             paths.reset_home()
         else:
@@ -207,6 +209,20 @@ def _no_incidental_prewarm(request, monkeypatch):
     """
     if request.node.get_closest_marker("real_prewarm") is None:
         monkeypatch.setenv("SONDER_PREWARM", "0")
+
+
+@pytest.fixture(autouse=True)
+def _no_bound_serving_stop(monkeypatch):
+    """Start every test with no serving stop bound for prewarm loads.
+
+    An in-process ``serve.main`` binds its stop event in ``startup_prewarm`` and
+    leaves it bound (and set) after it returns, which would end the retries of a
+    later test's prewarm load. Only a module some test already imported can hold
+    a binding, so nothing is imported here.
+    """
+    module = sys.modules.get("sonder_runtime.adapters.inference.startup_prewarm")
+    if module is not None:
+        monkeypatch.setattr(module, "_serving_stop", None)
 
 
 @pytest.fixture(autouse=True)

@@ -9,7 +9,14 @@ this module owns the bootstrap-facing diagnostic policy around that loader.
 from __future__ import annotations
 
 import logging
-from typing import TYPE_CHECKING, cast
+import os
+from typing import TYPE_CHECKING, Any, cast
+
+from sonder_runtime.platform import paths
+from sonder_runtime.platform.config_files import (
+    recorded_config_paths,
+    resolve_config_file,
+)
 
 if TYPE_CHECKING:
     from collections.abc import Callable
@@ -17,6 +24,62 @@ if TYPE_CHECKING:
     from sonder_runtime.platform.config import SonderConfig
 
 logger = logging.getLogger(__name__)
+
+
+def _resolved_paths() -> tuple[str | None, str | None]:
+    """Return the ``(toml, secrets)`` paths the server itself loaded.
+
+    The server records the paths it resolved (CLI flag, environment, home) once
+    at startup; those are authoritative, including "no file".  Before that (a
+    standalone doctor run) fall back to ``SONDER_CONFIG``/``SONDER_SECRETS``,
+    then to the environment-derived home, never the typed ``[state].home``
+    override, which would point at a file the server never loaded.
+    """
+    recorded = recorded_config_paths()
+    if recorded is not None:
+        return recorded
+    home = paths.environment_home()
+    return (
+        resolve_config_file(None, "SONDER_CONFIG", "sonder.toml", home),
+        resolve_config_file(None, "SONDER_SECRETS", "sonder.env", home),
+    )
+
+
+def _stamp(path: str | None) -> tuple[int, int] | None:
+    if path is None:
+        return None
+    try:
+        stat = os.stat(path)
+    except OSError:
+        return None
+    return stat.st_mtime_ns, stat.st_size
+
+
+_cache: tuple[object, tuple[object, ...], SonderConfig] | None = None
+
+
+def _load(sonder_config: Any) -> SonderConfig:
+    """Load the typed config from the resolved files, reusing an unchanged parse.
+
+    The cache key is the loader, both paths with their (mtime, size) and the
+    ``SONDER_*`` environment, so editing a file or the environment reloads.
+    """
+    global _cache
+    toml_path, secrets_path = _resolved_paths()
+    key: tuple[object, ...] = (
+        toml_path,
+        _stamp(toml_path),
+        secrets_path,
+        _stamp(secrets_path),
+        tuple(sorted((k, v) for k, v in os.environ.items() if k.startswith("SONDER_"))),
+    )
+    loader = sonder_config.load_config
+    cached = _cache
+    if cached is not None and cached[0] is loader and cached[1] == key:
+        return cached[2]
+    cfg = cast("SonderConfig", loader(toml_path, secrets_path=secrets_path))
+    _cache = (loader, key, cfg)
+    return cfg
 
 
 def load_config_or_none() -> SonderConfig | None:
@@ -30,8 +93,7 @@ def load_config_or_none() -> SonderConfig | None:
         logger.debug(f"load_config_or_none: platform config import failed: {exc}")
         return None
     try:
-        cfg = sonder_config.load_config()
-        logger.info(f"configuration loaded, profile={getattr(cfg, 'profile', 'unknown')!r}")
+        cfg = _load(sonder_config)
         logger.debug(f"load_config_or_none: config loaded, profile={getattr(cfg, 'profile', '?')!r}")
         return cfg
     except Exception as exc:
@@ -61,7 +123,7 @@ def check_config() -> Callable[[], dict[str, str]]:
     def check() -> dict[str, str]:
         logger.debug("check_config: executing config validation")
         try:
-            config = sonder_config.load_config()
+            config = _load(sonder_config)
         except sonder_config.ConfigError as exc:
             logger.error(f"configuration is invalid, doctor check reports failure", exc_info=True)
             logger.warning(f"configuration is invalid: {exc}")

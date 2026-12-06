@@ -452,12 +452,13 @@ def _public_account_row(row) -> dict:
 def login(
     conn: sqlite3.Connection, username: str, password: str, *,
     client_ip: str | None = None,
+    forwarded: bool = False,
 ) -> tuple[str, dict]:
     init(conn)
     username = _username(username, generic_error=True)
     password = _password(password, generic_error=True)
     throttle_key = _throttle_key(conn, username)
-    decision = login_throttle.check(throttle_key, client_ip)
+    decision = login_throttle.check(throttle_key, client_ip, forwarded=forwarded)
     if not decision.allowed:
         raise login_throttle.LoginThrottled(decision.retry_after_seconds)
     row = conn.execute("SELECT * FROM accounts WHERE username=?", (username,)).fetchone()
@@ -474,7 +475,10 @@ def login(
     if row["banned"]:
         login_throttle.record_failure(throttle_key)
         raise PermissionError("account is banned")
-    login_throttle.record_success(throttle_key, client_ip)
+    # A forwarded request resolving to loopback is not the direct operator:
+    # never mark the loopback address familiar from it.
+    familiar_ip = None if forwarded and login_throttle.is_loopback(client_ip) else client_ip
+    login_throttle.record_success(throttle_key, familiar_ip)
     now = _now()
     token = _new_token()
     # Two statements, each served by its own index (an OR across columns is a
