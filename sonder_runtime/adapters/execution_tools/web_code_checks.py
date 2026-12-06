@@ -70,6 +70,7 @@ _MISSING_DEP = re.compile(
 # against the start probe's output.
 _RUNTIME_DID_NOT_START = re.compile(
     r"Assertion failed: \(0\) == \(uv_thread_create\(|"
+    r"Assertion `\(0\) == \(uv_thread_create\(|"  # Node 18 quotes the expression
     r"Fatal process out of memory: Failed to reserve virtual memory"
 )
 # Languages whose runtime is probed once before a block runs: language -> (runtime
@@ -350,9 +351,13 @@ def _run_in_tmp(
         )
 
 
+# Exit status the strip script uses when this node has no ``stripTypeScriptTypes``
+# (Node < 22.13): the runtime lacks the feature, so the block is unchecked, not wrong.
+NO_STRIP_TYPES_EXIT = 77
 _STRIP_TYPES = (
     "const m=require('node:module');"
-    "process.stdout.write(m.stripTypeScriptTypes(require('fs').readFileSync(process.argv[1],'utf8')))"
+    "if(typeof m.stripTypeScriptTypes!=='function')process.exit(%d);" % NO_STRIP_TYPES_EXIT
+    + "process.stdout.write(m.stripTypeScriptTypes(require('fs').readFileSync(process.argv[1],'utf8')))"
 )
 
 
@@ -373,6 +378,8 @@ def _check_typescript(code: str, timeout: float) -> dict[str, Any]:
         returncode, stdout, stderr, timed_out = code_check._run_external_process(
             [node, "-e", _STRIP_TYPES, path], timeout, cwd=tmp,
         )
+    if returncode == NO_STRIP_TYPES_EXIT or "stripTypeScriptTypes is not a function" in stderr:
+        return _unsure()
     verdict = _tool_verdict(returncode, "", stderr, timed_out, tmp, pattern=r"Error")
     if verdict["error"] or verdict["inconclusive"]:
         return verdict

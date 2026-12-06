@@ -22,6 +22,11 @@ ABORT_STDERR = {
         "../src/node_platform.cc:109\n"
         "  #  Assertion failed: (0) == (uv_thread_create(t.get(), start_thread, this))\n"
     ),
+    "threads-node18": (
+        "node[1234]: ../src/node_platform.cc:68:std::unique_ptr<long unsigned int> "
+        "node::WorkerThreadsTaskRunner::DelayedTaskScheduler::Start(): "
+        "Assertion `(0) == (uv_thread_create(t.get(), start_thread, this))' failed.\n"
+    ),
     "address-space": "#\n# Fatal process out of memory: Failed to reserve virtual memory for CodeRange\n#\n",
 }
 

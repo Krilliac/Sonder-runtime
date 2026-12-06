@@ -176,6 +176,25 @@ def test_typescript_types_are_stripped_not_executed():
     assert enum["error"] is None and enum["inconclusive"] is True
 
 
+@pytest.mark.parametrize("stderr,returncode", [
+    # Node 18 has no node:module.stripTypeScriptTypes: the TypeError is the runtime's
+    # missing feature, not a defect in the model's code.
+    ("[eval]:1\nTypeError: m.stripTypeScriptTypes is not a function\n", 1),
+    # The guard in the strip script reports the same condition with a sentinel exit.
+    ("", web_code_checks.NO_STRIP_TYPES_EXIT),
+])
+def test_typescript_without_strip_types_is_inconclusive_not_a_defect(monkeypatch, stderr, returncode):
+    monkeypatch.setattr(web_code_checks, "_which", lambda *names: "node")
+    monkeypatch.setattr(
+        web_code_checks.code_check, "_run_external_process",
+        lambda *a, **k: (returncode, "", stderr, False),
+    )
+    verdict = web_code_checks.check_block(
+        "typescript", "const x: number = 1;", allow_execution=False,
+    )
+    assert verdict["error"] is None and verdict["inconclusive"] is True
+
+
 def test_data_formats_are_parsed_in_process():
     assert web_code_checks.check_block("json", '{"a": }', allow_execution=False)["error"]
     assert web_code_checks.check_block("json", '{"a": 1}', allow_execution=False)["error"] is None
