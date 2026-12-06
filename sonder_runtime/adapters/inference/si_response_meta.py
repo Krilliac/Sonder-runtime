@@ -9,8 +9,8 @@ document, so one parser serves both shapes.
 
 Everything here fails soft: an absent or malformed object yields ``None`` /
 unchanged values and never raises.  Only a bounded, safe request id and
-short, length-capped warning codes are ever returned; no prompt or response
-text can pass through.
+warning codes matching ``[A-Za-z0-9._:-]{1,64}`` are ever returned; free-form
+strings are dropped so prompt or response text cannot pass through.
 """
 from __future__ import annotations
 
@@ -23,8 +23,9 @@ from dataclasses import dataclass
 
 # Same grammar the runtime accepts for cross-producer correlation ids.
 _REQUEST_ID = re.compile(r"[A-Za-z0-9._:-]{1,128}")
+_WARNING_CODE = re.compile(r"[A-Za-z0-9._:-]{1,64}")
 _MAX_WARNINGS = 8
-_MAX_WARNING_CHARS = 120
+_MAX_WARNING_CHARS = 64
 _MAX_SEEN = 512
 
 
@@ -53,11 +54,9 @@ def parse_si_meta(document: object) -> SiResponseMeta | None:
         raw_warnings = raw.get("warnings")
         if isinstance(raw_warnings, (list, tuple)):
             for item in raw_warnings:
-                if not isinstance(item, str):
+                if not isinstance(item, str) or not _WARNING_CODE.fullmatch(item):
                     continue
-                clean = "".join(ch if ch.isprintable() else " " for ch in item).strip()
-                if clean:
-                    warnings.append(clean[:_MAX_WARNING_CHARS])
+                warnings.append(item)
                 if len(warnings) >= _MAX_WARNINGS:
                     break
         if request_id is None and counts is None and not warnings:

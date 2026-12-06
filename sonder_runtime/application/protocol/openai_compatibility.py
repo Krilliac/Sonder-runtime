@@ -117,13 +117,21 @@ def _responses_messages(value: Any) -> tuple[dict[str, str], ...]:
     return _messages(messages)
 
 
-def _usage_detail(usage: Mapping[str, Any], names: tuple[str, str], field: str) -> int:
-    """One detail count from Responses- or chat-shaped usage; 0 when unreported."""
+def _optional_usage_detail(
+    usage: Mapping[str, Any], names: tuple[str, str], field: str,
+) -> int | None:
+    """One optional detail count from Responses- or chat-shaped usage, or None."""
     for name in names:
         details = usage.get(name)
         if isinstance(details, Mapping) and details.get(field) is not None:
             return int(details[field])
-    return 0
+    return None
+
+
+def _usage_detail(usage: Mapping[str, Any], names: tuple[str, str], field: str) -> int:
+    """One detail count from Responses- or chat-shaped usage; 0 when unreported."""
+    value = _optional_usage_detail(usage, names, field)
+    return 0 if value is None else value
 
 
 def _responses_usage(usage: Mapping[str, Any]) -> dict[str, Any]:
@@ -133,8 +141,9 @@ def _responses_usage(usage: Mapping[str, Any]) -> dict[str, Any]:
     ``input_tokens_details.cached_tokens``, ``output_tokens``,
     ``output_tokens_details.reasoning_tokens`` and ``total_tokens``.  The
     details come from the Responses names or the chat ``prompt_tokens_details``
-    / ``completion_tokens_details``; an unreported count is 0.  Chat-shaped
-    keys are never forwarded under their chat names.
+    / ``completion_tokens_details``; an unreported count is 0.  Optional
+    ``cache_write_tokens`` is forwarded under ``input_tokens_details`` when
+    reported.  Chat-shaped keys are never forwarded under their chat names.
     """
     if not usage:
         return {}
@@ -149,13 +158,23 @@ def _responses_usage(usage: Mapping[str, Any]) -> dict[str, Any]:
         if "output_tokens" in usage
         else usage.get("completion_tokens")
     )
+    folded_cache_write = False
     if input_tokens is not None:
         mapped["input_tokens"] = int(input_tokens)
-        mapped["input_tokens_details"] = {
+        input_details = {
             "cached_tokens": _usage_detail(
                 usage, ("input_tokens_details", "prompt_tokens_details"), "cached_tokens",
             ),
         }
+        cache_write = _optional_usage_detail(
+            usage, ("input_tokens_details", "prompt_tokens_details"), "cache_write_tokens",
+        )
+        if cache_write is None and usage.get("cache_write_tokens") is not None:
+            cache_write = int(usage["cache_write_tokens"])
+            folded_cache_write = True
+        if cache_write is not None:
+            input_details["cache_write_tokens"] = cache_write
+        mapped["input_tokens_details"] = input_details
     if output_tokens is not None:
         mapped["output_tokens"] = int(output_tokens)
         mapped["output_tokens_details"] = {
@@ -169,18 +188,21 @@ def _responses_usage(usage: Mapping[str, Any]) -> dict[str, Any]:
         mapped["total_tokens"] = int(mapped.get("input_tokens", 0)) + int(
             mapped.get("output_tokens", 0)
         )
+    skip_keys = {
+        "prompt_tokens",
+        "completion_tokens",
+        "input_tokens",
+        "output_tokens",
+        "total_tokens",
+        "input_tokens_details",
+        "output_tokens_details",
+        "prompt_tokens_details",
+        "completion_tokens_details",
+    }
+    if folded_cache_write:
+        skip_keys.add("cache_write_tokens")
     for key, value in usage.items():
-        if key not in {
-            "prompt_tokens",
-            "completion_tokens",
-            "input_tokens",
-            "output_tokens",
-            "total_tokens",
-            "input_tokens_details",
-            "output_tokens_details",
-            "prompt_tokens_details",
-            "completion_tokens_details",
-        }:
+        if key not in skip_keys:
             mapped[key] = value
     return mapped
 

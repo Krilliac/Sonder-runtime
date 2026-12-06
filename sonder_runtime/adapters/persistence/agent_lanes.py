@@ -1103,6 +1103,20 @@ class SQLiteAgentLaneStore:
         ):
             raise PermissionError("parent capability grant was revoked or expired")
 
+    def parent_grant_state(self, session):
+        with self._connection_scope() as conn:
+            row = conn.execute(
+                "SELECT revision,expires,revoked FROM agent_lane_parent_grants WHERE session_id=?",
+                (session,),
+            ).fetchone()
+        if row is None:
+            return None
+        return {
+            "revision": int(row["revision"]),
+            "expires": float(row["expires"]),
+            "revoked": bool(row["revoked"]),
+        }
+
     def read_lane(self, lane_id):
         with self._connection_scope() as conn:
             row = conn.execute(

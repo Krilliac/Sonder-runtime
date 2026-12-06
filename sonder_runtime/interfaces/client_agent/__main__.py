@@ -10,6 +10,7 @@ from .executor import CLIENT_AGENT_MODES
 from .server import (
     DEFAULT_CLIENT_AGENT_HOST,
     DEFAULT_CLIENT_AGENT_PORT,
+    MIN_CLIENT_AGENT_TOKEN_CHARS,
     create_client_agent_server,
 )
 
@@ -79,6 +80,13 @@ def main(argv: list[str] | None = None) -> int:
             file=sys.stderr,
         )
         return 2
+    explicit_token = (args.token or "").strip()
+    if explicit_token and len(explicit_token) < MIN_CLIENT_AGENT_TOKEN_CHARS:
+        print(
+            f"Error: explicit client_agent token must be at least {MIN_CLIENT_AGENT_TOKEN_CHARS} characters.",
+            file=sys.stderr,
+        )
+        return 2
     env_origins = [
         item.strip()
         for item in os.environ.get("SONDER_CLIENT_AGENT_ALLOWED_ORIGINS", "").split(",")
@@ -92,7 +100,8 @@ def main(argv: list[str] | None = None) -> int:
         mode=args.mode,
         max_mode=args.max_mode,
         allow_bypass=bool(args.confirm_bypass),
-        token=args.token or None,
+        token=explicit_token or None,
+        enforce_min_token_length=True,
         allowed_origins=allowed_origins,
     )
     bound_host, bound_port = server.server_address[:2]

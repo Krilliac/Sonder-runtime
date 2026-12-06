@@ -7,6 +7,7 @@ a large diff cannot grow the runtime process without bound.
 """
 from __future__ import annotations
 
+import contextlib
 import os
 from pathlib import Path
 import re
@@ -47,11 +48,14 @@ RUNTIME_STASH_TOOL = "runtime_source_stash"
 # so ``pop`` restores only a commit recorded here: a stash pushed from another
 # worktree is never one.  An applied record is never applied again.
 RUNTIME_STASH_LEDGER = "sonder-runtime-stashes"
+WORKTREE_STASH_LEDGER = "sonder-worktree-stashes"
 _RUNTIME_STASH_LEDGER_LIMIT = 64
 _LEDGER_APPLIED = "applied "
 _COMMIT_ID = re.compile(r"[0-9a-f]{40}(?:[0-9a-f]{24})?")
 # ``git stash drop`` reports "Dropped stash@{n} (<commit id>)"; only the id is read (the words are translated).
 _DROPPED_COMMIT = re.compile(r"\(([0-9a-f]{40}(?:[0-9a-f]{24})?)\)")
+_SHARED_STASH_LOCKS_GUARD = threading.Lock()
+_SHARED_STASH_LOCKS: dict[str, threading.Lock] = {}
 _TRUSTED_RUNTIME_ORIGINS = frozenset({
     "https://github.com/krilliac/sonder-runtime",
     "git@github.com:krilliac/sonder-runtime",
@@ -639,23 +643,225 @@ def recorded_recovery_stash_at(root, selector="stash@{0}", *, timeout=DEFAULT_TI
     Raises ``ValueError``, ``PermissionError`` or ``TimeoutError`` when git
     cannot answer, so a caller can refuse instead of guessing.
     """
-    root = Path(root)
+    commit = stash_commit_at(root, selector=selector, timeout=timeout)
+    if not commit:
+        return ""
+    common = _git_common_dir(root, timeout=timeout)
+    ledgers = [common / RUNTIME_STASH_LEDGER, *(common / "worktrees").glob("*/" + RUNTIME_STASH_LEDGER)]
+    return commit if any(commit in _ledger_records(ledger) for ledger in ledgers) else ""
+
+
+def _git_common_dir(root, *, timeout=DEFAULT_TIMEOUT):
+    common = _runtime_git_text(
+        Path(root), ["rev-parse", "--path-format=absolute", "--git-common-dir"],
+        operation="common directory probe", timeout=timeout,
+    )
+    if not common:
+        raise ValueError("git common directory probe returned no directory")
+    return Path(common)
+
+
+_STASH_LOCK_FILE = ".sonder-stash.lock"
+
+
+@contextlib.contextmanager
+def _cross_process_stash_file_lock(lock_path: Path, *, timeout: float = DEFAULT_TIMEOUT):
+    """Acquire an OS file lock on *lock_path* across processes sharing a git common dir."""
+    deadline = time.monotonic() + max(0.1, float(timeout))
+    fd = os.open(str(lock_path), os.O_CREAT | os.O_RDWR, 0o600)
+    locked = False
+    try:
+        if os.name == "nt":
+            import msvcrt
+
+            # Ensure at least 1 byte exists for msvcrt.locking region [0, 1).
+            if os.fstat(fd).st_size == 0:
+                os.write(fd, b"\0")
+            while True:
+                os.lseek(fd, 0, os.SEEK_SET)
+                try:
+                    msvcrt.locking(fd, msvcrt.LK_NBLCK, 1)
+                    locked = True
+                    break
+                except OSError:
+                    if time.monotonic() >= deadline:
+                        raise TimeoutError("timed out waiting for shared git stash lock") from None
+                    time.sleep(0.02)
+        else:
+            import fcntl
+
+            while True:
+                try:
+                    fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                    locked = True
+                    break
+                except OSError:
+                    if time.monotonic() >= deadline:
+                        raise TimeoutError("timed out waiting for shared git stash lock") from None
+                    time.sleep(0.02)
+        yield
+    finally:
+        if locked:
+            try:
+                if os.name == "nt":
+                    import msvcrt
+
+                    os.lseek(fd, 0, os.SEEK_SET)
+                    msvcrt.locking(fd, msvcrt.LK_UNLCK, 1)
+                else:
+                    import fcntl
+
+                    fcntl.flock(fd, fcntl.LOCK_UN)
+            except OSError:
+                pass
+        os.close(fd)
+
+
+@contextlib.contextmanager
+def shared_stash_lock(root, *, timeout=DEFAULT_TIMEOUT):
+    """Serialize stash mutations across threads and processes sharing a git common dir."""
+    common = _git_common_dir(root, timeout=timeout)
+    resolved = common.resolve()
+    key = os.path.normcase(str(resolved))
+    with _SHARED_STASH_LOCKS_GUARD:
+        lock = _SHARED_STASH_LOCKS.get(key)
+        if lock is None:
+            lock = threading.Lock()
+            _SHARED_STASH_LOCKS[key] = lock
+    if not lock.acquire(timeout=max(0.1, float(timeout))):
+        raise TimeoutError("timed out waiting for in-process git stash lock")
+    try:
+        with _cross_process_stash_file_lock(resolved / _STASH_LOCK_FILE, timeout=timeout):
+            yield
+    finally:
+        lock.release()
+
+
+def _worktree_stash_ledger(root, *, timeout=DEFAULT_TIMEOUT):
+    """The ``git_stash`` ledger file in ``root``'s own worktree git directory."""
+    git_dir = _runtime_git_text(
+        Path(root), ["rev-parse", "--absolute-git-dir"],
+        operation="git directory probe", timeout=timeout,
+    )
+    if not git_dir:
+        raise ValueError("git directory probe returned no directory")
+    return Path(git_dir) / WORKTREE_STASH_LEDGER
+
+
+def stash_entries(root, *, timeout=DEFAULT_TIMEOUT):
+    """Return ``(reference, commit, subject)`` tuples for ``root``'s shared stash list, newest first."""
+    return _stash_entries(Path(root), timeout=timeout)
+
+
+def stash_commit_at(root, selector="stash@{0}", *, timeout=DEFAULT_TIMEOUT):
+    """Return the commit id ``selector`` currently names, or ``""`` when absent."""
     named = _run_git(
-        root, ["rev-parse", "-q", "--verify", selector + "^{commit}"], timeout=timeout, max_output=16_384,
+        Path(root), ["rev-parse", "-q", "--verify", selector + "^{commit}"],
+        timeout=timeout, max_output=16_384,
     )
     if named["timed_out"]:
         raise TimeoutError("git stash probe timed out")
     commit = named["stdout"].strip()
     if named["returncode"] != 0 or not _COMMIT_ID.fullmatch(commit):
         return ""
-    common = _runtime_git_text(
-        root, ["rev-parse", "--path-format=absolute", "--git-common-dir"],
-        operation="common directory probe", timeout=timeout,
+    return commit
+
+
+def head_commit(root, *, timeout=DEFAULT_TIMEOUT):
+    """Return ``HEAD`` commit id for ``root``."""
+    return _runtime_git_text(Path(root), ["rev-parse", "HEAD"], operation="HEAD probe", timeout=timeout)
+
+
+def stash_parent_commit(root, commit, *, timeout=DEFAULT_TIMEOUT):
+    """Return ``commit^1`` (the base ``HEAD`` of a stash commit)."""
+    return _runtime_git_text(
+        Path(root), ["rev-parse", "--verify", commit + "^1"],
+        operation="stash parent probe", timeout=timeout,
     )
-    if not common:
-        raise ValueError("git common directory probe returned no directory")
-    ledgers = [Path(common) / RUNTIME_STASH_LEDGER, *(Path(common) / "worktrees").glob("*/" + RUNTIME_STASH_LEDGER)]
-    return commit if any(commit in _ledger_records(ledger) for ledger in ledgers) else ""
+
+
+def worktree_count(root, *, timeout=DEFAULT_TIMEOUT):
+    """Return the number of worktrees sharing ``root``'s repository."""
+    listed = _checked_git(
+        Path(root),
+        ["worktree", "list", "--porcelain"],
+        timeout=timeout, max_output=64_000, operation="worktree list",
+    )
+    count = sum(1 for line in listed["stdout"].splitlines() if line.startswith("worktree "))
+    if count < 1:
+        raise ValueError("git worktree list returned no worktrees")
+    return count
+
+
+def record_worktree_stash(root, commit, *, timeout=DEFAULT_TIMEOUT):
+    """Record ``commit`` in ``root``'s per-worktree ``git_stash`` ledger."""
+    if not _COMMIT_ID.fullmatch(str(commit or "")):
+        raise ValueError("invalid stash commit id: %r" % (commit,))
+    ledger = _worktree_stash_ledger(root, timeout=timeout)
+    records = _ledger_records(ledger)
+    records.pop(commit, None)
+    records[commit] = False
+    _write_ledger_records(ledger, records)
+
+
+def forget_worktree_stash(root, commit, *, timeout=DEFAULT_TIMEOUT):
+    """Remove ``commit`` from ``root``'s per-worktree ``git_stash`` ledger if present."""
+    ledger = _worktree_stash_ledger(root, timeout=timeout)
+    records = _ledger_records(ledger)
+    if commit in records:
+        records.pop(commit, None)
+        _write_ledger_records(ledger, records)
+
+
+def select_worktree_stash(root, *, timeout=DEFAULT_TIMEOUT):
+    """Select the stash entry ``git_stash`` may pop or drop from ``root``.
+
+    Returns ``(verdict, selector, commit, detail)`` where ``verdict`` is
+    ``"ok"``, ``"recovery"`` (runtime recovery stash), or ``"shared"``
+    (empty stash list, foreign worktree stash, or unrecorded stash in a
+    multi-worktree repository).
+    """
+    entries = _stash_entries(Path(root), timeout=timeout)
+    common = _git_common_dir(root, timeout=timeout)
+    recovery_ledgers = [common / RUNTIME_STASH_LEDGER, *(common / "worktrees").glob("*/" + RUNTIME_STASH_LEDGER)]
+    recovery_commits = {commit for ledger in recovery_ledgers for commit in _ledger_records(ledger)}
+    own_ledger = _worktree_stash_ledger(root, timeout=timeout)
+    own_commits = set(_ledger_records(own_ledger))
+
+    for reference, commit, _ in entries:
+        if commit in own_commits:
+            if commit in recovery_commits:
+                return "recovery", reference, commit, ""
+            return "ok", reference, commit, "recorded"
+
+    if entries and entries[0][1] in recovery_commits:
+        return "recovery", entries[0][0], entries[0][1], ""
+
+    if not entries:
+        return "shared", "", "", "stash list is empty; no stash entry is recorded for this worktree"
+
+    top_ref, top_commit, _ = entries[0]
+    own_norm = os.path.normcase(str(own_ledger.resolve()))
+    wt_ledgers = [common / WORKTREE_STASH_LEDGER, *(common / "worktrees").glob("*/" + WORKTREE_STASH_LEDGER)]
+    foreign_commits = {
+        commit
+        for ledger in wt_ledgers
+        if os.path.normcase(str(ledger.resolve())) != own_norm
+        for commit in _ledger_records(ledger)
+    }
+    if top_commit in foreign_commits:
+        return "shared", top_ref, top_commit, "%s (%s) belongs to another worktree" % (top_ref, top_commit)
+
+    count = worktree_count(root, timeout=timeout)
+    if count > 1:
+        return (
+            "shared",
+            top_ref,
+            top_commit,
+            "no stash entry recorded by this worktree and %d worktrees share the stash list (%s is unrecorded)"
+            % (count, top_ref),
+        )
+    return "ok", top_ref, top_commit, "single_worktree_unrecorded"
 
 
 def runtime_stash_status(root, *, timeout=DEFAULT_TIMEOUT):

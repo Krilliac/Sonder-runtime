@@ -40,7 +40,7 @@ from sonder_runtime.application.chat import provider_bridge as bridge
 from sonder_runtime.application.chat import stream_sink
 from sonder_runtime.application.context import local_owner_context
 from sonder_runtime.application.ports.model_gateway import ModelRequest, ModelResponse
-from sonder_runtime.domain.common.errors import DependencyUnavailable, InvalidInput
+from sonder_runtime.domain.common.errors import DependencyUnavailable, InvalidInput, ModelOutputEmpty
 
 WEATHER_TOOL = {
     "type": "function",
@@ -522,7 +522,7 @@ def test_gateway_still_rejects_empty_text_when_no_tool_calls_returned():
             "sonder": {"api_version": 1},
         },
     )
-    with pytest.raises(DependencyUnavailable, match="no usable text"):
+    with pytest.raises(ModelOutputEmpty, match="no usable text"):
         _gateway(fake).generate(
             ModelRequest(prompt="hi", tier="code", options={"tools": [WEATHER_TOOL]}),
             _ctx(),

@@ -182,6 +182,7 @@ _CATEGORY_BY_TOOL = {
     "tool_help": "agents",
     "claim_check": "dev",
     "cloud_models_status": "system",
+    "code_infill": "dev",
     "file_check": "dev",
     "sonder": "chat",
     "offload": "chat",

@@ -304,6 +304,24 @@ def test_a_new_request_id_logs_again(caplog):
     assert deduper.report(one) and not deduper.report(one) and deduper.report(two)
 
 
+def test_warnings_enforce_code_grammar_and_drop_freeform_prompt_text():
+    meta = si_response_meta.parse_si_meta({
+        "sonder": {
+            "request_id": "req-warn-1",
+            "warnings": [
+                f"echoed {PROMPT}",
+                "freeform text with spaces",
+                "bad\x00code",
+                "x" * 65,
+                "valid_code:1.0-ok",
+            ],
+        }
+    })
+    assert meta is not None
+    assert meta.warnings == ("valid_code:1.0-ok",)
+    assert PROMPT not in repr(meta)
+
+
 # -- absent / malformed meta never changes behaviour or raises -----------------
 
 

@@ -4,6 +4,7 @@ No proxy, redirect, enrollment, remote policy input, or implicit refresh.
 One bounded resolver task per pinned endpoint is owned until completion,
 including after timeout; concurrent callers share it.
 """
+from collections.abc import Mapping
 import base64
 import http.client
 import io
@@ -12,6 +13,7 @@ import json
 import math
 import os
 from pathlib import Path
+import re
 import socket
 import ssl
 import tempfile
@@ -40,6 +42,27 @@ FORWARDED_SONDER_HEADERS = MappingProxyType({
         "X-Sonder-No-Capture", "X-Sonder-Task-Id", "X-Sonder-Local-Only", "X-Sonder-Deadline-Ms",
     )
 })
+
+_TASK_ID_RE = re.compile(r"[A-Za-z0-9._:-]{1,128}")
+_MAX_DEADLINE_MS = 2**31 - 1
+
+
+def _validate_forwarded_header(name: object, value: object) -> None:
+    if name not in FORWARDED_SONDER_HEADERS.values() or type(value) is not str or not value:
+        raise ValueError
+    if any(ord(ch) < 0x20 or ord(ch) >= 0x7F for ch in value):
+        raise ValueError
+    if name == "X-Sonder-Task-Id":
+        if not _TASK_ID_RE.fullmatch(value):
+            raise ValueError
+    elif name == "X-Sonder-Deadline-Ms":
+        if not value.isdecimal() or not (1 <= int(value) <= _MAX_DEADLINE_MS):
+            raise ValueError
+    elif name in ("X-Sonder-No-Capture", "X-Sonder-Local-Only"):
+        if value not in ("0", "1"):
+            raise ValueError
+    else:
+        raise ValueError
 
 
 class MembershipSourceError(RuntimeError):
@@ -267,6 +290,18 @@ class _PinnedTransport:
                     or not 1 <= max_bytes <= 1048576 or type(timeout) not in (int, float)
                     or not math.isfinite(timeout) or not 0 < timeout <= 300):
                 raise ValueError
+            if (method not in ("GET", "POST") or type(path) is not str or not path.startswith("/")
+                    or any(c in "\r\n?#" or ord(c) <= 0x20 or ord(c) >= 0x7F for c in path)):
+                raise ValueError
+            if data is not None and (type(data) is not bytes or len(data) > 1048576):
+                raise ValueError
+            body = data or b""
+            extra = ""
+            if headers is not None and not isinstance(headers, Mapping):
+                raise ValueError
+            for name, value in (headers or {}).items():
+                _validate_forwarded_header(name, value)
+                extra += f"{name}: {value}\r\n"
             deadline = monotonic() + timeout
             with self._lock:
                 if self._closed:
@@ -299,17 +334,6 @@ class _PinnedTransport:
                               for kind, name in channel.getpeercert().get("subjectAltName", ()))
             if not matched:
                 raise ValueError
-            if method not in ("GET", "POST") or type(path) is not str or not path.startswith("/") or any(c in path for c in "\r\n?#"):
-                raise ValueError
-            if data is not None and (type(data) is not bytes or len(data) > 1048576):
-                raise ValueError
-            body = data or b""
-            extra = ""
-            for name, value in (headers or {}).items():
-                if (name not in FORWARDED_SONDER_HEADERS.values() or type(value) is not str or not value
-                        or len(value) > 256 or not value.isascii() or "\r" in value or "\n" in value):
-                    raise ValueError
-                extra += f"{name}: {value}\r\n"
             headers = (f"{method} {path} HTTP/1.1\r\nHost: {parsed.netloc}\r\nConnection: close\r\n"
                        f"Accept: application/json\r\nContent-Type: application/json\r\nContent-Length: {len(body)}\r\n{extra}\r\n").encode("ascii")
             channel.settimeout(_remaining(deadline))
