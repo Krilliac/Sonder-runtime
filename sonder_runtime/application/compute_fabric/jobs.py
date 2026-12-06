@@ -57,6 +57,7 @@ _ENVIRONMENT = re.compile(r"^[A-Za-z_][A-Za-z0-9_]{0,127}$")
 _OPTION = re.compile(r"^--?[A-Za-z0-9][A-Za-z0-9_-]{0,63}$")
 _BOUNDED_OPTION_VALUE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._+:-]{0,127}$")
 _SHA256 = re.compile(r"^[0-9a-f]{64}$")
+_TRANSFER_ARTIFACT_ID = re.compile(r"^[0-9a-f]{32}$")
 _TERMINAL_RECEIPT_STATES = frozenset({"succeeded", "failed", "cancelled", "interrupted"})
 _REMOTE_JOB_STATES = frozenset({
     "pending", "claimed", "running", "paused", "cancelling",
@@ -475,6 +476,7 @@ class RemoteArtifactReceipt:
     size_bytes: int
     mime_type: str
     sha256: str
+    transfer_artifact_id: str | None = None
 
     def __post_init__(self) -> None:
         _relative(self.name, "artifact name", allow_dot=False)
@@ -484,6 +486,11 @@ class RemoteArtifactReceipt:
             raise ValueError("artifact MIME type must be bounded")
         if not isinstance(self.sha256, str) or not _SHA256.fullmatch(self.sha256):
             raise ValueError("artifact digest must be SHA-256")
+        if self.transfer_artifact_id is not None and (
+            not isinstance(self.transfer_artifact_id, str)
+            or not _TRANSFER_ARTIFACT_ID.fullmatch(self.transfer_artifact_id)
+        ):
+            raise ValueError("artifact transfer_artifact_id must be a 32-hex identifier")
 
 
 @dataclass(frozen=True, slots=True)
@@ -1652,6 +1659,7 @@ class ComputeJobWorker:
                     size_bytes=row["size_bytes"],
                     mime_type=row["mime_type"],
                     sha256=row["sha256"],
+                    transfer_artifact_id=row.get("transfer_artifact_id"),
                 )
             except (KeyError, TypeError, ValueError) as exc:
                 raise InvalidInput("compute artifact snapshot receipt is invalid") from exc
@@ -1683,6 +1691,11 @@ class ComputeJobWorker:
                 "size_bytes": artifact.size_bytes,
                 "mime_type": artifact.mime_type,
                 "sha256": artifact.sha256,
+                **(
+                    {"transfer_artifact_id": artifact.transfer_artifact_id}
+                    if artifact.transfer_artifact_id is not None
+                    else {}
+                ),
             }
             for artifact in artifacts
         ]

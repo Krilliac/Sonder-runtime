@@ -14,7 +14,11 @@ from ...application.artifacts.transfer import (
     bounded_int,
 )
 from ...domain.compute_fabric import ComputeNode
-from .http_client import _NoRedirect
+
+
+class _NoRedirect(urllib.request.HTTPRedirectHandler):
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        return None
 
 
 class HttpsArtifactTransferPeer:
@@ -252,3 +256,41 @@ class ArtifactTransferClient:
             "seal:" + hashlib.sha256(command_id.encode()).hexdigest(),
             context,
         )
+
+    def retrieve_bytes(
+        self,
+        expected,
+        *,
+        chunk_bytes: int = 1024 * 1024,
+        max_bytes: int = 64 * 1024 * 1024,
+    ) -> bytes:
+        """Retrieve and digest-verify an immutable remote artifact into bounded bytes."""
+        self._spec(expected)
+        bounded_int(chunk_bytes, 1, 1024 * 1024)
+        bounded_int(max_bytes, 0, 64 * 1024**3)
+        if expected["size_bytes"] > max_bytes:
+            raise TransferError("INVALID_BOUND")
+        identity = HttpsArtifactTransferPeer._id(expected["artifact_id"])
+        if self.peer.artifact(identity) != expected:
+            raise TransferError("PEER_IDENTITY")
+        buffer = bytearray()
+        offset = 0
+        while offset < expected["size_bytes"]:
+            length = min(chunk_bytes, expected["size_bytes"] - offset)
+            chunk = self.peer.read_range(identity, offset, length)
+            if (
+                chunk.sha256 != expected["sha256"]
+                or chunk.size_bytes != expected["size_bytes"]
+                or chunk.offset != offset
+                or chunk.length != length
+                or hashlib.sha256(chunk.body).hexdigest() != chunk.chunk_sha256
+            ):
+                raise TransferError("PEER_DIGEST")
+            buffer.extend(chunk.body)
+            offset += length
+        if (
+            len(buffer) != expected["size_bytes"]
+            or hashlib.sha256(buffer).hexdigest() != expected["sha256"]
+        ):
+            raise TransferError("PEER_DIGEST")
+        return bytes(buffer)

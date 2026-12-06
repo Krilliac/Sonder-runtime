@@ -1374,10 +1374,14 @@ def build_application(
 
                 if not effective_config.secrets.api_key:
                     logger.warning("compute transport initialized without API key, remote dispatch will fail")
+                transfer_key = effective_config.secrets.artifact_transfer_key
                 compute_remote_transport = HttpsComputeJobTransport(
                     api_key=(
                         effective_config.secrets.api_key
                         or "local-compute-only"
+                    ),
+                    transfer_credential_provider=(
+                        (lambda key=transfer_key: key) if transfer_key else None
                     ),
                 )
             compute_service = ComputeFabricService(

@@ -492,5 +492,41 @@ class ComputeFabricService:
             raise DependencyUnavailable("compute artifact payload receipt mismatch")
         return payload
 
+    def download_artifact(
+        self,
+        controller_job_id: str,
+        name: str,
+        *,
+        destination,
+        command_id: str,
+        context,
+        max_chunks: int | None = None,
+    ) -> dict:
+        submission = self.status(controller_job_id)
+        expected = next(
+            (artifact for artifact in submission.receipt.artifacts if artifact.name == name),
+            None,
+        )
+        if expected is None:
+            raise NotFound("compute artifact was not found")
+        node = self._registry.get_node(submission.node_id)
+        if node.local:
+            raise DependencyUnavailable(
+                "remote artifact transfer requires a remote compute placement"
+            )
+        download = getattr(self._transport, "download_artifact", None)
+        if not callable(download):
+            raise DependencyUnavailable(
+                "compute transport does not support remote artifact transfer"
+            )
+        return download(
+            node,
+            expected,
+            destination=destination,
+            command_id=command_id,
+            context=context,
+            max_chunks=max_chunks,
+        )
+
 
 __all__ = ["ComputeFabricService", "ComputeSubmission"]
