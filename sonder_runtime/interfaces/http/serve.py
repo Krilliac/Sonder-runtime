@@ -2278,32 +2278,27 @@ def _run_prompt(
         resolved_target["tier"] = _receipt_text(tier_label)
         resolved_target["cloud"] = bool(_cloud)
 
-    started = time.monotonic()
-    outcome = "error"
-    try:
-        out = server.answer_with_history(
-            prompt, history, trace=state.trace, strict=state.strict, tier=tier,
-            context_size=context_size, session=session, project=project,
-            raise_model_errors=True, target_observer=record_target, augment=augment,
-            cache_scope=cache_scope, cache_observer=record_cache,
-            # This surface captures the turn itself (``_capture_live_session_turn``)
-            # under its own correlation id and fails the request closed when
-            # it cannot; the legacy path must not capture the same turn again.
-            capture_session=False,
-        )
-        outcome = "error" if out.startswith("ERROR") else "ok"
-    finally:
-        # This is the primary generation selected for an HTTP turn. Keep the
-        # exported labels independent of exact models and configured aliases.
-        # A control route has no target and must not masquerade as a model call.
-        # A replay has no model invocation.  It still reports its bounded cache
-        # result separately, but must not inflate inference counters/latency.
-        if (metrics is not None and "cloud" in resolved_target
-                and cache_state.get("status") != "hit"):
+    def record_model_call(cloud, result, elapsed_seconds):
+        # One sample per backend generate attempt, emitted by the generation
+        # layer with only the generate time.  A replay never reaches the
+        # backend and a control route never resolves a target, so neither
+        # produces a sample.  Labels stay independent of model names.
+        if metrics is not None:
             metrics.observe_model_call(
-                cloud=resolved_target["cloud"], result=outcome,
-                elapsed_seconds=time.monotonic() - started,
+                cloud=bool(cloud), result=result, elapsed_seconds=elapsed_seconds,
             )
+
+    out = server.answer_with_history(
+        prompt, history, trace=state.trace, strict=state.strict, tier=tier,
+        context_size=context_size, session=session, project=project,
+        raise_model_errors=True, target_observer=record_target, augment=augment,
+        cache_scope=cache_scope, cache_observer=record_cache,
+        model_call_observer=record_model_call,
+        # This surface captures the turn itself (``_capture_live_session_turn``)
+        # under its own correlation id and fails the request closed when
+        # it cannot; the legacy path must not capture the same turn again.
+        capture_session=False,
+    )
     if out.startswith("ERROR"):
         result = TurnResult(out, None, "")
         return result if return_result else result.content
