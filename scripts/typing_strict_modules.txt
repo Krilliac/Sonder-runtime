@@ -925,3 +925,4 @@ sonder_runtime/platform/symbol_consent.py
 sonder_runtime/platform/tier_model_options.py
 sonder_runtime/platform/version.py
 sonder_runtime/sdk.py
+sonder_runtime/bootstrap/compute_tools.py

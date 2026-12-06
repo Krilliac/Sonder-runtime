@@ -1017,7 +1017,6 @@ _SKILL_TOOLS = (
         "Load bounded SKILL.md content for one discovered skill from the scoped skill catalog, read-only",
         {"type": "object", "properties": {
             "name": {"type": "string", "minLength": 1, "maxLength": 128},
-            "root": {"type": "string", "maxLength": 2048},
             "max_bytes": {"type": "integer", "minimum": 1, "maximum": 65536},
         }, "required": ["name"], "additionalProperties": False},
         effects=frozenset({ToolEffect.READ_FILES}),

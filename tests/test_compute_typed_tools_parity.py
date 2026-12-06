@@ -300,3 +300,25 @@ def test_compute_typed_tools_enforce_permission_modes_and_deny_rules(tmp_path, m
             _request("compute_artifact_fetch", {"controller_job_id": "job-1", "name": "out.txt"})
         )
     assert service.fetches == []
+
+
+def test_real_executor_chain_serves_compute_tools_through_the_typed_gateway(tmp_path, monkeypatch):
+    """The app's own chain (``_debug_executor_chain``) puts compute at its head."""
+    from sonder_runtime.bootstrap import app as bootstrap_app
+
+    monkeypatch.setattr(pm, "_rule_lookup", lambda _tool: None)
+    monkeypatch.setitem(pm._STATE, "mode", pm.AUTO)
+    service = _FakeComputeService()
+    facade = ToolApplicationFacade.compose(
+        typed_tools.typed_tool_registry(),
+        bootstrap_app._debug_executor_chain(None, None, compute_service=lambda: service),
+        policy=typed_tools.typed_tool_policy(),
+        receipts=ReceiptStore(),
+        audit=DurableToolAuditRepository(tmp_path / "tool-audit.jsonl"),
+        permissions=(
+            DeveloperToolPermissionEvaluator(None, policy_names=typed_tools.POLICY_NAMES),
+        ),
+    )
+    receipt = facade.execute(_request("compute_status", {"controller_job_id": "job-9"}))
+    assert receipt.success is True, (receipt.error_code, receipt.output)
+    assert json.loads(receipt.output)["controller_job_id"] == "job-9"

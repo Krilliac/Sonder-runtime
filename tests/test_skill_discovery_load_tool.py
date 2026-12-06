@@ -28,6 +28,7 @@ from sonder_runtime.application.tools.gateway_contract import (
     ToolScope,
 )
 from sonder_runtime.bootstrap import native_mcp, typed_tools
+from sonder_runtime.domain.common.errors import InvalidInput
 
 
 def _write_skill(root: Path, folder: str, name: str, description: str, body: str) -> Path:
@@ -330,3 +331,41 @@ def test_native_mcp_serves_load_skill_through_typed_gateway(tmp_path, monkeypatc
     assert payload["ok"] is True
     assert payload["name"] == "guide"
     assert "GUIDE CONTENT" in payload["content"]
+
+
+def test_load_skill_has_no_model_supplied_root_argument(tmp_path):
+    project = tmp_path / "project"
+    project.mkdir()
+    _write_skill(project, "safe", "safe", "Safe skill", "SAFE BODY")
+    descriptor = typed_tools.typed_tool_registry().require("load_skill")
+    assert "root" not in descriptor.input_schema["properties"]
+    try:
+        receipt = _compose_tools().execute(
+            _skill_request(project, {"name": "safe", "root": str(tmp_path)})
+        )
+    except InvalidInput:
+        return
+    assert receipt.success is False
+    assert "SAFE BODY" not in receipt.output
+
+
+def test_refresh_keeps_catalog_when_a_configured_skill_entry_is_linked(tmp_path):
+    """The default-on prefix path is not tightened; only load_skill refuses links."""
+    outside = tmp_path / "outside"
+    _write_skill(outside, "linked", "linked", "Linked skill", "LINKED BODY")
+    configured = tmp_path / "configured"
+    configured.mkdir()
+    _write_skill(configured, "plain", "plain", "Plain skill", "PLAIN BODY")
+    try:
+        (configured / "linked").symlink_to(outside / "linked", target_is_directory=True)
+    except (OSError, NotImplementedError):
+        pytest.skip("directory symlinks are not supported on this host")
+    project = tmp_path / "project"
+    project.mkdir()
+    (project / "AGENTS.md").write_text("Project rule: keep tests green.\n", encoding="utf-8")
+
+    producer = LiveAgentContextProducer(skill_roots={"configured": (configured,)})
+    result = producer.refresh(project)
+    assert result.complete is True, result.reason
+    with pytest.raises(ValueError, match="untrusted path"):
+        producer.read_skill(project, "linked")

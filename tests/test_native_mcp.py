@@ -129,7 +129,7 @@ def test_native_catalog_has_exact_packaged_adapter_executor_parity():
         "approximate_location_lookup", "archive_create", "archive_extract",
         "artifact_risk_inspect", "citation_audit", "code_audit", "code_graph", "code_metrics", "consistency_check", "data_transform", "diff_semantic", "directory_tree", "document_extract", "edit_file", "error_diagnose", "fact_cross_check", "fetch_artifact",
         "file_batch_write", "file_copy", "file_delete", "file_find", "file_move",
-        "file_read_range", "image_inspect", "json_patch", "language_matrix", "learn_tool", "logic_verify", "make_directory", "math_eval", "media_inspect",
+        "file_read_range", "image_inspect", "json_patch", "language_matrix", "learn_tool", "load_skill", "logic_verify", "make_directory", "math_eval", "media_inspect",
         "process_list", "process_memory_risk_inspect", "plan_fallback", "program_search", "prompt_shield", "read_file", "reasoning_board", "regex_lab",
         "run_program", "run_script", "runtime_resilience_check", "schema_validate", "scratchpad_delete", "scratchpad_read", "scratchpad_write", "script_search", "secret_scan", "symbol_verify", "text_patch",
         "text_search", "verify_artifact", "weather_lookup", "web_fetch", "web_search",
@@ -162,10 +162,9 @@ def test_native_catalog_has_exact_packaged_adapter_executor_parity():
     canonical_native = native_names - compatibility_aliases - developer_tools - build_tools - {
         "vision_analyze", "compute_submit", "compute_status", "compute_cancel",
         "compute_artifact_fetch", "agent_lane", "tool_help", "file_check", "claim_check",
-        "load_skill",
     }
     assert canonical_native == packaged_executor | packaged_inspections
-    assert len(canonical_native) == 65
+    assert len(canonical_native) == 66
     assert compatibility_aliases == {
         "directory_create", "file_edit", "file_read", "file_write", "workspace_run",
     }

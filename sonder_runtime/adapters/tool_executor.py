@@ -623,38 +623,10 @@ class ToolExecutorAdapter:
                 )
 
                 skill_name = args.pop("name")
-                raw_root = args.pop("root", None)
                 max_bytes = args.pop("max_bytes", None)
                 if args:
                     raise TypeError(f"unsupported load_skill arguments: {sorted(args)}")
-                if raw_root is not None:
-                    candidate = Path(str(raw_root))
-                    if context.workspace_roots:
-                        base_root = Path(context.workspace_roots[0])
-                        target_root = candidate if candidate.is_absolute() else base_root / candidate
-                        if not LiveAgentContextProducer._is_redirected(target_root):
-                            resolved_target = target_root.resolve()
-                            if not any(
-                                LiveAgentContextProducer._inside(resolved_target, Path(ws).resolve())
-                                for ws in context.workspace_roots
-                            ):
-                                return ToolResult(
-                                    ok=False,
-                                    error_code="FORBIDDEN",
-                                    output=json.dumps(
-                                        {
-                                            "ok": False,
-                                            "error_code": "FORBIDDEN",
-                                            "message": "skill root exceeds workspace scope",
-                                        },
-                                        sort_keys=True,
-                                        separators=(",", ":"),
-                                    ),
-                                )
-                    else:
-                        _require_read(candidate, {}, context)
-                        target_root = candidate
-                elif context.workspace_roots:
+                if context.workspace_roots:
                     target_root = Path(context.workspace_roots[0])
                 else:
                     target_root = Path(file_ops.workspace_root())
@@ -668,9 +640,8 @@ class ToolExecutorAdapter:
                     )
                 try:
                     content = producer.read_skill(target_root, skill_name, max_bytes=max_bytes)
-                except KeyError as exc:
+                except KeyError:
                     msg = f"unknown skill: {str(skill_name).strip()}"
-                    del exc
                     return ToolResult(
                         ok=False,
                         error_code="SKILL_NOT_FOUND",
@@ -682,7 +653,7 @@ class ToolExecutorAdapter:
                     )
                 except ValueError as exc:
                     text = str(exc)
-                    if "exceeds byte limit" in text or "max_bytes" in text:
+                    if "exceeds byte limit" in text:
                         code = "SKILL_TOO_LARGE"
                     elif (
                         "untrusted path" in text

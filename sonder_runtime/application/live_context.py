@@ -173,10 +173,19 @@ class LiveAgentContextProducer:
                 raise ValueError("skill catalog contains an untrusted path")
 
     def _validate_skill_summaries(
-        self, summaries: Sequence[SkillSummary], root: Path
+        self, summaries: Sequence[SkillSummary], root: Path, *, strict: bool = True
     ) -> None:
         if len(summaries) > self._max_skills:
             raise ValueError("skill catalog exceeds entry limit")
+        if not strict:
+            # The default-on prefix path keeps the checks it always had.
+            if any(
+                summary.path.is_symlink()
+                or (summary.source == "project" and not self._inside(summary.path.resolve(), root))
+                for summary in summaries
+            ):
+                raise ValueError("skill catalog contains an untrusted path")
+            return
         for summary in summaries:
             if self._is_redirected(summary.path) or self._is_redirected(summary.path.parent):
                 raise ValueError("skill catalog contains an untrusted path")
@@ -190,7 +199,7 @@ class LiveAgentContextProducer:
                     raise ValueError("skill catalog contains an untrusted path")
 
     def _discover_scoped_skills(
-        self, workspace_root: Path | str
+        self, workspace_root: Path | str, *, strict: bool = True
     ) -> tuple[Path, ProgressiveSkillRegistry, tuple[SkillSummary, ...]]:
         supplied_root = Path(workspace_root)
         # Resolve only after checking the caller's path.  Checking the
@@ -204,16 +213,17 @@ class LiveAgentContextProducer:
             for source_root in roots:
                 if not source_root.is_dir() or self._is_redirected(source_root):
                     raise ValueError("configured context source is unavailable")
-        for source in self._skill_sources(self._skill_roots, root):
-            if source.root.is_dir():
-                self._check_redirected_skill_entries(source.root)
+        if strict:
+            for source in self._skill_sources(self._skill_roots, root):
+                if source.root.is_dir():
+                    self._check_redirected_skill_entries(source.root)
         skills = ProgressiveSkillRegistry(
             self._skill_sources(self._skill_roots, root),
             max_entries=self._max_skills,
             require_complete=True,
         )
         summaries = skills.discover()
-        self._validate_skill_summaries(summaries, root)
+        self._validate_skill_summaries(summaries, root, strict=strict)
         return root, skills, summaries
 
     def read_skill(
@@ -234,7 +244,6 @@ class LiveAgentContextProducer:
         selected = next((item for item in summaries if item.name == skill_name), None)
         if selected is None:
             raise KeyError(f"unknown skill: {skill_name}")
-        self._validate_skill_summaries((selected,), root)
         return skills.skill(skill_name, max_bytes=limit)
 
     def refresh(self, workspace_root: Path | str) -> LiveContextResult:
@@ -245,7 +254,7 @@ class LiveAgentContextProducer:
         try:
             if redirected or not root.is_dir():
                 raise ValueError("workspace scope is unavailable")
-            _, _, summaries = self._discover_scoped_skills(supplied_root)
+            _, _, summaries = self._discover_scoped_skills(supplied_root, strict=False)
             instruction = InstructionRegistry(
                 self._sources(self._instruction_roots, root)
             )
