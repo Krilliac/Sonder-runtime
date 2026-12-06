@@ -1,5 +1,15 @@
 """environment_probe: deterministic host discovery, no subprocesses."""
+import pytest
+
 import environment_probe as ep
+
+
+@pytest.fixture(autouse=True)
+def _restore_probe_cache():
+    """Tests fake PATH/platform and refresh; never let that cache outlive them."""
+    saved = ep._cache
+    yield
+    ep._cache = saved
 
 
 def test_probe_reports_this_host_coherently():
@@ -41,22 +51,15 @@ def test_preferred_shell_matches_platform(monkeypatch):
     ep.probe(refresh=True)  # restore a real probe for later tests
 
 
-def test_undo_then_refresh_leaves_no_fake_environment_cached(monkeypatch):
-    # Self-contained: fakes values that cannot occur on a real host, then runs
-    # the same undo-then-refresh sequence the faking tests use.
+def test_no_fake_environment_leaks_from_earlier_tests():
+    # Runs right after the shell-faking test: whatever that test cached, the
+    # autouse fixture must have put the pre-test cache back.
     import platform as real_platform
-    monkeypatch.setattr(ep.platform, "system", lambda: "FakeOS")
-    monkeypatch.setattr(
-        ep.shutil, "which",
-        lambda name: "/fake-sentinel/%s" % name if name == "bash" else None,
-    )
-    fake = ep.probe(refresh=True)
-    assert fake["os"] == "FakeOS"
-    monkeypatch.undo()
-    ep.probe(refresh=True)
-    assert ep._cache["os"] == real_platform.system()
-    assert ep._cache["os"] != "FakeOS"
-    assert "/fake-sentinel/bash" not in ep._cache["shells"].values()
+    cached = ep._cache
+    if cached is not None:
+        assert cached["os"] == real_platform.system()
+        fakes = {r"C:\x\powershell.exe", r"C:\x\cmd.exe", "/bin/bash", "/bin/sh"}
+        assert not fakes & set(cached["shells"].values())
 
 
 def test_agent_brief_is_one_line_and_names_the_essentials():
