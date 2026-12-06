@@ -340,6 +340,7 @@ void main() {
       });
 
       final prepareBodies = <String>[];
+      final refusedBodies = <String>[];
       var nextErrorCode = '';
       var nextErrorStatus = 503;
       var failTransportOnce = true;
@@ -377,6 +378,7 @@ void main() {
             if (nextErrorCode.isNotEmpty) {
               final code = nextErrorCode;
               nextErrorCode = '';
+              refusedBodies.add(request.body);
               return http.Response(
                 jsonEncode({
                   'ok': false,
@@ -437,8 +439,26 @@ void main() {
       await tester.pumpAndSettle();
       expect(find.textContaining('unavailable'), findsOneWidget);
 
-      // Transport loss retains the exact attachment/completion command IDs.
+      // Both refusals above were raised before dispatch, so each released
+      // its command IDs and Prepare recovery was offered again.
+      expect(find.text('Check same recovery'), findsNothing);
+      expect(refusedBodies, hasLength(2));
+      expect(refusedBodies[0], isNot(refusedBodies[1]));
+
+      // 503 APP_CONTROL_UNAVAILABLE is the server's catch-all and can follow
+      // a dispatched preparation: the command IDs stay held and only the
+      // same-ID check is offered.
+      nextErrorCode = 'APP_CONTROL_UNAVAILABLE';
+      nextErrorStatus = 503;
       await tester.tap(find.text('Prepare recovery'));
+      await tester.pumpAndSettle();
+      expect(find.text('Check same recovery'), findsOneWidget);
+      expect(find.text('Prepare recovery'), findsNothing);
+      expect(client.workRecoveryPreparationPending, isTrue);
+      expect(refusedBodies, hasLength(3));
+
+      // Transport loss retains the exact attachment/completion command IDs.
+      await tester.tap(find.text('Check same recovery'));
       await tester.pumpAndSettle();
       expect(find.text('Check same recovery'), findsOneWidget);
 
@@ -446,6 +466,7 @@ void main() {
       await tester.pumpAndSettle();
       expect(prepareBodies, hasLength(2));
       expect(prepareBodies[0], prepareBodies[1]);
+      expect(prepareBodies[0], refusedBodies[2]);
       expect(find.text('Attach recovery'), findsOneWidget);
 
       expect(tester.takeException(), isNull);

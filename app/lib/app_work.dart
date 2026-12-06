@@ -218,52 +218,6 @@ class AppWorkRecovery {
   }
 }
 
-class AppRecoveryItem {
-  final String continuationId, parentSessionId, ownerState, authorityState;
-  final String attachmentState, verificationPhase, verificationCode;
-  final int epoch;
-  final DateTime expiresAt;
-  final AppWorkApproval? pendingApproval;
-  const AppRecoveryItem({
-    required this.continuationId,
-    required this.parentSessionId,
-    required this.epoch,
-    required this.ownerState,
-    required this.expiresAt,
-    required this.authorityState,
-    this.attachmentState = '',
-    this.verificationPhase = '',
-    this.verificationCode = '',
-    this.pendingApproval,
-  });
-  factory AppRecoveryItem.decode(Object? raw) {
-    final value = _object(raw);
-    final parent = value['parent_session_id'];
-    if (parent is! String || parent.isEmpty || parent.length > 256) {
-      throw const AppControlFailure('INVALID_RESPONSE');
-    }
-    String optionalToken(Object? v) {
-      if (v == null || v == '') return '';
-      return _id(v);
-    }
-
-    return AppRecoveryItem(
-      continuationId: _id(value['continuation_id']),
-      parentSessionId: parent,
-      epoch: _integer(value['epoch']),
-      ownerState: _id(value['owner_state']),
-      expiresAt: _expiry(value['expires_at']),
-      authorityState: _id(value['authority_state']),
-      attachmentState: optionalToken(value['attachment_state']),
-      verificationPhase: optionalToken(value['verification_phase']),
-      verificationCode: optionalToken(value['verification_code']),
-      pendingApproval: value['pending_approval'] == null
-          ? null
-          : AppWorkApproval.decode(value['pending_approval']),
-    );
-  }
-}
-
 extension AppControlWork on AppControlClient {
   AppManagedWork? get work => _work;
   String get workPrompt => _workPrompt;
@@ -273,8 +227,6 @@ extension AppControlWork on AppControlClient {
   AppWorkRecovery? get workRecovery => _workRecovery;
   bool get workRecoveryPreparationPending => _recoveryPreparation != null;
   bool get workRecoveryActionUnknown => _workRecoveryActionUnknown;
-  List<AppRecoveryItem> get recoveryItems => _recoveryItems;
-  int? get recoveryNextPosition => _recoveryNextPosition;
   bool get canPrepareWorkRecovery =>
       workScopeCurrent &&
       _work != null &&
@@ -301,8 +253,6 @@ extension AppControlWork on AppControlClient {
     _recoveryPreparation = null;
     _workRecovery = null;
     _workRecoveryActionUnknown = false;
-    _recoveryItems = const [];
-    _recoveryNextPosition = null;
   }
 
   void _requireWorkScope() {
@@ -464,40 +414,6 @@ extension AppControlWork on AppControlClient {
     });
   }
 
-  Future<void> loadRecovery({String? bindingId, int afterPosition = 0}) =>
-      _run((generation) async {
-        _integer(afterPosition);
-        final targetBindingId = _id(bindingId ?? _selection?.bindingId);
-        final value = await _request(
-          generation,
-          'GET',
-          'recovery',
-          query: {
-            'binding_id': targetBindingId,
-            'after_position': '$afterPosition',
-            'limit': '32',
-          },
-        );
-        final binding = AppConversationBinding.decode(value['binding']);
-        if (binding.id != targetBindingId || binding.project != project) {
-          throw const AppControlFailure('INVALID_RESPONSE');
-        }
-        final raw = value['items'];
-        if (raw is! List || raw.length > 32) {
-          throw const AppControlFailure('INVALID_RESPONSE');
-        }
-        final items = raw.map(AppRecoveryItem.decode).toList(growable: false);
-        final next = value['next_position'] == null
-            ? null
-            : _integer(value['next_position']);
-        if (next != null && next <= afterPosition) {
-          throw const AppControlFailure('INVALID_RESPONSE');
-        }
-        _check(generation);
-        _recoveryItems = List.unmodifiable(items);
-        _recoveryNextPosition = next;
-      });
-
   void _acceptRecovery(
     Map<String, dynamic> value, {
     required String expectedWorkId,
@@ -513,10 +429,9 @@ extension AppControlWork on AppControlClient {
     if (next.work != null && currentWork != null) {
       _acceptWork({'work': rawRecovery['work']}, currentWork);
     } else if (next.work != null) {
-      if (next.work!.project != project) {
-        throw const AppControlFailure('INVALID_RESPONSE');
-      }
-      _work = next.work;
+      // Recovery only ever runs against the task this client already holds;
+      // a work record is never adopted from a recovery response.
+      throw const AppControlFailure('INVALID_RESPONSE');
     }
     _workRecovery = next;
     if (!next.busy && next.phase != 'unknown') {

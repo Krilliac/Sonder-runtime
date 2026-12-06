@@ -81,7 +81,7 @@ class _AppWorkScreenState extends State<AppWorkScreen> {
             'WORK_SELECTION_CHANGED' =>
               'The selected conversation changed. This work cannot be controlled from the new selection.',
             'INVALID_WORK_ID' =>
-              'Enter the full 64-character lowercase hex server reference ID for the task.',
+              'Enter the full 64-character hex server reference ID for the task.',
             'WORK_RECOVERY_NOT_READY' =>
               'That recovery step is not available right now. Refresh recovery to check the current step.',
             'APP_BINDING_NOT_FOUND' =>
@@ -149,7 +149,7 @@ class _AppWorkScreenState extends State<AppWorkScreen> {
               onChanged: (value) => entered = value,
               decoration: const InputDecoration(
                 labelText: 'Server reference ID',
-                hintText: '64 lowercase hex characters',
+                hintText: '64 hex characters',
               ),
             ),
           ],

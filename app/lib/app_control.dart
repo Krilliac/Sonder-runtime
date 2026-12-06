@@ -157,8 +157,6 @@ class AppControlClient extends ChangeNotifier {
   _RecoveryPreparation? _recoveryPreparation;
   AppWorkRecovery? _workRecovery;
   bool _workRecoveryActionUnknown = false;
-  List<AppRecoveryItem> _recoveryItems = const [];
-  int? _recoveryNextPosition;
   int _generation = 0;
   bool _disposed = false, _busy = false;
   String? _project;
@@ -372,8 +370,10 @@ class AppControlClient extends ChangeNotifier {
           throw AppControlFailure(code,
               approval: AppWorkApproval.decode(value['pending']));
         }
+        // Only codes the server raises strictly before it dispatches the
+        // action. APP_CONTROL_UNAVAILABLE is the server's catch-all and can
+        // follow a committed mutation, so it stays an unknown outcome.
         const preDispatchUnavailable = {
-          'APP_CONTROL_UNAVAILABLE',
           'APP_WORK_UNAVAILABLE',
           'APP_RECOVERY_UNAVAILABLE',
         };
