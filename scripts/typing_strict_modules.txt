@@ -18,8 +18,8 @@ sonder_runtime/adapters/chat_effort.py
 sonder_runtime/adapters/chat_observers.py
 sonder_runtime/adapters/chat_run_backend.py
 sonder_runtime/adapters/chat_temperature.py
-sonder_runtime/adapters/chat_top_k.py
 sonder_runtime/adapters/chat_tool_manifest.py
+sonder_runtime/adapters/chat_top_k.py
 sonder_runtime/adapters/claim_checker.py
 sonder_runtime/adapters/cli_options.py
 sonder_runtime/adapters/client_config.py
@@ -711,6 +711,7 @@ sonder_runtime/domain/distillation_policy.py
 sonder_runtime/domain/doctor_result.py
 sonder_runtime/domain/doctor_specs.py
 sonder_runtime/domain/doctor_status.py
+sonder_runtime/domain/ensemble_command.py
 sonder_runtime/domain/ensemble_synthesis.py
 sonder_runtime/domain/error_diagnosis.py
 sonder_runtime/domain/events.py

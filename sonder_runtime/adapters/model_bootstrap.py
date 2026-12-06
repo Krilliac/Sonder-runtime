@@ -22,13 +22,13 @@ class LegacyModelBootstrapAdapter:
     runtime: LegacyModelRuntime
 
     def resolve_target(self, tier: str, strict: bool | None = None) -> ModelTarget:
-        return self._resolve(tier, strict, identity=True)
+        return self._resolve(tier, strict, with_identity=True)
 
     def resolve_target_plain(self, tier: str, strict: bool | None = None) -> ModelTarget:
         """Resolve without probing prompt identity (no tokenizer/template)."""
-        return self._resolve(tier, strict, identity=False)
+        return self._resolve(tier, strict, with_identity=False)
 
-    def _resolve(self, tier: str, strict: bool | None, *, identity: bool) -> ModelTarget:
+    def _resolve(self, tier: str, strict: bool | None, *, with_identity: bool) -> ModelTarget:
         # Text resolution: a model blocked from tool lanes still answers chat
         # by name here.  Tool and apply callers get ``ToolLaneGateway``, which
         # resolves through this same method.  ``server._serve_target`` looks up
@@ -39,7 +39,7 @@ class LegacyModelBootstrapAdapter:
             self.runtime._serve_target, tier, strict, pool_wide=False,
         )
         tokenizer = template = None
-        identity = getattr(self.runtime, "_model_prompt_identity", None) if identity else None
+        identity = getattr(self.runtime, "_model_prompt_identity", None) if with_identity else None
         if callable(identity) and isinstance(model, str) and model.strip() and not cloud:
             try:
                 candidate = identity(model)
