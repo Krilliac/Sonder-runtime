@@ -160,6 +160,8 @@ class EditorStdioTransport:
             raise EditorTransportError("editor request handler is unavailable")
         try:
             result = self._handler(envelope)
+        except EditorTransportError:
+            raise
         except Exception as exc:
             raise EditorTransportError(
                 f"editor request failed: {type(exc).__name__}"
