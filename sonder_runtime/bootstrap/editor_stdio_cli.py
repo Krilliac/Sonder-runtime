@@ -15,10 +15,10 @@ from pathlib import Path
 from typing import Any, TextIO
 
 from ..adapters.filesystem.file_ops import (
-    _reject_network_path,
+    reject_network_path,
     resolve_repository_read_path,
 )
-from ..adapters.repository_intelligence import _is_reparse
+from ..adapters.filesystem.links import is_link_or_junction
 from ..application.protocol.editor_interop import (
     CancellationRequest,
     EditorInteropError,
@@ -42,9 +42,13 @@ _READ_ONLY_CAPABILITIES = frozenset({"cancel", "rules.import", "repository.ranke
 def _resolve_editor_root(raw_root: str) -> Path:
     if not isinstance(raw_root, str) or not raw_root.strip():
         raise ValueError("editor-stdio --root must be a non-empty directory path")
-    cleaned = _reject_network_path(raw_root.strip())
+    cleaned = reject_network_path(raw_root.strip())
     candidate = Path(cleaned).expanduser()
-    if _is_reparse(candidate):
+    try:
+        os.lstat(candidate)
+    except FileNotFoundError as exc:
+        raise ValueError("editor-stdio --root must be an existing directory") from exc
+    if is_link_or_junction(candidate):
         raise ValueError("editor-stdio --root must not be a symlink or junction")
     resolved = candidate.resolve(strict=True)
     if not resolved.is_dir():
@@ -56,7 +60,7 @@ def _confined_guard(root: Path, *, allow_root: bool) -> Callable[[str], str]:
     base = Path(os.path.realpath(root))
 
     def guard(raw: str) -> str:
-        cleaned = _reject_network_path(raw)
+        cleaned = reject_network_path(raw)
         resolved = resolve_repository_read_path(
             cleaned,
             allow_workspace_root=allow_root,
@@ -135,7 +139,7 @@ def build_editor_handler(
             if not isinstance(rel_path, str) or not rel_path.strip():
                 raise EditorTransportError("repository/ranked_map path must be a non-empty string")
             try:
-                cleaned_rel = _reject_network_path(rel_path.strip())
+                cleaned_rel = reject_network_path(rel_path.strip())
             except PermissionError as exc:
                 raise EditorTransportError(str(exc)) from exc
             if Path(cleaned_rel).is_absolute():

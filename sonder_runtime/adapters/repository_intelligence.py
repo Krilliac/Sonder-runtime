@@ -25,6 +25,7 @@ from ..application.repository_intelligence import (
     digest_bytes,
 )
 from .filesystem import file_ops
+from .filesystem.links import is_link_or_junction
 
 DEFAULT_MAX_FILES = 200
 HARD_MAX_FILES = 1_000
@@ -59,7 +60,6 @@ EXTENSION_LANGUAGES: Mapping[str, str] = {
 
 _SUPPORTED_LANGUAGES = frozenset(EXTENSION_LANGUAGES.values())
 _READ_FLAGS = os.O_RDONLY | getattr(os, "O_BINARY", 0) | getattr(os, "O_NOFOLLOW", 0)
-_REPARSE_ATTR = getattr(stat, "FILE_ATTRIBUTE_REPARSE_POINT", 0x0400)
 
 _REGEX_PATTERNS: Mapping[str, tuple[tuple[str, re.Pattern[str]], ...]] = {
     "javascript": (
@@ -121,17 +121,6 @@ def _normalize_language(language: str) -> str:
     return cleaned
 
 
-def _is_reparse(path: Path) -> bool:
-    try:
-        st = os.lstat(path)
-    except OSError:
-        return False
-    if stat.S_ISLNK(st.st_mode):
-        return True
-    attrs = getattr(st, "st_file_attributes", 0)
-    return bool(attrs & _REPARSE_ATTR)
-
-
 def _default_root_guard(path: str) -> str:
     resolved = file_ops.resolve_repository_read_path(
         path, allow_workspace_root=True, reject_sensitive=True,
@@ -150,7 +139,7 @@ def _default_file_guard(root: str) -> Callable[[str], str]:
 
 
 def _read_bounded_file(path: Path, max_bytes: int) -> bytes:
-    if _is_reparse(path):
+    if is_link_or_junction(path):
         raise PermissionError("symlink or junction is not indexed")
     fd = os.open(path, _READ_FLAGS)
     try:
@@ -199,7 +188,7 @@ def _iter_source_files(root: Path, pattern: str) -> Iterator[tuple[Path, str] | 
                 return
             candidate = Path(entry.path)
             rel = candidate.relative_to(root).as_posix()
-            if _is_reparse(candidate):
+            if is_link_or_junction(candidate):
                 continue
             try:
                 if entry.is_dir(follow_symlinks=False):
@@ -372,7 +361,7 @@ def build_repository_facade(
     """Index a guarded repository tree into a bounded ``RepositoryIntelligenceFacade``."""
     if not isinstance(path, str) or not path.strip():
         raise ValueError("path must be a non-empty string")
-    raw_path = file_ops._reject_network_path(path.strip())
+    raw_path = file_ops.reject_network_path(path.strip())
     pattern = str(glob or "*").strip() or "*"
     selected_language = _normalize_language(language)
     limits = {
@@ -391,14 +380,19 @@ def build_repository_facade(
     }
 
     candidate_input = Path(raw_path).expanduser()
-    if _is_reparse(candidate_input):
-        raise PermissionError("symlink or junction root is not indexed")
+    try:
+        os.lstat(candidate_input)
+    except FileNotFoundError:
+        pass
+    else:
+        if is_link_or_junction(candidate_input):
+            raise PermissionError("symlink or junction root is not indexed")
     resolved_root = Path((root_guard or _default_root_guard)(raw_path))
     if not resolved_root.exists():
         raise FileNotFoundError("repository path not found")
     if not (resolved_root.is_dir() or resolved_root.is_file()):
         raise ValueError("repository path is not a file or directory")
-    if _is_reparse(resolved_root):
+    if is_link_or_junction(resolved_root):
         raise PermissionError("symlink or junction root is not indexed")
 
     guard_for_files = file_guard or _default_file_guard(str(resolved_root))
