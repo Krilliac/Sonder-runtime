@@ -533,7 +533,7 @@ WORK_VALIDATION_TOOLS: frozenset[str] = frozenset({
     "workspace_run", "script_run", "run_code", "run_project", "ground_artifact", "artifact_ground",
     "artifact_verify", "game_reference_suite", "game_generate_and_test",
     "game_generation_campaign", "self_heal_check", "workspace_inventory", "directory_tree", "file_find",
-    "repository_symbol_index", "file_read", "file_read_range", "archive_extract", "archive_create",
+    "repository_symbol_index", "file_read", "file_read_range", "context_pack", "archive_extract", "archive_create",
     "text_search", "image_inspect", "document_extract", "media_inspect", "code_metrics",
     "schema_validate", "code_graph", "diff_semantic", "symbol_verify", "citation_audit",
     "prompt_shield", "error_diagnose", "code_audit", "data_transform",
