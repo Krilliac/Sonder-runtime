@@ -1008,8 +1008,6 @@ _ENTRIES = [
      "writes and compiles the reply; refuses a denied tier first"),
     ("examples/codegen-arena-shooter/build_with_sonder.py", "repair_lines", "ensemble_answer", 1, EXEC,
      "writes and compiles the reply; refuses a denied tier first"),
-    ("examples/codegen-arena-shooter/build_with_sonder.py", "_AdmittedServer.ensemble_answer", "ensemble_answer", 1, EXEC,
-     "pass-through after the headroom admission; generate/repair/repair_lines refuse a denied tier before reaching it"),
     ("runtime/game_ladder.py", "gen_fn", "sonder", 1, EXEC, "writes and runs the reply; refuses a denied route first"),
     ("scripts/promotion_eval.py", "_local_ollama_url", "/api/generate", 1, EXEC,
      "the generated SQL is run in an in-memory database; evaluate_model refuses a denied model first",

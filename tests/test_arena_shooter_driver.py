@@ -139,24 +139,28 @@ def test_v1_driver_does_not_admit_a_run_that_never_asks_a_model(monkeypatch, tmp
 
 
 def test_v1_driver_refuses_before_the_first_model_call(monkeypatch) -> None:
-    """The admission still runs ahead of the first ensemble call, and a refusal asks nothing."""
+    """The admission still runs ahead of the first model call, once, and a refusal stops it."""
     driver = _driver_module()
-    asked = []
-    raw = SimpleNamespace(ensemble_answer=lambda *a, **k: asked.append(a) or "reply", marker=7)
-    refused = driver._AdmittedServer(raw, lambda: False)
+    raw = SimpleNamespace(
+        _tool_lane_guard=SimpleNamespace(selector_refusal=lambda *_a: None),
+        TIERS={},
+        marker=7,
+    )
+    calls = []
+    refused = driver._AdmittedServer(raw, lambda: calls.append(1) or False)
 
     assert refused.marker == 7
     try:
-        refused.ensemble_answer("prompt")
+        driver._refuse_denied(refused, "code")
     except driver.AdmissionRefused:
         pass
     else:
         raise AssertionError("a refused admission must stop the model call")
-    assert asked == []
 
-    admitted = driver._AdmittedServer(raw, lambda: True)
-    assert admitted.ensemble_answer("prompt") == "reply"
-    assert len(asked) == 1
+    admitted = driver._AdmittedServer(raw, lambda: calls.append(1) or True)
+    driver._refuse_denied(admitted, "code")
+    driver._refuse_denied(admitted, "code")
+    assert len(calls) == 2  # one refused attempt, then one admission reused
 
 
 def test_resumed_project_adopts_new_harness_declarations_and_keeps_filled_bodies() -> None:

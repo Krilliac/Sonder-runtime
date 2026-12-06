@@ -398,6 +398,9 @@ def _refuse_denied(server, tiers: str) -> None:
     """Stop before asking a tool-lane-denied tier: every reply here is written and compiled."""
     if refusal := server._tool_lane_guard.selector_refusal(tiers, server.TIERS):
         raise SystemExit(refusal)
+    admit = getattr(server, "admit", None)
+    if admit is not None:
+        admit()
 
 
 def repair_lines(server, name: str, parsed, tiers: str) -> bool:
@@ -688,7 +691,7 @@ class AdmissionRefused(Exception):
 class _AdmittedServer:
     """Runtime proxy that runs the headroom admission before the first model call.
 
-    Weights load only when ``ensemble_answer`` is first reached, so a run that
+    Weights load only when the first model call is about to run, so a run that
     never asks a model (``--repair-only`` on a project that already builds, or
     ``--repair-rounds 0``) is not refused for headroom it never uses.  Every
     other attribute is forwarded unchanged.
@@ -702,12 +705,12 @@ class _AdmittedServer:
     def __getattr__(self, name):
         return getattr(self._server, name)
 
-    def ensemble_answer(self, *args, **kwargs):
+    def admit(self) -> None:
+        """Run the admission once; ``_refuse_denied`` calls it before every model call."""
         if not self._admitted:
             if not self._admit():
                 raise AdmissionRefused()
             self._admitted = True
-        return self._server.ensemble_answer(*args, **kwargs)
 
 
 def main() -> int:
