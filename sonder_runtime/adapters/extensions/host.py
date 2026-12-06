@@ -35,6 +35,42 @@ from .memory_limits import (
 
 _MAX_JSON_DEPTH = 256
 _MAX_SANITIZE_NODES = 10_000
+_SANDBOX_ENV_KEY = "_SONDER_EXT_SANDBOX"
+_SANDBOX_RUNNER_PATH = Path(__file__).with_name("_sandbox_runner.py").resolve()
+
+KNOWN_EXTENSION_PERMISSIONS = frozenset({
+    "network",
+    "filesystem",
+    "filesystem.read",
+    "filesystem.write",
+    "read",
+    "write",
+    "subprocess",
+    "native",
+})
+
+
+def _validate_permissions(permissions: Sequence[str] | None) -> tuple[str, ...]:
+    if permissions is None:
+        return ()
+    if isinstance(permissions, (str, bytes)):
+        raise TypeError("extension permissions must be a sequence of strings")
+    normalized: list[str] = []
+    for item in permissions:
+        if not isinstance(item, str) or not item:
+            raise ValueError("extension permissions must be non-empty strings")
+        if item not in KNOWN_EXTENSION_PERMISSIONS:
+            raise ValueError(f"unsupported extension permission: {item!r}")
+        if item not in normalized:
+            normalized.append(item)
+    return tuple(normalized)
+
+
+def _is_python_executable(executable: str) -> bool:
+    name = Path(executable).name.lower()
+    if name.endswith(".exe"):
+        name = name[:-4]
+    return name == "python" or name.startswith("python3")
 
 
 def _reject_json_constant(token: str) -> Any:
@@ -144,6 +180,7 @@ class ExtensionHostLimits:
     max_restarts: int = 2
     max_crashes: int = 3
     memory_limit_bytes: int | None = None
+    permissions: tuple[str, ...] | None = None
 
     def __post_init__(self) -> None:
         for value, name in (
@@ -167,6 +204,10 @@ class ExtensionHostLimits:
             or self.memory_limit_bytes <= 0
         ):
             raise ValueError("memory_limit_bytes must be a positive integer when set")
+        if self.permissions is not None:
+            if not isinstance(self.permissions, tuple):
+                raise TypeError("permissions must be a tuple of strings when set")
+            _validate_permissions(self.permissions)
 
 
 @dataclass(frozen=True, slots=True)
@@ -189,6 +230,7 @@ class ExtensionHost:
         limits: ExtensionHostLimits | None = None,
         cwd: str | os.PathLike[str] | None = None,
         env: Mapping[str, str] | None = None,
+        permissions: Sequence[str] | None = None,
         popen=subprocess.Popen,
         memory_limiter: MemoryLimiter | None = None,
     ) -> None:
@@ -201,6 +243,10 @@ class ExtensionHost:
             raise ValueError("extension host environment must contain string pairs")
         self._argv = tuple(argv)
         self._limits = limits or ExtensionHostLimits()
+        effective_permissions = (
+            permissions if permissions is not None else self._limits.permissions
+        )
+        self._permissions = _validate_permissions(effective_permissions)
         self._cwd = Path(cwd) if cwd is not None else None
         self._env = dict(env) if env is not None else None
         self._popen = popen
@@ -265,28 +311,66 @@ class ExtensionHost:
                 self._discard_process(process)
                 self._process = None
 
+    def _prepare_sandbox_command(self) -> tuple[list[str], dict[str, str]]:
+        child_env = _safe_child_env(self._env)
+        child_env.pop(_SANDBOX_ENV_KEY, None)
+        if _is_python_executable(self._argv[0]):
+            child_env[_SANDBOX_ENV_KEY] = json.dumps({
+                "cwd": str(self._cwd.resolve()) if self._cwd is not None else "",
+                "permissions": list(self._permissions),
+            }, separators=(",", ":"))
+            return [self._argv[0], str(_SANDBOX_RUNNER_PATH), *self._argv[1:]], child_env
+        if "native" not in self._permissions:
+            raise ExtensionHostError(
+                "non-Python extension executable requires 'native' permission"
+            )
+        return list(self._argv), child_env
+
     def _launch_ready(self, *, recovery: bool) -> None:
         if recovery:
             if self._restarts >= self._limits.max_restarts:
                 raise ExtensionHostCrashed("extension restart budget exhausted")
             self._restarts += 1
+        launch_argv, child_env = self._prepare_sandbox_command()
         popen_kwargs: dict[str, Any] = {
             "cwd": self._cwd,
-            "env": _safe_child_env(self._env),
+            "env": child_env,
             "stdin": subprocess.PIPE,
             "stdout": subprocess.PIPE,
             "stderr": subprocess.DEVNULL,
         }
+        use_native_containment = (
+            self._popen is subprocess.Popen
+            and isinstance(self._memory_limiter, NativeExtensionMemoryLimiter)
+        )
+        process_limit = 16 if "subprocess" in self._permissions else 1
         if self._popen is subprocess.Popen:
             if os.name == "nt":
                 popen_kwargs["creationflags"] = getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0)
             else:
                 popen_kwargs["start_new_session"] = True
-        process = self._popen(list(self._argv), **popen_kwargs)
+        if use_native_containment:
+            containment_opts = self._memory_limiter.launch_options(
+                self._limits.memory_limit_bytes, process_limit,
+            )
+            if "creationflags" in containment_opts:
+                popen_kwargs["creationflags"] = (
+                    popen_kwargs.get("creationflags", 0) | containment_opts["creationflags"]
+                )
+            if "preexec_fn" in containment_opts:
+                popen_kwargs["preexec_fn"] = containment_opts["preexec_fn"]
+        process = self._popen(launch_argv, **popen_kwargs)
         self._process = process
         self._launches += 1
         try:
-            if self._limits.memory_limit_bytes is not None:
+            if use_native_containment:
+                self._memory_token = self._memory_limiter.apply_process_limits(
+                    process,
+                    self._limits.memory_limit_bytes,
+                    process_limit,
+                )
+                self._memory_limiter.resume(process)
+            elif self._limits.memory_limit_bytes is not None:
                 self._memory_token = self._memory_limiter.apply(
                     process, self._limits.memory_limit_bytes
                 )
@@ -391,10 +475,6 @@ class ExtensionHost:
         token = self._memory_token if self._process is process else None
         if token is not None:
             self._memory_token = None
-            try:
-                token.close()
-            except Exception:
-                pass
         if process.poll() is None:
             try:
                 process.terminate()
@@ -411,6 +491,11 @@ class ExtensionHost:
                     process.wait(timeout=0.5)
                 except subprocess.TimeoutExpired:
                     pass
+        if token is not None:
+            try:
+                token.close()
+            except Exception:
+                pass
         for stream in (process.stdin, process.stdout):
             if stream is not None:
                 try:
@@ -428,4 +513,5 @@ __all__ = [
     "ExtensionHostProtocolError",
     "ExtensionHostStats",
     "ExtensionHostTimeout",
+    "KNOWN_EXTENSION_PERMISSIONS",
 ]

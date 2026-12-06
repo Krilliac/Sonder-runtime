@@ -228,3 +228,161 @@ def test_1_2_start_after_disable_quarantine_or_remove_refuses_before_spawn():
         assert captured_defs2 == []
     finally:
         manager2.close()
+
+
+PROBE_SERVER = """\
+import json, pathlib, socket, subprocess, sys
+print(json.dumps({"type": "ready"}), flush=True)
+for line in sys.stdin:
+    req = json.loads(line)
+    mid = req["id"]
+    method = req["method"]
+    params = req["params"]
+    try:
+        if method == "net":
+            s = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+            s.close()
+            out = "allowed"
+        elif method == "write":
+            pathlib.Path(params["path"]).write_text("probe", encoding="utf-8")
+            out = "allowed"
+        elif method == "read":
+            out = pathlib.Path(params["path"]).read_text(encoding="utf-8")
+        elif method == "spawn":
+            p = subprocess.Popen([sys.executable, "-c", "pass"])
+            p.wait(timeout=5)
+            out = "allowed"
+        else:
+            out = "unknown"
+        print(json.dumps({"id": mid, "status": "ok", "detail": out}), flush=True)
+    except PermissionError as exc:
+        print(json.dumps({"id": mid, "status": "denied", "error": type(exc).__name__}), flush=True)
+    except OSError as exc:
+        print(json.dumps({"id": mid, "status": "os_denied", "error": type(exc).__name__}), flush=True)
+"""
+
+
+def test_2_1_extension_host_enforces_declared_permissions_and_denies_undeclared(
+    tmp_path, monkeypatch
+):
+    from sonder_runtime.adapters.extensions.host import (
+        ExtensionHost,
+        ExtensionHostError,
+        ExtensionHostLimits,
+    )
+    from sonder_runtime.bootstrap import app as bootstrap_app
+
+    sandbox_dir = tmp_path / "sandbox"
+    sandbox_dir.mkdir()
+    outside_secret = tmp_path / "outside_secret.txt"
+    outside_secret.write_text("top-secret", encoding="utf-8")
+    outside_write = tmp_path / "outside_write.txt"
+
+    # 1) Extension declaring NO permissions: allowed inside sandbox_dir, denied outside & net & spawn.
+    zero_host = ExtensionHost(
+        [sys.executable, "-c", PROBE_SERVER],
+        cwd=sandbox_dir,
+    )
+    try:
+        inside_target = str(sandbox_dir / "scratch.txt")
+        assert zero_host.call("write", {"path": inside_target})["status"] == "ok"
+        assert zero_host.call("read", {"path": inside_target})["detail"] == "probe"
+
+        assert zero_host.call("net")["status"] == "denied"
+        assert zero_host.call("write", {"path": str(outside_write)})["status"] == "denied"
+        assert not outside_write.exists()
+        assert zero_host.call("read", {"path": str(outside_secret)})["status"] == "denied"
+        assert zero_host.call("spawn")["status"] in {"denied", "os_denied"}
+    finally:
+        zero_host.close()
+
+    # 2) Extension declaring ('filesystem.read',): may read outside, still denied write & net.
+    read_host = ExtensionHost(
+        [sys.executable, "-c", PROBE_SERVER],
+        limits=ExtensionHostLimits(permissions=("filesystem.read",)),
+        cwd=sandbox_dir,
+    )
+    try:
+        res_read = read_host.call("read", {"path": str(outside_secret)})
+        assert res_read["status"] == "ok" and res_read["detail"] == "top-secret"
+        assert read_host.call("write", {"path": str(outside_write)})["status"] == "denied"
+        assert not outside_write.exists()
+        assert read_host.call("net")["status"] == "denied"
+    finally:
+        read_host.close()
+
+    # 3) Extension declaring ('network',): may open socket, still denied outside write.
+    net_host = ExtensionHost(
+        [sys.executable, "-c", PROBE_SERVER],
+        limits=ExtensionHostLimits(permissions=("network",)),
+        cwd=sandbox_dir,
+    )
+    try:
+        assert net_host.call("net")["status"] == "ok"
+        assert net_host.call("write", {"path": str(outside_write)})["status"] == "denied"
+        assert not outside_write.exists()
+    finally:
+        net_host.close()
+
+    # 4) Unknown permissions and unpermitted non-Python binaries fail closed.
+    with pytest.raises(ValueError, match="unsupported extension permission"):
+        ExtensionHostLimits(permissions=("undeclared.magic",))
+    non_py = ExtensionHost(["cmd.exe", "/c", "echo {}"] , cwd=sandbox_dir)
+    with pytest.raises(ExtensionHostError, match="native"):
+        non_py.start()
+
+    # 5) Composition root forwards manifest.permissions into host_factory limits.
+    monkeypatch.setenv("SONDER_HOME", str(tmp_path / "home"))
+    captured = []
+
+    class FakeBootstrapHost:
+        def __init__(self, argv, *, limits, cwd, env):
+            captured.append((tuple(argv), limits, cwd, dict(env)))
+            self.stats = ExtensionHostStats()
+
+        def start(self) -> None:
+            return None
+
+        def close(self) -> None:
+            return None
+
+    monkeypatch.setattr(bootstrap_app, "ExtensionHost", FakeBootstrapHost)
+    manifest = ExtensionManifest.from_dict({
+        "identity": {"name": "reader", "publisher": "sonder"},
+        "version": "1.0.0",
+        "protocol": "extension-v1",
+        "permissions": ["filesystem.read"],
+        "argv": [sys.executable, "-c", SERVER],
+    })
+    digest = manifest.digest()
+    art_digest = sha256(b"reader").hexdigest()
+    inv = ProvenanceInventory.build([
+        ExtensionProvenance(
+            manifest.extension_id, "1.0.0", "signed-registry", art_digest, digest,
+            SignatureRecord("release", "ed25519", "sig", digest),
+            TrustRecord("signed-registry", TrustLevel.TRUSTED, "operator-approved"),
+        )
+    ])
+    bootstrap_app.reset_for_tests()
+    application = bootstrap_app.build_application(
+        extension_provenance=inv,
+        extension_signature_verifier=accept_all_signatures_for_tests,
+        extension_startup_authority=lambda _d: True,
+    )
+    try:
+        application.extension_registry().install_verified(
+            manifest,
+            ExtensionArtifactReceipt("C:/staging/reader.pkg", art_digest, 6),
+            scope="global",
+            granted_permissions={"filesystem.read"},
+        )
+        auth = _authority("define_installed", "start", "stop")
+        application.extension_facade().define_installed(
+            "perm-run", manifest.extension_id, scope="global", project_id=None, authority=auth,
+        )
+        application.extension_facade().start("perm-run", auth)
+        assert len(captured) == 1
+        assert captured[0][1].permissions == ("filesystem.read",)
+    finally:
+        application.experiment_manager().close()
+        bootstrap_app.reset_for_tests()
