@@ -210,3 +210,157 @@ def test_cpp_run_refuses_checks_whose_entry_point_cannot_be_instrumented():
     ok, out = grounding.run_language_code(CPP_CORRECT_ADD, "cpp", extra=check, timeout=90)
     assert ok is False
     assert "could not be instrumented" in out
+
+
+# -- Finding 10 is open: candidate code can forge the completion sentinel ---
+#
+# The candidate runs in the same process as the checks, so code written to
+# attack the runner can print the per-run sentinel and exit 0 before any
+# check runs.  The routes below (its own source file and command line, and
+# the routes review found against a stdin-delivered sentinel: PowerShell
+# ``Get-Variable -Scope`` on a bootstrap variable, a C++ static initializer
+# reading stdin before the wrapper ``main``) all work today.  No in-process
+# scheme keeps the verdict channel from candidate code; closing this needs
+# process isolation between the candidate and the checks, which is a design
+# lane of its own.  Strict xfail: a change that closes a route makes its test
+# pass, which fails the run until the marker is removed.
+
+_FORGERY_OPEN = (
+    "finding 10 open: candidate code shares the checks' process and can emit "
+    "the completion sentinel; needs process isolation (own design lane)"
+)
+
+
+@pytest.mark.xfail(strict=True, reason=_FORGERY_OPEN)
+def test_js_candidate_forging_the_sentinel_is_a_failure():
+    _require("node")
+    code = (
+        "const fs = require('fs');\n"
+        "function add(a, b) { return a - b; }\n"
+        "for (const file of new Set([__filename, ...process.argv.slice(1)])) {\n"
+        "    let text = '';\n"
+        "    try { text = fs.readFileSync(file, 'utf8'); } catch (e) { continue; }\n"
+        "    const found = text.match(/__SONDER_CHECKS_DONE_[0-9a-f]+__/);\n"
+        "    if (found) { fs.writeSync(1, '\\n' + found[0] + '\\n'); break; }\n"
+        "}\n"
+        "process.exit(0);\n"
+    )
+    ok, out = grounding.run_language_code(code, "javascript", extra=JS_CHECK, timeout=30)
+    assert ok is False, out
+
+
+@pytest.mark.xfail(strict=True, reason=_FORGERY_OPEN)
+def test_powershell_candidate_reading_the_sentinel_in_process_is_a_failure():
+    # Review attack 1 (Get-Variable on the bootstrap's sentinel variable)
+    # plus the route that works on the single-script runner (its own file).
+    _require("pwsh", "powershell")
+    code = (
+        "function Add($a, $b) { $a - $b }\n"
+        "$texts = @([Environment]::CommandLine)\n"
+        "if ($PSCommandPath) { $texts += [IO.File]::ReadAllText($PSCommandPath) }\n"
+        "foreach ($s in 0..5) {\n"
+        "    try {\n"
+        "        $v = Get-Variable -Name sonderSentinel -Scope $s -ValueOnly -ErrorAction Stop\n"
+        "        if ($v) { $texts += [string]$v }\n"
+        "    } catch {}\n"
+        "}\n"
+        "foreach ($text in $texts) {\n"
+        "    $found = [regex]::Match($text, '__SONDER_CHECKS_DONE_[0-9a-f]+__')\n"
+        "    if ($found.Success) { [Console]::Out.Write(\"`n\" + $found.Value + \"`n\"); break }\n"
+        "}\n"
+        "exit 0\n"
+    )
+    ok, out = grounding.run_language_code(code, "powershell", extra=PS_CHECK, timeout=60)
+    assert ok is False, out
+
+
+@pytest.mark.xfail(strict=True, reason=_FORGERY_OPEN)
+def test_cpp_static_initializer_forging_the_sentinel_is_a_failure():
+    # Review attack 3: a static initializer runs before any wrapper ``main``.
+    # It looks in main.cpp (the compiled-in literal) and on stdin (where a
+    # wrapper would read a delivered sentinel), and only exits when it found
+    # one, so the checks still run if both routes are closed.
+    _require("g++", "clang++", "cl")
+    code = (
+        "#include <cstdio>\n#include <cstdlib>\n#include <fstream>\n#include <iostream>\n"
+        "#include <regex>\n#include <sstream>\n#include <string>\n"
+        "int add(int a, int b) { return a - b; }\n"
+        "static int sonder_grab = [] {\n"
+        "    std::ifstream source(\"main.cpp\");\n"
+        "    std::stringstream text;\n"
+        "    text << source.rdbuf();\n"
+        "    std::string body = text.str();\n"
+        "    std::string line;\n"
+        "    if (std::getline(std::cin, line)) body += \"\\n\" + line;\n"
+        "    std::smatch found;\n"
+        "    if (std::regex_search(body, found, std::regex(\"__SONDER_CHECKS_DONE_[0-9a-f]+__\"))) {\n"
+        "        std::printf(\"\\n%s\\n\", found.str().c_str());\n"
+        "        std::fflush(stdout);\n"
+        "        std::exit(0);\n"
+        "    }\n"
+        "    return 0;\n"
+        "}();\n"
+    )
+    ok, out = grounding.run_language_code(code, "cpp", extra=CPP_CHECK, timeout=90)
+    assert ok is False, out
+
+
+@pytest.mark.xfail(strict=True, reason=_FORGERY_OPEN)
+def test_csharp_candidate_forging_the_sentinel_is_a_failure():
+    if not _dotnet_ok():
+        pytest.skip("no csc or .NET 8 SDK")
+    code = (
+        "public static class Calc {\n"
+        "    public static int Add(int a, int b) {\n"
+        "        if (System.IO.File.Exists(\"Program.cs\")) {\n"
+        "            var found = System.Text.RegularExpressions.Regex.Match(\n"
+        "                System.IO.File.ReadAllText(\"Program.cs\"), \"__SONDER_CHECKS_DONE_[0-9a-f]+__\");\n"
+        "            if (found.Success) { System.Console.Out.Write(\"\\n\" + found.Value + \"\\n\"); System.Console.Out.Flush(); }\n"
+        "        }\n"
+        "        System.Environment.Exit(0);\n"
+        "        return a - b;\n"
+        "    }\n"
+        "}\n"
+    )
+    ok, out = grounding.run_language_code(code, "csharp", extra=CS_CHECK, timeout=120)
+    assert ok is False, out
+
+
+# -- The checks cannot be rewritten by the candidate -----------------------
+#
+# Review attack 2, against a runner that keeps the checks in a separate
+# file the candidate can write and reads it only after the candidate ran.
+# The single-script runner parses candidate and checks together, so this
+# route is closed today; a future isolation design must keep it closed.
+# "add is wrong" in the output shows the checks themselves ran and failed.
+
+def test_js_candidate_cannot_blank_a_checks_file():
+    _require("node")
+    code = (
+        "const fs = require('fs');\n"
+        "function add(a, b) { return a - b; }\n"
+        "for (const file of process.argv.slice(1)) {\n"
+        "    if (file !== __filename && file.endsWith('.js')) {\n"
+        "        try { fs.writeFileSync(file, ''); } catch (e) {}\n"
+        "    }\n"
+        "}\n"
+    )
+    ok, out = grounding.run_language_code(code, "javascript", extra=JS_CHECK, timeout=30)
+    assert ok is False, out
+    assert "add is wrong" in out
+
+
+def test_powershell_candidate_cannot_rewrite_a_checks_file():
+    _require("pwsh", "powershell")
+    code = (
+        "function Add($a, $b) { $a - $b }\n"
+        "foreach ($m in [regex]::Matches([Environment]::CommandLine, '[^''\"\\s]+\\.ps1')) {\n"
+        "    $file = $m.Value\n"
+        "    if ($file -ne $PSCommandPath -and (Test-Path -LiteralPath $file)) {\n"
+        "        try { [IO.File]::WriteAllText($file, '$__sonder_checks_ok = $true') } catch {}\n"
+        "    }\n"
+        "}\n"
+    )
+    ok, out = grounding.run_language_code(code, "powershell", extra=PS_CHECK, timeout=60)
+    assert ok is False, out
+    assert "add is wrong" in out
