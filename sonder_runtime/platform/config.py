@@ -206,6 +206,9 @@ class ServerConfig:
     # chat never waits on a cold load (SONDER_PREWARM_ON_START).  Still gated by
     # the global prewarm switch and by GPU admission.
     prewarm_on_start: bool = True
+    # Wire the application-owned A2A JSON-RPC handler at HTTP startup
+    # (SONDER_A2A_ENABLED).  Off by default.
+    a2a_enabled: bool = False
 
 
 @dataclass(frozen=True)
@@ -1709,6 +1712,13 @@ def _apply_environment(
                 "SONDER_PUBLIC_HOSTING", env, server.public_hosting, errors,
             ),
         )
+    if "SONDER_A2A_ENABLED" in env:
+        server = replace(
+            server,
+            a2a_enabled=env_bool_checked(
+                "SONDER_A2A_ENABLED", env, server.a2a_enabled, errors,
+            ),
+        )
     if env.get("SONDER_REASONING_AUDIENCE", "").strip():
         server = replace(
             server, reasoning_audience=env["SONDER_REASONING_AUDIENCE"].strip().lower()
@@ -2223,6 +2233,8 @@ def _validate(config: SonderConfig, errors: list[str]) -> None:
         errors.append("[server].web_app_enabled must be a boolean")
     if type(server.public_hosting) is not bool:
         errors.append("[server].public_hosting must be a boolean")
+    if type(server.a2a_enabled) is not bool:
+        errors.append("[server].a2a_enabled must be a boolean")
     if type(server.web_app_dir) is not str or (
             server.web_app_dir and not Path(server.web_app_dir).is_absolute()):
         errors.append("[server].web_app_dir must be an absolute path")
