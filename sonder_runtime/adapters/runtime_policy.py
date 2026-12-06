@@ -14,6 +14,7 @@ policy file's location, locking discipline, and load/update workflows.
 from __future__ import annotations
 
 import contextlib
+import copy
 import hmac
 import json
 import os
@@ -50,6 +51,33 @@ PROVIDER_MODEL_PROVIDERS = _rules.PROVIDER_MODEL_PROVIDERS
 LONG_CONTEXT_TIER_KEY = _rules.LONG_CONTEXT_TIER_KEY
 _MODEL_RE = _rules._MODEL_RE
 _LOCK = threading.RLock()
+_CACHE: tuple[tuple[object, ...], dict] | None = None
+
+
+def clear_cache() -> None:
+    """Forget the cached runtime policy so the next load reads from disk."""
+    global _CACHE
+    with _LOCK:
+        _CACHE = None
+
+
+def _file_identity(path: Path) -> tuple[str, int, int, int] | None:
+    try:
+        stat = path.stat()
+    except OSError:
+        return None
+    return (str(path), stat.st_mtime_ns, stat.st_size, stat.st_ino)
+
+
+def _cache_key(path: Path) -> tuple[object, ...] | None:
+    file_id = _file_identity(path)
+    if file_id is None:
+        return None
+    lists_key = _model_lists.identity_key()
+    tool_policy_key = _model_tool_policy.identity_key()
+    if lists_key is None or tool_policy_key is None:
+        return None
+    return (file_id, lists_key, tool_policy_key)
 
 
 def tool_lane_deny_list(policy):
@@ -173,17 +201,24 @@ def npu_mode(capability, policy=None) -> str:
 
 def _write(policy: dict, path=None) -> Path:
     path = policy_path() if path is None else Path(path)
-    return _write_json_atomic(path, _disk_payload(policy))
+    written = _write_json_atomic(path, _disk_payload(policy))
+    clear_cache()
+    return written
 
 
 def _load_unlocked(path, create=True) -> dict:
     """Read one policy path while the caller owns any required locks."""
+    global _CACHE
     path = Path(path)
     if not path.exists():
         policy = default_policy()
         if create:
             _write(policy, path)
         return {**policy, "path": str(path), "error": ""}
+    key = _cache_key(path)
+    cached = _CACHE
+    if key is not None and cached is not None and cached[0] == key:
+        return copy.deepcopy(cached[1])
     try:
         raw = json.loads(path.read_text(encoding="utf-8"))
         policy = normalize(raw)
@@ -191,7 +226,10 @@ def _load_unlocked(path, create=True) -> dict:
     except (OSError, TypeError, ValueError, json.JSONDecodeError) as exc:
         policy = default_policy(env={})
         error = "%s: %s" % (type(exc).__name__, exc)
-    return {**policy, "path": str(path), "error": error}
+    result = {**policy, "path": str(path), "error": error}
+    if not error and key is not None and _cache_key(path) == key:
+        _CACHE = (key, copy.deepcopy(result))
+    return result
 
 
 def load(create=True) -> dict:

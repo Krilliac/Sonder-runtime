@@ -395,3 +395,43 @@ def test_route_tier_is_bounded_to_local_tiers(policy_file):
     policy = runtime_policy.load(create=True)
     assert runtime_policy.route_tier("fleet", policy) == "code"
     assert runtime_policy.route_tier("unknown", policy, fallback="fast") == "fast"
+
+
+def test_load_caches_by_mtime_and_size_until_file_changes(policy_file, monkeypatch):
+    runtime_policy.load(create=True)
+    if hasattr(runtime_policy, "clear_cache"):
+        runtime_policy.clear_cache()
+
+    parse_calls = 0
+    real_loads = json.loads
+
+    def counting_loads(*args, **kwargs):
+        nonlocal parse_calls
+        parse_calls += 1
+        return real_loads(*args, **kwargs)
+
+    monkeypatch.setattr(runtime_policy.json, "loads", counting_loads)
+
+    first = runtime_policy.load(create=False)
+    second = runtime_policy.load(create=False)
+    assert first == second
+    assert parse_calls == 1
+
+    # Mutating a returned copy must not poison the cached policy.
+    first["local_models"]["code"] = "mutated-in-memory:latest"
+    third = runtime_policy.load(create=False)
+    assert third["local_models"]["code"] == second["local_models"]["code"]
+    assert parse_calls == 1
+
+    # Changing the policy file on disk invalidates the cache and re-parses once.
+    raw = real_loads(policy_file.read_text(encoding="utf-8"))
+    raw["local_models"]["code"] = "updated-on-disk:latest"
+    policy_file.write_text(json.dumps(raw, indent=2), encoding="utf-8")
+    stat = policy_file.stat()
+    os.utime(policy_file, ns=(stat.st_atime_ns, stat.st_mtime_ns + 1_000_000_000))
+
+    fourth = runtime_policy.load(create=False)
+    fifth = runtime_policy.load(create=False)
+    assert fourth["local_models"]["code"] == "updated-on-disk:latest"
+    assert fifth == fourth
+    assert parse_calls == 2
