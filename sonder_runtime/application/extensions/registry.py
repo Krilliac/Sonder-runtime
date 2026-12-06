@@ -379,7 +379,7 @@ class ExtensionRegistry:
                 f"extension {extension_id!r} is not runnable: provenance-unverified"
             )
         try:
-            provenance = self._admission.inventory.record(record.extension_id)
+            provenance = self._admission.inventory.record(record.extension_id, record.version)
         except KeyError as error:
             raise ExtensionRegistryError(
                 f"extension {extension_id!r} is not runnable: provenance-missing"
@@ -489,7 +489,7 @@ class ExtensionRegistry:
         if verifier is None:
             return False
         try:
-            provenance = self._admission.inventory.record(manifest.extension_id)
+            provenance = self._admission.inventory.record(manifest.extension_id, manifest.version)
         except KeyError:
             return False
         try:
@@ -513,7 +513,9 @@ class ExtensionRegistry:
             # HEALTHY also requires the installed bytes to be the build that
             # provenance binds.  Admission only returns HEALTHY for the
             # provenance record of this manifest's id and version.
-            bound_digest = self._admission.inventory.record(manifest.extension_id).artifact_digest
+            bound_digest = self._admission.inventory.record(
+                manifest.extension_id, manifest.version
+            ).artifact_digest
             if artifact is None or not artifact.verified:
                 # A repository may hand back any receipt; only a verified one counts.
                 health = ProvenanceHealth(manifest.extension_id, ExtensionHealthState.UNVERIFIED, ("artifact-missing",))

@@ -449,3 +449,110 @@ def test_3_1_authorized_path_rejects_junction_or_reparse_component(tmp_path, mon
     monkeypatch.setattr(type(junction_dir), "lstat", patched_lstat)
     with pytest.raises(UnsafePathError, match="reparse|junction|symlink"):
         authorized_path(junction_dir / "child.txt", [root])
+
+
+def test_1_3_signing_material_binds_trust_record_and_rejects_trust_swap():
+    import hmac
+
+    from sonder_runtime.application.extensions.provenance_inventory import (
+        ExtensionHealthState,
+    )
+    from sonder_runtime.domain.extensions.manifest import ExtensionIdentity
+
+    key = b"b14-test-hmac-signing-key"
+    manifest = ExtensionManifest(ExtensionIdentity("signed", "sonder"), "1.0.0", "extension-v1")
+    m_digest = manifest.digest()
+    a_digest = sha256(b"pkg-bytes").hexdigest()
+    untrusted_prov = ExtensionProvenance(
+        manifest.extension_id,
+        manifest.version,
+        "community-feed",
+        a_digest,
+        m_digest,
+        SignatureRecord("feed-signer", "hmac-sha256", "placeholder", m_digest),
+        TrustRecord("community-feed", TrustLevel.UNTRUSTED, "unreviewed"),
+    )
+    valid_mac = hmac.new(key, untrusted_prov.signing_material(), sha256).hexdigest()
+    forged_trusted = ExtensionProvenance(
+        manifest.extension_id,
+        manifest.version,
+        "community-feed",
+        a_digest,
+        m_digest,
+        SignatureRecord("feed-signer", "hmac-sha256", valid_mac, m_digest),
+        TrustRecord("signed-registry", TrustLevel.TRUSTED, "forged-elevation", "forger"),
+    )
+
+    def hmac_verifier(material: bytes, sig: SignatureRecord) -> bool:
+        expected = hmac.new(key, material, sha256).hexdigest()
+        return hmac.compare_digest(expected, sig.signature)
+
+    inventory = ProvenanceInventory.build([forged_trusted])
+    registry = ExtensionRegistry(provenance=inventory, signature_verifier=hmac_verifier)
+    record = registry.install_verified(
+        manifest,
+        ExtensionArtifactReceipt("C:/staging/signed.pkg", a_digest, 9),
+        scope="global",
+    )
+    assert record.health_state is ExtensionHealthState.UNVERIFIED
+    assert record.enabled is False
+
+
+def test_1_4_multi_version_provenance_inventory_admits_v2_with_v2_signing_material():
+    from sonder_runtime.domain.extensions.manifest import ExtensionIdentity
+
+    m_v1 = ExtensionManifest(ExtensionIdentity("multi", "sonder"), "1.0.0", "extension-v1")
+    m_v2 = ExtensionManifest(ExtensionIdentity("multi", "sonder"), "2.0.0", "extension-v1")
+    art_v1 = sha256(b"v1-bytes").hexdigest()
+    art_v2 = sha256(b"v2-bytes").hexdigest()
+    p_v1 = ExtensionProvenance(
+        m_v1.extension_id,
+        "1.0.0",
+        "signed-registry",
+        art_v1,
+        m_v1.digest(),
+        SignatureRecord("release", "ed25519", "sig-v1", m_v1.digest()),
+        TrustRecord("signed-registry", TrustLevel.TRUSTED, "operator-approved"),
+    )
+    p_v2 = ExtensionProvenance(
+        m_v2.extension_id,
+        "2.0.0",
+        "signed-registry",
+        art_v2,
+        m_v2.digest(),
+        SignatureRecord("release", "ed25519", "sig-v2", m_v2.digest()),
+        TrustRecord("signed-registry", TrustLevel.TRUSTED, "operator-approved"),
+    )
+    seen_materials: list[bytes] = []
+
+    def verifier(material: bytes, sig: SignatureRecord) -> bool:
+        seen_materials.append(material)
+        return sig.signature == "sig-v2" and material == p_v2.signing_material()
+
+    inventory = ProvenanceInventory.build([p_v1, p_v2])
+    registry = ExtensionRegistry(provenance=inventory, signature_verifier=verifier)
+    record = registry.install_verified(
+        m_v2,
+        ExtensionArtifactReceipt("C:/staging/multi-2.pkg", art_v2, 8),
+        scope="global",
+    )
+    assert record.healthy and record.enabled
+    assert seen_materials == [p_v2.signing_material()]
+
+
+@pytest.mark.parametrize(
+    "bad_receipt_path",
+    [
+        "//server/share/ext.pkg",
+        "\\\\server\\share\\ext.pkg",
+        "relative/ext.pkg",
+        "C:/staging/../evil.pkg",
+        "C:/staging/ext.pkg:stream",
+        "C:/staging/\x00ext.pkg",
+    ],
+)
+def test_3_2_artifact_receipt_rejects_unc_relative_traversal_and_ads_paths(
+    bad_receipt_path: str,
+):
+    with pytest.raises(ValueError):
+        ExtensionArtifactReceipt(bad_receipt_path, "a" * 64, 12)

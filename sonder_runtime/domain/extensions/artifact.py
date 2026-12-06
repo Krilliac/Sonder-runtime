@@ -2,11 +2,31 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
+from pathlib import PurePosixPath, PureWindowsPath
 import re
 from typing import Mapping
 
 
 _SHA256 = re.compile(r"^[0-9a-f]{64}$")
+
+
+def _validate_receipt_path(path: str) -> None:
+    if not isinstance(path, str) or not path.strip() or len(path) > 4096:
+        raise ValueError("artifact path must be bounded non-empty text")
+    if any(ord(ch) < 32 for ch in path):
+        raise ValueError("artifact path must not contain control characters")
+    win = PureWindowsPath(path)
+    posix = PurePosixPath(path)
+    if path.startswith(("\\\\", "//")) or win.drive.startswith("\\\\"):
+        raise ValueError("artifact path must not be a UNC path")
+    if not (posix.is_absolute() or (bool(win.drive) and win.is_absolute())):
+        raise ValueError("artifact path must be an absolute local path")
+    parts = path.replace("\\", "/").split("/")
+    if ".." in parts or "." in parts:
+        raise ValueError("artifact path must not contain traversal segments")
+    tail = parts[1:] if win.drive else parts
+    if any(":" in segment for segment in tail if segment):
+        raise ValueError("artifact path must not contain alternate data streams")
 
 
 @dataclass(frozen=True, slots=True)
@@ -20,8 +40,7 @@ class ExtensionArtifactReceipt:
     verified: bool = True
 
     def __post_init__(self) -> None:
-        if not isinstance(self.path, str) or not self.path.strip() or len(self.path) > 4096:
-            raise ValueError("artifact path must be bounded non-empty text")
+        _validate_receipt_path(self.path)
         if not isinstance(self.artifact_digest, str) or not _SHA256.fullmatch(self.artifact_digest):
             raise ValueError("artifact_digest must be a lowercase SHA-256 digest")
         if isinstance(self.byte_count, bool) or not isinstance(self.byte_count, int) or self.byte_count <= 0:
