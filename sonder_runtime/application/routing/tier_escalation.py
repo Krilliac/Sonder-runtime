@@ -72,6 +72,7 @@ assert REASON_EMPTY in capability_router.ESCALATION_REASONS
 # and must end the turn with its own status instead of stepping up a rung.
 NON_ESCALATING_KINDS = frozenset({
     "cancelled", "budget", "provider_unavailable", "unsupported_feature",
+    "model_output_empty",
 })
 
 # Strength by tier role, the only ordering the runtime has without measuring

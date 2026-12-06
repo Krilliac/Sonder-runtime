@@ -29,6 +29,7 @@ from collections.abc import Callable, Mapping
 from dataclasses import replace
 from typing import Any, cast
 
+from ...application import context_budget as _context_budget
 from ...application.routing import context_fit as _fit
 from ...application.routing import long_context_overflow as _overflow
 from ...application.routing import tier_escalation
@@ -59,6 +60,22 @@ REPLY_PRIMING_TOKENS = 3
 # of the start tier's window (the low edge also covers CJK text, which
 # characters / 4 undercounts by up to about 3x).
 REFINE_BAND = (0.25, 2.0)
+# Opt-in switch for rendering a bounded token-accurate truncation preview via
+# ``context_budget.preview_truncated_text`` (``/v1/detokenize``) when a Sonder
+# Inference turn is rejected for exceeding all configured context windows.
+# Off by default so existing routing behavior and wire traffic are unchanged.
+ENV_TRUNCATION_PREVIEW = "SONDER_SI_TRUNCATION_PREVIEW"
+_PREVIEW_ON_VALUES = frozenset({"1", "true", "yes", "on"})
+MAX_TRUNCATION_PREVIEW_TOKENS = 64
+# The preview tokenizes only this many trailing characters of the prompt, never
+# the whole (by definition oversized) turn: twice the preview's character budget.
+_PREVIEW_INPUT_CHARS = MAX_TRUNCATION_PREVIEW_TOKENS * _context_budget.DEFAULT_CHARS_PER_TOKEN * 2
+
+
+def truncation_preview_enabled(env: Mapping[str, str] | None = None) -> bool:
+    """True only when ``SONDER_SI_TRUNCATION_PREVIEW`` is explicitly enabled."""
+    source = os.environ if env is None else env
+    return str(source.get(ENV_TRUNCATION_PREVIEW, "") or "").strip().lower() in _PREVIEW_ON_VALUES
 
 
 def _record_activity(kind: str, **fields: object) -> None:
@@ -255,6 +272,43 @@ def _refined_estimate(
     return exact + MESSAGE_OVERHEAD_TOKENS * messages + REPLY_PRIMING_TOKENS, True
 
 
+def _build_truncation_preview(
+    window: _fit.TierWindow,
+    tier: str,
+    prompt: str,
+    history: Any,
+    *,
+    env: Mapping[str, str] | None = None,
+) -> _context_budget.TruncationPreview | None:
+    """Render an opt-in bounded truncation preview via ``context_budget`` + SI ``/v1/detokenize``.
+
+    The preview covers the tail of the prompt (the newest text, which a
+    truncation keeps) and only that bounded tail is sent to ``/v1/tokenize``.
+    It follows ``SONDER_SI_TOKENIZE``: switched off, no SI call is made.
+    """
+    from .si_tokenize import enabled as tokenize_enabled
+
+    context_tokens = window.context_tokens
+    if not context_tokens or not truncation_preview_enabled(env) or not tokenize_enabled():
+        return None
+    try:
+        from .sonder_inference_gateway import config_from_env
+
+        settings = config_from_env(env)
+        model = str(settings.tier_models.get(tier, settings.model))
+        text, _messages = _prompt_text(prompt, history)
+        text = text[-_PREVIEW_INPUT_CHARS:]
+        preview_budget = min(int(context_tokens), MAX_TRUNCATION_PREVIEW_TOKENS)
+        return _context_budget.preview_truncated_text(
+            text,
+            preview_budget,
+            gateway=_tokenize_gateway(),
+            model=model,
+        )
+    except Exception:  # noqa: BLE001 - optional preview must never fail routing
+        return None
+
+
 def plan(
     host: Any, prompt: str, history: Any, escalation_plan: tier_escalation.Plan,
     *, pinned: bool = False,
@@ -293,6 +347,21 @@ def plan(
         )
         if decision is not None and counted:
             decision = replace(decision, counted=True)
+        if (
+            decision is not None
+            and decision.status == _fit.STATUS_REJECTED
+            and provider == PROVIDER_INFERENCE
+        ):
+            preview = _build_truncation_preview(
+                window, str(start.tier or ""), prompt, history,
+            )
+            if preview is not None and preview.text:
+                decision = replace(
+                    decision,
+                    truncation_preview=preview.text,
+                    truncation_preview_tokens=preview.kept_tokens,
+                    truncation_preview_source=preview.source,
+                )
     except Exception:
         return escalation_plan, None
     if decision is None or not decision.switched or decision.target is None:
@@ -414,6 +483,8 @@ def tier_context_lines(policy: object, env: Mapping[str, str] | None = None) -> 
 
 
 __all__ = [
+    "ENV_TRUNCATION_PREVIEW",
+    "MAX_TRUNCATION_PREVIEW_TOKENS",
     "PROVIDER_INFERENCE",
     "PROVIDER_OLLAMA",
     "finished",
@@ -423,4 +494,5 @@ __all__ = [
     "tier_context_lines",
     "tier_num_ctx",
     "tier_window",
+    "truncation_preview_enabled",
 ]
