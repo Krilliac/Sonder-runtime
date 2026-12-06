@@ -1352,6 +1352,8 @@ def build_application(
             if compute_refresh_coordinator is not None:
                 compute_refresh_coordinator.close(timeout=timeout)
                 compute_refresh_coordinator = None
+            if compute_job_worker is not None:
+                compute_job_worker.close()
 
     def compute_inventory_page(*, limit=32, cursor=None):
         # Inventory reads never trigger network/hardware probing or enrollment.

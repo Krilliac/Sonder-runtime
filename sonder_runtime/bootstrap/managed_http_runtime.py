@@ -1,6 +1,7 @@
 """Fixed contained child for ManagedRuntimeOwner; no external capability issuer."""
 
 from dataclasses import asdict, replace
+import logging
 import os
 from pathlib import Path
 import secrets
@@ -193,6 +194,20 @@ def _finish_managed_runtime(
 
 
 _MAX_TRANSIENT_CONTROL_BUSY = 5
+_DEFAULT_ARTIFACT_GC_INTERVAL_SECONDS = 300.0
+_logger = logging.getLogger(__name__)
+
+
+def run_compute_artifact_gc(application):
+    """Run one bounded reference-aware compute artifact spool GC pass."""
+    worker_factory = getattr(application, "compute_job_worker", None)
+    if not callable(worker_factory):
+        return None
+    worker = worker_factory()
+    run_gc = getattr(worker, "run_artifact_gc", None)
+    if not callable(run_gc):
+        return None
+    return run_gc()
 
 
 def _run_control_loop(
@@ -203,6 +218,9 @@ def _run_control_loop(
     read_pending,
     drain,
     on_error,
+    run_artifact_gc=None,
+    artifact_gc_interval=_DEFAULT_ARTIFACT_GC_INTERVAL_SECONDS,
+    clock=monotonic,
     poll_interval=0.1,
     max_transient_busy=_MAX_TRANSIENT_CONTROL_BUSY,
 ):
@@ -211,11 +229,30 @@ def _run_control_loop(
 
     ready = False
     transient_busy = 0
+    next_artifact_gc = None
     try:
         while not stopped.wait(poll_interval):
             if not ready and is_ready():
                 mark_ready()
                 ready = True
+                if callable(run_artifact_gc):
+                    try:
+                        run_artifact_gc()
+                    except Exception:  # noqa: BLE001 - GC must not drop control plane
+                        _logger.warning("compute artifact GC pass failed", exc_info=True)
+                    if artifact_gc_interval > 0:
+                        next_artifact_gc = clock() + artifact_gc_interval
+            elif (
+                ready
+                and callable(run_artifact_gc)
+                and next_artifact_gc is not None
+                and clock() >= next_artifact_gc
+            ):
+                try:
+                    run_artifact_gc()
+                except Exception:  # noqa: BLE001 - GC must not drop control plane
+                    _logger.warning("compute artifact GC pass failed", exc_info=True)
+                next_artifact_gc = clock() + artifact_gc_interval
             try:
                 command = read_pending()
             except OwnerStorageBusy:
@@ -498,6 +535,10 @@ def _run(root, workspace, namespace, job_id, anchor):
         install_owned_app_work_slot(application, resources, workers)
         application.session_repository()
         application.delegation_service()
+        try:
+            run_compute_artifact_gc(application)
+        except Exception:  # noqa: BLE001 - startup GC must not abort listener admission
+            _logger.warning("startup compute artifact GC skipped", exc_info=True)
 
         from ..interfaces.http import serve
         from ..adapters.web import lifecycle
@@ -541,6 +582,7 @@ def _run(root, workspace, namespace, job_id, anchor):
                 read_pending=journal.pending,
                 drain=lambda reason: lifecycle.get().drain(reason),
                 on_error=lambda error: errors.append("control-failed:" + type(error).__name__),
+                run_artifact_gc=lambda: run_compute_artifact_gc(application),
             )
 
         watcher = workers.thread(
