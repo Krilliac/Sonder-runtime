@@ -105,12 +105,14 @@ def _isolate_runtime_home():
     that override behind makes later tests write into an earlier test's home
     even when they set their own database environment variables.
     """
-    from sonder_runtime.platform import paths
+    from sonder_runtime.platform import config_files, paths
 
     previous = paths._configured_home()
+    config_files.reset_config_paths()
     try:
         yield
     finally:
+        config_files.reset_config_paths()
         if previous is None:
             paths.reset_home()
         else:

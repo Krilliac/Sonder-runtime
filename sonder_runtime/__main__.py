@@ -36,6 +36,7 @@ from sonder_runtime.adapters.persistence.migrations import STORE_NAMES
 from sonder_runtime.domain.artifact_mobility_label import is_public_mobility_label
 from sonder_runtime.platform import config as sonder_config
 from sonder_runtime.platform import feature_gates
+from sonder_runtime.platform.config_files import record_config_paths, resolve_config_file
 from sonder_runtime.platform import paths as runtime_paths
 from sonder_runtime.platform import version as sonder_version
 from sonder_runtime.application.command_surface import McpCommand
@@ -64,13 +65,14 @@ def _load_config(args) -> "sonder_config.SonderConfig":
     # for the packaged ``python -m sonder_runtime serve [port]`` entrypoint.
     if getattr(args, "port", None) is not None:
         overrides["server.port"] = str(args.port)
-    return sonder_config.load_config(
-        _configured_path(getattr(args, "config", None), "SONDER_CONFIG", "sonder.toml"),
-        secrets_path=_configured_path(
-            getattr(args, "secrets", None), "SONDER_SECRETS", "sonder.env"
-        ),
-        overrides=overrides or None,
+    toml_path = _configured_path(getattr(args, "config", None), "SONDER_CONFIG", "sonder.toml")
+    secrets_path = _configured_path(getattr(args, "secrets", None), "SONDER_SECRETS", "sonder.env")
+    config = sonder_config.load_config(
+        toml_path, secrets_path=secrets_path, overrides=overrides or None
     )
+    # Let in-process readers (bootstrap tools, doctor) read the same files.
+    record_config_paths(toml_path, secrets_path)
+    return config
 
 
 def _configured_path(explicit, env_name: str, filename: str):
@@ -80,13 +82,9 @@ def _configured_path(explicit, env_name: str, filename: str):
     it is missing.  The conventional per-user file is optional: first-run
     installations continue to use the typed safe defaults until it exists.
     """
-    if explicit:
-        return explicit
-    configured = os.environ.get(env_name, "").strip()
-    if configured:
-        return configured
-    candidate = sonder_config.sonder_paths.default_home() / filename
-    return str(candidate) if candidate.is_file() else None
+    return resolve_config_file(
+        explicit, env_name, filename, sonder_config.sonder_paths.default_home()
+    )
 
 
 def _redactor_for_config(config):

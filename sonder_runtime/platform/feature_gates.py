@@ -109,9 +109,11 @@ def enabled(feature: str, *, environ: Mapping[str, str] | None = None) -> bool:
 
 def _config_path(env: Mapping[str, str]) -> tuple[Path, bool]:
     """Return the config path and whether it was named explicitly."""
-    raw = env.get("SONDER_CONFIG", "").strip()
+    from sonder_runtime.platform.config_files import explicit_config_path
+
+    raw = explicit_config_path(None, "SONDER_CONFIG", env)
     if raw:
-        return Path(raw).expanduser(), True
+        return Path(raw), True
     from sonder_runtime.platform.paths import default_home
 
     return default_home() / "sonder.toml", False
