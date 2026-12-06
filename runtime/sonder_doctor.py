@@ -894,6 +894,59 @@ def _resolve_doctor_plan_target(gw, *, refresh: bool = False) -> tuple[str | Non
     return configured, None
 
 
+ENV_DOCTOR_PLAN = "SONDER_DOCTOR_PLAN"
+_DOCTOR_PLAN_OFF_VALUES = frozenset({"0", "false", "no", "off", "disabled"})
+DOCTOR_PLAN_TTL_SECONDS = 60.0
+DOCTOR_PLAN_FAILURE_TTL_SECONDS = 15.0
+_DOCTOR_PLAN_CACHE_MAX_ENTRIES = 64
+
+import os as _doctor_os
+import threading as _doctor_threading
+import time as _doctor_time
+from collections import OrderedDict as _DoctorOrderedDict
+
+_DOCTOR_PLAN_CACHE_LOCK = _doctor_threading.Lock()
+_DOCTOR_PLAN_CACHE: _DoctorOrderedDict[tuple[str, int, str, str], tuple[float, dict | None]] = (
+    _DoctorOrderedDict()
+)
+
+
+def _doctor_plan_enabled(env=None) -> bool:
+    """False when ``SONDER_DOCTOR_PLAN`` is set to an off value (default on)."""
+    source = _doctor_os.environ if env is None else env
+    return str(source.get(ENV_DOCTOR_PLAN, "1") or "1").strip().lower() not in _DOCTOR_PLAN_OFF_VALUES
+
+
+def clear_inference_plan_cache() -> None:
+    """Clear the cached ``/v1/sonder/plan`` doctor summaries."""
+    with _DOCTOR_PLAN_CACHE_LOCK:
+        _DOCTOR_PLAN_CACHE.clear()
+
+
+def _doctor_plan_cache_get(key: tuple[str, int, str, str]) -> tuple[bool, dict | None]:
+    now = _doctor_time.monotonic()
+    with _DOCTOR_PLAN_CACHE_LOCK:
+        entry = _DOCTOR_PLAN_CACHE.get(key)
+        if entry is None:
+            return False, None
+        expires_at, value = entry
+        if now >= expires_at:
+            del _DOCTOR_PLAN_CACHE[key]
+            return False, None
+        _DOCTOR_PLAN_CACHE.move_to_end(key)
+        return True, (dict(value) if value is not None else None)
+
+
+def _doctor_plan_cache_put(key: tuple[str, int, str, str], value: dict | None, ttl: float) -> None:
+    expires_at = _doctor_time.monotonic() + ttl
+    stored = dict(value) if value is not None else None
+    with _DOCTOR_PLAN_CACHE_LOCK:
+        _DOCTOR_PLAN_CACHE[key] = (expires_at, stored)
+        _DOCTOR_PLAN_CACHE.move_to_end(key)
+        while len(_DOCTOR_PLAN_CACHE) > _DOCTOR_PLAN_CACHE_MAX_ENTRIES:
+            _DOCTOR_PLAN_CACHE.popitem(last=False)
+
+
 def _inference_node_placement_plan(
     report: dict,
     *,
@@ -903,14 +956,17 @@ def _inference_node_placement_plan(
     plan_profile: str | None = None,
     plan_model: str | None = None,
 ) -> dict | None:
-    """Query ``POST /v1/sonder/plan`` for the node report; degrades cleanly to None."""
+    """Query ``POST /v1/sonder/plan`` for the node report; cached and degrades cleanly to None."""
     primary = report.get("primary") if isinstance(report, dict) else None
     primary_map = primary if isinstance(primary, dict) else {}
     explicit = plan_profile is not None or plan_model is not None
     if not explicit:
+        if not _doctor_plan_enabled(env):
+            return None
         caps = primary_map.get("capabilities")
         if primary_map.get("state") != "ok" or not isinstance(caps, dict) or caps.get("placement_planner") is not True:
             return None
+    cache_key: tuple[str, int, str, str] | None = None
     try:
         from sonder_runtime.adapters.inference import gpu_residency
         from sonder_runtime.adapters.inference.sonder_inference_gateway import (
@@ -927,15 +983,33 @@ def _inference_node_placement_plan(
             target_profile, target_model = _resolve_doctor_plan_target(gw, refresh=refresh)
             if not target_profile and not target_model:
                 return None
+        settings_fn = getattr(gw, "settings", None)
+        settings = settings_fn() if callable(settings_fn) else None
+        base_url = str(getattr(settings, "base_url", "") or primary_map.get("base_url") or "")
+        cache_key = (
+            base_url,
+            id(getattr(gw, "_transport", None)),
+            target_profile or "",
+            target_model or "",
+        )
+        if not refresh:
+            hit, cached = _doctor_plan_cache_get(cache_key)
+            if hit:
+                return cached
         plan = planner(
             profile=target_profile,
             model=target_model,
             timeout=gpu_residency.NODE_PROBE_TIMEOUT_SECONDS,
         )
         if not isinstance(plan, dict):
+            _doctor_plan_cache_put(cache_key, None, DOCTOR_PLAN_FAILURE_TTL_SECONDS)
             return None
-        return _summarize_placement_plan(plan)
+        summary = _summarize_placement_plan(plan)
+        _doctor_plan_cache_put(cache_key, summary, DOCTOR_PLAN_TTL_SECONDS)
+        return summary
     except Exception:  # noqa: BLE001 - optional placement plan never breaks doctor
+        if cache_key is not None:
+            _doctor_plan_cache_put(cache_key, None, DOCTOR_PLAN_FAILURE_TTL_SECONDS)
         return None
 
 

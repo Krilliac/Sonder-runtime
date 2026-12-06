@@ -607,6 +607,39 @@ def test_doctor_node_report_resolves_profile_name_from_models_catalog():
     assert mock.posts[0][1] == {"profile": "coder-32k-profile"}
 
 
+def test_doctor_node_report_caches_plan_across_polls_and_refreshes():
+    sonder_doctor.clear_inference_plan_cache()
+    mock = MockSITransport(
+        post_handlers={PLAN_PATH: _si_plan_response(profile_name="qwen3-80b")},
+    )
+    gw = _make_gateway(mock, env=BOUND_ENV)
+
+    first = sonder_doctor.sonder_inference_node_report(env=BOUND_ENV, gateway=gw)
+    second = sonder_doctor.sonder_inference_node_report(env=BOUND_ENV, gateway=gw)
+    assert first["placement_plan"] == second["placement_plan"]
+    assert first["placement_plan"] is not None
+    assert len(mock.posts) == 1
+
+    refreshed = sonder_doctor.sonder_inference_node_report(
+        env=BOUND_ENV, gateway=gw, refresh=True,
+    )
+    assert refreshed["placement_plan"] is not None
+    assert len(mock.posts) == 2
+
+
+def test_doctor_node_report_plan_opt_out_skips_http_call():
+    mock = MockSITransport(
+        post_handlers={PLAN_PATH: _si_plan_response(profile_name="qwen3-80b")},
+    )
+    opt_out_env = {**BOUND_ENV, sonder_doctor.ENV_DOCTOR_PLAN: "0"}
+    gw = _make_gateway(mock, env=opt_out_env)
+
+    report = sonder_doctor.sonder_inference_node_report(env=opt_out_env, gateway=gw)
+    assert report["verdict"]["status"] == "ok"
+    assert report["placement_plan"] is None
+    assert mock.posts == []
+
+
 # ---------------------------------------------------------------------------
 # 5. Memory rerank /v1/score fallback (adapters/memory_rerank.py:132)
 # ---------------------------------------------------------------------------
