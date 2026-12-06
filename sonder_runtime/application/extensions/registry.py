@@ -381,16 +381,19 @@ class ExtensionRegistry:
             raise ExtensionRegistryError(
                 f"extension {extension_id!r} has no verified artifact"
             )
-        if not self._signatures_verified(record.manifest):
-            raise ExtensionRegistryError(
-                f"extension {extension_id!r} is not runnable: provenance-unverified"
-            )
+        # Look the record up before asking the verifier: the verifier also
+        # fails closed on a missing record, which would report a withdrawn
+        # provenance entry as an unverified signature.
         try:
             provenance = self._admission.inventory.record(record.extension_id, record.version)
         except KeyError as error:
             raise ExtensionRegistryError(
                 f"extension {extension_id!r} is not runnable: provenance-missing"
             ) from error
+        if not self._signatures_verified(record.manifest):
+            raise ExtensionRegistryError(
+                f"extension {extension_id!r} is not runnable: provenance-unverified"
+            )
         if (
             provenance.version != record.version
             or provenance.manifest_digest != record.manifest_digest

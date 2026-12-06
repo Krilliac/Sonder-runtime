@@ -8,6 +8,7 @@ from hashlib import sha256
 import pytest
 
 from sonder_runtime.adapters.extensions.host import ExtensionHostLimits, ExtensionHostStats
+from sonder_runtime.adapters.extensions.memory_limits import NativeExtensionMemoryLimiter
 from sonder_runtime.application.extensions.experiments import (
     EphemeralExperimentManager,
     ExperimentInvalidDefinition,
@@ -18,12 +19,14 @@ from sonder_runtime.application.extensions.facade import (
 )
 from sonder_runtime.application.extensions.provenance_inventory import (
     ExtensionProvenance,
+    ExtensionProvenanceAdmission,
     ProvenanceInventory,
     SignatureRecord,
     TrustLevel,
     TrustRecord,
 )
 from sonder_runtime.application.extensions.registry import (
+    ExtensionNotFoundError,
     ExtensionRegistry,
     ExtensionRegistryError,
 )
@@ -40,27 +43,52 @@ def _authority(*ops: str) -> ExtensionAuthority:
     return ExtensionAuthority("operator", frozenset(ops))
 
 
-def _verified_facade(*, argv: tuple[str, ...] = MANIFEST_ARGV, permissions: tuple[str, ...] = ()):
-    manifest = ExtensionManifest.from_dict({
+_ARTIFACT_V1 = sha256(b"verified-extension-bytes").hexdigest()
+
+
+def _manifest(
+    *,
+    version: str = "1.0.0",
+    argv: tuple[str, ...] = MANIFEST_ARGV,
+    permissions: tuple[str, ...] = (),
+) -> ExtensionManifest:
+    return ExtensionManifest.from_dict({
         "identity": {"name": "installed", "publisher": "sonder"},
-        "version": "1.0.0",
+        "version": version,
         "protocol": "extension-v1",
         "permissions": list(permissions),
         "argv": list(argv),
     })
-    digest = manifest.digest()
-    artifact_digest = sha256(b"verified-extension-bytes").hexdigest()
-    inventory = ProvenanceInventory.build([
-        ExtensionProvenance(
-            manifest.extension_id,
-            manifest.version,
-            "signed-registry",
-            artifact_digest,
-            digest,
-            SignatureRecord("release", "ed25519", "sig", digest),
-            TrustRecord("signed-registry", TrustLevel.TRUSTED, "operator-approved"),
-        )
-    ])
+
+
+def _provenance(
+    manifest: ExtensionManifest,
+    artifact_digest: str,
+    *,
+    trust: TrustLevel = TrustLevel.TRUSTED,
+    manifest_digest: str | None = None,
+) -> ExtensionProvenance:
+    digest = manifest_digest or manifest.digest()
+    return ExtensionProvenance(
+        manifest.extension_id,
+        manifest.version,
+        "signed-registry",
+        artifact_digest,
+        digest,
+        SignatureRecord("release", "ed25519", "sig", digest),
+        TrustRecord("signed-registry", trust, "operator-approved"),
+    )
+
+
+def _verified_facade(
+    *,
+    argv: tuple[str, ...] = MANIFEST_ARGV,
+    permissions: tuple[str, ...] = (),
+    extra_provenance: tuple[ExtensionProvenance, ...] = (),
+):
+    manifest = _manifest(argv=argv, permissions=permissions)
+    artifact_digest = _ARTIFACT_V1
+    inventory = ProvenanceInventory.build([_provenance(manifest, artifact_digest), *extra_provenance])
     registry = ExtensionRegistry(
         provenance=inventory,
         signature_verifier=accept_all_signatures_for_tests,
@@ -218,17 +246,115 @@ def test_1_2_start_after_disable_quarantine_or_remove_refuses_before_spawn():
             authority=auth,
         )
         facade2._registry._signature_verifier = lambda _mat, _sig: False
-        with pytest.raises(ExtensionRegistryError):
+        with pytest.raises(ExtensionRegistryError, match="not runnable: provenance-unverified"):
             facade2.start("exp-revoked", auth)
         assert captured_defs2 == []
 
         facade2._registry._signature_verifier = accept_all_signatures_for_tests
         facade2._registry.remove(manifest2.extension_id, scope="global")
-        with pytest.raises(ExtensionRegistryError):
+        with pytest.raises(ExtensionNotFoundError, match="extension is not installed"):
             facade2.start("exp-revoked", auth)
         assert captured_defs2 == []
     finally:
         manager2.close()
+
+
+def _define_bound_experiment(facade, manifest, auth, experiment_id: str = "exp-bound") -> None:
+    facade.define_installed(
+        experiment_id, manifest.extension_id, scope="global", project_id=None, authority=auth,
+    )
+
+
+def _swap_provenance_inventory(facade, *records: ExtensionProvenance) -> None:
+    """Replace the registry's trust inventory after define, as a revoked or rotated one would."""
+    registry = facade._registry
+    registry._admission = ExtensionProvenanceAdmission(
+        ProvenanceInventory.build(records), registry._quarantine,
+    )
+
+
+def test_1_2_start_refuses_when_provenance_record_is_gone_since_definition():
+    facade, manager, manifest, captured_defs = _verified_facade()
+    auth = _authority("define_installed", "start")
+    try:
+        _define_bound_experiment(facade, manifest, auth)
+        _swap_provenance_inventory(facade)
+        with pytest.raises(ExtensionRegistryError, match="not runnable: provenance-missing"):
+            facade.start("exp-bound", auth)
+        assert captured_defs == []
+    finally:
+        manager.close()
+
+
+@pytest.mark.parametrize(
+    "mutation",
+    ["manifest-digest", "untrusted", "artifact-digest"],
+)
+def test_1_2_start_refuses_when_provenance_no_longer_matches_the_installation(mutation):
+    facade, manager, manifest, captured_defs = _verified_facade()
+    auth = _authority("define_installed", "start")
+    replacement = {
+        "manifest-digest": lambda: _provenance(
+            manifest, _ARTIFACT_V1, manifest_digest=sha256(b"another-manifest").hexdigest(),
+        ),
+        "untrusted": lambda: _provenance(manifest, _ARTIFACT_V1, trust=TrustLevel.UNTRUSTED),
+        "artifact-digest": lambda: _provenance(manifest, sha256(b"another-artifact").hexdigest()),
+    }[mutation]()
+    try:
+        _define_bound_experiment(facade, manifest, auth)
+        _swap_provenance_inventory(facade, replacement)
+        with pytest.raises(ExtensionRegistryError, match="not runnable: provenance-mismatch"):
+            facade.start("exp-bound", auth)
+        assert captured_defs == []
+    finally:
+        manager.close()
+
+
+def test_1_2_start_refuses_when_verified_artifact_was_replaced_after_definition():
+    swapped = _manifest(version="2.0.0")
+    swapped_digest = sha256(b"swapped-extension-bytes").hexdigest()
+    facade, manager, manifest, captured_defs = _verified_facade(
+        extra_provenance=(_provenance(swapped, swapped_digest),),
+    )
+    auth = _authority("define_installed", "start")
+    try:
+        _define_bound_experiment(facade, manifest, auth)
+        replaced = facade._registry.install_verified(
+            swapped,
+            ExtensionArtifactReceipt("C:/staging/swapped.pkg", swapped_digest, 24),
+            scope="global",
+            replace=True,
+        )
+        # The replacement is itself verified and runnable; only the
+        # definition binding can stop the earlier experiment launching it.
+        assert replaced.enabled and replaced.healthy
+        with pytest.raises(ExtensionRegistryError, match="verified artifact changed since definition"):
+            facade.start("exp-bound", auth)
+        assert captured_defs == []
+    finally:
+        manager.close()
+
+
+def test_1_2_start_refuses_when_manifest_argv_was_replaced_after_definition():
+    swapped = _manifest(version="2.0.0", argv=(sys.executable, "-c", SERVER + "  # replaced"))
+    facade, manager, manifest, captured_defs = _verified_facade(
+        extra_provenance=(_provenance(swapped, _ARTIFACT_V1),),
+    )
+    auth = _authority("define_installed", "start")
+    try:
+        _define_bound_experiment(facade, manifest, auth)
+        replaced = facade._registry.install_verified(
+            swapped,
+            ExtensionArtifactReceipt("C:/staging/installed.pkg", _ARTIFACT_V1, 24),
+            scope="global",
+            replace=True,
+        )
+        assert replaced.enabled and replaced.healthy
+        with pytest.raises(ExtensionRegistryError, match="manifest argv changed since definition"):
+            facade.start("exp-bound", auth)
+        assert captured_defs == []
+    finally:
+        manager.close()
 
 
 PROBE_SERVER = """import json, subprocess, sys
@@ -254,6 +380,7 @@ def test_2_1_host_denies_subprocess_spawn_unless_declared_with_venv_interpreter(
 
     denied = ExtensionHost([sys.executable, "-c", PROBE_SERVER], limits=_SLOW)
     try:
+        assert denied.process_containment_enforced is True
         assert denied.call("probe")["spawn"] == "denied"
     finally:
         denied.close()
@@ -263,6 +390,99 @@ def test_2_1_host_denies_subprocess_spawn_unless_declared_with_venv_interpreter(
         assert result["spawn"] == "allowed" and result["rc"] == 0
     finally:
         allowed.close()
+
+
+class _RecordingContainmentLimiter(NativeExtensionMemoryLimiter):
+    """Native limiter double: records the containment the host asks for, applies none."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.launch_calls: list[tuple[int | None, int]] = []
+        self.apply_calls: list[tuple[int | None, int]] = []
+        self.resumed = 0
+
+    def launch_options(self, memory_limit_bytes, process_limit):
+        self.launch_calls.append((memory_limit_bytes, process_limit))
+        return {}
+
+    def apply_process_limits(self, process, memory_limit_bytes, process_limit):
+        self.apply_calls.append((memory_limit_bytes, process_limit))
+
+        class _Token:
+            def close(self) -> None:
+                return None
+
+        return _Token()
+
+    def resume(self, process) -> None:
+        self.resumed += 1
+
+
+@pytest.mark.parametrize(
+    ("permissions", "launcher_extra", "expected_limit"),
+    [((), 0, 1), ((), 1, 2), (("subprocess",), 0, 16), (("subprocess",), 1, 16)],
+)
+def test_2_1_host_passes_declared_process_limit_to_native_containment_on_every_platform(
+    monkeypatch, permissions, launcher_extra, expected_limit,
+):
+    import sonder_runtime.adapters.extensions.host as host_module
+
+    monkeypatch.setattr(host_module, "_platform_supports_job_containment", lambda: True)
+    monkeypatch.setattr(host_module, "_venv_launcher_extra_processes", lambda _exe: launcher_extra)
+    limiter = _RecordingContainmentLimiter()
+    host = host_module.ExtensionHost(
+        [sys.executable, "-c", SERVER], limits=_SLOW, permissions=permissions, memory_limiter=limiter,
+    )
+    try:
+        host.start()
+        assert host.process_containment_enforced is True
+        assert limiter.launch_calls == [(None, expected_limit)]
+        assert limiter.apply_calls == [(None, expected_limit)]
+        assert limiter.resumed == 1
+    finally:
+        host.close()
+
+
+def test_2_1_host_warns_once_when_process_containment_is_not_enforced(monkeypatch, caplog):
+    import logging
+
+    import sonder_runtime.adapters.extensions.host as host_module
+
+    monkeypatch.setattr(host_module, "_platform_supports_job_containment", lambda: False)
+    limiter = _RecordingContainmentLimiter()
+    host = host_module.ExtensionHost([sys.executable, "-c", SERVER], limits=_SLOW, memory_limiter=limiter)
+    caplog.set_level(logging.WARNING, logger=host_module.__name__)
+    try:
+        host.start()
+        host.close()
+        host.start()
+        warnings = [
+            record for record in caplog.records
+            if record.name == host_module.__name__ and "containment not enforced" in record.getMessage()
+        ]
+        assert len(warnings) == 1
+        assert "subprocess" in warnings[0].getMessage()
+        assert sys.executable not in warnings[0].getMessage()
+        assert host.process_containment_enforced is False
+        assert limiter.launch_calls == [] and limiter.apply_calls == []
+    finally:
+        host.close()
+
+
+@pytest.mark.skipif(os.name == "nt", reason="POSIX hosts have no job-object containment")
+def test_2_1_posix_host_reports_process_containment_as_not_enforced(caplog):
+    import logging
+
+    from sonder_runtime.adapters.extensions.host import ExtensionHost
+
+    caplog.set_level(logging.WARNING, logger="sonder_runtime.adapters.extensions.host")
+    host = ExtensionHost([sys.executable, "-c", SERVER], limits=_SLOW)
+    try:
+        host.start()
+        assert host.process_containment_enforced is False
+        assert any("containment not enforced" in record.getMessage() for record in caplog.records)
+    finally:
+        host.close()
 
 
 def test_2_1_host_validates_declared_permissions_and_fails_closed_on_unknown():

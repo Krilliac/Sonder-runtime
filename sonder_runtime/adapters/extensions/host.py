@@ -20,6 +20,7 @@ from sonder_runtime.platform.runtime_threads import ThreadOwnershipRefused
 
 from dataclasses import dataclass
 import json
+import logging
 import os
 from pathlib import Path
 import queue
@@ -34,12 +35,17 @@ from .memory_limits import (
     NativeExtensionMemoryLimiter,
 )
 
+logger = logging.getLogger(__name__)
+
 _MAX_JSON_DEPTH = 256
 _MAX_SANITIZE_NODES = 10_000
 
 # Declared permissions are validated here and the one the host can enforce at
 # the OS level is "subprocess": without it the child runs in a Windows job
-# object that allows no process besides the interpreter itself.  The other
+# object that allows no process besides the interpreter itself.  That job
+# object exists only on Windows: elsewhere (and with an injected popen or
+# limiter) nothing caps the child's processes, the host logs that once and
+# reports it through ``ExtensionHost.process_containment_enforced``.  The other
 # declared permissions (network, filesystem.*, native, ...) are recorded for
 # the grant path but NOT enforced: an in-process Python hook is not a security
 # boundary, so this module does not pretend to fence file or network access.
@@ -69,6 +75,16 @@ def _validate_permissions(permissions: Sequence[str] | None) -> tuple[str, ...]:
         if item not in normalized:
             normalized.append(item)
     return tuple(normalized)
+
+
+def _platform_supports_job_containment() -> bool:
+    """Return whether this platform has the job-object process containment.
+
+    The POSIX variant would need a ``preexec_fn`` in a multithreaded server
+    and a ``/proc`` scan per launch, so POSIX keeps the plain memory-limit
+    path and the declared ``subprocess`` permission is not enforced there.
+    """
+    return os.name == "nt"
 
 
 def _venv_launcher_extra_processes(executable: str) -> int:
@@ -273,11 +289,30 @@ class ExtensionHost:
         self._crashes = 0
         self._calls = 0
         self._next_id = 1
+        self._containment_gap_reported = False
         self._lock = threading.RLock()
 
     @property
     def stats(self) -> ExtensionHostStats:
         return ExtensionHostStats(self._launches, self._restarts, self._crashes, self._calls)
+
+    @property
+    def process_containment_enforced(self) -> bool:
+        """Whether launches run inside the OS job object that caps child processes.
+
+        False means the declared ``subprocess`` permission is not enforced:
+        the child may start any number of processes.
+        """
+        return self._containment_gap() is None
+
+    def _containment_gap(self) -> str | None:
+        if not _platform_supports_job_containment():
+            return "platform has no job-object containment"
+        if self._popen is not subprocess.Popen:
+            return "custom popen"
+        if not isinstance(self._memory_limiter, NativeExtensionMemoryLimiter):
+            return "non-native memory limiter"
+        return None
 
     def start(self) -> None:
         """Launch the child and require its bounded startup handshake."""
@@ -338,14 +373,18 @@ class ExtensionHost:
             "stdout": subprocess.PIPE,
             "stderr": subprocess.DEVNULL,
         }
-        # Job-object containment is Windows-only: the POSIX variant needs a
-        # preexec_fn in a multithreaded server and a /proc scan per launch, so
-        # POSIX keeps the plain memory-limit path.
-        use_native_containment = (
-            os.name == "nt"
-            and self._popen is subprocess.Popen
-            and isinstance(self._memory_limiter, NativeExtensionMemoryLimiter)
-        )
+        # Job-object containment is Windows-only (see
+        # _platform_supports_job_containment); without it the launch keeps the
+        # plain memory-limit path and says so once per host.
+        containment_gap = self._containment_gap()
+        use_native_containment = containment_gap is None
+        if containment_gap is not None and not self._containment_gap_reported:
+            self._containment_gap_reported = True
+            logger.warning(
+                f"extension process containment not enforced, reason={containment_gap!r}, "
+                f"declared_permissions={self._permissions!r}: the subprocess permission is not "
+                f"enforced and the extension may start any number of processes"
+            )
         process_limit = (
             16 if "subprocess" in self._permissions
             else 1 + _venv_launcher_extra_processes(self._argv[0])
