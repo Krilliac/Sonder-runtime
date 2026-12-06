@@ -179,6 +179,7 @@ def test_editor_stdio_cli_handles_initialize_import_ranked_map_cancel_and_refuse
     tmp_path, monkeypatch,
 ):
     repo = _sample_repo(tmp_path)
+    (tmp_path / "outside.md").write_text("OUTSIDE_SENTINEL\n", encoding="utf-8")
     expected_agents_sha = hashlib.sha256((repo / "AGENTS.md").read_bytes()).hexdigest()
     expected_auth_sha = hashlib.sha256((repo / "src" / "auth.py").read_bytes()).hexdigest()
     cancel_id = str(uuid4())
@@ -250,6 +251,8 @@ def test_editor_stdio_cli_handles_initialize_import_ranked_map_cancel_and_refuse
 
     escape_err = responses[4]
     assert escape_err["message_type"] == "error"
+    assert "unsafe segment" in escape_err["payload"]["message"]
+    assert "OUTSIDE_SENTINEL" not in outgoing.getvalue()
 
     cancel_resp = responses[5]
     assert cancel_resp["message_type"] == "session/cancelled"
