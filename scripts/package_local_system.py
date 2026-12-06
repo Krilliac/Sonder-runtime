@@ -385,7 +385,8 @@ def _included(rel: Path) -> bool:
     return len(parts) == 1 or parts[0] in ALLOWED_DIRS
 
 
-def _tracked_files() -> list[Path]:
+def _raw_tracked_paths() -> list[Path]:
+    """Every path Git tracks, before any payload filtering."""
     try:
         result = subprocess.run(
             ["git", "-C", str(ROOT), "ls-files", "-z", "--"],
@@ -394,11 +395,12 @@ def _tracked_files() -> list[Path]:
         )
     except (OSError, subprocess.CalledProcessError) as exc:
         raise RuntimeError("git ls-files is required to build a fail-closed payload") from exc
+    return [Path(os.fsdecode(raw)) for raw in result.stdout.split(b"\0") if raw]
+
+
+def _tracked_files() -> list[Path]:
     paths = []
-    for raw in result.stdout.split(b"\0"):
-        if not raw:
-            continue
-        rel = Path(os.fsdecode(raw))
+    for rel in _raw_tracked_paths():
         if not _included(rel):
             continue
         source = ROOT / rel

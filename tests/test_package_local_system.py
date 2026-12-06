@@ -170,14 +170,33 @@ def test_payload_is_manifested_and_excludes_private_state(monkeypatch, tmp_path)
     assert not (dest / "dist" / "pkg").exists()
 
 
+_FORBIDDEN_TRACKED = {
+    "combined_personal.jsonl",
+    "personal_dataset.jsonl",
+    "modelfile.personal",
+}
+
+
+def test_raw_git_listing_sees_files_the_payload_filter_hides(tmp_path, monkeypatch):
+    import subprocess
+
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    subprocess.run(["git", "-C", str(repo), "init", "-q"], check=True)
+    for name in ("personal_dataset.jsonl", "Modelfile.personal", "README.md"):
+        (repo / name).write_text("x", encoding="utf-8")
+    subprocess.run(["git", "-C", str(repo), "add", "-A"], check=True)
+    monkeypatch.setattr(package, "ROOT", repo)
+    raw = {path.name.lower() for path in package._raw_tracked_paths()}
+    assert {"personal_dataset.jsonl", "modelfile.personal"} <= raw
+    filtered = {path.name.lower() for path in package._tracked_files()}
+    assert filtered.isdisjoint(_FORBIDDEN_TRACKED)
+
+
 def test_repository_does_not_track_private_training_artifacts():
-    tracked = {path.name.lower() for path in package._tracked_files()}
-    forbidden = {
-        "combined_personal.jsonl",
-        "personal_dataset.jsonl",
-        "modelfile.personal",
-    }
-    assert tracked.isdisjoint(forbidden)
+    tracked = {path.name.lower() for path in package._raw_tracked_paths()}
+    assert tracked, "raw git listing must not be empty"
+    assert tracked.isdisjoint(_FORBIDDEN_TRACKED)
 
 
 def test_zip_is_deterministic_and_contains_manifest(monkeypatch, tmp_path):
