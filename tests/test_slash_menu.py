@@ -544,6 +544,40 @@ def test_slash_menu_has_one_cell_width_definition():
     ]
 
 
+def test_unframed_cursor_follows_a_wide_glyph_moved_to_the_next_row():
+    # Width 7 leaves six cells.  Five cells are used when the two-cell glyph
+    # arrives, so it moves to the next row and leaves one cell of slack; the
+    # cursor belongs after the glyph on that row, not one cell short.
+    buffer = "xxxxx\u754c"
+    assert slash_menu._input_lines("", buffer, width=7) == ["xxxxx", "\u754c"]
+    assert slash_menu._cursor_cell("", buffer, 6, 7, 2) == (1, 2)
+    # The slack accumulates: every wrapped wide glyph adds one more cell.
+    twice = buffer + "xxxxx\u754c"
+    lines = slash_menu._input_lines("", twice, width=7)
+    assert lines == ["xxxxx", "\u754cxxxx", "x\u754c"]
+    assert slash_menu._cursor_cell("", twice, len(twice), 7, 3) == (2, 3)
+
+
+def test_unframed_cursor_matches_the_drawn_rows_at_every_position():
+    buffer = "ab\u754c\u754c\u754cc\U0001f642\u754cd" + _ZWJ_EMOJI + "\u754c"
+    lines = slash_menu._input_lines("> ", buffer, width=8)
+    for cursor in range(len(buffer) + 1):
+        rows = slash_menu._input_lines("> ", buffer[:cursor], width=8)
+        expected = (len(rows) - 1, slash_menu._display_width(rows[-1]))
+        if expected[1] >= 7:
+            expected = (expected[0] + 1, 0)
+        assert slash_menu._cursor_cell(
+            "> ", buffer, cursor, 8, len(lines) + 1,
+        ) == expected, cursor
+
+
+def test_unframed_cursor_wide_glyph_filling_a_row_exactly():
+    # "xxxx" plus one two-cell glyph fills all six cells: the cursor moves to
+    # the start of the next row when one is drawn, else stays at the row end.
+    assert slash_menu._cursor_cell("", "xxxx\u754c", 5, 7, 2) == (1, 0)
+    assert slash_menu._cursor_cell("", "xxxx\u754c", 5, 7, 1) == (0, 6)
+
+
 def test_live_redraw_keeps_only_a_viewport_sized_tail_of_wrapped_input():
     lines = [str(index) for index in range(10)]
 

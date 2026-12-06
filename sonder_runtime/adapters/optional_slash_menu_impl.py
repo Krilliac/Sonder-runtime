@@ -1094,17 +1094,14 @@ def _cursor_cell(prompt: str, buffer: str, cursor: int, width: int,
     visible_prompt = _ANSI_ESCAPE_RE.sub("", str(prompt or ""))
     prefix = visible_prompt + str(buffer or "")[:max(0, int(cursor))]
     columns = max(1, int(width) - 1)
-    if "\n" in prefix:
-        # Pasted line breaks: mirror _input_lines_by_cells row for row.
-        rows = _input_lines_by_cells(prefix, columns)
-        row = len(rows) - 1
-        column = _display_width(rows[-1])
-        if column >= columns:
-            row, column = row + 1, 0
-    else:
-        cells = _display_width(prefix)
-        row = cells // columns
-        column = cells % columns
+    # Wrap the text before the cursor the way it is drawn.  A two-cell glyph
+    # that does not fit moves to the next row and leaves a cell of slack, so
+    # the cell count alone (cells // columns) lands short of the glyph.
+    rows = _input_lines_by_cells(prefix, columns)
+    row = len(rows) - 1
+    column = _display_width(rows[-1])
+    if column >= columns:
+        row, column = row + 1, 0
     if row >= max(1, int(line_count)):
         row = max(0, int(line_count) - 1)
         column = columns
