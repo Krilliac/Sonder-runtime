@@ -70,6 +70,43 @@ def test_preview_token_fences_an_external_commit_before_apply(database):
     ]
 
 
+def test_preview_token_fences_a_commit_landing_right_after_preview_rollback(
+    database, monkeypatch,
+):
+    # A writer blocked on the preview's BEGIN IMMEDIATE can commit in the gap
+    # between rollback and the lease's data_version read.  The baseline must
+    # be the version the preview actually observed, so apply sees the change.
+    real_storage_bytes = mutate._storage_bytes
+    calls = {"n": 0}
+
+    def storage_bytes_with_gap_commit(target):
+        calls["n"] += 1
+        if calls["n"] == 3:  # storage_after: preview has already rolled back
+            external = sqlite3.connect(database)
+            try:
+                external.execute("UPDATE records SET name = 'gap' WHERE id = 2")
+                external.commit()
+            finally:
+                external.close()
+        return real_storage_bytes(target)
+
+    monkeypatch.setattr(mutate, "_storage_bytes", storage_bytes_with_gap_commit)
+    preview = mutate.mutate_sqlite(
+        database, "UPDATE records SET active = ? WHERE id = ?", [0, 1],
+    )
+    assert calls["n"] == 3
+    monkeypatch.setattr(mutate, "_storage_bytes", real_storage_bytes)
+
+    with pytest.raises(mutate.SqliteMutateError, match="preview is stale"):
+        mutate.mutate_sqlite(
+            database, "UPDATE records SET active = ? WHERE id = ?", [0, 1],
+            mode="apply", preview_token=preview["preview_token"],
+        )
+    assert _rows(database) == [
+        (1, "alpha", 1), (2, "gap", 1), (3, "gamma", 0),
+    ]
+
+
 def test_preview_token_is_exact_request_bound_and_single_use(database):
     preview = mutate.mutate_sqlite(
         database, "UPDATE records SET active = ? WHERE id = ?", [0, 1],
