@@ -19,7 +19,8 @@ from typing import Any
 import pytest
 import sonder_doctor
 
-from sonder_runtime.adapters import memory_rerank
+from sonder_runtime.adapters import memory_rerank, runtime_policy
+from sonder_runtime.adapters.inference import context_fit_route, si_tokenize
 from sonder_runtime.adapters.inference.sonder_inference_gateway import (
     DETOKENIZE_PATH,
     MAX_SCORE_PAIRS,
@@ -33,6 +34,7 @@ from sonder_runtime.adapters.model_request_admission import HostModelRequestAdmi
 from sonder_runtime.application import context as op_context
 from sonder_runtime.application import context_budget
 from sonder_runtime.application.chat.provider_bridge import UnsupportedProviderFeature
+from sonder_runtime.application.routing import context_fit, tier_escalation
 from sonder_runtime.domain.common.errors import (
     DeadlineExceeded,
     DependencyUnavailable,
@@ -707,3 +709,113 @@ def test_context_budget_default_without_gateway_does_zero_io():
     assert preview.truncated is True
     assert preview.source == "char_fallback"
     assert preview.text == "01234567..."
+
+
+class _ContextFitHost:
+    def __init__(self) -> None:
+        self.TIERS = {"code": "qwen3-80b"}
+        self._RUNTIME_POLICY = runtime_policy.default_policy(env={})
+
+    def _refresh_runtime_policy(self, create: bool = True) -> dict[str, Any]:
+        return self._RUNTIME_POLICY
+
+    def _bridge_provider_for_tier(self, tier: str | None, cloud: bool = False) -> str | None:
+        return None if cloud else "sonder_inference"
+
+
+def test_context_fit_route_wires_detokenize_truncation_preview_behind_opt_in(monkeypatch):
+    monkeypatch.delenv("SONDER_LONG_CONTEXT_TIER", raising=False)
+    monkeypatch.delenv(context_fit_route.ENV_TRUNCATION_PREVIEW, raising=False)
+    monkeypatch.setenv(si_tokenize.ENV_SWITCH, "0")
+    si_tokenize.clear()
+
+    def fixed_window(_host, tier, model, provider, *, pinned=False):
+        return context_fit.TierWindow(
+            tier, model, provider or "sonder_inference", 8192, context_fit.SOURCE_PROFILE,
+        )
+
+    monkeypatch.setattr(context_fit_route, "tier_window", fixed_window)
+
+    mock = MockSITransport(
+        post_handlers={
+            "/v1/tokenize": {"model": "qwen3-80b", "tokens": list(range(120))},
+            DETOKENIZE_PATH: _si_detokenize_response("bounded preview head", model="qwen3-80b"),
+        },
+    )
+    gw = _make_gateway(mock)
+    monkeypatch.setattr(context_fit_route, "_tokenize_gateway", lambda: gw)
+    monkeypatch.setenv("SONDER_INFERENCE_MODEL", "qwen3-80b")
+
+    host = _ContextFitHost()
+    escalation = tier_escalation.single(tier_escalation.Rung(tier="code", model="qwen3-80b"))
+    history = [{"role": "user", "content": "x" * 40_000}]
+
+    # Default off: rejected turn makes no /v1/detokenize call and sets no preview.
+    _plan_off, decision_off = context_fit_route.plan(host, "tail", history, escalation)
+    assert decision_off is not None
+    assert decision_off.status == context_fit.STATUS_REJECTED
+    assert decision_off.truncation_preview is None
+    assert mock.posts == []
+
+    # Opt-in enabled: rejected turn routes through context_budget -> /v1/detokenize.
+    monkeypatch.setenv(context_fit_route.ENV_TRUNCATION_PREVIEW, "1")
+    with op_context.bind_task_id("task-ctxfit-1"):
+        _plan_on, decision_on = context_fit_route.plan(host, "tail", history, escalation)
+
+    assert decision_on is not None
+    assert decision_on.status == context_fit.STATUS_REJECTED
+    assert decision_on.truncation_preview == "bounded preview head..."
+    assert decision_on.truncation_preview_source == "detokenize"
+    assert decision_on.truncation_preview_tokens == context_fit_route.MAX_TRUNCATION_PREVIEW_TOKENS
+    assert "bounded preview head..." in decision_on.error_text()
+    # Receipt stays strictly content-free (never carries raw preview text).
+    receipt = decision_on.receipt()
+    assert receipt["truncation_preview_source"] == "detokenize"
+    assert "bounded preview head" not in json.dumps(receipt)
+
+    assert [p[0] for p in mock.posts] == [
+        PRIMARY + "/v1/tokenize",
+        PRIMARY + DETOKENIZE_PATH,
+    ]
+    detok_url, detok_payload, detok_headers, _timeout = mock.posts[1]
+    assert detok_url == PRIMARY + DETOKENIZE_PATH
+    assert detok_payload == {
+        "model": "qwen3-80b",
+        "tokens": list(range(context_fit_route.MAX_TRUNCATION_PREVIEW_TOKENS)),
+    }
+    assert detok_headers["X-Sonder-No-Capture"] == "1"
+    assert detok_headers["X-Sonder-Task-Id"] == "task-ctxfit-1"
+
+
+def test_context_fit_route_truncation_preview_timeout_falls_back_cleanly(monkeypatch):
+    monkeypatch.delenv("SONDER_LONG_CONTEXT_TIER", raising=False)
+    monkeypatch.setenv(context_fit_route.ENV_TRUNCATION_PREVIEW, "1")
+    monkeypatch.setenv(si_tokenize.ENV_SWITCH, "0")
+    monkeypatch.setenv("SONDER_INFERENCE_MODEL", "qwen3-80b")
+    si_tokenize.clear()
+
+    def fixed_window(_host, tier, model, provider, *, pinned=False):
+        return context_fit.TierWindow(
+            tier, model, provider or "sonder_inference", 8192, context_fit.SOURCE_PROFILE,
+        )
+
+    monkeypatch.setattr(context_fit_route, "tier_window", fixed_window)
+
+    mock = MockSITransport(
+        post_handlers={
+            "/v1/tokenize": {"model": "qwen3-80b", "tokens": list(range(120))},
+            DETOKENIZE_PATH: TimeoutError("detokenize timed out"),
+        },
+    )
+    gw = _make_gateway(mock)
+    monkeypatch.setattr(context_fit_route, "_tokenize_gateway", lambda: gw)
+
+    host = _ContextFitHost()
+    escalation = tier_escalation.single(tier_escalation.Rung(tier="code", model="qwen3-80b"))
+    history = [{"role": "user", "content": "a" * 40_000}]
+
+    _plan, decision = context_fit_route.plan(host, "tail", history, escalation)
+    assert decision is not None
+    assert decision.status == context_fit.STATUS_REJECTED
+    assert decision.truncation_preview_source == "char_fallback"
+    assert decision.truncation_preview is not None and decision.truncation_preview.endswith("...")
