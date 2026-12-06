@@ -102,6 +102,16 @@ a 501 is remembered for 5 minutes and other failures for 30 seconds per
 endpoint and model. Ollama tiers always use the estimate. Set
 `SONDER_SI_TOKENIZE=0` to turn it off.
 
+A turn that is **rejected** (it fits no configured window) can also get a
+bounded, token-accurate window preview. It is off by default; set
+`SONDER_SI_TRUNCATION_PREVIEW=1` to enable it. Only the last few hundred
+characters of the prompt are sent to `/v1/tokenize` and the first 64 tokens of
+that tail are decoded with `/v1/detokenize`; the preview obeys
+`SONDER_SI_TOKENIZE=0`, is never sent for Ollama tiers, and any failure falls
+back to a character slice. The preview text stays on the decision object: the
+error text and the receipt carry only its token count and source, never
+conversation content.
+
 - **At or below 4096 estimated tokens** nothing is looked up.
 - **Above it**, the estimate is compared with the context length of the model
   the turn's first rung is bound to: a Sonder Inference tier's profile

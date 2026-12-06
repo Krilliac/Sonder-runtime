@@ -1,6 +1,6 @@
 {
   "capabilities": {
-    "catalog_digest": "708185ac310c57ea142a98726f854d3d52a7e78a99727f09be9b1171b6b4acf7",
+    "catalog_digest": "267a23716e8feb8d8fc76ecda9c02a9c3d138f7933860f7bb9f4bfb971abea01",
     "operational": {
       "compute": {
         "configured_peer_count": "integer",
@@ -70,7 +70,7 @@
     "schema": "sonder-runtime-capability-reference-v1",
     "sdk": {
       "authorization": "runtime-evaluated",
-      "catalog_digest": "708185ac310c57ea142a98726f854d3d52a7e78a99727f09be9b1171b6b4acf7",
+      "catalog_digest": "267a23716e8feb8d8fc76ecda9c02a9c3d138f7933860f7bb9f4bfb971abea01",
       "mcp_versions": [
         "2025-11-25",
         "2025-06-18",
@@ -7203,53 +7203,6 @@
             "type": "object"
           },
           "name": "repo_log"
-        },
-        {
-          "description": "Build a bounded, token-budgeted ranked repository symbol map with SHA-256 file evidence and relation hits. Read-only: indexes guarded repository files without executing code, starting subprocesses, or accessing the network.",
-          "effects": [],
-          "execution_class": "pure",
-          "input_schema": {
-            "properties": {
-              "glob": {
-                "default": "*",
-                "title": "Glob",
-                "type": "string"
-              },
-              "language": {
-                "default": "",
-                "title": "Language",
-                "type": "string"
-              },
-              "max_files": {
-                "default": 200,
-                "title": "Max Files",
-                "type": "integer"
-              },
-              "max_symbols": {
-                "default": 2000,
-                "title": "Max Symbols",
-                "type": "integer"
-              },
-              "path": {
-                "default": ".",
-                "title": "Path",
-                "type": "string"
-              },
-              "query": {
-                "default": "",
-                "title": "Query",
-                "type": "string"
-              },
-              "token_budget": {
-                "default": 2000,
-                "title": "Token Budget",
-                "type": "integer"
-              }
-            },
-            "title": "repo_ranked_mapArguments",
-            "type": "object"
-          },
-          "name": "repo_ranked_map"
         },
         {
           "description": "Read one bounded commit patch for a required safe contained file.",
@@ -14831,7 +14784,7 @@
       "native": true,
       "params": [],
       "risk": "ask",
-      "summary": "Generate an animated GIF inline via the local image model or procedural GIF89a studio.",
+      "summary": "Generate an animated GIF inline via the configured image model (procedural GIF89a fallback if it fails).",
       "tool": ""
     },
     {
@@ -15257,7 +15210,7 @@
       "native": true,
       "params": [],
       "risk": "ask",
-      "summary": "Inspect a guarded image's format, dimensions, size, and digest.",
+      "summary": "Inspect a guarded image's format, dimensions, size, and digest (console); over HTTP, /image generates an inline image instead -- use /inspectimage to inspect.",
       "tool": ""
     },
     {
@@ -15302,7 +15255,7 @@
       "native": true,
       "params": [],
       "risk": "ask",
-      "summary": "Generate an inline image via the local image model or procedural raster fallback.",
+      "summary": "Generate an inline image via the configured image model.",
       "tool": ""
     },
     {
@@ -18324,59 +18277,6 @@
       "risk": "safe",
       "summary": "Read bounded structured commit history from an exact repository root.",
       "tool": "repo_log"
-    },
-    {
-      "aliases": [],
-      "category": "dev",
-      "name": "/repo_ranked_map",
-      "native": false,
-      "params": [
-        {
-          "default": ".",
-          "name": "path",
-          "required": false,
-          "type": "str"
-        },
-        {
-          "default": "",
-          "name": "query",
-          "required": false,
-          "type": "str"
-        },
-        {
-          "default": 2000,
-          "name": "token_budget",
-          "required": false,
-          "type": "int"
-        },
-        {
-          "default": "*",
-          "name": "glob",
-          "required": false,
-          "type": "str"
-        },
-        {
-          "default": "",
-          "name": "language",
-          "required": false,
-          "type": "str"
-        },
-        {
-          "default": 200,
-          "name": "max_files",
-          "required": false,
-          "type": "int"
-        },
-        {
-          "default": 2000,
-          "name": "max_symbols",
-          "required": false,
-          "type": "int"
-        }
-      ],
-      "risk": "safe",
-      "summary": "Build a bounded, token-budgeted ranked repository symbol map with SHA-256 file evidence and relation hits.",
-      "tool": "repo_ranked_map"
     },
     {
       "aliases": [],
@@ -23917,15 +23817,15 @@
   ],
   "configuration_source": "sonder_runtime.platform.config._SECTION_TYPES plus sonder_runtime.platform.memory_replication_config",
   "counts": {
-    "capabilities": 275,
-    "commands": 399,
+    "capabilities": 274,
+    "commands": 398,
     "configuration": 337,
     "events": 43,
     "native_tools": 94,
     "schemas": 4,
-    "tools": 275
+    "tools": 274
   },
-  "digest": "c71e03321607d508e03ea2b8205adf27357dcb445191bfc46db331790e5c8089",
+  "digest": "f9397ee6086e4a057f03aad54b52ae0661eb0c13b40c7e205ffca75a823dbd8c",
   "events": [
     {
       "name": "session.started",
@@ -27456,9 +27356,9 @@
   ],
   "schema": "sonder-runtime-document-reference-v1",
   "schemas": {
-    "catalog_digest": "708185ac310c57ea142a98726f854d3d52a7e78a99727f09be9b1171b6b4acf7",
+    "catalog_digest": "267a23716e8feb8d8fc76ecda9c02a9c3d138f7933860f7bb9f4bfb971abea01",
     "client": {
-      "digest": "708185ac310c57ea142a98726f854d3d52a7e78a99727f09be9b1171b6b4acf7",
+      "digest": "267a23716e8feb8d8fc76ecda9c02a9c3d138f7933860f7bb9f4bfb971abea01",
       "events": [
         {
           "name": "approval.denied",
@@ -28820,7 +28720,6 @@
           "repo_blame",
           "repo_diff",
           "repo_log",
-          "repo_ranked_map",
           "repo_show",
           "repo_status",
           "report_progress",
@@ -29882,11 +29781,6 @@
             "name": "repo_log",
             "schema_available": true,
             "summary": "Read bounded structured commit history from an exact repository root."
-          },
-          {
-            "name": "repo_ranked_map",
-            "schema_available": true,
-            "summary": "Build a bounded, token-budgeted ranked repository symbol map with SHA-256 file evidence and relation hits. Read-only: indexes guarded repository files without executing code, starting subprocesses, or accessing the network."
           },
           {
             "name": "repo_show",
@@ -37405,53 +37299,6 @@
             "type": "object"
           },
           "name": "repo_log"
-        },
-        {
-          "description": "Build a bounded, token-budgeted ranked repository symbol map with SHA-256 file evidence and relation hits. Read-only: indexes guarded repository files without executing code, starting subprocesses, or accessing the network.",
-          "effects": [],
-          "execution_class": "pure",
-          "input_schema": {
-            "properties": {
-              "glob": {
-                "default": "*",
-                "title": "Glob",
-                "type": "string"
-              },
-              "language": {
-                "default": "",
-                "title": "Language",
-                "type": "string"
-              },
-              "max_files": {
-                "default": 200,
-                "title": "Max Files",
-                "type": "integer"
-              },
-              "max_symbols": {
-                "default": 2000,
-                "title": "Max Symbols",
-                "type": "integer"
-              },
-              "path": {
-                "default": ".",
-                "title": "Path",
-                "type": "string"
-              },
-              "query": {
-                "default": "",
-                "title": "Query",
-                "type": "string"
-              },
-              "token_budget": {
-                "default": 2000,
-                "title": "Token Budget",
-                "type": "integer"
-              }
-            },
-            "title": "repo_ranked_mapArguments",
-            "type": "object"
-          },
-          "name": "repo_ranked_map"
         },
         {
           "description": "Read one bounded commit patch for a required safe contained file.",
@@ -48071,51 +47918,6 @@
           "name": "repo_log"
         },
         {
-          "description": "Build a bounded, token-budgeted ranked repository symbol map with SHA-256 file evidence and relation hits. Read-only: indexes guarded repository files without executing code, starting subprocesses, or accessing the network.",
-          "inputSchema": {
-            "properties": {
-              "glob": {
-                "default": "*",
-                "title": "Glob",
-                "type": "string"
-              },
-              "language": {
-                "default": "",
-                "title": "Language",
-                "type": "string"
-              },
-              "max_files": {
-                "default": 200,
-                "title": "Max Files",
-                "type": "integer"
-              },
-              "max_symbols": {
-                "default": 2000,
-                "title": "Max Symbols",
-                "type": "integer"
-              },
-              "path": {
-                "default": ".",
-                "title": "Path",
-                "type": "string"
-              },
-              "query": {
-                "default": "",
-                "title": "Query",
-                "type": "string"
-              },
-              "token_budget": {
-                "default": 2000,
-                "title": "Token Budget",
-                "type": "integer"
-              }
-            },
-            "title": "repo_ranked_mapArguments",
-            "type": "object"
-          },
-          "name": "repo_ranked_map"
-        },
-        {
           "description": "Read one bounded commit patch for a required safe contained file.",
           "inputSchema": {
             "properties": {
@@ -58000,54 +57802,6 @@
         },
         {
           "function": {
-            "description": "Build a bounded, token-budgeted ranked repository symbol map with SHA-256 file evidence and relation hits. Read-only: indexes guarded repository files without executing code, starting subprocesses, or accessing the network.",
-            "name": "repo_ranked_map",
-            "parameters": {
-              "properties": {
-                "glob": {
-                  "default": "*",
-                  "title": "Glob",
-                  "type": "string"
-                },
-                "language": {
-                  "default": "",
-                  "title": "Language",
-                  "type": "string"
-                },
-                "max_files": {
-                  "default": 200,
-                  "title": "Max Files",
-                  "type": "integer"
-                },
-                "max_symbols": {
-                  "default": 2000,
-                  "title": "Max Symbols",
-                  "type": "integer"
-                },
-                "path": {
-                  "default": ".",
-                  "title": "Path",
-                  "type": "string"
-                },
-                "query": {
-                  "default": "",
-                  "title": "Query",
-                  "type": "string"
-                },
-                "token_budget": {
-                  "default": 2000,
-                  "title": "Token Budget",
-                  "type": "integer"
-                }
-              },
-              "title": "repo_ranked_mapArguments",
-              "type": "object"
-            }
-          },
-          "type": "function"
-        },
-        {
-          "function": {
             "description": "Read one bounded commit patch for a required safe contained file.",
             "name": "repo_show",
             "parameters": {
@@ -67591,51 +67345,6 @@
           }
         },
         "title": "repo_logArguments",
-        "type": "object"
-      }
-    },
-    {
-      "description": "Build a bounded, token-budgeted ranked repository symbol map with SHA-256 file evidence and relation hits. Read-only: indexes guarded repository files without executing code, starting subprocesses, or accessing the network.",
-      "name": "repo_ranked_map",
-      "parameters": {
-        "properties": {
-          "glob": {
-            "default": "*",
-            "title": "Glob",
-            "type": "string"
-          },
-          "language": {
-            "default": "",
-            "title": "Language",
-            "type": "string"
-          },
-          "max_files": {
-            "default": 200,
-            "title": "Max Files",
-            "type": "integer"
-          },
-          "max_symbols": {
-            "default": 2000,
-            "title": "Max Symbols",
-            "type": "integer"
-          },
-          "path": {
-            "default": ".",
-            "title": "Path",
-            "type": "string"
-          },
-          "query": {
-            "default": "",
-            "title": "Query",
-            "type": "string"
-          },
-          "token_budget": {
-            "default": 2000,
-            "title": "Token Budget",
-            "type": "integer"
-          }
-        },
-        "title": "repo_ranked_mapArguments",
         "type": "object"
       }
     },

@@ -195,7 +195,7 @@ def handle_agent_work_request(handler, method, path, payload, *, application_of,
         code = "FORBIDDEN" if isinstance(error, PermissionError) else getattr(error, "code", "INVALID_INPUT")
         status = {"UNAUTHENTICATED": 401, "FORBIDDEN": 403, "NOT_FOUND": 404,
                   "CONFLICT": 409, "CONCURRENCY_CONFLICT": 409, "CAPACITY_EXCEEDED": 429,
-                  "DEPENDENCY_UNAVAILABLE": 503, "INTEGRITY_FAILURE": 503,
+                  "DEPENDENCY_UNAVAILABLE": 503, "MODEL_OUTPUT_EMPTY": 502, "INTEGRITY_FAILURE": 503,
                   "INTERNAL_FAILURE": 503, "DEADLINE_EXCEEDED": 408, "CANCELLED": 409}.get(code, 400)
         handler._send_json_payload(
             {"error": {"code": code, "message": str(error), "type": "agent_lane_error"}}, status=status,
