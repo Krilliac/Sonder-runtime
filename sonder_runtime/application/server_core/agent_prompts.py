@@ -375,7 +375,7 @@ PROJECT_BOUND_AGENT_TOOLS: frozenset[str] = (
     | PROJECT_SCOPED_EXECUTION_TOOLS
     | frozenset({
         "agent_lane", "ground_artifact", "program_search", "tool_help",
-        "web_search", "web_fetch",
+        "web_search", "web_fetch", "local_service_probe",
         "weather_lookup", "approximate_location_lookup", "memory_search",
         "file_policy", "task_create", "task_list", "task_update", "task_show",
         "task_delete", "task_plan", "task_progress", "task_ledger", "task_depend",
@@ -423,7 +423,7 @@ CLOUD_AGENT_LOCAL_ONLY_TOOLS: frozenset[str] = frozenset({
 })
 
 AGENT_WEB_GATED_TOOLS: frozenset[str] = frozenset({
-    "web_search", "web_fetch", "weather_lookup", "approximate_location_lookup",
+    "web_search", "web_fetch", "local_service_probe", "weather_lookup", "approximate_location_lookup",
 })
 
 AGENT_LOCATION_GATED_TOOLS: frozenset[str] = frozenset({"approximate_location_lookup"})
