@@ -3,6 +3,8 @@ from __future__ import annotations
 import contextlib
 import json
 import logging
+import threading
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -431,4 +433,95 @@ def test_failing_recovery_store_is_logged_and_never_aborts_workflow_run(
     assert boom_result.ok is False
     assert boom_result.error_code == "WORKFLOW_ERROR"
     assert any(record.levelno >= logging.WARNING for record in caplog.records)
+
+
+class _ContendedCASStore:
+    """CAS store that detects overlapping checkpoint reads from concurrent threads."""
+
+    def __init__(self) -> None:
+        self._lock = threading.Lock()
+        self._records: dict[str, WorkflowSnapshot] = {}
+        self.in_flight_gets = 0
+        self.max_concurrent_gets = 0
+        self._overlap = threading.Event()
+        self.recorded_steps: list[int] = []
+
+    def get(self, execution_id: str) -> WorkflowSnapshot | None:
+        with self._lock:
+            self.in_flight_gets += 1
+            self.max_concurrent_gets = max(
+                self.max_concurrent_gets,
+                self.in_flight_gets,
+            )
+            if self.in_flight_gets >= 2:
+                self._overlap.set()
+        self._overlap.wait(timeout=0.05)
+        try:
+            with self._lock:
+                return self._records.get(execution_id)
+        finally:
+            with self._lock:
+                self.in_flight_gets -= 1
+
+    def compare_and_set(
+        self,
+        snapshot: WorkflowSnapshot,
+        *,
+        expected_revision: int,
+    ) -> bool:
+        with self._lock:
+            current = self._records.get(snapshot.execution_id)
+            actual = -1 if current is None else current.revision
+            if actual != expected_revision:
+                return False
+            self._records[snapshot.execution_id] = snapshot
+            if expected_revision >= 0 and snapshot.status is JobStatus.RUNNING:
+                self.recorded_steps.append(snapshot.next_step)
+            return True
+
+
+def test_concurrent_runner_tracked_dispatch_serializes_step_checkpoints() -> None:
+    repo = _MemoryWorkflowRepo()
+    repo.save("parallel_flow", [{"type": "a"}, {"type": "b"}], "concurrent actions")
+
+    class _ParallelRunner:
+        def run(self, actions, dispatch, **options):
+            with ThreadPoolExecutor(max_workers=len(actions)) as pool:
+                futures = [pool.submit(dispatch, action) for action in actions]
+                rows = [future.result(timeout=5.0) for future in futures]
+            return {
+                "ok": all(row.get("ok") is True for row in rows),
+                "cancelled": False,
+                "iterations": [{"iteration": 1, "ok": True, "actions": rows}],
+                "stop_reason": "done",
+            }
+
+        def format(self, _result):
+            return "parallel ok"
+
+    barrier = threading.Barrier(2, timeout=5.0)
+    store = _ContendedCASStore()
+    recovery = RestartRecoveryService(store)
+    service = WorkflowService(
+        repo,
+        _ParallelRunner(),
+        restart_recovery=recovery,
+        instance_id="worker-concurrent",
+    )
+
+    def concurrent_dispatch(action: dict) -> dict:
+        barrier.wait()
+        return {"ok": True, "type": action["type"], "summary": "ok", "output": ""}
+
+    result = service.run("parallel_flow", concurrent_dispatch, max_iterations=1)
+    assert result.ok is True
+    execution_id = result.evidence["workflow_execution_id"]
+    terminal = recovery.snapshot(execution_id)
+    assert store.recorded_steps == [1, 2]
+    assert store.max_concurrent_gets == 1
+    assert terminal.status is JobStatus.SUCCEEDED
+    assert terminal.next_step == 2
+    assert terminal.revision == 3
+    assert terminal.result["completed_steps"] == 2
+
 

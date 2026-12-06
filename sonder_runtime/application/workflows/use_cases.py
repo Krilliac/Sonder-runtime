@@ -5,6 +5,7 @@ from collections.abc import Callable
 import inspect
 import json
 import logging
+from threading import Lock
 from uuid import uuid4
 
 from ..loop.durable_control import DurableLoopControl
@@ -134,6 +135,7 @@ class WorkflowService:
             )
             recovery = None
         completed_steps = 0
+        recovery_lock = Lock()
         total_actions = (
             len(workflow["actions"])
             if isinstance(workflow.get("actions"), list)
@@ -167,20 +169,21 @@ class WorkflowService:
         ) -> None:
             if recovery is None:
                 return
-            try:
-                recovery.finish(
-                    node_id,
-                    instance_id=self._instance_id,
-                    status=status,
-                    result=result_payload,
-                    error=error_message,
-                )
-            except Exception:
-                logger.warning(
-                    "workflow restart recovery finish snapshot failed for %s; continuing run",
-                    node_id,
-                    exc_info=True,
-                )
+            with recovery_lock:
+                try:
+                    recovery.finish(
+                        node_id,
+                        instance_id=self._instance_id,
+                        status=status,
+                        result=result_payload,
+                        error=error_message,
+                    )
+                except Exception:
+                    logger.warning(
+                        "workflow restart recovery finish snapshot failed for %s; continuing run",
+                        node_id,
+                        exc_info=True,
+                    )
 
         def durable_cancel_check() -> bool:
             if node.cancelled:
@@ -228,34 +231,36 @@ class WorkflowService:
         def tracked_dispatch(action: dict) -> dict:
             nonlocal completed_steps
             step_result = dispatch(action)
-            completed_steps += 1
-            if recovery is not None:
-                action_type = (
-                    action.get("type", "") if isinstance(action, dict) else ""
-                )
-                step_ok = (
-                    isinstance(step_result, dict)
-                    and step_result.get("ok") is True
-                )
-                try:
-                    recovery.checkpoint(
-                        node_id,
-                        instance_id=self._instance_id,
-                        next_step=completed_steps,
-                        state={
-                            "completed_steps": completed_steps,
-                            "max_iterations": max_iterations,
-                            "total_actions": total_actions,
-                            "last_action_type": str(action_type),
-                            "last_action_ok": step_ok,
-                        },
-                    )
-                except Exception:
-                    logger.warning(
-                        "workflow restart recovery checkpoint failed for %s; continuing run",
-                        node_id,
-                        exc_info=True,
-                    )
+            action_type = (
+                action.get("type", "") if isinstance(action, dict) else ""
+            )
+            step_ok = (
+                isinstance(step_result, dict)
+                and step_result.get("ok") is True
+            )
+            with recovery_lock:
+                completed_steps += 1
+                step_number = completed_steps
+                if recovery is not None:
+                    try:
+                        recovery.checkpoint(
+                            node_id,
+                            instance_id=self._instance_id,
+                            next_step=step_number,
+                            state={
+                                "completed_steps": step_number,
+                                "max_iterations": max_iterations,
+                                "total_actions": total_actions,
+                                "last_action_type": str(action_type),
+                                "last_action_ok": step_ok,
+                            },
+                        )
+                    except Exception:
+                        logger.warning(
+                            "workflow restart recovery checkpoint failed for %s; continuing run",
+                            node_id,
+                            exc_info=True,
+                        )
             return step_result
 
         effective_dispatch = tracked_dispatch if recovery is not None else dispatch
@@ -331,11 +336,13 @@ class WorkflowService:
                 ).strip() or "workflow cancelled"
                 finish_recovery(JobStatus.CANCELLED, error_message=cancel_reason)
             elif ok:
+                with recovery_lock:
+                    final_steps = completed_steps
                 finish_recovery(
                     JobStatus.SUCCEEDED,
                     result_payload={
                         "ok": True,
-                        "completed_steps": completed_steps,
+                        "completed_steps": final_steps,
                         "iterations": len(result.get("iterations") or ()),
                         "stop_reason": str(result.get("stop_reason") or ""),
                     },
