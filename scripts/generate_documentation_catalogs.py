@@ -87,6 +87,34 @@ def _reference_shape(value: Any) -> Any:
     return type(value).__name__
 
 
+def _merge_shapes(left: Any, right: Any) -> Any:
+    """Union two structural shapes so keys present in either survive."""
+    if isinstance(left, dict) and isinstance(right, dict):
+        merged = {key: _merge_shapes(left[key], right[key]) if key in right else left[key] for key in left}
+        merged.update({key: right[key] for key in right if key not in left})
+        return {key: merged[key] for key in sorted(merged)}
+    return left
+
+
+# A representative configured pool: the unconfigured call omits every field
+# that only exists once a pool reports status.
+_REFERENCE_POOL_STATUS = {
+    "schema_version": 2,
+    "enabled": True,
+    "worker_count": 2,
+    "healthy_worker_count": 2,
+    "eligible_worker_count": 2,
+    "available_capacity": 1,
+    "remote_worker_count": 1,
+    "queue": {"waiting": 0, "limit": 1},
+    "membership_mode": "static",
+    "membership_state": "static",
+    "refresh_state": "current",
+    "routing": "latency-aware-least-inflight",
+    "admission": "accepting",
+}
+
+
 def _runtime_reference() -> dict[str, Any]:
     result: dict[str, Any] = {
         "schema": "sonder-runtime-document-reference-v1",
@@ -180,7 +208,20 @@ def _runtime_reference() -> dict[str, Any]:
     from sonder_runtime.interfaces.sdk.discovery import CapabilitySnapshot
     from sonder_runtime.domain.operational_capabilities import build_operational_capabilities
 
+    # Only the native registry's descriptors declare effects and an execution
+    # class; ToolDescriptor's defaults read as "pure", so legacy-only tools
+    # must not be published with them.
+    native_registry = {
+        descriptor.name: descriptor
+        for descriptor in native_mcp.native_tool_registry().list_all()
+    }
     descriptors = tuple(
+        ToolDescriptor(
+            item["name"], item["description"], item["parameters"],
+            effects=native_registry[item["name"]].effects,
+            execution_class=native_registry[item["name"]].execution_class,
+            traits=native_registry[item["name"]].traits,
+        ) if item["name"] in native_registry else
         ToolDescriptor(item["name"], item["description"], item["parameters"])
         for item in result["tools"]
     )
@@ -206,12 +247,20 @@ def _runtime_reference() -> dict[str, Any]:
     capability_snapshot = CapabilitySnapshot.from_catalogs(
         catalogs, runtime_version="source-reference",
     )
+    sdk_reference = capability_snapshot.as_dict()
+    for row in sdk_reference["tools"]:
+        if row["name"] not in native_registry:
+            row["effects"] = []
+            row["execution_class"] = "unknown"
     result["capabilities"] = {
         "schema": "sonder-runtime-capability-reference-v1",
         "catalog_digest": catalogs.digest,
-        "sdk": capability_snapshot.as_dict(),
-        "operational": _reference_shape(
-            build_operational_capabilities(config=None)
+        "sdk": sdk_reference,
+        "operational": _merge_shapes(
+            _reference_shape(build_operational_capabilities(config=None)),
+            _reference_shape(build_operational_capabilities(
+                config=None, inference_pool_status=_REFERENCE_POOL_STATUS,
+            )),
         ),
     }
     result["counts"] = {

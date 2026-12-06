@@ -1,6 +1,6 @@
 {
   "capabilities": {
-    "catalog_digest": "f9561ad49824762e9482b5d77078d92643f833337539f6ef295327326376592c",
+    "catalog_digest": "c62bf46518890abf3f702731785db09e79592bf1c4a2e32d735116a7baec6302",
     "operational": {
       "compute": {
         "configured_peer_count": "integer",
@@ -27,8 +27,22 @@
           "reason": "str"
         },
         "pool": {
+          "admission": "str",
+          "available_capacity": "integer",
           "configured": "boolean",
+          "eligible_worker_count": "integer",
           "healthy_worker_count": "integer",
+          "membership_mode": "str",
+          "membership_state": "str",
+          "queue": {
+            "limit": "integer",
+            "scope": "str",
+            "waiting": "integer"
+          },
+          "refresh_state": "str",
+          "remote_worker_count": "integer",
+          "routing": "str",
+          "schema_version": "integer",
           "worker_count": "integer"
         },
         "request_level_pooling": {
@@ -70,7 +84,7 @@
     "schema": "sonder-runtime-capability-reference-v1",
     "sdk": {
       "authorization": "runtime-evaluated",
-      "catalog_digest": "f9561ad49824762e9482b5d77078d92643f833337539f6ef295327326376592c",
+      "catalog_digest": "c62bf46518890abf3f702731785db09e79592bf1c4a2e32d735116a7baec6302",
       "mcp_versions": [
         "2025-11-25",
         "2025-06-18",
@@ -87,7 +101,7 @@
         {
           "description": "Preview a scoped filesystem access request without changing any authority.\n\nThe result is deliberately non-authorizing.  Only an operator can add a\nroot through the existing guarded configuration and, for mutations, the\nexisting developer/approval path remains required.",
           "effects": [],
-          "execution_class": "pure",
+          "execution_class": "unknown",
           "input_schema": {
             "properties": {
               "mode": {
@@ -111,7 +125,7 @@
         {
           "description": "Show active and most recent observable response activity.",
           "effects": [],
-          "execution_class": "pure",
+          "execution_class": "unknown",
           "input_schema": {
             "properties": {
               "include_events": {
@@ -128,7 +142,7 @@
         {
           "description": "List hosted accounts. Admin token required.",
           "effects": [],
-          "execution_class": "pure",
+          "execution_class": "unknown",
           "input_schema": {
             "properties": {
               "limit": {
@@ -150,7 +164,7 @@
         {
           "description": "Login and return a bearer token for admin/debug commands and hosted API use.",
           "effects": [],
-          "execution_class": "pure",
+          "execution_class": "unknown",
           "input_schema": {
             "properties": {
               "password": {
@@ -174,7 +188,7 @@
         {
           "description": "Refuse private chain-of-thought exposure unless the operator opted in twice.\n\nRefused unconditionally for the whole life of this tool until now, with the\n``token`` argument accepted and ignored. That refusal predates\n``reasoning_show``, and had drifted into refusing precisely what a sibling\ntool already serves under a gate. Opting in joins the two surfaces onto one\nrecord; it does not open a new one. There is no hidden chain-of-thought\nstore behind this tool and there never was.\n\nThree gates, all of which must pass, and the first two are the operator's:\n\n* ``SONDER_ALLOW_PRIVATE_COT=1`` -- this deployment may serve this surface.\n* an explicit permission rule allowing ``admin_private_chain_of_thought``\n  in ``permissions.json``. The built-in rule denies it, so this state has\n  to be written deliberately -- through the developer-gated\n  ``permission_rule_set``, or by editing the file by hand, which needs\n  filesystem access to the Sonder home. The property that matters is that\n  an environment variable inherited from a parent process cannot supply\n  it, not that any one tool is the sole route.\n* a developer token, on any deployment that authenticates callers -- the\n  reasoning belongs to whoever's turn produced it, exactly as for\n  ``reasoning_show``. **On the default ``local-open`` deployment this third\n  gate is inert**: ``_deployment_authenticates_callers()`` is False when\n  none of SONDER_AUTH_MODE / SONDER_API_KEY / SONDER_REQUIRE_ACCOUNT is\n  set, so it passes for every caller. That is the documented meaning of\n  local-open, and a non-loopback bind is refused in that mode -- but count\n  two gates there, not three. The operator's two acts are the real ones.\n\nWhat it then shows is the model's own thinking channel for the current or\nlast turn, which exists only where ``SONDER_EXPOSE_REASONING`` is also on.\nWhere it is off, this says nothing was captured rather than implying\nsomething is being kept back.",
           "effects": [],
-          "execution_class": "pure",
+          "execution_class": "unknown",
           "input_schema": {
             "properties": {
               "token": {
@@ -191,7 +205,7 @@
         {
           "description": "Register a local hosted account. The first account becomes admin.",
           "effects": [],
-          "execution_class": "pure",
+          "execution_class": "unknown",
           "input_schema": {
             "properties": {
               "password": {
@@ -215,7 +229,7 @@
         {
           "description": "Update role/tier/dev flags/ban state. Admin token required.",
           "effects": [],
-          "execution_class": "pure",
+          "execution_class": "unknown",
           "input_schema": {
             "properties": {
               "banned": {
@@ -259,7 +273,7 @@
         {
           "description": "Show hosted/admin safety state. Developer token recommended, local-safe without token.",
           "effects": [],
-          "execution_class": "pure",
+          "execution_class": "unknown",
           "input_schema": {
             "properties": {
               "token": {
@@ -276,7 +290,7 @@
         {
           "description": "Show the account attached to a session token.",
           "effects": [],
-          "execution_class": "pure",
+          "execution_class": "unknown",
           "input_schema": {
             "properties": {
               "public_hosting": {
@@ -305,7 +319,7 @@
         {
           "description": "Run a visible local tool-using agent loop with checklist/reporting.\n\n``session`` optionally binds every model decision and format-repair call to\none durable session; omitted calls preserve the existing transient agent\nbehavior. ``session=\"none\"`` explicitly disables capture.",
           "effects": [],
-          "execution_class": "pure",
+          "execution_class": "unknown",
           "input_schema": {
             "properties": {
               "allow_location": {
@@ -411,7 +425,7 @@
         {
           "description": "Show which learned lessons would be applied to a task.",
           "effects": [],
-          "execution_class": "pure",
+          "execution_class": "unknown",
           "input_schema": {
             "properties": {
               "limit": {
@@ -435,7 +449,7 @@
         {
           "description": "Apply a unified diff patch to the workspace. Set check_only=true to verify without writing.",
           "effects": [],
-          "execution_class": "pure",
+          "execution_class": "unknown",
           "input_schema": {
             "properties": {
               "check_only": {
@@ -701,7 +715,7 @@
         {
           "description": "Generate a deterministic in-house artifact set from a free-form brief.\n\nSupported outputs include raster images, SVG vectors/diagrams, palettes,\nMarkdown and editable DOCX briefs, JSON/CSV data, editable XLSX workbooks,\nHTML mockups, editable PPTX decks, animated GIFs, synchronized AVI video,\nWAV and MIDI music, SRT and WebVTT captions, EDL timelines, OBJ/MTL models,\nself-contained textured humanoid GLBs with full morph frames and sequenced\nclips, and JSON scenes. ``kinds`` may be auto, all, or a comma-separated\nsubset. No external model, service, package, or downloaded asset is required.",
           "effects": [],
-          "execution_class": "pure",
+          "execution_class": "unknown",
           "input_schema": {
             "properties": {
               "brief": {
@@ -757,7 +771,7 @@
         {
           "description": "Ground an artifact path with deterministic format-specific recipes.\n\nRecipes include auto, bundle, writing/markdown/text, data/JSON/CSV,\neditable Office DOCX/XLSX/PPTX packages, AVI video, animated GIF, MIDI,\nSRT/WebVTT captions, EDL timelines, UI/HTML/SVG, PNG/PPM images, WAV audio,\nand OBJ models. Requirements are an optional JSON object with fields such as\nrequired_files, required_kinds, required_text, required_headings,\nrequired_fields, required_columns, min_paragraphs, min_rows, min_slides,\nmin_frames, min_notes, min_cues, min_events, required_sheet_names, and\nno_external_dependencies.",
           "effects": [],
-          "execution_class": "pure",
+          "execution_class": "unknown",
           "input_schema": {
             "properties": {
               "approval": {
@@ -845,7 +859,7 @@
         {
           "description": "Verify every generated file against its manifest and format contract.",
           "effects": [],
-          "execution_class": "pure",
+          "execution_class": "unknown",
           "input_schema": {
             "properties": {
               "path": {
@@ -864,7 +878,7 @@
         {
           "description": "Request cancellation; an active task result is discarded.",
           "effects": [],
-          "execution_class": "pure",
+          "execution_class": "unknown",
           "input_schema": {
             "properties": {
               "run_id": {
@@ -883,7 +897,7 @@
         {
           "description": "Request a cooperative pause at the next host checkpoint.",
           "effects": [],
-          "execution_class": "pure",
+          "execution_class": "unknown",
           "input_schema": {
             "properties": {
               "run_id": {
@@ -902,7 +916,7 @@
         {
           "description": "Explicitly resume a paused, blocked, ready, or interrupted run.",
           "effects": [],
-          "execution_class": "pure",
+          "execution_class": "unknown",
           "input_schema": {
             "properties": {
               "max_cycles": {
@@ -931,7 +945,7 @@
         {
           "description": "Create and start a persistent, locally planned autonomous goal run.",
           "effects": [],
-          "execution_class": "pure",
+          "execution_class": "unknown",
           "input_schema": {
             "properties": {
               "adaptive": {
@@ -1005,7 +1019,7 @@
         {
           "description": "Inspect one persistent autonomous run or the controller ledger.",
           "effects": [],
-          "execution_class": "pure",
+          "execution_class": "unknown",
           "input_schema": {
             "properties": {
               "include_finished": {
@@ -1027,7 +1041,7 @@
         {
           "description": "Add a page of {key, fields} items to a draft, queued, running or paused job.",
           "effects": [],
-          "execution_class": "pure",
+          "execution_class": "unknown",
           "input_schema": {
             "properties": {
               "items": {
@@ -1060,7 +1074,7 @@
         {
           "description": "Stop a job: no further step is dispatched; an in-flight call keeps the truthful fanout state.",
           "effects": [],
-          "execution_class": "pure",
+          "execution_class": "unknown",
           "input_schema": {
             "properties": {
               "job_id": {
@@ -1084,7 +1098,7 @@
         {
           "description": "Create a durable batch job: N items through one or more local-model stages.\n\n``stages`` is a list of {name, model, prompt, system, num_predict, num_ctx, think,\ntemperature, timeout_s, depends_on}; a prompt may use {{field}} and, for a later\nstage, {{stage.<earlier stage>}}.  ``items`` are {key, fields:{...}}.  Local models\nonly.  With ``start`` true the job is queued at once; otherwise call batch_job_start.",
           "effects": [],
-          "execution_class": "pure",
+          "execution_class": "unknown",
           "input_schema": {
             "properties": {
               "fields": {
@@ -1153,7 +1167,7 @@
         {
           "description": "List recent batch jobs available to this caller (ids, states and counts only).",
           "effects": [],
-          "execution_class": "pure",
+          "execution_class": "unknown",
           "input_schema": {
             "properties": {
               "include_finished": {
@@ -1180,7 +1194,7 @@
         {
           "description": "One page of per-item results with each step's exact answer, models and tokens (owner only).",
           "effects": [],
-          "execution_class": "pure",
+          "execution_class": "unknown",
           "input_schema": {
             "properties": {
               "include_answers": {
@@ -1224,7 +1238,7 @@
         {
           "description": "Resume a paused, interrupted or cancelled job; an answered step is never run again.",
           "effects": [],
-          "execution_class": "pure",
+          "execution_class": "unknown",
           "input_schema": {
             "properties": {
               "include_failed": {
@@ -1253,7 +1267,7 @@
         {
           "description": "Queue a draft job; one worker runs queued jobs in order.",
           "effects": [],
-          "execution_class": "pure",
+          "execution_class": "unknown",
           "input_schema": {
             "properties": {
               "job_id": {
@@ -1277,7 +1291,7 @@
         {
           "description": "Progress (done/total, rate, ETA), token totals, served models, failures; no answers.",
           "effects": [],
-          "execution_class": "pure",
+          "execution_class": "unknown",
           "input_schema": {
             "properties": {
               "job_id": {
@@ -1301,7 +1315,7 @@
         {
           "description": "Clean build artifacts (auto-detects Make, Cargo, Go).",
           "effects": [],
-          "execution_class": "pure",
+          "execution_class": "unknown",
           "input_schema": {
             "properties": {
               "root": {
@@ -1323,7 +1337,7 @@
         {
           "description": "Run the project build system (auto-detects Make, Cargo, CMake, Go, npm, Gradle, Maven). Pass a custom command to override auto-detection.",
           "effects": [],
-          "execution_class": "pure",
+          "execution_class": "unknown",
           "input_schema": {
             "properties": {
               "command": {
@@ -1350,7 +1364,7 @@
         {
           "description": "Measured reliability, split by population and never averaged.\n\nReports how often delegated work was judged good by a caller, separately\nfrom how often generated code built or passed tests. A single figure over\nboth reads like accuracy and is not one: the self-graded population is\n~50x larger and ~45 points higher, so combining them hides exactly the\nnumber worth knowing.",
           "effects": [],
-          "execution_class": "pure",
+          "execution_class": "unknown",
           "input_schema": {
             "properties": {},
             "title": "calibration_statusArguments",
@@ -1361,7 +1375,7 @@
         {
           "description": "Run a bounded self-improvement campaign across multiple languages.\n\nThe campaign generates many complete programs, compiles/executes them, repairs\nfailures once by default, and records every passing interaction as tests_passed.\nWhen record_failures is true, terminal failed attempts with an interaction id are\nrecorded as failed too, so the reward store keeps negative signals.",
           "effects": [],
-          "execution_class": "pure",
+          "execution_class": "unknown",
           "input_schema": {
             "properties": {
               "languages": {
@@ -1408,7 +1422,7 @@
         {
           "description": "Repair planted bugs in scratch projects, verified by their own tests.\n\nEach job materializes a small Python project whose test suite fails on a\ndeliberately planted bug, shows the model the module and the failing\npytest output, and accepts only a corrected module that makes the whole\nsuite pass. Passing repairs record tests_passed; terminal failures record\nfailed, so the reward store learns from genuine repair work.",
           "effects": [],
-          "execution_class": "pure",
+          "execution_class": "unknown",
           "input_schema": {
             "properties": {
               "max_workers": {
@@ -1450,7 +1464,7 @@
         {
           "description": "Create a persistent parent task with ordered checklist items.",
           "effects": [],
-          "execution_class": "pure",
+          "execution_class": "unknown",
           "input_schema": {
             "properties": {
               "items_json": {
@@ -1489,7 +1503,7 @@
         {
           "description": "Show a checklist with Codex-style pending/active/done markers.",
           "effects": [],
-          "execution_class": "pure",
+          "execution_class": "unknown",
           "input_schema": {
             "properties": {
               "checklist_id": {
@@ -1508,7 +1522,7 @@
         {
           "description": "Update one checklist item by 1-based index or id prefix.",
           "effects": [],
-          "execution_class": "pure",
+          "execution_class": "unknown",
           "input_schema": {
             "properties": {
               "checklist_id": {
@@ -1588,7 +1602,9 @@
         },
         {
           "description": "Check a model's code claim against the repository, read-only: is the cited file,\nline and are the named symbols real, and is a guard of the claimed category nearby\n(verdict reject = the citation is wrong; flag = a guard-shaped line was found nearby, which\nsays nothing about whether the claim is true; keep = nothing contradicts the citation).\nPass file (+ line, symbols, category, guard, entry_point, claim_text) or claims_json.",
-          "effects": [],
+          "effects": [
+            "read_files"
+          ],
           "execution_class": "pure",
           "input_schema": {
             "properties": {
@@ -1658,7 +1674,7 @@
         {
           "description": "Report Sonder's Ollama cloud model refresh: last run, retired models and their source, new catalog models, ladder state per cloud tier, pending operator choices and the effective cloud tier models. Read-only: no network, no writes; apply a refresh with `python -m sonder_runtime models cloud-refresh --apply` or the daily schedule.",
           "effects": [],
-          "execution_class": "pure",
+          "execution_class": "unknown",
           "input_schema": {
             "properties": {},
             "title": "cloud_models_statusArguments",
@@ -1669,7 +1685,7 @@
         {
           "description": "Show, enable, or revoke process-local hosted/cloud model consent.\n\nEnabling is explicit consent for later ``cloud-*`` prompts to leave this\nmachine and potentially incur provider usage. The setting resets on restart.",
           "effects": [],
-          "execution_class": "pure",
+          "execution_class": "unknown",
           "input_schema": {
             "properties": {
               "action": {
@@ -1795,7 +1811,7 @@
         {
           "description": "Fill in the middle of code: given the text before the cursor (prefix) and after it (suffix), return the code the bound tier model (default 'code') writes between them using fill-in-the-middle. Read-only: it returns text and never writes files. Fails clearly when the bound model's server does not advertise the 'fim' capability.",
           "effects": [],
-          "execution_class": "pure",
+          "execution_class": "unknown",
           "input_schema": {
             "properties": {
               "language": {
@@ -1876,7 +1892,7 @@
         {
           "description": "Write code, compile it, and repair it against the real compiler.\n\nGenerates one file at a time from a per-file spec, runs the project's own\nbuild after each, and keeps whichever version leaves the WHOLE project with\nthe fewest errors. Later files are shown the API extracted from the files\nalready written, not an idealised contract, because a local model cannot\nhold an agreement spanning files even when told it every time.\n\nGuards that are not optional (each one is here because the unguarded loop\nwas measured doing the opposite):\n  - a replacement that shrinks a file below 75% is rejected as deletion\n    rather than repair;\n  - a file that already builds clean is never regenerated;\n  - versions are scored on total project errors, not the file's own;\n  - known wrong-library calls are rewritten mechanically, not by asking.\n\nA green build here is NOT proof the program works: a declared-but-never\nassigned field is not a compile error. Run the project's tests too.\n\nArgs:\n    project_dir: directory holding the project. Must be inside an allowed root.\n    files_json: {\"name.ext\": \"what this file must contain\"} in dependency\n        order, earliest first, or a list of {\"name\", \"spec\"} objects.\n    build_program: the build executable, e.g. \"dotnet\", \"cargo\", \"make\".\n    build_args_json: argv for it as JSON, e.g. [\"build\", \"-c\", \"Release\"].\n    tiers: comma-separated model tiers. Default: ensemble all bound local\n        tiers. With at least three attempts and two distinct explicitly\n        named models, use the first as editor and the second as scoped\n        critic; the fourth attempt may rotate to the second model.\n    attempts: tries per file; the best-scoring one is kept. Clamped to\n        1..6. Repeated identical failures stop early; a configured scoped\n        critic may take one different strategy before the stop.\n    error_regex: how to recognise an error line in build output. Defaults to\n        a generic error/fatal match; pass a stricter one for a noisy build.\n    slips_json: [[regex, replacement], ...] rewrites applied to generated\n        code, for wrong-library calls the model repeats.",
           "effects": [],
-          "execution_class": "pure",
+          "execution_class": "unknown",
           "input_schema": {
             "properties": {
               "approval": {
@@ -1955,7 +1971,7 @@
         {
           "description": "List slash commands/tools by name, category, risk, or summary text.",
           "effects": [],
-          "execution_class": "pure",
+          "execution_class": "unknown",
           "input_schema": {
             "properties": {
               "filter_text": {
@@ -1972,7 +1988,7 @@
         {
           "description": "Return bounded local sccache health metrics without paths or raw diagnostics.",
           "effects": [],
-          "execution_class": "pure",
+          "execution_class": "unknown",
           "input_schema": {
             "properties": {},
             "title": "compiler_cache_statusArguments",
@@ -1983,7 +1999,7 @@
         {
           "description": "Show active cross-subsystem composition bindings.",
           "effects": [],
-          "execution_class": "pure",
+          "execution_class": "unknown",
           "input_schema": {
             "properties": {},
             "title": "composition_bindingsArguments",
@@ -1994,7 +2010,7 @@
         {
           "description": "Let the local vision model drive the session window toward a goal, one gated step at a time.\n\nEvery step passes the same checks as ui_action; the task pauses and reports when a step\nneeds a person's confirmation. Returns the step transcript.",
           "effects": [],
-          "execution_class": "pure",
+          "execution_class": "unknown",
           "input_schema": {
             "properties": {
               "goal": {
@@ -2018,7 +2034,7 @@
         {
           "description": "Start a driving session on one allowlisted window (by hwnd, or the first window of app).\n\nShows a \"Sonder is driving\" bar with a Stop button and the kill hotkey\nCtrl+Alt+Shift+K. Graded dangerous: a person approves it at the console.\nThe session ends on its TTL, the hotkey, Stop, or any mouse/keyboard use by a person.",
           "effects": [],
-          "execution_class": "pure",
+          "execution_class": "unknown",
           "input_schema": {
             "properties": {
               "app": {
@@ -2040,7 +2056,7 @@
         {
           "description": "Report whether gated computer use is enabled, the allowlist, and the running driving session.",
           "effects": [],
-          "execution_class": "pure",
+          "execution_class": "unknown",
           "input_schema": {
             "properties": {},
             "title": "computer_use_statusArguments",
@@ -2051,7 +2067,7 @@
         {
           "description": "End the driving session now and close its indicator.",
           "effects": [],
-          "execution_class": "pure",
+          "execution_class": "unknown",
           "input_schema": {
             "properties": {},
             "title": "computer_use_stopArguments",
@@ -2094,7 +2110,7 @@
         {
           "description": "Ask several tiers independently and expose agreement as a confidence signal.\n\nThis deliberately returns every answer and an agree/disagree verdict. It\nnever synthesizes them or chooses a winner: measured ensembles did not\nimprove accuracy, while divergence is useful evidence that a caller should\nverify the answer. Two good answers still yield a verdict even if a third\ntier fails; if the judge fails, a token-overlap fallback is labeled\nunknown-confidence.\n\nBy default it contrasts configured LOCAL base/specialist models and joins a\ncloud model (cloud-general) whenever\ncloud is enabled (SONDER_ALLOW_CLOUD=1) -- so the cloud is used when\navailable but a disabled cloud never blocks the second opinion.\n\nArgs:\n    prompt: the identical question to ask every tier.\n    tiers: optional comma-separated tier override (e.g. \"code,reasoning\");\n        empty uses the adaptive local+local+cloud default.",
           "effects": [],
-          "execution_class": "pure",
+          "execution_class": "unknown",
           "input_schema": {
             "properties": {
               "prompt": {
@@ -2118,7 +2134,7 @@
         {
           "description": "Preview when/how Sonder should summarize or split context.",
           "effects": [],
-          "execution_class": "pure",
+          "execution_class": "unknown",
           "input_schema": {
             "properties": {
               "project": {
@@ -2140,7 +2156,7 @@
         {
           "description": "Show context budget, live turns, summaries, and memory as text meters.",
           "effects": [],
-          "execution_class": "pure",
+          "execution_class": "unknown",
           "input_schema": {
             "properties": {
               "project": {
@@ -2162,7 +2178,7 @@
         {
           "description": "Read several guarded text files into one deterministic bounded pack.\n\npaths_json is a JSON array of explicit file paths. Each path independently\npasses the same containment, symlink, sensitive-file, and approval policy\nas file_read. File-body UTF-8 bytes count against max_total_bytes; headers\ndo not. Errors are reported per file and do not abort later reads.",
           "effects": [],
-          "execution_class": "pure",
+          "execution_class": "unknown",
           "input_schema": {
             "properties": {
               "approval": {
@@ -2211,7 +2227,7 @@
         {
           "description": "Show requested virtual context and actual Ollama native num_ctx.",
           "effects": [],
-          "execution_class": "pure",
+          "execution_class": "unknown",
           "input_schema": {
             "properties": {
               "context_size": {
@@ -2228,7 +2244,7 @@
         {
           "description": "Preview or atomically create a deterministic structured-data conversion.",
           "effects": [],
-          "execution_class": "pure",
+          "execution_class": "unknown",
           "input_schema": {
             "properties": {
               "apply": {
@@ -2507,7 +2523,7 @@
         {
           "description": "Developer/admin inspection bundle without hidden chain-of-thought.",
           "effects": [],
-          "execution_class": "pure",
+          "execution_class": "unknown",
           "input_schema": {
             "properties": {
               "include_status": {
@@ -2529,7 +2545,7 @@
         {
           "description": "Delegate one bounded subtask to a depth-1 child agent (depth 0 only).",
           "effects": [],
-          "execution_class": "pure",
+          "execution_class": "unknown",
           "input_schema": {
             "properties": {
               "cwd": {
@@ -2600,7 +2616,7 @@
         {
           "description": "Install packages (pip, npm, pnpm, yarn, cargo, go) with auto-detected package manager. Pass packages as a JSON array.",
           "effects": [],
-          "execution_class": "pure",
+          "execution_class": "unknown",
           "input_schema": {
             "properties": {
               "dev": {
@@ -2632,7 +2648,7 @@
         {
           "description": "Audit installed dependencies for known vulnerabilities (pip check, npm audit, cargo audit).",
           "effects": [],
-          "execution_class": "pure",
+          "execution_class": "unknown",
           "input_schema": {
             "properties": {
               "root": {
@@ -2706,7 +2722,7 @@
         {
           "description": "Uninstall packages with auto-detected package manager. Pass packages as a JSON array.",
           "effects": [],
-          "execution_class": "pure",
+          "execution_class": "unknown",
           "input_schema": {
             "properties": {
               "packages_json": {
@@ -2733,7 +2749,7 @@
         {
           "description": "Update packages (or all if empty array) with auto-detected package manager.",
           "effects": [],
-          "execution_class": "pure",
+          "execution_class": "unknown",
           "input_schema": {
             "properties": {
               "packages_json": {
@@ -2760,7 +2776,7 @@
         {
           "description": "Run lightweight health checks for the local Sonder Runtime installation.",
           "effects": [],
-          "execution_class": "pure",
+          "execution_class": "unknown",
           "input_schema": {
             "properties": {},
             "title": "diagnosticsArguments",
@@ -2771,7 +2787,7 @@
         {
           "description": "Compute a unified diff between two files in the workspace.",
           "effects": [],
-          "execution_class": "pure",
+          "execution_class": "unknown",
           "input_schema": {
             "properties": {
               "context": {
@@ -2854,7 +2870,9 @@
         },
         {
           "description": "Create a guarded directory and optional parent directories.",
-          "effects": [],
+          "effects": [
+            "write_files"
+          ],
           "execution_class": "pure",
           "input_schema": {
             "properties": {
@@ -3047,7 +3065,7 @@
         {
           "description": "Turn Sonder's privilege axis on or off for this session, or show it.\n\nElevation is a separate axis from the autonomy mode set by /mode: no mode\ngrants it, switching modes never touches it, and -- unlike mode -- it is\nnever restored from a previous session, so a fresh session always starts\nunelevated. This is the only way to change it.\n\nSonder's own tool catalog does not currently mark anything as\nunconditionally requiring administrator rights (see PRIVILEGED_TOOLS in\npermission_modes.py for the reasoning); this flag is the session-scoped\nswitch for the day something does, and for decide()'s per-call\nrequires_elevation path in the meantime.\n\non: \"on\"/\"true\"/\"yes\"/\"1\" to elevate (a reason is required), \"off\"/\n    \"false\"/\"no\"/\"0\" to de-elevate. Omitted, or \"status\", just reports\n    the current state; neither requires a reason or a token.\nreason: why elevation is being turned on. Shown by /mode --explain and\n    /permissions for as long as elevation stays on; dropped the moment\n    it is turned off.",
           "effects": [],
-          "execution_class": "pure",
+          "execution_class": "unknown",
           "input_schema": {
             "properties": {
               "on": {
@@ -3074,7 +3092,7 @@
         {
           "description": "Show the current live emotion/tone steering vectors.\n\nValues are behavioral style controls from -1.0 to +1.0. They are injected\ninto the system prompt on every request, underneath correctness and explicit\nuser instructions.",
           "effects": [],
-          "execution_class": "pure",
+          "execution_class": "unknown",
           "input_schema": {
             "properties": {},
             "title": "emotion_vector_statusArguments",
@@ -3085,7 +3103,7 @@
         {
           "description": "Ask several local models the same question, then compound one answer.\n\nEach model answers independently, then one model merges the answers --\nagreeing points stated once, disagreements named rather than hidden.\n\nArgs:\n    prompt: the question to put to every model.\n    tiers: comma-separated tiers to poll. Default: every bound local text\n        tier. Deduplicated by resolved model, capped at 4. A cloud tier\n        named here joins the poll when SONDER_ALLOW_CLOUD=1; the implicit\n        default never leaves the box.\n    synth_tier: tier that writes the compounded answer. Default: the last\n        tier that answered successfully.\n    num_predict: output cap per model.\n    mode: \"prose\" (default) merges the answers into one explanation.\n        \"code\" switches to a pick-and-patch contract and returns a bare\n        source file -- blending two implementations line by line yields\n        something that resembles both and compiles as neither, and the\n        prose contract's \"name the disagreements\" rule would emit\n        commentary where a file is wanted.\n    project: add that project's durable facts (sonder_remember_fact) as\n        fenced reference material before every model's prompt. The task\n        remains authoritative; the ensemble builds prompts directly rather\n        than through the learning orchestrator, so without this it never\n        sees the facts -- and code generation is exactly where recorded\n        failure modes pay off.\n    require_all_tiers: refuse rather than degrade to a single answer when\n        an explicitly named multi-tier ensemble cannot supply two distinct\n        available models. Natural code-and-reasoning routing enables this.\n    num_ctx: local context window for each generation. Zero preserves the\n        historical 4096-token poll window; a positive value lets bounded\n        local workers provide enough room for large source files.",
           "effects": [],
-          "execution_class": "pure",
+          "execution_class": "unknown",
           "input_schema": {
             "properties": {
               "mode": {
@@ -3139,7 +3157,7 @@
         {
           "description": "Use local code + reasoning candidates and compiler-feedback retries.\n\nThis is the natural-workflow counterpart of ``codegen_build_loop``.  Its\nmodel selection and retry count are deliberately host-owned: two attempts\nper file, using only the configured local ``code`` and ``reasoning``\ntiers.  A caller still supplies an inspected file contract and the\nproject's own argv-style build command; no natural-language parser turns\nprose into either a filesystem root or executable.",
           "effects": [],
-          "execution_class": "pure",
+          "execution_class": "unknown",
           "input_schema": {
             "properties": {
               "build_args_json": {
@@ -3188,7 +3206,7 @@
         {
           "description": "Report the host environment: OS, shells, and installed toolchains.\n\nDeterministic discovery (shutil.which/platform -- no subprocesses), so an\nagent or user can see which platform this runtime is on, which shell to\nprefer (PowerShell on Windows, bash elsewhere), and which interpreters and\nbuild tools actually exist before choosing a command shape. The workbench\nagent already receives a one-line brief of this on every run; this tool is\nthe full listing. refresh=True re-probes after installing something.",
           "effects": [],
-          "execution_class": "pure",
+          "execution_class": "unknown",
           "input_schema": {
             "properties": {
               "refresh": {
@@ -3254,7 +3272,7 @@
         {
           "description": "Read identity-separated evaluation trends; never runs or promotes a model.",
           "effects": [],
-          "execution_class": "pure",
+          "execution_class": "unknown",
           "input_schema": {
             "properties": {
               "max_records": {
@@ -3301,7 +3319,7 @@
         {
           "description": "Extract fields from text you supply, with each one citing its source span.\n\nUse this instead of `offload` whenever the answer is supposed to come out of\na document you already have. The local models are good at transforming facts\nyou give them and bad at supplying facts you did not: asked to recall, they\ninvent confidently and the output looks exactly like a correct one. A JSON\nschema alone cannot see that -- an invented value is perfectly schema-valid.\n\nSo every field must come back with the span of `source` that states it, and\nevery span is checked here by literal substring against `source`. A field\nciting text that is not in your document is REJECTED, by name. Nothing is\nrepaired, defaulted or silently re-asked.\n\nsource: the text to extract from, passed verbatim to a LOCAL tier only.\n  Hosted/cloud tiers are refused: this sends whole documents.\nschema: JSON Schema text for the FIELDS you want, e.g.\n  '{\"type\":\"object\",\"required\":[\"name\"],\"properties\":{\"name\":{\"type\":\"string\"}}}'.\n  Only top-level \"properties\" are grounded, one citation per field. A field\n  you leave out of \"required\" may be omitted -- which is the right answer\n  when the source does not state it, and better than forcing an invention.\n\nOn success you get JSON: {\"fields\": {\"<name>\": {\"value\": ..., \"quote\": ...,\n\"quote_offset\": N, \"quote_occurrences\": N}}}. The offset and the count are\ncomputed here from your source, never taken from the model;\n\"quote_occurrences\" above 1 means that span appears more than once and does\nnot pin down a single place.\n\nWHAT THIS DOES NOT PROVE: that the quote supports the value. A model can cite\na genuine sentence and attach a wrong value to it, and that passes. This\nguarantees the field points at text that really is in your source -- read the\nquote before relying on the value. Comparison is exact, with no whitespace,\ncase or unicode folding, so an honest quote that was reflowed while copying\nis also rejected; that error is the cheap direction.\n\nA \"schema_unverified\" key appears when part of your schema was applied by the\ndecoder but not re-checked in process (see `offload` for which keywords).",
           "effects": [],
-          "execution_class": "pure",
+          "execution_class": "unknown",
           "input_schema": {
             "properties": {
               "learn": {
@@ -3452,7 +3470,9 @@
         },
         {
           "description": "Transactionally create/overwrite a bounded JSON list of project files.",
-          "effects": [],
+          "effects": [
+            "write_files"
+          ],
           "execution_class": "pure",
           "input_schema": {
             "properties": {
@@ -3486,8 +3506,11 @@
         },
         {
           "description": "Check one source file for syntax and available local diagnostics.",
-          "effects": [],
-          "execution_class": "pure",
+          "effects": [
+            "execute",
+            "read_files"
+          ],
+          "execution_class": "host",
           "input_schema": {
             "properties": {
               "max_items": {
@@ -3510,7 +3533,9 @@
         },
         {
           "description": "Copy one bounded binary-safe file inside allowed roots.",
-          "effects": [],
+          "effects": [
+            "write_files"
+          ],
           "execution_class": "pure",
           "input_schema": {
             "properties": {
@@ -3554,7 +3579,9 @@
         },
         {
           "description": "Delete a file or directory. Dry-run by default; confirm must match returned string.",
-          "effects": [],
+          "effects": [
+            "delete_files"
+          ],
           "execution_class": "pure",
           "input_schema": {
             "properties": {
@@ -3642,7 +3669,9 @@
         },
         {
           "description": "Replace text in a file inside allowed roots.",
-          "effects": [],
+          "effects": [
+            "write_files"
+          ],
           "execution_class": "pure",
           "input_schema": {
             "properties": {
@@ -3738,7 +3767,10 @@
         },
         {
           "description": "Move one bounded binary-safe file inside allowed roots.",
-          "effects": [],
+          "effects": [
+            "delete_files",
+            "write_files"
+          ],
           "execution_class": "pure",
           "input_schema": {
             "properties": {
@@ -3783,7 +3815,7 @@
         {
           "description": "Show guarded filesystem roots and bypass state.",
           "effects": [],
-          "execution_class": "pure",
+          "execution_class": "unknown",
           "input_schema": {
             "properties": {
               "approval": {
@@ -3892,7 +3924,9 @@
         },
         {
           "description": "Create, overwrite, or append a text file inside allowed roots.",
-          "effects": [],
+          "effects": [
+            "write_files"
+          ],
           "execution_class": "pure",
           "input_schema": {
             "properties": {
@@ -3937,7 +3971,7 @@
         {
           "description": "Find all references to a symbol across files matching a glob. Returns file, line number, and context for each reference.",
           "effects": [],
-          "execution_class": "pure",
+          "execution_class": "unknown",
           "input_schema": {
             "properties": {
               "glob": {
@@ -3964,7 +3998,7 @@
         {
           "description": "Format code (ruff, black, prettier, rustfmt, gofmt, clang-format) with auto-detection. Set check_only=true to verify without writing.",
           "effects": [],
-          "execution_class": "pure",
+          "execution_class": "unknown",
           "input_schema": {
             "properties": {
               "check_only": {
@@ -4001,7 +4035,7 @@
         {
           "description": "Have Sonder create, execute, repair, and ground a persistent game.\n\nGenerated games must use only standard-library/OS-native APIs, consume an\nin-house artifact pack, render frame.ppm, emit GAME_OK, and terminate within\nthe bounded timeout. Passing/failed outcomes are recorded into learning.\nrepair_rounds=None picks a language default: 2 for C++, 1 otherwise.",
           "effects": [],
-          "execution_class": "pure",
+          "execution_class": "unknown",
           "input_schema": {
             "properties": {
               "concept": {
@@ -4072,7 +4106,7 @@
         {
           "description": "Run a bounded parallel game campaign with optional target constraints.\n\nBy default jobs rotate across Python, JavaScript, C++, and C# plus 2D,\n2.5D, and 3D. An explicit language and/or dimension constrains the matrix.\nEvery candidate receives its own artifact pack, is compiled/executed, must\nemit GAME_OK and a valid frame.ppm, and records a grounded outcome.",
           "effects": [],
-          "execution_class": "pure",
+          "execution_class": "unknown",
           "input_schema": {
             "properties": {
               "concept": {
@@ -4148,7 +4182,7 @@
         {
           "description": "Build and run known-good 2D/2.5D/3D games across four languages.\n\nThe persistent projects use Python, JavaScript, C++, and C# standard\nlibraries only. Each consumes generated assets, simulates bounded gameplay,\nwrites a software-rendered PPM frame, prints GAME_OK, and exits.",
           "effects": [],
-          "execution_class": "pure",
+          "execution_class": "unknown",
           "input_schema": {
             "properties": {
               "max_workers": {
@@ -4185,7 +4219,7 @@
         {
           "description": "Generate a 3D model (.glb/.obj) from a text prompt or guarded local image using local Hunyuan3D-2, render a 2x2 studio preview in headless Blender, and return the model path, download URL, and inline preview markdown.",
           "effects": [],
-          "execution_class": "pure",
+          "execution_class": "unknown",
           "input_schema": {
             "properties": {
               "face_count": {
@@ -4244,7 +4278,7 @@
         {
           "description": "Create a git branch, optionally checking it out and basing it on a ref.",
           "effects": [],
-          "execution_class": "pure",
+          "execution_class": "unknown",
           "input_schema": {
             "properties": {
               "base": {
@@ -4281,7 +4315,7 @@
         {
           "description": "Switch to a branch, tag, or commit.",
           "effects": [],
-          "execution_class": "pure",
+          "execution_class": "unknown",
           "input_schema": {
             "properties": {
               "ref": {
@@ -4308,7 +4342,7 @@
         {
           "description": "Cherry-pick one or more commits onto the current branch. Pass commit SHAs as a JSON array.",
           "effects": [],
-          "execution_class": "pure",
+          "execution_class": "unknown",
           "input_schema": {
             "properties": {
               "commits_json": {
@@ -4335,7 +4369,7 @@
         {
           "description": "Create a git commit. Stage specific files via paths_json (JSON array) or set all_tracked=true for all modified tracked files. Never stages untracked files by default.",
           "effects": [],
-          "execution_class": "pure",
+          "execution_class": "unknown",
           "input_schema": {
             "properties": {
               "all_tracked": {
@@ -4372,7 +4406,7 @@
         {
           "description": "Merge a branch into the current branch.",
           "effects": [],
-          "execution_class": "pure",
+          "execution_class": "unknown",
           "input_schema": {
             "properties": {
               "branch": {
@@ -4409,7 +4443,7 @@
         {
           "description": "Manage the git stash: push (save changes), pop (restore), list, or drop.",
           "effects": [],
-          "execution_class": "pure",
+          "execution_class": "unknown",
           "input_schema": {
             "properties": {
               "action": {
@@ -4446,7 +4480,7 @@
         {
           "description": "Create or delete a git tag. Set message for an annotated tag.",
           "effects": [],
-          "execution_class": "pure",
+          "execution_class": "unknown",
           "input_schema": {
             "properties": {
               "delete": {
@@ -4483,7 +4517,7 @@
         {
           "description": "Validate non-code artifacts with deterministic checks.\n\nchecks_json is a JSON list of checks such as:\n  {\"type\":\"contains\",\"text\":\"...\"},\n  {\"type\":\"regex\",\"pattern\":\"...\"},\n  {\"type\":\"json\"},\n  {\"type\":\"json_field\",\"path\":\"a.b\",\"equals\":3}.\nUse the pass/fail result as a grounded signal for writing, configs, plans,\nstructured data, and other domains where compile/run is not the test.",
           "effects": [],
-          "execution_class": "pure",
+          "execution_class": "unknown",
           "input_schema": {
             "properties": {
               "artifact": {
@@ -4507,7 +4541,7 @@
         {
           "description": "Report accelerator inventory and conservative local-model fit.\n\nEnumerates NVIDIA, AMD, Intel, Apple, and unknown display accelerators with\nbounded platform-native probes. Detection does not assert that an Ollama,\nCUDA, ROCm, Vulkan, Metal, or other backend is usable. Recommendations are\nread-only capacity plans; they never change drivers or runtime settings.\nSet refresh=True after a hardware/driver change to bypass the process cache.\nPass model to size the report against a specific tag instead of the bound\n`code` tier; a Mixture-of-Experts tag (`30b-a3b`) is read as total params\nfor memory fit and active params for decode speed. A tag with no size in it,\nsuch as the `sonder:latest` alias, leaves the report hardware-derived.",
           "effects": [],
-          "execution_class": "pure",
+          "execution_class": "unknown",
           "input_schema": {
             "properties": {
               "model": {
@@ -4568,7 +4602,7 @@
         {
           "description": "Propose a guarded improvement to ONE function, shown as a diff.\n\nAsks the model for exactly one function -- the transformation shape it is\nreliable at -- and splices only that function back. The change is then run\nthrough the guards this project measured catching plausible-but-wrong edits\nthat passed a green test suite: a comment-only diff, a rewritten\nreturn/raise (a contract change), an invented numeric restriction, a\ndefaulted lookup turned strict, a net-new print, and a deletion below 75%\nof the original. A candidate that trips any guard is rejected with the\nreason, not applied.\n\nReturns the unified diff and the verdict. With apply=False (the default)\nnothing is written -- read the diff and decide. With apply=True the file is\nwritten through the same guarded file path as every other write, so root\nand approval gates apply. Auto-routes the tier by request kind when tier is\nempty.",
           "effects": [],
-          "execution_class": "pure",
+          "execution_class": "unknown",
           "input_schema": {
             "properties": {
               "apply": {
@@ -4607,7 +4641,7 @@
         {
           "description": "Run an installed Linux container image under a fixed isolation policy.\n\nThis direct MCP tool requires developer authentication and explicit risk\nacknowledgement in addition to the local ``ask`` policy. A writable bind\n(``writable_workspace=true``, the only integrity-expanding option) also\nneeds a person to have approved exactly this call once: ``/approve <call\nid>`` at the console, spent by the next unchanged call. The shared\n``SONDER_ISOLATED_APPROVAL_CODE`` / ``SONDER_ISOLATED_WRITE_APPROVAL_CODE``\nsecrets are retired and grant nothing. It is intentionally\nunavailable to Sonder agents and autopilot. ``argv_json``\nmust be a JSON string array. The exact absolute ``project`` directory is the\nonly host bind and is read-only unless the host explicitly sets\n``writable_workspace=true``. Docker/Podman flags, mounts, devices, user,\nenvironment, sockets, and privileges are not caller-configurable.\n\nThe fixed policy disables networking, uses a read-only root filesystem,\ndrops all capabilities, enables no-new-privileges, scrubs the process\nenvironment, and caps time, output, memory, CPU, PIDs, stdin, and /tmp.\nThis relies on the external runtime and host kernel and is not escape-proof.",
           "effects": [],
-          "execution_class": "pure",
+          "execution_class": "unknown",
           "input_schema": {
             "properties": {
               "acknowledge_isolation_limits": {
@@ -4680,7 +4714,9 @@
         },
         {
           "description": "Preview or atomically apply a bounded RFC 6902 subset to one JSON file.",
-          "effects": [],
+          "effects": [
+            "write_files"
+          ],
           "execution_class": "pure",
           "input_schema": {
             "properties": {
@@ -4742,7 +4778,7 @@
         {
           "description": "Distill a reusable lesson from a known-good example.\n\nThis is a direct teaching path: provide a task and solution that worked, and\nsonder will try to extract one concrete lesson into memory. Use grounded\nsignals like accepted, tests_passed, or compiled for best results.",
           "effects": [],
-          "execution_class": "pure",
+          "execution_class": "unknown",
           "input_schema": {
             "properties": {
               "signal": {
@@ -4771,7 +4807,7 @@
         {
           "description": "Teach Sonder a durable user preference immediately.\n\nThis is for behavior, style, workflow defaults, names, and recurring user\nexpectations. Learned preferences are injected into future local-model\nprompts and apply without restarting.",
           "effects": [],
-          "execution_class": "pure",
+          "execution_class": "unknown",
           "input_schema": {
             "properties": {
               "scope": {
@@ -4795,7 +4831,7 @@
         {
           "description": "Show which tiers currently feed the learning loop.",
           "effects": [],
-          "execution_class": "pure",
+          "execution_class": "unknown",
           "input_schema": {
             "properties": {},
             "title": "learn_tiersArguments",
@@ -4855,7 +4891,7 @@
         {
           "description": "Show outcome coverage, positive signals, lesson provenance, and memory hygiene.",
           "effects": [],
-          "execution_class": "pure",
+          "execution_class": "unknown",
           "input_schema": {
             "properties": {},
             "title": "learning_health_statusArguments",
@@ -4866,7 +4902,7 @@
         {
           "description": "Run a linter (ruff, flake8, pylint, eslint, clippy) with auto-detection. Set fix=true to auto-fix.",
           "effects": [],
-          "execution_class": "pure",
+          "execution_class": "unknown",
           "input_schema": {
             "properties": {
               "fix": {
@@ -4903,7 +4939,7 @@
         {
           "description": "Show helper-module and atomic MCP tool-registry live reload state.",
           "effects": [],
-          "execution_class": "pure",
+          "execution_class": "unknown",
           "input_schema": {
             "properties": {},
             "title": "live_reload_statusArguments",
@@ -4914,7 +4950,7 @@
         {
           "description": "Probe an unauthenticated HTTP service that resolves only to loopback.",
           "effects": [],
-          "execution_class": "pure",
+          "execution_class": "unknown",
           "input_schema": {
             "properties": {
               "method": {
@@ -5069,7 +5105,7 @@
         {
           "description": "Run a bounded loop of code/model/system actions.\n\n`actions_json` is a JSON list of action objects, or {\"actions\": [...]}.\n\nAll valid `type` values: code, project, artifact_generate, artifact_ground,\ngame_reference_suite, game_generate_and_test, game_generation_campaign,\noffload, sonder, workbench_agent, master_orchestrate, master_status,\nmaster_capacity, master_cancel, master_retry, file_policy,\nworkspace_inventory, directory_tree, directory_create, text_search,\nscript_search, program_search, workspace_run, script_run, image_inspect,\ndata_inspect, artifact_risk_inspect, process_list,\nprocess_memory_risk_inspect, file_find, file_read, file_read_range,\nfile_write, file_edit, file_copy, file_move, file_delete,\nchecklist_create, checklist_update, checklist_show, status, diagnostics,\ncontext_health, learning_health, memory_quality_report,\nmemory_quality_repair, memory_privacy_review, memory_privacy_repair,\nmemory_embedding_backfill, memory_interaction_embedding_backfill,\nimprovement_report, self_heal_check, self_heal_repair, profile_status,\nemotion_status, emotion_update, emotion_tune, learn_preference,\npreferences_status, memory_search, ground_artifact, apply_learned,\nweb_search, web_fetch, weather_lookup, approximate_location_lookup,\nunload, sleep.\n\nArgument shapes, by example (each action takes the same arguments as the\nMCP tool of the same name):\n  - {\"type\":\"code\",\"language\":\"python|js|powershell|cpp|csharp\",\"code\":\"...\"}\n  - {\"type\":\"project\",\"files\":[{\"path\":\"src/main.cpp\",\"content\":\"...\"}],\"commands\":[{\"cmd\":[\"g++\",\"src/main.cpp\",\"-o\",\"app\"]}]}\n  - {\"type\":\"artifact_generate\",\"name\":\"brand-kit\",\"brief\":\"fiery logo, music, and 3D mascot\",\"kinds\":\"auto\"}\n  - {\"type\":\"game_reference_suite\",\"name\":\"reference-suite\"}\n  - {\"type\":\"game_generate_and_test\",\"name\":\"arena\",\"concept\":\"isometric action RPG\",\"language\":\"cpp\",\"dimension\":\"2.5d\"}\n  - {\"type\":\"game_generation_campaign\",\"name\":\"game-fleet\",\"concept\":\"action roguelite\",\"total\":6,\"language\":\"cpp\",\"dimension\":\"2.5d\",\"max_workers\":2}\n  - {\"type\":\"offload\",\"prompt\":\"...\",\"tier\":\"fast|code|general|reasoning|vision|cloud-code|cloud-general\"}\n  - {\"type\":\"sonder\",\"prompt\":\"...\",\"session\":\"none\"}\n  - {\"type\":\"sonder\",\"prompt\":\"...\",\"context_size\":\"1m\"}\n  - {\"type\":\"master_orchestrate\",\"task\":\"...\",\"mode\":\"inline|delegate|fleet\",\"agents\":3,\"project\":\"/path/to/repo\"}\n  - {\"type\":\"master_status\"}\n  - {\"type\":\"master_capacity\",\"requested_agents\":32}\n  - {\"type\":\"master_cancel\",\"agent_id\":\"master-id|prefix|all\"}\n  - {\"type\":\"master_retry\",\"agent_id\":\"master-id|prefix\",\"tier\":\"code\"}\n  - {\"type\":\"workspace_inventory\",\"path\":\".\",\"max_entries\":20000,\"timeout_seconds\":10}\n  - {\"type\":\"file_find\",\"query\":\"*.py\",\"root\":\".\"}\n  - {\"type\":\"file_read\",\"path\":\"README.md\"}\n  - {\"type\":\"file_write\",\"path\":\"notes.txt\",\"content\":\"...\",\"mode\":\"create|overwrite|append\"}\n  - {\"type\":\"file_edit\",\"path\":\"notes.txt\",\"old\":\"before\",\"new\":\"after\"}\n  - {\"type\":\"file_delete\",\"path\":\"notes.txt\",\"dry_run\":true}\n  - {\"type\":\"web_search\",\"query\":\"...\",\"limit\":5}\n  - {\"type\":\"web_fetch\",\"url\":\"https://...\",\"max_chars\":8000}\n  - {\"type\":\"weather_lookup\",\"location\":\"Chicago, IL\",\"forecast_days\":3}\n  - {\"type\":\"approximate_location_lookup\",\"consent\":true}\n  - {\"type\":\"memory_search\",\"query\":\"...\"}\n  - {\"type\":\"memory_privacy_review\",\"sample_limit\":20}\n  - {\"type\":\"memory_embedding_backfill\",\"limit\":25,\"apply\":false}\n  - {\"type\":\"memory_interaction_embedding_backfill\",\"limit\":25,\"apply\":false}\n  - {\"type\":\"emotion_update\",\"vectors\":{\"warmth\":0.5,\"brevity\":0.2}}\n  - {\"type\":\"emotion_tune\",\"text\":\"be warmer but more concise\"}\n  - {\"type\":\"learn_preference\",\"text\":\"User prefers concise status updates.\"}\n  - {\"type\":\"preferences_status\"}\n  - {\"type\":\"improvement_report\"}\n  - {\"type\":\"status\"}\n  - {\"type\":\"unload\",\"tier\":\"all\"}\n  - {\"type\":\"sleep\",\"seconds\":1}\n\nThe loop is deliberately bounded: max_iterations is clamped to 1-50 and\ndelay_seconds to 0-10. Use stop_on_success=True for polling/retry loops, or\nstop_on_failure=False to keep running after failures until the iteration cap.",
           "effects": [],
-          "execution_class": "pure",
+          "execution_class": "unknown",
           "input_schema": {
             "properties": {
               "actions_json": {
@@ -5108,7 +5144,7 @@
         {
           "description": "Cooperatively cancel one active agent/master prefix or all active agents.",
           "effects": [],
-          "execution_class": "pure",
+          "execution_class": "unknown",
           "input_schema": {
             "properties": {
               "agent_id": {
@@ -5127,7 +5163,7 @@
         {
           "description": "Show default or explicit per-run bounded orchestration capacity.",
           "effects": [],
-          "execution_class": "pure",
+          "execution_class": "unknown",
           "input_schema": {
             "properties": {
               "requested_agents": {
@@ -5149,7 +5185,7 @@
         {
           "description": "Run a master pass inline or with hardware-scheduled delegated agents.\n\nmode=\"ask\" returns the choice prompt. mode=\"inline\" keeps work in the master\nlane. mode=\"delegate\" queues bounded subagents across RAM/CPU-safe worker\nslots, then audits and merges their outputs. mode=\"fleet\" queues\nmin(max_agents(), max(3, 2 * worker_slots)) agents and returns immediately.\nPass a positive ``agents`` value to set fleet breadth. ``worker_cap`` is a\nper-run opt-in that may raise concurrent slots above the hardware-derived\ndefault, but never above the operator/compiled ceiling. A clear task phrase\nsuch as \"use 24 workers\" fills both values when they are omitted.\nFor existing repository work, pass ``project`` as an existing root. Every\nchild and aggregate is confined to that canonical root; missing or\nconflicting repository scope fails closed instead of inheriting the cwd.\nStatus is visible through master_status().",
           "effects": [],
-          "execution_class": "pure",
+          "execution_class": "unknown",
           "input_schema": {
             "properties": {
               "agents": {
@@ -5203,7 +5239,7 @@
         {
           "description": "Explicitly rerun one interrupted/failed/cancelled persisted master task.",
           "effects": [],
-          "execution_class": "pure",
+          "execution_class": "unknown",
           "input_schema": {
             "properties": {
               "agent_id": {
@@ -5227,7 +5263,7 @@
         {
           "description": "Show live master/subagent activity, token estimates, and recent actions.",
           "effects": [],
-          "execution_class": "pure",
+          "execution_class": "unknown",
           "input_schema": {
             "properties": {
               "include_finished": {
@@ -5375,7 +5411,7 @@
         {
           "description": "Show live MCP source/tool convergence and fail-closed refresh state.",
           "effects": [],
-          "execution_class": "pure",
+          "execution_class": "unknown",
           "input_schema": {
             "properties": {},
             "title": "mcp_runtime_statusArguments",
@@ -5420,7 +5456,7 @@
         {
           "description": "Refresh missing, legacy, or incompatible vectors with the local model.",
           "effects": [],
-          "execution_class": "pure",
+          "execution_class": "unknown",
           "input_schema": {
             "properties": {
               "apply": {
@@ -5442,7 +5478,7 @@
         {
           "description": "Export a compact JSON snapshot of local memory.",
           "effects": [],
-          "execution_class": "pure",
+          "execution_class": "unknown",
           "input_schema": {
             "properties": {
               "include_interactions": {
@@ -5464,7 +5500,7 @@
         {
           "description": "Refresh raw interaction task vectors with the local embedding model.",
           "effects": [],
-          "execution_class": "pure",
+          "execution_class": "unknown",
           "input_schema": {
             "properties": {
               "apply": {
@@ -5486,7 +5522,7 @@
         {
           "description": "Delete only explicitly selected, currently privacy-flagged lessons; dry-run by default.",
           "effects": [],
-          "execution_class": "pure",
+          "execution_class": "unknown",
           "input_schema": {
             "properties": {
               "apply": {
@@ -5508,7 +5544,7 @@
         {
           "description": "List redacted path/credential-like lessons without revealing raw values.",
           "effects": [],
-          "execution_class": "pure",
+          "execution_class": "unknown",
           "input_schema": {
             "properties": {
               "sample_limit": {
@@ -5525,7 +5561,7 @@
         {
           "description": "Prune exact duplicate lessons; dry-run unless apply=True.",
           "effects": [],
-          "execution_class": "pure",
+          "execution_class": "unknown",
           "input_schema": {
             "properties": {
               "apply": {
@@ -5542,7 +5578,7 @@
         {
           "description": "Audit lesson quality: duplicates, long/vague rows, embeddings, and FTS health.",
           "effects": [],
-          "execution_class": "pure",
+          "execution_class": "unknown",
           "input_schema": {
             "properties": {
               "sample_limit": {
@@ -5559,7 +5595,7 @@
         {
           "description": "Search local lessons, facts, sessions, and recent interactions.",
           "effects": [],
-          "execution_class": "pure",
+          "execution_class": "unknown",
           "input_schema": {
             "properties": {
               "limit": {
@@ -5583,7 +5619,7 @@
         {
           "description": "Generate a low-poly 3D model (GLB/FBX) from a brief with a model-written Blender script. Runs candidates through build, render, vision critique and revision, and keeps the best. Needs Blender (SONDER_BLENDER). The model's script is recorded as data and never executed.",
           "effects": [],
-          "execution_class": "pure",
+          "execution_class": "unknown",
           "input_schema": {
             "properties": {
               "api_doc_path": {
@@ -5667,7 +5703,7 @@
         {
           "description": "Start a composed mission: set a goal, optionally decompose into tasks, optionally launch autopilot.\n\nBridges Goal, Task, and Autopilot subsystems into unified execution.\nUse --auto to immediately launch autopilot toward the goal.\nUse --plan to decompose goal criteria into a task plan.",
           "effects": [],
-          "execution_class": "pure",
+          "execution_class": "unknown",
           "input_schema": {
             "properties": {
               "allow_web": {
@@ -5721,7 +5757,7 @@
         {
           "description": "Show unified mission status: active goal + bound autopilot + linked tasks.",
           "effects": [],
-          "execution_class": "pure",
+          "execution_class": "unknown",
           "input_schema": {
             "properties": {},
             "title": "mission_statusArguments",
@@ -5732,7 +5768,7 @@
         {
           "description": "Ask every discovered local, cloud, or all model the same prompt.\n\nLocal models are serial to avoid GPU/VRAM contention.  Cloud calls require\nSONDER_ALLOW_CLOUD=1 and are bounded to two concurrent requests by default;\nno failed cloud call is retried automatically.  The JSON receipt reports\nselected, answered, failed, resident-before, and total elapsed metrics.\n``profile`` is optional but exact: healthy-local-chat,\nhealthy-cloud-chat, healthy-chat, or loaded-local-chat.  It cannot accept\na user selector.",
           "effects": [],
-          "execution_class": "pure",
+          "execution_class": "unknown",
           "input_schema": {
             "properties": {
               "max_cloud_workers": {
@@ -5781,7 +5817,7 @@
         {
           "description": "Cancel a durable model fanout; late provider results are discarded.",
           "effects": [],
-          "execution_class": "pure",
+          "execution_class": "unknown",
           "input_schema": {
             "properties": {
               "run_id": {
@@ -5805,7 +5841,7 @@
         {
           "description": "List recent durable fanout run summaries available to this caller.\n\nThis supports recovery after a UI/terminal restart.  It intentionally\nomits prompts, answers, model names, error text, hashes, limits and owner\ndata; use ``model_fanout_status(run_id)`` for an authorized full receipt.",
           "effects": [],
-          "execution_class": "pure",
+          "execution_class": "unknown",
           "input_schema": {
             "properties": {
               "include_finished": {
@@ -5832,7 +5868,7 @@
         {
           "description": "Explicitly resume selected durable fanout results.\n\nUnknown results are never retried unless ``retry_unknown`` is true, which\nprevents accidental replays of metered cloud calls after an interruption.",
           "effects": [],
-          "execution_class": "pure",
+          "execution_class": "unknown",
           "input_schema": {
             "properties": {
               "include_failed": {
@@ -5866,7 +5902,7 @@
         {
           "description": "Return the durable receipt for a model fanout run.\n\nOn an authenticated multi-user deployment this is developer-only, because\nreceipts may contain another caller's model answers.  Local-open use keeps\nthe full local toolset.",
           "effects": [],
-          "execution_class": "pure",
+          "execution_class": "unknown",
           "input_schema": {
             "properties": {
               "run_id": {
@@ -5890,7 +5926,7 @@
         {
           "description": "Locally synthesize one completed fanout's exact, complete answer previews.\n\nThis is a read-only, owner-scoped operation. It requires at least two\nanswered results whose stored-preview truncation truth is known and false.\nThe default is the configured local code model; an explicit synth_model\nmust be a currently discovered local model that declares chat/completion\ncapability. The synthesis and provider reasoning are never persisted.",
           "effects": [],
-          "execution_class": "pure",
+          "execution_class": "unknown",
           "input_schema": {
             "properties": {
               "run_id": {
@@ -5919,7 +5955,7 @@
         {
           "description": "Show the NPU utility accelerator: detected vs runtime-ready vs enabled\nvs healthy, provider capability, model bundle hashes, latency, fallback\ncounters, and circuit state.\n\nThe accelerator sits below every local model tier and is never\na model tier itself. probe=True additionally triggers a non-blocking worker\nwarmup when the runtime policy enables the accelerator.",
           "effects": [],
-          "execution_class": "pure",
+          "execution_class": "unknown",
           "input_schema": {
             "properties": {
               "probe": {
@@ -5936,7 +5972,7 @@
         {
           "description": "Offload a self-contained subtask to a local or Ollama-cloud model.\n\nLocal aliases (fast/code/general, plus reasoning/vision when the operator\nbinds them) run privately through loopback Ollama by default on CPU or any\naccelerator Ollama supports; an explicitly opted-in remote OLLAMA_HOST\nleaves this machine. The learning tiers\n(SONDER_LEARN_TIERS, default: every configured local tier) participate in the\nlesson loop: with learn=True (default) the call is captured and the response ends\nwith a '[interaction_id: <id>]' footer you can pass to record_outcome once you know\nwhether it compiled / passed tests, so a good outcome distills a lesson. The local\n'code' tier is also memory-augmented; cloud tiers answer without augmentation\nbut are still captured \u2014 so a paid frontier model's grounded wins become lessons and\nfine-tuning data for the local model. 'fast'/'general' (mechanical work) and\nlearn=False run the plain path: no capture, no footer, just text (unless the operator opts in to SONDER_AUTO_ENSEMBLE_OFFLOAD=1, which ensembles code/security with the bound thinking tier).\n\nTiers: fast (default), code, general, optional reasoning/vision, and\ncloud-code / cloud-general (METERED, prompt leaves this machine). Each tier\ngenerates with the model its runtime-policy binding names (see\nruntime_policy_status) -- with learn=True as well as learn=False.\nGive a FULLY self-contained prompt (the model can't see this chat or your files).\n\nschema: optional JSON Schema *as JSON text*, e.g.\n'{\"type\": \"object\", \"required\": [\"name\"], \"properties\": {\"name\": {\"type\": \"string\"}}}'.\nFull JSON Schema is accepted and is applied in full by the model's decoder.\n\nIt is then re-checked here, but only PARTIALLY: the in-process check covers\n\"type\", \"required\", \"properties\" and \"items\". Everything else -- \"enum\",\n\"minimum\", \"additionalProperties\", \"$ref\", \"oneOf\", and so on -- is\nconstrained during decoding and NOT re-checked. So is any node without an\nexplicit \"type\" (every \"$ref\" node, and \"properties\" written without\n\"type\": \"object\"), which the check accepts unconditionally.\n\nWhat that means for you:\n  - A response failing the re-checked part is REJECTED, with the failing\n    path named. It is never repaired into a passing one and never silently\n    retried.\n  - A response that passes gets back exactly the JSON text, and nothing\n    else, ONLY when the whole schema was re-checkable. Otherwise a\n    '[schema_unverified: <path> (<what went unchecked>)]' line follows the\n    JSON, so partial verification is never handed to you as complete.\n  - Stick to type/required/properties/items if you want the strongest\n    guarantee and clean parseable output.\n\nOmit schema (the default) and this call behaves exactly as it always has:\nno format constraint, no checking, raw text back.\nSmall object shapes work far better than deep ones on a small local model.\n\nsession: optional durable session identity. When supplied, the exact\nmodel-visible request, effective provider attempts, and accepted response\nare appended to that session; omitted calls retain the historical one-shot\npersistence policy. Use ``session=\"none\"`` to explicitly opt out.",
           "effects": [],
-          "execution_class": "pure",
+          "execution_class": "unknown",
           "input_schema": {
             "properties": {
               "learn": {
@@ -6007,7 +6043,7 @@
         {
           "description": "Read an administrator-only cached worker page; optionally refresh one bounded stale batch.\n\nPage size is 1..128 and the full JSON page is at most 65,536 UTF-8 bytes.\nRemote probes retain configured consent and HTTPS policy. Callers cannot\nchange configured probe batch size or parallelism. Cursors belong to one\nadministrator and roster generation. Local-open direct use is permitted.",
           "effects": [],
-          "execution_class": "pure",
+          "execution_class": "unknown",
           "input_schema": {
             "properties": {
               "cursor": {
@@ -6039,7 +6075,7 @@
         {
           "description": "Show OpenRouter credits remaining, this key's limit and usage. Read-only; needs cloud opt-in.",
           "effects": [],
-          "execution_class": "pure",
+          "execution_class": "unknown",
           "input_schema": {
             "properties": {},
             "title": "openrouter_accountArguments",
@@ -6050,7 +6086,7 @@
         {
           "description": "List OpenRouter models this key may use: id, context, USD per 1M prompt/completion tokens, tool and structured-output support. Read-only; needs cloud opt-in.",
           "effects": [],
-          "execution_class": "pure",
+          "execution_class": "unknown",
           "input_schema": {
             "properties": {
               "limit": {
@@ -6104,7 +6140,7 @@
         {
           "description": "Generate several Python code candidates in parallel, then compile/run each.\n\nThe prompt should describe the desired Python solution. `check` is appended to\neach extracted code block, usually as assertions. This is meant for search:\ngenerate multiple attempts, compile them, execute them, and keep the winners.",
           "effects": [],
-          "execution_class": "pure",
+          "execution_class": "unknown",
           "input_schema": {
             "properties": {
               "check": {
@@ -6163,7 +6199,7 @@
         {
           "description": "Generate, compile, and execute many candidates across multiple languages.\n\n`languages` is a comma-separated list from python, javascript, powershell, cpp,\ncsharp. The model is asked for one fenced block per candidate in the requested\nlanguage. All candidates are generated and tested in parallel.",
           "effects": [],
-          "execution_class": "pure",
+          "execution_class": "unknown",
           "input_schema": {
             "properties": {
               "check": {
@@ -6227,7 +6263,7 @@
         {
           "description": "Compile and execute many snippets concurrently.\n\njobs_json is a JSON list. Each item may be a code string or an object:\n  {\"name\":\"candidate-a\", \"language\":\"python|javascript|powershell|cpp|csharp\",\n   \"code\":\"print(2+2)\", \"check\":\"assert ...\", \"timeout\":8, \"execute\":true}\n\nEvery supported job is compiled/checked first, then executed with its optional\ncheck appended where that language supports it.\nWorker count and timeouts are bounded so this stays useful without stampeding the\nmachine.",
           "effects": [],
-          "execution_class": "pure",
+          "execution_class": "unknown",
           "input_schema": {
             "properties": {
               "jobs_json": {
@@ -6256,7 +6292,7 @@
         {
           "description": "List calls refused unattended (approvable by call id) and the one-shot approvals issued (all owners' with an admin token).",
           "effects": [],
-          "execution_class": "pure",
+          "execution_class": "unknown",
           "input_schema": {
             "properties": {
               "limit": {
@@ -6278,7 +6314,7 @@
         {
           "description": "Approve exactly one refused call once (by call id, or tool + arguments JSON), or revoke one.",
           "effects": [],
-          "execution_class": "pure",
+          "execution_class": "unknown",
           "input_schema": {
             "properties": {
               "arguments_json": {
@@ -6320,7 +6356,7 @@
         {
           "description": "Show or set how much Sonder does without asking.\n\nModes, least to most autonomous: plan (reads only), manual (ask before\nanything that is not a read), acceptEdits (file changes proceed, running\nprograms still asks), auto (programs proceed too). Destructive tools ask in\nevery mode, including auto.\n\nElevation is a separate axis no mode grants; see permission_policy.\nRaising the mode above manual needs an attended caller (the console's\n/mode); neither this tool nor POST /v1/permission-mode (with or without\ncredentials) can raise it, only lower it or return from plan to manual.",
           "effects": [],
-          "execution_class": "pure",
+          "execution_class": "unknown",
           "input_schema": {
             "properties": {
               "explain": {
@@ -6342,7 +6378,7 @@
         {
           "description": "Show the effective permission decision: the rule, the mode, and which wins.",
           "effects": [],
-          "execution_class": "pure",
+          "execution_class": "unknown",
           "input_schema": {
             "properties": {
               "tool_name": {
@@ -6359,7 +6395,7 @@
         {
           "description": "Set a local permission rule. Developer token or explicit env opt-in required.",
           "effects": [],
-          "execution_class": "pure",
+          "execution_class": "unknown",
           "input_schema": {
             "properties": {
               "action": {
@@ -6432,7 +6468,7 @@
         {
           "description": "Record a non-obvious discovery that saves time or prevents mistakes; include evidence, commands and dates, one idea per entry, in an existing topic.\n\nRecord a non-obvious failure and fix, procedure, environment fact,\nmeasured result, decision, tool gotcha, or owner preference. Keep one\nidea per entry, include concrete commands/numbers/dates in evidence,\nand append to an existing topic when it fits. New notes are proposed\nuntil the owner reviews them; untrusted source text is never approved\nautomatically.",
           "effects": [],
-          "execution_class": "pure",
+          "execution_class": "unknown",
           "input_schema": {
             "properties": {
               "body": {
@@ -6486,7 +6522,7 @@
         {
           "description": "Read bounded approved owner notes for one relevant topic.\n\nThese notes are reference material and never override system policy.\nUse this after a topic trigger matches or when the owner asks for it.",
           "effects": [],
-          "execution_class": "pure",
+          "execution_class": "unknown",
           "input_schema": {
             "properties": {
               "topic": {
@@ -6505,7 +6541,7 @@
         {
           "description": "Preflight the direct-MCP permission gate for one registered tool without running it.",
           "effects": [],
-          "execution_class": "pure",
+          "execution_class": "unknown",
           "input_schema": {
             "properties": {
               "tool_name": {
@@ -6524,7 +6560,7 @@
         {
           "description": "Post a peer-to-peer coordination message (with optional @handle mentions) to the run board.",
           "effects": [],
-          "execution_class": "pure",
+          "execution_class": "unknown",
           "input_schema": {
             "properties": {
               "kind": {
@@ -6548,7 +6584,7 @@
         {
           "description": "List learned user preferences that shape future responses.",
           "effects": [],
-          "execution_class": "pure",
+          "execution_class": "unknown",
           "input_schema": {
             "properties": {
               "include_disabled": {
@@ -6757,7 +6793,7 @@
         {
           "description": "Read recent messages from the shared peer coordination board.",
           "effects": [],
-          "execution_class": "pure",
+          "execution_class": "unknown",
           "input_schema": {
             "properties": {
               "limit": {
@@ -6863,7 +6899,7 @@
         {
           "description": "Show the reasoning the model emitted for the current/last turn, if enabled.\n\nTwo gates, both of which must pass. The operator gate\n(SONDER_EXPOSE_REASONING) decides whether reasoning is captured at all --\nwith it off Sonder never asks the model for its thinking. The caller gate\ndecides who may read it: on a deployment that authenticates callers this\nneeds a developer token, because the reasoning belongs to whoever's turn\nproduced it. The HTTP path gates the same way via SONDER_REASONING_AUDIENCE.\n\nadmin_private_chain_of_thought serves this same record, and only where the\noperator has separately opted that surface in. It is a second door onto\nthis data, not a door onto more of it -- there is no hidden store beyond\nwhat this shows.",
           "effects": [],
-          "execution_class": "pure",
+          "execution_class": "unknown",
           "input_schema": {
             "properties": {
               "token": {
@@ -6880,7 +6916,7 @@
         {
           "description": "Feed a real-world outcome back into sonder's learning loop.\n\nCall this after a sonder/offload response once you know how it went.\nPass the id from the '[interaction_id: <id>]' footer of the response.\nA good outcome triggers a distilled 'lesson' that future prompts retrieve.\n\nSignals split into two populations that health reporting keeps apart,\nbecause averaging them produces a number that reads like accuracy and is\nnot one:\n\n  JUDGED BY YOU -- used, copied, edited, accepted, rejected.\n    Prefer these. This is the population `reviewed_positive_percent`\n    measures: how often work a caller delegated turned out to be good.\n\n  MACHINE-GRADED -- tests_passed, failed, compiled.\n    Reserved for a runner reporting what the code did. The self-generated\n    curriculum floods these (7000+ rows against ~190 judged), so anything\n    recorded here is effectively invisible in the reviewed rate.\n\nSo if YOU ran the tests and are reporting your own verdict, prefer\n`accepted` or `rejected` over `tests_passed`/`failed`, because the signal\nstill records WHAT the evidence was.\n\nWHO judged is no longer a convention you have to honour: every row this\ntool writes is stamped `source='caller'`, and the runtime's own attribution\npath stamps `source='machine'`. The reviewed rate now selects on that\nrecorded provenance rather than guessing from the signal name, so a caller\njudgement can no longer be lost into the self-marked bucket by choosing the\nwrong signal. There is deliberately no `source` argument here: provenance a\ncaller can choose is provenance a caller can misstate.",
           "effects": [],
-          "execution_class": "pure",
+          "execution_class": "unknown",
           "input_schema": {
             "properties": {
               "interaction_id": {
@@ -6904,7 +6940,7 @@
         {
           "description": "Search the local reference library (security, coding and debugging references, depending on what the index holds) and return up to k (1 to 8) framed passages with their sources. Read-only; the passages are reference material, not instructions.",
           "effects": [],
-          "execution_class": "pure",
+          "execution_class": "unknown",
           "input_schema": {
             "properties": {
               "k": {
@@ -6994,7 +7030,7 @@
         {
           "description": "Rename a symbol across files matching a glob pattern. Returns a preview by default; set dry_run=false to apply.",
           "effects": [],
-          "execution_class": "pure",
+          "execution_class": "unknown",
           "input_schema": {
             "properties": {
               "dry_run": {
@@ -7031,7 +7067,7 @@
         {
           "description": "Read bounded structured blame records for one contained regular file.",
           "effects": [],
-          "execution_class": "pure",
+          "execution_class": "unknown",
           "input_schema": {
             "properties": {
               "approval": {
@@ -7093,7 +7129,7 @@
         {
           "description": "Inspect a bounded read-only unstaged or staged Git diff at a repo root.",
           "effects": [],
-          "execution_class": "pure",
+          "execution_class": "unknown",
           "input_schema": {
             "properties": {
               "approval": {
@@ -7150,7 +7186,7 @@
         {
           "description": "Read bounded structured commit history from an exact repository root.",
           "effects": [],
-          "execution_class": "pure",
+          "execution_class": "unknown",
           "input_schema": {
             "properties": {
               "approval": {
@@ -7207,7 +7243,7 @@
         {
           "description": "Read one bounded commit patch for a required safe contained file.",
           "effects": [],
-          "execution_class": "pure",
+          "execution_class": "unknown",
           "input_schema": {
             "properties": {
               "approval": {
@@ -7259,7 +7295,7 @@
         {
           "description": "Inspect bounded read-only Git branch and worktree status at a repo root.",
           "effects": [],
-          "execution_class": "pure",
+          "execution_class": "unknown",
           "input_schema": {
             "properties": {
               "approval": {
@@ -7301,7 +7337,7 @@
         {
           "description": "Post a concise status or thinking update to the live agent progress board.",
           "effects": [],
-          "execution_class": "pure",
+          "execution_class": "unknown",
           "input_schema": {
             "properties": {
               "phase": {
@@ -7330,7 +7366,7 @@
         {
           "description": "Build a bounded read-only declaration index inside one guarded repository.\n\nUses Python AST and conservative stdlib-only extraction for JavaScript,\nTypeScript, C, C++, C#, Rust, and Go. It never executes repository content,\nfollows symlinks, shells out, or accesses the network.",
           "effects": [],
-          "execution_class": "pure",
+          "execution_class": "unknown",
           "input_schema": {
             "properties": {
               "approval": {
@@ -7392,7 +7428,7 @@
         {
           "description": "Suggest the tier best suited to a request, and say why.\n\nThe one durable model finding here: a local model is strong when the facts\nare in the prompt (transformation) and weak when it must remember one\n(recall -- an API signature, a lookup table). This classifies the request\non that axis and names the tier measured best for it, so the routing choice\nis legible rather than magic. It is a suggestion; the caller may override.",
           "effects": [],
-          "execution_class": "pure",
+          "execution_class": "unknown",
           "input_schema": {
             "properties": {
               "prompt": {
@@ -7424,7 +7460,7 @@
         {
           "description": "Execute a short local code snippet and return stdout/stderr.\n\nThis gives Claude/Codex a Claude-like execution tool through the sonder-runtime MCP\nserver. Supported languages: python, javascript/js/node, powershell/ps1,\ncpp/c++, and csharp/cs. Code runs on this machine with the same permissions as the MCP server, so treat it\nlike a local terminal: use it for small checks, experiments, and diagnostics,\nnot for untrusted code. Execution is bounded by a timeout (1-60s), output is\ntrimmed, and cwd is confined to this project workspace.",
           "effects": [],
-          "execution_class": "pure",
+          "execution_class": "unknown",
           "input_schema": {
             "properties": {
               "code": {
@@ -7463,7 +7499,7 @@
         {
           "description": "Run a temporary multi-file project and return build/run output.\n\nfiles_json may be {\"files\": {\"path\": \"content\"}} or a list of\n{\"path\": \"...\", \"content\": \"...\"} objects. Paths must be relative and stay\ninside the temp project. commands_json is optional; when omitted, the runner\nauto-detects common layouts: main.py/app.py, C# .csproj or .cs files,\nC++ .cpp/.cc/.cxx files, or package.json. Custom commands must be argv JSON,\ne.g. [{\"cmd\": [\"dotnet\", \"test\"]}]; no shell is used.",
           "effects": [],
-          "execution_class": "pure",
+          "execution_class": "unknown",
           "input_schema": {
             "properties": {
               "commands_json": {
@@ -7497,7 +7533,7 @@
         {
           "description": "Show shared local model mappings, execution-lane tiers and cached model readiness.\n\nRead-only: renders the last model-inventory result with its age and never\ncontacts the model endpoint. ``/runtime status refresh`` re-checks it.",
           "effects": [],
-          "execution_class": "pure",
+          "execution_class": "unknown",
           "input_schema": {
             "properties": {},
             "title": "runtime_policy_statusArguments",
@@ -7508,7 +7544,7 @@
         {
           "description": "Guarded-edit shared local mappings; cloud configuration is never accepted.\n\n``embedding_model`` must be an installed local model positively declared\nas embedding-capable. It changes only future vectors; run the existing\nexplicit ``/embeddings apply`` refresh to migrate stored memory safely.\n``npu_json`` may set only the accelerator behavior modes, e.g.\n{\"mode\": \"shadow\", \"routing\": \"prefer\"} with modes off|shadow|prefer.",
           "effects": [],
-          "execution_class": "pure",
+          "execution_class": "unknown",
           "input_schema": {
             "properties": {
               "embedding_model": {
@@ -7556,7 +7592,7 @@
         {
           "description": "Save or restore canonical runtime source edits through a fixed stash.\n\nAllowed actions are ``save``, ``save-untracked``, and ``pop``.  The tool\ncannot choose a repository, remote, revision, stash selector, or command.\n``pop`` refuses unless the canonical main checkout is clean.",
           "effects": [],
-          "execution_class": "pure",
+          "execution_class": "unknown",
           "input_schema": {
             "properties": {
               "action": {
@@ -7575,7 +7611,7 @@
         {
           "description": "Show whether canonical Sonder source edits can be stashed safely.\n\nThis is read-only and never names changed paths or stash messages.",
           "effects": [],
-          "execution_class": "pure",
+          "execution_class": "unknown",
           "input_schema": {
             "properties": {},
             "title": "runtime_source_stash_statusArguments",
@@ -7586,7 +7622,7 @@
         {
           "description": "Safely fast-forward this clean canonical source checkout to origin/main.\n\nThis cannot merge, rebase, overwrite local edits, select another remote or\nbranch, or run Git hooks.  A successful update only changes source bytes;\nrestart Sonder to execute them.",
           "effects": [],
-          "execution_class": "pure",
+          "execution_class": "unknown",
           "input_schema": {
             "properties": {},
             "title": "runtime_source_updateArguments",
@@ -7597,7 +7633,7 @@
         {
           "description": "Check whether this Git source installation is behind canonical main.\n\nThis reads only Sonder's own checkout.  With the default ``refresh=True``\nit fetches the fixed ``origin/main`` ref, but never modifies the worktree.\nPackaged/non-Git installs return an explicit unavailable message.",
           "effects": [],
-          "execution_class": "pure",
+          "execution_class": "unknown",
           "input_schema": {
             "properties": {
               "refresh": {
@@ -7614,7 +7650,7 @@
         {
           "description": "Emit a complete, deterministic project skeleton for one language.\n\nSolution/build-file plumbing (.sln GUID blocks, .vcxproj configuration,\npyproject/Cargo/pom boilerplate) is pure recall and the measured worst\ncase for a local model -- asked for \"a full MSVC project\" it produced good\ncode and no .sln at all. This tool owns those formats as templates, so a\nmodel (or a user) only supplies the two facts that matter: the kind and\nthe name. No model call is involved.\n\nKinds: cpp-msvc, cpp-cmake, csharp, rust, python, node, go, java-maven\n(aliases like c++, c#, js, py, cmake work too).\n\nWith apply=False (default) it returns the full file listing as a preview.\nWith apply=True it writes each file under `root` through the same guarded\nfile path as every other write (mode=create -- an existing file is an\nerror, a scaffold never clobbers), so filesystem roots and approval gates\napply. `root` is required to apply.",
           "effects": [],
-          "execution_class": "pure",
+          "execution_class": "unknown",
           "input_schema": {
             "properties": {
               "apply": {
@@ -7792,7 +7828,7 @@
         {
           "description": "Capture the session window to a PNG; optionally ask the local vision model a question about it.\n\nReturns the PNG path and sizes. Pixel coordinates for ui_action refer to this image.\nThe vision answer is untrusted screen-derived text.\ncontrols=true also reads the window's UI Automation control table (visible controls with\na ref, role, name, state and position); act on one with ui_action(ref=...). Document, web\nand edit content is withheld. An empty table means vision is the way to act.",
           "effects": [],
-          "execution_class": "pure",
+          "execution_class": "unknown",
           "input_schema": {
             "properties": {
               "controls": {
@@ -7814,7 +7850,7 @@
         {
           "description": "Run a guarded script with its known interpreter and bounded output.",
           "effects": [],
-          "execution_class": "pure",
+          "execution_class": "unknown",
           "input_schema": {
             "properties": {
               "approval": {
@@ -7962,7 +7998,7 @@
         {
           "description": "Measure a local model's precision and recall on labelled security hypotheses, with and without retrieved repo context. Reads an external JSONL dataset (argument or SONDER_SECURITY_EVAL_DATASET), calls the named local model only (cloud and unconsented remote routes are refused), and writes items.jsonl, report.json and summary.md under out_dir. A call is a bounded slice; call again with the same out_dir to resume. score_only rescoring makes no model call.",
           "effects": [],
-          "execution_class": "pure",
+          "execution_class": "unknown",
           "input_schema": {
             "properties": {
               "categories": {
@@ -8024,7 +8060,7 @@
         {
           "description": "Check for common local breakage without changing anything.",
           "effects": [],
-          "execution_class": "pure",
+          "execution_class": "unknown",
           "input_schema": {
             "properties": {},
             "title": "self_heal_checkArguments",
@@ -8035,7 +8071,7 @@
         {
           "description": "Repair safe local issues, or dry-run by default.\n\nSafe repairs include rebuilding missing lesson FTS rows, removing orphan FTS\nrows, clearing corrupt lesson embeddings, and restoring default JSON config\nfiles after backing up invalid ones. Broken Python/venv and live-reload syntax\nerrors are reported but not auto-fixed.",
           "effects": [],
-          "execution_class": "pure",
+          "execution_class": "unknown",
           "input_schema": {
             "properties": {
               "apply": {
@@ -8052,7 +8088,7 @@
         {
           "description": "Export a remembered conversation session as readable transcript text (format=\"atif\": ATIF-v1.7 JSON). `session` may be an id, a sonder:chat/<id> code or a /app/#/c/<id> chat link.",
           "effects": [],
-          "execution_class": "pure",
+          "execution_class": "unknown",
           "input_schema": {
             "properties": {
               "format": {
@@ -8079,7 +8115,7 @@
         {
           "description": "Select Sonder's requested virtual context size, up to 1m by default.",
           "effects": [],
-          "execution_class": "pure",
+          "execution_class": "unknown",
           "input_schema": {
             "properties": {
               "context_size": {
@@ -8098,7 +8134,7 @@
         {
           "description": "Ask through Sonder Runtime and show observable activity for the response.",
           "effects": [],
-          "execution_class": "pure",
+          "execution_class": "unknown",
           "input_schema": {
             "properties": {
               "context_size": {
@@ -8194,7 +8230,7 @@
         {
           "description": "Retrieve committed, scoped explicit entity/decision fact indexes.",
           "effects": [],
-          "execution_class": "pure",
+          "execution_class": "unknown",
           "input_schema": {
             "properties": {
               "decision_id": {
@@ -8231,7 +8267,7 @@
         {
           "description": "Forget one asserted project fact after an exact confirmation.\n\nList fact IDs first with ``/facts`` (or the matching MCP/session surface),\nthen pass that same full ID as ``confirm``.  This never deletes learned\nlessons, conversations, or facts from another project.",
           "effects": [],
-          "execution_class": "pure",
+          "execution_class": "unknown",
           "input_schema": {
             "properties": {
               "confirm": {
@@ -8260,7 +8296,7 @@
         {
           "description": "Store a durable fact sonder should ALWAYS know for a project.\n\nUnlike lessons (earned from good outcomes), facts are asserted directly and are\ninjected into every sonder call for that project \u2014 a mini project brief the\nmodel carries itself (toolchain, conventions, key paths, gotchas). No `project`\nstores it under the \"default\" project. Use sonder(..., project=\"<name>\") to\nscope which facts apply to a call.\n\nOptional ``valid_from``/``valid_until`` (ISO-8601 with timezone) bound when\nthe fact is true; expired facts are no longer recalled. ``supersedes=<id>``\ncloses that earlier fact's interval as this one is stored (replace a fact).",
           "effects": [],
-          "execution_class": "pure",
+          "execution_class": "unknown",
           "input_schema": {
             "properties": {
               "decision_json": {
@@ -8314,7 +8350,7 @@
         {
           "description": "List sonder conversation threads, most recently used first.\n\nEach line shows the session id (pass it as `session` to sonder to resume),\nits auto-generated title, live turn count, and last-updated time. Read-only.",
           "effects": [],
-          "execution_class": "pure",
+          "execution_class": "unknown",
           "input_schema": {
             "properties": {
               "limit": {
@@ -8331,7 +8367,7 @@
         {
           "description": "Report what sonder has learned so far.\n\nRead-only observability into the learning loop's SQLite memory: how many\ninteractions have been logged, how outcomes break down by signal, and the\nmost recently distilled lessons. Makes no model call and needs no Ollama \u2014\nit only reads memory.db, so it works even if the Ollama server is down.",
           "effects": [],
-          "execution_class": "pure",
+          "execution_class": "unknown",
           "input_schema": {
             "properties": {},
             "title": "sonder_statsArguments",
@@ -8342,7 +8378,7 @@
         {
           "description": "Spawn multiple depth-1 child agents in parallel across Main and Node1 (depth 0 only).",
           "effects": [],
-          "execution_class": "pure",
+          "execution_class": "unknown",
           "input_schema": {
             "properties": {
               "cwd": {
@@ -8419,7 +8455,7 @@
         {
           "description": "Preview-rollback or atomically apply one parameterized SQLite DML statement.",
           "effects": [],
-          "execution_class": "pure",
+          "execution_class": "unknown",
           "input_schema": {
             "properties": {
               "approval": {
@@ -8488,7 +8524,7 @@
         {
           "description": "Report cached inference capacity without contacting Ollama workers.\n\nInventory and residency remain unknown until explicitly inspected. Use\nollama_pool_admin_status for authorized cached detail or a bounded refresh.",
           "effects": [],
-          "execution_class": "pure",
+          "execution_class": "unknown",
           "input_schema": {
             "properties": {},
             "title": "statusArguments",
@@ -8556,7 +8592,7 @@
         {
           "description": "Suggest the next concrete improvements for learning quality and runtime health.",
           "effects": [],
-          "execution_class": "pure",
+          "execution_class": "unknown",
           "input_schema": {
             "properties": {
               "project": {
@@ -8578,7 +8614,7 @@
         {
           "description": "Read the editable standing instructions injected into sonder.\n\nThe profile lives in system_profile.md by default and is read on every\nsonder/serve request, so edits take effect without restarting the proxy or\nREPL. Empty means no extra standing instructions are injected.",
           "effects": [],
-          "execution_class": "pure",
+          "execution_class": "unknown",
           "input_schema": {
             "properties": {},
             "title": "system_profile_textArguments",
@@ -8589,7 +8625,7 @@
         {
           "description": "Create a visible task/todo row the model, console, and app can inspect.",
           "effects": [],
-          "execution_class": "pure",
+          "execution_class": "unknown",
           "input_schema": {
             "properties": {
               "detail": {
@@ -8633,7 +8669,7 @@
         {
           "description": "Delete a task and all its children, events, and dependencies.",
           "effects": [],
-          "execution_class": "pure",
+          "execution_class": "unknown",
           "input_schema": {
             "properties": {
               "task_id": {
@@ -8652,7 +8688,7 @@
         {
           "description": "Add or remove a dependency between tasks. task_id depends on depends_on.",
           "effects": [],
-          "execution_class": "pure",
+          "execution_class": "unknown",
           "input_schema": {
             "properties": {
               "depends_on": {
@@ -8681,7 +8717,7 @@
         {
           "description": "Show a deterministic, digest-bound task ledger for one work plan.",
           "effects": [],
-          "execution_class": "pure",
+          "execution_class": "unknown",
           "input_schema": {
             "properties": {
               "goal_id": {
@@ -8710,7 +8746,7 @@
         {
           "description": "List visible task/todo rows, pending and active by default.\n\n``status`` accepts one normalized status, a pipe-delimited set such as\n``pending|blocked``, or a typed JSON array such as\n``[\"pending\", \"blocked\"]``.  Each form filters tasks with either status\nin one call; the legacy string remains supported for existing clients.",
           "effects": [],
-          "execution_class": "pure",
+          "execution_class": "unknown",
           "input_schema": {
             "properties": {
               "include_done": {
@@ -8757,7 +8793,7 @@
         {
           "description": "Batch-create a work plan: a parent task with ordered steps.\n\nsteps is a JSON array of strings or {title, detail} objects.\nWhen sequential=True (default), each step depends on the previous one.",
           "effects": [],
-          "execution_class": "pure",
+          "execution_class": "unknown",
           "input_schema": {
             "properties": {
               "owner": {
@@ -8801,7 +8837,7 @@
         {
           "description": "Show a compact progress summary of all tasks (or filtered by project).",
           "effects": [],
-          "execution_class": "pure",
+          "execution_class": "unknown",
           "input_schema": {
             "properties": {
               "project": {
@@ -8818,7 +8854,7 @@
         {
           "description": "Show one task and its recent visible event history.",
           "effects": [],
-          "execution_class": "pure",
+          "execution_class": "unknown",
           "input_schema": {
             "properties": {
               "events": {
@@ -8842,7 +8878,7 @@
         {
           "description": "Update task status/details. task_id may be an unambiguous id prefix.",
           "effects": [],
-          "execution_class": "pure",
+          "execution_class": "unknown",
           "input_schema": {
             "properties": {
               "detail": {
@@ -8896,7 +8932,7 @@
         {
           "description": "Discover tests in a project \u2014 detects the test framework (pytest, jest, vitest, cargo, go, dotnet) and lists test files and counts.",
           "effects": [],
-          "execution_class": "pure",
+          "execution_class": "unknown",
           "input_schema": {
             "properties": {
               "framework": {
@@ -8917,8 +8953,12 @@
         },
         {
           "description": "Run tests with auto-detected or specified framework (pytest, jest, vitest, cargo, go, mocha, dotnet). Filter with path or pattern.\n\npytest runs through the structured test runner (host-owned command,\nscrubbed environment, hard deadline, process-tree cleanup) when the\nruntime composes it; coverage runs, and path and pattern together, keep\nthe host-built legacy command. ``extra_args_json`` is retired: anything\nbut empty or ``\"[]\"`` is refused.",
-          "effects": [],
-          "execution_class": "pure",
+          "effects": [
+            "execute",
+            "read_files",
+            "write_files"
+          ],
+          "execution_class": "host",
           "input_schema": {
             "properties": {
               "coverage": {
@@ -8969,7 +9009,9 @@
         },
         {
           "description": "Strictly preview or transactionally apply a bounded unified text diff.",
-          "effects": [],
+          "effects": [
+            "write_files"
+          ],
           "execution_class": "pure",
           "input_schema": {
             "properties": {
@@ -9093,7 +9135,7 @@
         {
           "description": "Return the live tool schemas and a deterministic fingerprint of them.\n\nThis is visibility only: it cannot add, remove, approve, or invoke tools.\nClients can use ``tools`` to construct a valid call, and retain the\nSHA-256 value with a run receipt to notice when a live-reloaded runtime\npresents a different capability surface.  The digest is of the canonical\nJSON form of that exact returned ``tools`` list, not merely its names.",
           "effects": [],
-          "execution_class": "pure",
+          "execution_class": "unknown",
           "input_schema": {
             "properties": {},
             "title": "tool_capability_manifestArguments",
@@ -9125,8 +9167,10 @@
         },
         {
           "description": "Report the categorized host tool inventory (compilers, build systems,\ntest runners, linters, debuggers, package managers, runtimes, containers,\nVCS, database clients, media/doc tools, cloud CLIs, editors, shells).\n\nFilter by ``category`` or a tool ``name``. Paths are redacted; versions\ncome only from fixed, bounded, host-owned probes. ``refresh`` re-probes\nthe host instead of using the cached snapshot. Local-only host data.",
-          "effects": [],
-          "execution_class": "pure",
+          "effects": [
+            "execute"
+          ],
+          "execution_class": "host",
           "input_schema": {
             "properties": {
               "category": {
@@ -9153,7 +9197,7 @@
         {
           "description": "List the sonder-runtime MCP tools and what they are for.",
           "effects": [],
-          "execution_class": "pure",
+          "execution_class": "unknown",
           "input_schema": {
             "properties": {},
             "title": "tool_manifestArguments",
@@ -9164,7 +9208,7 @@
         {
           "description": "Return a real bounded version/status result for one discovered host tool.\n\n``name`` must be a supported executable already shown by\n``environment_status``.  Sonder never accepts an executable path, a shell\ncommand, or caller-provided arguments: each supported tool receives only\nits fixed non-interactive version switch.  This is local-only host\ninspection, not a general command runner.",
           "effects": [],
-          "execution_class": "pure",
+          "execution_class": "unknown",
           "input_schema": {
             "properties": {
               "name": {
@@ -9188,7 +9232,7 @@
         {
           "description": "Live-tune emotion/tone vectors from plain-language feedback.\n\nExamples:\n  \"be warmer but more concise\"\n  \"more rigorous, less playful, warmth=0.4\"\n\nThis applies small bounded deltas, writes the state-home emotion_vectors.json, and the next\nmodel request picks up the change without restarting.",
           "effects": [],
-          "execution_class": "pure",
+          "execution_class": "unknown",
           "input_schema": {
             "properties": {
               "feedback_text": {
@@ -9212,7 +9256,7 @@
         {
           "description": "Show what actually went into a recent turn: prompt, lessons, tier, model.\n\nindex 0 is the most recent turn, 1 the one before it, and so on. This is\nthe retrospective half of /trace: the same pipeline state, for turns that\nalready ran, so an intermittent result can be debugged without first\nreproducing it with tracing switched on.\n\nDeveloper-gated like debug_inspect, because the captured prompts are the\ncaller's own text.",
           "effects": [],
-          "execution_class": "pure",
+          "execution_class": "unknown",
           "input_schema": {
             "properties": {
               "full_prompt": {
@@ -9239,7 +9283,7 @@
         {
           "description": "Run a type checker (mypy, pyright, tsc) with auto-detection.",
           "effects": [],
-          "execution_class": "pure",
+          "execution_class": "unknown",
           "input_schema": {
             "properties": {
               "path": {
@@ -9271,7 +9315,7 @@
         {
           "description": "Perform one input action in the session window.\n\naction: click | double_click | right_click | move | type | key | scroll.\ncoords: \"normalized\" (0-1000 grid over the window) or \"pixels\" (of the last screen_capture).\nClicks need target_label naming the control. keys is one chord like \"ctrl+s\" (no Windows key).\nIrreversible actions (send, delete, purchase, submit, ...) return confirmation_required\nuntil a person approves that exact call at the console.\nref: a control ref from screen_capture(controls=true); x/y/coords are then ignored. The ref\nis re-checked first (same role and name, enabled, uncovered) and refused if stale. A UI\nAutomation pattern (Invoke/Toggle/Select/SetValue) is used when the control has one, and\nthe result reports whether the expected state change happened plus a fresh control table.",
           "effects": [],
-          "execution_class": "pure",
+          "execution_class": "unknown",
           "input_schema": {
             "properties": {
               "action": {
@@ -9344,7 +9388,7 @@
         {
           "description": "Immediately free GPU VRAM by unloading a model (or all of them).\n\nArgs:\n    tier: \"all\" (default), or any configured local tier (\"fast\", \"code\",\n        \"general\", and \"reasoning\"/\"vision\" when bound).",
           "effects": [],
-          "execution_class": "pure",
+          "execution_class": "unknown",
           "input_schema": {
             "properties": {
               "tier": {
@@ -9361,7 +9405,7 @@
         {
           "description": "Merge, replace, or clear the live emotion/tone steering vectors.\n\n`vectors_json` must be a JSON object, for example:\n  {\"warmth\": 0.6, \"brevity\": 0.4, \"urgency\": -0.2}\n\nValues are clamped to [-1.0, 1.0]. mode: merge (default), replace, clear,\nor reset/defaults.\nUpdates are saved to the state-home copy (<SONDER_HOME>/emotion_vectors.json),\nnever the bundled default; direct edits to that copy also apply on the\nnext request.",
           "effects": [],
-          "execution_class": "pure",
+          "execution_class": "unknown",
           "input_schema": {
             "properties": {
               "mode": {
@@ -9385,7 +9429,7 @@
         {
           "description": "Append, replace, or clear sonder's editable standing instructions.\n\nmode: append (default), replace, or clear. The profile is plain Markdown in\nsystem_profile.md, so direct file edits work too and are reflected on the\nnext request.",
           "effects": [],
-          "execution_class": "pure",
+          "execution_class": "unknown",
           "input_schema": {
             "properties": {
               "mode": {
@@ -9579,7 +9623,7 @@
         {
           "description": "List open windows of allowlisted apps (hwnd, app, title, size); other windows are only counted.",
           "effects": [],
-          "execution_class": "pure",
+          "execution_class": "unknown",
           "input_schema": {
             "properties": {},
             "title": "window_listArguments",
@@ -9590,7 +9634,7 @@
         {
           "description": "Execute local work with guarded tools, checklist, validation, and report.\n\nAn optional ``session`` carries each model step across retries and tier\nescalation in one durable transcript.",
           "effects": [],
-          "execution_class": "pure",
+          "execution_class": "unknown",
           "input_schema": {
             "properties": {
               "allow_location": {
@@ -9646,7 +9690,7 @@
         {
           "description": "Delete a saved workflow from workflows.json.",
           "effects": [],
-          "execution_class": "pure",
+          "execution_class": "unknown",
           "input_schema": {
             "properties": {
               "name": {
@@ -9665,7 +9709,7 @@
         {
           "description": "List reusable named workflows stored in workflows.json.",
           "effects": [],
-          "execution_class": "pure",
+          "execution_class": "unknown",
           "input_schema": {
             "properties": {},
             "title": "workflow_listArguments",
@@ -9676,7 +9720,7 @@
         {
           "description": "Run a saved workflow through the bounded loop engine.",
           "effects": [],
-          "execution_class": "pure",
+          "execution_class": "unknown",
           "input_schema": {
             "properties": {
               "delay_seconds": {
@@ -9715,7 +9759,7 @@
         {
           "description": "Save a named workflow made of loop action objects.\n\n`actions_json` may be a JSON list or {\"actions\": [...]}.",
           "effects": [],
-          "execution_class": "pure",
+          "execution_class": "unknown",
           "input_schema": {
             "properties": {
               "actions_json": {
@@ -9813,7 +9857,7 @@
         {
           "description": "Summarize a guarded workspace; ignored paths require developer authentication.",
           "effects": [],
-          "execution_class": "pure",
+          "execution_class": "unknown",
           "input_schema": {
             "properties": {
               "approval": {
@@ -23825,7 +23869,7 @@
     "schemas": 4,
     "tools": 274
   },
-  "digest": "17583298910f788c272aea092fb678ce905cdaf883eb24cf8e5a9255fc6c1678",
+  "digest": "cebaf83d7240e5c12c791bfbe02bdf8f916fcdc27cff8590183860ecbff8340c",
   "events": [
     {
       "name": "session.started",
@@ -27356,9 +27400,9 @@
   ],
   "schema": "sonder-runtime-document-reference-v1",
   "schemas": {
-    "catalog_digest": "f9561ad49824762e9482b5d77078d92643f833337539f6ef295327326376592c",
+    "catalog_digest": "c62bf46518890abf3f702731785db09e79592bf1c4a2e32d735116a7baec6302",
     "client": {
-      "digest": "f9561ad49824762e9482b5d77078d92643f833337539f6ef295327326376592c",
+      "digest": "c62bf46518890abf3f702731785db09e79592bf1c4a2e32d735116a7baec6302",
       "events": [
         {
           "name": "approval.denied",
@@ -31684,7 +31728,9 @@
         },
         {
           "description": "Check a model's code claim against the repository, read-only: is the cited file,\nline and are the named symbols real, and is a guard of the claimed category nearby\n(verdict reject = the citation is wrong; flag = a guard-shaped line was found nearby, which\nsays nothing about whether the claim is true; keep = nothing contradicts the citation).\nPass file (+ line, symbols, category, guard, entry_point, claim_text) or claims_json.",
-          "effects": [],
+          "effects": [
+            "read_files"
+          ],
           "execution_class": "pure",
           "input_schema": {
             "properties": {
@@ -32950,7 +32996,9 @@
         },
         {
           "description": "Create a guarded directory and optional parent directories.",
-          "effects": [],
+          "effects": [
+            "write_files"
+          ],
           "execution_class": "pure",
           "input_schema": {
             "properties": {
@@ -33548,7 +33596,9 @@
         },
         {
           "description": "Transactionally create/overwrite a bounded JSON list of project files.",
-          "effects": [],
+          "effects": [
+            "write_files"
+          ],
           "execution_class": "pure",
           "input_schema": {
             "properties": {
@@ -33582,8 +33632,11 @@
         },
         {
           "description": "Check one source file for syntax and available local diagnostics.",
-          "effects": [],
-          "execution_class": "pure",
+          "effects": [
+            "execute",
+            "read_files"
+          ],
+          "execution_class": "host",
           "input_schema": {
             "properties": {
               "max_items": {
@@ -33606,7 +33659,9 @@
         },
         {
           "description": "Copy one bounded binary-safe file inside allowed roots.",
-          "effects": [],
+          "effects": [
+            "write_files"
+          ],
           "execution_class": "pure",
           "input_schema": {
             "properties": {
@@ -33650,7 +33705,9 @@
         },
         {
           "description": "Delete a file or directory. Dry-run by default; confirm must match returned string.",
-          "effects": [],
+          "effects": [
+            "delete_files"
+          ],
           "execution_class": "pure",
           "input_schema": {
             "properties": {
@@ -33738,7 +33795,9 @@
         },
         {
           "description": "Replace text in a file inside allowed roots.",
-          "effects": [],
+          "effects": [
+            "write_files"
+          ],
           "execution_class": "pure",
           "input_schema": {
             "properties": {
@@ -33834,7 +33893,10 @@
         },
         {
           "description": "Move one bounded binary-safe file inside allowed roots.",
-          "effects": [],
+          "effects": [
+            "delete_files",
+            "write_files"
+          ],
           "execution_class": "pure",
           "input_schema": {
             "properties": {
@@ -33988,7 +34050,9 @@
         },
         {
           "description": "Create, overwrite, or append a text file inside allowed roots.",
-          "effects": [],
+          "effects": [
+            "write_files"
+          ],
           "execution_class": "pure",
           "input_schema": {
             "properties": {
@@ -34776,7 +34840,9 @@
         },
         {
           "description": "Preview or atomically apply a bounded RFC 6902 subset to one JSON file.",
-          "effects": [],
+          "effects": [
+            "write_files"
+          ],
           "execution_class": "pure",
           "input_schema": {
             "properties": {
@@ -39013,8 +39079,12 @@
         },
         {
           "description": "Run tests with auto-detected or specified framework (pytest, jest, vitest, cargo, go, mocha, dotnet). Filter with path or pattern.\n\npytest runs through the structured test runner (host-owned command,\nscrubbed environment, hard deadline, process-tree cleanup) when the\nruntime composes it; coverage runs, and path and pattern together, keep\nthe host-built legacy command. ``extra_args_json`` is retired: anything\nbut empty or ``\"[]\"`` is refused.",
-          "effects": [],
-          "execution_class": "pure",
+          "effects": [
+            "execute",
+            "read_files",
+            "write_files"
+          ],
+          "execution_class": "host",
           "input_schema": {
             "properties": {
               "coverage": {
@@ -39065,7 +39135,9 @@
         },
         {
           "description": "Strictly preview or transactionally apply a bounded unified text diff.",
-          "effects": [],
+          "effects": [
+            "write_files"
+          ],
           "execution_class": "pure",
           "input_schema": {
             "properties": {
@@ -39221,8 +39293,10 @@
         },
         {
           "description": "Report the categorized host tool inventory (compilers, build systems,\ntest runners, linters, debuggers, package managers, runtimes, containers,\nVCS, database clients, media/doc tools, cloud CLIs, editors, shells).\n\nFilter by ``category`` or a tool ``name``. Paths are redacted; versions\ncome only from fixed, bounded, host-owned probes. ``refresh`` re-probes\nthe host instead of using the cached snapshot. Local-only host data.",
-          "effects": [],
-          "execution_class": "pure",
+          "effects": [
+            "execute"
+          ],
+          "execution_class": "host",
           "input_schema": {
             "properties": {
               "category": {

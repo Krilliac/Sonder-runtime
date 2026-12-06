@@ -127,3 +127,33 @@ def test_adr_namespace_accepts_historical_series_and_requires_date_prefix_for_ne
     assert "globally unique" in policy
     assert checker.DATE_ADR.fullmatch("ADR-2026-08-20-doc-authority.md")
     assert not checker.DATE_ADR.fullmatch("ADR-010-new-decision.md")
+
+
+def test_capability_reference_carries_real_effects_and_never_defaults_to_pure():
+    import importlib
+
+    reference = catalogs._runtime_reference()
+    native = {
+        item.name: item
+        for item in importlib.import_module(
+            "sonder_runtime.bootstrap.native_mcp"
+        ).native_tool_registry().list_all()
+    }
+    rows = {row["name"]: row for row in reference["capabilities"]["sdk"]["tools"]}
+    declared = [name for name, item in native.items() if item.effects and name in rows]
+    assert declared, "some native tool must declare effects"
+    for name in declared:
+        assert rows[name]["effects"], name
+        assert rows[name]["execution_class"] == native[name].execution_class.name.lower()
+    legacy_only = [name for name in rows if name not in native]
+    assert legacy_only
+    for name in legacy_only:
+        assert rows[name]["execution_class"] == "unknown", name
+        assert rows[name]["effects"] == [], name
+
+
+def test_operational_reference_includes_configured_pool_fields():
+    reference = catalogs._runtime_reference()
+    text = json.dumps(reference["capabilities"]["operational"])
+    for key in ("eligible_worker_count", "available_capacity", "membership_mode", "admission"):
+        assert key in text, key
