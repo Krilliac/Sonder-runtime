@@ -452,7 +452,9 @@ class SQLiteAuthoritativeFactSource:
             # source, fact mutations go through this source's atomic journal
             # path and the legacy and replication writers are fenced; each
             # later unit of work re-checks ownership and exact journal
-            # presence with indexed anti-joins instead.
+            # presence with indexed anti-joins instead, except that an
+            # unchanged journal cursor already validated by this instance
+            # skips them (see below).
             active = connection.execute(
                 "SELECT source_id FROM memory_authoritative_fact_activation "
                 "WHERE project_scope=?",

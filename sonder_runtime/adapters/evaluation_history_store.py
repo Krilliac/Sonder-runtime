@@ -335,7 +335,7 @@ def load_history(path=None, *, max_records=DEFAULT_MAX_RECORDS,
             try:
                 value = json.loads(stripped.decode("utf-8"))
                 record = validate_record(value)
-            except (HistoryError, OverflowError, UnicodeDecodeError, json.JSONDecodeError):
+            except (HistoryError, OverflowError, RecursionError, ValueError):
                 malformed += 1
                 continue
             if len(records) == records.maxlen:

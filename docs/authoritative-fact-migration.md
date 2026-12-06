@@ -106,3 +106,11 @@ upsert or delete journal record, and that every live state row still has its
 fact.  This check does not re-authenticate journal payload bytes on every
 transaction; payload tampering by a raw SQL writer after activation is
 detected only by a fresh claim or a migration plan.
+
+Trade-off: a source instance skips the anti-joins while the journal cursor
+(epoch, sequence) is unchanged since it last validated the same database.
+Out-of-band deletion of a journal row or fact that does not move the cursor is
+therefore not detected by that instance until the cursor moves or a new source
+instance (process restart) re-validates. This weakening was introduced to
+bound per-transaction cost and is pinned by
+`tests/test_authoritative_activation_cost.py`; it needs owner confirmation.

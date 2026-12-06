@@ -377,9 +377,14 @@ def test_numeric_overflow_is_counted_as_malformed_not_raised(tmp_path):
     with path.open("ab") as handle:
         for item in (bad_time, bad_rate):
             handle.write(json.dumps(item).encode("utf-8") + b"\n")
+        # Exceeds the int max-str-digits limit (plain ValueError) yet fits
+        # under MAX_RECORD_BYTES.
+        handle.write(b'{"recorded_at": ' + b"1" * 5000 + b"}\n")
+        # Deep nesting makes json.loads raise RecursionError.
+        handle.write(b"[" * 5000 + b"]" * 5000 + b"\n")
     loaded = eval_history.load_history(path)
     assert loaded["records"] == [valid]
-    assert loaded["malformed"] == 2
-    assert eval_history.history_status(path)["malformed_records"] == 2
+    assert loaded["malformed"] == 4
+    assert eval_history.history_status(path)["malformed_records"] == 4
     with pytest.raises(eval_history.HistoryError):
         eval_history.make_record(**_fields(recorded_at=huge))

@@ -57,8 +57,11 @@ passes. A 3000 x 384 run after the change measured 0.039 s per empty unit of
 work against a 0.014 s reference query. Evidence:
 `tests/test_authoritative_activation_cost.py` (call-count test and a timing
 bound of `max(0.25 s, 20 x reference)`, both failing before the change) plus
-corruption cases showing re-entry still fails closed on a dropped journal
-row, a dropped fact row, or a mismatched state version.
+corruption cases showing re-entry on a fresh source still fails closed on a
+dropped journal row, a dropped fact row, or a mismatched state version. A
+source instance that already validated the current journal cursor skips the
+anti-joins, so such damage that leaves the cursor unchanged is detected only
+after the cursor moves or the source is recreated (pending owner confirmation).
 
 Older-schema adoption is exercised end to end on a copy of a database created
 with the original `facts` DDL and no authoritative tables: schema upgrade

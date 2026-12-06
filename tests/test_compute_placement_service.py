@@ -436,6 +436,34 @@ def test_failed_durable_placement_create_does_not_leave_a_resumable_record() -> 
     assert len(records) == 1
 
 
+def test_failed_running_transition_after_create_is_resumed_by_retry() -> None:
+    class FailFirstTransition:
+        def __init__(self) -> None:
+            self.store = DurableJobRegistry()
+            self.fail = True
+
+        def __getattr__(self, name):
+            return getattr(self.store, name)
+
+        def transition(self, *args, **kwargs):
+            if self.fail:
+                self.fail = False
+                raise DependencyUnavailable("durable job storage is busy; retry the operation")
+            return self.store.transition(*args, **kwargs)
+
+    placements = FailFirstTransition()
+    service, transport, _local = _service(placement_registry=placements)
+    with pytest.raises(DependencyUnavailable, match="busy"):
+        service.submit(_request(), _envelope())
+    assert transport.submit_calls == 0
+
+    submitted = service.submit(_request(), _envelope())
+
+    assert submitted.receipt.remote_job_id is not None
+    records = list(placements.iter_kind("compute-placement", include_terminal=True))
+    assert len(records) == 1
+
+
 def test_controller_recovery_is_not_hidden_by_older_global_jobs() -> None:
     placements = DurableJobRegistry()
     for index in range(1_100):
