@@ -41,11 +41,22 @@ def test_preferred_shell_matches_platform(monkeypatch):
     ep.probe(refresh=True)  # restore a real probe for later tests
 
 
-def test_shell_probe_test_leaves_no_fake_environment_cached():
-    # Runs right after the platform-faking test above: its cache must be real.
+def test_undo_then_refresh_leaves_no_fake_environment_cached(monkeypatch):
+    # Self-contained: fakes values that cannot occur on a real host, then runs
+    # the same undo-then-refresh sequence the faking tests use.
     import platform as real_platform
-    assert ep._cache is not None
+    monkeypatch.setattr(ep.platform, "system", lambda: "FakeOS")
+    monkeypatch.setattr(
+        ep.shutil, "which",
+        lambda name: "/fake-sentinel/%s" % name if name == "bash" else None,
+    )
+    fake = ep.probe(refresh=True)
+    assert fake["os"] == "FakeOS"
+    monkeypatch.undo()
+    ep.probe(refresh=True)
     assert ep._cache["os"] == real_platform.system()
+    assert ep._cache["os"] != "FakeOS"
+    assert "/fake-sentinel/bash" not in ep._cache["shells"].values()
 
 
 def test_agent_brief_is_one_line_and_names_the_essentials():
