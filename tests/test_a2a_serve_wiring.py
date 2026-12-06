@@ -4,8 +4,7 @@
 only whether ``serve.main()`` pre-builds and registers ``_A2A_REQUEST_HANDLER``
 at startup.  It does NOT switch ``POST /a2a`` or
 ``GET /.well-known/agent-card.json`` off; both routes remain admin-gated and
-continue answering via lazy construction when prebuilding is off, matching
-``origin/main``.
+continue answering via lazy construction when prebuilding is off.
 """
 from __future__ import annotations
 
@@ -336,6 +335,21 @@ def test_serve_main_honors_typed_config_prebuild_flag_and_preserves_custom_handl
         assert serve._A2A_REQUEST_HANDLER is custom
     finally:
         serve.configure_a2a_request_handler(None)
+
+
+def test_typed_config_binds_prebuild_flag_into_serve_module():
+    snapshot = {name: value for name, value in vars(serve).items() if name.isupper()}
+    try:
+        serve.A2A_PREBUILD_HANDLER = False
+        serve.configure_typed_config(runtime_config.SonderConfig(
+            server=runtime_config.ServerConfig(
+                host="127.0.0.1", port=11435, a2a_prebuild_handler=True,
+            ),
+        ))
+        assert serve.A2A_PREBUILD_HANDLER is True
+    finally:
+        for name, value in snapshot.items():
+            setattr(serve, name, value)
 
 
 def test_handle_background_work_request_is_retained():

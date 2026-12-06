@@ -464,3 +464,52 @@ def test_unknown_key_names_are_capped_in_error_messages(monkeypatch):
         assert len(rec_body["error"]["message"]) < 1000
     finally:
         _stop_server(httpd, thread)
+
+
+def test_reconcile_route_fences_stale_intent_but_keeps_live_intent_on_same_run(
+    monkeypatch, tmp_path
+):
+    """A crashed predecessor's INTENT is fenced; this host's live INTENT is not."""
+    from dataclasses import replace
+
+    from sonder_runtime.application.execution.effect_journal import (
+        EffectIntent,
+        EffectState,
+    )
+    from sonder_runtime.platform.config import SonderConfig
+
+    config = SonderConfig()
+    config = replace(config, state=replace(
+        config.state,
+        home=str(tmp_path / "state"),
+        workspace_roots=(str(tmp_path / "workspace"),),
+    ))
+    application = bootstrap_app.build_application(config=config)
+    binding = application.process_job_provider()._effect_binding
+    journal = binding.journal
+    run_id = "runtime:process-jobs-mixed-route"
+    stale_epoch = binding.owner_epoch - 1
+    journal.claim_owner(run_id, binding.worker_id, stale_epoch)
+    stale = journal.begin(EffectIntent(
+        f"{run_id}:process-start:stale", run_id, binding.worker_id,
+        "process-start:stale", binding.scope, stale_epoch,
+        "stale-start", "a" * 64, "manual",
+    ))
+    journal.claim_owner(run_id, binding.worker_id, binding.owner_epoch)
+    live = journal.begin(EffectIntent(
+        f"{run_id}:process-start:live", run_id, binding.worker_id,
+        "process-start:live", binding.scope, binding.owner_epoch,
+        "live-start", "b" * 64, "manual",
+    ))
+
+    httpd, thread = _start_server(monkeypatch, application, _ADMIN_CONTEXT)
+    try:
+        status, body, _ = _request(
+            httpd.server_address[1], "POST", "/v1/admin/worker-effects/reconcile", {}
+        )
+    finally:
+        _stop_server(httpd, thread)
+
+    assert status == 200, body
+    assert journal.get(stale.intent_id).state is EffectState.UNCERTAIN
+    assert journal.get(live.intent_id).state is EffectState.INTENT
