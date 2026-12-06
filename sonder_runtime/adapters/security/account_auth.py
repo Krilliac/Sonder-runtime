@@ -39,6 +39,9 @@ class AccountAuthProvider:
     def authenticate_session(self, connection, token):
         return _engine().authenticate_session(connection, token)
 
+    def is_stale_session(self, connection, token):
+        return _engine().is_stale_session(connection, token)
+
     def read_session_reference(self, connection, reference):
         return _engine().read_session_reference(connection, reference)
 

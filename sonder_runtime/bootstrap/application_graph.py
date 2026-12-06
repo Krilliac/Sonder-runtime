@@ -12,6 +12,7 @@ from ..application.debugging.service import DebugDigestService
 from ..application.protocol.facade import ProtocolApplicationFacade
 from ..adapters.provider_bindings import ProviderBindings
 from ..application.chat.handle_chat import ChatService
+from ..application.code_infill import CodeInfillService
 from ..application.vision import VisionService
 from ..application.session import SessionCaptureService, SessionCheckpointPrivacyService, SessionContinuityService
 from ..application.session.http_facade import HttpSessionFacade
@@ -103,6 +104,7 @@ class Application:
     worker_effect_reconciliation: Callable[..., Any] | None = None
     config: SonderConfig | None = None
     vision: VisionService | None = None
+    code_infill: CodeInfillService | None = None
     web_provider: WebProvider | None = None
     workflow_engine: Callable[[], ResumableWorkflowEngine] | None = None
     agent_registry: Callable[[], UnifiedAgentRegistryService] | None = None

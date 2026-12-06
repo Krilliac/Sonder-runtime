@@ -210,6 +210,72 @@ def test_git_stash_unknown_action(tmp_path):
     assert "unknown" in result["error"]
 
 
+def test_git_stash_worktree_b_cannot_pop_or_drop_worktree_a_stash(tmp_path):
+    repo_a = _init_repo(tmp_path / "repo_a")
+    wt_b = tmp_path / "wt_b"
+    subprocess.run(
+        ["git", "-C", str(repo_a), "worktree", "add", "-q", "-b", "wt-b", str(wt_b)],
+        check=True,
+    )
+    (repo_a / "hello.txt").write_text("from-a\n", encoding="utf-8")
+    pushed = harness_tools.git_stash(root=str(repo_a), action="push", message="a-wip")
+    assert pushed["ok"] is True
+
+    pop_b = harness_tools.git_stash(root=str(wt_b), action="pop")
+    assert pop_b["ok"] is False
+    assert pop_b.get("guard") == "shared_worktree_stash"
+    assert (wt_b / "hello.txt").read_text(encoding="utf-8") == "hello\n"
+
+    drop_b = harness_tools.git_stash(root=str(wt_b), action="drop")
+    assert drop_b["ok"] is False
+    assert drop_b.get("guard") == "shared_worktree_stash"
+
+    pop_a = harness_tools.git_stash(root=str(repo_a), action="pop")
+    assert pop_a["ok"] is True
+    assert (repo_a / "hello.txt").read_text(encoding="utf-8") == "from-a\n"
+
+
+def test_git_stash_pops_own_entry_when_newer_worktree_stash_sits_above(tmp_path):
+    repo_a = _init_repo(tmp_path / "repo_a")
+    wt_b = tmp_path / "wt_b"
+    subprocess.run(
+        ["git", "-C", str(repo_a), "worktree", "add", "-q", "-b", "wt-b", str(wt_b)],
+        check=True,
+    )
+    (repo_a / "hello.txt").write_text("edit-a\n", encoding="utf-8")
+    assert harness_tools.git_stash(root=str(repo_a), action="push", message="a-stash")["ok"] is True
+
+    (wt_b / "hello.txt").write_text("edit-b\n", encoding="utf-8")
+    assert harness_tools.git_stash(root=str(wt_b), action="push", message="b-stash")["ok"] is True
+
+    # B's stash is at stash@{0}; A's pop must restore stash@{1} and leave B's stash intact.
+    pop_a = harness_tools.git_stash(root=str(repo_a), action="pop")
+    assert pop_a["ok"] is True
+    assert (repo_a / "hello.txt").read_text(encoding="utf-8") == "edit-a\n"
+    assert (wt_b / "hello.txt").read_text(encoding="utf-8") == "hello\n"
+
+    pop_b = harness_tools.git_stash(root=str(wt_b), action="pop")
+    assert pop_b["ok"] is True
+    assert (wt_b / "hello.txt").read_text(encoding="utf-8") == "edit-b\n"
+
+
+def test_git_stash_refuses_empty_stash_and_sha_shift_before_execution(tmp_path, monkeypatch):
+    root = _init_repo(tmp_path / "repo")
+    empty = harness_tools.git_stash(root=str(root), action="pop")
+    assert empty["ok"] is False
+    assert empty.get("guard") == "shared_worktree_stash"
+
+    (root / "hello.txt").write_text("mine\n", encoding="utf-8")
+    assert harness_tools.git_stash(root=str(root), action="push", message="mine")["ok"] is True
+
+    import git_tools
+
+    monkeypatch.setattr(git_tools, "stash_commit_at", lambda *a, **k: "0" * 40)
+    shifted = harness_tools.git_stash(root=str(root), action="drop")
+    assert shifted["ok"] is False
+    assert shifted.get("guard") == "shared_worktree_stash"
+
+
 # ── git_tag ─────────────────────────────────────────────────────────────
 
 
@@ -314,3 +380,98 @@ def test_git_cherry_pick_commit(tmp_path):
     )
     assert result["ok"] is True
     assert (root / "pick.txt").exists()
+
+
+def test_git_stash_pop_applies_by_commit_sha_and_uses_cross_process_lock(tmp_path, monkeypatch):
+    import git_tools
+
+    repo_a = _init_repo(tmp_path / "repo_a")
+    wt_b = tmp_path / "wt_b"
+    subprocess.run(
+        ["git", "-C", str(repo_a), "worktree", "add", "-b", "branch-b", str(wt_b)],
+        check=True, capture_output=True, text=True,
+    )
+
+    (repo_a / "hello.txt").write_text("from-a\n", encoding="utf-8")
+    assert harness_tools.git_stash(root=str(repo_a), action="push", message="stash-a")["ok"] is True
+
+    # Simulate an external git process pushing onto refs/stash right after
+    # _select_stash_target chose stash@{0} (shifting stash-a to stash@{1}).
+    real_run_git = harness_tools._run_git
+    injected = [False]
+
+    def racing_run_git(root, args, timeout=10):
+        if not injected[0] and args and args[0] == "stash" and args[1] in ("pop", "apply"):
+            injected[0] = True
+            (wt_b / "hello.txt").write_text("from-external-b\n", encoding="utf-8")
+            subprocess.run(
+                ["git", "-C", str(wt_b), "stash", "push", "-m", "external-b"],
+                check=True, capture_output=True, text=True,
+            )
+        return real_run_git(root, args, timeout=timeout)
+
+    monkeypatch.setattr(harness_tools, "_run_git", racing_run_git)
+
+    pop_a = harness_tools.git_stash(root=str(repo_a), action="pop")
+    assert pop_a["ok"] is True
+    # Must have applied stash-a (NOT external-b!), and left external-b intact on the stash list.
+    assert (repo_a / "hello.txt").read_text(encoding="utf-8") == "from-a\n"
+    remaining = git_tools.stash_entries(repo_a)
+    assert len(remaining) == 1
+    assert "external-b" in remaining[0][2]
+    # Cross-process lock file exists in git common dir.
+    common = git_tools._git_common_dir(repo_a)
+    assert (common / ".sonder-stash.lock").exists()
+
+
+def test_git_stash_lock_timeout_returns_structured_refusal(tmp_path, monkeypatch):
+    import contextlib
+    import git_tools
+
+    _init_repo(tmp_path)
+
+    @contextlib.contextmanager
+    def timing_out_lock(root, *, timeout=10):
+        raise TimeoutError("timed out waiting for shared git stash lock")
+        yield  # pragma: no cover - makes this a generator
+
+    monkeypatch.setattr(git_tools, "shared_stash_lock", timing_out_lock)
+    result = harness_tools.git_stash(root=str(tmp_path), action="push")
+    assert result["ok"] is False
+    assert "refusing git stash push: could not inspect repository stash state" in result["error"]
+    assert result["guard"] == harness_tools.SHARED_STASH_GUARD
+
+    popped = harness_tools.git_stash(root=str(tmp_path), action="pop")
+    assert popped["ok"] is False
+    assert popped["guard"] == harness_tools.RECOVERY_STASH_GUARD
+
+
+def test_git_stash_non_repo_returns_structured_refusal(tmp_path):
+    plain = tmp_path / "not_a_repo"
+    plain.mkdir()
+    result = harness_tools.git_stash(root=str(plain), action="push")
+    assert result["ok"] is False
+    assert "could not inspect repository stash state" in result["error"]
+    assert result["guard"] == harness_tools.SHARED_STASH_GUARD
+
+
+def test_git_stash_pop_reports_failed_drop(tmp_path, monkeypatch):
+    import git_tools
+
+    root = _init_repo(tmp_path)
+    (root / "hello.txt").write_text("changed\n", encoding="utf-8")
+    assert harness_tools.git_stash(root=str(root), action="push", message="m")["ok"] is True
+
+    real_run_git = harness_tools._run_git
+
+    def failing_drop(r, args, timeout=10):
+        if args[:2] == ["stash", "drop"]:
+            return {"ok": False, "returncode": 1, "stderr": "drop boom", "stdout": ""}
+        return real_run_git(r, args, timeout=timeout)
+
+    monkeypatch.setattr(harness_tools, "_run_git", failing_drop)
+    result = harness_tools.git_stash(root=str(root), action="pop")
+    assert result["ok"] is False
+    assert result["applied"] is True
+    assert "drop failed" in result["error"]
+    assert len(git_tools.stash_entries(root)) == 1

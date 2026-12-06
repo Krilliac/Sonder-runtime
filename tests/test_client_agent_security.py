@@ -1014,3 +1014,42 @@ def test_m08_cli_redacts_token_by_default_and_prints_only_with_flag(monkeypatch,
     out_explicit = capsys.readouterr().out
     assert rc_explicit == 0
     assert raw_secret in out_explicit
+
+
+def test_private_network_cors_header_restricted_to_configured_origins(tmp_path: Path):
+    srv = create_client_agent_server(
+        host="127.0.0.1",
+        port=0,
+        workspace_root=tmp_path,
+        token="super-secret-companion-bearer-9999",
+        allowed_origins=("https://configured.example.com",),
+    )
+    port = int(srv.server_address[1])
+    thread = threading.Thread(target=srv.serve_forever, daemon=True)
+    thread.start()
+    try:
+        st_loop, hdrs_loop, _ = _req(
+            port,
+            "GET",
+            "/health",
+            headers={"Origin": "http://localhost:5173"},
+        )
+        assert st_loop == 200
+        lower_loop = {k.lower(): v for k, v in hdrs_loop.items()}
+        assert lower_loop.get("access-control-allow-origin") == "http://localhost:5173"
+        assert "access-control-allow-private-network" not in lower_loop
+
+        st_cfg, hdrs_cfg, _ = _req(
+            port,
+            "GET",
+            "/health",
+            headers={"Origin": "https://configured.example.com"},
+        )
+        assert st_cfg == 200
+        lower_cfg = {k.lower(): v for k, v in hdrs_cfg.items()}
+        assert lower_cfg.get("access-control-allow-origin") == "https://configured.example.com"
+        assert lower_cfg.get("access-control-allow-private-network") == "true"
+    finally:
+        srv.shutdown()
+        srv.server_close()
+        thread.join(timeout=2.0)

@@ -135,6 +135,9 @@ def handle_artifact_transfer(handler, method, binding, *, max_request_bytes=None
     handler._artifact_transfer_request = is_artifact_route(handler.path)
     if not handler._artifact_transfer_request:
         return False
+    rate_limited = getattr(handler, "_auth_rate_limited", None)
+    if callable(rate_limited) and rate_limited():
+        return True
     slots = _REQUEST_SLOTS
     if not slots.acquire(blocking=False):
         handler._send_json_payload({"error": {"code": "BUSY"}}, status=429,
@@ -211,6 +214,9 @@ def _handle_admitted(handler, method, binding, *, max_request_bytes):
         handler._send_json_payload({"error": {"code": str(error)}}, status=error.status_code,
                                    headers={"Cache-Control": "no-store"})
     except Unauthenticated:
+        recorder = getattr(handler, "_record_auth_failure", None)
+        if callable(recorder):
+            recorder("artifact-transfer")
         handler._send_json_payload({"error": {"code": "UNAUTHORIZED"}}, status=401)
     except DependencyUnavailable as error:
         code = "RESTART_REQUIRED" if str(error) == "RESTART_REQUIRED" else "UNAVAILABLE"

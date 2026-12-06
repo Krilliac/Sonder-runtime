@@ -321,3 +321,185 @@ def test_lane_listener_skips_payload_work_without_subscribers():
     router = _Router()
     publish_lane_fact(router, _Exploding())
     assert router.published == 0
+
+
+def test_revoked_parent_grant_cuts_off_mid_subscription_events(env, monkeypatch):
+    mine = env.parent()
+    seen = {}
+    revoke_on_next = False
+
+    def generate(self_, request, context):
+        if revoke_on_next:
+            env.service.revoke_model_parent(
+                mine["parent_session_id"], mine["parent_token"], env.context,
+            )
+        return ModelResponse(RESULT_TEXT, "fake", request.tier, tokens_out=4)
+
+    monkeypatch.setattr(_Model, "generate", generate)
+
+    def lifecycle():
+        nonlocal revoke_on_next
+        seen["before"] = env.spawn(mine["parent_session_id"], "c-before")
+        env.service.run_pending(seen["before"], env.context)
+        seen["mid"] = env.spawn(mine["parent_session_id"], "c-mid-revoke")
+        revoke_on_next = True
+        env.service.run_pending(seen["mid"], env.context)
+
+    rows, _ = _serve(env.app, [
+        _init(),
+        _sub("agent.lane.running", mine, 2),
+        _sub("agent.lane.completed", mine, 3),
+        _sub("agent.lane.failed", mine, 4),
+    ], lifecycle)
+    delivered = [(n["params"]["event"], n["params"]["payload"]["lane_id"]) for n in _notes(rows)]
+    assert ("agent.lane.completed", seen["before"]) in delivered
+    assert ("agent.lane.running", seen["mid"]) in delivered
+    assert not [
+        item for item in delivered
+        if item[1] == seen["mid"] and item[0] in ("agent.lane.completed", "agent.lane.failed")
+    ]
+
+
+def test_rotated_parent_grant_cuts_off_old_token_subscription(env):
+    mine = env.parent()
+    seen = {}
+
+    def lifecycle():
+        seen["before"] = env.spawn(mine["parent_session_id"], "c-rot-1")
+        env.service.run_pending(seen["before"], env.context)
+        env.service.rotate_model_parent(
+            mine["parent_session_id"], mine["parent_token"], env.context,
+        )
+        seen["after"] = env.spawn(mine["parent_session_id"], "c-rot-2")
+        env.service.run_pending(seen["after"], env.context)
+
+    rows, _ = _serve(env.app, [
+        _init(),
+        _sub("agent.lane.created", mine, 2),
+        _sub("agent.lane.completed", mine, 3),
+    ], lifecycle)
+    delivered_ids = {n["params"]["payload"]["lane_id"] for n in _notes(rows)}
+    assert seen["before"] in delivered_ids
+    assert seen["after"] not in delivered_ids
+
+
+def test_expired_parent_grant_cuts_off_mid_subscription_events(env, monkeypatch):
+    mine = env.parent()
+    seen = {}
+
+    def generate(self_, request, context):
+        with env.store.transaction() as tx:
+            tx.conn.execute(
+                "UPDATE agent_lane_parent_grants SET expires=0 WHERE session_id=?",
+                (mine["parent_session_id"],),
+            )
+        return ModelResponse(RESULT_TEXT, "fake", request.tier, tokens_out=4)
+
+    monkeypatch.setattr(_Model, "generate", generate)
+
+    def lifecycle():
+        seen["mid"] = env.spawn(mine["parent_session_id"], "c-exp")
+        env.service.run_pending(seen["mid"], env.context)
+
+    rows, _ = _serve(env.app, [
+        _init(),
+        _sub("agent.lane.running", mine, 2),
+        _sub("agent.lane.completed", mine, 3),
+        _sub("agent.lane.failed", mine, 4),
+    ], lifecycle)
+    delivered = [(n["params"]["event"], n["params"]["payload"]["lane_id"]) for n in _notes(rows)]
+    assert ("agent.lane.running", seen["mid"]) in delivered
+    assert not [
+        item for item in delivered
+        if item[1] == seen["mid"] and item[0] in ("agent.lane.completed", "agent.lane.failed")
+    ]
+
+
+def test_per_parent_unsubscribe_keeps_other_parent_scope_active(env):
+    parent_a, parent_b = env.parent(), env.parent()
+    seen = {}
+
+    def lifecycle():
+        seen["a"] = env.spawn(parent_a["parent_session_id"], "c-unsub-a")
+        seen["b"] = env.spawn(parent_b["parent_session_id"], "c-unsub-b")
+        env.service.run_pending(seen["a"], env.context)
+        env.service.run_pending(seen["b"], env.context)
+
+    unsub_a = {
+        "jsonrpc": "2.0",
+        "id": 4,
+        "method": "sonder/unsubscribe",
+        "params": {
+            "event": "agent.lane.completed",
+            "parent_session_id": parent_a["parent_session_id"],
+        },
+    }
+    rows, _ = _serve(env.app, [
+        _init(),
+        _sub("agent.lane.completed", parent_a, 2),
+        _sub("agent.lane.completed", parent_b, 3),
+        unsub_a,
+    ], lifecycle)
+    delivered_ids = [n["params"]["payload"]["lane_id"] for n in _notes(rows)]
+    assert seen["a"] not in delivered_ids
+    assert seen["b"] in delivered_ids
+
+
+def test_close_stops_writer_even_when_outbox_stays_full():
+    import time
+
+    router = SubscriptionNotificationRouter()
+
+    class _SlowOutput(io.StringIO):
+        def write(self, text):
+            time.sleep(0.02)
+            return super().write(text)
+
+    transport = StdioMcpTransport(
+        io.StringIO(), _SlowOutput(),
+        compatibility=McpCompatibility(
+            server_version="2.0", supported_versions=SUPPORTED_MCP_PROTOCOL_VERSIONS,
+            capabilities=("tools", "notifications"),
+        ),
+        tool_handler=lambda name, arguments: {}, notifications=router,
+    )
+    transport._dispatch(_init())
+    transport._dispatch(_sub("job.updated"))
+    for i in range(600):
+        router.publish("job.updated", {"n": i})
+    writer = transport._writer
+    assert writer is not None and writer.is_alive()
+    transport.close()
+    assert not writer.is_alive()
+
+
+def test_authorize_rejects_concurrent_grant_rotation_race():
+    import time
+    from sonder_runtime.bootstrap.mcp_lane_notifications import LaneNotificationPolicy
+    from sonder_runtime.interfaces.mcp.transport import McpTransportError
+
+    router = SubscriptionNotificationRouter()
+    grant = {"revision": 1, "expires": time.time() + 600, "revoked": False}
+
+    class _RotatingStore:
+        def add_fact_listener(self, _cb):
+            return lambda: None
+
+        def parent_grant_state(self, _parent):
+            return dict(grant)
+
+    def verify_then_rotate(_parent, _token):
+        # Token verified against revision 1, then another thread rotates to revision 2
+        # before authorize() pins the subscription's GrantScope revision.
+        grant["revision"] = 2
+
+    policy = LaneNotificationPolicy(
+        router,
+        verify_parent=verify_then_rotate,
+        store_provider=lambda: _RotatingStore(),
+    )
+    with pytest.raises(McpTransportError, match="parent authority is invalid"):
+        policy.authorize(
+            "lane.updated",
+            {"parent_session_id": "parent-race", "parent_token": "t" * 32},
+        )

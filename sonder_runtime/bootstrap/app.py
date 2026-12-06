@@ -31,6 +31,7 @@ from ..adapters.execution.durable_output import DurableExecutionOutput, SQLiteSp
 from ..adapters.execution.process_jobs import SubprocessJobProvider
 from ..adapters.extensions.host import ExtensionHost
 from ..adapters.inference import ollama_endpoint
+from ..adapters.inference.code_infill_gateway import SonderInferenceCodeInfillGateway
 from ..adapters.inference.ollama_vision import OllamaVisionGateway
 from ..adapters.inspection_executor import InspectionExecutorAdapter
 from ..adapters.local_observability import LocalObservabilitySink
@@ -161,6 +162,7 @@ from ..application.tools.facade import (
     ReceiptStore,
     ToolApplicationFacade,
 )
+from ..application.code_infill import CodeInfillService
 from ..application.vision import VisionService
 from ..application.workflows.use_cases import WorkflowService
 from ..domain.compute_fabric import (
@@ -733,6 +735,10 @@ def build_application(
         FileVisionInputProvider(),
         OllamaVisionGateway(target_resolver=target_resolver, provider_bindings=provider_bindings),
     )
+    # Code infill (FIM) is a Sonder Inference capability whose output the caller
+    # inserts, so it goes through the checked ToolLaneGateway.infill (provider
+    # binding, deny list before the POST, served-model judgement after).
+    code_infill = CodeInfillService(SonderInferenceCodeInfillGateway(gateway))
     # Provider-neutral context planning is part of the live application graph;
     # hardware measurements remain an explicit adapter input at call time.
     context_planning = ContextPlanningFacade()
@@ -2177,6 +2183,7 @@ def build_application(
         agent_registry=get_agent_registry,
         config=config,
         vision=vision,
+        code_infill=code_infill,
         web_provider=LegacyWebProvider(),
         extension_registry=get_extension_registry,
         experiment_manager=get_experiment_manager,

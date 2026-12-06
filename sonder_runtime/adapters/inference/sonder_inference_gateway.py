@@ -46,6 +46,7 @@ import logging
 import math
 import numbers
 import os
+import random as random_module
 import re
 import secrets
 import socket
@@ -69,6 +70,7 @@ from ...application.chat import stream_sink
 from ...application.chat.provider_bridge import UnsupportedProviderFeature
 from ...application.context import OperationContext, current_operation_context, local_owner_context
 from ...application.observability.trace_context import child_context, format_traceparent
+from ...application.ports.code_infill import CodeInfillRequest, CodeInfillResponse
 from ...application.ports.model_gateway import (
     Embedding,
     ModelRequest,
@@ -149,8 +151,18 @@ from .openai_compat_gateway import (
     shared_https_context,  # noqa: F401  (re-exported)
 )
 from .request_tuning import thinking_supported, tune_request
+from .si_infill import (
+    COMPLETIONS_PATH,
+    FIM_MARKERS,
+    INFILL_PATH,
+    build_completions_payload,
+    build_infill_payload,
+    parse_completions_response,
+    parse_infill_response,
+    suffix_unsupported,
+)
 from .si_response_meta import WarningDeduper, complete_counts_from_total, parse_si_meta
-from .sse_stream import post_streaming, stall_limits
+from .sse_stream import StreamErrorEvent, post_streaming, stall_limits
 from .telemetry import from_openai_compatible
 
 logger = logging.getLogger(__name__)
@@ -175,6 +187,17 @@ HEALTH_PROBE_TIMEOUT_SECONDS = 5.0
 MODELS_PROBE_TIMEOUT_SECONDS = 2.0
 DEFAULT_HEALTH_STALE_SECONDS = 120.0
 BUSY_RETRY_SECONDS = 5.0
+# A ``preempted`` answer (HTTP 503, or a mid-stream error event) means a
+# higher-priority request took the slot; the same request is simply re-sent.
+PREEMPT_MAX_RETRIES = 3
+PREEMPT_RETRY_MIN_SECONDS = 0.25
+PREEMPT_RETRY_MAX_SECONDS = 5.0
+PREEMPT_RETRY_DEFAULT_SECONDS = 1.0
+# Fraction of the clamped delay added at most as jitter, so victims preempted
+# together do not all re-send at the same instant.
+PREEMPT_RETRY_JITTER_FRACTION = 0.25
+# A re-send needs at least this much deadline left after the wait.
+RETRY_MIN_BUDGET_SECONDS = 1.0
 READY_FILE_LIMIT = 65_536
 # The only host names Inference's Host check accepts on a loopback bind
 # (contract 2.3); any other loopback alias would be refused with 403.
@@ -398,6 +421,29 @@ class SonderInferenceBusyTimeout(DependencyUnavailable):
     kind = "busy_timeout"
 
 
+class SonderInferencePreempted(DependencyUnavailable):
+    """The request was preempted by higher-priority work on a healthy endpoint.
+
+    Never ``SonderInferenceUnreachable`` (no provider fallback: the endpoint is
+    up) and never ``SonderInferenceOverloaded`` (placement would move the
+    request away from its prefix cache).  ``retry_after`` is the endpoint's
+    ``Retry-After`` in seconds when it sent a usable one; ``mid_stream`` is
+    true when the error arrived on an already-accepted stream (chat path: only
+    after a delta was delivered; Responses client: every in-stream error frame),
+    so replaying could duplicate output; ``retries`` is how many re-sends were made before this
+    error was raised.
+    """
+
+    kind = "preempted"
+
+    def __init__(self, message: str, *, retry_after: float | None = None,
+                 mid_stream: bool = False, retries: int = 0) -> None:
+        super().__init__(message)
+        self.retry_after = retry_after
+        self.mid_stream = bool(mid_stream)
+        self.retries = int(retries)
+
+
 class SonderInferenceOverloaded(CapacityExceeded):
     """The endpoint reported ``overloaded`` (HTTP 503, or HTTP 429).
 
@@ -555,6 +601,15 @@ def rerank_supported(
 ) -> bool:
     """Whether a ``sonder-inference`` health document advertises ``/v1/rerank``."""
     return _document_advertises_markers(document, RERANK_MARKERS, model=model)
+
+
+def fim_supported(
+    document: Mapping[str, object] | None,
+    *,
+    model: str | None = None,
+) -> bool:
+    """Whether a ``sonder-inference`` health document advertises ``fim`` (code infill)."""
+    return _document_advertises_markers(document, FIM_MARKERS, model=model)
 
 
 def _normalize_tools(raw: object) -> list[dict[str, object]] | None:
@@ -1817,6 +1872,8 @@ class SonderInferenceGateway(OpenAICompatibleGateway):
         env: Mapping[str, str] | None = None,
         monotonic: Callable[[], float] = time.monotonic,
         wall_clock: Callable[[], datetime] | None = None,
+        sleep: Callable[[float], None] = time.sleep,
+        random: Callable[[], float] = random_module.random,
         ollama_pool=None,
         profile_cache: launch_profile_cache.ProfileCache | None = None,
         residency_probe: ResidencyProbe | None = None,
@@ -1840,6 +1897,8 @@ class SonderInferenceGateway(OpenAICompatibleGateway):
         self._settings_override = config
         self._env = env
         self._monotonic = monotonic
+        self._sleep = sleep
+        self._random = random
         self._wall_clock = wall_clock or (lambda: datetime.now(timezone.utc))
         self._ollama_pool = ollama_pool
         self._lock = threading.Lock()
@@ -2175,6 +2234,14 @@ class SonderInferenceGateway(OpenAICompatibleGateway):
             return self.unreachable_error(settings, detail)
         if status == 503 and code == "overloaded":
             return SonderInferenceOverloaded("sonder-inference is at its connection limit (%s)" % label)
+        if status == 503 and code == "preempted":
+            # The endpoint is healthy: no health-cache mark, no circuit.
+            raw = next((value for key, value in (headers or {}).items()
+                        if str(key).lower() == "retry-after"), None)
+            return SonderInferencePreempted(
+                "sonder-inference preempted the request (%s)%s" % (label, suffix),
+                retry_after=self._retry_after_seconds(raw),
+            )
         if busy_timeout:
             return SonderInferenceBusyTimeout(
                 "sonder-inference busy_timeout (%s)%s" % (label, suffix)
@@ -2534,6 +2601,18 @@ class SonderInferenceGateway(OpenAICompatibleGateway):
         """Return True only when a ready endpoint advertises ``/v1/rerank``."""
         return self._supports_capability(
             rerank_supported, tier=tier, model=model, refresh=refresh,
+        )
+
+    def supports_fim(
+        self,
+        *,
+        tier: str | None = None,
+        model: str | None = None,
+        refresh: bool = False,
+    ) -> bool:
+        """Return True only when a ready endpoint advertises ``fim`` (code infill)."""
+        return self._supports_capability(
+            fim_supported, tier=tier, model=model, refresh=refresh,
         )
 
     def prefix_locality_status(self) -> dict[str, object]:
@@ -3011,20 +3090,69 @@ class SonderInferenceGateway(OpenAICompatibleGateway):
             delay = BUSY_RETRY_SECONDS
         return min(delay, BUSY_RETRY_SECONDS)
 
-    def _post_with_busy_retry(self, payload, cfg, settings, context, live) -> dict:
-        # Both attempts and the backoff share one transport budget. Only an
-        # HTTP error before SSE content can reach this classifier in production.
-        deadline = time.monotonic() + self._call_timeout(settings, context)
-        # The due retry's reason code and back-off, reported where it is sent:
-        # after the wait, the liveness check and the budget check.
+    def _retry_after_seconds(self, raw: object) -> float | None:
+        """Seconds from a ``Retry-After`` value (delta or HTTP date); ``None`` if unusable."""
+        if raw is None:
+            return None
+        try:
+            value = float(raw)
+        except (ValueError, TypeError):
+            try:
+                value = (parsedate_to_datetime(str(raw)) - self._wall_clock()).total_seconds()
+            except (ValueError, TypeError, OverflowError):
+                return None
+        if not math.isfinite(value) or value < 0:
+            return None
+        return value
+
+    def _preempt_delay(self, error: SonderInferencePreempted, attempt: int) -> float:
+        """Wait before re-send ``attempt`` (0-based): the clamped ``Retry-After``
+        doubled per attempt, re-clamped, plus 0-25% jitter."""
+        delay = error.retry_after
+        if delay is None:
+            delay = PREEMPT_RETRY_DEFAULT_SECONDS
+        delay = min(PREEMPT_RETRY_MAX_SECONDS, max(PREEMPT_RETRY_MIN_SECONDS, delay))
+        delay = min(PREEMPT_RETRY_MAX_SECONDS, delay * (2 ** attempt))
+        jitter = min(1.0, max(0.0, float(self._random())))
+        return delay * (1.0 + PREEMPT_RETRY_JITTER_FRACTION * jitter)
+
+    @staticmethod
+    def _nothing_delivered(live) -> bool:
+        """True when no delta has reached (or been held for) the caller yet."""
+        if live is None:
+            return True
+        if live.cancelled:
+            return False
+        return not (
+            getattr(live, "generated", "")
+            or getattr(live, "reasoning_generated", "")
+            or getattr(live, "any_forwarded", False)
+        )
+
+    def _post_with_transient_retry(self, payload, cfg, settings, context, live) -> dict:
+        # All attempts and the backoffs share one transport budget. ``busy_timeout``
+        # gets one retry; ``preempted`` up to PREEMPT_MAX_RETRIES with a doubling,
+        # jittered wait (same priority class). Only an HTTP error before SSE content, or an
+        # error event before any delta, is ever replayed.
+        deadline = self._monotonic() + self._call_timeout(settings, context)
+        busy_retried = False
+        preempt_retries = 0
+        # 1-based number of the send being made; the due retry's reason code and
+        # back-off are reported where it is sent (after the wait, the liveness
+        # check and the budget check), so a retry cancelled mid-backoff is never
+        # reported.
+        attempt = 0
         retry: tuple[str, float] | None = None
-        for attempt in range(2):
-            timeout = min(self._call_timeout(settings, context), deadline - time.monotonic())
+        while True:
+            timeout = min(self._call_timeout(settings, context), deadline - self._monotonic())
             if timeout <= 0:
                 raise DeadlineExceeded("sonder-inference retry budget exhausted")
+            attempt += 1
             if retry is not None:
-                report_provider_retry(self._provider_label, attempt=attempt + 1,
+                report_provider_retry(self._provider_label, attempt=attempt,
                                       reason_code=retry[0], delay_ms=int(retry[1] * 1000))
+                retry = None
+            failure: SonderInferenceBusyTimeout | SonderInferencePreempted
             try:
                 with trust_scope(settings.ca_bundle), stall_limits(
                     settings.stream_idle_seconds, settings.stream_first_content_seconds,
@@ -3032,18 +3160,39 @@ class SonderInferenceGateway(OpenAICompatibleGateway):
                 ):
                     return self._post("/v1/chat/completions", payload, cfg, timeout, context=context)
             except SonderInferenceBusyTimeout as exc:
-                if attempt or (live is not None and (live.generated or live.cancelled)):
+                failure = exc
+            except SonderInferencePreempted as exc:
+                failure = exc
+            except StreamErrorEvent as exc:
+                if exc.code != "preempted":
                     raise
-                delay = self._retry_delay(exc)
-                if deadline - time.monotonic() <= delay:
-                    raise
-                retry = (exc.code, delay)
-                if context.cancellation is not None:
-                    context.cancellation.wait(delay)
-                else:
-                    time.sleep(delay)
-                self._check_liveness(context, phase="during busy retry")
-        raise AssertionError("bounded retry exhausted")
+                failure = SonderInferencePreempted(str(exc), mid_stream=exc.mid_stream)
+                failure.__cause__ = exc
+            if isinstance(failure, SonderInferenceBusyTimeout):
+                if busy_retried or not self._nothing_delivered(live):
+                    raise failure
+                busy_retried = True
+                delay = self._retry_delay(failure)
+            else:
+                failure.retries = preempt_retries
+                if (failure.mid_stream or preempt_retries >= PREEMPT_MAX_RETRIES
+                        or not self._nothing_delivered(live)):
+                    raise failure
+                delay = self._preempt_delay(failure, preempt_retries)
+            if deadline - self._monotonic() - delay < RETRY_MIN_BUDGET_SECONDS:
+                raise failure
+            retry = (failure.code, delay)
+            if context.cancellation is not None:
+                context.cancellation.wait(delay)
+            else:
+                self._sleep(delay)
+            self._check_liveness(
+                context,
+                phase=("during busy retry" if isinstance(failure, SonderInferenceBusyTimeout)
+                       else "during preempted retry"),
+            )
+            if isinstance(failure, SonderInferencePreempted):
+                preempt_retries += 1
 
     def _call_timeout(self, settings: SonderInferenceConfig, context: OperationContext) -> float:
         remaining = self._check_liveness(context)
@@ -3103,6 +3252,7 @@ class SonderInferenceGateway(OpenAICompatibleGateway):
             worker, transport=transport, get_transport=get_transport,
             request_admission=self._request_admission, env=self._env,
             monotonic=self._monotonic, wall_clock=self._wall_clock,
+            sleep=self._sleep, random=self._random,
             residency_probe=self._residency_probe,
         )
         with self._lock:
@@ -3916,7 +4066,7 @@ class SonderInferenceGateway(OpenAICompatibleGateway):
                 merged["reasoning_effort"] = reasoning_effort
                 payload["chat_template_kwargs"] = merged
         started = time.monotonic()
-        data = self._post_with_busy_retry(payload, cfg, settings, context, live)
+        data = self._post_with_transient_retry(payload, cfg, settings, context, live)
         self._check_liveness(context, phase="during model call")
 
         def served_model(result: dict) -> str:
@@ -4479,6 +4629,120 @@ class SonderInferenceGateway(OpenAICompatibleGateway):
             ),
         )
 
+    def _infill_here(
+        self,
+        request: CodeInfillRequest,
+        context: OperationContext,
+        *,
+        settings: SonderInferenceConfig,
+        model: str,
+        explicit_model: str | None,
+    ) -> CodeInfillResponse:
+        cfg = OpenAICompatibleConfig(
+            base_url=settings.base_url, api_key=settings.api_key, model=model,
+        )
+        self._enforce_consent(cfg, context)
+        timeout = self._call_timeout(settings, context)
+        self._call.settings = settings
+        snap = self._require_operation_snapshot(
+            settings, timeout, context, model=model, explicit_model=explicit_model,
+        )
+        self._check_liveness(context, phase="before infill call")
+        if not fim_supported(snap.document, model=model):
+            raise UnsupportedProviderFeature(
+                "code infill is not supported by sonder-inference at %s "
+                "(endpoint does not advertise the 'fim' capability for %r); bind a "
+                "FIM-capable model to the %r tier"
+                % (settings.display_base_url, model, request.tier)
+            )
+        if explicit_model is not None and model != DEFAULT_MODEL and not self._serves(snap, model):
+            raise DependencyUnavailable(
+                "sonder-inference at %s does not serve requested infill model %r"
+                % (settings.display_base_url, model)
+            )
+        body = build_completions_payload(
+            model, request.prefix, request.suffix, max_tokens=request.max_tokens,
+            temperature=request.temperature, stop=request.stop,
+        )
+        tune_request(body, None, snap.document, self._env)
+        with trust_scope(settings.ca_bundle):
+            try:
+                data = self._post(COMPLETIONS_PATH, body, cfg, timeout, context=context)
+            except InvalidInput as exc:
+                # Only a refusal that names the suffix field means "no FIM on
+                # /v1/completions"; any other 400 is the caller's own error.
+                if isinstance(exc, UnsupportedProviderFeature) or not suffix_unsupported(str(exc)):
+                    raise
+                self._check_liveness(context, phase="before infill fallback")
+                fallback = build_infill_payload(
+                    model, request.prefix, request.suffix, max_tokens=request.max_tokens,
+                    temperature=request.temperature, stop=request.stop,
+                )
+                tune_request(fallback, None, snap.document, self._env)
+                fallback_data = self._post(INFILL_PATH, fallback, cfg, timeout, context=context)
+                self._check_liveness(context, phase="during infill call")
+                fallback_served = self._check_served_model(
+                    fallback_data, explicit_model=explicit_model, operation="infill",
+                )
+                result = parse_infill_response(fallback_data, served=fallback_served)
+            else:
+                self._check_liveness(context, phase="during infill call")
+                served = self._check_served_model(
+                    data, explicit_model=explicit_model, operation="infill",
+                )
+                result = parse_completions_response(data, served=served)
+        activity_tracker.record_event(
+            "infill_outcome",
+            provider=PROVIDER_ID,
+            summary=json.dumps(
+                {"model": result.model, "endpoint": result.endpoint,
+                 "chars": len(result.text), "finish_reason": result.finish_reason},
+                sort_keys=True,
+            ),
+            model=result.model,
+            endpoint=result.endpoint,
+            chars=len(result.text),
+        )
+        return result
+
+    def infill(
+        self,
+        request: CodeInfillRequest,
+        context: OperationContext | None = None,
+    ) -> CodeInfillResponse:
+        """Fill the middle between ``request.prefix`` and ``request.suffix``.
+
+        Capability-gated: the bound model (explicit ``request.model``, else the
+        ``request.tier`` model) must be served by an endpoint that advertises
+        ``fim``.  Posts ``/v1/completions`` with ``suffix``; when the server
+        refuses that field it retries once on ``/infill``.  Never falls back to
+        another model.
+        """
+        if not isinstance(request, CodeInfillRequest):
+            raise InvalidInput("sonder-inference infill requires a CodeInfillRequest")
+        resolved_context = (
+            context
+            if context is not None
+            else (current_operation_context() or local_owner_context(correlation_id="sonder-infill"))
+        )
+        settings = self.settings()
+        target_model = self._resolve_operation_model(
+            settings, request.model, tier=request.tier, configured="", operation="infill",
+        )
+        return self._dispatch_capability_operation(
+            settings,
+            resolved_context,
+            model=target_model,
+            predicate=lambda doc: fim_supported(doc, model=target_model),
+            runner=lambda gateway: gateway._infill_here(
+                request,
+                resolved_context,
+                settings=gateway.settings(),
+                model=target_model,
+                explicit_model=None if request.model is None else target_model,
+            ),
+        )
+
 
 __all__ = [
     "API_VERSION",
@@ -4486,6 +4750,7 @@ __all__ = [
     "DEFAULT_BASE_URL",
     "DEFAULT_RERANK_BATCH_SIZE",
     "EMBEDDING_MARKERS",
+    "FIM_MARKERS",
     "ENV_ALLOW_TEXT_CAPTURE",
     "ENV_EMBED_MODEL",
     "ENV_NATIVE_TOOLS",
@@ -4512,6 +4777,7 @@ __all__ = [
     "SonderInferenceConfig",
     "SonderInferenceGateway",
     "SonderInferenceOverloaded",
+    "SonderInferencePreempted",
     "SonderInferenceResponse",
     "SonderInferenceUnreachable",
     "WORKLOAD_BY_SOURCE",
@@ -4521,6 +4787,7 @@ __all__ = [
     "direct_get_transport",
     "direct_post_transport",
     "embeddings_supported",
+    "fim_supported",
     "is_loopback_url",
     "logprobs_supported",
     "native_tools_supported",
