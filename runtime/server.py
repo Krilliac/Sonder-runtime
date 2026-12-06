@@ -249,6 +249,7 @@ from sonder_runtime.domain.campaign_expectations import (
     campaign_expected as _campaign_expected,
 )
 from sonder_runtime.domain.cloud_access import (
+    LEGACY_STORE_ERROR_PREFIX as _LEGACY_STORE_ERROR_PREFIX,
     cloud_allowed as _cloud_allowed_policy,
     cloud_disabled_message as _cloud_disabled_message,
 )
@@ -9566,8 +9567,15 @@ def admin_set_account(
     banned: str = "",
 ) -> str:
     """Update role/tier/dev flags/ban state. Admin token required."""
+    import sqlite3
+
     _maybe_live_reload()
-    ok, msg, _ = _admin_require(token, "admin")
+    # A store failure (locked/corrupt DB, disk I/O) is not a bad request: tag it
+    # so the HTTP route answers 5xx, while string callers still see "ERROR:".
+    try:
+        ok, msg, _ = _admin_require(token, "admin")
+    except (sqlite3.Error, OSError) as e:
+        return "%s %s" % (_LEGACY_STORE_ERROR_PREFIX, e)
     if not ok:
         return "ERROR: %s." % msg
     changes = {}
@@ -9581,9 +9589,14 @@ def admin_set_account(
         changes["banned"] = True
     elif str(banned).strip().lower() in ("0", "false", "no", "off", "unban"):
         changes["banned"] = False
-    conn = _open_db()
+    try:
+        conn = _open_db()
+    except (sqlite3.Error, OSError) as e:
+        return "%s %s" % (_LEGACY_STORE_ERROR_PREFIX, e)
     try:
         account = admin_auth.set_account(conn, username, **changes)
+    except (sqlite3.Error, OSError) as e:
+        return "%s %s" % (_LEGACY_STORE_ERROR_PREFIX, e)
     except Exception as e:
         return "ERROR: %s" % e
     finally:

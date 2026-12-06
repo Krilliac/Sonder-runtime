@@ -11,6 +11,7 @@ from typing import Any
 
 from sonder_runtime.application.context import bind_operation_context
 from sonder_runtime.application.ports.jobs import JobIdentity
+from sonder_runtime.domain.cloud_access import has_legacy_store_error_prefix
 from ..serve_policy import extract_request_temperature
 from .a2a_jsonrpc import dispatch_a2a_jsonrpc_route
 from .compute_fabric import dispatch_compute_job_cancel, dispatch_compute_job_submit
@@ -658,6 +659,17 @@ def dispatch_post_account_and_policy_routes(
             dev_flags=req.get("dev_flags", ""),
             banned=str(req.get("banned", "")),
         )
+        if has_legacy_store_error_prefix(out):
+            handler._send_json_payload(
+                {
+                    "error": {
+                        "message": out.removeprefix("ERROR:").strip(),
+                        "type": "server_error",
+                    }
+                },
+                status=503,
+            )
+            return True
         if has_legacy_error_prefix_fn(out):
             handler._send_json_payload(
                 {
