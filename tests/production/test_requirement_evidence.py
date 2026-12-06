@@ -55,7 +55,7 @@ def test_verified_requirement_requires_master_checkbox(tmp_path):
         '{"schema":"sonder-requirement-evidence-v1",'
         '"requirement_id":"TEST-001","revision":1,'
         '"status":"verified","claim":"Demonstration.",'
-        '"baseline_sha":"abc","verified_sha":"def",'
+        '"baseline_sha":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","verified_sha":"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",'
         '"evidence":[{"path":"tests/production/test_requirement_evidence.py"}]}\n',
         encoding="utf-8",
     )
@@ -76,7 +76,7 @@ def test_verified_requirement_rejects_missing_evidence_path(tmp_path):
         '{"schema":"sonder-requirement-evidence-v1",'
         '"requirement_id":"TEST-001","revision":1,'
         '"status":"verified","claim":"Demonstration.",'
-        '"baseline_sha":"abc","verified_sha":"def",'
+        '"baseline_sha":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","verified_sha":"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",'
         '"evidence":[{"path":"does/not/exist.py"}]}\n',
         encoding="utf-8",
     )
@@ -99,7 +99,7 @@ def test_verified_requirement_rejects_evidence_outside_repository(tmp_path):
         '{"schema":"sonder-requirement-evidence-v1",'
         '"requirement_id":"TEST-001","revision":1,'
         '"status":"verified","claim":"Demonstration.",'
-        '"baseline_sha":"abc","verified_sha":"def",'
+        '"baseline_sha":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","verified_sha":"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",'
         '"evidence":[{"path":' + json.dumps(str(outside)) + '}]}\n',
         encoding="utf-8",
     )
@@ -163,7 +163,7 @@ def _base_diff_fixture(tmp_path: Path, *, revise: bool) -> tuple[object, Path]:
             '"revision":1,"status":"implemented_unverified","claim":"Claim."}\n'
             '{"schema":"sonder-requirement-evidence-v1","requirement_id":"TEST-001",'
             '"revision":2,"status":"verified","claim":"Claim.",'
-            '"baseline_sha":"abc","verified_sha":"def",'
+            '"baseline_sha":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","verified_sha":"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",'
             '"evidence":[{"path":"proof.txt"}]}\n',
             encoding="utf-8",
         )
@@ -298,3 +298,35 @@ def test_base_diff_rejects_oversized_current_before_reading_file(tmp_path):
     assert module._base_diff_problems("HEAD") == [
         "base-diff: current evidence ledger exceeds byte ceiling"
     ]
+
+
+def _verified_problems(tmp_path, **overrides):
+    module = _checker()
+    module.SPEC = tmp_path / "spec.md"
+    module.LEDGER = tmp_path / "requirements.jsonl"
+    module.SPEC.write_text(
+        "- [x] **TEST-001 - Demonstration.** A checked claim.\n", encoding="utf-8"
+    )
+    record = {
+        "schema": "sonder-requirement-evidence-v1",
+        "requirement_id": "TEST-001", "revision": 1, "status": "verified",
+        "claim": "Demonstration.", "baseline_sha": "a" * 40,
+        "verified_sha": "b" * 40,
+        "evidence": [{"path": "tests/production/test_requirement_evidence.py"}],
+    }
+    record.update(overrides)
+    module.LEDGER.write_text(json.dumps(record) + "\n", encoding="utf-8")
+    return module.validate()
+
+
+def test_verified_record_schema_is_enforced(tmp_path):
+    assert _verified_problems(tmp_path) == []
+    for overrides in (
+        {"baseline_sha": "x"},
+        {"verified_sha": 123},
+        {"verified_sha": "G" * 40},
+        {"claim": ""},
+        {"claim": 5},
+        {"claim": ["x"]},
+    ):
+        assert _verified_problems(tmp_path, **overrides), overrides
