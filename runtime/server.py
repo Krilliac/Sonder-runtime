@@ -372,6 +372,7 @@ from sonder_runtime.domain.loop_actions import (
     loop_action_tool as _loop_action_tool,
     loop_verdict_result as _loop_verdict_result_policy,
 )
+from sonder_runtime.domain.ensemble_command import ENSEMBLE_USAGE, split_ensemble_tiers
 from sonder_runtime.domain.serve_selection import (
     allow_cloud_fallback_for_target as _allow_cloud_fallback_for_target,
     explicit_serve_selection as _explicit_serve_selection,
@@ -3543,7 +3544,13 @@ def control_command(prompt: str, history=None, session="", project="",
     if cmd in ("/mission",):
         return _mission_command(arg, project=project, request_owner=autopilot_request_owner or "")
     if cmd in ("/ensemble",):
-        return ensemble_answer(arg.strip(), project=_resolve_project(project)) if arg.strip() else "usage: /ensemble <question>   (polls several local tiers, then compounds one answer)"
+        if not arg.strip():
+            return "usage: /ensemble <question>   (polls several local tiers, then compounds one answer)"
+        _ens_tiers, _ens_question = split_ensemble_tiers(arg)
+        if not _ens_question:
+            return ENSEMBLE_USAGE
+        _ens_kwargs = {"tiers": _ens_tiers} if _ens_tiers else {}
+        return ensemble_answer(_ens_question, project=_resolve_project(project), **_ens_kwargs)
     if cmd in ("/mcp", "/convergence"):
         return _mcp_command(arg)
     if cmd in ("/learning", "/learnhealth", "/metrics"):
