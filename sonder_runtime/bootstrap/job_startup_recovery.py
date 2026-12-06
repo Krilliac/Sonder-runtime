@@ -81,6 +81,13 @@ def _recover_workflows_at_startup(
     *,
     logger: logging.Logger,
 ) -> tuple[RestartDecision, ...]:
+    """Detect abandoned workflow snapshots and mark them ``INTERRUPTED``.
+
+    Startup intentionally never auto-resumes workflow actions: re-executing
+    arbitrary tool/loop steps unattended at boot could repeat external side
+    effects.  Callers resume explicitly through
+    ``RestartRecoveryService.resume(..., resume_key=...)``.
+    """
     recovery = _resolve_workflow_recovery(application)
     if recovery is None:
         return ()
