@@ -150,6 +150,19 @@ def test_capability_reference_carries_real_effects_and_never_defaults_to_pure():
     for name in legacy_only:
         assert rows[name]["execution_class"] == "unknown", name
         assert rows[name]["effects"] == [], name
+    client = {row["name"]: row for row in reference["schemas"]["client"]["tools"]}
+    for name in legacy_only:
+        assert client[name]["execution_class"] == "unknown", name
+        assert client[name]["effects"] == [], name
+
+
+def test_wiki_names_the_real_execution_mode_request_field():
+    from pathlib import Path
+
+    wiki = (Path(__file__).resolve().parents[1] / "docs" / "wiki" / "07-agent-autopilot-fleet.md")
+    text = wiki.read_text(encoding="utf-8")
+    assert "exec_mode" not in text
+    assert "`execution_mode`" in text
 
 
 def test_operational_reference_includes_configured_pool_fields():

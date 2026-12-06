@@ -229,6 +229,10 @@ def _runtime_reference() -> dict[str, Any]:
         InMemoryToolRegistry(descriptors),
         commands=result["commands"],
         event_kinds=events.EventKind,
+        undeclared=[
+            item["name"] for item in result["tools"]
+            if item["name"] not in native_registry
+        ],
         limits=CatalogLimits(
             max_tools=max(256, len(result["tools"])),
             max_events=max(128, len(result["events"])),
@@ -248,10 +252,6 @@ def _runtime_reference() -> dict[str, Any]:
         catalogs, runtime_version="source-reference",
     )
     sdk_reference = capability_snapshot.as_dict()
-    for row in sdk_reference["tools"]:
-        if row["name"] not in native_registry:
-            row["effects"] = []
-            row["execution_class"] = "unknown"
     result["capabilities"] = {
         "schema": "sonder-runtime-capability-reference-v1",
         "catalog_digest": catalogs.digest,

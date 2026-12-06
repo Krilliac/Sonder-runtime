@@ -280,7 +280,7 @@ models. The `loaded local chat` form is deliberately no-load: it fails closed
 unless Ollama reports every selected local target as already resident. Cloud
 fanout additionally requires the operator's cloud opt-in. On a shared
 deployment, creating any fanout (local-only included, whether through
-`model_fanout`, a natural-language request, or an `exec_mode` of fanout or
+`model_fanout`, a natural-language request, or an `execution_mode` of fanout or
 ensemble) and listing recent fanouts (`/fanouts`, `model_fanout_recent`)
 require developer authorization. Local models run serially to avoid VRAM
 contention. Cloud work is bounded to two concurrent calls by default and failed
