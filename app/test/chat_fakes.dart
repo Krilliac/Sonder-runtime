@@ -114,6 +114,7 @@ class FakeChatBackend implements ChatBackend {
   Object? modeReadError;
   Object? modeWriteError;
   ClientSchemaEnvelope? clientSchema;
+  Object? clientSchemaError;
   Future<ClientReconnectResponse?> Function(ClientReconnectRequest request)?
       reconnectHandler;
   List<String> models = const ['sonder'];
@@ -231,7 +232,11 @@ class FakeChatBackend implements ChatBackend {
   }
 
   @override
-  Future<ClientSchemaEnvelope?> fetchClientSchema() async => clientSchema;
+  Future<ClientSchemaEnvelope?> fetchClientSchema() async {
+    final err = clientSchemaError;
+    if (err != null) throw err;
+    return clientSchema;
+  }
 
   @override
   Future<ClientReconnectResponse?> reconnectClient(
