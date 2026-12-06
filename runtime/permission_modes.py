@@ -1972,6 +1972,33 @@ def risk_of(tool_name: str, *, traits=None) -> str:
     return "dangerous"
 
 
+# The closed set of tools that stay usable while the permission policy is
+# degraded (corrupt, unreadable or partially accepted), so the operator can
+# still inspect status and the policy itself in order to repair it.  Every
+# other tool, whatever its risk class, is refused until the policy is healthy.
+DEGRADED_POLICY_RECOVERY_TOOLS = frozenset({
+    "status",
+    "permissions",
+    "permission_policy",
+    "policy_explain",
+    "permission_approvals",
+    "runtime_policy_status",
+    "diagnostics",
+    "help",
+    "tool_help",
+})
+
+
+def _degraded_recovery_tool(tool_name: str) -> bool:
+    """True when ``tool_name`` may run under a degraded permission policy.
+
+    The ``safe`` grade is required as well as membership, so a recovery name
+    that is ever regraded cannot be exempted by this list alone.
+    """
+    name = str(tool_name or "").strip().lstrip("/")
+    return name in DEGRADED_POLICY_RECOVERY_TOOLS and risk_of(name) == "safe"
+
+
 def _default_rule_lookup(tool_name: str) -> dict | None:
     """The production rule source: the real on-disk ``permission_rules`` policy.
 
@@ -1999,10 +2026,11 @@ def _default_rule_lookup(tool_name: str) -> dict | None:
     # A corrupt, unreadable, or partially accepted policy must not silently
     # turn an operator's explicit deny into an unattended allow.  The normal
     # first-run absence is deliberately healthy (``report.degraded`` is
-    # false), so local defaults continue to work as before.  Read-only status
-    # tools stay available during recovery; every other class is refused until
-    # the artifact is repaired rather than inheriting a permissive default.
-    if report.degraded and risk_of(tool_name) != "safe":
+    # false), so local defaults continue to work as before.  Only the named
+    # policy/status recovery tools stay available during recovery; every other
+    # tool, including other safe-class reads, is refused until the artifact is
+    # repaired rather than inheriting a permissive default.
+    if report.degraded and not _degraded_recovery_tool(tool_name):
         return {
             "pattern": "<degraded permission policy>",
             "action": DENY,
