@@ -441,3 +441,26 @@ def test_reconcile_route_does_not_fence_this_hosts_in_flight_intent(monkeypatch,
         worker_id=binding.worker_id, owner_epoch=binding.owner_epoch,
     ))
     assert journal.get(intent.intent_id).state is EffectState.COMPLETED
+
+
+def test_unknown_key_names_are_capped_in_error_messages(monkeypatch):
+    app = SimpleNamespace(lineage_query=None, worker_effect_reconciliation=lambda **_k: None)
+    httpd, thread = _start_server(monkeypatch, app, _ADMIN_CONTEXT)
+    try:
+        port = httpd.server_address[1]
+        long_key = "k" * 500
+        query = "&".join(f"{long_key}{i}=1" for i in range(20))
+        lin_status, lin_body, _ = _request(port, "GET", f"/v1/sonder/lineage?{query}")
+        assert lin_status == 400, lin_body
+        assert long_key not in lin_body["error"]["message"]
+        assert len(lin_body["error"]["message"]) < 1000
+
+        payload = {f"{long_key}{i}": 1 for i in range(20)}
+        rec_status, rec_body, _ = _request(
+            port, "POST", "/v1/admin/worker-effects/reconcile", payload
+        )
+        assert rec_status == 400, rec_body
+        assert long_key not in rec_body["error"]["message"]
+        assert len(rec_body["error"]["message"]) < 1000
+    finally:
+        _stop_server(httpd, thread)
