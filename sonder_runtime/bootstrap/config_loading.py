@@ -9,6 +9,8 @@ this module owns the bootstrap-facing diagnostic policy around that loader.
 from __future__ import annotations
 
 import logging
+import os
+from pathlib import Path
 from typing import TYPE_CHECKING, cast
 
 if TYPE_CHECKING:
@@ -17,6 +19,27 @@ if TYPE_CHECKING:
     from sonder_runtime.platform.config import SonderConfig
 
 logger = logging.getLogger(__name__)
+
+
+def _configured_path(sonder_config: object, env_name: str, filename: str) -> str | None:
+    """Resolve the user-global config file the same way ``__main__`` does.
+
+    An explicit environment variable is authoritative and returned verbatim so
+    a missing path raises ``ConfigError`` rather than falling back to defaults.
+    The conventional per-user file under ``default_home()`` is optional.
+    """
+    configured = os.environ.get(env_name, "").strip()
+    if configured:
+        return configured
+    sonder_paths: object = getattr(sonder_config, "sonder_paths", None)
+    default_home: object = getattr(sonder_paths, "default_home", None)
+    if not callable(default_home):
+        return None
+    home: object = default_home()
+    if not isinstance(home, (str, os.PathLike)):
+        return None
+    candidate = Path(home) / filename
+    return str(candidate) if candidate.is_file() else None
 
 
 def load_config_or_none() -> SonderConfig | None:
@@ -30,7 +53,14 @@ def load_config_or_none() -> SonderConfig | None:
         logger.debug(f"load_config_or_none: platform config import failed: {exc}")
         return None
     try:
-        cfg = sonder_config.load_config()
+        toml_path = _configured_path(sonder_config, "SONDER_CONFIG", "sonder.toml")
+        secrets_path = _configured_path(sonder_config, "SONDER_SECRETS", "sonder.env")
+        if toml_path is None and secrets_path is None:
+            cfg = sonder_config.load_config()
+        elif secrets_path is None:
+            cfg = sonder_config.load_config(toml_path)
+        else:
+            cfg = sonder_config.load_config(toml_path, secrets_path=secrets_path)
         logger.info(f"configuration loaded, profile={getattr(cfg, 'profile', 'unknown')!r}")
         logger.debug(f"load_config_or_none: config loaded, profile={getattr(cfg, 'profile', '?')!r}")
         return cfg
@@ -61,7 +91,14 @@ def check_config() -> Callable[[], dict[str, str]]:
     def check() -> dict[str, str]:
         logger.debug("check_config: executing config validation")
         try:
-            config = sonder_config.load_config()
+            toml_path = _configured_path(sonder_config, "SONDER_CONFIG", "sonder.toml")
+            secrets_path = _configured_path(sonder_config, "SONDER_SECRETS", "sonder.env")
+            if toml_path is None and secrets_path is None:
+                config = sonder_config.load_config()
+            elif secrets_path is None:
+                config = sonder_config.load_config(toml_path)
+            else:
+                config = sonder_config.load_config(toml_path, secrets_path=secrets_path)
         except sonder_config.ConfigError as exc:
             logger.error(f"configuration is invalid, doctor check reports failure", exc_info=True)
             logger.warning(f"configuration is invalid: {exc}")
