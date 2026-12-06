@@ -556,8 +556,8 @@ def apply_typed_config(
         raise RuntimeError("bind TLS proxy declaration must be a boolean")
     if type(getattr(server_config, "public_hosting", False)) is not bool:
         raise RuntimeError("public hosting declaration must be a boolean")
-    if type(getattr(server_config, "a2a_enabled", False)) is not bool:
-        raise RuntimeError("A2A opt-in declaration must be a boolean")
+    if type(getattr(server_config, "a2a_prebuild_handler", False)) is not bool:
+        raise RuntimeError("A2A prebuild handler declaration must be a boolean")
     logger = serve_mod._serve_logger
     logger.debug("configure_typed_config: binding server config to HTTP boundary")
     logger.info(
@@ -624,7 +624,7 @@ def apply_typed_config(
     serve_mod.TLS_TERMINATED_BY_PROXY = server_config.tls_terminated_by_proxy
     serve_mod.ALLOW_REGISTRATION = server_config.allow_registration
     serve_mod.PUBLIC_HOSTING = bool(getattr(server_config, "public_hosting", False))
-    serve_mod.A2A_ENABLED = bool(getattr(server_config, "a2a_enabled", False))
+    serve_mod.A2A_PREBUILD_HANDLER = bool(getattr(server_config, "a2a_prebuild_handler", False))
     serve_mod.MAX_REQUEST_BYTES = max(
         1, min(16 * 1024 * 1024, server_config.max_request_bytes),
     )

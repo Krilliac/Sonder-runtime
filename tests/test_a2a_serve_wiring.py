@@ -1,4 +1,12 @@
-"""Startup wiring and off-by-default opt-in tests for A2A in serve.py (R44)."""
+"""Startup prebuild and off-by-default tests for A2A handler wiring in serve.py (R44).
+
+``ServerConfig.a2a_prebuild_handler`` / ``SONDER_A2A_PREBUILD_HANDLER`` controls
+only whether ``serve.main()`` pre-builds and registers ``_A2A_REQUEST_HANDLER``
+at startup.  It does NOT switch ``POST /a2a`` or
+``GET /.well-known/agent-card.json`` off; both routes remain admin-gated and
+continue answering via lazy construction when prebuilding is off, matching
+``origin/main``.
+"""
 from __future__ import annotations
 
 import http.client
@@ -113,28 +121,32 @@ def _run_serve_main(
     serve.main(config, _server_factory=_Listener, _close_default_resources=False)
 
 
-def test_a2a_opt_in_is_off_by_default_in_config_and_env(monkeypatch, tmp_path):
-    monkeypatch.delenv("SONDER_A2A_ENABLED", raising=False)
-    assert runtime_config.ServerConfig().a2a_enabled is False
+def test_a2a_prebuild_flag_is_off_by_default_in_config_and_env(monkeypatch, tmp_path):
+    monkeypatch.delenv("SONDER_A2A_PREBUILD_HANDLER", raising=False)
+    assert runtime_config.ServerConfig().a2a_prebuild_handler is False
     loaded = runtime_config.load_config(
         env={"SONDER_STATE_HOME": str(tmp_path)},
     )
-    assert loaded.server.a2a_enabled is False
+    assert loaded.server.a2a_prebuild_handler is False
 
     opted_in = runtime_config.load_config(
-        env={"SONDER_STATE_HOME": str(tmp_path), "SONDER_A2A_ENABLED": "1"},
+        env={"SONDER_STATE_HOME": str(tmp_path), "SONDER_A2A_PREBUILD_HANDLER": "1"},
     )
-    assert opted_in.server.a2a_enabled is True
+    assert opted_in.server.a2a_prebuild_handler is True
 
     with pytest.raises(runtime_config.ConfigError):
         runtime_config.load_config(
-            env={"SONDER_STATE_HOME": str(tmp_path), "SONDER_A2A_ENABLED": "maybe"},
+            env={"SONDER_STATE_HOME": str(tmp_path), "SONDER_A2A_PREBUILD_HANDLER": "maybe"},
         )
 
 
-def test_serve_main_leaves_a2a_unwired_by_default(monkeypatch, tmp_path):
-    monkeypatch.delenv("SONDER_A2A_ENABLED", raising=False)
-    monkeypatch.setattr(serve, "A2A_ENABLED", False)
+def test_serve_main_skips_prebuild_by_default_without_disabling_a2a_routes(monkeypatch, tmp_path):
+    """When a2a_prebuild_handler is False (default), serve.main() does not pre-build
+    _A2A_REQUEST_HANDLER, while POST /a2a and GET /.well-known/agent-card.json remain
+    live (admin-gated) exactly as on origin/main."""
+    monkeypatch.delenv("SONDER_A2A_PREBUILD_HANDLER", raising=False)
+    monkeypatch.delenv("SONDER_A2A_BASE_URL", raising=False)
+    monkeypatch.setattr(serve, "A2A_PREBUILD_HANDLER", False)
     monkeypatch.setattr(serve, "_A2A_REQUEST_HANDLER", None)
     monkeypatch.setattr(serve, "HOST", "127.0.0.1")
 
@@ -147,24 +159,63 @@ def test_serve_main_leaves_a2a_unwired_by_default(monkeypatch, tmp_path):
 
     monkeypatch.setattr(serve, "configure_a2a_request_handler", spy_configure)
     observed: list[object] = []
+    route_checks: list[tuple[int, int]] = []
+    application = _make_application()
+
+    def check_default_state():
+        observed.append(serve._A2A_REQUEST_HANDLER)
+        monkeypatch.setattr(serve, "_maybe_live_reload", lambda: None)
+        monkeypatch.setattr(serve, "API_KEY", "")
+        monkeypatch.setattr(serve, "AUTH_MODE", "local-open")
+        monkeypatch.setattr(serve, "REQUIRE_ACCOUNT", False)
+        monkeypatch.setattr(serve.Handler, "_auth_rate_limited", lambda _self: False)
+        httpd = ThreadingHTTPServer(("127.0.0.1", 0), serve.Handler)
+        thread = threading.Thread(target=httpd.serve_forever, daemon=True)
+        thread.start()
+        try:
+            conn = http.client.HTTPConnection("127.0.0.1", httpd.server_address[1], timeout=10)
+            conn.request("GET", "/.well-known/agent-card.json")
+            card_resp = conn.getresponse()
+            card_status = card_resp.status
+            card_resp.read()
+            conn.request(
+                "POST",
+                "/a2a",
+                body=json.dumps({
+                    "jsonrpc": "2.0",
+                    "id": 1,
+                    "method": "GetExtendedAgentCard",
+                    "params": {},
+                }),
+                headers={"Content-Type": "application/json"},
+            )
+            rpc_resp = conn.getresponse()
+            rpc_status = rpc_resp.status
+            rpc_resp.read()
+            conn.close()
+            route_checks.append((card_status, rpc_status))
+        finally:
+            httpd.shutdown()
+            httpd.server_close()
+            thread.join(timeout=5)
 
     _run_serve_main(
         monkeypatch,
         tmp_path,
-        _make_application(),
+        application,
         config=None,
-        on_serve_forever=lambda: observed.append(serve._A2A_REQUEST_HANDLER),
+        on_serve_forever=check_default_state,
     )
 
     assert configure_calls == []
     assert observed == [None]
     assert serve._A2A_REQUEST_HANDLER is None
+    assert route_checks == [(200, 200)]
 
 
-def test_serve_main_wires_and_detaches_a2a_handler_when_opted_in_via_env(monkeypatch, tmp_path):
-    monkeypatch.setenv("SONDER_A2A_ENABLED", "1")
+def test_serve_main_prebuilds_and_detaches_a2a_handler_when_flag_is_on(monkeypatch, tmp_path):
     monkeypatch.delenv("SONDER_A2A_BASE_URL", raising=False)
-    monkeypatch.setattr(serve, "A2A_ENABLED", False)
+    monkeypatch.setattr(serve, "A2A_PREBUILD_HANDLER", True)
     monkeypatch.setattr(serve, "_A2A_REQUEST_HANDLER", None)
     monkeypatch.setattr(serve, "HOST", "127.0.0.1")
 
@@ -188,7 +239,7 @@ def test_serve_main_wires_and_detaches_a2a_handler_when_opted_in_via_env(monkeyp
         monkeypatch.setattr(serve, "AUTH_MODE", "local-open")
         monkeypatch.setattr(serve, "REQUIRE_ACCOUNT", False)
         monkeypatch.setattr(serve.Handler, "_auth_rate_limited", lambda _self: False)
-        # Ensure POST /a2a uses the pre-configured _A2A_REQUEST_HANDLER rather than rebuilding.
+        # Ensure POST /a2a uses the pre-built _A2A_REQUEST_HANDLER rather than rebuilding.
         monkeypatch.setattr(
             serve,
             "build_application_a2a_handler",
@@ -238,21 +289,23 @@ def test_serve_main_wires_and_detaches_a2a_handler_when_opted_in_via_env(monkeyp
     assert body["result"]["agentCard"]["skills"][0]["id"] == "review"
 
 
-def test_serve_main_honors_typed_config_a2a_opt_in_and_preserves_custom_handler(
+def test_serve_main_honors_typed_config_prebuild_flag_and_preserves_custom_handler(
     monkeypatch, tmp_path
 ):
-    monkeypatch.delenv("SONDER_A2A_ENABLED", raising=False)
-    monkeypatch.setattr(serve, "A2A_ENABLED", False)
+    monkeypatch.delenv("SONDER_A2A_PREBUILD_HANDLER", raising=False)
+    monkeypatch.setattr(serve, "A2A_PREBUILD_HANDLER", False)
     monkeypatch.setattr(serve, "_A2A_REQUEST_HANDLER", None)
     monkeypatch.setattr(serve, "HOST", "127.0.0.1")
 
     def fake_apply_typed(cfg):
-        serve.A2A_ENABLED = bool(cfg.server.a2a_enabled)
+        serve.A2A_PREBUILD_HANDLER = bool(cfg.server.a2a_prebuild_handler)
 
     monkeypatch.setattr(serve, "configure_typed_config", fake_apply_typed)
 
     enabled_cfg = runtime_config.SonderConfig(
-        server=runtime_config.ServerConfig(host="127.0.0.1", port=11435, a2a_enabled=True),
+        server=runtime_config.ServerConfig(
+            host="127.0.0.1", port=11435, a2a_prebuild_handler=True,
+        ),
     )
     seen_enabled: list[object] = []
     _run_serve_main(
