@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import time
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
@@ -10,6 +11,7 @@ from typing import Any
 from sonder_runtime.adapters.persistence.durable_continuation import (
     SQLiteDurableContinuationRepository,
 )
+from sonder_runtime.adapters.filesystem.file_ops import _reject_network_path
 from sonder_runtime.adapters.subagents import LocalSubagentProvider
 from sonder_runtime.application.agents.delegation_service import DelegationService
 from sonder_runtime.application.agents.lineage_delegation import WorkspaceAssignment
@@ -38,13 +40,15 @@ def _compose_durable_workflow(
     tmp_path: Path,
     *,
     fail_first: bool = False,
+    step_delay: float = 0.0,
+    block_role: str = "",
 ) -> tuple[
     SQLiteDurableContinuationRepository,
     ContinuationWorkerRegistry,
     DelegationService,
     AgentWorkflowService,
     Path,
-     list[tuple[str, str, str]],
+    list[tuple[str, str, str]],
 ]:
     repo_root = tmp_path / "repo"
     repo_root.mkdir(parents=True, exist_ok=True)
@@ -75,6 +79,13 @@ def _compose_durable_workflow(
         def runner(_state: Any, save: Any, _control: Any) -> str:
             observed_calls.append((child_id, role, request.prompt))
             save({"step": 1, "role": role})
+            if block_role and role == block_role:
+                deadline = time.monotonic() + 30.0
+                while not _control.cancelled and time.monotonic() < deadline:
+                    time.sleep(0.02)
+                raise RuntimeError("blocked step observed cancellation")
+            if step_delay:
+                time.sleep(step_delay)
             if fail_first and role == "architect":
                 raise RuntimeError("planner failed intentionally")
             if ":hyp:1" in child_id:
@@ -104,7 +115,7 @@ def _compose_durable_workflow(
             root_id, budget, owner_id=owner_id,
         ),
     )
-    workflow = AgentWorkflowService(delegation)
+    workflow = AgentWorkflowService(delegation, path_guard=_reject_network_path)
     return repository, registry, delegation, workflow, repo_root, observed_calls
 
 
@@ -261,6 +272,132 @@ def test_agent_workflow_default_ships_without_speculative_proposals_and_fails_cl
     assert [child_id for child_id, _, _ in fail_observed] == ["wf-fail:1:architect"]
 
 
+def test_agent_workflow_step_timeout_cancels_child_and_no_later_role_runs(
+    tmp_path: Path,
+) -> None:
+    repository, _registry, _delegation, workflow, repo_root, observed = _compose_durable_workflow(
+        tmp_path, block_role="editor",
+    )
+    context = local_owner_context(
+        correlation_id="wf-timeout",
+        workspace_roots=(repo_root,),
+        timeout_seconds=60.0,
+    )
+    outcome = workflow.run(
+        workflow_id="wf-timeout",
+        prompt="Block the coder past its step timeout.",
+        workspace=WorkspaceAssignment((str(repo_root),), (str(repo_root),)),
+        context=context,
+        roles=("planner", "coder", "reviewer"),
+        step_timeout=0.5,
+    )
+    assert outcome.state.status is AgentWorkflowStatus.FAILED
+    assert [role for _child, role, _prompt in observed] == ["architect", "editor"]
+    assert tuple(step.role for step in outcome.state.results) == (
+        AgentRole.ARCHITECT,
+        AgentRole.EDITOR,
+    )
+    record = repository.get("wf-timeout:2:editor")
+    assert record is not None
+    assert record.cancellation_requested is True
+    assert "timed out" in (record.cancellation_reason or "")
+
+
+def test_agent_workflow_http_route_honours_timeout_under_short_lifecycle_deadline(
+    tmp_path: Path,
+) -> None:
+    from sonder_runtime.interfaces.http.facades import agent_workflow_routes
+
+    _repo, _registry, _delegation, workflow, repo_root, observed = _compose_durable_workflow(
+        tmp_path, step_delay=0.4,
+    )
+    app = SimpleNamespace(agent_workflow_service=lambda: workflow)
+    sent: list[tuple[int, dict[str, Any]]] = []
+
+    class _Handler:
+        def _correlation(self) -> str:
+            return "http-corr-deadline"
+
+        def _send_auth_error(self) -> None:
+            sent.append((401, {}))
+
+        def _send_json_payload(
+            self, payload: dict[str, Any], status: int = 200, headers: Any = None
+        ) -> None:
+            del headers
+            sent.append((status, payload))
+
+    class _Policy:
+        def allow_action(self) -> str:
+            return "allow"
+
+        def decide_for_caller(self, _tool: str, **_kwargs: Any) -> Any:
+            return SimpleNamespace(action="allow", reason="")
+
+        def forget_spent_approval(self) -> None:
+            return None
+
+    serve_mod = SimpleNamespace(
+        _serve_logger=SimpleNamespace(exception=lambda *a, **k: None),
+        _admin_authorized=lambda _ctx: True,
+        # Production's lifecycle context carries a short operation deadline.
+        _http_debug_context=lambda _ctx, corr: local_owner_context(
+            correlation_id=corr,
+            source="http",
+            workspace_roots=(repo_root,),
+            timeout_seconds=0.3,
+        ),
+        permission_policy=_Policy(),
+    )
+
+    def envelope(code: str, message: str, corr: str, *, retryable: bool = False) -> dict[str, Any]:
+        return {"error": {"code": code, "message": message, "correlation_id": corr}}
+
+    agent_workflow_routes.handle_agent_workflow(
+        _Handler(),
+        serve_mod,
+        {
+            "prompt": "Run three slow steps under a short lifecycle deadline.",
+            "roles": ["planner", "coder", "reviewer"],
+            "workflow_id": "http-deadline",
+            "timeout_seconds": 30,
+        },
+        {"authorized": True},
+        default_app_fn=lambda: app,
+        error_envelope_fn=envelope,
+    )
+    assert sent[-1][0] == 200, sent[-1]
+    assert sent[-1][1]["status"] == "succeeded"
+    assert [role for _child, role, _prompt in observed] == ["architect", "editor", "reviewer"]
+
+
+def test_agent_workflow_caller_roles_are_ordered_and_gate_writes() -> None:
+    import pytest
+
+    from sonder_runtime.application.agents.lineage_delegation import IntegrationError
+    from sonder_runtime.application.agents.workflow_integration import (
+        resolve_caller_workflow_roles,
+        workflow_deadline_seconds,
+    )
+
+    assert resolve_caller_workflow_roles(("planner", "coder", "reviewer"), allow_write=True) == (
+        AgentRole.ARCHITECT,
+        AgentRole.EDITOR,
+        AgentRole.REVIEWER,
+    )
+    assert len(resolve_caller_workflow_roles(None, allow_write=True)) == 6
+    with pytest.raises(IntegrationError, match="default order"):
+        resolve_caller_workflow_roles(("reviewer", "planner"), allow_write=False)
+    with pytest.raises(IntegrationError, match="requires the reviewer"):
+        resolve_caller_workflow_roles(("editor", "integrator"), allow_write=True)
+    # Read-only runs may still choose a shorter chain.
+    assert resolve_caller_workflow_roles(("editor", "integrator"), allow_write=False) == (
+        AgentRole.EDITOR,
+        AgentRole.INTEGRATOR,
+    )
+    assert workflow_deadline_seconds(role_count=3, hypothesis_count=2, step_timeout=10.0) == 50.0
+
+
 def test_agent_workflow_mcp_tool_registered_and_drives_planner_coder_reviewer(
     tmp_path: Path,
 ) -> None:
@@ -334,6 +471,20 @@ def test_agent_workflow_mcp_tool_registered_and_drives_planner_coder_reviewer(
     )
     assert refused_outside.startswith("ERROR: agent_workflow:")
 
+    writable = json.loads(tools["agent_workflow"](
+        prompt="Write-enabled planner, coder, reviewer.",
+        roles=["planner", "coder", "reviewer"],
+        workflow_id="mcp-wf-write",
+        allow_write=True,
+    ))
+    assert writable["ok"] is True and writable["read_only"] is False
+
+    for bad_roles in (["editor", "integrator"], ["reviewer", "planner"]):
+        refused_roles = tools["agent_workflow"](
+            prompt="Skip the reviewer.", roles=bad_roles, allow_write=True,
+        )
+        assert refused_roles.startswith("ERROR: agent_workflow:")
+
 
 def test_agent_workflow_http_route_drives_planner_coder_reviewer_and_enforces_auth(
     tmp_path: Path,
@@ -360,12 +511,14 @@ def test_agent_workflow_http_route_drives_planner_coder_reviewer_and_enforces_au
         def __init__(self, *, allow: bool = True) -> None:
             self.allow = allow
             self.forgotten = 0
+            self.arguments: list[dict[str, Any]] = []
 
         def allow_action(self) -> str:
             return "allow"
 
-        def decide_for_caller(self, tool_name: str, **_kwargs: Any) -> Any:
+        def decide_for_caller(self, tool_name: str, **kwargs: Any) -> Any:
             assert tool_name == "agent_workflow"
+            self.arguments.append(dict(kwargs["arguments"]))
             return SimpleNamespace(
                 action="allow" if self.allow else "deny",
                 reason="denied by plan mode",
@@ -398,8 +551,11 @@ def test_agent_workflow_http_route_drives_planner_coder_reviewer_and_enforces_au
             self.status = status
             self.body = payload
 
+    policies: list[_FakePolicy] = []
+
     def make_serve_mod(*, policy_allow: bool = True) -> Any:
         policy = _FakePolicy(allow=policy_allow)
+        policies.append(policy)
         return SimpleNamespace(
             _serve_logger=SimpleNamespace(
                 warning=lambda *a, **k: None,
@@ -482,6 +638,22 @@ def test_agent_workflow_http_route_drives_planner_coder_reviewer_and_enforces_au
     )
     assert escaped.status == 403
 
+    # 5b. Unknown field -> 400; reordered roles with writes -> 400; UNC workspace -> 403
+    unknown = invoke(
+        {"prompt": "hi", "surprise": 1}, {"authorized": True, "is_admin": True},
+    )
+    assert unknown.status == 400
+    skipped = invoke(
+        {"prompt": "hi", "roles": ["editor", "integrator"], "allow_write": True},
+        {"authorized": True, "is_admin": True},
+    )
+    assert skipped.status == 400
+    unc = invoke(
+        {"prompt": "hi", "workspace_root": "\\\\host\\share\\x"},
+        {"authorized": True, "is_admin": True},
+    )
+    assert unc.status == 403
+
     # 6. Valid admin request driving planner, coder, reviewer + hypotheses -> 200
     ok_res = invoke(
         {
@@ -508,3 +680,8 @@ def test_agent_workflow_http_route_drives_planner_coder_reviewer_and_enforces_au
         "http-wf-1:hyp:1",
         "http-wf-1:hyp:2",
     }
+    # The approval digest sees the whole validated request, not a subset.
+    approved = policies[-1].arguments[-1]
+    assert approved["prompt"] == "Drive planner, coder, and reviewer via HTTP."
+    assert approved["hypotheses"] == ["check index lookup", "check linear scan"]
+    assert approved["timeout_seconds"] == 120.0

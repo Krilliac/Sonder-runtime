@@ -1,6 +1,6 @@
 {
   "capabilities": {
-    "catalog_digest": "221128db2b9abd714b96cd5b1602bd3f53d6ba820e6cc616d4712d0391336216",
+    "catalog_digest": "85633a90b47e51d22923a1a94ed1674e3746296903668b64966d00abcf8a7ee4",
     "operational": {
       "compute": {
         "configured_peer_count": "integer",
@@ -70,7 +70,7 @@
     "schema": "sonder-runtime-capability-reference-v1",
     "sdk": {
       "authorization": "runtime-evaluated",
-      "catalog_digest": "221128db2b9abd714b96cd5b1602bd3f53d6ba820e6cc616d4712d0391336216",
+      "catalog_digest": "85633a90b47e51d22923a1a94ed1674e3746296903668b64966d00abcf8a7ee4",
       "mcp_versions": [
         "2025-11-25",
         "2025-06-18",
@@ -409,7 +409,7 @@
           "name": "agent_lane"
         },
         {
-          "description": "Run a bounded multi-role agent workflow (for example planner, coder, reviewer) with optional speculative hypothesis fan-in over durable child lineage.",
+          "description": "Run a bounded multi-role agent workflow with optional speculative hypothesis fan-in over durable child lineage.\n\nroles: ordered subset of the default chain (explorer, architect, editor, verifier, reviewer, integrator); aliases scout/researcher/general, planner/plan, coder/code, tester/build-test. Omit for the whole chain. timeout_seconds applies to each role step and each hypothesis child; the workflow deadline is that value times the number of steps.",
           "effects": [],
           "execution_class": "pure",
           "input_schema": {
@@ -10364,7 +10364,7 @@
         }
       ],
       "risk": "ask",
-      "summary": "Run a bounded multi-role agent workflow (for example planner, coder, reviewer) with optional speculative hypothesis fan-in over durable child lineage.",
+      "summary": "Run a bounded multi-role agent workflow with optional speculative hypothesis fan-in over durable child lineage.",
       "tool": "agent_workflow"
     },
     {
@@ -23947,7 +23947,7 @@
     "schemas": 4,
     "tools": 275
   },
-  "digest": "5e3d1f3671c352b27a4873f3a81eb13a8fd50348e5b6298c054cc2d70fdc3db1",
+  "digest": "e08e5545dabc11f6c9dbf880c7a1210c3c6fe3d47c893d12b7308f7b93d5a672",
   "events": [
     {
       "name": "session.started",
@@ -27478,9 +27478,9 @@
   ],
   "schema": "sonder-runtime-document-reference-v1",
   "schemas": {
-    "catalog_digest": "221128db2b9abd714b96cd5b1602bd3f53d6ba820e6cc616d4712d0391336216",
+    "catalog_digest": "85633a90b47e51d22923a1a94ed1674e3746296903668b64966d00abcf8a7ee4",
     "client": {
-      "digest": "221128db2b9abd714b96cd5b1602bd3f53d6ba820e6cc616d4712d0391336216",
+      "digest": "85633a90b47e51d22923a1a94ed1674e3746296903668b64966d00abcf8a7ee4",
       "events": [
         {
           "name": "approval.denied",
@@ -28988,7 +28988,7 @@
           {
             "name": "agent_workflow",
             "schema_available": true,
-            "summary": "Run a bounded multi-role agent workflow (for example planner, coder, reviewer) with optional speculative hypothesis fan-in over durable child lineage."
+            "summary": "Run a bounded multi-role agent workflow with optional speculative hypothesis fan-in over durable child lineage.\n\nroles: ordered subset of the default chain (explorer, architect, editor, verifier, reviewer, integrator); aliases scout/researcher/general, planner/plan, coder/code, tester/build-test. Omit for the whole chain. timeout_seconds applies to each role step and each hypothesis child; the workflow deadline is that value times the number of steps."
           },
           {
             "name": "apply_learned",
@@ -30633,7 +30633,7 @@
           "name": "agent_lane"
         },
         {
-          "description": "Run a bounded multi-role agent workflow (for example planner, coder, reviewer) with optional speculative hypothesis fan-in over durable child lineage.",
+          "description": "Run a bounded multi-role agent workflow with optional speculative hypothesis fan-in over durable child lineage.\n\nroles: ordered subset of the default chain (explorer, architect, editor, verifier, reviewer, integrator); aliases scout/researcher/general, planner/plan, coder/code, tester/build-test. Omit for the whole chain. timeout_seconds applies to each role step and each hypothesis child; the workflow deadline is that value times the number of steps.",
           "effects": [],
           "execution_class": "pure",
           "input_schema": {
@@ -41687,7 +41687,7 @@
           "name": "agent_lane"
         },
         {
-          "description": "Run a bounded multi-role agent workflow (for example planner, coder, reviewer) with optional speculative hypothesis fan-in over durable child lineage.",
+          "description": "Run a bounded multi-role agent workflow with optional speculative hypothesis fan-in over durable child lineage.\n\nroles: ordered subset of the default chain (explorer, architect, editor, verifier, reviewer, integrator); aliases scout/researcher/general, planner/plan, coder/code, tester/build-test. Omit for the whole chain. timeout_seconds applies to each role step and each hypothesis child; the workflow deadline is that value times the number of steps.",
           "inputSchema": {
             "properties": {
               "allow_write": {
@@ -51086,7 +51086,7 @@
         },
         {
           "function": {
-            "description": "Run a bounded multi-role agent workflow (for example planner, coder, reviewer) with optional speculative hypothesis fan-in over durable child lineage.",
+            "description": "Run a bounded multi-role agent workflow with optional speculative hypothesis fan-in over durable child lineage.\n\nroles: ordered subset of the default chain (explorer, architect, editor, verifier, reviewer, integrator); aliases scout/researcher/general, planner/plan, coder/code, tester/build-test. Omit for the whole chain. timeout_seconds applies to each role step and each hypothesis child; the workflow deadline is that value times the number of steps.",
             "name": "agent_workflow",
             "parameters": {
               "properties": {
@@ -61255,7 +61255,7 @@
       }
     },
     {
-      "description": "Run a bounded multi-role agent workflow (for example planner, coder, reviewer) with optional speculative hypothesis fan-in over durable child lineage.",
+      "description": "Run a bounded multi-role agent workflow with optional speculative hypothesis fan-in over durable child lineage.\n\nroles: ordered subset of the default chain (explorer, architect, editor, verifier, reviewer, integrator); aliases scout/researcher/general, planner/plan, coder/code, tester/build-test. Omit for the whole chain. timeout_seconds applies to each role step and each hypothesis child; the workflow deadline is that value times the number of steps.",
       "name": "agent_workflow",
       "parameters": {
         "properties": {

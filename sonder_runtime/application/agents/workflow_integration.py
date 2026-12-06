@@ -15,6 +15,7 @@ import uuid
 from collections.abc import Callable, Iterable, Mapping, Sequence
 from dataclasses import dataclass
 from enum import Enum
+from pathlib import Path
 from types import MappingProxyType
 
 from sonder_runtime.application.agents.delegation_service import (
@@ -58,6 +59,7 @@ logger = logging.getLogger(__name__)
 MAX_WORKFLOW_ID_CHARS = 128
 MAX_WORKFLOW_PROMPT_CHARS = 16_000
 MAX_STEP_OUTPUT_PREVIEW_CHARS = 4_000
+CANCEL_GRACE_SECONDS = 5.0
 
 ROLE_ALIASES: Mapping[str, AgentRole] = MappingProxyType({
     "explorer": AgentRole.EXPLORER,
@@ -101,6 +103,47 @@ def resolve_workflow_roles(
     if not ordered or len(set(ordered)) != len(ordered):
         raise IntegrationError("workflow roles must be unique and non-empty")
     return ordered
+
+
+def resolve_caller_workflow_roles(
+    roles: Iterable[AgentRole | str] | None,
+    *,
+    allow_write: bool,
+) -> tuple[AgentRole, ...]:
+    """Validate roles chosen by an HTTP or MCP caller against the default graph.
+
+    A caller may drop roles but never reorder them, and may not reach the
+    integrator with write access unless the reviewer also runs.  Trusted
+    in-process composition keeps using :func:`resolve_workflow_roles`.
+    """
+    resolved = resolve_workflow_roles(roles)
+    if roles is not None:
+        default_order = default_role_workflow().topological_order()
+        positions = [default_order.index(role) for role in resolved]
+        if positions != sorted(positions):
+            raise IntegrationError(
+                "workflow roles must follow the default order: "
+                + ", ".join(role.value for role in default_order)
+            )
+    if (
+        allow_write
+        and AgentRole.INTEGRATOR in resolved
+        and AgentRole.REVIEWER not in resolved
+    ):
+        raise IntegrationError("a write workflow with an integrator requires the reviewer role")
+    return resolved
+
+
+def workflow_deadline_seconds(
+    *,
+    role_count: int,
+    hypothesis_count: int,
+    step_timeout: float,
+) -> float:
+    """Total wall-clock allowance: ``step_timeout`` per role and per hypothesis child."""
+    if role_count < 1 or hypothesis_count < 0 or step_timeout <= 0:
+        raise IntegrationError("workflow deadline inputs are out of bounds")
+    return float(step_timeout) * (role_count + hypothesis_count)
 
 
 class AgentWorkflowStatus(str, Enum):
@@ -256,8 +299,10 @@ class AgentWorkflowService:
         delegation: DelegationService,
         *,
         roles: Iterable[AgentRole | str] | None = None,
+        path_guard: Callable[[str], str] | None = None,
     ) -> None:
         self._delegation = delegation
+        self._path_guard = path_guard
         catalog = {preset.role: preset for preset in complete_builtin_presets()}
         ordered = resolve_workflow_roles(roles)
         if any(role not in catalog for role in ordered):
@@ -266,12 +311,39 @@ class AgentWorkflowService:
         self._presets = catalog
 
     @property
-    def delegation(self) -> DelegationService:
-        return self._delegation
-
-    @property
     def roles(self) -> tuple[AgentRole, ...]:
         return self._roles
+
+    def resolve_workspace(
+        self,
+        allowed_roots: Sequence[Path],
+        workspace_root: str,
+        *,
+        allow_write: bool,
+    ) -> WorkspaceAssignment:
+        """Confine a caller workspace to the configured roots (MCP and HTTP share this).
+
+        The composition root injects ``file_ops._reject_network_path`` as the
+        path guard.  It runs on the raw text before any filesystem call, so a
+        UNC or device spelling never reaches ``Path.resolve``.  Without a
+        guard a caller-chosen ``workspace_root`` is refused (fail closed).
+        """
+        roots = tuple(root.resolve(strict=False) for root in allowed_roots)
+        if not roots:
+            raise PermissionError("no workspace roots are configured for agent workflows")
+        text = workspace_root.strip()
+        if text:
+            if any(ord(ch) < 32 or ord(ch) == 127 for ch in workspace_root):
+                raise PermissionError("workspace path contains control characters")
+            if self._path_guard is None:
+                raise PermissionError("workspace_root is unavailable without a path guard")
+            target = Path(self._path_guard(text)).resolve(strict=False)
+            if not any(target == root or root in target.parents for root in roots):
+                raise PermissionError("workspace_root is outside the configured workspace roots")
+            read_roots: tuple[str, ...] = (str(target),)
+        else:
+            read_roots = tuple(str(root) for root in roots)
+        return WorkspaceAssignment(read_roots, read_roots if allow_write else ())
 
     def start(
         self,
@@ -351,10 +423,16 @@ class AgentWorkflowService:
             parent_request, parent_result, resolved_proposal, context=context,
         )
         child_results: dict[str, SubagentResult] = {}
-        for item in dispatched:
-            child_res = item.handle.result(timeout=timeout)
-            self._delegation.integrate(item.request, child_res)
-            child_results[item.request.lineage.child_id] = child_res
+        try:
+            for item in dispatched:
+                child_res = item.handle.result(timeout=timeout)
+                self._delegation.integrate(item.request, child_res)
+                child_results[item.request.lineage.child_id] = child_res
+        except TimeoutError:
+            for item in dispatched:
+                if item.request.lineage.child_id not in child_results:
+                    item.handle.cancel(reason="hypothesis exploration timed out")
+            raise
         if artifact_readiness is not None:
             resolved_readiness: tuple[ArtifactReadiness, ...] = tuple(artifact_readiness)
         elif verify_artifact is not None:
@@ -410,7 +488,7 @@ class AgentWorkflowService:
         runner = (
             self
             if roles is None
-            else AgentWorkflowService(self._delegation, roles=roles)
+            else AgentWorkflowService(self._delegation, roles=roles, path_guard=self._path_guard)
         )
         effective_wf_id = (
             self._required(workflow_id, "workflow_id")
@@ -447,7 +525,7 @@ class AgentWorkflowService:
             active_role = dispatch.state.active_role
             if active_role is None:
                 raise IntegrationError("running workflow dispatch has no active role")
-            result = dispatch.handle.result(timeout=step_timeout)
+            result = self._await_step_result(dispatch.handle, step_timeout)
             verification: Iterable[str] = ()
             artifacts: Iterable[str] = ()
             if step_verifier is not None and result.status is SubagentStatus.SUCCEEDED:
@@ -476,6 +554,30 @@ class AgentWorkflowService:
             steps=tuple(steps),
             hypothesis_outcome=hypothesis_outcome,
         )
+
+    @staticmethod
+    def _await_step_result(
+        handle: SubagentHandle,
+        timeout: float | None,
+    ) -> SubagentResult:
+        """Wait for one step; a timed-out child is cancelled before the error surfaces.
+
+        Cancellation is cooperative.  When the child reaches its cancelled
+        terminal state within the grace period the caller integrates that
+        result and the workflow terminates as FAILED; otherwise the original
+        ``TimeoutError`` propagates, but only after the cancel was requested,
+        so no later role runs and the child is not left holding write roots.
+        """
+        try:
+            return handle.result(timeout=timeout)
+        except TimeoutError:
+            handle.cancel(reason="workflow step timed out")
+            try:
+                return handle.result(timeout=CANCEL_GRACE_SECONDS)
+            except TimeoutError:
+                raise TimeoutError(
+                    "workflow step timed out and the child did not stop after cancellation"
+                ) from None
 
     def _advance_step(
         self,

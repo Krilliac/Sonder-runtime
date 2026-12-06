@@ -14,11 +14,12 @@ from collections.abc import Callable, Sequence
 from pathlib import Path
 from typing import Any, Protocol, TypeVar
 
-from ..application.agents.lineage_delegation import (
-    IntegrationError,
-    WorkspaceAssignment,
+from ..application.agents.lineage_delegation import IntegrationError
+from ..application.agents.workflow_integration import (
+    AgentWorkflowService,
+    resolve_caller_workflow_roles,
+    workflow_deadline_seconds,
 )
-from ..application.agents.workflow_integration import AgentWorkflowService
 from ..application.context import local_owner_context
 from ..domain.cloud_access import LEGACY_ERROR_PREFIX
 from ..domain.common.errors import SonderError
@@ -67,44 +68,6 @@ def _configured_roots(graph: Any) -> tuple[Path, ...]:
         if text:
             out.append(Path(text).resolve(strict=False))
     return tuple(out)
-
-
-def _reject_unsafe_path(raw: str) -> str:
-    if any(ord(ch) < 32 or ord(ch) == 127 for ch in raw):
-        raise PermissionError("workspace path contains control characters")
-    text = raw.strip()
-    flat = text.replace("/", "\\")
-    if flat.startswith(("\\\\", "\\??\\")) or flat in ("\\??", "\\\\??"):
-        raise PermissionError("UNC, device, and network workspace paths are refused")
-    return text
-
-
-def _inside(candidate: Path, root: Path) -> bool:
-    try:
-        candidate.relative_to(root)
-    except ValueError:
-        return False
-    return True
-
-
-def _resolve_workspace(
-    allowed_roots: tuple[Path, ...],
-    workspace_root: str,
-    *,
-    allow_write: bool,
-) -> WorkspaceAssignment:
-    if not allowed_roots:
-        raise PermissionError("no workspace roots are configured for agent workflows")
-    if workspace_root.strip():
-        clean = _reject_unsafe_path(workspace_root)
-        target = Path(clean).resolve(strict=False)
-        if not any(_inside(target, root) for root in allowed_roots):
-            raise PermissionError("workspace_root is outside the configured workspace roots")
-        read_roots: tuple[str, ...] = (str(target),)
-    else:
-        read_roots = tuple(str(root) for root in allowed_roots)
-    write_roots = read_roots if allow_write else ()
-    return WorkspaceAssignment(read_roots, write_roots)
 
 
 def _parse_string_list(
@@ -165,23 +128,28 @@ def run_agent_workflow(
         if service is None:
             return {"ok": False, "error": "agent workflow service is not composed in this runtime"}
         allowed_roots = _configured_roots(graph)
-        assignment = _resolve_workspace(
+        assignment = service.resolve_workspace(
             allowed_roots, workspace_root, allow_write=allow_write
         )
         parsed_roles = _parse_string_list(roles, field="roles")
+        resolved_roles = resolve_caller_workflow_roles(parsed_roles, allow_write=allow_write)
         parsed_hypotheses = _parse_string_list(hypotheses, field="hypotheses") or ()
         context = local_owner_context(
             correlation_id=f"agent-workflow-{time.monotonic_ns()}",
             source="mcp",
             workspace_roots=allowed_roots,
-            timeout_seconds=float(timeout_seconds),
+            timeout_seconds=workflow_deadline_seconds(
+                role_count=len(resolved_roles),
+                hypothesis_count=len(parsed_hypotheses),
+                step_timeout=float(timeout_seconds),
+            ),
         )
         outcome = service.run(
             prompt=prompt,
             workspace=assignment,
             context=context,
             workflow_id=workflow_id.strip(),
-            roles=parsed_roles,
+            roles=resolved_roles,
             hypotheses=parsed_hypotheses,
             step_timeout=float(timeout_seconds),
         )
@@ -213,7 +181,10 @@ def register(
         workflow_id: str = "",
         timeout_seconds: float = DEFAULT_WORKFLOW_TIMEOUT_SECONDS,
     ) -> str:
-        """Run a bounded multi-role agent workflow (for example planner, coder, reviewer) with optional speculative hypothesis fan-in over durable child lineage."""
+        """Run a bounded multi-role agent workflow with optional speculative hypothesis fan-in over durable child lineage.
+
+        roles: ordered subset of the default chain (explorer, architect, editor, verifier, reviewer, integrator); aliases scout/researcher/general, planner/plan, coder/code, tester/build-test. Omit for the whole chain. timeout_seconds applies to each role step and each hypothesis child; the workflow deadline is that value times the number of steps.
+        """
         started = time.time()
         payload = run_agent_workflow(
             lambda: _graph(runtime),
@@ -249,5 +220,10 @@ def register(
         return output
 
 
-__all__ = ["AGENT_WORKFLOW_TOOL", "register", "run_agent_workflow"]
 AGENT_WORKFLOW_TOOL = "agent_workflow"
+
+__all__ = [
+    "AGENT_WORKFLOW_TOOL",
+    "register",
+    "run_agent_workflow",
+]
