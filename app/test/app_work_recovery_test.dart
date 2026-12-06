@@ -418,6 +418,7 @@ void main() {
       );
       await tester.pumpAndSettle();
 
+      expect(find.text('Load existing task'), findsOneWidget);
       await tester.tap(find.text('Load existing task'));
       await tester.pumpAndSettle();
       await tester.enterText(find.byKey(const Key('load-work-id')), _workId);
