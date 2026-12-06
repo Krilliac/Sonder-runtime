@@ -26,7 +26,7 @@ from sonder_runtime.application.extensions.quarantine import (
     QuarantineRegistry,
 )
 from sonder_runtime.domain.extensions.manifest import ExtensionManifest
-from sonder_runtime.domain.extensions.artifact import ExtensionArtifactReceipt
+from sonder_runtime.domain.extensions.artifact import ExtensionArtifactReceipt, validate_receipt_path
 
 
 logger = logging.getLogger(__name__)
@@ -223,11 +223,18 @@ class ExtensionRegistry:
         if artifact is not None and not artifact.verified:
             raise ExtensionRegistryError("unverified artifact cannot be installed")
         if artifact is not None:
+            try:
+                validate_receipt_path(artifact.path)
+            except ValueError as error:
+                raise ExtensionRegistryError(f"artifact receipt path rejected: {error}") from error
+        if artifact is not None:
             matching = tuple(
                 item for item in self._admission.inventory.records
                 if item.extension_id == manifest.extension_id and item.version == manifest.version
             )
-            if not matching or all(item.artifact_digest != artifact.artifact_digest for item in matching):
+            if not matching:
+                raise ExtensionRegistryError("extension version is not listed by extension provenance")
+            if all(item.artifact_digest != artifact.artifact_digest for item in matching):
                 raise ExtensionRegistryError("artifact digest is not bound by extension provenance")
         key = (normalized_scope.value, normalized_project or "", manifest.extension_id)
         if key in self._records and not replace:

@@ -157,8 +157,12 @@ class ExtensionManifest:
             "resources": {
                 "memory_limit_bytes": self.resources.memory_limit_bytes,
             },
-            "argv": list(self.argv),
         }
+        if self.argv:
+            # Only a manifest that declares argv hashes it, so the digest of
+            # every argv-less manifest signed before the field existed is
+            # unchanged (see the schema-version note above).
+            material["argv"] = list(self.argv)
         encoded = json.dumps(material, ensure_ascii=False, sort_keys=True, separators=(",", ":")).encode("utf-8")
         return sha256(encoded).hexdigest()
 

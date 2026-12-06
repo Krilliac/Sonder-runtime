@@ -23,6 +23,7 @@ import json
 import os
 from pathlib import Path
 import queue
+import shutil
 import subprocess
 import threading
 from typing import Any, Mapping, Sequence
@@ -35,9 +36,13 @@ from .memory_limits import (
 
 _MAX_JSON_DEPTH = 256
 _MAX_SANITIZE_NODES = 10_000
-_SANDBOX_ENV_KEY = "_SONDER_EXT_SANDBOX"
-_SANDBOX_RUNNER_PATH = Path(__file__).with_name("_sandbox_runner.py").resolve()
 
+# Declared permissions are validated here and the one the host can enforce at
+# the OS level is "subprocess": without it the child runs in a Windows job
+# object that allows no process besides the interpreter itself.  The other
+# declared permissions (network, filesystem.*, native, ...) are recorded for
+# the grant path but NOT enforced: an in-process Python hook is not a security
+# boundary, so this module does not pretend to fence file or network access.
 KNOWN_EXTENSION_PERMISSIONS = frozenset({
     "network",
     "filesystem",
@@ -66,11 +71,21 @@ def _validate_permissions(permissions: Sequence[str] | None) -> tuple[str, ...]:
     return tuple(normalized)
 
 
-def _is_python_executable(executable: str) -> bool:
-    name = Path(executable).name.lower()
-    if name.endswith(".exe"):
-        name = name[:-4]
-    return name == "python" or name.startswith("python3")
+def _venv_launcher_extra_processes(executable: str) -> int:
+    """Return how many extra processes a Windows venv launcher legitimately adds.
+
+    ``<venv>/Scripts/python.exe`` is a redirector that starts the base
+    interpreter as a child, so a job limited to one process would kill the
+    extension before its handshake.  A launcher is recognised by the
+    ``pyvenv.cfg`` that sits beside its ``Scripts`` directory.
+    """
+    if os.name != "nt":
+        return 0
+    resolved = shutil.which(executable) or executable
+    try:
+        return 1 if (Path(resolved).resolve().parent.parent / "pyvenv.cfg").is_file() else 0
+    except OSError:
+        return 0
 
 
 def _reject_json_constant(token: str) -> Any:
@@ -311,39 +326,30 @@ class ExtensionHost:
                 self._discard_process(process)
                 self._process = None
 
-    def _prepare_sandbox_command(self) -> tuple[list[str], dict[str, str]]:
-        child_env = _safe_child_env(self._env)
-        child_env.pop(_SANDBOX_ENV_KEY, None)
-        if _is_python_executable(self._argv[0]):
-            child_env[_SANDBOX_ENV_KEY] = json.dumps({
-                "cwd": str(self._cwd.resolve()) if self._cwd is not None else "",
-                "permissions": list(self._permissions),
-            }, separators=(",", ":"))
-            return [self._argv[0], str(_SANDBOX_RUNNER_PATH), *self._argv[1:]], child_env
-        if "native" not in self._permissions:
-            raise ExtensionHostError(
-                "non-Python extension executable requires 'native' permission"
-            )
-        return list(self._argv), child_env
-
     def _launch_ready(self, *, recovery: bool) -> None:
         if recovery:
             if self._restarts >= self._limits.max_restarts:
                 raise ExtensionHostCrashed("extension restart budget exhausted")
             self._restarts += 1
-        launch_argv, child_env = self._prepare_sandbox_command()
         popen_kwargs: dict[str, Any] = {
             "cwd": self._cwd,
-            "env": child_env,
+            "env": _safe_child_env(self._env),
             "stdin": subprocess.PIPE,
             "stdout": subprocess.PIPE,
             "stderr": subprocess.DEVNULL,
         }
+        # Job-object containment is Windows-only: the POSIX variant needs a
+        # preexec_fn in a multithreaded server and a /proc scan per launch, so
+        # POSIX keeps the plain memory-limit path.
         use_native_containment = (
-            self._popen is subprocess.Popen
+            os.name == "nt"
+            and self._popen is subprocess.Popen
             and isinstance(self._memory_limiter, NativeExtensionMemoryLimiter)
         )
-        process_limit = 16 if "subprocess" in self._permissions else 1
+        process_limit = (
+            16 if "subprocess" in self._permissions
+            else 1 + _venv_launcher_extra_processes(self._argv[0])
+        )
         if self._popen is subprocess.Popen:
             if os.name == "nt":
                 popen_kwargs["creationflags"] = getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0)
@@ -359,7 +365,7 @@ class ExtensionHost:
                 )
             if "preexec_fn" in containment_opts:
                 popen_kwargs["preexec_fn"] = containment_opts["preexec_fn"]
-        process = self._popen(launch_argv, **popen_kwargs)
+        process = self._popen(list(self._argv), **popen_kwargs)
         self._process = process
         self._launches += 1
         try:

@@ -4,6 +4,8 @@ from __future__ import annotations
 import logging
 from dataclasses import dataclass
 
+logger = logging.getLogger(__name__)
+
 from ....application.extensions.experiments import (
     ExperimentLimits,
     ExperimentError,
@@ -19,8 +21,6 @@ from ....application.extensions.facade import (
     build_extension_manifest,
 )
 from ....application.extensions.registry import ExtensionRegistryError
-
-logger = logging.getLogger(__name__)
 
 
 def _manifest_payload(value: object):
@@ -173,7 +173,7 @@ def dispatch_extension_route(
     # Registry state changes are explicit, authenticated, and never start a
     # child.  Scope is carried in the body so project targeting is unambiguous.
     for action, operation in (("disable", "disable"), ("enable", "enable"), ("repair", "repair")):
-        prefix = "/v1/extensions/registry/"
+        prefix = f"/v1/extensions/registry/"
         if method == "POST" and path.startswith(prefix) and path.endswith("/" + action):
             extension_id = path[len(prefix):-len(action)-1]
             if not extension_id or "/" in extension_id:

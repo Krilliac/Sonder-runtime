@@ -1,6 +1,7 @@
 """Hardening tests for lane B14 extension provenance and archive safety."""
 from __future__ import annotations
 
+import os
 import sys
 from hashlib import sha256
 
@@ -230,108 +231,119 @@ def test_1_2_start_after_disable_quarantine_or_remove_refuses_before_spawn():
         manager2.close()
 
 
-PROBE_SERVER = """\
-import json, pathlib, socket, subprocess, sys
+PROBE_SERVER = """import json, subprocess, sys
 print(json.dumps({"type": "ready"}), flush=True)
 for line in sys.stdin:
     req = json.loads(line)
-    mid = req["id"]
-    method = req["method"]
-    params = req["params"]
     try:
-        if method == "net":
-            s = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
-            s.close()
-            out = "allowed"
-        elif method == "write":
-            pathlib.Path(params["path"]).write_text("probe", encoding="utf-8")
-            out = "allowed"
-        elif method == "read":
-            out = pathlib.Path(params["path"]).read_text(encoding="utf-8")
-        elif method == "spawn":
-            p = subprocess.Popen([sys.executable, "-c", "pass"])
-            p.wait(timeout=5)
-            out = "allowed"
-        else:
-            out = "unknown"
-        print(json.dumps({"id": mid, "status": "ok", "detail": out}), flush=True)
-    except PermissionError as exc:
-        print(json.dumps({"id": mid, "status": "denied", "error": type(exc).__name__}), flush=True)
+        proc = subprocess.Popen([sys.executable, "-c", "pass"])
+        out = {"spawn": "allowed", "rc": proc.wait(timeout=10)}
     except OSError as exc:
-        print(json.dumps({"id": mid, "status": "os_denied", "error": type(exc).__name__}), flush=True)
+        out = {"spawn": "denied", "error": type(exc).__name__}
+    out.update(id=req["id"], isolated=sys.flags.isolated, path0=sys.path[0])
+    print(json.dumps(out), flush=True)
 """
 
 
-def test_2_1_extension_host_enforces_declared_permissions_and_denies_undeclared(
-    tmp_path, monkeypatch
-):
-    from sonder_runtime.adapters.extensions.host import (
-        ExtensionHost,
-        ExtensionHostError,
-        ExtensionHostLimits,
-    )
-    from sonder_runtime.bootstrap import app as bootstrap_app
+@pytest.mark.skipif(os.name != "nt", reason="job-object process containment is Windows-only")
+def test_2_1_host_denies_subprocess_spawn_unless_declared_with_venv_interpreter():
+    from sonder_runtime.adapters.extensions.host import ExtensionHost
 
-    sandbox_dir = tmp_path / "sandbox"
-    sandbox_dir.mkdir()
-    outside_secret = tmp_path / "outside_secret.txt"
-    outside_secret.write_text("top-secret", encoding="utf-8")
-    outside_write = tmp_path / "outside_write.txt"
-
-    # 1) Extension declaring NO permissions: allowed inside sandbox_dir, denied outside & net & spawn.
-    zero_host = ExtensionHost(
-        [sys.executable, "-c", PROBE_SERVER],
-        cwd=sandbox_dir,
-    )
+    denied = ExtensionHost([sys.executable, "-c", PROBE_SERVER])
     try:
-        inside_target = str(sandbox_dir / "scratch.txt")
-        assert zero_host.call("write", {"path": inside_target})["status"] == "ok"
-        assert zero_host.call("read", {"path": inside_target})["detail"] == "probe"
-
-        assert zero_host.call("net")["status"] == "denied"
-        assert zero_host.call("write", {"path": str(outside_write)})["status"] == "denied"
-        assert not outside_write.exists()
-        assert zero_host.call("read", {"path": str(outside_secret)})["status"] == "denied"
-        assert zero_host.call("spawn")["status"] in {"denied", "os_denied"}
+        assert denied.call("probe")["spawn"] == "denied"
     finally:
-        zero_host.close()
-
-    # 2) Extension declaring ('filesystem.read',): may read outside, still denied write & net.
-    read_host = ExtensionHost(
-        [sys.executable, "-c", PROBE_SERVER],
-        limits=ExtensionHostLimits(permissions=("filesystem.read",)),
-        cwd=sandbox_dir,
-    )
+        denied.close()
+    allowed = ExtensionHost([sys.executable, "-c", PROBE_SERVER], permissions=("subprocess",))
     try:
-        res_read = read_host.call("read", {"path": str(outside_secret)})
-        assert res_read["status"] == "ok" and res_read["detail"] == "top-secret"
-        assert read_host.call("write", {"path": str(outside_write)})["status"] == "denied"
-        assert not outside_write.exists()
-        assert read_host.call("net")["status"] == "denied"
+        result = allowed.call("probe")
+        assert result["spawn"] == "allowed" and result["rc"] == 0
     finally:
-        read_host.close()
+        allowed.close()
 
-    # 3) Extension declaring ('network',): may open socket, still denied outside write.
-    net_host = ExtensionHost(
-        [sys.executable, "-c", PROBE_SERVER],
-        limits=ExtensionHostLimits(permissions=("network",)),
-        cwd=sandbox_dir,
-    )
-    try:
-        assert net_host.call("net")["status"] == "ok"
-        assert net_host.call("write", {"path": str(outside_write)})["status"] == "denied"
-        assert not outside_write.exists()
-    finally:
-        net_host.close()
 
-    # 4) Unknown permissions and unpermitted non-Python binaries fail closed.
+def test_2_1_host_validates_declared_permissions_and_fails_closed_on_unknown():
+    from sonder_runtime.adapters.extensions.host import ExtensionHost, ExtensionHostLimits
+
     with pytest.raises(ValueError, match="unsupported extension permission"):
         ExtensionHostLimits(permissions=("undeclared.magic",))
-    non_py = ExtensionHost(["cmd.exe", "/c", "echo {}"] , cwd=sandbox_dir)
-    with pytest.raises(ExtensionHostError, match="native"):
-        non_py.start()
+    with pytest.raises(ValueError, match="unsupported extension permission"):
+        ExtensionHost([sys.executable, "-c", "pass"], permissions=("undeclared.magic",))
+    with pytest.raises(TypeError):
+        ExtensionHost([sys.executable, "-c", "pass"], permissions="network")
 
-    # 5) Composition root forwards manifest.permissions into host_factory limits.
+
+@pytest.mark.skipif(os.name != "nt", reason="venv launcher accounting is Windows-only")
+def test_2_1_venv_launcher_is_not_counted_against_the_process_limit(tmp_path):
+    from sonder_runtime.adapters.extensions.host import _venv_launcher_extra_processes
+
+    venv = tmp_path / "venv"
+    (venv / "Scripts").mkdir(parents=True)
+    launcher = venv / "Scripts" / "python.exe"
+    launcher.write_bytes(b"")
+    assert _venv_launcher_extra_processes(str(launcher)) == 0
+    (venv / "pyvenv.cfg").write_text("home = x\n", encoding="utf-8")
+    assert _venv_launcher_extra_processes(str(launcher)) == 1
+
+
+def test_2_1_host_passes_interpreter_flags_and_sys_path_through_untouched(tmp_path):
+    from sonder_runtime.adapters.extensions.host import ExtensionHost
+
+    host = ExtensionHost([sys.executable, "-I", "-c", PROBE_SERVER], cwd=tmp_path, permissions=("subprocess",))
+    try:
+        assert host.call("probe")["isolated"] == 1
+    finally:
+        host.close()
+    package = tmp_path / "extpkg"
+    package.mkdir()
+    (package / "__init__.py").write_text("", encoding="utf-8")
+    (package / "__main__.py").write_text(PROBE_SERVER, encoding="utf-8")
+    module_host = ExtensionHost([sys.executable, "-m", "extpkg"], cwd=tmp_path, permissions=("subprocess",))
+    try:
+        reply = module_host.call("probe")
+        assert reply["spawn"] == "allowed"
+        assert "adapters" not in os.path.normcase(reply["path0"])
+    finally:
+        module_host.close()
+
+
+@pytest.mark.parametrize(
+    "variable",
+    ["PYTHONPATH", "pythonstartup", "PYTHONHOME", "VIRTUAL_ENV", "PATH", "LD_PRELOAD", "DYLD_INSERT_LIBRARIES"],
+)
+def test_1_1_interpreter_control_environment_is_refused_for_bound_experiments(variable):
+    facade, manager, manifest, captured_defs = _verified_facade()
+    auth = _authority("define", "define_installed", "start")
+    try:
+        with pytest.raises(ExperimentInvalidDefinition, match="interpreter-control"):
+            facade.define_installed(
+                "env-installed", manifest.extension_id, scope="global", project_id=None,
+                environment={variable: "x"}, authority=auth,
+            )
+        with pytest.raises(ExperimentInvalidDefinition, match="interpreter-control"):
+            facade.define(
+                "env-define", extension_id=manifest.extension_id,
+                environment={variable: "x"}, authority=auth,
+            )
+        response = dispatch_extension_route(
+            facade, "POST", "/v1/extensions/experiments/define-installed",
+            {"experiment_id": "env-http", "extension_id": manifest.extension_id,
+             "environment": {variable: "x"}},
+            auth,
+        )
+        assert response is not None and response.status_code == 400
+        facade.define_installed(
+            "env-ok", manifest.extension_id, scope="global", project_id=None,
+            environment={"EXTENSION_MODE": "demo"}, authority=auth,
+        )
+        assert captured_defs == []
+    finally:
+        manager.close()
+
+
+def test_2_1_composition_root_forwards_manifest_permissions_into_host_limits(tmp_path, monkeypatch):
+    from sonder_runtime.bootstrap import app as bootstrap_app
+
     monkeypatch.setenv("SONDER_HOME", str(tmp_path / "home"))
     captured = []
 
@@ -551,8 +563,37 @@ def test_1_4_multi_version_provenance_inventory_admits_v2_with_v2_signing_materi
         "C:/staging/\x00ext.pkg",
     ],
 )
-def test_3_2_artifact_receipt_rejects_unc_relative_traversal_and_ads_paths(
+def test_3_2_registry_install_rejects_unc_relative_traversal_and_ads_receipt_paths(
     bad_receipt_path: str,
 ):
-    with pytest.raises(ValueError):
-        ExtensionArtifactReceipt(bad_receipt_path, "a" * 64, 12)
+    facade, manager, manifest, _captured = _verified_facade()
+    manager.close()
+    registry = facade._registry
+    artifact_digest = sha256(b"verified-extension-bytes").hexdigest()
+    with pytest.raises(ExtensionRegistryError, match="receipt path rejected"):
+        registry.install_verified(
+            manifest,
+            ExtensionArtifactReceipt(bad_receipt_path, artifact_digest, 24),
+            scope="project",
+            project_id="p1",
+        )
+
+
+def test_3_2_persisted_legacy_receipt_path_still_decodes():
+    # Rows written before install-time validation must keep loading.
+    receipt = ExtensionArtifactReceipt("relative/legacy.pkg", "a" * 64, 12)
+    assert receipt.path == "relative/legacy.pkg"
+
+
+def test_manifest_digest_of_argv_less_manifest_is_unchanged_and_argv_is_bound_when_set():
+    legacy = ExtensionManifest.from_dict({
+        "identity": {"name": "legacy", "publisher": "sonder"},
+        "version": "1.0.0",
+        "protocol": "extension-v1",
+        "permissions": ["filesystem.read"],
+    })
+    # Pinned from the manifest module on origin/main before the argv field existed.
+    assert legacy.digest() == "679ba60fea353ec7cd91585a5c567d225d9149edec6128ed6be7ac0d2a1ce03b"
+    with_argv = ExtensionManifest.from_dict({**legacy.to_dict(), "argv": ["python", "-c", "pass"]})
+    other_argv = ExtensionManifest.from_dict({**legacy.to_dict(), "argv": ["python", "-c", "exit"]})
+    assert len({legacy.digest(), with_argv.digest(), other_argv.digest()}) == 3

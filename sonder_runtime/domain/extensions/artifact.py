@@ -10,7 +10,12 @@ from typing import Mapping
 _SHA256 = re.compile(r"^[0-9a-f]{64}$")
 
 
-def _validate_receipt_path(path: str) -> None:
+def validate_receipt_path(path: str) -> None:
+    """Strict install-time check: absolute local path, no UNC, traversal or streams.
+
+    Not run when a persisted receipt is decoded, so rows written before this
+    check existed still load; the registry applies it to every new install.
+    """
     if not isinstance(path, str) or not path.strip() or len(path) > 4096:
         raise ValueError("artifact path must be bounded non-empty text")
     if any(ord(ch) < 32 for ch in path):
@@ -40,7 +45,8 @@ class ExtensionArtifactReceipt:
     verified: bool = True
 
     def __post_init__(self) -> None:
-        _validate_receipt_path(self.path)
+        if not isinstance(self.path, str) or not self.path.strip() or len(self.path) > 4096:
+            raise ValueError("artifact path must be bounded non-empty text")
         if not isinstance(self.artifact_digest, str) or not _SHA256.fullmatch(self.artifact_digest):
             raise ValueError("artifact_digest must be a lowercase SHA-256 digest")
         if isinstance(self.byte_count, bool) or not isinstance(self.byte_count, int) or self.byte_count <= 0:

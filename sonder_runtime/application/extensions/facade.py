@@ -28,6 +28,30 @@ from ...domain.extensions.artifact import ExtensionArtifactReceipt
 from ...domain.extensions.manifest import ExtensionDependency, ExtensionIdentity
 
 
+_INTERPRETER_CONTROL_EXACT = frozenset({
+    "PATH", "PATHEXT", "COMSPEC", "VIRTUAL_ENV", "SYSTEMROOT", "WINDIR",
+    "LD_PRELOAD", "LD_LIBRARY_PATH", "LD_AUDIT", "DYLD_INSERT_LIBRARIES",
+    "DYLD_LIBRARY_PATH", "DYLD_FRAMEWORK_PATH", "NODE_OPTIONS", "PERL5OPT",
+    "RUBYOPT", "JAVA_TOOL_OPTIONS", "_JAVA_OPTIONS",
+})
+
+
+def _reject_interpreter_control_environment(environment: Mapping[str, str] | None) -> None:
+    """Refuse request-supplied variables that make a child load attacker code.
+
+    A manifest-bound argv is useless if the caller can still set PYTHONPATH
+    (``sitecustomize``), PYTHONSTARTUP, LD_PRELOAD and the like, which run
+    code inside the child before the extension's own entry point.
+    """
+    for key in environment or ():
+        upper = str(key).upper()
+        if upper in _INTERPRETER_CONTROL_EXACT or upper.startswith(("PYTHON", "LD_", "DYLD_")):
+            raise ExperimentInvalidDefinition(
+                f"environment variable {key!r} is interpreter-control and not allowed "
+                "for a manifest-bound extension experiment"
+            )
+
+
 def build_extension_manifest(
     extension_id: str,
     version: str,
@@ -267,6 +291,7 @@ class ExtensionApplicationFacade:
         limits: object | None = None,
     ) -> ExperimentSnapshot:
         authority.require("define")
+        _reject_interpreter_control_environment(environment)
         if not isinstance(extension_id, str) or not extension_id.strip():
             raise ExperimentInvalidDefinition(
                 "define requires extension_id bound to a verified extension manifest"
@@ -310,6 +335,7 @@ class ExtensionApplicationFacade:
     ) -> ExperimentSnapshot:
         """Define an experiment only from an enabled, persisted installation."""
         authority.require("define_installed")
+        _reject_interpreter_control_environment(environment)
         record = self._resolve_manifest_experiment(
             extension_id, argv, scope=scope, project_id=project_id,
         )
