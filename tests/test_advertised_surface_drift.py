@@ -773,3 +773,9 @@ def test_orchestrator_worker_help_names_no_tool_its_own_flags_refuse(
             "master_orchestrate worker path %s renders a host tool allowlist "
             "naming tool(s) that cannot run on it: %s" % (path, broken)
         )
+
+
+def test_vision_analyze_is_listed_in_the_tool_manifest():
+    import server
+    manifest = server.tool_manifest()
+    assert "vision_analyze:" in manifest
