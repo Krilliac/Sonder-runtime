@@ -491,6 +491,59 @@ def test_unframed_cursor_uses_display_cells_not_codepoint_count():
     ) == (0, 7)
 
 
+_ZWJ_EMOJI = "\U0001f469\u200d\U0001f4bb"   # woman technologist, one glyph
+_HEART_VS16 = "\u2764\ufe0f"                # red heart, emoji presentation
+
+
+def test_unframed_input_wraps_emoji_sequences_as_two_cell_clusters():
+    # Six cells hold exactly three two-cell emoji.  Counting code points
+    # instead made the ZWJ sequence four cells (and split it across rows) and
+    # the heart plus its selector one cell (so four fitted where two do).
+    assert slash_menu._input_lines_by_cells(_ZWJ_EMOJI * 3, 6) == [_ZWJ_EMOJI * 3]
+    assert slash_menu._input_lines_by_cells(_ZWJ_EMOJI * 4, 6) == [
+        _ZWJ_EMOJI * 3, _ZWJ_EMOJI,
+    ]
+    assert slash_menu._input_lines_by_cells(_HEART_VS16 * 3, 4) == [
+        _HEART_VS16 * 2, _HEART_VS16,
+    ]
+    for row in slash_menu._input_lines("> ", _ZWJ_EMOJI * 5, width=9):
+        assert slash_menu._display_width(row) <= 8
+
+
+def test_unframed_input_keeps_a_hard_break_next_to_a_joiner():
+    # A pasted line break is a row break even when a joiner precedes it.
+    assert slash_menu._input_lines_by_cells("a\u200d\nb", 10) == ["a\u200d", "b"]
+    assert slash_menu._input_lines_by_cells("a\n", 10) == ["a", ""]
+    assert slash_menu._input_lines_by_cells("", 10) == [""]
+
+
+@pytest.mark.parametrize("glyph", [_ZWJ_EMOJI, _HEART_VS16])
+def test_unframed_cursor_measures_emoji_the_same_after_a_pasted_newline(glyph):
+    # The same two-cell glyph must move the cursor two cells whether or not
+    # the text before the cursor contains a pasted line break.
+    buffer = "a\n" + glyph + "b"
+    cursor = len("a\n" + glyph)
+    assert slash_menu._cursor_cell("", glyph + "b", len(glyph), 80, 1) == (0, 2)
+    assert slash_menu._cursor_cell("", buffer, cursor, 80, 2) == (1, 2)
+
+
+def test_slash_menu_has_one_cell_width_definition():
+    import ast
+    import inspect
+
+    impl = __import__(
+        "sonder_runtime.adapters.optional_slash_menu_impl", fromlist=["_cell_width"],
+    )
+    tree = ast.parse(inspect.getsource(impl))
+    names = [node.name for node in tree.body if isinstance(node, ast.FunctionDef)]
+    assert names.count("_cell_width") == 1
+    # The rules of the definition that used to win at import time still hold.
+    assert [impl._cell_width(ch) for ch in ("a", "\u754c", "\u200d", "\ufe0f",
+                                            "\U0001f3fb", "\u0301", "\x07")] == [
+        1, 2, 0, 0, 0, 0, 0,
+    ]
+
+
 def test_live_redraw_keeps_only_a_viewport_sized_tail_of_wrapped_input():
     lines = [str(index) for index in range(10)]
 

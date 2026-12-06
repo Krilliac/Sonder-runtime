@@ -567,20 +567,29 @@ class HistoryCursor:
 
 
 def _cell_width(character: str) -> int:
-    """Return the terminal-cell width of one printable character.
+    """Return the terminal-cell width of one Unicode code point.
 
     ``len`` is not a layout measurement in a terminal: combining marks occupy
     no cells and common CJK/emoji characters occupy two.  The raw composer
     needs a conservative stdlib-only approximation so a pasted project name
-    or natural-language prompt cannot push a border into the next row.
+    or natural-language prompt cannot push a border into the next row.  This
+    is the per-code-point rule only; callers measure text through
+    :func:`_cluster_width` / :func:`_display_width`, which treat an emoji
+    sequence as one glyph.
     """
-    if not character or unicodedata.combining(character):
+    if (not character or unicodedata.combining(character)
+            or character in _TEXT_FORMAT_CHARS):
         return 0
-    # Variation selectors modify their preceding glyph rather than consuming
-    # a separate terminal cell.
-    if "VARIATION SELECTOR" in unicodedata.name(character, ""):
+    # Variation selectors and emoji skin-tone modifiers modify the preceding
+    # glyph rather than occupying a cursor cell of their own.
+    codepoint = ord(character)
+    if 0xFE00 <= codepoint <= 0xFE0F or 0xE0100 <= codepoint <= 0xE01EF:
         return 0
-    return 2 if unicodedata.east_asian_width(character) in ("W", "F") else 1
+    if 0x1F3FB <= codepoint <= 0x1F3FF:
+        return 0
+    if unicodedata.category(character).startswith("C"):
+        return 0
+    return 2 if unicodedata.east_asian_width(character) in ("F", "W") else 1
 
 
 def _grapheme_clusters(text: str):
@@ -959,53 +968,33 @@ def _pending(kbhit) -> bool:
         return False
 
 
-def _cell_width(ch: str) -> int:
-    """Return the terminal-cell width of one Unicode code point.
+def _input_lines_by_cells(text: str, columns: int) -> list[str]:
+    """Wrap raw input by terminal cells without splitting a rendered glyph.
 
     The raw, unframed composer cannot delegate wrapping to the console: doing
     so makes its redraw bookkeeping depend on terminal-specific eager-wrap
-    behaviour.  Python string indexes are code points, though, while a CJK
-    character or ordinary emoji consumes two terminal cells and combining
-    marks consume none.  Keep the conservative width rule here, where it is
-    used only by the unframed renderer; framed rendering deliberately retains
-    its existing fixed-character geometry.
+    behaviour.  The unit is a grapheme cluster measured by
+    :func:`_cluster_width`, the same measure :func:`_cursor_cell` uses, so a
+    ZWJ sequence or an emoji with a presentation selector is one two-cell
+    glyph and is never divided between rows.
     """
-    if not ch or unicodedata.combining(ch) or ch in ("\u200c", "\u200d"):
-        return 0
-    # Variation selectors and emoji skin-tone modifiers modify the preceding
-    # glyph rather than occupying a cursor cell of their own.
-    codepoint = ord(ch)
-    if 0xFE00 <= codepoint <= 0xFE0F or 0xE0100 <= codepoint <= 0xE01EF:
-        return 0
-    if 0x1F3FB <= codepoint <= 0x1F3FF:
-        return 0
-    if unicodedata.category(ch).startswith("C"):
-        return 0
-    return 2 if unicodedata.east_asian_width(ch) in ("F", "W") else 1
-
-
-def _input_lines_by_cells(text: str, columns: int) -> list[str]:
-    """Wrap raw input by terminal cells without splitting combining glyphs."""
     limit = max(1, int(columns))
     lines: list[str] = []
-    current: list[str] = []
-    used = 0
-    for ch in str(text or ""):
-        if ch == "\n":
-            lines.append("".join(current))
-            current = []
-            used = 0
-            continue
-        cells = _cell_width(ch)
-        # A zero-width mark must remain with the rendered character before it
-        # even at a wrap boundary.  It has no cursor cell of its own.
-        if cells and current and used + cells > limit:
-            lines.append("".join(current))
-            current = []
-            used = 0
-        current.append(ch)
-        used += cells
-    if current or not lines or str(text or "").endswith("\n"):
+    # A pasted line break is a hard row break.  Split on it before clustering
+    # so a joiner in front of it cannot pull it into a glyph.
+    for segment in str(text or "").split("\n"):
+        current: list[str] = []
+        used = 0
+        for cluster in _grapheme_clusters(segment):
+            cells = _cluster_width(cluster)
+            # A zero-width cluster stays with the glyph before it even at a
+            # wrap boundary.  It has no cursor cell of its own.
+            if cells and current and used + cells > limit:
+                lines.append("".join(current))
+                current = []
+                used = 0
+            current.append(cluster)
+            used += cells
         lines.append("".join(current))
     return lines
 
@@ -1109,7 +1098,7 @@ def _cursor_cell(prompt: str, buffer: str, cursor: int, width: int,
         # Pasted line breaks: mirror _input_lines_by_cells row for row.
         rows = _input_lines_by_cells(prefix, columns)
         row = len(rows) - 1
-        column = sum(_cell_width(ch) for ch in rows[-1])
+        column = _display_width(rows[-1])
         if column >= columns:
             row, column = row + 1, 0
     else:
