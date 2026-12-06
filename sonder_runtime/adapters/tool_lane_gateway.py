@@ -23,6 +23,7 @@ is.
 from __future__ import annotations
 
 from collections.abc import Callable, Sequence
+from dataclasses import replace
 from typing import Any
 
 from sonder_runtime.adapters.tool_lane_guard import (
@@ -31,6 +32,7 @@ from sonder_runtime.adapters.tool_lane_guard import (
     tier_serving_refusal,
 )
 from sonder_runtime.application.context import OperationContext
+from sonder_runtime.application.ports.code_infill import CodeInfillRequest, CodeInfillResponse
 from sonder_runtime.application.ports.model_gateway import (
     Embedding,
     ModelRequest,
@@ -42,7 +44,7 @@ from sonder_runtime.domain.common.errors import Forbidden
 class ToolLaneGateway:
     """A ``ModelGateway`` that refuses tool-lane-denied models before any call.
 
-    Only ``generate``, ``resolve_route`` and ``embed`` are offered: any other
+    Only ``generate``, ``resolve_route``, ``embed`` and ``infill`` are offered: any other
     generating entry point of the wrapped gateway is deliberately not
     reachable through this object.
     """
@@ -85,6 +87,53 @@ class ToolLaneGateway:
 
     def embed(self, texts: Sequence[str], context: OperationContext) -> Sequence[Embedding]:
         return self._gateway.embed(texts, context)
+
+    def infill(self, request: CodeInfillRequest, context: OperationContext) -> CodeInfillResponse:
+        """Fill-in-the-middle through the same checks as ``generate``.
+
+        Infill returns code the caller inserts, so it is an apply lane.  The
+        request's tier must be bound to Sonder Inference (never another
+        provider, never a silent re-route); a deny-listed model refuses before
+        the POST; the served model the reply reports is judged afterwards.
+        """
+        # Imported here: the inference package imports this module's siblings.
+        from sonder_runtime.adapters.inference.code_infill_gateway import (
+            find_sonder_inference_gateway,
+        )
+        from sonder_runtime.adapters.inference.sonder_inference_gateway import PROVIDER_ID
+        from sonder_runtime.application.chat.provider_bridge import UnsupportedProviderFeature
+
+        tier = str(request.tier or "").strip().lower()
+        if tier != request.tier:
+            request = replace(request, tier=tier)
+        provider = str(
+            self._bindings.tier_providers.get(tier)
+            or self._bindings.default_generation_provider
+            or ""
+        )
+        if provider != PROVIDER_ID:
+            raise UnsupportedProviderFeature(
+                "code infill needs the %r tier bound to sonder-inference, but it is bound to %r "
+                "(set SONDER_%s_PROVIDER=sonder-inference); the code was not sent anywhere"
+                % (tier, provider or "no provider", tier.upper())
+            )
+        refusal = gateway_refusal(tier, request.model, self._resolve_target, self._bindings)
+        if refusal:
+            raise Forbidden(refusal)
+        gateway = find_sonder_inference_gateway(self._gateway)
+        if gateway is None:
+            raise UnsupportedProviderFeature(
+                "code infill needs the sonder-inference provider; none is configured "
+                "(set SONDER_MODEL_BACKEND=sonder-inference or SONDER_CODE_PROVIDER=sonder-inference)"
+            )
+        response = gateway.infill(request, context)
+        refusal = reply_refusal(
+            tier, request.model, self._bindings, getattr(response, "model", None),
+            text_only=False,
+        )
+        if refusal:
+            raise Forbidden(refusal)
+        return response
 
 
 class ServedTierGateway:

@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import contextvars
 import hashlib
+import inspect
 import json
 import math
 import re
@@ -54,6 +55,7 @@ from sonder_runtime.domain.resilience import (
     format_fallback_hint,
     resolve_tool_name,
 )
+from sonder_runtime.domain.thinking_controls import note_reply_truncation
 from sonder_runtime.domain.tools.builtin_traits import builtin_traits
 
 _FENCED_PYTHON_RE = re.compile(r"```(?:python|py)\s*\r?\n(.*?)```", re.DOTALL | re.IGNORECASE)
@@ -238,6 +240,19 @@ def _safe_signature_key(tool_name: str, args: Mapping[str, Any]) -> str:
     return f"{tool_name}:{rendered}"
 
 
+def _accepts_kwarg(fn: Callable[..., Any], name: str) -> bool:
+    try:
+        params = inspect.signature(fn).parameters
+    except (TypeError, ValueError):
+        return False
+    if name in params:
+        return params[name].kind in (
+            inspect.Parameter.POSITIONAL_OR_KEYWORD,
+            inspect.Parameter.KEYWORD_ONLY,
+        )
+    return any(p.kind == inspect.Parameter.VAR_KEYWORD for p in params.values())
+
+
 @dataclass(frozen=True)
 class ChatToolOutcome:
     """Final output and structured records from running a ``ChatToolTurn``."""
@@ -247,6 +262,9 @@ class ChatToolOutcome:
     model_calls: int = 0
     usage: dict[str, Any] = field(default_factory=dict)
     response_meta: dict[str, Any] = field(default_factory=dict)
+    wall_exceeded: bool = False
+    finish_reason: str = ""
+    truncated: bool = False
 
     def receipt_entries(self) -> list[dict[str, Any]]:
         return [record.to_receipt() for record in self.records]
@@ -275,6 +293,7 @@ class ChatToolTurn:
     delegate_client_tool: Callable[[str, dict[str, Any]], tuple[str, ChatToolRecord]] | None = None
     client_handoffs: list[dict[str, Any]] = field(default_factory=list)
     records: list[ChatToolRecord] = field(default_factory=list)
+    last_response_meta: dict[str, Any] = field(default_factory=dict, init=False, repr=False)
     _dynamic_admitted: set[str] = field(default_factory=set, init=False, repr=False)
     _dynamic_order: list[str] = field(default_factory=list, init=False, repr=False)
     _active_tools_payload: list[dict[str, Any]] = field(default_factory=list, init=False, repr=False)
@@ -287,10 +306,17 @@ class ChatToolTurn:
         except Exception:
             return True
 
-    def _wall_exceeded(self, started: float | None) -> bool:
+    def _wall_remaining(self, started: float | None) -> float | None:
         if started is None:
-            return False
-        return (time.monotonic() - started) >= self.budget.wall_seconds
+            return None
+        wall = float(self.budget.wall_seconds)
+        if not math.isfinite(wall):
+            return None
+        return max(0.0, wall - (time.monotonic() - started))
+
+    def _wall_exceeded(self, started: float | None) -> bool:
+        rem = self._wall_remaining(started)
+        return rem is not None and rem <= 0.0
 
     def _sleep_interruptible(self, seconds: float, *, started: float | None = None) -> bool:
         """Sleep up to *seconds* while polling abort/wall bounds; return ``False`` if cancelled."""
@@ -697,11 +723,15 @@ class ChatToolTurn:
             summary=f"calling {name}",
         )
         preapproved = getattr(self.permission_policy, "preapproved_scope", None)
-        preapproved_ctx = (
-            preapproved(name, decision)
-            if (callable(preapproved) and decision is not None and getattr(decision, "allowed", False))
-            else nullcontext()
-        )
+        can_preapprove = callable(preapproved) and decision is not None and getattr(decision, "allowed", False)
+
+        def _make_preapproved_ctx() -> Any:
+            if can_preapprove and preapproved is not None:
+                ctx = preapproved(name, decision)
+                if ctx is not None:
+                    return ctx
+            return nullcontext()
+
         is_safe_retryable = bool(builtin_traits(name).is_read_only) and name not in _EXECUTION_CAP_TOOLS
         exec_result = None
         last_exc: Exception | None = None
@@ -717,7 +747,7 @@ class ChatToolTurn:
                 # during its back-off is never sent, so it is never exported.
                 report_turn_event("retry.scheduled", {"scope": "tool", "tool": self._exportable_tool(name), "attempt": 2, "reason_code": "transient_tool_error"})
             try:
-                with preapproved_ctx:
+                with _make_preapproved_ctx():
                     exec_result = self.backend.execute(name, args)
                 last_exc = None
                 if (
@@ -846,19 +876,22 @@ class ChatToolTurn:
 
     def _call_model_with_recovery(
         self,
-        generate_step: Callable[[list[dict[str, Any]], list[dict[str, Any]] | None], dict[str, Any]],
+        generate_step: Callable[..., dict[str, Any]],
         messages: list[dict[str, Any]],
         step_tools: list[dict[str, Any]] | None,
         *,
         started: float,
+        remaining_calls: int | None = None,
+        call_counter: list[int] | None = None,
     ) -> tuple[dict[str, Any] | None, list[dict[str, Any]], bool, Exception | None]:
         """Call ``generate_step`` with bounded transient retry, context compaction, and tool-schema fallback."""
         cur_messages = messages
         cur_tools = step_tools
         tools_disabled = False
         compacted = False
-        max_attempts = 3
+        max_attempts = 3 if remaining_calls is None else max(0, min(3, int(remaining_calls)))
         last_exc: Exception | None = None
+        accepts_timeout = _accepts_kwarg(generate_step, "timeout")
         # The upcoming attempt of a due transient retry, reported where the
         # re-send starts; compaction and tools-disabled re-sends change the
         # payload, are not retries, and leave it None.
@@ -867,13 +900,22 @@ class ChatToolTurn:
         for attempt in range(max_attempts):
             if self._is_aborted():
                 return None, cur_messages, tools_disabled, None
-            if self._wall_exceeded(started):
+            rem_wall = self._wall_remaining(started)
+            if rem_wall is not None and rem_wall <= 0.0:
                 return None, cur_messages, tools_disabled, last_exc
             if retry_attempt is not None:
                 report_turn_event("retry.scheduled", {"scope": "model_call", "attempt": retry_attempt, "reason_code": "transient"})
                 retry_attempt = None
+            if remaining_calls is not None and remaining_calls - attempt <= 1:
+                # The last budgeted call must produce the answer: send it without tools.
+                cur_tools = None
             try:
-                step = generate_step(cur_messages, cur_tools)
+                if call_counter is not None:
+                    call_counter[0] += 1
+                if accepts_timeout and rem_wall is not None:
+                    step = generate_step(cur_messages, cur_tools, timeout=rem_wall)
+                else:
+                    step = generate_step(cur_messages, cur_tools)
                 if attempt > 0:
                     GLOBAL_TELEMETRY.record("model_call_recovered", detail=f"attempt={attempt + 1}")
                 return step, cur_messages, tools_disabled, None
@@ -885,7 +927,10 @@ class ChatToolTurn:
                 GLOBAL_TELEMETRY.record("model_call_failed", detail=f"{err_class}: {exc}"[:160])
                 if err_class == "non_retryable":
                     raise
-                if err_class == "context_overflow" and not compacted:
+                if self._wall_exceeded(started):
+                    break
+                can_retry = attempt < max_attempts - 1
+                if can_retry and err_class == "context_overflow" and not compacted:
                     compaction_id = "cmp-" + uuid.uuid4().hex[:12]
                     report_turn_event("context.compaction.started", {"compaction_id": compaction_id, "reason_code": "context_overflow"})
                     new_msgs, saved = compact_messages_for_retry(cur_messages)
@@ -898,12 +943,12 @@ class ChatToolTurn:
                         cur_messages = new_msgs
                         GLOBAL_TELEMETRY.record("context_compaction_retry", detail=f"saved={saved}")
                         continue
-                if err_class == "tools_unsupported" and cur_tools is not None:
+                if can_retry and err_class == "tools_unsupported" and cur_tools is not None:
                     cur_tools = None
                     tools_disabled = True
                     GLOBAL_TELEMETRY.record("tools_unsupported_fallback")
                     continue
-                if err_class == "transient" and attempt < max_attempts - 1:
+                if can_retry and err_class == "transient":
                     GLOBAL_TELEMETRY.record("transient_model_retry", detail=f"attempt={attempt + 1}")
                     retry_attempt = attempt + 2
                     if not self._sleep_interruptible(min(0.35, 0.15 * (attempt + 1)), started=started):
@@ -917,7 +962,7 @@ class ChatToolTurn:
 
     def run(
         self,
-        generate_step: Callable[[list[dict[str, Any]], list[dict[str, Any]] | None], dict[str, Any]],
+        generate_step: Callable[..., dict[str, Any]],
         *,
         system: str,
         prompt: str,
@@ -943,6 +988,7 @@ class ChatToolTurn:
         last_meta: dict[str, Any] = {}
         final_content = ""
         aborted = False
+        wall_exceeded = False
         board_cursor = 0
         has_run_code_tool = (
             any(t.name == "run_code" for t in self.manifest.tools)
@@ -983,25 +1029,49 @@ class ChatToolTurn:
                         aborted = True
                         break
                     if self._wall_exceeded(started):
+                        wall_exceeded = True
                         break
-                    calls += 1
+                    remaining_calls = self.budget.max_model_calls - calls
+                    if remaining_calls <= 0:
+                        break
                     step_tools = (
                         list(self._active_tools_payload)
                         if (
-                            calls < self.budget.max_model_calls
+                            remaining_calls > 1
                             and not self.client_handoffs
                             and not tools_disabled_by_fallback
                         )
                         else None
                     )
+                    call_counter = [calls]
                     step, messages, newly_disabled, step_exc = self._call_model_with_recovery(
-                        generate_step, messages, step_tools, started=started,
+                        generate_step,
+                        messages,
+                        step_tools,
+                        started=started,
+                        remaining_calls=remaining_calls,
+                        call_counter=call_counter,
                     )
+                    calls = call_counter[0]
                     if newly_disabled:
                         tools_disabled_by_fallback = True
                     if step is None:
                         if self._is_aborted():
                             aborted = True
+                            break
+                        if self._wall_exceeded(started):
+                            wall_exceeded = True
+                            if step_exc is not None and not self.records:
+                                raise step_exc
+                            if step_exc is not None and self.records:
+                                GLOBAL_TELEMETRY.record("graceful_degraded_summary", detail=str(step_exc)[:160])
+                                ok_summary = ", ".join(
+                                    f"{r.tool}({r.status})" for r in self.records[-8:]
+                                )
+                                final_content = (
+                                    f"Model call failed after completing tool step(s) [{ok_summary}]: "
+                                    f"{type(step_exc).__name__}: {step_exc}"
+                                )
                             break
                         if step_exc is not None and not self.records:
                             raise step_exc
@@ -1023,8 +1093,14 @@ class ChatToolTurn:
                         total_in += step_in
                         total_out += step_out
                         meta = step.get("meta")
-                        if isinstance(meta, Mapping):
-                            last_meta = dict(meta)
+                        last_meta = dict(meta) if isinstance(meta, Mapping) else {}
+                        for reason_key in ("finish_reason", "done_reason"):
+                            raw_reason = last_meta.get(reason_key) or step.get(reason_key)
+                            if isinstance(raw_reason, str) and raw_reason.strip():
+                                norm_reason = raw_reason.strip().lower()
+                                last_meta["finish_reason"] = norm_reason
+                                last_meta.setdefault("done_reason", norm_reason)
+                                break
 
                     tool_calls = message.get("tool_calls")
                     content = str(message.get("content") or (step.get("content") if isinstance(step, Mapping) else "") or "")
@@ -1124,6 +1200,7 @@ class ChatToolTurn:
                             stopped_early = True
                             break
                         if self._wall_exceeded(started):
+                            wall_exceeded = True
                             stopped_early = True
                             break
                         norm_call, norm_call_id, raw_tool_name = _normalize_tool_call_entry(
@@ -1226,13 +1303,34 @@ class ChatToolTurn:
                     if digest:
                         messages.append({"role": "user", "content": "[PEER BOARD UPDATES]\n" + digest})
                 else:
-                    final_content = final_content or "Reached the per-turn tool-call limit before completing a final reply."
+                    if self._wall_exceeded(started) and not final_content.strip():
+                        wall_exceeded = True
+                    else:
+                        final_content = final_content or "Reached the per-turn tool-call limit before completing a final reply."
+
+                if not aborted and not final_content.strip() and self._wall_exceeded(started):
+                    wall_exceeded = True
 
                 if aborted:
                     last_meta = dict(last_meta)
                     last_meta["aborted"] = True
                     if not final_content.strip():
                         final_content = "Turn cancelled before completion."
+                    _delegation.emit_agent_event(
+                        phase="failed",
+                        step=calls,
+                        max_steps=self.budget.max_model_calls,
+                        ok=False,
+                        elapsed_ms=int((time.monotonic() - started) * 1000),
+                        summary=compact_text(final_content, limit=180),
+                        model=str(last_meta.get("model") or ""),
+                    )
+                elif wall_exceeded:
+                    last_meta = dict(last_meta)
+                    last_meta["wall_exceeded"] = True
+                    if not final_content.strip():
+                        final_content = "Turn exceeded its wall-time budget before completion."
+                    final_content = guard_chat_turn_hallucinations(final_content, self.records)
                     _delegation.emit_agent_event(
                         phase="failed",
                         step=calls,
@@ -1260,6 +1358,19 @@ class ChatToolTurn:
                     unsub_agent()
                 if unsub_peer is not None:
                     unsub_peer()
+        final_finish_reason = ""
+        final_truncated = False
+        if not aborted and not wall_exceeded:
+            raw_fr = last_meta.get("finish_reason") or last_meta.get("done_reason")
+            if isinstance(raw_fr, str) and raw_fr.strip():
+                final_finish_reason = raw_fr.strip().lower()
+                last_meta = dict(last_meta)
+                last_meta["finish_reason"] = final_finish_reason
+                if final_finish_reason == "length":
+                    final_truncated = True
+                    last_meta["truncated"] = True
+        note_reply_truncation(final_truncated)
+        self.last_response_meta = dict(last_meta)
         return ChatToolOutcome(
             content=final_content,
             records=tuple(self.records),
@@ -1274,6 +1385,9 @@ class ChatToolTurn:
                 "token_source": "chat_tool_loop",
             },
             response_meta=last_meta,
+            wall_exceeded=wall_exceeded,
+            finish_reason=final_finish_reason,
+            truncated=final_truncated,
         )
 
 

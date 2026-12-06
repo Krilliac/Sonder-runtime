@@ -8,13 +8,15 @@ from sonder_runtime.application.agents.lineage_delegation import (
     LineageRecord,
     WorkspaceAssignment,
     complete_builtin_presets,
+    effective_execution_contract,
 )
 from sonder_runtime.application.agents.workflow_integration import AgentWorkflowService
-from sonder_runtime.application.ports.subagents import SubagentBudget, SubagentRequest
-from sonder_runtime.application.worker_registry.service import WorkerRegistryService
 from sonder_runtime.application.ports.worker_registry import (
     WorkerContextPolicy,
     WorkerExecutionContract,
+)
+from sonder_runtime.application.worker_registry.continuation import (
+    _contract_from_metadata,
 )
 from sonder_runtime.domain.agents.roles import AgentRole
 
@@ -71,57 +73,63 @@ def test_all_role_defaults_and_critic_adapter_scope():
         else:
             assert request.execution_contract == WorkerExecutionContract()
     assert changed == ["verifier", "reviewer"]
-    launch = WorkerRegistryService.launch_for(SubagentRequest(
-        "parent", "review the candidate", SubagentBudget(max_steps=1),
-        child_id="critic-child", metadata=(("worker_role", "critic"),),
-    ))
-    assert launch.role == "critic"
-    assert launch.execution_contract.context_policy is WorkerContextPolicy.SCOPED
+    contract = effective_execution_contract(
+        _contract_from_metadata({"worker_role": "critic"}),
+        "critic",
+        "review the candidate",
+    )
+    assert contract.context_policy is WorkerContextPolicy.SCOPED
 
 
 def test_registry_role_default_preserves_other_execution_metadata():
-    launch = WorkerRegistryService.launch_for(SubagentRequest(
-        "parent", "review the candidate", SubagentBudget(max_steps=1),
-        child_id="reviewer-child", metadata=(
-            ("role", "reviewer"), ("execution_success_criteria", '["tests pass"]'),
-            ("execution_verification_commands", '[["pytest", "-q"]]'),
-        ),
-    ))
-    assert launch.execution_contract.success_criteria == ("tests pass",)
-    assert launch.execution_contract.verification_commands == (("pytest", "-q"),)
-    assert launch.execution_contract.context_policy is WorkerContextPolicy.SCOPED
+    contract = effective_execution_contract(
+        _contract_from_metadata({
+            "role": "reviewer",
+            "execution_success_criteria": '["tests pass"]',
+            "execution_verification_commands": '[["pytest", "-q"]]',
+        }),
+        "reviewer",
+        "review the candidate",
+    )
+    assert contract.success_criteria == ("tests pass",)
+    assert contract.verification_commands == (("pytest", "-q"),)
+    assert contract.context_policy is WorkerContextPolicy.SCOPED
 
 
 def test_direct_worker_registry_launch_applies_role_default():
-    launch = WorkerRegistryService.launch_for(SubagentRequest(
-        "parent", "review the candidate", SubagentBudget(max_steps=1),
-        child_id="reviewer-child", metadata=(("role", "reviewer"),),
-    ))
-    assert launch.execution_contract.context_policy is WorkerContextPolicy.SCOPED
+    contract = effective_execution_contract(
+        _contract_from_metadata({"role": "reviewer"}),
+        "reviewer",
+        "review the candidate",
+    )
+    assert contract.context_policy is WorkerContextPolicy.SCOPED
 
 
 def test_direct_worker_registry_honors_explicit_clean_override():
-    launch = WorkerRegistryService.launch_for(SubagentRequest(
-        "parent", "review the candidate", SubagentBudget(max_steps=1),
-        child_id="reviewer-child", metadata=(
-            ("role", "reviewer"), ("execution_context_policy", "clean"),
-        ),
-    ))
-    assert launch.execution_contract.context_policy is WorkerContextPolicy.CLEAN
+    contract = effective_execution_contract(
+        _contract_from_metadata({
+            "role": "reviewer",
+            "execution_context_policy": "clean",
+        }),
+        "reviewer",
+        "review the candidate",
+    )
+    assert contract.context_policy is WorkerContextPolicy.CLEAN
 
 
 def test_direct_worker_registry_honors_explicit_inherit_override():
     digest = "a" * 64
-    launch = WorkerRegistryService.launch_for(SubagentRequest(
-        "parent", "review the candidate", SubagentBudget(max_steps=1),
-        child_id="reviewer-child", metadata=(
-            ("worker_role", "reviewer"),
-            ("execution_context_policy", "inherit"),
-            ("execution_inherited_context_sha256", digest),
-        ),
-    ))
-    assert launch.execution_contract.context_policy is WorkerContextPolicy.INHERIT
-    assert launch.execution_contract.inherited_context_sha256 == digest
+    contract = effective_execution_contract(
+        _contract_from_metadata({
+            "worker_role": "reviewer",
+            "execution_context_policy": "inherit",
+            "execution_inherited_context_sha256": digest,
+        }),
+        "reviewer",
+        "review the candidate",
+    )
+    assert contract.context_policy is WorkerContextPolicy.INHERIT
+    assert contract.inherited_context_sha256 == digest
 
 
 def test_scoped_workflow_prompt_excludes_rationale_field():

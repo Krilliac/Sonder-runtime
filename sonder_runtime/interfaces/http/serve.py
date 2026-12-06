@@ -3699,10 +3699,7 @@ def main(
             ).start()
         )
         recover_jobs_at_startup(application, guard=job_recovery_guard, logger=_serve_logger)
-        try:
-            _WORK_RUNNER.reconcile()
-        except Exception:
-            _serve_logger.error("HTTP work run reconciliation failed at startup", exc_info=True)
+        _WORK_RUNNER.start_periodic_reconcile_logged(_serve_logger)
 
         def _warm_command_catalog():
             # Without this the first slash command builds the catalog (an AST
@@ -3719,7 +3716,7 @@ def main(
         ).start()
         BOUND_PORT = port
         startup_prewarm.start_default_model_prewarm(
-            setting=PREWARM_ON_START, prewarm=lambda tier: server.prewarm_model(tier, announce=True),
+            setting=PREWARM_ON_START, prewarm=lambda tier: server.prewarm_model(tier, announce=True), serving_stop=cloud_refresh_stop,
             enabled=lambda: server.sonder_speculation.prewarm_enabled(), thread_factory=owned_runtime_thread)
         try:
             cloud_model_refresh_schedule.start_scheduled_refresh(
@@ -3753,6 +3750,7 @@ def main(
     finally:
         _serve_logger.info("HTTP server shutting down")
         cloud_refresh_stop.set()
+        cleanup("work-reconciler", lambda: _WORK_RUNNER.stop_periodic_reconcile())
         if startup_completed and lifecycle is not None:
             coordinator = getattr(lifecycle, "coordinator", None)
             if not getattr(coordinator, "draining", False):

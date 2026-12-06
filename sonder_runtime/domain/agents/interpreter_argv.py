@@ -1267,6 +1267,26 @@ def analyze_argv_command(
     return "", ""
 
 
+# A Windows drive letter and colon with no separator after it (`C:x`) inside a
+# switch.  It is read as a drive-relative path start only where an option value
+# can begin: the switch body itself (`-C:x`, `/D:x=1`), right after a one- or
+# two-letter option name (`-oC:x`, `/FoC:x`), or right after a separator inside
+# the body (`/OUT:C:x`, `-p:x=C:y`, `/p:z=a.b;C:y`, `-x.C:y`).  A letter and
+# colon that end a longer word (`/arch:AVX2`, `/SUBSYSTEM:CONSOLE`,
+# `-Xlint:all`, `--pretty=format:%h`) close a switch or value name instead.
+_GLUED_DRIVE_RE = re.compile(r"[A-Za-z]:(?![\\/])")
+_SHORT_OPTION_NAME_RE = re.compile(r"[A-Za-z]{0,2}")
+_DRIVE_VALUE_LEADERS = frozenset("=:;,.@+- \t")
+# Long path-taking options accepted glued to their value (e.g. `-isystemC:x`,
+# `-iquoteC:x`, `-includeC:foo.h`, `-idirafterC:inc`, `/imsvcC:x`).
+_GLUED_LONG_PATH_OPTIONS = frozenset({
+    "isystem", "iquote", "idirafter", "include", "imacros",
+    "iprefix", "iwithprefix", "iwithprefixbefore", "isysroot", "imsvc",
+    "sysroot", "output", "out", "file", "config", "root", "dir", "path",
+    "cwd", "workdir",
+})
+
+
 def expand_argv_path_candidates(
     raw_item: object, *, is_windows: bool,
 ) -> tuple[bool, tuple[str, ...]]:
@@ -1301,6 +1321,21 @@ def expand_argv_path_candidates(
             if stop:
                 glued = [raw[start:] for start in range(1, stop.start() + 2)]
                 candidates = ([raw] if switch and "=" not in raw else []) + glued
+            if is_windows:
+                body = raw.lstrip("-/")
+                for drive_rel in _GLUED_DRIVE_RE.finditer(body):
+                    at = drive_rel.start()
+                    prefix = body[:at]
+                    if not (
+                        _SHORT_OPTION_NAME_RE.fullmatch(prefix)
+                        or body[at - 1] in _DRIVE_VALUE_LEADERS
+                        or prefix.casefold() in _GLUED_LONG_PATH_OPTIONS
+                        or (at >= 1 and body[at - 1].islower() and body[at].isupper())
+                    ):
+                        continue
+                    glued_drive = body[at:]
+                    if glued_drive not in candidates:
+                        candidates.append(glued_drive)
         if any(_network_spelling.is_network_spelling(value) for value in candidates):
             return True, ()
         for candidate in candidates:

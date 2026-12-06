@@ -143,7 +143,9 @@ SELECTOR_PARAMS = frozenset({
 DEFAULT_ROUTE_SELECTORS = frozenset({"''", "'sonder'", "'local'"})
 DEFAULT = "<default>"
 UNKNOWN = "<unknown selector>"
-ENDPOINT_PATHS = ("/api/chat", "/api/generate", "/v1/chat/completions")
+ENDPOINT_PATHS = (
+    "/api/chat", "/api/generate", "/v1/chat/completions", "/v1/completions", "/infill",
+)
 # ``sonder_runtime/bootstrap/legacy_seams.py``: call-time lookups into server's namespace.
 SEAM_HELPER_LATE = "late"
 SEAM_HELPER_VALUE = "value"
@@ -969,6 +971,10 @@ FLAGGED_CHOKE_POINTS = (
 _UNLOAD = "unloads a model (keep_alive 0); generates nothing"
 _LABEL = "route or metric label for this path; generates nothing"
 _OWN_CHAT = "Sonder's own OpenAI-compatible chat surface (route matching); answers chat"
+_INFILL_PATH = (
+    "FIM path constant; the POSTs are SonderInferenceGateway._infill_here, reached only through "
+    "ToolLaneGateway.infill (provider binding and deny list before the POST, served model judged after)"
+)
 _WRAPPED = "holds the ToolLaneGateway that bootstrap/app.py hands tool and apply lanes"
 _TRANSPORT = "provider transport inside the packaged gateway; judged by the wrapper or the bridge"
 _PROBE = "readiness or conformance probe; the reply is compared, never run"
@@ -1114,6 +1120,9 @@ _ENTRIES = [
     ("runtime/server.py", "_post", "/v1/chat/completions", 1, CHOKE, "pool transport below _post_model"),
     ("runtime/server.py", "_post.send", "/v1/chat/completions", 2, CHOKE, "pool transport below _post_model"),
     ("runtime/server.py", "_post.send.transport", "/v1/chat/completions", 2, CHOKE, "pool transport below _post_model"),
+    ("runtime/server.py", "_post", "/v1/completions", 1, CHOKE, "pool transport below _post_model"),
+    ("runtime/server.py", "_post.send", "/v1/completions", 2, CHOKE, "pool transport below _post_model"),
+    ("runtime/server.py", "_post.send.transport", "/v1/completions", 2, CHOKE, "pool transport below _post_model"),
     ("runtime/server.py", "_prepare_agent_mode_run", "_model_fanout_authorized", 1, TEXT,
      "host local fanout preflight for /agent fanout: bounded candidate text fenced as untrusted reference data"),
     ("runtime/server.py", "_prepare_lesson_candidate_bounded.generate", "_gateway_generate_text", 1, TEXT,
@@ -1187,8 +1196,14 @@ _ENTRIES = [
      "/v1/chat/completions", 1, CHOKE, _TRANSPORT),
     ("sonder_runtime/adapters/inference/residency_feedback.py", "record_dispatched_context",
      "/v1/chat/completions", 1, CHOKE, _LABEL),
+    ("sonder_runtime/adapters/inference/residency_feedback.py", "record_dispatched_context",
+     "/v1/completions", 1, CHOKE, _LABEL),
+    ("sonder_runtime/adapters/inference/si_infill.py", "<module>", "/infill", 1, CHOKE,
+     _INFILL_PATH),
+    ("sonder_runtime/adapters/inference/si_infill.py", "<module>", "/v1/completions", 1, CHOKE,
+     _INFILL_PATH),
     ("sonder_runtime/adapters/inference/sonder_inference_gateway.py",
-     "SonderInferenceGateway._post_with_busy_retry", "/v1/chat/completions", 1, CHOKE, _TRANSPORT),
+     "SonderInferenceGateway._post_with_transient_retry", "/v1/chat/completions", 1, CHOKE, _TRANSPORT),
     ("sonder_runtime/adapters/inference/sonder_inference_gateway.py",
      "SonderInferenceGateway._generate_here", "/v1/chat/completions", 1, CHOKE,
      _TRANSPORT + "; the one non-thinking retry re-reads the served model, and the response reports it"),
@@ -1220,6 +1235,8 @@ _ENTRIES = [
      GATEWAY_GENERATE, 1, EXEC, "interactive lane steps call tools; " + _WRAPPED),
     ("sonder_runtime/application/chat/handle_chat.py", "ChatService.complete", GATEWAY_GENERATE, 1, TEXT,
      "packaged chat answer"),
+    ("sonder_runtime/application/ports/code_infill.py", "CodeInfillResponse", "/v1/completions", 1, CHOKE,
+     "default endpoint label on the response dataclass; not a call"),
     ("sonder_runtime/application/chat/provider_bridge.py", "generate_via_gateway", GATEWAY_GENERATE, 2, CHOKE,
      "the legacy bridge; legacy_chat_bridge judges the served model it reports"),
     ("sonder_runtime/application/model_batching.py", "generate_batch.invoke", GATEWAY_GENERATE, 1, CHOKE,

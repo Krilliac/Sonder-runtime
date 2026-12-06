@@ -57,6 +57,8 @@ MAX_TIMEOUT = 120
 DEFAULT_TIMEOUT = 30
 # The ``guard`` of a ``git_stash`` refusal that would take the runtime recovery stash.
 RECOVERY_STASH_GUARD = "runtime_recovery_stash"
+# The ``guard`` of a ``git_stash`` refusal that protects the shared stash list across worktrees.
+SHARED_STASH_GUARD = "shared_worktree_stash"
 
 
 def _bounded_int(value, default, minimum, maximum):
@@ -1760,59 +1762,153 @@ def git_checkout(root=".", ref="", timeout=10, extra_roots=""):
 @_guarded_git_mutation("git_stash")
 def git_stash(root=".", action="push", message="", include_untracked=True, timeout=10, extra_roots=""):
     root = _resolve_root(root, extra_roots)
-    if action == "push":
-        cmd = ["stash", "push"]
-        if include_untracked:
-            cmd.append("-u")
-        if message:
-            cmd.extend(["-m", message])
-    elif action == "pop":
-        cmd = ["stash", "pop"]
-    elif action == "list":
-        cmd = ["stash", "list"]
-    elif action == "drop":
-        cmd = ["stash", "drop"]
-    else:
+    if action == "list":
+        return _run_git(root, ["stash", "list"], timeout=timeout)
+    if action not in ("push", "pop", "drop"):
         return {"ok": False, "error": "unknown stash action: %s (use push/pop/list/drop)" % action}
-    if action in ("push", "pop", "drop"):
-        refused = _live_refusal("git_stash", root)
-        if refused:
-            return refused
-    if action in ("pop", "drop"):
-        refused = _recovery_stash_refusal(action, root, timeout=timeout)
-        if refused:
-            return refused
-    return _run_git(root, cmd, timeout=timeout)
-
-
-def _recovery_stash_refusal(action, root, *, timeout):
-    """``{"ok": False, ...}`` when ``git stash <action>`` would take the runtime recovery stash, else None.
-
-    ``pop`` and ``drop`` act on ``stash@{0}``.  When that is a stash
-    ``runtime_source_stash save`` recorded (in any worktree, since the stash
-    list is shared), only ``runtime_source_stash pop`` may take it: it applies
-    by commit id, needs the operator at the console and keeps its ledger in
-    step.  Refused whoever is at the console, and refused when git cannot
-    answer (a timeout, or configuration it cannot read).  The check and the
-    git run are two steps.
-    """
+    refused = _live_refusal("git_stash", root)
+    if refused:
+        return refused
     probe_timeout = _bounded_int(timeout, 10, 1, git_tools.MAX_TIMEOUT)
+    # shared_stash_lock is a generator context manager: the common-dir probe and
+    # both lock acquisitions run on __enter__, so enter it inside the ``try``.
+    stash_lock = contextlib.ExitStack()
     try:
-        commit = git_tools.recorded_recovery_stash_at(root, timeout=probe_timeout)
+        stash_lock.enter_context(git_tools.shared_stash_lock(root, timeout=probe_timeout))
+    except (OSError, ValueError, PermissionError, TimeoutError) as exc:
+        guard_name = RECOVERY_STASH_GUARD if action in ("pop", "drop") else SHARED_STASH_GUARD
+        return {
+            "ok": False,
+            "error": "refusing git stash %s: could not inspect repository stash state: %s" % (action, exc),
+            "guard": guard_name,
+        }
+    with stash_lock:
+        if action == "push":
+            cmd = ["stash", "push"]
+            if include_untracked:
+                cmd.append("-u")
+            if message:
+                cmd.extend(["-m", message])
+            try:
+                before_ids = {commit for _, commit, _ in git_tools.stash_entries(root, timeout=probe_timeout)}
+            except (OSError, ValueError, PermissionError, TimeoutError) as exc:
+                return {
+                    "ok": False,
+                    "error": "refusing git stash push: could not inspect stash list before push: %s" % exc,
+                    "guard": SHARED_STASH_GUARD,
+                }
+            result = _run_git(root, cmd, timeout=timeout)
+            if result.get("ok"):
+                try:
+                    after = git_tools.stash_entries(root, timeout=probe_timeout)
+                    created = [commit for _, commit, _ in after if commit not in before_ids]
+                    if len(created) > 1:
+                        head = git_tools.head_commit(root, timeout=probe_timeout)
+                        created = [
+                            commit for commit in created
+                            if git_tools.stash_parent_commit(root, commit, timeout=probe_timeout) == head
+                        ]
+                    if len(created) == 1:
+                        git_tools.record_worktree_stash(root, created[0], timeout=probe_timeout)
+                except (OSError, ValueError, PermissionError, TimeoutError):
+                    pass
+            return result
+
+        refused_or_target = _select_stash_target(action, root, timeout=probe_timeout)
+        if not isinstance(refused_or_target, tuple):
+            return refused_or_target
+        selector, expected_commit = refused_or_target
+        if action == "pop":
+            # Apply by immutable commit SHA so an external push shifting
+            # stash@{n} can never apply another worktree's stash.
+            result = _run_git(root, ["stash", "apply", expected_commit], timeout=timeout)
+            if result.get("ok"):
+                try:
+                    current_ref = next(
+                        (
+                            ref
+                            for ref, sha, _ in git_tools.stash_entries(root, timeout=probe_timeout)
+                            if sha == expected_commit
+                        ),
+                        "",
+                    )
+                    if current_ref and git_tools.stash_commit_at(
+                        root, selector=current_ref, timeout=probe_timeout,
+                    ) == expected_commit:
+                        # Residual window: a non-Sonder ``git stash push`` landing between
+                        # stash_commit_at and this drop shifts the index, so
+                        # ``current_ref`` could name a different entry. The SHA re-check
+                        # narrows but does not fully close that window.
+                        dropped = _run_git(root, ["stash", "drop", current_ref], timeout=probe_timeout)
+                        if not dropped.get("ok"):
+                            return {
+                                "ok": False,
+                                "error": "git stash apply succeeded but git stash drop failed; "
+                                         "the stash entry %s remains: %s"
+                                         % (current_ref, dropped.get("error") or dropped.get("stderr") or ""),
+                                "applied": True,
+                                "guard": SHARED_STASH_GUARD,
+                            }
+                    git_tools.forget_worktree_stash(root, expected_commit, timeout=probe_timeout)
+                except (OSError, ValueError, PermissionError, TimeoutError):
+                    pass
+            return result
+        result = _run_git(root, ["stash", action, selector], timeout=timeout)
+        if result.get("ok"):
+            try:
+                git_tools.forget_worktree_stash(root, expected_commit, timeout=probe_timeout)
+            except (OSError, ValueError, PermissionError, TimeoutError):
+                pass
+        return result
+
+
+def _select_stash_target(action, root, *, timeout):
+    """Return ``(selector, commit)`` for ``git stash <action>``, or a refusal dict."""
+    try:
+        verdict, selector, expected_commit, detail = git_tools.select_worktree_stash(root, timeout=timeout)
     except (OSError, ValueError, PermissionError, TimeoutError) as exc:
         return {
             "ok": False,
-            "error": "refusing git stash %s: could not check for the runtime recovery stash: %s" % (action, exc),
+            "error": "refusing git stash %s: could not check stash ownership: %s" % (action, exc),
             "guard": RECOVERY_STASH_GUARD,
         }
-    if not commit:
-        return None
-    return {
-        "ok": False,
-        "error": "refusing git stash %s: stash@{0} (%s) is the runtime recovery stash; restore it with "
-                 "runtime_source_stash action=pop at the console" % (action, commit),
-        "guard": RECOVERY_STASH_GUARD,
-    }
+    if verdict == "recovery":
+        return {
+            "ok": False,
+            "error": "refusing git stash %s: %s (%s) is the runtime recovery stash; restore it with "
+                     "runtime_source_stash action=pop at the console" % (action, selector, expected_commit),
+            "guard": RECOVERY_STASH_GUARD,
+        }
+    if verdict != "ok":
+        return {
+            "ok": False,
+            "error": "refusing git stash %s: %s" % (action, detail),
+            "guard": SHARED_STASH_GUARD,
+        }
+    try:
+        recovery_commit = git_tools.recorded_recovery_stash_at(root, selector=selector, timeout=timeout)
+        if recovery_commit:
+            return {
+                "ok": False,
+                "error": "refusing git stash %s: %s (%s) is the runtime recovery stash; restore it with "
+                         "runtime_source_stash action=pop at the console" % (action, selector, recovery_commit),
+                "guard": RECOVERY_STASH_GUARD,
+            }
+        actual_commit = git_tools.stash_commit_at(root, selector=selector, timeout=timeout)
+    except (OSError, ValueError, PermissionError, TimeoutError) as exc:
+        return {
+            "ok": False,
+            "error": "refusing git stash %s: could not verify %s before execution: %s" % (action, selector, exc),
+            "guard": SHARED_STASH_GUARD,
+        }
+    if actual_commit != expected_commit:
+        return {
+            "ok": False,
+            "error": "refusing git stash %s: %s changed before execution (expected %s, found %s)"
+                     % (action, selector, expected_commit, actual_commit or "none"),
+            "guard": SHARED_STASH_GUARD,
+        }
+    return selector, expected_commit
 
 
 @_guarded_git_mutation("git_tag")

@@ -130,6 +130,9 @@ class _SettingsScreenState extends State<SettingsScreen> {
   /// that PC only, so editing the URL forgets it rather than sending it to
   /// whatever host is typed next.
   String _bootstrapServer = '';
+  String _lastServerOrigin = '';
+  String _lastLauncherUrl = '';
+  String _lastLauncherOrigin = '';
 
   /// The origin (scheme, host, port) the staged API key is bound to. The app
   /// keeps one API key, so a key is only ever sent to that origin: pick a
@@ -137,15 +140,15 @@ class _SettingsScreenState extends State<SettingsScreen> {
   /// it is confirmed there or another key is entered from scratch.
   ///
   /// Typing never binds, editing a bound key never frees it, and every
-  /// key that was ever bound keeps its own origin (see [_SecretBinding]).
+  /// key that was ever bound keeps its own origin (see [SecretBinding]).
   /// A key entered from scratch is bound nowhere and is
   /// not sent by the probes that follow each keystroke in the server field;
   /// Test connection, Save and "Use this key" bind it to the address on
   /// screen at that moment.
-  late final _SecretBinding _keyBinding;
+  late final SecretBinding _keyBinding;
 
   /// The same for the host launcher token and the launcher origin.
-  late final _SecretBinding _launcherBinding;
+  late final SecretBinding _launcherBinding;
 
   /// Why the last "Save as profile" did nothing, until the next attempt.
   String? _profileNote;
@@ -283,10 +286,14 @@ class _SettingsScreenState extends State<SettingsScreen> {
       controller.addListener(_stagedEdited);
     }
     _bootstrapServer = _server.text;
-    _keyBinding = _SecretBinding(_key, origin: _originKey(s.serverUrl));
+    _lastServerOrigin = _originKey(_server.text);
+    _lastLauncherUrl = _launcherUrl.text;
+    _lastLauncherOrigin = _originKey(_launcherUrl.text);
+    _keyBinding = SecretBinding(_key, origin: _originKey(s.serverUrl));
     _launcherBinding =
-        _SecretBinding(_launcherToken, origin: _originKey(s.launcherUrl));
+        SecretBinding(_launcherToken, origin: _originKey(s.launcherUrl));
     _server.addListener(_serverEdited);
+    _launcherUrl.addListener(_launcherUrlEdited);
     _key.addListener(_keyBinding.edited);
     _launcherToken.addListener(_launcherBinding.edited);
     _contextFocus.addListener(_contextFocusChanged);
@@ -329,6 +336,7 @@ class _SettingsScreenState extends State<SettingsScreen> {
       controller.removeListener(_stagedEdited);
     }
     _server.removeListener(_serverEdited);
+    _launcherUrl.removeListener(_launcherUrlEdited);
     _key.removeListener(_keyBinding.edited);
     _launcherToken.removeListener(_launcherBinding.edited);
     _contextFocus.removeListener(_contextFocusChanged);
@@ -352,6 +360,11 @@ class _SettingsScreenState extends State<SettingsScreen> {
   void _serverEdited() {
     if (_server.text == _bootstrapServer) return;
     _bootstrapServer = _server.text;
+    final nextOrigin = _originKey(_server.text);
+    if (nextOrigin != _lastServerOrigin) {
+      _lastServerOrigin = nextOrigin;
+      _keyBinding.leftOrigin();
+    }
     _accountGeneration++;
     setState(() {
       // A result for another address would mislead.
@@ -368,6 +381,19 @@ class _SettingsScreenState extends State<SettingsScreen> {
       }
     });
     unawaited(_probeServerPolicy());
+  }
+
+  void _launcherUrlEdited() {
+    if (_launcherUrl.text == _lastLauncherUrl) return;
+    _lastLauncherUrl = _launcherUrl.text;
+    final nextOrigin = _originKey(_launcherUrl.text);
+    if (nextOrigin != _lastLauncherOrigin) {
+      _lastLauncherOrigin = nextOrigin;
+      _launcherBinding.leftOrigin();
+    }
+    if (mounted && _launcherOutcome != null) {
+      setState(() => _launcherOutcome = null);
+    }
   }
 
   /// The origin a server address names, for comparing where a key belongs;
@@ -431,8 +457,8 @@ class _SettingsScreenState extends State<SettingsScreen> {
   }
 
   /// A paste into a secret field is starting, beside the address in
-  /// [beside] (see [_SecretBinding.pasting]).
-  void _observePaste(_SecretBinding binding, TextEditingController beside) {
+  /// [beside] (see [SecretBinding.pasting]).
+  void _observePaste(SecretBinding binding, TextEditingController beside) {
     unawaited(binding.pasting(_originKey(beside.text)).then((entered) {
       if (entered && mounted) setState(() {});
     }));
@@ -1032,6 +1058,7 @@ class _SettingsScreenState extends State<SettingsScreen> {
   }
 
   Future<void> _testLauncher() async {
+    final launcherUrl = _launcherUrl.text;
     final settings = _current();
     final error = settings.launcherConfigurationError;
     if (!settings.hasHostLauncher || error != null) {
@@ -1081,7 +1108,8 @@ class _SettingsScreenState extends State<SettingsScreen> {
     } catch (_) {
       outcome = const ActionOutcome.failed('The launcher check failed.');
     }
-    if (mounted) setState(() => _launcherOutcome = outcome);
+    if (!mounted || _launcherUrl.text != launcherUrl) return;
+    setState(() => _launcherOutcome = outcome);
   }
 
   Future<void> _login() => _accountAction(register: false);
@@ -1933,10 +1961,11 @@ class _SettingsScreenState extends State<SettingsScreen> {
 /// about what the text comes from. It only lets the pasted text count as
 /// bound nowhere for the one origin that was on screen when it was pasted
 /// ([originsAt]), so that an explicit test or Save there can bind it. The
-/// first time the binding is asked about any other origin, the paste is
-/// forgotten for good, and the text is held to what it comes from again:
-/// a paste never speaks for a second origin, nor for the first one after
-/// the person has been elsewhere.
+/// As soon as the address field leaves that origin, the screen calls
+/// [leftOrigin], forgetting the paste for good so the text is held to what
+/// it comes from again: a paste never speaks for a second origin, nor for
+/// the first one after the person has been elsewhere. [originsAt] itself is
+/// a pure query with no side effects.
 ///
 /// One allowance, for a recorded text that is shorter than half of every
 /// bound secret (the first letters left after deleting the rest): it is
@@ -1956,8 +1985,9 @@ class _SettingsScreenState extends State<SettingsScreen> {
 /// dispose. One per controller. UI isolate only. The bound secrets and the
 /// recorded edits stay in memory for the life of the screen, as the
 /// controller's own undo history does.
-class _SecretBinding {
-  _SecretBinding(this._controller, {required String origin})
+@visibleForTesting
+class SecretBinding {
+  SecretBinding(this._controller, {required String origin})
       : _last = _controller.value {
     final secret = _controller.text.trim();
     if (secret.isNotEmpty) {
@@ -1982,24 +2012,26 @@ class _SecretBinding {
   Set<String> _sources = const {};
 
   /// Text pasted over the whole field since the last [bind], and the
-  /// origin that was on screen then ([_pastedAt]). Both are forgotten as
-  /// soon as another origin is asked about.
+  /// origin that was on screen then ([_pastedAt]). Both are forgotten by
+  /// [leftOrigin] as soon as the address field moves to another origin.
   String? _pasted;
   String? _pastedAt;
 
-  /// The origins the staged text is held to when it is to go to [origin]
-  /// (the one on screen): empty when there is no text or it is bound
-  /// nowhere.
-  ///
-  /// Asking about another origin than the one a paste was made for ends
-  /// that paste's release, so this is not a pure query.
+  /// Forgets any paste release when the address field leaves its origin.
+  void leftOrigin() {
+    _pasted = null;
+    _pastedAt = null;
+  }
+
+  /// Pure query returning the origins the staged text is held to when it is
+  /// to go to [origin] (the one on screen): empty when there is no text or
+  /// it is bound nowhere (including a paste made while [origin] was on screen).
   Set<String> originsAt(String origin) {
-    if (_pasted != null && _pastedAt != origin) {
-      _pasted = null;
-      _pastedAt = null;
-    }
     final staged = _controller.text.trim();
-    if (staged.isEmpty || staged == _pasted) return const {};
+    if (staged.isEmpty ||
+        (_pasted != null && _pastedAt == origin && staged == _pasted)) {
+      return const {};
+    }
     return {for (final secret in _sources) _origins[secret]!};
   }
 

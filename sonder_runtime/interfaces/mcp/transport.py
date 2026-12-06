@@ -244,6 +244,7 @@ class StdioMcpTransport:
         self._server_info_version = server_info_version
         self._negotiation: McpNegotiation | None = None
         self._write_lock = threading.Lock()
+        self._closing = False
         self._closed = False
         # ``subscription_policy`` (optional) exposes ``events`` (the exportable
         # kinds), ``authorize(event, params) -> scope`` which raises to refuse,
@@ -311,18 +312,23 @@ class StdioMcpTransport:
 
     def close(self) -> None:
         """Flush queued notifications, mark closed, detach active subscriptions."""
+        self._closing = True
+        self._detach()
         self._stop_writer()
         # A plain store, not the write lock: a client that stopped reading can
         # leave the writer holding that lock inside a blocked write, and closing
         # must not wait on it.
         self._closed = True
-        self._detach()
 
     def _detach(self) -> None:
         if self._router is not None:
             self._router.unsubscribe(self._connection_id)
         with self._scope_lock:
             self._scopes.clear()
+
+    @staticmethod
+    def _scope_matches_parent(scope: Any, parent_session_id: str) -> bool:
+        return getattr(scope, "parent_session_id", scope) == parent_session_id
 
     def _ensure_writer(self) -> None:
         with self._writer_lock:
@@ -338,11 +344,31 @@ class StdioMcpTransport:
             writer = self._writer
         if writer is None or writer is threading.current_thread():
             return
+        queued = False
         try:
-            self._outbox.put(None, timeout=0.5)
+            self._outbox.put_nowait(None)
+            queued = True
         except queue.Full:
-            return
-        writer.join(_WRITER_JOIN_SECONDS)
+            pass
+        if queued:
+            writer.join(_RESPONSE_FLUSH_SECONDS)
+        if writer.is_alive():
+            self._closed = True
+            while True:
+                try:
+                    self._outbox.get_nowait()
+                    self._outbox.task_done()
+                except queue.Empty:
+                    break
+            try:
+                self._outbox.put_nowait(None)
+            except queue.Full:
+                pass
+            writer.join(_WRITER_JOIN_SECONDS)
+        if not writer.is_alive():
+            with self._writer_lock:
+                if self._writer is writer:
+                    self._writer = None
 
     def flush_notifications(self, timeout: float = 5.0) -> bool:
         """Wait until queued notifications were written or dropped."""
@@ -708,14 +734,50 @@ class StdioMcpTransport:
                 if event not in self._policy.events:
                     raise McpTransportError("event is not available for subscription")
                 scope = self._policy.authorize(event, params)
+                scope_parent = getattr(scope, "parent_session_id", None)
                 with self._scope_lock:
-                    self._scopes.setdefault(event, set()).add(scope)
+                    bucket = self._scopes.setdefault(event, set())
+                    if isinstance(scope_parent, str):
+                        stale = {
+                            item for item in bucket
+                            if self._scope_matches_parent(item, scope_parent)
+                        }
+                        bucket.difference_update(stale)
+                    bucket.add(scope)
             self._router.subscribe(self._connection_id, event, self._on_notification)
             self._ensure_writer()
             return {"subscribed": event}
         if method == "sonder/unsubscribe":
             event = params.get("event")
+            parent_session_id = params.get("parent_session_id")
+            if parent_session_id is not None and (
+                not isinstance(parent_session_id, str)
+                or not 1 <= len(parent_session_id) <= 128
+            ):
+                raise McpTransportError("parent_session_id must be a non-empty string")
             logger.debug(f"sonder/unsubscribe event={event!r} connection_id={self._connection_id!r}")
+            if isinstance(parent_session_id, str):
+                empty_events: list[str] = []
+                with self._scope_lock:
+                    target_events = [event] if isinstance(event, str) else list(self._scopes)
+                    for ev in target_events:
+                        bucket = self._scopes.get(ev)
+                        if bucket is None:
+                            if isinstance(event, str):
+                                empty_events.append(ev)
+                            continue
+                        matching = {
+                            item for item in bucket
+                            if self._scope_matches_parent(item, parent_session_id)
+                        }
+                        bucket.difference_update(matching)
+                        if not bucket:
+                            self._scopes.pop(ev, None)
+                            empty_events.append(ev)
+                if self._router is not None:
+                    for ev in empty_events:
+                        self._router.unsubscribe(self._connection_id, ev)
+                return {"unsubscribed": event}
             if self._router is not None:
                 self._router.unsubscribe(self._connection_id, event if isinstance(event, str) else None)
             with self._scope_lock:
@@ -772,14 +834,30 @@ class StdioMcpTransport:
 
     def _on_notification(self, event: str, payload: Mapping[str, Any]) -> None:
         """Queue one notification for the writer thread; never blocks the caller."""
-        if self._closed:
+        if self._closed or self._closing:
             return
         try:
             outbound: Mapping[str, Any] | None = payload
             if self._policy is not None:
                 with self._scope_lock:
                     scopes = frozenset(self._scopes.get(event, ()))
-                outbound = self._policy.project(event, payload, scopes)
+                check_fn = getattr(self._policy, "check_and_project", None)
+                if callable(check_fn):
+                    outbound, dead_scopes = check_fn(event, payload, scopes)
+                    if dead_scopes:
+                        with self._scope_lock:
+                            bucket = self._scopes.get(event)
+                            if bucket is not None:
+                                bucket.difference_update(dead_scopes)
+                                empty = not bucket
+                                if empty:
+                                    del self._scopes[event]
+                            else:
+                                empty = False
+                        if empty and self._router is not None:
+                            self._router.unsubscribe(self._connection_id, event)
+                else:
+                    outbound = self._policy.project(event, payload, scopes)
             if outbound is None:
                 return
             frame = {"jsonrpc": "2.0", "method": "notifications/event",

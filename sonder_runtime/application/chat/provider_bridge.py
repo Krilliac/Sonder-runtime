@@ -44,6 +44,7 @@ from ...domain.common.errors import (
     DependencyUnavailable,
     Forbidden,
     InvalidInput,
+    ModelOutputEmpty,
     SonderError,
 )
 from ..context import OperationContext
@@ -57,6 +58,9 @@ PROVIDER_UNAVAILABLE_KIND = "provider_unavailable"
 # A feature the bound provider cannot carry is the caller's error (400); a
 # stronger rung would only hide it, so it is terminal as well.
 UNSUPPORTED_FEATURE_KIND = "unsupported_feature"
+# A healthy provider answered with no answer text (a thinking model spent its
+# budget on reasoning).  Not an outage: 502, terminal, never availability input.
+MODEL_OUTPUT_EMPTY_KIND = "model_output_empty"
 _FORWARDED_OPTIONS = (
     "temperature", "num_predict", "num_ctx", "top_p", "top_k", "min_p",
     "repeat_penalty", "seed", "stop",
@@ -717,6 +721,8 @@ def classify_failure(error: SonderError, *, provider: str) -> BridgeFailure:
     escalation); unsupported features are the caller's 400.
     """
     detail = str(error) or error.code
+    if isinstance(error, ModelOutputEmpty):
+        return BridgeFailure(MODEL_OUTPUT_EMPTY_KIND, detail, status=502)
     if isinstance(error, DependencyUnavailable):
         return BridgeFailure(
             PROVIDER_UNAVAILABLE_KIND,
@@ -795,6 +801,7 @@ __all__ = [
     "ENDPOINT_CONFIGURED_PROVIDERS",
     "LEGACY_PROVIDER",
     "NATIVE_TOOL_PROVIDERS",
+    "MODEL_OUTPUT_EMPTY_KIND",
     "PROVIDER_UNAVAILABLE_KIND",
     "STREAMING_PROVIDERS",
     "THINKING_PROVIDERS",

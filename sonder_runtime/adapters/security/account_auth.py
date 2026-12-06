@@ -27,8 +27,10 @@ class AccountAuthProvider:
             public_hosting=public_hosting,
         )
 
-    def login(self, connection, username, password, *, client_ip=None):
-        return _engine().login(connection, username, password, client_ip=client_ip)
+    def login(self, connection, username, password, *, client_ip=None, forwarded=False):
+        return _engine().login(
+            connection, username, password, client_ip=client_ip, forwarded=forwarded,
+        )
 
     def reauthenticate(self, connection, token, password):
         return _engine().reauthenticate(connection, token, password)
@@ -38,6 +40,9 @@ class AccountAuthProvider:
 
     def authenticate_session(self, connection, token):
         return _engine().authenticate_session(connection, token)
+
+    def is_stale_session(self, connection, token):
+        return _engine().is_stale_session(connection, token)
 
     def read_session_reference(self, connection, reference):
         return _engine().read_session_reference(connection, reference)

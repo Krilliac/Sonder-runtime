@@ -38,7 +38,7 @@
   ],
   "layers": [
     {
-      "file_count": 551,
+      "file_count": 554,
       "name": "adapters",
       "python_files": [
         "sonder_runtime/adapters/__init__.py",
@@ -231,6 +231,7 @@
         "sonder_runtime/adapters/inference/anthropic_spend.py",
         "sonder_runtime/adapters/inference/capability_evidence.py",
         "sonder_runtime/adapters/inference/capability_refresh.py",
+        "sonder_runtime/adapters/inference/code_infill_gateway.py",
         "sonder_runtime/adapters/inference/context_fit_route.py",
         "sonder_runtime/adapters/inference/exchange_transport.py",
         "sonder_runtime/adapters/inference/external_membership.py",
@@ -269,6 +270,7 @@
         "sonder_runtime/adapters/inference/runner_footprint.py",
         "sonder_runtime/adapters/inference/served_tier_models.py",
         "sonder_runtime/adapters/inference/si_chat_codec.py",
+        "sonder_runtime/adapters/inference/si_infill.py",
         "sonder_runtime/adapters/inference/si_pool_headers.py",
         "sonder_runtime/adapters/inference/si_response_meta.py",
         "sonder_runtime/adapters/inference/si_text_capture.py",
@@ -460,6 +462,7 @@
         "sonder_runtime/adapters/persistence/sqlite/worker_capacity.py",
         "sonder_runtime/adapters/persistence/sqlite/worker_registry.py",
         "sonder_runtime/adapters/persistence/sqlite/workflow_checkpoints.py",
+        "sonder_runtime/adapters/persistence/sqlite/workflow_restart_recovery.py",
         "sonder_runtime/adapters/persistence/sqlite_factory.py",
         "sonder_runtime/adapters/persistence/terminal_output.py",
         "sonder_runtime/adapters/persistence/tool_audit.py",
@@ -595,7 +598,7 @@
       ]
     },
     {
-      "file_count": 465,
+      "file_count": 468,
       "name": "application",
       "python_files": [
         "sonder_runtime/application/__init__.py",
@@ -665,6 +668,8 @@
         "sonder_runtime/application/chat/tool_intent.py",
         "sonder_runtime/application/chat/tool_loop.py",
         "sonder_runtime/application/chat/tool_manifest.py",
+        "sonder_runtime/application/code_infill/__init__.py",
+        "sonder_runtime/application/code_infill/use_cases.py",
         "sonder_runtime/application/command_surface/__init__.py",
         "sonder_runtime/application/command_surface/command_text.py",
         "sonder_runtime/application/command_surface/mcp.py",
@@ -691,6 +696,7 @@
         "sonder_runtime/application/config/__init__.py",
         "sonder_runtime/application/config/saas_config.py",
         "sonder_runtime/application/context.py",
+        "sonder_runtime/application/context_budget.py",
         "sonder_runtime/application/context_health.py",
         "sonder_runtime/application/context_integration.py",
         "sonder_runtime/application/context_manifests.py",
@@ -831,6 +837,7 @@
         "sonder_runtime/application/ports/batch_jobs.py",
         "sonder_runtime/application/ports/child_migration.py",
         "sonder_runtime/application/ports/clock.py",
+        "sonder_runtime/application/ports/code_infill.py",
         "sonder_runtime/application/ports/command_catalog.py",
         "sonder_runtime/application/ports/compaction.py",
         "sonder_runtime/application/ports/compute_fabric.py",
@@ -1058,7 +1065,6 @@
         "sonder_runtime/application/vision/use_cases.py",
         "sonder_runtime/application/worker_registry/__init__.py",
         "sonder_runtime/application/worker_registry/continuation.py",
-        "sonder_runtime/application/worker_registry/service.py",
         "sonder_runtime/application/workflows/__init__.py",
         "sonder_runtime/application/workflows/loop.py",
         "sonder_runtime/application/workflows/restart_recovery.py",
@@ -1066,7 +1072,7 @@
       ]
     },
     {
-      "file_count": 95,
+      "file_count": 97,
       "name": "bootstrap",
       "python_files": [
         "sonder_runtime/bootstrap/__init__.py",
@@ -1100,6 +1106,7 @@
         "sonder_runtime/bootstrap/cloud_models_agent_tools.py",
         "sonder_runtime/bootstrap/cloud_models_cli.py",
         "sonder_runtime/bootstrap/code_check_agent_tools.py",
+        "sonder_runtime/bootstrap/code_infill_agent_tools.py",
         "sonder_runtime/bootstrap/computer_use_chat.py",
         "sonder_runtime/bootstrap/computer_use_tools.py",
         "sonder_runtime/bootstrap/config_loading.py",
@@ -1114,6 +1121,7 @@
         "sonder_runtime/bootstrap/doctor_checks.py",
         "sonder_runtime/bootstrap/doctor_formatting.py",
         "sonder_runtime/bootstrap/evaluation.py",
+        "sonder_runtime/bootstrap/fanout_metering.py",
         "sonder_runtime/bootstrap/generic_agent_dispatch.py",
         "sonder_runtime/bootstrap/health_alerts.py",
         "sonder_runtime/bootstrap/host_tools.py",
@@ -1631,7 +1639,7 @@
       ]
     },
     {
-      "file_count": 62,
+      "file_count": 63,
       "name": "platform",
       "python_files": [
         "sonder_runtime/platform/__init__.py",
@@ -1647,6 +1655,7 @@
         "sonder_runtime/platform/computer_use_config.py",
         "sonder_runtime/platform/config.py",
         "sonder_runtime/platform/config_environment.py",
+        "sonder_runtime/platform/config_files.py",
         "sonder_runtime/platform/context_policy.py",
         "sonder_runtime/platform/context_selection.py",
         "sonder_runtime/platform/control_state_rehearsal_config.py",

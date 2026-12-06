@@ -55,7 +55,7 @@ import sonder_runtime.application.tasks.use_cases as task_use_cases
 import sonder_runtime.adapters.eval_history_reader as eval_history_adapter
 import sonder_runtime.application.evaluation_history.use_cases as eval_history_use_cases
 import sonder_runtime.adapters.memory_store as memory_store
-from sonder_runtime.bootstrap import playbook_context, thinking_ensemble as _thinking_ensemble
+from sonder_runtime.bootstrap import fanout_metering as _fanout_metering, playbook_context, thinking_ensemble as _thinking_ensemble
 from sonder_runtime.bootstrap.playbooks import register_tools as _register_playbook_tools
 from sonder_runtime.bootstrap import scratchpad as _scratchpad_bootstrap
 import sonder_runtime.application.session.transcript_export as session_transcript_export
@@ -5455,7 +5455,7 @@ def prewarm_model(tier: str = "", *, announce: bool = False) -> bool:
                 _build_system("", False, "", model=model, cloud=False),
                 _platform_local_model_options(0.2, 1, _auto_model_context(model),
                     native_context=context_policy.native, environ=os.environ)))
-            prewarm_gate.run_as_prewarm(lambda: _post(path, body, timeout=_PREWARM_LOAD_TIMEOUT))
+            _startup_prewarm.load_with_startup_retry(prewarm_gate.run_as_prewarm, lambda t: _post(path, body, timeout=t), BASE, _PREWARM_LOAD_TIMEOUT)
             _startup_prewarm.load_finished(model, announce=announce)
         except Exception as exc:
             _startup_prewarm.load_failed(model, exc, announce=announce)
@@ -22275,18 +22275,15 @@ def model_fanout_resume(run_id: str, include_failed: StrictBool = False,
             return render_model_error(ModelCallError(
                 "configuration", "%s must be a boolean" % name,
             ))
-    _run, refusal = _direct_fanout_access(
-        run_id, token, started, "model_fanout_resume",
-    )
+    _run, refusal = _direct_fanout_access(run_id, token, started, "model_fanout_resume")
     if refusal:
         return refusal
-    run = fanout_store.resume_run(
-        run_id, include_failed=include_failed, retry_unknown=retry_unknown,
+    run, prep_err = _fanout_metering.prepare_direct_fanout_resume(
+        run_id, token, include_failed=include_failed, retry_unknown=retry_unknown,
+        runtime=sys.modules[__name__], account_auth=admin_auth,
     )
-    if run is None:
-        return render_model_error(ModelCallError(
-            "configuration", "fanout run is not resumable with the selected retry options"
-        ))
+    if prep_err is not None or run is None:
+        return render_model_error(prep_err or ModelCallError("configuration", "fanout run is not resumable with the selected retry options"))
     receipt = _execute_fanout_run(run["id"])
     if receipt is None:
         return render_model_error(ModelCallError("configuration", "fanout receipt was unavailable"))
@@ -22304,19 +22301,19 @@ def model_fanout_synthesize(run_id: str, synth_model: StrictStr = "", token: str
     capability. The synthesis and provider reasoning are never persisted.
     """
     def render_model_error(error):
-        return _format_runtime_model_call_error_policy(
-            error,
-            **_ollama_error_endpoint(),
-        )
+        return _format_runtime_model_call_error_policy(error, **_ollama_error_endpoint())
 
     started = time.time()
-    run, refusal = _direct_fanout_access(
-        run_id, token, started, "model_fanout_synthesize",
-    )
+    run, refusal = _direct_fanout_access(run_id, token, started, "model_fanout_synthesize")
     if refusal:
         return refusal
+    rt = sys.modules[__name__]
+    account, rate_err = _fanout_metering.rate_limit_direct_fanout(token, runtime=rt, account_auth=admin_auth)
+    if rate_err is not None:
+        return render_model_error(rate_err)
+    admit = _fanout_metering.synthesis_admit_hook(account, runtime=rt, account_auth=admin_auth)
     try:
-        return json.dumps(_fanout_synthesize_run(run, synth_model), ensure_ascii=False, sort_keys=True)
+        return json.dumps(_fanout_synthesize_run(run, synth_model, admit=admit), ensure_ascii=False, sort_keys=True)
     except ModelCallError as exc:
         return render_model_error(exc)
 
