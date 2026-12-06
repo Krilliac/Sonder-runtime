@@ -719,7 +719,7 @@ def _run_mcp_failed_workflow(tmp_path: Path, **compose: Any) -> tuple[dict[str, 
         "workflow_id": "mcp-wf-failed",
     }
     if compose.get("block_role"):
-        kwargs["timeout_seconds"] = 1.0
+        kwargs["timeout_seconds"] = 4.0
     raw = tools["agent_workflow"](**kwargs)
     return json.loads(raw), raw, recorded
 
@@ -792,7 +792,7 @@ def _post_http_workflow(tmp_path: Path, **compose: Any) -> tuple[int, dict[str, 
         "prompt": "Run a workflow that fails.",
         "roles": ["planner", "coder", "reviewer"],
         "workflow_id": "http-wf-failed",
-        "timeout_seconds": 1 if compose.get("block_role") else 30,
+        "timeout_seconds": 4 if compose.get("block_role") else 30,
     }
     agent_workflow_routes.handle_agent_workflow(
         _Handler(), serve_mod, request, {"authorized": True},
