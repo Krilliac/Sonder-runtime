@@ -6,6 +6,7 @@ import hmac
 import os
 import secrets
 import sqlite3
+import stat
 import time
 from pathlib import Path
 
@@ -42,35 +43,78 @@ def _auth_secret_file() -> Path:
     return sonder_paths.ensure_home() / "secrets" / "auth_secret"
 
 
+_SECRET_RETRY_ATTEMPTS = 5
+_SECRET_RETRY_DELAY_SECONDS = 0.03
+
+
+def _read_secret_file(path: Path) -> str:
+    try:
+        return path.read_text(encoding="utf-8").strip()
+    except OSError:
+        return ""
+
+
+def _reread_secret_file(path: Path) -> str:
+    """Re-read after losing the create, retrying briefly on an empty result.
+
+    The current create publishes only complete content, but a reader can
+    still hit a transient sharing violation on Windows.
+    """
+    for attempt in range(_SECRET_RETRY_ATTEMPTS):
+        persisted = _read_secret_file(path)
+        if persisted:
+            return persisted
+        if attempt + 1 < _SECRET_RETRY_ATTEMPTS:
+            time.sleep(_SECRET_RETRY_DELAY_SECONDS)
+    return ""
+
+
+def _remove_stale_empty_secret(path: Path) -> None:
+    """Unlink ``path`` only while it is still a zero-length regular file.
+
+    ``_create_private_if_missing`` never exposes an in-progress file at the
+    final path, so a persisting zero-length file can only be left by an older
+    build that crashed mid-create.  Anything else is left untouched.
+    """
+    try:
+        info = os.lstat(path)
+    except OSError:
+        return
+    if not stat.S_ISREG(info.st_mode) or info.st_size != 0:
+        return
+    try:
+        path.unlink()
+    except FileNotFoundError:
+        pass
+
+
 def _secret() -> str:
     """Return the account-session HMAC key, failing closed on a weak key.
 
     An explicit ``SONDER_AUTH_SECRET`` always wins (the legitimate operator
     escape hatch).  When it is unset we derive a per-install random secret and
     persist it 0600 on first use, then reuse it on every later call — the
-    public dev constant is never used to hash a real token.
+    public dev constant is never used to hash a real token.  A stale
+    zero-length file left by an interrupted older build is recovered once.
     """
     configured = os.environ.get("SONDER_AUTH_SECRET")
     if configured:
         return configured
     path = _auth_secret_file()
-    try:
-        existing = path.read_text(encoding="utf-8").strip()
-    except OSError:
-        existing = ""
+    existing = _read_secret_file(path)
     if existing:
         return existing
-    generated = sonder_secrets.generate_key()
-    if sonder_secrets._create_private_if_missing(path, generated):
-        return generated
-    # Another first-run process won the atomic create.  Re-read its value so
-    # every process uses exactly the same HMAC key for account sessions.
-    try:
-        persisted = path.read_text(encoding="utf-8").strip()
-    except OSError:
-        persisted = ""
-    if persisted:
-        return persisted
+    for recovery in (False, True):
+        if recovery:
+            _remove_stale_empty_secret(path)
+        generated = sonder_secrets.generate_key()
+        if sonder_secrets._create_private_if_missing(path, generated):
+            return generated
+        # Another first-run process won the atomic create.  Re-read its value
+        # so every process uses exactly the same HMAC key for account sessions.
+        persisted = _reread_secret_file(path)
+        if persisted:
+            return persisted
     # Never fall back to a generated-but-unpersisted key: doing so would mint
     # session hashes no later process can validate after a crash/race.
     raise RuntimeError("persisted account-session secret is unavailable")
