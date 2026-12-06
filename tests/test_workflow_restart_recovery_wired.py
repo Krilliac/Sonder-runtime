@@ -3,10 +3,15 @@ from __future__ import annotations
 import contextlib
 import json
 import logging
+import platform
 import sqlite3
+import subprocess
+import sys
 import threading
+import time
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
+from dataclasses import replace
 from types import SimpleNamespace
 
 import pytest
@@ -18,6 +23,10 @@ from sonder_runtime.adapters.persistence.sqlite.workflow_restart_recovery import
     SQLiteRestartRecoveryStore,
     WorkflowRecoverySchemaError,
     default_workflow_recovery_db_path,
+)
+from sonder_runtime.adapters.process_liveness import (
+    current_process_owner,
+    process_identity,
 )
 from sonder_runtime.adapters.workflow_loop_runner import LoopRunnerAdapter
 from sonder_runtime.application.ports.jobs import JobStatus
@@ -60,6 +69,38 @@ class _MemoryWorkflowRepo:
 
     def format(self, workflows) -> str:
         return f"count={len(workflows)}"
+
+
+def _dead_owner_stamp() -> dict:
+    """Owner stamp of a process that has already exited on this host."""
+    child = subprocess.Popen([sys.executable, "-c", "pass"])
+    child.wait(timeout=60)
+    return {
+        **current_process_owner(),
+        "owner_pid": child.pid,
+        "owner_identity": "",
+    }
+
+
+def _live_owner_stamp(child: subprocess.Popen) -> dict:
+    """Owner stamp of a still-running foreign process on this host."""
+    identity = process_identity(child.pid)
+    assert identity, "could not fingerprint the live foreign process"
+    return {
+        **current_process_owner(),
+        "owner_pid": child.pid,
+        "owner_identity": identity,
+    }
+
+
+@pytest.fixture
+def live_foreign_process():
+    child = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(120)"])
+    try:
+        yield child
+    finally:
+        child.kill()
+        child.wait(timeout=60)
 
 
 class _SimulatedCrash(BaseException):
@@ -255,6 +296,16 @@ def test_composed_application_and_startup_recovery_detect_and_resume_abandoned_w
         assert abandoned.next_step == 1
         assert abandoned.status is JobStatus.RUNNING
         assert abandoned.owner_instance_id == app1.workflows.instance_id
+        # The composed service stamps the creating process on every snapshot.
+        assert abandoned.owner["owner_pid"] == current_process_owner()["owner_pid"]
+        # app1 and app2 share this pid, so model the crash as the owner process
+        # being gone: point the snapshot at a process that has exited.
+        abandoned = replace(
+            abandoned,
+            revision=abandoned.revision + 1,
+            owner=_dead_owner_stamp(),
+        )
+        assert store.compare_and_set(abandoned, expected_revision=abandoned.revision - 1)
 
         app2 = bootstrap_app.build_application()
         assert app2.workflows.instance_id != app1.workflows.instance_id
@@ -576,4 +627,127 @@ def test_sqlite_store_writes_and_checks_schema_version_row_on_open(
         SQLiteRestartRecoveryStore(unversioned)
 
 
+def _startup(app, tmp_path: Path) -> None:
+    with contextlib.ExitStack() as guard:
+        recover_jobs_at_startup(
+            app,
+            lock_path=str(tmp_path / "jobs.db.instance.lock"),
+            guard=guard,
+            logger=_LOG,
+        )
 
+
+def _startup_app(recovery: RestartRecoveryService) -> SimpleNamespace:
+    return SimpleNamespace(
+        workflow_restart_recovery=lambda: recovery,
+        workflows=SimpleNamespace(instance_id="startup-instance"),
+    )
+
+
+def test_startup_recovery_leaves_workflow_of_live_foreign_process_untouched(
+    tmp_path: Path, live_foreign_process,
+) -> None:
+    store = SQLiteRestartRecoveryStore(tmp_path / "workflow_recovery.db")
+    recovery = RestartRecoveryService(store)
+    # An MCP-stdio or REPL process that is still mid-workflow.
+    recovery.start(
+        "demo", "exec-live", instance_id="mcp-instance",
+        owner=_live_owner_stamp(live_foreign_process),
+    )
+    # An older record with no owner stamp cannot be proven dead either.
+    recovery.start("demo", "exec-unstamped", instance_id="old-build")
+    recovery.start(
+        "demo", "exec-dead", instance_id="gone-instance", owner=_dead_owner_stamp(),
+    )
+
+    _startup(_startup_app(recovery), tmp_path)
+
+    assert recovery.snapshot("exec-live").status is JobStatus.RUNNING
+    assert recovery.snapshot("exec-live").revision == 0
+    assert recovery.snapshot("exec-unstamped").status is JobStatus.RUNNING
+    assert recovery.snapshot("exec-dead").status is JobStatus.INTERRUPTED
+
+
+def test_startup_recovery_continues_past_a_snapshot_that_fails_to_interrupt(
+    tmp_path: Path,
+) -> None:
+    store = SQLiteRestartRecoveryStore(tmp_path / "workflow_recovery.db")
+    recovery = RestartRecoveryService(store)
+    dead = _dead_owner_stamp()
+    for name in ("exec-a", "exec-b", "exec-c"):
+        recovery.start("demo", name, instance_id="gone", owner=dead)
+        time.sleep(0.01)
+
+    original = recovery.mark_interrupted
+
+    def flaky(execution_id: str, **kwargs):
+        if execution_id == "exec-a":
+            raise RuntimeError("simulated conflict")
+        return original(execution_id, **kwargs)
+
+    recovery.mark_interrupted = flaky  # type: ignore[method-assign]
+    _startup(_startup_app(recovery), tmp_path)
+
+    assert recovery.snapshot("exec-a").status is JobStatus.RUNNING
+    assert recovery.snapshot("exec-b").status is JobStatus.INTERRUPTED
+    assert recovery.snapshot("exec-c").status is JobStatus.INTERRUPTED
+
+
+def test_startup_scan_is_not_crowded_out_by_interrupted_snapshots(
+    tmp_path: Path,
+) -> None:
+    store = SQLiteRestartRecoveryStore(tmp_path / "workflow_recovery.db")
+    recovery = RestartRecoveryService(store)
+    dead = _dead_owner_stamp()
+    for index in range(3):
+        recovery.start("demo", f"old-{index}", instance_id="gone", owner=dead)
+        recovery.mark_interrupted(f"old-{index}")
+        time.sleep(0.01)
+    recovery.start("demo", "fresh", instance_id="gone", owner=dead)
+
+    assert store.list_active(limit=3)[0].status is JobStatus.INTERRUPTED
+    assert [
+        snap.execution_id
+        for snap in store.list_active(limit=3, include_interrupted=False)
+    ] == ["fresh"]
+
+    _startup(_startup_app(recovery), tmp_path)
+    assert recovery.snapshot("fresh").status is JobStatus.INTERRUPTED
+
+
+def test_store_skips_undecodable_rows_and_prunes_old_terminal_rows(
+    tmp_path: Path,
+) -> None:
+    db_path = tmp_path / "workflow_recovery.db"
+    store = SQLiteRestartRecoveryStore(db_path)
+    recovery = RestartRecoveryService(store)
+    recovery.start("demo", "good", instance_id="inst")
+    recovery.start("demo", "bad", instance_id="inst")
+    recovery.start("demo", "done-old", instance_id="inst")
+    recovery.finish("done-old", instance_id="inst", status=JobStatus.SUCCEEDED, result={"ok": True})
+    recovery.start("demo", "done-new", instance_id="inst")
+    recovery.finish("done-new", instance_id="inst", status=JobStatus.SUCCEEDED, result={"ok": True})
+    with sqlite3.connect(db_path) as conn:
+        conn.execute("UPDATE workflow_restart_snapshots SET state_json='not json' WHERE execution_id='bad'")
+        conn.execute(
+            "UPDATE workflow_restart_snapshots SET updated_at=? WHERE execution_id='done-old'",
+            (time.time() - 100_000,),
+        )
+        conn.commit()
+
+    assert [snap.execution_id for snap in store.list_active()] == ["good"]
+    assert recovery.prune_terminal(older_than_seconds=3600) == 1
+    assert store.get("done-old") is None
+    assert store.get("done-new") is not None
+    assert store.get("good") is not None
+
+
+def test_store_round_trips_owner_stamp(tmp_path: Path) -> None:
+    store = SQLiteRestartRecoveryStore(tmp_path / "workflow_recovery.db")
+    recovery = RestartRecoveryService(store)
+    stamp = {"owner_pid": 4242, "owner_identity": "x:1", "owner_host": platform.node(), "owner_pidns": ""}
+    recovery.start("demo", "exec-o", instance_id="inst", owner=stamp)
+    assert store.get("exec-o").owner == stamp
+    stepped = recovery.checkpoint("exec-o", instance_id="inst", next_step=1)
+    assert stepped.owner == stamp
+    assert recovery.mark_interrupted("exec-o").owner == stamp

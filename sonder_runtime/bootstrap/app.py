@@ -45,6 +45,7 @@ from ..adapters.persistence.durable_continuation import (
 )
 from ..adapters.persistence.fleet_registry import FleetStoreRegistryAdapter
 from ..adapters.persistence.session_repository import SQLiteSessionRepository
+from ..adapters.process_liveness import current_process_owner
 from ..adapters.persistence.sqlite.extensions import SQLiteExtensionStateRepository
 from ..adapters.persistence.sqlite.job_registry import SQLiteDurableJobRegistry
 from ..adapters.persistence.sqlite.workflow_checkpoints import (
@@ -2184,6 +2185,7 @@ def build_application(
             WorkflowRepositoryAdapter(),
             LoopRunnerAdapter(),
             restart_recovery=get_workflow_restart_recovery,
+            owner_stamp=current_process_owner,
         ),
         workflow_restart_recovery=get_workflow_restart_recovery,
         session_repository=get_session_repository,

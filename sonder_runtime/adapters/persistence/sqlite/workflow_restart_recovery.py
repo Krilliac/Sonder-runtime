@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import json
+import logging
 import os
 import sqlite3
 import time
@@ -24,6 +25,8 @@ DEFAULT_WORKFLOW_RECOVERY_DB_FILENAME = "workflow_recovery.db"
 SCHEMA_VERSION = 1
 WORKFLOW_RECOVERY_DB_ENV = "SONDER_WORKFLOW_RECOVERY_DB"
 
+logger = logging.getLogger(__name__)
+
 _TERMINAL_STATUS_VALUES = tuple(sorted(status.value for status in TERMINAL_STATUSES))
 
 _SCHEMA_STATEMENTS: tuple[str, ...] = (
@@ -45,6 +48,7 @@ _SCHEMA_STATEMENTS: tuple[str, ...] = (
         result_json TEXT NOT NULL,
         error TEXT NOT NULL,
         completed_resume_keys_json TEXT NOT NULL,
+        owner_json TEXT NOT NULL DEFAULT '{}',
         updated_at REAL NOT NULL
     )
     """,
@@ -186,7 +190,7 @@ class SQLiteRestartRecoveryStore:
 
     @staticmethod
     def _decode(
-        row: tuple[str, str, int, int, str, str, str, str, str, str] | None,
+        row: tuple[str, str, int, int, str, str, str, str, str, str, str] | None,
     ) -> WorkflowSnapshot | None:
         if row is None:
             return None
@@ -201,6 +205,7 @@ class SQLiteRestartRecoveryStore:
             result_json,
             error,
             completed_resume_keys_json,
+            owner_json,
         ) = row
         state = json.loads(str(state_json))
         if not isinstance(state, dict):
@@ -211,6 +216,9 @@ class SQLiteRestartRecoveryStore:
                 "workflow snapshot completed_resume_keys_json must decode to an object"
             )
         result = json.loads(str(result_json))
+        owner = json.loads(str(owner_json))
+        if not isinstance(owner, dict):
+            raise TypeError("workflow snapshot owner_json must decode to an object")
         return WorkflowSnapshot(
             workflow_id=str(workflow_id),
             execution_id=str(execution_id),
@@ -222,6 +230,7 @@ class SQLiteRestartRecoveryStore:
             result=result,
             error=str(error),
             completed_resume_keys=resume_keys,
+            owner=owner,
         )
 
     def get(self, execution_id: str) -> WorkflowSnapshot | None:
@@ -231,7 +240,7 @@ class SQLiteRestartRecoveryStore:
             row = connection.execute(
                 "SELECT execution_id, workflow_id, revision, next_step, status, "
                 "state_json, owner_instance_id, result_json, error, "
-                "completed_resume_keys_json "
+                "completed_resume_keys_json, owner_json "
                 "FROM workflow_restart_snapshots WHERE execution_id=?",
                 (execution_id,),
             ).fetchone()
@@ -257,6 +266,7 @@ class SQLiteRestartRecoveryStore:
         state_json = _encode_json(dict(snapshot.state))
         result_json = _encode_json(snapshot.result)
         resume_keys_json = _encode_json(dict(snapshot.completed_resume_keys))
+        owner_json = _encode_json(dict(snapshot.owner))
         now = time.time()
 
         with self._lock, self._connect() as connection:
@@ -275,8 +285,8 @@ class SQLiteRestartRecoveryStore:
                         "INSERT INTO workflow_restart_snapshots ("
                         "execution_id, workflow_id, revision, next_step, status, "
                         "state_json, owner_instance_id, result_json, error, "
-                        "completed_resume_keys_json, updated_at"
-                        ") VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                        "completed_resume_keys_json, owner_json, updated_at"
+                        ") VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
                         (
                             snapshot.execution_id,
                             snapshot.workflow_id,
@@ -288,6 +298,7 @@ class SQLiteRestartRecoveryStore:
                             result_json,
                             snapshot.error,
                             resume_keys_json,
+                            owner_json,
                             now,
                         ),
                     )
@@ -300,7 +311,7 @@ class SQLiteRestartRecoveryStore:
                 "UPDATE workflow_restart_snapshots SET "
                 "workflow_id=?, revision=?, next_step=?, status=?, state_json=?, "
                 "owner_instance_id=?, result_json=?, error=?, "
-                "completed_resume_keys_json=?, updated_at=? "
+                "completed_resume_keys_json=?, owner_json=?, updated_at=? "
                 "WHERE execution_id=? AND revision=?",
                 (
                     snapshot.workflow_id,
@@ -312,6 +323,7 @@ class SQLiteRestartRecoveryStore:
                     result_json,
                     snapshot.error,
                     resume_keys_json,
+                    owner_json,
                     now,
                     snapshot.execution_id,
                     expected_revision,
@@ -322,21 +334,59 @@ class SQLiteRestartRecoveryStore:
                 return False
             return True
 
-    def list_active(self, *, limit: int = 256) -> tuple[WorkflowSnapshot, ...]:
+    def list_active(
+        self,
+        *,
+        limit: int = 256,
+        include_interrupted: bool = True,
+    ) -> tuple[WorkflowSnapshot, ...]:
+        """Non-terminal snapshots, oldest first; an undecodable row is skipped."""
         if isinstance(limit, bool) or not isinstance(limit, int) or limit < 1:
             raise ValueError("limit must be a positive integer")
-        placeholders = ",".join("?" for _ in _TERMINAL_STATUS_VALUES)
+        excluded = _TERMINAL_STATUS_VALUES
+        if not include_interrupted:
+            excluded = (*excluded, JobStatus.INTERRUPTED.value)
+        placeholders = ",".join("?" for _ in excluded)
         with self._lock, self._connect() as connection:
             rows = connection.execute(
                 "SELECT execution_id, workflow_id, revision, next_step, status, "
                 "state_json, owner_instance_id, result_json, error, "
-                "completed_resume_keys_json "
+                "completed_resume_keys_json, owner_json "
                 f"FROM workflow_restart_snapshots WHERE status NOT IN ({placeholders}) "
                 "ORDER BY updated_at ASC, execution_id ASC LIMIT ?",
-                (*_TERMINAL_STATUS_VALUES, limit),
+                (*excluded, limit),
             ).fetchall()
-        decoded = tuple(self._decode(row) for row in rows)
-        return tuple(item for item in decoded if item is not None)
+        decoded: list[WorkflowSnapshot] = []
+        for row in rows:
+            try:
+                item = self._decode(row)
+            except Exception:
+                logger.warning(
+                    "skipping undecodable workflow snapshot %r", row[0], exc_info=True
+                )
+                continue
+            if item is not None:
+                decoded.append(item)
+        return tuple(decoded)
+
+    def prune_terminal(self, *, older_than_seconds: float) -> int:
+        """Delete terminal snapshots last updated more than *older_than_seconds* ago."""
+        if (
+            isinstance(older_than_seconds, bool)
+            or not isinstance(older_than_seconds, (int, float))
+            or older_than_seconds < 0
+        ):
+            raise ValueError("older_than_seconds must be a non-negative number")
+        placeholders = ",".join("?" for _ in _TERMINAL_STATUS_VALUES)
+        cutoff = time.time() - float(older_than_seconds)
+        with self._lock, self._connect() as connection:
+            connection.execute("BEGIN IMMEDIATE")
+            cursor = connection.execute(
+                f"DELETE FROM workflow_restart_snapshots WHERE status IN ({placeholders}) "
+                "AND updated_at < ?",
+                (*_TERMINAL_STATUS_VALUES, cutoff),
+            )
+            return int(cursor.rowcount)
 
 
 __all__ = [

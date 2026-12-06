@@ -1,11 +1,12 @@
 """Saved-workflow use cases independent of MCP and legacy storage modules."""
 from __future__ import annotations
 
-from collections.abc import Callable
+from collections.abc import Callable, Mapping
 import inspect
 import json
 import logging
 from threading import Lock
+from typing import Any
 from uuid import uuid4
 
 from ..loop.durable_control import DurableLoopControl
@@ -51,11 +52,15 @@ class WorkflowService:
             | None
         ) = None,
         instance_id: str | None = None,
+        owner_stamp: Callable[[], Mapping[str, Any]] | None = None,
     ) -> None:
         self._repository = repository
         self._runner = runner
         self._loop_control = loop_control or DurableLoopControl()
         self._restart_recovery = restart_recovery
+        # Supplies this process's identity (pid, fingerprint, host) so startup
+        # recovery can prove an owner gone; without it owners stay unprovable.
+        self._owner_stamp = owner_stamp
         self._instance_id = (
             instance_id.strip()
             if isinstance(instance_id, str) and instance_id.strip()
@@ -134,6 +139,16 @@ class WorkflowService:
                 exc_info=True,
             )
             recovery = None
+        owner: dict[str, Any] = {}
+        if recovery is not None and self._owner_stamp is not None:
+            try:
+                owner = dict(self._owner_stamp())
+            except Exception:
+                logger.warning(
+                    "workflow owner stamp unavailable for %s; owner stays unprovable",
+                    node_id,
+                    exc_info=True,
+                )
         completed_steps = 0
         recovery_lock = Lock()
         total_actions = (
@@ -152,6 +167,7 @@ class WorkflowService:
                         "max_iterations": max_iterations,
                         "total_actions": total_actions,
                     },
+                    owner=owner,
                 )
             except Exception:
                 logger.warning(
@@ -254,6 +270,7 @@ class WorkflowService:
                                 "last_action_type": str(action_type),
                                 "last_action_ok": step_ok,
                             },
+                            owner=owner,
                         )
                     except Exception:
                         logger.warning(
