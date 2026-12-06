@@ -366,3 +366,20 @@ def test_eval_models_refuses_history_when_alias_digest_changes(
     payload = json.loads(capsys.readouterr().out)
     assert "digest changed" in payload["history"]["error"]
     assert recorded == []
+
+
+def test_numeric_overflow_is_counted_as_malformed_not_raised(tmp_path):
+    path = tmp_path / "history.jsonl"
+    valid = eval_history.record_result(path, **_fields())
+    huge = 10**400
+    bad_time = dict(valid, recorded_at=huge)
+    bad_rate = dict(valid, result=dict(valid["result"], pass_rate=huge))
+    with path.open("ab") as handle:
+        for item in (bad_time, bad_rate):
+            handle.write(json.dumps(item).encode("utf-8") + b"\n")
+    loaded = eval_history.load_history(path)
+    assert loaded["records"] == [valid]
+    assert loaded["malformed"] == 2
+    assert eval_history.history_status(path)["malformed_records"] == 2
+    with pytest.raises(eval_history.HistoryError):
+        eval_history.make_record(**_fields(recorded_at=huge))
