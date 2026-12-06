@@ -15,7 +15,7 @@ final _identifierPattern = RegExp(r'^[A-Za-z0-9][A-Za-z0-9._:-]*$');
 
 void main() {
   testWidgets(
-    'RuntimeScreen sends X-Sonder-Client-Id and X-Sonder-Command-Id then acknowledges /v1/launcher/commands/ack',
+    'RuntimeScreen keeps Start, Stop and Restart untracked: Idempotency-Key only, nothing enters the command journal',
     (tester) async {
       final launcherPosts = <http.Request>[];
       final client = MockClient((request) async {
@@ -111,51 +111,147 @@ void main() {
         await tester.tap(find.byKey(const Key('restart-server')));
         await settleAction();
 
+        // The screen has no way to replay a lost response or retry a failed
+        // acknowledgement, so it must not open command-journal receipts.
         expect(
           launcherPosts.map((r) => '${r.method} ${r.url.path}').toList(),
-          [
-            'POST /v1/launcher/restart',
-            'POST /v1/launcher/commands/ack',
-          ],
+          ['POST /v1/launcher/restart'],
         );
-
-        final dispatch = launcherPosts[0];
-        final ack = launcherPosts[1];
-        final clientId = dispatch.headers['x-sonder-client-id'] ?? '';
-        final commandId = dispatch.headers['x-sonder-command-id'] ?? '';
-
-        expect(clientId, matches(_identifierPattern));
-        expect(clientId.length, lessThanOrEqualTo(64));
-        expect(commandId, matches(_identifierPattern));
-        expect(commandId.length, lessThanOrEqualTo(128));
-        expect(dispatch.headers.containsKey('idempotency-key'), isFalse);
-
-        expect(ack.headers['x-sonder-client-id'], clientId);
-        expect(ack.headers['x-sonder-command-id'], commandId);
-        expect(
-          ack.headers['authorization'],
-          'Bearer launcher-token-0123456789abcdef',
-        );
-        expect(jsonDecode(ack.body), isEmpty);
+        final restart = launcherPosts.single;
+        expect(restart.headers.containsKey('x-sonder-client-id'), isFalse);
+        expect(restart.headers.containsKey('x-sonder-command-id'), isFalse);
+        expect(restart.headers['idempotency-key'], isNotEmpty);
 
         await tester.tap(find.byKey(const Key('start-server')));
         await settleAction();
 
-        expect(launcherPosts, hasLength(4));
-        expect(launcherPosts[2].url.path, '/v1/launcher/start');
-        expect(launcherPosts[3].url.path, '/v1/launcher/commands/ack');
-        expect(launcherPosts[2].headers['x-sonder-client-id'], clientId);
         expect(
-          launcherPosts[2].headers['x-sonder-command-id'],
-          isNot(commandId),
+          launcherPosts.map((r) => '${r.method} ${r.url.path}').toList(),
+          ['POST /v1/launcher/restart', 'POST /v1/launcher/start'],
         );
+        final start = launcherPosts[1];
+        expect(start.headers.containsKey('x-sonder-client-id'), isFalse);
+        expect(start.headers.containsKey('x-sonder-command-id'), isFalse);
         expect(
-          launcherPosts[3].headers['x-sonder-command-id'],
-          launcherPosts[2].headers['x-sonder-command-id'],
+          start.headers['idempotency-key'],
+          isNot(restart.headers['idempotency-key']),
         );
 
         await tester.pumpWidget(const SizedBox());
       }, () => client);
+    },
+  );
+
+  test(
+    'tracked launcher command sends client and command IDs without Idempotency-Key, then acknowledges the completed result once',
+    () async {
+      final posts = <http.Request>[];
+      final client = MockClient((request) async {
+        if (request.method == 'POST') posts.add(request);
+        if (request.url.path == '/v1/launcher/restart') {
+          return http.Response(
+            jsonEncode({
+              'ok': true,
+              'launcher': 'sonder-launcher 1.2',
+              'server_running': true,
+              'server_state': 'running',
+              'message': 'Restarted cleanly.',
+            }),
+            200,
+          );
+        }
+        if (request.url.path == '/v1/launcher/commands/ack') {
+          return http.Response(
+            jsonEncode({'ok': true, 'state': 'acknowledged'}),
+            200,
+          );
+        }
+        return http.Response('{}', 404);
+      });
+
+      final clientId = SonderLauncherApi.newClientId();
+      final api = SonderLauncherApi(
+        baseUrl: 'https://host.test:11436',
+        token: 'secret-token',
+        clientId: clientId,
+      );
+
+      await http.runWithClient(() async {
+        final status = await api.action('restart');
+        expect(status.serverRunning, isTrue);
+      }, () => client);
+
+      expect(
+        posts.map((r) => '${r.method} ${r.url.path}').toList(),
+        ['POST /v1/launcher/restart', 'POST /v1/launcher/commands/ack'],
+      );
+      final dispatch = posts[0];
+      final ack = posts[1];
+      final commandId = dispatch.headers['x-sonder-command-id'] ?? '';
+      expect(clientId, matches(_identifierPattern));
+      expect(clientId.length, lessThanOrEqualTo(64));
+      expect(dispatch.headers['x-sonder-client-id'], clientId);
+      expect(commandId, matches(_identifierPattern));
+      expect(commandId.length, lessThanOrEqualTo(128));
+      expect(dispatch.headers.containsKey('idempotency-key'), isFalse);
+      expect(ack.headers['x-sonder-client-id'], clientId);
+      expect(ack.headers['x-sonder-command-id'], commandId);
+      expect(ack.headers['authorization'], 'Bearer secret-token');
+      expect(jsonDecode(ack.body), isEmpty);
+    },
+  );
+
+  test(
+    'a duplicate of an in-flight tracked command (HTTP 202 command_state pending) reports plain guidance and is not acknowledged',
+    () async {
+      final paths = <String>[];
+      final client = MockClient((request) async {
+        paths.add('${request.method} ${request.url.path}');
+        if (request.url.path == '/v1/launcher/restart') {
+          // The launcher's real body for a receipt that is still pending.
+          return http.Response(
+            jsonEncode({
+              'ok': false,
+              'command_state': 'pending',
+              'dispatch_allowed': false,
+              'error': 'command is already pending',
+            }),
+            202,
+            headers: {'retry-after': '1'},
+          );
+        }
+        if (request.url.path == '/v1/launcher/commands/ack') {
+          return http.Response(
+            jsonEncode({'ok': false, 'error': 'command is not completed'}),
+            409,
+          );
+        }
+        return http.Response('{}', 404);
+      });
+
+      const api = SonderLauncherApi(
+        baseUrl: 'https://host.test:11436',
+        token: 'secret-token',
+        clientId: 'phone-1',
+      );
+
+      await http.runWithClient(() async {
+        await expectLater(
+          api.action('restart', commandId: 'restart-pending-1'),
+          throwsA(
+            isA<SonderException>().having(
+              (e) => e.message,
+              'message',
+              allOf(
+                contains('already in progress'),
+                contains('Refresh Host Launcher status'),
+              ),
+            ),
+          ),
+        );
+      }, () => client);
+
+      expect(paths, ['POST /v1/launcher/restart']);
     },
   );
 

@@ -269,7 +269,9 @@ class SonderLauncherApi {
         httpStatus: response.statusCode,
       );
     }
-    if (commandState == 'received' && parsedBody?['ok'] == false) {
+    // An in-flight duplicate of a tracked command: the launcher publishes
+    // `pending` (HTTP 202, ok=false) and has not produced a result yet.
+    if (commandState == 'pending') {
       throw SonderException(
         'That host launcher command is already in progress. '
         'Refresh Host Launcher status before retrying.',
