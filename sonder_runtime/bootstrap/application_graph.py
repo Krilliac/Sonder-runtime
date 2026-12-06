@@ -121,6 +121,10 @@ class Application:
     compute_snapshot: Callable[[], NodeSnapshot] | None = None
     compute_scheduler: ComputePlacementScheduler | None = None
     compute_job_worker: Callable[[], ComputeJobWorker] | None = None
+    # Returns the compute worker only if it was already built; never builds it.
+    built_compute_job_worker: Callable[[], ComputeJobWorker | None] | None = None
+    # Returns the compute worker only if it was already built; never builds it.
+    built_compute_job_worker: Callable[[], ComputeJobWorker | None] | None = None
     compute_service: Callable[[], ComputeFabricService] | None = None
     delegation_service: Callable[[], DelegationService] | None = None
     agent_lanes: Callable[[], object] | None = None

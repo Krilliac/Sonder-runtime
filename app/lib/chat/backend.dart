@@ -42,6 +42,10 @@ abstract class ChatBackend {
   Future<EcosystemReading> ecosystemStatus();
   Future<CommandCatalog> fetchCommands();
   Future<PermissionMode?> fetchPermissionMode();
+  Future<ClientSchemaEnvelope?> fetchClientSchema() async => null;
+  Future<ClientReconnectResponse?> reconnectClient(
+          ClientReconnectRequest request) async =>
+      null;
   Future<PermissionMode> setPermissionMode(String mode,
       {bool confirmBypass = false});
 
@@ -353,6 +357,14 @@ class SonderApiChatBackend
 
   @override
   Future<PermissionMode?> fetchPermissionMode() => api.fetchPermissionMode();
+
+  @override
+  Future<ClientSchemaEnvelope?> fetchClientSchema() => api.fetchClientSchema();
+
+  @override
+  Future<ClientReconnectResponse?> reconnectClient(
+          ClientReconnectRequest request) =>
+      api.reconnectClient(request);
 
   @override
   Future<PermissionMode> setPermissionMode(String mode,
