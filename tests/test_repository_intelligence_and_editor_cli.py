@@ -444,3 +444,27 @@ def test_guarded_index_resolves_policy_snapshot_once(tmp_path, monkeypatch):
     few, many = run(2), run(6)
     assert few == many
     assert many < 6  # fixed cost (root guard + one snapshot), not per file
+
+
+def test_repo_ranked_map_success_payload_redacts_host_paths_in_index_errors(tmp_path, monkeypatch):
+    from sonder_runtime.bootstrap import repo_ranked_map_agent_tools
+
+    leaked = str(tmp_path / "private" / "secret.py")
+    monkeypatch.setattr(
+        repo_ranked_map_agent_tools,
+        "ranked_repository_map",
+        lambda **kwargs: {
+            "ok": True,
+            "entries": [],
+            "errors": [{"path": "secret.py", "error": f"could not read {leaked}"}],
+        },
+    )
+    monkeypatch.setattr(
+        repo_ranked_map_agent_tools,
+        "default_path_redactor",
+        lambda: (lambda text: text.replace(str(tmp_path), "<root>")),
+    )
+    result = repo_ranked_map_agent_tools.run_repo_ranked_map({"path": str(tmp_path)})
+    assert result["ok"] is True
+    assert str(tmp_path) not in json.dumps(result["errors"])
+    assert "secret.py" in json.dumps(result["errors"])

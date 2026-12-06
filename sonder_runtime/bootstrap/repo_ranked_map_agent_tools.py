@@ -34,6 +34,17 @@ def _error(code: str, message: str) -> dict[str, Any]:
     return {"ok": False, "error": {"code": code, "message": redacted[:300]}}
 
 
+def _redact_payload_errors(payload: dict[str, Any]) -> dict[str, Any]:
+    """Redact host paths from per-file indexing errors, as the error path does."""
+    redactor = default_path_redactor()
+    payload["errors"] = [
+        {key: redact_paths(value, redactor) if isinstance(value, str) else value
+         for key, value in item.items()} if isinstance(item, dict) else item
+        for item in payload.get("errors") or ()
+    ]
+    return payload
+
+
 def run_repo_ranked_map(
     arguments: Mapping[str, Any],
     *,
@@ -63,7 +74,7 @@ def run_repo_ranked_map(
         return _error("invalid_arguments", "max_symbols must be a positive integer")
 
     try:
-        return ranked_repository_map(
+        payload = ranked_repository_map(
             path=path,
             query=query,
             token_budget=token_budget,
@@ -74,6 +85,7 @@ def run_repo_ranked_map(
             root_guard=root_guard,
             file_guard=file_guard,
         )
+        return _redact_payload_errors(payload)
     except PermissionError as exc:
         return _error("root_refused", str(exc))
     except FileNotFoundError as exc:

@@ -186,13 +186,12 @@ def serve_editor_stdio(
         else _READ_ONLY_CAPABILITIES
     )
     server = ImplementationInfo("sonder-runtime", runtime_version(), capabilities)
-    cancelled: list[CancellationRequest] = []
     transport = EditorStdioTransport(
         input_stream,
         output_stream,
         server=server,
         handler=build_editor_handler(resolved_root, allow_export=allow_export),
-        cancellation_handler=cancellation_handler or cancelled.append,
+        cancellation_handler=cancellation_handler,
         limits=limits,
     )
     return transport.serve()
