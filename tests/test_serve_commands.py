@@ -115,6 +115,8 @@ def test_every_advertised_native_spelling_is_handled_by_http_dispatcher(monkeypa
 
     handled = command_catalog.http_native_names()
     for entry in payload["commands"]:
+        if entry["native"] and entry["tool"]:
+            continue  # served by _dispatch_catalogued_tool via its tool name
         if entry["native"]:
             assert entry["name"] in handled
             assert set(entry["aliases"]) <= handled

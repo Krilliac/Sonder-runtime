@@ -1931,6 +1931,10 @@ def http_catalog() -> tuple[CatalogCommand, ...]:
             continue
         spellings = [name for name in command.all_names if name in direct]
         if not spellings:
+            # A tool-backed native command is still served over HTTP by
+            # ``_dispatch_catalogued_tool``; keep it under its own spellings.
+            if command.tool:
+                commands.append(command)
             continue
         canonical = command.name if command.name in direct else spellings[0]
         aliases = tuple(name for name in spellings if name != canonical)
