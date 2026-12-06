@@ -154,6 +154,11 @@ class AppControlClient extends ChangeNotifier {
   String _workPrompt = '';
   AppWorkApproval? _workApproval;
   bool _workExecutionUnknown = false;
+  _RecoveryPreparation? _recoveryPreparation;
+  AppWorkRecovery? _workRecovery;
+  bool _workRecoveryActionUnknown = false;
+  List<AppRecoveryItem> _recoveryItems = const [];
+  int? _recoveryNextPosition;
   int _generation = 0;
   bool _disposed = false, _busy = false;
   String? _project;
@@ -354,6 +359,7 @@ class AppControlClient extends ChangeNotifier {
           'APP_CONTROL_UNAVAILABLE',
           'APP_CONTROL_OUTCOME_UNKNOWN',
           'APP_RECOVERY_UNAVAILABLE',
+          'APP_RECOVERY_BUSY',
           'APP_WORK_UNAVAILABLE',
           'APP_WORK_BUSY',
           'APP_WORK_APPROVAL_PENDING',
@@ -366,8 +372,14 @@ class AppControlClient extends ChangeNotifier {
           throw AppControlFailure(code,
               approval: AppWorkApproval.decode(value['pending']));
         }
+        const preDispatchUnavailable = {
+          'APP_CONTROL_UNAVAILABLE',
+          'APP_WORK_UNAVAILABLE',
+          'APP_RECOVERY_UNAVAILABLE',
+        };
         throw AppControlFailure(code,
             unknown: method == 'POST' &&
+                !preDispatchUnavailable.contains(code) &&
                 (response.$1 >= 500 ||
                     response.$1 < 200 ||
                     response.$1 >= 300 && response.$1 < 400));
@@ -395,7 +407,10 @@ class AppControlClient extends ChangeNotifier {
       {required String project,
       required String password,
       bool replace = false}) {
-    if (_pending != null || _enrollment != null || _workCommand != null) {
+    if (_pending != null ||
+        _enrollment != null ||
+        _workCommand != null ||
+        _recoveryPreparation != null) {
       throw const AppControlFailure('REQUEST_PENDING');
     }
     if (hasSession && !replace) throw const AppControlFailure('SESSION_EXISTS');
@@ -568,7 +583,7 @@ class AppControlClient extends ChangeNotifier {
 
   Future<void> _mutate(_Command command, {bool retry = false}) =>
       _run((generation) async {
-        if (_workCommand != null) {
+        if (_workCommand != null || _recoveryPreparation != null) {
           throw const AppControlFailure('REQUEST_PENDING');
         }
         if (_pending != null && (!retry || !identical(command, _pending))) {

@@ -69,10 +69,23 @@ class _AppWorkScreenState extends State<AppWorkScreen> {
             'APP_WORK_UNAVAILABLE' ||
             'APP_CONTROL_ROUTE_NOT_FOUND' =>
               'Managed work is not available on this server. No execution was confirmed.',
+            'APP_RECOVERY_UNAVAILABLE' =>
+              'Recovery is unavailable on this server right now. Wait a moment and refresh, or finish verification from the host console.',
+            'APP_RECOVERY_BUSY' ||
+            'APP_WORK_BUSY' ||
+            'APP_CONTROL_BUSY' ||
+            'APP_CONTROL_CAPACITY' =>
+              'The server is busy with another control or recovery request. Wait a moment, then try again.',
             'APP_WORK_APPROVAL_UNKNOWN' =>
               'The approval outcome is unknown. Check status; do not submit another run.',
             'WORK_SELECTION_CHANGED' =>
               'The selected conversation changed. This work cannot be controlled from the new selection.',
+            'INVALID_WORK_ID' =>
+              'Enter the full 64-character lowercase hex server reference ID for the task.',
+            'WORK_RECOVERY_NOT_READY' =>
+              'That recovery step is not available right now. Refresh recovery to check the current step.',
+            'APP_BINDING_NOT_FOUND' =>
+              'The server could not find that task or recovery session on this conversation. Check the ID or refresh your conversation.',
             'INVALID_REQUEST' => 'Enter a task of at most 8,000 UTF-8 bytes.',
             'APP_CONTROL_AUTH_REQUIRED' ||
             'SESSION_REQUIRED' ||
@@ -116,6 +129,215 @@ class _AppWorkScreenState extends State<AppWorkScreen> {
     }
   }
 
+  Future<void> _promptLoadWork() async {
+    var entered = '';
+    final submitted = await showDialog<String>(
+      context: context,
+      builder: (dialogContext) => AlertDialog(
+        title: const Text('Load existing task'),
+        content: Column(
+          mainAxisSize: MainAxisSize.min,
+          crossAxisAlignment: CrossAxisAlignment.start,
+          children: [
+            const Text(
+              'Enter the 64-character server reference ID from an earlier task on this conversation.',
+            ),
+            const SizedBox(height: SonderSpace.md),
+            TextField(
+              key: const Key('load-work-id'),
+              autofocus: true,
+              onChanged: (value) => entered = value,
+              decoration: const InputDecoration(
+                labelText: 'Server reference ID',
+                hintText: '64 lowercase hex characters',
+              ),
+            ),
+          ],
+        ),
+        actions: [
+          TextButton(
+            onPressed: () => Navigator.pop(dialogContext),
+            child: const Text('Cancel'),
+          ),
+          FilledButton(
+            onPressed: () => Navigator.pop(dialogContext, entered),
+            child: const Text('Load task'),
+          ),
+        ],
+      ),
+    );
+    if (submitted == null || !mounted) return;
+    await _perform(() => client.loadWork(submitted));
+  }
+
+  (String title, String message) _recoveryCopy(AppWorkRecovery recovery) {
+    if (client.workRecoveryActionUnknown || recovery.phase == 'unknown') {
+      return (
+        'Recovery outcome unknown',
+        'The server could not confirm the last recovery step. Tap Refresh recovery to check its status, or tap Close recovery to release this recovery session without repeating the step.',
+      );
+    }
+    if (recovery.busy ||
+        const {'preparing', 'running', 'queued', 'verifying'}
+            .contains(recovery.phase)) {
+      return (
+        'Recovery in progress',
+        'The server is working on the current recovery step. Tap Refresh recovery to check whether the next step is ready.',
+      );
+    }
+    return switch (recovery.phase) {
+      'prepared' => (
+          'Recovery ready to attach',
+          'Recovery is prepared for this task. Tap Attach recovery to reconnect to the saved host session, or tap Close recovery to stop.',
+        ),
+      'attachment_pending' => (
+          'Host approval needed to attach',
+          'Reconnecting to the saved host session requires host approval. Ask the host operator to approve the request ID below, then tap Attach after approval.',
+        ),
+      'attached' => (
+          'Attached · ready for verification',
+          'This app is reconnected to the saved host session. Tap Resume verification to run or check the verification steps, or tap Close recovery to stop.',
+        ),
+      'approval_pending' => (
+          'Host approval needed for verification',
+          'Running verification requires host approval. Ask the host operator to approve the request ID below, then tap Resume after approval.',
+        ),
+      'failed' || 'refused' => (
+          'Verification failed',
+          'A verification check failed on the host, so the task could not be marked verified. Tap Close recovery here, then inspect the repository on the host before starting a new task.',
+        ),
+      'terminal' ||
+      'certified' ||
+      'certified_after_return' ||
+      'not_required' =>
+        (
+          'Verification finished',
+          'The server finished verifying this task and recorded the result. Tap Close recovery when you are done reviewing this status.',
+        ),
+      'closed' => (
+          'Recovery closed',
+          'This recovery session is closed. If the task still needs verification, you can prepare a new recovery attempt below.',
+        ),
+      _ => (
+          'Recovery status',
+          'Tap Refresh recovery to check the latest server state, or tap Close recovery to end this recovery session.',
+        ),
+    };
+  }
+
+  Widget _recoverySection(BuildContext context, AppManagedWork work) {
+    final recovery = client.workRecovery;
+    final canAct = !client.busy && client.workScopeCurrent;
+    final needsRecovery = work.state == 'verification_pending' ||
+        (work.state == 'unknown' && work.verificationIdentity != null);
+    if (!needsRecovery &&
+        !client.workRecoveryPreparationPending &&
+        recovery == null) {
+      return const SizedBox.shrink();
+    }
+    final activeRecovery = recovery != null && recovery.phase != 'closed';
+    final copy = recovery == null ? null : _recoveryCopy(recovery);
+    final approval = recovery?.approval ??
+        (recovery == null ? work.verificationApproval : null);
+
+    return Column(
+      crossAxisAlignment: CrossAxisAlignment.start,
+      children: [
+        const SizedBox(height: SonderSpace.xxl),
+        const Divider(),
+        const SizedBox(height: SonderSpace.md),
+        Text(
+          copy?.$1 ?? 'Task recovery',
+          style: Theme.of(context).textTheme.titleSmall,
+        ),
+        const SizedBox(height: SonderSpace.sm),
+        WorkspaceNotice(
+          message: copy?.$2 ??
+              (work.state == 'verification_pending'
+                  ? 'The task finished its turn on the host, and verification is waiting to be resumed. Prepare recovery below to reconnect and finish verification.'
+                  : 'The task stopped with an unconfirmed verification status. Prepare recovery below to reconnect and check or finish verification.'),
+          tone: (client.workRecoveryActionUnknown ||
+                  recovery?.phase == 'unknown' ||
+                  recovery?.phase == 'failed' ||
+                  recovery?.phase == 'refused')
+              ? NoticeTone.warning
+              : NoticeTone.info,
+        ),
+        if (approval != null && (recovery == null || recovery.phase != 'closed')) ...[
+          const SizedBox(height: SonderSpace.md),
+          const Text(
+            'Approval request ID for the host operator (this app cannot grant approval):',
+          ),
+          const SizedBox(height: SonderSpace.xs),
+          SelectableText(approval.callId),
+        ],
+        const SizedBox(height: SonderSpace.lg),
+        Wrap(
+          spacing: SonderSpace.md,
+          runSpacing: SonderSpace.md,
+          children: [
+            if (!activeRecovery &&
+                !client.workRecoveryPreparationPending &&
+                client.canPrepareWorkRecovery)
+              FilledButton(
+                onPressed:
+                    canAct ? () => _perform(client.prepareWorkRecovery) : null,
+                child: const Text('Prepare recovery'),
+              ),
+            if (client.workRecoveryPreparationPending)
+              OutlinedButton(
+                onPressed: canAct
+                    ? () => _perform(client.retryWorkRecoveryPreparation)
+                    : null,
+                child: const Text('Check same recovery'),
+              ),
+            if (activeRecovery &&
+                !recovery.busy &&
+                !client.workRecoveryActionUnknown &&
+                (recovery.phase == 'prepared' ||
+                    recovery.phase == 'attachment_pending'))
+              FilledButton(
+                onPressed:
+                    canAct ? () => _perform(client.attachWorkRecovery) : null,
+                child: Text(
+                  recovery.phase == 'attachment_pending'
+                      ? 'Attach after approval'
+                      : 'Attach recovery',
+                ),
+              ),
+            if (activeRecovery &&
+                !recovery.busy &&
+                !client.workRecoveryActionUnknown &&
+                (recovery.phase == 'attached' ||
+                    recovery.phase == 'approval_pending'))
+              FilledButton(
+                onPressed:
+                    canAct ? () => _perform(client.resumeWorkRecovery) : null,
+                child: Text(
+                  recovery.phase == 'approval_pending'
+                      ? 'Resume after approval'
+                      : 'Resume verification',
+                ),
+              ),
+            if (activeRecovery)
+              OutlinedButton.icon(
+                onPressed:
+                    canAct ? () => _perform(client.refreshWorkRecovery) : null,
+                icon: const Icon(Icons.refresh),
+                label: const Text('Refresh recovery'),
+              ),
+            if (activeRecovery)
+              OutlinedButton(
+                onPressed:
+                    canAct ? () => _perform(client.closeWorkRecovery) : null,
+                child: const Text('Close recovery'),
+              ),
+          ],
+        ),
+      ],
+    );
+  }
+
   @override
   Widget build(BuildContext context) {
     final work = client.work;
@@ -123,7 +345,9 @@ class _AppWorkScreenState extends State<AppWorkScreen> {
     final available = client.hasSession &&
         client.selectionKnown &&
         client.selection?.bindingId != null;
-    final locked = work != null || client.workPreparationPending;
+    final locked = work != null ||
+        client.workPreparationPending ||
+        client.workRecoveryPreparationPending;
     final status = client.workExecutionUnknown && work?.state == 'prepared'
         ? 'Execution outcome unknown'
         : switch (work?.state) {
@@ -194,7 +418,9 @@ class _AppWorkScreenState extends State<AppWorkScreen> {
                                       hintText:
                                           'Describe the repository work to perform',
                                       helperText: locked
-                                          ? 'Original task sent for preparation.'
+                                          ? (_prompt.text.isEmpty
+                                              ? 'Loaded from the server by reference ID. Original prompt text is not stored here.'
+                                              : 'Original task sent for preparation.')
                                           : 'Your draft stays in this app until you prepare it.')),
                               const SizedBox(height: SonderSpace.lg),
                               Text(
@@ -202,7 +428,7 @@ class _AppWorkScreenState extends State<AppWorkScreen> {
                                   style: Theme.of(context).textTheme.bodySmall),
                               const SizedBox(height: SonderSpace.xl),
                               Wrap(spacing: SonderSpace.md, runSpacing: SonderSpace.md, children: [
-                                if (!locked)
+                                if (!locked) ...[
                                   FilledButton(
                                       onPressed: !client.busy && available
                                           ? () => _perform(() =>
@@ -210,6 +436,12 @@ class _AppWorkScreenState extends State<AppWorkScreen> {
                                                   prompt: _prompt.text))
                                           : null,
                                       child: const Text('Prepare task')),
+                                  OutlinedButton(
+                                      onPressed: !client.busy && available
+                                          ? _promptLoadWork
+                                          : null,
+                                      child: const Text('Load existing task')),
+                                ],
                                 if (client.workPreparationPending)
                                   OutlinedButton(
                                       onPressed: !client.busy &&
@@ -265,8 +497,9 @@ class _AppWorkScreenState extends State<AppWorkScreen> {
                                 WorkspaceNotice(
                                     message: work.state ==
                                             'verification_pending'
-                                        ? 'Verification approval is pending. Its status is not permission to resume. App recovery is not available in this workflow.'
+                                        ? 'Verification approval is pending on the host. Status alone does not resume the task; use Task recovery below to reconnect and finish verification.'
                                         : 'This view shows server status only. A recorded host turn does not confirm success. Task output is not available in this view.'),
+                                _recoverySection(context, work),
                               ],
                             ]))))));
   }

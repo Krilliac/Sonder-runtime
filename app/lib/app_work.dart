@@ -136,12 +136,151 @@ class AppManagedWork {
   }
 }
 
+class _RecoveryPreparation {
+  final String workId, attachmentCommandId, completionCommandId, body;
+  const _RecoveryPreparation(
+    this.workId,
+    this.attachmentCommandId,
+    this.completionCommandId,
+    this.body,
+  );
+  factory _RecoveryPreparation.prepare(String workId) {
+    final attachment = newAgentCommandId();
+    final completion = newAgentCommandId();
+    return _RecoveryPreparation(
+      workId,
+      attachment,
+      completion,
+      jsonEncode({
+        'attachment_command_id': attachment,
+        'completion_command_id': completion,
+      }),
+    );
+  }
+}
+
+class AppWorkRecovery {
+  final String attemptId, workId, phase, code;
+  final bool busy;
+  final AppWorkApproval? approval;
+  final AppManagedWork? work;
+  const AppWorkRecovery({
+    required this.attemptId,
+    required this.workId,
+    required this.phase,
+    required this.code,
+    required this.busy,
+    this.approval,
+    this.work,
+  });
+  factory AppWorkRecovery.decode(Object? raw) {
+    final value = _object(raw);
+    const phases = {
+      'preparing',
+      'prepared',
+      'attachment_pending',
+      'attached',
+      'approval_pending',
+      'running',
+      'queued',
+      'verifying',
+      'failed',
+      'refused',
+      'not_required',
+      'certified',
+      'certified_after_return',
+      'unknown',
+      'terminal',
+      'closed',
+    };
+    final phase = _id(value['phase']);
+    final rawCode = value['code'];
+    if (!phases.contains(phase) ||
+        value['busy'] is! bool ||
+        rawCode is! String ||
+        (rawCode.isNotEmpty &&
+            !RegExp(r'^[A-Za-z0-9_-]{1,128}$').hasMatch(rawCode))) {
+      throw const AppControlFailure('INVALID_RESPONSE');
+    }
+    return AppWorkRecovery(
+      attemptId: _digest(value['attempt_id']),
+      workId: _digest(value['work_id']),
+      phase: phase,
+      code: rawCode,
+      busy: value['busy'] as bool,
+      approval: value['approval'] == null
+          ? null
+          : AppWorkApproval.decode(value['approval']),
+      work: value['work'] == null
+          ? null
+          : AppManagedWork.decode(value['work']),
+    );
+  }
+}
+
+class AppRecoveryItem {
+  final String continuationId, parentSessionId, ownerState, authorityState;
+  final String attachmentState, verificationPhase, verificationCode;
+  final int epoch;
+  final DateTime expiresAt;
+  final AppWorkApproval? pendingApproval;
+  const AppRecoveryItem({
+    required this.continuationId,
+    required this.parentSessionId,
+    required this.epoch,
+    required this.ownerState,
+    required this.expiresAt,
+    required this.authorityState,
+    this.attachmentState = '',
+    this.verificationPhase = '',
+    this.verificationCode = '',
+    this.pendingApproval,
+  });
+  factory AppRecoveryItem.decode(Object? raw) {
+    final value = _object(raw);
+    final parent = value['parent_session_id'];
+    if (parent is! String || parent.isEmpty || parent.length > 256) {
+      throw const AppControlFailure('INVALID_RESPONSE');
+    }
+    String optionalToken(Object? v) {
+      if (v == null || v == '') return '';
+      return _id(v);
+    }
+
+    return AppRecoveryItem(
+      continuationId: _id(value['continuation_id']),
+      parentSessionId: parent,
+      epoch: _integer(value['epoch']),
+      ownerState: _id(value['owner_state']),
+      expiresAt: _expiry(value['expires_at']),
+      authorityState: _id(value['authority_state']),
+      attachmentState: optionalToken(value['attachment_state']),
+      verificationPhase: optionalToken(value['verification_phase']),
+      verificationCode: optionalToken(value['verification_code']),
+      pendingApproval: value['pending_approval'] == null
+          ? null
+          : AppWorkApproval.decode(value['pending_approval']),
+    );
+  }
+}
+
 extension AppControlWork on AppControlClient {
   AppManagedWork? get work => _work;
   String get workPrompt => _workPrompt;
   AppWorkApproval? get workApproval => _workApproval;
   bool get workPreparationPending => _workCommand != null;
   bool get workExecutionUnknown => _workExecutionUnknown;
+  AppWorkRecovery? get workRecovery => _workRecovery;
+  bool get workRecoveryPreparationPending => _recoveryPreparation != null;
+  bool get workRecoveryActionUnknown => _workRecoveryActionUnknown;
+  List<AppRecoveryItem> get recoveryItems => _recoveryItems;
+  int? get recoveryNextPosition => _recoveryNextPosition;
+  bool get canPrepareWorkRecovery =>
+      workScopeCurrent &&
+      _work != null &&
+      (_work!.state == 'verification_pending' ||
+          (_work!.state == 'unknown' && _work!.verificationIdentity != null)) &&
+      (_workRecovery == null || _workRecovery!.phase == 'closed');
   bool get workScopeCurrent =>
       hasSession && selectionKnown && _sameWorkScope(_selection, _workScope);
   bool _sameWorkScope(AppControlSelection? a, AppControlSelection? b) =>
@@ -159,6 +298,11 @@ extension AppControlWork on AppControlClient {
     _workPrompt = '';
     _workApproval = null;
     _workExecutionUnknown = false;
+    _recoveryPreparation = null;
+    _workRecovery = null;
+    _workRecoveryActionUnknown = false;
+    _recoveryItems = const [];
+    _recoveryNextPosition = null;
   }
 
   void _requireWorkScope() {
@@ -281,5 +425,222 @@ extension AppControlWork on AppControlClient {
         if (current == null) throw const AppControlFailure('NOTHING_PENDING');
         final value = await _request(generation, 'GET', 'work/${current.id}');
         _acceptWork(value, current);
+      });
+
+  Future<void> loadWork(String workId) async {
+    synchronize();
+    final normalized = workId.trim().toLowerCase();
+    if (!RegExp(r'^[0-9a-f]{64}$').hasMatch(normalized)) {
+      throw const AppControlFailure('INVALID_WORK_ID');
+    }
+    if (_workCommand != null ||
+        _work != null ||
+        _pending != null ||
+        _recoveryPreparation != null ||
+        !selectionKnown ||
+        _selection?.bindingId == null) {
+      throw const AppControlFailure('REQUEST_PENDING');
+    }
+    final selected = _selection;
+    await _run((generation) async {
+      if (!hasSession ||
+          !selectionKnown ||
+          !_sameWorkScope(_selection, selected)) {
+        throw const AppControlFailure('WORK_SELECTION_CHANGED');
+      }
+      final value = await _request(generation, 'GET', 'work/$normalized');
+      final loaded = AppManagedWork.decode(value['work']);
+      if (loaded.id != normalized || loaded.project != project) {
+        throw const AppControlFailure('INVALID_RESPONSE');
+      }
+      _workScope = _selection;
+      _work = loaded;
+      _workPrompt = '';
+      _workApproval = null;
+      _workExecutionUnknown = false;
+      _recoveryPreparation = null;
+      _workRecovery = null;
+      _workRecoveryActionUnknown = false;
+    });
+  }
+
+  Future<void> loadRecovery({String? bindingId, int afterPosition = 0}) =>
+      _run((generation) async {
+        _integer(afterPosition);
+        final targetBindingId = _id(bindingId ?? _selection?.bindingId);
+        final value = await _request(
+          generation,
+          'GET',
+          'recovery',
+          query: {
+            'binding_id': targetBindingId,
+            'after_position': '$afterPosition',
+            'limit': '32',
+          },
+        );
+        final binding = AppConversationBinding.decode(value['binding']);
+        if (binding.id != targetBindingId || binding.project != project) {
+          throw const AppControlFailure('INVALID_RESPONSE');
+        }
+        final raw = value['items'];
+        if (raw is! List || raw.length > 32) {
+          throw const AppControlFailure('INVALID_RESPONSE');
+        }
+        final items = raw.map(AppRecoveryItem.decode).toList(growable: false);
+        final next = value['next_position'] == null
+            ? null
+            : _integer(value['next_position']);
+        if (next != null && next <= afterPosition) {
+          throw const AppControlFailure('INVALID_RESPONSE');
+        }
+        _check(generation);
+        _recoveryItems = List.unmodifiable(items);
+        _recoveryNextPosition = next;
+      });
+
+  void _acceptRecovery(
+    Map<String, dynamic> value, {
+    required String expectedWorkId,
+    String? expectedAttemptId,
+  }) {
+    final rawRecovery = _object(value['recovery']);
+    final next = AppWorkRecovery.decode(rawRecovery);
+    if (next.workId != expectedWorkId ||
+        (expectedAttemptId != null && next.attemptId != expectedAttemptId)) {
+      throw const AppControlFailure('INVALID_RESPONSE');
+    }
+    final currentWork = _work;
+    if (next.work != null && currentWork != null) {
+      _acceptWork({'work': rawRecovery['work']}, currentWork);
+    } else if (next.work != null) {
+      if (next.work!.project != project) {
+        throw const AppControlFailure('INVALID_RESPONSE');
+      }
+      _work = next.work;
+    }
+    _workRecovery = next;
+    if (!next.busy && next.phase != 'unknown') {
+      _workRecoveryActionUnknown = false;
+    }
+    if (next.phase == 'closed') {
+      _workRecoveryActionUnknown = false;
+    }
+  }
+
+  Future<void> prepareWorkRecovery() async {
+    synchronize();
+    _requireWorkScope();
+    final current = _work;
+    if (current == null ||
+        (current.state != 'verification_pending' &&
+            (current.state != 'unknown' ||
+                current.verificationIdentity == null))) {
+      throw const AppControlFailure('WORK_RECOVERY_NOT_READY');
+    }
+    if (_workCommand != null ||
+        _recoveryPreparation != null ||
+        (_workRecovery != null && _workRecovery!.phase != 'closed')) {
+      throw const AppControlFailure('REQUEST_PENDING');
+    }
+    _recoveryPreparation = _RecoveryPreparation.prepare(current.id);
+    await retryWorkRecoveryPreparation();
+  }
+
+  Future<void> retryWorkRecoveryPreparation() => _run((generation) async {
+        _requireWorkScope();
+        final prep = _recoveryPreparation;
+        if (prep == null) throw const AppControlFailure('NOTHING_PENDING');
+        final Map<String, dynamic> value;
+        try {
+          value = await _request(
+            generation,
+            'POST',
+            'work/${prep.workId}/recovery',
+            body: prep.body,
+          );
+        } on AppControlFailure catch (error) {
+          if (!error.unknown && error.code != 'CONTEXT_CHANGED') {
+            _recoveryPreparation = null;
+          }
+          rethrow;
+        }
+        try {
+          _acceptRecovery(value, expectedWorkId: prep.workId);
+          _recoveryPreparation = null;
+          _workRecoveryActionUnknown = false;
+        } catch (_) {
+          throw const AppControlFailure('INVALID_RESPONSE', unknown: true);
+        }
+      });
+
+  Future<void> refreshWorkRecovery() => _run((generation) async {
+        _requireWorkScope();
+        final current = _workRecovery;
+        if (current == null) throw const AppControlFailure('NOTHING_PENDING');
+        final value = await _request(
+          generation,
+          'GET',
+          'recovery/${current.attemptId}',
+        );
+        _acceptRecovery(
+          value,
+          expectedWorkId: current.workId,
+          expectedAttemptId: current.attemptId,
+        );
+      });
+
+  Future<void> attachWorkRecovery() =>
+      _actOnRecovery('attach', const {'prepared', 'attachment_pending'});
+
+  Future<void> resumeWorkRecovery() =>
+      _actOnRecovery('resume', const {'attached', 'approval_pending'});
+
+  Future<void> closeWorkRecovery() => _run((generation) async {
+        _requireWorkScope();
+        final current = _workRecovery;
+        if (current == null || current.phase == 'closed') {
+          throw const AppControlFailure('NOTHING_PENDING');
+        }
+        final value = await _request(
+          generation,
+          'POST',
+          'recovery/${current.attemptId}/close',
+          body: '{}',
+        );
+        _acceptRecovery(
+          value,
+          expectedWorkId: current.workId,
+          expectedAttemptId: current.attemptId,
+        );
+      });
+
+  Future<void> _actOnRecovery(String action, Set<String> allowedPhases) =>
+      _run((generation) async {
+        _requireWorkScope();
+        final current = _workRecovery;
+        if (current == null ||
+            current.busy ||
+            _workRecoveryActionUnknown ||
+            !allowedPhases.contains(current.phase)) {
+          throw const AppControlFailure('WORK_RECOVERY_NOT_READY');
+        }
+        try {
+          final value = await _request(
+            generation,
+            'POST',
+            'recovery/${current.attemptId}/$action',
+            body: '{}',
+          );
+          _acceptRecovery(
+            value,
+            expectedWorkId: current.workId,
+            expectedAttemptId: current.attemptId,
+          );
+        } on AppControlFailure catch (error) {
+          if (error.unknown || error.code == 'INVALID_RESPONSE') {
+            _workRecoveryActionUnknown = true;
+          }
+          rethrow;
+        }
       });
 }
