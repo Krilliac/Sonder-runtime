@@ -2640,8 +2640,13 @@ class OllamaWorkerPool:
                             exc_info=error,
                         )
                         self._metrics["capability_probe_failures"] += 1
-                        state.capability_probe_failed = True
-                        if self._retryable(error):
+                        retryable = self._retryable(error)
+                        # A transient failure of an early renewal must not
+                        # discard evidence that is still unexpired: the old
+                        # capabilities keep serving until their original TTL.
+                        if not retryable or self._capabilities_stale(state, self._clock()):
+                            state.capability_probe_failed = True
+                        if retryable:
                             self._record_transport_failure(state, error)
                         else:
                             state.compatibility_error = self._redactor.redact(_safe_error(error))
