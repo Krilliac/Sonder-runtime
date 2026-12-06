@@ -70,7 +70,7 @@ REFINE_BAND = (0.25, 2.0)
 ENV_TRUNCATION_PREVIEW = "SONDER_SI_TRUNCATION_PREVIEW"
 _PREVIEW_ON_VALUES = frozenset({"1", "true", "yes", "on"})
 MAX_TRUNCATION_PREVIEW_TOKENS = 64
-# The preview tokenizes only this many trailing characters of the prompt, never
+# The preview tokenizes only this many leading characters (the head) of the prompt, never
 # the whole (by definition oversized) turn: twice the preview's character budget.
 _PREVIEW_INPUT_CHARS = MAX_TRUNCATION_PREVIEW_TOKENS * _context_budget.DEFAULT_CHARS_PER_TOKEN * 2
 
