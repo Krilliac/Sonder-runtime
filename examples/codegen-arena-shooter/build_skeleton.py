@@ -587,6 +587,18 @@ def main():
         else:
             with io.open(path, "r", encoding="utf-8") as handle:
                 current[name] = handle.read()
+            # Adopt harness-owned declarations added since this project was
+            # generated, keeping every body already filled in.
+            merged, problems = skeleton.rebase_filled(skel, current[name])
+            if problems:
+                print("WARNING: %s keeps its older harness declarations; could not "
+                      "relocate filled bodies: %s" % (name, ", ".join(problems)),
+                      flush=True)
+            elif merged != current[name]:
+                with io.open(path, "w", encoding="utf-8", newline="\n") as handle:
+                    handle.write(merged)
+                current[name] = merged
+                print("updated harness-owned declarations in %s" % name, flush=True)
 
     errors, ran = build_errors()
     if not ran:
