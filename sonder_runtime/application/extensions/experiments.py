@@ -97,6 +97,11 @@ class ExperimentDefinition:
     description: str = ""
     environment: tuple[tuple[str, str], ...] = ()
     limits: object | None = None
+    extension_id: str | None = None
+    scope: str | None = None
+    project_id: str | None = None
+    artifact_digest: str | None = None
+    permissions: tuple[str, ...] = ()
 
     def __post_init__(self) -> None:
         if not _ID_PATTERN.fullmatch(self.experiment_id):
@@ -125,6 +130,29 @@ class ExperimentDefinition:
             ):
                 raise ExperimentInvalidDefinition("environment must contain unique bounded string pairs")
             keys.add(key)
+        if self.extension_id is not None and (
+            not isinstance(self.extension_id, str)
+            or not self.extension_id.strip()
+            or len(self.extension_id) > _MAX_TEXT_LENGTH
+        ):
+            raise ExperimentInvalidDefinition("extension_id must be bounded non-empty text")
+        if self.scope is not None and self.scope not in {"global", "project"}:
+            raise ExperimentInvalidDefinition("scope must be 'global' or 'project'")
+        if self.project_id is not None and (
+            not isinstance(self.project_id, str)
+            or not self.project_id.strip()
+            or len(self.project_id) > _MAX_TEXT_LENGTH
+        ):
+            raise ExperimentInvalidDefinition("project_id must be bounded non-empty text")
+        if self.artifact_digest is not None and (
+            not isinstance(self.artifact_digest, str) or len(self.artifact_digest) != 64
+        ):
+            raise ExperimentInvalidDefinition("artifact_digest must be a SHA-256 digest")
+        if not isinstance(self.permissions, tuple) or any(
+            not isinstance(item, str) or not item or len(item) > _MAX_TEXT_LENGTH
+            for item in self.permissions
+        ):
+            raise ExperimentInvalidDefinition("permissions must be bounded non-empty strings")
 
 
 @dataclass(frozen=True, slots=True)
@@ -177,6 +205,11 @@ class EphemeralExperimentManager:
         description: str = "",
         environment: Mapping[str, str] | None = None,
         limits: object | None = None,
+        extension_id: str | None = None,
+        scope: str | None = None,
+        project_id: str | None = None,
+        artifact_digest: str | None = None,
+        permissions: Sequence[str] = (),
     ) -> ExperimentSnapshot:
         """Register a definition without starting a process or persisting config."""
         if experiment_id in self._experiments:
@@ -191,6 +224,11 @@ class EphemeralExperimentManager:
             description=description,
             environment=tuple(sorted((environment or {}).items())),
             limits=limits,
+            extension_id=extension_id,
+            scope=scope,
+            project_id=project_id,
+            artifact_digest=artifact_digest,
+            permissions=tuple(permissions),
         )
         directory = self._root / experiment_id
         directory.mkdir()

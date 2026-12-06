@@ -11,6 +11,8 @@ from typing import Any
 
 _IDENTIFIER = re.compile(r"^[a-z][a-z0-9_.-]{1,127}$")
 _VERSION = re.compile(r"^\d+\.\d+\.\d+(?:[-+][0-9A-Za-z.-]+)?$")
+_MAX_MANIFEST_ARGV = 32
+_MAX_MANIFEST_ARG_LENGTH = 512
 
 # The wire/persistence shape produced by ``ExtensionManifest.to_dict`` and
 # accepted by ``from_dict``. Bumped only when that shape changes in a way a
@@ -98,6 +100,7 @@ class ExtensionManifest:
     health: ExtensionHealth = ExtensionHealth()
     cleanup: CleanupPolicy = CleanupPolicy()
     resources: ExtensionResources = ExtensionResources()
+    argv: tuple[str, ...] = ()
 
     def __post_init__(self) -> None:
         if not _VERSION.fullmatch(self.version):
@@ -117,6 +120,15 @@ class ExtensionManifest:
             raise ValueError("permissions must be bounded identifiers")
         if not isinstance(self.resources, ExtensionResources):
             raise TypeError("resources must be ExtensionResources")
+        if not isinstance(self.argv, tuple):
+            raise TypeError("manifest argv must be a tuple")
+        if len(self.argv) > _MAX_MANIFEST_ARGV:
+            raise ValueError("manifest argv is bounded to 32 entries")
+        if any(
+            not isinstance(item, str) or not item or len(item) > _MAX_MANIFEST_ARG_LENGTH
+            for item in self.argv
+        ):
+            raise ValueError("manifest argv entries must be bounded non-empty text")
 
     @property
     def extension_id(self) -> str:
@@ -145,6 +157,7 @@ class ExtensionManifest:
             "resources": {
                 "memory_limit_bytes": self.resources.memory_limit_bytes,
             },
+            "argv": list(self.argv),
         }
         encoded = json.dumps(material, ensure_ascii=False, sort_keys=True, separators=(",", ":")).encode("utf-8")
         return sha256(encoded).hexdigest()
@@ -207,6 +220,7 @@ class ExtensionManifest:
                 "retain_state": self.cleanup.retain_state,
             },
             "resources": {"memory_limit_bytes": self.resources.memory_limit_bytes},
+            "argv": list(self.argv),
         }
 
     @classmethod
@@ -224,6 +238,9 @@ class ExtensionManifest:
         health = value.get("health", {})
         cleanup = value.get("cleanup", {})
         resources = value.get("resources", {})
+        raw_argv = value.get("argv", ())
+        if isinstance(raw_argv, (str, bytes)) or not isinstance(raw_argv, (list, tuple)):
+            raise TypeError("manifest argv must be an array")
         return cls(
             identity=ExtensionIdentity(identity["name"], identity["publisher"]),
             version=value["version"],
@@ -243,4 +260,5 @@ class ExtensionManifest:
                 retain_state=cleanup.get("retain_state", True),
             ),
             resources=ExtensionResources(resources.get("memory_limit_bytes")),
+            argv=tuple(raw_argv),
         )

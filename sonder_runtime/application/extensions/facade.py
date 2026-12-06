@@ -10,7 +10,12 @@ from __future__ import annotations
 from dataclasses import dataclass
 from typing import Mapping, Sequence
 
-from .experiments import EphemeralExperimentManager, ExperimentLimits, ExperimentSnapshot
+from .experiments import (
+    EphemeralExperimentManager,
+    ExperimentInvalidDefinition,
+    ExperimentLimits,
+    ExperimentSnapshot,
+)
 from .registry import (
     ExtensionInstallRecord,
     ExtensionRegistry,
@@ -31,6 +36,7 @@ def build_extension_manifest(
     dependencies: Sequence[object] = (),
     permissions: Sequence[str] = (),
     memory_limit_bytes: int | None = None,
+    argv: Sequence[str] = (),
 ) -> ExtensionManifest:
     """Build a validated manifest for interface callers without domain imports."""
     if not all(isinstance(value, str) and value.strip() for value in (extension_id, version, protocol)):
@@ -55,10 +61,13 @@ def build_extension_manifest(
             raise TypeError("extension dependencies must be names or objects")
     if any(not isinstance(item, str) or not item for item in permissions):
         raise TypeError("extension permissions must be non-empty text")
+    if isinstance(argv, (str, bytes)) or any(not isinstance(item, str) or not item for item in argv):
+        raise TypeError("extension argv must be non-empty text entries")
     return ExtensionManifest(
         ExtensionIdentity(name, publisher), version, protocol,
         tuple(parsed_dependencies), tuple(permissions),
         resources=ExtensionResources(memory_limit_bytes),
+        argv=tuple(argv),
     )
 
 
@@ -213,30 +222,85 @@ class ExtensionApplicationFacade:
         authority.require("inspect")
         return self._experiments.inspect(experiment_id)
 
+    def _resolve_manifest_experiment(
+        self,
+        extension_id: str,
+        request_argv: Sequence[str] | None,
+        *,
+        scope: str,
+        project_id: str | None,
+    ) -> ExtensionInstallRecord:
+        record = self._registry.get(extension_id, scope=scope, project_id=project_id)
+        if not record.enabled or not record.healthy:
+            raise ExtensionRegistryError(
+                f"extension {extension_id!r} is not runnable: {record.health_state.value}"
+            )
+        if record.artifact is None or not record.artifact.verified:
+            raise ExtensionRegistryError(
+                f"extension {extension_id!r} has no verified artifact"
+            )
+        manifest_argv = record.manifest.argv
+        if not manifest_argv:
+            raise ExtensionRegistryError(
+                f"extension {extension_id!r} manifest does not declare argv"
+            )
+        if request_argv is not None:
+            if isinstance(request_argv, (str, bytes)):
+                raise ExperimentInvalidDefinition("argv must be a sequence of arguments")
+            if tuple(request_argv) != manifest_argv:
+                raise ExperimentInvalidDefinition(
+                    "experiment argv must match the verified extension manifest"
+                )
+        return record
+
     def define(
         self,
         experiment_id: str,
-        argv: Sequence[str],
+        argv: Sequence[str] | None = None,
         *,
+        extension_id: str | None = None,
+        scope: str = "global",
+        project_id: str | None = None,
         authority: ExtensionAuthority,
         description: str = "",
         environment: Mapping[str, str] | None = None,
         limits: object | None = None,
     ) -> ExperimentSnapshot:
         authority.require("define")
+        if not isinstance(extension_id, str) or not extension_id.strip():
+            raise ExperimentInvalidDefinition(
+                "define requires extension_id bound to a verified extension manifest"
+            )
+        record = self._resolve_manifest_experiment(
+            extension_id, argv, scope=scope, project_id=project_id,
+        )
+        manifest_memory = record.manifest.resources.memory_limit_bytes
+        effective_limits = limits
+        if effective_limits is None:
+            effective_limits = ExperimentLimits(manifest_memory)
+        elif manifest_memory is not None and hasattr(effective_limits, "memory_limit_bytes"):
+            requested_memory = effective_limits.memory_limit_bytes
+            effective_limits = ExperimentLimits(
+                manifest_memory if requested_memory is None else min(requested_memory, manifest_memory)
+            )
         return self._experiments.define(
             experiment_id,
-            argv,
+            record.manifest.argv,
             description=description,
             environment=environment,
-            limits=limits,
+            limits=effective_limits,
+            extension_id=record.extension_id,
+            scope=record.scope.value,
+            project_id=record.project_id,
+            artifact_digest=record.artifact.artifact_digest,  # type: ignore[union-attr]
+            permissions=record.manifest.permissions,
         )
 
     def define_installed(
         self,
         experiment_id: str,
         extension_id: str,
-        argv: Sequence[str],
+        argv: Sequence[str] | None = None,
         *,
         scope: str,
         project_id: str | None,
@@ -246,17 +310,20 @@ class ExtensionApplicationFacade:
     ) -> ExperimentSnapshot:
         """Define an experiment only from an enabled, persisted installation."""
         authority.require("define_installed")
-        record = self._registry.get(extension_id, scope=scope, project_id=project_id)
-        if not record.enabled or not record.healthy:
-            raise ExtensionRegistryError(
-                f"extension {extension_id!r} is not runnable: {record.health_state.value}"
-            )
+        record = self._resolve_manifest_experiment(
+            extension_id, argv, scope=scope, project_id=project_id,
+        )
         return self._experiments.define(
             experiment_id,
-            argv,
+            record.manifest.argv,
             description=description,
             environment=environment,
             limits=ExperimentLimits(record.manifest.resources.memory_limit_bytes),
+            extension_id=record.extension_id,
+            scope=record.scope.value,
+            project_id=record.project_id,
+            artifact_digest=record.artifact.artifact_digest,  # type: ignore[union-attr]
+            permissions=record.manifest.permissions,
         )
 
     def start(self, experiment_id: str, authority: ExtensionAuthority) -> ExperimentSnapshot:
