@@ -111,9 +111,13 @@ jobs:
       - name: Run test suite
         # Capped: the WSL VM shares the workstation's memory with a concurrent
         # Sonder-Inference build (it thrashed at higher parallelism on 2026-11-27).
-        # -rfE names failed/errored tests in the summary; the junit XML (uploaded
-        # below with if: always()) keeps results when the job is cancelled.
+        # -rfE names failed/errored tests in the summary. pytest writes that summary and
+        # the junit XML only when the session ends, and a hard kill at timeout-minutes
+        # skips both, so `timeout` sends SIGINT at 80 minutes (before the 90-minute job
+        # limit): pytest treats it as Ctrl-C, prints the summary and writes the XML, which
+        # the next step uploads with if: always(). Exit 124 means the soft limit fired.
         run: >-
+          timeout --signal=INT --kill-after=3m 80m
           python -m pytest -q -n 4 --dist load -p no:cacheprovider -rfE
           --junitxml="$RUNNER_TEMP/pytest-linux.xml"
       - name: Upload pytest junit XML
