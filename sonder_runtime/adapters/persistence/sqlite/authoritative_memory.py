@@ -388,6 +388,8 @@ class SQLiteAuthoritativeFactSource:
         )
         self.source_id = source_id
         self.project_scope = project_scope
+        # database path -> (epoch, sequence) last fully validated by activate().
+        self._validated: dict[str, tuple[int, int]] = {}
 
     @contextmanager
     def _transaction(self, connection):
@@ -457,15 +459,35 @@ class SQLiteAuthoritativeFactSource:
                 (self.project_scope,),
             ).fetchone()
             already_active = active is not None and active[0] == self.source_id
-            self._require_scoped_facts_authoritative(
-                connection,
-                verify_journal_evidence=not already_active,
-                check_journal_presence=already_active,
-            )
-            if already_active:
-                self._source_cursor(connection)
-            else:
+            if not already_active:
+                self._require_scoped_facts_authoritative(
+                    connection, verify_journal_evidence=True,
+                )
                 self._activate_in_transaction(connection)
+                return
+            # Both anti-join scans must exhaust the whole scope on a valid
+            # database, so repeating them on every unit of work is O(N) even
+            # for read-only scopes.  They are skipped while this process has
+            # already validated the same database, source and journal cursor
+            # (epoch, sequence); any journal write or re-adoption moves the
+            # cursor and forces one fresh validation.  Writes still run the
+            # ownership scans through their own guard.
+            cursor = self._source_cursor(connection)
+            cache_key = self._validation_key(connection)
+            if cache_key is not None and self._validated.get(cache_key) == cursor:
+                return
+            self._require_scoped_facts_authoritative(
+                connection, check_journal_presence=True,
+            )
+            if cache_key is not None:
+                self._validated[cache_key] = cursor
+
+    @staticmethod
+    def _validation_key(connection):
+        row = connection.execute("PRAGMA database_list").fetchone()
+        if row is None or not row[2]:
+            return None
+        return os.path.normcase(os.path.abspath(row[2]))
 
     def _activate_in_transaction(self, connection) -> None:
         existing = connection.execute(

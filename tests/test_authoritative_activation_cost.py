@@ -126,3 +126,30 @@ def test_reentry_cost_stays_within_a_constant_of_the_reference_query(tmp_path):
     # a 2000 x 384-dim scope took well over a second per empty transaction.
     bound = max(0.25, 20 * min(reference))
     assert min(observed) < bound, (min(observed), min(reference))
+
+
+def test_read_only_reentry_skips_the_full_scope_scans_until_the_cursor_moves(tmp_path, monkeypatch):
+    path = tmp_path / "memory.db"
+    source = _populated(path, count=5)
+    scans = []
+    original = SQLiteAuthoritativeFactSource._require_scoped_facts_authoritative
+
+    def counting(self, *args, **kwargs):
+        scans.append(True)
+        return original(self, *args, **kwargs)
+
+    monkeypatch.setattr(
+        SQLiteAuthoritativeFactSource, "_require_scoped_facts_authoritative", counting,
+    )
+    for _ in range(4):
+        with UnitOfWorkAdapter(str(path), authoritative_fact_source=source):
+            pass
+    assert len(scans) == 1
+
+    # A journal write moves the cursor, so the next entry validates again.
+    with UnitOfWorkAdapter(str(path), authoritative_fact_source=source) as scope:
+        scope.memory.add_fact("fact-new", "repo-a", "new fact")
+    before = len(scans)
+    with UnitOfWorkAdapter(str(path), authoritative_fact_source=source):
+        pass
+    assert len(scans) > before
