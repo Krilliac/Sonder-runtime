@@ -37,6 +37,9 @@ INSTANCE_LOCK_SUFFIX = ".instance.lock"
 
 # Terminal workflow snapshots older than this are deleted at startup.
 TERMINAL_WORKFLOW_RETENTION_SECONDS = 30 * 24 * 3600.0
+# Rows read per store query by the startup workflow scan; the scan pages
+# through every active row, so this bounds memory, not coverage.
+STARTUP_SCAN_PAGE_SIZE = 256
 
 
 def default_lock_path() -> str:
@@ -106,33 +109,44 @@ def _recover_workflows_at_startup(
     interrupted = 0
     left_alone = 0
     failed = 0
-    for snapshot in recovery.list_active(include_interrupted=False):
-        try:
-            decision = recovery.detect_restart(
-                snapshot.execution_id,
-                instance_id=instance_id,
-            )
-            decisions.append(decision)
-            if (
-                decision.disposition is not RestartDisposition.RESTART_REQUIRED
-                or decision.snapshot.status is JobStatus.INTERRUPTED
-            ):
-                continue
-            if recorded_owner_state(decision.snapshot.owner) != PROCESS_DEAD:
-                left_alone += 1
-                continue
-            recovery.mark_interrupted(
-                snapshot.execution_id,
-                expected_revision=decision.snapshot.revision,
-            )
-            interrupted += 1
-        except Exception:
-            failed += 1
-            logger.warning(
-                "workflow restart recovery skipped snapshot %s",
-                snapshot.execution_id,
-                exc_info=True,
-            )
+    pages = 0
+    cursor: str | None = None
+    while True:
+        page, cursor = recovery.list_active_page(
+            after=cursor,
+            limit=STARTUP_SCAN_PAGE_SIZE,
+            include_interrupted=False,
+        )
+        pages += 1
+        for snapshot in page:
+            try:
+                decision = recovery.detect_restart(
+                    snapshot.execution_id,
+                    instance_id=instance_id,
+                )
+                decisions.append(decision)
+                if (
+                    decision.disposition is not RestartDisposition.RESTART_REQUIRED
+                    or decision.snapshot.status is JobStatus.INTERRUPTED
+                ):
+                    continue
+                if recorded_owner_state(decision.snapshot.owner) != PROCESS_DEAD:
+                    left_alone += 1
+                    continue
+                recovery.mark_interrupted(
+                    snapshot.execution_id,
+                    expected_revision=decision.snapshot.revision,
+                )
+                interrupted += 1
+            except Exception:
+                failed += 1
+                logger.warning(
+                    "workflow restart recovery skipped snapshot %s",
+                    snapshot.execution_id,
+                    exc_info=True,
+                )
+        if cursor is None:
+            break
     try:
         pruned = recovery.prune_terminal(
             older_than_seconds=TERMINAL_WORKFLOW_RETENTION_SECONDS
@@ -141,9 +155,10 @@ def _recover_workflows_at_startup(
         pruned = 0
         logger.warning("workflow terminal snapshot pruning failed", exc_info=True)
     logger.info(
-        "workflow restart recovery completed: scanned=%d left_alone=%d failed=%d pruned=%d "
+        "workflow restart recovery completed: scanned=%d pages=%d left_alone=%d failed=%d pruned=%d "
         "restart_required=%d interrupted=%d continue=%d",
         len(decisions) + failed,
+        pages,
         left_alone,
         failed,
         pruned,

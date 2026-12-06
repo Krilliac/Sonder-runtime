@@ -369,6 +369,55 @@ class SQLiteRestartRecoveryStore:
                 decoded.append(item)
         return tuple(decoded)
 
+    def list_active_page(
+        self,
+        *,
+        after_execution_id: str | None = None,
+        limit: int = 256,
+        include_interrupted: bool = True,
+    ) -> tuple[tuple[WorkflowSnapshot, ...], str | None]:
+        """One keyset page of non-terminal snapshots, ordered by ``execution_id``.
+
+        Returns ``(snapshots, next_cursor)``.  ``next_cursor`` is the last raw
+        row id of a full page (undecodable rows included, so they cannot stall
+        paging) and ``None`` once the table is exhausted.  Paging by id rather
+        than ``updated_at`` keeps the walk stable while rows are rewritten.
+        """
+        if isinstance(limit, bool) or not isinstance(limit, int) or limit < 1:
+            raise ValueError("limit must be a positive integer")
+        excluded = _TERMINAL_STATUS_VALUES
+        if not include_interrupted:
+            excluded = (*excluded, JobStatus.INTERRUPTED.value)
+        placeholders = ",".join("?" for _ in excluded)
+        params: list[Any] = list(excluded)
+        cursor_clause = ""
+        if after_execution_id is not None:
+            cursor_clause = "AND execution_id > ? "
+            params.append(after_execution_id)
+        params.append(limit)
+        with self._lock, self._connect() as connection:
+            rows = connection.execute(
+                "SELECT execution_id, workflow_id, revision, next_step, status, "
+                "state_json, owner_instance_id, result_json, error, "
+                "completed_resume_keys_json, owner_json "
+                f"FROM workflow_restart_snapshots WHERE status NOT IN ({placeholders}) "
+                f"{cursor_clause}ORDER BY execution_id ASC LIMIT ?",
+                tuple(params),
+            ).fetchall()
+        decoded: list[WorkflowSnapshot] = []
+        for row in rows:
+            try:
+                item = self._decode(row)
+            except Exception:
+                logger.warning(
+                    "skipping undecodable workflow snapshot %r", row[0], exc_info=True
+                )
+                continue
+            if item is not None:
+                decoded.append(item)
+        next_cursor = rows[-1][0] if len(rows) == limit else None
+        return tuple(decoded), next_cursor
+
     def prune_terminal(self, *, older_than_seconds: float) -> int:
         """Delete terminal snapshots last updated more than *older_than_seconds* ago."""
         if (

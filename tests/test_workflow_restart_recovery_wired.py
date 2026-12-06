@@ -715,6 +715,46 @@ def test_startup_scan_is_not_crowded_out_by_interrupted_snapshots(
     assert recovery.snapshot("fresh").status is JobStatus.INTERRUPTED
 
 
+def test_startup_scan_reaches_dead_owner_behind_more_unprovable_rows_than_one_page(
+    tmp_path: Path, caplog: pytest.LogCaptureFixture,
+) -> None:
+    store = SQLiteRestartRecoveryStore(tmp_path / "workflow_recovery.db")
+    recovery = RestartRecoveryService(store)
+    # More left-alone rows (no owner stamp, so never provably dead) than the
+    # default page; they stay at the front of the oldest-first window forever.
+    for index in range(260):
+        recovery.start("demo", f"exec-a-{index:03d}", instance_id="old-build")
+    recovery.start("demo", "exec-dead", instance_id="gone", owner=_dead_owner_stamp())
+
+    with caplog.at_level(logging.INFO, logger=_LOG.name):
+        _startup(_startup_app(recovery), tmp_path)
+
+    assert recovery.snapshot("exec-dead").status is JobStatus.INTERRUPTED
+    assert recovery.snapshot("exec-a-000").status is JobStatus.RUNNING
+    summary = [r.getMessage() for r in caplog.records if "workflow restart recovery completed" in r.getMessage()]
+    assert summary and "scanned=261" in summary[-1] and "left_alone=260" in summary[-1]
+
+
+def test_startup_scan_pages_over_undecodable_rows(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from sonder_runtime.bootstrap import job_startup_recovery
+
+    db_path = tmp_path / "workflow_recovery.db"
+    store = SQLiteRestartRecoveryStore(db_path)
+    recovery = RestartRecoveryService(store)
+    for name in ("exec-1", "exec-2", "exec-3"):
+        recovery.start("demo", name, instance_id="gone", owner=_dead_owner_stamp())
+    with sqlite3.connect(db_path) as conn:
+        conn.execute("UPDATE workflow_restart_snapshots SET state_json='not json' WHERE execution_id IN ('exec-1','exec-2')")
+        conn.commit()
+    monkeypatch.setattr(job_startup_recovery, "STARTUP_SCAN_PAGE_SIZE", 2)
+
+    _startup(_startup_app(recovery), tmp_path)
+
+    assert recovery.snapshot("exec-3").status is JobStatus.INTERRUPTED
+
+
 def test_store_skips_undecodable_rows_and_prunes_old_terminal_rows(
     tmp_path: Path,
 ) -> None:

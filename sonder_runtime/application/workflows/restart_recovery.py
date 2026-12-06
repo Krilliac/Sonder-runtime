@@ -77,6 +77,15 @@ class RestartRecoveryStore(Protocol):
     ) -> bool: ...
 
 
+def _copy_snapshot(item: WorkflowSnapshot) -> WorkflowSnapshot:
+    return replace(
+        item,
+        state=dict(item.state),
+        completed_resume_keys=dict(item.completed_resume_keys),
+        owner=dict(item.owner),
+    )
+
+
 class RestartRecoveryService:
     """Detect abandoned executions and resume them exactly once per key."""
 
@@ -173,15 +182,28 @@ class RestartRecoveryService:
         if not callable(list_fn):
             return ()
         items = list_fn() if include_interrupted else list_fn(include_interrupted=False)
-        return tuple(
-            replace(
-                item,
-                state=dict(item.state),
-                completed_resume_keys=dict(item.completed_resume_keys),
-                owner=dict(item.owner),
-            )
-            for item in items
+        return tuple(_copy_snapshot(item) for item in items)
+
+    def list_active_page(
+        self,
+        *,
+        after: str | None = None,
+        limit: int = 256,
+        include_interrupted: bool = True,
+    ) -> tuple[tuple[WorkflowSnapshot, ...], str | None]:
+        """One page of non-terminal snapshots plus the cursor for the next page.
+
+        A store without paging support yields everything it lists in one page.
+        """
+        page_fn = getattr(self._store, "list_active_page", None)
+        if not callable(page_fn):
+            return self.list_active(include_interrupted=include_interrupted), None
+        items, cursor = page_fn(
+            after_execution_id=after,
+            limit=limit,
+            include_interrupted=include_interrupted,
         )
+        return tuple(_copy_snapshot(item) for item in items), cursor
 
     def prune_terminal(self, *, older_than_seconds: float) -> int:
         """Delete terminal snapshots untouched for *older_than_seconds*."""
