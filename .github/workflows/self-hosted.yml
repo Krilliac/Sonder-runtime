@@ -47,7 +47,7 @@ jobs:
        (github.event.pull_request.head.repo.full_name == github.repository &&
         github.event.pull_request.user.login == github.repository_owner))
     runs-on: [self-hosted, sonder-linux]
-    timeout-minutes: 45
+    timeout-minutes: 90
     env:
       SONDER_HOME: ${{ github.workspace }}/../sonder-home-linux
       PYTHONUNBUFFERED: "1"
@@ -111,7 +111,22 @@ jobs:
       - name: Run test suite
         # Capped: the WSL VM shares the workstation's memory with a concurrent
         # Sonder-Inference build (it thrashed at higher parallelism on 2026-11-27).
-        run: python -m pytest -q -n 4 --dist load -p no:cacheprovider
+        # -rfE names failed/errored tests in the summary. pytest writes that summary and
+        # the junit XML only when the session ends, and a hard kill at timeout-minutes
+        # skips both, so `timeout` sends SIGINT at 80 minutes (before the 90-minute job
+        # limit): pytest treats it as Ctrl-C, prints the summary and writes the XML, which
+        # the next step uploads with if: always(). Exit 124 means the soft limit fired.
+        run: >-
+          timeout --signal=INT --kill-after=3m 80m
+          python -m pytest -q -n 4 --dist load -p no:cacheprovider -rfE
+          --junitxml="$RUNNER_TEMP/pytest-linux.xml"
+      - name: Upload pytest junit XML
+        if: always()
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7
+        with:
+          name: pytest-junit-linux
+          path: ${{ runner.temp }}/pytest-linux.xml
+          if-no-files-found: ignore
       - name: Run the TUF update-trust suites (no skips allowed)
         if: ${{ !cancelled() && steps.install-core-deps.outcome == 'success' }}
         shell: bash
@@ -135,14 +150,23 @@ jobs:
 
   windows:
     name: self-hosted windows
+    # Both runners live on the same main PC (the linux one in WSL), and running
+    # the two suites at once starved the linux job into its timeout. Run windows
+    # after linux inside a run via needs:. A job-level concurrency group was not
+    # used: with cancel-in-progress false it keeps only one pending run per group,
+    # so a third run (another PR) would have its queued job cancelled. !cancelled()
+    # keeps windows running (and its own gate reported) when linux fails; the owner
+    # condition is repeated because a custom `if:` replaces the implicit success().
+    needs: linux
     if: >-
+      ${{ !cancelled() &&
       github.actor == github.repository_owner &&
       github.triggering_actor == github.repository_owner &&
       (github.event_name == 'workflow_dispatch' ||
        (github.event.pull_request.head.repo.full_name == github.repository &&
-        github.event.pull_request.user.login == github.repository_owner))
+        github.event.pull_request.user.login == github.repository_owner)) }}
     runs-on: [self-hosted, sonder-win]
-    timeout-minutes: 45
+    timeout-minutes: 90
     env:
       SONDER_HOME: ${{ github.workspace }}\..\sonder-home-windows
     steps:
@@ -163,7 +187,8 @@ jobs:
           & "$env:RUNNER_TEMP\sonder-ci-venv\Scripts\uv.exe" pip install -r requirements-dev.txt --python "$env:RUNNER_TEMP\sonder-ci-venv\Scripts\python.exe"
       - name: Managed owner, artifact verifier and lifecycle regressions
         run: >-
-          & "$env:RUNNER_TEMP\sonder-ci-venv\Scripts\python.exe" -m pytest -q -p no:cacheprovider
+          & "$env:RUNNER_TEMP\sonder-ci-venv\Scripts\python.exe" -m pytest -q -p no:cacheprovider -rfE
+          --junitxml="$env:RUNNER_TEMP\pytest-windows.xml"
           tests/test_managed_runtime_payload.py
           tests/test_verified_bytecode.py
           tests/test_managed_runtime_owner.py
@@ -194,3 +219,10 @@ jobs:
           tests/test_debug_windows_fakes.py
           tests/test_host_tool_discovery_windows.py
           tests/test_build_executor.py
+      - name: Upload pytest junit XML
+        if: always()
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7
+        with:
+          name: pytest-junit-windows
+          path: ${{ runner.temp }}\pytest-windows.xml
+          if-no-files-found: ignore

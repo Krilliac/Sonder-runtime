@@ -62,9 +62,8 @@ def format_media_generation_error(
     if kind == "3d":
         if "unavailable" in lowered or "not responding" in lowered or "connection refused" in lowered:
             return (
-                "3D model generation is currently unavailable because the local Hunyuan3D "
-                "service is not running. Start the Hunyuan3D server or check "
-                "`SONDER_3D_API_URL`, then try again."
+                "3D model generation is currently unavailable on this server, so no model was made. "
+                "Whoever runs this server can turn it on by connecting a 3D model service."
             )
         if "budget" in lowered or "cap" in lowered or "exceed" in lowered:
             return (
