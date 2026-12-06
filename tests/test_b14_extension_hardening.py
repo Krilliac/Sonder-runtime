@@ -386,3 +386,66 @@ def test_2_1_extension_host_enforces_declared_permissions_and_denies_undeclared(
     finally:
         application.experiment_manager().close()
         bootstrap_app.reset_for_tests()
+
+
+@pytest.mark.parametrize(
+    "bad_member",
+    [
+        "./C:/x",
+        ".\\C:\\x",
+        "//server/share",
+        "\\\\server\\share",
+        ".//server/share",
+        "C:x",
+        "./C:x",
+        "a/./C:/x",
+        "a/b:ads",
+        "a/\x00b",
+        "a/trailing.",
+        "a/trailing ",
+        "a/CON.txt",
+    ],
+)
+def test_3_1_path_archive_safety_rejects_drive_unc_ads_and_control_after_normalisation(
+    bad_member: str,
+):
+    from sonder_runtime.application.security.path_archive_safety import (
+        UnsafePathError,
+        validate_archive_members,
+    )
+
+    with pytest.raises(UnsafePathError):
+        validate_archive_members([(bad_member, 1, False)])
+
+
+def test_3_1_authorized_path_rejects_junction_or_reparse_component(tmp_path, monkeypatch):
+    import stat
+
+    from sonder_runtime.application.security.path_archive_safety import (
+        UnsafePathError,
+        authorized_path,
+    )
+
+    root = tmp_path / "root"
+    junction_dir = root / "reparse_dir"
+    junction_dir.mkdir(parents=True)
+    real_lstat = type(junction_dir).lstat
+    reparse_flag = getattr(stat, "FILE_ATTRIBUTE_REPARSE_POINT", 0x400)
+
+    class _FakeStat:
+        def __init__(self, orig):
+            self._orig = orig
+            self.st_file_attributes = getattr(orig, "st_file_attributes", 0) | reparse_flag
+
+        def __getattr__(self, name):
+            return getattr(self._orig, name)
+
+    def patched_lstat(self, *args, **kwargs):
+        orig = real_lstat(self, *args, **kwargs)
+        if self == junction_dir:
+            return _FakeStat(orig)
+        return orig
+
+    monkeypatch.setattr(type(junction_dir), "lstat", patched_lstat)
+    with pytest.raises(UnsafePathError, match="reparse|junction|symlink"):
+        authorized_path(junction_dir / "child.txt", [root])
