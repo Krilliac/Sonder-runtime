@@ -447,6 +447,7 @@ def _fanout_worker_id():
     return _fanout_worker_id_impl(_FANOUT_WORKER_INSTANCE, os.getpid(), threading.get_ident())
 
 
+from sonder_runtime.adapters import cloud_fallback as _cloud_fallback
 from sonder_runtime.adapters.cloud_fallback import (
     chat_request_with_cloud_fallback as _chat_request_with_cloud_fallback_policy,
     extra_usage_fallback as _extra_usage_fallback_policy,
@@ -1112,11 +1113,8 @@ def _redact_code_gate_text(text: str) -> str:
 
 
 def _gate_answer_code(response, *, iid, prompt, history, model, system,
-                      temperature, num_predict, num_ctx, cloud, tier_label, top_k=None,
-                      allow_cloud_fallback=None):
+                      temperature, num_predict, num_ctx, cloud, tier_label, top_k=None, pinned=False):
     """Run the code gate on one chat answer with a repair bound to its model."""
-    if allow_cloud_fallback is None:
-        allow_cloud_fallback = _allow_cloud_fallback_for_target(tier_label)
     from sonder_runtime.application.chat import tool_loop as _chat_tool_loop
     active_turn = _chat_tool_loop.current_turn()
     if active_turn is not None and active_turn.manifest.tools:
@@ -1130,7 +1128,7 @@ def _gate_answer_code(response, *, iid, prompt, history, model, system,
         nonlocal captured
         gen = _make_generate(
             model, system, temperature, num_predict, num_ctx, cloud=cloud,
-            allow_cloud_fallback=allow_cloud_fallback, top_k=top_k,
+            allow_cloud_fallback=_allow_cloud_fallback_for_target(tier_label, pinned), top_k=top_k,
         )
         repair_history = list(history or []) + [
             {"role": "user", "content": prompt},
@@ -1726,22 +1724,6 @@ _MODEL_GEOMETRY_CACHE = {}
 _MODEL_CONTEXT_MEMORY = model_context_memory.ModelContextMemory()
 _RESIDENCY_FEEDBACK = None
 _RESIDENCY_FEEDBACK_LOCK = threading.Lock()
-# A cloud request that the availability fallback answered with a different
-# model reports that model here (a list owned by the serving turn) so the
-# turn's target observer can name the model that actually answered.
-_FALLBACK_SERVED_MODELS = contextvars.ContextVar("sonder_fallback_served_models", default=None)
-
-
-@contextlib.contextmanager
-def _fallback_served_scope():
-    served = []
-    token = _FALLBACK_SERVED_MODELS.set(served)
-    try:
-        yield served
-    finally:
-        _FALLBACK_SERVED_MODELS.reset(token)
-
-
 _PINNED_OLLAMA_ORIGIN = contextvars.ContextVar("sonder_pinned_ollama_origin", default=None)
 
 
@@ -1790,9 +1772,7 @@ def _model_prompt_identity(model):
         if (
             not ollama_endpoint.is_loopback(BASE)
             or tuple(OLLAMA_POOL.configured_origins) != (primary,)
-            # configured_origins is fixed at construction; dynamic membership
-            # can admit workers later, so also require the live pool to be
-            # just the primary and not routing through membership.
+            # live membership can differ from the construction-time origins
             or tuple(getattr(OLLAMA_POOL, "origins", (primary,))) != (primary,)
             or bool(getattr(OLLAMA_POOL, "enabled", False))
         ):
@@ -2028,8 +2008,7 @@ def _make_generate(
                     compact_cloud_reasoning=compact_cloud_reasoning,
                     allow_cloud_fallback=allow_cloud_fallback, text_only=text_only,
                 )
-                if used_model != model and (served_sink := _FALLBACK_SERVED_MODELS.get()) is not None:
-                    served_sink.append(used_model)
+                _cloud_fallback.note_served(model, used_model)
             else:
                 local_chat_options = {}
                 if reasoning_continuation:
@@ -6595,11 +6574,7 @@ def _sonder_impl_serialized(
     # code's facts/preferences/lessons/recall augmentation.  Do not let a
     # local route turn into a cloud route here: that would change the privacy
     # contract by sending its augmented project context remotely.
-    # An exact /model pin is a user-supplied selector: the tier's K3-to-K2.7
-    # availability fallback must never answer in the pinned model's place.
-    pin_applied = False
     if model_override:
-        pin_applied = True
         pin = _resolve_model_pin(model_override)
         if not pin.ok:
             return "model pin '%s' is unavailable or is not chat-capable." % model_override
@@ -6686,9 +6661,7 @@ def _sonder_impl_serialized(
                     conn, prompt, tgt_model, effective_system, temperature, num_predict,
                     num_ctx_eff, session_id, project_id, history, trace=trace,
                     tier=tier_label, cloud=cloud, augment=augment,
-                    allow_cloud_fallback=(
-                        not pin_applied and _allow_cloud_fallback_for_target(tier_label)
-                    ), **top_k_kw,
+                    allow_cloud_fallback=_allow_cloud_fallback_for_target(tier_label, bool(model_override)), **top_k_kw,
                 )
             except ModelCallError as error:
                 reason = (
@@ -6720,9 +6693,7 @@ def _sonder_impl_serialized(
                             model=tgt_model, system=effective_system,
                             temperature=_chat_temperature.repair_temperature(temperature), num_predict=num_predict,
                             num_ctx=num_ctx_eff, cloud=cloud, tier_label=tier_label,
-                            allow_cloud_fallback=(
-                                not pin_applied and _allow_cloud_fallback_for_target(tier_label)
-                            ), **top_k_kw,
+                            pinned=bool(model_override), **top_k_kw,
                         )
                     )
                     reason = (
@@ -7059,7 +7030,7 @@ def _answer_with_history_impl(
             # model that answered -- including a pre-routed first attempt,
             # which is not the route the request resolved to.
             _observe_target(model, tier_label, cloud)
-            fallback_served = rung_scope.enter_context(_fallback_served_scope())
+            fallback_served = rung_scope.enter_context(_cloud_fallback.served_scope())
             from sonder_runtime.application.chat import tool_loop as _chat_tool_loop
             _active_tool_turn = _chat_tool_loop.current_turn()
             _has_chat_tools = _active_tool_turn is not None and bool(_active_tool_turn.manifest.tools)
@@ -7216,9 +7187,7 @@ def _answer_with_history_impl(
                             model = rung_binding.served_model
                             _observe_target(model, tier_label, cloud)
                         elif fallback_served:
-                            # A cloud availability fallback answered: the
-                            # receipt names it, not the requested model.
-                            model = fallback_served[-1]
+                            model = fallback_served[-1]  # the receipt names the fallback
                             _observe_target(model, tier_label, cloud)
                         break
                     detail = tier_escalation.VERIFIER_DETAIL
@@ -7247,12 +7216,7 @@ def _answer_with_history_impl(
         db_scope.close()
     # The serve handler already routes web intents pre-model (no double routing
     # here); this is only the post-hoc net for denial phrasings it missed.
-    # An explicit tier or model is a routing contract (as in _sonder_impl): its
-    # reply is never swapped for a code-tier web answer.
-    replacement = (
-        None if _explicit_serve_selection(tier, "")
-        else _web_denial_guard(prompt, response, history=history)
-    )
+    replacement = None if _explicit_serve_selection(tier, "") else _web_denial_guard(prompt, response, history=history)  # explicit tier: no rerouting
     if replacement is not None:
         _discard_interaction(iid)
         return _append_activity(_reference_lookup_lanes.replaced(replacement))  # a replacement reply carries no lookup Sources
@@ -7374,11 +7338,7 @@ def structured_answer_with_history(
             "`sonder:latest` Ollama alias not found. Run setup_alias.py, or call "
             "with strict=False to fall back to the base coder.",
         )
-    if target_observer is not None:
-        try:
-            target_observer(model, tier_label, cloud)
-        except Exception:
-            pass
+    _chat_observers.notify(target_observer, model, tier_label, cloud)
     bridged_provider = _bridge_provider_for_tier(tier_label, cloud)
     req_ctx = (
         _platform_requested_context(context_size, default_value=SESSION_NUM_CTX)
@@ -7391,16 +7351,13 @@ def structured_answer_with_history(
         _legacy_chat_bridge.prompt_identity_model(model, tier_label, bridged_provider, _APP_GRAPH))), prompt, file_guidance=False)
     # A non-Ollama rung refuses decoder schemas with a 400 (the bridge
     # cannot carry ``format``) instead of reaching an absent Ollama.
-    with _provider_bridge.bind_rung(bridged_provider, tier_label), _fallback_served_scope() as fallback_served:
+    with _provider_bridge.bind_rung(bridged_provider, tier_label), _cloud_fallback.served_scope() as fallback_served:
         response = _make_generate(
             model, system, 0.2, 1024, req_ctx, cloud=cloud, schema=schema, text_only=True,
             allow_cloud_fallback=_allow_cloud_fallback_for_target(tier_label),
         )(prompt, history or None)
-    if fallback_served and target_observer is not None:
-        try:
-            target_observer(fallback_served[-1], tier_label, cloud)
-        except Exception:
-            pass
+    if fallback_served:
+        _chat_observers.notify(target_observer, fallback_served[-1], tier_label, cloud)
     try:
         data = json.loads(
             response,
@@ -19445,10 +19402,7 @@ def agent(
         # response to unverified (or terminally failed/cancelled). Completing
         # the nested span must not overwrite that host-observed outcome merely
         # to format an end report.
-        # Format from a copy: ``response`` is the live outer span, which is
-        # still running and must not be published as complete or have its
-        # elapsed time rewritten by this nested call.
-        response = dict(response)
+        response = dict(response)  # the live outer span must not be completed
         if response.get("status") in ("", "running"):
             response["status"] = "complete"
         response["elapsed_ms"] = int((time.time() - response["started_at"]) * 1000)
