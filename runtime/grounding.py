@@ -660,11 +660,19 @@ def _run_cmd(cmd, timeout, cwd=None, input_text=None):
 # The sentinel never appears in a file, argument or environment variable the
 # candidate can read (its own source, the compiled binary, the command line,
 # /proc/self/environ).  The child receives it on stdin, and trusted wrapper
-# code drains stdin before candidate code runs (C++ static initializers and C#
-# module initializers excepted) and keeps it in a local the candidate cannot
-# name.  Candidate code shares the process with the checks, so deliberate
-# in-process introspection (memory scans, PowerShell ``Get-Variable -Scope``,
-# monkey-patching the runner) can still defeat it, as it can the Python path.
+# code drains stdin before candidate code runs and keeps it in a variable the
+# candidate does not name.  The checks text is read before candidate code runs
+# too, so a candidate cannot blank or rewrite the checks file.
+#
+# This is a mitigation, not a defence against a hostile candidate: candidate
+# code shares the process with the checks, so code written to attack the
+# runner can still obtain the sentinel.  Known routes: PowerShell
+# ``Get-Variable -Scope`` on the bootstrap's variable, C++ static initializers
+# and C# module initializers that read stdin before the wrapper ``main`` does,
+# memory scans, and monkey-patching the runner (the Python path has the same
+# limit).  Closing them needs process isolation between candidate and checks;
+# tests/test_grounding_language_check_sentinel.py pins the first two as strict
+# xfails.
 _CHECKS_NOT_FINISHED = (
     "the program exited before the appended checks finished; they did not run"
 )
@@ -708,6 +716,10 @@ for (;;) {
 }
 const sentinel = chunks.join('').trim();
 const codeFile = process.argv[1], checksFile = process.argv[2];
+// Both texts are read before any candidate code runs: the checks file sits in
+// a directory the candidate can write and its path is in process.argv.
+const codeSource = readFileSync(codeFile, 'utf8');
+const checksSource = readFileSync(checksFile, 'utf8');
 const mod = { exports: {}, filename: codeFile, id: '.', loaded: false };
 const req = Module.createRequire(codeFile);
 req.main = mod;
@@ -716,8 +728,8 @@ globalThis.exports = mod.exports;
 globalThis.require = req;
 globalThis.__filename = codeFile;
 globalThis.__dirname = path.dirname(codeFile);
-runInThisContext(readFileSync(codeFile, 'utf8'), { filename: codeFile });
-runInThisContext(readFileSync(checksFile, 'utf8'), { filename: checksFile });
+runInThisContext(codeSource, { filename: codeFile });
+runInThisContext(checksSource, { filename: checksFile });
 if (!sentinel) throw new Error('no completion token on stdin');
 writeSync(1, '\n' + sentinel + '\n');
 })();
@@ -735,6 +747,11 @@ def _powershell_checks_bootstrap(code_path, checks_path):
     block.  The checks file ends by capturing ``$?``: a final check statement
     that failed without terminating (Write-Error, a failing native command)
     fails the run instead of reading as a pass.
+
+    Both files are read and parsed before any candidate code runs (the checks
+    file sits in a directory the candidate can write, and its path is in the
+    command line), and the checks block is held in a ``Constant`` variable of
+    the shared scope so the dot-sourced candidate cannot reassign it.
     """
     def quoted(path):
         return "'%s'" % path.replace("'", "''")
@@ -742,12 +759,15 @@ def _powershell_checks_bootstrap(code_path, checks_path):
     return (
         "$private:sonderSentinel = [Console]::In.ReadToEnd().Trim()\n"
         "$private:sonderOut = [Console]::Out\n"
+        "$private:sonderCandidate = [scriptblock]::Create([System.IO.File]::ReadAllText(%s))\n"
+        "$private:sonderChecks = [scriptblock]::Create([System.IO.File]::ReadAllText(%s))\n"
         "$global:__sonder_checks_ok = $false\n"
         "& {\n"
-        "    . ([scriptblock]::Create([System.IO.File]::ReadAllText(%s)))\n"
-        "    . ([scriptblock]::Create([System.IO.File]::ReadAllText(%s)))\n"
+        "    Set-Variable -Name __sonder_checks_block -Value $args[1] -Option Constant\n"
+        "    . $args[0]\n"
+        "    . $__sonder_checks_block\n"
         "    $global:__sonder_checks_ok = $__sonder_checks_ok\n"
-        "}\n"
+        "} $private:sonderCandidate $private:sonderChecks\n"
         "if (-not $private:sonderSentinel) { exit 1 }\n"
         "$private:sonderOut.Write(\"`n\" + $private:sonderSentinel + \"`n\")\n"
         "$private:sonderOut.Flush()\n"

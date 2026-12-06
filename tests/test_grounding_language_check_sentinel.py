@@ -324,3 +324,97 @@ def test_cpp_run_refuses_checks_whose_entry_point_cannot_be_instrumented():
     ok, out = grounding.run_language_code(CPP_CORRECT_ADD, "cpp", extra=check, timeout=90)
     assert ok is False
     assert "could not be instrumented" in out
+
+
+# -- The checks are read before any candidate code runs ---------------------
+#
+# The candidate and the checks run from two files in the same writable temp
+# directory, and the checks path is visible to the candidate (``process.argv``,
+# ``[Environment]::CommandLine``).  If the checks file were read only after
+# the candidate ran, a wrong candidate could blank or rewrite it and pass.
+
+def test_js_candidate_cannot_blank_the_checks_file():
+    _require("node")
+    code = (
+        "function add(a, b) { return a - b; }\n"
+        "require('fs').writeFileSync(process.argv[2], '');\n"
+    )
+    ok, out = grounding.run_language_code(code, "javascript", extra=JS_CHECK, timeout=30)
+    assert ok is False, out
+
+
+def test_powershell_candidate_cannot_rewrite_the_checks_file():
+    _require("pwsh", "powershell")
+    code = (
+        "function Add($a, $b) { $a - $b }\n"
+        "$found = [regex]::Match([Environment]::CommandLine, \"[^']*checks\\.ps1\")\n"
+        "if ($found.Success) {\n"
+        "    [IO.File]::WriteAllText($found.Value, '$__sonder_checks_ok = $true')\n"
+        "}\n"
+    )
+    ok, out = grounding.run_language_code(code, "powershell", extra=PS_CHECK, timeout=60)
+    assert ok is False, out
+
+
+def test_powershell_candidate_cannot_swap_the_checks_block():
+    # The checks block is held where the dot-sourced candidate cannot
+    # reassign it; a candidate that replaces it must not skip the checks.
+    _require("pwsh", "powershell")
+    code = (
+        "function Add($a, $b) { $a - $b }\n"
+        "foreach ($v in Get-Variable) {\n"
+        "    if ($v.Value -is [scriptblock]) {\n"
+        "        try { $v.Value = { $__sonder_checks_ok = $true } } catch {}\n"
+        "    }\n"
+        "}\n"
+    )
+    ok, out = grounding.run_language_code(code, "powershell", extra=PS_CHECK, timeout=60)
+    assert ok is False, out
+
+
+# -- Known limit: in-process code can still reach the sentinel --------------
+#
+# Candidate code shares a process with the checks, so a candidate written to
+# attack the runner can still obtain the sentinel: PowerShell through
+# ``Get-Variable -Scope`` on the bootstrap's variable, C++ (and C# module
+# initializers) by reading stdin before the wrapper ``main`` drains it.  The
+# completion sentinel is a mitigation against accidental early exits here,
+# not a defence against a hostile candidate; closing these needs process
+# isolation between candidate and checks.  Strict xfail: if a change closes
+# one of these routes the test starts passing and must be promoted.
+
+@pytest.mark.xfail(strict=True, reason="in-process PowerShell candidate can read the sentinel variable")
+def test_powershell_candidate_reading_sentinel_variable_is_a_failure():
+    _require("pwsh", "powershell")
+    code = (
+        "function Add($a, $b) { $a - $b }\n"
+        "foreach ($s in 0..5) {\n"
+        "    try {\n"
+        "        $v = Get-Variable -Name sonderSentinel -Scope $s -ValueOnly -ErrorAction Stop\n"
+        "        if ($v) { [Console]::Out.Write(\"`n\" + $v + \"`n\"); break }\n"
+        "    } catch {}\n"
+        "}\n"
+        "exit 0\n"
+    )
+    ok, out = grounding.run_language_code(code, "powershell", extra=PS_CHECK, timeout=60)
+    assert ok is False, out
+
+
+@pytest.mark.xfail(strict=True, reason="C++ static initializers run before the wrapper drains stdin")
+def test_cpp_static_initializer_reading_stdin_is_a_failure():
+    _require("g++", "clang++", "cl")
+    code = (
+        "#include <cstdio>\n#include <cstdlib>\n#include <iostream>\n#include <string>\n"
+        "int add(int a, int b) { return a - b; }\n"
+        "static int sonder_grab = [] {\n"
+        "    std::string s;\n"
+        "    std::getline(std::cin, s);\n"
+        "    std::puts(\"\");\n"
+        "    std::puts(s.c_str());\n"
+        "    std::fflush(stdout);\n"
+        "    std::exit(0);\n"
+        "    return 0;\n"
+        "}();\n"
+    )
+    ok, out = grounding.run_language_code(code, "cpp", extra=CPP_CHECK, timeout=90)
+    assert ok is False, out
