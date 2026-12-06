@@ -46,10 +46,6 @@ class _FakeUser32:
             return self._fg.pop(0)
         return self._fg[0]
 
-    def PeekMessageW(self, buf, hwnd, fmin, fmax, remove) -> bool:
-        self.calls.append(("PeekMessageW", (hwnd, fmin, fmax, remove)))
-        return False
-
     def GetWindowThreadProcessId(self, hwnd: int, pid_ptr) -> int:
         return self._thread_by_hwnd.get(hwnd, 0)
 
@@ -91,7 +87,7 @@ def _patch_api(monkeypatch, user32: _FakeUser32, current_tid: int = 10) -> None:
     monkeypatch.setattr(windows.time, "sleep", lambda _s: None)
 
 
-def test_focus_primes_message_queue_and_detaches_both_threads(monkeypatch):
+def test_focus_attaches_both_threads_and_detaches(monkeypatch):
     user32 = _FakeUser32(
         foreground_seq=[50, 100, 100],
         thread_by_hwnd={50: 20, 100: 30},
@@ -100,7 +96,8 @@ def test_focus_primes_message_queue_and_detaches_both_threads(monkeypatch):
 
     windows.focus(100)
 
-    assert ("PeekMessageW", (None, 0, 0, 0)) in user32.calls
+    assert not any(name == "PeekMessageW" for name, _ in user32.calls)
+    assert not any(name == "ShowWindow" for name, _ in user32.calls)
     assert ("AttachThreadInput", (10, 20, True)) in user32.calls
     assert ("AttachThreadInput", (10, 30, True)) in user32.calls
     assert ("AttachThreadInput", (10, 30, False)) in user32.calls
@@ -122,8 +119,9 @@ def test_focus_falls_back_to_switch_to_this_window_when_foreground_lock_holds(
 
     windows.focus(100)
 
-    assert ("SwitchToThisWindow", (100, True)) in user32.calls
+    assert ("SwitchToThisWindow", (100, False)) in user32.calls
     assert user32.calls[-1] == ("SetForegroundWindow", (100,))
+    assert not any(name == "AttachThreadInput" and args[2] is False for name, args in user32.calls)
 
 
 def test_focus_still_raises_target_moved_when_windows_refuses_foreground(monkeypatch):
@@ -136,4 +134,34 @@ def test_focus_still_raises_target_moved_when_windows_refuses_foreground(monkeyp
     _patch_api(monkeypatch, user32, current_tid=10)
 
     with pytest.raises(windows.TargetMoved, match="refused to bring the window to the front"):
+        windows.focus(100)
+
+
+def test_focus_skips_second_attach_when_target_shares_foreground_thread(monkeypatch):
+    user32 = _FakeUser32(foreground_seq=[50, 100, 100], thread_by_hwnd={50: 20, 100: 20})
+    _patch_api(monkeypatch, user32, current_tid=10)
+
+    windows.focus(100)
+
+    attaches = [args for name, args in user32.calls if name == "AttachThreadInput" and args[2]]
+    assert attaches == [(10, 20, True)]
+    assert user32.attached == set()
+
+
+def test_focus_skips_attach_for_own_thread(monkeypatch):
+    user32 = _FakeUser32(foreground_seq=[50, 100, 100], thread_by_hwnd={50: 20, 100: 10})
+    _patch_api(monkeypatch, user32, current_tid=10)
+
+    windows.focus(100)
+
+    attaches = [args for name, args in user32.calls if name == "AttachThreadInput" and args[2]]
+    assert attaches == [(10, 20, True)]
+
+
+def test_focus_without_switch_to_this_window_export_raises_target_moved(monkeypatch):
+    user32 = _FakeUser32(foreground_seq=[50], thread_by_hwnd={50: 20, 100: 30}, attach_ok=False)
+    _patch_api(monkeypatch, user32, current_tid=10)
+    monkeypatch.setattr(_FakeUser32, "SwitchToThisWindow", property(lambda self: (_ for _ in ()).throw(AttributeError("gone"))))
+
+    with pytest.raises(windows.TargetMoved):
         windows.focus(100)

@@ -86,8 +86,11 @@ def _load():
     sig(user32.AttachThreadInput, w.BOOL, w.DWORD, w.DWORD, w.BOOL)
     sig(user32.ShowWindow, w.BOOL, HWND, ctypes.c_int)
     sig(user32.BringWindowToTop, w.BOOL, HWND)
-    sig(user32.SwitchToThisWindow, None, HWND, w.BOOL)
-    sig(user32.PeekMessageW, w.BOOL, ctypes.c_void_p, HWND, w.UINT, w.UINT, w.UINT)
+    try:
+        # Documented as possibly unavailable in later Windows versions.
+        sig(user32.SwitchToThisWindow, None, HWND, w.BOOL)
+    except AttributeError:
+        pass
     sig(user32.WindowFromPoint, HWND, w.POINT)
     sig(user32.GetAncestor, HWND, HWND, w.UINT)
     sig(user32.GetWindow, HWND, HWND, w.UINT)
@@ -238,6 +241,10 @@ def window(hwnd: int) -> WindowInfo:
         return info
 
 
+# Time for the shell to apply SwitchToThisWindow before the foreground re-check.
+_FOCUS_SETTLE_SECONDS = 0.05
+
+
 def foreground() -> int:
     with _physical_pixels() as api:
         return int(api.user32.GetForegroundWindow() or 0)
@@ -256,21 +263,19 @@ def focus(hwnd: int) -> None:
             return
         # Join the foreground and target input queues for the switch instead of
         # injecting input: an Alt tap would land in whatever window is in front
-        # (maybe a non-allowlisted one) and can open its menu. Ensure this
-        # headless worker thread has a Win32 message queue so AttachThreadInput
-        # can succeed, then fall back to SwitchToThisWindow if Windows still
-        # holds the foreground lock.
-        api.user32.PeekMessageW(ctypes.create_string_buffer(64), None, 0, 0, 0)
+        # (maybe a non-allowlisted one) and can open its menu. If Windows still
+        # holds the foreground lock, fall back to SwitchToThisWindow.
         mine = api.kernel32.GetCurrentThreadId()
         theirs = api.user32.GetWindowThreadProcessId(current, None) if current else 0
         target_tid = api.user32.GetWindowThreadProcessId(handle, None)
         attached_theirs = bool(theirs and theirs != mine and api.user32.AttachThreadInput(mine, theirs, True))
         attached_target = bool(
-            target_tid and target_tid != mine and target_tid != theirs
+            target_tid
+            and target_tid != mine
+            and target_tid != theirs
             and api.user32.AttachThreadInput(mine, target_tid, True)
         )
         try:
-            api.user32.ShowWindow(handle, 5)  # SW_SHOW
             api.user32.BringWindowToTop(handle)
             api.user32.SetForegroundWindow(handle)
         finally:
@@ -278,9 +283,10 @@ def focus(hwnd: int) -> None:
                 api.user32.AttachThreadInput(mine, target_tid, False)
             if attached_theirs:
                 api.user32.AttachThreadInput(mine, theirs, False)
-        if int(api.user32.GetForegroundWindow() or 0) != hwnd:
-            api.user32.SwitchToThisWindow(handle, True)
-            time.sleep(0.05)
+        switch_to = getattr(api.user32, "SwitchToThisWindow", None)
+        if switch_to is not None and int(api.user32.GetForegroundWindow() or 0) != hwnd:
+            switch_to(handle, False)  # False: this is not an Alt+Tab switch
+            time.sleep(_FOCUS_SETTLE_SECONDS)
             api.user32.SetForegroundWindow(handle)
         if int(api.user32.GetForegroundWindow() or 0) != hwnd:
             raise TargetMoved("Windows refused to bring the window to the front")
