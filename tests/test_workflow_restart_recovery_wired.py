@@ -3,6 +3,7 @@ from __future__ import annotations
 import contextlib
 import json
 import logging
+import sqlite3
 import threading
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
@@ -13,7 +14,9 @@ import pytest
 from sonder_runtime.adapters.filesystem import workflow_store
 from sonder_runtime.adapters.filesystem.durable_locks import exclusive_file_lock
 from sonder_runtime.adapters.persistence.sqlite.workflow_restart_recovery import (
+    SCHEMA_VERSION,
     SQLiteRestartRecoveryStore,
+    WorkflowRecoverySchemaError,
     default_workflow_recovery_db_path,
 )
 from sonder_runtime.adapters.workflow_loop_runner import LoopRunnerAdapter
@@ -523,5 +526,54 @@ def test_concurrent_runner_tracked_dispatch_serializes_step_checkpoints() -> Non
     assert terminal.next_step == 2
     assert terminal.revision == 3
     assert terminal.result["completed_steps"] == 2
+
+
+def test_sqlite_store_writes_and_checks_schema_version_row_on_open(
+    tmp_path: Path,
+) -> None:
+    assert SCHEMA_VERSION == 1
+    assert issubclass(WorkflowRecoverySchemaError, RuntimeError)
+
+    db_path = tmp_path / "versioned_recovery.db"
+    SQLiteRestartRecoveryStore(db_path)
+
+    with sqlite3.connect(db_path) as conn:
+        row = conn.execute(
+            "SELECT value FROM workflow_restart_meta WHERE key='schema_version'"
+        ).fetchone()
+        user_ver = conn.execute("PRAGMA user_version").fetchone()[0]
+    assert row == (SCHEMA_VERSION,)
+    assert user_ver == SCHEMA_VERSION
+
+    # Re-opening a valid database succeeds.
+    reopened = SQLiteRestartRecoveryStore(db_path)
+    assert reopened.get("missing") is None
+
+    # Mismatched schema_version row fails closed on open (both eager and lazy).
+    with sqlite3.connect(db_path) as conn:
+        conn.execute("UPDATE workflow_restart_meta SET value=99 WHERE key='schema_version'")
+        conn.commit()
+    with pytest.raises(WorkflowRecoverySchemaError, match="schema"):
+        SQLiteRestartRecoveryStore(db_path)
+    lazy_store = SQLiteRestartRecoveryStore(lambda: db_path)
+    with pytest.raises(WorkflowRecoverySchemaError, match="schema"):
+        lazy_store.get("exec-1")
+
+    # Restore row, then mismatch PRAGMA user_version -> also fails closed on open.
+    with sqlite3.connect(db_path) as conn:
+        conn.execute("UPDATE workflow_restart_meta SET value=1 WHERE key='schema_version'")
+        conn.execute("PRAGMA user_version=99")
+        conn.commit()
+    with pytest.raises(WorkflowRecoverySchemaError, match="schema|user_version"):
+        SQLiteRestartRecoveryStore(db_path)
+
+    # Pre-existing SQLite file without workflow_restart_meta fails closed on open.
+    unversioned = tmp_path / "unversioned.db"
+    with sqlite3.connect(unversioned) as conn:
+        conn.execute("CREATE TABLE stray_table (id TEXT PRIMARY KEY)")
+        conn.commit()
+    with pytest.raises(WorkflowRecoverySchemaError, match="schema"):
+        SQLiteRestartRecoveryStore(unversioned)
+
 
 

@@ -21,27 +21,76 @@ from sonder_runtime.application.workflows.restart_recovery import (
 )
 
 DEFAULT_WORKFLOW_RECOVERY_DB_FILENAME = "workflow_recovery.db"
+SCHEMA_VERSION = 1
 WORKFLOW_RECOVERY_DB_ENV = "SONDER_WORKFLOW_RECOVERY_DB"
 
 _TERMINAL_STATUS_VALUES = tuple(sorted(status.value for status in TERMINAL_STATUSES))
 
-_DDL = """
-CREATE TABLE IF NOT EXISTS workflow_restart_snapshots (
-    execution_id TEXT PRIMARY KEY,
-    workflow_id TEXT NOT NULL,
-    revision INTEGER NOT NULL,
-    next_step INTEGER NOT NULL,
-    status TEXT NOT NULL,
-    state_json TEXT NOT NULL,
-    owner_instance_id TEXT NOT NULL,
-    result_json TEXT NOT NULL,
-    error TEXT NOT NULL,
-    completed_resume_keys_json TEXT NOT NULL,
-    updated_at REAL NOT NULL
-);
-CREATE INDEX IF NOT EXISTS ix_workflow_restart_snapshots_status
-    ON workflow_restart_snapshots (status, updated_at);
-"""
+_SCHEMA_STATEMENTS: tuple[str, ...] = (
+    """
+    CREATE TABLE IF NOT EXISTS workflow_restart_meta (
+        key TEXT PRIMARY KEY,
+        value INTEGER NOT NULL
+    )
+    """,
+    """
+    CREATE TABLE IF NOT EXISTS workflow_restart_snapshots (
+        execution_id TEXT PRIMARY KEY,
+        workflow_id TEXT NOT NULL,
+        revision INTEGER NOT NULL,
+        next_step INTEGER NOT NULL,
+        status TEXT NOT NULL,
+        state_json TEXT NOT NULL,
+        owner_instance_id TEXT NOT NULL,
+        result_json TEXT NOT NULL,
+        error TEXT NOT NULL,
+        completed_resume_keys_json TEXT NOT NULL,
+        updated_at REAL NOT NULL
+    )
+    """,
+    """
+    CREATE INDEX IF NOT EXISTS ix_workflow_restart_snapshots_status
+        ON workflow_restart_snapshots (status, updated_at)
+    """,
+)
+
+
+class WorkflowRecoverySchemaError(RuntimeError):
+    """Raised when the workflow recovery database has an unrecognized schema."""
+
+
+def _verify_open_schema(connection: sqlite3.Connection) -> None:
+    user_version_row = connection.execute("PRAGMA user_version").fetchone()
+    user_version = int(user_version_row[0]) if user_version_row is not None else 0
+    tables = {
+        str(row[0])
+        for row in connection.execute(
+            "SELECT name FROM sqlite_master WHERE type='table' AND name NOT LIKE 'sqlite_%'"
+        ).fetchall()
+    }
+    if "workflow_restart_meta" not in tables or "workflow_restart_snapshots" not in tables:
+        raise WorkflowRecoverySchemaError(
+            "workflow recovery store schema is missing required tables"
+        )
+    meta_row = connection.execute(
+        "SELECT value FROM workflow_restart_meta WHERE key='schema_version'"
+    ).fetchone()
+    if (
+        meta_row is None
+        or isinstance(meta_row[0], bool)
+        or not isinstance(meta_row[0], int)
+        or meta_row[0] != SCHEMA_VERSION
+    ):
+        observed = None if meta_row is None else meta_row[0]
+        raise WorkflowRecoverySchemaError(
+            f"workflow recovery store schema_version mismatch "
+            f"(expected {SCHEMA_VERSION}, got {observed!r})"
+        )
+    if user_version != SCHEMA_VERSION:
+        raise WorkflowRecoverySchemaError(
+            f"workflow recovery store user_version mismatch "
+            f"(expected {SCHEMA_VERSION}, got {user_version})"
+        )
 
 
 def default_workflow_recovery_db_path() -> str:
@@ -81,8 +130,11 @@ class SQLiteRestartRecoveryStore:
         else:
             fixed = Path(db_path)
             self._path_resolver = lambda: fixed
-            with self._lock, self._connect() as _connection:
-                pass
+            self._ensure_open()
+
+    def _ensure_open(self) -> None:
+        with self._lock, self._connect():
+            return
 
     @property
     def database_path(self) -> Path:
@@ -98,8 +150,38 @@ class SQLiteRestartRecoveryStore:
             connection.execute("PRAGMA busy_timeout=5000")
             if needs_init:
                 connection.execute("PRAGMA journal_mode=WAL")
-                connection.executescript(_DDL)
+                connection.execute("BEGIN IMMEDIATE")
+                try:
+                    user_version_row = connection.execute("PRAGMA user_version").fetchone()
+                    user_version = (
+                        int(user_version_row[0]) if user_version_row is not None else 0
+                    )
+                    tables = {
+                        str(row[0])
+                        for row in connection.execute(
+                            "SELECT name FROM sqlite_master "
+                            "WHERE type='table' AND name NOT LIKE 'sqlite_%'"
+                        ).fetchall()
+                    }
+                    if not tables and user_version == 0:
+                        for statement in _SCHEMA_STATEMENTS:
+                            connection.execute(statement)
+                        connection.execute(
+                            "INSERT INTO workflow_restart_meta(key, value) "
+                            "VALUES ('schema_version', ?)",
+                            (SCHEMA_VERSION,),
+                        )
+                        connection.execute(f"PRAGMA user_version={SCHEMA_VERSION}")
+                    else:
+                        _verify_open_schema(connection)
+                    connection.commit()
+                except Exception:
+                    if connection.in_transaction:
+                        connection.rollback()
+                    raise
                 self._initialized_paths.add(resolved_key)
+            else:
+                _verify_open_schema(connection)
             yield connection
 
     @staticmethod
@@ -259,7 +341,9 @@ class SQLiteRestartRecoveryStore:
 
 __all__ = [
     "DEFAULT_WORKFLOW_RECOVERY_DB_FILENAME",
+    "SCHEMA_VERSION",
     "WORKFLOW_RECOVERY_DB_ENV",
     "SQLiteRestartRecoveryStore",
+    "WorkflowRecoverySchemaError",
     "default_workflow_recovery_db_path",
 ]
