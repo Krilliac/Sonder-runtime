@@ -144,7 +144,12 @@ def _record_prefix_activity(observer, step, stats, *, turn_id, request_id):
 
 def _retain_history_with_hysteresis(timeline, protected_count, cursor=None):
     """Keep protected entries and move the ordinary head in four-entry blocks."""
-    ordinary = [entry for entry in timeline if not entry[3]]
+    # Archived placeholders are appended after canonical events but carry old
+    # source sequences, so evict by sequence rather than insertion order.
+    ordinary = sorted(
+        (entry for entry in timeline if not entry[3]),
+        key=lambda entry: (entry[0], entry[1]),
+    )
     slots = _LANE_HISTORY_MESSAGES - protected_count
     if len(timeline) <= _LANE_HISTORY_MESSAGES:
         return ordinary, None
