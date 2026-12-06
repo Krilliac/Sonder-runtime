@@ -100,7 +100,7 @@ def has_forwarded_headers(headers: Any) -> bool:
     return False
 
 
-def _is_loopback(client: str | None) -> bool:
+def is_loopback(client: str | None) -> bool:
     try:
         return bool(client) and ipaddress.ip_address(cast(str, client)).is_loopback
     except ValueError:
@@ -112,22 +112,24 @@ def check(
     client: str | None = None,
     *,
     forwarded: bool = False,
-    headers: Any = None,
 ) -> LoginDecision:
     """``client`` is the resolved client address (trusted-proxy aware).
 
     A direct loopback or previously successful (familiar) client bypasses the
     per-username window; it remains subject to the per-IP limiter.  Requests
     carrying proxy forwarding headers (``Forwarded``, ``X-Forwarded-For``,
-    ``X-Real-IP``) never receive the loopback exemption even when ``client``
-    resolves to loopback.
+    ``X-Real-IP``; the caller passes ``forwarded=True``) never receive the
+    loopback exemption, nor a familiar-client match on a loopback address.
     """
-    via_forwarded = bool(forwarded) or has_forwarded_headers(headers)
-    trusted = False if via_forwarded else _is_loopback(client)
+    via_forwarded = bool(forwarded)
+    trusted = False if via_forwarded else is_loopback(client)
+    # A forwarded request that resolves to loopback must not match a familiar
+    # entry either: a direct loopback login marks 127.0.0.1 familiar.
+    effective_client = "" if via_forwarded and is_loopback(client) else (client or "")
     with _lock:
         return _backoff().check(
             username, time.monotonic(),
-            client=client or "", trusted=trusted,
+            client=effective_client, trusted=trusted,
         )
 
 

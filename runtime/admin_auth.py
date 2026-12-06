@@ -475,7 +475,10 @@ def login(
     if row["banned"]:
         login_throttle.record_failure(throttle_key)
         raise PermissionError("account is banned")
-    login_throttle.record_success(throttle_key, client_ip)
+    # A forwarded request resolving to loopback is not the direct operator:
+    # never mark the loopback address familiar from it.
+    familiar_ip = None if forwarded and login_throttle.is_loopback(client_ip) else client_ip
+    login_throttle.record_success(throttle_key, familiar_ip)
     now = _now()
     token = _new_token()
     # Two statements, each served by its own index (an OR across columns is a

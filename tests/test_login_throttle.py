@@ -383,6 +383,16 @@ def test_forwarded_headers_deny_loopback_exemption(login_server, proxy_headers):
     assert _login_no_forwarding(login_server, USER, GOOD) == 200
 
 
+def test_forwarded_loopback_is_not_familiar_after_plain_loopback_login(login_server):
+    assert _login_no_forwarding(login_server, USER, GOOD) == 200  # marks loopback familiar
+    _spray_until_window(login_server)
+    status, body, _ = _login_with_headers(
+        login_server, USER, GOOD, {"X-Forwarded-For": "127.0.0.1"},
+    )
+    assert status == 429
+    assert body["error"]["code"] == "AUTH_RATE_LIMITED"
+
+
 def test_username_window_reports_its_real_retry_after(login_server):
     _spray_until_window(login_server)  # refusals stop counting at the threshold (20): one slot
     status, body, headers = _login(login_server, USER, GOOD, "198.51.100.201")
