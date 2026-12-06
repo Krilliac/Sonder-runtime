@@ -697,13 +697,6 @@ def switch_active_pointer(
     except FileNotFoundError:
         pass
     pointer = link.with_name(link.name + ".pointer")
-    # A pointer file can be left behind by an earlier unprivileged run while
-    # a privileged symlink is still active.  Preserve it before attempting a
-    # fallback switch so a failure to retire the symlink cannot leave a hidden
-    # new target that becomes active later if the symlink is removed.
-    previous_pointer = (
-        pointer.read_bytes() if pointer.is_file() else None
-    )
     try:
         os.symlink(target, temp, target_is_directory=True)
         try:
@@ -730,6 +723,20 @@ def switch_active_pointer(
             temp.unlink()
         except FileNotFoundError:
             pass
+        # A pointer file can be left behind by an earlier unprivileged run
+        # while a privileged symlink is still active.  Preserve it before the
+        # fallback overwrites it so a failure to retire the symlink cannot
+        # leave a hidden new target that becomes active later.  Read it only
+        # here: a successful symlink switch never needs the stale bytes.
+        previous_pointer = None
+        if link.is_symlink():
+            try:
+                previous_pointer = pointer.read_bytes() if pointer.is_file() else None
+            except OSError as exc:
+                raise UpdateError(
+                    "cannot preserve the existing pointer file before the "
+                    "fallback switch"
+                ) from exc
         temp_ptr = pointer.with_name(pointer.name + ".new-%d" % os.getpid())
         temp_ptr.write_text(str(target), encoding="utf-8")
         os.replace(temp_ptr, pointer)
