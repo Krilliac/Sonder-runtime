@@ -28,6 +28,7 @@ from sonder_runtime.domain.common.errors import (
     DeadlineExceeded,
     DependencyUnavailable,
     Forbidden,
+    ModelOutputEmpty,
 )
 from tests.model_gateway_contract import (
     CancelledToken,
@@ -302,7 +303,10 @@ def test_gate_2_usage_accounting_is_exact_when_supported(provider):
 @pytest.mark.parametrize("malformed", [None, 17, "   "])
 def test_gate_2_malformed_text_fails_closed(provider, malformed):
     provider.set_success(malformed, 11, 7)
-    with pytest.raises(DependencyUnavailable):
+    # A reply with no answer text is the model's own empty output (not an
+    # outage); output of the wrong type is a broken provider.
+    expected = DependencyUnavailable if malformed == 17 else ModelOutputEmpty
+    with pytest.raises(expected):
         provider.generate(_context())
 
 

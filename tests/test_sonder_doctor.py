@@ -21,7 +21,9 @@ def test_config_check_preserves_validated_output_from_packaged_boundary(monkeypa
     monkeypatch.setattr(
         packaged_config,
         "load_config",
-        lambda: SimpleNamespace(ollama=SimpleNamespace(url="http://local")),
+        lambda toml_path=None, *, secrets_path=None: SimpleNamespace(
+            ollama=SimpleNamespace(url="http://local")
+        ),
     )
     assert sonder_doctor._check_config() == {
         "status": "ok",
@@ -32,7 +34,7 @@ def test_config_check_preserves_validated_output_from_packaged_boundary(monkeypa
 def test_config_check_preserves_config_error_diagnostic(monkeypatch):
     import sonder_runtime.platform.config as packaged_config
 
-    def fail():
+    def fail(toml_path=None, *, secrets_path=None):
         raise packaged_config.ConfigError(["bad config"])
 
     monkeypatch.setattr(packaged_config, "load_config", fail)
