@@ -888,6 +888,7 @@ def _private_cot_rule_allows() -> bool:
         # opt-in gate, so it cannot rely on permission_modes' generic
         # degraded-policy handling.
         rules, report = permission_rules.load_report(sonder_paths.default_home())
+        permission_rules.warn_if_degraded(report)
         if report.degraded:
             return False
         rule = permission_rules.rule_lookup(rules)(

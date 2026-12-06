@@ -7,6 +7,7 @@ create a new one. There is no hidden chain-of-thought store behind this tool,
 and these tests exist partly to keep that true: opted in, it must serve the
 same reasoning record ``reasoning_show`` serves, and nothing else.
 """
+import logging
 import pathlib
 import re
 
@@ -193,6 +194,29 @@ def test_degraded_policy_cannot_preserve_private_reasoning_opt_in(monkeypatch):
     )
 
     assert server.admin_private_chain_of_thought() == REFUSAL
+
+
+def test_degraded_policy_refusal_logs_the_policy_warning(monkeypatch, caplog):
+    """The fail-closed refusal on a degraded policy must not be silent.
+
+    ``load_report`` does not warn by itself, so this gate has to log the
+    once-per-problem "permission policy degraded" line the other readers do.
+    """
+    monkeypatch.setenv("SONDER_ALLOW_PRIVATE_COT", "1")
+    path = server.sonder_paths.default_home() / "permissions.json"
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(
+        '[{"pattern":"admin_private_chain_of_thought","action":"allow"},'
+        '{"pattern":"broken","action":"not-an-action"}]',
+        encoding="utf-8",
+    )
+    permission_rules.reset_load_warnings()
+    try:
+        with caplog.at_level(logging.WARNING):
+            assert server._private_cot_rule_allows() is False
+        assert "permission policy degraded" in caplog.text
+    finally:
+        permission_rules.reset_load_warnings()
 
 
 def test_built_in_rule_still_denies_this_tool():
