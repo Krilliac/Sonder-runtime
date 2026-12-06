@@ -1,9 +1,9 @@
 {
-  "artifact_digest": "b4dc386f6d3c5474b6b7910b2c85c3c9b212a4100c1efd09bd8d83de630ea0c0",
-  "catalog_digest": "cb38dae7f3075fc1d8df726779cca358e2d54c387624adcbae1fbdbc95fe6010",
+  "artifact_digest": "362d5924dc310bdcc74600c798374d18d9e55f4a3e831bf0f5f7a0b5d07b152e",
+  "catalog_digest": "59bc0c156e6f9f4b7f93ecd5e3fac3c41d08e6e98c5ef60015ded7078df02342",
   "files": {
-    "cli.json": "4a2e81b0a1e3df52dec8ef3dc5a769c112eb66307384c111ddda7c3f1d49b1e7",
-    "client.json": "f8131903e40aa1b44f589fd40f57ad81281b30f5dcac01fc4daf030489913f8c",
+    "cli.json": "c721b137944bb0b2c3f3499887c86c28fbebe0aebb3f901c6f182ff4940d00c0",
+    "client.json": "acfaa48f68ba36426db88e33a7d6e064f75faaa7907d503f99ebf6cc815a0abc",
     "conformance.json": "849f6a71fe7ee56332d81976d13acf95a0bfc5341b32e7ed5b4d896933254b9d",
     "mcp.json": "24bef02dd070420eb66961298cdb2868c6730e0e1a21d8af5469a787c446d8f5",
     "openai.json": "9a98297803e55b7815616be0ea3c6ec665e0f3090a9bedd97fc7b0c5410c1df2",

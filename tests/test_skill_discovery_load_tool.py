@@ -135,7 +135,7 @@ def test_agent_turn_sees_skill_catalog_calls_load_skill_and_gets_body(tmp_path):
     producer = LiveAgentContextProducer(skill_roots={"configured": (configured,)})
     planner = ContextPlanningFacade()
     tools = _compose_tools()
-    model = _TurnModel("rollout")
+    model = _TurnModel("audit")
 
     service = AgentLaneService(
         store,
@@ -167,7 +167,11 @@ def test_agent_turn_sees_skill_catalog_calls_load_skill_and_gets_body(tmp_path):
     assert secret_body not in first_turn.system
 
     history_blob = "\n".join(str(item.get("content", "")) for item in second_turn.history)
-    assert "STEP 1: run canary smoke check before rollout." in history_blob
+    # ``audit`` exists only in the lane producer's configured roots, so this
+    # arrives only if the tool resolved the lane-bound producer.
+    assert "AUDIT BODY: verify provenance chain." in history_blob
+    assert "SKILL_NOT_FOUND" not in history_blob
+    assert secret_body not in history_blob
     assert store.read_lane(lane_id)["status"] == "completed"
 
     # Configured skill is also readable via the lane's producer.
@@ -369,3 +373,62 @@ def test_refresh_keeps_catalog_when_a_configured_skill_entry_is_linked(tmp_path)
     assert result.complete is True, result.reason
     with pytest.raises(ValueError, match="untrusted path"):
         producer.read_skill(project, "linked")
+
+
+def _configured_audit_producer(tmp_path: Path) -> tuple[Path, LiveAgentContextProducer]:
+    project = tmp_path / "project"
+    project.mkdir()
+    configured = tmp_path / "configured_skills"
+    configured.mkdir()
+    _write_skill(configured, "audit", "audit", "Configured audit checklist", "AUDIT BODY: chain.")
+    return project, LiveAgentContextProducer(skill_roots={"configured": (configured,)})
+
+
+def test_load_skill_uses_the_bound_producer_and_not_a_fresh_one(tmp_path):
+    from sonder_runtime.adapters.tool_executor import ToolExecutorAdapter
+    from sonder_runtime.application.live_context import (
+        bound_live_context,
+        current_live_context,
+    )
+
+    project, producer = _configured_audit_producer(tmp_path)
+    tools = ToolApplicationFacade.compose(
+        typed_tools.typed_tool_registry(),
+        PackagedToolExecutor(ToolExecutorAdapter()),
+        policy=typed_tools.typed_tool_policy(),
+        receipts=ReceiptStore(),
+    )
+    assert current_live_context() is None
+    with bound_live_context(producer):
+        assert current_live_context() is producer
+        bound = tools.execute(_skill_request(project, {"name": "audit"}))
+    assert current_live_context() is None
+    assert bound.success is True, (bound.error_code, bound.output)
+    assert "AUDIT BODY: chain." in bound.output
+
+    unbound = tools.execute(_skill_request(project, {"name": "audit"}))
+    assert unbound.success is False
+    assert unbound.error_code == "SKILL_NOT_FOUND"
+
+
+def test_app_executor_chain_wires_live_context_into_load_skill(tmp_path):
+    from sonder_runtime.bootstrap import app as bootstrap_app
+
+    project, producer = _configured_audit_producer(tmp_path)
+    tools = ToolApplicationFacade.compose(
+        typed_tools.typed_tool_registry(),
+        bootstrap_app._debug_executor_chain(None, None, live_context=lambda: producer),
+        policy=typed_tools.typed_tool_policy(),
+        receipts=ReceiptStore(),
+    )
+    receipt = tools.execute(_skill_request(project, {"name": "audit"}))
+    assert receipt.success is True, (receipt.error_code, receipt.output)
+    assert "AUDIT BODY: chain." in receipt.output
+
+    bare = ToolApplicationFacade.compose(
+        typed_tools.typed_tool_registry(),
+        bootstrap_app._debug_executor_chain(None, None),
+        policy=typed_tools.typed_tool_policy(),
+        receipts=ReceiptStore(),
+    )
+    assert bare.execute(_skill_request(project, {"name": "audit"})).error_code == "SKILL_NOT_FOUND"
