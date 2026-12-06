@@ -7,7 +7,10 @@ import 'package:http/testing.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 import 'package:sonder_runtime/chat/backend.dart';
 import 'package:sonder_runtime/chat/controller.dart';
+import 'package:sonder_runtime/api.dart';
 import 'package:sonder_runtime/chat_store.dart';
+
+import 'chat_fakes.dart';
 
 const _digestA =
     '1111111111111111111111111111111111111111111111111111111111111111';
@@ -502,4 +505,72 @@ void main() {
       }, () => client);
     },
   );
+
+  for (final (label, endTurn, reconciles) in <(
+    String,
+    void Function(FakeTurn),
+    int
+  )>[
+    (
+      'a chat stream that closes without a result',
+      (turn) => turn.controller.close(),
+      1,
+    ),
+    (
+      'a chat stream that fails with a retryable error',
+      (turn) => turn.fail(SonderException('connection reset', retryable: true)),
+      1,
+    ),
+    (
+      'a chat stream that fails with a non-retryable error',
+      (turn) => turn.fail(SonderException('bad request')),
+      0,
+    ),
+  ]) {
+    test(
+      '$label reconciles control streams ${reconciles == 0 ? 'zero times' : 'once'}',
+      () async {
+        final backend = FakeChatBackend()
+          ..clientSchema = ClientSchemaEnvelope.tryFromJson(
+            Map<String, dynamic>.from(
+              jsonDecode(jsonEncode(_schemaPayload(_digestA, 'control.inst1')))
+                  as Map,
+            ),
+          );
+        final requests = <ClientReconnectRequest>[];
+        backend.reconnectHandler = (request) async {
+          requests.add(request);
+          return const ClientReconnectResponse(
+            freshness: ClientSchemaFreshness(
+              state: 'current',
+              expectedDigest: _digestA,
+            ),
+          );
+        };
+        final controller = ChatController(backend, model: 'sonder');
+        addTearDown(controller.dispose);
+
+        await controller.refreshClientSchema();
+        expect(controller.clientSchema?.digest, _digestA);
+        expect(requests, isEmpty);
+
+        final sent = controller.send('hello');
+        await _drainAsync();
+        endTurn(backend.lastTurn);
+        await sent;
+        await _drainAsync();
+
+        expect(requests, hasLength(reconciles));
+        if (reconciles > 0) {
+          expect(requests.single.schemaDigest, _digestA);
+          expect(
+            requests.single.cursors
+                .map((c) => (c.streamId, c.watermark))
+                .toList(),
+            [('control.inst1', 0)],
+          );
+        }
+      },
+    );
+  }
 }
