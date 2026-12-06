@@ -8,11 +8,14 @@ from __future__ import annotations
 
 import logging
 import math
+import threading
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
 from typing import Any
 
 logger = logging.getLogger(__name__)
+
+_RECONCILE_ADMISSION = threading.Lock()
 
 LINEAGE_ROUTE = "/v1/sonder/lineage"
 RECONCILE_ROUTE = "/v1/admin/worker-effects/reconcile"
@@ -44,6 +47,7 @@ _ALLOWED_RECONCILE_FIELDS = frozenset(_RECONCILE_INT_LIMITS) | frozenset(
 class LineageReconcileResult:
     body: dict[str, Any]
     status_code: int = 200
+    headers: tuple[tuple[str, str], ...] = ()
 
 
 def _error(
@@ -52,11 +56,12 @@ def _error(
     status: int,
     *,
     code: str | None = None,
+    headers: tuple[tuple[str, str], ...] = (),
 ) -> LineageReconcileResult:
     payload: dict[str, Any] = {"message": message, "type": kind}
     if code is not None:
         payload["code"] = code
-    return LineageReconcileResult({"error": payload}, status)
+    return LineageReconcileResult({"error": payload}, status, headers=headers)
 
 
 def _single_param(
@@ -188,8 +193,8 @@ def dispatch_lineage_route(
             )
         else:
             nodes = service.snapshot(limit=limit)
-    except ValueError as exc:
-        return _error(str(exc), "invalid_request", 400)
+    except ValueError:
+        return _error("invalid lineage query parameters", "invalid_request", 400)
     except Exception:
         logger.exception("lineage query failed")
         return _error(
@@ -267,10 +272,18 @@ def dispatch_worker_effect_reconcile_route(
             503,
             code="WORKER_EFFECT_RECONCILIATION_UNAVAILABLE",
         )
+    if not _RECONCILE_ADMISSION.acquire(blocking=False):
+        return _error(
+            "worker effect reconciliation already in progress",
+            "rate_limit",
+            429,
+            code="RECONCILIATION_IN_PROGRESS",
+            headers=(("Retry-After", "1"),),
+        )
     try:
         report = reconcile_fn(**limits)
-    except ValueError as exc:
-        return _error(str(exc), "invalid_request", 400)
+    except ValueError:
+        return _error("invalid reconciliation limits", "invalid_request", 400)
     except Exception:
         logger.exception("worker effect reconciliation failed")
         return _error(
@@ -279,6 +292,8 @@ def dispatch_worker_effect_reconcile_route(
             503,
             code="WORKER_EFFECT_RECONCILIATION_FAILED",
         )
+    finally:
+        _RECONCILE_ADMISSION.release()
     summary = (
         dict(report.summary())
         if callable(getattr(report, "summary", None))

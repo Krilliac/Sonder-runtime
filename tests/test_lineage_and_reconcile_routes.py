@@ -65,7 +65,9 @@ def _make_child(child_id: str, parent_id: str, *, status: str = "running", revis
     )
 
 
-def _request(port: int, method: str, path: str, body: dict | None = None) -> tuple[int, dict, str]:
+def _request(
+    port: int, method: str, path: str, body: dict | None = None
+) -> tuple[int, dict, dict[str, str]]:
     conn = http.client.HTTPConnection("127.0.0.1", port, timeout=10)
     headers: dict[str, str] = {}
     encoded: bytes | None = None
@@ -76,8 +78,11 @@ def _request(port: int, method: str, path: str, body: dict | None = None) -> tup
         conn.request(method, path, body=encoded, headers=headers)
         response = conn.getresponse()
         raw = response.read()
-        cache_control = response.getheader("Cache-Control", "")
-        return response.status, json.loads(raw), cache_control
+        resp_headers = {
+            "Cache-Control": response.getheader("Cache-Control", ""),
+            "Retry-After": response.getheader("Retry-After", ""),
+        }
+        return response.status, json.loads(raw), resp_headers
     finally:
         conn.close()
 
@@ -137,9 +142,9 @@ def test_lineage_route_returns_snapshot_and_supports_filters_and_descendants(mon
     httpd, thread = _start_server(monkeypatch, app, _ADMIN_CONTEXT)
     try:
         port = httpd.server_address[1]
-        status, body, cache_control = _request(port, "GET", "/v1/sonder/lineage")
+        status, body, resp_headers = _request(port, "GET", "/v1/sonder/lineage")
         assert status == 200, body
-        assert cache_control == "no-store"
+        assert resp_headers["Cache-Control"] == "no-store"
         assert body["object"] == "lineage"
         assert body["count"] == 4
         by_id = {node["node_id"]: node for node in body["nodes"]}
@@ -231,11 +236,11 @@ def test_reconcile_route_runs_worker_effect_reconciliation_for_admin(monkeypatch
     httpd, thread = _start_server(monkeypatch, app, _ADMIN_CONTEXT)
     try:
         port = httpd.server_address[1]
-        status, body, cache_control = _request(
+        status, body, resp_headers = _request(
             port, "POST", "/v1/admin/worker-effects/reconcile", {"max_runs": 8, "page_limit": 25}
         )
         assert status == 200, body
-        assert cache_control == "no-store"
+        assert resp_headers["Cache-Control"] == "no-store"
         assert body["object"] == "worker_effect_reconciliation"
         assert body["summary"] == {
             "runs": 1,
@@ -301,5 +306,86 @@ def test_reconcile_route_fails_closed_when_unavailable(monkeypatch):
         )
         assert status == 503, body
         assert body["error"]["code"] == "WORKER_EFFECT_RECONCILIATION_UNAVAILABLE"
+    finally:
+        _stop_server(httpd, thread)
+
+
+def test_reconcile_route_enforces_single_flight_admission(monkeypatch):
+    entered = threading.Event()
+    release = threading.Event()
+    calls = 0
+
+    def reconcile(**_limits):
+        nonlocal calls
+        calls += 1
+        if calls == 1:
+            entered.set()
+            assert release.wait(timeout=10)
+        return StartupReconciliationReport()
+
+    app = SimpleNamespace(lineage_query=None, worker_effect_reconciliation=reconcile)
+    httpd, thread = _start_server(monkeypatch, app, _ADMIN_CONTEXT)
+    try:
+        port = httpd.server_address[1]
+        first_result: list[tuple[int, dict, dict[str, str]]] = []
+
+        def run_first():
+            first_result.append(
+                _request(port, "POST", "/v1/admin/worker-effects/reconcile", {})
+            )
+
+        t1 = threading.Thread(target=run_first, daemon=True)
+        t1.start()
+        assert entered.wait(timeout=10)
+
+        try:
+            busy_status, busy_body, busy_headers = _request(
+                port, "POST", "/v1/admin/worker-effects/reconcile", {}
+            )
+            assert busy_status == 429, busy_body
+            assert busy_body["error"]["code"] == "RECONCILIATION_IN_PROGRESS"
+            assert busy_headers["Retry-After"] == "1"
+            assert busy_headers["Cache-Control"] == "no-store"
+        finally:
+            release.set()
+            t1.join(timeout=10)
+
+        assert len(first_result) == 1
+        assert first_result[0][0] == 200, first_result[0][1]
+
+        # After the first pass finishes, the lock is released for subsequent runs.
+        after_status, after_body, _ = _request(
+            port, "POST", "/v1/admin/worker-effects/reconcile", {}
+        )
+        assert after_status == 200, after_body
+        assert calls == 2
+    finally:
+        _stop_server(httpd, thread)
+
+
+def test_lineage_and_reconcile_do_not_echo_backend_value_error_details(monkeypatch):
+    class _FailingLineage:
+        def snapshot(self, *, limit: int = 100):
+            raise ValueError("internal /secret/lineage.db failure")
+
+    def failing_reconcile(**_limits):
+        raise ValueError("internal /secret/worker-effects.db failure")
+
+    app = SimpleNamespace(
+        lineage_query=lambda: _FailingLineage(),
+        worker_effect_reconciliation=failing_reconcile,
+    )
+    httpd, thread = _start_server(monkeypatch, app, _ADMIN_CONTEXT)
+    try:
+        port = httpd.server_address[1]
+        lin_status, lin_body, _ = _request(port, "GET", "/v1/sonder/lineage")
+        assert lin_status == 400, lin_body
+        assert "/secret/" not in lin_body["error"]["message"]
+
+        rec_status, rec_body, _ = _request(
+            port, "POST", "/v1/admin/worker-effects/reconcile", {}
+        )
+        assert rec_status == 400, rec_body
+        assert "/secret/" not in rec_body["error"]["message"]
     finally:
         _stop_server(httpd, thread)

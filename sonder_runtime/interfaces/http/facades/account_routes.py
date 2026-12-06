@@ -485,10 +485,11 @@ def dispatch_post_control_routes(
         if reconcile_result is None:
             handler._send_not_found()
             return True
+        response_headers = {"Cache-Control": "no-store", **dict(reconcile_result.headers)}
         handler._send_json_payload(
             reconcile_result.body,
             status=reconcile_result.status_code,
-            headers={"Cache-Control": "no-store"},
+            headers=response_headers,
         )
         return True
 
