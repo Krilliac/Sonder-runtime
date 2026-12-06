@@ -269,9 +269,12 @@ def configure_legacy_runtime(runtime):
 _HISTORY_SECRET_COMMANDS = frozenset((
     "/login", "/register", "/admin_login", "/admin_register", "/admin_set_account",
 ))
+# A name prefix (``CLIENT_SECRET``, ``--api-key``) is allowed; a suffix only
+# after a separator (``AWS_SECRET_ACCESS_KEY``), so ``max_tokens:`` and
+# ``tokenizer =`` stay recallable.
 _HISTORY_SECRET_ASSIGNMENT = re.compile(
-    r"(?:^|[\s,;])(?:api[_-]?key|authorization|credential|password|passwd|"
-    r"secret|token)\s*(?:=|:)\s*\S+",
+    r"(?:^|[\s,;])[A-Za-z0-9_.-]*(?:api[_-]?key|authorization|credential|password|passwd|"
+    r"secret|token)(?:[_.-][A-Za-z0-9_.-]*)?\s*(?:=|:)\s*\S+",
     re.IGNORECASE,
 )
 

@@ -23,3 +23,28 @@ def test_catalogued_account_commands_are_not_recalled(line):
 def test_ordinary_commands_stay_recallable():
     assert sonder_repl._history_safe("/status") is True
     assert sonder_repl._history_safe("/stats") is True
+
+
+@pytest.mark.parametrize(
+    "line",
+    [
+        "CLIENT_SECRET=hunter2",
+        "/x set GITHUB_TOKEN=abc",
+        "AWS_SECRET_ACCESS_KEY=x",
+        "export OPENAI_API_KEY=sk",
+        "--api-key=abc",
+        "token=abc",
+        "my password: hunter2",
+    ],
+)
+def test_prefixed_secret_assignments_are_not_recalled(line):
+    """Codex r3781138498: a name prefix must not hide a secret assignment."""
+    assert sonder_repl._history_safe(line) is False
+
+
+@pytest.mark.parametrize(
+    "line",
+    ["/stats", "what is max_tokens: 5 for", "tokenizer = fast", "explain passwords: briefly"],
+)
+def test_lookalike_words_stay_recallable(line):
+    assert sonder_repl._history_safe(line) is True
