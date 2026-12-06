@@ -23413,19 +23413,27 @@ def _ensemble_codegen_build_loop(
     ``extra_roots`` is deliberately private to the dispatch path.  It is never
     model-controlled or exposed in the MCP schema: an agent gets it only after
     the host binds the run to an existing project directory.
+
+    ``codegen_build_loop`` forwards ``extra_roots`` to ``file_ops`` and
+    ``workbench``, which only honour it under a bypass, so the host-selected
+    root is granted through ``file_ops.reach_scope`` instead: containment
+    stays checked, but against the bound project as well as the configured
+    roots. The public MCP wrapper passes no root and so gains nothing.
     """
-    return codegen_build_loop(
-        project_dir=project_dir,
-        files_json=files_json,
-        build_program=build_program,
-        build_args_json=build_args_json,
-        tiers="code,reasoning",
-        attempts=2,
-        error_regex=error_regex,
-        slips_json=slips_json,
-        timeout=timeout,
-        extra_roots=extra_roots,
-    )
+    granted = extra_roots if isinstance(extra_roots, str) else ""
+    with file_ops.reach_scope(lambda: granted):
+        return codegen_build_loop(
+            project_dir=project_dir,
+            files_json=files_json,
+            build_program=build_program,
+            build_args_json=build_args_json,
+            tiers="code,reasoning",
+            attempts=2,
+            error_regex=error_regex,
+            slips_json=slips_json,
+            timeout=timeout,
+            extra_roots=extra_roots,
+        )
 
 
 @mcp.tool()
