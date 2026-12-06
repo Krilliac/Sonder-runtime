@@ -176,3 +176,24 @@ def test_prompt_identity_fails_closed_for_duplicate_tag_records(monkeypatch):
     )
 
     assert server._model_prompt_identity("model-x") == (None, None)
+
+
+def test_prompt_identity_fails_closed_when_membership_admits_workers(monkeypatch):
+    primary = "http://127.0.0.1:11434"
+    monkeypatch.setattr(server, "BASE", primary)
+    monkeypatch.setattr(
+        server,
+        "OLLAMA_POOL",
+        SimpleNamespace(
+            configured_origins=(primary,),
+            origins=(primary, "http://10.0.0.5:11434"),
+            enabled=True,
+        ),
+    )
+    probes = []
+    monkeypatch.setattr(
+        server, "_get", lambda *_args, **_kwargs: probes.append(1) or {},
+    )
+
+    assert server._model_prompt_identity("model-x") == (None, None)
+    assert probes == [], "dynamic membership must not probe metadata"

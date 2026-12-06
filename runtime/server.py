@@ -1774,6 +1774,11 @@ def _model_prompt_identity(model):
         if (
             not ollama_endpoint.is_loopback(BASE)
             or tuple(OLLAMA_POOL.configured_origins) != (primary,)
+            # configured_origins is fixed at construction; dynamic membership
+            # can admit workers later, so also require the live pool to be
+            # just the primary and not routing through membership.
+            or tuple(getattr(OLLAMA_POOL, "origins", (primary,))) != (primary,)
+            or bool(getattr(OLLAMA_POOL, "enabled", False))
         ):
             return None, None
     except Exception:
