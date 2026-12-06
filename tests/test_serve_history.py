@@ -888,3 +888,34 @@ def test_chat_events_are_isolated_per_conversation():
 
     assert alpha.events == [{"role": "user/message", "content": "alpha"}]
     assert beta.events == [{"role": "user/message", "content": "beta"}]
+
+
+def test_history_keeps_quoted_markers_that_are_not_trailing_decoration():
+    quoted_footer = "Look for \n\n[interaction_id: abc] at the end, then run X."
+    quoted_trace = "The \n=== TRACE (how Sonder Runtime decided) === header precedes details."
+    quoted_activity = (
+        "Intro\n\n=== ACTIVITY (observable work) ===\nx\n=== END ACTIVITY ===\n\nmore text"
+    )
+    for content in (quoted_footer, quoted_trace, quoted_activity):
+        hist = ts._history_from_messages([
+            {"role": "assistant", "content": content},
+            {"role": "user", "content": "next"},
+        ])
+        assert hist == [{"role": "assistant", "content": content}]
+
+
+def test_history_still_strips_real_trailing_decoration():
+    content = (
+        "answer\n\n=== ACTIVITY (observable work) ===\nx\n=== END ACTIVITY ===\n\n"
+        "[interaction_id: abc123]"
+    )
+    hist = ts._history_from_messages([
+        {"role": "assistant", "content": content},
+        {"role": "user", "content": "next"},
+    ])
+    assert hist == [{"role": "assistant", "content": "answer"}]
+    traced = (
+        "answer\n=== TRACE (how Sonder Runtime decided) ===\nm\n=== END TRACE ===\n\n"
+        "[interaction_id: abc123]"
+    )
+    assert ts._answer_only(traced) == "answer"

@@ -74,22 +74,28 @@ def dangerous_http_slash(
 
 
 def strip_footer(text: Any, *, runtime: Any) -> str:
-    """Strip interaction footer and observable activity block from model output."""
+    """Strip a trailing interaction footer and activity block from model output."""
     value = str(text or "")
-    idx = value.find(runtime.FOOTER_PREFIX)
-    if idx == -1:
-        return str(runtime._strip_activity_block(value))
-    return str(runtime._strip_activity_block(value[:idx]))
+    idx = value.rfind(runtime.FOOTER_PREFIX)
+    if idx != -1:
+        tail = value[idx + len(runtime.FOOTER_PREFIX):].rstrip()
+        if "\n" not in tail and tail.endswith("]"):
+            value = value[:idx]
+    return str(runtime._strip_activity_block(value))
 
 
 def strip_trace(text: Any) -> str:
-    """Strip the inline trace section from a model answer."""
+    """Strip a final inline trace section from a model answer."""
     raw = str(text or "")
-    marker = "\n=== TRACE (how Sonder Runtime decided) ==="
-    idx = raw.find(marker)
+    start_marker = "=== TRACE (how Sonder Runtime decided) ==="
+    end_marker = "=== END TRACE ==="
+    idx = raw.rfind(start_marker)
     if idx == -1:
-        idx = raw.find("=== TRACE (how Sonder Runtime decided) ===")
-    if idx == -1:
+        return raw
+    tail = raw[idx:].rstrip()
+    if not tail.endswith(end_marker) or tail.count(end_marker) != 1:
+        return raw
+    if idx > 0 and raw[idx - 1] != "\n":
         return raw
     return raw[:idx].rstrip()
 
