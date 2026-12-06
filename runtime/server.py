@@ -1726,6 +1726,22 @@ _MODEL_GEOMETRY_CACHE = {}
 _MODEL_CONTEXT_MEMORY = model_context_memory.ModelContextMemory()
 _RESIDENCY_FEEDBACK = None
 _RESIDENCY_FEEDBACK_LOCK = threading.Lock()
+# A cloud request that the availability fallback answered with a different
+# model reports that model here (a list owned by the serving turn) so the
+# turn's target observer can name the model that actually answered.
+_FALLBACK_SERVED_MODELS = contextvars.ContextVar("sonder_fallback_served_models", default=None)
+
+
+@contextlib.contextmanager
+def _fallback_served_scope():
+    served = []
+    token = _FALLBACK_SERVED_MODELS.set(served)
+    try:
+        yield served
+    finally:
+        _FALLBACK_SERVED_MODELS.reset(token)
+
+
 _PINNED_OLLAMA_ORIGIN = contextvars.ContextVar("sonder_pinned_ollama_origin", default=None)
 
 
@@ -2012,6 +2028,8 @@ def _make_generate(
                     compact_cloud_reasoning=compact_cloud_reasoning,
                     allow_cloud_fallback=allow_cloud_fallback, text_only=text_only,
                 )
+                if used_model != model and (served_sink := _FALLBACK_SERVED_MODELS.get()) is not None:
+                    served_sink.append(used_model)
             else:
                 local_chat_options = {}
                 if reasoning_continuation:
@@ -7041,6 +7059,7 @@ def _answer_with_history_impl(
             # model that answered -- including a pre-routed first attempt,
             # which is not the route the request resolved to.
             _observe_target(model, tier_label, cloud)
+            fallback_served = rung_scope.enter_context(_fallback_served_scope())
             from sonder_runtime.application.chat import tool_loop as _chat_tool_loop
             _active_tool_turn = _chat_tool_loop.current_turn()
             _has_chat_tools = _active_tool_turn is not None and bool(_active_tool_turn.manifest.tools)
@@ -7195,6 +7214,11 @@ def _answer_with_history_impl(
                             # The receipt names the model the provider says
                             # answered, not the rung's Ollama model name.
                             model = rung_binding.served_model
+                            _observe_target(model, tier_label, cloud)
+                        elif fallback_served:
+                            # A cloud availability fallback answered: the
+                            # receipt names it, not the requested model.
+                            model = fallback_served[-1]
                             _observe_target(model, tier_label, cloud)
                         break
                     detail = tier_escalation.VERIFIER_DETAIL
@@ -7367,11 +7391,16 @@ def structured_answer_with_history(
         _legacy_chat_bridge.prompt_identity_model(model, tier_label, bridged_provider, _APP_GRAPH))), prompt, file_guidance=False)
     # A non-Ollama rung refuses decoder schemas with a 400 (the bridge
     # cannot carry ``format``) instead of reaching an absent Ollama.
-    with _provider_bridge.bind_rung(bridged_provider, tier_label):
+    with _provider_bridge.bind_rung(bridged_provider, tier_label), _fallback_served_scope() as fallback_served:
         response = _make_generate(
             model, system, 0.2, 1024, req_ctx, cloud=cloud, schema=schema, text_only=True,
             allow_cloud_fallback=_allow_cloud_fallback_for_target(tier_label),
         )(prompt, history or None)
+    if fallback_served and target_observer is not None:
+        try:
+            target_observer(fallback_served[-1], tier_label, cloud)
+        except Exception:
+            pass
     try:
         data = json.loads(
             response,
