@@ -73,6 +73,33 @@ def _backoff() -> UsernameBackoff:
     return _state
 
 
+_FORWARDED_HEADERS: frozenset[str] = frozenset((
+    "forwarded",
+    "x-forwarded-for",
+    "x-real-ip",
+))
+
+
+def has_forwarded_headers(headers: Any) -> bool:
+    """Return True when proxy forwarding headers are present on the request."""
+    if headers is None:
+        return False
+    items = getattr(headers, "items", None)
+    if not callable(items):
+        return False
+    for entry in items():
+        if not isinstance(entry, tuple) or len(entry) != 2:
+            continue
+        key, value = entry
+        if (
+            isinstance(key, str)
+            and key.strip().lower() in _FORWARDED_HEADERS
+            and value is not None
+        ):
+            return True
+    return False
+
+
 def _is_loopback(client: str | None) -> bool:
     try:
         return bool(client) and ipaddress.ip_address(cast(str, client)).is_loopback
@@ -80,16 +107,27 @@ def _is_loopback(client: str | None) -> bool:
         return False
 
 
-def check(username: str, client: str | None = None) -> LoginDecision:
+def check(
+    username: str,
+    client: str | None = None,
+    *,
+    forwarded: bool = False,
+    headers: Any = None,
+) -> LoginDecision:
     """``client`` is the resolved client address (trusted-proxy aware).
 
-    A loopback or previously successful (familiar) client bypasses the
-    per-username window; it remains subject to the per-IP limiter.
+    A direct loopback or previously successful (familiar) client bypasses the
+    per-username window; it remains subject to the per-IP limiter.  Requests
+    carrying proxy forwarding headers (``Forwarded``, ``X-Forwarded-For``,
+    ``X-Real-IP``) never receive the loopback exemption even when ``client``
+    resolves to loopback.
     """
+    via_forwarded = bool(forwarded) or has_forwarded_headers(headers)
+    trusted = False if via_forwarded else _is_loopback(client)
     with _lock:
         return _backoff().check(
             username, time.monotonic(),
-            client=client or "", trusted=_is_loopback(client),
+            client=client or "", trusted=trusted,
         )
 
 

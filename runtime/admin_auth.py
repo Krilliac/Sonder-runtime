@@ -452,12 +452,13 @@ def _public_account_row(row) -> dict:
 def login(
     conn: sqlite3.Connection, username: str, password: str, *,
     client_ip: str | None = None,
+    forwarded: bool = False,
 ) -> tuple[str, dict]:
     init(conn)
     username = _username(username, generic_error=True)
     password = _password(password, generic_error=True)
     throttle_key = _throttle_key(conn, username)
-    decision = login_throttle.check(throttle_key, client_ip)
+    decision = login_throttle.check(throttle_key, client_ip, forwarded=forwarded)
     if not decision.allowed:
         raise login_throttle.LoginThrottled(decision.retry_after_seconds)
     row = conn.execute("SELECT * FROM accounts WHERE username=?", (username,)).fetchone()

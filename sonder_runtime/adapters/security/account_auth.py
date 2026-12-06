@@ -27,8 +27,10 @@ class AccountAuthProvider:
             public_hosting=public_hosting,
         )
 
-    def login(self, connection, username, password, *, client_ip=None):
-        return _engine().login(connection, username, password, client_ip=client_ip)
+    def login(self, connection, username, password, *, client_ip=None, forwarded=False):
+        return _engine().login(
+            connection, username, password, client_ip=client_ip, forwarded=forwarded,
+        )
 
     def reauthenticate(self, connection, token, password):
         return _engine().reauthenticate(connection, token, password)

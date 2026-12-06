@@ -347,6 +347,42 @@ def test_loopback_operator_is_never_held_out_by_remote_failures(login_server):
     assert _login_no_forwarding(login_server, USER, GOOD) == 200
 
 
+def _login_with_headers(base, username, password, headers):
+    request_headers = {"Content-Type": "application/json", **headers}
+    request = urllib.request.Request(
+        base + "/v1/sonder/login",
+        data=json.dumps({"username": username, "password": password}).encode(),
+        headers=request_headers,
+        method="POST",
+    )
+    try:
+        with urllib.request.urlopen(request, timeout=30) as response:
+            return response.status, json.loads(response.read() or b"{}"), dict(response.headers)
+    except urllib.error.HTTPError as error:
+        raw = error.read()
+        return error.code, json.loads(raw) if raw else {}, dict(error.headers)
+
+
+@pytest.mark.parametrize(
+    "proxy_headers",
+    [
+        {"X-Forwarded-For": "127.0.0.1"},
+        {"X-Forwarded-For": "not-an-ip"},
+        {"Forwarded": "for=127.0.0.1"},
+        {"X-Real-IP": "127.0.0.1"},
+    ],
+    ids=["xff-loopback", "xff-malformed", "forwarded-header", "x-real-ip"],
+)
+def test_forwarded_headers_deny_loopback_exemption(login_server, proxy_headers):
+    _spray_until_window(login_server)
+    status, body, headers = _login_with_headers(login_server, USER, GOOD, proxy_headers)
+    assert status == 429
+    assert body["error"]["code"] == "AUTH_RATE_LIMITED"
+    assert "retry-after" in {k.lower() for k in headers}
+    # Plain loopback with no forwarding headers stays exempt.
+    assert _login_no_forwarding(login_server, USER, GOOD) == 200
+
+
 def test_username_window_reports_its_real_retry_after(login_server):
     _spray_until_window(login_server)  # refusals stop counting at the threshold (20): one slot
     status, body, headers = _login(login_server, USER, GOOD, "198.51.100.201")
