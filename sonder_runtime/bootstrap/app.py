@@ -50,6 +50,9 @@ from ..adapters.persistence.sqlite.job_registry import SQLiteDurableJobRegistry
 from ..adapters.persistence.sqlite.workflow_checkpoints import (
     SQLiteWorkflowCheckpointRepository,
 )
+from ..adapters.persistence.sqlite.workflow_restart_recovery import (
+    SQLiteRestartRecoveryStore,
+)
 from ..adapters.persistence.tool_audit import (
     DurableToolAuditRepository,
     ToolAuditLimits,
@@ -164,6 +167,7 @@ from ..application.tools.facade import (
 )
 from ..application.code_infill import CodeInfillService
 from ..application.vision import VisionService
+from ..application.workflows.restart_recovery import RestartRecoveryService
 from ..application.workflows.use_cases import WorkflowService
 from ..domain.compute_fabric import (
     ComputeCapability,
@@ -760,6 +764,7 @@ def build_application(
     # reattach an older worker's unresolved intent.
     worker_owner_epoch = time_ns()
     workflow_engine: ResumableWorkflowEngine | None = None
+    workflow_restart_recovery: RestartRecoveryService | None = None
     agent_registry: UnifiedAgentRegistryService | None = None
     extension_registry: ExtensionRegistry | None = None
     experiment_manager: EphemeralExperimentManager | None = None
@@ -1411,6 +1416,15 @@ def build_application(
                 ),
             )
         return workflow_engine
+
+    def get_workflow_restart_recovery() -> RestartRecoveryService:
+        nonlocal workflow_restart_recovery
+        with durable_lazy_lock:
+            if workflow_restart_recovery is None:
+                workflow_restart_recovery = RestartRecoveryService(
+                    SQLiteRestartRecoveryStore()
+                )
+            return workflow_restart_recovery
 
     def get_agent_registry() -> UnifiedAgentRegistryService:
         nonlocal agent_registry
@@ -2166,7 +2180,12 @@ def build_application(
             PreferenceCodecAdapter(preference_module_provider),
             NullPreferenceEventSink(),
         ),
-        workflows=WorkflowService(WorkflowRepositoryAdapter(), LoopRunnerAdapter()),
+        workflows=WorkflowService(
+            WorkflowRepositoryAdapter(),
+            LoopRunnerAdapter(),
+            restart_recovery=get_workflow_restart_recovery,
+        ),
+        workflow_restart_recovery=get_workflow_restart_recovery,
         session_repository=get_session_repository,
         session_capture_service=get_session_capture_service,
         session_checkpoint_privacy_service=get_session_checkpoint_privacy_service,

@@ -53,6 +53,7 @@ from ..application.ports.repositories import AutomationRepository, UnitOfWork
 from ..application.ports.tool_executor import ToolExecutor
 from ..application.tools.audit import ToolAuditRepository
 from ..application.runtime_policy.use_cases import RuntimePolicyService
+from ..application.workflows.restart_recovery import RestartRecoveryService
 from ..application.workflows.use_cases import WorkflowService
 from ..application.context_integration import ContextPlanningFacade
 from ..application.control_plane import ControlPlaneSnapshotService
@@ -107,6 +108,7 @@ class Application:
     code_infill: CodeInfillService | None = None
     web_provider: WebProvider | None = None
     workflow_engine: Callable[[], ResumableWorkflowEngine] | None = None
+    workflow_restart_recovery: Callable[[], RestartRecoveryService] | None = None
     agent_registry: Callable[[], UnifiedAgentRegistryService] | None = None
     compaction_service: Callable[[], SessionCompactionService] | None = None
     extension_registry: Callable[[], ExtensionRegistry] | None = None

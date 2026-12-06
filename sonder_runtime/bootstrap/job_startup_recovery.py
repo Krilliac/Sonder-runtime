@@ -21,9 +21,16 @@ import contextlib
 import logging
 from collections.abc import Callable
 from typing import Any
+from uuid import uuid4
 
 from ..adapters.filesystem.durable_locks import LockTimeout, exclusive_file_lock
 from ..application.jobs.durable_registry import JobRecoveryReport
+from ..application.ports.jobs import JobStatus
+from ..application.workflows.restart_recovery import (
+    RestartDecision,
+    RestartDisposition,
+    RestartRecoveryService,
+)
 
 INSTANCE_LOCK_SUFFIX = ".instance.lock"
 
@@ -33,6 +40,84 @@ def default_lock_path() -> str:
     from ..platform.paths import state_path
 
     return state_path("jobs.db", "SONDER_JOBS_DB") + INSTANCE_LOCK_SUFFIX
+
+
+def _has_workflow_recovery(application: Any) -> bool:
+    if application is None:
+        return False
+    if getattr(application, "workflow_restart_recovery", None) is not None:
+        return True
+    workflows = getattr(application, "workflows", None)
+    return callable(getattr(workflows, "recovery_service", None))
+
+
+def _resolve_workflow_recovery(application: Any) -> RestartRecoveryService | None:
+    if application is None:
+        return None
+    direct = getattr(application, "workflow_restart_recovery", None)
+    if callable(direct):
+        service = direct()
+        return service if isinstance(service, RestartRecoveryService) else None
+    if isinstance(direct, RestartRecoveryService):
+        return direct
+    workflows = getattr(application, "workflows", None)
+    getter = getattr(workflows, "recovery_service", None)
+    if callable(getter):
+        service = getter()
+        return service if isinstance(service, RestartRecoveryService) else None
+    return None
+
+
+def _resolve_workflow_instance_id(application: Any) -> str:
+    for owner in (application, getattr(application, "workflows", None)):
+        candidate = getattr(owner, "instance_id", None)
+        if isinstance(candidate, str) and candidate.strip():
+            return candidate.strip()
+    return f"startup-recovery-{uuid4().hex}"
+
+
+def _recover_workflows_at_startup(
+    application: Any,
+    *,
+    logger: logging.Logger,
+) -> tuple[RestartDecision, ...]:
+    recovery = _resolve_workflow_recovery(application)
+    if recovery is None:
+        return ()
+    instance_id = _resolve_workflow_instance_id(application)
+    decisions: list[RestartDecision] = []
+    interrupted = 0
+    for snapshot in recovery.list_active():
+        decision = recovery.detect_restart(
+            snapshot.execution_id,
+            instance_id=instance_id,
+        )
+        decisions.append(decision)
+        if (
+            decision.disposition is RestartDisposition.RESTART_REQUIRED
+            and decision.snapshot.status is not JobStatus.INTERRUPTED
+        ):
+            recovery.mark_interrupted(
+                snapshot.execution_id,
+                expected_revision=decision.snapshot.revision,
+            )
+            interrupted += 1
+    logger.info(
+        "workflow restart recovery completed: active=%d restart_required=%d interrupted=%d continue=%d",
+        len(decisions),
+        sum(
+            1
+            for item in decisions
+            if item.disposition is RestartDisposition.RESTART_REQUIRED
+        ),
+        interrupted,
+        sum(
+            1
+            for item in decisions
+            if item.disposition is RestartDisposition.CONTINUE
+        ),
+    )
+    return tuple(decisions)
 
 
 def recover_jobs_at_startup(
@@ -48,7 +133,8 @@ def recover_jobs_at_startup(
     Thread affinity: call once from the startup thread before work is accepted.
     """
     recover: Callable[..., JobRecoveryReport] | None = getattr(application, "job_recovery", None)
-    if not callable(recover):
+    has_workflow_recovery = _has_workflow_recovery(application)
+    if not callable(recover) and not has_workflow_recovery:
         logger.info("job recovery skipped: no application graph with job recovery")
         return None
     try:
@@ -59,22 +145,28 @@ def recover_jobs_at_startup(
     except Exception:
         logger.warning("job recovery skipped: instance lock unavailable", exc_info=True)
         return None
-    try:
-        report = recover()
-        logger.info(
-            "job recovery completed: scanned=%d records=%d cleanup_requested=%d cleanup_complete=%d "
-            "interrupted=%d deferred=%d truncated=%s",
-            report.scanned_records,
-            len(report.plan.results),
-            len(report.cleanup_receipts),
-            sum(1 for receipt in report.cleanup_receipts if receipt.complete),
-            len(report.interrupted_job_ids),
-            report.deferred_cleanups,
-            report.plan.truncated,
-        )
-    except Exception:
-        logger.error("job recovery failed; continuing startup", exc_info=True)
-        return None
+    report: JobRecoveryReport | None = None
+    if callable(recover):
+        try:
+            report = recover()
+            logger.info(
+                "job recovery completed: scanned=%d records=%d cleanup_requested=%d cleanup_complete=%d "
+                "interrupted=%d deferred=%d truncated=%s",
+                report.scanned_records,
+                len(report.plan.results),
+                len(report.cleanup_receipts),
+                sum(1 for receipt in report.cleanup_receipts if receipt.complete),
+                len(report.interrupted_job_ids),
+                report.deferred_cleanups,
+                report.plan.truncated,
+            )
+        except Exception:
+            logger.exception("job recovery failed; continuing startup")
+    if has_workflow_recovery:
+        try:
+            _recover_workflows_at_startup(application, logger=logger)
+        except Exception:
+            logger.exception("workflow restart recovery failed; continuing startup")
     return report
 
 

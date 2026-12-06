@@ -14,7 +14,6 @@ from typing import Any, Protocol
 from ...domain.common.errors import Conflict, InvalidInput, NotFound
 from ..ports.jobs import JobStatus
 
-
 ACTIVE_STATUSES = frozenset({JobStatus.PENDING, JobStatus.CLAIMED, JobStatus.RUNNING, JobStatus.PAUSED, JobStatus.INTERRUPTED})
 TERMINAL_STATUSES = frozenset({JobStatus.SUCCEEDED, JobStatus.FAILED, JobStatus.CANCELLED})
 
@@ -83,6 +82,88 @@ class RestartRecoveryService:
     def snapshot(self, execution_id: str) -> WorkflowSnapshot:
         current = self._load(execution_id)
         return replace(current, state=dict(current.state), completed_resume_keys=dict(current.completed_resume_keys))
+
+    def start(
+        self,
+        workflow_id: str,
+        execution_id: str,
+        *,
+        instance_id: str,
+        state: Mapping[str, Any] | None = None,
+    ) -> WorkflowSnapshot:
+        if not isinstance(instance_id, str) or not instance_id.strip():
+            raise InvalidInput("instance_id is required")
+        initial = WorkflowSnapshot(
+            workflow_id=workflow_id,
+            execution_id=execution_id,
+            revision=0,
+            next_step=0,
+            status=JobStatus.RUNNING,
+            state=dict(state or {}),
+            owner_instance_id=instance_id,
+        )
+        if not self._store.compare_and_set(initial, expected_revision=-1):
+            raise Conflict(f"workflow execution {execution_id!r} already exists")
+        return initial
+
+    def checkpoint(
+        self,
+        execution_id: str,
+        *,
+        instance_id: str,
+        next_step: int,
+        state: Mapping[str, Any] | None = None,
+    ) -> WorkflowSnapshot:
+        if not isinstance(instance_id, str) or not instance_id.strip():
+            raise InvalidInput("instance_id is required")
+        current = self._load(execution_id)
+        if current.status in TERMINAL_STATUSES:
+            raise Conflict("terminal workflow cannot checkpoint")
+        if current.owner_instance_id and current.owner_instance_id != instance_id:
+            raise Conflict("workflow is owned by another instance")
+        updated = replace(
+            current,
+            revision=current.revision + 1,
+            next_step=next_step,
+            status=JobStatus.RUNNING,
+            state=dict(current.state if state is None else state),
+            owner_instance_id=instance_id,
+        )
+        if not self._store.compare_and_set(updated, expected_revision=current.revision):
+            raise Conflict("workflow snapshot changed during checkpoint")
+        return updated
+
+    def mark_interrupted(
+        self,
+        execution_id: str,
+        *,
+        expected_revision: int | None = None,
+    ) -> WorkflowSnapshot:
+        current = self._load(execution_id)
+        if current.status in TERMINAL_STATUSES or current.status is JobStatus.INTERRUPTED:
+            return current
+        revision_guard = current.revision if expected_revision is None else expected_revision
+        updated = replace(
+            current,
+            revision=current.revision + 1,
+            status=JobStatus.INTERRUPTED,
+        )
+        if not self._store.compare_and_set(updated, expected_revision=revision_guard):
+            raise Conflict("workflow snapshot changed during interrupt")
+        return updated
+
+    def list_active(self) -> tuple[WorkflowSnapshot, ...]:
+        list_fn = getattr(self._store, "list_active", None)
+        if not callable(list_fn):
+            return ()
+        return tuple(
+            replace(
+                item,
+                state=dict(item.state),
+                completed_resume_keys=dict(item.completed_resume_keys),
+            )
+            for item in list_fn()
+        )
 
     def detect_restart(self, execution_id: str, *, instance_id: str) -> RestartDecision:
         if not isinstance(instance_id, str) or not instance_id.strip():

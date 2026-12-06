@@ -1,0 +1,335 @@
+from __future__ import annotations
+
+import contextlib
+import json
+import logging
+from pathlib import Path
+from types import SimpleNamespace
+
+import pytest
+
+from sonder_runtime.adapters.filesystem import workflow_store
+from sonder_runtime.adapters.filesystem.durable_locks import exclusive_file_lock
+from sonder_runtime.adapters.persistence.sqlite.workflow_restart_recovery import (
+    SQLiteRestartRecoveryStore,
+    default_workflow_recovery_db_path,
+)
+from sonder_runtime.adapters.workflow_loop_runner import LoopRunnerAdapter
+from sonder_runtime.application.ports.jobs import JobStatus
+from sonder_runtime.application.workflows import (
+    RestartDisposition,
+    RestartRecoveryService,
+    WorkflowService,
+    WorkflowSnapshot,
+)
+from sonder_runtime.bootstrap import app as bootstrap_app
+from sonder_runtime.bootstrap.job_startup_recovery import recover_jobs_at_startup
+from sonder_runtime.platform import paths as runtime_paths
+
+_LOG = logging.getLogger("test.workflow_restart_recovery_wired")
+
+
+class _MemoryWorkflowRepo:
+    def __init__(self) -> None:
+        self._workflows: dict[str, dict] = {}
+
+    def ensure(self):
+        return self._workflows, "workflows.json"
+
+    def save(self, name: str, actions, description: str = ""):
+        normalized = self.normalize_name(name)
+        self._workflows[normalized] = {
+            "actions": list(actions),
+            "description": description,
+        }
+        return self._workflows[normalized], "workflows.json"
+
+    def get(self, name: str):
+        return self._workflows.get(self.normalize_name(name))
+
+    def delete(self, name: str):
+        return self._workflows.pop(self.normalize_name(name), None) is not None, "workflows.json"
+
+    def normalize_name(self, name: str) -> str:
+        return name.strip().lower()
+
+    def format(self, workflows) -> str:
+        return f"count={len(workflows)}"
+
+
+class _SimulatedCrash(BaseException):
+    """Stand-in for an abrupt process exit mid-workflow."""
+
+
+def test_sqlite_store_uses_runtime_state_path_helpers(monkeypatch, tmp_path: Path) -> None:
+    state_dir = tmp_path / "state-home"
+    monkeypatch.setenv("SONDER_HOME", str(state_dir))
+    monkeypatch.delenv("SONDER_STATE_HOME", raising=False)
+    monkeypatch.delenv("SONDER_WORKFLOW_RECOVERY_DB", raising=False)
+    runtime_paths.reset_home()
+
+    store = SQLiteRestartRecoveryStore()
+    expected = state_dir / "workflow_recovery.db"
+    assert Path(default_workflow_recovery_db_path()) == expected
+    assert store.database_path == expected
+
+    override_db = tmp_path / "custom" / "override_recovery.db"
+    monkeypatch.setenv("SONDER_WORKFLOW_RECOVERY_DB", str(override_db))
+    assert Path(default_workflow_recovery_db_path()) == override_db
+    assert store.database_path == override_db
+
+
+def test_sqlite_store_compare_and_set_roundtrip_and_active_filter(tmp_path: Path) -> None:
+    db_path = tmp_path / "workflow_recovery.db"
+    writer = SQLiteRestartRecoveryStore(db_path)
+    reader = SQLiteRestartRecoveryStore(db_path)
+
+    initial = WorkflowSnapshot(
+        workflow_id="deploy",
+        execution_id="exec-1",
+        revision=0,
+        next_step=0,
+        status=JobStatus.RUNNING,
+        state={"cursor": 0},
+        owner_instance_id="inst-a",
+    )
+    assert writer.get("exec-1") is None
+    assert writer.compare_and_set(initial, expected_revision=0) is False
+    assert writer.compare_and_set(initial, expected_revision=-1) is True
+    assert writer.compare_and_set(initial, expected_revision=-1) is False
+
+    loaded = reader.get("exec-1")
+    assert loaded == initial
+    assert [snap.execution_id for snap in reader.list_active()] == ["exec-1"]
+
+    recovery = RestartRecoveryService(writer)
+    stepped = recovery.checkpoint(
+        "exec-1",
+        instance_id="inst-a",
+        next_step=2,
+        state={"cursor": 2, "items": ["a", "b"]},
+    )
+    assert stepped.revision == 1
+    assert reader.get("exec-1") == stepped
+
+    resumed = recovery.resume(
+        "exec-1",
+        instance_id="inst-b",
+        resume_key="rk-1",
+        run=lambda snap: {"resumed_from": snap.next_step},
+    )
+    assert resumed.value == {"resumed_from": 2}
+    assert reader.get("exec-1").completed_resume_keys == {"rk-1": {"resumed_from": 2}}
+
+    finished = recovery.finish(
+        "exec-1",
+        instance_id="inst-b",
+        status=JobStatus.SUCCEEDED,
+        result={"done": True},
+    )
+    assert finished.status is JobStatus.SUCCEEDED
+    assert reader.get("exec-1") == finished
+    assert reader.list_active() == ()
+
+
+def test_workflow_service_run_records_step_and_terminal_snapshots(tmp_path: Path) -> None:
+    store = SQLiteRestartRecoveryStore(tmp_path / "workflow_recovery.db")
+    recovery = RestartRecoveryService(store)
+    repo = _MemoryWorkflowRepo()
+    repo.save("pipeline", [{"type": "step_a"}, {"type": "step_b"}], "two-step flow")
+    service = WorkflowService(
+        repo,
+        LoopRunnerAdapter(),
+        restart_recovery=recovery,
+        instance_id="worker-1",
+    )
+
+    observed_during_run: list[WorkflowSnapshot] = []
+
+    def dispatch(action: dict) -> dict:
+        active = store.list_active()
+        assert len(active) == 1
+        observed_during_run.append(active[0])
+        return {"ok": True, "type": action["type"], "summary": "ok", "output": ""}
+
+    result = service.run("pipeline", dispatch, max_iterations=1)
+    assert result.ok is True
+    execution_id = result.evidence["workflow_execution_id"]
+    assert [snap.next_step for snap in observed_during_run] == [0, 1]
+    assert all(snap.status is JobStatus.RUNNING for snap in observed_during_run)
+    assert all(snap.owner_instance_id == "worker-1" for snap in observed_during_run)
+
+    terminal = recovery.snapshot(execution_id)
+    assert terminal.status is JobStatus.SUCCEEDED
+    assert terminal.next_step == 2
+    assert terminal.revision == 3
+    assert store.list_active() == ()
+    assert (
+        recovery.detect_restart(execution_id, instance_id="worker-2").disposition
+        is RestartDisposition.TERMINAL
+    )
+
+
+def test_workflow_service_run_records_failed_and_cancelled_terminal_snapshots(
+    tmp_path: Path,
+) -> None:
+    store = SQLiteRestartRecoveryStore(tmp_path / "workflow_recovery.db")
+    recovery = RestartRecoveryService(store)
+    repo = _MemoryWorkflowRepo()
+    repo.save("flaky", [{"type": "step_a"}, {"type": "step_b"}], "flaky flow")
+    service = WorkflowService(
+        repo,
+        LoopRunnerAdapter(),
+        restart_recovery=recovery,
+        instance_id="worker-1",
+    )
+
+    failed = service.run(
+        "flaky",
+        lambda action: {"ok": False, "type": action["type"], "summary": "boom", "output": ""},
+        max_iterations=1,
+        stop_on_failure=True,
+    )
+    assert failed.ok is False
+    failed_snap = recovery.snapshot(failed.evidence["workflow_execution_id"])
+    assert failed_snap.status is JobStatus.FAILED
+    assert failed_snap.error
+
+    cancelled = service.run(
+        "flaky",
+        lambda action: {"ok": True, "type": action["type"], "summary": "ok", "output": ""},
+        max_iterations=1,
+        cancel_check=lambda: True,
+    )
+    assert cancelled.ok is False
+    cancelled_snap = recovery.snapshot(cancelled.evidence["workflow_execution_id"])
+    assert cancelled_snap.status is JobStatus.CANCELLED
+    assert cancelled_snap.error
+    assert store.list_active() == ()
+
+
+def test_composed_application_and_startup_recovery_detect_and_resume_abandoned_workflow(
+    monkeypatch, tmp_path: Path,
+) -> None:
+    state_home = tmp_path / "sonder-home"
+    monkeypatch.setenv("SONDER_HOME", str(state_home))
+    monkeypatch.delenv("SONDER_STATE_HOME", raising=False)
+    monkeypatch.delenv("SONDER_WORKFLOW_RECOVERY_DB", raising=False)
+    monkeypatch.delenv("SONDER_WORKFLOWS", raising=False)
+    monkeypatch.setattr(workflow_store, "workspace_root", lambda: str(tmp_path))
+    bootstrap_app.reset_for_tests()
+
+    try:
+        app1 = bootstrap_app.build_application()
+        assert not (state_home / "workflow_recovery.db").exists()
+
+        saved = app1.workflows.save(
+            "etl_job",
+            json.dumps([{"type": "extract"}, {"type": "load"}]),
+            "recoverable workflow",
+        )
+        assert saved.ok is True
+
+        executed: list[str] = []
+
+        def crashing_dispatch(action: dict) -> dict:
+            if action["type"] == "load":
+                raise _SimulatedCrash("power loss before step 2 finished")
+            executed.append(action["type"])
+            return {"ok": True, "type": action["type"], "summary": "done", "output": ""}
+
+        with pytest.raises(_SimulatedCrash):
+            app1.workflows.run("etl_job", crashing_dispatch, max_iterations=1)
+
+        assert executed == ["extract"]
+        store = SQLiteRestartRecoveryStore()
+        active_before = store.list_active()
+        assert len(active_before) == 1
+        abandoned = active_before[0]
+        assert abandoned.workflow_id == "etl_job"
+        assert abandoned.next_step == 1
+        assert abandoned.status is JobStatus.RUNNING
+        assert abandoned.owner_instance_id == app1.workflows.instance_id
+
+        app2 = bootstrap_app.build_application()
+        assert app2.workflows.instance_id != app1.workflows.instance_id
+
+        recovery2 = app2.workflow_restart_recovery()
+        detect_calls: list[tuple[str, str]] = []
+        original_detect = recovery2.detect_restart
+
+        def spy_detect_restart(execution_id: str, *, instance_id: str):
+            detect_calls.append((execution_id, instance_id))
+            return original_detect(execution_id, instance_id=instance_id)
+
+        monkeypatch.setattr(recovery2, "detect_restart", spy_detect_restart)
+
+        with contextlib.ExitStack() as guard:
+            report = recover_jobs_at_startup(
+                app2,
+                lock_path=str(state_home / "jobs.db.instance.lock"),
+                guard=guard,
+                logger=_LOG,
+            )
+        assert report is not None
+        assert detect_calls == [(abandoned.execution_id, app2.workflows.instance_id)]
+
+        after_startup = recovery2.snapshot(abandoned.execution_id)
+        assert after_startup.status is JobStatus.INTERRUPTED
+        assert after_startup.next_step == 1
+        assert (
+            original_detect(
+                abandoned.execution_id,
+                instance_id=app2.workflows.instance_id,
+            ).disposition
+            is RestartDisposition.RESTART_REQUIRED
+        )
+
+        resumed_steps: list[int] = []
+        first_resume = recovery2.resume(
+            abandoned.execution_id,
+            instance_id=app2.workflows.instance_id,
+            resume_key="recover-step-1",
+            run=lambda snap: resumed_steps.append(snap.next_step) or {"loaded": True},
+        )
+        replay_resume = recovery2.resume(
+            abandoned.execution_id,
+            instance_id=app2.workflows.instance_id,
+            resume_key="recover-step-1",
+            run=lambda _snap: resumed_steps.append(999),
+        )
+        assert first_resume.value == {"loaded": True}
+        assert replay_resume.replayed is True
+        assert resumed_steps == [1]
+
+        recovery2.finish(
+            abandoned.execution_id,
+            instance_id=app2.workflows.instance_id,
+            status=JobStatus.SUCCEEDED,
+            result=first_resume.value,
+        )
+        assert store.list_active() == ()
+    finally:
+        bootstrap_app.reset_for_tests()
+
+
+def test_startup_recovery_skips_workflow_detect_restart_when_instance_lock_held(
+    tmp_path: Path,
+) -> None:
+    store = SQLiteRestartRecoveryStore(tmp_path / "workflow_recovery.db")
+    recovery = RestartRecoveryService(store)
+    recovery.start("demo", "exec-locked", instance_id="inst-1", state={"step": 0})
+
+    calls: list[str] = []
+    app = SimpleNamespace(
+        job_recovery=lambda **_kw: calls.append("jobs"),
+        workflow_restart_recovery=lambda: calls.append("workflows") or recovery,
+        workflows=SimpleNamespace(instance_id="inst-2"),
+    )
+    lock = str(tmp_path / "jobs.db.instance.lock")
+    with exclusive_file_lock(lock, timeout=1, purpose="other-instance"), contextlib.ExitStack() as guard:
+        result = recover_jobs_at_startup(app, lock_path=lock, guard=guard, logger=_LOG)
+
+    assert result is None
+    assert calls == []
+    assert recovery.snapshot("exec-locked").status is JobStatus.RUNNING

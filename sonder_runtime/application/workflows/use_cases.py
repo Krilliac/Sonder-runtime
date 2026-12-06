@@ -1,15 +1,17 @@
 """Saved-workflow use cases independent of MCP and legacy storage modules."""
 from __future__ import annotations
 
-from collections.abc import Callable
 import inspect
 import json
+from collections.abc import Callable
 from uuid import uuid4
 
 from ..loop.durable_control import DurableLoopControl
-from ..ports.tool_executor import ToolResult
+from ..ports.jobs import JobStatus
 from ..ports.specialized_lifecycle import CleanupResult
+from ..ports.tool_executor import ToolResult
 from ..ports.workflows import LoopRunner, WorkflowRepository
+from .restart_recovery import RestartRecoveryService
 
 
 def _failure(message: object, code: str = "INVALID_INPUT") -> ToolResult:
@@ -39,10 +41,31 @@ class WorkflowService:
         runner: LoopRunner,
         *,
         loop_control: DurableLoopControl | None = None,
+        restart_recovery: (
+            RestartRecoveryService
+            | Callable[[], RestartRecoveryService]
+            | None
+        ) = None,
+        instance_id: str | None = None,
     ) -> None:
         self._repository = repository
         self._runner = runner
         self._loop_control = loop_control or DurableLoopControl()
+        self._restart_recovery = restart_recovery
+        self._instance_id = (
+            instance_id.strip()
+            if isinstance(instance_id, str) and instance_id.strip()
+            else f"workflow-instance-{uuid4().hex}"
+        )
+
+    @property
+    def instance_id(self) -> str:
+        return self._instance_id
+
+    def recovery_service(self) -> RestartRecoveryService | None:
+        if callable(self._restart_recovery):
+            return self._restart_recovery()
+        return self._restart_recovery
 
     def list(self) -> ToolResult:
         try:
@@ -93,10 +116,29 @@ class WorkflowService:
             return _repository_failure(exc)
         if workflow is None:
             return _failure("no workflow named '%s'." % name, "NOT_FOUND")
+        normalized_name = self._repository.normalize_name(name)
         node_id = "workflow:%s:%s" % (
-            self._repository.normalize_name(name), uuid4().hex,
+            normalized_name, uuid4().hex,
         )
         node = self._loop_control.cancellation.create_child(node_id=node_id)
+        recovery = self.recovery_service()
+        completed_steps = 0
+        total_actions = (
+            len(workflow["actions"])
+            if isinstance(workflow.get("actions"), list)
+            else 0
+        )
+        if recovery is not None:
+            recovery.start(
+                normalized_name,
+                node_id,
+                instance_id=self._instance_id,
+                state={
+                    "completed_steps": 0,
+                    "max_iterations": max_iterations,
+                    "total_actions": total_actions,
+                },
+            )
 
         def durable_cancel_check() -> bool:
             if node.cancelled:
@@ -141,19 +183,60 @@ class WorkflowService:
             accepts_cancel_check = True
         if accepts_cancel_check:
             options["cancel_check"] = durable_cancel_check
+        def tracked_dispatch(action: dict) -> dict:
+            nonlocal completed_steps
+            step_result = dispatch(action)
+            completed_steps += 1
+            if recovery is not None:
+                action_type = (
+                    action.get("type", "") if isinstance(action, dict) else ""
+                )
+                step_ok = (
+                    isinstance(step_result, dict)
+                    and step_result.get("ok") is True
+                )
+                recovery.checkpoint(
+                    node_id,
+                    instance_id=self._instance_id,
+                    next_step=completed_steps,
+                    state={
+                        "completed_steps": completed_steps,
+                        "max_iterations": max_iterations,
+                        "total_actions": total_actions,
+                        "last_action_type": str(action_type),
+                        "last_action_ok": step_ok,
+                    },
+                )
+            return step_result
+
+        effective_dispatch = tracked_dispatch if recovery is not None else dispatch
         try:
             result = self._runner.run(
                 workflow["actions"],
-                dispatch,
+                effective_dispatch,
                 **options,
             )
         except Exception as exc:
+            error_detail = f"{exc.__class__.__name__}: {exc}"
+            if recovery is not None:
+                recovery.finish(
+                    node_id,
+                    instance_id=self._instance_id,
+                    status=JobStatus.FAILED,
+                    error=error_detail.strip() or "workflow runner failed",
+                )
             return _failure(
-                "workflow runner failed: %s: %s"
-                % (exc.__class__.__name__, exc),
+                f"workflow runner failed: {error_detail}",
                 "WORKFLOW_ERROR",
             )
         if not isinstance(result, dict):
+            if recovery is not None:
+                recovery.finish(
+                    node_id,
+                    instance_id=self._instance_id,
+                    status=JobStatus.FAILED,
+                    error="workflow runner returned an invalid result",
+                )
             return _failure(
                 "workflow runner returned an invalid result",
                 "WORKFLOW_ERROR",
@@ -193,10 +276,45 @@ class WorkflowService:
             if not cleanup_complete:
                 cancellation_error = "CLEANUP_INCOMPLETE"
         header = "workflow: %s\n%s\n" % (
-            self._repository.normalize_name(name),
+            normalized_name,
             workflow.get("description") or "(no description)",
         )
         ok = result.get("ok") is True
+        if recovery is not None:
+            if result.get("cancelled") is True:
+                cancel_reason = (
+                    cancellation_error
+                    or str(result.get("stop_reason") or "")
+                ).strip() or "workflow cancelled"
+                recovery.finish(
+                    node_id,
+                    instance_id=self._instance_id,
+                    status=JobStatus.CANCELLED,
+                    error=cancel_reason,
+                )
+            elif ok:
+                recovery.finish(
+                    node_id,
+                    instance_id=self._instance_id,
+                    status=JobStatus.SUCCEEDED,
+                    result={
+                        "ok": True,
+                        "completed_steps": completed_steps,
+                        "iterations": len(result.get("iterations") or ()),
+                        "stop_reason": str(result.get("stop_reason") or ""),
+                    },
+                )
+            else:
+                fail_reason = (
+                    str(result.get("stop_reason") or "").strip()
+                    or "workflow failed"
+                )
+                recovery.finish(
+                    node_id,
+                    instance_id=self._instance_id,
+                    status=JobStatus.FAILED,
+                    error=fail_reason,
+                )
         return ToolResult(
             ok=ok,
             output=header + self._runner.format(result),
@@ -206,10 +324,15 @@ class WorkflowService:
             # Legacy MCP workflow_run returned the formatted loop report even
             # when an action failed; keep that wire text while exposing typed
             # failure to application callers.
-            evidence={"legacy_raw_output": True, **(
-                {"workflow_cancellation": cancellation_evidence}
-                if cancellation_evidence else {}
-            )},
+            evidence={
+                "legacy_raw_output": True,
+                "workflow_execution_id": node_id,
+                **(
+                    {"workflow_cancellation": cancellation_evidence}
+                    if cancellation_evidence
+                    else {}
+                ),
+            },
         )
 
     def delete(self, name: str) -> ToolResult:
