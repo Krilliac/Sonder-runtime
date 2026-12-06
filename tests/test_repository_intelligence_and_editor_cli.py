@@ -466,5 +466,27 @@ def test_repo_ranked_map_success_payload_redacts_host_paths_in_index_errors(tmp_
     )
     result = repo_ranked_map_agent_tools.run_repo_ranked_map({"path": str(tmp_path)})
     assert result["ok"] is True
-    assert str(tmp_path) not in json.dumps(result["errors"])
-    assert "secret.py" in json.dumps(result["errors"])
+    messages = [item["error"] for item in result["errors"]]
+    assert messages and all(str(tmp_path) not in message for message in messages)
+    assert all("<root>" in message for message in messages)
+    assert result["errors"][0]["path"] == "secret.py"
+
+
+def test_editor_confined_guard_refuses_sensitive_directory_and_outside_paths(tmp_path):
+    import pytest
+
+    from sonder_runtime.bootstrap.editor_stdio_cli import _confined_guard
+
+    repo = _sample_repo(tmp_path)
+    (repo / ".aws").mkdir()
+    sensitive = repo / ".aws" / "creds_helper.py"
+    sensitive.write_text("def helper():\n    return 1\n", encoding="utf-8")
+    outside = tmp_path / "outside.py"
+    outside.write_text("def out():\n    return 1\n", encoding="utf-8")
+    guard = _confined_guard(repo, allow_root=False)
+
+    assert guard(str(repo / "src" / "auth.py")) == str((repo / "src" / "auth.py").resolve())
+    with pytest.raises(PermissionError):
+        guard(str(sensitive))
+    with pytest.raises(PermissionError):
+        guard(str(outside))
