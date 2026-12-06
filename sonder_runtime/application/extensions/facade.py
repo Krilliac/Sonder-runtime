@@ -328,6 +328,20 @@ class ExtensionApplicationFacade:
 
     def start(self, experiment_id: str, authority: ExtensionAuthority) -> ExperimentSnapshot:
         authority.require("start")
+        definition = self._experiments.definition(experiment_id)
+        if (
+            definition.extension_id is None
+            or definition.scope is None
+            or definition.artifact_digest is None
+        ):
+            raise ExtensionRegistryError("experiment is not bound to a verified extension")
+        self._registry.require_verified_runnable(
+            definition.extension_id,
+            scope=definition.scope,
+            project_id=definition.project_id,
+            expected_artifact_digest=definition.artifact_digest,
+            expected_argv=definition.argv,
+        )
         return self._experiments.start(experiment_id)
 
     def stop(self, experiment_id: str, authority: ExtensionAuthority) -> ExperimentSnapshot:

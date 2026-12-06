@@ -11,7 +11,7 @@ from enum import StrEnum
 from hashlib import sha256
 import json
 import logging
-from typing import Iterable, Mapping
+from typing import Iterable
 
 from sonder_runtime.application.extensions.provenance_inventory import (
     ExtensionHealth as ProvenanceHealth,
@@ -19,6 +19,7 @@ from sonder_runtime.application.extensions.provenance_inventory import (
     ExtensionProvenanceAdmission,
     ProvenanceInventory,
     SignatureVerifier,
+    TrustLevel,
 )
 from sonder_runtime.application.extensions.quarantine import (
     QuarantineDecision,
@@ -353,6 +354,57 @@ class ExtensionRegistry:
 
     def get(self, extension_id: str, *, scope: ExtensionScope | str, project_id: str | None = None) -> ExtensionInstallRecord:
         return self._get(extension_id, scope, project_id)
+
+    def require_verified_runnable(
+        self,
+        extension_id: str,
+        *,
+        scope: ExtensionScope | str,
+        project_id: str | None = None,
+        expected_artifact_digest: str | None = None,
+        expected_argv: tuple[str, ...] | None = None,
+    ) -> ExtensionInstallRecord:
+        """Re-verify at launch time that an installation remains enabled and verified."""
+        record = self._get(extension_id, scope, project_id)
+        if not record.enabled or not record.healthy:
+            raise ExtensionRegistryError(
+                f"extension {extension_id!r} is not runnable: {record.health_state.value}"
+            )
+        if record.artifact is None or not record.artifact.verified:
+            raise ExtensionRegistryError(
+                f"extension {extension_id!r} has no verified artifact"
+            )
+        if not self._signatures_verified(record.manifest):
+            raise ExtensionRegistryError(
+                f"extension {extension_id!r} is not runnable: provenance-unverified"
+            )
+        try:
+            provenance = self._admission.inventory.record(record.extension_id)
+        except KeyError as error:
+            raise ExtensionRegistryError(
+                f"extension {extension_id!r} is not runnable: provenance-missing"
+            ) from error
+        if (
+            provenance.version != record.version
+            or provenance.manifest_digest != record.manifest_digest
+            or provenance.trust.level is TrustLevel.UNTRUSTED
+            or provenance.artifact_digest != record.artifact.artifact_digest
+        ):
+            raise ExtensionRegistryError(
+                f"extension {extension_id!r} is not runnable: provenance-mismatch"
+            )
+        if (
+            expected_artifact_digest is not None
+            and record.artifact.artifact_digest != expected_artifact_digest
+        ):
+            raise ExtensionRegistryError(
+                f"extension {extension_id!r} verified artifact changed since definition"
+            )
+        if expected_argv is not None and record.manifest.argv != expected_argv:
+            raise ExtensionRegistryError(
+                f"extension {extension_id!r} manifest argv changed since definition"
+            )
+        return record
 
     def snapshot(self) -> ExtensionRegistrySnapshot:
         records = tuple(self._records[key] for key in sorted(self._records))

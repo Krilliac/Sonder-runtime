@@ -247,6 +247,10 @@ class EphemeralExperimentManager:
             stats=experiment.host.stats if experiment.host is not None else None,
         )
 
+    def definition(self, experiment_id: str) -> ExperimentDefinition:
+        """Return the immutable definition for one registered experiment."""
+        return self._get(experiment_id).definition
+
     def snapshot(self) -> tuple[ExperimentSnapshot, ...]:
         """Return bounded operator-visible experiment state in stable order."""
         return tuple(

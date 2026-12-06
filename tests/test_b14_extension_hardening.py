@@ -31,7 +31,6 @@ from sonder_runtime.domain.extensions.manifest import ExtensionManifest
 from sonder_runtime.interfaces.http.facades.extensions import dispatch_extension_route
 from tests.extension_signature_fixtures import accept_all_signatures_for_tests
 
-
 SERVER = 'import json,sys; print(json.dumps({"type":"ready"}), flush=True); sys.stdin.read()'
 MANIFEST_ARGV = (sys.executable, "-c", SERVER)
 
@@ -171,3 +170,61 @@ def test_1_1_define_and_define_installed_take_argv_only_from_verified_manifest()
         assert launched_def.artifact_digest == sha256(b"verified-extension-bytes").hexdigest()
     finally:
         manager.close()
+
+
+def test_1_2_start_after_disable_quarantine_or_remove_refuses_before_spawn():
+    facade, manager, manifest, captured_defs = _verified_facade()
+    auth = _authority("define_installed", "disable", "enable", "start")
+    try:
+        # 1) Disable after define_installed must refuse start before any spawn.
+        facade.define_installed(
+            "exp-disabled",
+            manifest.extension_id,
+            scope="global",
+            project_id=None,
+            authority=auth,
+        )
+        facade.disable(manifest.extension_id, scope="global", project_id=None, authority=auth)
+        with pytest.raises(ExtensionRegistryError, match="not runnable"):
+            facade.start("exp-disabled", auth)
+        assert captured_defs == []
+
+        # 2) Re-enable, define a second experiment, then quarantine via crashes -> start refused.
+        facade.enable(manifest.extension_id, scope="global", project_id=None, authority=auth)
+        facade.define_installed(
+            "exp-quarantined",
+            manifest.extension_id,
+            scope="global",
+            project_id=None,
+            authority=auth,
+        )
+        for _ in range(manifest.health.crash_limit):
+            facade._registry.record_crash(manifest.extension_id, scope="global")
+        with pytest.raises(ExtensionRegistryError, match="not runnable"):
+            facade.start("exp-quarantined", auth)
+        assert captured_defs == []
+    finally:
+        manager.close()
+
+    # 3) Remove or verifier revocation after define_installed must refuse start before any spawn.
+    facade2, manager2, manifest2, captured_defs2 = _verified_facade()
+    try:
+        facade2.define_installed(
+            "exp-revoked",
+            manifest2.extension_id,
+            scope="global",
+            project_id=None,
+            authority=auth,
+        )
+        facade2._registry._signature_verifier = lambda _mat, _sig: False
+        with pytest.raises(ExtensionRegistryError):
+            facade2.start("exp-revoked", auth)
+        assert captured_defs2 == []
+
+        facade2._registry._signature_verifier = accept_all_signatures_for_tests
+        facade2._registry.remove(manifest2.extension_id, scope="global")
+        with pytest.raises(ExtensionRegistryError):
+            facade2.start("exp-revoked", auth)
+        assert captured_defs2 == []
+    finally:
+        manager2.close()
