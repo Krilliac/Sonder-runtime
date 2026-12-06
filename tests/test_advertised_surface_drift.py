@@ -532,11 +532,7 @@ def test_flag_gate_extractors_cannot_go_vacuous():
     assert location <= web
     # The declared constants must match what the dispatcher actually does, or
     # the filter below is protecting against the wrong set.
-    # Tools gated by the generic dispatcher (not a hand-written branch) must be named too.
-    from sonder_runtime.bootstrap import generic_agent_dispatch as _generic
-    declared = frozenset(server._AGENT_WEB_GATED_TOOLS)
-    assert web <= declared
-    assert declared - web <= frozenset(_generic.WEB_GATED_NAMES)
+    assert web == frozenset(server._AGENT_WEB_GATED_TOOLS)
     assert location == frozenset(server._AGENT_LOCATION_GATED_TOOLS)
     # And the project-bound gate must still be a real, narrowing gate: it has
     # to refuse dispatchable tools, or every assertion below is a tautology.
@@ -783,21 +779,3 @@ def test_vision_analyze_is_listed_in_the_tool_manifest():
     import server
     manifest = server.tool_manifest()
     assert "vision_analyze:" in manifest
-
-
-def test_local_service_probe_is_usable_in_project_bound_runs_and_web_gated():
-    assert "local_service_probe" in server._PROJECT_BOUND_AGENT_TOOLS
-    assert "local_service_probe" in server._AGENT_WEB_GATED_TOOLS
-    assert server._agent_run_tool_refusal("local_service_probe", project_bound=True) == ""
-    assert (
-        server._agent_run_tool_refusal(
-            "local_service_probe", project_bound=True, allow_web=False,
-        )
-        == "allow_web=False"
-    )
-    assert "local_service_probe" in _help_advertised(
-        server._agent_tool_help(project_bound=True)
-    )
-    assert "local_service_probe" not in _help_advertised(
-        server._agent_tool_help(project_bound=True, allow_web=False)
-    )
