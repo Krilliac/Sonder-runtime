@@ -28,26 +28,33 @@ from ...domain.extensions.artifact import ExtensionArtifactReceipt
 from ...domain.extensions.manifest import ExtensionDependency, ExtensionIdentity
 
 
-_INTERPRETER_CONTROL_EXACT = frozenset({
-    "PATH", "PATHEXT", "COMSPEC", "VIRTUAL_ENV", "SYSTEMROOT", "WINDIR",
-    "LD_PRELOAD", "LD_LIBRARY_PATH", "LD_AUDIT", "DYLD_INSERT_LIBRARIES",
-    "DYLD_LIBRARY_PATH", "DYLD_FRAMEWORK_PATH", "NODE_OPTIONS", "PERL5OPT",
-    "RUBYOPT", "JAVA_TOOL_OPTIONS", "_JAVA_OPTIONS",
-})
+_EXTENSION_ENV_PREFIXES = ("EXTENSION_", "SONDER_EXT_")
+_EXTENSION_ENV_NAME_MAX = 128
 
 
 def _reject_interpreter_control_environment(environment: Mapping[str, str] | None) -> None:
-    """Refuse request-supplied variables that make a child load attacker code.
+    """Allow only namespaced application variables in a request environment.
 
-    A manifest-bound argv is useless if the caller can still set PYTHONPATH
-    (``sitecustomize``), PYTHONSTARTUP, LD_PRELOAD and the like, which run
-    code inside the child before the extension's own entry point.
+    A manifest-bound argv is useless if the caller can still steer the child
+    interpreter: PYTHONPATH, APPDATA/HOME (user site ``.pth`` files),
+    ``__PYVENV_LAUNCHER__``, NODE_PATH, BASH_ENV, PERL5LIB, LD_PRELOAD and
+    many more run caller-chosen code before the extension's entry point.  A
+    denylist cannot be complete, so this is an allowlist: a name must carry an
+    ``EXTENSION_`` or ``SONDER_EXT_`` prefix (case-insensitive) and consist of
+    letters, digits and underscores; everything else is refused by default.
     """
     for key in environment or ():
-        upper = str(key).upper()
-        if upper in _INTERPRETER_CONTROL_EXACT or upper.startswith(("PYTHON", "LD_", "DYLD_")):
+        text = key if isinstance(key, str) else ""
+        upper = text.upper()
+        if (
+            not text
+            or len(text) > _EXTENSION_ENV_NAME_MAX
+            or not upper.startswith(_EXTENSION_ENV_PREFIXES)
+            or not all(ch.isascii() and (ch.isalnum() or ch == "_") for ch in text)
+        ):
             raise ExperimentInvalidDefinition(
-                f"environment variable {key!r} is interpreter-control and not allowed "
+                f"environment variable {key!r} is interpreter-control or not in the "
+                "EXTENSION_/SONDER_EXT_ namespace and is not allowed "
                 "for a manifest-bound extension experiment"
             )
 

@@ -312,7 +312,12 @@ def test_2_1_host_passes_interpreter_flags_and_sys_path_through_untouched(tmp_pa
 
 @pytest.mark.parametrize(
     "variable",
-    ["PYTHONPATH", "pythonstartup", "PYTHONHOME", "VIRTUAL_ENV", "PATH", "LD_PRELOAD", "DYLD_INSERT_LIBRARIES"],
+    [
+        "PYTHONPATH", "pythonstartup", "PYTHONHOME", "VIRTUAL_ENV", "PATH", "LD_PRELOAD",
+        "DYLD_INSERT_LIBRARIES", "APPDATA", "appdata", "HOME", "USERPROFILE", "userprofile",
+        "__PYVENV_LAUNCHER__", "__pyvenv_launcher__", "NODE_PATH", "BASH_ENV", "PERL5LIB",
+        "RUBYLIB", "XDG_DATA_HOME", "EXTENSION", "NOT_EXTENSION_X", "EXTENSION_BAD-NAME", "",
+    ],
 )
 def test_1_1_interpreter_control_environment_is_refused_for_bound_experiments(variable):
     facade, manager, manifest, captured_defs = _verified_facade()
@@ -337,7 +342,7 @@ def test_1_1_interpreter_control_environment_is_refused_for_bound_experiments(va
         assert response is not None and response.status_code == 400
         facade.define_installed(
             "env-ok", manifest.extension_id, scope="global", project_id=None,
-            environment={"EXTENSION_MODE": "demo"}, authority=auth,
+            environment={"EXTENSION_MODE": "demo", "sonder_ext_flag": "1"}, authority=auth,
         )
         assert captured_defs == []
     finally:
