@@ -9,7 +9,7 @@ from dataclasses import dataclass
 import json
 import hashlib
 
-from .agent_work_coverage import validation_covers, verification_covers
+from .agent_work_coverage import context_pack_header, validation_covers, verification_covers
 
 _MAX_BYTES = 48 * 1024
 _MAX_RECORDS = 256
@@ -41,10 +41,9 @@ def _context_pack_facts(observation):
     bodies that follow are unbounded (and may quote those strings), so they are
     never retained in the bounded ledger.
     """
-    parts = observation.split("\n\n", 2)
-    if (len(parts) >= 2 and parts[0].startswith("context pack:")
-            and parts[1].startswith("pack-truncated:")):
-        return parts[0][:1024] + "\n\n" + parts[1].split("\n", 1)[0][:256]
+    header = context_pack_header(observation)
+    if header is not None:
+        return header[0][:1024] + "\n\n" + header[1][:256]
     return ""
 
 

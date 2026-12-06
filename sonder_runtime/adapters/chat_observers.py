@@ -86,3 +86,37 @@ def timed_callable(
 
 
 __all__ = ["notify", "timed_callable", "timed_model_call"]
+
+
+class _TimedGenerate:
+    """A generate callable that reports each call as one backend sample.
+
+    Attribute reads (``last_usage``, ``last_response_meta`` and any other state
+    the generator sets after a call) go to the wrapped callable at read time,
+    so they never go stale the way a ``functools.wraps`` copy would.
+    """
+
+    def __init__(self, observer: Callable[..., Any], cloud: bool, call: Callable[..., Any]) -> None:
+        self._observer = observer
+        self._cloud = cloud
+        self._call = call
+
+    def __call__(self, *args: Any, **kwargs: Any) -> Any:
+        return timed_model_call(self._observer, self._cloud, self._call, *args, **kwargs)
+
+    def __getattr__(self, name: str) -> Any:
+        return getattr(self._call, name)
+
+
+def timed_generate(
+    observer: Callable[..., Any] | None, cloud: bool, call: Callable[..., Any],
+) -> Callable[..., Any]:
+    """Wrap a generate callable so only its own time is sampled, once per call.
+
+    Used where the generate call sits inside a larger step (embedding,
+    retrieval, database writes) that must not count as model time.  With no
+    observer ``call`` is returned unchanged.
+    """
+    if observer is None:
+        return call
+    return _TimedGenerate(observer, cloud, call)

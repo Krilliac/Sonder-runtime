@@ -311,6 +311,40 @@ def mutation_record(tool_name, args) -> dict:
 _FILE_READ_VALIDATION_EXTENSIONS = frozenset({".md", ".txt", ".json", ".csv", ".yaml", ".yml", ".toml", ".xml"})
 
 
+_CONTEXT_PACK_ERRORS_ZERO = re.compile(r"(?:^|\s)errors=0(?:\s|$)")
+
+
+def context_pack_header(observation):
+    """Return the host-written ``(summary, truncation)`` lines of a pack, or None.
+
+    The pack is ``summary``, a blank line, ``truncation``, a blank line, then
+    file bodies. Only the first two blocks are host text; bodies may quote any
+    header string, so nothing past the second block is ever consulted.
+    """
+    parts = str(observation or "").split("\n\n", 2)
+    if len(parts) < 2:
+        return None
+    summary = parts[0]
+    truncation = parts[1].split("\n", 1)[0]
+    if "\n" in summary or not summary.startswith("context pack:"):
+        return None
+    if not truncation.startswith("pack-truncated:"):
+        return None
+    return summary, truncation
+
+
+def context_pack_header_clean(observation):
+    """True when the pack's own header reports errors=0 and pack-truncated: false."""
+    header = context_pack_header(observation)
+    if header is None:
+        return False
+    summary, truncation = header
+    return bool(
+        _CONTEXT_PACK_ERRORS_ZERO.search(summary)
+        and truncation.rstrip() == "pack-truncated: false"
+    )
+
+
 def validation_covers(tool_name, args, mutations, observation=""):
     """Require validators to touch changed disk state, not equivalent draft code."""
     args = args if isinstance(args, dict) else {}
@@ -531,8 +565,7 @@ def validation_covers(tool_name, args, mutations, observation=""):
         text = str(observation or "")
         return bool(
             paths
-            and "errors=0" in text
-            and "pack-truncated: false" in text
+            and context_pack_header_clean(text)
             and all(
                 path in pack
                 and os.path.splitext(path)[1].lower() in _FILE_READ_VALIDATION_EXTENSIONS

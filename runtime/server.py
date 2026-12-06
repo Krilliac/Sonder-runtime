@@ -3919,7 +3919,7 @@ def _capture_preferences(conn, text, source_interaction=None, scope="global"):
 def _answer(conn, prompt, model, effective_system, temperature, num_predict,
             num_ctx, session_id, project, history, trace=False,
             tier="sonder", cloud=False, augment=True,
-            allow_cloud_fallback=True, top_k=None):
+            allow_cloud_fallback=True, top_k=None, model_call_observer=None):
     """Core answer path shared by the tool and serve: (optionally) augment
     (facts/lessons/recall), generate with `history`, capture. Returns
     (response, interaction_id, trace_ctx).
@@ -3946,6 +3946,7 @@ def _answer(conn, prompt, model, effective_system, temperature, num_predict,
         _make_generate, prompt, model, effective_system, temperature, num_predict, num_ctx,
         cloud=cloud, allow_cloud_fallback=allow_cloud_fallback, text_only=True, top_k=top_k,
     )
+    gen = _chat_observers.timed_generate(model_call_observer, cloud, gen)  # samples only the generate call, not embedding/retrieval/DB
     qv = embeddings.embed(prompt)
     if not embeddings.valid_vector(qv):
         qv = None
@@ -7068,8 +7069,7 @@ def _answer_with_history_impl(
                     # Even clean/cloud teacher turns retain their explicit project so a
                     # later grounded outcome cannot become an unscoped raw recall.
                     capture_project = project_id
-                    response, iid, trace_ctx = _chat_observers.timed_model_call(
-                        model_call_observer, cloud, _answer,
+                    response, iid, trace_ctx = _answer(
                         conn, prompt, model, effective_system, temperature, reply_num_predict, req_ctx,
                         session_id, capture_project, history or None, trace=trace,
                         # ``augment`` is an HTTP-owned privacy boundary.  A model
@@ -7078,7 +7078,8 @@ def _answer_with_history_impl(
                         # disabled.
                         tier=tier_label, cloud=cloud,
                         augment=bool(augment and model_augment),
-                        allow_cloud_fallback=_allow_cloud_fallback_for_target(tier_label), **top_k_kw,
+                        allow_cloud_fallback=_allow_cloud_fallback_for_target(tier_label),
+                        model_call_observer=model_call_observer, **top_k_kw,
                     )
                     _capture_turn(model, tier_label, trace_ctx, prompt, response, iid)
                     if iid is not None:

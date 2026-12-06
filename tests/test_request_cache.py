@@ -218,6 +218,8 @@ def test_serve_temperature_default_and_clamping(monkeypatch):
 
 # --- server: generation wiring --------------------------------------------
 
+_REAL_ANSWER = server._answer
+
 
 class _Connection:
     def close(self):
@@ -272,7 +274,7 @@ def _install_generation_fakes(monkeypatch, *, model, cloud, tier_label,
     def fake_answer(conn, prompt, selected_model, effective_system, temperature,
                     num_predict, num_ctx, session_id, project, history,
                     trace=False, tier="sonder", cloud=False, augment=True,
-                    allow_cloud_fallback=True, top_k=None):
+                    allow_cloud_fallback=True, top_k=None, model_call_observer=None):
         calls.append({"model": selected_model, "temperature": temperature,
                       "learning": True})
         return "learned answer", None, {}
@@ -833,3 +835,53 @@ def test_tool_loop_reports_one_sample_per_backend_request_excluding_tool_time(mo
     assert calls == []
     assert [(cloud, result) for cloud, result, _ in seen] == [(False, "ok"), (False, "ok")]
     assert all(seconds < 0.2 for _, _, seconds in seen)
+
+
+def test_learn_route_samples_only_the_generate_call(monkeypatch):
+    """Embedding, retrieval and DB writes in ``_answer`` are not model time."""
+    import time
+    import orchestrator
+
+    real_answer = _REAL_ANSWER
+    calls = _install_generation_fakes(
+        monkeypatch, model="local:latest", cloud=False, tier_label="general",
+        learn=True,
+    )
+    monkeypatch.setattr(server, "_answer", real_answer)
+    from sonder_runtime.adapters import chat_run_backend
+    monkeypatch.setattr(
+        chat_run_backend, "maybe_answer_chat_tools", lambda **kwargs: (False, None),
+    )
+    monkeypatch.setattr(
+        server.playbook_context, "augment", lambda system, *a, **k: (system, None),
+    )
+    monkeypatch.setattr(
+        server._chat_tool_manifest, "manifest_last", lambda system, pair: pair,
+    )
+
+    def slow_embed(_prompt):
+        time.sleep(0.4)  # context preparation, not model time
+        return None
+
+    monkeypatch.setattr(server.embeddings, "embed", slow_embed)
+    monkeypatch.setattr(server.embeddings, "valid_vector", lambda _vector: False)
+
+    def fake_run_with_learning(conn, prompt, tier, gen, **kwargs):
+        time.sleep(0.4)  # retrieval / DB writes before the generate call
+        response = gen(prompt)
+        time.sleep(0.4)  # DB writes after it
+        return response, "iid"
+
+    monkeypatch.setattr(orchestrator, "run_with_learning", fake_run_with_learning)
+    monkeypatch.setattr(server._reference_lookup_lanes, "mark_learning_skip", lambda *a: None)
+    monkeypatch.setattr(server.playbook_context, "record_usage", lambda *a: None)
+    monkeypatch.setattr(server._prefix_cache, "observe_chat_turn", lambda *a, **k: None)
+    monkeypatch.setattr(server, "_capture_preferences", lambda *a, **k: None)
+    monkeypatch.setattr(server.memory_store, "get_interaction", lambda *a: {})
+    seen, observer = _model_call_recorder()
+
+    server.answer_with_history("hello", [], tier="general", model_call_observer=observer)
+
+    assert [model for model in (c["model"] for c in calls)] == ["local:latest"]
+    assert [(cloud, result) for cloud, result, _ in seen] == [(False, "ok")]
+    assert seen[0][2] < 0.2
