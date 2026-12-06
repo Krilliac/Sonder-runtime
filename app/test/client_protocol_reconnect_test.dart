@@ -394,4 +394,112 @@ void main() {
       }, () => client);
     },
   );
+
+  test(
+    'a control snapshot never fabricates a permission mode: a differing name re-reads the full mode, and an unreadable mode stays not known',
+    () async {
+      var modeReadable = true;
+      var serverMode = 'manual';
+      var serverElevated = false;
+      var streamMode = 'manual';
+      var sequence = 0;
+
+      final client = MockClient((request) async {
+        final path = request.url.path;
+        if (path == '/v1/client/schema') {
+          return http.Response(
+            jsonEncode(_schemaPayload(_digestA, 'control.inst1')),
+            200,
+            headers: {'content-type': 'application/json'},
+          );
+        }
+        if (path == '/v1/permission-mode') {
+          if (!modeReadable) return http.Response('{}', 500);
+          return http.Response(
+            jsonEncode({
+              'mode': serverMode,
+              'label': serverMode,
+              'elevated': serverElevated,
+              'elevation_reason': serverElevated ? 'raised on the host' : '',
+              'modes': [
+                {'name': 'manual', 'label': 'manual', 'blurb': 'ask first'},
+                {'name': 'auto', 'label': 'auto', 'blurb': 'run freely'},
+              ],
+            }),
+            200,
+            headers: {'content-type': 'application/json'},
+          );
+        }
+        if (path == '/v1/client/reconnect') {
+          sequence += 1;
+          return http.Response(
+            jsonEncode({
+              'type': 'reconnect_response',
+              'version': 1,
+              'freshness': {
+                'state': 'current',
+                'expected_digest': _digestA,
+                'advertised_digest': _digestA,
+                'reason': 'schema digest matches runtime',
+              },
+              'results': [
+                {
+                  'stream_id': 'control.inst1',
+                  'disposition': 'resumed',
+                  'reason': '',
+                  'batch': {
+                    'events': [
+                      _controlEvent('control.inst1', sequence, streamMode),
+                    ],
+                    'has_more': false,
+                    'next_watermark': sequence,
+                    'snapshot': null,
+                  },
+                },
+              ],
+            }),
+            200,
+            headers: {'content-type': 'application/json'},
+          );
+        }
+        return http.Response('{}', 404);
+      });
+
+      await http.runWithClient(() async {
+        final backend = SonderApiChatBackend(
+          baseUrl: 'https://host.test:11435',
+          apiKey: 'test-api-key',
+        );
+        final controller = ChatController(backend, model: 'sonder');
+        addTearDown(controller.dispose);
+
+        await controller.refreshClientSchema();
+        await controller.refreshPermissionMode();
+        expect(controller.permissionMode?.mode, 'manual');
+        expect(controller.permissionMode?.elevated, isFalse);
+
+        // The stream names a new mode. Elevation is not on the stream, so the
+        // whole mode must come from the server, not from the cached one.
+        serverMode = 'auto';
+        serverElevated = true;
+        streamMode = 'auto';
+        await controller.reconcileClientStreams();
+        expect(controller.permissionMode?.mode, 'auto');
+        expect(controller.permissionMode?.elevated, isTrue);
+        expect(controller.permissionMode?.elevationReason,
+            'raised on the host');
+
+        // The stream names another mode but the mode cannot be read: the
+        // mode is "not known" (null), never a mode built from the bare name.
+        modeReadable = false;
+        streamMode = 'manual';
+        await controller.reconcileClientStreams();
+        expect(controller.permissionMode, isNull);
+
+        // Still not known on the next snapshot of the same name.
+        await controller.reconcileClientStreams();
+        expect(controller.permissionMode, isNull);
+      }, () => client);
+    },
+  );
 }

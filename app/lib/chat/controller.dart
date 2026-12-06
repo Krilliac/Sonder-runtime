@@ -1450,34 +1450,26 @@ class ChatController extends ChangeNotifier {
     }
   }
 
-  void _applyControlSnapshotState(Map<String, dynamic> state) {
+  /// The permission mode a control snapshot names, or null when it names
+  /// none. The stream carries only the mode name, never elevation, the
+  /// bypass grant or the matrix, so it is a change signal and not a mode.
+  String? _controlSnapshotMode(Map<String, dynamic> state) {
     final rawMode = state['permission_mode']?.toString().trim() ?? '';
-    if (rawMode.isEmpty) return;
-    final current = _mode;
-    if (current?.mode == rawMode) return;
-    if (current != null) {
-      PermissionModeOption? option;
-      for (final item in current.modes) {
-        if (item.name == rawMode) {
-          option = item;
-          break;
-        }
-      }
-      _mode = PermissionMode(
-        mode: rawMode,
-        label: option?.label ?? rawMode,
-        blurb: option?.blurb ?? '',
-        elevated: current.elevated,
-        elevationReason: current.elevationReason,
-        canBypass: current.canBypass,
-        modes: current.modes,
-        matrix: const {},
-      );
-    } else {
-      _mode = PermissionMode(mode: rawMode, label: rawMode);
+    return rawMode.isEmpty ? null : rawMode;
+  }
+
+  /// Re-read the permission mode after a control snapshot named [streamMode].
+  ///
+  /// A differing name drops the cached mode to "not known" and asks the
+  /// server for the whole mode, so a partial mode is never shown. While a
+  /// switch is in flight its own response decides the mode.
+  Future<void> _reconcileModeWithControlStream(String streamMode) async {
+    if (_switchingMode || _mode?.mode == streamMode) return;
+    if (_mode != null) {
+      _mode = null;
+      _notify();
     }
-    _lastKnownMode = _mode;
-    _notify();
+    await refreshPermissionMode();
   }
 
   /// Reconcile resumable control streams via `POST /v1/client/reconnect`.
@@ -1493,6 +1485,7 @@ class ChatController extends ChangeNotifier {
       }
       var schemaRefreshed = false;
       var streamReset = false;
+      String? streamMode;
       for (var step = 0; step < 8; step++) {
         final cursors = [
           for (final s in schema!.streams)
@@ -1565,17 +1558,21 @@ class ChatController extends ChangeNotifier {
           final batch = result.batch;
           if (batch == null) continue;
           if (batch.snapshot != null) {
-            _applyControlSnapshotState(batch.snapshot!.state);
+            streamMode =
+                _controlSnapshotMode(batch.snapshot!.state) ?? streamMode;
           }
           for (final event in batch.events) {
             if (event.eventType == 'control.snapshot') {
-              _applyControlSnapshotState(event.payload);
+              streamMode = _controlSnapshotMode(event.payload) ?? streamMode;
             }
           }
           _streamWatermarks[result.streamId] = batch.nextWatermark;
           if (batch.hasMore) hasMore = true;
         }
         if (!hasMore) break;
+      }
+      if (streamMode != null) {
+        await _reconcileModeWithControlStream(streamMode);
       }
       return lastResponse;
     } catch (_) {
