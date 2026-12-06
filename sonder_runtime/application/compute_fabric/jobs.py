@@ -57,7 +57,6 @@ _ENVIRONMENT = re.compile(r"^[A-Za-z_][A-Za-z0-9_]{0,127}$")
 _OPTION = re.compile(r"^--?[A-Za-z0-9][A-Za-z0-9_-]{0,63}$")
 _BOUNDED_OPTION_VALUE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._+:-]{0,127}$")
 _SHA256 = re.compile(r"^[0-9a-f]{64}$")
-_TRANSFER_ARTIFACT_ID = re.compile(r"^[0-9a-f]{32}$")
 _TERMINAL_RECEIPT_STATES = frozenset({"succeeded", "failed", "cancelled", "interrupted"})
 _REMOTE_JOB_STATES = frozenset({
     "pending", "claimed", "running", "paused", "cancelling",
@@ -476,7 +475,6 @@ class RemoteArtifactReceipt:
     size_bytes: int
     mime_type: str
     sha256: str
-    transfer_artifact_id: str | None = None
 
     def __post_init__(self) -> None:
         _relative(self.name, "artifact name", allow_dot=False)
@@ -486,11 +484,6 @@ class RemoteArtifactReceipt:
             raise ValueError("artifact MIME type must be bounded")
         if not isinstance(self.sha256, str) or not _SHA256.fullmatch(self.sha256):
             raise ValueError("artifact digest must be SHA-256")
-        if self.transfer_artifact_id is not None and (
-            not isinstance(self.transfer_artifact_id, str)
-            or not _TRANSFER_ARTIFACT_ID.fullmatch(self.transfer_artifact_id)
-        ):
-            raise ValueError("artifact transfer_artifact_id must be a 32-hex identifier")
 
 
 @dataclass(frozen=True, slots=True)
@@ -1059,6 +1052,11 @@ class ComputeJobWorker:
         return Path(tempfile.gettempdir()) / "sonder-compute-artifacts"
 
     @staticmethod
+    def _spool_unlink_rank(name: str) -> tuple[int, str]:
+        order = {"binding.json": 1, "receipt.json": 2, "tombstone.json": 3}
+        return (order.get(name, 0), name)
+
+    @staticmethod
     def _snapshot_revision(items: tuple[Any, ...]) -> int:
         digest = hashlib.new("sha256", repr(items).encode("utf-8")).digest()
         return max(1, int.from_bytes(digest[:7], "big"))
@@ -1127,6 +1125,8 @@ class ComputeJobWorker:
     def _inspect_spool_directory_locked(
         self,
         directory: Path,
+        *,
+        now: datetime,
     ) -> tuple[
         ArtifactCacheEntry,
         int,
@@ -1159,29 +1159,46 @@ class ComputeJobWorker:
 
         stage_tombstone: ArtifactTombstone | None = None
         remote_job_id: str | None = None
-        if has_tombstone or marker_exists:
+        marker_stat = marker.stat() if marker_exists else None
+        # Only a stage past its idle window, or one already carrying a
+        # tombstone, can be a deletion candidate: only those pay for reading
+        # and hashing the marker.  Every other stage is a stat-only entry that
+        # plan_artifact_gc retains for its retention window regardless.
+        needs_identity = has_tombstone or (
+            marker_stat is not None
+            and now - (_SPOOL_EPOCH + timedelta(seconds=marker_stat.st_mtime))
+            >= timedelta(seconds=self._artifact_retention_seconds)
+        )
+        raw_marker = b""
+        if has_tombstone or (marker_exists and needs_identity):
             stage, _ = self._artifact_root.child(directory.name)
             with stage:
                 if has_tombstone:
                     stage_tombstone = self._read_stage_tombstone(
                         stage, expected_artifact_id=directory.name,
                     )
-                if marker_exists:
+                if marker_exists and needs_identity:
                     try:
                         raw_marker = stage.read_bytes(marker.name, max_bytes=256 * 1024)
                     except (ArtifactSpoolError, OSError) as exc:
                         raise InvalidInput(
                             "compute artifact spool binding is unavailable"
                         ) from exc
-        if marker_exists:
-            marker_stat = marker.stat()
+        if marker_stat is not None:
             stamp = marker_stat.st_mtime
-            digest = hashlib.new("sha256", raw_marker).hexdigest()
             prefix = "receipt" if marker.name == "receipt.json" else "binding"
             version = f"{prefix}-v1"
-            try:
-                parsed = json.loads(raw_marker.decode("utf-8"))
-            except (UnicodeError, ValueError):
+            if needs_identity:
+                digest = hashlib.new("sha256", raw_marker).hexdigest()
+                try:
+                    parsed = json.loads(raw_marker.decode("utf-8"))
+                except (UnicodeError, ValueError):
+                    parsed = None
+            else:
+                digest = hashlib.new(
+                    "sha256",
+                    f"{marker.name}:{marker_stat.st_size}:{marker_stat.st_mtime_ns}".encode(),
+                ).hexdigest()
                 parsed = None
             if isinstance(parsed, dict):
                 req_sha = parsed.get("request_sha256")
@@ -1229,6 +1246,7 @@ class ComputeJobWorker:
         *,
         excluded_artifact_id: str,
         exclude_job: str,
+        reference_needed: frozenset[str],
     ) -> ArtifactReferencePage:
         with self._lock:
             by_job = dict(self._by_job)
@@ -1256,6 +1274,11 @@ class ComputeJobWorker:
                         revision=1,
                     )
                 )
+                continue
+            if entry.artifact_id not in reference_needed:
+                # Inside its retention window and without a tombstone the stage
+                # is retained whatever its owner says; skip receipt lookups and
+                # provider polls for it.
                 continue
             _dir, _bytes, marker_job_id, _fp = stage_meta[entry.artifact_id]
             receipt = by_key.get(entry.artifact_id)
@@ -1347,7 +1370,7 @@ class ComputeJobWorker:
         stage_meta: dict[str, tuple[Path, int, str | None, tuple[str | None, int, int]]] = {}
         for directory in counted_directories(root, max_directories=4096):
             entry, stage_bytes, remote_job_id, stage_tombstone, fingerprint = (
-                self._inspect_spool_directory_locked(directory)
+                self._inspect_spool_directory_locked(directory, now=current)
             )
             raw_candidates.append(entry)
             stage_meta[entry.artifact_id] = (
@@ -1359,11 +1382,19 @@ class ComputeJobWorker:
         candidates = tuple(sorted(raw_candidates, key=lambda item: item.key))
         candidate_revision = self._snapshot_revision(candidates)
         if references is None:
+            idle_after = timedelta(seconds=self._artifact_retention_seconds)
+            tombstoned_ids = {item.artifact_id for item in discovered_tombstones}
             reference_page = self._discover_spool_references(
                 candidates,
                 stage_meta,
                 excluded_artifact_id=excluded,
                 exclude_job=exclude_job,
+                reference_needed=frozenset(
+                    entry.artifact_id
+                    for entry in candidates
+                    if entry.artifact_id in tombstoned_ids
+                    or current - entry.last_accessed_at >= idle_after
+                ),
             )
         else:
             extra_refs = list(references.items)
@@ -1461,19 +1492,13 @@ class ComputeJobWorker:
                 )
             )
 
-        revisions_match = (
-            plan.candidate_revision == candidate_revision
-            and plan.reference_revision == reference_page.revision
-            and plan.tombstone_revision == tombstone_page.revision
-        )
         decisions_by_id = {item.artifact_id: item for item in plan.decisions}
         total = jobs = 0
         for entry in candidates:
             directory, stage_bytes, _job_id, expected_fp = stage_meta[entry.artifact_id]
             decision = decisions_by_id.get(entry.artifact_id)
             if (
-                revisions_match
-                and decision is not None
+                decision is not None
                 and decision.action is ArtifactGcAction.DELETE
                 and decision.key == entry.key
                 and self._stage_fingerprint(directory) == expected_fp
@@ -1496,11 +1521,14 @@ class ComputeJobWorker:
                             self._serialize_tombstone(decision.tombstone),
                         )
                         stage_files.append("tombstone.json")
-                    for filename in stage_files:
-                        if filename != "tombstone.json":
-                            stage.unlink(filename)
-                    if "tombstone.json" in stage_files:
-                        stage.unlink("tombstone.json")
+                    # Snapshots first, then the identity markers in a fixed
+                    # order with the tombstone last, so a crash part-way leaves
+                    # a stage whose identity is still derivable (from the
+                    # remaining marker, or from the tombstone alone).
+                    for filename in sorted(
+                        stage_files, key=self._spool_unlink_rank
+                    ):
+                        stage.unlink(filename)
                 os.rmdir(directory)
                 continue
             jobs += 1
@@ -1526,42 +1554,6 @@ class ComputeJobWorker:
                 enforce_budget=False,
             )
             return plan
-
-    def record_artifact_tombstone(
-        self,
-        remote_job_id: str,
-        *,
-        kind: ArtifactTombstoneKind,
-        reason: str,
-        now: datetime | None = None,
-        revision: int | None = None,
-    ) -> ArtifactTombstone:
-        """Persist a digest/version-bound retention or deletion tombstone on a spool stage."""
-        _identity(remote_job_id, "remote_job_id")
-        current = datetime.now(timezone.utc) if now is None else now
-        job_key = hashlib.new("sha256", remote_job_id.encode("utf-8")).hexdigest()
-        with self._artifact_lock_for(remote_job_id), locked_spool(self._artifact_root.path):
-            directory = self._artifact_root.path / job_key
-            if not directory.is_dir():
-                raise NotFound("compute artifact snapshot has expired")
-            entry, _bytes, _job_id, _prior, _fp = self._inspect_spool_directory_locked(
-                directory
-            )
-            marker = ArtifactTombstone(
-                artifact_id=entry.artifact_id,
-                digest=entry.digest,
-                version=entry.version,
-                kind=kind,
-                revision=entry.revision if revision is None else revision,
-                created_at=current,
-                reason=reason,
-            )
-            stage, _ = self._artifact_root.child(job_key)
-            with stage:
-                if stage.exists("tombstone.json"):
-                    stage.unlink("tombstone.json")
-                stage.write_json_once("tombstone.json", self._serialize_tombstone(marker))
-            return marker
 
     def _artifact_spool_usage_locked(self, *, exclude_job: str) -> tuple[int, int]:
         """Count published and interrupted bytes; expire receipts via plan_artifact_gc.
@@ -1659,7 +1651,6 @@ class ComputeJobWorker:
                     size_bytes=row["size_bytes"],
                     mime_type=row["mime_type"],
                     sha256=row["sha256"],
-                    transfer_artifact_id=row.get("transfer_artifact_id"),
                 )
             except (KeyError, TypeError, ValueError) as exc:
                 raise InvalidInput("compute artifact snapshot receipt is invalid") from exc
@@ -1691,11 +1682,6 @@ class ComputeJobWorker:
                 "size_bytes": artifact.size_bytes,
                 "mime_type": artifact.mime_type,
                 "sha256": artifact.sha256,
-                **(
-                    {"transfer_artifact_id": artifact.transfer_artifact_id}
-                    if artifact.transfer_artifact_id is not None
-                    else {}
-                ),
             }
             for artifact in artifacts
         ]

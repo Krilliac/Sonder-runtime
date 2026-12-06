@@ -77,8 +77,7 @@ _JOB_RECEIPT_REQUIRED_FIELDS = _JOB_RECEIPT_FIELDS - {
     "output_truncated",
     "artifact_error",
 }
-_ARTIFACT_REQUIRED_FIELDS = {"name", "size_bytes", "mime_type", "sha256"}
-_ARTIFACT_FIELDS = _ARTIFACT_REQUIRED_FIELDS | {"transfer_artifact_id"}
+_ARTIFACT_FIELDS = {"name", "size_bytes", "mime_type", "sha256"}
 
 
 def snapshot_to_wire(snapshot: NodeSnapshot) -> dict[str, Any]:
@@ -243,11 +242,6 @@ def job_receipt_to_wire(receipt: RemoteJobReceipt) -> dict[str, Any]:
                 "size_bytes": artifact.size_bytes,
                 "mime_type": artifact.mime_type,
                 "sha256": artifact.sha256,
-                **(
-                    {"transfer_artifact_id": artifact.transfer_artifact_id}
-                    if artifact.transfer_artifact_id is not None
-                    else {}
-                ),
             }
             for artifact in receipt.artifacts
         ],
@@ -270,11 +264,7 @@ def job_receipt_from_wire(payload: Mapping[str, Any]) -> RemoteJobReceipt:
         raise ValueError("compute job artifacts must be a bounded array")
     artifacts: list[RemoteArtifactReceipt] = []
     for raw in raw_artifacts:
-        if (
-            not isinstance(raw, Mapping)
-            or not _ARTIFACT_REQUIRED_FIELDS.issubset(raw)
-            or set(raw) - _ARTIFACT_FIELDS
-        ):
+        if not isinstance(raw, Mapping) or set(raw) != _ARTIFACT_FIELDS:
             raise ValueError("compute artifact fields do not match the bounded schema")
         artifacts.append(RemoteArtifactReceipt(**dict(raw)))
     try:

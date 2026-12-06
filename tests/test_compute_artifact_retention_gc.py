@@ -26,10 +26,12 @@ from sonder_runtime.application.execution.process_jobs import (
 )
 from sonder_runtime.application.ports.jobs import JobIdentity, JobRecord, JobStatus
 from sonder_runtime.bootstrap import managed_http_runtime
+from sonder_runtime.application.compute_fabric.artifact_spool import PrivateDirectoryAnchor
 from sonder_runtime.domain.artifact_retention import (
     ArtifactGcAction,
     ArtifactGcReason,
     ArtifactReferencePage,
+    ArtifactTombstone,
     ArtifactTombstoneKind,
 )
 from sonder_runtime.domain.common.errors import NotFound
@@ -101,6 +103,49 @@ def _envelope(idem: str = "idem-1", controller: str = "controller-1") -> RemoteJ
 def _stage_dir(worker: ComputeJobWorker, remote_job_id: str) -> Path:
     key = hashlib.sha256(remote_job_id.encode("utf-8")).hexdigest()
     return worker._artifact_root.path / key
+
+
+def _write_tombstone(
+    worker: ComputeJobWorker,
+    remote_job_id: str,
+    kind: ArtifactTombstoneKind,
+    reason: str,
+) -> None:
+    """Persist a tombstone bound to the stage's full identity (as an operator tool would)."""
+    directory = _stage_dir(worker, remote_job_id)
+    far_future = datetime.now(timezone.utc) + timedelta(days=3650)
+    entry = worker._inspect_spool_directory_locked(directory, now=far_future)[0]
+    marker = ArtifactTombstone(
+        artifact_id=entry.artifact_id,
+        digest=entry.digest,
+        version=entry.version,
+        kind=kind,
+        revision=entry.revision,
+        created_at=datetime.now(timezone.utc),
+        reason=reason,
+    )
+    stage, _ = worker._artifact_root.child(directory.name)
+    with stage:
+        stage.write_json_once("tombstone.json", worker._serialize_tombstone(marker))
+
+
+class _ReversedScandir:
+    """Directory listing in reverse order, as an arbitrary POSIX scandir may return."""
+
+    def __init__(self, items) -> None:
+        self._items = items
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *exc) -> None:
+        return None
+
+    def __iter__(self):
+        return iter(self._items)
+
+    def close(self) -> None:
+        return None
 
 
 def test_expired_terminal_spool_is_evicted_via_plan_artifact_gc(
@@ -208,17 +253,19 @@ def test_retention_and_deletion_tombstones_govern_spool_eviction(tmp_path: Path)
         # Age the held stage beyond retention window, but pin it with RETENTION tombstone.
         old = datetime.now(timezone.utc) - timedelta(seconds=7200)
         os.utime(stage_hold / "receipt.json", (old.timestamp(), old.timestamp()))
-        worker.record_artifact_tombstone(
+        _write_tombstone(
+            worker,
             job_hold.remote_job_id,
-            kind=ArtifactTombstoneKind.RETENTION,
-            reason="incident forensic hold",
+            ArtifactTombstoneKind.RETENTION,
+            "incident forensic hold",
         )
 
         # Keep stage_purge fresh inside retention window, but mark DELETION tombstone.
-        worker.record_artifact_tombstone(
+        _write_tombstone(
+            worker,
             job_purge.remote_job_id,
-            kind=ArtifactTombstoneKind.DELETION,
-            reason="operator purge",
+            ArtifactTombstoneKind.DELETION,
+            "operator purge",
         )
 
         plan = worker.run_artifact_gc()
@@ -288,7 +335,7 @@ def test_managed_http_runtime_runs_compute_artifact_gc_on_ready_and_interval(
         worker.status(second.remote_job_id)
         second_stage = _stage_dir(worker, second.remote_job_id)
 
-        application = SimpleNamespace(compute_job_worker=lambda: worker)
+        application = SimpleNamespace(built_compute_job_worker=lambda: worker)
         now_mono = [100.0]
         step = [0]
 
@@ -334,3 +381,130 @@ def test_managed_http_runtime_runs_compute_artifact_gc_on_ready_and_interval(
         assert not second_stage.exists()
     finally:
         worker.close()
+
+
+def test_managed_gc_never_builds_the_compute_worker() -> None:
+    built: list[str] = []
+
+    def factory():
+        built.append("built")
+        raise AssertionError("GC must not build the compute worker")
+
+    application = SimpleNamespace(
+        compute_job_worker=factory, built_compute_job_worker=lambda: None
+    )
+    assert managed_http_runtime.run_compute_artifact_gc(application) is None
+    assert built == []
+
+
+def test_fresh_stages_are_scanned_without_reading_markers(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    (tmp_path / "tests").mkdir()
+    (tmp_path / "tests" / "report.json").write_bytes(b"fresh")
+    worker = ComputeJobWorker(
+        worker_id="worker-1",
+        catalog={"pytest": _entry()},
+        workspace_mappings={"sonder": tmp_path},
+        provider=_Provider(terminal=True),
+        artifact_retention_seconds=3600,
+    )
+    try:
+        first = worker.submit(_envelope("idem-fresh", "ctrl-fresh"))
+        worker.status(first.remote_job_id)
+        reads: list[str] = []
+        real_read = PrivateDirectoryAnchor.read_bytes
+
+        def spy_read(self, name, *, max_bytes):
+            reads.append(name)
+            return real_read(self, name, max_bytes=max_bytes)
+
+        monkeypatch.setattr(PrivateDirectoryAnchor, "read_bytes", spy_read)
+        total, jobs = worker._artifact_spool_usage_locked(exclude_job="unrelated-job")
+        assert jobs == 1 and total > 0
+        assert reads == []
+    finally:
+        worker.close()
+
+
+@pytest.mark.parametrize("crash_after", [1, 2, 3, 4])
+def test_partial_delete_crash_leaves_a_reclaimable_stage(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, crash_after: int
+) -> None:
+    (tmp_path / "tests").mkdir()
+    (tmp_path / "tests" / "report.json").write_bytes(b"crash-me")
+    worker = ComputeJobWorker(
+        worker_id="worker-1",
+        catalog={"pytest": _entry()},
+        workspace_mappings={"sonder": tmp_path},
+        provider=_Provider(terminal=True),
+        artifact_retention_seconds=60,
+    )
+    try:
+        job = worker.submit(_envelope("idem-crash", "ctrl-crash"))
+        worker.status(job.remote_job_id)
+        stage = _stage_dir(worker, job.remote_job_id)
+        assert (stage / "binding.json").is_file() and (stage / "receipt.json").is_file()
+        old = datetime.now(timezone.utc) - timedelta(seconds=600)
+        for marker in ("binding.json", "receipt.json"):
+            os.utime(stage / marker, (old.timestamp(), old.timestamp()))
+
+        real_scandir = os.scandir
+
+        def reversed_scandir(path="."):
+            with real_scandir(path) as listing:
+                return _ReversedScandir(list(listing)[::-1])
+
+        real_unlink = PrivateDirectoryAnchor.unlink
+        calls = [0]
+
+        def crashing_unlink(self, name):
+            calls[0] += 1
+            if calls[0] > crash_after:
+                raise OSError("simulated crash during deletion")
+            return real_unlink(self, name)
+
+        monkeypatch.setattr(os, "scandir", reversed_scandir)
+        monkeypatch.setattr(PrivateDirectoryAnchor, "unlink", crashing_unlink)
+        with pytest.raises(OSError, match="simulated crash"):
+            worker.run_artifact_gc()
+        monkeypatch.setattr(PrivateDirectoryAnchor, "unlink", real_unlink)
+
+        plan = worker.run_artifact_gc()
+        assert [d.action for d in plan.decisions] == [ArtifactGcAction.DELETE]
+        assert not stage.exists()
+    finally:
+        worker.close()
+
+
+def test_close_compute_drops_the_closed_worker(tmp_path: Path) -> None:
+    from sonder_runtime.bootstrap.app import build_application
+    from sonder_runtime.platform.config import (
+        ComputeConfig,
+        ComputeJobConfig,
+        SonderConfig,
+        StateConfig,
+    )
+
+    home = tmp_path / "state"
+    home.mkdir()
+    workspace = tmp_path / "ws"
+    workspace.mkdir()
+    config = SonderConfig(
+        state=StateConfig(home=str(home), workspace_roots=(str(workspace),)),
+        compute=ComputeConfig(jobs=(
+            ComputeJobConfig(
+                job_id="local-build", workload="build", program=sys.executable,
+                workspace_mappings=("ws",),
+            ),
+        )),
+    )
+    app = build_application(config=config)
+    assert app.built_compute_job_worker() is None
+    first = app.compute_job_worker()
+    assert app.built_compute_job_worker() is first
+    app.close_compute()
+    assert app.built_compute_job_worker() is None
+    second = app.compute_job_worker()
+    assert second is not first
+    app.close_compute()

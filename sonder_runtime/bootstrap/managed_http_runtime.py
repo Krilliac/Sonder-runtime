@@ -199,11 +199,17 @@ _logger = logging.getLogger(__name__)
 
 
 def run_compute_artifact_gc(application):
-    """Run one bounded reference-aware compute artifact spool GC pass."""
-    worker_factory = getattr(application, "compute_job_worker", None)
-    if not callable(worker_factory):
+    """Run one bounded reference-aware GC pass on an already-built compute worker.
+
+    Never builds the worker: a runtime with no compute activity has no spool to
+    collect, and building the worker runs recovery side effects.
+    """
+    peek = getattr(application, "built_compute_job_worker", None)
+    if not callable(peek):
         return None
-    worker = worker_factory()
+    worker = peek()
+    if worker is None:
+        return None
     run_gc = getattr(worker, "run_artifact_gc", None)
     if not callable(run_gc):
         return None
@@ -535,10 +541,6 @@ def _run(root, workspace, namespace, job_id, anchor):
         install_owned_app_work_slot(application, resources, workers)
         application.session_repository()
         application.delegation_service()
-        try:
-            run_compute_artifact_gc(application)
-        except Exception:  # noqa: BLE001 - startup GC must not abort listener admission
-            _logger.warning("startup compute artifact GC skipped", exc_info=True)
 
         from ..interfaces.http import serve
         from ..adapters.web import lifecycle

@@ -18,7 +18,6 @@ from datetime import datetime
 from http.client import HTTPMessage
 from typing import Any, IO
 
-from ...application.artifacts.transfer import TransferError
 from ...application.compute_fabric.jobs import (
     MAX_COMPUTE_ARTIFACT_BYTES,
     RemoteArtifactPayload,
@@ -35,7 +34,6 @@ from ...application.compute_fabric.wire import (
 from ...domain.common.errors import DependencyUnavailable
 from ...domain.compute_fabric import ComputeNode, NodeSnapshot
 from ..tls_contexts import default_https_context, https_handler
-from .artifact_transfer import ArtifactTransferClient, HttpsArtifactTransferPeer
 
 
 class _NoRedirect(urllib.request.HTTPRedirectHandler):
@@ -380,9 +378,6 @@ class HttpsComputeJobTransport:
         timeout_seconds: float = 5.0,
         max_response_bytes: int = 64 * 1024,
         opener: Callable[..., Any] = _default_opener,
-        transfer_credential_provider: Callable[[], str] | None = None,
-        transfer_peer_factory: Callable[[ComputeNode], Any] | None = None,
-        transfer_chunk_bytes: int = 1024 * 1024,
     ) -> None:
         if not isinstance(api_key, str) or not api_key:
             raise ValueError("compute job API key is required")
@@ -390,25 +385,10 @@ class HttpsComputeJobTransport:
             raise ValueError("compute job timeout must be within 0..30 seconds")
         if not 1024 <= max_response_bytes <= 1024 * 1024:
             raise ValueError("compute job response bound must be within 1KiB..1MiB")
-        if transfer_credential_provider is not None and not callable(
-            transfer_credential_provider
-        ):
-            raise TypeError("transfer_credential_provider must be callable")
-        if transfer_peer_factory is not None and not callable(transfer_peer_factory):
-            raise TypeError("transfer_peer_factory must be callable")
-        if (
-            isinstance(transfer_chunk_bytes, bool)
-            or not isinstance(transfer_chunk_bytes, int)
-            or not 1 <= transfer_chunk_bytes <= 1024 * 1024
-        ):
-            raise ValueError("transfer_chunk_bytes must be within 1..1MiB")
         self._api_key = api_key
         self._timeout = float(timeout_seconds)
         self._max_response_bytes = max_response_bytes
         self._opener = opener
-        self._transfer_credential_provider = transfer_credential_provider
-        self._transfer_peer_factory = transfer_peer_factory
-        self._transfer_chunk_bytes = transfer_chunk_bytes
 
     @staticmethod
     def _origin(node: ComputeNode) -> str:
@@ -548,69 +528,6 @@ class HttpsComputeJobTransport:
             receipt, worker_id=node.node_id, remote_job_id=remote_job_id,
         )
 
-    def _artifact_transfer_client(self, node: ComputeNode):
-        self._origin(node)
-        try:
-            if self._transfer_peer_factory is not None:
-                peer = self._transfer_peer_factory(node)
-            elif self._transfer_credential_provider is not None:
-                peer = HttpsArtifactTransferPeer(
-                    node,
-                    credential_provider=self._transfer_credential_provider,
-                    timeout_seconds=self._timeout,
-                )
-            else:
-                raise DependencyUnavailable(
-                    "remote artifact transfer is not configured"
-                )
-            return ArtifactTransferClient(peer)
-        except DependencyUnavailable:
-            raise
-        except TransferError as exc:
-            raise DependencyUnavailable(
-                f"compute artifact transfer failed: {exc}"
-            ) from exc
-
-    @staticmethod
-    def _transfer_spec_for(expected: RemoteArtifactReceipt) -> dict[str, Any]:
-        if expected.transfer_artifact_id is None:
-            raise DependencyUnavailable(
-                "compute artifact receipt does not carry a transfer_artifact_id"
-            )
-        return {
-            "artifact_id": expected.transfer_artifact_id,
-            "sha256": expected.sha256,
-            "size_bytes": expected.size_bytes,
-            "media_type": expected.mime_type,
-        }
-
-    def download_artifact(
-        self,
-        node: ComputeNode,
-        expected: RemoteArtifactReceipt,
-        *,
-        destination: Any,
-        command_id: str,
-        context: Any,
-        max_chunks: int | None = None,
-    ) -> dict[str, Any]:
-        if not isinstance(expected, RemoteArtifactReceipt):
-            raise TypeError("expected artifact receipt is required")
-        client = self._artifact_transfer_client(node)
-        spec = self._transfer_spec_for(expected)
-        try:
-            return client.download(
-                spec,
-                destination,
-                command_id,
-                context,
-                max_chunks=max_chunks,
-            )
-        except TransferError as exc:
-            raise DependencyUnavailable(
-                f"compute artifact transfer failed: {exc}"
-            ) from exc
-
     def fetch_artifact(
         self,
         node: ComputeNode,
@@ -621,25 +538,6 @@ class HttpsComputeJobTransport:
             raise TypeError("expected artifact receipt is required")
         if expected.size_bytes > MAX_COMPUTE_ARTIFACT_BYTES:
             raise DependencyUnavailable("compute artifact exceeds transport size bound")
-        if expected.transfer_artifact_id is not None:
-            client = self._artifact_transfer_client(node)
-            spec = self._transfer_spec_for(expected)
-            try:
-                raw = client.retrieve_bytes(
-                    spec,
-                    chunk_bytes=self._transfer_chunk_bytes,
-                    max_bytes=MAX_COMPUTE_ARTIFACT_BYTES,
-                )
-            except TransferError as exc:
-                raise DependencyUnavailable(
-                    f"compute artifact transfer failed: {exc}"
-                ) from exc
-            try:
-                return RemoteArtifactPayload(expected, raw)
-            except ValueError as exc:
-                raise DependencyUnavailable(
-                    "compute artifact content differs from its receipt"
-                ) from exc
         path = (
             "/v1/compute/jobs/"
             + urllib.parse.quote(remote_job_id, safe="")

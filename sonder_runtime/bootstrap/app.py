@@ -1347,13 +1347,14 @@ def build_application(
         return get_compute_refresh_coordinator().refresh_page(limit=limit, cursor=cursor)
 
     def close_compute(timeout=None):
-        nonlocal compute_refresh_coordinator
+        nonlocal compute_refresh_coordinator, compute_job_worker
         with compute_composition_lock:
             if compute_refresh_coordinator is not None:
                 compute_refresh_coordinator.close(timeout=timeout)
                 compute_refresh_coordinator = None
             if compute_job_worker is not None:
                 compute_job_worker.close()
+                compute_job_worker = None
 
     def compute_inventory_page(*, limit=32, cursor=None):
         # Inventory reads never trigger network/hardware probing or enrollment.
@@ -1374,14 +1375,10 @@ def build_application(
 
                 if not effective_config.secrets.api_key:
                     logger.warning("compute transport initialized without API key, remote dispatch will fail")
-                transfer_key = effective_config.secrets.artifact_transfer_key
                 compute_remote_transport = HttpsComputeJobTransport(
                     api_key=(
                         effective_config.secrets.api_key
                         or "local-compute-only"
-                    ),
-                    transfer_credential_provider=(
-                        (lambda key=transfer_key: key) if transfer_key else None
                     ),
                 )
             compute_service = ComputeFabricService(
@@ -2201,6 +2198,7 @@ def build_application(
         compute_snapshot=get_compute_snapshot,
         compute_scheduler=compute_scheduler,
         compute_job_worker=get_compute_job_worker,
+        built_compute_job_worker=lambda: compute_job_worker,
         compute_service=get_compute_service,
         compute_inventory_page=compute_inventory_page,
         operations_events_page=operations_events_page,
