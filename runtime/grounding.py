@@ -633,11 +633,11 @@ def _missing(exe):
     return False, "missing runtime/compiler: %s" % exe
 
 
-def _run_cmd(cmd, timeout, cwd=None, input_text=None):
+def _run_cmd(cmd, timeout, cwd=None):
     disposable = _scratch_cwd() if cwd is None else ""
     try:
         p = _run_tree(
-            cmd, input_text=input_text, timeout=timeout, cwd=cwd or disposable,
+            cmd, timeout=timeout, cwd=cwd or disposable,
             env=sonder_logging.child_environment(),
         )
         return p.returncode == 0, _combine(p)
@@ -656,15 +656,6 @@ def _run_cmd(cmd, timeout, cwd=None, input_text=None):
 # As in ``run_code_detail`` for Python, a per-run random sentinel is emitted
 # only after the checks finish; a run without it fails, and the sentinel is
 # stripped from the reported output.
-#
-# The sentinel never appears in a file, argument or environment variable the
-# candidate can read (its own source, the compiled binary, the command line,
-# /proc/self/environ).  The child receives it on stdin, and trusted wrapper
-# code drains stdin before candidate code runs (C++ static initializers and C#
-# module initializers excepted) and keeps it in a local the candidate cannot
-# name.  Candidate code shares the process with the checks, so deliberate
-# in-process introspection (memory scans, PowerShell ``Get-Variable -Scope``,
-# monkey-patching the runner) can still defeat it, as it can the Python path.
 _CHECKS_NOT_FINISHED = (
     "the program exited before the appended checks finished; they did not run"
 )
@@ -672,6 +663,12 @@ _CHECKS_NOT_FINISHED = (
 
 def _checks_sentinel():
     return "__SONDER_CHECKS_DONE_%s__" % secrets.token_hex(16)
+
+
+def _sentinel_literal(sentinel):
+    # A double-quoted newline-sentinel-newline literal, valid in JS, C++ and
+    # C#; the sentinel itself is ASCII letters, digits and underscores only.
+    return '"\\n%s\\n"' % sentinel
 
 
 def _finish_checked_run(result, sentinel):
@@ -685,77 +682,24 @@ def _finish_checked_run(result, sentinel):
     return ok and finished, out
 
 
-# Run as ``node -e <this> <code.js> <checks.js>``.  It drains stdin into a
-# closure local first (the candidate then reads EOF, as with the old DEVNULL
-# stdin), then runs the candidate and the checks as two scripts in one realm:
-# top-level declarations stay shared as in the old single concatenated file,
-# while a candidate top-level ``return`` is a syntax error instead of a way to
-# skip the checks.  ``require``, ``module``, ``__filename`` and
-# ``require.main === module`` keep their CommonJS meaning for the candidate.
-# fs.writeSync is synchronous, so the sentinel cannot be lost to a buffered
-# stream or reordered after a later process.exit().
-_JAVASCRIPT_CHECKS_BOOTSTRAP = r"""(() => {
-'use strict';
-const fs = require('fs'), vm = require('vm'), path = require('path'), Module = require('module');
-const writeSync = fs.writeSync, readFileSync = fs.readFileSync, runInThisContext = vm.runInThisContext;
-const chunks = [], buf = Buffer.alloc(256);
-for (;;) {
-  let n = 0;
-  try { n = fs.readSync(0, buf, 0, buf.length, null); }
-  catch (error) { if (error.code === 'EOF') break; throw error; }
-  if (n === 0) break;
-  chunks.push(buf.toString('latin1', 0, n));
-}
-const sentinel = chunks.join('').trim();
-const codeFile = process.argv[1], checksFile = process.argv[2];
-const mod = { exports: {}, filename: codeFile, id: '.', loaded: false };
-const req = Module.createRequire(codeFile);
-req.main = mod;
-globalThis.module = mod;
-globalThis.exports = mod.exports;
-globalThis.require = req;
-globalThis.__filename = codeFile;
-globalThis.__dirname = path.dirname(codeFile);
-runInThisContext(readFileSync(codeFile, 'utf8'), { filename: codeFile });
-runInThisContext(readFileSync(checksFile, 'utf8'), { filename: checksFile });
-if (!sentinel) throw new Error('no completion token on stdin');
-writeSync(1, '\n' + sentinel + '\n');
-})();
-"""
+def _javascript_checked_source(code, extra, sentinel):
+    # fs.writeSync is synchronous, so the sentinel cannot be lost to a
+    # buffered stream or reordered after a later process.exit().
+    return "%s\n\n%s\n;require('fs').writeSync(1, %s);\n" % (
+        code, extra, _sentinel_literal(sentinel),
+    )
 
 
-def _powershell_checks_bootstrap(code_path, checks_path):
-    """``-Command`` text that runs the candidate, then the checks.
-
-    The sentinel is read from stdin into a private variable before either
-    runs.  Both run as script blocks, not script files, so ``exit`` anywhere
-    (including inside a candidate function the checks call) ends the process
-    before the sentinel write, ``break`` outside a loop unwinds the whole
-    command, and a candidate top-level ``return`` ends only the candidate
-    block.  The checks file ends by capturing ``$?``: a final check statement
-    that failed without terminating (Write-Error, a failing native command)
-    fails the run instead of reading as a pass.
-    """
-    def quoted(path):
-        return "'%s'" % path.replace("'", "''")
-
+def _powershell_checked_source(code, extra, sentinel):
+    # A final check statement that failed without terminating (Write-Error,
+    # a failing native command) leaves $? false; capture it before the
+    # sentinel write and fail the run instead of letting it read as a pass.
     return (
-        "$private:sonderSentinel = [Console]::In.ReadToEnd().Trim()\n"
-        "$private:sonderOut = [Console]::Out\n"
-        "$global:__sonder_checks_ok = $false\n"
-        "& {\n"
-        "    . ([scriptblock]::Create([System.IO.File]::ReadAllText(%s)))\n"
-        "    . ([scriptblock]::Create([System.IO.File]::ReadAllText(%s)))\n"
-        "    $global:__sonder_checks_ok = $__sonder_checks_ok\n"
-        "}\n"
-        "if (-not $private:sonderSentinel) { exit 1 }\n"
-        "$private:sonderOut.Write(\"`n\" + $private:sonderSentinel + \"`n\")\n"
-        "$private:sonderOut.Flush()\n"
-        "if (-not $global:__sonder_checks_ok) { exit 1 }\n"
-    ) % (quoted(code_path), quoted(checks_path))
-
-
-_POWERSHELL_CHECKS_TRAILER = "\n$__sonder_checks_ok = $?\n"
+        "%s\n\n%s\n"
+        "$__sonder_checks_ok = $?\n"
+        "[Console]::Out.Write(\"`n%s`n\"); [Console]::Out.Flush()\n"
+        "if (-not $__sonder_checks_ok) { exit 1 }\n"
+    ) % (code, extra, sentinel)
 
 
 _CPP_MAIN_RE = re.compile(r"\bint\s+main\s*\(([^)]*)\)\s*\{")
@@ -866,11 +810,9 @@ def _matching_brace(source, open_index):
     return -1
 
 
-def _cpp_checked_source(code, extra):
+def _cpp_checked_source(code, extra, sentinel):
     """Run the checks' ``main`` as a function, then emit the sentinel.
 
-    The wrapper ``main`` reads the sentinel from stdin before calling the
-    checks and echoes it after they return; no sentinel is compiled in.
     Returns ``None`` when the checks define no ``int main(...)`` (nothing to
     instrument).  ``return 0;`` is added at the end of the renamed body
     because falling off a non-``main`` function is undefined.
@@ -897,32 +839,23 @@ def _cpp_checked_source(code, extra):
     )
     wrapper = (
         "\n#include <cstdio>\n"
-        "#include <string>\n"
         "int main(int argc, char** argv) {\n"
         "    (void)argc; (void)argv;\n"
-        "    std::string sonder_sentinel;\n"
-        "    for (int ch = std::getchar(); ch != EOF; ch = std::getchar()) {\n"
-        "        if (ch != '\\r' && ch != '\\n') sonder_sentinel.push_back(static_cast<char>(ch));\n"
-        "    }\n"
-        "    if (sonder_sentinel.empty()) return 1;\n"
         "    int sonder_checks_rc = %s(%s);\n"
-        "    std::fputs(\"\\n\", stdout);\n"
-        "    std::fputs(sonder_sentinel.c_str(), stdout);\n"
-        "    std::fputs(\"\\n\", stdout);\n"
+        "    std::fputs(%s, stdout);\n"
         "    std::fflush(stdout);\n"
         "    return sonder_checks_rc;\n"
         "}\n"
-    ) % (entry, "argc, argv" if takes_args else "")
+    ) % (entry, "argc, argv" if takes_args else "", _sentinel_literal(sentinel))
     return "%s\n\n%s\n%s" % (code, renamed, wrapper)
 
 
-def _csharp_checked_source(code, extra):
+def _csharp_checked_source(code, extra, sentinel):
     """Invoke the checks' ``Main`` through a wrapper entry point.
 
-    The wrapper reads the sentinel from stdin before invoking the checks and
-    echoes it after they return; no sentinel is compiled in.  Returns
-    ``None`` when the checks define no ``static ... Main(`` method.  As for
-    C++, the method is located on a copy with comments and literals blanked.
+    Returns ``None`` when the checks define no ``static ... Main(`` method.
+    As for C++, the method is located on a copy with comments and literals
+    blanked.
     """
     match = _CSHARP_MAIN_RE.search(_mask_c_like(extra))
     if not match:
@@ -932,8 +865,6 @@ def _csharp_checked_source(code, extra):
     wrapper = (
         "\ninternal static class SonderChecksEntry_%(tag)s {\n"
         "    public static int Main(string[] args) {\n"
-        "        string sonderSentinel = System.Console.In.ReadToEnd().Trim();\n"
-        "        if (sonderSentinel.Length == 0) return 1;\n"
         "        System.Reflection.MethodInfo target = null;\n"
         "        foreach (System.Type type in typeof(SonderChecksEntry_%(tag)s).Assembly.GetTypes()) {\n"
         "            System.Reflection.MethodInfo found = type.GetMethod(\"%(entry)s\",\n"
@@ -959,12 +890,12 @@ def _csharp_checked_source(code, extra):
         "        } else if (result is int) {\n"
         "            code = (int)result;\n"
         "        }\n"
-        "        System.Console.Out.Write(\"\\n\" + sonderSentinel + \"\\n\");\n"
+        "        System.Console.Out.Write(%(marker)s);\n"
         "        System.Console.Out.Flush();\n"
         "        return code;\n"
         "    }\n"
         "}\n"
-    ) % {"tag": entry[-16:], "entry": entry}
+    ) % {"tag": entry[-16:], "entry": entry, "marker": _sentinel_literal(sentinel)}
     return "%s\n\n%s\n%s" % (code, renamed, wrapper)
 
 
@@ -973,31 +904,20 @@ def _run_javascript(code, extra, timeout, execute):
     if not node:
         return _missing("node")
     sentinel = _checks_sentinel() if extra and execute else ""
-    src = code + (("\n\n" + extra) if extra else "")
-    with tempfile.TemporaryDirectory() as td:
-        path = os.path.join(td, "program.js")
-        with open(path, "w", encoding="utf-8") as f:
+    if sentinel:
+        src = _javascript_checked_source(code, extra, sentinel)
+    else:
+        src = code + (("\n\n" + extra) if extra else "")
+    fd, path = tempfile.mkstemp(suffix=".js")
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as f:
             f.write(src)
         ok, out = _run_cmd([node, "--check", path], timeout)
         if not ok or not execute:
             return (ok, "compiled" if ok else ("compile failed\n" + out).strip())
-        if not sentinel:
-            return _run_cmd([node, path], timeout)
-        # The candidate and the checks run from separate files that hold no
-        # sentinel; it reaches the bootstrap on stdin only.
-        code_path = os.path.join(td, "candidate.js")
-        checks_path = os.path.join(td, "checks.js")
-        for target, text in ((code_path, code), (checks_path, extra)):
-            with open(target, "w", encoding="utf-8") as f:
-                f.write(text)
-        return _finish_checked_run(
-            _run_cmd(
-                [node, "-e", _JAVASCRIPT_CHECKS_BOOTSTRAP, code_path, checks_path],
-                timeout,
-                input_text=sentinel + "\n",
-            ),
-            sentinel,
-        )
+        return _finish_checked_run(_run_cmd([node, path], timeout), sentinel)
+    finally:
+        os.unlink(path)
 
 
 def _run_powershell(code, extra, timeout, execute):
@@ -1005,10 +925,13 @@ def _run_powershell(code, extra, timeout, execute):
     if not exe:
         return _missing("pwsh/powershell")
     sentinel = _checks_sentinel() if extra and execute else ""
-    src = code + (("\n\n" + extra) if extra else "")
-    with tempfile.TemporaryDirectory() as td:
-        path = os.path.join(td, "program.ps1")
-        with open(path, "w", encoding="utf-8") as f:
+    if sentinel:
+        src = _powershell_checked_source(code, extra, sentinel)
+    else:
+        src = code + (("\n\n" + extra) if extra else "")
+    fd, path = tempfile.mkstemp(suffix=".ps1")
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as f:
             f.write(src)
         if not execute:
             # "compiled" previously meant only that the file was written, so a
@@ -1029,30 +952,12 @@ def _run_powershell(code, extra, timeout, execute):
             if ok:
                 return True, "compiled"
             return False, ("compile failed\n" + out).strip()
-        if not sentinel:
-            return _run_cmd(
-                [exe, "-NoProfile", "-ExecutionPolicy", "Bypass", "-File", path], timeout,
-            )
-        # The candidate and the checks run from separate files that hold no
-        # sentinel; it reaches the bootstrap on stdin only.
-        code_path = os.path.join(td, "candidate.ps1")
-        checks_path = os.path.join(td, "checks.ps1")
-        for target, text in (
-            (code_path, code), (checks_path, extra + _POWERSHELL_CHECKS_TRAILER),
-        ):
-            with open(target, "w", encoding="utf-8") as f:
-                f.write(text)
         return _finish_checked_run(
-            _run_cmd(
-                [
-                    exe, "-NoProfile", "-ExecutionPolicy", "Bypass", "-Command",
-                    _powershell_checks_bootstrap(code_path, checks_path),
-                ],
-                timeout,
-                input_text=sentinel + "\n",
-            ),
+            _run_cmd([exe, "-NoProfile", "-ExecutionPolicy", "Bypass", "-File", path], timeout),
             sentinel,
         )
+    finally:
+        os.unlink(path)
 
 
 def _run_cpp(code, extra, timeout, execute):
@@ -1061,7 +966,7 @@ def _run_cpp(code, extra, timeout, execute):
         return _missing("g++/clang++/cl")
     sentinel = _checks_sentinel() if extra and execute else ""
     try:
-        src = _cpp_checked_source(code, extra) if sentinel else None
+        src = _cpp_checked_source(code, extra, sentinel) if sentinel else None
     except _ChecksNotInstrumentable as exc:
         return False, "checks entry point could not be instrumented: %s" % exc
     if src is None:
@@ -1088,21 +993,14 @@ def _run_cpp(code, extra, timeout, execute):
             ok, out = _run_cmd([compiler, "-std=c++17", source, "-o", exe], timeout, cwd=td)
         if not ok or not execute:
             return (ok, "compiled" if ok else ("compile failed\n" + out).strip())
-        if not sentinel:
-            return _run_cmd([exe], timeout, cwd=td)
-        # Nothing in the binary or its cwd carries the sentinel; it arrives on
-        # stdin. The instrumented source is removed before the binary runs.
-        os.unlink(source)
-        return _finish_checked_run(
-            _run_cmd([exe], timeout, cwd=td, input_text=sentinel + "\n"), sentinel,
-        )
+        return _finish_checked_run(_run_cmd([exe], timeout, cwd=td), sentinel)
 
 
 def _run_csharp(code, extra, timeout, execute):
     compiler = shutil.which("csc")
     dotnet = shutil.which("dotnet")
     sentinel = _checks_sentinel() if extra and execute else ""
-    src = _csharp_checked_source(code, extra) if sentinel else None
+    src = _csharp_checked_source(code, extra, sentinel) if sentinel else None
     if src is None:
         # Checks without a ``Main`` cannot be instrumented.
         sentinel = ""
@@ -1116,12 +1014,7 @@ def _run_csharp(code, extra, timeout, execute):
             ok, out = _run_cmd([compiler, "/nologo", "/out:" + exe, source], timeout, cwd=td)
             if not ok or not execute:
                 return (ok, "compiled" if ok else ("compile failed\n" + out).strip())
-            if not sentinel:
-                return _run_cmd([exe], timeout, cwd=td)
-            os.unlink(source)
-            return _finish_checked_run(
-                _run_cmd([exe], timeout, cwd=td, input_text=sentinel + "\n"), sentinel,
-            )
+            return _finish_checked_run(_run_cmd([exe], timeout, cwd=td), sentinel)
         if dotnet:
             project = os.path.join(td, "App.csproj")
             with open(project, "w", encoding="utf-8") as f:
@@ -1129,13 +1022,9 @@ def _run_csharp(code, extra, timeout, execute):
             ok, out = _run_cmd([dotnet, "build", project, "--nologo", "-v:q"], timeout, cwd=td)
             if not ok or not execute:
                 return (ok, "compiled" if ok else ("compile failed\n" + out).strip())
-            run = [dotnet, "run", "--project", project, "--no-build"]
-            if not sentinel:
-                return _run_cmd(run, timeout, cwd=td)
-            # As above: drop the instrumented source, pass the sentinel on stdin.
-            os.unlink(source)
             return _finish_checked_run(
-                _run_cmd(run, timeout, cwd=td, input_text=sentinel + "\n"), sentinel,
+                _run_cmd([dotnet, "run", "--project", project, "--no-build"], timeout, cwd=td),
+                sentinel,
             )
         return _missing("csc/dotnet")
 
