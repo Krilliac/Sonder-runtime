@@ -595,7 +595,7 @@
       ]
     },
     {
-      "file_count": 465,
+      "file_count": 466,
       "name": "application",
       "python_files": [
         "sonder_runtime/application/__init__.py",
@@ -692,6 +692,7 @@
         "sonder_runtime/application/config/__init__.py",
         "sonder_runtime/application/config/saas_config.py",
         "sonder_runtime/application/context.py",
+        "sonder_runtime/application/context_budget.py",
         "sonder_runtime/application/context_health.py",
         "sonder_runtime/application/context_integration.py",
         "sonder_runtime/application/context_manifests.py",
