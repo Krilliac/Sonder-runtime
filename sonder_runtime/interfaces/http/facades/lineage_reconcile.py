@@ -17,6 +17,18 @@ logger = logging.getLogger(__name__)
 
 _RECONCILE_ADMISSION = threading.Lock()
 
+_MAX_ECHOED_NAMES = 8
+_MAX_ECHOED_NAME_LEN = 64
+
+
+def _echo_names(names: Sequence[str]) -> str:
+    """Bounded list of caller-supplied key names for an error message."""
+    shown = [str(name)[:_MAX_ECHOED_NAME_LEN] for name in names[:_MAX_ECHOED_NAMES]]
+    if len(names) > _MAX_ECHOED_NAMES:
+        shown.append("...")
+    return ", ".join(shown)
+
+
 LINEAGE_ROUTE = "/v1/sonder/lineage"
 RECONCILE_ROUTE = "/v1/admin/worker-effects/reconcile"
 
@@ -130,7 +142,7 @@ def dispatch_lineage_route(
     unknown = sorted(key for key in params if key not in _ALLOWED_LINEAGE_PARAMS)
     if unknown:
         return _error(
-            f"unknown query parameter: {', '.join(unknown)}",
+            f"unknown query parameter: {_echo_names(unknown)}",
             "invalid_request",
             400,
         )
@@ -232,7 +244,7 @@ def dispatch_worker_effect_reconcile_route(
     unknown = sorted(str(key) for key in body if key not in _ALLOWED_RECONCILE_FIELDS)
     if unknown:
         return _error(
-            f"unknown field: {', '.join(unknown)}",
+            f"unknown field: {_echo_names(unknown)}",
             "invalid_request",
             400,
         )
@@ -282,8 +294,6 @@ def dispatch_worker_effect_reconcile_route(
         )
     try:
         report = reconcile_fn(**limits)
-    except ValueError:
-        return _error("invalid reconciliation limits", "invalid_request", 400)
     except Exception:
         logger.exception("worker effect reconciliation failed")
         return _error(

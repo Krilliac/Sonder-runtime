@@ -157,6 +157,12 @@ class AuthenticatedWorkerBinding:
                     intent_id, record.operation_id, record.state.value, "already terminal",
                 ))
                 continue
+            if (
+                record.state is EffectState.INTENT and live_workers is not None
+                and live_workers.get(record.worker_id) == record.owner_epoch
+            ):
+                # Attached to a confirmed live owner by recover(): still running.
+                continue
             if record.worker_id != self.worker_id:
                 fenced.append(ReconciledEffect(
                     intent_id, record.operation_id, record.state.value,

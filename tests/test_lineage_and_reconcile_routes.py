@@ -385,7 +385,59 @@ def test_lineage_and_reconcile_do_not_echo_backend_value_error_details(monkeypat
         rec_status, rec_body, _ = _request(
             port, "POST", "/v1/admin/worker-effects/reconcile", {}
         )
-        assert rec_status == 400, rec_body
+        assert rec_status == 503, rec_body
         assert "/secret/" not in rec_body["error"]["message"]
     finally:
         _stop_server(httpd, thread)
+
+
+def test_reconcile_route_does_not_fence_this_hosts_in_flight_intent(monkeypatch, tmp_path):
+    """The admin route runs against a real journal while a worker is mid-effect.
+
+    The pass was built for startup, where every INTENT row belongs to a dead
+    predecessor.  At runtime this process's own INTENT rows (current epoch)
+    are live and must stay INTENT so the worker can still record its outcome.
+    """
+    from dataclasses import replace
+
+    from sonder_runtime.application.execution.effect_journal import (
+        EffectIntent,
+        EffectOutcome,
+        EffectState,
+    )
+    from sonder_runtime.platform.config import SonderConfig
+
+    config = SonderConfig()
+    config = replace(config, state=replace(
+        config.state,
+        home=str(tmp_path / "state"),
+        workspace_roots=(str(tmp_path / "workspace"),),
+    ))
+    application = bootstrap_app.build_application(config=config)
+    binding = application.process_job_provider()._effect_binding
+    journal = binding.journal
+    run_id = "runtime:process-jobs-live-route"
+    journal.claim_owner(run_id, binding.worker_id, binding.owner_epoch)
+    intent = journal.begin(EffectIntent(
+        f"{run_id}:process-start:live", run_id, binding.worker_id,
+        "process-start:live", binding.scope, binding.owner_epoch,
+        "live-start", "c" * 64, "manual",
+    ))
+    assert journal.get(intent.intent_id).state is EffectState.INTENT
+
+    httpd, thread = _start_server(monkeypatch, application, _ADMIN_CONTEXT)
+    try:
+        status, body, _ = _request(
+            httpd.server_address[1], "POST", "/v1/admin/worker-effects/reconcile", {}
+        )
+    finally:
+        _stop_server(httpd, thread)
+
+    assert status == 200, body
+    assert body["summary"]["fenced"] == 0, body
+    assert journal.get(intent.intent_id).state is EffectState.INTENT
+    journal.outcome(EffectOutcome(
+        intent.intent_id, EffectState.COMPLETED, "d" * 64, "receipt-live",
+        worker_id=binding.worker_id, owner_epoch=binding.owner_epoch,
+    ))
+    assert journal.get(intent.intent_id).state is EffectState.COMPLETED

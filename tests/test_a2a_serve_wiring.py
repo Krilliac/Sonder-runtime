@@ -143,7 +143,7 @@ def test_a2a_prebuild_flag_is_off_by_default_in_config_and_env(monkeypatch, tmp_
 def test_serve_main_skips_prebuild_by_default_without_disabling_a2a_routes(monkeypatch, tmp_path):
     """When a2a_prebuild_handler is False (default), serve.main() does not pre-build
     _A2A_REQUEST_HANDLER, while POST /a2a and GET /.well-known/agent-card.json remain
-    live (admin-gated) exactly as on origin/main."""
+    live (admin-gated) whether the flag is set or not."""
     monkeypatch.delenv("SONDER_A2A_PREBUILD_HANDLER", raising=False)
     monkeypatch.delenv("SONDER_A2A_BASE_URL", raising=False)
     monkeypatch.setattr(serve, "A2A_PREBUILD_HANDLER", False)

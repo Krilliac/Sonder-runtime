@@ -18,8 +18,8 @@ sonder_runtime/adapters/chat_effort.py
 sonder_runtime/adapters/chat_observers.py
 sonder_runtime/adapters/chat_run_backend.py
 sonder_runtime/adapters/chat_temperature.py
-sonder_runtime/adapters/chat_tool_manifest.py
 sonder_runtime/adapters/chat_top_k.py
+sonder_runtime/adapters/chat_tool_manifest.py
 sonder_runtime/adapters/claim_checker.py
 sonder_runtime/adapters/cli_options.py
 sonder_runtime/adapters/client_config.py

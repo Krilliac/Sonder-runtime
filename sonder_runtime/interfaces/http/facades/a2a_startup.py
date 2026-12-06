@@ -4,8 +4,8 @@ Setting ``ServerConfig.a2a_prebuild_handler`` (or
 ``SONDER_A2A_PREBUILD_HANDLER``) only controls whether ``serve.main()``
 pre-builds and registers ``_A2A_REQUEST_HANDLER`` at startup instead of
 constructing one lazily per request.  It does not switch ``POST /a2a`` or
-``GET /.well-known/agent-card.json`` off; both routes remain admin-gated
-exactly as on ``origin/main``.
+``GET /.well-known/agent-card.json`` off; both routes stay admin-gated
+whether the flag is set or not.
 """
 from __future__ import annotations
 
