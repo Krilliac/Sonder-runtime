@@ -97,6 +97,11 @@ at 100,000 entries and fails closed when it cannot inspect an entry. A project
 that is itself a mount must exactly equal an authorized root. Sonder captures
 its filesystem identity after scanning, rechecks the scan and identity directly
 before launch, and checks identity again immediately after starting the CLI.
+The project directory stays open from before that recheck until the CLI is
+reaped and container removal is verified. On Windows the held handle denies
+delete sharing, so the project and its ancestors cannot be renamed or removed
+while the engine resolves the bind path. On POSIX the held descriptor only pins
+the expected inode.
 
 ## Security boundary and limitations
 
@@ -113,6 +118,14 @@ fixed unprivileged user may be unable to read restrictive project files or
 write a host-approved writable workspace; loosen host file permissions only
 after reviewing that consequence. Runtime registry credentials and proxy
 variables are scrubbed, so only already-installed images are supported.
+
+The bind is still passed to the engine as a pathname. On POSIX a process that
+can write the project's parent directory can rename the project away and put
+it back between checks, and that is not detectable. `SONDER_ISOLATED_ROOTS`
+and their parent directories must therefore not be writable by untrusted
+processes. On every platform, if container removal cannot be verified
+(`uncertain-container-removal`), the pin is released while the container may
+still exist.
 
 Do not mount the Docker socket into the project or place sensitive device nodes,
 sockets, or credentials in a writable workspace. The tool cannot distinguish a
