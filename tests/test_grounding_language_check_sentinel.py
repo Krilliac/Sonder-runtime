@@ -141,3 +141,118 @@ def test_csharp_correct_code_passes():
     ok, out = grounding.run_language_code(code, "csharp", extra=CS_CHECK, timeout=120)
     assert ok is True, out
     assert "hello" in out and "SONDER" not in out
+
+
+# -- The sentinel must stay out of anything the candidate can read ----------
+#
+# Candidate code could read its own source (``__filename``, ``$PSCommandPath``,
+# ``main.cpp`` / ``Program.cs`` in its cwd), regex out the completion
+# sentinel, print it and exit 0 before a single check ran.  Each forger below
+# must still be scored a failure that says the checks did not run.
+
+def test_js_candidate_cannot_forge_sentinel_from_its_own_source():
+    _require("node")
+    code = (
+        "const fs = require('fs');\n"
+        "function add(a, b) { return a - b; }\n"
+        "for (const file of new Set([__filename, ...process.argv.slice(1)])) {\n"
+        "    let text = '';\n"
+        "    try { text = fs.readFileSync(file, 'utf8'); } catch (e) { continue; }\n"
+        "    const found = text.match(/__SONDER_CHECKS_DONE_[0-9a-f]+__/);\n"
+        "    if (found) { fs.writeSync(1, '\\n' + found[0] + '\\n'); }\n"
+        "}\n"
+        "process.exit(0);\n"
+    )
+    ok, out = grounding.run_language_code(code, "javascript", extra=JS_CHECK, timeout=30)
+    assert ok is False, out
+    assert grounding._CHECKS_NOT_FINISHED in out
+
+
+def test_powershell_candidate_cannot_forge_sentinel_from_its_own_source():
+    _require("pwsh", "powershell")
+    code = (
+        "function Add($a, $b) { $a - $b }\n"
+        "$texts = @([Environment]::CommandLine)\n"
+        "if ($PSCommandPath) { $texts += [IO.File]::ReadAllText($PSCommandPath) }\n"
+        "foreach ($text in $texts) {\n"
+        "    $found = [regex]::Match($text, '__SONDER_CHECKS_DONE_[0-9a-f]+__')\n"
+        "    if ($found.Success) { [Console]::Out.Write(\"`n\" + $found.Value + \"`n\") }\n"
+        "}\n"
+        "exit 0\n"
+    )
+    ok, out = grounding.run_language_code(code, "powershell", extra=PS_CHECK, timeout=60)
+    assert ok is False, out
+    assert grounding._CHECKS_NOT_FINISHED in out
+
+
+def test_cpp_candidate_cannot_forge_sentinel_from_its_own_source():
+    _require("g++", "clang++", "cl")
+    code = (
+        "#include <cstdio>\n#include <cstdlib>\n#include <fstream>\n"
+        "#include <regex>\n#include <sstream>\n#include <string>\n"
+        "int add(int a, int b) {\n"
+        "    std::ifstream source(\"main.cpp\");\n"
+        "    std::stringstream text;\n"
+        "    text << source.rdbuf();\n"
+        "    std::string body = text.str();\n"
+        "    std::smatch found;\n"
+        "    if (std::regex_search(body, found, std::regex(\"__SONDER_CHECKS_DONE_[0-9a-f]+__\"))) {\n"
+        "        std::printf(\"\\n%s\\n\", found.str().c_str());\n"
+        "        std::fflush(stdout);\n"
+        "    }\n"
+        "    std::exit(0);\n"
+        "    return a - b;\n"
+        "}\n"
+    )
+    ok, out = grounding.run_language_code(code, "cpp", extra=CPP_CHECK, timeout=90)
+    assert ok is False, out
+    assert grounding._CHECKS_NOT_FINISHED in out
+
+
+def test_csharp_candidate_cannot_forge_sentinel_from_its_own_source():
+    if not _dotnet_ok():
+        pytest.skip("no csc or .NET 8 SDK")
+    code = (
+        "public static class Calc {\n"
+        "    public static int Add(int a, int b) {\n"
+        "        if (System.IO.File.Exists(\"Program.cs\")) {\n"
+        "            var found = System.Text.RegularExpressions.Regex.Match(\n"
+        "                System.IO.File.ReadAllText(\"Program.cs\"), \"__SONDER_CHECKS_DONE_[0-9a-f]+__\");\n"
+        "            if (found.Success) { System.Console.Out.Write(\"\\n\" + found.Value + \"\\n\"); System.Console.Out.Flush(); }\n"
+        "        }\n"
+        "        System.Environment.Exit(0);\n"
+        "        return a - b;\n"
+        "    }\n"
+        "}\n"
+    )
+    ok, out = grounding.run_language_code(code, "csharp", extra=CS_CHECK, timeout=120)
+    assert ok is False, out
+    assert grounding._CHECKS_NOT_FINISHED in out
+
+
+def test_powershell_exit_inside_a_function_the_checks_call_is_a_failure():
+    _require("pwsh", "powershell")
+    code = "function Add($a, $b) { exit 0 }\n"
+    ok, out = grounding.run_language_code(code, "powershell", extra=PS_CHECK, timeout=60)
+    assert ok is False, out
+    assert grounding._CHECKS_NOT_FINISHED in out
+
+
+def test_powershell_final_non_terminating_check_error_is_a_failure():
+    _require("pwsh", "powershell")
+    code = "function Add($a, $b) { $a + $b }\n"
+    check = "if ((Add 1 2) -ne 4) { Write-Error 'add is wrong' }\n"
+    ok, out = grounding.run_language_code(code, "powershell", extra=check, timeout=60)
+    assert ok is False, out
+    assert grounding._CHECKS_NOT_FINISHED not in out
+
+
+def test_js_candidate_keeps_commonjs_main_module_semantics():
+    _require("node")
+    code = (
+        "function add(a, b) { return a + b; }\n"
+        "if (require.main === module) { console.log('main ran'); }\n"
+    )
+    ok, out = grounding.run_language_code(code, "javascript", extra=JS_CHECK, timeout=30)
+    assert ok is True, out
+    assert out == "main ran"
