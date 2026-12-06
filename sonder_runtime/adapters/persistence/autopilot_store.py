@@ -913,8 +913,20 @@ def finish_run(
     if status not in ("paused", "blocked", *TERMINAL_STATUSES):
         raise ValueError("invalid autopilot terminal/release status: %s" % status)
     now = time.time()
-    finished = now if status in TERMINAL_STATUSES else None
     with _write_transaction() as conn:
+        # A cancel committed after the caller read its control flags must not
+        # be overwritten by failed/paused/completed: decide inside this write
+        # transaction so the check and the transition are atomic.
+        if status != "cancelled":
+            late = conn.execute(
+                "SELECT cancel_requested FROM autopilot_runs WHERE id=? AND owner_id=? "
+                "AND status IN ('planning', 'running')",
+                (run_id, owner_id),
+            ).fetchone()
+            if late is not None and late["cancel_requested"]:
+                status = "cancelled"
+                summary = "cancelled while finishing"
+        finished = now if status in TERMINAL_STATUSES else None
         if status == "completed":
             existing = conn.execute(
                 "SELECT * FROM autopilot_runs WHERE id=? AND owner_id=? "
