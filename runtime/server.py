@@ -7218,7 +7218,12 @@ def _answer_with_history_impl(
         db_scope.close()
     # The serve handler already routes web intents pre-model (no double routing
     # here); this is only the post-hoc net for denial phrasings it missed.
-    replacement = _web_denial_guard(prompt, response, history=history)
+    # An explicit tier or model is a routing contract (as in _sonder_impl): its
+    # reply is never swapped for a code-tier web answer.
+    replacement = (
+        None if _explicit_serve_selection(tier, "")
+        else _web_denial_guard(prompt, response, history=history)
+    )
     if replacement is not None:
         _discard_interaction(iid)
         return _append_activity(_reference_lookup_lanes.replaced(replacement))  # a replacement reply carries no lookup Sources
