@@ -117,7 +117,7 @@ def test_native_catalog_is_bounded_and_deterministic():
         "diff_semantic", "directory_create", "directory_digest", "directory_tree", "document_extract", "edit_file", "error_diagnose", "fact_cross_check", "fetch_artifact",
         "file_batch_write", "file_check", "file_copy", "file_delete", "file_digest", "file_edit",
         "file_find", "file_move", "file_read", "file_read_range", "file_write", "image_inspect",
-        "json_patch", "language_matrix", "learn_tool", "log_inspect", "logic_verify", "make_directory", "math_eval", "media_inspect", "output_digest", "plan_fallback", "process_list", "process_memory_risk_inspect",
+        "json_patch", "language_matrix", "learn_tool", "load_skill", "log_inspect", "logic_verify", "make_directory", "math_eval", "media_inspect", "output_digest", "plan_fallback", "process_list", "process_memory_risk_inspect",
         "profile_capture_digest", "profile_digest", "program_search", "project_detect", "prompt_shield", "read_file", "reasoning_board", "regex_lab", "run_program", "run_script", "runtime_resilience_check", "schema_validate", "scratchpad_delete", "scratchpad_read", "scratchpad_write", "script_search", "secret_scan",
         "symbol_verify", "test_run", "test_run_result", "text_patch", "text_search", "tool_help", "tool_inventory",
         "verify_artifact", "vision_analyze", "weather_lookup", "web_fetch", "web_search", "workspace_compare", "workspace_run", "write_file",
@@ -162,6 +162,7 @@ def test_native_catalog_has_exact_packaged_adapter_executor_parity():
     canonical_native = native_names - compatibility_aliases - developer_tools - build_tools - {
         "vision_analyze", "compute_submit", "compute_status", "compute_cancel",
         "compute_artifact_fetch", "agent_lane", "tool_help", "file_check", "claim_check",
+        "load_skill",
     }
     assert canonical_native == packaged_executor | packaged_inspections
     assert len(canonical_native) == 65

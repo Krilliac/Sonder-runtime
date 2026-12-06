@@ -57,8 +57,11 @@ BUILD_TOOLS = (
 DEBUG_TOOLS = ("crash_triage", "crash_digest", "profile_digest", "profile_capture_digest",
                "debug_run_result")
 
+# Read-only scoped skill body loader over LiveAgentContextProducer.read_skill.
+SKILL_TOOLS = ("load_skill",)
+
 TYPED_TOOLS = (READ_ONLY_TOOLS + MUTATING_TOOLS + DEVELOPER_TOOLS + BUILD_TOOLS
-               + DEBUG_TOOLS)
+               + DEBUG_TOOLS + SKILL_TOOLS)
 
 # Canonical (typed) name -> the name the permission catalog grades.
 POLICY_NAMES = {
@@ -105,6 +108,7 @@ GUARD_KNOBS = {
     "profile_digest": (),
     "profile_capture_digest": (),
     "debug_run_result": (),
+    "load_skill": (),
 }
 
 
@@ -181,6 +185,13 @@ def typed_tool_policy() -> ResourcePolicy:
         )
         for name in DEBUG_TOOLS
     )
+    rules.extend(
+        PolicyRule(
+            f"skill:{name}", Decision.ALLOW, tool=name,
+            reason="read-only scoped skill loader; bounded and root-contained",
+        )
+        for name in SKILL_TOOLS
+    )
     logger.info(f"typed tool policy built, rules={len(rules)}")
     return ResourcePolicy(rules)
 
@@ -188,5 +199,5 @@ def typed_tool_policy() -> ResourcePolicy:
 __all__ = [
     "BUILD_TOOLS", "DEBUG_TOOLS", "DEVELOPER_TOOLS", "GUARD_KNOBS", "LEGACY_TO_CANONICAL",
     "MUTATING_TOOLS", "POLICY_NAMES",
-    "READ_ONLY_TOOLS", "TYPED_TOOLS", "typed_tool_policy", "typed_tool_registry",
+    "READ_ONLY_TOOLS", "SKILL_TOOLS", "TYPED_TOOLS", "typed_tool_policy", "typed_tool_registry",
 ]

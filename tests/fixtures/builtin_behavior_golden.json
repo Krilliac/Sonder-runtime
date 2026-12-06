@@ -151,6 +151,7 @@
       "file_move",
       "file_read_range",
       "json_patch",
+      "load_skill",
       "make_directory",
       "output_digest",
       "profile_capture_digest",

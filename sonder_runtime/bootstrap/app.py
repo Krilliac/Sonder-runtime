@@ -392,13 +392,18 @@ def _build_grant_registry():
     return BuildFixGrantRegistry(current_mode=lambda: permission_policy.current_mode())
 
 
-def _debug_executor_chain(debug_tools, developer_tools):
+def _debug_executor_chain(debug_tools, developer_tools, *, live_context=None):
     """Debug -> Developer -> Packaged: each serves its own names, then delegates.
 
     The build tools' executor sits in front of this chain (``build_tool_executor``).
     """
     return debug_tool_executor(
-        debug_tools, developer_tool_executor(developer_tools, PackagedToolExecutor()))
+        debug_tools,
+        developer_tool_executor(
+            developer_tools,
+            PackagedToolExecutor(ToolExecutorAdapter(live_context=live_context)),
+        ),
+    )
 
 
 def _report_provider_fallback(from_provider, to_provider, reason_code, _context) -> None:
@@ -1421,6 +1426,16 @@ def build_application(
             agent_registry.register_workbench_modes()
         return agent_registry
 
+    live_context_instance = None
+
+    def get_live_context():
+        nonlocal live_context_instance
+        if live_context_instance is None:
+            from ..application.live_context import LiveAgentContextProducer
+
+            live_context_instance = LiveAgentContextProducer.from_config(effective_config)
+        return live_context_instance
+
     def get_agent_lanes():
         nonlocal interactive_lanes
         if interactive_lanes is None:
@@ -1428,7 +1443,6 @@ def build_application(
             from ..adapters.persistence.fleet_store import database_path
             from ..adapters.persistence.sqlite.effect_journal import SQLiteEffectJournal
             from ..application.agents.interactive_lanes import AgentLaneService
-            from ..application.live_context import LiveAgentContextProducer
             from ..platform.paths import state_path
             sessions = get_session_repository()
             lane_tools = tools
@@ -1441,7 +1455,10 @@ def build_application(
                 lane_tools = compose_lane_test_tools(
                     tools, lane_test_catalog, get_process_job_provider(), audit=tool_audit,
                     files=build_tool_executor(
-                        build_tools, _debug_executor_chain(debug_tools, developer_tools),
+                        build_tools,
+                        _debug_executor_chain(
+                            debug_tools, developer_tools, live_context=get_live_context,
+                        ),
                         grants=build_grants,
                     ),
                     developer_tools=developer_tools,
@@ -1481,7 +1498,7 @@ def build_application(
                 authorize_grant=authorize_lane_grant,
                 allowed_tools=tuple(item.name for item in lane_tools.graph.registry.list_all()),
                 context_planning=context_planning,
-                live_context=LiveAgentContextProducer.from_config(effective_config),
+                live_context=get_live_context(),
                 effect_journal=SQLiteEffectJournal(
                     state_path("agent-effects.db", "SONDER_AGENT_EFFECTS_DB")
                 ),
@@ -2062,7 +2079,10 @@ def build_application(
     tools = ToolApplicationFacade.compose(
         typed_tool_registry(),
         build_tool_executor(
-            build_tools, _debug_executor_chain(debug_tools, developer_tools),
+            build_tools,
+            _debug_executor_chain(
+                debug_tools, developer_tools, live_context=get_live_context,
+            ),
             grants=build_grants,
         ),
         policy=typed_tool_policy(),
@@ -2146,7 +2166,7 @@ def build_application(
         # A UnitOfWork is per-transaction, so the graph exposes a factory, not
         # a singleton; each call opens and owns its own connection scope.
         unit_of_work=memory_unit_of_work,
-        tool_executor=ToolExecutorAdapter(),
+        tool_executor=ToolExecutorAdapter(live_context=get_live_context),
         tools=tools,
         protocol=protocol,
         tool_audit=tool_audit,

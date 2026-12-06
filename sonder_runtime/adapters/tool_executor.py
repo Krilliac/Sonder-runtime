@@ -45,6 +45,9 @@ def _require_read(path, args, context: OperationContext) -> None:
 class ToolExecutorAdapter:
     """Execute the supported application tools through packaged guards."""
 
+    def __init__(self, *, live_context=None) -> None:
+        self._live_context = live_context
+
     def execute(self, call: ToolCall, context: OperationContext) -> ToolResult:
         args = dict(call.arguments or {})
         if context.expired:
@@ -608,6 +611,112 @@ class ToolExecutorAdapter:
                         "bytes": typed.observation.bytes_read,
                         "truncated": bool(typed.truncated),
                     },
+                )
+            if call.tool == "load_skill":
+                import hashlib
+                from pathlib import Path
+
+                from sonder_runtime.adapters.filesystem import file_ops
+                from sonder_runtime.application.live_context import (
+                    LiveAgentContextProducer,
+                    current_live_context,
+                )
+
+                skill_name = args.pop("name")
+                raw_root = args.pop("root", None)
+                max_bytes = args.pop("max_bytes", None)
+                if args:
+                    raise TypeError(f"unsupported load_skill arguments: {sorted(args)}")
+                if raw_root is not None:
+                    candidate = Path(str(raw_root))
+                    if context.workspace_roots:
+                        base_root = Path(context.workspace_roots[0])
+                        target_root = candidate if candidate.is_absolute() else base_root / candidate
+                        if not LiveAgentContextProducer._is_redirected(target_root):
+                            resolved_target = target_root.resolve()
+                            if not any(
+                                LiveAgentContextProducer._inside(resolved_target, Path(ws).resolve())
+                                for ws in context.workspace_roots
+                            ):
+                                return ToolResult(
+                                    ok=False,
+                                    error_code="FORBIDDEN",
+                                    output=json.dumps(
+                                        {
+                                            "ok": False,
+                                            "error_code": "FORBIDDEN",
+                                            "message": "skill root exceeds workspace scope",
+                                        },
+                                        sort_keys=True,
+                                        separators=(",", ":"),
+                                    ),
+                                )
+                    else:
+                        _require_read(candidate, {}, context)
+                        target_root = candidate
+                elif context.workspace_roots:
+                    target_root = Path(context.workspace_roots[0])
+                else:
+                    target_root = Path(file_ops.workspace_root())
+                producer = current_live_context()
+                if producer is None:
+                    configured = self._live_context
+                    producer = (
+                        configured()
+                        if callable(configured)
+                        else (configured if configured is not None else LiveAgentContextProducer())
+                    )
+                try:
+                    content = producer.read_skill(target_root, skill_name, max_bytes=max_bytes)
+                except KeyError as exc:
+                    msg = f"unknown skill: {str(skill_name).strip()}"
+                    del exc
+                    return ToolResult(
+                        ok=False,
+                        error_code="SKILL_NOT_FOUND",
+                        output=json.dumps(
+                            {"ok": False, "error_code": "SKILL_NOT_FOUND", "message": msg},
+                            sort_keys=True,
+                            separators=(",", ":"),
+                        ),
+                    )
+                except ValueError as exc:
+                    text = str(exc)
+                    if "exceeds byte limit" in text or "max_bytes" in text:
+                        code = "SKILL_TOO_LARGE"
+                    elif (
+                        "untrusted path" in text
+                        or "must not be a link" in text
+                        or "unavailable" in text
+                    ):
+                        code = "UNTRUSTED_SKILL_PATH"
+                    else:
+                        code = "INVALID_SKILL_REQUEST"
+                    return ToolResult(
+                        ok=False,
+                        error_code=code,
+                        output=json.dumps(
+                            {"ok": False, "error_code": code, "message": text[:300]},
+                            sort_keys=True,
+                            separators=(",", ":"),
+                        ),
+                    )
+                encoded = content.encode("utf-8")
+                digest = hashlib.sha256(encoded).hexdigest()
+                clean_name = str(skill_name).strip()
+                payload = {
+                    "ok": True,
+                    "name": clean_name,
+                    "content": content,
+                    "bytes": len(encoded),
+                    "sha256": digest,
+                }
+                return ToolResult(
+                    ok=True,
+                    output=json.dumps(
+                        payload, ensure_ascii=False, sort_keys=True, separators=(",", ":")
+                    ),
+                    evidence={"name": clean_name, "bytes": len(encoded), "sha256": digest},
                 )
             if call.tool in {"write_file", "edit_file", "make_directory"}:
                 import sonder_runtime.adapters.filesystem.file_ops as file_ops

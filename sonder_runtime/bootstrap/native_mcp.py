@@ -1069,9 +1069,23 @@ _DEBUG_TOOLS = (
         }, "required": ["run_id"], "additionalProperties": False},
     ),
 )
+_SKILL_TOOLS = (
+    ToolDescriptor(
+        "load_skill",
+        "Load bounded SKILL.md content for one discovered skill from the scoped skill catalog, read-only",
+        {"type": "object", "properties": {
+            "name": {"type": "string", "minLength": 1, "maxLength": 128},
+            "root": {"type": "string", "maxLength": 2048},
+            "max_bytes": {"type": "integer", "minimum": 1, "maximum": 65536},
+        }, "required": ["name"], "additionalProperties": False},
+        effects=frozenset({ToolEffect.READ_FILES}),
+        execution_class=ExecutionClass.PURE,
+    ),
+)
 _NATIVE_TOOLS += _INSPECTION_TOOLS + _COMPUTE_TOOLS + (_AGENT_LANE_TOOL,) + _DEVELOPER_TOOLS
 _NATIVE_TOOLS += _BUILD_TOOLS
 _NATIVE_TOOLS += _DEBUG_TOOLS
+_NATIVE_TOOLS += _SKILL_TOOLS
 # Only the inspections the inspection service can run go to it. The catalog
 # groups the web, weather, location, process and artifact tools with the
 # inspections for presentation, but they run through the packaged executor;
@@ -1099,6 +1113,7 @@ _TYPED_TOOL_NAMES = frozenset({
     "build_fix", "build_fix_result", "build_fix_restore",
     "crash_digest", "crash_triage", "debug_run_result", "profile_capture_digest",
     "profile_digest",
+    "load_skill",
 })
 
 _LEGACY_ALIASES = {
