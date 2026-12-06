@@ -37,7 +37,15 @@ def test_preferred_shell_matches_platform(monkeypatch):
     )
     env = ep.probe(refresh=True)
     assert env["preferred_shell"] == "bash"
+    monkeypatch.undo()
     ep.probe(refresh=True)  # restore a real probe for later tests
+
+
+def test_shell_probe_test_leaves_no_fake_environment_cached():
+    # Runs right after the platform-faking test above: its cache must be real.
+    import platform as real_platform
+    assert ep._cache is not None
+    assert ep._cache["os"] == real_platform.system()
 
 
 def test_agent_brief_is_one_line_and_names_the_essentials():
