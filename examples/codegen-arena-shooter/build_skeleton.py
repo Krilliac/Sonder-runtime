@@ -56,8 +56,21 @@ import skeleton  # noqa: E402
 import specs  # noqa: E402
 import bodynotes  # noqa: E402
 import codegen_loop  # noqa: E402
-import server  # noqa: E402
 import sonder_paths  # noqa: E402
+
+# The runtime pulls in every third-party dependency, so it is imported only after
+# argument validation (see ``_load_server``).  Kept as a module attribute so a
+# test can substitute a stub runtime.
+server = None
+
+
+def _load_server():
+    """Import the runtime once; a pre-set ``server`` attribute is kept."""
+    global server
+    if server is None:
+        import server as runtime  # noqa: E402
+        server = runtime
+    return server
 
 # ``server``/``codegen_loop`` may legitimately import the runtime's own
 # project_scaffold module. Load this example-local manifest helper under a
@@ -546,6 +559,7 @@ def main():
         print("available files: %s" % ", ".join(sorted(known_files)))
         return 2
 
+    _load_server()
     PROJECT = os.path.abspath(os.path.expanduser(args.project))
 
     if args.model:
