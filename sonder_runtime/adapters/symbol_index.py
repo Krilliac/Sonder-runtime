@@ -13,12 +13,12 @@ import hashlib
 import os
 import re
 import stat
-from collections.abc import Callable
+import sys
+from collections.abc import Callable, Iterator
 from pathlib import Path
 from typing import Any
 
 from .filesystem import file_ops
-from .filesystem.links import is_link_or_junction
 
 HARD_MAX_FILES = 2_000
 HARD_MAX_TOTAL_BYTES = 8_000_000
@@ -33,10 +33,10 @@ DEFAULT_MAX_FILE_BYTES = 256_000
 DEFAULT_MAX_SYMBOLS = 2_000
 
 EXTENSION_LANGUAGES = {
-    ".py": "python", ".pyw": "python", ".pyi": "python",
+    ".py": "python", ".pyw": "python",
     ".js": "javascript", ".jsx": "javascript", ".mjs": "javascript",
     ".cjs": "javascript",
-    ".ts": "typescript", ".tsx": "typescript", ".mts": "typescript", ".cts": "typescript",
+    ".ts": "typescript", ".tsx": "typescript",
     ".c": "c", ".h": "cpp", ".cc": "cpp", ".cpp": "cpp",
     ".cxx": "cpp", ".hh": "cpp", ".hpp": "cpp", ".hxx": "cpp",
     ".cs": "csharp", ".rs": "rust", ".go": "go",
@@ -180,17 +180,20 @@ def normalize_language(value: str) -> str:
 _language_filter = normalize_language
 
 
-def _is_existing_link_or_junction(path: Path) -> bool:
+def _is_reparse(path: Path) -> bool:
+    """Any symlink or reparse point, as the pre-relocation indexer refused them."""
     try:
-        os.lstat(path)
+        if path.is_symlink():
+            return True
+        attrs = getattr(path.lstat(), "st_file_attributes", 0)
     except OSError:
         return False
-    return is_link_or_junction(path)
+    return bool(attrs & getattr(stat, "FILE_ATTRIBUTE_REPARSE_POINT", 0))
 
 
 def _opened_handle_path(fd: int) -> Path:
     """Return the path of the already-open handle, or fail closed."""
-    if os.name == "nt":
+    if sys.platform == "win32":
         import ctypes
         import msvcrt
 
@@ -228,10 +231,10 @@ def _open_guarded_binary(
     extra_roots: str,
     *,
     file_guard: Callable[[str], str] | None = None,
-):
+) -> Iterator[Any]:
     """Open without following a replacement link and validate the handle."""
     flags = os.O_RDONLY | getattr(os, "O_BINARY", 0) | getattr(os, "O_CLOEXEC", 0)
-    if os.name == "nt":
+    if sys.platform == "win32":
         import ctypes
         import msvcrt
 
@@ -299,7 +302,7 @@ def _requested_path(path: str) -> Path:
 
 def _reject_symlinked_root(path: str) -> None:
     requested = _requested_path(path)
-    if _is_existing_link_or_junction(requested):
+    if _is_reparse(requested):
         raise PermissionError("symbol index root may not be a symlink or junction")
     lexical = os.path.normcase(os.path.normpath(os.path.abspath(str(requested))))
     physical = os.path.normcase(os.path.normpath(os.path.realpath(str(requested))))
@@ -320,7 +323,7 @@ def _matches_glob(relative: str, pattern: str) -> bool:
     )
 
 
-def _iter_source_files(root: Path, pattern: str):
+def _iter_source_files(root: Path, pattern: str) -> Iterator[tuple[Any, ...]]:
     """Yield deterministic candidates without following links or reparse points."""
     if root.is_file():
         if _matches_glob(root.name, pattern):
@@ -348,7 +351,7 @@ def _iter_source_files(root: Path, pattern: str):
             relative = f"{prefix}/{entry.name}" if prefix else entry.name
             child = Path(entry.path)
             try:
-                if entry.is_symlink() or is_link_or_junction(child):
+                if entry.is_symlink() or _is_reparse(child):
                     continue
                 if entry.is_dir(follow_symlinks=False):
                     if entry.name.casefold() in file_ops.SENSITIVE_READ_DIRECTORIES:
@@ -720,8 +723,7 @@ def index_repository(
         result["errors"].append({"path": relative, "error": error})
         return True
 
-    scope_cm = file_ops.read_policy_snapshot() if file_guard is None else contextlib.nullcontext()
-    with scope_cm:
+    with file_ops.read_policy_snapshot():
         for item in _iter_source_files(root, pattern):
             if len(item) == 4:
                 candidate, relative, _, error = item
@@ -747,7 +749,7 @@ def index_repository(
                         str(candidate), allow_workspace_root=False, reject_sensitive=True,
                         extra_roots=extra_roots,
                     )
-                if is_link_or_junction(candidate):
+                if _is_reparse(candidate):
                     raise PermissionError("symlink or junction is not indexed")
                 size = guarded.stat().st_size
                 if size > limits["max_file_bytes"]:

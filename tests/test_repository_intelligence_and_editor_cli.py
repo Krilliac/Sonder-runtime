@@ -298,3 +298,149 @@ def test_editor_stdio_cli_allows_export_only_with_explicit_opt_in_and_validates_
     err_buf = io.StringIO()
     monkeypatch.setattr("sys.stderr", err_buf)
     assert runtime_cli.main(["editor-stdio", "--root", str(tmp_path / "does-not-exist")]) == 2
+
+
+# ---------------------------------------------------------------------------
+# Review fixes: oversize results, policy snapshot, sensitive files, confinement
+# ---------------------------------------------------------------------------
+
+
+def _editor_responses(repo: Path, frames: list[str], monkeypatch, *extra: str):
+    outgoing = io.StringIO()
+    monkeypatch.setattr("sys.stdin", io.StringIO("".join(frames)))
+    monkeypatch.setattr("sys.stdout", outgoing)
+    code = runtime_cli.main(["editor-stdio", "--root", str(repo), *extra])
+    return code, [json.loads(line) for line in outgoing.getvalue().splitlines()]
+
+
+def _init_frame() -> str:
+    return _frame(
+        "session/initialize",
+        {"implementation": {
+            "name": "test-editor", "version": "1.0",
+            "capabilities": ["repository.ranked_map"],
+        }},
+    )
+
+
+def test_editor_stdio_oversize_result_yields_error_frame_and_session_continues(
+    tmp_path, monkeypatch,
+):
+    from sonder_runtime.bootstrap import editor_stdio_cli
+
+    repo = _sample_repo(tmp_path)
+    monkeypatch.setattr(
+        editor_stdio_cli,
+        "run_repo_ranked_map",
+        lambda args, **kwargs: {"ok": True, "object": "repository_map", "blob": "x" * 400_000},
+    )
+    code, responses = _editor_responses(
+        repo,
+        [
+            _init_frame(),
+            _frame("repository/ranked_map", {"query": "verify_token"}),
+            _frame("session/ping", {}),
+        ],
+        monkeypatch,
+    )
+    assert code == 0
+    assert [r["message_type"] for r in responses] == [
+        "session/initialized", "error", "session/ping/result",
+    ]
+    assert "exceeds" in responses[1]["payload"]["message"]
+    assert responses[2]["payload"]["ok"] is True
+
+
+def test_editor_stdio_ranked_map_rejects_absolute_and_escaping_paths(tmp_path, monkeypatch):
+    repo = _sample_repo(tmp_path)
+    outside = tmp_path / "outside"
+    outside.mkdir()
+    (outside / "leak.py").write_text("def leaked_marker():\n    return 1\n", encoding="utf-8")
+    code, responses = _editor_responses(
+        repo,
+        [
+            _init_frame(),
+            _frame("repository/ranked_map", {"path": str(outside), "query": "leaked_marker"}),
+            _frame("repository/ranked_map", {"path": "../outside", "query": "leaked_marker"}),
+            _frame("repository/ranked_map", {"path": "src", "query": "verify_token"}),
+        ],
+        monkeypatch,
+    )
+    assert code == 0
+    assert responses[1]["message_type"] == "error"
+    assert "relative" in responses[1]["payload"]["message"]
+    assert responses[2]["message_type"] == "error"
+    assert "escapes" in responses[2]["payload"]["message"]
+    assert "leaked_marker" not in json.dumps(responses)
+    assert responses[3]["message_type"] == "repository/ranked_map/result"
+
+
+def test_editor_stdio_rejects_symlinked_root(tmp_path, monkeypatch):
+    import pytest
+
+    repo = _sample_repo(tmp_path)
+    link = tmp_path / "linked-root"
+    try:
+        link.symlink_to(repo, target_is_directory=True)
+    except (OSError, NotImplementedError):
+        pytest.skip("symlink creation not permitted on this host")
+    err_buf = io.StringIO()
+    monkeypatch.setattr("sys.stdin", io.StringIO(""))
+    monkeypatch.setattr("sys.stdout", io.StringIO())
+    monkeypatch.setattr("sys.stderr", err_buf)
+    assert runtime_cli.main(["editor-stdio", "--root", str(link)]) == 2
+    assert "symlink" in err_buf.getvalue()
+
+
+def test_editor_guard_skips_indexable_file_under_sensitive_directory(tmp_path, monkeypatch):
+    repo = _sample_repo(tmp_path)
+    (repo / ".aws").mkdir()
+    (repo / ".aws" / "creds_helper.py").write_text(
+        "def sensitive_dir_marker():\n    return 'x'\n", encoding="utf-8",
+    )
+    code, responses = _editor_responses(
+        repo,
+        [_init_frame(), _frame(
+            "repository/ranked_map", {"query": "sensitive_dir_marker verify_token"},
+        )],
+        monkeypatch,
+    )
+    assert code == 0
+    result = responses[1]
+    assert result["message_type"] == "repository/ranked_map/result"
+    paths = [entry["path"] for entry in result["payload"]["entries"]]
+    assert "src/auth.py" in paths
+    assert not any(".aws" in path for path in paths)
+    assert "sensitive_dir_marker" not in json.dumps(result["payload"]["entries"])
+
+
+def test_guarded_index_resolves_policy_snapshot_once(tmp_path, monkeypatch):
+    from sonder_runtime.adapters import symbol_index
+    from sonder_runtime.adapters.filesystem import file_ops
+    from sonder_runtime.bootstrap.editor_stdio_cli import _confined_guard
+
+    def run(count: int) -> int:
+        repo = tmp_path / f"many{count}"
+        repo.mkdir()
+        for i in range(count):
+            (repo / f"m{i}.py").write_text(f"def fn_{i}():\n    return {i}\n", encoding="utf-8")
+        guard = _confined_guard(repo, allow_root=False)
+        root_guard = _confined_guard(repo, allow_root=True)
+        calls = {"n": 0}
+        original = file_ops.live_control_plane_inventory
+
+        def counting():
+            calls["n"] += 1
+            return original()
+
+        monkeypatch.setattr(file_ops, "live_control_plane_inventory", counting)
+        data = symbol_index.index_repository(
+            str(repo), root_guard=root_guard, file_guard=guard,
+        )
+        monkeypatch.setattr(file_ops, "live_control_plane_inventory", original)
+        assert data["files"] == count
+        return calls["n"]
+
+    few, many = run(2), run(6)
+    assert few == many
+    assert many < 6  # fixed cost (root guard + one snapshot), not per file

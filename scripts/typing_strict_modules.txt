@@ -18,8 +18,8 @@ sonder_runtime/adapters/chat_effort.py
 sonder_runtime/adapters/chat_observers.py
 sonder_runtime/adapters/chat_run_backend.py
 sonder_runtime/adapters/chat_temperature.py
-sonder_runtime/adapters/chat_top_k.py
 sonder_runtime/adapters/chat_tool_manifest.py
+sonder_runtime/adapters/chat_top_k.py
 sonder_runtime/adapters/claim_checker.py
 sonder_runtime/adapters/cli_options.py
 sonder_runtime/adapters/client_config.py
@@ -232,6 +232,7 @@ sonder_runtime/adapters/reference_lookup_service.py
 sonder_runtime/adapters/reference_lookup_state.py
 sonder_runtime/adapters/repl_services.py
 sonder_runtime/adapters/repository_errors.py
+sonder_runtime/adapters/repository_intelligence.py
 sonder_runtime/adapters/reproducible_evaluation.py
 sonder_runtime/adapters/request_temperature_guard.py
 sonder_runtime/adapters/requirements_guard.py
@@ -258,6 +259,7 @@ sonder_runtime/adapters/selfmod/feature_refusal.py
 sonder_runtime/adapters/selfmod/store_guard.py
 sonder_runtime/adapters/selfmod/verification.py
 sonder_runtime/adapters/selfmod/workspace.py
+sonder_runtime/adapters/symbol_index.py
 sonder_runtime/adapters/system_clock.py
 sonder_runtime/adapters/task_events.py
 sonder_runtime/adapters/task_formatting.py
@@ -610,6 +612,7 @@ sonder_runtime/bootstrap/delegation_wiring.py
 sonder_runtime/bootstrap/diagnostics.py
 sonder_runtime/bootstrap/doctor_checks.py
 sonder_runtime/bootstrap/doctor_formatting.py
+sonder_runtime/bootstrap/editor_stdio_cli.py
 sonder_runtime/bootstrap/fanout_metering.py
 sonder_runtime/bootstrap/health_alerts.py
 sonder_runtime/bootstrap/job_startup_recovery.py
@@ -621,6 +624,7 @@ sonder_runtime/bootstrap/mcp_lane_notifications.py
 sonder_runtime/bootstrap/model_gateways.py
 sonder_runtime/bootstrap/pool_wiring.py
 sonder_runtime/bootstrap/provider_bindings.py
+sonder_runtime/bootstrap/repo_ranked_map_agent_tools.py
 sonder_runtime/bootstrap/scratchpad.py
 sonder_runtime/bootstrap/security_eval_agent_tools.py
 sonder_runtime/bootstrap/thinking_ensemble.py

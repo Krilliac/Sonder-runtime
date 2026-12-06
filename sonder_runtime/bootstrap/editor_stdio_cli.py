@@ -119,17 +119,17 @@ def build_editor_handler(
             raw_docs = payload.get("documents")
             if not isinstance(raw_docs, list):
                 raise EditorTransportError("rules/export requires a list of documents")
-            docs: list[RuleDocument] = []
+            export_docs: list[RuleDocument] = []
             try:
                 for item in raw_docs:
                     if not isinstance(item, Mapping):
                         raise EditorInteropError("each document must be an object")
-                    docs.append(RuleDocument(
+                    export_docs.append(RuleDocument(
                         str(item.get("path", "")),
                         str(item.get("content", "")),
                         str(item.get("kind", "")),
                     ))
-                written = export_documents(resolved_root, docs)
+                written = export_documents(resolved_root, export_docs)
             except EditorInteropError as exc:
                 raise EditorTransportError(str(exc)) from exc
             return {"written": list(written), "count": len(written)}

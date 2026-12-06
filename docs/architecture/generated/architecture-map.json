@@ -38,7 +38,7 @@
   ],
   "layers": [
     {
-      "file_count": 551,
+      "file_count": 553,
       "name": "adapters",
       "python_files": [
         "sonder_runtime/adapters/__init__.py",
@@ -495,6 +495,7 @@
         "sonder_runtime/adapters/repl_services.py",
         "sonder_runtime/adapters/repo_repair_runner.py",
         "sonder_runtime/adapters/repository_errors.py",
+        "sonder_runtime/adapters/repository_intelligence.py",
         "sonder_runtime/adapters/reproducible_evaluation.py",
         "sonder_runtime/adapters/request_temperature_guard.py",
         "sonder_runtime/adapters/requirements_guard.py",
@@ -546,6 +547,7 @@
         "sonder_runtime/adapters/static_artifact_validation.py",
         "sonder_runtime/adapters/storage.py",
         "sonder_runtime/adapters/subagents.py",
+        "sonder_runtime/adapters/symbol_index.py",
         "sonder_runtime/adapters/system_clock.py",
         "sonder_runtime/adapters/task_events.py",
         "sonder_runtime/adapters/task_formatting.py",
@@ -1066,7 +1068,7 @@
       ]
     },
     {
-      "file_count": 97,
+      "file_count": 99,
       "name": "bootstrap",
       "python_files": [
         "sonder_runtime/bootstrap/__init__.py",
@@ -1114,6 +1116,7 @@
         "sonder_runtime/bootstrap/diagnostics.py",
         "sonder_runtime/bootstrap/doctor_checks.py",
         "sonder_runtime/bootstrap/doctor_formatting.py",
+        "sonder_runtime/bootstrap/editor_stdio_cli.py",
         "sonder_runtime/bootstrap/evaluation.py",
         "sonder_runtime/bootstrap/fanout_metering.py",
         "sonder_runtime/bootstrap/generic_agent_dispatch.py",
@@ -1154,6 +1157,7 @@
         "sonder_runtime/bootstrap/reference_agent_tools.py",
         "sonder_runtime/bootstrap/repl_host_selection.py",
         "sonder_runtime/bootstrap/repl_managed.py",
+        "sonder_runtime/bootstrap/repo_ranked_map_agent_tools.py",
         "sonder_runtime/bootstrap/runtime_owner.py",
         "sonder_runtime/bootstrap/scratchpad.py",
         "sonder_runtime/bootstrap/security_eval_agent_tools.py",

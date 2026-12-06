@@ -15,7 +15,8 @@ from .traits import ToolTraits, TriState, traits_from_effects
 READ_ONLY_TOOLS = frozenset({
     "tool_help", "file_check", "claim_check", "cloud_models_status",
     "file_policy", "workspace_inventory", "workspace_compare", "directory_tree",
-    "file_find", "dependency_inventory", "repo_ranked_map", "repository_symbol_index", "log_inspect",
+    "file_find", "dependency_inventory", "repo_ranked_map", "repository_symbol_index",
+    "log_inspect",
     "file_read", "file_digest", "directory_digest", "file_read_range", "context_pack",
     "repo_status", "repo_diff", "repo_log", "repo_show", "repo_blame", "project_detect",
     "data_inspect", "data_query", "archive_list", "artifact_risk_inspect", "verify_artifact",

@@ -94,10 +94,12 @@ class EditorStdioTransport:
             count += 1
             try:
                 response = self._dispatch(self._decode(raw))
-            except EditorTransportError as exc:
-                response = self._error(None, str(exc))
-            if response is not None:
-                self._write(response)
+                if response is not None:
+                    self._write(response)
+            except (EditorTransportError, EditorInteropError) as exc:
+                # An oversize or otherwise unencodable result must not end the
+                # session: answer with an error frame and keep serving.
+                self._write(self._error(None, str(exc)))
         if count >= self._limits.max_messages:
             self._write(self._error(None, "editor message limit exceeded"))
         return count
