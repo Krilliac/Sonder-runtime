@@ -3663,6 +3663,33 @@ def _auto_workspace_enabled():
 _WORK_REFUSALS = (PermissionError, ValueError)
 
 
+def _work_tier(active_tier, active_model):
+    """The workbench ``tier`` for the session's route and optional model pin.
+
+    ``workbench_agent`` has no ``model_override``, so a pinned tag is handed
+    over as the tier itself.  That would drop ``active_tier``'s route, letting
+    a hosted pin run under a local route (or the reverse).  Apply the same
+    compatibility check ``server.sonder`` applies to a chat pin first; a
+    mismatch raises ``ValueError``, which callers report as a work refusal.
+    """
+    if not active_model:
+        return active_tier or "auto"
+    pin = server._resolve_model_pin(active_model)
+    if not pin.ok:
+        raise ValueError("model pin '%s' is unavailable or is not chat-capable." % active_model)
+    _model, cloud, _augment, label = server._serve_target(active_tier or "", None)
+    if label == "cloud-disabled":
+        raise ValueError("hosted/cloud tiers are disabled")
+    if label is None:
+        raise ValueError("unknown tier '%s'" % active_tier)
+    if server._is_cloud_model_name(pin.model) != bool(cloud):
+        raise ValueError(
+            "model pin '%s' is incompatible with the selected %s route."
+            % (pin.model, "cloud" if cloud else "local")
+        )
+    return pin.model
+
+
 def _run_session_work(session_id, *, host_project, **arguments):
     """Persist the exact REPL-selected conversation before standalone work.
 
@@ -4182,7 +4209,7 @@ def main(*, machine_output=False):
         try:
             with _chat_effort.effort_scope(_chat_effort.resolve_turn_effort(session=session_id).value):
                 out = _run_session_work(session_id, host_project=project,
-                    prompt=task, tier=active_model or active_tier or "auto",
+                    prompt=task, tier=_work_tier(active_tier, active_model),
                     max_steps=12, project=workspace_root,
                 )
         except _WORK_REFUSALS as exc:
@@ -5107,7 +5134,7 @@ def main(*, machine_output=False):
                                     _emit(prep_err)
                                     continue
                                 out = _run_session_work(session_id, host_project=project,
-                                    prompt=prepared.prompt, tier=active_model or active_tier or "auto",
+                                    prompt=prepared.prompt, tier=_work_tier(active_tier, active_model),
                                     project=workspace_root, max_steps=prepared.max_steps,
                                 )
                             except _WORK_REFUSALS as exc:
