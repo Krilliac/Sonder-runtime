@@ -580,8 +580,16 @@ def record_step_outcome(
         validation_covered = tool_ok and validation_covers_fn(
             tool_name, policy_tool_args, state.mutations, observation_text,
         )
-        state.validation_ok = validation_covered
-        if state.mutated and tool_ok and not validation_covered:
+        # A context_pack reread can only add validation evidence: it never
+        # undoes a validator that already covered the changed paths.
+        prior_validation_ok = state.validation_ok
+        if tool_name == "context_pack":
+            state.validation_ok = prior_validation_ok or validation_covered
+        else:
+            state.validation_ok = validation_covered
+        if state.mutated and tool_ok and not validation_covered and not (
+            tool_name == "context_pack" and prior_validation_ok
+        ):
             observation_text += (
                 "\nHOST VALIDATION: this check did not cover the changed on-disk path(s). "
                 "Run the edited script, a workspace test/build, or a path-specific verifier."

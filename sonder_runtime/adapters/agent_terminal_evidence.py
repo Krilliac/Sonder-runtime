@@ -158,7 +158,10 @@ class HostObservationLedger:
                                             mutations, self._scope))
             if record["validator"]:
                 attempted = True
-                validation_ok = bool(record["dispatched"] and record["success"]
+                covered = bool(record["dispatched"] and record["success"]
                     and validation_covers(record["tool"], record["arguments"],
                                           mutations, record["observation"]))
+                # A context_pack reread only adds evidence; it never undoes a
+                # validator that already covered the changed paths.
+                validation_ok = covered or (record["tool"] == "context_pack" and validation_ok)
         return ParentEvidenceVerdict(dirty, attempted, validation_ok, verification_ok)

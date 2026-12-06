@@ -107,3 +107,21 @@ def test_retained_validation_arguments_require_matching_digest(tmp_path):
     payload = json.dumps(data, ensure_ascii=False, sort_keys=True, separators=(",", ":")).encode()
     with pytest.raises(ValueError):
         HostObservationLedger.restore(payload)
+
+
+def test_context_pack_reread_never_undoes_a_covering_validator(tmp_path):
+    ledger = HostObservationLedger(project_scope=str(tmp_path))
+    write(ledger, tmp_path)
+    ledger.observe(
+        tool="workspace_run",
+        arguments={"program": "python", "cwd": str(tmp_path), "args": [str(tmp_path / "app.py")]},
+        observation="ok", dispatched=True, success=True, validator=True,
+    )
+    covering = ledger.resolve().validation_ok
+    assert covering is True
+    ledger.observe(
+        tool="context_pack", arguments={"paths_json": [str(tmp_path / "app.py")]},
+        observation="context pack: errors=0\n\npack-truncated: false\n",
+        dispatched=True, success=True, validator=True,
+    )
+    assert ledger.resolve().validation_ok is True

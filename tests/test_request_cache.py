@@ -725,3 +725,82 @@ def test_http_streaming_chat_never_offers_a_cache_scope(monkeypatch):
     assert status == 200
     assert headers["Content-Type"].startswith("text/event-stream")
     assert captured["cache_scope"] == ""
+
+
+# --- model-call metric wiring in the real server answer path --------------
+
+
+def _model_call_recorder():
+    seen = []
+    return seen, lambda cloud, result, seconds: seen.append((cloud, result, seconds))
+
+
+def test_answer_with_history_emits_one_model_call_sample_per_generate(monkeypatch):
+    monkeypatch.delenv("SONDER_REQUEST_CACHE", raising=False)
+    calls = _install_generation_fakes(
+        monkeypatch, model="local:latest", cloud=False, tier_label="general",
+    )
+    seen, observer = _model_call_recorder()
+
+    # The public entry point must accept and forward the observer.
+    server.answer_with_history("hello", [], tier="general", model_call_observer=observer)
+
+    assert len(calls) == 1
+    assert [(cloud, result) for cloud, result, _ in seen] == [(False, "ok")]
+    assert seen[0][2] >= 0
+
+
+def test_code_gate_repair_emits_a_second_model_call_sample(monkeypatch):
+    calls = _install_generation_fakes(
+        monkeypatch, model="local:latest", cloud=False, tier_label="general",
+        responses=["first answer", "repaired answer"],
+    )
+
+    def repairing_gate(response, interaction_id=None, regenerate=None):
+        return regenerate("please repair"), True, True
+
+    monkeypatch.setattr(server, "_apply_code_gate", repairing_gate)
+    monkeypatch.setattr(server, "_persist_verified_code_repair", lambda *a, **k: True)
+    seen, observer = _model_call_recorder()
+
+    reply = server.answer_with_history(
+        "hello", [], tier="general", model_call_observer=observer,
+    )
+
+    assert len(calls) == 2
+    assert "repaired answer" in reply
+    assert [(cloud, result) for cloud, result, _ in seen] == [(False, "ok"), (False, "ok")]
+
+
+def test_request_cache_hit_emits_no_model_call_sample(monkeypatch):
+    monkeypatch.setenv("SONDER_REQUEST_CACHE", "1")
+    monkeypatch.setenv("SONDER_SERVE_TEMPERATURE", "0")
+    calls = _install_generation_fakes(
+        monkeypatch, model="local:latest", cloud=False, tier_label="general",
+    )
+    seen, observer = _model_call_recorder()
+    statuses = []
+
+    for _ in range(2):
+        server.answer_with_history(
+            "hello", [], tier="general", cache_scope="qc-owner",
+            cache_observer=statuses.append, model_call_observer=observer,
+        )
+
+    assert statuses == ["miss", "hit"]
+    assert len(calls) == 1
+    assert len(seen) == 1
+
+
+def test_failed_generation_reports_error_model_call_sample(monkeypatch):
+    _install_generation_fakes(
+        monkeypatch, model="local:latest", cloud=False, tier_label="general",
+        responses=[server.ModelCallError("timeout", "backend timed out"),
+                   "ERROR: backend said no"],
+    )
+    seen, observer = _model_call_recorder()
+
+    server.answer_with_history("hello", [], tier="general", model_call_observer=observer)
+    server.answer_with_history("hello", [], tier="general", model_call_observer=observer)
+
+    assert [(cloud, result) for cloud, result, _ in seen] == [(False, "error"), (False, "error")]
