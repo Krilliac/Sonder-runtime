@@ -595,7 +595,7 @@
       ]
     },
     {
-      "file_count": 466,
+      "file_count": 465,
       "name": "application",
       "python_files": [
         "sonder_runtime/application/__init__.py",
@@ -1059,7 +1059,6 @@
         "sonder_runtime/application/vision/use_cases.py",
         "sonder_runtime/application/worker_registry/__init__.py",
         "sonder_runtime/application/worker_registry/continuation.py",
-        "sonder_runtime/application/worker_registry/service.py",
         "sonder_runtime/application/workflows/__init__.py",
         "sonder_runtime/application/workflows/loop.py",
         "sonder_runtime/application/workflows/restart_recovery.py",

@@ -168,7 +168,6 @@
   "sonder_runtime/application/tools/typed_gateway.py::F401": 1,
   "sonder_runtime/application/training/deployment_rollback.py::F401": 1,
   "sonder_runtime/application/updates/bounded_state.py::B905": 1,
-  "sonder_runtime/application/worker_registry/service.py::F401": 1,
   "sonder_runtime/bootstrap/app.py::F401": 20,
   "sonder_runtime/bootstrap/app.py::F541": 1,
   "sonder_runtime/bootstrap/app_control_http.py::F401": 2,
