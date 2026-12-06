@@ -96,6 +96,70 @@ def test_copy_no_overwrite_publication_never_clobbers_concurrent_file(
     assert not list(workspace.glob(".*.sonder-transfer-*"))
 
 
+def _race_before_copy_publication(monkeypatch, competitor):
+    """Run ``competitor`` once, just before copy_file publishes its temp file."""
+    real_check = file_ops._require_open_source_unchanged
+    fired = []
+
+    def check_then_race(*args, **kwargs):
+        result = real_check(*args, **kwargs)
+        if not fired:
+            fired.append(True)
+            competitor()
+        return result
+
+    monkeypatch.setattr(file_ops, "_require_open_source_unchanged", check_then_race)
+    return fired
+
+
+def test_copy_overwrite_refuses_a_destination_replaced_during_the_copy(
+    workspace, monkeypatch
+):
+    """Codex r3742294382: never clobber a destination that was not validated."""
+    (workspace / "source.bin").write_bytes(b"source")
+    destination = workspace / "out.bin"
+    destination.write_bytes(b"validated")
+    staged = workspace / "staged.bin"
+
+    def replace_destination():
+        staged.write_bytes(b"concurrent")
+        os.replace(staged, destination)
+
+    fired = _race_before_copy_publication(monkeypatch, replace_destination)
+    with pytest.raises(PermissionError, match="destination changed"):
+        file_ops.copy_file("source.bin", "out.bin", overwrite=True)
+    assert fired
+    assert destination.read_bytes() == b"concurrent"
+    assert not list(workspace.glob(".*.sonder-transfer-*"))
+
+
+def test_copy_overwrite_refuses_a_destination_created_during_the_copy(
+    workspace, monkeypatch
+):
+    (workspace / "source.bin").write_bytes(b"source")
+    destination = workspace / "out.bin"
+
+    fired = _race_before_copy_publication(
+        monkeypatch, lambda: destination.write_bytes(b"concurrent"),
+    )
+    with pytest.raises(FileExistsError):
+        file_ops.copy_file("source.bin", "out.bin", overwrite=True)
+    assert fired
+    assert destination.read_bytes() == b"concurrent"
+    assert not list(workspace.glob(".*.sonder-transfer-*"))
+
+
+def test_copy_overwrite_still_replaces_an_unchanged_destination(workspace):
+    (workspace / "source.bin").write_bytes(b"source")
+    destination = workspace / "out.bin"
+    destination.write_bytes(b"old")
+
+    result = file_ops.copy_file("source.bin", "out.bin", overwrite=True)
+
+    assert destination.read_bytes() == b"source"
+    assert result["replaced"] is True and result["overwrite"] is True
+
+
 def test_copy_rejects_source_replaced_after_validation(workspace, monkeypatch):
     source = workspace / "source.bin"
     replacement = workspace / "replacement.bin"
