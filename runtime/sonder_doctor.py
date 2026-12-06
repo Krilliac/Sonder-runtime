@@ -835,11 +835,71 @@ def _summarize_placement_plan(plan: dict) -> dict:
     return summary
 
 
+def _resolve_doctor_plan_target(gw, *, refresh: bool = False) -> tuple[str | None, str | None]:
+    """Resolve ``(profile, model)`` for ``POST /v1/sonder/plan``.
+
+    Prefers the launch profile name published by ``/v1/models``
+    (``sonder.profile.name`` via ``gw.model_profiles()``), because a served
+    model id is not necessarily a profile name.  When ``/v1/models`` is absent
+    or omits ``profile``, falls back to a ``.gguf`` model basename or the
+    configured/default model id as a best-effort profile name (an HTTP 404
+    degrades cleanly to ``None``).
+    """
+    settings_fn = getattr(gw, "settings", None)
+    settings = settings_fn() if callable(settings_fn) else None
+    configured = str(getattr(settings, "model", "") or "").strip()
+
+    profiles_fn = getattr(gw, "model_profiles", None)
+    if callable(profiles_fn):
+        try:
+            catalog = profiles_fn(refresh=refresh)
+        except TypeError:
+            try:
+                catalog = profiles_fn()
+            except Exception:  # noqa: BLE001 - optional metadata lookup
+                catalog = None
+        except Exception:  # noqa: BLE001 - optional metadata lookup
+            catalog = None
+        if catalog is not None and getattr(catalog, "state", None) == "ok":
+            lookup_fn = getattr(catalog, "lookup", None)
+            found = lookup_fn(configured or "default") if callable(lookup_fn) else None
+            if found is None:
+                models_map = getattr(catalog, "models", None) or {}
+                for entry in models_map.values():
+                    if getattr(entry, "profile", None):
+                        found = entry
+                        break
+            profile_name = getattr(found, "profile", None) if found is not None else None
+            if isinstance(profile_name, str) and profile_name.strip():
+                return profile_name.strip(), None
+
+    if not configured or configured == "default":
+        health_fn = getattr(gw, "health", None)
+        snap = health_fn(settings=settings) if callable(health_fn) and settings is not None else None
+        doc = getattr(snap, "document", None) if snap is not None else None
+        models = doc.get("models") if isinstance(doc, dict) else None
+        if isinstance(models, list):
+            for row in models:
+                if isinstance(row, dict) and row.get("default") is True and isinstance(row.get("id"), str):
+                    configured = row["id"].strip()
+                    break
+            if (not configured or configured == "default") and models and isinstance(models[0], dict):
+                first_id = models[0].get("id")
+                if isinstance(first_id, str) and first_id.strip():
+                    configured = first_id.strip()
+    if not configured:
+        return None, None
+    if configured.lower().endswith(".gguf"):
+        return None, configured
+    return configured, None
+
+
 def _inference_node_placement_plan(
     report: dict,
     *,
     gateway=None,
     env=None,
+    refresh: bool = False,
     plan_profile: str | None = None,
     plan_model: str | None = None,
 ) -> dict | None:
@@ -864,29 +924,9 @@ def _inference_node_placement_plan(
         target_profile = plan_profile
         target_model = plan_model
         if not explicit:
-            settings_fn = getattr(gw, "settings", None)
-            settings = settings_fn() if callable(settings_fn) else None
-            configured = str(getattr(settings, "model", "") or "").strip()
-            if not configured or configured == "default":
-                health_fn = getattr(gw, "health", None)
-                snap = health_fn(settings=settings) if callable(health_fn) and settings is not None else None
-                doc = getattr(snap, "document", None) if snap is not None else None
-                models = doc.get("models") if isinstance(doc, dict) else None
-                if isinstance(models, list):
-                    for row in models:
-                        if isinstance(row, dict) and row.get("default") is True and isinstance(row.get("id"), str):
-                            configured = row["id"].strip()
-                            break
-                    if (not configured or configured == "default") and models and isinstance(models[0], dict):
-                        first_id = models[0].get("id")
-                        if isinstance(first_id, str) and first_id.strip():
-                            configured = first_id.strip()
-            if not configured:
+            target_profile, target_model = _resolve_doctor_plan_target(gw, refresh=refresh)
+            if not target_profile and not target_model:
                 return None
-            if configured.lower().endswith(".gguf"):
-                target_model = configured
-            else:
-                target_profile = configured
         plan = planner(
             profile=target_profile,
             model=target_model,
@@ -918,6 +958,7 @@ def sonder_inference_node_report(
         report,
         gateway=gateway,
         env=env,
+        refresh=refresh,
         plan_profile=plan_profile,
         plan_model=plan_model,
     )

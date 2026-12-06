@@ -254,10 +254,12 @@ class MockSITransport:
         *,
         health: dict[str, Any] | None = None,
         node: dict[str, Any] | None = None,
+        models: dict[str, Any] | None = None,
         post_handlers: dict[str, Any] | None = None,
     ) -> None:
         self.health = health if health is not None else _health_doc()
         self.node = node if node is not None else _node_doc()
+        self.models = models
         self.post_handlers = dict(post_handlers or {})
         self.gets: list[tuple[str, dict[str, str], float]] = []
         self.posts: list[tuple[str, dict[str, Any], dict[str, str], float]] = []
@@ -268,6 +270,8 @@ class MockSITransport:
             return 200, json.dumps(self.health).encode("utf-8")
         if url.endswith("/v1/sonder/node"):
             return 200, json.dumps(self.node).encode("utf-8")
+        if url.endswith("/v1/models") and self.models is not None:
+            return 200, json.dumps(self.models).encode("utf-8")
         return 404, b'{"error":{"code":"not_found","message":"unknown route"}}'
 
     def post(
@@ -569,6 +573,38 @@ def test_doctor_node_report_plan_timeout_falls_back_cleanly():
     assert report["verdict"]["status"] == "ok"
     assert report["placement_plan"] is None
     assert len(mock.posts) == 1
+
+
+def test_doctor_node_report_resolves_profile_name_from_models_catalog():
+    models_doc = {
+        "object": "list",
+        "data": [
+            {
+                "id": "served-alias-id",
+                "sonder": {
+                    "default": True,
+                    "profile": {"name": "coder-32k-profile", "context_length": 32768},
+                },
+            },
+        ],
+    }
+    mock = MockSITransport(
+        health=_health_doc(models=("served-alias-id",)),
+        models=models_doc,
+        post_handlers={
+            PLAN_PATH: _si_plan_response(profile_name="coder-32k-profile"),
+        },
+    )
+    gw = _make_gateway(mock, env=BOUND_ENV, model="served-alias-id")
+    report = sonder_doctor.sonder_inference_node_report(
+        env=BOUND_ENV, gateway=gw, refresh=True,
+    )
+
+    assert report["verdict"]["status"] == "ok"
+    assert report["placement_plan"] is not None
+    assert report["placement_plan"]["profile"] == "coder-32k-profile"
+    assert len(mock.posts) == 1
+    assert mock.posts[0][1] == {"profile": "coder-32k-profile"}
 
 
 # ---------------------------------------------------------------------------
