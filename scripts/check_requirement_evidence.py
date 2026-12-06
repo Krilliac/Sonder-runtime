@@ -23,6 +23,8 @@ CHECKBOX_PATTERN = re.compile(
 # Full SHAs are expected; the append-only ledger already carries one
 # abbreviated (8 hex) verified_sha, so 7-40 lowercase hex is accepted.
 SHA_PATTERN = re.compile(r"[0-9a-f]{7,40}")
+CHECKBOX_LINE = re.compile(r"^\s*- \[[ xX]\]")
+LOOSE_ID = re.compile(r"\b[A-Z][A-Z0-9_]*[-_][0-9]+\b")
 STATUSES = {
     "planned", "in_progress", "blocked", "implemented_unverified",
     "verified", "regressed", "superseded", "rejected",
@@ -197,6 +199,12 @@ def validate(base_ref: str | None = None) -> list[str]:
             if requirement_id in spec_rows:
                 problems.append(f"spec:{number}: duplicate requirement {requirement_id}")
             spec_rows[requirement_id] = match.group("checked").lower() == "x"
+        elif CHECKBOX_LINE.match(line):
+            loose = LOOSE_ID.search(line)
+            if loose:
+                problems.append(
+                    f"spec:{number}: malformed requirement ID {loose.group(0)!r}"
+                )
 
     for requirement_id, count in Counter(all_ids).items():
         if count > 1 and requirement_id not in spec_rows:

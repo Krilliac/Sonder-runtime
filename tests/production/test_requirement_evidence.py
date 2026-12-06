@@ -330,3 +330,19 @@ def test_verified_record_schema_is_enforced(tmp_path):
         {"claim": ["x"]},
     ):
         assert _verified_problems(tmp_path, **overrides), overrides
+
+
+def test_malformed_requirement_ids_on_checkboxes_are_rejected(tmp_path):
+    module = _checker()
+    module.SPEC = tmp_path / "spec.md"
+    module.LEDGER = tmp_path / "requirements.jsonl"
+    module.LEDGER.write_text("", encoding="utf-8")
+    module.SPEC.write_text(
+        "- [x] ARCH-01 short number\n- [ ] ARCH_001 underscore\n"
+        "- [ ] acceptance bullet with no id\n",
+        encoding="utf-8",
+    )
+    problems = module.validate()
+    assert any("malformed requirement ID 'ARCH-01'" in p for p in problems), problems
+    assert any("malformed requirement ID 'ARCH_001'" in p for p in problems), problems
+    assert not any("acceptance bullet" in p for p in problems)
