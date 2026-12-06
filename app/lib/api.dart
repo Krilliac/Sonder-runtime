@@ -10,6 +10,7 @@ import 'agent_lanes.dart';
 import 'background_work.dart';
 import 'api/approvals.dart';
 import 'api/chat.dart';
+import 'api/client_protocol.dart';
 import 'api/port.dart';
 import 'api/sessions.dart';
 import 'api/stream.dart';
@@ -24,6 +25,7 @@ import 'settings/execution_mode_choice.dart' show normalizeExecutionMode;
 // barrel so every `import 'api.dart'` keeps working.
 export 'api/approvals.dart';
 export 'api/chat.dart';
+export 'api/client_protocol.dart';
 export 'api/port.dart';
 export 'api/sessions.dart';
 export 'api/stream.dart';
@@ -1847,6 +1849,95 @@ class SonderApi implements SonderApiPort {
       return decodeJsonObject(resp, 'command help')['text']?.toString() ?? '';
     } catch (_) {
       throw SonderException('Could not parse command help.');
+    }
+  }
+
+  static const _clientSchemaBodyLimit = 4 * 1024 * 1024;
+
+  /// Portable client schema and control-stream metadata (`GET /v1/client/schema`).
+  ///
+  /// Returns null on older servers (404) or hosts without a composed protocol
+  /// facade (503 `CLIENT_SCHEMA_UNAVAILABLE`).
+  @override
+  Future<ClientSchemaEnvelope?> fetchClientSchema() async {
+    final http.Response resp;
+    try {
+      resp = await _get(
+        _uri('/v1/client/schema'),
+        const Duration(seconds: 15),
+        maxBodyBytes: _clientSchemaBodyLimit,
+      );
+    } on ResponseTooLargeException {
+      throw SonderException('Client schema exceeds the response limit.');
+    }
+    if (resp.statusCode == 404) return null;
+    if (resp.statusCode == 503) {
+      try {
+        final obj = decodeJsonObject(resp, 'the client schema');
+        final err = obj['error'];
+        if (err is Map && err['code'] == 'CLIENT_SCHEMA_UNAVAILABLE') {
+          return null;
+        }
+      } catch (_) {}
+    }
+    if (resp.statusCode != 200) {
+      throw _failure(
+        resp,
+        fallback:
+            resp.statusCode == 401 ? 'Unauthorized - check the API key.' : null,
+        action: 'read the client schema',
+      );
+    }
+    try {
+      return ClientSchemaEnvelope.tryFromJson(
+          decodeJsonObject(resp, 'the client schema'));
+    } catch (_) {
+      throw SonderException('Could not parse the client schema.');
+    }
+  }
+
+  /// Reconcile resumable control streams (`POST /v1/client/reconnect`).
+  ///
+  /// Returns null when the server does not expose the route (404 or 503
+  /// `CLIENT_RECONNECT_UNAVAILABLE`).
+  @override
+  Future<ClientReconnectResponse?> reconnectClient(
+      ClientReconnectRequest request) async {
+    late http.Response resp;
+    try {
+      resp = await requestPost(
+        _uri('/v1/client/reconnect'),
+        headers: _headers(),
+        body: jsonEncode(request.toJson()),
+        timeout: const Duration(seconds: 15),
+      );
+    } catch (e) {
+      if (e is SonderException) rethrow;
+      throw SonderException.transport(e, baseUrl);
+    }
+    if (resp.statusCode == 404) return null;
+    if (resp.statusCode == 503) {
+      try {
+        final obj = decodeJsonObject(resp, 'client reconnect');
+        final err = obj['error'];
+        if (err is Map && err['code'] == 'CLIENT_RECONNECT_UNAVAILABLE') {
+          return null;
+        }
+      } catch (_) {}
+    }
+    if (resp.statusCode != 200) {
+      throw _failure(
+        resp,
+        fallback:
+            resp.statusCode == 401 ? 'Unauthorized - check the API key.' : null,
+        action: 'reconnect client streams',
+      );
+    }
+    try {
+      return ClientReconnectResponse.fromJson(
+          decodeJsonObject(resp, 'client reconnect'));
+    } catch (_) {
+      throw SonderException('Could not parse client reconnect response.');
     }
   }
 
