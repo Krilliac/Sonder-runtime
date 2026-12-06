@@ -530,7 +530,8 @@ def test_the_family_is_declared_once_and_matches_the_native_route():
     # crash/profile digest tools likewise.
     assert set(typed_tools.TYPED_TOOLS) - set(file_family) == (
         set(typed_tools.DEVELOPER_TOOLS) | set(typed_tools.BUILD_TOOLS)
-        | set(typed_tools.DEBUG_TOOLS) | set(typed_tools.SKILL_TOOLS))
+        | set(typed_tools.DEBUG_TOOLS) | set(typed_tools.SKILL_TOOLS)
+        | set(typed_tools.COMPUTE_TOOLS))
     legacy = {typed_tools.POLICY_NAMES.get(name, name) for name in file_family}
     assert legacy == LEGACY_HANDLERS
     # The native surface grades an approved call by the same name the typed

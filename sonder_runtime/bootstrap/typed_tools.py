@@ -25,6 +25,7 @@ import logging
 
 from ..application.ports.tool_registry import InMemoryToolRegistry, ToolDescriptor
 from ..application.tools.resource_policy import Decision, PolicyRule, ResourcePolicy
+from .compute_tools import COMPUTE_TYPED_TOOLS
 
 logger = logging.getLogger(__name__)
 
@@ -60,8 +61,11 @@ DEBUG_TOOLS = ("crash_triage", "crash_digest", "profile_digest", "profile_captur
 # Read-only scoped skill body loader over LiveAgentContextProducer.read_skill.
 SKILL_TOOLS = ("load_skill",)
 
+# Compute fabric tools (bootstrap/compute_tools.py), served by ComputeToolExecutor.
+COMPUTE_TOOLS = COMPUTE_TYPED_TOOLS
+
 TYPED_TOOLS = (READ_ONLY_TOOLS + MUTATING_TOOLS + DEVELOPER_TOOLS + BUILD_TOOLS
-               + DEBUG_TOOLS + SKILL_TOOLS)
+               + DEBUG_TOOLS + SKILL_TOOLS + COMPUTE_TOOLS)
 
 # Canonical (typed) name -> the name the permission catalog grades.
 POLICY_NAMES = {
@@ -109,6 +113,10 @@ GUARD_KNOBS = {
     "profile_capture_digest": (),
     "debug_run_result": (),
     "load_skill": (),
+    "compute_submit": (),
+    "compute_status": (),
+    "compute_cancel": (),
+    "compute_artifact_fetch": (),
 }
 
 
@@ -192,12 +200,20 @@ def typed_tool_policy() -> ResourcePolicy:
         )
         for name in SKILL_TOOLS
     )
+    rules.extend(
+        PolicyRule(
+            f"compute:{name}", Decision.ALLOW, tool=name,
+            reason="compute fabric tool; cataloged workloads and digest-verified artifacts, "
+                   "and the permission gate grades submit as execution and cancel as mutation",
+        )
+        for name in COMPUTE_TOOLS
+    )
     logger.info(f"typed tool policy built, rules={len(rules)}")
     return ResourcePolicy(rules)
 
 
 __all__ = [
-    "BUILD_TOOLS", "DEBUG_TOOLS", "DEVELOPER_TOOLS", "GUARD_KNOBS", "LEGACY_TO_CANONICAL",
-    "MUTATING_TOOLS", "POLICY_NAMES",
+    "BUILD_TOOLS", "COMPUTE_TOOLS", "DEBUG_TOOLS", "DEVELOPER_TOOLS", "GUARD_KNOBS",
+    "LEGACY_TO_CANONICAL", "MUTATING_TOOLS", "POLICY_NAMES",
     "READ_ONLY_TOOLS", "SKILL_TOOLS", "TYPED_TOOLS", "typed_tool_policy", "typed_tool_registry",
 ]

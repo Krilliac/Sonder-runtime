@@ -181,6 +181,7 @@ from .artifact_mobility_source import ArtifactMobilitySourceBinding
 from .build_tools import build_permission_resolvers, build_tool_executor
 from .debug_tools import debug_permission_resolvers, debug_tool_executor
 from .developer_tools import DeveloperToolPermissionEvaluator, developer_tool_executor
+from .compute_tools import compute_tool_executor
 from .typed_tools import POLICY_NAMES, typed_tool_policy, typed_tool_registry
 
 PROFILES = ("workstation-local", "server-private")
@@ -392,16 +393,21 @@ def _build_grant_registry():
     return BuildFixGrantRegistry(current_mode=lambda: permission_policy.current_mode())
 
 
-def _debug_executor_chain(debug_tools, developer_tools, *, live_context=None):
-    """Debug -> Developer -> Packaged: each serves its own names, then delegates.
+def _debug_executor_chain(
+    debug_tools, developer_tools, *, live_context=None, compute_service=None
+):
+    """Compute -> Debug -> Developer -> Packaged: each serves its own names, then delegates.
 
     The build tools' executor sits in front of this chain (``build_tool_executor``).
     """
-    return debug_tool_executor(
-        debug_tools,
-        developer_tool_executor(
-            developer_tools,
-            PackagedToolExecutor(ToolExecutorAdapter(live_context=live_context)),
+    return compute_tool_executor(
+        compute_service,
+        debug_tool_executor(
+            debug_tools,
+            developer_tool_executor(
+                developer_tools,
+                PackagedToolExecutor(ToolExecutorAdapter(live_context=live_context)),
+            ),
         ),
     )
 
@@ -1426,6 +1432,7 @@ def build_application(
             agent_registry.register_workbench_modes()
         return agent_registry
 
+    typed_tools_ref: dict = {}
     live_context_instance = None
 
     def get_live_context():
@@ -1435,6 +1442,15 @@ def build_application(
 
             live_context_instance = LiveAgentContextProducer.from_config(effective_config)
         return live_context_instance
+
+    def resolve_compute_service():
+        app_instance = typed_tools_ref.get("app")
+        factory = (
+            getattr(app_instance, "compute_service", None)
+            if app_instance is not None
+            else get_compute_service
+        )
+        return factory() if callable(factory) else None
 
     def get_agent_lanes():
         nonlocal interactive_lanes
@@ -1457,7 +1473,10 @@ def build_application(
                     files=build_tool_executor(
                         build_tools,
                         _debug_executor_chain(
-                            debug_tools, developer_tools, live_context=get_live_context,
+                            debug_tools,
+                            developer_tools,
+                            live_context=get_live_context,
+                            compute_service=resolve_compute_service,
                         ),
                         grants=build_grants,
                     ),
@@ -2063,7 +2082,6 @@ def build_application(
     # registry holds the narrow authority a build_fix approval mints for its
     # own in-scope writes; the fix loop's typed writes reach this facade
     # through the getter once it exists.
-    typed_tools_ref: dict = {}
     build_grants = _build_grant_registry()
     build_tools = _compose_build_tools(
         config, runtime_redactor, developer_tools, get_job_registry, get_process_job_provider,
@@ -2081,7 +2099,10 @@ def build_application(
         build_tool_executor(
             build_tools,
             _debug_executor_chain(
-                debug_tools, developer_tools, live_context=get_live_context,
+                debug_tools,
+                developer_tools,
+                live_context=get_live_context,
+                compute_service=resolve_compute_service,
             ),
             grants=build_grants,
         ),
@@ -2243,6 +2264,7 @@ def build_application(
         close_telemetry=live_telemetry.close,
         responses_client=get_responses_client,
     )
+    typed_tools_ref["app"] = application
     if config is not None and config.child_storage.backend == 'postgresql':
         try:
             application.delegation_service()

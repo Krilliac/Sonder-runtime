@@ -7,7 +7,6 @@ is demonstrated.
 """
 from __future__ import annotations
 
-import base64
 import dataclasses
 import hashlib
 import json
@@ -39,6 +38,11 @@ from ..application.protocol.mcp_tasks import McpTaskHandler
 from ..domain.tools.descriptors import ExecutionClass, ToolEffect
 from ..interfaces.mcp.transport import McpTransportError, StdioMcpTransport
 from ..platform.version import runtime_version
+from .compute_tools import (
+    COMPUTE_TOOL_DESCRIPTORS,
+    COMPUTE_TYPED_TOOLS,
+    compute_result as _compute_result,
+)
 from .mcp_lane_notifications import LaneNotificationPolicy
 
 _PATH = {"type": "string", "minLength": 1}
@@ -82,68 +86,6 @@ _ARCHIVE_CREATE_FILES = {"type": "integer", "minimum": 1, "maximum": 10_000}
 _ARCHIVE_CREATE_ENTRIES = {"type": "integer", "minimum": 1, "maximum": 20_000}
 _ARCHIVE_CREATE_DEPTH = {"type": "integer", "minimum": 1, "maximum": 64}
 _ARCHIVE_INPUTS_JSON = {"type": "string", "minLength": 2, "maxLength": 1_000_000}
-_COMPUTE_WORKLOADS = [
-    "analysis", "build", "container", "embedding", "encode", "fuzz",
-    "index", "render", "service", "storage", "test", "training",
-]
-_COMPUTE_TOOLS = (
-    ToolDescriptor(
-        "compute_submit",
-        "Place one bounded catalog job locally or on an explicitly authorized private node",
-        {"type": "object", "properties": {
-            "request_id": {"type": "string", "minLength": 1, "maxLength": 128},
-            "idempotency_key": {"type": "string", "minLength": 1, "maxLength": 128},
-            "workload": {"type": "string", "enum": _COMPUTE_WORKLOADS},
-            "catalog_entry_id": {"type": "string", "minLength": 1, "maxLength": 128},
-            "workspace_mapping": {"type": "string", "minLength": 1, "maxLength": 128},
-            "relative_cwd": {"type": "string", "minLength": 1, "maxLength": 4096},
-            "arguments": {"type": "array", "items": {"type": "string"}, "maxItems": 64},
-            "environment": {
-                "type": "object", "additionalProperties": {"type": "string"},
-                "maxProperties": 32,
-            },
-            "input_artifacts": {
-                "type": "array", "maxItems": 64,
-                "items": {"type": "object", "properties": {
-                    "name": {"type": "string", "minLength": 1, "maxLength": 4096},
-                    "size_bytes": {"type": "integer", "minimum": 0, "maximum": 1 << 40},
-                    "sha256": {"type": "string", "minLength": 64, "maxLength": 64},
-                }, "required": ["name", "size_bytes", "sha256"],
-                 "additionalProperties": False},
-            },
-            "deadline_seconds": {"type": "integer", "minimum": 1, "maximum": 86_400},
-            "idempotent": _BOOL,
-            "allow_remote": _BOOL,
-            "allow_local_fallback": _BOOL,
-            "placement_policy": {"type": "string", "enum": ["local-only", "prefer-remote", "rank-all"]},
-        }, "required": [
-            "request_id", "workload", "catalog_entry_id", "workspace_mapping",
-            "allow_remote",
-        ], "additionalProperties": False},
-    ),
-    ToolDescriptor(
-        "compute_status", "Read one previously placed compute job",
-        {"type": "object", "properties": {
-            "controller_job_id": {"type": "string", "minLength": 1, "maxLength": 128},
-        }, "required": ["controller_job_id"], "additionalProperties": False},
-    ),
-    ToolDescriptor(
-        "compute_cancel", "Cancel one previously placed compute job and prove cleanup",
-        {"type": "object", "properties": {
-            "controller_job_id": {"type": "string", "minLength": 1, "maxLength": 128},
-            "reason": {"type": "string", "minLength": 1, "maxLength": 512},
-        }, "required": ["controller_job_id", "reason"], "additionalProperties": False},
-    ),
-    ToolDescriptor(
-        "compute_artifact_fetch",
-        "Fetch one small digest-verified compute artifact through the authenticated transport",
-        {"type": "object", "properties": {
-            "controller_job_id": {"type": "string", "minLength": 1, "maxLength": 128},
-            "name": {"type": "string", "minLength": 1, "maxLength": 4096},
-            "max_bytes": {"type": "integer", "minimum": 1, "maximum": 80_000},
-        }, "required": ["controller_job_id", "name"], "additionalProperties": False},
-    ),
-)
 _NATIVE_TOOLS = (
     ToolDescriptor(
         "directory_tree", "List a bounded guarded directory tree",
@@ -1082,7 +1024,7 @@ _SKILL_TOOLS = (
         execution_class=ExecutionClass.PURE,
     ),
 )
-_NATIVE_TOOLS += _INSPECTION_TOOLS + _COMPUTE_TOOLS + (_AGENT_LANE_TOOL,) + _DEVELOPER_TOOLS
+_NATIVE_TOOLS += _INSPECTION_TOOLS + COMPUTE_TOOL_DESCRIPTORS + (_AGENT_LANE_TOOL,) + _DEVELOPER_TOOLS
 _NATIVE_TOOLS += _BUILD_TOOLS
 _NATIVE_TOOLS += _DEBUG_TOOLS
 _NATIVE_TOOLS += _SKILL_TOOLS
@@ -1096,7 +1038,7 @@ from ..adapters.inspection_executor import (
 )
 
 _VISION_NAMES = frozenset({"vision_analyze"})
-_COMPUTE_NAMES = frozenset(item.name for item in _COMPUTE_TOOLS)
+_COMPUTE_NAMES = frozenset(COMPUTE_TYPED_TOOLS)
 
 
 # The read-only workbench family and the mutating file family run through the
@@ -1114,6 +1056,7 @@ _TYPED_TOOL_NAMES = frozenset({
     "crash_digest", "crash_triage", "debug_run_result", "profile_capture_digest",
     "profile_digest",
     "load_skill",
+    *COMPUTE_TYPED_TOOLS,
 })
 
 _LEGACY_ALIASES = {
@@ -1269,128 +1212,6 @@ def run_native_mcp(application, *, input_stream: TextIO | None = None,
     if callable(task_handler):
         capabilities += ("tasks",)
     logger.debug(f"MCP capabilities={capabilities!r}")
-
-    def compute_result(name: str, arguments: dict) -> dict:
-        from ..application.compute_fabric.jobs import (
-            DigestBoundInput,
-            RemoteJobEnvelope,
-        )
-        from ..domain.compute_fabric import (
-            PlacementPolicy,
-            WorkloadKind,
-            WorkloadRequest,
-        )
-
-        service_factory = getattr(application, "compute_service", None)
-        if not callable(service_factory):
-            logger.warning(f"compute tool {name!r} called but compute fabric is not configured")
-            return {
-                "output": "compute fabric is not configured", "isError": True,
-                "error": "DependencyUnavailable", "evidence": {},
-            }
-        try:
-            service = service_factory()
-            if name == "compute_submit":
-                kind = WorkloadKind(arguments["workload"])
-                request_id = arguments["request_id"]
-                idempotency_key = arguments.get("idempotency_key", request_id)
-                workspace = arguments["workspace_mapping"]
-                allow_remote = arguments["allow_remote"]
-                allow_local_fallback = arguments.get("allow_local_fallback", False)
-                idempotent = arguments.get("idempotent", False)
-                request = WorkloadRequest(
-                    request_id=request_id,
-                    kind=kind,
-                    workspace_mapping=workspace,
-                    allow_remote=allow_remote,
-                    allow_local_fallback=allow_local_fallback,
-                    placement_policy=(PlacementPolicy(arguments["placement_policy"])
-                                      if "placement_policy" in arguments else None),
-                    idempotent=idempotent,
-                )
-                environment = arguments.get("environment", {})
-                if not isinstance(environment, dict):
-                    raise ValueError("environment must be an object")
-                envelope = RemoteJobEnvelope.create(
-                    controller_job_id=request_id,
-                    idempotency_key=idempotency_key,
-                    workload=kind,
-                    catalog_entry_id=arguments["catalog_entry_id"],
-                    workspace_mapping=workspace,
-                    relative_cwd=arguments.get("relative_cwd", "."),
-                    arguments=tuple(arguments.get("arguments", ())),
-                    environment=tuple(sorted(environment.items())),
-                    deadline_seconds=arguments.get("deadline_seconds", 300),
-                    idempotent=idempotent,
-                    input_artifacts=tuple(
-                        DigestBoundInput(**dict(item))
-                        for item in arguments.get("input_artifacts", ())
-                    ),
-                )
-                submission = service.submit(request, envelope)
-            elif name == "compute_status":
-                submission = service.status(arguments["controller_job_id"])
-            elif name == "compute_artifact_fetch":
-                payload = service.fetch_artifact(
-                    arguments["controller_job_id"],
-                    arguments["name"],
-                    max_bytes=arguments.get("max_bytes", 80_000),
-                )
-                artifact = payload.receipt
-                output = {
-                    "name": artifact.name,
-                    "size_bytes": artifact.size_bytes,
-                    "mime_type": artifact.mime_type,
-                    "sha256": artifact.sha256,
-                    "content_base64": base64.b64encode(payload.content).decode("ascii"),
-                }
-                return {
-                    "output": json.dumps(output, sort_keys=True, separators=(",", ":")),
-                    "isError": False,
-                    "error": None,
-                    "evidence": {"sha256": artifact.sha256},
-                }
-            else:
-                submission = service.cancel(
-                    arguments["controller_job_id"], reason=arguments["reason"],
-                )
-        except Exception as exc:
-            logger.error(f"compute operation failed, tool={name!r}, error={type(exc).__name__}", exc_info=True)
-            logger.warning(f"compute operation {name!r} failed: {type(exc).__name__}", exc_info=True)
-            return {
-                "output": str(exc), "isError": True,
-                "error": type(exc).__name__, "evidence": {},
-            }
-        receipt = submission.receipt
-        payload = {
-            "node_id": submission.node_id,
-            "remote_job_id": receipt.remote_job_id,
-            "controller_job_id": receipt.controller_job_id,
-            "idempotency_key": receipt.idempotency_key,
-            "state": receipt.state,
-            "request_sha256": receipt.request_sha256,
-            "artifacts": [
-                {
-                    "name": artifact.name,
-                    "size_bytes": artifact.size_bytes,
-                    "mime_type": artifact.mime_type,
-                    "sha256": artifact.sha256,
-                }
-                for artifact in receipt.artifacts
-            ],
-            "output_preview": receipt.output_preview,
-            "output_watermark": receipt.output_watermark,
-            "output_truncated": receipt.output_truncated,
-        }
-        return {
-            "output": json.dumps(payload, sort_keys=True, separators=(",", ":")),
-            "isError": False,
-            "error": None,
-            "evidence": {
-                "node_id": submission.node_id,
-                "request_sha256": receipt.request_sha256,
-            },
-        }
 
     def typed_result(tools, canonical_name: str, arguments: dict, context,
                      selection: ToolSchemaSelection | None) -> dict:
@@ -1588,40 +1409,6 @@ def run_native_mcp(application, *, input_stream: TextIO | None = None,
                         else getattr(error, "code", "INVALID_INPUT"), "evidence": {}}
             finally:
                 permission_policy.forget_spent_approval()
-        if canonical_name in _COMPUTE_NAMES:
-            logger.debug(f"routing to compute handler: {canonical_name!r}")
-            # Every compute tool, reads included: compute_status and
-            # compute_artifact_fetch return job state and private artifact
-            # bytes, so operator rules and the mode matrix must apply to them
-            # exactly as to submit/cancel.
-            from ..adapters.security.permission_policy import permission_policy
-
-            try:
-                decision = permission_policy.decide_for_caller(
-                    canonical_name,
-                    interactive=False,
-                    gate_control_exempt=False,
-                    surface="native-mcp",
-                    arguments=canonical_arguments,
-                )
-                if (
-                    decision is not None
-                    and decision.action != permission_policy.allow_action()
-                ):
-                    logger.error(f"compute tool permission denied, tool={canonical_name!r}, surface='native-mcp'")
-                    logger.warning(f"compute tool {canonical_name!r} denied by runtime permission policy")
-                    return {
-                        "output": "compute host control denied by runtime permission policy",
-                        "isError": True,
-                        "error": "permission_denied",
-                        "evidence": {
-                            "tool": canonical_name,
-                            "call_id": getattr(decision, "call_id", ""),
-                        },
-                    }
-                return compute_result(canonical_name, canonical_arguments)
-            finally:
-                permission_policy.forget_spent_approval()
         typed_tools = getattr(application, "tools", None)
         typed_route = canonical_name in _TYPED_TOOL_NAMES and typed_tools is not None
         if not typed_route:
@@ -1697,6 +1484,13 @@ def run_native_mcp(application, *, input_stream: TextIO | None = None,
         if typed_route:
             logger.debug(f"routing to typed tool gateway: {canonical_name!r}")
             return typed_result(typed_tools, canonical_name, canonical_arguments, context, selected)
+        if canonical_name in _COMPUTE_NAMES:
+            logger.debug(f"routing to compatibility compute handler: {canonical_name!r}")
+            return _compute_result(
+                getattr(application, "compute_service", None),
+                canonical_name,
+                canonical_arguments,
+            )
         if canonical_name in {"tool_help", "file_check"}:
             from .code_check_agent_tools import native_agent_assist
             return native_agent_assist(canonical_name, canonical_arguments, registry,
