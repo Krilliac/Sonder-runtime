@@ -14,6 +14,7 @@ from typing import Any, Protocol
 from ...domain.common.errors import Conflict, InvalidInput, NotFound
 from ..ports.jobs import JobStatus
 
+
 ACTIVE_STATUSES = frozenset({JobStatus.PENDING, JobStatus.CLAIMED, JobStatus.RUNNING, JobStatus.PAUSED, JobStatus.INTERRUPTED})
 TERMINAL_STATUSES = frozenset({JobStatus.SUCCEEDED, JobStatus.FAILED, JobStatus.CANCELLED})
 
