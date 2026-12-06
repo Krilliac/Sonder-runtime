@@ -68,8 +68,14 @@ from urllib.parse import quote, urlsplit, urlunsplit
 
 from ...application.chat import stream_sink
 from ...application.chat.provider_bridge import UnsupportedProviderFeature
-from ...application.context import OperationContext, current_operation_context, local_owner_context
+from ...application.context import (
+    OperationContext,
+    current_operation_context,
+    current_task_id,
+    local_owner_context,
+)
 from ...application.observability.trace_context import child_context, format_traceparent
+from ...application.ports.code_infill import CodeInfillRequest, CodeInfillResponse
 from ...application.ports.model_gateway import (
     Embedding,
     ModelRequest,
@@ -150,6 +156,16 @@ from .openai_compat_gateway import (
     shared_https_context,  # noqa: F401  (re-exported)
 )
 from .request_tuning import thinking_supported, tune_request
+from .si_infill import (
+    COMPLETIONS_PATH,
+    FIM_MARKERS,
+    INFILL_PATH,
+    build_completions_payload,
+    build_infill_payload,
+    parse_completions_response,
+    parse_infill_response,
+    suffix_unsupported,
+)
 from .si_response_meta import WarningDeduper, complete_counts_from_total, parse_si_meta
 from .sse_stream import StreamErrorEvent, post_streaming, stall_limits
 from .telemetry import from_openai_compatible
@@ -160,6 +176,16 @@ PROVIDER_ID = "sonder_inference"
 PROVIDER_LABEL = "sonder-inference"
 API_VERSION = 1
 IDENTITY_SCHEMA = "sonder.inference.identity/1"
+PLAN_SCHEMA = "sonder.inference.plan/1"
+PLAN_PATH = "/v1/sonder/plan"
+SCORE_PATH = "/v1/score"
+DETOKENIZE_PATH = "/v1/detokenize"
+PLAN_TIMEOUT_SECONDS = 5.0
+DETOKENIZE_TIMEOUT_SECONDS = 2.0
+MAX_SCORE_PAIRS = 256
+_INT32_MIN = -(2**31)
+_INT32_MAX = 2**31 - 1
+_PLAN_PROFILE_RE = re.compile(r"[A-Za-z0-9._:-]{1,128}\Z")
 DEFAULT_BASE_URL = "http://127.0.0.1:11437"
 DEFAULT_MODEL = "default"
 # Streaming stall limits sit inside the total budget above.  0 disables a
@@ -590,6 +616,15 @@ def rerank_supported(
 ) -> bool:
     """Whether a ``sonder-inference`` health document advertises ``/v1/rerank``."""
     return _document_advertises_markers(document, RERANK_MARKERS, model=model)
+
+
+def fim_supported(
+    document: Mapping[str, object] | None,
+    *,
+    model: str | None = None,
+) -> bool:
+    """Whether a ``sonder-inference`` health document advertises ``fim`` (code infill)."""
+    return _document_advertises_markers(document, FIM_MARKERS, model=model)
 
 
 def _normalize_tools(raw: object) -> list[dict[str, object]] | None:
@@ -2583,6 +2618,18 @@ class SonderInferenceGateway(OpenAICompatibleGateway):
             rerank_supported, tier=tier, model=model, refresh=refresh,
         )
 
+    def supports_fim(
+        self,
+        *,
+        tier: str | None = None,
+        model: str | None = None,
+        refresh: bool = False,
+    ) -> bool:
+        """Return True only when a ready endpoint advertises ``fim`` (code infill)."""
+        return self._supports_capability(
+            fim_supported, tier=tier, model=model, refresh=refresh,
+        )
+
     def prefix_locality_status(self) -> dict[str, object]:
         """Bounded cache-locality counters and last routing decision (content-free)."""
         with self._lock:
@@ -2664,9 +2711,70 @@ class SonderInferenceGateway(OpenAICompatibleGateway):
         """``{provider: {tier: model}}`` from configuration alone (no I/O)."""
         return {PROVIDER_ID: self._tier_models(self.settings())}
 
-    # -- exact token count (/v1/tokenize) ------------------------------------
+    # -- exact token count (/v1/tokenize), plan, score, detokenize -----------
 
-    def post_tokenize(self, model: str, text: str, *, timeout: float) -> dict:
+    @staticmethod
+    def _resolve_utility_context(
+        context: OperationContext | None,
+        *,
+        correlation_id: str,
+        force_local: bool = False,
+    ) -> OperationContext:
+        """Resolve an OperationContext and attach any bound task id."""
+        resolved = (
+            context
+            if context is not None
+            else (
+                current_operation_context()
+                or local_owner_context(correlation_id=correlation_id, source="http")
+            )
+        )
+        updates: dict[str, object] = {}
+        if force_local and resolved.cloud_allowed:
+            updates["cloud_allowed"] = False
+        if resolved.task_id is None:
+            active_task = current_task_id()
+            if active_task:
+                updates["task_id"] = active_task
+        return replace(resolved, **updates) if updates else resolved
+
+    def _utility_timeout(
+        self,
+        settings: SonderInferenceConfig,
+        context: OperationContext,
+        timeout: float | None,
+        *,
+        default: float | None = None,
+    ) -> float:
+        """Resolve a bounded positive timeout, respecting ``context`` deadlines."""
+        if timeout is not None:
+            if (
+                isinstance(timeout, bool)
+                or not isinstance(timeout, numbers.Real)
+                or not math.isfinite(float(timeout))
+                or float(timeout) <= 0.0
+            ):
+                raise InvalidInput("timeout must be a positive finite number")
+            chosen = float(timeout)
+        elif default is not None:
+            chosen = default
+        else:
+            chosen = self._call_timeout(settings, context)
+        remaining = context.remaining_seconds
+        if remaining is not None:
+            if remaining <= 0.0:
+                raise DeadlineExceeded("operation deadline expired before model call")
+            chosen = min(chosen, remaining)
+        return chosen
+
+    def post_tokenize(
+        self,
+        model: str,
+        text: str,
+        *,
+        timeout: float,
+        context: OperationContext | None = None,
+    ) -> dict:
         """POST ``/v1/tokenize`` for ``text`` and return the response object.
 
         The count is advisory, so this call is stricter than a generation:
@@ -2682,26 +2790,378 @@ class SonderInferenceGateway(OpenAICompatibleGateway):
         (``si_tokenize``) treat every failure as "no exact count".
         """
         settings = self.settings()
-        ambient = current_operation_context() or local_owner_context(
-            correlation_id="context-fit-tokenize", source="http",
+        resolved_context = self._resolve_utility_context(
+            context, correlation_id="context-fit-tokenize", force_local=True,
         )
-        context = replace(ambient, cloud_allowed=False)
         cfg = OpenAICompatibleConfig(
             base_url=settings.base_url, api_key=settings.api_key, model=model,
         )
-        self._enforce_consent(cfg, context)
+        self._enforce_consent(cfg, resolved_context)
         self._call.settings = settings
-        snap = self._require_ready(settings, timeout)
+        call_timeout = self._utility_timeout(settings, resolved_context, timeout)
+        snap = self._require_ready(settings, call_timeout)
         if self._is_remote_cloud_model(snap.document, model):
             raise Forbidden(
-                "model %r is served by a remote cloud provider; its prompt is not "
-                "sent to /v1/tokenize" % model
+                f"model {model!r} is served by a remote cloud provider; its prompt is not "
+                "sent to /v1/tokenize"
             )
         with trust_scope(settings.ca_bundle):
             return self._post(
-                "/v1/tokenize", {"model": model, "content": text}, cfg, timeout,
-                context=context,
+                "/v1/tokenize", {"model": model, "content": text}, cfg, call_timeout,
+                context=resolved_context,
             )
+
+    def plan_model(
+        self,
+        *,
+        profile: str | None = None,
+        model: str | None = None,
+        ctx_size: int | None = None,
+        min_ctx_size: int | None = None,
+        parallel: int | None = None,
+        vram_headroom_mib: int | None = None,
+        device_hint: str | None = None,
+        prefer_free_vram: bool | None = None,
+        allow_quantized_kv: bool | None = None,
+        allow_speculative: bool | None = None,
+        allow_moe_cpu_offload: bool | None = None,
+        allow_hybrid_gpu_spread: bool | None = None,
+        timeout: float | None = None,
+        context: OperationContext | None = None,
+    ) -> dict[str, object]:
+        """POST ``/v1/sonder/plan`` to compute a server-side placement plan.
+
+        Matches Sonder Inference ``parse_plan_request`` / ``execute_plan_request``:
+        accepts either ``profile`` or ``model`` (mutually exclusive) plus optional
+        sizing hints, omits unset fields (the server rejects unknown keys), and
+        validates the ``sonder.inference.plan/1`` response schema.
+        """
+        has_profile = profile is not None
+        has_model = model is not None
+        if has_profile == has_model:
+            raise InvalidInput(
+                "sonder-inference plan_model requires exactly one of 'profile' or 'model'"
+            )
+        payload: dict[str, object] = {}
+        if has_profile:
+            if (
+                not isinstance(profile, str)
+                or not _PLAN_PROFILE_RE.fullmatch(profile)
+                or ".." in profile
+            ):
+                raise InvalidInput(
+                    "sonder-inference plan_model profile must match [A-Za-z0-9._:-]{1,128} without '..'"
+                )
+            payload["profile"] = profile
+        if has_model:
+            if (
+                not isinstance(model, str)
+                or not model
+                or "/" in model
+                or "\\" in model
+                or ".." in model
+                or ":" in model
+                or any(ord(ch) < 32 or ord(ch) == 127 for ch in model)
+            ):
+                raise InvalidInput(
+                    "sonder-inference plan_model model must be a clean basename without path separators or control chars"
+                )
+            payload["model"] = model
+        for field_name, value, lo, hi in (
+            ("ctx_size", ctx_size, 128, 1_048_576),
+            ("min_ctx_size", min_ctx_size, 128, 1_048_576),
+            ("parallel", parallel, 1, 256),
+            ("vram_headroom_mib", vram_headroom_mib, 0, 65_536),
+        ):
+            if value is not None:
+                if type(value) is not int or not (lo <= value <= hi):
+                    raise InvalidInput(
+                        f"sonder-inference plan_model {field_name} must be an integer in {lo}..{hi}"
+                    )
+                payload[field_name] = value
+        if device_hint is not None:
+            if (
+                not isinstance(device_hint, str)
+                or len(device_hint.encode("utf-8")) > 128
+                or any(ord(ch) < 32 or ord(ch) == 127 for ch in device_hint)
+            ):
+                raise InvalidInput(
+                    "sonder-inference plan_model device_hint must be <= 128 bytes without control chars"
+                )
+            payload["device_hint"] = device_hint
+        for field_name, flag in (
+            ("prefer_free_vram", prefer_free_vram),
+            ("allow_quantized_kv", allow_quantized_kv),
+            ("allow_speculative", allow_speculative),
+            ("allow_moe_cpu_offload", allow_moe_cpu_offload),
+            ("allow_hybrid_gpu_spread", allow_hybrid_gpu_spread),
+        ):
+            if flag is not None:
+                if not isinstance(flag, bool):
+                    raise InvalidInput(
+                        f"sonder-inference plan_model {field_name} must be a boolean"
+                    )
+                payload[field_name] = flag
+
+        settings = self.settings()
+        resolved_context = self._resolve_utility_context(
+            context, correlation_id="sonder-plan", force_local=True,
+        )
+        call_timeout = self._utility_timeout(
+            settings, resolved_context, timeout, default=PLAN_TIMEOUT_SECONDS,
+        )
+        cfg = OpenAICompatibleConfig(
+            base_url=settings.base_url,
+            api_key=settings.api_key,
+            model=model or profile or settings.model,
+        )
+        self._enforce_consent(cfg, resolved_context)
+        self._call.settings = settings
+        self._require_ready(settings, call_timeout)
+        with trust_scope(settings.ca_bundle):
+            data = self._post(
+                PLAN_PATH, payload, cfg, call_timeout, context=resolved_context,
+            )
+        if not isinstance(data, Mapping):
+            raise DependencyUnavailable("sonder-inference /v1/sonder/plan returned non-object payload")
+        if data.get("schema") != PLAN_SCHEMA:
+            raise DependencyUnavailable(
+                f"incompatible sonder-inference plan schema {data.get('schema')!r}"
+            )
+        if (
+            not isinstance(data.get("profile"), Mapping)
+            or not isinstance(data.get("estimate"), Mapping)
+            or type(data.get("fits_in_vram")) is not bool
+        ):
+            raise DependencyUnavailable("sonder-inference /v1/sonder/plan response is malformed")
+        return dict(data)
+
+    @staticmethod
+    def _validate_score_text(value: object, where: str) -> str:
+        if not isinstance(value, str):
+            raise InvalidInput(f"sonder-inference score {where} must be a string")
+        if "\x00" in value:
+            raise InvalidInput(f"sonder-inference score {where} must not contain NUL bytes")
+        return value
+
+    @classmethod
+    def _validate_score_side(cls, value: object, name: str) -> tuple[str | list[str], int]:
+        if isinstance(value, str):
+            return cls._validate_score_text(value, name), 1
+        if isinstance(value, (bytes, bytearray)) or not isinstance(value, Sequence):
+            raise InvalidInput(
+                f"sonder-inference score {name} must be a string or a non-empty sequence of strings"
+            )
+        items = list(value)
+        if not items:
+            raise InvalidInput(f"sonder-inference score {name} must not be empty")
+        if len(items) > MAX_SCORE_PAIRS:
+            raise InvalidInput(
+                f"sonder-inference score {name} exceeds maximum of {MAX_SCORE_PAIRS} items"
+            )
+        validated = [cls._validate_score_text(item, f"{name}[{idx}]") for idx, item in enumerate(items)]
+        return validated, len(validated)
+
+    def score(
+        self,
+        pairs: Sequence[tuple[str, str] | Sequence[str] | Mapping[str, str]] | None = None,
+        context: OperationContext | None = None,
+        *,
+        text_1: str | Sequence[str] | None = None,
+        text_2: str | Sequence[str] | None = None,
+        model: str | None = None,
+        timeout: float | None = None,
+    ) -> tuple[RerankScore, ...]:
+        """POST ``/v1/score`` for pairwise relevance scoring.
+
+        Matches Sonder Inference ``parse_score_request`` / ``execute_score``:
+        accepts either ``pairs`` (each ``(text_1, text_2)`` or ``{"text_1", "text_2"}``)
+        or ``text_1`` + ``text_2`` (string or list of strings, broadcasting a single
+        element across the other side), up to ``MAX_SCORE_PAIRS`` (256) pairs.
+        Returns :class:`RerankScore` items ordered by input index.
+        """
+        has_pairs = pairs is not None
+        has_texts = text_1 is not None or text_2 is not None
+        if has_pairs and has_texts:
+            raise InvalidInput("sonder-inference score expects either pairs or text_1/text_2, not both")
+        if not has_pairs and not has_texts:
+            raise InvalidInput("sonder-inference score requires either pairs or text_1 and text_2")
+
+        payload: dict[str, object] = {}
+        expected_count = 0
+        if has_pairs:
+            if isinstance(pairs, (str, bytes, bytearray)) or not isinstance(pairs, Sequence):
+                raise InvalidInput("sonder-inference score pairs must be a non-empty sequence")
+            raw_pairs = list(pairs)
+            if not raw_pairs:
+                raise InvalidInput("sonder-inference score pairs must not be empty")
+            if len(raw_pairs) > MAX_SCORE_PAIRS:
+                raise InvalidInput(
+                    f"sonder-inference score accepts at most {MAX_SCORE_PAIRS} pairs per request"
+                )
+            wire_pairs: list[dict[str, str]] = []
+            for idx, entry in enumerate(raw_pairs):
+                where = f"pairs[{idx}]"
+                if isinstance(entry, Mapping):
+                    a = self._validate_score_text(entry.get("text_1"), where + ".text_1")
+                    b = self._validate_score_text(entry.get("text_2"), where + ".text_2")
+                elif not isinstance(entry, (str, bytes, bytearray)) and isinstance(entry, Sequence) and len(entry) == 2:
+                    a = self._validate_score_text(entry[0], where + "[0]")
+                    b = self._validate_score_text(entry[1], where + "[1]")
+                else:
+                    raise InvalidInput(
+                        f"sonder-inference score {where} must be a 2-tuple or {{'text_1', 'text_2'}} mapping"
+                    )
+                wire_pairs.append({"text_1": a, "text_2": b})
+            payload["pairs"] = wire_pairs
+            expected_count = len(wire_pairs)
+        else:
+            if text_1 is None or text_2 is None:
+                raise InvalidInput("sonder-inference score requires both text_1 and text_2")
+            wire_t1, left_count = self._validate_score_side(text_1, "text_1")
+            wire_t2, right_count = self._validate_score_side(text_2, "text_2")
+            if left_count != right_count and left_count != 1 and right_count != 1:
+                raise InvalidInput(
+                    "sonder-inference score text_1 and text_2 must have equal length or one single element"
+                )
+            expected_count = max(left_count, right_count)
+            if expected_count > MAX_SCORE_PAIRS:
+                raise InvalidInput(
+                    f"sonder-inference score pair count exceeds maximum of {MAX_SCORE_PAIRS} items"
+                )
+            payload["text_1"] = wire_t1
+            payload["text_2"] = wire_t2
+
+        settings = self.settings()
+        target_model = self._resolve_operation_model(
+            settings, model, tier="rerank", configured=settings.rerank_model, operation="score",
+        )
+        explicit_model = None if model is None else target_model
+        payload["model"] = target_model
+        resolved_context = self._resolve_utility_context(
+            context, correlation_id="sonder-score", force_local=False,
+        )
+        call_timeout = self._utility_timeout(settings, resolved_context, timeout)
+        cfg = OpenAICompatibleConfig(
+            base_url=settings.base_url, api_key=settings.api_key, model=target_model,
+        )
+        self._enforce_consent(cfg, resolved_context)
+        self._call.settings = settings
+        snap = self._require_ready(settings, call_timeout)
+        self._enforce_remote_model_consent(snap.document, target_model, resolved_context)
+        self._check_liveness(resolved_context, phase="before score call")
+        with trust_scope(settings.ca_bundle):
+            try:
+                with self._local_slot(settings, resolved_context):
+                    data = self._post(
+                        SCORE_PATH, payload, cfg, call_timeout, context=resolved_context,
+                    )
+            except InvalidInput as exc:
+                http_code = getattr(exc.__cause__, "code", None)
+                if http_code in (404, 405, 501):
+                    raise UnsupportedProviderFeature(
+                        f"sonder-inference at {settings.display_base_url} does not support "
+                        f"{SCORE_PATH} (HTTP {http_code})"
+                    ) from exc
+                raise
+        self._check_liveness(resolved_context, phase="during score call")
+        if not isinstance(data, Mapping):
+            raise DependencyUnavailable("sonder-inference /v1/score returned non-object payload")
+        served = self._check_served_model(
+            data, explicit_model=explicit_model, operation="score",
+        )
+        raw_rows = data.get("data")
+        if not isinstance(raw_rows, list) or any(not isinstance(row, Mapping) for row in raw_rows):
+            raise DependencyUnavailable("sonder-inference returned invalid score results")
+        if len(raw_rows) != expected_count:
+            raise DependencyUnavailable(
+                f"sonder-inference returned {len(raw_rows)} score results for {expected_count} pairs"
+            )
+        seen: set[int] = set()
+        results: list[RerankScore] = []
+        for row in raw_rows:
+            idx = row.get("index")
+            if type(idx) is not int or not (0 <= idx < expected_count) or idx in seen:
+                raise DependencyUnavailable("sonder-inference returned invalid score indexes")
+            seen.add(idx)
+            raw_score = row.get("score")
+            if (
+                isinstance(raw_score, bool)
+                or not isinstance(raw_score, numbers.Real)
+                or not math.isfinite(float(raw_score))
+            ):
+                raise DependencyUnavailable("sonder-inference returned invalid score value")
+            results.append(
+                RerankScore(
+                    index=idx,
+                    relevance_score=float(raw_score),
+                    model=served,
+                )
+            )
+        if seen != set(range(expected_count)):
+            raise DependencyUnavailable("sonder-inference returned incomplete score indexes")
+        results.sort(key=lambda item: item.index)
+        return tuple(results)
+
+    def detokenize(
+        self,
+        tokens: Sequence[int],
+        *,
+        model: str | None = None,
+        timeout: float = DETOKENIZE_TIMEOUT_SECONDS,
+        context: OperationContext | None = None,
+    ) -> str:
+        """POST ``/v1/detokenize`` for ``tokens`` and return the decoded ``content`` string.
+
+        Always runs local-only (``cloud_allowed=False``) and refuses remote
+        cloud-backed models, matching :meth:`post_tokenize`.
+        """
+        if isinstance(tokens, (str, bytes, bytearray)) or not isinstance(tokens, Sequence):
+            raise InvalidInput("sonder-inference detokenize tokens must be a sequence of integers")
+        token_ids: list[int] = []
+        for idx, tok in enumerate(tokens):
+            if type(tok) is not int or not (_INT32_MIN <= tok <= _INT32_MAX):
+                raise InvalidInput(
+                    f"sonder-inference detokenize tokens[{idx}] must be a 32-bit integer"
+                )
+            token_ids.append(tok)
+
+        settings = self.settings()
+        if model is None:
+            target_model = settings.model
+        elif isinstance(model, str) and model.strip():
+            target_model = model.strip()
+        else:
+            raise InvalidInput("sonder-inference detokenize model must be a non-empty string")
+
+        resolved_context = self._resolve_utility_context(
+            context, correlation_id="sonder-detokenize", force_local=True,
+        )
+        call_timeout = self._utility_timeout(
+            settings, resolved_context, timeout, default=DETOKENIZE_TIMEOUT_SECONDS,
+        )
+        cfg = OpenAICompatibleConfig(
+            base_url=settings.base_url, api_key=settings.api_key, model=target_model,
+        )
+        self._enforce_consent(cfg, resolved_context)
+        self._call.settings = settings
+        snap = self._require_ready(settings, call_timeout)
+        if self._is_remote_cloud_model(snap.document, target_model):
+            raise Forbidden(
+                f"model {target_model!r} is served by a remote cloud provider; its tokens are not "
+                "sent to /v1/detokenize"
+            )
+        with trust_scope(settings.ca_bundle):
+            data = self._post(
+                DETOKENIZE_PATH,
+                {"model": target_model, "tokens": token_ids},
+                cfg,
+                call_timeout,
+                context=resolved_context,
+            )
+        if not isinstance(data, Mapping) or not isinstance(data.get("content"), str):
+            raise DependencyUnavailable("sonder-inference /v1/detokenize returned malformed payload")
+        return data["content"]
 
     # -- launch-profile metadata (/v1/models) --------------------------------
 
@@ -4597,13 +5057,130 @@ class SonderInferenceGateway(OpenAICompatibleGateway):
             ),
         )
 
+    def _infill_here(
+        self,
+        request: CodeInfillRequest,
+        context: OperationContext,
+        *,
+        settings: SonderInferenceConfig,
+        model: str,
+        explicit_model: str | None,
+    ) -> CodeInfillResponse:
+        cfg = OpenAICompatibleConfig(
+            base_url=settings.base_url, api_key=settings.api_key, model=model,
+        )
+        self._enforce_consent(cfg, context)
+        timeout = self._call_timeout(settings, context)
+        self._call.settings = settings
+        snap = self._require_operation_snapshot(
+            settings, timeout, context, model=model, explicit_model=explicit_model,
+        )
+        self._check_liveness(context, phase="before infill call")
+        if not fim_supported(snap.document, model=model):
+            raise UnsupportedProviderFeature(
+                "code infill is not supported by sonder-inference at %s "
+                "(endpoint does not advertise the 'fim' capability for %r); bind a "
+                "FIM-capable model to the %r tier"
+                % (settings.display_base_url, model, request.tier)
+            )
+        if explicit_model is not None and model != DEFAULT_MODEL and not self._serves(snap, model):
+            raise DependencyUnavailable(
+                "sonder-inference at %s does not serve requested infill model %r"
+                % (settings.display_base_url, model)
+            )
+        body = build_completions_payload(
+            model, request.prefix, request.suffix, max_tokens=request.max_tokens,
+            temperature=request.temperature, stop=request.stop,
+        )
+        tune_request(body, None, snap.document, self._env)
+        with trust_scope(settings.ca_bundle):
+            try:
+                data = self._post(COMPLETIONS_PATH, body, cfg, timeout, context=context)
+            except InvalidInput as exc:
+                # Only a refusal that names the suffix field means "no FIM on
+                # /v1/completions"; any other 400 is the caller's own error.
+                if isinstance(exc, UnsupportedProviderFeature) or not suffix_unsupported(str(exc)):
+                    raise
+                self._check_liveness(context, phase="before infill fallback")
+                fallback = build_infill_payload(
+                    model, request.prefix, request.suffix, max_tokens=request.max_tokens,
+                    temperature=request.temperature, stop=request.stop,
+                )
+                tune_request(fallback, None, snap.document, self._env)
+                fallback_data = self._post(INFILL_PATH, fallback, cfg, timeout, context=context)
+                self._check_liveness(context, phase="during infill call")
+                fallback_served = self._check_served_model(
+                    fallback_data, explicit_model=explicit_model, operation="infill",
+                )
+                result = parse_infill_response(fallback_data, served=fallback_served)
+            else:
+                self._check_liveness(context, phase="during infill call")
+                served = self._check_served_model(
+                    data, explicit_model=explicit_model, operation="infill",
+                )
+                result = parse_completions_response(data, served=served)
+        activity_tracker.record_event(
+            "infill_outcome",
+            provider=PROVIDER_ID,
+            summary=json.dumps(
+                {"model": result.model, "endpoint": result.endpoint,
+                 "chars": len(result.text), "finish_reason": result.finish_reason},
+                sort_keys=True,
+            ),
+            model=result.model,
+            endpoint=result.endpoint,
+            chars=len(result.text),
+        )
+        return result
+
+    def infill(
+        self,
+        request: CodeInfillRequest,
+        context: OperationContext | None = None,
+    ) -> CodeInfillResponse:
+        """Fill the middle between ``request.prefix`` and ``request.suffix``.
+
+        Capability-gated: the bound model (explicit ``request.model``, else the
+        ``request.tier`` model) must be served by an endpoint that advertises
+        ``fim``.  Posts ``/v1/completions`` with ``suffix``; when the server
+        refuses that field it retries once on ``/infill``.  Never falls back to
+        another model.
+        """
+        if not isinstance(request, CodeInfillRequest):
+            raise InvalidInput("sonder-inference infill requires a CodeInfillRequest")
+        resolved_context = (
+            context
+            if context is not None
+            else (current_operation_context() or local_owner_context(correlation_id="sonder-infill"))
+        )
+        settings = self.settings()
+        target_model = self._resolve_operation_model(
+            settings, request.model, tier=request.tier, configured="", operation="infill",
+        )
+        return self._dispatch_capability_operation(
+            settings,
+            resolved_context,
+            model=target_model,
+            predicate=lambda doc: fim_supported(doc, model=target_model),
+            runner=lambda gateway: gateway._infill_here(
+                request,
+                resolved_context,
+                settings=gateway.settings(),
+                model=target_model,
+                explicit_model=None if request.model is None else target_model,
+            ),
+        )
+
 
 __all__ = [
     "API_VERSION",
     "CORRELATION_VALUE",
     "DEFAULT_BASE_URL",
     "DEFAULT_RERANK_BATCH_SIZE",
+    "DETOKENIZE_PATH",
+    "DETOKENIZE_TIMEOUT_SECONDS",
     "EMBEDDING_MARKERS",
+    "FIM_MARKERS",
     "ENV_ALLOW_TEXT_CAPTURE",
     "ENV_EMBED_MODEL",
     "ENV_NATIVE_TOOLS",
@@ -4616,15 +5193,20 @@ __all__ = [
     "MAX_RERANK_BATCH_SIZE",
     "MAX_RERANK_DOCUMENTS",
     "MAX_RESPONSE_TOOL_CALLS",
+    "MAX_SCORE_PAIRS",
     "MAX_TOP_LOGPROBS",
     "NATIVE_TOOLS_REFUSAL",
     "NATIVE_TOOL_MARKERS",
+    "PLAN_PATH",
+    "PLAN_SCHEMA",
+    "PLAN_TIMEOUT_SECONDS",
     "PROVIDER_ID",
     "PROVIDER_LABEL",
     "PrivateWorkerSpec",
     "Readiness",
     "RERANK_MARKERS",
     "RerankScore",
+    "SCORE_PATH",
     "STATUS_KEYS",
     "STRUCTURED_OUTPUT_MARKERS",
     "SonderInferenceConfig",
@@ -4640,6 +5222,7 @@ __all__ = [
     "direct_get_transport",
     "direct_post_transport",
     "embeddings_supported",
+    "fim_supported",
     "is_loopback_url",
     "logprobs_supported",
     "native_tools_supported",

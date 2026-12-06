@@ -152,3 +152,74 @@ def test_run_pending_projects_prefix_stats_to_ledger_and_activity(tmp_path):
         "summary": "step 1 cache_n=120 prompt_n=8",
         "cache_n": 120, "prompt_n": 8,
     })]
+
+
+def test_index_recent_tool_context_preserves_order_duplicates_and_skips_invalid_ids():
+    from sonder_runtime.application.agents.interactive_lanes import (
+        _index_recent_tool_context,
+    )
+
+    entries = [
+        (1, "call-a", {"role": "user", "content": "first-a"}),
+        (2, None, {"role": "user", "content": "missing-id"}),
+        (3, "", {"role": "user", "content": "empty-id"}),
+        (4, "call-b", {"role": "user", "content": "only-b"}),
+        (5, "call-a", {"role": "user", "content": "second-a"}),
+    ]
+    indexed = _index_recent_tool_context(entries)
+    assert set(indexed) == {"call-a", "call-b"}
+    assert list(indexed["call-a"]) == [
+        (1, {"role": "user", "content": "first-a"}),
+        (5, {"role": "user", "content": "second-a"}),
+    ]
+    assert list(indexed["call-b"]) == [
+        (4, {"role": "user", "content": "only-b"}),
+    ]
+
+
+def test_history_matches_recent_tool_context_by_call_id_and_appends_unmatched(tmp_path):
+    from tests.test_live_agent_context import _project, _tool_worker
+
+    project = _project(tmp_path, name="tool-idx", rule="TOOL IDX RULE")
+    service, store, _planner, context = _tool_worker(tmp_path / "worker", tmp_path)
+    lane_id = service.spawn(
+        command_id="tool-idx", parent_session_id="parent", task="inspect",
+        workspace_root=str(project), context=context,
+    )["lane"]["id"]
+    with store.transaction() as tx:
+        fresh = tx.lane(lane_id)
+        for call_id, marker in (
+            ("call-a", "first-a"),
+            ("call-a", "second-a"),
+            ("call-b", "failed-b"),
+            ("call-unmatched", "tail-only"),
+        ):
+            tx.emit(
+                fresh,
+                "tool.result",
+                {"name": "read_file", "output": marker, "call_id": call_id, "success": True},
+            )
+        tx.save(fresh)
+    lane = store.read_lane(lane_id)
+    service.sessions.append(
+        lane["session_id"], "tool.completed", {"call_id": "call-a"}, event_id="ev-a1",
+    )
+    service.sessions.append(
+        lane["session_id"], "tool.requested", {"call_id": "call-b"}, event_id="ev-b1",
+    )
+    service.sessions.append(
+        lane["session_id"], "tool.completed", {"call_id": "call-a"}, event_id="ev-a2",
+    )
+    service.sessions.append(
+        lane["session_id"], "tool.requested", {"call_id": "call-pending"}, event_id="ev-p1",
+    )
+
+    history = service._history(lane)
+    tool_messages = [
+        item["content"] for item in history if item["content"].startswith("Tool result (data):")
+    ]
+    assert len(tool_messages) == 4
+    assert '"first-a"' in tool_messages[0]
+    assert '"failed-b"' in tool_messages[1]
+    assert '"second-a"' in tool_messages[2]
+    assert '"tail-only"' in tool_messages[3]

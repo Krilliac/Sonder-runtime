@@ -228,6 +228,21 @@ def finish(replay_key: str, *, uncertain: bool = False,
         conn.close()
 
 
+def release(replay_key: str) -> None:
+    """Delete an active ``started`` receipt when an action was refused before side effects."""
+    conn = _connect()
+    try:
+        conn.execute("BEGIN IMMEDIATE")
+        conn.execute(
+            "DELETE FROM served_action_receipts "
+            "WHERE replay_key = ? AND state = 'started'",
+            (replay_key,),
+        )
+        conn.commit()
+    finally:
+        conn.close()
+
+
 def reset_for_tests() -> None:
     """Drop module-local schema identity cache used by temporary test stores."""
     with _LOCK:
