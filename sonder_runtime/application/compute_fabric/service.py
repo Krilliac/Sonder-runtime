@@ -343,7 +343,15 @@ class ComputeFabricService:
         )
         with self._lock:
             self._placements[request.request_id] = placed
-        self._persist_placement(placed, create=True)
+        try:
+            self._persist_placement(placed, create=True)
+        except BaseException:
+            # No durable row exists, so a retry must place afresh rather than
+            # resume (and dispatch) a record the controller cannot recover.
+            with self._lock:
+                if self._placements.get(request.request_id) is placed:
+                    del self._placements[request.request_id]
+            raise
         return self._dispatch(placed, node, envelope)
 
     def _dispatch(self, placed: _PlacementRecord, node, envelope: RemoteJobEnvelope) -> ComputeSubmission:

@@ -407,6 +407,35 @@ def test_controller_recovers_crash_between_placement_create_and_transition() -> 
     assert second_transport.lookup_calls == 1
 
 
+def test_failed_durable_placement_create_does_not_leave_a_resumable_record() -> None:
+    class FailFirstStart:
+        def __init__(self) -> None:
+            self.store = DurableJobRegistry()
+            self.fail = True
+
+        def __getattr__(self, name):
+            return getattr(self.store, name)
+
+        def start(self, *args, **kwargs):
+            if self.fail:
+                self.fail = False
+                raise DependencyUnavailable("durable job storage is busy; retry the operation")
+            return self.store.start(*args, **kwargs)
+
+    placements = FailFirstStart()
+    service, transport, _local = _service(placement_registry=placements)
+    with pytest.raises(DependencyUnavailable, match="busy"):
+        service.submit(_request(), _envelope())
+    assert transport.submit_calls == 0
+
+    submitted = service.submit(_request(), _envelope())
+
+    assert submitted.receipt.remote_job_id == "remote-1"
+    assert transport.lookup_calls == 0
+    records = list(placements.iter_kind("compute-placement", include_terminal=True))
+    assert len(records) == 1
+
+
 def test_controller_recovery_is_not_hidden_by_older_global_jobs() -> None:
     placements = DurableJobRegistry()
     for index in range(1_100):
