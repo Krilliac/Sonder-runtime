@@ -805,7 +805,108 @@ def _inference_node_gpu_summary(gateway, *, env=None) -> str:
     return "; " + summary if summary else ""
 
 
-def sonder_inference_node_report(*, env=None, gateway=None, refresh: bool = False) -> dict:
+def _summarize_placement_plan(plan: dict) -> dict:
+    """Extract a bounded, content-free summary from a ``/v1/sonder/plan`` response."""
+    profile = plan.get("profile") if isinstance(plan.get("profile"), dict) else {}
+    estimate = plan.get("estimate") if isinstance(plan.get("estimate"), dict) else {}
+    summary: dict = {
+        "schema": str(plan.get("schema") or ""),
+        "profile": str(profile.get("name") or ""),
+        "model": str(profile.get("model") or ""),
+        "fits_in_vram": bool(plan.get("fits_in_vram")),
+        "fits_in_host_ram": bool(plan.get("fits_in_host_ram")),
+        "budget_mib": plan.get("budget_mib"),
+        "combined_gpu_vram_mib": plan.get("combined_gpu_vram_mib"),
+        "uma_mode": bool(plan.get("uma_mode")),
+        "zero_cpu_spill": bool(plan.get("zero_cpu_spill")),
+        "selected_vendor": plan.get("selected_vendor"),
+        "recommended_backend_hint": plan.get("recommended_backend_hint"),
+        "recommended_devices": list(plan.get("recommended_devices") or ()),
+        "estimate": {
+            "total_mib": estimate.get("total_mib"),
+            "max_gpu_mib": estimate.get("max_gpu_mib"),
+            "gpu_layers": estimate.get("gpu_layers"),
+            "context": estimate.get("context"),
+            "sequences": estimate.get("sequences"),
+        },
+        "warnings": list(plan.get("warnings") or ())[:8],
+        "reasons": list(plan.get("reasons") or ())[:8],
+    }
+    return summary
+
+
+def _inference_node_placement_plan(
+    report: dict,
+    *,
+    gateway=None,
+    env=None,
+    plan_profile: str | None = None,
+    plan_model: str | None = None,
+) -> dict | None:
+    """Query ``POST /v1/sonder/plan`` for the node report; degrades cleanly to None."""
+    primary = report.get("primary") if isinstance(report, dict) else None
+    primary_map = primary if isinstance(primary, dict) else {}
+    explicit = plan_profile is not None or plan_model is not None
+    if not explicit:
+        caps = primary_map.get("capabilities")
+        if primary_map.get("state") != "ok" or not isinstance(caps, dict) or caps.get("placement_planner") is not True:
+            return None
+    try:
+        from sonder_runtime.adapters.inference import gpu_residency
+        from sonder_runtime.adapters.inference.sonder_inference_gateway import (
+            SonderInferenceGateway,
+        )
+
+        gw = gateway if gateway is not None else SonderInferenceGateway(env=env)
+        planner = getattr(gw, "plan_model", None)
+        if not callable(planner):
+            return None
+        target_profile = plan_profile
+        target_model = plan_model
+        if not explicit:
+            settings_fn = getattr(gw, "settings", None)
+            settings = settings_fn() if callable(settings_fn) else None
+            configured = str(getattr(settings, "model", "") or "").strip()
+            if not configured or configured == "default":
+                health_fn = getattr(gw, "health", None)
+                snap = health_fn(settings=settings) if callable(health_fn) and settings is not None else None
+                doc = getattr(snap, "document", None) if snap is not None else None
+                models = doc.get("models") if isinstance(doc, dict) else None
+                if isinstance(models, list):
+                    for row in models:
+                        if isinstance(row, dict) and row.get("default") is True and isinstance(row.get("id"), str):
+                            configured = row["id"].strip()
+                            break
+                    if (not configured or configured == "default") and models and isinstance(models[0], dict):
+                        first_id = models[0].get("id")
+                        if isinstance(first_id, str) and first_id.strip():
+                            configured = first_id.strip()
+            if not configured:
+                return None
+            if configured.lower().endswith(".gguf"):
+                target_model = configured
+            else:
+                target_profile = configured
+        plan = planner(
+            profile=target_profile,
+            model=target_model,
+            timeout=gpu_residency.NODE_PROBE_TIMEOUT_SECONDS,
+        )
+        if not isinstance(plan, dict):
+            return None
+        return _summarize_placement_plan(plan)
+    except Exception:  # noqa: BLE001 - optional placement plan never breaks doctor
+        return None
+
+
+def sonder_inference_node_report(
+    *,
+    env=None,
+    gateway=None,
+    refresh: bool = False,
+    plan_profile: str | None = None,
+    plan_model: str | None = None,
+) -> dict:
     """Structured content-free ``/v1/sonder/node`` GPU pool report + doctor verdict."""
     from sonder_runtime.adapters.inference import gpu_residency
     from sonder_runtime.bootstrap.doctor_checks import summarize_inference_node_diagnostics
@@ -813,13 +914,27 @@ def sonder_inference_node_report(*, env=None, gateway=None, refresh: bool = Fals
     report = gpu_residency.inspect_inference_nodes(
         gateway=gateway, env=env, refresh=refresh,
     )
+    placement_plan = _inference_node_placement_plan(
+        report,
+        gateway=gateway,
+        env=env,
+        plan_profile=plan_profile,
+        plan_model=plan_model,
+    )
     return {
         **report,
+        "placement_plan": placement_plan,
         "verdict": summarize_inference_node_diagnostics(report),
     }
 
 
-def inference_node_payload(*, env=None, gateway=None) -> dict | None:
+def inference_node_payload(
+    *,
+    env=None,
+    gateway=None,
+    plan_profile: str | None = None,
+    plan_model: str | None = None,
+) -> dict | None:
     """``inference_node`` payload for ``doctor --json``, or None when not applicable.
 
     Applicable when Sonder Inference is a bound provider (the same bindings
@@ -833,7 +948,12 @@ def inference_node_payload(*, env=None, gateway=None) -> dict | None:
         bindings, failure = _inference_binding(env)
         if failure is not None or "sonder_inference" not in bindings.bound_providers:
             return None
-        return sonder_inference_node_report(env=env, gateway=gateway)
+        return sonder_inference_node_report(
+            env=env,
+            gateway=gateway,
+            plan_profile=plan_profile,
+            plan_model=plan_model,
+        )
     except Exception:  # noqa: BLE001 - optional diagnostics never break doctor
         return None
 
