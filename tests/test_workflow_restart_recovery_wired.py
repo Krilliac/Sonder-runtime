@@ -751,3 +751,15 @@ def test_store_round_trips_owner_stamp(tmp_path: Path) -> None:
     stepped = recovery.checkpoint("exec-o", instance_id="inst", next_step=1)
     assert stepped.owner == stamp
     assert recovery.mark_interrupted("exec-o").owner == stamp
+
+def test_recovery_database_is_protected_in_the_control_plane_inventory() -> None:
+    from sonder_runtime.adapters.persistence.sqlite.workflow_restart_recovery import (
+        DEFAULT_WORKFLOW_RECOVERY_DB_FILENAME,
+        WORKFLOW_RECOVERY_DB_ENV,
+    )
+    from sonder_runtime.adapters.security.control_plane_paths import STATE_DATABASES
+
+    assert (
+        DEFAULT_WORKFLOW_RECOVERY_DB_FILENAME,
+        WORKFLOW_RECOVERY_DB_ENV,
+    ) in STATE_DATABASES
