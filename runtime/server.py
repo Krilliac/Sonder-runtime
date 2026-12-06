@@ -12107,13 +12107,13 @@ def workspace_run(
 # ── Sonder developer-workflow tools ──────────────────────────────────────
 
 
-_TEST_DISCOVER_STATIC_ONLY: contextvars.ContextVar[bool] = contextvars.ContextVar(
-    "sonder_test_discover_static_only", default=False,
-)
-
-
 def _static_test_discover(root: str = ".", framework: str = "auto") -> dict:
-    """Static-only test discovery for read-only / plan contexts.
+    """Static-only test discovery; the only discovery ``test_discover`` performs.
+
+    ``test_discover`` is graded "safe" (allowed without a prompt in every
+    permission mode), so it must never import conftest.py/test modules or build
+    repository code. Executing collection stays behind ``test_run`` /
+    ``workspace_run``, which are graded "execution".
 
     Resolves ``root`` through ``harness_tools._resolve_root`` for identical
     confinement, then inspects files via filename/AST scanning without spawning
@@ -12138,12 +12138,8 @@ def test_discover(
     _maybe_live_reload()
     started = time.time()
     args = {"root": root, "framework": framework}
-    static_only = _TEST_DISCOVER_STATIC_ONLY.get() or permission_modes.current_mode() == "plan"
     try:
-        if static_only:
-            data = _static_test_discover(root=root, framework=framework)
-        else:
-            data = harness_tools.test_discover(root=root, framework=framework)
+        data = _static_test_discover(root=root, framework=framework)
     except Exception as exc:
         _record_direct_tool("test_discover", args, ok=False, started=started, summary=str(exc))
         return "ERROR: %s" % exc
@@ -17652,12 +17648,6 @@ def _agent_dispatch(
         return offload(**(_kw("offload", args) | ({"learn": False, "session": "none"} if active_task_account_scope() is not None else {})))
     with harness_tools.authorized_root_scope(repository_extra_roots):
         if tool_name == "test_discover":
-            if read_only:
-                _td_token = _TEST_DISCOVER_STATIC_ONLY.set(True)
-                try:
-                    return test_discover(**_kw("test_discover", args))
-                finally:
-                    _TEST_DISCOVER_STATIC_ONLY.reset(_td_token)
             return test_discover(**_kw("test_discover", args))
         if tool_name == "test_run":
             return test_run(**_kw("test_run", args))
