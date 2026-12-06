@@ -248,7 +248,7 @@ def dispatch_worker_effect_reconcile_route(
                 400,
             )
         limits[name] = value
-    for name, (minimum, maximum) in _RECONCILE_FLOAT_LIMITS.items():
+    for name, (f_min, f_max) in _RECONCILE_FLOAT_LIMITS.items():
         if name not in body:
             continue
         value = body[name]
@@ -256,10 +256,10 @@ def dispatch_worker_effect_reconcile_route(
             isinstance(value, bool)
             or not isinstance(value, (int, float))
             or not math.isfinite(value)
-            or not minimum < float(value) <= maximum
+            or not f_min < float(value) <= f_max
         ):
             return _error(
-                f"{name} must be a number in ({minimum}, {maximum}]",
+                f"{name} must be a number in ({f_min}, {f_max}]",
                 "invalid_request",
                 400,
             )

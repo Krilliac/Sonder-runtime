@@ -18,8 +18,8 @@ sonder_runtime/adapters/chat_effort.py
 sonder_runtime/adapters/chat_observers.py
 sonder_runtime/adapters/chat_run_backend.py
 sonder_runtime/adapters/chat_temperature.py
-sonder_runtime/adapters/chat_top_k.py
 sonder_runtime/adapters/chat_tool_manifest.py
+sonder_runtime/adapters/chat_top_k.py
 sonder_runtime/adapters/claim_checker.py
 sonder_runtime/adapters/cli_options.py
 sonder_runtime/adapters/client_config.py
@@ -863,6 +863,7 @@ sonder_runtime/interfaces/http/__init__.py
 sonder_runtime/interfaces/http/chat_tool_stream.py
 sonder_runtime/interfaces/http/client_tools.py
 sonder_runtime/interfaces/http/facades/__init__.py
+sonder_runtime/interfaces/http/facades/a2a_startup.py
 sonder_runtime/interfaces/http/facades/account_routes.py
 sonder_runtime/interfaces/http/facades/chat_helpers.py
 sonder_runtime/interfaces/http/facades/chat_routes.py
@@ -871,6 +872,7 @@ sonder_runtime/interfaces/http/facades/compute_fabric.py
 sonder_runtime/interfaces/http/facades/config_wiring.py
 sonder_runtime/interfaces/http/facades/control_plane.py
 sonder_runtime/interfaces/http/facades/health_status.py
+sonder_runtime/interfaces/http/facades/lineage_reconcile.py
 sonder_runtime/interfaces/http/facades/local_open_authority.py
 sonder_runtime/interfaces/http/facades/model_request.py
 sonder_runtime/interfaces/http/facades/observability_stream.py
