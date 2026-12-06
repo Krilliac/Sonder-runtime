@@ -685,3 +685,132 @@ def test_agent_workflow_http_route_drives_planner_coder_reviewer_and_enforces_au
     assert approved["prompt"] == "Drive planner, coder, and reviewer via HTTP."
     assert approved["hypotheses"] == ["check index lookup", "check linear scan"]
     assert approved["timeout_seconds"] == 120.0
+
+
+def _run_mcp_failed_workflow(tmp_path: Path, **compose: Any) -> tuple[dict[str, Any], str, list[Any]]:
+    from sonder_runtime.bootstrap import agent_workflow_agent_tools
+
+    _repo, _registry, _delegation, workflow, repo_root, _observed = _compose_durable_workflow(
+        tmp_path, **compose
+    )
+    app = SimpleNamespace(
+        agent_workflow_service=lambda: workflow,
+        config=SimpleNamespace(state=SimpleNamespace(workspace_roots=(str(repo_root),))),
+    )
+    runtime = SimpleNamespace(_APP_GRAPH=app)
+    tools: dict[str, Any] = {}
+    recorded: list[Any] = []
+
+    class _FakeMcp:
+        def tool(self) -> Any:
+            def decorator(fn: Any) -> Any:
+                tools[fn.__name__] = fn
+                return fn
+
+            return decorator
+
+    def record(name: str, args: dict[str, Any], **kw: Any) -> None:
+        recorded.append((name, dict(args), bool(kw.get("ok")), str(kw.get("summary"))))
+
+    agent_workflow_agent_tools.register(_FakeMcp(), record, runtime=lambda: runtime)
+    kwargs: dict[str, Any] = {
+        "prompt": "Run a workflow that fails.",
+        "roles": ["planner", "coder", "reviewer"],
+        "workflow_id": "mcp-wf-failed",
+    }
+    if compose.get("block_role"):
+        kwargs["timeout_seconds"] = 1.0
+    raw = tools["agent_workflow"](**kwargs)
+    return json.loads(raw), raw, recorded
+
+
+def test_agent_workflow_mcp_failed_child_is_not_ok(tmp_path: Path) -> None:
+    payload, raw, recorded = _run_mcp_failed_workflow(tmp_path, fail_first=True)
+    assert not raw.startswith("ERROR:")
+    assert payload["ok"] is False
+    assert payload["status"] == "failed"
+    assert "architect" in payload["error"] and "failed" in payload["error"]
+    assert recorded[-1][0] == "agent_workflow"
+    assert recorded[-1][2] is False
+    assert recorded[-1][3] != "ok" and "architect" in recorded[-1][3]
+
+
+def test_agent_workflow_mcp_timed_out_step_is_not_ok(tmp_path: Path) -> None:
+    payload, _raw, recorded = _run_mcp_failed_workflow(tmp_path, block_role="editor")
+    assert payload["ok"] is False
+    assert payload["status"] == "failed"
+    assert "editor" in payload["error"]
+    assert recorded[-1][2] is False
+    assert recorded[-1][3] != "ok"
+
+
+def _post_http_workflow(tmp_path: Path, **compose: Any) -> tuple[int, dict[str, Any]]:
+    from sonder_runtime.interfaces.http.facades import agent_workflow_routes
+
+    _repo, _registry, _delegation, workflow, repo_root, _observed = _compose_durable_workflow(
+        tmp_path, **compose
+    )
+    app = SimpleNamespace(agent_workflow_service=lambda: workflow)
+    sent: list[tuple[int, dict[str, Any]]] = []
+
+    class _Handler:
+        def _correlation(self) -> str:
+            return "http-corr-failed"
+
+        def _send_auth_error(self) -> None:
+            sent.append((401, {}))
+
+        def _send_json_payload(
+            self, payload: dict[str, Any], status: int = 200, headers: Any = None
+        ) -> None:
+            del headers
+            sent.append((status, payload))
+
+    class _Policy:
+        def allow_action(self) -> str:
+            return "allow"
+
+        def decide_for_caller(self, _tool: str, **_kwargs: Any) -> Any:
+            return SimpleNamespace(action="allow", reason="")
+
+        def forget_spent_approval(self) -> None:
+            return None
+
+    serve_mod = SimpleNamespace(
+        _serve_logger=SimpleNamespace(exception=lambda *a, **k: None),
+        _admin_authorized=lambda _ctx: True,
+        _http_debug_context=lambda _ctx, corr: local_owner_context(
+            correlation_id=corr, source="http", workspace_roots=(repo_root,),
+        ),
+        permission_policy=_Policy(),
+    )
+
+    def envelope(code: str, message: str, corr: str, *, retryable: bool = False) -> dict[str, Any]:
+        return {"error": {"code": code, "message": message, "correlation_id": corr}}
+
+    request: dict[str, Any] = {
+        "prompt": "Run a workflow that fails.",
+        "roles": ["planner", "coder", "reviewer"],
+        "workflow_id": "http-wf-failed",
+        "timeout_seconds": 1 if compose.get("block_role") else 30,
+    }
+    agent_workflow_routes.handle_agent_workflow(
+        _Handler(), serve_mod, request, {"authorized": True},
+        default_app_fn=lambda: app, error_envelope_fn=envelope,
+    )
+    return sent[-1]
+
+
+def test_agent_workflow_http_failed_child_is_not_ok_and_not_2xx(tmp_path: Path) -> None:
+    status, body = _post_http_workflow(tmp_path, fail_first=True)
+    assert body["ok"] is False
+    assert body["status"] == "failed"
+    assert not 200 <= status < 300
+    assert status == 502
+
+
+def test_agent_workflow_http_timed_out_step_is_not_ok_and_not_2xx(tmp_path: Path) -> None:
+    status, body = _post_http_workflow(tmp_path, block_role="editor")
+    assert body["ok"] is False
+    assert body["status"] == "failed"
+    assert status == 502

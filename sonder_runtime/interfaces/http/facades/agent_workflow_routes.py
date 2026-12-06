@@ -13,6 +13,7 @@ from typing import Any
 from sonder_runtime.application.agents.lineage_delegation import IntegrationError
 from sonder_runtime.application.agents.workflow_integration import (
     AgentWorkflowService,
+    AgentWorkflowStatus,
     resolve_caller_workflow_roles,
     workflow_deadline_seconds,
 )
@@ -249,10 +250,13 @@ def handle_agent_workflow(
         policy.forget_spent_approval()
 
     body = outcome.to_payload()
-    body["ok"] = True
+    succeeded = outcome.state.status is AgentWorkflowStatus.SUCCEEDED
+    body["ok"] = succeeded
     body["object"] = "agent_workflow"
     body["read_only"] = assignment.read_only
-    handler._send_json_payload(body, status=200)
+    # A FAILED workflow (failed child or step timeout) is a 502, not a 2xx; the
+    # body still carries the full step evidence under ``status``/``steps``.
+    handler._send_json_payload(body, status=200 if succeeded else 502)
 
 
 __all__ = ["AGENT_WORKFLOW_ROUTE", "handle_agent_workflow"]

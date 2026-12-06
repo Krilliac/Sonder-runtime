@@ -17,6 +17,7 @@ from typing import Any, Protocol, TypeVar
 from ..application.agents.lineage_delegation import IntegrationError
 from ..application.agents.workflow_integration import (
     AgentWorkflowService,
+    AgentWorkflowStatus,
     resolve_caller_workflow_roles,
     workflow_deadline_seconds,
 )
@@ -158,7 +159,18 @@ def run_agent_workflow(
     except Exception as exc:  # noqa: BLE001 - MCP tools report structured errors
         return {"ok": False, "error": f"{type(exc).__name__}: {str(exc)[:300]}"}
     payload = outcome.to_payload()
-    payload["ok"] = True
+    succeeded = outcome.state.status is AgentWorkflowStatus.SUCCEEDED
+    payload["ok"] = succeeded
+    if not succeeded:
+        failing = next(
+            (step for step in outcome.state.results if step.evidence.status.value != "succeeded"),
+            None,
+        )
+        detail = ""
+        if failing is not None:
+            reason = failing.evidence.failure_reason or failing.evidence.status.value
+            detail = f": {failing.role.value}: {reason}"
+        payload["error"] = f"workflow {outcome.state.status.value}{detail}"[:500]
     payload["read_only"] = assignment.read_only
     return payload
 
@@ -196,10 +208,12 @@ def register(
             workflow_id=workflow_id,
             timeout_seconds=timeout_seconds,
         )
-        ok = bool(payload.get("ok"))
+        ok = payload.get("ok") is True
+        # A completed-but-FAILED workflow keeps its full JSON payload (steps, evidence);
+        # only calls that never produced a workflow result use the error prefix.
         output = (
             json.dumps(payload, sort_keys=True, ensure_ascii=False)
-            if ok
+            if ok or "status" in payload
             else f"{LEGACY_ERROR_PREFIX} agent_workflow: {payload.get('error')}"
         )
         if record is not None:
