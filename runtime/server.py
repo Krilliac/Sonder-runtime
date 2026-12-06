@@ -9570,9 +9570,7 @@ def admin_set_account(
     import sqlite3
 
     _maybe_live_reload()
-    # A store failure (locked/corrupt DB, disk I/O) is not a bad request: tag it
-    # so the HTTP route answers 5xx, while string callers still see "ERROR:".
-    try:
+    try:  # store failures (locked DB, disk I/O) are tagged so HTTP answers 5xx
         ok, msg, _ = _admin_require(token, "admin")
     except (sqlite3.Error, OSError) as e:
         return "%s %s" % (_LEGACY_STORE_ERROR_PREFIX, e)
@@ -23425,13 +23423,8 @@ def _ensemble_codegen_build_loop(
 
     ``extra_roots`` is deliberately private to the dispatch path.  It is never
     model-controlled or exposed in the MCP schema: an agent gets it only after
-    the host binds the run to an existing project directory.
-
-    ``codegen_build_loop`` forwards ``extra_roots`` to ``file_ops`` and
-    ``workbench``, which only honour it under a bypass, so the host-selected
-    root is granted through ``file_ops.reach_scope`` instead: containment
-    stays checked, but against the bound project as well as the configured
-    roots. The public MCP wrapper passes no root and so gains nothing.
+    the host binds the run to an existing project directory. file_ops honours
+    ``extra_roots`` only under a bypass, so the root is granted via reach_scope.
     """
     granted = extra_roots if isinstance(extra_roots, str) else ""
     with file_ops.reach_scope(lambda: granted):

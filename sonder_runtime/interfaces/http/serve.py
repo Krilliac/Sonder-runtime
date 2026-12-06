@@ -3440,13 +3440,14 @@ class Handler(BaseHTTPRequestHandler):
             return
         if model_operation == "responses":
             path = "/v1/chat/completions"
-        from ...domain.cloud_access import has_legacy_error_prefix
+        from ...domain.cloud_access import has_legacy_error_prefix, has_legacy_store_error_prefix
 
         if _account_routes.dispatch_post_account_and_policy_routes(
             self, _SERVE_MOD, path, req, context,
             error_envelope_fn=sonder_lifecycle.error_envelope,
             login_throttle_http=login_throttle_http,
             has_legacy_error_prefix_fn=has_legacy_error_prefix,
+            has_legacy_store_error_prefix_fn=has_legacy_store_error_prefix,
             thin_routes_serve=thin_routes.serve,
         ):
             return
