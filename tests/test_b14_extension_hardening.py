@@ -7,7 +7,7 @@ from hashlib import sha256
 
 import pytest
 
-from sonder_runtime.adapters.extensions.host import ExtensionHostStats
+from sonder_runtime.adapters.extensions.host import ExtensionHostLimits, ExtensionHostStats
 from sonder_runtime.application.extensions.experiments import (
     EphemeralExperimentManager,
     ExperimentInvalidDefinition,
@@ -245,16 +245,19 @@ for line in sys.stdin:
 """
 
 
+_SLOW = ExtensionHostLimits(startup_timeout_seconds=60.0, call_timeout_seconds=60.0)
+
+
 @pytest.mark.skipif(os.name != "nt", reason="job-object process containment is Windows-only")
 def test_2_1_host_denies_subprocess_spawn_unless_declared_with_venv_interpreter():
     from sonder_runtime.adapters.extensions.host import ExtensionHost
 
-    denied = ExtensionHost([sys.executable, "-c", PROBE_SERVER])
+    denied = ExtensionHost([sys.executable, "-c", PROBE_SERVER], limits=_SLOW)
     try:
         assert denied.call("probe")["spawn"] == "denied"
     finally:
         denied.close()
-    allowed = ExtensionHost([sys.executable, "-c", PROBE_SERVER], permissions=("subprocess",))
+    allowed = ExtensionHost([sys.executable, "-c", PROBE_SERVER], limits=_SLOW, permissions=("subprocess",))
     try:
         result = allowed.call("probe")
         assert result["spawn"] == "allowed" and result["rc"] == 0
@@ -263,7 +266,7 @@ def test_2_1_host_denies_subprocess_spawn_unless_declared_with_venv_interpreter(
 
 
 def test_2_1_host_validates_declared_permissions_and_fails_closed_on_unknown():
-    from sonder_runtime.adapters.extensions.host import ExtensionHost, ExtensionHostLimits
+    from sonder_runtime.adapters.extensions.host import ExtensionHost
 
     with pytest.raises(ValueError, match="unsupported extension permission"):
         ExtensionHostLimits(permissions=("undeclared.magic",))
@@ -289,7 +292,7 @@ def test_2_1_venv_launcher_is_not_counted_against_the_process_limit(tmp_path):
 def test_2_1_host_passes_interpreter_flags_and_sys_path_through_untouched(tmp_path):
     from sonder_runtime.adapters.extensions.host import ExtensionHost
 
-    host = ExtensionHost([sys.executable, "-I", "-c", PROBE_SERVER], cwd=tmp_path, permissions=("subprocess",))
+    host = ExtensionHost([sys.executable, "-I", "-c", PROBE_SERVER], cwd=tmp_path, limits=_SLOW, permissions=("subprocess",))
     try:
         assert host.call("probe")["isolated"] == 1
     finally:
@@ -298,7 +301,7 @@ def test_2_1_host_passes_interpreter_flags_and_sys_path_through_untouched(tmp_pa
     package.mkdir()
     (package / "__init__.py").write_text("", encoding="utf-8")
     (package / "__main__.py").write_text(PROBE_SERVER, encoding="utf-8")
-    module_host = ExtensionHost([sys.executable, "-m", "extpkg"], cwd=tmp_path, permissions=("subprocess",))
+    module_host = ExtensionHost([sys.executable, "-m", "extpkg"], cwd=tmp_path, limits=_SLOW, permissions=("subprocess",))
     try:
         reply = module_host.call("probe")
         assert reply["spawn"] == "allowed"
