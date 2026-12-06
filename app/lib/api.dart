@@ -2305,6 +2305,15 @@ class SystemInfo {
   final AllowedFeatures? allowedFeatures;
   final ServerCapabilities? capabilities;
 
+  /// True when the server withheld its host-wide reports from this caller
+  /// (`status: "restricted"`, or `operational.available == false`). The text
+  /// reports and the context, agent and activity maps are then absent by
+  /// design, not empty.
+  final bool diagnosticsUnavailable;
+
+  /// The server's own reason for withholding them, or '' when it gave none.
+  final String diagnosticsReason;
+
   const SystemInfo({
     required this.status,
     required this.stats,
@@ -2331,7 +2340,13 @@ class SystemInfo {
     this.hostBypassAllowed,
     this.allowedFeatures,
     this.capabilities,
+    this.diagnosticsUnavailable = false,
+    this.diagnosticsReason = '',
   });
+
+  /// What to tell the user in place of the withheld reports.
+  static const diagnosticsNotice =
+      'Host diagnostics need an administrator account.';
 
   SystemInfo withContext(ContextHealth? nextContext) => SystemInfo(
         status: status,
@@ -2359,9 +2374,15 @@ class SystemInfo {
         hostBypassAllowed: hostBypassAllowed,
         allowedFeatures: allowedFeatures,
         capabilities: capabilities,
+        diagnosticsUnavailable: diagnosticsUnavailable,
+        diagnosticsReason: diagnosticsReason,
       );
 
   factory SystemInfo.fromJson(Map<String, dynamic> json) {
+    final operational = json['operational'];
+    final restricted =
+        json['status']?.toString().trim().toLowerCase() == 'restricted' ||
+            (operational is Map && operational['available'] == false);
     final models = (json['models'] as List? ?? const [])
         .whereType<Map<String, dynamic>>()
         .map(SystemModel.fromJson)
@@ -2437,6 +2458,10 @@ class SystemInfo {
           ? ServerCapabilities.fromJson(
               Map<String, dynamic>.from(json['capabilities'] as Map))
           : null,
+      diagnosticsUnavailable: restricted,
+      diagnosticsReason: restricted && operational is Map
+          ? (operational['reason']?.toString().trim() ?? '')
+          : '',
     );
   }
 
