@@ -14,7 +14,7 @@ from sonder_runtime.adapters.inference import openrouter_gateway as module
 from sonder_runtime.adapters.model_request_admission import HostModelRequestAdmission
 from sonder_runtime.application.context import local_owner_context
 from sonder_runtime.application.ports.model_gateway import ModelRequest
-from sonder_runtime.domain.common.errors import Cancelled, DeadlineExceeded, DependencyUnavailable
+from sonder_runtime.domain.common.errors import Cancelled, DeadlineExceeded, DependencyUnavailable, ModelOutputEmpty
 
 
 class Cancellation:
@@ -147,7 +147,7 @@ def test_terminal_notification_preserves_every_chunk_in_order(observed, count):
 
 
 def test_empty_completion_preserves_existing_output_validation(observed):
-    with pytest.raises(DependencyUnavailable, match="no usable text"):
+    with pytest.raises(ModelOutputEmpty, match="no usable text"):
         list(gateway(frames(0)).stream(ModelRequest("synthetic", "code"), context()))
 
 
