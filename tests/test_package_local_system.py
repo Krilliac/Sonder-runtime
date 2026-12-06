@@ -494,3 +494,14 @@ def test_shipped_model_tool_policy_ships_in_the_desktop_payload():
     # The exemption is exact: other JSON stays out of the payload.
     assert not package._included(Path("sonder_runtime/adapters/data/other.json"))
     assert not package._included(Path("permissions.json"))
+
+
+def test_installer_consumed_packaging_assets_ship_in_the_payload():
+    import re
+
+    script = (package.ROOT / "packaging" / "install_sonder.sh").read_text(encoding="utf-8")
+    consumed = sorted(set(re.findall(r'\$RELEASE_DIR/(packaging/[A-Za-z0-9_./-]+)', script)))
+    assert consumed, "installer should consume packaging assets from the payload"
+    for rel in consumed:
+        assert package._included(Path(rel)), f"{rel} is dropped from the payload"
+        assert rel in package.REQUIRED_FILES, f"{rel} is not a required payload file"
