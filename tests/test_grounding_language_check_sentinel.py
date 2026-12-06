@@ -212,6 +212,39 @@ def test_cpp_run_refuses_checks_whose_entry_point_cannot_be_instrumented():
     assert "could not be instrumented" in out
 
 
+def test_cpp_adjacent_literals_starting_with_three_quotes_do_not_disable_the_sentinel():
+    # ``"""abc"`` is ordinary adjacent-literal concatenation in C++, not a C#
+    # raw string; treating it as one blanked the rest of the checks, hid the
+    # real ``main`` and ran the checks uninstrumented.
+    _require("g++", "clang++", "cl")
+    check = 'static const char* sonder_note = """abc";\n' + CPP_CHECK
+    ok, out = grounding.run_language_code(CPP_EXITING_ADD, "cpp", extra=check, timeout=90)
+    assert ok is False, out
+    assert grounding._CHECKS_NOT_FINISHED in out
+
+
+def test_cpp_adjacent_literals_starting_with_three_quotes_are_instrumented():
+    sentinel = grounding._checks_sentinel()
+    check = 'static const char* sonder_note = """abc";\n' + CPP_CHECK
+    src = grounding._cpp_checked_source(CPP_CORRECT_ADD, check, sentinel)
+    assert src is not None
+    assert "__sonder_checks_main_" in src
+
+
+def test_cpp_entry_point_hidden_only_by_the_mask_fails_closed():
+    # An unterminated raw string swallows the real ``main`` in the masked
+    # copy; that must refuse instead of returning ``None`` (uninstrumented).
+    check = 'static const char* sonder_note = R"x(abc";\n' + CPP_CHECK
+    with pytest.raises(grounding._ChecksNotInstrumentable):
+        grounding._cpp_checked_source(CPP_CORRECT_ADD, check, grounding._checks_sentinel())
+
+
+def test_csharp_entry_point_hidden_only_by_the_mask_fails_closed():
+    check = 'public static class Notes { public const string Old = """abc; }\n' + CS_CHECK
+    with pytest.raises(grounding._ChecksNotInstrumentable):
+        grounding._csharp_checked_source("", check, grounding._checks_sentinel())
+
+
 # -- Finding 10 is open: candidate code can forge the completion sentinel ---
 #
 # The candidate runs in the same process as the checks, so code written to

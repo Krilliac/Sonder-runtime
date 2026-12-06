@@ -711,14 +711,22 @@ class _ChecksNotInstrumentable(ValueError):
     """The checks define an entry point whose body cannot be delimited."""
 
 
-def _mask_c_like(source):
-    """Same-length copy of C/C++/C# ``source`` with comments and literals blanked.
+def _mask_c_like(source, language):
+    """Same-length copy of C++ or C# ``source`` with comments and literals blanked.
 
-    Comments, string literals (C++ raw ``R"d(...)d"``, C# verbatim ``@"..."``
-    and C# 11 raw triple-quoted literals included) and character literals
-    become spaces (newlines are kept), and a C++14 digit separator ``'``
-    becomes a space, so offsets found in the result index the original text.
+    ``language`` is ``"cpp"`` or ``"csharp"`` and selects the literal rules:
+    C++ raw ``R"d(...)d"`` strings and C++14 digit separators (``1'000``)
+    only for C++; C# verbatim ``@"..."`` and C# 11 raw triple-quoted
+    literals only for C#.  Applying one language's rules to the other is
+    wrong: in C++ three quotes followed by ``abc"`` are two adjacent ordinary
+    literals, but read as a C# raw string they open an unterminated literal
+    that blanks the rest of the text.
+    Comments, string and character literals become spaces (newlines are
+    kept), so offsets found in the result index the original text.
     """
+    if language not in ("cpp", "csharp"):
+        raise ValueError("unsupported language for masking: %r" % (language,))
+    cpp = language == "cpp"
     out = list(source)
     length = len(source)
 
@@ -743,15 +751,15 @@ def _mask_c_like(source):
                 start -= 1
             prefix = source[start:index]
             end = -1
-            if char == "'" and prefix[:1].isdigit():
+            if cpp and char == "'" and prefix[:1].isdigit():
                 end = index + 1  # digit separator, as in 1'000'000
-            elif char == '"' and prefix in _CPP_RAW_STRING_PREFIXES:
+            elif cpp and char == '"' and prefix in _CPP_RAW_STRING_PREFIXES:
                 paren = source.find("(", index + 1, index + 18)
                 if paren > 0:
                     closing = ")" + source[index + 1:paren] + '"'
                     found = source.find(closing, paren + 1)
                     end = length if found < 0 else found + len(closing)
-            elif char == '"' and "@" in prefix:
+            elif not cpp and char == '"' and "@" in prefix:
                 end = index + 1
                 while end < length:
                     if source[end] == '"':
@@ -760,7 +768,7 @@ def _mask_c_like(source):
                         end += 1
                     end += 1
                 end += 1
-            elif source.startswith('"""', index):
+            elif not cpp and source.startswith('"""', index):
                 quotes = len(source[index:]) - len(source[index:].lstrip('"'))
                 found = source.find('"' * quotes, index + quotes)
                 end = length if found < 0 else found + quotes
@@ -814,17 +822,23 @@ def _cpp_checked_source(code, extra, sentinel):
     """Run the checks' ``main`` as a function, then emit the sentinel.
 
     Returns ``None`` when the checks define no ``int main(...)`` (nothing to
-    instrument).  ``return 0;`` is added at the end of the renamed body
+    instrument), not even inside a comment or literal.  ``return 0;`` is added at the end of the renamed body
     because falling off a non-``main`` function is undefined.
 
     The entry point and its closing brace are located on a copy with
     comments and literals blanked, so a commented-out or quoted ``main`` is
-    never the one renamed.  A ``main`` whose closing brace cannot be found
-    raises ``_ChecksNotInstrumentable`` rather than running uninstrumented.
+    never the one renamed.  A ``main`` whose closing brace cannot be found,
+    or one visible in the raw text but blanked by the mask (so the lexer
+    may have misread a literal), raises ``_ChecksNotInstrumentable`` rather
+    than running uninstrumented.
     """
-    masked = _mask_c_like(extra)
+    masked = _mask_c_like(extra, "cpp")
     match = _CPP_MAIN_RE.search(masked)
     if not match:
+        if _CPP_MAIN_RE.search(extra):
+            raise _ChecksNotInstrumentable(
+                "checks mention an entry point only inside comments or literals"
+            )
         return None
     close = _matching_brace(masked, match.end() - 1)
     if close < 0:
@@ -853,12 +867,17 @@ def _cpp_checked_source(code, extra, sentinel):
 def _csharp_checked_source(code, extra, sentinel):
     """Invoke the checks' ``Main`` through a wrapper entry point.
 
-    Returns ``None`` when the checks define no ``static ... Main(`` method.
-    As for C++, the method is located on a copy with comments and literals
-    blanked.
+    Returns ``None`` when the checks define no ``static ... Main(`` method,
+    not even inside a comment or literal.  As for C++, the method is located
+    on a copy with comments and literals blanked, and one visible only in
+    the raw text raises ``_ChecksNotInstrumentable``.
     """
-    match = _CSHARP_MAIN_RE.search(_mask_c_like(extra))
+    match = _CSHARP_MAIN_RE.search(_mask_c_like(extra, "csharp"))
     if not match:
+        if _CSHARP_MAIN_RE.search(extra):
+            raise _ChecksNotInstrumentable(
+                "checks mention an entry point only inside comments or literals"
+            )
         return None
     entry = "SonderChecksMain_%s" % secrets.token_hex(8)
     renamed = extra[:match.start(1)] + entry + extra[match.end(1):]
@@ -1000,7 +1019,10 @@ def _run_csharp(code, extra, timeout, execute):
     compiler = shutil.which("csc")
     dotnet = shutil.which("dotnet")
     sentinel = _checks_sentinel() if extra and execute else ""
-    src = _csharp_checked_source(code, extra, sentinel) if sentinel else None
+    try:
+        src = _csharp_checked_source(code, extra, sentinel) if sentinel else None
+    except _ChecksNotInstrumentable as exc:
+        return False, "checks entry point could not be instrumented: %s" % exc
     if src is None:
         # Checks without a ``Main`` cannot be instrumented.
         sentinel = ""
