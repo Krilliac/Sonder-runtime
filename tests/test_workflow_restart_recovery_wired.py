@@ -333,3 +333,102 @@ def test_startup_recovery_skips_workflow_detect_restart_when_instance_lock_held(
     assert result is None
     assert calls == []
     assert recovery.snapshot("exec-locked").status is JobStatus.RUNNING
+
+
+class _FailingStore:
+    """Store whose operations raise at a chosen stage (`start`, `checkpoint`, or `finish`)."""
+
+    def __init__(self, fail_stage: str) -> None:
+        self.fail_stage = fail_stage
+        self._records: dict[str, WorkflowSnapshot] = {}
+
+    def get(self, execution_id: str) -> WorkflowSnapshot | None:
+        return self._records.get(execution_id)
+
+    def compare_and_set(
+        self,
+        snapshot: WorkflowSnapshot,
+        *,
+        expected_revision: int,
+    ) -> bool:
+        if self.fail_stage == "start" and expected_revision == -1:
+            raise OSError("recovery db unwritable on start")
+        if (
+            self.fail_stage == "checkpoint"
+            and expected_revision >= 0
+            and snapshot.status is JobStatus.RUNNING
+        ):
+            raise OSError("recovery db locked on checkpoint")
+        if self.fail_stage == "finish" and snapshot.status in {
+            JobStatus.SUCCEEDED,
+            JobStatus.FAILED,
+            JobStatus.CANCELLED,
+        }:
+            raise OSError("recovery db locked on finish")
+        current = self._records.get(snapshot.execution_id)
+        actual = -1 if current is None else current.revision
+        if actual != expected_revision:
+            return False
+        self._records[snapshot.execution_id] = snapshot
+        return True
+
+
+def test_failing_recovery_store_is_logged_and_never_aborts_workflow_run(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    repo = _MemoryWorkflowRepo()
+    repo.save("resilient", [{"type": "step_1"}, {"type": "step_2"}], "resilient flow")
+
+    def _broken_factory() -> RestartRecoveryService:
+        raise OSError("recovery init failed")
+
+    for stage in ("factory", "start", "checkpoint", "finish"):
+        caplog.clear()
+        recovery_arg = (
+            _broken_factory
+            if stage == "factory"
+            else RestartRecoveryService(_FailingStore(stage))
+        )
+
+        service = WorkflowService(
+            repo,
+            LoopRunnerAdapter(),
+            restart_recovery=recovery_arg,
+            instance_id=f"worker-{stage}",
+        )
+        dispatched: list[str] = []
+
+        with caplog.at_level(logging.WARNING, logger="sonder_runtime.application.workflows.use_cases"):
+            result = service.run(
+                "resilient",
+                lambda action, sink=dispatched: sink.append(action["type"])
+                or {"ok": True, "type": action["type"], "summary": "ok", "output": ""},
+                max_iterations=1,
+            )
+
+        assert result.ok is True, f"workflow run failed when recovery failed at {stage}"
+        assert dispatched == ["step_1", "step_2"]
+        assert any(record.levelno >= logging.WARNING for record in caplog.records), (
+            f"expected warning log when recovery failed at {stage}"
+        )
+
+    class _ExplodingRunner:
+        def run(self, actions, dispatch, **options):
+            raise RuntimeError("runner boom")
+
+        def format(self, _result):
+            return ""
+
+    caplog.clear()
+    failing_finish_service = WorkflowService(
+        repo,
+        _ExplodingRunner(),
+        restart_recovery=RestartRecoveryService(_FailingStore("finish")),
+        instance_id="worker-runner-boom",
+    )
+    with caplog.at_level(logging.WARNING, logger="sonder_runtime.application.workflows.use_cases"):
+        boom_result = failing_finish_service.run("resilient", lambda _a: {"ok": True})
+    assert boom_result.ok is False
+    assert boom_result.error_code == "WORKFLOW_ERROR"
+    assert any(record.levelno >= logging.WARNING for record in caplog.records)
+

@@ -1,17 +1,20 @@
 """Saved-workflow use cases independent of MCP and legacy storage modules."""
 from __future__ import annotations
 
+from collections.abc import Callable
 import inspect
 import json
-from collections.abc import Callable
+import logging
 from uuid import uuid4
 
 from ..loop.durable_control import DurableLoopControl
 from ..ports.jobs import JobStatus
-from ..ports.specialized_lifecycle import CleanupResult
 from ..ports.tool_executor import ToolResult
+from ..ports.specialized_lifecycle import CleanupResult
 from ..ports.workflows import LoopRunner, WorkflowRepository
 from .restart_recovery import RestartRecoveryService
+
+logger = logging.getLogger(__name__)
 
 
 def _failure(message: object, code: str = "INVALID_INPUT") -> ToolResult:
@@ -121,7 +124,15 @@ class WorkflowService:
             normalized_name, uuid4().hex,
         )
         node = self._loop_control.cancellation.create_child(node_id=node_id)
-        recovery = self.recovery_service()
+        try:
+            recovery = self.recovery_service()
+        except Exception:
+            logger.warning(
+                "workflow restart recovery unavailable for %s; continuing without snapshots",
+                node_id,
+                exc_info=True,
+            )
+            recovery = None
         completed_steps = 0
         total_actions = (
             len(workflow["actions"])
@@ -129,16 +140,47 @@ class WorkflowService:
             else 0
         )
         if recovery is not None:
-            recovery.start(
-                normalized_name,
-                node_id,
-                instance_id=self._instance_id,
-                state={
-                    "completed_steps": 0,
-                    "max_iterations": max_iterations,
-                    "total_actions": total_actions,
-                },
-            )
+            try:
+                recovery.start(
+                    normalized_name,
+                    node_id,
+                    instance_id=self._instance_id,
+                    state={
+                        "completed_steps": 0,
+                        "max_iterations": max_iterations,
+                        "total_actions": total_actions,
+                    },
+                )
+            except Exception:
+                logger.warning(
+                    "workflow restart recovery start snapshot failed for %s; continuing without snapshots",
+                    node_id,
+                    exc_info=True,
+                )
+                recovery = None
+
+        def finish_recovery(
+            status: JobStatus,
+            *,
+            result_payload: object = None,
+            error_message: str = "",
+        ) -> None:
+            if recovery is None:
+                return
+            try:
+                recovery.finish(
+                    node_id,
+                    instance_id=self._instance_id,
+                    status=status,
+                    result=result_payload,
+                    error=error_message,
+                )
+            except Exception:
+                logger.warning(
+                    "workflow restart recovery finish snapshot failed for %s; continuing run",
+                    node_id,
+                    exc_info=True,
+                )
 
         def durable_cancel_check() -> bool:
             if node.cancelled:
@@ -195,18 +237,25 @@ class WorkflowService:
                     isinstance(step_result, dict)
                     and step_result.get("ok") is True
                 )
-                recovery.checkpoint(
-                    node_id,
-                    instance_id=self._instance_id,
-                    next_step=completed_steps,
-                    state={
-                        "completed_steps": completed_steps,
-                        "max_iterations": max_iterations,
-                        "total_actions": total_actions,
-                        "last_action_type": str(action_type),
-                        "last_action_ok": step_ok,
-                    },
-                )
+                try:
+                    recovery.checkpoint(
+                        node_id,
+                        instance_id=self._instance_id,
+                        next_step=completed_steps,
+                        state={
+                            "completed_steps": completed_steps,
+                            "max_iterations": max_iterations,
+                            "total_actions": total_actions,
+                            "last_action_type": str(action_type),
+                            "last_action_ok": step_ok,
+                        },
+                    )
+                except Exception:
+                    logger.warning(
+                        "workflow restart recovery checkpoint failed for %s; continuing run",
+                        node_id,
+                        exc_info=True,
+                    )
             return step_result
 
         effective_dispatch = tracked_dispatch if recovery is not None else dispatch
@@ -218,25 +267,19 @@ class WorkflowService:
             )
         except Exception as exc:
             error_detail = f"{exc.__class__.__name__}: {exc}"
-            if recovery is not None:
-                recovery.finish(
-                    node_id,
-                    instance_id=self._instance_id,
-                    status=JobStatus.FAILED,
-                    error=error_detail.strip() or "workflow runner failed",
-                )
+            finish_recovery(
+                JobStatus.FAILED,
+                error_message=error_detail.strip() or "workflow runner failed",
+            )
             return _failure(
                 f"workflow runner failed: {error_detail}",
                 "WORKFLOW_ERROR",
             )
         if not isinstance(result, dict):
-            if recovery is not None:
-                recovery.finish(
-                    node_id,
-                    instance_id=self._instance_id,
-                    status=JobStatus.FAILED,
-                    error="workflow runner returned an invalid result",
-                )
+            finish_recovery(
+                JobStatus.FAILED,
+                error_message="workflow runner returned an invalid result",
+            )
             return _failure(
                 "workflow runner returned an invalid result",
                 "WORKFLOW_ERROR",
@@ -286,18 +329,11 @@ class WorkflowService:
                     cancellation_error
                     or str(result.get("stop_reason") or "")
                 ).strip() or "workflow cancelled"
-                recovery.finish(
-                    node_id,
-                    instance_id=self._instance_id,
-                    status=JobStatus.CANCELLED,
-                    error=cancel_reason,
-                )
+                finish_recovery(JobStatus.CANCELLED, error_message=cancel_reason)
             elif ok:
-                recovery.finish(
-                    node_id,
-                    instance_id=self._instance_id,
-                    status=JobStatus.SUCCEEDED,
-                    result={
+                finish_recovery(
+                    JobStatus.SUCCEEDED,
+                    result_payload={
                         "ok": True,
                         "completed_steps": completed_steps,
                         "iterations": len(result.get("iterations") or ()),
@@ -309,12 +345,7 @@ class WorkflowService:
                     str(result.get("stop_reason") or "").strip()
                     or "workflow failed"
                 )
-                recovery.finish(
-                    node_id,
-                    instance_id=self._instance_id,
-                    status=JobStatus.FAILED,
-                    error=fail_reason,
-                )
+                finish_recovery(JobStatus.FAILED, error_message=fail_reason)
         return ToolResult(
             ok=ok,
             output=header + self._runner.format(result),
