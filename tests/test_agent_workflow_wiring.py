@@ -1,0 +1,510 @@
+"""R30 wiring contracts: agent_workflow tool, HTTP route, and hypothesis fan-in."""
+from __future__ import annotations
+
+import hashlib
+import json
+from pathlib import Path
+from types import SimpleNamespace
+from typing import Any
+
+from sonder_runtime.adapters.persistence.durable_continuation import (
+    SQLiteDurableContinuationRepository,
+)
+from sonder_runtime.adapters.subagents import LocalSubagentProvider
+from sonder_runtime.application.agents.delegation_service import DelegationService
+from sonder_runtime.application.agents.lineage_delegation import WorkspaceAssignment
+from sonder_runtime.application.agents.workflow_integration import (
+    AgentWorkflowService,
+    AgentWorkflowStatus,
+)
+from sonder_runtime.application.context import local_owner_context
+from sonder_runtime.application.ports.subagents import SubagentBudget
+from sonder_runtime.application.subagents.durable_continuation import (
+    DurableContinuationService,
+)
+from sonder_runtime.application.worker_registry.continuation import (
+    ContinuationWorkerRegistry,
+)
+from sonder_runtime.domain.agents.roles import AgentRole
+from sonder_runtime.domain.common.errors import Conflict, InvalidInput, NotFound
+from sonder_runtime.interfaces.http.facades import account_routes
+
+
+def _sha256(text: str) -> str:
+    return hashlib.sha256(text.encode("utf-8")).hexdigest()
+
+
+def _compose_durable_workflow(
+    tmp_path: Path,
+    *,
+    fail_first: bool = False,
+) -> tuple[
+    SQLiteDurableContinuationRepository,
+    ContinuationWorkerRegistry,
+    DelegationService,
+    AgentWorkflowService,
+    Path,
+     list[tuple[str, str, str]],
+]:
+    repo_root = tmp_path / "repo"
+    repo_root.mkdir(parents=True, exist_ok=True)
+    db_path = tmp_path / "workflow_children.sqlite"
+    repository = SQLiteDurableContinuationRepository(db_path)
+    continuation = DurableContinuationService(repository)
+    registry = ContinuationWorkerRegistry(
+        repository,
+        owner_nonce=continuation.owner_nonce,
+        owner_pid=continuation.owner_pid,
+        owner_host=continuation.owner_host,
+        mutation_lock=continuation.mutation_lock,
+    )
+    host_budget = SubagentBudget(
+        max_children=8,
+        max_depth=2,
+        max_concurrency=2,
+        max_steps=96,
+        max_output_tokens=24_000,
+        max_wall_seconds=2_400,
+    )
+    observed_calls: list[tuple[str, str, str]] = []
+
+    def runner_factory(request: Any, _context: Any) -> Any:
+        role = dict(request.metadata).get("role", "")
+        child_id = str(request.child_id or "")
+
+        def runner(_state: Any, save: Any, _control: Any) -> str:
+            observed_calls.append((child_id, role, request.prompt))
+            save({"step": 1, "role": role})
+            if fail_first and role == "architect":
+                raise RuntimeError("planner failed intentionally")
+            if ":hyp:1" in child_id:
+                return '{"assumptions":["bounded memory"],"suggested_actions":["use tuple index"]}'
+            if ":hyp:2" in child_id:
+                save({"step": 2, "role": role})
+                return '{"assumptions":["linear scan"],"suggested_actions":["scan items"]}'
+            if role == "architect":
+                return "PLAN: update module.py with bounded index."
+            if role == "editor":
+                return (
+                    "CODER_PRIVATE_RATIONALE: shortcut looks fine.\n"
+                    "```diff\n--- a/module.py\n+++ b/module.py\n@@ -1 +1 @@\n-return 0\n+return 1\n```"
+                )
+            if role == "reviewer":
+                return "REVIEW PASS: diff matches spec and evidence."
+            return f"{role} completed"
+
+        return runner
+
+    provider = LocalSubagentProvider(continuation, runner_factory=runner_factory)
+    delegation = DelegationService(
+        provider,
+        worker_registry=registry,
+        host_root_budget=host_budget,
+        register_host_root=lambda root_id, budget, owner_id: provider.register_root(
+            root_id, budget, owner_id=owner_id,
+        ),
+    )
+    workflow = AgentWorkflowService(delegation)
+    return repository, registry, delegation, workflow, repo_root, observed_calls
+
+
+def test_agent_workflow_service_drives_planner_coder_reviewer_with_hypotheses(
+    tmp_path: Path,
+) -> None:
+    _repo, _registry, delegation, workflow, repo_root, observed = _compose_durable_workflow(
+        tmp_path
+    )
+    context = local_owner_context(
+        correlation_id="wf-corr-1",
+        workspace_roots=(repo_root,),
+    )
+    workspace = WorkspaceAssignment((str(repo_root),), ())
+
+    dispatch_proposal_calls = 0
+    fan_in_calls = 0
+    orig_dispatch_proposal = delegation.dispatch_proposal
+    orig_fan_in = delegation.fan_in_hypotheses
+
+    def spy_dispatch_proposal(*args: Any, **kwargs: Any) -> Any:
+        nonlocal dispatch_proposal_calls
+        dispatch_proposal_calls += 1
+        return orig_dispatch_proposal(*args, **kwargs)
+
+    def spy_fan_in(*args: Any, **kwargs: Any) -> Any:
+        nonlocal fan_in_calls
+        fan_in_calls += 1
+        return orig_fan_in(*args, **kwargs)
+
+    delegation.dispatch_proposal = spy_dispatch_proposal  # type: ignore[method-assign]
+    delegation.fan_in_hypotheses = spy_fan_in  # type: ignore[method-assign]
+
+    def host_verifier(_record: Any, result: Any) -> str:
+        return _sha256("verified:" + result.output)
+
+    outcome = workflow.run(
+        workflow_id="wf-r30",
+        prompt="Implement return 1 in module.py.",
+        workspace=workspace,
+        context=context,
+        roles=("planner", "coder", "reviewer"),
+        hypotheses=(
+            "evaluate bounded tuple index approach",
+            "evaluate linear scan fallback approach",
+        ),
+        verify_artifact=host_verifier,
+        step_verifier=lambda role, _res: (
+            (f"{role.value}:verified",),
+            ("module.py",) if role is AgentRole.EDITOR else (),
+        ),
+    )
+
+    assert outcome.state.status is AgentWorkflowStatus.SUCCEEDED
+    assert outcome.state.roles == (
+        AgentRole.ARCHITECT,
+        AgentRole.EDITOR,
+        AgentRole.REVIEWER,
+    )
+    assert tuple(step.role for step in outcome.state.results) == (
+        AgentRole.ARCHITECT,
+        AgentRole.EDITOR,
+        AgentRole.REVIEWER,
+    )
+    assert dispatch_proposal_calls == 1
+    assert fan_in_calls == 1
+    assert outcome.hypothesis_outcome is not None
+    decision = outcome.hypothesis_outcome.decision
+    assert decision.winning_child_id == "wf-r30:hyp:1"
+    assert decision.ranking == ("wf-r30:hyp:1", "wf-r30:hyp:2")
+    assert decision.reason == "host-verified artifact evidence"
+    assert all(item.conclusion == "supported" for item in decision.results)
+
+    prompts_by_role = {role: prompt for child_id, role, prompt in observed if ":hyp:" not in child_id}
+    # Coder gets the planner plan + bounded hypothesis digest/winner metadata, never raw child JSON.
+    assert "PLAN: update module.py" in prompts_by_role["editor"]
+    assert "wf-r30:hyp:1" in prompts_by_role["editor"]
+    assert "use tuple index" not in prompts_by_role["editor"]
+    # Reviewer gets scoped spec + diff + artifacts + test evidence, never coder rationale.
+    assert "Implement return 1 in module.py." in prompts_by_role["reviewer"]
+    assert "+return 1" in prompts_by_role["reviewer"]
+    assert "module.py" in prompts_by_role["reviewer"]
+    assert "editor:verified" in prompts_by_role["reviewer"]
+    assert "CODER_PRIVATE_RATIONALE" not in prompts_by_role["reviewer"]
+
+
+def test_agent_workflow_default_ships_without_speculative_proposals_and_fails_closed(
+    tmp_path: Path,
+) -> None:
+    _repo, _registry, _delegation, workflow, repo_root, observed = _compose_durable_workflow(
+        tmp_path / "default"
+    )
+    context = local_owner_context(
+        correlation_id="wf-default",
+        workspace_roots=(repo_root,),
+    )
+    workspace = WorkspaceAssignment((str(repo_root),), ())
+
+    plain = workflow.run(
+        workflow_id="wf-plain",
+        prompt="Plan, code, and review cleanly.",
+        workspace=workspace,
+        context=context,
+        roles=("planner", "coder", "reviewer"),
+    )
+    assert plain.state.status is AgentWorkflowStatus.SUCCEEDED
+    assert plain.hypothesis_outcome is None
+    assert [child_id for child_id, _, _ in observed] == [
+        "wf-plain:1:architect",
+        "wf-plain:2:editor",
+        "wf-plain:3:reviewer",
+    ]
+
+    # Without an independent host verifier, fan_in_hypotheses runs and leaves conclusions unresolved.
+    unverified_ctx = local_owner_context(
+        correlation_id="wf-unverified",
+        workspace_roots=(repo_root,),
+    )
+    unverified = workflow.run(
+        workflow_id="wf-unverified",
+        prompt="Compare two ideas without host verifier.",
+        workspace=workspace,
+        context=unverified_ctx,
+        roles=("planner", "coder", "reviewer"),
+        hypotheses=("first hypothesis path", "second hypothesis path"),
+    )
+    assert unverified.state.status is AgentWorkflowStatus.SUCCEEDED
+    assert unverified.hypothesis_outcome is not None
+    assert unverified.hypothesis_outcome.decision.winning_child_id is None
+    assert all(
+        item.conclusion == "unresolved"
+        for item in unverified.hypothesis_outcome.decision.results
+    )
+
+    # A failing planner halts immediately without running hypotheses, coder, or reviewer.
+    _, _, _, failing_workflow, fail_root, fail_observed = _compose_durable_workflow(
+        tmp_path / "failing",
+        fail_first=True,
+    )
+    fail_ctx = local_owner_context(
+        correlation_id="wf-fail",
+        workspace_roots=(fail_root,),
+    )
+    failed = failing_workflow.run(
+        workflow_id="wf-fail",
+        prompt="Trigger planner failure.",
+        workspace=WorkspaceAssignment((str(fail_root),), ()),
+        context=fail_ctx,
+        roles=("planner", "coder", "reviewer"),
+        hypotheses=("alpha hypothesis", "beta hypothesis"),
+    )
+    assert failed.state.status is AgentWorkflowStatus.FAILED
+    assert failed.hypothesis_outcome is None
+    assert [child_id for child_id, _, _ in fail_observed] == ["wf-fail:1:architect"]
+
+
+def test_agent_workflow_mcp_tool_registered_and_drives_planner_coder_reviewer(
+    tmp_path: Path,
+) -> None:
+    from sonder_runtime.bootstrap import agent_workflow_agent_tools
+    from sonder_runtime.bootstrap.agent_help_tools import discover_agent_tool_registrars
+    from sonder_runtime.bootstrap.generic_agent_dispatch import RECURSIVE_ENTRYPOINTS
+
+    discovered = dict(discover_agent_tool_registrars())
+    assert "agent_workflow_agent_tools" in discovered
+    assert "agent_workflow" in RECURSIVE_ENTRYPOINTS
+
+    _repo, _registry, _delegation, workflow, repo_root, _observed = _compose_durable_workflow(
+        tmp_path
+    )
+    outside_root = tmp_path / "outside"
+    outside_root.mkdir()
+
+    app = SimpleNamespace(
+        agent_workflow_service=lambda: workflow,
+        config=SimpleNamespace(
+            state=SimpleNamespace(workspace_roots=(str(repo_root),))
+        ),
+    )
+    runtime = SimpleNamespace(_APP_GRAPH=app)
+
+    tools: dict[str, Any] = {}
+    recorded: list[tuple[str, dict[str, Any], bool]] = []
+
+    class _FakeMcp:
+        def tool(self) -> Any:
+            def decorator(fn: Any) -> Any:
+                tools[fn.__name__] = fn
+                return fn
+
+            return decorator
+
+    agent_workflow_agent_tools.register(
+        _FakeMcp(),
+        lambda name, args, **kw: recorded.append((name, dict(args), bool(kw.get("ok")))),
+        runtime=lambda: runtime,
+    )
+    assert "agent_workflow" in tools
+
+    raw = tools["agent_workflow"](
+        prompt="Drive planner, coder, and reviewer.",
+        roles=["planner", "coder", "reviewer"],
+        hypotheses=["hypothesis alpha", "hypothesis beta"],
+        workflow_id="mcp-wf-1",
+    )
+    payload = json.loads(raw)
+    assert payload["ok"] is True
+    assert payload["status"] == "succeeded"
+    assert payload["roles"] == ["architect", "editor", "reviewer"]
+    assert [step["role"] for step in payload["steps"]] == [
+        "architect",
+        "editor",
+        "reviewer",
+    ]
+    assert payload["hypotheses"] is not None
+    assert set(payload["hypotheses"]["ranking"]) == {
+        "mcp-wf-1:hyp:1",
+        "mcp-wf-1:hyp:2",
+    }
+    assert payload["read_only"] is True
+    assert recorded[-1][0] == "agent_workflow" and recorded[-1][2] is True
+
+    refused_outside = tools["agent_workflow"](
+        prompt="Attempt escape.",
+        roles=["planner", "coder", "reviewer"],
+        workspace_root=str(outside_root),
+    )
+    assert refused_outside.startswith("ERROR: agent_workflow:")
+
+
+def test_agent_workflow_http_route_drives_planner_coder_reviewer_and_enforces_auth(
+    tmp_path: Path,
+) -> None:
+    from sonder_runtime.interfaces.http.facades.agent_workflow_routes import (
+        AGENT_WORKFLOW_ROUTE,
+    )
+
+    assert AGENT_WORKFLOW_ROUTE == "/v1/sonder/agent-workflow"
+    _repo, _registry, _delegation, workflow, repo_root, _observed = _compose_durable_workflow(
+        tmp_path
+    )
+    outside = tmp_path / "outside"
+    outside.mkdir()
+
+    app = SimpleNamespace(
+        agent_workflow_service=lambda: workflow,
+        config=SimpleNamespace(
+            state=SimpleNamespace(workspace_roots=(str(repo_root),))
+        ),
+    )
+
+    class _FakePolicy:
+        def __init__(self, *, allow: bool = True) -> None:
+            self.allow = allow
+            self.forgotten = 0
+
+        def allow_action(self) -> str:
+            return "allow"
+
+        def decide_for_caller(self, tool_name: str, **_kwargs: Any) -> Any:
+            assert tool_name == "agent_workflow"
+            return SimpleNamespace(
+                action="allow" if self.allow else "deny",
+                reason="denied by plan mode",
+            )
+
+        def forget_spent_approval(self) -> None:
+            self.forgotten += 1
+
+    class _FakeHandler:
+        def __init__(self, auth_ctx: dict[str, Any]) -> None:
+            self._auth = auth_ctx
+            self.status: int | None = None
+            self.body: dict[str, Any] | None = None
+            self.auth_errors = 0
+
+        def _correlation(self) -> str:
+            return "http-corr-r30"
+
+        def _send_auth_error(self) -> None:
+            self.auth_errors += 1
+            self.status = 401
+
+        def _send_not_found(self) -> None:
+            self.status = 404
+
+        def _send_json_payload(
+            self, payload: dict[str, Any], status: int = 200, headers: Any = None
+        ) -> None:
+            del headers
+            self.status = status
+            self.body = payload
+
+    def make_serve_mod(*, policy_allow: bool = True) -> Any:
+        policy = _FakePolicy(allow=policy_allow)
+        return SimpleNamespace(
+            _serve_logger=SimpleNamespace(
+                warning=lambda *a, **k: None,
+                error=lambda *a, **k: None,
+                exception=lambda *a, **k: None,
+            ),
+            _compute_job_route=lambda _p: None,
+            _is_extension_route=lambda _p: False,
+            _job_cancel_id=lambda _p: None,
+            _admin_authorized=lambda ctx: bool(ctx.get("is_admin")),
+            _http_debug_context=lambda _ctx, corr: local_owner_context(
+                correlation_id=corr,
+                source="http",
+                workspace_roots=(repo_root,),
+            ),
+            permission_policy=policy,
+        )
+
+    def error_envelope(
+        code: str, message: str, correlation_id: str, *, retryable: bool = False
+    ) -> dict[str, Any]:
+        return {
+            "error": {
+                "code": code,
+                "message": message,
+                "correlation_id": correlation_id,
+                "retryable": retryable,
+            }
+        }
+
+    def invoke(
+        req: dict[str, Any],
+        auth_ctx: dict[str, Any],
+        *,
+        policy_allow: bool = True,
+    ) -> _FakeHandler:
+        handler = _FakeHandler(auth_ctx)
+        handled = account_routes.dispatch_post_control_routes(
+            handler,
+            make_serve_mod(policy_allow=policy_allow),
+            AGENT_WORKFLOW_ROUTE,
+            req,
+            auth_ctx,
+            default_app_fn=lambda: app,
+            error_envelope_fn=error_envelope,
+            conflict_errors=(Conflict,),
+            not_found_errors=(NotFound,),
+            invalid_input_errors=(InvalidInput, ValueError, TypeError),
+        )
+        assert handled is True
+        return handler
+
+    # 1. Unauthenticated -> 401
+    unauth = invoke({"prompt": "hi"}, {"authorized": False})
+    assert unauth.status == 401 and unauth.auth_errors == 1
+
+    # 2. Non-admin -> 403
+    non_admin = invoke({"prompt": "hi"}, {"authorized": True, "is_admin": False})
+    assert non_admin.status == 403
+
+    # 3. Denied by permission mode (e.g. plan mode) -> 403
+    plan_denied = invoke(
+        {"prompt": "hi"},
+        {"authorized": True, "is_admin": True},
+        policy_allow=False,
+    )
+    assert plan_denied.status == 403
+
+    # 4. Spoofed authority field -> 403
+    spoofed = invoke(
+        {"prompt": "hi", "principal_id": "attacker"},
+        {"authorized": True, "is_admin": True},
+    )
+    assert spoofed.status == 403
+
+    # 5. Out-of-bounds workspace_root -> 403
+    escaped = invoke(
+        {"prompt": "hi", "workspace_root": str(outside)},
+        {"authorized": True, "is_admin": True},
+    )
+    assert escaped.status == 403
+
+    # 6. Valid admin request driving planner, coder, reviewer + hypotheses -> 200
+    ok_res = invoke(
+        {
+            "workflow_id": "http-wf-1",
+            "prompt": "Drive planner, coder, and reviewer via HTTP.",
+            "roles": ["planner", "coder", "reviewer"],
+            "hypotheses": ["check index lookup", "check linear scan"],
+        },
+        {"authorized": True, "is_admin": True},
+    )
+    assert ok_res.status == 200
+    assert ok_res.body is not None
+    assert ok_res.body["ok"] is True
+    assert ok_res.body["object"] == "agent_workflow"
+    assert ok_res.body["status"] == "succeeded"
+    assert ok_res.body["roles"] == ["architect", "editor", "reviewer"]
+    assert [step["role"] for step in ok_res.body["steps"]] == [
+        "architect",
+        "editor",
+        "reviewer",
+    ]
+    assert ok_res.body["hypotheses"] is not None
+    assert set(ok_res.body["hypotheses"]["ranking"]) == {
+        "http-wf-1:hyp:1",
+        "http-wf-1:hyp:2",
+    }

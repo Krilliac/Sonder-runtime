@@ -593,6 +593,7 @@ sonder_runtime/application/workflows/__init__.py
 sonder_runtime/application/workflows/restart_recovery.py
 sonder_runtime/bootstrap/__init__.py
 sonder_runtime/bootstrap/agent_mode_wiring.py
+sonder_runtime/bootstrap/agent_workflow_agent_tools.py
 sonder_runtime/bootstrap/anthropic_cli.py
 sonder_runtime/bootstrap/batch_job_executor.py
 sonder_runtime/bootstrap/batch_job_tools.py
@@ -863,6 +864,7 @@ sonder_runtime/interfaces/http/chat_tool_stream.py
 sonder_runtime/interfaces/http/client_tools.py
 sonder_runtime/interfaces/http/facades/__init__.py
 sonder_runtime/interfaces/http/facades/account_routes.py
+sonder_runtime/interfaces/http/facades/agent_workflow_routes.py
 sonder_runtime/interfaces/http/facades/chat_helpers.py
 sonder_runtime/interfaces/http/facades/chat_routes.py
 sonder_runtime/interfaces/http/facades/client_protocol.py

@@ -15,6 +15,7 @@
   "admin_status": "safe",
   "admin_whoami": "safe",
   "agent_lane": "execution",
+  "agent_workflow": "ask",
   "agentcancel": "ask",
   "agentretry": "ask",
   "agents": "safe",
