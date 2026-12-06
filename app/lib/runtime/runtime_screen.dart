@@ -322,9 +322,12 @@ class _RuntimeScreenState extends State<RuntimeScreen>
         accountSession: s.accountSession,
       );
 
+  final String _launcherClientId = SonderLauncherApi.newClientId();
+
   SonderLauncherApi get _launcherApi => SonderLauncherApi(
         baseUrl: widget.settings.effectiveLauncherUrl,
         token: widget.settings.launcherToken,
+        clientId: _launcherClientId,
       );
 
   DateTime get _now => widget.now ?? DateTime.now();

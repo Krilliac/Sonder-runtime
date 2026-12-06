@@ -184,11 +184,32 @@ class SonderLauncherApi {
   static const _actions = {'start', 'stop', 'restart'};
   static const _maxLauncherResponseBytes = 256 * 1024;
   static final Random _secureRandom = Random.secure();
+  static final RegExp _commandIdentifierPattern =
+      RegExp(r'^[A-Za-z0-9][A-Za-z0-9._:-]*$');
 
   final String baseUrl;
   final String token;
+  final String clientId;
 
-  const SonderLauncherApi({required this.baseUrl, required this.token});
+  const SonderLauncherApi({
+    required this.baseUrl,
+    required this.token,
+    this.clientId = '',
+  });
+
+  static String newClientId() => 'app-${_newIdempotencyKey()}';
+  static String newCommandId() => 'cmd-${_newIdempotencyKey()}';
+
+  static void _validateCommandIdentity(String clientId, String commandId) {
+    if (clientId.isEmpty ||
+        clientId.length > 64 ||
+        !_commandIdentifierPattern.hasMatch(clientId) ||
+        commandId.isEmpty ||
+        commandId.length > 128 ||
+        !_commandIdentifierPattern.hasMatch(commandId)) {
+      throw SonderException('Invalid host launcher command identity.');
+    }
+  }
 
   Uri _uri(String path) {
     final base = baseUrl.trim().replaceAll(RegExp(r'/+$'), '');
@@ -224,6 +245,35 @@ class SonderLauncherApi {
         httpStatus: 401,
       );
     }
+    Map<String, dynamic>? parsedBody;
+    try {
+      final decoded = jsonDecode(utf8.decode(response.bodyBytes));
+      if (decoded is Map<String, dynamic>) parsedBody = decoded;
+    } catch (_) {
+      parsedBody = null;
+    }
+    final commandState = parsedBody?['command_state']?.toString() ?? '';
+    if (commandState == 'uncertain') {
+      throw SonderException(
+        'The host launcher could not confirm whether that command started. '
+        'Refresh Host Launcher status before sending another command.',
+        httpStatus: response.statusCode,
+      );
+    }
+    if (commandState == 'acknowledged') {
+      throw SonderException(
+        'That host launcher command was already completed and acknowledged. '
+        'Refresh Host Launcher status before sending another command.',
+        httpStatus: response.statusCode,
+      );
+    }
+    if (commandState == 'received' && parsedBody?['ok'] == false) {
+      throw SonderException(
+        'That host launcher command is already in progress. '
+        'Refresh Host Launcher status before retrying.',
+        httpStatus: response.statusCode,
+      );
+    }
     if (response.statusCode < 200 || response.statusCode >= 300) {
       // responseException reads only string fields, so an envelope never
       // renders as a Dart map.
@@ -232,14 +282,10 @@ class SonderLauncherApi {
         'Host launcher returned HTTP ${response.statusCode}.',
       );
     }
-    Map<String, dynamic> body;
-    try {
-      body =
-          jsonDecode(utf8.decode(response.bodyBytes)) as Map<String, dynamic>;
-    } catch (_) {
+    if (parsedBody == null) {
       throw SonderException('Could not parse host launcher response.');
     }
-    return LauncherStatus.fromJson(body);
+    return LauncherStatus.fromJson(parsedBody);
   }
 
   Future<LauncherStatus> status() async {
@@ -262,10 +308,78 @@ class SonderLauncherApi {
     }
   }
 
+  Future<Map<String, dynamic>> acknowledgeCommand({
+    String? clientId,
+    required String commandId,
+  }) async {
+    if (baseUrl.trim().isEmpty) {
+      throw SonderException('Host launcher URL is not configured.');
+    }
+    final resolvedClient = (clientId ?? this.clientId).trim();
+    final resolvedCommand = commandId.trim();
+    _validateCommandIdentity(resolvedClient, resolvedCommand);
+    try {
+      final response = await sendRequest(
+        'POST',
+        _uri('/v1/launcher/commands/ack'),
+        headers: {
+          ..._headers(),
+          'Content-Type': 'application/json',
+          'X-Sonder-Client-Id': resolvedClient,
+          'X-Sonder-Command-Id': resolvedCommand,
+        },
+        body: '{}',
+        timeout: const Duration(seconds: 8),
+        maxBodyBytes: _maxLauncherResponseBytes,
+      );
+      if (response.statusCode >= 300 && response.statusCode < 400) {
+        throw SonderException(
+          'Host launcher returned an unexpected redirect (HTTP ${response.statusCode}).',
+          httpStatus: response.statusCode,
+        );
+      }
+      if (response.statusCode == 401) {
+        throw SonderException(
+          'Host launcher authentication failed.',
+          httpStatus: 401,
+        );
+      }
+      if (response.statusCode < 200 || response.statusCode >= 300) {
+        throw responseException(
+          response,
+          'Host launcher returned HTTP ${response.statusCode}.',
+        );
+      }
+      final decoded = jsonDecode(utf8.decode(response.bodyBytes));
+      if (decoded is! Map<String, dynamic> || decoded['ok'] != true) {
+        throw SonderException(
+          'Could not parse host launcher acknowledgement response.',
+        );
+      }
+      return decoded;
+    } on ResponseTooLargeException {
+      throw SonderException('Host launcher response was too large.');
+    } catch (error) {
+      if (error is SonderException) rethrow;
+      throw SonderException.transport(error, baseUrl);
+    }
+  }
+
+  Future<void> _acknowledgeBestEffort(String clientId, String commandId) async {
+    try {
+      await acknowledgeCommand(clientId: clientId, commandId: commandId);
+    } catch (_) {
+      // Older launchers without /v1/launcher/commands/ack or transient ack
+      // errors must not fail an already-completed launcher command.
+    }
+  }
+
   Future<LauncherStatus> action(
     String action, {
     String contextSize = '8192',
     String? idempotencyKey,
+    String? clientId,
+    String? commandId,
     Duration maxWait = const Duration(minutes: 30),
     Duration pollInterval = const Duration(seconds: 1),
     void Function(LauncherStatus status)? onProgress,
@@ -277,9 +391,30 @@ class SonderLauncherApi {
     if (baseUrl.trim().isEmpty) {
       throw SonderException('Host launcher URL is not configured.');
     }
-    final requestKey = (idempotencyKey ?? _newIdempotencyKey()).trim();
-    if (!RegExp(r'^[A-Za-z0-9._:-]{8,128}$').hasMatch(requestKey)) {
-      throw SonderException('Invalid host launcher idempotency key.');
+    final effectiveClientId = (clientId ?? this.clientId).trim();
+    final explicitCommandId = commandId?.trim() ?? '';
+    if (idempotencyKey != null && explicitCommandId.isNotEmpty) {
+      throw SonderException(
+        'Tracked host launcher commands cannot also set an idempotency key.',
+      );
+    }
+    if (effectiveClientId.isEmpty && explicitCommandId.isNotEmpty) {
+      throw SonderException(
+        'Host launcher command tracking requires a client ID.',
+      );
+    }
+    final tracked = idempotencyKey == null && effectiveClientId.isNotEmpty;
+    String requestKey = '';
+    String trackedCommandId = '';
+    if (tracked) {
+      trackedCommandId =
+          explicitCommandId.isNotEmpty ? explicitCommandId : newCommandId();
+      _validateCommandIdentity(effectiveClientId, trackedCommandId);
+    } else {
+      requestKey = (idempotencyKey ?? _newIdempotencyKey()).trim();
+      if (!RegExp(r'^[A-Za-z0-9._:-]{8,128}$').hasMatch(requestKey)) {
+        throw SonderException('Invalid host launcher idempotency key.');
+      }
     }
     try {
       final response = await sendRequest(
@@ -288,13 +423,33 @@ class SonderLauncherApi {
         headers: {
           ..._headers(),
           'Content-Type': 'application/json',
-          'Idempotency-Key': requestKey,
+          if (tracked) ...{
+            'X-Sonder-Client-Id': effectiveClientId,
+            'X-Sonder-Command-Id': trackedCommandId,
+          } else
+            'Idempotency-Key': requestKey,
         },
         body: jsonEncode({'context_size': contextSize}),
         timeout: const Duration(seconds: 8),
         maxBodyBytes: _maxLauncherResponseBytes,
       );
+      if (tracked && response.statusCode == 409) {
+        String conflictCommandState = '';
+        try {
+          final raw = jsonDecode(utf8.decode(response.bodyBytes));
+          if (raw is Map) {
+            conflictCommandState = raw['command_state']?.toString() ?? '';
+          }
+        } catch (_) {}
+        if (conflictCommandState.isEmpty ||
+            conflictCommandState == 'completed') {
+          await _acknowledgeBestEffort(effectiveClientId, trackedCommandId);
+        }
+      }
       final accepted = _decode(response);
+      if (tracked) {
+        await _acknowledgeBestEffort(effectiveClientId, trackedCommandId);
+      }
       if (response.statusCode != 202) return accepted;
 
       final operation = accepted.operation;
