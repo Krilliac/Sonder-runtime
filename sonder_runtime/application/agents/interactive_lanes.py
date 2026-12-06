@@ -2085,6 +2085,17 @@ class AgentLaneService:
             if event.event_type == "tool.result"
             and isinstance(event.payload.get("call_id"), str)
         }
+        # An evicted result that the lane store still carries as recent tool
+        # context is represented by that copy (which points at the stored
+        # envelope); adding its archive placeholder as well would give the
+        # provider two entries for one result.
+        call_ids_by_event = {
+            event.event_id: event.payload.get("call_id")
+            for event in events
+            if event.event_type == "tool.result"
+            and isinstance(event.payload.get("call_id"), str)
+        }
+        recent_calls = {entry[1] for entry in recent_tool_context}
         timeline = []
         protected = []
         protected_sizes = []
@@ -2189,6 +2200,7 @@ class AgentLaneService:
         for source_event_id, placeholder in sorted(
             ((event_id, item) for event_id, item in placeholders.items()
              if event_id not in retained_ids
+             and call_ids_by_event.get(event_id) not in recent_calls
              and int(item["source_sequence"]) not in covered_sequences),
             key=lambda pair: int(pair[1]["source_sequence"]),
         ):
