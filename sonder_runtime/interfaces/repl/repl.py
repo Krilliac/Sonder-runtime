@@ -260,11 +260,15 @@ def configure_legacy_runtime(runtime):
 # The raw composer history is deliberately process-local, but that is not a
 # reason to retain credentials for the lifetime of the terminal.  Ctrl+R
 # redraws entries in clear text, which makes a successfully typed `/login`
-# password visible again to anyone at the console.  These names cover the two
-# native commands whose positional arguments are credentials; the assignment
-# pattern covers the catalogue commands that accept an explicitly supplied
-# bearer token.
-_HISTORY_SECRET_COMMANDS = frozenset(("/login", "/register"))
+# password visible again to anyone at the console.  These names cover the
+# native and catalogued account commands whose positional arguments are
+# credentials (``admin_login``/``admin_register`` take a password,
+# ``admin_set_account`` a bearer token first), matching the HTTP chat
+# transcript's credential list; the assignment pattern covers the catalogue
+# commands that accept an explicitly supplied bearer token.
+_HISTORY_SECRET_COMMANDS = frozenset((
+    "/login", "/register", "/admin_login", "/admin_register", "/admin_set_account",
+))
 _HISTORY_SECRET_ASSIGNMENT = re.compile(
     r"(?:^|[\s,;])(?:api[_-]?key|authorization|credential|password|passwd|"
     r"secret|token)\s*(?:=|:)\s*\S+",
