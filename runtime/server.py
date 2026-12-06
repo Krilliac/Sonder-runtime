@@ -1112,8 +1112,11 @@ def _redact_code_gate_text(text: str) -> str:
 
 
 def _gate_answer_code(response, *, iid, prompt, history, model, system,
-                      temperature, num_predict, num_ctx, cloud, tier_label, top_k=None):
+                      temperature, num_predict, num_ctx, cloud, tier_label, top_k=None,
+                      allow_cloud_fallback=None):
     """Run the code gate on one chat answer with a repair bound to its model."""
+    if allow_cloud_fallback is None:
+        allow_cloud_fallback = _allow_cloud_fallback_for_target(tier_label)
     from sonder_runtime.application.chat import tool_loop as _chat_tool_loop
     active_turn = _chat_tool_loop.current_turn()
     if active_turn is not None and active_turn.manifest.tools:
@@ -1127,7 +1130,7 @@ def _gate_answer_code(response, *, iid, prompt, history, model, system,
         nonlocal captured
         gen = _make_generate(
             model, system, temperature, num_predict, num_ctx, cloud=cloud,
-            allow_cloud_fallback=_allow_cloud_fallback_for_target(tier_label), top_k=top_k,
+            allow_cloud_fallback=allow_cloud_fallback, top_k=top_k,
         )
         repair_history = list(history or []) + [
             {"role": "user", "content": prompt},
@@ -6569,7 +6572,11 @@ def _sonder_impl_serialized(
     # code's facts/preferences/lessons/recall augmentation.  Do not let a
     # local route turn into a cloud route here: that would change the privacy
     # contract by sending its augmented project context remotely.
+    # An exact /model pin is a user-supplied selector: the tier's K3-to-K2.7
+    # availability fallback must never answer in the pinned model's place.
+    pin_applied = False
     if model_override:
+        pin_applied = True
         pin = _resolve_model_pin(model_override)
         if not pin.ok:
             return "model pin '%s' is unavailable or is not chat-capable." % model_override
@@ -6656,7 +6663,9 @@ def _sonder_impl_serialized(
                     conn, prompt, tgt_model, effective_system, temperature, num_predict,
                     num_ctx_eff, session_id, project_id, history, trace=trace,
                     tier=tier_label, cloud=cloud, augment=augment,
-                    allow_cloud_fallback=_allow_cloud_fallback_for_target(tier_label), **top_k_kw,
+                    allow_cloud_fallback=(
+                        not pin_applied and _allow_cloud_fallback_for_target(tier_label)
+                    ), **top_k_kw,
                 )
             except ModelCallError as error:
                 reason = (
@@ -6687,7 +6696,10 @@ def _sonder_impl_serialized(
                             response, iid=iid, prompt=prompt, history=history,
                             model=tgt_model, system=effective_system,
                             temperature=_chat_temperature.repair_temperature(temperature), num_predict=num_predict,
-                            num_ctx=num_ctx_eff, cloud=cloud, tier_label=tier_label, **top_k_kw,
+                            num_ctx=num_ctx_eff, cloud=cloud, tier_label=tier_label,
+                            allow_cloud_fallback=(
+                                not pin_applied and _allow_cloud_fallback_for_target(tier_label)
+                            ), **top_k_kw,
                         )
                     )
                     reason = (

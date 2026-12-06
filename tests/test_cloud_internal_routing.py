@@ -200,3 +200,42 @@ def test_cloud_only_route_without_model_fails_closed():
     assert caught.value.kind == "configuration"
     assert caught.value.cloud is True
     assert caught.value.attempts == 0
+
+
+def test_model_pin_on_cloud_tier_disables_fallback_for_answer_and_repair(monkeypatch):
+    import types
+
+    calls, _titles = _install_request_fakes(
+        monkeypatch, model="kimi-k3:cloud", cloud=True, tier_label="cloud-code",
+    )
+    flags = []
+
+    def make_generate(
+        selected_model, system, temperature, num_predict, num_ctx,
+        cloud=False, timeout=None, cancel_check=None, allow_cloud_fallback=True,
+        **_kwargs,
+    ):
+        flags.append(("repair", allow_cloud_fallback))
+        return lambda prompt, history=None: FIXED_REPLY
+
+    def answer(*args, allow_cloud_fallback=True, **_kwargs):
+        flags.append(("answer", allow_cloud_fallback))
+        return BAD_REPLY, "iid-route", None
+
+    monkeypatch.setattr(server, "_make_generate", make_generate)
+    monkeypatch.setattr(server, "_answer", answer)
+    monkeypatch.setattr(
+        server, "_resolve_model_pin",
+        lambda name: types.SimpleNamespace(ok=True, model="kimi-k3:exact-cloud"),
+    )
+    monkeypatch.setattr(server, "_is_cloud_model_name", lambda name: True)
+
+    server._sonder_impl_serialized(
+        "write a parser", session="pin-session", project="none",
+        tier="cloud-code", model_override="kimi-k3:exact-cloud",
+    )
+
+    # The first generate is the internal title lane; the answer and the
+    # code-repair round-trip are the pinned model's own calls.
+    assert ("answer", False) in flags
+    assert flags[-1] == ("repair", False), flags
