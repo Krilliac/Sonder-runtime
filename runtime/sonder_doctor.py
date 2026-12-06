@@ -39,11 +39,16 @@ _SONDER_REPO_ROOT = _SonderPath(__file__).resolve().parents[1]
 for _sonder_p in (str(_SONDER_REPO_ROOT / "scripts"), str(_SONDER_REPO_ROOT / "runtime"), str(_SONDER_REPO_ROOT)):
     if _sonder_p not in _sonder_sys.path:
         _sonder_sys.path.insert(0, _sonder_p)
+import os as _doctor_os
+import threading as _doctor_threading
+import time as _doctor_time
+from collections import OrderedDict as _DoctorOrderedDict
 from typing import Any, Iterable, Mapping, Sequence
 
 from sonder_runtime.adapters.config_validation import (
     validated_config_check as _validated_config_check,
 )
+from sonder_runtime.domain.inference_profiles import CATALOG_OK
 from sonder_runtime.domain.doctor_result import normalize_result as _normalize_result
 from sonder_runtime.domain.doctor_result import skipped as _skipped_result
 from sonder_runtime.domain.doctor_status import coerce_status as _coerce_status
@@ -805,7 +810,225 @@ def _inference_node_gpu_summary(gateway, *, env=None) -> str:
     return "; " + summary if summary else ""
 
 
-def sonder_inference_node_report(*, env=None, gateway=None, refresh: bool = False) -> dict:
+_PLAN_TEXT_MAX_CHARS = 200
+
+
+def _plan_text(value) -> str:
+    """Coerce a pass-through plan field to a length-limited string."""
+    if value is None:
+        return ""
+    return str(value)[:_PLAN_TEXT_MAX_CHARS]
+
+
+def _plan_basename(value) -> str:
+    """Last path component of a GGUF path (never an absolute local path)."""
+    text = str(value or "").replace("\\", "/").rstrip("/")
+    return text.rsplit("/", 1)[-1][:_PLAN_TEXT_MAX_CHARS]
+
+
+def _summarize_placement_plan(plan: dict) -> dict:
+    """Extract a bounded summary from a ``/v1/sonder/plan`` response.
+
+    No prompt content is carried.  ``model`` is reduced to the file basename
+    because Inference reports the GGUF path there, and every free-text field is
+    length-limited.
+    """
+    profile = plan.get("profile") if isinstance(plan.get("profile"), dict) else {}
+    estimate = plan.get("estimate") if isinstance(plan.get("estimate"), dict) else {}
+    summary: dict = {
+        "schema": str(plan.get("schema") or ""),
+        "profile": str(profile.get("name") or ""),
+        "model": _plan_basename(profile.get("model")),
+        "fits_in_vram": bool(plan.get("fits_in_vram")),
+        "fits_in_host_ram": bool(plan.get("fits_in_host_ram")),
+        "budget_mib": plan.get("budget_mib"),
+        "combined_gpu_vram_mib": plan.get("combined_gpu_vram_mib"),
+        "uma_mode": bool(plan.get("uma_mode")),
+        "zero_cpu_spill": bool(plan.get("zero_cpu_spill")),
+        "selected_vendor": _plan_text(plan.get("selected_vendor")),
+        "recommended_backend_hint": _plan_text(plan.get("recommended_backend_hint")),
+        "recommended_devices": [_plan_text(d) for d in list(plan.get("recommended_devices") or ())[:8]],
+        "estimate": {
+            "total_mib": estimate.get("total_mib"),
+            "max_gpu_mib": estimate.get("max_gpu_mib"),
+            "gpu_layers": estimate.get("gpu_layers"),
+            "context": estimate.get("context"),
+            "sequences": estimate.get("sequences"),
+        },
+        "warnings": [_plan_text(w) for w in list(plan.get("warnings") or ())[:8]],
+        "reasons": [_plan_text(r) for r in list(plan.get("reasons") or ())[:8]],
+    }
+    return summary
+
+
+def _resolve_doctor_plan_target(gw, *, refresh: bool = False) -> tuple[str | None, str | None]:
+    """Resolve ``(profile, model)`` for ``POST /v1/sonder/plan``.
+
+    Prefers the launch profile name published by ``/v1/models``
+    (``sonder.profile.name`` via ``gw.model_profiles()``), because a served
+    model id is not necessarily a profile name.  When ``/v1/models`` is absent
+    or omits ``profile``, falls back to a ``.gguf`` model basename or the
+    configured/default model id as a best-effort profile name (an HTTP 404
+    degrades cleanly to ``None``).
+    """
+    settings_fn = getattr(gw, "settings", None)
+    settings = settings_fn() if callable(settings_fn) else None
+    configured = str(getattr(settings, "model", "") or "").strip()
+
+    try:
+        catalog = gw.model_profiles(refresh=refresh)
+    except Exception:  # noqa: BLE001 - optional metadata lookup
+        catalog = None
+    if catalog is not None and getattr(catalog, "state", None) == CATALOG_OK:
+        lookup_fn = getattr(catalog, "lookup", None)
+        found = lookup_fn(configured or "default") if callable(lookup_fn) else None
+        profile_name = getattr(found, "profile", None) if found is not None else None
+        if isinstance(profile_name, str) and profile_name.strip():
+            return profile_name.strip(), None
+
+    if not configured or configured == "default":
+        health_fn = getattr(gw, "health", None)
+        snap = health_fn(settings=settings) if callable(health_fn) and settings is not None else None
+        doc = getattr(snap, "document", None) if snap is not None else None
+        models = doc.get("models") if isinstance(doc, dict) else None
+        if isinstance(models, list):
+            for row in models:
+                if isinstance(row, dict) and row.get("default") is True and isinstance(row.get("id"), str):
+                    configured = row["id"].strip()
+                    break
+            if (not configured or configured == "default") and models and isinstance(models[0], dict):
+                first_id = models[0].get("id")
+                if isinstance(first_id, str) and first_id.strip():
+                    configured = first_id.strip()
+    if not configured:
+        return None, None
+    if configured.lower().endswith(".gguf"):
+        return None, configured
+    return configured, None
+
+
+ENV_DOCTOR_PLAN = "SONDER_DOCTOR_PLAN"
+_DOCTOR_PLAN_OFF_VALUES = frozenset({"0", "false", "no", "off", "disabled"})
+DOCTOR_PLAN_TTL_SECONDS = 60.0
+DOCTOR_PLAN_FAILURE_TTL_SECONDS = 15.0
+_DOCTOR_PLAN_CACHE_MAX_ENTRIES = 64
+
+_DOCTOR_PLAN_CACHE_LOCK = _doctor_threading.Lock()
+_DOCTOR_PLAN_CACHE: _DoctorOrderedDict[tuple[str, int, str, str], tuple[float, dict | None]] = (
+    _DoctorOrderedDict()
+)
+
+
+def _doctor_plan_enabled(env=None) -> bool:
+    """False when ``SONDER_DOCTOR_PLAN`` is set to an off value (default on)."""
+    source = _doctor_os.environ if env is None else env
+    return str(source.get(ENV_DOCTOR_PLAN, "1") or "1").strip().lower() not in _DOCTOR_PLAN_OFF_VALUES
+
+
+def clear_inference_plan_cache() -> None:
+    """Clear the cached ``/v1/sonder/plan`` doctor summaries."""
+    with _DOCTOR_PLAN_CACHE_LOCK:
+        _DOCTOR_PLAN_CACHE.clear()
+
+
+def _doctor_plan_cache_get(key: tuple[str, int, str, str]) -> tuple[bool, dict | None]:
+    now = _doctor_time.monotonic()
+    with _DOCTOR_PLAN_CACHE_LOCK:
+        entry = _DOCTOR_PLAN_CACHE.get(key)
+        if entry is None:
+            return False, None
+        expires_at, value = entry
+        if now >= expires_at:
+            del _DOCTOR_PLAN_CACHE[key]
+            return False, None
+        _DOCTOR_PLAN_CACHE.move_to_end(key)
+        return True, (dict(value) if value is not None else None)
+
+
+def _doctor_plan_cache_put(key: tuple[str, int, str, str], value: dict | None, ttl: float) -> None:
+    expires_at = _doctor_time.monotonic() + ttl
+    stored = dict(value) if value is not None else None
+    with _DOCTOR_PLAN_CACHE_LOCK:
+        _DOCTOR_PLAN_CACHE[key] = (expires_at, stored)
+        _DOCTOR_PLAN_CACHE.move_to_end(key)
+        while len(_DOCTOR_PLAN_CACHE) > _DOCTOR_PLAN_CACHE_MAX_ENTRIES:
+            _DOCTOR_PLAN_CACHE.popitem(last=False)
+
+
+def _inference_node_placement_plan(
+    report: dict,
+    *,
+    gateway=None,
+    env=None,
+    refresh: bool = False,
+    plan_profile: str | None = None,
+    plan_model: str | None = None,
+) -> dict | None:
+    """Query ``POST /v1/sonder/plan`` for the node report; cached and degrades cleanly to None."""
+    primary = report.get("primary") if isinstance(report, dict) else None
+    primary_map = primary if isinstance(primary, dict) else {}
+    explicit = plan_profile is not None or plan_model is not None
+    if not explicit:
+        if not _doctor_plan_enabled(env):
+            return None
+        caps = primary_map.get("capabilities")
+        if primary_map.get("state") != "ok" or not isinstance(caps, dict) or caps.get("placement_planner") is not True:
+            return None
+    cache_key: tuple[str, int, str, str] | None = None
+    try:
+        from sonder_runtime.adapters.inference import gpu_residency
+        from sonder_runtime.adapters.inference.sonder_inference_gateway import (
+            SonderInferenceGateway,
+        )
+
+        gw = gateway if gateway is not None else SonderInferenceGateway(env=env)
+        planner = getattr(gw, "plan_model", None)
+        if not callable(planner):
+            return None
+        target_profile = plan_profile
+        target_model = plan_model
+        if not explicit:
+            target_profile, target_model = _resolve_doctor_plan_target(gw, refresh=refresh)
+            if not target_profile and not target_model:
+                return None
+        settings_fn = getattr(gw, "settings", None)
+        settings = settings_fn() if callable(settings_fn) else None
+        base_url = str(getattr(settings, "base_url", "") or primary_map.get("base_url") or "")
+        cache_key = (
+            base_url,
+            id(getattr(gw, "_transport", None)),
+            target_profile or "",
+            target_model or "",
+        )
+        if not refresh:
+            hit, cached = _doctor_plan_cache_get(cache_key)
+            if hit:
+                return cached
+        plan = planner(
+            profile=target_profile,
+            model=target_model,
+            timeout=gpu_residency.NODE_PROBE_TIMEOUT_SECONDS,
+        )
+        if not isinstance(plan, dict):
+            _doctor_plan_cache_put(cache_key, None, DOCTOR_PLAN_FAILURE_TTL_SECONDS)
+            return None
+        summary = _summarize_placement_plan(plan)
+        _doctor_plan_cache_put(cache_key, summary, DOCTOR_PLAN_TTL_SECONDS)
+        return summary
+    except Exception:  # noqa: BLE001 - optional placement plan never breaks doctor
+        if cache_key is not None:
+            _doctor_plan_cache_put(cache_key, None, DOCTOR_PLAN_FAILURE_TTL_SECONDS)
+        return None
+
+
+def sonder_inference_node_report(
+    *,
+    env=None,
+    gateway=None,
+    refresh: bool = False,
+    plan_profile: str | None = None,
+    plan_model: str | None = None,
+) -> dict:
     """Structured content-free ``/v1/sonder/node`` GPU pool report + doctor verdict."""
     from sonder_runtime.adapters.inference import gpu_residency
     from sonder_runtime.bootstrap.doctor_checks import summarize_inference_node_diagnostics
@@ -813,13 +1036,28 @@ def sonder_inference_node_report(*, env=None, gateway=None, refresh: bool = Fals
     report = gpu_residency.inspect_inference_nodes(
         gateway=gateway, env=env, refresh=refresh,
     )
+    placement_plan = _inference_node_placement_plan(
+        report,
+        gateway=gateway,
+        env=env,
+        refresh=refresh,
+        plan_profile=plan_profile,
+        plan_model=plan_model,
+    )
     return {
         **report,
+        "placement_plan": placement_plan,
         "verdict": summarize_inference_node_diagnostics(report),
     }
 
 
-def inference_node_payload(*, env=None, gateway=None) -> dict | None:
+def inference_node_payload(
+    *,
+    env=None,
+    gateway=None,
+    plan_profile: str | None = None,
+    plan_model: str | None = None,
+) -> dict | None:
     """``inference_node`` payload for ``doctor --json``, or None when not applicable.
 
     Applicable when Sonder Inference is a bound provider (the same bindings
@@ -833,7 +1071,12 @@ def inference_node_payload(*, env=None, gateway=None) -> dict | None:
         bindings, failure = _inference_binding(env)
         if failure is not None or "sonder_inference" not in bindings.bound_providers:
             return None
-        return sonder_inference_node_report(env=env, gateway=gateway)
+        return sonder_inference_node_report(
+            env=env,
+            gateway=gateway,
+            plan_profile=plan_profile,
+            plan_model=plan_model,
+        )
     except Exception:  # noqa: BLE001 - optional diagnostics never break doctor
         return None
 
