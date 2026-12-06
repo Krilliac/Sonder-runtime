@@ -760,6 +760,77 @@ _POWERSHELL_CHECKS_TRAILER = "\n$__sonder_checks_ok = $?\n"
 
 _CPP_MAIN_RE = re.compile(r"\bint\s+main\s*\(([^)]*)\)\s*\{")
 _CSHARP_MAIN_RE = re.compile(r"\bstatic\s+(?:async\s+)?[\w.<>]+\s+(Main)\s*\(")
+_CPP_RAW_STRING_PREFIXES = frozenset(("R", "u8R", "uR", "UR", "LR"))
+
+
+class _ChecksNotInstrumentable(ValueError):
+    """The checks define an entry point whose body cannot be delimited."""
+
+
+def _mask_c_like(source):
+    """Same-length copy of C/C++/C# ``source`` with comments and literals blanked.
+
+    Comments, string literals (C++ raw ``R"d(...)d"``, C# verbatim ``@"..."``
+    and C# 11 raw triple-quoted literals included) and character literals
+    become spaces (newlines are kept), and a C++14 digit separator ``'``
+    becomes a space, so offsets found in the result index the original text.
+    """
+    out = list(source)
+    length = len(source)
+
+    def blank(start, end):
+        for position in range(start, min(end, length)):
+            if out[position] != "\n":
+                out[position] = " "
+
+    index = 0
+    while index < length:
+        char = source[index]
+        pair = source[index:index + 2]
+        if pair == "//":
+            end = source.find("\n", index)
+            end = length if end < 0 else end
+        elif pair == "/*":
+            end = source.find("*/", index + 2)
+            end = length if end < 0 else end + 2
+        elif char in "\"'":
+            start = index
+            while start > 0 and (source[start - 1].isalnum() or source[start - 1] in "_@$"):
+                start -= 1
+            prefix = source[start:index]
+            end = -1
+            if char == "'" and prefix[:1].isdigit():
+                end = index + 1  # digit separator, as in 1'000'000
+            elif char == '"' and prefix in _CPP_RAW_STRING_PREFIXES:
+                paren = source.find("(", index + 1, index + 18)
+                if paren > 0:
+                    closing = ")" + source[index + 1:paren] + '"'
+                    found = source.find(closing, paren + 1)
+                    end = length if found < 0 else found + len(closing)
+            elif char == '"' and "@" in prefix:
+                end = index + 1
+                while end < length:
+                    if source[end] == '"':
+                        if source[end + 1:end + 2] != '"':
+                            break
+                        end += 1
+                    end += 1
+                end += 1
+            elif source.startswith('"""', index):
+                quotes = len(source[index:]) - len(source[index:].lstrip('"'))
+                found = source.find('"' * quotes, index + quotes)
+                end = length if found < 0 else found + quotes
+            if end < 0:
+                end = index + 1
+                while end < length and source[end] not in (char, "\n"):
+                    end += 2 if source[end] == "\\" else 1
+                end += 1
+        else:
+            index += 1
+            continue
+        blank(index, end)
+        index = max(end, index + 1)
+    return "".join(out)
 
 
 def _matching_brace(source, open_index):
@@ -803,18 +874,25 @@ def _cpp_checked_source(code, extra):
     Returns ``None`` when the checks define no ``int main(...)`` (nothing to
     instrument).  ``return 0;`` is added at the end of the renamed body
     because falling off a non-``main`` function is undefined.
+
+    The entry point and its closing brace are located on a copy with
+    comments and literals blanked, so a commented-out or quoted ``main`` is
+    never the one renamed.  A ``main`` whose closing brace cannot be found
+    raises ``_ChecksNotInstrumentable`` rather than running uninstrumented.
     """
-    match = _CPP_MAIN_RE.search(extra)
+    masked = _mask_c_like(extra)
+    match = _CPP_MAIN_RE.search(masked)
     if not match:
         return None
-    close = _matching_brace(extra, match.end() - 1)
+    close = _matching_brace(masked, match.end() - 1)
     if close < 0:
-        return None
+        raise _ChecksNotInstrumentable("checks entry point has no matching closing brace")
     entry = "__sonder_checks_main_%s" % secrets.token_hex(8)
     params = match.group(1).strip()
     takes_args = bool(params) and params != "void"
     renamed = (
-        extra[:match.start()] + "int %s(%s) {" % (entry, match.group(1))
+        extra[:match.start()]
+        + "int %s(%s) {" % (entry, extra[match.start(1):match.end(1)])
         + extra[match.end():close] + "\nreturn 0;\n" + extra[close:]
     )
     wrapper = (
@@ -843,9 +921,10 @@ def _csharp_checked_source(code, extra):
 
     The wrapper reads the sentinel from stdin before invoking the checks and
     echoes it after they return; no sentinel is compiled in.  Returns
-    ``None`` when the checks define no ``static ... Main(`` method.
+    ``None`` when the checks define no ``static ... Main(`` method.  As for
+    C++, the method is located on a copy with comments and literals blanked.
     """
-    match = _CSHARP_MAIN_RE.search(extra)
+    match = _CSHARP_MAIN_RE.search(_mask_c_like(extra))
     if not match:
         return None
     entry = "SonderChecksMain_%s" % secrets.token_hex(8)
@@ -981,7 +1060,10 @@ def _run_cpp(code, extra, timeout, execute):
     if not compiler:
         return _missing("g++/clang++/cl")
     sentinel = _checks_sentinel() if extra and execute else ""
-    src = _cpp_checked_source(code, extra) if sentinel else None
+    try:
+        src = _cpp_checked_source(code, extra) if sentinel else None
+    except _ChecksNotInstrumentable as exc:
+        return False, "checks entry point could not be instrumented: %s" % exc
     if src is None:
         # Checks without an ``int main`` cannot be instrumented.
         sentinel = ""

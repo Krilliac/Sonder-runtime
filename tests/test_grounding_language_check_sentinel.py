@@ -256,3 +256,71 @@ def test_js_candidate_keeps_commonjs_main_module_semantics():
     ok, out = grounding.run_language_code(code, "javascript", extra=JS_CHECK, timeout=30)
     assert ok is True, out
     assert out == "main ran"
+
+
+# -- Entry points are located on code, not on comments or literals ----------
+#
+# The checks' entry point used to be found with a regex over the raw check
+# text, so a commented-out or quoted ``int main() {`` / ``static void Main(``
+# ahead of the real one was renamed instead (a guaranteed compile failure for
+# a correct artifact), or its unbalanced braces silently disabled the
+# completion sentinel (a candidate that exits early then passed).
+
+CPP_EXITING_ADD = "#include <cstdlib>\nint add(int a, int b) { std::exit(0); return a - b; }\n"
+CPP_CORRECT_ADD = "int add(int a, int b) { return a + b; }\n"
+
+
+def test_cpp_commented_unbalanced_main_does_not_disable_the_sentinel():
+    _require("g++", "clang++", "cl")
+    check = "// old: int main() { if (x) {\n" + CPP_CHECK
+    ok, out = grounding.run_language_code(CPP_EXITING_ADD, "cpp", extra=check, timeout=90)
+    assert ok is False, out
+    assert grounding._CHECKS_NOT_FINISHED in out
+
+
+def test_cpp_commented_and_quoted_main_before_the_real_one_still_passes():
+    _require("g++", "clang++", "cl")
+    check = (
+        "// int main() { return 1; }\n"
+        "/* int main(void) { return 2; } */\n"
+        "static const char* sonder_note = \"int main() { return 3; }\";\n"
+        + CPP_CHECK
+    )
+    ok, out = grounding.run_language_code(CPP_CORRECT_ADD, "cpp", extra=check, timeout=90)
+    assert ok is True, out
+
+
+def test_cpp_entry_point_with_unmatched_brace_fails_closed():
+    # ``None`` means "no entry point, run uninstrumented"; a found entry point
+    # whose body cannot be delimited must be refused instead.
+    try:
+        result = grounding._cpp_checked_source(
+            CPP_CORRECT_ADD, "int main() {\n    if (add(1, 2) == 3) {\n",
+        )
+    except ValueError:
+        result = "refused"
+    assert result is not None
+
+
+def test_csharp_commented_and_quoted_main_before_the_real_one_still_passes():
+    if not _dotnet_ok():
+        pytest.skip("no csc or .NET 8 SDK")
+    code = "public static class Calc {\n    public static int Add(int a, int b) { return a + b; }\n}\n"
+    check = (
+        "// public static void Main() { }\n"
+        "public static class Notes {\n"
+        "    public const string Old = \"static void Main(\";\n"
+        "    public const string Older = @\"static int Main(\";\n"
+        "}\n"
+        + CS_CHECK
+    )
+    ok, out = grounding.run_language_code(code, "csharp", extra=check, timeout=120)
+    assert ok is True, out
+
+
+def test_cpp_run_refuses_checks_whose_entry_point_cannot_be_instrumented():
+    _require("g++", "clang++", "cl")
+    check = "int main() {\n    if (add(1, 2) == 3) {\n"
+    ok, out = grounding.run_language_code(CPP_CORRECT_ADD, "cpp", extra=check, timeout=90)
+    assert ok is False
+    assert "could not be instrumented" in out
