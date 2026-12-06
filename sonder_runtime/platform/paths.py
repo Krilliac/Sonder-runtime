@@ -6,6 +6,7 @@ one path implementation and one module identity.
 """
 from __future__ import annotations
 
+import contextlib
 import os
 import logging
 import ntpath
@@ -31,6 +32,9 @@ _LEGACY_DB_MIGRATION_POLL_SECONDS = 0.02
 _LEGACY_DB_MIGRATION_STALE_LOCK_SECONDS = 30.0
 _LEGACY_DB_MIGRATION_LOCK_RELEASE_SECONDS = 5.0
 _LEGACY_DB_MIGRATION_WAIT_SECONDS = 30.0
+# A live migrator may keep copying past one wait window; waiters keep waiting
+# while it is alive, but never past this hard cap.
+_LEGACY_DB_MIGRATION_HARD_CAP_SECONDS = 600.0
 _LEGACY_DB_MIGRATION_THREAD_LOCK = threading.Lock()
 _HOME_OVERRIDE_LOCK = threading.RLock()
 _HOME_OVERRIDE: Path | None = None
@@ -293,9 +297,7 @@ def memory_db_path() -> str:
         # Serialize callers in one process before taking the cross-process
         # lock. This avoids same-process readers keeping a Windows lock file
         # open while the elected migrator is publishing the target.
-        if not _LEGACY_DB_MIGRATION_THREAD_LOCK.acquire(
-            timeout=_LEGACY_DB_MIGRATION_WAIT_SECONDS,
-        ):
+        if not _acquire_thread_lock_while_live():
             raise TimeoutError(
                 "legacy memory migration thread wait timed out; holder pid=%s host=%s"
                 % (os.getpid(), platform.node())
@@ -388,16 +390,57 @@ def _path_stamp(path: Path) -> tuple[int, int] | None:
 
 def _migrate_legacy_memory_db(legacy: Path, target: Path) -> None:
     """Copy one legacy SQLite store without racing another startup process."""
-    from sonder_runtime.adapters.filesystem.durable_locks import exclusive_file_lock
+    from sonder_runtime.adapters.filesystem.durable_locks import (
+        LockTimeout, exclusive_file_lock,
+    )
 
     # Persistent OS lock serializes reclamation as well as publication. The
     # legacy lease remains readable for mixed-version startup diagnostics.
     guard = target.with_name(".%s.legacy-migrate.guard" % target.name)
-    with exclusive_file_lock(
-        guard, timeout=_LEGACY_DB_MIGRATION_WAIT_SECONDS,
-        purpose="legacy memory database migration",
-    ):
+    hard_deadline = time.monotonic() + _LEGACY_DB_MIGRATION_HARD_CAP_SECONDS
+    while True:
+        stack = contextlib.ExitStack()
+        try:
+            stack.enter_context(exclusive_file_lock(
+                guard, timeout=_LEGACY_DB_MIGRATION_WAIT_SECONDS,
+                purpose="legacy memory database migration",
+            ))
+        except LockTimeout as exc:
+            # A holder that is still alive is presumably still copying: keep
+            # waiting (up to the hard cap) instead of failing the startup.
+            if time.monotonic() >= hard_deadline or not _guard_holder_alive(exc.holder):
+                raise
+            continue
+        break
+    with stack:
         _migrate_legacy_memory_db_owned(legacy, target)
+
+
+def _guard_holder_alive(holder) -> bool:
+    if not isinstance(holder, dict):
+        return False
+    pid = holder.get("pid")
+    identity = holder.get("process_identity")
+    host = holder.get("host")
+    if type(pid) is not int:
+        return False
+    return _migration_owner_alive(
+        pid,
+        identity if isinstance(identity, str) else None,
+        host if isinstance(host, str) else None,
+    )
+
+
+def _acquire_thread_lock_while_live() -> bool:
+    """Acquire the in-process migration lock; its holder is a live thread."""
+    hard_deadline = time.monotonic() + _LEGACY_DB_MIGRATION_HARD_CAP_SECONDS
+    while True:
+        if _LEGACY_DB_MIGRATION_THREAD_LOCK.acquire(
+            timeout=_LEGACY_DB_MIGRATION_WAIT_SECONDS,
+        ):
+            return True
+        if time.monotonic() >= hard_deadline:
+            return False
 
 
 def _migrate_legacy_memory_db_owned(legacy: Path, target: Path) -> None:
