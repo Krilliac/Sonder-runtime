@@ -903,7 +903,7 @@ def test_context_fit_route_truncation_preview_timeout_falls_back_cleanly(monkeyp
 def test_placement_plan_summary_reduces_model_path_to_basename_and_bounds_text():
     summary = sonder_doctor._summarize_placement_plan(
         {
-            "profile": {"name": "qwen3-80b", "model": "C:\models\qwen\q4.gguf"},
+            "profile": {"name": "qwen3-80b", "model": r"C:\models\qwen\q4.gguf"},
             "selected_vendor": "x" * 1000,
             "warnings": ["w" * 1000],
         }
