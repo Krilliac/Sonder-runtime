@@ -14,6 +14,9 @@ from types import SimpleNamespace
 import pytest
 
 from sonder_runtime.application.compute_fabric import jobs as jobs_module
+from sonder_runtime.application.compute_fabric.artifact_spool import (
+    PrivateDirectoryAnchor,
+)
 from sonder_runtime.application.compute_fabric.jobs import (
     ArgumentPolicy,
     ComputeJobWorker,
@@ -26,7 +29,6 @@ from sonder_runtime.application.execution.process_jobs import (
 )
 from sonder_runtime.application.ports.jobs import JobIdentity, JobRecord, JobStatus
 from sonder_runtime.bootstrap import managed_http_runtime
-from sonder_runtime.application.compute_fabric.artifact_spool import PrivateDirectoryAnchor
 from sonder_runtime.domain.artifact_retention import (
     ArtifactGcAction,
     ArtifactGcReason,
