@@ -12,6 +12,7 @@ import contextlib
 import hashlib
 import inspect
 import json
+import re
 import uuid
 from collections.abc import Callable, Iterator, Mapping, Sequence
 from typing import Any
@@ -84,20 +85,54 @@ def strip_footer(text: Any, *, runtime: Any) -> str:
     return str(runtime._strip_activity_block(value))
 
 
+_TRACE_START = "=== TRACE (how Sonder Runtime decided) ==="
+_TRACE_END = "=== END TRACE ==="
+# Blocks the host itself appends after a trace: the unsaved-file note, the
+# interaction footer, the Sources block and the activity block.  The last two
+# may contain blank lines, so everything after them is part of the decoration.
+_TRACE_NOTE_PREFIXES = ("(Not saved", "[interaction_id: ")
+_TRACE_TAIL_PREFIXES = ("Sources:", "=== ACTIVITY (observable work) ===")
+
+
+def _host_trace_suffix(suffix: str) -> bool:
+    for block in re.split(r"\n[ \t]*\n", suffix.strip()):
+        block = block.strip()
+        if not block or block.startswith(_TRACE_NOTE_PREFIXES):
+            continue
+        return block.startswith(_TRACE_TAIL_PREFIXES)
+    return True
+
+
+def _line_anchored(raw: str, marker: str, *, end: bool = False) -> list[int]:
+    """Offsets of ``marker`` occurring as a whole line (not quoted mid-line)."""
+    found: list[int] = []
+    pos = raw.find(marker)
+    while pos != -1:
+        stop = pos + len(marker)
+        if (pos == 0 or raw[pos - 1] == "\n") and (
+            not end or stop == len(raw) or raw[stop] in "\r\n"
+        ):
+            found.append(pos)
+        pos = raw.find(marker, pos + 1)
+    return found
+
+
 def strip_trace(text: Any) -> str:
-    """Strip a final inline trace section from a model answer."""
+    """Strip a trailing inline trace section from a model answer.
+
+    The trace is a line-anchored start marker through a line-anchored end
+    marker followed only by the host's own decoration.  Markers quoted inside
+    the answer mid-line, or inside the trace's exact-prompt section, are kept
+    or skipped rather than cutting the text.
+    """
     raw = str(text or "")
-    start_marker = "=== TRACE (how Sonder Runtime decided) ==="
-    end_marker = "=== END TRACE ==="
-    idx = raw.rfind(start_marker)
-    if idx == -1:
+    starts = _line_anchored(raw, _TRACE_START)
+    if not starts:
         return raw
-    tail = raw[idx:].rstrip()
-    if not tail.endswith(end_marker) or tail.count(end_marker) != 1:
-        return raw
-    if idx > 0 and raw[idx - 1] != "\n":
-        return raw
-    return raw[:idx].rstrip()
+    for end in reversed(_line_anchored(raw, _TRACE_END, end=True)):
+        if end > starts[0] and _host_trace_suffix(raw[end + len(_TRACE_END):]):
+            return raw[:starts[0]].rstrip()
+    return raw
 
 
 def record_chat(

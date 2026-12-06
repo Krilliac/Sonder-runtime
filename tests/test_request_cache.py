@@ -804,3 +804,32 @@ def test_failed_generation_reports_error_model_call_sample(monkeypatch):
     server.answer_with_history("hello", [], tier="general", model_call_observer=observer)
 
     assert [(cloud, result) for cloud, result, _ in seen] == [(False, "error"), (False, "error")]
+
+
+def test_tool_loop_reports_one_sample_per_backend_request_excluding_tool_time(monkeypatch):
+    import time
+    from sonder_runtime.adapters import chat_run_backend
+
+    calls = _install_generation_fakes(
+        monkeypatch, model="local:latest", cloud=False, tier_label="general",
+    )
+    monkeypatch.setattr(
+        server, "_chat_request",
+        lambda payload, **kwargs: ({}, {"role": "assistant", "content": "step"}),
+    )
+
+    def fake_tool_turn(*, chat_request, **kwargs):
+        chat_request({}, model="local:latest")
+        time.sleep(0.4)  # a slow tool or approval wait between two requests
+        chat_request({}, model="local:latest")
+        return True, "final"
+
+    monkeypatch.setattr(chat_run_backend, "maybe_answer_chat_tools", fake_tool_turn)
+    seen, observer = _model_call_recorder()
+
+    reply = server.answer_with_history("hello", [], tier="general", model_call_observer=observer)
+
+    assert "final" in reply
+    assert calls == []
+    assert [(cloud, result) for cloud, result, _ in seen] == [(False, "ok"), (False, "ok")]
+    assert all(seconds < 0.2 for _, _, seconds in seen)

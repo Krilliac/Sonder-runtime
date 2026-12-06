@@ -958,3 +958,39 @@ def test_history_still_strips_real_trailing_decoration():
         "[interaction_id: abc123]"
     )
     assert ts._answer_only(traced) == "answer"
+
+
+_TRACE_BLOCK = "=== TRACE (how Sonder Runtime decided) ===\nmodel: x\n=== END TRACE ==="
+
+
+def test_history_strips_trace_followed_by_host_suffixes():
+    for suffix in (
+        "\n\nSources:\n[1] doc.md",
+        "\n\nSources: none (no match)",
+        "\n\n(Not saved \u2014 ask me to create it and I will write it to C:/x.)",
+        "\n\n(Not saved \u2014 ask me.)\n\nSources:\n[1] a\n\n[2] b",
+        "\n\n=== ACTIVITY (observable work) ===\nx\n\ny\n=== END ACTIVITY ===",
+    ):
+        content = "answer\n" + _TRACE_BLOCK + suffix
+        assert ts._answer_only(content) == "answer", suffix
+        hist = ts._history_from_messages([
+            {"role": "assistant", "content": content},
+            {"role": "user", "content": "next"},
+        ])
+        assert hist == [{"role": "assistant", "content": "answer"}]
+
+
+def test_history_strips_trace_whose_prompt_section_quotes_both_markers():
+    trace = (
+        "=== TRACE (how Sonder Runtime decided) ===\nexact prompt:\n"
+        "the user wrote:\n=== TRACE (how Sonder Runtime decided) ===\nq\n=== END TRACE ===\nmore\n"
+        "=== END TRACE ==="
+    )
+    content = "answer\n" + trace + "\n\nSources:\n[1] doc.md"
+    assert ts._answer_only(content) == "answer"
+    assert ts._answer_only("answer\n" + trace) == "answer"
+
+
+def test_history_keeps_text_after_trace_that_is_not_host_decoration():
+    content = "answer\n" + _TRACE_BLOCK + "\n\nand then the user kept talking"
+    assert ts._answer_only(content) == content

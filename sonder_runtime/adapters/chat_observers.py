@@ -5,6 +5,7 @@ resolved target to an optional in-process observer through this one call.
 """
 from __future__ import annotations
 
+import functools
 import time
 from collections.abc import Callable
 from typing import Any
@@ -58,4 +59,30 @@ def timed_model_call(
     return value
 
 
-__all__ = ["notify", "timed_model_call"]
+def timed_callable(
+    observer: Callable[..., Any] | None, cloud: bool, call: Callable[..., Any],
+) -> Callable[..., Any]:
+    """Return ``call`` reporting one sample per invocation (only that call's time).
+
+    For a tool loop that makes several backend requests with tool execution and
+    approval waits between them: each request is one sample and the waits are
+    never inside one.  The signature is preserved for keyword introspection.
+    With no observer ``call`` is returned unchanged.
+    """
+    if observer is None:
+        return call
+
+    def text_of(value: Any) -> Any:
+        message = value[1] if isinstance(value, tuple) and len(value) > 1 else value
+        if isinstance(message, dict):
+            return message.get("content")
+        return message
+
+    @functools.wraps(call)
+    def timed(*args: Any, **kwargs: Any) -> Any:
+        return timed_model_call(observer, cloud, call, *args, text_of=text_of, **kwargs)
+
+    return timed
+
+
+__all__ = ["notify", "timed_callable", "timed_model_call"]

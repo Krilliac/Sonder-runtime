@@ -7054,10 +7054,9 @@ def _answer_with_history_impl(
             reply_num_predict = _chat_reply_num_predict(explicit=_explicit_serve_selection(tier, ""))
             try:
                 from sonder_runtime.adapters import chat_run_backend as _chat_run_backend
-                _handled_tools, _tool_resp = _chat_observers.timed_model_call(
-                    model_call_observer, cloud, _chat_run_backend.maybe_answer_chat_tools,
-                    text_of=lambda value: value[1], counted=lambda value: value[0],
-                    chat_request=_chat_request, model=model, cloud=cloud, temperature=temperature,
+                _handled_tools, _tool_resp = _chat_run_backend.maybe_answer_chat_tools(
+                    # Each backend request of the tool loop is one sample; tool and approval waits are not.
+                    chat_request=_chat_observers.timed_callable(model_call_observer, cloud, _chat_request), model=model, cloud=cloud, temperature=temperature,
                     num_predict=reply_num_predict, num_ctx=req_ctx, keep_alive=_keep_alive_for(model),
                     local_options_fn=lambda t, np, nc: _platform_local_model_options(t, np, nc, native_context=context_policy.native, environ=os.environ),
                     system=effective_system, prompt=prompt, history=history, **top_k_kw,

@@ -34,6 +34,20 @@ class ParentEvidenceVerdict:
         return not self.dirty or self.validation_ok or self.verification_ok
 
 
+def _context_pack_facts(observation):
+    """Keep only the host-written summary and truncation header of a pack.
+
+    Coverage reads just ``errors=0`` and ``pack-truncated: false``; the file
+    bodies that follow are unbounded (and may quote those strings), so they are
+    never retained in the bounded ledger.
+    """
+    parts = observation.split("\n\n", 2)
+    if (len(parts) >= 2 and parts[0].startswith("context pack:")
+            and parts[1].startswith("pack-truncated:")):
+        return parts[0][:1024] + "\n\n" + parts[1].split("\n", 1)[0][:256]
+    return ""
+
+
 class HostObservationLedger:
     def __init__(self, *, project_scope):
         if not isinstance(project_scope, str) or len(project_scope.encode()) > 4096:
@@ -59,6 +73,8 @@ class HostObservationLedger:
                            (dispatched, success, dirty, verifier, validator))
                     or (dirty and not dispatched)):
                 raise ValueError("invalid host observation")
+            if tool == "context_pack":
+                observation = _context_pack_facts(observation)
             mutations = list(mutation_records)
             if any(not isinstance(m, dict) or set(m) - {"tool", "path", "source"}
                    or not {"tool", "path"} <= set(m)
