@@ -833,6 +833,7 @@ least 24 characters.
 |---|---|
 | `SONDER_API_KEY` | secrets file or environment; at least 24 characters; same on controller and worker |
 | `SONDER_JOBS_DB` | path of `jobs.db` when no `[state].home` is configured (`SONDER_HOME`/`SONDER_STATE_HOME` set it too); otherwise `<sonder-home>/jobs.db` |
+| `SONDER_WORKFLOW_RECOVERY_DB` | path of `workflow_recovery.db` (workflow restart snapshots) when no `[state].home` is configured; otherwise `<sonder-home>/workflow_recovery.db` |
 | `SONDER_COMPUTE_SYSTEMD_USER` | Linux/WSL: `0`/`1`/`true`/`false`/`yes`/`no`; unset = user manager unless root |
 | `SONDER_FILE_ROOTS` | workspace roots ([rule](#workspace-mapping-rule)) |
 | `SSL_CERT_FILE`, `SSL_CERT_DIR` | controller-side CA trust ([TLS trust](#tls-trust-on-the-controller)) |
