@@ -118,6 +118,47 @@ def test_v1_driver_initializes_empty_user_project_before_build(monkeypatch, tmp_
     assert (output / "FpsGame_Skeleton.csproj").is_file()
 
 
+def test_v1_driver_does_not_admit_a_run_that_never_asks_a_model(monkeypatch, tmp_path: Path) -> None:
+    """A clean project under --repair-only loads no weights, so low headroom must not refuse it."""
+    driver = _driver_module()
+    fake_server = SimpleNamespace(
+        _ensemble_targets=lambda _tiers: ([('code', 'local')], []),
+    )
+    monkeypatch.setitem(sys.modules, "server", fake_server)
+    checked = []
+    monkeypatch.setattr(
+        driver, "ensure_model_headroom", lambda *_a, **_k: checked.append(1) or False,
+    )
+    monkeypatch.setattr(driver, "build", lambda: (True, []))
+    monkeypatch.setattr(
+        sys, "argv", [str(DRIVER), "--repair-only", "--project", str(tmp_path / "clean")],
+    )
+
+    assert driver.main() == 0
+    assert checked == []
+
+
+def test_v1_driver_refuses_before_the_first_model_call(monkeypatch) -> None:
+    """The admission still runs ahead of the first ensemble call, and a refusal asks nothing."""
+    driver = _driver_module()
+    asked = []
+    raw = SimpleNamespace(ensemble_answer=lambda *a, **k: asked.append(a) or "reply", marker=7)
+    refused = driver._AdmittedServer(raw, lambda: False)
+
+    assert refused.marker == 7
+    try:
+        refused.ensemble_answer("prompt")
+    except driver.AdmissionRefused:
+        pass
+    else:
+        raise AssertionError("a refused admission must stop the model call")
+    assert asked == []
+
+    admitted = driver._AdmittedServer(raw, lambda: True)
+    assert admitted.ensemble_answer("prompt") == "reply"
+    assert len(asked) == 1
+
+
 def test_arena_verifier_follows_user_state_or_explicit_target() -> None:
     """Moving generated output must not strand the held-out verifier."""
     project = (EXAMPLE / "Verify" / "Verify.csproj").read_text(encoding="utf-8")

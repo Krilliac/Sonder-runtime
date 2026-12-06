@@ -681,7 +681,44 @@ def run_sequential(server, args) -> int:
     return 0 if ok else 1
 
 
+class AdmissionRefused(Exception):
+    """Raised when the live-headroom admission check refuses a model-backed call."""
+
+
+class _AdmittedServer:
+    """Runtime proxy that runs the headroom admission before the first model call.
+
+    Weights load only when ``ensemble_answer`` is first reached, so a run that
+    never asks a model (``--repair-only`` on a project that already builds, or
+    ``--repair-rounds 0``) is not refused for headroom it never uses.  Every
+    other attribute is forwarded unchanged.
+    """
+
+    def __init__(self, server, admit) -> None:
+        self._server = server
+        self._admit = admit
+        self._admitted = False
+
+    def __getattr__(self, name):
+        return getattr(self._server, name)
+
+    def ensemble_answer(self, *args, **kwargs):
+        if not self._admitted:
+            if not self._admit():
+                raise AdmissionRefused()
+            self._admitted = True
+        return self._server.ensemble_answer(*args, **kwargs)
+
+
 def main() -> int:
+    """Run the driver; a refused admission check exits 2 before any model loads."""
+    try:
+        return _main()
+    except AdmissionRefused:
+        return 2
+
+
+def _main() -> int:
     global PROJECT
     ap = argparse.ArgumentParser()
     ap.add_argument(
@@ -735,14 +772,17 @@ def main() -> int:
 
     import server  # late import so the sys.path insert applies
 
-    # Resolve and admit the exact ensemble once, before either generation mode
-    # can cause Ollama to load a model.  In particular, sequential mode used to
-    # bypass this visibility entirely despite issuing the same ensemble calls.
+    # Resolve the exact ensemble now, but admit it only when the first model
+    # call is about to load weights.  Both generation modes go through the
+    # proxy, and a run that never asks a model is never refused.
     targets, unknown = server._ensemble_targets(args.tiers)
-    if not ensure_model_headroom(
-        server, targets, allow_low_headroom=args.allow_low_headroom,
-    ):
-        return 2
+    raw_server = server
+    server = _AdmittedServer(
+        raw_server,
+        lambda: ensure_model_headroom(
+            raw_server, targets, allow_low_headroom=args.allow_low_headroom,
+        ),
+    )
 
     if args.sequential:
         return run_sequential(server, args)
