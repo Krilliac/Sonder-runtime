@@ -10,6 +10,7 @@ Layout of one backup:
         fleet.db
         operations.db
         automation.db / selfmod.db / training.db   (epoch-2 domain stores)
+        served_action_receipts.db                  (auxiliary state stores)
         epoch2_adoption_receipt.json
         runtime_policy.json
       checksums.sha256
@@ -54,6 +55,13 @@ MAX_MANIFEST_BYTES = 1 << 20
 MAX_MANIFEST_FILES = 64
 MAX_MANIFEST_PATH_CHARS = 256
 EPOCH2_RECEIPT_NAME = "epoch2_adoption_receipt.json"
+# (filename, env override) for state databases with an inline schema that are
+# neither migrations-registry stores nor epoch-2 domain databases.  Losing the
+# served-action receipts on restore would admit a retried Idempotency-Key that
+# already completed, or was left ``started`` by a crash, as a fresh action.
+AUXILIARY_STATE_DATABASES = (
+    ("served_action_receipts.db", "SONDER_SERVED_ACTION_RECEIPTS_DB"),
+)
 
 
 class BackupError(RuntimeError):
@@ -231,6 +239,18 @@ def create_backup(
             if filename in captured:
                 continue
             source = home / filename
+            if not source.exists():
+                continue
+            destination = state_dir / filename
+            _online_backup_sqlite(str(source), destination)
+            copied.append(destination)
+        # Stores outside both registries whose loss changes behaviour after a
+        # restore.  ``state_path`` honours each store's env override.
+        captured = {path.name for path in copied}
+        for filename, env_var in AUXILIARY_STATE_DATABASES:
+            if filename in captured:
+                continue
+            source = Path(platform_paths.state_path(filename, env_var))
             if not source.exists():
                 continue
             destination = state_dir / filename
