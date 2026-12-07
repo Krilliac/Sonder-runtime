@@ -19,6 +19,7 @@ from .compute_inventory import dispatch_compute_refresh
 from .config_wiring import HTTPRequestError
 from .extensions import dispatch_extension_route
 from .host_tools import dispatch_tool_inventory_refresh
+from .lineage_reconcile import RECONCILE_ROUTE, dispatch_worker_effect_reconcile_route
 from .model_request import ModelFacadeError, ModelRequestFacade
 from .observatory_routes import admit_chat_caller
 from .saas_admin_routes import handle_saas_admin
@@ -481,6 +482,27 @@ def dispatch_post_control_routes(
             "job": serve_mod._job_record_payload(records[0]),
             "cancelled_count": len(records),
         })
+        return True
+
+    if path == RECONCILE_ROUTE:
+        if not context["authorized"]:
+            handler._send_auth_error()
+            return True
+        if not serve_mod._admin_authorized(context):
+            _send_admin_forbidden(handler, error_envelope_fn)
+            return True
+        reconcile_result = dispatch_worker_effect_reconcile_route(
+            default_app_fn().worker_effect_reconciliation, "POST", path, req,
+        )
+        if reconcile_result is None:
+            handler._send_not_found()
+            return True
+        response_headers = {"Cache-Control": "no-store", **dict(reconcile_result.headers)}
+        handler._send_json_payload(
+            reconcile_result.body,
+            status=reconcile_result.status_code,
+            headers=response_headers,
+        )
         return True
 
     return False

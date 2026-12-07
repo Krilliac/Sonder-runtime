@@ -266,6 +266,7 @@ work_max_running = 2                # concurrent routed work runs
 work_max_live = 0                   # all live routed work runs, parked-on-approval ones included; 0 = max(8, work_max_running) (SONDER_HTTP_WORK_MAX_LIVE)
 stream_heartbeat_seconds = 10       # SSE keep-alive interval while a streamed turn generates (ServerConfig default: 10)
 prewarm_on_start = true             # load the default chat model once the listener is bound (SONDER_PREWARM_ON_START); needs prewarm enabled, goes through GPU admission
+a2a_prebuild_handler = false        # build and register the A2A JSON-RPC handler once at HTTP startup instead of per request (SONDER_A2A_PREBUILD_HANDLER); POST /a2a and the agent card stay admin-gated either way
 
 [state]
 home = "/var/lib/sonder"            # moves state; does not change where sonder.toml is found (see "State home")
@@ -557,7 +558,8 @@ Serving/auth: `SONDER_API_KEY`, `SONDER_HOST`, `SONDER_PORT`,
 (`[server].web_app_dir`, absolute),
 `SONDER_HTTP_WORK_WAIT_SECONDS`, `SONDER_HTTP_WORK_BUDGET_SECONDS`,
 `SONDER_HTTP_WORK_MAX_RUNNING`, `SONDER_STREAM_HEARTBEAT_SECONDS`,
-`SONDER_PREWARM_ON_START` (`[server].prewarm_on_start`, default on).
+`SONDER_PREWARM_ON_START` (`[server].prewarm_on_start`, default on),
+`SONDER_A2A_PREBUILD_HANDLER` (`[server].a2a_prebuild_handler`, default off).
 
 Orchestration: `SONDER_MAX_WORKER_CAP` lowers the absolute ceiling for explicit
 per-run `worker_cap` requests. It accepts a positive decimal integer only and
