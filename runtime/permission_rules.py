@@ -160,6 +160,15 @@ def _warn_once(report):
     _log.warning("permission policy degraded: %s", report.describe())
 
 
+def warn_if_degraded(report):
+    """Log the once-per-problem degraded-policy warning for a ``load_report`` snapshot.
+
+    ``load_report`` stays silent so callers can keep one snapshot; a caller
+    that acts on that snapshot calls this so a refusal is never unlogged.
+    """
+    _warn_once(report)
+
+
 def policy_path(home):
     return Path(home) / "permissions.json"
 

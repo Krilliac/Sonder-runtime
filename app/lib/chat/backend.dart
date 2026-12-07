@@ -1,10 +1,13 @@
 import 'dart:async';
 
+import '../context_defaults.dart';
 import '../account_session.dart';
 import '../api.dart';
 import '../local_manager.dart';
 import '../models.dart';
 import '../settings.dart';
+import '../settings/timeouts.dart'
+    show chatTimeoutDefaultSeconds, streamStallDefaultSeconds;
 import 'turn_progress.dart';
 
 export '../api/stream.dart' show ChatStreamToolEvent, ToolRunResult;
@@ -42,6 +45,10 @@ abstract class ChatBackend {
   Future<EcosystemReading> ecosystemStatus();
   Future<CommandCatalog> fetchCommands();
   Future<PermissionMode?> fetchPermissionMode();
+  Future<ClientSchemaEnvelope?> fetchClientSchema() async => null;
+  Future<ClientReconnectResponse?> reconnectClient(
+          ClientReconnectRequest request) async =>
+      null;
   Future<PermissionMode> setPermissionMode(String mode,
       {bool confirmBypass = false});
 
@@ -155,7 +162,7 @@ class TurnRequest {
   const TurnRequest({
     required this.history,
     required this.model,
-    this.contextSize = '8192',
+    this.contextSize = contextSizeDefault,
     this.sessionId = '',
     this.project = '',
     this.allowApproximateLocation = false,
@@ -282,10 +289,15 @@ class SonderApiChatBackend
     required String baseUrl,
     String apiKey = '',
     AccountSession? accountSession,
+    Duration chatTimeout = const Duration(seconds: chatTimeoutDefaultSeconds),
+    Duration streamStallTimeout =
+        const Duration(seconds: streamStallDefaultSeconds),
   }) : api = SonderApi(
           baseUrl: baseUrl,
           apiKey: apiKey,
           accountSession: accountSession,
+          chatTimeout: chatTimeout,
+          streamStallTimeout: streamStallTimeout,
         );
 
   factory SonderApiChatBackend.fromSettings(Settings settings) =>
@@ -293,6 +305,8 @@ class SonderApiChatBackend
         baseUrl: settings.serverUrl,
         apiKey: settings.apiKey,
         accountSession: settings.accountSession,
+        chatTimeout: Duration(seconds: settings.chatTimeoutSeconds),
+        streamStallTimeout: Duration(seconds: settings.streamStallSeconds),
       );
 
   @override
@@ -353,6 +367,14 @@ class SonderApiChatBackend
 
   @override
   Future<PermissionMode?> fetchPermissionMode() => api.fetchPermissionMode();
+
+  @override
+  Future<ClientSchemaEnvelope?> fetchClientSchema() => api.fetchClientSchema();
+
+  @override
+  Future<ClientReconnectResponse?> reconnectClient(
+          ClientReconnectRequest request) =>
+      api.reconnectClient(request);
 
   @override
   Future<PermissionMode> setPermissionMode(String mode,

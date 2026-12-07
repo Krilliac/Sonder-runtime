@@ -39,3 +39,27 @@ def test_command_registry_exposes_restart_safe_agent_controls():
     assert "/capacity" in agents
     assert "/agentcancel" in agents
     assert "/agentretry" in agents
+
+
+def test_command_registry_describes_image_slash_as_inspection_and_img_gif_fallback_wording():
+    by_name = {entry["name"]: entry for entry in command_registry.COMMANDS}
+    image_entry = by_name["/image"]
+    assert image_entry["category"] == "inspect"
+    assert "inspect a guarded image" in image_entry["summary"].lower()
+    # /img has no procedural fallback (image_generation.py: used_fallback=False);
+    # /gif does fall back to a procedural GIF and must say so.
+    assert "procedural" not in by_name["/img"]["summary"].lower()
+    assert "procedural" in by_name["/gif"]["summary"].lower()
+
+
+def test_image_slash_summary_is_true_on_the_http_wire_for_both_surfaces():
+    import sonder_runtime.interfaces.http.serve as serve
+
+    row = next(
+        c for c in serve._commands_index_payload(None)["commands"]
+        if c["name"] == "/image"
+    )
+    summary = row["summary"].lower()
+    assert "inspect" in summary
+    assert "generate" in summary
+    assert "/inspectimage" in row["aliases"]

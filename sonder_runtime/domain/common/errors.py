@@ -49,6 +49,18 @@ class DependencyUnavailable(SonderError):
     retryable = True
 
 
+class ModelOutputEmpty(SonderError):
+    """A healthy provider finished a reply that carries no answer text.
+
+    Not an outage: the provider answered.  Typically a thinking model spent its
+    whole token budget on reasoning.  Never a ``DependencyUnavailable`` so it
+    cannot feed availability tracking, and not retryable as-is (the caller must
+    raise the token cap or disable thinking).
+    """
+
+    code = "MODEL_OUTPUT_EMPTY"
+
+
 class DeadlineExceeded(SonderError):
     code = "DEADLINE_EXCEEDED"
     retryable = True

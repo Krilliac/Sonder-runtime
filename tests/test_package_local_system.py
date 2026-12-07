@@ -524,3 +524,117 @@ def test_installer_consumed_packaging_assets_ship_in_the_payload():
     for rel in consumed:
         assert package._included(Path(rel)), f"{rel} is dropped from the payload"
         assert rel in package.REQUIRED_FILES, f"{rel} is not a required payload file"
+
+
+PACKAGING_INSTALLER_INPUTS = (
+    "packaging/sonder.toml.example",
+    "packaging/systemd/sonder.service",
+    "packaging/systemd/sonder-backup.service",
+    "packaging/systemd/sonder-backup.timer",
+    "packaging/systemd/sonder-restore-smoke.service",
+    "packaging/systemd/sonder-restore-smoke.timer",
+)
+PACKAGING_SHIPPED = PACKAGING_INSTALLER_INPUTS + (
+    "packaging/sonder.env.example",
+    # Reserved for the runner-unit PR (#1027); not tracked yet. They prove the
+    # suffix rule covers new unit types without listing file names.
+    "packaging/systemd/sonder-run.socket",
+    "packaging/systemd/sonder-run@.service",
+    "packaging/systemd/sonder-runs.slice",
+)
+
+
+@pytest.mark.parametrize("rel", PACKAGING_SHIPPED)
+def test_included_ships_installer_inputs_under_packaging(rel):
+    assert package._included(Path(rel))
+
+
+@pytest.mark.parametrize(
+    "rel",
+    (
+        "packaging/sonder.env",
+        "packaging/sonder.json",
+        "packaging/state.db",
+        "packaging/file_roots.local",
+        "packaging/notes.jsonl",
+        "packaging/.hidden.service",
+        "packaging/.git/sonder.service",
+        "packaging/Modelfile.personal",
+        "packaging/systemd/permissions.json",
+        "packaging/systemd/.hidden.service",
+        "packaging/systemd/nested/x.service",
+        "packaging/systemd/notes.txt",
+        "packaging/x.service",
+        "packaging/install_sonder.sh",
+        "packaging/uninstall_sonder.sh",
+        "packaging/sonder.toml",
+        "packaging/other.example",
+        "packaging/install_workstation_local.ps1",
+        "packaging/reverse-proxy/nginx-sonder.conf",
+        "packaging/reverse-proxy/Caddyfile.sonder-api",
+        "contrib/x.service",
+        "runtime/x.example",
+        "docs/x.timer",
+        "scripts/x.socket",
+        "x.service",
+        "x.example",
+        "other/sonder.service",
+    ),
+)
+def test_included_rejects_private_and_misplaced_packaging_material(rel):
+    assert not package._included(Path(rel))
+
+
+def test_installer_inputs_are_required_files():
+    assert set(PACKAGING_INSTALLER_INPUTS) <= package.REQUIRED_FILES
+
+
+def test_payload_manifest_lists_installer_inputs(monkeypatch, tmp_path):
+    root = _fake_repo(tmp_path, monkeypatch)
+    dest = root / "dist" / "local-system"
+    package.copy_payload(dest)
+    manifest = json.loads((dest / "PACKAGE-MANIFEST.json").read_text(encoding="utf-8"))
+    entries = {item["path"] for item in manifest["files"]}
+    assert set(PACKAGING_INSTALLER_INPUTS) <= entries
+
+
+@pytest.mark.parametrize("rel", PACKAGING_INSTALLER_INPUTS)
+def test_verification_rejects_payload_missing_an_installer_input(monkeypatch, tmp_path, rel):
+    root = _fake_repo(tmp_path, monkeypatch)
+    dest = root / "dist" / "local-system"
+    package.copy_payload(dest)
+    manifest_path = dest / "PACKAGE-MANIFEST.json"
+    manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+    manifest["files"] = [item for item in manifest["files"] if item["path"] != rel]
+    manifest_path.write_text(json.dumps(manifest), encoding="utf-8")
+    (dest / rel).unlink()
+    with pytest.raises(ValueError, match="missing required files"):
+        package._verified_manifest_files(dest)
+
+
+def test_every_installer_release_path_is_tracked_and_shipped():
+    import re
+    import subprocess
+
+    repo = Path(__file__).resolve().parents[1]
+    script = (repo / "packaging" / "install_sonder.sh").read_text(encoding="utf-8")
+    refs = set(re.findall(r'\$\{?RELEASE_DIR\}?/(packaging/[^\s"\'`;|&)]+)', script))
+    assert refs, "installer no longer references any release packaging path"
+    tracked = {
+        Path(raw.decode()).as_posix()
+        for raw in subprocess.run(
+            ["git", "-C", str(repo), "ls-files", "-z", "--", "packaging"],
+            check=True,
+            capture_output=True,
+        ).stdout.split(b"\0")
+        if raw
+    }
+    for ref in sorted(refs):
+        assert ref in package.REQUIRED_FILES, f"installer needs {ref} but verifier does not require it"
+        matches = (
+            {p for p in tracked if Path(p).match(ref)} if any(c in ref for c in "*?[") else
+            ({ref} & tracked)
+        )
+        assert matches, f"installer references untracked {ref}"
+        for match in matches:
+            assert package._included(Path(match)), f"installer needs {match} but payload drops it"

@@ -98,10 +98,20 @@ void main() {
       await tester.tap(swarmButton);
       await tester.pump(const Duration(milliseconds: 100));
       expect(find.text('Done'), findsNothing);
-      expect(
-        tester.widget<OutcomeView>(find.byType(OutcomeView)).outcome.kind,
-        StatusKind.fail,
+      // Swarm status reports under its own section, beside the API Access
+      // outcome rather than in place of it.
+      final swarmOutcome = find.descendant(
+        of: find.byKey(const Key('settings-swarm-status-section')),
+        matching: find.byType(OutcomeView),
       );
+      expect(tester.widget<OutcomeView>(swarmOutcome).outcome.kind,
+          StatusKind.fail);
+      final apiOutcome = find.descendant(
+        of: find.byKey(const Key('settings-api-access-section')),
+        matching: find.byType(OutcomeView),
+      );
+      expect(
+          tester.widget<OutcomeView>(apiOutcome).outcome.kind, StatusKind.fail);
 
       // Populate one key id, then fail its Revoke call and verify no "Done".
       allowListOnce = true;
@@ -114,12 +124,18 @@ void main() {
       expect(revokeButton, findsOneWidget);
       await tester.ensureVisible(revokeButton);
       await tester.tap(revokeButton);
+      // Revoking asks first; the call only runs once it is confirmed. The
+      // button spins while the dialog is open, so pump, not settle.
+      await tester.pump(const Duration(milliseconds: 500));
+      await tester
+          .tap(find.byKey(const Key('settings-revoke-key-confirm-button')));
       await tester.pump(const Duration(milliseconds: 100));
       expect(find.text('Done'), findsNothing);
-      expect(
-        tester.widget<OutcomeView>(find.byType(OutcomeView)).outcome.kind,
-        StatusKind.fail,
-      );
+      await tester.pumpAndSettle();
+      expect(find.text('Done'), findsNothing);
+      final revokeOutcome = tester.widget<OutcomeView>(apiOutcome).outcome;
+      expect(revokeOutcome.kind, StatusKind.fail);
+      expect(revokeOutcome.title, 'Revoke API key');
 
       await tester.pumpAndSettle();
       await tester.pumpWidget(const SizedBox());

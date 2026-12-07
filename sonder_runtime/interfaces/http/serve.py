@@ -31,6 +31,7 @@ from pathlib import Path
 
 from sonder_runtime.interfaces.http.artifact_transfer import handle_artifact_transfer, is_artifact_route
 from sonder_runtime.interfaces.http import web_app
+from sonder_runtime.adapters.http_request_deadline import DeadlineRequestMixin
 from sonder_runtime.application.command_surface.command_text import slash_head as _slash_head
 from sonder_runtime.interfaces.http.connection_limit import BoundedConnectionsMixin
 from sonder_runtime.interfaces.http.host_policy import forwarded_client_ip, machine_host_names
@@ -57,7 +58,6 @@ _MEMORY_REPLICATION_SERVICE = None
 _ACCOUNT_LOGOUT_ADMISSION = threading.BoundedSemaphore(2)
 from sonder_runtime.platform import context_policy
 from sonder_runtime.platform.config_environment import env_bool
-
 import logging as _logging_module
 _serve_logger = _logging_module.getLogger(__name__)
 
@@ -514,7 +514,7 @@ MAX_REQUEST_BYTES = max(1, min(16 * 1024 * 1024, _env_int(
 # cap, the bounded-concurrency admission slot -- sits DOWNSTREAM of the headers
 # that never arrived, so no credential was needed to hold a thread. This bounds
 # the wait; it does not fire during generation, because a long model call
-# performs no socket operation while it runs.
+# performs no socket operation. Total head/body read deadlines: adapters/http_request_deadline.py.
 REQUEST_TIMEOUT_SECONDS = max(5, _env_int("SONDER_REQUEST_TIMEOUT_SECONDS", 60))
 # Bound blocking SSE writes independently of header/body reads.  The stream is
 # emitted only after generation has completed, so this never shortens a model
@@ -783,7 +783,8 @@ _ACCOUNT_GLOBAL_MEMORY_TOOLS = frozenset((
     "extract_grounded", "game_generate_and_test", "game_generation_campaign",
     "learn_from_example", "learn_tool", "learning_health_status",
     "memory_embedding_backfill", "memory_export", "memory_interaction_embedding_backfill",
-    "memory_privacy_review", "memory_quality_report", "memory_search",
+    "memory_privacy_repair", "memory_privacy_review", "memory_quality_repair",
+    "memory_quality_report", "memory_search",
     "playbook_note", "playbook_read", "recall", "record_outcome",
     "session_export", "sonder_authoritative_indexes", "sonder_forget_fact",
     "sonder_remember_fact", "sonder_sessions", "sonder_stats",
@@ -2467,7 +2468,7 @@ class ServeHTTPServer(BoundedConnectionsMixin, ThreadingHTTPServer):
 _BODY_GUARDED_INVENTORY_ROUTES = _request_security.BODY_GUARDED_INVENTORY_ROUTES
 
 
-class Handler(BaseHTTPRequestHandler):
+class Handler(DeadlineRequestMixin, BaseHTTPRequestHandler):
     server_version = "sonder-serve/1.0"
     # socketserver reads this in setup() and calls connection.settimeout(); a
     # timed-out read raises in handle_one_request, which closes the connection.
@@ -3447,13 +3448,14 @@ class Handler(BaseHTTPRequestHandler):
             return
         if model_operation == "responses":
             path = "/v1/chat/completions"
-        from ...domain.cloud_access import has_legacy_error_prefix
+        from ...domain.cloud_access import has_legacy_error_prefix, has_legacy_store_error_prefix
 
         if _account_routes.dispatch_post_account_and_policy_routes(
             self, _SERVE_MOD, path, req, context,
             error_envelope_fn=sonder_lifecycle.error_envelope,
             login_throttle_http=login_throttle_http,
             has_legacy_error_prefix_fn=has_legacy_error_prefix,
+            has_legacy_store_error_prefix_fn=has_legacy_store_error_prefix,
             thin_routes_serve=thin_routes.serve,
         ):
             return

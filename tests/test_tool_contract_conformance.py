@@ -106,12 +106,15 @@ def test_loop_action_spelling_carries_the_same_role_as_the_tools_own_name():
     work spelled `{"type": "memory_privacy_repair"}` inside a `/loop` payload
     must not run for an ordinary account. This was live: the hand-kept
     `_LOOP_GLOBAL_OPERATION_TYPES` named 4 of the 7 loop-reachable system
-    operations, and this tool was one of the other three.
+    operations, and this tool was one of the other three. Both repair tools
+    rewrite the shared lesson table, so the account global-memory boundary
+    now refuses them (before the role check) for every hosted account.
     """
     for action in ("memory_privacy_repair", "memory_quality_repair"):
         payload = json.dumps({"actions": [{"type": action}]})
         refusal = serve._loop_global_operation_refusal(payload, _context("user"))
-        assert "authorization" in refusal, action
+        assert refusal.startswith("refused /loop"), action
+        assert "local-operator only" in refusal, action
 
 
 def test_loop_action_spelling_of_selfmod_repair_requires_admin():
@@ -135,7 +138,12 @@ def test_loop_payloads_stay_open_for_the_trusted_surfaces():
     """The closure keys on served authority: local-open and the owner key
     lose nothing, and ordinary read/code actions stay open above the user
     role (a user-role account is held to the role tool allowlist instead)."""
-    admin_payload = json.dumps({"actions": [{"type": "memory_privacy_repair"}]})
+    repair_payload = json.dumps({"actions": [{"type": "memory_privacy_repair"}]})
+    assert serve._loop_global_operation_refusal(repair_payload, LOCAL_OPEN) == ""
+    # The shared-corpus repair is local-operator only even for an admin account.
+    assert "local-operator only" in serve._loop_global_operation_refusal(
+        repair_payload, _context("admin"))
+    admin_payload = json.dumps({"actions": [{"type": "self_heal_repair"}]})
     assert serve._loop_global_operation_refusal(admin_payload, LOCAL_OPEN) == ""
     assert serve._loop_global_operation_refusal(admin_payload, _context("admin")) == ""
     benign = json.dumps({"actions": [{"type": "code", "code": "print(1)"}]})
