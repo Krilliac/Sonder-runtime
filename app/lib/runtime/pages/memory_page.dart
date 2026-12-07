@@ -29,12 +29,18 @@ class _MemoryPage extends StatelessWidget {
         title: 'Raw reports',
         description: 'The runtime\'s own text reports, as it wrote them.',
         children: [
-          for (final (title, text, key) in reports)
-            RawDisclosure(
-              key: Key('memory-report-$key'),
-              title: title,
-              text: text.trim().isEmpty ? '(empty)' : text,
-            ),
+          // A restricted status carries no reports at all; say why instead
+          // of listing a report that reads "(empty)".
+          if (info.diagnosticsUnavailable)
+            const RuntimeEmptyRow(SystemInfo.diagnosticsNotice,
+                key: Key('memory-reports-restricted'), icon: Icons.lock_outline)
+          else
+            for (final (title, text, key) in reports)
+              RawDisclosure(
+                key: Key('memory-report-$key'),
+                title: title,
+                text: text.trim().isEmpty ? '(empty)' : text,
+              ),
         ],
       ),
       if (info.selfmod != null) _SelfmodPanel(s: s, info: info.selfmod!),

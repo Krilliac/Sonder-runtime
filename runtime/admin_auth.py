@@ -6,6 +6,7 @@ import hmac
 import os
 import secrets
 import sqlite3
+import stat
 import time
 from pathlib import Path
 
@@ -42,35 +43,78 @@ def _auth_secret_file() -> Path:
     return sonder_paths.ensure_home() / "secrets" / "auth_secret"
 
 
+_SECRET_RETRY_ATTEMPTS = 5
+_SECRET_RETRY_DELAY_SECONDS = 0.03
+
+
+def _read_secret_file(path: Path) -> str:
+    try:
+        return path.read_text(encoding="utf-8").strip()
+    except OSError:
+        return ""
+
+
+def _reread_secret_file(path: Path) -> str:
+    """Re-read after losing the create, retrying briefly on an empty result.
+
+    The current create publishes only complete content, but a reader can
+    still hit a transient sharing violation on Windows.
+    """
+    for attempt in range(_SECRET_RETRY_ATTEMPTS):
+        persisted = _read_secret_file(path)
+        if persisted:
+            return persisted
+        if attempt + 1 < _SECRET_RETRY_ATTEMPTS:
+            time.sleep(_SECRET_RETRY_DELAY_SECONDS)
+    return ""
+
+
+def _remove_stale_empty_secret(path: Path) -> None:
+    """Unlink ``path`` only while it is still a zero-length regular file.
+
+    ``_create_private_if_missing`` never exposes an in-progress file at the
+    final path, so a persisting zero-length file can only be left by an older
+    build that crashed mid-create.  Anything else is left untouched.
+    """
+    try:
+        info = os.lstat(path)
+    except OSError:
+        return
+    if not stat.S_ISREG(info.st_mode) or info.st_size != 0:
+        return
+    try:
+        path.unlink()
+    except FileNotFoundError:
+        pass
+
+
 def _secret() -> str:
     """Return the account-session HMAC key, failing closed on a weak key.
 
     An explicit ``SONDER_AUTH_SECRET`` always wins (the legitimate operator
     escape hatch).  When it is unset we derive a per-install random secret and
     persist it 0600 on first use, then reuse it on every later call — the
-    public dev constant is never used to hash a real token.
+    public dev constant is never used to hash a real token.  A stale
+    zero-length file left by an interrupted older build is recovered once.
     """
     configured = os.environ.get("SONDER_AUTH_SECRET")
     if configured:
         return configured
     path = _auth_secret_file()
-    try:
-        existing = path.read_text(encoding="utf-8").strip()
-    except OSError:
-        existing = ""
+    existing = _read_secret_file(path)
     if existing:
         return existing
-    generated = sonder_secrets.generate_key()
-    if sonder_secrets._create_private_if_missing(path, generated):
-        return generated
-    # Another first-run process won the atomic create.  Re-read its value so
-    # every process uses exactly the same HMAC key for account sessions.
-    try:
-        persisted = path.read_text(encoding="utf-8").strip()
-    except OSError:
-        persisted = ""
-    if persisted:
-        return persisted
+    for recovery in (False, True):
+        if recovery:
+            _remove_stale_empty_secret(path)
+        generated = sonder_secrets.generate_key()
+        if sonder_secrets._create_private_if_missing(path, generated):
+            return generated
+        # Another first-run process won the atomic create.  Re-read its value
+        # so every process uses exactly the same HMAC key for account sessions.
+        persisted = _reread_secret_file(path)
+        if persisted:
+            return persisted
     # Never fall back to a generated-but-unpersisted key: doing so would mint
     # session hashes no later process can validate after a crash/race.
     raise RuntimeError("persisted account-session secret is unavailable")
@@ -475,27 +519,50 @@ def login(
     if row["banned"]:
         login_throttle.record_failure(throttle_key)
         raise PermissionError("account is banned")
+    # The row above was read outside any transaction and the password check
+    # takes a while.  The in-process account lock cannot stop another process
+    # (an MCP server beside serve) from banning the account in that window, so
+    # issue the session under SQLite's cross-process write lock and re-read
+    # the ban flag inside it: a ban either commits first (login refused) or
+    # after this commit (its revoke then catches the new session).
+    conn.execute("BEGIN IMMEDIATE")
+    try:
+        current = conn.execute(
+            "SELECT banned FROM accounts WHERE username=?", (username,)
+        ).fetchone()
+        if current is None:
+            conn.rollback()
+            login_throttle.record_failure(throttle_key)
+            raise ValueError("invalid username or password")
+        if current["banned"]:
+            conn.rollback()
+            login_throttle.record_failure(throttle_key)
+            raise PermissionError("account is banned")
+        now = _now()
+        token = _new_token()
+        # Two statements, each served by its own index (an OR across columns is a
+        # full scan).  Expiry matches ``authenticate``: a session whose expires_ts
+        # equals now is still live, so only ``expires_ts < now`` is pruned.
+        conn.execute("DELETE FROM account_sessions WHERE expires_ts < ?", (now,))
+        conn.execute(
+            "DELETE FROM account_sessions WHERE revoked = 1 AND created_ts <= ?",
+            (now - SESSION_REVOKED_GRACE_SECONDS,),
+        )
+        conn.execute(
+            "INSERT INTO account_sessions(token_hash, username, created_ts, expires_ts) "
+            "VALUES(?, ?, ?, ?)",
+            (_hash_token(token), username, now, now + SESSION_TTL_SECONDS),
+        )
+        conn.execute("UPDATE accounts SET last_login_ts=? WHERE username=?", (now, username))
+        conn.commit()
+    except BaseException:
+        if conn.in_transaction:
+            conn.rollback()
+        raise
     # A forwarded request resolving to loopback is not the direct operator:
     # never mark the loopback address familiar from it.
     familiar_ip = None if forwarded and login_throttle.is_loopback(client_ip) else client_ip
     login_throttle.record_success(throttle_key, familiar_ip)
-    now = _now()
-    token = _new_token()
-    # Two statements, each served by its own index (an OR across columns is a
-    # full scan).  Expiry matches ``authenticate``: a session whose expires_ts
-    # equals now is still live, so only ``expires_ts < now`` is pruned.
-    conn.execute("DELETE FROM account_sessions WHERE expires_ts < ?", (now,))
-    conn.execute(
-        "DELETE FROM account_sessions WHERE revoked = 1 AND created_ts <= ?",
-        (now - SESSION_REVOKED_GRACE_SECONDS,),
-    )
-    conn.execute(
-        "INSERT INTO account_sessions(token_hash, username, created_ts, expires_ts) "
-        "VALUES(?, ?, ?, ?)",
-        (_hash_token(token), username, now, now + SESSION_TTL_SECONDS),
-    )
-    conn.execute("UPDATE accounts SET last_login_ts=? WHERE username=?", (now, username))
-    conn.commit()
     return token, public_account(conn, username)
 
 

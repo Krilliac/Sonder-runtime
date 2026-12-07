@@ -49,6 +49,25 @@ void _surface(WidgetTester tester, Size size) {
   });
 }
 
+/// The Account page signed in with [token] on host.test. Pumping it again
+/// with another token hands the open screen a new identity, the way a shell
+/// does when the account changed elsewhere.
+Widget _accountScreen(String token) => MaterialApp(
+      theme: SonderTheme.dark,
+      home: SettingsScreen(
+        settings: Settings(
+          serverUrl: 'https://host.test',
+          apiKey: 'dep-key',
+          accountSession: AccountSession(
+            token: token,
+            origin: 'https://host.test',
+          ),
+        ),
+        onChanged: (_) {},
+        initialCategory: SettingsCategory.account,
+      ),
+    );
+
 void main() {
   setUp(() => SharedPreferences.setMockInitialValues({}));
   tearDown(() => CleartextKeyPolicy.allowOnly(const []));
@@ -782,6 +801,158 @@ void main() {
 
       await tester.pumpWidget(const SizedBox());
     }, () => client);
+  });
+
+  testWidgets(
+      'a revoke confirmed after the account changed sends nothing and '
+      'reports nothing', (tester) async {
+    SharedPreferences.setMockInitialValues(
+        {'sonder_server_url': 'https://host.test'});
+    _surface(tester, const Size(1200, 1400));
+
+    final revokes = <http.Request>[];
+    final client = MockClient((r) async {
+      if (r.url.path.endsWith('/api-keys/list')) {
+        return http.Response(
+          jsonEncode({
+            'ok': true,
+            'keys': [
+              {'key_id': 'alice-key-1'}
+            ],
+          }),
+          200,
+        );
+      }
+      if (r.url.path.endsWith('/api-keys/revoke')) {
+        // The server deletes by username and key id, so another account's
+        // key id is refused.
+        revokes.add(r);
+        return http.Response(
+          jsonEncode({
+            'error': {'message': 'permission denied'}
+          }),
+          403,
+        );
+      }
+      return http.Response('{"ok":true}', 200);
+    });
+
+    await http.runWithClient(() async {
+      await tester.pumpWidget(_accountScreen('token-alice'));
+      await tester.pumpAndSettle();
+
+      // Alice lists her keys and opens the revoke confirmation.
+      await tester.tap(find.text('List Keys'));
+      await tester.pumpAndSettle();
+      final revoke = find.byKey(const Key('settings-revoke-key-alice-key-1'));
+      await tester.ensureVisible(revoke);
+      await tester.tap(revoke);
+      // The button stays busy while the dialog is open, so nothing settles.
+      await _frames(tester);
+      final confirm =
+          find.byKey(const Key('settings-revoke-key-confirm-button'));
+      expect(confirm, findsOneWidget);
+
+      // The account becomes Bob's while the dialog is still open.
+      await tester.pumpWidget(_accountScreen('token-bob'));
+      await _frames(tester);
+      expect(confirm, findsOneWidget);
+      final apiAccess = find.byKey(const Key('settings-api-access-section'));
+      expect(apiAccess, findsOneWidget);
+      expect(revoke, findsNothing);
+
+      await tester.tap(confirm);
+      await tester.pumpAndSettle();
+
+      // Alice's key id never goes out under Bob's session, and Bob's API
+      // Access row reports nothing.
+      expect(confirm, findsNothing);
+      expect(revokes, isEmpty);
+      expect(apiAccess, findsOneWidget);
+      expect(
+        find.descendant(of: apiAccess, matching: find.byType(OutcomeView)),
+        findsNothing,
+      );
+      expect(find.text('Revoke API key'), findsNothing);
+
+      await tester.pumpWidget(const SizedBox());
+    }, () => client);
+  });
+
+  group('the swarm outcome goes with the account context', () {
+    // Alice refreshes Swarm Status, [change] moves the screen to another
+    // account or server, and her result must not sit under the new one.
+    Future<void> swarmOutcomeGoes(
+      WidgetTester tester,
+      Future<void> Function() change,
+    ) async {
+      SharedPreferences.setMockInitialValues(
+          {'sonder_server_url': 'https://host.test'});
+      _surface(tester, const Size(1200, 1400));
+      final client = MockClient((r) async {
+        if (r.url.path.endsWith('/swarm/status')) {
+          return http.Response('{"ok":true,"agents":[]}', 200);
+        }
+        if (r.url.path.endsWith('/login')) {
+          return http.Response('{"ok":true,"token":"token-bob"}', 200);
+        }
+        return http.Response('{"ok":true}', 200);
+      });
+
+      await http.runWithClient(() async {
+        await tester.pumpWidget(_accountScreen('token-alice'));
+        await tester.pumpAndSettle();
+
+        final section = find.byKey(const Key('settings-swarm-status-section'));
+        final outcome =
+            find.descendant(of: section, matching: find.byType(OutcomeView));
+        final refresh = find.text('Refresh Swarm Status');
+        await tester.ensureVisible(refresh);
+        await tester.tap(refresh);
+        await tester.pumpAndSettle();
+        expect(outcome, findsOneWidget);
+
+        await change();
+        await tester.pumpAndSettle();
+
+        // The section is still on screen, so an empty find means the
+        // outcome went, not that there was nowhere to look.
+        expect(section, findsOneWidget);
+        expect(outcome, findsNothing);
+
+        await tester.pumpWidget(const SizedBox());
+      }, () => client);
+    }
+
+    testWidgets('another account handed to the open screen', (tester) async {
+      await swarmOutcomeGoes(tester, () async {
+        await tester.pumpWidget(_accountScreen('token-bob'));
+      });
+    });
+
+    testWidgets('sign out, then sign in as someone else', (tester) async {
+      await swarmOutcomeGoes(tester, () async {
+        final signOut = find.byKey(const Key('settings-sign-out'));
+        await tester.ensureVisible(signOut);
+        await tester.tap(signOut);
+        await tester.pumpAndSettle();
+        await tester.enterText(
+            find.byKey(const Key('settings-username')), 'bob');
+        await tester.enterText(
+            find.byKey(const Key('settings-password')), 'password123');
+        await tester.tap(find.byKey(const Key('settings-login')));
+      });
+    });
+
+    testWidgets('a different server address', (tester) async {
+      await swarmOutcomeGoes(tester, () async {
+        await openSettingsPage(tester, SettingsCategory.connection);
+        await tester.enterText(
+            settingsField('server-url'), 'https://other.test');
+        await tester.pumpAndSettle();
+        await openSettingsPage(tester, SettingsCategory.account);
+      });
+    });
   });
 
   testWidgets(

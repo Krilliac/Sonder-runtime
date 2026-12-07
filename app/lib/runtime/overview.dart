@@ -193,6 +193,19 @@ List<OverviewRow> overviewRows({
         headline: loading ? 'Connecting…' : 'No status',
         detail: host,
         category: 'server'));
+  } else if (info.diagnosticsUnavailable) {
+    // Reachable and signed in, but the server withheld its host-wide
+    // reports. That is neither a healthy reading nor a fault, so it is a
+    // note with the reason rather than "Connected · restricted".
+    const notice = 'host diagnostics need an administrator account';
+    rows.add(OverviewRow(
+        status: StatusKind.note,
+        word: 'limited',
+        label: 'Server',
+        value: '$host · connected · $notice',
+        headline: 'Connected',
+        detail: '$host · $notice',
+        category: 'server'));
   } else {
     final summary = info.status.split('\n').first.trim();
     rows.add(OverviewRow(

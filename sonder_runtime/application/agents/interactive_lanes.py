@@ -66,7 +66,7 @@ from ..ports.tool_registry import ToolSchemaSelection
 from ..context_integration import ContextPlanningFacade
 from ..context_planner import CONTEXT_SECTIONS, ModelContext
 from ..context_manifests import ContextRecord
-from ..live_context import LiveAgentContextProducer
+from ..live_context import LiveAgentContextProducer, bound_live_context
 from ..execution.resume_reality import (
     ResumeBarrier,
     bound as bound_resume_barrier,
@@ -84,6 +84,7 @@ _LANE_TOOLS = frozenset(
         "directory_tree",
         "file_find",
         "text_search",
+        "load_skill",
         "write_file",
         "edit_file",
         "make_directory",
@@ -95,7 +96,14 @@ _LANE_TOOLS = frozenset(
 
 # Lane tools that only read. Every other lane tool changes the workspace.
 _LANE_READ_TOOLS = frozenset(
-    {"read_file", "file_read_range", "directory_tree", "file_find", "text_search"}
+    {
+        "read_file",
+        "file_read_range",
+        "directory_tree",
+        "file_find",
+        "text_search",
+        "load_skill",
+    }
 )
 # Workspace files the live context producer reloads as "Authoritative project
 # context" in the system prompt of every later turn (instruction_discovery's
@@ -3154,7 +3162,12 @@ class AgentLaneService:
                     int(lane["revision"]),
                     str(lane["workspace_root"]),
                 ))
-            with binding_context:
+            live_scope = (
+                bound_live_context(self._live_context)
+                if self._live_context is not None
+                else nullcontext()
+            )
+            with binding_context, live_scope:
                 receipt = self.tools.execute(request)
         if (barrier is not None and not has_mutating_effects(effects) and getattr(receipt, "success", False)
                 and name in {"file_read", "read_file", "file_read_range", "directory_tree", "file_find", "text_search"}):

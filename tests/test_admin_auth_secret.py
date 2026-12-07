@@ -201,3 +201,69 @@ def test_config_default_loopback_profile_unaffected(tmp_path):
     config = sonder_config.load_config(env=_base_env(tmp_path))
     assert config.server.auth_mode == "api-key"
     assert config.secrets.auth_secret == ""
+
+
+def test_private_create_publishes_only_complete_content(tmp_path, monkeypatch):
+    """Codex r3780607053: the final path must never be visible while empty.
+
+    A concurrent loser that read the destination between create and write saw
+    ``""`` and failed closed for good if the creator died in that window.
+    """
+    path = tmp_path / "secrets" / "auth_secret"
+    real_write = os.write
+    seen_at_write: list[bool] = []
+
+    def watching_write(fd, data):
+        seen_at_write.append(path.exists())
+        return real_write(fd, data)
+
+    monkeypatch.setattr(sonder_secrets.os, "write", watching_write)
+    assert sonder_secrets._create_private_if_missing(path, "complete-value") is True
+    monkeypatch.setattr(sonder_secrets.os, "write", real_write)
+
+    assert seen_at_write and not any(seen_at_write)
+    assert path.read_text(encoding="utf-8") == "complete-value"
+    assert sorted(p.name for p in path.parent.iterdir()) == ["auth_secret"]
+
+
+def test_private_create_failed_write_leaves_nothing_behind(tmp_path, monkeypatch):
+    path = tmp_path / "secrets" / "auth_secret"
+
+    def failing_write(fd, data):
+        raise OSError("disk full")
+
+    monkeypatch.setattr(sonder_secrets.os, "write", failing_write)
+    with pytest.raises(OSError, match="disk full"):
+        sonder_secrets._create_private_if_missing(path, "never-written")
+    monkeypatch.undo()
+
+    assert list(path.parent.iterdir()) == []
+
+
+def test_private_create_loser_leaves_no_temp_file(tmp_path):
+    path = tmp_path / "secrets" / "auth_secret"
+
+    assert sonder_secrets._create_private_if_missing(path, "first") is True
+    assert sonder_secrets._create_private_if_missing(path, "second") is False
+    assert sorted(p.name for p in path.parent.iterdir()) == ["auth_secret"]
+    assert path.read_text(encoding="utf-8") == "first"
+
+
+def test_secret_recovers_a_stale_zero_length_file(isolated_home, monkeypatch):
+    """An empty file left by a crashed older build must not wedge startup."""
+    monkeypatch.setattr(admin_auth, "_SECRET_RETRY_DELAY_SECONDS", 0.0)
+    path = admin_auth._auth_secret_file()
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_bytes(b"")
+
+    outcomes = []
+    for _ in range(2):
+        try:
+            outcomes.append(admin_auth._secret())
+        except RuntimeError as exc:
+            outcomes.append(exc)
+    first, second = outcomes
+
+    assert isinstance(first, str) and first, outcomes
+    assert first == second
+    assert path.read_text(encoding="utf-8").strip() == first

@@ -887,3 +887,69 @@ def test_run_isolated_reports_unavailable_without_fallback(monkeypatch, tmp_path
     )
     assert result["ok"] is False and result["runtime"] == ""
     assert "unavailable" in result["error"]
+
+
+def _launch_with_fake_cli(monkeypatch, tmp_path, during_launch):
+    project = tmp_path / "project"
+    project.mkdir()
+    (project / "main.py").write_text("print('ok')\n", encoding="utf-8")
+    monkeypatch.setattr(
+        isolated_runner, "detect_runtime",
+        lambda: ("docker", str((tmp_path / "docker.exe").resolve()), DOCKER_PREFIX),
+    )
+    monkeypatch.setattr(isolated_runner, "_inspect_image_policy", lambda *_a: IMAGE_ID)
+
+    class FakeProc:
+        stdout = io.BytesIO(b"ok\n")
+        stderr = io.BytesIO()
+        returncode = 0
+        def poll(self): return self.returncode
+        def wait(self, timeout=None): return self.returncode
+        def kill(self): self.returncode = -9
+
+    def fake_popen(argv, **_kwargs):
+        # The container CLI resolves the bind source pathname only after it
+        # starts; this is where a concurrent writer would swap the project.
+        during_launch(project)
+        return FakeProc()
+
+    monkeypatch.setattr(isolated_runner.subprocess, "Popen", fake_popen)
+    return isolated_runner.run_isolated("busybox:latest", '["true"]', str(project))
+
+
+@pytest.mark.skipif(os.name != "nt", reason="NTFS share-mode pin is Windows-only")
+def test_project_cannot_be_renamed_while_the_container_cli_starts(monkeypatch, tmp_path):
+    attempts = []
+
+    def swap(project):
+        moved = project.with_name("project-moved")
+        try:
+            os.rename(project, moved)
+        except OSError as exc:
+            attempts.append(("project", exc))
+        else:
+            os.rename(moved, project)
+            attempts.append(("project", None))
+        parent = project.parent
+        try:
+            os.rename(parent, parent.with_name(parent.name + "-moved"))
+        except OSError as exc:
+            attempts.append(("parent", exc))
+        else:
+            os.rename(parent.with_name(parent.name + "-moved"), parent)
+            attempts.append(("parent", None))
+
+    result = _launch_with_fake_cli(monkeypatch, tmp_path, swap)
+    assert [name for name, exc in attempts if exc is None] == []
+    assert result["ok"] is True, result
+
+
+def test_project_swapped_before_the_pin_is_rejected_without_launch(monkeypatch, tmp_path):
+    project = tmp_path / "project"
+    project.mkdir()
+    other = tmp_path / "other"
+    other.mkdir()
+    identity = isolated_runner._project_identity(str(other))
+    with pytest.raises(ValueError, match="identity changed"):
+        with isolated_runner._pin_project(str(project.resolve()), identity):
+            pytest.fail("a pin on a substituted directory must not be granted")

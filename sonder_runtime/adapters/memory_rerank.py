@@ -44,6 +44,60 @@ class CrossEncoderReranker(Protocol):
     ) -> Sequence[RerankScore]: ...
 
 
+class PairwiseScorer(Protocol):
+    """Optional ``/v1/score`` fallback port when ``/v1/rerank`` is unavailable."""
+
+    def score(
+        self,
+        pairs: Sequence[tuple[str, str]] | None = None,
+        context: OperationContext | None = None,
+        *,
+        text_1: str | Sequence[str] | None = None,
+        text_2: str | Sequence[str] | None = None,
+        model: str | None = None,
+    ) -> Sequence[RerankScore]: ...
+
+
+_SCORE_FALLBACK_BATCH_SIZE = 256
+
+
+def _score_fallback(
+    reranker: object,
+    query: str,
+    docs: list[str],
+    *,
+    context: OperationContext | None,
+    model: str | None,
+) -> list[RerankScore]:
+    scorer = getattr(reranker, "score", None)
+    if not callable(scorer):
+        raise UnsupportedProviderFeature("reranker does not provide /v1/score fallback")
+    all_scores: list[RerankScore] = []
+    for offset in range(0, len(docs), _SCORE_FALLBACK_BATCH_SIZE):
+        chunk = docs[offset:offset + _SCORE_FALLBACK_BATCH_SIZE]
+        chunk_scores = list(
+            scorer(
+                text_1=query,
+                text_2=chunk,
+                context=context,
+                model=model,
+            )
+        )
+        for entry in chunk_scores:
+            idx = entry.index
+            if type(idx) is not int or not (0 <= idx < len(chunk)):
+                raise DependencyUnavailable("scorer returned out-of-range candidate index")
+            all_scores.append(
+                RerankScore(
+                    index=offset + idx,
+                    relevance_score=entry.relevance_score,
+                    model=entry.model,
+                    document=entry.document,
+                )
+            )
+    return all_scores
+
+
 def mmr_rerank(
     query_vec: _VecT | None,
     candidates: Sequence[tuple[_ItemT, _VecT]],
@@ -128,15 +182,41 @@ def neural_rerank(
         if not isinstance(text, str):
             raise InvalidInput("neural_rerank candidate texts must be strings")
         docs.append(text)
-    scores = list(
-        reranker.rerank(
+    try:
+        scores = list(
+            reranker.rerank(
+                query,
+                docs,
+                context=context,
+                model=model,
+                top_n=min(k, len(docs)),
+            )
+        )
+    except (UnsupportedProviderFeature, DependencyUnavailable, InvalidInput) as exc:
+        if (
+            not isinstance(exc, UnsupportedProviderFeature)
+            and getattr(exc.__cause__, "code", None) not in (404, 405, 501)
+        ):
+            # Timeouts, server errors, malformed responses and bad requests are
+            # real failures, not "rerank unsupported": never swap in /v1/score.
+            raise
+        if (
+            not callable(getattr(reranker, "score", None))
+            or (context is not None and context.expired)
+        ):
+            raise
+        logger.warning(
+            "neural rerank unsupported (%s: %s); ranking via /v1/score fallback",
+            type(exc).__name__,
+            exc,
+        )
+        scores = _score_fallback(
+            reranker,
             query,
             docs,
             context=context,
             model=model,
-            top_n=min(k, len(docs)),
         )
-    )
     seen: set[int] = set()
     validated: list[RerankScore] = []
     for entry in scores:
@@ -233,6 +313,7 @@ def rerank_candidates(
 
 __all__ = [
     "CrossEncoderReranker",
+    "PairwiseScorer",
     "mmr_from_blobs",
     "mmr_rerank",
     "neural_rerank",

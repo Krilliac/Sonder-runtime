@@ -112,7 +112,12 @@ class FakeChatBackend implements ChatBackend {
   SystemInfo Function(String? sessionId, String? project)? statusBuilder;
   PermissionMode? mode;
   Object? modeReadError;
+  int modeReads = 0;
   Object? modeWriteError;
+  ClientSchemaEnvelope? clientSchema;
+  Object? clientSchemaError;
+  Future<ClientReconnectResponse?> Function(ClientReconnectRequest request)?
+      reconnectHandler;
   List<String> models = const ['sonder'];
 
   /// The provider bindings (`GET /v1/sonder/ecosystem`); the default is a
@@ -222,9 +227,25 @@ class FakeChatBackend implements ChatBackend {
 
   @override
   Future<PermissionMode?> fetchPermissionMode() async {
+    modeReads++;
     final err = modeReadError;
     if (err != null) throw err;
     return mode;
+  }
+
+  @override
+  Future<ClientSchemaEnvelope?> fetchClientSchema() async {
+    final err = clientSchemaError;
+    if (err != null) throw err;
+    return clientSchema;
+  }
+
+  @override
+  Future<ClientReconnectResponse?> reconnectClient(
+      ClientReconnectRequest request) async {
+    final handler = reconnectHandler;
+    if (handler != null) return handler(request);
+    return null;
   }
 
   @override

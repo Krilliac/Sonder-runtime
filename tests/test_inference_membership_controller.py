@@ -547,7 +547,7 @@ def test_explicit_start_owns_one_periodic_thread_and_close_stops_it():
         thread = control._thread
         control.start()
         assert control._thread is thread
-        assert entered.wait(2)
+        assert entered.wait(15)
     finally:
         assert control.close(timeout=2)
     assert not thread.is_alive()

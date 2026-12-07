@@ -1,6 +1,6 @@
 {
   "capabilities": {
-    "catalog_digest": "f9561ad49824762e9482b5d77078d92643f833337539f6ef295327326376592c",
+    "catalog_digest": "7b7fb91b131f74772e8b45ffb9112754d98d38d82d43c40427486d566e4f7c80",
     "operational": {
       "compute": {
         "configured_peer_count": "integer",
@@ -70,7 +70,7 @@
     "schema": "sonder-runtime-capability-reference-v1",
     "sdk": {
       "authorization": "runtime-evaluated",
-      "catalog_digest": "f9561ad49824762e9482b5d77078d92643f833337539f6ef295327326376592c",
+      "catalog_digest": "7b7fb91b131f74772e8b45ffb9112754d98d38d82d43c40427486d566e4f7c80",
       "mcp_versions": [
         "2025-11-25",
         "2025-06-18",
@@ -407,6 +407,75 @@
             "type": "object"
           },
           "name": "agent_lane"
+        },
+        {
+          "description": "Run a bounded multi-role agent workflow with optional speculative hypothesis fan-in over durable child lineage.\n\nroles: ordered subset of the default chain (explorer, architect, editor, verifier, reviewer, integrator); aliases scout/researcher/general, planner/plan, coder/code, tester/build-test. Omit for the whole chain. timeout_seconds applies to each role step and each hypothesis child; the workflow deadline is that value times the number of steps.",
+          "effects": [],
+          "execution_class": "pure",
+          "input_schema": {
+            "properties": {
+              "allow_write": {
+                "default": false,
+                "title": "Allow Write",
+                "type": "boolean"
+              },
+              "hypotheses": {
+                "anyOf": [
+                  {
+                    "items": {
+                      "type": "string"
+                    },
+                    "type": "array"
+                  },
+                  {
+                    "type": "string"
+                  }
+                ],
+                "default": "",
+                "title": "Hypotheses"
+              },
+              "prompt": {
+                "title": "Prompt",
+                "type": "string"
+              },
+              "roles": {
+                "anyOf": [
+                  {
+                    "items": {
+                      "type": "string"
+                    },
+                    "type": "array"
+                  },
+                  {
+                    "type": "string"
+                  }
+                ],
+                "default": "",
+                "title": "Roles"
+              },
+              "timeout_seconds": {
+                "default": 120.0,
+                "title": "Timeout Seconds",
+                "type": "number"
+              },
+              "workflow_id": {
+                "default": "",
+                "title": "Workflow Id",
+                "type": "string"
+              },
+              "workspace_root": {
+                "default": "",
+                "title": "Workspace Root",
+                "type": "string"
+              }
+            },
+            "required": [
+              "prompt"
+            ],
+            "title": "agent_workflowArguments",
+            "type": "object"
+          },
+          "name": "agent_workflow"
         },
         {
           "description": "Show which learned lessons would be applied to a task.",
@@ -7205,6 +7274,53 @@
           "name": "repo_log"
         },
         {
+          "description": "Build a bounded, token-budgeted ranked repository symbol map with SHA-256 file evidence and relation hits. Read-only: indexes guarded repository files without executing code, starting subprocesses, or accessing the network.",
+          "effects": [],
+          "execution_class": "pure",
+          "input_schema": {
+            "properties": {
+              "glob": {
+                "default": "*",
+                "title": "Glob",
+                "type": "string"
+              },
+              "language": {
+                "default": "",
+                "title": "Language",
+                "type": "string"
+              },
+              "max_files": {
+                "default": 200,
+                "title": "Max Files",
+                "type": "integer"
+              },
+              "max_symbols": {
+                "default": 2000,
+                "title": "Max Symbols",
+                "type": "integer"
+              },
+              "path": {
+                "default": ".",
+                "title": "Path",
+                "type": "string"
+              },
+              "query": {
+                "default": "",
+                "title": "Query",
+                "type": "string"
+              },
+              "token_budget": {
+                "default": 2000,
+                "title": "Token Budget",
+                "type": "integer"
+              }
+            },
+            "title": "repo_ranked_mapArguments",
+            "type": "object"
+          },
+          "name": "repo_ranked_map"
+        },
+        {
           "description": "Read one bounded commit patch for a required safe contained file.",
           "effects": [],
           "execution_class": "pure",
@@ -10244,6 +10360,59 @@
       "risk": "execution",
       "summary": "Control independent agent conversations with scoped parent authority.",
       "tool": "agent_lane"
+    },
+    {
+      "aliases": [],
+      "category": "agents",
+      "name": "/agent_workflow",
+      "native": false,
+      "params": [
+        {
+          "default": null,
+          "name": "prompt",
+          "required": true,
+          "type": "str"
+        },
+        {
+          "default": "",
+          "name": "roles",
+          "required": false,
+          "type": "str"
+        },
+        {
+          "default": "",
+          "name": "hypotheses",
+          "required": false,
+          "type": "str"
+        },
+        {
+          "default": "",
+          "name": "workspace_root",
+          "required": false,
+          "type": "str"
+        },
+        {
+          "default": false,
+          "name": "allow_write",
+          "required": false,
+          "type": "bool"
+        },
+        {
+          "default": "",
+          "name": "workflow_id",
+          "required": false,
+          "type": "str"
+        },
+        {
+          "default": 120.0,
+          "name": "timeout_seconds",
+          "required": false,
+          "type": "num"
+        }
+      ],
+      "risk": "ask",
+      "summary": "Run a bounded multi-role agent workflow with optional speculative hypothesis fan-in over durable child lineage.",
+      "tool": "agent_workflow"
     },
     {
       "aliases": [
@@ -14784,7 +14953,7 @@
       "native": true,
       "params": [],
       "risk": "ask",
-      "summary": "Generate an animated GIF inline via the local image model or procedural GIF89a studio.",
+      "summary": "Generate an animated GIF inline via the configured image model (procedural GIF89a fallback if it fails).",
       "tool": ""
     },
     {
@@ -15210,7 +15379,7 @@
       "native": true,
       "params": [],
       "risk": "ask",
-      "summary": "Inspect a guarded image's format, dimensions, size, and digest.",
+      "summary": "Inspect a guarded image's format, dimensions, size, and digest (console); over HTTP, /image generates an inline image instead -- use /inspectimage to inspect.",
       "tool": ""
     },
     {
@@ -15255,7 +15424,7 @@
       "native": true,
       "params": [],
       "risk": "ask",
-      "summary": "Generate an inline image via the local image model or procedural raster fallback.",
+      "summary": "Generate an inline image via the configured image model.",
       "tool": ""
     },
     {
@@ -18277,6 +18446,59 @@
       "risk": "safe",
       "summary": "Read bounded structured commit history from an exact repository root.",
       "tool": "repo_log"
+    },
+    {
+      "aliases": [],
+      "category": "dev",
+      "name": "/repo_ranked_map",
+      "native": false,
+      "params": [
+        {
+          "default": ".",
+          "name": "path",
+          "required": false,
+          "type": "str"
+        },
+        {
+          "default": "",
+          "name": "query",
+          "required": false,
+          "type": "str"
+        },
+        {
+          "default": 2000,
+          "name": "token_budget",
+          "required": false,
+          "type": "int"
+        },
+        {
+          "default": "*",
+          "name": "glob",
+          "required": false,
+          "type": "str"
+        },
+        {
+          "default": "",
+          "name": "language",
+          "required": false,
+          "type": "str"
+        },
+        {
+          "default": 200,
+          "name": "max_files",
+          "required": false,
+          "type": "int"
+        },
+        {
+          "default": 2000,
+          "name": "max_symbols",
+          "required": false,
+          "type": "int"
+        }
+      ],
+      "risk": "safe",
+      "summary": "Build a bounded, token-budgeted ranked repository symbol map with SHA-256 file evidence and relation hits.",
+      "tool": "repo_ranked_map"
     },
     {
       "aliases": [],
@@ -23817,15 +24039,15 @@
   ],
   "configuration_source": "sonder_runtime.platform.config._SECTION_TYPES plus sonder_runtime.platform.memory_replication_config",
   "counts": {
-    "capabilities": 274,
-    "commands": 398,
+    "capabilities": 276,
+    "commands": 400,
     "configuration": 337,
     "events": 43,
-    "native_tools": 94,
+    "native_tools": 95,
     "schemas": 4,
-    "tools": 274
+    "tools": 276
   },
-  "digest": "17583298910f788c272aea092fb678ce905cdaf883eb24cf8e5a9255fc6c1678",
+  "digest": "56f493b9c7b9d0b007cca08932107bef1ff6aa8cd788af493d7b3225314bec0f",
   "events": [
     {
       "name": "session.started",
@@ -26066,6 +26288,29 @@
       }
     },
     {
+      "description": "Load bounded SKILL.md content for one discovered skill from the scoped skill catalog, read-only",
+      "name": "load_skill",
+      "parameters": {
+        "additionalProperties": false,
+        "properties": {
+          "max_bytes": {
+            "maximum": 65536,
+            "minimum": 1,
+            "type": "integer"
+          },
+          "name": {
+            "maxLength": 128,
+            "minLength": 1,
+            "type": "string"
+          }
+        },
+        "required": [
+          "name"
+        ],
+        "type": "object"
+      }
+    },
+    {
       "description": "Inspect a bounded log file",
       "name": "log_inspect",
       "parameters": {
@@ -27356,9 +27601,9 @@
   ],
   "schema": "sonder-runtime-document-reference-v1",
   "schemas": {
-    "catalog_digest": "f9561ad49824762e9482b5d77078d92643f833337539f6ef295327326376592c",
+    "catalog_digest": "7b7fb91b131f74772e8b45ffb9112754d98d38d82d43c40427486d566e4f7c80",
     "client": {
-      "digest": "f9561ad49824762e9482b5d77078d92643f833337539f6ef295327326376592c",
+      "digest": "7b7fb91b131f74772e8b45ffb9112754d98d38d82d43c40427486d566e4f7c80",
       "events": [
         {
           "name": "approval.denied",
@@ -28536,6 +28781,7 @@
           "admin_whoami",
           "agent",
           "agent_lane",
+          "agent_workflow",
           "apply_learned",
           "apply_patch",
           "approximate_location_lookup",
@@ -28720,6 +28966,7 @@
           "repo_blame",
           "repo_diff",
           "repo_log",
+          "repo_ranked_map",
           "repo_show",
           "repo_status",
           "report_progress",
@@ -28861,6 +29108,11 @@
             "name": "agent_lane",
             "schema_available": true,
             "summary": "Control independent agent conversations with scoped parent authority.\n\nCall open_parent with an empty payload first; retain its parent_session_id\nand parent_token for subsequent commands. Never place the token in tasks,\nmessages or files. Actions also include rotate_parent and revoke_parent.\nOther actions: spawn, list, inspect, send_message, wait, interrupt, resume,\ncancel, reports and ack. Existing sessions cannot be claimed by name."
+          },
+          {
+            "name": "agent_workflow",
+            "schema_available": true,
+            "summary": "Run a bounded multi-role agent workflow with optional speculative hypothesis fan-in over durable child lineage.\n\nroles: ordered subset of the default chain (explorer, architect, editor, verifier, reviewer, integrator); aliases scout/researcher/general, planner/plan, coder/code, tester/build-test. Omit for the whole chain. timeout_seconds applies to each role step and each hypothesis child; the workflow deadline is that value times the number of steps."
           },
           {
             "name": "apply_learned",
@@ -29783,6 +30035,11 @@
             "summary": "Read bounded structured commit history from an exact repository root."
           },
           {
+            "name": "repo_ranked_map",
+            "schema_available": true,
+            "summary": "Build a bounded, token-budgeted ranked repository symbol map with SHA-256 file evidence and relation hits. Read-only: indexes guarded repository files without executing code, starting subprocesses, or accessing the network."
+          },
+          {
             "name": "repo_show",
             "schema_available": true,
             "summary": "Read one bounded commit patch for a required safe contained file."
@@ -30503,6 +30760,75 @@
             "type": "object"
           },
           "name": "agent_lane"
+        },
+        {
+          "description": "Run a bounded multi-role agent workflow with optional speculative hypothesis fan-in over durable child lineage.\n\nroles: ordered subset of the default chain (explorer, architect, editor, verifier, reviewer, integrator); aliases scout/researcher/general, planner/plan, coder/code, tester/build-test. Omit for the whole chain. timeout_seconds applies to each role step and each hypothesis child; the workflow deadline is that value times the number of steps.",
+          "effects": [],
+          "execution_class": "pure",
+          "input_schema": {
+            "properties": {
+              "allow_write": {
+                "default": false,
+                "title": "Allow Write",
+                "type": "boolean"
+              },
+              "hypotheses": {
+                "anyOf": [
+                  {
+                    "items": {
+                      "type": "string"
+                    },
+                    "type": "array"
+                  },
+                  {
+                    "type": "string"
+                  }
+                ],
+                "default": "",
+                "title": "Hypotheses"
+              },
+              "prompt": {
+                "title": "Prompt",
+                "type": "string"
+              },
+              "roles": {
+                "anyOf": [
+                  {
+                    "items": {
+                      "type": "string"
+                    },
+                    "type": "array"
+                  },
+                  {
+                    "type": "string"
+                  }
+                ],
+                "default": "",
+                "title": "Roles"
+              },
+              "timeout_seconds": {
+                "default": 120.0,
+                "title": "Timeout Seconds",
+                "type": "number"
+              },
+              "workflow_id": {
+                "default": "",
+                "title": "Workflow Id",
+                "type": "string"
+              },
+              "workspace_root": {
+                "default": "",
+                "title": "Workspace Root",
+                "type": "string"
+              }
+            },
+            "required": [
+              "prompt"
+            ],
+            "title": "agent_workflowArguments",
+            "type": "object"
+          },
+          "name": "agent_workflow"
         },
         {
           "description": "Show which learned lessons would be applied to a task.",
@@ -37299,6 +37625,53 @@
             "type": "object"
           },
           "name": "repo_log"
+        },
+        {
+          "description": "Build a bounded, token-budgeted ranked repository symbol map with SHA-256 file evidence and relation hits. Read-only: indexes guarded repository files without executing code, starting subprocesses, or accessing the network.",
+          "effects": [],
+          "execution_class": "pure",
+          "input_schema": {
+            "properties": {
+              "glob": {
+                "default": "*",
+                "title": "Glob",
+                "type": "string"
+              },
+              "language": {
+                "default": "",
+                "title": "Language",
+                "type": "string"
+              },
+              "max_files": {
+                "default": 200,
+                "title": "Max Files",
+                "type": "integer"
+              },
+              "max_symbols": {
+                "default": 2000,
+                "title": "Max Symbols",
+                "type": "integer"
+              },
+              "path": {
+                "default": ".",
+                "title": "Path",
+                "type": "string"
+              },
+              "query": {
+                "default": "",
+                "title": "Query",
+                "type": "string"
+              },
+              "token_budget": {
+                "default": 2000,
+                "title": "Token Budget",
+                "type": "integer"
+              }
+            },
+            "title": "repo_ranked_mapArguments",
+            "type": "object"
+          },
+          "name": "repo_ranked_map"
         },
         {
           "description": "Read one bounded commit patch for a required safe contained file.",
@@ -41490,6 +41863,73 @@
           "name": "agent_lane"
         },
         {
+          "description": "Run a bounded multi-role agent workflow with optional speculative hypothesis fan-in over durable child lineage.\n\nroles: ordered subset of the default chain (explorer, architect, editor, verifier, reviewer, integrator); aliases scout/researcher/general, planner/plan, coder/code, tester/build-test. Omit for the whole chain. timeout_seconds applies to each role step and each hypothesis child; the workflow deadline is that value times the number of steps.",
+          "inputSchema": {
+            "properties": {
+              "allow_write": {
+                "default": false,
+                "title": "Allow Write",
+                "type": "boolean"
+              },
+              "hypotheses": {
+                "anyOf": [
+                  {
+                    "items": {
+                      "type": "string"
+                    },
+                    "type": "array"
+                  },
+                  {
+                    "type": "string"
+                  }
+                ],
+                "default": "",
+                "title": "Hypotheses"
+              },
+              "prompt": {
+                "title": "Prompt",
+                "type": "string"
+              },
+              "roles": {
+                "anyOf": [
+                  {
+                    "items": {
+                      "type": "string"
+                    },
+                    "type": "array"
+                  },
+                  {
+                    "type": "string"
+                  }
+                ],
+                "default": "",
+                "title": "Roles"
+              },
+              "timeout_seconds": {
+                "default": 120.0,
+                "title": "Timeout Seconds",
+                "type": "number"
+              },
+              "workflow_id": {
+                "default": "",
+                "title": "Workflow Id",
+                "type": "string"
+              },
+              "workspace_root": {
+                "default": "",
+                "title": "Workspace Root",
+                "type": "string"
+              }
+            },
+            "required": [
+              "prompt"
+            ],
+            "title": "agent_workflowArguments",
+            "type": "object"
+          },
+          "name": "agent_workflow"
+        },
+        {
           "description": "Show which learned lessons would be applied to a task.",
           "inputSchema": {
             "properties": {
@@ -47918,6 +48358,51 @@
           "name": "repo_log"
         },
         {
+          "description": "Build a bounded, token-budgeted ranked repository symbol map with SHA-256 file evidence and relation hits. Read-only: indexes guarded repository files without executing code, starting subprocesses, or accessing the network.",
+          "inputSchema": {
+            "properties": {
+              "glob": {
+                "default": "*",
+                "title": "Glob",
+                "type": "string"
+              },
+              "language": {
+                "default": "",
+                "title": "Language",
+                "type": "string"
+              },
+              "max_files": {
+                "default": 200,
+                "title": "Max Files",
+                "type": "integer"
+              },
+              "max_symbols": {
+                "default": 2000,
+                "title": "Max Symbols",
+                "type": "integer"
+              },
+              "path": {
+                "default": ".",
+                "title": "Path",
+                "type": "string"
+              },
+              "query": {
+                "default": "",
+                "title": "Query",
+                "type": "string"
+              },
+              "token_budget": {
+                "default": 2000,
+                "title": "Token Budget",
+                "type": "integer"
+              }
+            },
+            "title": "repo_ranked_mapArguments",
+            "type": "object"
+          },
+          "name": "repo_ranked_map"
+        },
+        {
           "description": "Read one bounded commit patch for a required safe contained file.",
           "inputSchema": {
             "properties": {
@@ -50815,6 +51300,76 @@
                 "payload"
               ],
               "title": "agent_laneArguments",
+              "type": "object"
+            }
+          },
+          "type": "function"
+        },
+        {
+          "function": {
+            "description": "Run a bounded multi-role agent workflow with optional speculative hypothesis fan-in over durable child lineage.\n\nroles: ordered subset of the default chain (explorer, architect, editor, verifier, reviewer, integrator); aliases scout/researcher/general, planner/plan, coder/code, tester/build-test. Omit for the whole chain. timeout_seconds applies to each role step and each hypothesis child; the workflow deadline is that value times the number of steps.",
+            "name": "agent_workflow",
+            "parameters": {
+              "properties": {
+                "allow_write": {
+                  "default": false,
+                  "title": "Allow Write",
+                  "type": "boolean"
+                },
+                "hypotheses": {
+                  "anyOf": [
+                    {
+                      "items": {
+                        "type": "string"
+                      },
+                      "type": "array"
+                    },
+                    {
+                      "type": "string"
+                    }
+                  ],
+                  "default": "",
+                  "title": "Hypotheses"
+                },
+                "prompt": {
+                  "title": "Prompt",
+                  "type": "string"
+                },
+                "roles": {
+                  "anyOf": [
+                    {
+                      "items": {
+                        "type": "string"
+                      },
+                      "type": "array"
+                    },
+                    {
+                      "type": "string"
+                    }
+                  ],
+                  "default": "",
+                  "title": "Roles"
+                },
+                "timeout_seconds": {
+                  "default": 120.0,
+                  "title": "Timeout Seconds",
+                  "type": "number"
+                },
+                "workflow_id": {
+                  "default": "",
+                  "title": "Workflow Id",
+                  "type": "string"
+                },
+                "workspace_root": {
+                  "default": "",
+                  "title": "Workspace Root",
+                  "type": "string"
+                }
+              },
+              "required": [
+                "prompt"
+              ],
+              "title": "agent_workflowArguments",
               "type": "object"
             }
           },
@@ -57802,6 +58357,54 @@
         },
         {
           "function": {
+            "description": "Build a bounded, token-budgeted ranked repository symbol map with SHA-256 file evidence and relation hits. Read-only: indexes guarded repository files without executing code, starting subprocesses, or accessing the network.",
+            "name": "repo_ranked_map",
+            "parameters": {
+              "properties": {
+                "glob": {
+                  "default": "*",
+                  "title": "Glob",
+                  "type": "string"
+                },
+                "language": {
+                  "default": "",
+                  "title": "Language",
+                  "type": "string"
+                },
+                "max_files": {
+                  "default": 200,
+                  "title": "Max Files",
+                  "type": "integer"
+                },
+                "max_symbols": {
+                  "default": 2000,
+                  "title": "Max Symbols",
+                  "type": "integer"
+                },
+                "path": {
+                  "default": ".",
+                  "title": "Path",
+                  "type": "string"
+                },
+                "query": {
+                  "default": "",
+                  "title": "Query",
+                  "type": "string"
+                },
+                "token_budget": {
+                  "default": 2000,
+                  "title": "Token Budget",
+                  "type": "integer"
+                }
+              },
+              "title": "repo_ranked_mapArguments",
+              "type": "object"
+            }
+          },
+          "type": "function"
+        },
+        {
+          "function": {
             "description": "Read one bounded commit patch for a required safe contained file.",
             "name": "repo_show",
             "parameters": {
@@ -60607,13 +61210,13 @@
   },
   "sources": {
     "runtime/command_catalog.py": "55f0c863b38e1801b0bc5c60b0c997f4c2d6df7251e56798667394652e68e914",
-    "runtime/server.py": "d313ec12cf71347a9d6b545245267f2cd7286b6926be50ffbbcb3cb1aad6bd81",
+    "runtime/server.py": "ecfce95487cf123b367497ace00ab54a12ae8795ef61c524790ae65466ae4cfc",
     "sonder_runtime/application/tools/generated_catalogs.py": "332f23bad788ee427203c64a35f9e36affa2ec11af0ea08889ac9aaa821b0d89",
-    "sonder_runtime/bootstrap/native_mcp.py": "77a4e11595e5adbd784dcc67c050b549fd66b063514d3efb63a1735a3a5bc744",
+    "sonder_runtime/bootstrap/native_mcp.py": "4ecfc58cb26396b2f89de0f501792931e54ab69bce1ecb47d84aee4f7a24c0b5",
     "sonder_runtime/domain/common/events.py": "00cef1ef3a8f1add797633486103af8de9864f53a451447133a792422d52a208",
     "sonder_runtime/domain/operational_capabilities.py": "6f8f2083343ac1b0de076cd4d545b5f99602a9916c185bd15d965ffa0c405fe6",
     "sonder_runtime/interfaces/sdk/discovery.py": "db8aeca8dd84d06cbbf834495db30b211956393375676f23899a28685aea015b",
-    "sonder_runtime/platform/config.py": "026bda0bf88d6a9bd7777ab2989babb123a69d86c63f0b081650d80f4f0b6f31",
+    "sonder_runtime/platform/config.py": "8d845ffca4c2dfbf49a1aff12fe1b67b69ebefb2ca8fc947ed7bf7b5b4121d1f",
     "sonder_runtime/platform/memory_replication_config.py": "f9fc0a642812bdc456ac082f0f8c52f051822f0160e16882b634895feb0cea61"
   },
   "tool_source": "server.mcp._tool_manager.list_tools",
@@ -60917,6 +61520,73 @@
           "payload"
         ],
         "title": "agent_laneArguments",
+        "type": "object"
+      }
+    },
+    {
+      "description": "Run a bounded multi-role agent workflow with optional speculative hypothesis fan-in over durable child lineage.\n\nroles: ordered subset of the default chain (explorer, architect, editor, verifier, reviewer, integrator); aliases scout/researcher/general, planner/plan, coder/code, tester/build-test. Omit for the whole chain. timeout_seconds applies to each role step and each hypothesis child; the workflow deadline is that value times the number of steps.",
+      "name": "agent_workflow",
+      "parameters": {
+        "properties": {
+          "allow_write": {
+            "default": false,
+            "title": "Allow Write",
+            "type": "boolean"
+          },
+          "hypotheses": {
+            "anyOf": [
+              {
+                "items": {
+                  "type": "string"
+                },
+                "type": "array"
+              },
+              {
+                "type": "string"
+              }
+            ],
+            "default": "",
+            "title": "Hypotheses"
+          },
+          "prompt": {
+            "title": "Prompt",
+            "type": "string"
+          },
+          "roles": {
+            "anyOf": [
+              {
+                "items": {
+                  "type": "string"
+                },
+                "type": "array"
+              },
+              {
+                "type": "string"
+              }
+            ],
+            "default": "",
+            "title": "Roles"
+          },
+          "timeout_seconds": {
+            "default": 120.0,
+            "title": "Timeout Seconds",
+            "type": "number"
+          },
+          "workflow_id": {
+            "default": "",
+            "title": "Workflow Id",
+            "type": "string"
+          },
+          "workspace_root": {
+            "default": "",
+            "title": "Workspace Root",
+            "type": "string"
+          }
+        },
+        "required": [
+          "prompt"
+        ],
+        "title": "agent_workflowArguments",
         "type": "object"
       }
     },
@@ -67345,6 +68015,51 @@
           }
         },
         "title": "repo_logArguments",
+        "type": "object"
+      }
+    },
+    {
+      "description": "Build a bounded, token-budgeted ranked repository symbol map with SHA-256 file evidence and relation hits. Read-only: indexes guarded repository files without executing code, starting subprocesses, or accessing the network.",
+      "name": "repo_ranked_map",
+      "parameters": {
+        "properties": {
+          "glob": {
+            "default": "*",
+            "title": "Glob",
+            "type": "string"
+          },
+          "language": {
+            "default": "",
+            "title": "Language",
+            "type": "string"
+          },
+          "max_files": {
+            "default": 200,
+            "title": "Max Files",
+            "type": "integer"
+          },
+          "max_symbols": {
+            "default": 2000,
+            "title": "Max Symbols",
+            "type": "integer"
+          },
+          "path": {
+            "default": ".",
+            "title": "Path",
+            "type": "string"
+          },
+          "query": {
+            "default": "",
+            "title": "Query",
+            "type": "string"
+          },
+          "token_budget": {
+            "default": 2000,
+            "title": "Token Budget",
+            "type": "integer"
+          }
+        },
+        "title": "repo_ranked_mapArguments",
         "type": "object"
       }
     },

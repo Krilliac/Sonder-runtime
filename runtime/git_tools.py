@@ -421,13 +421,17 @@ def _runtime_fetch_arguments():
     reads repository configuration while it fetches.  Do not let a writable
     checkout turn a routine update check into credential-helper/askpass code
     execution, nor let a configured remote refspec create additional refs.
-    The explicit refspec below is the sole ref update this operation permits.
+    A configured ``fetch.bundleURI`` would download (or read) a bundle and
+    write ``refs/bundles/*`` before the remote is even contacted, so it is
+    cleared too.  The explicit refspec below is the sole ref update this
+    operation permits.
     """
     return [
         "-c", "remote.%s.uploadpack=" % RUNTIME_UPDATE_REMOTE,
         "-c", "core.sshCommand=",
         "-c", "credential.helper=",
         "-c", "core.askPass=",
+        "-c", "fetch.bundleURI=",
         "fetch", "--no-tags", "--prune", "--refmap=", RUNTIME_UPDATE_REMOTE,
         "+refs/heads/%s:refs/remotes/%s/%s" % (
             RUNTIME_UPDATE_BRANCH, RUNTIME_UPDATE_REMOTE, RUNTIME_UPDATE_BRANCH,

@@ -186,6 +186,11 @@ def default_home() -> Path:
     configured = _configured_home()
     if configured is not None:
         return configured
+    return environment_home()
+
+
+def environment_home() -> Path:
+    """The home derived from the environment/OS, ignoring the typed override."""
     override = env_home_override()
     if override:
         return Path(override).expanduser()
