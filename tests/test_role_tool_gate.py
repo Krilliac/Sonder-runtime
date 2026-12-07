@@ -302,10 +302,13 @@ def test_loop_precheck_is_unchanged_above_user(role):
 
 # --- preserved behaviour: developer, admin and the local-open operator -----
 
+# Admin-only operations that auto mode permits unattended (dangerous admin tools
+# like runtime_policy_update, update_system_profile, and elevate remain refused
+# unattended for both roles unless explicitly approved).
 _ADMIN_ONLY_AUTO = {
     "_ollama_pool_admin_page", "admin_accounts", "learn_preference",
     "permission_mode", "set_context_size", "tune_emotion_vectors",
-    "update_emotion_vectors", "update_system_profile",
+    "update_emotion_vectors",
 }
 
 
