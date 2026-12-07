@@ -38,6 +38,7 @@ what hid its types from the other seven in the previous run.
 """
 
 import os
+import re
 import sys
 
 # A method body the model has not filled yet. Chosen because it satisfies C#
@@ -79,6 +80,69 @@ def declarations(skeleton: str) -> str:
         line for line in collapsed.splitlines()
         if not line.strip().startswith("using ")
     ).strip()
+
+
+_LITERAL = re.compile(r"\"(?:\\.|[^\"\\])*\"|'(?:\\.|[^'\\])*'")
+
+
+def _brace_delta(line: str) -> int:
+    """Net `{`/`}` on a line, ignoring string and char literals and `//` comments."""
+    code = _LITERAL.sub("", line).split("//", 1)[0]
+    return code.count("{") - code.count("}")
+
+
+def _filled_body(existing: str, signature: str):
+    """The body text of the method declared by ``signature`` in ``existing``.
+
+    Returns None when the declaration is absent, ambiguous, or its braces do not
+    balance, so the caller can keep the file as it is rather than guess.
+    """
+    lines = existing.split("\n")
+    hits = [i for i, line in enumerate(lines) if line.strip() == signature]
+    if len(hits) != 1:
+        return None
+    depth = 0
+    opened = False
+    for index in range(hits[0], len(lines)):
+        depth += _brace_delta(lines[index])
+        if not opened:
+            if depth > 0:
+                opened = True
+                start = index + 1
+            continue
+        if depth <= 0:
+            return "\n".join(lines[start:index])
+    return None
+
+
+def rebase_filled(skel: str, existing: str):
+    """Adopt harness-owned changes in ``skel`` while keeping bodies already filled.
+
+    A project generated before the skeleton gained a member (the weapon controls,
+    for one) would otherwise keep its stale declarations, since only a reset
+    refreshes them and a reset discards every filled body.  A slot that is open
+    in ``skel`` but gone from ``existing`` was filled: its body is lifted out of
+    ``existing`` and spliced into the current skeleton.  Slots still open stay as
+    the new skeleton has them.
+
+    Returns ``(merged, problems)``.  ``problems`` names every filled slot whose
+    body could not be located; ``merged`` is then ``existing`` unchanged, since a
+    partial merge would silently drop work.
+    """
+    still_open = set(body_names(existing))
+    merged = skel
+    problems = []
+    for name in body_names(skel):
+        if name in still_open:
+            continue
+        body = _filled_body(existing, signature_of(skel, name))
+        if body is None or not body.strip():
+            problems.append(name)
+            continue
+        merged = splice(merged, name, body)
+    if problems:
+        return existing, problems
+    return merged, problems
 
 
 CLASSKIT = """\

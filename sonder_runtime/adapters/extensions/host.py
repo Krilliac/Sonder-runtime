@@ -20,9 +20,11 @@ from sonder_runtime.platform.runtime_threads import ThreadOwnershipRefused
 
 from dataclasses import dataclass
 import json
+import logging
 import os
 from pathlib import Path
 import queue
+import shutil
 import subprocess
 import threading
 from typing import Any, Mapping, Sequence
@@ -33,8 +35,73 @@ from .memory_limits import (
     NativeExtensionMemoryLimiter,
 )
 
+logger = logging.getLogger(__name__)
+
 _MAX_JSON_DEPTH = 256
 _MAX_SANITIZE_NODES = 10_000
+
+# Declared permissions are validated here and the one the host can enforce at
+# the OS level is "subprocess": without it the child runs in a Windows job
+# object that allows no process besides the interpreter itself.  That job
+# object exists only on Windows: elsewhere (and with an injected popen or
+# limiter) nothing caps the child's processes, the host logs that once and
+# reports it through ``ExtensionHost.process_containment_enforced``.  The other
+# declared permissions (network, filesystem.*, native, ...) are recorded for
+# the grant path but NOT enforced: an in-process Python hook is not a security
+# boundary, so this module does not pretend to fence file or network access.
+KNOWN_EXTENSION_PERMISSIONS = frozenset({
+    "network",
+    "filesystem",
+    "filesystem.read",
+    "filesystem.write",
+    "read",
+    "write",
+    "subprocess",
+    "native",
+})
+
+
+def _validate_permissions(permissions: Sequence[str] | None) -> tuple[str, ...]:
+    if permissions is None:
+        return ()
+    if isinstance(permissions, (str, bytes)):
+        raise TypeError("extension permissions must be a sequence of strings")
+    normalized: list[str] = []
+    for item in permissions:
+        if not isinstance(item, str) or not item:
+            raise ValueError("extension permissions must be non-empty strings")
+        if item not in KNOWN_EXTENSION_PERMISSIONS:
+            raise ValueError(f"unsupported extension permission: {item!r}")
+        if item not in normalized:
+            normalized.append(item)
+    return tuple(normalized)
+
+
+def _platform_supports_job_containment() -> bool:
+    """Return whether this platform has the job-object process containment.
+
+    The POSIX variant would need a ``preexec_fn`` in a multithreaded server
+    and a ``/proc`` scan per launch, so POSIX keeps the plain memory-limit
+    path and the declared ``subprocess`` permission is not enforced there.
+    """
+    return os.name == "nt"
+
+
+def _venv_launcher_extra_processes(executable: str) -> int:
+    """Return how many extra processes a Windows venv launcher legitimately adds.
+
+    ``<venv>/Scripts/python.exe`` is a redirector that starts the base
+    interpreter as a child, so a job limited to one process would kill the
+    extension before its handshake.  A launcher is recognised by the
+    ``pyvenv.cfg`` that sits beside its ``Scripts`` directory.
+    """
+    if os.name != "nt":
+        return 0
+    resolved = shutil.which(executable) or executable
+    try:
+        return 1 if (Path(resolved).resolve().parent.parent / "pyvenv.cfg").is_file() else 0
+    except OSError:
+        return 0
 
 
 def _reject_json_constant(token: str) -> Any:
@@ -144,6 +211,7 @@ class ExtensionHostLimits:
     max_restarts: int = 2
     max_crashes: int = 3
     memory_limit_bytes: int | None = None
+    permissions: tuple[str, ...] | None = None
 
     def __post_init__(self) -> None:
         for value, name in (
@@ -167,6 +235,10 @@ class ExtensionHostLimits:
             or self.memory_limit_bytes <= 0
         ):
             raise ValueError("memory_limit_bytes must be a positive integer when set")
+        if self.permissions is not None:
+            if not isinstance(self.permissions, tuple):
+                raise TypeError("permissions must be a tuple of strings when set")
+            _validate_permissions(self.permissions)
 
 
 @dataclass(frozen=True, slots=True)
@@ -189,6 +261,7 @@ class ExtensionHost:
         limits: ExtensionHostLimits | None = None,
         cwd: str | os.PathLike[str] | None = None,
         env: Mapping[str, str] | None = None,
+        permissions: Sequence[str] | None = None,
         popen=subprocess.Popen,
         memory_limiter: MemoryLimiter | None = None,
     ) -> None:
@@ -201,6 +274,10 @@ class ExtensionHost:
             raise ValueError("extension host environment must contain string pairs")
         self._argv = tuple(argv)
         self._limits = limits or ExtensionHostLimits()
+        effective_permissions = (
+            permissions if permissions is not None else self._limits.permissions
+        )
+        self._permissions = _validate_permissions(effective_permissions)
         self._cwd = Path(cwd) if cwd is not None else None
         self._env = dict(env) if env is not None else None
         self._popen = popen
@@ -212,11 +289,30 @@ class ExtensionHost:
         self._crashes = 0
         self._calls = 0
         self._next_id = 1
+        self._containment_gap_reported = False
         self._lock = threading.RLock()
 
     @property
     def stats(self) -> ExtensionHostStats:
         return ExtensionHostStats(self._launches, self._restarts, self._crashes, self._calls)
+
+    @property
+    def process_containment_enforced(self) -> bool:
+        """Whether launches run inside the OS job object that caps child processes.
+
+        False means the declared ``subprocess`` permission is not enforced:
+        the child may start any number of processes.
+        """
+        return self._containment_gap() is None
+
+    def _containment_gap(self) -> str | None:
+        if not _platform_supports_job_containment():
+            return "platform has no job-object containment"
+        if self._popen is not subprocess.Popen:
+            return "custom popen"
+        if not isinstance(self._memory_limiter, NativeExtensionMemoryLimiter):
+            return "non-native memory limiter"
+        return None
 
     def start(self) -> None:
         """Launch the child and require its bounded startup handshake."""
@@ -277,16 +373,49 @@ class ExtensionHost:
             "stdout": subprocess.PIPE,
             "stderr": subprocess.DEVNULL,
         }
+        # Job-object containment is Windows-only (see
+        # _platform_supports_job_containment); without it the launch keeps the
+        # plain memory-limit path and says so once per host.
+        containment_gap = self._containment_gap()
+        use_native_containment = containment_gap is None
+        if containment_gap is not None and not self._containment_gap_reported:
+            self._containment_gap_reported = True
+            logger.warning(
+                f"extension process containment not enforced, reason={containment_gap!r}, "
+                f"declared_permissions={self._permissions!r}: the subprocess permission is not "
+                f"enforced and the extension may start any number of processes"
+            )
+        process_limit = (
+            16 if "subprocess" in self._permissions
+            else 1 + _venv_launcher_extra_processes(self._argv[0])
+        )
         if self._popen is subprocess.Popen:
             if os.name == "nt":
                 popen_kwargs["creationflags"] = getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0)
             else:
                 popen_kwargs["start_new_session"] = True
+        if use_native_containment:
+            containment_opts = self._memory_limiter.launch_options(
+                self._limits.memory_limit_bytes, process_limit,
+            )
+            if "creationflags" in containment_opts:
+                popen_kwargs["creationflags"] = (
+                    popen_kwargs.get("creationflags", 0) | containment_opts["creationflags"]
+                )
+            if "preexec_fn" in containment_opts:
+                popen_kwargs["preexec_fn"] = containment_opts["preexec_fn"]
         process = self._popen(list(self._argv), **popen_kwargs)
         self._process = process
         self._launches += 1
         try:
-            if self._limits.memory_limit_bytes is not None:
+            if use_native_containment:
+                self._memory_token = self._memory_limiter.apply_process_limits(
+                    process,
+                    self._limits.memory_limit_bytes,
+                    process_limit,
+                )
+                self._memory_limiter.resume(process)
+            elif self._limits.memory_limit_bytes is not None:
                 self._memory_token = self._memory_limiter.apply(
                     process, self._limits.memory_limit_bytes
                 )
@@ -391,10 +520,6 @@ class ExtensionHost:
         token = self._memory_token if self._process is process else None
         if token is not None:
             self._memory_token = None
-            try:
-                token.close()
-            except Exception:
-                pass
         if process.poll() is None:
             try:
                 process.terminate()
@@ -411,6 +536,11 @@ class ExtensionHost:
                     process.wait(timeout=0.5)
                 except subprocess.TimeoutExpired:
                     pass
+        if token is not None:
+            try:
+                token.close()
+            except Exception:
+                pass
         for stream in (process.stdin, process.stdout):
             if stream is not None:
                 try:
@@ -428,4 +558,5 @@ __all__ = [
     "ExtensionHostProtocolError",
     "ExtensionHostStats",
     "ExtensionHostTimeout",
+    "KNOWN_EXTENSION_PERMISSIONS",
 ]
