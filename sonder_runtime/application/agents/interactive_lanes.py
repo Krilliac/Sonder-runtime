@@ -112,6 +112,7 @@ _LANE_READ_TOOLS = frozenset(
 # tools may not modify them; the operator owns them.
 _INSTRUCTION_FILE_NAMES = frozenset({"agents.md", "zero.md"})
 _INSTRUCTION_DIRECTORIES = frozenset({".zero"})
+_SKILL_FILE_NAME = "skill.md"
 
 
 def _prefix_timing_stats(response):
@@ -178,7 +179,7 @@ def _index_recent_tool_context(recent_tool_context):
 
 
 def _instruction_path(path, root):
-    """Whether *path* (resolved, inside *root*) is a project instruction file."""
+    """Whether *path* (resolved, inside *root*) is a project instruction or skill file."""
     try:
         parts = path.relative_to(root).parts
     except ValueError:
@@ -186,9 +187,23 @@ def _instruction_path(path, root):
     if not parts:
         return False
     first = parts[0].casefold()
-    return first in _INSTRUCTION_DIRECTORIES or (
+    if first in _INSTRUCTION_DIRECTORIES or (
         len(parts) == 1 and first in _INSTRUCTION_FILE_NAMES
-    )
+    ):
+        return True
+    return parts[-1].casefold() == _SKILL_FILE_NAME
+
+
+def _contains_skill_manifest(path, root):
+    """Whether *path* is a workspace subdirectory directly holding a SKILL.md."""
+    if path == root:
+        return False
+    try:
+        if not path.is_dir():
+            return False
+        return any(child.name.casefold() == _SKILL_FILE_NAME for child in path.iterdir())
+    except OSError:
+        return False
 
 
 _WAIT_LOCK = threading.Lock()
@@ -2636,7 +2651,10 @@ class AgentLaneService:
                 modifies = name not in _LANE_READ_TOOLS and not (
                     name == "file_copy" and key == "source"
                 )
-                if modifies and _instruction_path(resolved, root):
+                if modifies and (
+                    _instruction_path(resolved, root)
+                    or _contains_skill_manifest(resolved, root)
+                ):
                     raise PermissionError(
                         "lane tools cannot modify project instruction files"
                     )

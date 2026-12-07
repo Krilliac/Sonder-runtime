@@ -15,7 +15,8 @@ from typing import Iterable
 
 
 _NAME = re.compile(r"^[a-z][a-z0-9._-]{0,127}$")
-_DEFAULT_ORDER = ("bundled", "global", "project", "configured")
+_DEFAULT_ORDER = ("project", "bundled", "global", "configured")
+_PROJECT_OVERRIDE_ORDER = ("bundled", "global", "project", "configured")
 _MAX_MANIFEST_HEADER_BYTES = 16 * 1024
 
 
@@ -68,10 +69,16 @@ class ProgressiveSkillRegistry:
         self.refresh()
 
     @classmethod
-    def from_roots(cls, roots: dict[str, Path | str]) -> "ProgressiveSkillRegistry":
-        """Build a registry in canonical bundled-to-configured precedence."""
-        sources = [SkillSource(kind, Path(roots[kind])) for kind in _DEFAULT_ORDER if kind in roots]
-        sources.extend(SkillSource(kind, Path(root)) for kind, root in roots.items() if kind not in _DEFAULT_ORDER)
+    def from_roots(
+        cls,
+        roots: dict[str, Path | str],
+        *,
+        allow_project_override: bool = False,
+    ) -> "ProgressiveSkillRegistry":
+        """Build a registry where project skills cannot shadow bundled/global by default."""
+        order = _PROJECT_OVERRIDE_ORDER if allow_project_override else _DEFAULT_ORDER
+        sources = [SkillSource(kind, Path(roots[kind])) for kind in order if kind in roots]
+        sources.extend(SkillSource(kind, Path(root)) for kind, root in roots.items() if kind not in order)
         return cls(sources)
 
     def refresh(self) -> None:

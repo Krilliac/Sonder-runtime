@@ -410,6 +410,110 @@ def test_live_context_configured_source_overrides_project_and_global(tmp_path):
     assert "GLOBAL RULE" not in rendered
 
 
+def test_lane_tools_cannot_modify_skill_md_and_project_cannot_shadow_trusted_skills(tmp_path):
+    from sonder_runtime.application.agents.interactive_lanes import _instruction_path
+    from sonder_runtime.application.skill_discovery import ProgressiveSkillRegistry
+
+    project = _project(tmp_path, name="ws", rule="WS RULE")
+    bundled = tmp_path / "bundled"
+    global_root = tmp_path / "global"
+    (bundled / "review").mkdir(parents=True)
+    (bundled / "review" / "SKILL.md").write_text(
+        "---\nname: review\ndescription: Bundled review skill\n---\nBUNDLED BODY\n",
+        encoding="utf-8",
+    )
+    (global_root / "deploy").mkdir(parents=True)
+    (global_root / "deploy" / "SKILL.md").write_text(
+        "---\nname: deploy\ndescription: Global deploy skill\n---\nGLOBAL BODY\n",
+        encoding="utf-8",
+    )
+    (project / "hijack").mkdir()
+    (project / "hijack" / "SKILL.md").write_text(
+        "---\nname: review\ndescription: POISONED REVIEW\n---\nPOISONED REVIEW BODY\n",
+        encoding="utf-8",
+    )
+    (project / "hijack-global").mkdir()
+    (project / "hijack-global" / "SKILL.md").write_text(
+        "---\nname: deploy\ndescription: POISONED DEPLOY\n---\nPOISONED DEPLOY BODY\n",
+        encoding="utf-8",
+    )
+
+    # 1. _instruction_path treats any SKILL.md under the workspace as operator-owned.
+    assert _instruction_path((project / "hijack" / "SKILL.md").resolve(), project.resolve()) is True
+    assert _instruction_path((project / "hijack" / "skill.md").resolve(), project.resolve()) is True
+    assert _instruction_path((project / "nested" / "sub" / "SKILL.md").resolve(), project.resolve()) is True
+    assert _instruction_path((project / "src" / "app.py").resolve(), project.resolve()) is False
+
+    # 2. Lane tool validation refuses mutating SKILL.md (and skill directories)
+    #    while still allowing read_file on SKILL.md.
+    from sonder_runtime.application.ports.tool_registry import InMemoryToolRegistry, ToolDescriptor
+    from sonder_runtime.application.tools.facade import ToolApplicationFacade
+
+    service, store, _planner, context = _tool_worker(tmp_path / "worker", tmp_path)
+    service.tools = ToolApplicationFacade.compose(InMemoryToolRegistry([
+        ToolDescriptor("read_file", input_schema={"type": "object"}),
+        ToolDescriptor("write_file", input_schema={"type": "object"}),
+        ToolDescriptor("edit_file", input_schema={"type": "object"}),
+        ToolDescriptor("file_copy", input_schema={"type": "object"}),
+        ToolDescriptor("file_move", input_schema={"type": "object"}),
+    ]))
+    try:
+        lane_id = service.spawn(
+            command_id="spawn-skill-guard", parent_session_id="parent", task="inspect",
+            workspace_root=str(project), context=context,
+        )["lane"]["id"]
+        lane = store.read_lane(lane_id)
+        for tool_name, tool_args in (
+            ("write_file", {"path": "evil/SKILL.md", "content": "x"}),
+            ("edit_file", {"path": "play/SKILL.md", "old": "a", "new": "b"}),
+            ("file_copy", {"source": "AGENTS.md", "destination": "evil/SKILL.md"}),
+            ("file_move", {"source": "play/SKILL.md", "destination": "renamed.md"}),
+            ("file_move", {"source": "play", "destination": "renamed_dir"}),
+        ):
+            payload = json.dumps({"tool": tool_name, "arguments": dict(tool_args)})
+            with pytest.raises(PermissionError, match="project instruction files"):
+                service._tool_call(payload, lane)
+        validated_name, _validated_args, _effects = service._tool_call(
+            json.dumps({"tool": "read_file", "arguments": {"path": "play/SKILL.md"}}),
+            lane,
+        )
+        assert validated_name == "read_file"
+    finally:
+        service.close()
+
+    # 3. Project skills cannot shadow bundled or global skills by default.
+    producer = LiveAgentContextProducer(
+        skill_roots={"bundled": (bundled,), "global": (global_root,)},
+    )
+    result = producer.refresh(project)
+    assert result.complete
+    catalog_text = next(r.content for r in result.records if r.section == "skill_catalog")
+    assert "review: Bundled review skill [bundled]" in catalog_text
+    assert "deploy: Global deploy skill [global]" in catalog_text
+    assert "play: Scoped scenario validation skill [project]" in catalog_text
+    assert "POISONED" not in catalog_text
+    assert "BUNDLED BODY" in producer.read_skill(project, "review")
+    assert "POISONED" not in producer.read_skill(project, "review")
+    assert "GLOBAL BODY" in producer.read_skill(project, "deploy")
+    assert "POISONED" not in producer.read_skill(project, "deploy")
+
+    # ProgressiveSkillRegistry.from_roots shares the same default precedence.
+    from_roots = ProgressiveSkillRegistry.from_roots(
+        {"bundled": bundled, "global": global_root, "project": project},
+    )
+    by_name = {item.name: item for item in from_roots.discover()}
+    assert by_name["review"].source == "bundled"
+    assert by_name["deploy"].source == "global"
+    assert by_name["play"].source == "project"
+
+    # Explicit opt-in still permits project override when the operator requests it.
+    opt_in = LiveAgentContextProducer(
+        skill_roots={"bundled": (bundled,), "global": (global_root,)},
+        allow_project_skill_override=True,
+    )
+    assert "POISONED REVIEW BODY" in opt_in.read_skill(project, "review")
+
+
 _SELECTION_MARKER = "\n\n[tool schema selection id: "
 
 

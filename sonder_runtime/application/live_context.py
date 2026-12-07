@@ -74,6 +74,7 @@ class LiveAgentContextProducer:
         max_skills: int = MAX_SKILLS,
         max_catalog_bytes: int = MAX_CATALOG_BYTES,
         max_skill_bytes: int = MAX_SKILL_BYTES,
+        allow_project_skill_override: bool = False,
     ) -> None:
         if not 1 <= max_skills <= MAX_SKILLS:
             raise ValueError("max_skills is out of bounds")
@@ -81,11 +82,14 @@ class LiveAgentContextProducer:
             raise ValueError("max_catalog_bytes is out of bounds")
         if type(max_skill_bytes) is not int or not 1 <= max_skill_bytes <= MAX_SKILL_BYTES:
             raise ValueError("max_skill_bytes is out of bounds")
+        if type(allow_project_skill_override) is not bool:
+            raise ValueError("allow_project_skill_override must be a boolean")
         self._instruction_roots = self._normalize(instruction_roots or {})
         self._skill_roots = self._normalize(skill_roots or {})
         self._max_skills = max_skills
         self._max_catalog_bytes = max_catalog_bytes
         self._max_skill_bytes = max_skill_bytes
+        self._allow_project_skill_override = allow_project_skill_override
         self._last_good: dict[Path, LiveContextResult] = {}
 
     @classmethod
@@ -138,18 +142,25 @@ class LiveAgentContextProducer:
         return sources
 
     @staticmethod
-    def _skill_sources(values: Mapping[str, tuple[Path, ...]], project: Path):
-        sources = [
+    def _skill_sources(
+        values: Mapping[str, tuple[Path, ...]],
+        project: Path,
+        *,
+        allow_project_override: bool = False,
+    ):
+        bundled_and_global = [
             SkillSource(kind, root)
             for kind in ("bundled", "global")
             for root in values.get(kind, ())
         ]
-        sources.append(SkillSource("project", project))
-        sources.extend(
+        project_source = [SkillSource("project", project)]
+        configured = [
             SkillSource("configured", root)
             for root in values.get("configured", ())
-        )
-        return sources
+        ]
+        if allow_project_override:
+            return [*bundled_and_global, *project_source, *configured]
+        return [*project_source, *bundled_and_global, *configured]
 
     @staticmethod
     def _inside(path: Path, root: Path) -> bool:
@@ -213,12 +224,17 @@ class LiveAgentContextProducer:
             for source_root in roots:
                 if not source_root.is_dir() or self._is_redirected(source_root):
                     raise ValueError("configured context source is unavailable")
+        skill_sources = self._skill_sources(
+            self._skill_roots,
+            root,
+            allow_project_override=self._allow_project_skill_override,
+        )
         if strict:
-            for source in self._skill_sources(self._skill_roots, root):
+            for source in skill_sources:
                 if source.root.is_dir():
                     self._check_redirected_skill_entries(source.root)
         skills = ProgressiveSkillRegistry(
-            self._skill_sources(self._skill_roots, root),
+            skill_sources,
             max_entries=self._max_skills,
             require_complete=True,
         )
