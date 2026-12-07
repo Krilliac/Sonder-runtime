@@ -475,27 +475,50 @@ def login(
     if row["banned"]:
         login_throttle.record_failure(throttle_key)
         raise PermissionError("account is banned")
+    # The row above was read outside any transaction and the password check
+    # takes a while.  The in-process account lock cannot stop another process
+    # (an MCP server beside serve) from banning the account in that window, so
+    # issue the session under SQLite's cross-process write lock and re-read
+    # the ban flag inside it: a ban either commits first (login refused) or
+    # after this commit (its revoke then catches the new session).
+    conn.execute("BEGIN IMMEDIATE")
+    try:
+        current = conn.execute(
+            "SELECT banned FROM accounts WHERE username=?", (username,)
+        ).fetchone()
+        if current is None:
+            conn.rollback()
+            login_throttle.record_failure(throttle_key)
+            raise ValueError("invalid username or password")
+        if current["banned"]:
+            conn.rollback()
+            login_throttle.record_failure(throttle_key)
+            raise PermissionError("account is banned")
+        now = _now()
+        token = _new_token()
+        # Two statements, each served by its own index (an OR across columns is a
+        # full scan).  Expiry matches ``authenticate``: a session whose expires_ts
+        # equals now is still live, so only ``expires_ts < now`` is pruned.
+        conn.execute("DELETE FROM account_sessions WHERE expires_ts < ?", (now,))
+        conn.execute(
+            "DELETE FROM account_sessions WHERE revoked = 1 AND created_ts <= ?",
+            (now - SESSION_REVOKED_GRACE_SECONDS,),
+        )
+        conn.execute(
+            "INSERT INTO account_sessions(token_hash, username, created_ts, expires_ts) "
+            "VALUES(?, ?, ?, ?)",
+            (_hash_token(token), username, now, now + SESSION_TTL_SECONDS),
+        )
+        conn.execute("UPDATE accounts SET last_login_ts=? WHERE username=?", (now, username))
+        conn.commit()
+    except BaseException:
+        if conn.in_transaction:
+            conn.rollback()
+        raise
     # A forwarded request resolving to loopback is not the direct operator:
     # never mark the loopback address familiar from it.
     familiar_ip = None if forwarded and login_throttle.is_loopback(client_ip) else client_ip
     login_throttle.record_success(throttle_key, familiar_ip)
-    now = _now()
-    token = _new_token()
-    # Two statements, each served by its own index (an OR across columns is a
-    # full scan).  Expiry matches ``authenticate``: a session whose expires_ts
-    # equals now is still live, so only ``expires_ts < now`` is pruned.
-    conn.execute("DELETE FROM account_sessions WHERE expires_ts < ?", (now,))
-    conn.execute(
-        "DELETE FROM account_sessions WHERE revoked = 1 AND created_ts <= ?",
-        (now - SESSION_REVOKED_GRACE_SECONDS,),
-    )
-    conn.execute(
-        "INSERT INTO account_sessions(token_hash, username, created_ts, expires_ts) "
-        "VALUES(?, ?, ?, ?)",
-        (_hash_token(token), username, now, now + SESSION_TTL_SECONDS),
-    )
-    conn.execute("UPDATE accounts SET last_login_ts=? WHERE username=?", (now, username))
-    conn.commit()
     return token, public_account(conn, username)
 
 

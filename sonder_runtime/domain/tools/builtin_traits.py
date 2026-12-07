@@ -15,7 +15,8 @@ from .traits import ToolTraits, TriState, traits_from_effects
 READ_ONLY_TOOLS = frozenset({
     "tool_help", "file_check", "claim_check", "cloud_models_status",
     "file_policy", "workspace_inventory", "workspace_compare", "directory_tree",
-    "file_find", "dependency_inventory", "repository_symbol_index", "log_inspect",
+    "file_find", "dependency_inventory", "repo_ranked_map", "repository_symbol_index",
+    "log_inspect",
     "file_read", "file_digest", "directory_digest", "file_read_range", "context_pack",
     "repo_status", "repo_diff", "repo_log", "repo_show", "repo_blame", "project_detect",
     "data_inspect", "data_query", "archive_list", "artifact_risk_inspect", "verify_artifact",
@@ -42,6 +43,7 @@ READ_ONLY_TOOLS = frozenset({
     "build_fix_result", "crash_triage", "profile_digest", "debug_run_result",
     "process_list", "process_memory_risk_inspect", "approximate_location_lookup",
     "compute_status", "compute_artifact_fetch", "tool_search", "reference_search",
+    "load_skill",
 })
 
 _ALIASES = {
@@ -66,6 +68,7 @@ _LOCAL_READS = _PARALLEL_READS | frozenset({
     "workspace_inventory", "environment_status", "toolchain_status", "tool_inventory",
     "hardware_profile", "file_policy", "repo_status", "repo_diff", "artifact_risk_inspect",
     "process_list", "process_memory_risk_inspect", "cloud_models_status",
+    "load_skill",
 })
 _NETWORK = frozenset({"web_search", "web_fetch", "weather_lookup", "approximate_location_lookup"})
 _DESTRUCTIVE = frozenset({
