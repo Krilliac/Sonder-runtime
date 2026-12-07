@@ -640,19 +640,24 @@ def test_huge_valid_allowlist_parses_linearly_and_is_exact():
     # wall-clock bound: a fixed 2 s limit failed on loaded CI runners (2.33 s under
     # xdist) with no regression. Ten parses of 5,000 entries do the same work as one
     # parse of 50,000 when parsing is linear; a quadratic parse makes the one large
-    # parse about ten times dearer than the ten small ones together.
+    # parse about ten times dearer than the ten small ones together. Each side is
+    # the best of three runs, and the small side is floored at 20 ms because
+    # process_time ticks in ~15.6 ms steps on Windows.
+    def _cpu(fn) -> float:
+        best = float("inf")
+        for _ in range(3):
+            started = time.process_time()
+            fn()
+            best = min(best, time.process_time() - started)
+        return best
+
     small_doc = _doc(*[_e(f"tool_{i}") for i in range(5_000)])
-    started = time.process_time()
-    for _ in range(10):
-        public_policy.parse_allowlist(small_doc)
-    small_total = time.process_time() - started
     names = [f"tool_{i}" for i in range(50_000)]
     large_doc = _doc(*[_e(n) for n in names])
-    started = time.process_time()
+    small_total = _cpu(lambda: [public_policy.parse_allowlist(small_doc) for _ in range(10)])
+    large = _cpu(lambda: public_policy.parse_allowlist(large_doc))
+    assert large < 3 * max(small_total, 0.02), (large, small_total)
     parsed = public_policy.parse_allowlist(large_doc)
-    large = time.process_time() - started
-    # process_time can tick in ~16 ms steps on Windows, so floor the small total.
-    assert large < 4 * max(small_total, 0.05), (large, small_total)
     assert parsed == frozenset(names) and len(parsed) == 50_000
     assert public_policy.decide_tool("tool_49999", "user", parsed) == public_policy.ToolAllowed()
     assert isinstance(public_policy.decide_tool("tool_50000", "user", parsed), public_policy.ToolRefused)
