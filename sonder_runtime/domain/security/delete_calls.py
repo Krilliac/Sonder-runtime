@@ -40,7 +40,7 @@ from collections.abc import Mapping
 from typing import Any
 
 #: Tools that delete files by name.
-DELETE_TOOLS = frozenset({"file_delete"})
+DELETE_TOOLS = frozenset({"file_delete", "scratchpad_delete"})
 
 #: Tools that start a host program or run code, and so can delete a file
 #: without ``file_delete``.

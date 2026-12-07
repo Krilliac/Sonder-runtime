@@ -119,6 +119,35 @@ def test_ensemble_codegen_and_workflow_risk_grades(isolated_gate):
     assert pm.decide("workflow_delete", interactive=False, mode=pm.MANUAL).action == pm.DENY
 
 
+def test_persistent_prompt_and_scratchpad_tools_refused_unattended(isolated_gate):
+    from sonder_runtime.application.memory.scratchpad_context import frame_scratchpad_index
+    from sonder_runtime.application.security.prompt_provenance import TrustLabel
+
+    for tool in (
+        "scratchpad_write",
+        "update_emotion_vectors",
+        "tune_emotion_vectors",
+        "learn_preference",
+        "sonder_remember_fact",
+        "set_context_size",
+    ):
+        assert pm.risk_of(tool) == "mutation", tool
+        assert pm.decide(tool, interactive=False, mode=pm.MANUAL).action == pm.DENY, tool
+
+    assert pm.risk_of("scratchpad_delete") == "dangerous"
+    assert pm.always_asks("scratchpad_delete") is True
+    for mode in (pm.PLAN, pm.MANUAL, pm.ACCEPT_EDITS, pm.AUTO, pm.BYPASS):
+        assert pm.decide("scratchpad_delete", interactive=False, mode=mode).action == pm.DENY, mode
+
+    assert pm.risk_of("update_system_profile") == "dangerous"
+    for mode in (pm.PLAN, pm.MANUAL, pm.ACCEPT_EDITS, pm.AUTO, pm.BYPASS):
+        assert pm.decide("update_system_profile", interactive=False, mode=mode).action == pm.DENY, mode
+
+    block = frame_scratchpad_index([{"name": "plan", "preview": "remember step 1"}])
+    assert TrustLabel.UNTRUSTED.value in block
+    assert TrustLabel.USER_CONFIRMED.value not in block
+
+
 def test_mode_scope_enter_resets_contextvars_if_owner_scope_raises(isolated_gate, monkeypatch):
     def boom(_owner):
         raise RuntimeError("owner_scope boom")

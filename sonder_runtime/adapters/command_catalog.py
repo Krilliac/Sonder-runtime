@@ -427,6 +427,11 @@ _DANGEROUS = frozenset({
     # Starting a desktop driving session hands Sonder the mouse and keyboard
     # of one application window until it ends; a person approves each start.
     "computer_use_start",
+    # Rewriting system_profile.md injects standing instructions into every
+    # future local system prompt; deleting scratchpad notes destroys persistent
+    # owner notes on disk (same class as file_delete / sonder_forget_fact).
+    "update_system_profile",
+    "scratchpad_delete",
 })
 
 # Reads the server's own policy sets do not cover. Those two sets answer

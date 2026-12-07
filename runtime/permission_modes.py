@@ -894,7 +894,17 @@ EXECUTION_COMMANDS = frozenset({"runwindow", "play"})
 # Registered tools that mutate persistent state (outside _WORK_MUTATION_TOOLS)
 # and must grade ``mutation`` rather than ``ask`` so unattended callers cannot
 # auto-run them in ``manual`` mode.
-MUTATION_TOOLS = frozenset({"workflow_save", "workflow_delete"})
+MUTATION_TOOLS = frozenset({
+    "workflow_save",
+    "workflow_delete",
+    "scratchpad_write",
+    "scratchpad_delete",
+    "update_emotion_vectors",
+    "tune_emotion_vectors",
+    "learn_preference",
+    "sonder_remember_fact",
+    "set_context_size",
+})
 
 # Tools that need OS administrator rights UNCONDITIONALLY -- just being
 # invoked, regardless of what they are asked to do. Refused unless elevation
@@ -986,7 +996,9 @@ DURABLE_AUTHORITY_TOOLS = frozenset({
 # prompt is not. Bypass holds these as it holds the durable-authority tools: an
 # unattended caller is refused, the console is asked, and an explicit allow
 # rule still lets them run, as in every other mode.
-BYPASS_HELD_TOOLS = DURABLE_AUTHORITY_TOOLS | frozenset({"cloud_opt_in"})
+BYPASS_HELD_TOOLS = DURABLE_AUTHORITY_TOOLS | frozenset({
+    "cloud_opt_in", "update_system_profile",
+})
 
 # Consent that only a person may give. ``cloud_opt_in on`` sets
 # ``SONDER_ALLOW_CLOUD=1`` for the whole process, so every later ``cloud-*``
