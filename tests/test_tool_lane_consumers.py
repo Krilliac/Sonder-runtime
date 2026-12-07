@@ -270,3 +270,21 @@ def test_arena_skeleton_refuses_a_denied_model_override(monkeypatch, tmp_path, c
     assert driver.main() == 2
     assert DENIED in capsys.readouterr().out
     assert asked.calls == []
+
+
+def test_arena_skeleton_validates_only_before_importing_the_runtime(monkeypatch, tmp_path, capsys):
+    """A typo in ``--only`` is diagnosed even when the runtime cannot be imported."""
+    monkeypatch.setitem(sys.modules, "server", None)  # `import server` raises ImportError
+    sys.path.insert(0, str(EXAMPLE))
+    try:
+        try:
+            driver = load(EXAMPLE / "build_skeleton.py", "arena_shooter_skeleton_lazy_server")
+        except ImportError as exc:
+            pytest.fail("importing the driver imported the runtime: %s" % exc)
+    finally:
+        sys.path.remove(str(EXAMPLE))
+    monkeypatch.setattr(
+        sys, "argv", ["build_skeleton.py", "--project", str(tmp_path), "--only", "Nope.cs"],
+    )
+    assert driver.main() == 2
+    assert "no such file in skeleton: Nope.cs" in capsys.readouterr().out

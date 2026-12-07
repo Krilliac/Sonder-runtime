@@ -48,10 +48,11 @@ def _facade(*, allow_start: bool = True):
     return ExtensionApplicationFacade(ExtensionRegistry(), manager), manager
 
 
-def _trusted_facade():
+def _trusted_facade(*, allow_start: bool = True):
     manifest = ExtensionManifest(
         ExtensionIdentity("installed", "sonder"), "1.0.0", "extension-v1",
         resources=ExtensionResources(128 * 1024 * 1024),
+        argv=(sys.executable, "-c", SERVER),
     )
     digest = manifest.digest()
     inventory = ProvenanceInventory.build([ExtensionProvenance(
@@ -65,7 +66,7 @@ def _trusted_facade():
         manifest, scope="global",
         artifact=ExtensionArtifactReceipt("C:/staging/installed.pkg", sha256(b"artifact").hexdigest(), 8),
     )
-    facade, manager = _facade()
+    facade, manager = _facade(allow_start=allow_start)
     facade._registry = registry
     return facade, manager
 
@@ -82,10 +83,13 @@ def test_facade_requires_explicit_typed_authority_for_every_operation():
 
 
 def test_facade_exposes_complete_ephemeral_lifecycle_without_promotion():
-    facade, manager = _facade()
+    facade, manager = _trusted_facade()
     authority = _authority("define", "inspect", "start", "stop", "delete")
     try:
-        defined = facade.define("trial", (sys.executable, "-c", SERVER), authority=authority)
+        defined = facade.define(
+            "trial", (sys.executable, "-c", SERVER),
+            extension_id="sonder.installed", authority=authority,
+        )
         assert facade.inspect("trial", authority).state == "defined"
         assert facade.start("trial", authority).state == "running"
         assert facade.stop("trial", authority).state == "stopped"
@@ -99,10 +103,13 @@ def test_facade_exposes_complete_ephemeral_lifecycle_without_promotion():
 
 
 def test_facade_preserves_bootstrap_startup_fail_closed():
-    facade, manager = _facade(allow_start=False)
+    facade, manager = _trusted_facade(allow_start=False)
     authority = _authority("define", "start", "inspect")
     try:
-        facade.define("denied", (sys.executable, "-c", SERVER), authority=authority)
+        facade.define(
+            "denied", (sys.executable, "-c", SERVER),
+            extension_id="sonder.installed", authority=authority,
+        )
         with pytest.raises(ExperimentStartupDenied):
             facade.start("denied", authority)
         assert facade.inspect("denied", authority).state == "defined"
@@ -168,7 +175,7 @@ def test_registry_health_exposes_quarantine_and_repair_diagnostics():
 
 
 def test_http_facade_dispatches_health_and_lifecycle():
-    facade, manager = _facade()
+    facade, manager = _trusted_facade()
     authority = _authority("registry_health", "define", "inspect", "delete")
     try:
         health = dispatch_extension_route(facade, "GET", "/v1/extensions", None, authority)
@@ -176,7 +183,11 @@ def test_http_facade_dispatches_health_and_lifecycle():
         assert health.body["persistence"] == "in-memory-only"
         defined = dispatch_extension_route(
             facade, "POST", "/v1/extensions/experiments/define",
-            {"experiment_id": "http-trial", "argv": [sys.executable, "-c", SERVER]}, authority,
+            {
+                "experiment_id": "http-trial",
+                "extension_id": "sonder.installed",
+                "argv": [sys.executable, "-c", SERVER],
+            }, authority,
         )
         assert defined is not None and defined.status_code == 201
         inspected = dispatch_extension_route(

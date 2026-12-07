@@ -1,7 +1,9 @@
 """HTTP handler coverage for the production extension routes."""
 from __future__ import annotations
 
+from hashlib import sha256
 import json
+import sys
 import threading
 import urllib.error
 import urllib.request
@@ -13,9 +15,19 @@ import pytest
 from sonder_runtime.adapters.extensions.host import ExtensionHost
 from sonder_runtime.application.extensions.experiments import EphemeralExperimentManager
 from sonder_runtime.application.extensions.facade import ExtensionApplicationFacade
+from sonder_runtime.application.extensions.provenance_inventory import (
+    ExtensionProvenance,
+    ProvenanceInventory,
+    SignatureRecord,
+    TrustLevel,
+    TrustRecord,
+)
 from sonder_runtime.application.extensions.registry import ExtensionRegistry
 from sonder_runtime.bootstrap import app as bootstrap_app
+from sonder_runtime.domain.extensions.artifact import ExtensionArtifactReceipt
+from sonder_runtime.domain.extensions.manifest import ExtensionIdentity, ExtensionManifest
 import sonder_runtime.interfaces.http.serve as serve
+from tests.extension_signature_fixtures import accept_all_signatures_for_tests
 
 
 SERVER = 'import json,sys; print(json.dumps({"type":"ready"}), flush=True); sys.stdin.read()'
@@ -38,7 +50,35 @@ def extension_http(tmp_path, monkeypatch):
         host_factory=factory,
         temp_root=tmp_path,
     )
-    facade = ExtensionApplicationFacade(ExtensionRegistry(), manager)
+    manifest = ExtensionManifest(
+        ExtensionIdentity("trial", "sonder"),
+        "1.0.0",
+        "extension-v1",
+        argv=(sys.executable, "-c", SERVER),
+    )
+    digest = manifest.digest()
+    artifact_digest = sha256(b"artifact").hexdigest()
+    inventory = ProvenanceInventory.build([
+        ExtensionProvenance(
+            manifest.extension_id,
+            manifest.version,
+            "signed-registry",
+            artifact_digest,
+            digest,
+            SignatureRecord("release", "ed25519", "sig", digest),
+            TrustRecord("signed-registry", TrustLevel.TRUSTED, "operator-approved"),
+        )
+    ])
+    registry = ExtensionRegistry(
+        provenance=inventory,
+        signature_verifier=accept_all_signatures_for_tests,
+    )
+    registry.install_verified(
+        manifest,
+        ExtensionArtifactReceipt("C:/staging/trial.pkg", artifact_digest, 8),
+        scope="global",
+    )
+    facade = ExtensionApplicationFacade(registry, manager)
     monkeypatch.setattr(serve.Handler, "_request_auth_context", lambda _self: _admin_context())
     monkeypatch.setattr(
         bootstrap_app,
@@ -76,7 +116,11 @@ def test_http_routes_reach_typed_facade_and_preserve_boundaries(extension_http):
 
     status, defined = _request(
         extension_http, "/v1/extensions/experiments/define", method="POST",
-        body={"experiment_id": "http-trial", "argv": ["python", "-c", SERVER]},
+        body={
+            "experiment_id": "http-trial",
+            "extension_id": "sonder.trial",
+            "argv": [sys.executable, "-c", SERVER],
+        },
     )
     assert status == 201
     assert defined["experiment"]["state"] == "defined"

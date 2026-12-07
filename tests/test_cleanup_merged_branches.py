@@ -252,3 +252,18 @@ def test_report_is_deterministically_sorted(tmp_path):
     assert [item["branch"] for item in report["candidates"]] == [
         "a-first", "z-last"
     ]
+
+
+def test_apply_deletes_local_branch_when_local_main_is_behind_origin(tmp_path, capsys):
+    repo, remote = _repo(tmp_path)
+    _feature(repo, tmp_path)
+    # Local main falls behind origin/main: the audit (against origin/main)
+    # says merged, but `git branch -d` would compare against HEAD.
+    _run(repo, "git", "reset", "--hard", "HEAD~1")
+
+    assert cleanup.main([
+        "--repo", str(repo), "--branch", "feature/merged", "--apply", "--json"
+    ]) == 0
+    report = json.loads(capsys.readouterr().out)
+    assert report["results"][0]["status"] == "deleted", report["results"]
+    assert not _run(repo, "git", "branch", "--list", "feature/merged")

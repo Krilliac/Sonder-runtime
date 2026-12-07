@@ -490,3 +490,273 @@ def test_cloud_metadata_show_reads_real_si_fitted_ctx_and_honors_api_key_file(tm
     assert result.status == ProbeStatus.LIVE
     assert result.context_length == 131072
     assert seen_headers[0].get("Authorization") == "Bearer file-bearer-token-99"
+
+
+def _real_si_health(
+    *,
+    backend: str = "ollama_cloud",
+    capabilities: list[str] | None = None,
+    models: list[dict] | None = None,
+) -> dict:
+    """Real Sonder Inference ``/v1/sonder/health`` shape (``server_endpoints.cpp``)."""
+    caps = capabilities if capabilities is not None else ["streaming", "remote_process", "tool_calling"]
+    model_rows = (
+        models
+        if models is not None
+        else [{"id": "gpt-oss:120b", "backend": backend, "default": True, "state": "unloaded", "resident": False}]
+    )
+    return {
+        "status": "ready",
+        "api_version": 1,
+        "version": "0.2.0",
+        "commit": "abc1234",
+        "abi_version": 1,
+        "instance_id": "inst-cloud",
+        "node_id": "node-local",
+        "uptime_s": 5,
+        "synthetic": False,
+        "auth_required": False,
+        "backends": [{"name": backend, "available": True, "capabilities": caps}],
+        "models": model_rows,
+    }
+
+
+def test_real_si_health_default_model_enforces_cloud_consent_across_operations():
+    """M12-02: real SI /v1/sonder/health (backends[], models[].default) gates model='default'."""
+    posts = []
+    health = _real_si_health(backend="ollama_cloud")
+
+    def fake_get(url, headers, timeout):
+        if url.endswith("/v1/sonder/health"):
+            return 200, json.dumps(health).encode("utf-8")
+        return 404, b"{}"
+
+    def fake_post(url, body, headers, timeout):
+        posts.append((url, body, headers))
+        return {
+            "id": "chatcmpl-default",
+            "model": "gpt-oss:120b",
+            "choices": [{"message": {"role": "assistant", "content": "cloud default ok"}, "finish_reason": "stop"}],
+            "usage": {"prompt_tokens": 4, "completion_tokens": 2},
+        }
+
+    # SONDER_INFERENCE_MODEL intentionally unset -> resolves to DEFAULT_MODEL ("default").
+    gw = SonderInferenceGateway(
+        env={"SONDER_INFERENCE_BASE_URL": "http://127.0.0.1:11437"},
+        get_transport=fake_get,
+        transport=fake_post,
+    )
+    local_ctx = local_owner_context(correlation_id="m12-02-local", cloud_allowed=False)
+    cloud_ctx = local_owner_context(correlation_id="m12-02-cloud", cloud_allowed=True)
+
+    with pytest.raises(Forbidden, match="cloud"):
+        gw.generate(ModelRequest(prompt="secret", tier="code"), local_ctx)
+    with pytest.raises(Forbidden, match="SONDER_ALLOW_CLOUD"):
+        gw.generate(ModelRequest(prompt="hello", tier="code"), cloud_ctx)
+    with pytest.raises(Forbidden, match="SONDER_ALLOW_CLOUD"):
+        gw.score([("q", "d")], context=cloud_ctx)
+    with pytest.raises(Forbidden, match="remote cloud provider"):
+        gw.post_tokenize("default", "secret", timeout=2.0, context=cloud_ctx)
+    with pytest.raises(Forbidden, match="remote cloud provider"):
+        gw.detokenize([1, 2, 3], context=cloud_ctx)
+    assert posts == []
+
+    # Empty models list with backends[].name == "ollama_cloud" must also fail closed.
+    empty_models_health = _real_si_health(backend="ollama_cloud", models=[])
+    gw_empty = SonderInferenceGateway(
+        env={"SONDER_INFERENCE_BASE_URL": "http://127.0.0.1:11437"},
+        get_transport=lambda url, h, t: (200, json.dumps(empty_models_health).encode("utf-8")),
+        transport=fake_post,
+    )
+    with pytest.raises(Forbidden, match="SONDER_ALLOW_CLOUD"):
+        gw_empty.generate(ModelRequest(prompt="hello", tier="code"), cloud_ctx)
+    assert posts == []
+
+    # With both cloud_allowed=True and SONDER_ALLOW_CLOUD=1, default model call succeeds.
+    gw_allowed = SonderInferenceGateway(
+        env={"SONDER_INFERENCE_BASE_URL": "http://127.0.0.1:11437", "SONDER_ALLOW_CLOUD": "1"},
+        get_transport=fake_get,
+        transport=fake_post,
+    )
+    resp = gw_allowed.generate(ModelRequest(prompt="hello", tier="code"), cloud_ctx)
+    assert resp.text == "cloud default ok"
+    assert len(posts) == 1
+    assert posts[0][1]["model"] == "default"
+    assert "X-Sonder-Local-Only" not in posts[0][2]
+
+
+def test_real_si_health_ollama_cloud_named_default_model_refused_even_local_only():
+    """M12-02: --backend ollama serving a :cloud default model must refuse model='default'."""
+    posts = []
+    cloud_default_health = _real_si_health(
+        backend="ollama",
+        capabilities=["streaming", "remote_process"],
+        models=[
+            {"id": "gpt-oss:120b:cloud", "backend": "ollama", "default": True, "state": "resident"},
+            {"id": "qwen3:8b", "backend": "ollama", "default": False, "state": "resident"},
+        ],
+    )
+    local_default_health = _real_si_health(
+        backend="ollama",
+        capabilities=["streaming", "remote_process"],
+        models=[
+            {"id": "qwen3:8b", "backend": "ollama", "default": True, "state": "resident"},
+            {"id": "gpt-oss:120b:cloud", "backend": "ollama", "default": False, "state": "resident"},
+        ],
+    )
+
+    def fake_post(url, body, headers, timeout):
+        posts.append((url, body, headers))
+        return {
+            "id": "chatcmpl-local",
+            "model": "qwen3:8b",
+            "choices": [{"message": {"role": "assistant", "content": "local ok"}, "finish_reason": "stop"}],
+            "usage": {"prompt_tokens": 3, "completion_tokens": 2},
+        }
+
+    local_ctx = local_owner_context(correlation_id="m12-02-ollama-local", cloud_allowed=False)
+    cloud_ctx = local_owner_context(correlation_id="m12-02-ollama-cloud", cloud_allowed=True)
+
+    gw_cloud_default = SonderInferenceGateway(
+        env={"SONDER_INFERENCE_BASE_URL": "http://127.0.0.1:11437"},
+        get_transport=lambda u, h, t: (200, json.dumps(cloud_default_health).encode("utf-8")),
+        transport=fake_post,
+    )
+    with pytest.raises(Forbidden, match="cloud"):
+        gw_cloud_default.generate(ModelRequest(prompt="secret", tier="code"), local_ctx)
+    with pytest.raises(Forbidden, match="SONDER_ALLOW_CLOUD"):
+        gw_cloud_default.generate(ModelRequest(prompt="hello", tier="code"), cloud_ctx)
+    assert posts == []
+
+    # When the default model is local and only a non-default model has :cloud, default succeeds.
+    gw_local_default = SonderInferenceGateway(
+        env={"SONDER_INFERENCE_BASE_URL": "http://127.0.0.1:11437"},
+        get_transport=lambda u, h, t: (200, json.dumps(local_default_health).encode("utf-8")),
+        transport=fake_post,
+    )
+    resp = gw_local_default.generate(ModelRequest(prompt="hello", tier="code"), local_ctx)
+    assert resp.text == "local ok"
+    assert len(posts) == 1
+
+
+def test_real_si_health_embed_and_rerank_enforce_remote_cloud_consent():
+    """M12-02: _embed_here and _rerank_here enforce remote cloud consent before POST."""
+    posts = []
+    embed_health = _real_si_health(
+        backend="ollama_cloud",
+        capabilities=["streaming", "remote_process", "embeddings", "reranking"],
+        models=[{"id": "cloud-vec", "backend": "ollama_cloud", "default": True, "state": "unloaded"}],
+    )
+    ollama_cloud_embed_health = _real_si_health(
+        backend="ollama",
+        capabilities=["streaming", "remote_process", "embeddings", "reranking"],
+        models=[{"id": "nomic-embed:cloud", "backend": "ollama", "default": True, "state": "resident"}],
+    )
+    local_llamaserver_health = _real_si_health(
+        backend="llamaserver",
+        capabilities=["streaming", "remote_process", "embeddings", "reranking"],
+        models=[{"id": "bge-m3", "backend": "llamaserver", "default": True, "state": "resident"}],
+    )
+
+    def fake_post(url, body, headers, timeout):
+        posts.append((url, body, headers))
+        if url.endswith("/v1/embeddings"):
+            return {
+                "object": "list",
+                "model": body["model"] if body["model"] != "default" else "bge-m3",
+                "data": [{"object": "embedding", "index": 0, "embedding": [0.5, 0.25]}],
+                "sonder": {"api_version": 1},
+            }
+        if url.endswith("/v1/rerank"):
+            return {
+                "model": body["model"] if body["model"] != "default" else "bge-m3",
+                "results": [{"index": 0, "relevance_score": 0.9}],
+                "sonder": {"api_version": 1},
+            }
+        raise AssertionError(f"unexpected URL: {url}")
+
+    local_ctx = local_owner_context(correlation_id="m12-02-er-local", cloud_allowed=False)
+    cloud_ctx = local_owner_context(correlation_id="m12-02-er-cloud", cloud_allowed=True)
+
+    gw_cloud = SonderInferenceGateway(
+        env={"SONDER_INFERENCE_BASE_URL": "http://127.0.0.1:11437"},
+        get_transport=lambda u, h, t: (200, json.dumps(embed_health).encode("utf-8")),
+        transport=fake_post,
+    )
+    for model_arg in (None, "cloud-vec"):
+        with pytest.raises(Forbidden, match="cloud"):
+            gw_cloud.embed(["secret doc"], local_ctx, model=model_arg)
+        with pytest.raises(Forbidden, match="SONDER_ALLOW_CLOUD"):
+            gw_cloud.embed(["doc"], cloud_ctx, model=model_arg)
+        with pytest.raises(Forbidden, match="cloud"):
+            gw_cloud.rerank("secret query", ["secret doc"], local_ctx, model=model_arg)
+        with pytest.raises(Forbidden, match="SONDER_ALLOW_CLOUD"):
+            gw_cloud.rerank("query", ["doc"], cloud_ctx, model=model_arg)
+    assert posts == []
+
+    # Loopback --backend ollama serving a :cloud default model must also refuse embed/rerank.
+    gw_ollama_cloud_name = SonderInferenceGateway(
+        env={"SONDER_INFERENCE_BASE_URL": "http://127.0.0.1:11437"},
+        get_transport=lambda u, h, t: (200, json.dumps(ollama_cloud_embed_health).encode("utf-8")),
+        transport=fake_post,
+    )
+    with pytest.raises(Forbidden, match="cloud"):
+        gw_ollama_cloud_name.embed(["secret doc"], local_ctx)
+    with pytest.raises(Forbidden, match="cloud"):
+        gw_ollama_cloud_name.rerank("secret query", ["secret doc"], local_ctx)
+    assert posts == []
+
+    # Opt-in allows embed and rerank through to ollama_cloud.
+    gw_cloud_allowed = SonderInferenceGateway(
+        env={"SONDER_INFERENCE_BASE_URL": "http://127.0.0.1:11437", "SONDER_ALLOW_CLOUD": "1"},
+        get_transport=lambda u, h, t: (200, json.dumps(embed_health).encode("utf-8")),
+        transport=fake_post,
+    )
+    embs = gw_cloud_allowed.embed(["doc"], cloud_ctx, model="cloud-vec")
+    assert len(embs) == 1
+    ranked = gw_cloud_allowed.rerank("query", ["doc"], cloud_ctx, model="cloud-vec")
+    assert len(ranked) == 1
+    assert len(posts) == 2
+
+    # Local llamaserver advertising remote_process must NOT be misclassified as cloud.
+    gw_local_ls = SonderInferenceGateway(
+        env={"SONDER_INFERENCE_BASE_URL": "http://127.0.0.1:11437"},
+        get_transport=lambda u, h, t: (200, json.dumps(local_llamaserver_health).encode("utf-8")),
+        transport=fake_post,
+    )
+    assert len(gw_local_ls.embed(["local doc"], local_ctx)) == 1
+    assert len(gw_local_ls.rerank("local query", ["local doc"], local_ctx)) == 1
+    assert len(posts) == 4
+
+
+def test_is_remote_cloud_model_mixed_backends_and_latest_alias():
+    """M12-02: mixed-backend health distinguishes local vs cloud models and fails closed on unknown."""
+    gw = SonderInferenceGateway(env={"SONDER_INFERENCE_BASE_URL": "http://127.0.0.1:11437"})
+    mixed_doc = {
+        "status": "ready",
+        "api_version": 1,
+        "backends": [
+            {"name": "llamacpp", "available": True, "capabilities": ["streaming"]},
+            {"name": "ollama_cloud", "available": True, "capabilities": ["streaming", "remote_process"]},
+        ],
+        "models": [
+            {"id": "qwen3-8b", "backend": "llamacpp", "default": True},
+            {"id": "gpt-oss", "backend": "ollama_cloud", "default": False},
+        ],
+    }
+    assert gw._is_remote_cloud_model(mixed_doc, "default") is False
+    assert gw._is_remote_cloud_model(mixed_doc, "qwen3-8b") is False
+    assert gw._is_remote_cloud_model(mixed_doc, "gpt-oss") is True
+    assert gw._is_remote_cloud_model(mixed_doc, "gpt-oss:latest") is True
+    # Model unlisted on a server advertising ollama_cloud fails closed.
+    assert gw._is_remote_cloud_model(mixed_doc, "unlisted-model") is True
+    # Model row omitting backend still falls back to backends[].
+    omitted_row_backend = {
+        "status": "ready",
+        "api_version": 1,
+        "backends": [{"name": "ollama_cloud", "available": True, "capabilities": ["streaming"]}],
+        "models": [{"id": "gpt-oss:120b", "default": True}],
+    }
+    assert gw._is_remote_cloud_model(omitted_row_backend, "default") is True
+    assert gw._is_remote_cloud_model(omitted_row_backend, "gpt-oss:120b") is True
+
