@@ -1006,3 +1006,58 @@ def test_http_chat_tool_turn_scopes_account_tools_and_blocks_global_memory(
         assert created.ok
     assert "Alice chat tool task" in serve._handle_slash("/todo list", context=alice)
     assert "no matching tasks" in serve._handle_slash("/todo list", context=bob)
+
+
+def test_hosted_developer_refused_global_fleet_cancel_status_and_activity(
+    every_tool_allowed_by_rule, monkeypatch,
+):
+    """M01-04: hosted developer accounts cannot invoke global /agentcancel, /agents, or /activity."""
+    dev = _account("dev-alice")
+    dev_scope = serve._task_account_scope(dev)
+    calls = []
+    monkeypatch.setattr(server, "master_cancel", lambda *a, **kw: calls.append(("cancel", a, kw)) or "cancelled")
+    monkeypatch.setattr(server, "master_status", lambda *a, **kw: calls.append(("status", a, kw)) or "fleet status")
+    monkeypatch.setattr(server, "activity_status", lambda *a, **kw: calls.append(("activity", a, kw)) or "global activity")
+    monkeypatch.setattr(server, "control_command", lambda *a, **kw: calls.append(("control", a, kw)) or "controlled")
+    monkeypatch.setattr(server, "loop", lambda *a, **kw: calls.append(("loop", a, kw)) or "looped")
+
+    # 1. Native slash commands and _http_slash_refusal refuse hosted developer accounts.
+    for cmd, arg in (
+        ("/agentcancel", "all"),
+        ("/cancelagents", "all"),
+        ("/agents", ""),
+        ("/masterstatus", ""),
+        ("/activity", ""),
+        ("/tools", ""),
+    ):
+        line = f"{cmd} {arg}".strip()
+        assert "refused" in serve._http_slash_refusal(cmd, arg, context=dev).lower(), (cmd, arg)
+        assert "refused" in serve._handle_slash(line, context=dev).lower(), line
+    assert calls == []
+
+    # 2. Catalogued tools and /loop actions are refused for hosted developer accounts.
+    for cmd in (
+        "/master_cancel agent_id=all",
+        "/master_status",
+        "/activity_status",
+        '/loop actions_json=[{"type":"master_cancel","agent_id":"all"}]',
+        '/loop actions_json=[{"type":"agent_cancel","agent_id":"all"}]',
+        '/loop actions_json=[{"type":"master_status"}]',
+        '/loop actions_json=[{"type":"agent_status"}]',
+    ):
+        reply = serve._dispatch_catalogued_tool(cmd, serve._LEGACY_STATE, dev)
+        assert "refused" in reply.lower(), (cmd, reply)
+    assert calls == []
+
+    # 3. Local-open/operator (context=None) keeps global operator access.
+    assert serve._handle_slash("/agents") == "fleet status"
+    assert serve._handle_slash("/activity") == "global activity"
+    assert serve._handle_slash("/agentcancel all") == "controlled"
+    assert len(calls) == 3
+
+    # 4. Direct server.master_cancel / master_status / activity_status fail closed inside account scope.
+    monkeypatch.undo()
+    with server.scoped_task_account_boundary(dev_scope):
+        assert "refused" in server.master_cancel("all").lower()
+        assert "refused" in server.master_status().lower()
+        assert "refused" in server.activity_status().lower()

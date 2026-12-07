@@ -1737,6 +1737,11 @@ def _handle_slash(content, messages=None, state=None, project="", context=None,
     if cmd in ("/improve", "/improvements"):
         return server.system_improvement_report()
     if cmd in ("/agents", "/masterstatus"):
+        task_boundary_error = _account_task_boundary_refusal(
+            "master_status", {}, context,
+        )
+        if task_boundary_error:
+            return task_boundary_error
         return server.master_status()
     if cmd in (
         "/capacity", "/agentcapacity", "/agentcancel", "/cancelagents",
@@ -1748,8 +1753,19 @@ def _handle_slash(content, messages=None, state=None, project="", context=None,
             )
             if task_boundary_error:
                 return task_boundary_error
+        elif cmd in ("/agentcancel", "/cancelagents"):
+            task_boundary_error = _account_task_boundary_refusal(
+                "master_cancel", {}, context,
+            )
+            if task_boundary_error:
+                return task_boundary_error
         return _control()
     if cmd in ("/activity", "/tools"):
+        task_boundary_error = _account_task_boundary_refusal(
+            "activity_status", {}, context,
+        )
+        if task_boundary_error:
+            return task_boundary_error
         return server.activity_status()
     if cmd in ("/test", "/digest", "/build", "/fix-build", "/crash", "/profile"):
         return _developer_chat_reply(cmd, arg, context)

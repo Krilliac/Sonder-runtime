@@ -8202,6 +8202,11 @@ def context_health(session: str = "", project: str = "") -> str:
 def activity_status(include_events: bool = True) -> str:
     """Show active and most recent observable response activity."""
     _maybe_live_reload()
+    if active_task_account_scope() is not None:
+        return (
+            "refused /activity_status: global activity status is local-operator only; "
+            "use your owner-scoped feed."
+        )
     return _format_activity_status(activity_tracker.snapshot(), include_events)
 
 
@@ -9356,6 +9361,11 @@ def master_orchestrate(
 def master_status(include_finished: bool = True, limit: int = 20) -> str:
     """Show live master/subagent activity, token estimates, and recent actions."""
     _maybe_live_reload()
+    if active_task_account_scope() is not None:
+        return (
+            "refused /master_status: account-scoped task state is not available for "
+            "global fleet status."
+        )
     return master_orchestrator.format_snapshot(
         master_orchestrator.snapshot(include_finished=include_finished, limit=limit)
     )
@@ -9418,6 +9428,11 @@ def master_capacity(requested_agents: int = 0, worker_cap: int = 0) -> str:
 def master_cancel(agent_id: str) -> str:
     """Cooperatively cancel one active agent/master prefix or all active agents."""
     _maybe_live_reload()
+    if active_task_account_scope() is not None:
+        return (
+            "refused /master_cancel: account-scoped task state is not available for "
+            "global fleet cancellation."
+        )
     selector = str(agent_id or "").strip()
     if not selector:
         return "ERROR: agent_id is required; pass an exact ID, unique prefix, or 'all'."

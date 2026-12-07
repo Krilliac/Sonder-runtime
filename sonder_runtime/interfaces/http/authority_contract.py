@@ -243,6 +243,9 @@ def nested_slash_authority_refusal(
         "/master": "master_orchestrate", "/master_orchestrate": "master_orchestrate",
         "/work": "workbench_agent", "/agent": "workbench_agent",
         "/agentretry": "master_retry", "/retryagent": "master_retry",
+        "/agentcancel": "master_cancel", "/cancelagents": "master_cancel",
+        "/agents": "master_status", "/masterstatus": "master_status",
+        "/activity": "activity_status", "/tools": "activity_status",
     }.get(cmd)
     if boundary_tool:
         task_error = task_boundary_refusal(boundary_tool, {}, context)

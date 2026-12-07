@@ -425,6 +425,12 @@ def http_tool_authority_refusal(
         role_error = serve_mod._role_tool_refusal_reason(tool, context)
         if role_error:
             return "refused %s: %s" % (label, role_error)
+    task_boundary_fn = getattr(serve_mod, "_account_task_boundary_refusal", None)
+    if callable(task_boundary_fn):
+        for tool in tools:
+            task_error = task_boundary_fn(tool, {}, context)
+            if task_error:
+                return str(task_error)
     return ""
 
 
