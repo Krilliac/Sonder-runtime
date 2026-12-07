@@ -59,9 +59,10 @@ work against a 0.014 s reference query. Evidence:
 bound of `max(0.25 s, 20 x reference)`, both failing before the change) plus
 corruption cases showing re-entry on a fresh source still fails closed on a
 dropped journal row, a dropped fact row, or a mismatched state version. A
-source instance that already validated the current journal cursor skips the
-anti-joins, so such damage that leaves the cursor unchanged is detected only
-after the cursor moves or the source is recreated (pending owner confirmation).
+source instance is not trusted across entries: every activation re-runs the
+anti-joins, so such damage is detected on the next unit of work. The skip for
+an unchanged cursor was removed and is deferred pending owner sign-off or a
+non-weakening design (trigger-bumped validation generation).
 
 Older-schema adoption is exercised end to end on a copy of a database created
 with the original `facts` DDL and no authoritative tables: schema upgrade

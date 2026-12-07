@@ -128,9 +128,28 @@ def test_reentry_cost_stays_within_a_constant_of_the_reference_query(tmp_path):
     assert min(observed) < bound, (min(observed), min(reference))
 
 
-def test_read_only_reentry_skips_the_full_scope_scans_until_the_cursor_moves(tmp_path, monkeypatch):
+def test_journal_row_deleted_out_of_band_is_detected_on_next_activation(tmp_path):
+    """The same source instance must not trust an earlier validation."""
     path = tmp_path / "memory.db"
-    source = _populated(path, count=5)
+    source = _populated(path, count=3)
+    with UnitOfWorkAdapter(str(path), authoritative_fact_source=source):
+        pass
+    raw = connect(path)
+    try:
+        raw.execute("DELETE FROM memory_replication_log WHERE entity_id='fact-00001'")
+        raw.commit()
+    finally:
+        raw.close()
+    with (
+        pytest.raises(MemoryReplicationError, match="journal evidence|migration"),
+        UnitOfWorkAdapter(str(path), authoritative_fact_source=source),
+    ):
+        pass
+
+
+def test_every_activation_runs_the_presence_check(tmp_path, monkeypatch):
+    path = tmp_path / "memory.db"
+    source = _populated(path, count=3)
     scans = []
     original = SQLiteAuthoritativeFactSource._require_scoped_facts_authoritative
 
@@ -144,38 +163,4 @@ def test_read_only_reentry_skips_the_full_scope_scans_until_the_cursor_moves(tmp
     for _ in range(4):
         with UnitOfWorkAdapter(str(path), authoritative_fact_source=source):
             pass
-    assert len(scans) == 1
-
-    # A journal write moves the cursor, so the next entry validates again.
-    with UnitOfWorkAdapter(str(path), authoritative_fact_source=source) as scope:
-        scope.memory.add_fact("fact-new", "repo-a", "new fact")
-    before = len(scans)
-    with UnitOfWorkAdapter(str(path), authoritative_fact_source=source):
-        pass
-    assert len(scans) > before
-
-
-def test_corruption_between_entries_is_detected_only_when_the_cursor_moves_or_source_is_new(tmp_path):
-    """Pins the documented trade-off: an unchanged cursor skips the anti-joins.
-
-    Out-of-band journal damage that does not move the (epoch, sequence)
-    cursor is not seen by a source instance that already validated that
-    cursor; a fresh source instance (new process or restart) re-validates and
-    fails closed.
-    """
-    path = tmp_path / "memory.db"
-    source = _populated(path, count=3)
-    with UnitOfWorkAdapter(str(path), authoritative_fact_source=source):
-        pass
-    raw = connect(path)
-    try:
-        raw.execute("DELETE FROM memory_replication_log WHERE entity_id='fact-00001'")
-        raw.commit()
-    finally:
-        raw.close()
-    with UnitOfWorkAdapter(str(path), authoritative_fact_source=source):
-        pass
-    fresh = SQLiteAuthoritativeFactSource("node-a", project_scope="repo-a")
-    with pytest.raises(MemoryReplicationError, match="journal evidence|migration"):
-        with UnitOfWorkAdapter(str(path), authoritative_fact_source=fresh):
-            pass
+    assert len(scans) >= 4

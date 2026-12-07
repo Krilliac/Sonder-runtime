@@ -107,10 +107,8 @@ fact.  This check does not re-authenticate journal payload bytes on every
 transaction; payload tampering by a raw SQL writer after activation is
 detected only by a fresh claim or a migration plan.
 
-Trade-off: a source instance skips the anti-joins while the journal cursor
-(epoch, sequence) is unchanged since it last validated the same database.
-Out-of-band deletion of a journal row or fact that does not move the cursor is
-therefore not detected by that instance until the cursor moves or a new source
-instance (process restart) re-validates. This weakening was introduced to
-bound per-transaction cost and is pinned by
-`tests/test_authoritative_activation_cost.py`; it needs owner confirmation.
+Deferred: every unit of work still runs both anti-joins in full, so there is
+no weakening relative to main and out-of-band deletes are detected on the next
+entry. Reducing that per-transaction cost further (for example a
+trigger-bumped validation generation counter) is deferred; it needs either
+owner sign-off or a design that does not skip the check.
