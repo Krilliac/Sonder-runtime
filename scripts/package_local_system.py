@@ -275,6 +275,18 @@ REQUIRED_FILES = {
     "sonder_runtime/adapters/data/model_tool_policy.json",
     "sonder_runtime/adapters/data/model_lists.json",
 }
+# Files install_sonder.sh installs from the staged payload. Their suffixes
+# (.example, .service, .timer) are not allowlisted, so they ship by exact
+# path; a payload without them fails the install after ``current`` is flipped.
+INSTALLER_ASSET_FILES = frozenset({
+    "packaging/sonder.toml.example",
+    "packaging/systemd/sonder.service",
+    "packaging/systemd/sonder-backup.service",
+    "packaging/systemd/sonder-backup.timer",
+    "packaging/systemd/sonder-restore-smoke.service",
+    "packaging/systemd/sonder-restore-smoke.timer",
+})
+REQUIRED_FILES = REQUIRED_FILES | INSTALLER_ASSET_FILES
 # Package data that is JSON. ``_included`` drops every other ``.json`` file,
 # because JSON in a checkout is usually private state; these exact tracked
 # paths are versioned code data and must ship.
@@ -399,7 +411,7 @@ def _included(rel: Path) -> bool:
     parts = rel.parts
     if not parts or any(part.startswith(".") for part in parts):
         return False
-    if rel.as_posix() in PACKAGE_DATA_FILES:
+    if rel.as_posix() in PACKAGE_DATA_FILES or rel.as_posix() in INSTALLER_ASSET_FILES:
         return True
     name = rel.name.lower()
     if name in FORBIDDEN_IMPORT_HOOK_NAMES or rel.suffix.lower() == ".pth":
@@ -441,7 +453,8 @@ def _manifest_path_allowed(rel: Path) -> bool:
     return _included(rel)
 
 
-def _tracked_files() -> list[Path]:
+def _raw_tracked_paths() -> list[Path]:
+    """Every path Git tracks, before any payload filtering."""
     try:
         result = subprocess.run(
             ["git", "-C", str(ROOT), "ls-files", "-z", "--"],
@@ -450,11 +463,12 @@ def _tracked_files() -> list[Path]:
         )
     except (OSError, subprocess.CalledProcessError) as exc:
         raise RuntimeError("git ls-files is required to build a fail-closed payload") from exc
+    return [Path(os.fsdecode(raw)) for raw in result.stdout.split(b"\0") if raw]
+
+
+def _tracked_files() -> list[Path]:
     paths = []
-    for raw in result.stdout.split(b"\0"):
-        if not raw:
-            continue
-        rel = Path(os.fsdecode(raw))
+    for rel in _raw_tracked_paths():
         if not _included(rel):
             continue
         source = ROOT / rel
@@ -518,7 +532,7 @@ def _privacy_scan_bytes(data: bytes, name: str, *, allow_binary: bool = False) -
                     home.encode("utf-16-le", errors="ignore").lower(),
                 ):
                     if needle and needle in lowered:
-                        raise ValueError(f"payload binary contains an absolute user-home path: {name}")
+                        raise ValueError(f"payload binary contains an absolute user-home path: {name}") from None
             return
         raise ValueError(f"payload text is not valid UTF-8: {name}") from exc
     home = str(Path.home())
@@ -923,7 +937,6 @@ def _verify_against_trusted_root(
         return
     if rel.parts and rel.parts[0] == "engine":
         raise ValueError("engine bundle entries require a signed or pinned package manifest")
-    trusted_file = trusted_root / rel
     try:
         with _open_regular_file_nofollow(trusted_root, rel) as handle:
             _, trusted_sha256 = _sha256_stream(handle)

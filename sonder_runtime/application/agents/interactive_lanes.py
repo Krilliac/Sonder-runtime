@@ -152,7 +152,12 @@ def _record_prefix_activity(observer, step, stats, *, turn_id, request_id):
 
 def _retain_history_with_hysteresis(timeline, protected_count, cursor=None):
     """Keep protected entries and move the ordinary head in four-entry blocks."""
-    ordinary = [entry for entry in timeline if not entry[3]]
+    # Archived placeholders are appended after canonical events but carry old
+    # source sequences, so evict by sequence rather than insertion order.
+    ordinary = sorted(
+        (entry for entry in timeline if not entry[3]),
+        key=lambda entry: (entry[0], entry[1]),
+    )
     slots = _LANE_HISTORY_MESSAGES - protected_count
     if len(timeline) <= _LANE_HISTORY_MESSAGES:
         return ordinary, None
@@ -2088,6 +2093,17 @@ class AgentLaneService:
             if event.event_type == "tool.result"
             and isinstance(event.payload.get("call_id"), str)
         }
+        # An evicted result that the lane store still carries as recent tool
+        # context is represented by that copy (which points at the stored
+        # envelope); adding its archive placeholder as well would give the
+        # provider two entries for one result.
+        call_ids_by_event = {
+            event.event_id: event.payload.get("call_id")
+            for event in events
+            if event.event_type == "tool.result"
+            and isinstance(event.payload.get("call_id"), str)
+        }
+        recent_calls = {entry[1] for entry in recent_tool_context}
         timeline = []
         protected = []
         protected_sizes = []
@@ -2192,6 +2208,7 @@ class AgentLaneService:
         for source_event_id, placeholder in sorted(
             ((event_id, item) for event_id, item in placeholders.items()
              if event_id not in retained_ids
+             and call_ids_by_event.get(event_id) not in recent_calls
              and int(item["source_sequence"]) not in covered_sequences),
             key=lambda pair: int(pair[1]["source_sequence"]),
         ):

@@ -63,13 +63,16 @@ class ExtensionCommand:
         inspect.add_argument("experiment_id")
         define = sub.add_parser("define")
         define.add_argument("experiment_id")
+        define.add_argument("--extension-id")
         define.add_argument("--description", default="")
-        define.add_argument("--argv", nargs="+", required=True)
+        define.add_argument("--argv", nargs="+", default=None)
+        define.add_argument("--scope", choices=("global", "project"), default="global")
+        define.add_argument("--project-id")
         define.add_argument("--memory-limit-bytes", type=int)
         installed = sub.add_parser("define-installed")
         installed.add_argument("experiment_id")
         installed.add_argument("extension_id")
-        installed.add_argument("--argv", nargs="+", required=True)
+        installed.add_argument("--argv", nargs="+", default=None)
         installed.add_argument("--scope", choices=("global", "project"), default="global")
         installed.add_argument("--project-id")
         installed.add_argument("--description", default="")
@@ -116,14 +119,19 @@ class ExtensionCommand:
                 }
             elif args.command == "define":
                 result = _snapshot(self._facade.define(
-                    args.experiment_id, tuple(args.argv),
+                    args.experiment_id,
+                    None if args.argv is None else tuple(args.argv),
+                    extension_id=args.extension_id,
+                    scope=args.scope,
+                    project_id=args.project_id,
                     description=args.description, authority=authority,
                     limits=ExperimentLimits(args.memory_limit_bytes)
                     if args.memory_limit_bytes is not None else None,
                 ))
             elif args.command == "define-installed":
                 result = _snapshot(self._facade.define_installed(
-                    args.experiment_id, args.extension_id, tuple(args.argv),
+                    args.experiment_id, args.extension_id,
+                    None if args.argv is None else tuple(args.argv),
                     scope=args.scope, project_id=args.project_id,
                     description=args.description, authority=authority,
                 ))
