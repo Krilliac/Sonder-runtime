@@ -508,7 +508,7 @@ def _git_env():
     return env
 
 
-def _neutralized_git_arguments(root, *, timeout, env):
+def _neutralized_git_arguments(root, *, timeout, env, include_submodules=True):
     """``-c`` overrides that keep repository config from launching programs.
 
     ``acceptEdits`` lets these mutation-class git tools run unattended while
@@ -522,6 +522,8 @@ def _neutralized_git_arguments(root, *, timeout, env):
     overrides = git_program_guard.neutralized_git_arguments(
         lambda arguments: _run([_git()] + arguments, cwd=root, timeout=timeout, env=env),
     )
+    if not include_submodules:
+        return overrides
     # ``git add`` (git_commit) inspects populated submodules with a child git
     # that reads each submodule's own config; neutralize those drivers too.
     return overrides + git_program_guard.submodule_driver_overrides(
@@ -556,15 +558,19 @@ def _git_probe_at(root, relative, arguments, *, timeout, env):
     }
 
 
-def _git_change_runner(root, *, timeout, hardened):
+def _git_change_runner(root, *, timeout, hardened=True, include_submodules=False):
     """A runner for ``git_change_targets``: git in ``root``, output untrimmed.
 
     ``hardened`` adds the same driver/hook overrides as ``_run_git`` (raising
-    ``ValueError`` when they cannot be read); ``apply_patch`` runs a bare
-    ``git apply`` and lists its paths the same way.
+    ``ValueError`` when they cannot be read).
     """
     env = _git_env()
-    overrides = _neutralized_git_arguments(root, timeout=timeout, env=env) if hardened else []
+    overrides = (
+        _neutralized_git_arguments(
+            root, timeout=timeout, env=env, include_submodules=include_submodules,
+        )
+        if hardened else []
+    )
 
     def run(arguments, stdin_bytes=b""):
         proc = subprocess.run(
@@ -593,7 +599,10 @@ def _patch_refusal(operation, root, patch_text, *, timeout):
     file tools' guard, in any repository (``git_change_targets.patch_refusal``).
     """
     timeout = _bounded_int(timeout, 10, 1, MAX_TIMEOUT)
-    run = _git_change_runner(root, timeout=timeout, hardened=False)
+    try:
+        run = _git_change_runner(root, timeout=timeout, hardened=True, include_submodules=False)
+    except ValueError as exc:
+        return {"ok": False, "error": "refusing %s: %s" % (operation, exc)}
     top = git_change_targets.toplevel(run)
     try:
         paths = git_change_targets.patch_targets(run, patch_text)
@@ -603,17 +612,22 @@ def _patch_refusal(operation, root, patch_text, *, timeout):
     return {"ok": False, "error": reason} if reason else None
 
 
-def _run_git(root, args, *, timeout=10):
+def _run_git(root, args, *, timeout=10, stdin_bytes=b"", include_submodules=True):
     env = _git_env()
     try:
-        overrides = _neutralized_git_arguments(root, timeout=timeout, env=env)
+        overrides = _neutralized_git_arguments(
+            root, timeout=timeout, env=env, include_submodules=include_submodules,
+        )
     except ValueError as exc:
         return {
-            "ok": False, "returncode": -1, "timed_out": False, "elapsed_ms": 0,
-            "stdout": "", "stderr": "refusing to run git: %s" % exc,
+            "ok": False, "returncode": -1, "timed_out": False, "truncated": False,
+            "elapsed_ms": 0, "stdout": "", "stderr": "refusing to run git: %s" % exc,
             "command": [_git()] + list(args),
         }
-    return _run([_git()] + overrides + list(args), cwd=root, timeout=timeout, env=env)
+    return _run(
+        [_git()] + overrides + list(args),
+        cwd=root, timeout=timeout, stdin_bytes=stdin_bytes, env=env,
+    )
 
 
 # ---------------------------------------------------------------------------
@@ -2528,6 +2542,7 @@ def apply_patch(root=".", patch_text="", check_only=False, timeout=10, extra_roo
     root = _resolve_root(root, extra_roots)
     if not patch_text:
         return {"ok": False, "error": "patch_text is required"}
+    timeout = _bounded_int(timeout, 10, 1, MAX_TIMEOUT)
     if not check_only:
         refused = _live_refusal("apply_patch", root)
         if refused:
@@ -2536,11 +2551,15 @@ def apply_patch(root=".", patch_text="", check_only=False, timeout=10, extra_roo
         refused = _patch_refusal("apply_patch", root, patch_text, timeout=timeout)
         if refused:
             return refused
-    cmd = [_git(), "apply"]
+    args = ["apply"]
     if check_only:
-        cmd.append("--check")
-    cmd.append("-")
-    return _run(cmd, cwd=root, timeout=timeout, stdin_bytes=patch_text.encode("utf-8"))
+        args.append("--check")
+    args.append("-")
+    return _run_git(
+        root, args, timeout=timeout,
+        stdin_bytes=patch_text.encode("utf-8"),
+        include_submodules=False,
+    )
 
 
 # ---------------------------------------------------------------------------

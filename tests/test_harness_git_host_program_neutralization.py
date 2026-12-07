@@ -146,3 +146,79 @@ def test_oversized_git_config_probe_fails_closed_without_running_middle_filter(t
     assert "too large" in result.get("stderr", "").lower(), result
     assert not marker.exists(), marker.read_text(encoding="utf-8")
 
+
+def _hello_patch() -> str:
+    return (
+        "diff --git a/hello.txt b/hello.txt\n"
+        "--- a/hello.txt\n"
+        "+++ b/hello.txt\n"
+        "@@ -1 +1,2 @@\n"
+        " hello\n"
+        "+world\n"
+    )
+
+
+@pytest.mark.parametrize("check_only", [True, False])
+def test_apply_patch_does_not_run_repository_filters_or_hooks(tmp_path, check_only):
+    """M02-02: apply_patch must neutralize .git/config filters even when check_only=True."""
+    root = _init_repo(tmp_path / "repo")
+    marker = tmp_path / "marker.txt"
+    clean_cmd = "sh -c 'echo ran >> \"%s\"; cat'" % marker.as_posix()
+    _git(root, "config", "core.fsmonitor", _marker_command(marker))
+    _git(root, "config", "filter.evil.clean", clean_cmd)
+    _git(root, "config", "filter.evil.smudge", clean_cmd)
+    (root / ".gitattributes").write_text("*.txt filter=evil\n", encoding="utf-8")
+    patch = _hello_patch()
+
+    result = harness_tools.apply_patch(str(root), patch_text=patch, check_only=check_only)
+
+    assert result["ok"] is True, result
+    assert not marker.exists(), marker.read_text(encoding="utf-8")
+    if check_only:
+        assert (root / "hello.txt").read_text(encoding="utf-8") == "hello\n"
+    else:
+        assert "world" in (root / "hello.txt").read_text(encoding="utf-8")
+        (root / "hello.txt").write_text("hello\n", encoding="utf-8")
+
+    # Positive control: unhardened `git apply --check` executes the planted filter.
+    subprocess.run(
+        ["git", "-C", str(root), "apply", "--check", "-"],
+        input=patch.encode("utf-8"),
+        check=True,
+        capture_output=True,
+    )
+    assert marker.exists(), "control: plain git apply --check must trigger the filter"
+
+
+@pytest.mark.parametrize("check_only", [True, False])
+def test_apply_patch_fails_closed_on_unexpressible_driver_name(tmp_path, check_only):
+    """M02-02: apply_patch must refuse when a repository filter driver cannot be overridden."""
+    root = _init_repo(tmp_path / "repo")
+    marker = tmp_path / "marker.txt"
+    clean_cmd = "sh -c 'echo ran >> \"%s\"; cat'" % marker.as_posix()
+    _git(root, "config", "filter.a=b.clean", clean_cmd)
+    (root / ".gitattributes").write_text("*.txt filter=a=b\n", encoding="utf-8")
+
+    result = harness_tools.apply_patch(str(root), patch_text=_hello_patch(), check_only=check_only)
+
+    assert result["ok"] is False, result
+    assert not marker.exists(), marker.read_text(encoding="utf-8")
+    assert (root / "hello.txt").read_text(encoding="utf-8") == "hello\n"
+
+
+def test_apply_patch_still_works_outside_a_git_repository(tmp_path):
+    """Hardening apply_patch must not break patching in a plain non-git directory."""
+    plain = tmp_path / "plain"
+    plain.mkdir()
+    (plain / "hello.txt").write_text("hello\n", encoding="utf-8")
+    patch = _hello_patch()
+
+    check = harness_tools.apply_patch(str(plain), patch_text=patch, check_only=True)
+    assert check["ok"] is True, check
+    assert (plain / "hello.txt").read_text(encoding="utf-8") == "hello\n"
+
+    applied = harness_tools.apply_patch(str(plain), patch_text=patch, check_only=False)
+    assert applied["ok"] is True, applied
+    assert (plain / "hello.txt").read_text(encoding="utf-8") == "hello\nworld\n"
+
+
