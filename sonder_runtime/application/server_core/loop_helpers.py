@@ -25,7 +25,12 @@ def _file_access_kwargs(action: Mapping[str, Any]) -> dict[str, Any]:
     }
 
 
-def loop_action_kwargs(canonical_type: str, action: Mapping[str, Any]) -> dict[str, Any]:
+def loop_action_kwargs(
+    canonical_type: str,
+    action: Mapping[str, Any],
+    *,
+    host_location_consent: bool = False,
+) -> dict[str, Any]:
     """Build exact keyword arguments for a ``_loop_dispatch`` target."""
     if canonical_type == "code":
         return {
@@ -173,7 +178,7 @@ def loop_action_kwargs(canonical_type: str, action: Mapping[str, Any]) -> dict[s
             "max_steps": action.get("max_steps", 12),
             "allow_web": action.get("allow_web", True),
             "project": action.get("project", ""),
-            "allow_location": action.get("allow_location", False),
+            "allow_location": bool(action.get("allow_location", False)) and bool(host_location_consent),
         }
     if canonical_type == "workspace_inventory":
         return {

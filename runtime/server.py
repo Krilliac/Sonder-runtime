@@ -15219,8 +15219,16 @@ def _loop_dispatch(action):
             return {**_loop_text_result("master_orchestrate", project_refusal), "ok": False}
         return _loop_text_result("master_orchestrate", master_orchestrate(**_kw("master_orchestrate", action)))
     if action_type in ("work", "agent", "workbench_agent"):
+        project_refusal = served_project_refusal(action.get("project", ""))
+        if project_refusal:
+            return {**_loop_text_result("workbench_agent", project_refusal), "ok": False}
         with _restricted_tool_lane.suppressed():  # a model chose this action: never a restricted entry
-            return _loop_text_result("workbench_agent", workbench_agent(**_kw("workbench_agent", action)))
+            return _loop_text_result(
+                "workbench_agent",
+                workbench_agent(
+                    **_kw("workbench_agent", action, host_location_consent=_env_location_consent()),
+                ),
+            )
     if action_type == "workspace_inventory":
         return _loop_text_result("workspace_inventory", workspace_inventory(**_kw("workspace_inventory", action)))
     if action_type == "directory_tree":

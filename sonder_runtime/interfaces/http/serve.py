@@ -1468,7 +1468,8 @@ def _loop_global_operation_refusal(actions_json, context=None, *, _depth=0):
         system_operation_for=_http_system_operation_for, role_tool_refusal=_role_tool_refusal_reason,
         admin_authorized=_admin_authorized, authority_error=_system_operation_authority_error,
         nested_slash_refusal=_nested_slash_authority_refusal,
-        account_global_memory_refusal=_account_global_memory_refusal, depth=_depth,
+        account_global_memory_refusal=_account_global_memory_refusal,
+        project_refusal=server.served_project_refusal, depth=_depth,
     )
 
 

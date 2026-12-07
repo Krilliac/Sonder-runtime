@@ -136,6 +136,7 @@ def loop_global_operation_refusal(
     authority_error,
     nested_slash_refusal,
     account_global_memory_refusal=None,
+    project_refusal=None,
     depth=0,
 ):
     """Refuse HTTP loop payloads that would mutate shared runtime state."""
@@ -174,6 +175,12 @@ def loop_global_operation_refusal(
             err = authority_error(operation, context)
             if err:
                 return "refused /loop: %s" % err
+        if project_refusal is not None and action_tool in (
+            "master_orchestrate", "sonder", "agent", "workbench_agent",
+        ):
+            project_error = project_refusal(action.get("project", ""))
+            if project_error:
+                return "refused /loop: %s" % project_error
         if action_type == "sonder" or action_tool == "sonder":
             nested_error = nested_slash_refusal(
                 action.get("prompt", ""), "/loop", context, _depth=depth + 1,
