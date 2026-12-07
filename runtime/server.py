@@ -432,6 +432,7 @@ from sonder_runtime.domain.project_scope_keys import (
 )
 from sonder_runtime.domain.automation.selfmod_test_commands import (
     selfmod_test_commands as _selfmod_test_commands,
+    validate_selfmod_test_command as _validate_selfmod_test_command,
 )
 from sonder_runtime.domain.approvals_limit import (
     approvals_limit as _approvals_limit,
@@ -2966,6 +2967,11 @@ def _execute_selfmod_run(run_id, explicit_tests=None, *, unisolated=False, opera
     run's audit events record as such.  Both are settled before a backup or
     workspace exists.
     """
+    for raw_test in (explicit_tests or ()):
+        try:
+            _validate_selfmod_test_command(raw_test)
+        except ValueError as exc:
+            return "refused /selfmod run: %s" % exc
     try:
         isolated = selfmod.operator_candidate_isolation(
             unisolated_requested=bool(unisolated),
@@ -3284,6 +3290,11 @@ def _selfmod_command(arg: str, *, repository_root="", operator_approved=False) -
             objective, files, tests = selfmod.parse_plan_text(parsed_rest)
             if not files:
                 return "usage: /selfmod %s <objective> --files path.py,test_path.py [--tests python -m pytest ...] [--maintenance] [%s]" % (action, selfmod.UNISOLATED_FLAG)
+            for raw_test in tests:
+                try:
+                    _validate_selfmod_test_command(raw_test)
+                except ValueError as exc:
+                    return "refused /selfmod %s: %s" % (action, exc)
             if action == "run":
                 try:
                     selfmod.operator_candidate_isolation(
