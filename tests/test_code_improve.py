@@ -184,3 +184,31 @@ def test_improve_reports_no_change_for_an_identical_reply():
     result = ci.improve_function(_MODULE, "alpha", _ask(original))
     assert result["ok"] is False
     assert result["reason"] == "no change proposed"
+
+
+_DECORATED = '''\
+import functools
+
+
+@functools.lru_cache(maxsize=None)
+def delta(n):
+    return n * 2
+'''
+
+
+def test_undecorated_reply_keeps_the_original_decorators():
+    reply = "def delta(n):\n    return n * 2\n"
+    out = ci.splice_function(_DECORATED, reply)
+    assert out is not None
+    assert "@functools.lru_cache(maxsize=None)\ndef delta(n):" in out
+
+
+def test_improve_prompt_tells_the_model_to_keep_decorators():
+    seen = []
+
+    def ask(prompt, tier):
+        seen.append(prompt)
+        return "def delta(n):\n    return n * 2\n"
+
+    ci.improve_function(_DECORATED, "delta", ask)
+    assert "decorator" in seen[0].lower()

@@ -159,11 +159,31 @@ class ComputeFabricService:
         with self._lock:
             self._placements.update(recovered)
 
+    def _start_placement_row(self, record: _PlacementRecord) -> None:
+        store = self._placement_registry
+        if store is None:
+            return
+        storage_job_id = "cp-" + hashlib.sha256(
+            record.controller_job_id.encode("utf-8")
+        ).hexdigest()[:24]
+        store.start(
+            JobIdentity(
+                storage_job_id,
+                "compute-placement",
+                record.controller_job_id,
+                record.idempotency_key,
+            ),
+            metadata={
+                "controller_job_id": record.controller_job_id,
+                "request_sha256": record.request_sha256,
+                "placement_payload": self._placement_payload(record),
+            },
+        )
+
     def _persist_placement(
         self,
         record: _PlacementRecord,
         *,
-        create: bool = False,
         receipt_state: str | None = None,
     ) -> None:
         store = self._placement_registry
@@ -172,20 +192,6 @@ class ComputeFabricService:
         storage_job_id = "cp-" + hashlib.sha256(
             record.controller_job_id.encode("utf-8")
         ).hexdigest()[:24]
-        if create:
-            store.start(
-                JobIdentity(
-                    storage_job_id,
-                    "compute-placement",
-                    record.controller_job_id,
-                    record.idempotency_key,
-                ),
-                metadata={
-                    "controller_job_id": record.controller_job_id,
-                    "request_sha256": record.request_sha256,
-                    "placement_payload": self._placement_payload(record),
-                },
-            )
         terminal_status = {
             "succeeded": JobStatus.SUCCEEDED,
             "failed": JobStatus.FAILED,
@@ -343,7 +349,20 @@ class ComputeFabricService:
         )
         with self._lock:
             self._placements[request.request_id] = placed
-        self._persist_placement(placed, create=True)
+        try:
+            self._start_placement_row(placed)
+        except BaseException:
+            # start() did not commit a durable row, so a retry must place
+            # afresh rather than resume (and dispatch) a record the
+            # controller cannot recover.
+            with self._lock:
+                if self._placements.get(request.request_id) is placed:
+                    del self._placements[request.request_id]
+            raise
+        # The row now exists. If marking it RUNNING fails, keep the in-memory
+        # record so a retry resumes it instead of calling start() again with
+        # the same storage id.
+        self._persist_placement(placed)
         return self._dispatch(placed, node, envelope)
 
     def _dispatch(self, placed: _PlacementRecord, node, envelope: RemoteJobEnvelope) -> ComputeSubmission:
