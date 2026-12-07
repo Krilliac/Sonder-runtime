@@ -186,6 +186,7 @@ from .artifact_mobility_source import ArtifactMobilitySourceBinding
 from .build_tools import build_permission_resolvers, build_tool_executor
 from .debug_tools import debug_permission_resolvers, debug_tool_executor
 from .developer_tools import DeveloperToolPermissionEvaluator, developer_tool_executor
+from .compute_tools import compute_tool_executor
 from .typed_tools import POLICY_NAMES, typed_tool_policy, typed_tool_registry
 
 PROFILES = ("workstation-local", "server-private")
@@ -397,13 +398,23 @@ def _build_grant_registry():
     return BuildFixGrantRegistry(current_mode=lambda: permission_policy.current_mode())
 
 
-def _debug_executor_chain(debug_tools, developer_tools):
-    """Debug -> Developer -> Packaged: each serves its own names, then delegates.
+def _debug_executor_chain(
+    debug_tools, developer_tools, *, live_context=None, compute_service=None
+):
+    """Compute -> Debug -> Developer -> Packaged: each serves its own names, then delegates.
 
     The build tools' executor sits in front of this chain (``build_tool_executor``).
     """
-    return debug_tool_executor(
-        debug_tools, developer_tool_executor(developer_tools, PackagedToolExecutor()))
+    return compute_tool_executor(
+        compute_service,
+        debug_tool_executor(
+            debug_tools,
+            developer_tool_executor(
+                developer_tools,
+                PackagedToolExecutor(ToolExecutorAdapter(live_context=live_context)),
+            ),
+        ),
+    )
 
 
 def _report_provider_fallback(from_provider, to_provider, reason_code, _context) -> None:
@@ -1439,6 +1450,26 @@ def build_application(
             agent_registry.register_workbench_modes()
         return agent_registry
 
+    typed_tools_ref: dict = {}
+    live_context_instance = None
+
+    def get_live_context():
+        nonlocal live_context_instance
+        if live_context_instance is None:
+            from ..application.live_context import LiveAgentContextProducer
+
+            live_context_instance = LiveAgentContextProducer.from_config(effective_config)
+        return live_context_instance
+
+    def resolve_compute_service():
+        app_instance = typed_tools_ref.get("app")
+        factory = (
+            getattr(app_instance, "compute_service", None)
+            if app_instance is not None
+            else get_compute_service
+        )
+        return factory() if callable(factory) else None
+
     def get_agent_lanes():
         nonlocal interactive_lanes
         if interactive_lanes is None:
@@ -1446,7 +1477,6 @@ def build_application(
             from ..adapters.persistence.fleet_store import database_path
             from ..adapters.persistence.sqlite.effect_journal import SQLiteEffectJournal
             from ..application.agents.interactive_lanes import AgentLaneService
-            from ..application.live_context import LiveAgentContextProducer
             from ..platform.paths import state_path
             sessions = get_session_repository()
             lane_tools = tools
@@ -1459,7 +1489,13 @@ def build_application(
                 lane_tools = compose_lane_test_tools(
                     tools, lane_test_catalog, get_process_job_provider(), audit=tool_audit,
                     files=build_tool_executor(
-                        build_tools, _debug_executor_chain(debug_tools, developer_tools),
+                        build_tools,
+                        _debug_executor_chain(
+                            debug_tools,
+                            developer_tools,
+                            live_context=get_live_context,
+                            compute_service=resolve_compute_service,
+                        ),
                         grants=build_grants,
                     ),
                     developer_tools=developer_tools,
@@ -1499,7 +1535,7 @@ def build_application(
                 authorize_grant=authorize_lane_grant,
                 allowed_tools=tuple(item.name for item in lane_tools.graph.registry.list_all()),
                 context_planning=context_planning,
-                live_context=LiveAgentContextProducer.from_config(effective_config),
+                live_context=get_live_context(),
                 effect_journal=SQLiteEffectJournal(
                     state_path("agent-effects.db", "SONDER_AGENT_EFFECTS_DB")
                 ),
@@ -1635,7 +1671,11 @@ def build_application(
     def get_agent_workflow_service() -> AgentWorkflowService:
         nonlocal agent_workflow
         if agent_workflow is None:
-            agent_workflow = AgentWorkflowService(get_delegation_service())
+            from ..adapters.filesystem.file_ops import _reject_network_path
+
+            agent_workflow = AgentWorkflowService(
+                get_delegation_service(), path_guard=_reject_network_path,
+            )
             logger.info("agent workflow service initialized")
         return agent_workflow
 
@@ -2064,7 +2104,6 @@ def build_application(
     # registry holds the narrow authority a build_fix approval mints for its
     # own in-scope writes; the fix loop's typed writes reach this facade
     # through the getter once it exists.
-    typed_tools_ref: dict = {}
     build_grants = _build_grant_registry()
     build_tools = _compose_build_tools(
         config, runtime_redactor, developer_tools, get_job_registry, get_process_job_provider,
@@ -2080,7 +2119,13 @@ def build_application(
     tools = ToolApplicationFacade.compose(
         typed_tool_registry(),
         build_tool_executor(
-            build_tools, _debug_executor_chain(debug_tools, developer_tools),
+            build_tools,
+            _debug_executor_chain(
+                debug_tools,
+                developer_tools,
+                live_context=get_live_context,
+                compute_service=resolve_compute_service,
+            ),
             grants=build_grants,
         ),
         policy=typed_tool_policy(),
@@ -2164,7 +2209,7 @@ def build_application(
         # A UnitOfWork is per-transaction, so the graph exposes a factory, not
         # a singleton; each call opens and owns its own connection scope.
         unit_of_work=memory_unit_of_work,
-        tool_executor=ToolExecutorAdapter(),
+        tool_executor=ToolExecutorAdapter(live_context=get_live_context),
         tools=tools,
         protocol=protocol,
         tool_audit=tool_audit,
@@ -2248,6 +2293,7 @@ def build_application(
         close_telemetry=live_telemetry.close,
         responses_client=get_responses_client,
     )
+    typed_tools_ref["app"] = application
     if config is not None and config.child_storage.backend == 'postgresql':
         try:
             application.delegation_service()

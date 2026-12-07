@@ -31,6 +31,7 @@ from pathlib import Path
 
 from sonder_runtime.interfaces.http.artifact_transfer import handle_artifact_transfer, is_artifact_route
 from sonder_runtime.interfaces.http import web_app
+from sonder_runtime.adapters.http_request_deadline import DeadlineRequestMixin
 from sonder_runtime.application.command_surface.command_text import slash_head as _slash_head
 from sonder_runtime.interfaces.http.connection_limit import BoundedConnectionsMixin
 from sonder_runtime.interfaces.http.host_policy import forwarded_client_ip, machine_host_names
@@ -57,7 +58,6 @@ _MEMORY_REPLICATION_SERVICE = None
 _ACCOUNT_LOGOUT_ADMISSION = threading.BoundedSemaphore(2)
 from sonder_runtime.platform import context_policy
 from sonder_runtime.platform.config_environment import env_bool
-
 import logging as _logging_module
 _serve_logger = _logging_module.getLogger(__name__)
 
@@ -513,7 +513,7 @@ MAX_REQUEST_BYTES = max(1, min(16 * 1024 * 1024, _env_int(
 # cap, the bounded-concurrency admission slot -- sits DOWNSTREAM of the headers
 # that never arrived, so no credential was needed to hold a thread. This bounds
 # the wait; it does not fire during generation, because a long model call
-# performs no socket operation while it runs.
+# performs no socket operation. Total head/body read deadlines: adapters/http_request_deadline.py.
 REQUEST_TIMEOUT_SECONDS = max(5, _env_int("SONDER_REQUEST_TIMEOUT_SECONDS", 60))
 # Bound blocking SSE writes independently of header/body reads.  The stream is
 # emitted only after generation has completed, so this never shortens a model
@@ -2459,7 +2459,7 @@ class ServeHTTPServer(BoundedConnectionsMixin, ThreadingHTTPServer):
 _BODY_GUARDED_INVENTORY_ROUTES = _request_security.BODY_GUARDED_INVENTORY_ROUTES
 
 
-class Handler(BaseHTTPRequestHandler):
+class Handler(DeadlineRequestMixin, BaseHTTPRequestHandler):
     server_version = "sonder-serve/1.0"
     # socketserver reads this in setup() and calls connection.settimeout(); a
     # timed-out read raises in handle_one_request, which closes the connection.

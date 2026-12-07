@@ -785,20 +785,31 @@ class _MarkdownImageState extends State<_MarkdownImage> {
               mainAxisSize: MainAxisSize.min,
               crossAxisAlignment: CrossAxisAlignment.start,
               children: [
-                GestureDetector(
-                  onTap: () => _openLightbox(context, bytes),
-                  child: MouseRegion(
-                    cursor: SystemMouseCursors.click,
-                    child: ConstrainedBox(
-                      constraints: const BoxConstraints(
-                        maxWidth: 520,
-                        maxHeight: 460,
-                      ),
-                      child: Image.memory(
-                        bytes,
-                        fit: BoxFit.contain,
-                        semanticLabel: widget.alt.isEmpty ? null : widget.alt,
-                        errorBuilder: (context, _, __) => _placeholder(context),
+                // An InkWell is focusable, and Enter or Space activates it,
+                // so the image opens without a pointer.
+                Material(
+                  type: MaterialType.transparency,
+                  child: InkWell(
+                    key: const Key('markdown-image-open'),
+                    onTap: () => _openLightbox(context, bytes),
+                    mouseCursor: SystemMouseCursors.click,
+                    child: Semantics(
+                      button: true,
+                      label: widget.alt.isEmpty
+                          ? 'Open image'
+                          : 'Open image: ${widget.alt}',
+                      excludeSemantics: true,
+                      child: ConstrainedBox(
+                        constraints: const BoxConstraints(
+                          maxWidth: 520,
+                          maxHeight: 460,
+                        ),
+                        child: Image.memory(
+                          bytes,
+                          fit: BoxFit.contain,
+                          errorBuilder: (context, _, __) =>
+                              _placeholder(context),
+                        ),
                       ),
                     ),
                   ),

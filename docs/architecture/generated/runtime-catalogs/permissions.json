@@ -316,6 +316,13 @@
       "name": "learn_tool"
     },
     {
+      "effects": [
+        "read_files"
+      ],
+      "execution_class": "pure",
+      "name": "load_skill"
+    },
+    {
       "effects": [],
       "execution_class": "pure",
       "name": "log_inspect"

@@ -21,6 +21,7 @@ Commands:
     openrouter    list OpenRouter models / account credits, map a tier to a model
     anthropic     Anthropic provider status: key slots, SDK, today's spend vs cap
     models        cloud-refresh: retire / record / ladder-rebind Ollama cloud models
+    editor-stdio  run the bounded newline-delimited editor interchange stdio transport
 """
 from __future__ import annotations
 
@@ -2280,6 +2281,9 @@ def build_parser() -> argparse.ArgumentParser:
     from sonder_runtime.bootstrap.anthropic_cli import add_parser as add_anthropic_parser
 
     add_anthropic_parser(sub)
+    from sonder_runtime.bootstrap.editor_stdio_cli import add_parser as add_editor_stdio_parser
+
+    add_editor_stdio_parser(sub)
     return parser
 
 
