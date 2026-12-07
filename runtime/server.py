@@ -428,9 +428,7 @@ from sonder_runtime.domain.model_catalog import (
 from sonder_runtime.domain.project_scope_keys import (
     project_scoped_path_key as _project_scoped_path_key,
 )
-from sonder_runtime.domain.automation.selfmod_test_commands import (
-    selfmod_test_commands as _selfmod_test_commands,
-)
+from sonder_runtime.domain.automation.selfmod_test_commands import selfmod_test_commands as _selfmod_test_commands, selfmod_tests_refusal as _selfmod_tests_refusal
 from sonder_runtime.domain.approvals_limit import (
     approvals_limit as _approvals_limit,
 )
@@ -2966,6 +2964,7 @@ def _execute_selfmod_run(run_id, explicit_tests=None, *, unisolated=False, opera
     run's audit events record as such.  Both are settled before a backup or
     workspace exists.
     """
+    if (_tests_refusal := _selfmod_tests_refusal(explicit_tests, "run")): return _tests_refusal
     try:
         isolated = selfmod.operator_candidate_isolation(
             unisolated_requested=bool(unisolated),
@@ -3284,6 +3283,7 @@ def _selfmod_command(arg: str, *, repository_root="", operator_approved=False) -
             objective, files, tests = selfmod.parse_plan_text(parsed_rest)
             if not files:
                 return "usage: /selfmod %s <objective> --files path.py,test_path.py [--tests python -m pytest ...] [--maintenance] [%s]" % (action, selfmod.UNISOLATED_FLAG)
+            if (_tests_refusal := _selfmod_tests_refusal(tests, action)): return _tests_refusal
             if action == "run":
                 try:
                     selfmod.operator_candidate_isolation(
@@ -18664,7 +18664,7 @@ def _agent_turn(
     )
     _spec_prefetcher = sonder_speculation.FilePrefetcher()
     from sonder_runtime.bootstrap import delegation_wiring as _dw
-    _delegation_bridge = _dw.open_agent_run(sys.modules[__name__], prompt=prompt, model=model, max_steps=max_steps, cloud=cloud, read_only=read_only, project_scope=project_scope)
+    _delegation_bridge = _dw.open_agent_run(sys.modules[__name__], prompt=prompt, model=model, max_steps=max_steps, cloud=cloud, read_only=read_only, project_scope=project_scope, tool_allowlist=allowed_tools, tool_policy=tool_policy, cancel_check=cancel_check)
     checklist_id, checklist_states = (
         _start_agent_checklist(prompt, project, read_only)
         if auto_checklist else ("", {})

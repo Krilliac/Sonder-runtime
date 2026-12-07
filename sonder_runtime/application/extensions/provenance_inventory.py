@@ -12,7 +12,7 @@ from dataclasses import dataclass
 from enum import StrEnum
 from hashlib import sha256
 import json
-from typing import Callable, Iterable, Mapping
+from typing import Callable, Iterable
 
 from sonder_runtime.application.extensions.quarantine import (
     QuarantineDecision,
@@ -110,6 +110,12 @@ class ExtensionProvenance:
             "source": self.source,
             "artifact_digest": self.artifact_digest,
             "manifest_digest": self.manifest_digest,
+            "trust": {
+                "source": self.trust.source,
+                "level": self.trust.level.value,
+                "basis": self.trust.basis,
+                "issuer": self.trust.issuer,
+            },
         })
 
 
@@ -136,7 +142,7 @@ class SbomInventory:
     @classmethod
     def build(cls, entries: Iterable[SbomEntry]) -> "SbomInventory":
         ordered = tuple(sorted(entries, key=lambda item: (item.extension_id, item.component, item.version, item.artifact_digest)))
-        keys = [(item.extension_id, item.component) for item in ordered]
+        keys = [(item.extension_id, item.component, item.version) for item in ordered]
         if len(keys) != len(set(keys)):
             raise ValueError("SBOM component identities must be unique per extension")
         material = [
@@ -198,11 +204,11 @@ class ProvenanceInventory:
             if not verifier(record.signing_material(), record.signature):
                 raise ValueError(f"signature rejected for {record.extension_id}")
 
-    def record(self, extension_id: str) -> ExtensionProvenance:
+    def record(self, extension_id: str, version: str | None = None) -> ExtensionProvenance:
         for item in self.records:
-            if item.extension_id == extension_id:
+            if item.extension_id == extension_id and (version is None or item.version == version):
                 return item
-        raise KeyError(extension_id)
+        raise KeyError(extension_id if version is None else f"{extension_id}@{version}")
 
 
 class ExtensionProvenanceAdmission:
@@ -225,13 +231,16 @@ class ExtensionProvenanceAdmission:
         granted_permissions: set[str],
         signatures_verified: bool = False,
     ) -> ExtensionHealth:
-        provenance = self._inventory.record(manifest.extension_id)
-        if provenance.version != manifest.version:
-            return ExtensionHealth(
-                manifest.extension_id,
-                ExtensionHealthState.UNVERIFIED,
-                ("provenance-version-mismatch",),
-            )
+        try:
+            provenance = self._inventory.record(manifest.extension_id, manifest.version)
+        except KeyError:
+            if any(item.extension_id == manifest.extension_id for item in self._inventory.records):
+                return ExtensionHealth(
+                    manifest.extension_id,
+                    ExtensionHealthState.UNVERIFIED,
+                    ("provenance-version-mismatch",),
+                )
+            raise
         if provenance.manifest_digest != manifest.digest():
             return ExtensionHealth(
                 manifest.extension_id,

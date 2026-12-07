@@ -283,6 +283,7 @@ sonder_runtime/adapters/updates/activation_journal.py
 sonder_runtime/adapters/updates/control_plane.py
 sonder_runtime/adapters/updates/offline_rehearsal.py
 sonder_runtime/adapters/web/__init__.py
+sonder_runtime/adapters/web/bind_family.py
 sonder_runtime/adapters/web/deferred_tls.py
 sonder_runtime/adapters/web/listener_probe.py
 sonder_runtime/adapters/web/login_throttle_http.py
@@ -876,6 +877,7 @@ sonder_runtime/interfaces/http/__init__.py
 sonder_runtime/interfaces/http/chat_tool_stream.py
 sonder_runtime/interfaces/http/client_tools.py
 sonder_runtime/interfaces/http/facades/__init__.py
+sonder_runtime/interfaces/http/facades/a2a_startup.py
 sonder_runtime/interfaces/http/facades/account_routes.py
 sonder_runtime/interfaces/http/facades/agent_workflow_routes.py
 sonder_runtime/interfaces/http/facades/chat_helpers.py
@@ -885,6 +887,7 @@ sonder_runtime/interfaces/http/facades/compute_fabric.py
 sonder_runtime/interfaces/http/facades/config_wiring.py
 sonder_runtime/interfaces/http/facades/control_plane.py
 sonder_runtime/interfaces/http/facades/health_status.py
+sonder_runtime/interfaces/http/facades/lineage_reconcile.py
 sonder_runtime/interfaces/http/facades/local_open_authority.py
 sonder_runtime/interfaces/http/facades/model_request.py
 sonder_runtime/interfaces/http/facades/observability_stream.py

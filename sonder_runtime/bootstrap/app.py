@@ -998,7 +998,12 @@ def build_application(
         worker_effect_reconciliation_report = reconcile_unresolved_effects(
             journal, owner_epoch=worker_owner_epoch, owns_worker=owned.__contains__,
             emit=emit, peer_hosts_live=peer_hosts_live,
-            claim_guard=reconcile_node_shared_run, **limits,
+            claim_guard=reconcile_node_shared_run,
+            # This process's own in-flight intents (current epoch) are live,
+            # not a crashed predecessor's: an operator-triggered pass must not
+            # fence them.
+            live_workers={worker: worker_owner_epoch for worker in owned},
+            **limits,
         )
         return worker_effect_reconciliation_report
 
@@ -1720,12 +1725,31 @@ def build_application(
                 logger.warning("no extension startup authority supplied, all experiment starts will be denied (fail-closed)")
 
             def host_factory(definition, directory):
-                host_limits = definition.limits
-                if host_limits is not None and hasattr(host_limits, "memory_limit_bytes"):
-                    from ..adapters.extensions.host import ExtensionHostLimits
+                from ..adapters.extensions.host import ExtensionHostLimits
+
+                raw_limits = definition.limits
+                memory_limit = (
+                    raw_limits.memory_limit_bytes
+                    if raw_limits is not None and hasattr(raw_limits, "memory_limit_bytes")
+                    else None
+                )
+                if isinstance(raw_limits, ExtensionHostLimits):
                     host_limits = ExtensionHostLimits(
-                        memory_limit_bytes=host_limits.memory_limit_bytes
+                        startup_timeout_seconds=raw_limits.startup_timeout_seconds,
+                        call_timeout_seconds=raw_limits.call_timeout_seconds,
+                        max_output_bytes=raw_limits.max_output_bytes,
+                        max_restarts=raw_limits.max_restarts,
+                        max_crashes=raw_limits.max_crashes,
+                        memory_limit_bytes=raw_limits.memory_limit_bytes,
+                        permissions=definition.permissions,
                     )
+                elif raw_limits is not None or definition.permissions or definition.extension_id is not None:
+                    host_limits = ExtensionHostLimits(
+                        memory_limit_bytes=memory_limit,
+                        permissions=definition.permissions,
+                    )
+                else:
+                    host_limits = None
                 return ExtensionHost(
                     definition.argv,
                     limits=host_limits,

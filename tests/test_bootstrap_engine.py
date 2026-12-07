@@ -270,7 +270,9 @@ def test_a_mismatched_contract_forces_a_reinstall(monkeypatch):
         "python-test", contract_mismatch=False,
     )
     assert ok is True and "already available" in message
-    assert len(calls) == 1, "a satisfied contract must not reinstall"
+    assert not any("pip" in part for command in calls for part in command), (
+        "a satisfied contract must not reinstall"
+    )
 
     calls.clear()
     ok, message = bootstrap_engine.ensure_python_deps(
@@ -297,3 +299,53 @@ def test_a_mismatched_contract_fails_explicitly_when_offline(monkeypatch):
     )
     assert ok is False
     assert "different" in message and bootstrap_engine.RUNTIME_REQUIREMENTS_NAME in message
+
+
+def _pin_drift_run(calls, pin_rc):
+    def fake_run(command, **kwargs):
+        calls.append(command)
+        is_pin_probe = len(command) == 3 and "pin mismatch" in command[2]
+        rc = pin_rc if is_pin_probe else 0
+        return SimpleNamespace(returncode=rc, stdout="pin mismatch: x", stderr="")
+
+    return fake_run
+
+
+def test_importable_mcp_with_drifted_pins_is_repaired_not_skipped(monkeypatch, tmp_path):
+    """The MCPServer import probe passes for any mcp 2.x, so a different
+    cryptography (or mcp 2.1) used to be reported as already satisfied."""
+    (tmp_path / bootstrap_engine.RUNTIME_REQUIREMENTS_NAME).write_text(
+        "mcp==2.2.0\ncryptography==50.0.0\n", encoding="utf-8"
+    )
+    monkeypatch.setattr(bootstrap_engine, "ROOT", tmp_path)
+    calls = []
+    monkeypatch.setattr(bootstrap_engine.subprocess, "run", _pin_drift_run(calls, 1))
+
+    ok, message = bootstrap_engine.ensure_python_deps("python-test")
+    assert any("pip" in part for command in calls for part in command), (
+        "drifted pins passed the import probe and were never repaired: " + message
+    )
+
+    calls.clear()
+    ok, message = bootstrap_engine.ensure_python_deps("python-test", offline=True)
+    assert ok is False
+    assert "pin mismatch" in message
+
+    calls.clear()
+    monkeypatch.setattr(bootstrap_engine.subprocess, "run", _pin_drift_run(calls, 0))
+    ok, message = bootstrap_engine.ensure_python_deps("python-test")
+    assert ok is True and "already available" in message
+
+
+def test_runtime_pins_apply_platform_markers(tmp_path):
+    path = tmp_path / "req.txt"
+    path.write_text(
+        "# c\nmcp==2.2.0\ncryptography==50.0.0  # x\n"
+        'pywin32==312; sys_platform == "win32"\n'
+        'nonsuch==1; sys_platform == "plan9"\n',
+        encoding="utf-8",
+    )
+    pins = bootstrap_engine._runtime_pins(path)
+    assert pins["mcp"] == "2.2.0" and pins["cryptography"] == "50.0.0"
+    assert "nonsuch" not in pins
+    assert ("pywin32" in pins) == (bootstrap_engine.sys.platform == "win32")
