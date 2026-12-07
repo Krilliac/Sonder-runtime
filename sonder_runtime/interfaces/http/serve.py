@@ -1740,16 +1740,9 @@ def _handle_slash(content, messages=None, state=None, project="", context=None,
     if cmd in ("/agents", "/masterstatus"):
         if (task_boundary_error := _account_task_boundary_refusal("master_status", {}, context)): return task_boundary_error
         return server.master_status()
-    if cmd in (
-        "/capacity", "/agentcapacity", "/agentcancel", "/cancelagents",
-        "/agentretry", "/retryagent",
-    ):
+    if cmd in ("/capacity", "/agentcapacity", "/agentcancel", "/cancelagents", "/agentretry", "/retryagent"):
         if cmd in ("/agentretry", "/retryagent"):
-            task_boundary_error = _account_task_boundary_refusal(
-                "master_retry", {}, context,
-            )
-            if task_boundary_error:
-                return task_boundary_error
+            if (task_boundary_error := _account_task_boundary_refusal("master_retry", {}, context)): return task_boundary_error
         elif cmd in ("/agentcancel", "/cancelagents"):
             if (task_boundary_error := _account_task_boundary_refusal("master_cancel", {}, context)): return task_boundary_error
         return _control()
