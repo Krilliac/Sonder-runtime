@@ -88,7 +88,10 @@ def make_record(
     timestamp = time.time() if recorded_at is None else recorded_at
     if isinstance(timestamp, bool) or not isinstance(timestamp, (int, float)):
         raise HistoryError("recorded_at must be a finite non-negative number")
-    timestamp = float(timestamp)
+    try:
+        timestamp = float(timestamp)
+    except OverflowError:
+        raise HistoryError("recorded_at must be a finite non-negative number") from None
     if not math.isfinite(timestamp) or timestamp < 0:
         raise HistoryError("recorded_at must be a finite non-negative number")
     source = _text(source, "source", 128)
@@ -134,11 +137,15 @@ def validate_record(value):
     if value.get("record_id") != normalized["record_id"]:
         raise HistoryError("evaluation record id does not match its contents")
     stored_rate = result.get("pass_rate")
-    if (
-        isinstance(stored_rate, bool)
-        or not isinstance(stored_rate, (int, float))
-        or not math.isclose(float(stored_rate), normalized["result"]["pass_rate"])
-    ):
+    try:
+        rate_matches = (
+            not isinstance(stored_rate, bool)
+            and isinstance(stored_rate, (int, float))
+            and math.isclose(float(stored_rate), normalized["result"]["pass_rate"])
+        )
+    except OverflowError:
+        rate_matches = False
+    if not rate_matches:
         raise HistoryError("pass_rate does not match passed / total")
     return normalized
 
@@ -328,7 +335,7 @@ def load_history(path=None, *, max_records=DEFAULT_MAX_RECORDS,
             try:
                 value = json.loads(stripped.decode("utf-8"))
                 record = validate_record(value)
-            except (HistoryError, UnicodeDecodeError, json.JSONDecodeError):
+            except (HistoryError, OverflowError, RecursionError, ValueError):
                 malformed += 1
                 continue
             if len(records) == records.maxlen:

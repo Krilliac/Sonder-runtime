@@ -106,3 +106,9 @@ upsert or delete journal record, and that every live state row still has its
 fact.  This check does not re-authenticate journal payload bytes on every
 transaction; payload tampering by a raw SQL writer after activation is
 detected only by a fresh claim or a migration plan.
+
+Deferred: every unit of work still runs both anti-joins in full, so there is
+no weakening relative to main and out-of-band deletes are detected on the next
+entry. Reducing that per-transaction cost further (for example a
+trigger-bumped validation generation counter) is deferred; it needs either
+owner sign-off or a design that does not skip the check.

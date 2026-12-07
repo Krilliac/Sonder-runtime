@@ -280,7 +280,8 @@ def test_worker_environment_is_explicit_and_scrubs_cloud_credentials(monkeypatch
     assert environment["PYTHONNOUSERSITE"] == "1"
 
 
-def test_worker_environment_drops_conflicting_case_variant_values():
+def test_worker_environment_drops_conflicting_case_variant_values(monkeypatch):
+    monkeypatch.setattr(npu_broker.sys, "platform", "win32")
     environment = npu_broker._worker_environment({
         "PATH": "C:/trusted-bin",
         "Path": "C:/untrusted-bin",
@@ -297,6 +298,28 @@ def test_worker_environment_drops_conflicting_case_variant_values():
     assert "Path" not in environment
     assert "qnn_sdk_root" not in environment
     assert "OPENAI_API_KEY" not in environment
+
+
+def test_worker_environment_keeps_case_variants_inert_on_posix(monkeypatch):
+    monkeypatch.setattr(npu_broker.sys, "platform", "linux")
+    environment = npu_broker._worker_environment({
+        "PATH": "/usr/bin",
+        "path": "/evil",
+        "ld_library_path": "/evil",
+        "QNN_SDK_ROOT": "/opt/qnn",
+        "qnn_sdk_root": "/evil",
+    })
+
+    # POSIX names are case-sensitive: a lowercase variant is a different,
+    # inert variable that must neither be promoted nor veto the real one.
+    assert environment["PATH"] == "/usr/bin"
+    assert environment["QNN_SDK_ROOT"] == "/opt/qnn"
+    assert "LD_LIBRARY_PATH" not in environment
+    assert not any(name != name.upper() for name in environment)
+
+    lone = npu_broker._worker_environment({"ld_library_path": "/evil"})
+    assert "LD_LIBRARY_PATH" not in lone
+    assert "ld_library_path" not in lone
 
 
 def test_worker_tries_next_allowlisted_provider_after_session_failure(
