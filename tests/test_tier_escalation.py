@@ -238,7 +238,8 @@ def _install_chat_fakes(monkeypatch, answers, *, target=("m-code", False, True, 
 
     def answer(conn, prompt, model, effective_system, temperature, num_predict,
                num_ctx, session_id, project, history, trace=False, tier="sonder",
-               cloud=False, augment=True, allow_cloud_fallback=True, top_k=None):
+               cloud=False, augment=True, allow_cloud_fallback=True, top_k=None,
+               model_call_observer=None):
         calls.append({"model": model, "tier": tier, "augment": augment})
         outcome = answers[model]
         if isinstance(outcome, BaseException):
