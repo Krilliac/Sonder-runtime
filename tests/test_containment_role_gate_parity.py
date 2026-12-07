@@ -636,10 +636,23 @@ def test_nested_and_huge_payloads_raise_only_valueerror_in_bounded_time():
 
 
 def test_huge_valid_allowlist_parses_linearly_and_is_exact():
+    # Linearity is checked by comparing CPU time for the same total work, not a
+    # wall-clock bound: a fixed 2 s limit failed on loaded CI runners (2.33 s under
+    # xdist) with no regression. Ten parses of 5,000 entries do the same work as one
+    # parse of 50,000 when parsing is linear; a quadratic parse makes the one large
+    # parse about ten times dearer than the ten small ones together.
+    small_doc = _doc(*[_e(f"tool_{i}") for i in range(5_000)])
+    started = time.process_time()
+    for _ in range(10):
+        public_policy.parse_allowlist(small_doc)
+    small_total = time.process_time() - started
     names = [f"tool_{i}" for i in range(50_000)]
-    started = time.perf_counter()
-    parsed = public_policy.parse_allowlist(_doc(*[_e(n) for n in names]))
-    assert time.perf_counter() - started < 2
+    large_doc = _doc(*[_e(n) for n in names])
+    started = time.process_time()
+    parsed = public_policy.parse_allowlist(large_doc)
+    large = time.process_time() - started
+    # process_time can tick in ~16 ms steps on Windows, so floor the small total.
+    assert large < 4 * max(small_total, 0.05), (large, small_total)
     assert parsed == frozenset(names) and len(parsed) == 50_000
     assert public_policy.decide_tool("tool_49999", "user", parsed) == public_policy.ToolAllowed()
     assert isinstance(public_policy.decide_tool("tool_50000", "user", parsed), public_policy.ToolRefused)
