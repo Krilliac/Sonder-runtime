@@ -195,12 +195,15 @@ def test_typescript_types_are_stripped_not_executed():
 
 @pytest.mark.skipif(not _node_has_strip_types(), reason="node lacks stripTypeScriptTypes (needs 22.13+)")
 @pytest.mark.parametrize("code", [
-    "// m.stripTypeScriptTypes is not a function\nfunction f(a: string): void {\n",
-    "const s: string = 'stripTypeScriptTypes is not a function';\nfunction f( {\n",
+    # The phrase sits on the error line, so node echoes it into stderr: the old
+    # stderr-substring fallback would have called these inconclusive.
+    "const s: string = 'stripTypeScriptTypes is not a function'; function f( {\n",
+    "let x: number = ; // stripTypeScriptTypes is not a function\n",
 ])
 def test_typescript_error_is_reported_even_when_source_echoes_the_missing_feature_phrase(code):
     bad = web_code_checks.check_block("typescript", code, allow_execution=False)
     assert bad["error"]
+    assert bad["inconclusive"] is False
 
 
 def test_typescript_without_strip_types_is_inconclusive_not_a_defect(monkeypatch):
