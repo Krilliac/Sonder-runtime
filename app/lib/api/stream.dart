@@ -33,6 +33,11 @@ import 'dart:typed_data';
 
 import 'package:http/http.dart' as http;
 
+import '../chat/client_tool_payload.dart'
+    show
+        clientToolApprovalDigest,
+        formatClientArgsForDisplay,
+        maxClientApprovalDisplayChars;
 import '../local_manager_models.dart' show clientRiskRank;
 import 'chat.dart';
 import 'transport.dart';
@@ -207,6 +212,7 @@ class ChatStreamToolEvent extends ChatStreamEvent {
   final String code;
   final Map<String, String> args;
   final Map<String, dynamic> rawArgs;
+  final bool rawArgsTruncated;
   final String preview;
 
   /// The server's bounded text of what will run (`detail`): the code of a
@@ -246,6 +252,7 @@ class ChatStreamToolEvent extends ChatStreamEvent {
     this.code = '',
     this.args = const {},
     this.rawArgs = const {},
+    this.rawArgsTruncated = false,
     this.preview = '',
     this.detail = '',
     this.detailTruncated = false,
@@ -272,12 +279,33 @@ class ChatStreamToolEvent extends ChatStreamEvent {
 
   /// Whether the event says what the call would do. An approval card must
   /// not offer Approve without it: the person would approve blind.
-  bool get hasPayload =>
-      code.isNotEmpty ||
-      detail.isNotEmpty ||
-      args.isNotEmpty ||
-      preview.isNotEmpty ||
-      argumentsReported;
+  ///
+  /// For client PC tools (`isClientTarget`), execution uses [rawArgs] alone,
+  /// never server-supplied `code`, `detail`, or `preview`, so those display
+  /// fields do not count as a payload.
+  bool get hasPayload => isClientTarget
+      ? (rawArgs.isNotEmpty || argumentsReported)
+      : (code.isNotEmpty ||
+          detail.isNotEmpty ||
+          args.isNotEmpty ||
+          preview.isNotEmpty ||
+          argumentsReported);
+
+  /// Canonical serialization of [rawArgs], rendered verbatim on client PC
+  /// approval cards.
+  String get clientCanonicalArgsDisplay => formatClientArgsForDisplay(rawArgs);
+
+  /// Client-computed SHA-256 hex digest binding inline approval to the exact
+  /// canonical `(tool, rawArgs)` payload that executes on the user's PC.
+  String get clientApprovalDigest => clientToolApprovalDigest(tool, rawArgs);
+
+  /// Whether a client PC tool's argument payload was truncated on parse or
+  /// exceeds the inline display limit, which disables inline approval.
+  bool get isClientPayloadTruncated =>
+      isClientTarget &&
+      (rawArgsTruncated ||
+          detailTruncated ||
+          clientCanonicalArgsDisplay.length > maxClientApprovalDisplayChars);
 
   bool get isAwaitingApproval => state == 'awaiting_approval';
 
@@ -307,6 +335,7 @@ class ChatStreamToolEvent extends ChatStreamEvent {
         code: code,
         args: args,
         rawArgs: rawArgs,
+        rawArgsTruncated: rawArgsTruncated,
         preview: preview,
         detail: detail,
         detailTruncated: detailTruncated,
@@ -388,10 +417,14 @@ class ChatStreamToolEvent extends ChatStreamEvent {
       code: mergedCode,
       args: mergedArgs,
       rawArgs: mergedRawArgs,
+      rawArgsTruncated: keepPreviousArgs
+          ? previous.rawArgsTruncated
+          : (hasArgs ? rawArgsTruncated : previous.rawArgsTruncated),
       preview: mergedPreview,
       detail: useNewDetail ? detail : previous.detail,
-      detailTruncated:
-          useNewDetail ? detailTruncated : previous.detailTruncated,
+      detailTruncated: previous.isClientTarget
+          ? (previous.detailTruncated || detailTruncated)
+          : (useNewDetail ? detailTruncated : previous.detailTruncated),
       detailChars: useNewDetail ? detailChars : previous.detailChars,
       argumentsReported:
           keepPreviousArgs ? previous.argumentsReported : (argumentsReported || previous.argumentsReported),
@@ -430,11 +463,24 @@ class ChatStreamToolEvent extends ChatStreamEvent {
     final rawArgsIn = json['arguments'] ?? json['args'];
     final args = <String, String>{};
     final rawArgs = <String, dynamic>{};
+    var rawArgsTruncated = false;
+    var locallyClippedArgs = false;
     if (rawArgsIn is Map) {
+      if (rawArgsIn.length > 24) {
+        rawArgsTruncated = true;
+      }
       for (final entry in rawArgsIn.entries.take(24)) {
+        final rawKey = entry.key?.toString() ?? '';
         final k = boundedResponseMetadata(entry.key, 64);
-        if (k.isNotEmpty) {
+        if (k.isEmpty || k != rawKey || rawArgs.containsKey(k)) {
+          rawArgsTruncated = true;
+        }
+        if (k.isNotEmpty && !rawArgs.containsKey(k)) {
           rawArgs[k] = entry.value;
+          final rawValStr = entry.value?.toString().trim() ?? '';
+          if (rawValStr.length > 4096) {
+            locallyClippedArgs = true;
+          }
           args[k] = boundedResponseMetadata(entry.value, 4096);
         }
       }
@@ -454,6 +500,7 @@ class ChatStreamToolEvent extends ChatStreamEvent {
     final errorText =
         rawError == null ? null : boundedResponseMetadata(rawError, 2000);
     final rawDetail = json['detail'];
+    final locallyClippedDetail = rawDetail is String && rawDetail.length > 16384;
     final detail = rawDetail is String
         ? (rawDetail.length <= 16384
             ? rawDetail
@@ -465,6 +512,7 @@ class ChatStreamToolEvent extends ChatStreamEvent {
     final rawCode = json['code'] ??
         (tool == 'run_code' && detail.isNotEmpty ? detail : null) ??
         rawArgs['code'];
+    final locallyClippedCode = rawCode is String && rawCode.length > 16384;
     final code = rawCode is String
         ? (rawCode.length <= 16384 ? rawCode : rawCode.substring(0, 16384))
         : '';
@@ -472,6 +520,7 @@ class ChatStreamToolEvent extends ChatStreamEvent {
     final executionTarget =
         boundedResponseMetadata(json['execution_target'], 32);
     final backend = boundedResponseMetadata(json['backend'], 32);
+    final isClient = executionTarget == 'client' || backend == 'client';
     final phase = boundedResponseMetadata(json['phase'], 48);
     final rawState = boundedResponseMetadata(json['state'], 32);
     final okVal = json['ok'] is bool ? json['ok'] as bool : null;
@@ -510,9 +559,15 @@ class ChatStreamToolEvent extends ChatStreamEvent {
       code: code,
       args: Map.unmodifiable(args),
       rawArgs: Map.unmodifiable(rawArgs),
+      rawArgsTruncated: rawArgsTruncated,
       preview: boundedResponseMetadata(json['preview'], 4096),
       detail: detail,
-      detailTruncated: json['detail_truncated'] == true,
+      detailTruncated: json['detail_truncated'] == true ||
+          (isClient
+              ? rawArgsTruncated
+              : (locallyClippedDetail ||
+                  locallyClippedCode ||
+                  locallyClippedArgs)),
       detailChars: rawDetailChars is num ? rawDetailChars.toInt() : 0,
       argumentsReported: rawArgsIn is Map,
       timeout: timeout != null && timeout > 0 ? timeout : null,

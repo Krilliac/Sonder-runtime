@@ -254,9 +254,17 @@ void main() {
 
       // Wrong tool name -> rejected without executing.
       final badTool = await c.approveClientTool(
-          'cafe0010deadbeef', 'run_program', origDigest);
+          'cafe0010deadbeef', 'run_program', liveEv.clientApprovalDigest);
       expect(badTool.status, ApprovalStatus.failed);
       expect(badTool.message, contains('mismatch'));
+      expect(backend.clientToolExecs, isEmpty);
+
+      // Server-supplied digest (not matching client-computed SHA-256 of
+      // canonical (tool, rawArgs)) -> rejected without executing.
+      final serverDigest = await c.approveClientTool(
+          'cafe0010deadbeef', 'file_write', origDigest);
+      expect(serverDigest.status, ApprovalStatus.failed);
+      expect(serverDigest.message, contains('mismatch'));
       expect(backend.clientToolExecs, isEmpty);
 
       // Wrong digest -> rejected without executing.
@@ -266,16 +274,17 @@ void main() {
       expect(badDigest.message, contains('mismatch'));
       expect(backend.clientToolExecs, isEmpty);
 
-      // Missing digest when one was expected -> rejected without executing.
+      // Missing digest -> rejected without executing.
       final missingDigest =
           await c.approveClientTool('cafe0010deadbeef', 'file_write', '');
       expect(missingDigest.status, ApprovalStatus.failed);
       expect(missingDigest.message, contains('mismatch'));
       expect(backend.clientToolExecs, isEmpty);
 
-      // Matching tool + digest executes the original frozen payload.
+      // Matching tool + client-computed canonical digest executes the original
+      // frozen payload.
       final ok = await c.approveClientTool(
-          'cafe0010deadbeef', 'file_write', origDigest);
+          'cafe0010deadbeef', 'file_write', liveEv.clientApprovalDigest);
       expect(ok.status, ApprovalStatus.approved);
       expect(backend.clientToolExecs, hasLength(1));
       expect(backend.clientToolExecs.single.$1, 'file_write');
