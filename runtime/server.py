@@ -18662,18 +18662,7 @@ def _agent_turn(
     )
     _spec_prefetcher = sonder_speculation.FilePrefetcher()
     from sonder_runtime.bootstrap import delegation_wiring as _dw
-    _delegation_bridge = _dw.open_agent_run(
-        sys.modules[__name__],
-        prompt=prompt,
-        model=model,
-        max_steps=max_steps,
-        cloud=cloud,
-        read_only=read_only,
-        project_scope=project_scope,
-        tool_allowlist=allowed_tools,
-        tool_policy=tool_policy,
-        cancel_check=cancel_check,
-    )
+    _delegation_bridge = _dw.open_agent_run(sys.modules[__name__], prompt=prompt, model=model, max_steps=max_steps, cloud=cloud, read_only=read_only, project_scope=project_scope, tool_allowlist=allowed_tools, tool_policy=tool_policy, cancel_check=cancel_check)
     checklist_id, checklist_states = (
         _start_agent_checklist(prompt, project, read_only)
         if auto_checklist else ("", {})
