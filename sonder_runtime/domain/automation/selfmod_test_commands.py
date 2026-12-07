@@ -247,3 +247,13 @@ def selfmod_test_commands(run: Mapping[str, Any], explicit_tests: Sequence[str])
             security = _refusal_command("explicit protected security test required")
         commands.append(("security", security))
     return commands
+
+
+def selfmod_tests_refusal(tests: Sequence[str] | None, label: str) -> str:
+    """Return the ``refused /selfmod <label>: ...`` text for the first invalid test command, else ``""``."""
+    for raw_test in (tests or ()):
+        try:
+            validate_selfmod_test_command(raw_test)
+        except ValueError as exc:
+            return "refused /selfmod %s: %s" % (label, exc)
+    return ""
