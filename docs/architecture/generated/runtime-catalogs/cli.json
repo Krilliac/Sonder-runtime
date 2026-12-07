@@ -1669,6 +1669,12 @@
       "summary": "Read bounded structured commit history from an exact repository root."
     },
     {
+      "category": "dev",
+      "name": "/repo_ranked_map",
+      "risk": "safe",
+      "summary": "Build a bounded, token-budgeted ranked repository symbol map with SHA-256 file evidence and relation hits."
+    },
+    {
       "category": "repo",
       "name": "/repo_show",
       "risk": "safe",

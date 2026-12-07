@@ -73,6 +73,22 @@ SystemInfo healthySystemInfo({bool withAgents = true}) => SystemInfo.fromJson({
       },
     });
 
+/// What `GET /v1/sonder/status` returns to a caller without administrator
+/// authorization: no host-wide reports, and an `operational` block saying so.
+SystemInfo restrictedSystemInfo() => SystemInfo.fromJson({
+      'status': 'restricted',
+      'account': {'role': 'user'},
+      'public_hosting': true,
+      'client_exec_supported': true,
+      'models': [
+        {'id': 'sonder:latest', 'owned_by': 'local'},
+      ],
+      'operational': {
+        'available': false,
+        'reason': 'host-wide diagnostics require administrator authorization',
+      },
+    });
+
 WorkRun runningWorkRun({String id = 'wr-7c1e0000000000000000000000000001'}) =>
     WorkRun(
       id: id,

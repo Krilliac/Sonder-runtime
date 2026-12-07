@@ -1657,6 +1657,8 @@ def test_failure_accounting_error_still_sends_the_401(http_control, monkeypatch)
 def test_repeated_bad_credentials_trip_shared_auth_limiter(http_control, monkeypatch):
     import sonder_runtime.adapters.web.lifecycle as sonder_lifecycle
 
+    # The test counts to the bucket capacity; it must not depend on runner speed.
+    monkeypatch.setattr(sonder_lifecycle, "_AUTH_BUCKET_REFILL_PER_SECOND", 0.0)
     lifecycle = sonder_lifecycle.RuntimeLifecycle()
     monkeypatch.setattr(sonder_lifecycle, "get", lambda: lifecycle)
     port, token, binding = http_control
