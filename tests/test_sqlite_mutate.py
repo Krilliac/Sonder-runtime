@@ -2,6 +2,7 @@ import json
 from pathlib import Path
 import sqlite3
 import time
+import types
 
 import pytest
 
@@ -22,6 +23,17 @@ def database(tmp_path, monkeypatch):
     conn.commit()
     conn.close()
     return path
+
+
+@pytest.fixture(autouse=True)
+def frozen_mutation_clock(monkeypatch):
+    # The timeout ceiling is a wall-clock deadline, and on a loaded host the
+    # journal write and fsync of even a one-row statement can take seconds.
+    # Only test_timeout_and_busy_wait_are_bounded is about that deadline (it
+    # restores the real clock); every other test here checks semantics, so a
+    # slow disk must not turn its expected result into a timeout error.
+    frozen = time.monotonic()
+    monkeypatch.setattr(mutate, "time", types.SimpleNamespace(monotonic=lambda: frozen))
 
 
 def _rows(path):
@@ -67,6 +79,43 @@ def test_preview_token_fences_an_external_commit_before_apply(database):
         )
     assert _rows(database) == [
         (1, "alpha", 1), (2, "external", 1), (3, "gamma", 0),
+    ]
+
+
+def test_preview_token_fences_a_commit_landing_right_after_preview_rollback(
+    database, monkeypatch,
+):
+    # A writer blocked on the preview's BEGIN IMMEDIATE can commit in the gap
+    # between rollback and the lease's data_version read.  The baseline must
+    # be the version the preview actually observed, so apply sees the change.
+    real_storage_bytes = mutate._storage_bytes
+    calls = {"n": 0}
+
+    def storage_bytes_with_gap_commit(target):
+        calls["n"] += 1
+        if calls["n"] == 3:  # storage_after: preview has already rolled back
+            external = sqlite3.connect(database)
+            try:
+                external.execute("UPDATE records SET name = 'gap' WHERE id = 2")
+                external.commit()
+            finally:
+                external.close()
+        return real_storage_bytes(target)
+
+    monkeypatch.setattr(mutate, "_storage_bytes", storage_bytes_with_gap_commit)
+    preview = mutate.mutate_sqlite(
+        database, "UPDATE records SET active = ? WHERE id = ?", [0, 1],
+    )
+    assert calls["n"] == 3
+    monkeypatch.setattr(mutate, "_storage_bytes", real_storage_bytes)
+
+    with pytest.raises(mutate.SqliteMutateError, match="preview is stale"):
+        mutate.mutate_sqlite(
+            database, "UPDATE records SET active = ? WHERE id = ?", [0, 1],
+            mode="apply", preview_token=preview["preview_token"],
+        )
+    assert _rows(database) == [
+        (1, "alpha", 1), (2, "gap", 1), (3, "gamma", 0),
     ]
 
 
@@ -216,29 +265,55 @@ def test_row_cap_rolls_back_before_commit(database):
     assert _rows(database) == before
 
 
-def test_timeout_and_busy_wait_are_bounded(database):
-    started = time.monotonic()
-    with pytest.raises(mutate.SqliteMutateError, match="timeout|interrupted|rejected"):
+def _unbounded_self_join_delete(width=18):
+    # Authorized (plain reads of the target table, no functions or recursive
+    # CTEs) but it enumerates 3**width row combinations: minutes of work, so
+    # only the progress deadline can end it within the bound asserted below.
+    tables = ", ".join("records t%d" % index for index in range(width))
+    total = " + ".join("t%d.id" % index for index in range(width))
+    return (
+        "DELETE FROM records WHERE id IN (SELECT t0.id FROM %s WHERE %s = ?)"
+        % (tables, total)
+    )
+
+
+def test_timeout_and_busy_wait_are_bounded(database, monkeypatch):
+    # The timeout and the zero busy wait bound the SQLite work done after the
+    # target is resolved. Path resolution and the control-plane checks before
+    # it are outside that budget and alone can take seconds on a loaded host,
+    # so time only from the end of resolution.
+    monkeypatch.setattr(mutate, "time", time)
+    resolved_at = []
+    resolve_target = mutate._resolve_target
+
+    def timed_resolve_target(*args, **kwargs):
+        resolved = resolve_target(*args, **kwargs)
+        resolved_at.append(time.monotonic())
+        return resolved
+
+    monkeypatch.setattr(mutate, "_resolve_target", timed_resolve_target)
+    before = _rows(database)
+
+    with pytest.raises(mutate.SqliteMutateError, match="interrupted|timeout ceiling"):
         mutate.mutate_sqlite(
-            database,
-            "DELETE FROM records WHERE id IN (WITH RECURSIVE c(x) AS "
-            "(VALUES(?) UNION ALL SELECT x + 1 FROM c WHERE x < ?) SELECT x FROM c)",
-            [1, 100000000], mode="apply", timeout=0.05,
+            database, _unbounded_self_join_delete(), [-1],
+            mode="apply", timeout=0.05,
         )
-    assert time.monotonic() - started < 2
+    assert time.monotonic() - resolved_at[-1] < 2
+    assert _rows(database) == before
 
     locker = sqlite3.connect(database, timeout=0)
     locker.execute("BEGIN EXCLUSIVE")
-    started = time.monotonic()
     try:
         with pytest.raises(mutate.SqliteMutateError, match="locked|failed"):
             mutate.mutate_sqlite(
                 database, "DELETE FROM records WHERE id = ?", [1], mode="apply",
             )
+        assert time.monotonic() - resolved_at[-1] < 1
     finally:
         locker.rollback()
         locker.close()
-    assert time.monotonic() - started < 1
+    assert _rows(database) == before
 
 
 def test_database_parameter_and_statement_caps(database, monkeypatch):
