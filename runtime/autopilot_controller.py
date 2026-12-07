@@ -950,21 +950,25 @@ def execute_run(
         plan = [dict(task) for task in (run.get("plan") or [])]
         for previous in plan:
             observe(previous)
-        uncertain_tasks = _mark_interrupted_tasks_uncertain(plan)
+        newly_uncertain = _mark_interrupted_tasks_uncertain(plan)
+        uncertain_tasks = sum(1 for task in plan if task.get("status") == "uncertain")
         if uncertain_tasks:
-            saved = autopilot_store.save_progress(
-                run["id"], owner_id, plan=plan, status="running", phase="execute",
-                event_kind="interrupted_task_uncertain",
-                event_message=(
-                    "%d interrupted task(s) retained as uncertain; "
-                    "automatic replay refused" % uncertain_tasks
-                ),
-            )
-            run = saved or run
-            if saved is not None:
-                for interrupted in plan:
-                    if interrupted.get("status") == "uncertain":
-                        observe(interrupted)
+            # The fence holds on every resume, not only the one that converted
+            # the task: later pending work or a replan would replay it.
+            if newly_uncertain:
+                saved = autopilot_store.save_progress(
+                    run["id"], owner_id, plan=plan, status="running", phase="execute",
+                    event_kind="interrupted_task_uncertain",
+                    event_message=(
+                        "%d interrupted task(s) retained as uncertain; "
+                        "automatic replay refused" % newly_uncertain
+                    ),
+                )
+                run = saved or run
+                if saved is not None:
+                    for interrupted in plan:
+                        if interrupted.get("status") == "uncertain":
+                            observe(interrupted)
             report = format_report(
                 run,
                 "task outcome is uncertain; inspect its external effects, then cancel "

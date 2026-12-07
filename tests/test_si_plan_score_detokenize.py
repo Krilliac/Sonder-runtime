@@ -852,6 +852,10 @@ def test_context_fit_route_wires_detokenize_truncation_preview_behind_opt_in(mon
     assert receipt["truncation_preview_source"] == "detokenize"
     assert "bounded preview head" not in json.dumps(receipt)
 
+    tokenize_content = mock.posts[0][1]["content"]
+    assert 0 < len(tokenize_content) <= context_fit_route._PREVIEW_INPUT_CHARS
+    assert tokenize_content == ("x" * 100_000 + "tail")[: context_fit_route._PREVIEW_INPUT_CHARS]
+
     assert [p[0] for p in mock.posts] == [
         PRIMARY + "/v1/tokenize",
         PRIMARY + DETOKENIZE_PATH,
@@ -898,6 +902,32 @@ def test_context_fit_route_truncation_preview_timeout_falls_back_cleanly(monkeyp
     assert decision.status == context_fit.STATUS_REJECTED
     assert decision.truncation_preview_source == "char_fallback"
     assert decision.truncation_preview is not None and decision.truncation_preview.endswith("...")
+    tokenize_posts = [p for p in mock.posts if p[0].endswith("/v1/tokenize")]
+    assert len(tokenize_posts) == 1
+    assert 0 < len(tokenize_posts[0][1]["content"]) <= context_fit_route._PREVIEW_INPUT_CHARS
+
+
+def test_context_fit_route_preview_failure_is_logged_not_silent(monkeypatch, caplog):
+    monkeypatch.setenv(context_fit_route.ENV_TRUNCATION_PREVIEW, "1")
+    monkeypatch.setenv(si_tokenize.ENV_SWITCH, "1")
+    si_tokenize.clear()
+
+    def boom(_env=None):
+        raise RuntimeError("synthetic config failure")
+
+    import sonder_runtime.adapters.inference.sonder_inference_gateway as gw_mod
+
+    monkeypatch.setattr(gw_mod, "config_from_env", boom)
+    window = context_fit.TierWindow(
+        "code", "qwen3-80b", "sonder_inference", 8192, context_fit.SOURCE_PROFILE,
+    )
+    with caplog.at_level("DEBUG", logger=context_fit_route.__name__):
+        result = context_fit_route._build_truncation_preview(window, "code", "tail", [])
+    assert result is None
+    assert any(
+        "RuntimeError" in r.getMessage() and "synthetic config failure" in r.getMessage()
+        for r in caplog.records
+    )
 
 
 def test_placement_plan_summary_reduces_model_path_to_basename_and_bounds_text():
@@ -941,3 +971,100 @@ def test_doctor_plan_target_does_not_borrow_another_models_profile():
             return _Catalog()
 
     assert sonder_doctor._resolve_doctor_plan_target(_Gw()) == ("configured-model", None)
+
+
+# ---------------------------------------------------------------------------
+# 7. neural_rerank /v1/score fallback gating and batching
+# ---------------------------------------------------------------------------
+
+
+class _HttpCause(Exception):
+    def __init__(self, code: int) -> None:
+        super().__init__("http %d" % code)
+        self.code = code
+
+
+class _StubReranker:
+    def __init__(self, rerank_exc: BaseException | None, score_fn=None) -> None:
+        self._rerank_exc = rerank_exc
+        self._score_fn = score_fn
+        self.rerank_calls = 0
+        self.score_calls: list[list[str]] = []
+
+    def rerank(self, query, documents, *, context=None, model=None, top_n=None):
+        self.rerank_calls += 1
+        if self._rerank_exc is not None:
+            raise self._rerank_exc
+        return []
+
+    def score(self, *, text_1=None, text_2=None, context=None, model=None):
+        self.score_calls.append(list(text_2))
+        return self._score_fn(list(text_2))
+
+
+def _with_cause(exc: BaseException, code: int) -> BaseException:
+    exc.__cause__ = _HttpCause(code)
+    return exc
+
+
+def _ranked_scores(docs: list[str]):
+    from sonder_runtime.application.ports.model_gateway import RerankScore
+
+    return [
+        RerankScore(index=i, relevance_score=float(int(d.split("-")[1])), model="m", document=None)
+        for i, d in enumerate(docs)
+    ]
+
+
+def test_neural_rerank_dependency_unavailable_without_unsupported_cause_does_not_fall_back():
+    rr = _StubReranker(DependencyUnavailable("rerank timed out"), _ranked_scores)
+    with pytest.raises(DependencyUnavailable, match="rerank timed out"):
+        memory_rerank.neural_rerank(
+            "q", [("a", "doc-1"), ("b", "doc-2")], reranker=rr, k=2,
+        )
+    assert rr.score_calls == []
+
+
+def test_neural_rerank_unsupported_cause_falls_back_and_logs_reason(caplog):
+    rr = _StubReranker(
+        _with_cause(DependencyUnavailable("rerank endpoint missing"), 501), _ranked_scores,
+    )
+    with caplog.at_level("WARNING", logger=memory_rerank.__name__):
+        out = memory_rerank.neural_rerank(
+            "q", [("a", "doc-1"), ("b", "doc-2")], reranker=rr, k=2,
+        )
+    assert out == ["b", "a"]
+    assert len(rr.score_calls) == 1
+    assert any("rerank endpoint missing" in r.getMessage() for r in caplog.records)
+
+
+def test_neural_rerank_score_fallback_batches_and_remaps_offsets():
+    n = 300
+    docs = ["doc-%d" % i for i in range(n)]
+    rr = _StubReranker(UnsupportedProviderFeature("no rerank"), _ranked_scores)
+    out = memory_rerank.neural_rerank(
+        "q", [("item%d" % i, d) for i, d in enumerate(docs)], reranker=rr, k=n,
+    )
+    assert [len(c) for c in rr.score_calls] == [256, 44]
+    assert out == ["item%d" % i for i in range(n - 1, -1, -1)]
+
+
+def test_neural_rerank_rerank_bad_request_400_propagates_without_score():
+    rr = _StubReranker(_with_cause(InvalidInput("bad request"), 400), _ranked_scores)
+    with pytest.raises(InvalidInput, match="bad request"):
+        memory_rerank.neural_rerank(
+            "q", [("a", "doc-1"), ("b", "doc-2")], reranker=rr, k=2,
+        )
+    assert rr.score_calls == []
+
+
+def test_neural_rerank_expired_context_does_not_call_score():
+    class _Expired:
+        expired = True
+
+    rr = _StubReranker(UnsupportedProviderFeature("no rerank"), _ranked_scores)
+    with pytest.raises(UnsupportedProviderFeature):
+        memory_rerank.neural_rerank(
+            "q", [("a", "doc-1")], reranker=rr, k=1, context=_Expired(),  # type: ignore[arg-type]
+        )
+    assert rr.score_calls == []

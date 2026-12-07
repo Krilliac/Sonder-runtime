@@ -194,10 +194,11 @@ def neural_rerank(
         )
     except (UnsupportedProviderFeature, DependencyUnavailable, InvalidInput) as exc:
         if (
-            isinstance(exc, InvalidInput)
-            and not isinstance(exc, UnsupportedProviderFeature)
+            not isinstance(exc, UnsupportedProviderFeature)
             and getattr(exc.__cause__, "code", None) not in (404, 405, 501)
         ):
+            # Timeouts, server errors, malformed responses and bad requests are
+            # real failures, not "rerank unsupported": never swap in /v1/score.
             raise
         if (
             not callable(getattr(reranker, "score", None))
@@ -205,8 +206,9 @@ def neural_rerank(
         ):
             raise
         logger.warning(
-            "neural rerank failed (%s); falling back to /v1/score",
+            "neural rerank unsupported (%s: %s); ranking via /v1/score fallback",
             type(exc).__name__,
+            exc,
         )
         scores = _score_fallback(
             reranker,

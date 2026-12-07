@@ -389,6 +389,19 @@ def test_agent_activity_status_is_scoped_to_its_own_response():
     assert "parallel-private-label" in operator_view
 
 
+def test_agent_activity_status_does_not_leak_global_event_sequence():
+    """The scoped view must not expose process-global event sequence numbers."""
+    activity_tracker.reset_for_tests()
+    with activity_tracker.response_span("other-label", "other work"):
+        for _ in range(7):
+            activity_tracker.record_event("other_event")
+    with activity_tracker.response_span("mine-label", "inspect mine"):
+        activity_tracker.record_event("mine_event")
+        observation = server._agent_activity_status(include_events=True)
+    assert "live execution feed" in observation
+    assert "seq:" not in observation
+
+
 def test_recreating_a_run_created_file_is_promoted_to_overwrite(monkeypatch, tmp_path, without_standing):
     """A mode=create write to a path this run already created is promoted to
     mode=overwrite by the host, instead of failing with "file exists" until the

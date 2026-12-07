@@ -88,18 +88,22 @@ def _worker_environment(source=None) -> dict:
     # case-variant vendor path or PATH value part of the child-process trust
     # boundary.  Canonicalize the names ourselves and drop conflicting values.
     # A lone ``Path`` from a normal Windows parent is still accepted as PATH.
+    # POSIX names are case-sensitive: there a lowercase ``path`` or
+    # ``ld_library_path`` is a distinct, inert variable, so only exact names
+    # are inherited and case variants can neither be promoted nor conflict.
+    fold_case = sys.platform == "win32"
     values = {}
     conflicts = set()
     for name, value in source.items():
-        upper = str(name).upper()
-        if upper not in _WORKER_ENV_KEYS:
+        key = str(name).upper() if fold_case else str(name)
+        if key not in _WORKER_ENV_KEYS:
             continue
         text = str(value)
-        previous = values.get(upper)
+        previous = values.get(key)
         if previous is None:
-            values[upper] = text
+            values[key] = text
         elif previous != text:
-            conflicts.add(upper)
+            conflicts.add(key)
     environment = {
         name: value
         for name, value in values.items()
