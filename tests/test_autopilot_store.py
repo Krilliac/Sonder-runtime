@@ -291,3 +291,24 @@ def test_expired_lease_reconciles_to_interrupted_and_is_reclaimable():
         run["id"], "owner-a", event_message="stale write",
     ) is None
     assert autopilot_store.heartbeat(run["id"], "owner-a") is False
+
+
+@pytest.mark.parametrize("late_status", ["failed", "completed", "paused"])
+def test_finish_run_converts_late_cancel_request_to_cancelled(late_status):
+    run = autopilot_store.create_run("late cancel race")
+    autopilot_store.claim_run(run["id"], "owner-a", owner_pid=os.getpid())
+    plan = [{
+        "id": "task-01", "title": "Work", "instruction": "x", "kind": "inspect",
+        "status": "running", "attempts": 1, "output": "", "error": "", "history": [],
+    }]
+    autopilot_store.save_progress(
+        run["id"], "owner-a", plan=plan, status="running", phase="execute",
+    )
+    # The controller already read cancel=False; a cancel now commits.
+    autopilot_store.request_cancel(run["id"])
+    finished = autopilot_store.finish_run(
+        run["id"], "owner-a", late_status, summary="late", last_error="boom",
+    )
+    assert finished is not None
+    assert finished["status"] == "cancelled"
+    assert finished["plan"][0]["status"] == "cancelled"

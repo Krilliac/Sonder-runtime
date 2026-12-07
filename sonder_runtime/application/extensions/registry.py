@@ -11,7 +11,7 @@ from enum import StrEnum
 from hashlib import sha256
 import json
 import logging
-from typing import Iterable, Mapping
+from typing import Iterable
 
 from sonder_runtime.application.extensions.provenance_inventory import (
     ExtensionHealth as ProvenanceHealth,
@@ -19,13 +19,14 @@ from sonder_runtime.application.extensions.provenance_inventory import (
     ExtensionProvenanceAdmission,
     ProvenanceInventory,
     SignatureVerifier,
+    TrustLevel,
 )
 from sonder_runtime.application.extensions.quarantine import (
     QuarantineDecision,
     QuarantineRegistry,
 )
 from sonder_runtime.domain.extensions.manifest import ExtensionManifest
-from sonder_runtime.domain.extensions.artifact import ExtensionArtifactReceipt
+from sonder_runtime.domain.extensions.artifact import ExtensionArtifactReceipt, validate_receipt_path
 
 
 logger = logging.getLogger(__name__)
@@ -222,11 +223,18 @@ class ExtensionRegistry:
         if artifact is not None and not artifact.verified:
             raise ExtensionRegistryError("unverified artifact cannot be installed")
         if artifact is not None:
+            try:
+                validate_receipt_path(artifact.path)
+            except ValueError as error:
+                raise ExtensionRegistryError(f"artifact receipt path rejected: {error}") from error
+        if artifact is not None:
             matching = tuple(
                 item for item in self._admission.inventory.records
                 if item.extension_id == manifest.extension_id and item.version == manifest.version
             )
-            if not matching or all(item.artifact_digest != artifact.artifact_digest for item in matching):
+            if not matching:
+                raise ExtensionRegistryError("extension version is not listed by extension provenance")
+            if all(item.artifact_digest != artifact.artifact_digest for item in matching):
                 raise ExtensionRegistryError("artifact digest is not bound by extension provenance")
         key = (normalized_scope.value, normalized_project or "", manifest.extension_id)
         if key in self._records and not replace:
@@ -354,6 +362,60 @@ class ExtensionRegistry:
     def get(self, extension_id: str, *, scope: ExtensionScope | str, project_id: str | None = None) -> ExtensionInstallRecord:
         return self._get(extension_id, scope, project_id)
 
+    def require_verified_runnable(
+        self,
+        extension_id: str,
+        *,
+        scope: ExtensionScope | str,
+        project_id: str | None = None,
+        expected_artifact_digest: str | None = None,
+        expected_argv: tuple[str, ...] | None = None,
+    ) -> ExtensionInstallRecord:
+        """Re-verify at launch time that an installation remains enabled and verified."""
+        record = self._get(extension_id, scope, project_id)
+        if not record.enabled or not record.healthy:
+            raise ExtensionRegistryError(
+                f"extension {extension_id!r} is not runnable: {record.health_state.value}"
+            )
+        if record.artifact is None or not record.artifact.verified:
+            raise ExtensionRegistryError(
+                f"extension {extension_id!r} has no verified artifact"
+            )
+        # Look the record up before asking the verifier: the verifier also
+        # fails closed on a missing record, which would report a withdrawn
+        # provenance entry as an unverified signature.
+        try:
+            provenance = self._admission.inventory.record(record.extension_id, record.version)
+        except KeyError as error:
+            raise ExtensionRegistryError(
+                f"extension {extension_id!r} is not runnable: provenance-missing"
+            ) from error
+        if not self._signatures_verified(record.manifest):
+            raise ExtensionRegistryError(
+                f"extension {extension_id!r} is not runnable: provenance-unverified"
+            )
+        if (
+            provenance.version != record.version
+            or provenance.manifest_digest != record.manifest_digest
+            or provenance.trust.level is TrustLevel.UNTRUSTED
+            or provenance.artifact_digest != record.artifact.artifact_digest
+        ):
+            raise ExtensionRegistryError(
+                f"extension {extension_id!r} is not runnable: provenance-mismatch"
+            )
+        if (
+            expected_artifact_digest is not None
+            and record.artifact.artifact_digest != expected_artifact_digest
+        ):
+            raise ExtensionRegistryError(
+                f"extension {extension_id!r} verified artifact changed since definition"
+            )
+        if expected_argv is not None and record.manifest.argv != expected_argv:
+            raise ExtensionRegistryError(
+                f"extension {extension_id!r} manifest argv changed since definition"
+            )
+        return record
+
     def snapshot(self) -> ExtensionRegistrySnapshot:
         records = tuple(self._records[key] for key in sorted(self._records))
         material = [_canonical_record(record) for record in records]
@@ -437,7 +499,7 @@ class ExtensionRegistry:
         if verifier is None:
             return False
         try:
-            provenance = self._admission.inventory.record(manifest.extension_id)
+            provenance = self._admission.inventory.record(manifest.extension_id, manifest.version)
         except KeyError:
             return False
         try:
@@ -461,7 +523,9 @@ class ExtensionRegistry:
             # HEALTHY also requires the installed bytes to be the build that
             # provenance binds.  Admission only returns HEALTHY for the
             # provenance record of this manifest's id and version.
-            bound_digest = self._admission.inventory.record(manifest.extension_id).artifact_digest
+            bound_digest = self._admission.inventory.record(
+                manifest.extension_id, manifest.version
+            ).artifact_digest
             if artifact is None or not artifact.verified:
                 # A repository may hand back any receipt; only a verified one counts.
                 health = ProvenanceHealth(manifest.extension_id, ExtensionHealthState.UNVERIFIED, ("artifact-missing",))

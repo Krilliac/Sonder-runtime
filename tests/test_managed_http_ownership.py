@@ -3,6 +3,8 @@ from http.server import BaseHTTPRequestHandler
 from threading import Event
 from urllib.request import urlopen
 
+import pytest
+
 from sonder_runtime.bootstrap.managed_http import ManagedHTTPServer
 from sonder_runtime.platform.runtime_threads import OwnedRuntimeThreads
 
@@ -81,3 +83,23 @@ def test_handler_file_references_remain_pending_until_real_worker_exit():
         peer.close()
     assert workers.close(timeout=2).clean
     assert server.sockets_closed
+
+
+def test_managed_listener_binds_an_ipv6_loopback_host():
+    try:
+        with socket.socket(socket.AF_INET6, socket.SOCK_STREAM) as probe:
+            probe.bind(("::1", 0))
+    except OSError:
+        pytest.skip("this machine has no IPv6 loopback")
+    workers = OwnedRuntimeThreads(cleanup=lambda: True)
+    server = ManagedHTTPServer(("[::1]", 0), Handler, workers=workers)
+    serving = workers.thread(target=lambda: server.serve_forever(poll_interval=0.01))
+    serving.start()
+    try:
+        assert server.address_family == socket.AF_INET6
+        with urlopen(f"http://[::1]:{server.server_port}/", timeout=2) as response:
+            assert response.read() == b"ok"
+    finally:
+        server.shutdown()
+        server.server_close()
+        serving.join(timeout=2)
