@@ -246,6 +246,15 @@ def _read_focused(session):
         return None
 
 
+def _focus_identity(focused) -> str:
+    """A stable description of the focused control for the approval: role, name, runtime id."""
+    if focused is None:
+        return "unknown"
+    # Runtime id parts are 32-bit ints; masked so a negative part prints stably.
+    rid = ".".join(format(int(part) & 0xFFFFFFFF, "x") for part in focused.runtime_id)
+    return "%s %s #%s" % (focused.role, rules.clean_text(focused.name) or "(unnamed)", rid)
+
+
 def _focused_reason(act, focused, *, app: str, submit_on_enter_apps) -> tuple[str, list[str]]:
     """Why an activating non-ref key or type needs confirmation, and the labels seen.
 
@@ -259,7 +268,10 @@ def _focused_reason(act, focused, *, app: str, submit_on_enter_apps) -> tuple[st
                 % ("this key" if act.action == "key" else "this text"), [])
     name = rules.clean_text(focused.name)
     labels = [name] if name else []
-    is_text_entry = ui_controls.is_text_entry(focused)
+    # A tab in the text moves focus off this control before the space or
+    # newline after it lands, so this control's exemption does not cover it.
+    is_text_entry = ui_controls.is_text_entry(focused) and not (
+        act.action == "type" and rules.type_leaves_field(act.text))
     reason = rules.irreversible_reason(
         act.action, labels=[act.label] + labels, text=act.text, chord=act.chord, app=app,
         submit_on_enter_apps=submit_on_enter_apps,
@@ -452,11 +464,10 @@ def perform(action: str, *, x=None, y=None, coords="normalized", text="", keys="
             "label": act.label,
         }
         if focus_checked:
-            # The approval names the control the key will reach, so it cannot be
-            # reused after focus moves to another one.
-            gate_arguments["focused"] = (
-                "unknown" if focused is None
-                else "%s %s" % (focused.role, rules.clean_text(focused.name) or "(unnamed)"))
+            # The approval names the one control the key will reach (its runtime
+            # id tells two same-named controls apart), so it cannot be reused
+            # after focus moves to another.
+            gate_arguments["focused"] = _focus_identity(focused)
         if reason:
             refusal = _gate_irreversible(reason, gate_arguments, surface)
             if refusal:

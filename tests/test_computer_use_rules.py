@@ -67,6 +67,20 @@ def test_activating_keys_and_type_on_labelled_control_need_confirmation():
     assert rules.irreversible_reason("key", labels=["Save"], chord=("space",), app="chrome.exe") == ""
 
 
+def test_typed_tab_then_activating_char_loses_the_text_entry_exemption():
+    for text in ("\t ", "\t\n", "\t\r", "ab\tc d"):
+        assert rules.type_leaves_field(text)
+        for ref in (True, False):
+            assert rules.irreversible_reason("type", labels=["Search"], text=text, app="chrome.exe",
+                                             target_ref=ref, target_text_entry=True)
+            assert rules.action_checks_control_label("type", text=text, target_ref=ref,
+                                                     target_text_entry=True)
+    for text in ("a\tb", "a b\tc", "\t", "hello world\n", ""):
+        assert not rules.type_leaves_field(text)
+        assert rules.irreversible_reason("type", labels=["Search"], text=text, app="chrome.exe",
+                                         target_ref=True, target_text_entry=True) == ""
+
+
 def test_normalized_coordinates_match_the_measured_qwen_grid():
     # Measured 2026-09-28: Qwen3.8 answered (812, 873) for a button centred at
     # (1040, 700) in a 1280x800 screenshot -- a 0..1000 grid, not pixels.
