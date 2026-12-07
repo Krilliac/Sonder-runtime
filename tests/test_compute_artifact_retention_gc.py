@@ -510,3 +510,170 @@ def test_close_compute_drops_the_closed_worker(tmp_path: Path) -> None:
     second = app.compute_job_worker()
     assert second is not first
     app.close_compute()
+
+
+def test_poll_failure_is_logged_and_the_stage_is_retained(
+    tmp_path: Path, caplog: pytest.LogCaptureFixture
+) -> None:
+    import logging
+
+    (tmp_path / "tests").mkdir()
+    provider = _Provider(terminal=False)
+
+    def _broken_poll(job_id: str):
+        raise RuntimeError("synthetic provider outage")
+
+    provider.poll = _broken_poll  # type: ignore[attr-defined]
+    worker = ComputeJobWorker(
+        worker_id="worker-1",
+        catalog={"pytest": _entry()},
+        workspace_mappings={"sonder": tmp_path},
+        provider=provider,
+        artifact_retention_seconds=10,
+    )
+    try:
+        running = worker.submit(_envelope("idem-poll"))
+        with worker._artifact_stage(running) as anchor:
+            assert anchor.exists("binding.json")
+        stage = _stage_dir(worker, running.remote_job_id)
+        old = datetime.now(timezone.utc) - timedelta(seconds=600)
+        os.utime(stage / "binding.json", (old.timestamp(), old.timestamp()))
+        # Forget the in-memory receipt so the stage is resolved through provider.poll.
+        with worker._lock:
+            worker._by_job.clear()
+
+        with caplog.at_level(logging.WARNING, logger=jobs_module.logger.name):
+            plan = worker.run_artifact_gc()
+
+        assert stage.is_dir()
+        assert plan.decisions[0].action is ArtifactGcAction.DEFER
+        records = [r for r in caplog.records if "poll" in r.getMessage()]
+        assert records, "poll failure must be logged"
+        assert records[0].exc_info is not None
+    finally:
+        worker.close()
+
+
+def test_corrupt_tombstone_does_not_block_other_stages(
+    tmp_path: Path, caplog: pytest.LogCaptureFixture
+) -> None:
+    import logging
+
+    tests_dir = tmp_path / "tests"
+    tests_dir.mkdir()
+    (tests_dir / "report.json").write_bytes(b"payload-bytes")
+    worker = ComputeJobWorker(
+        worker_id="worker-1",
+        catalog={"pytest": _entry()},
+        workspace_mappings={"sonder": tmp_path},
+        provider=_Provider(terminal=True),
+        artifact_retention_seconds=60,
+    )
+    try:
+        bad = worker.submit(_envelope("idem-bad", "ctrl-bad"))
+        worker.status(bad.remote_job_id)
+        good = worker.submit(_envelope("idem-good", "ctrl-good"))
+        worker.status(good.remote_job_id)
+        bad_stage = _stage_dir(worker, bad.remote_job_id)
+        good_stage = _stage_dir(worker, good.remote_job_id)
+        (bad_stage / "tombstone.json").write_bytes(b"{not json")
+        old = datetime.now(timezone.utc) - timedelta(seconds=300)
+        os.utime(good_stage / "receipt.json", (old.timestamp(), old.timestamp()))
+
+        with caplog.at_level(logging.WARNING, logger=jobs_module.logger.name):
+            plan = worker.run_artifact_gc()
+
+        assert not good_stage.exists()
+        assert bad_stage.is_dir()
+        assert bad_stage.name not in {d.artifact_id for d in plan.decisions}
+        assert any(bad_stage.name in r.getMessage() for r in caplog.records)
+        # The corrupt stage is still counted for admission.
+        total, jobs = worker._artifact_spool_usage_locked(exclude_job="unrelated")
+        assert jobs == 1
+    finally:
+        worker.close()
+
+
+def test_stage_changed_after_inspection_is_not_deleted(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    tests_dir = tmp_path / "tests"
+    tests_dir.mkdir()
+    (tests_dir / "report.json").write_bytes(b"payload-bytes")
+    worker = ComputeJobWorker(
+        worker_id="worker-1",
+        catalog={"pytest": _entry()},
+        workspace_mappings={"sonder": tmp_path},
+        provider=_Provider(terminal=True),
+        artifact_retention_seconds=60,
+    )
+    try:
+        started = worker.submit(_envelope("idem-toctou"))
+        worker.status(started.remote_job_id)
+        stage = _stage_dir(worker, started.remote_job_id)
+        old = datetime.now(timezone.utc) - timedelta(seconds=300)
+        os.utime(stage / "receipt.json", (old.timestamp(), old.timestamp()))
+
+        real_fp = ComputeJobWorker._stage_fingerprint
+        calls = {"n": 0}
+
+        def racing_fp(directory: Path):
+            calls["n"] += 1
+            if calls["n"] == 1:  # the pre-delete recheck
+                fresh = datetime.now(timezone.utc)
+                os.utime(directory / "receipt.json", (fresh.timestamp(), fresh.timestamp()))
+            return real_fp(directory)
+
+        monkeypatch.setattr(ComputeJobWorker, "_stage_fingerprint", staticmethod(racing_fp))
+        plan = worker.run_artifact_gc()
+
+        assert calls["n"] >= 1
+        assert plan.decisions[0].action is ArtifactGcAction.DELETE
+        assert stage.is_dir(), "stage touched after inspection must survive"
+    finally:
+        worker.close()
+
+
+def test_decision_key_mismatch_is_not_deleted(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    tests_dir = tmp_path / "tests"
+    tests_dir.mkdir()
+    (tests_dir / "report.json").write_bytes(b"payload-bytes")
+    worker = ComputeJobWorker(
+        worker_id="worker-1",
+        catalog={"pytest": _entry()},
+        workspace_mappings={"sonder": tmp_path},
+        provider=_Provider(terminal=True),
+        artifact_retention_seconds=60,
+    )
+    try:
+        started = worker.submit(_envelope("idem-key"))
+        worker.status(started.remote_job_id)
+        stage = _stage_dir(worker, started.remote_job_id)
+        old = datetime.now(timezone.utc) - timedelta(seconds=300)
+        os.utime(stage / "receipt.json", (old.timestamp(), old.timestamp()))
+
+        real_plan = jobs_module.plan_artifact_gc
+
+        def stale_key_plan(*args, **kwargs):
+            plan = real_plan(*args, **kwargs)
+            decisions = tuple(
+                replace(
+                    d,
+                    version=d.version + "-stale",
+                    tombstone=(
+                        None
+                        if d.tombstone is None
+                        else replace(d.tombstone, version=d.version + "-stale")
+                    ),
+                )
+                for d in plan.decisions
+            )
+            return replace(plan, decisions=decisions)
+
+        monkeypatch.setattr(jobs_module, "plan_artifact_gc", stale_key_plan)
+        worker.run_artifact_gc()
+        assert stage.is_dir()
+    finally:
+        worker.close()
