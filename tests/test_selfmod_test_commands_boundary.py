@@ -182,3 +182,35 @@ def test_selfmod_run_and_plan_refuse_arbitrary_tests_before_live_execution(monke
     exec_reply = server._execute_selfmod_run(run["id"], [payload], operator_approved=True)
     assert exec_reply.startswith("refused /selfmod run:"), exec_reply
     assert not pwn.exists()
+
+
+def test_plugin_and_target_scope_refusals():
+    import pytest
+
+    validate = selfmod_test_commands.validate_selfmod_test_command
+    for bad in (
+        "python -m pytest -p no:tests._hermetic_plugin -p no:cacheprovider tests",
+        "python -m pytest -p no:tests._hermetic_plugin tests",
+        "python -m pytest -pno:tests._hermetic_plugin tests",
+        "python -m pytest -p some_plugin tests",
+        "python -m pytest -p no:other tests",
+        "python -m pytest games/forge/x/test_x.py",
+        "python -m pytest runtime/sub/test_x.py",
+    ):
+        with pytest.raises(ValueError):
+            validate(bad)
+
+
+def test_plugin_and_target_scope_acceptances():
+    import sys
+
+    validate = selfmod_test_commands.validate_selfmod_test_command
+    assert validate("python -m pytest -p no:cacheprovider test_sample.py") == [
+        sys.executable, "-m", "pytest", "-p", "no:cacheprovider", "test_sample.py",
+    ]
+    assert validate("python -m pytest -pno:cacheprovider tests/test_a.py") == [
+        sys.executable, "-m", "pytest", "-p", "no:cacheprovider", "tests/test_a.py",
+    ]
+    assert validate("python -m pytest -q tests/unit/test_a.py") == [
+        sys.executable, "-m", "pytest", "-p", "no:cacheprovider", "-q", "tests/unit/test_a.py",
+    ]

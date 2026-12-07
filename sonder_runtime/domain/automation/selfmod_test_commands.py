@@ -20,7 +20,7 @@ _ALLOWED_SIMPLE_FLAGS = frozenset({
     "-ra", "-rs", "-rf", "-rA", "-rE", "-rfE", "-rP", "-rN",
 })
 _ALLOWED_TB_STYLES = frozenset({"short", "line", "no", "long", "auto", "native"})
-_DISABLED_PLUGIN_RE = re.compile(r"^no:[A-Za-z_][A-Za-z0-9_.-]{0,63}$")
+_ALLOWED_PLUGIN_VALUE = "no:cacheprovider"
 _EXPR_RE = re.compile(r"^[A-Za-z0-9_ ()\[\]\-\.\'\",]+$")
 _NODE_ID_RE = re.compile(r"^[A-Za-z0-9_.:/\[\]\-,=+@]+$")
 _TEST_FILE_RE = re.compile(r"^(?:test_.*|.*_test)\.py$", re.IGNORECASE)
@@ -84,8 +84,8 @@ def _validate_test_target(token: str) -> str:
                     raise ValueError(f"pytest target must name a test file or test directory: {token!r}")
             elif "." in leaf:
                 raise ValueError(f"pytest target must name a test file or test directory: {token!r}")
-    elif not _TEST_FILE_RE.match(leaf):
-        raise ValueError(f"pytest target must name a test file (test_*.py / *_test.py) or tests/ path: {token!r}")
+    elif len(parts) != 1 or not _TEST_FILE_RE.match(leaf):
+        raise ValueError(f"pytest target must be a tests/ path or a root-level test file (test_*.py / *_test.py): {token!r}")
     if sep:
         if not node_part or len(node_part) > 256 or ".." in node_part or not _NODE_ID_RE.match(node_part):
             raise ValueError(f"invalid pytest node id in selfmod --tests: {token!r}")
@@ -155,11 +155,11 @@ def validate_selfmod_test_command(raw_command: str) -> list[str]:
             else:
                 plugin = tok[2:]
                 step = 1
-            if not _DISABLED_PLUGIN_RE.match(plugin):
-                raise ValueError("selfmod --tests only allows disabling pytest plugins (-p no:<plugin>)")
-            if plugin == "no:cacheprovider":
-                has_no_cacheprovider = True
-            validated_args.extend(["-p", plugin])
+            if plugin != _ALLOWED_PLUGIN_VALUE:
+                raise ValueError("selfmod --tests only allows '-p no:cacheprovider'")
+            has_no_cacheprovider = True
+            if not any(validated_args[i:i + 2] == ["-p", plugin] for i in range(len(validated_args))):
+                validated_args.extend(["-p", plugin])
             idx += step
         elif tok in ("-k", "-m") or tok.startswith(("-k=", "-m=")):
             if "=" in tok:
