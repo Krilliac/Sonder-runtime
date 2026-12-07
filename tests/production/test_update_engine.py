@@ -692,3 +692,28 @@ def test_drain_hook_failure_marks_the_plan_failed(env):
     final = manager.repository.get_plan(plan["update_id"])
     assert final["status"] == "failed"
     assert final["error_code"] == "DRAIN_FAILED"
+
+
+
+
+def test_symlink_switch_does_not_read_an_unreadable_stale_pointer(tmp_path, monkeypatch):
+    link = tmp_path / "current"
+    pointer = tmp_path / "current.pointer"
+    pointer.write_text("stale", encoding="utf-8")
+    target = tmp_path / "release"
+    target.mkdir()
+
+    def fake_symlink(src, dst, target_is_directory=False):
+        Path(dst).mkdir()
+
+    real_read_bytes = Path.read_bytes
+
+    def guarded_read_bytes(self):
+        if self.name == "current.pointer":
+            raise PermissionError("denied")
+        return real_read_bytes(self)
+
+    monkeypatch.setattr(sonder_updates.os, "symlink", fake_symlink)
+    monkeypatch.setattr(Path, "read_bytes", guarded_read_bytes)
+    sonder_updates.switch_active_pointer(link, target)
+    assert link.is_dir()

@@ -2131,3 +2131,41 @@ def test_short_final_report_is_unchanged_without_reference(env):
     report = service.reports("parent", context)["reports"][0]
     assert report["summary"] == "Short report"
     assert "report_ref" not in report
+
+
+def test_evicted_tool_result_is_represented_once_after_completion(env):
+    service, _, sessions, _, context, _ = env
+    lane_id = spawn(env)["lane"]["id"]
+    lane = service.store.read_lane(lane_id)
+    for index in range(5):
+        sessions.append(
+            lane["session_id"], "model.response",
+            {"content": f"historical-{index}"}, event_id=f"history-{index}",
+        )
+    with service.store.transaction() as tx:
+        for index in range(10):
+            tx.emit(
+                lane, "tool.result",
+                {"name": "read_file", "output": "payload-" + ("x" * 6_000),
+                 "call_id": f"c{index}"},
+            )
+    for index in range(10):
+        sessions.append(
+            lane["session_id"], "tool.result",
+            {"name": "read_file", "output": "payload-" + ("x" * 6_000),
+             "call_id": f"c{index}"},
+            event_id=f"result-{index}",
+        )
+    for index in range(10):
+        sessions.append(
+            lane["session_id"], "tool.completed", {"call_id": f"c{index}"},
+            event_id=f"completed-{index}",
+        )
+
+    history = service._history(lane)
+    represented = [
+        item["content"] for item in history
+        if "Tool result" in item["content"] or "tool output archived" in item["content"]
+    ]
+
+    assert len(represented) == 10, represented
