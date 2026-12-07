@@ -3539,7 +3539,15 @@ def control_command(prompt: str, history=None, session="", project="",
     if cmd in ("/mission",):
         return _mission_command(arg, project=project, request_owner=autopilot_request_owner or "")
     if cmd in ("/ensemble",):
-        return run_ensemble_command(arg, ensemble_answer, lambda: _resolve_project(project))
+        # Call ensemble_answer inside this branch rather than passing it as a value:
+        # command_catalog.console_tools() maps a branch to the tools it *calls*, so a
+        # bare reference would leave /ensemble mapped to nothing and ungated
+        # (tests/test_permission_gate_coverage.py).
+        return run_ensemble_command(
+            arg,
+            lambda question, **kwargs: ensemble_answer(question, **kwargs),
+            lambda: _resolve_project(project),
+        )
     if cmd in ("/mcp", "/convergence"):
         return _mcp_command(arg)
     if cmd in ("/learning", "/learnhealth", "/metrics"):
