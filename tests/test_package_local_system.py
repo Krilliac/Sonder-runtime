@@ -503,14 +503,12 @@ PACKAGING_INSTALLER_INPUTS = (
     "packaging/systemd/sonder-backup.timer",
     "packaging/systemd/sonder-restore-smoke.service",
     "packaging/systemd/sonder-restore-smoke.timer",
+    "packaging/systemd/sonder-runs.slice",
+    "packaging/systemd/sonder-run.socket",
+    "packaging/systemd/sonder-run@.service",
 )
 PACKAGING_SHIPPED = PACKAGING_INSTALLER_INPUTS + (
     "packaging/sonder.env.example",
-    # Reserved for the runner-unit PR (#1027); not tracked yet. They prove the
-    # suffix rule covers new unit types without listing file names.
-    "packaging/systemd/sonder-run.socket",
-    "packaging/systemd/sonder-run@.service",
-    "packaging/systemd/sonder-runs.slice",
 )
 
 
