@@ -654,6 +654,7 @@ NATIVE_MCP_WORK = {
     # in every mode (``ALWAYS_ASK_TOOLS``). Unlink only drops that grant.
     "project_link": "mutation",
     "project_unlink": "safe",
+    "load_skill": "safe",
 }
 
 # Native-only tools that start a host process. ``risk_of`` grades them

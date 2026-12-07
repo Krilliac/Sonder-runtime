@@ -201,6 +201,7 @@ _CATEGORY_BY_TOOL = {
     "codegen_build_loop": "dev",
     "scaffold_project": "dev",
     "project_detect": "dev",
+    "repo_ranked_map": "dev",
     "repository_symbol_index": "dev",
     "dependency_inventory": "dev",
     "import_autofix": "dev",
@@ -456,6 +457,9 @@ _READ_ONLY = frozenset({
     # Reads files the repository read guard allows and writes nothing
     # (bootstrap/claim_check_agent_tools.py; tests/test_claim_check_tool.py).
     "claim_check",
+    # Reads guarded repository source files into RepositoryIntelligenceFacade
+    # and returns a bounded ranked map; writes nothing (bootstrap/repo_ranked_map_agent_tools.py).
+    "repo_ranked_map",
     # Reads the cloud model refresh state files and model lists only; no
     # network, no writes (bootstrap/cloud_models_agent_tools.py).
     "cloud_models_status",

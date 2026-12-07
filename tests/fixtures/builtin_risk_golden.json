@@ -266,6 +266,7 @@
   "repo_blame": "safe",
   "repo_diff": "safe",
   "repo_log": "safe",
+  "repo_ranked_map": "safe",
   "repo_show": "safe",
   "repo_status": "safe",
   "report": "safe",

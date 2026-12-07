@@ -57,6 +57,20 @@ ALLOWED_SUFFIXES = {
     ".yaml",
     ".yml",
 }
+# packaging/ ships only what packaging/install_sonder.sh copies out of the
+# verified release directory: the systemd units (packaging/systemd/*.service,
+# .timer, .socket, .slice, matched by rule so new runner units ship when they
+# land) and the two exact config templates. Without them an install from a
+# built payload cannot finish. The installer scripts themselves run from the
+# checkout, and the Windows .ps1 and reverse-proxy templates are not used by
+# a release install, so none of those ship. The installer's inputs are also
+# REQUIRED_FILES entries so an incomplete package fails closed at verification.
+PACKAGING_UNIT_DIR = "packaging/systemd"
+PACKAGING_UNIT_SUFFIXES = {".service", ".timer", ".socket", ".slice"}
+PACKAGING_EXACT_FILES = {
+    "packaging/sonder.toml.example",
+    "packaging/sonder.env.example",
+}
 PRIVATE_FILES = {
     "emotion_vectors.json",
     "file_roots.local",
@@ -71,6 +85,12 @@ PRIVATE_FILES = {
 }
 REQUIRED_FILES = {
     "LICENSE",
+    "packaging/sonder.toml.example",
+    "packaging/systemd/sonder.service",
+    "packaging/systemd/sonder-backup.service",
+    "packaging/systemd/sonder-backup.timer",
+    "packaging/systemd/sonder-restore-smoke.service",
+    "packaging/systemd/sonder-restore-smoke.timer",
     "sonder_build.json",
     "runtime/autopilot_controller.py",
     "runtime/autopilot_store.py",
@@ -368,6 +388,15 @@ def _included(rel: Path) -> bool:
         return False
     if len(parts) == 1 and name == "license":
         return True
+    if len(parts) > 1 and parts[0] == "packaging":
+        posix = rel.as_posix()
+        if posix in PACKAGING_EXACT_FILES:
+            return True
+        return (
+            len(parts) == 3
+            and posix.startswith(PACKAGING_UNIT_DIR + "/")
+            and rel.suffix.lower() in PACKAGING_UNIT_SUFFIXES
+        )
     if rel.suffix.lower() not in ALLOWED_SUFFIXES:
         return False
     return len(parts) == 1 or parts[0] in ALLOWED_DIRS
