@@ -446,6 +446,7 @@ def test_database_manifest_matches_active_shared_literal_resolvers():
         "adapters/persistence/autopilot_store.py",
         "adapters/persistence/fanout_store.py",
         "adapters/persistence/fleet_store.py",
+        "adapters/persistence/sqlite/workflow_restart_recovery.py",
         "adapters/persistence/migrations.py",
         "adapters/embedding_cache.py",
         "adapters/web/lifecycle.py",

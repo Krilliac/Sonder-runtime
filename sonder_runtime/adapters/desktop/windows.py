@@ -289,6 +289,11 @@ def focus(hwnd: int) -> None:
             time.sleep(_FOCUS_SETTLE_SECONDS)
             api.user32.SetForegroundWindow(handle)
         if int(api.user32.GetForegroundWindow() or 0) != hwnd:
+            if switch_to is None:
+                raise TargetMoved(
+                    "Windows refused to bring the window to the front "
+                    "(foreground lock held and SwitchToThisWindow is unavailable)"
+                )
             raise TargetMoved("Windows refused to bring the window to the front")
 
 
