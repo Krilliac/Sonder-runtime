@@ -12,6 +12,7 @@ for _sonder_p in (str(_SONDER_REPO_ROOT / "scripts"), str(_SONDER_REPO_ROOT / "r
     if _sonder_p not in _sonder_sys.path:
         _sonder_sys.path.insert(0, _sonder_p)
 import argparse
+import ipaddress
 import json
 import os
 import re
@@ -149,6 +150,37 @@ def port_open(host=DEFAULT_HOST, port=DEFAULT_PORT, timeout=0.5) -> bool:
         return False
 
 
+def _parse_ip(text: str):
+    """Parse a netstat or user-supplied address; None when it is not an IP literal."""
+    try:
+        return ipaddress.ip_address(text.strip().strip("[]").split("%", 1)[0])
+    except ValueError:
+        return None
+
+
+def _requested_addresses(host: str):
+    """Addresses ``host`` denotes, or None when every listener on the port counts.
+
+    A wildcard or empty host, and a name that cannot be resolved, do not narrow
+    the lookup (the previous port-only behaviour).
+    """
+    name = (host or "").strip().strip("[]")
+    if name.lower() == "localhost":
+        name = "127.0.0.1"
+    literal = _parse_ip(name)
+    if literal is not None:
+        return None if literal.is_unspecified else {literal}
+    if not name:
+        return None
+    try:
+        infos = socket.getaddrinfo(name, None, type=socket.SOCK_STREAM)
+    except OSError:
+        return None
+    resolved = {_parse_ip(info[4][0]) for info in infos}
+    resolved.discard(None)
+    return resolved or None
+
+
 def _listener_pids(host=DEFAULT_HOST, port=DEFAULT_PORT) -> list[int]:
     """Return Windows PIDs listening on ``port`` without extra packages."""
     if os.name != "nt":
@@ -165,19 +197,32 @@ def _listener_pids(host=DEFAULT_HOST, port=DEFAULT_PORT) -> list[int]:
         return []
     if proc.returncode != 0:
         return []
-    found = []
+    wanted = _requested_addresses(host)
+    exact, wildcard = [], []
     for line in proc.stdout.splitlines():
         parts = line.split()
         if len(parts) < 5 or parts[0].upper() != "TCP" or parts[3].upper() != "LISTENING":
             continue
         try:
-            local_port = int(parts[1].rsplit(":", 1)[1])
+            address, _sep, port_text = parts[1].rpartition(":")
+            local_port = int(port_text)
             pid = int(parts[4])
-        except (IndexError, ValueError):
+        except ValueError:
             continue
-        if local_port == int(port) and pid not in found:
-            found.append(pid)
-    return found
+        if local_port != int(port):
+            continue
+        local = _parse_ip(address)
+        if wanted is None or local is None or local in wanted:
+            bucket = exact
+        elif local.is_unspecified and (local.version == 6 or any(w.version == 4 for w in wanted)):
+            bucket = wildcard
+        else:
+            continue
+        if pid not in exact and pid not in wildcard:
+            bucket.append(pid)
+    # A listener bound to the requested address is the one a connection reaches;
+    # a wildcard owner is only the fallback.
+    return exact + wildcard
 
 
 def _listener_pid(host=DEFAULT_HOST, port=DEFAULT_PORT) -> int | None:

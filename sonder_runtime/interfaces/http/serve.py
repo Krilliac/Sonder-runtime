@@ -71,6 +71,7 @@ import sonder_runtime.adapters.observability.chat_formatting as chat_formatting
 import sonder_runtime.adapters.secrets as sonder_secrets
 import sonder_runtime.adapters.web.lifecycle as sonder_lifecycle
 from sonder_runtime.adapters.web import login_throttle_http
+from sonder_runtime.adapters.web.bind_family import bind_family as _bind_family, bind_host as _bind_host
 import sonder_runtime.platform.config as runtime_config
 import sonder_runtime.platform.paths as runtime_paths
 from sonder_runtime.adapters.command_catalog import command_catalog
@@ -2455,6 +2456,13 @@ class ServeHTTPServer(BoundedConnectionsMixin, ThreadingHTTPServer):
 
     request_queue_size = 128
     max_connections = max(16, min(4096, _env_int("SONDER_HTTP_MAX_CONNECTIONS", 256)))
+
+    def __init__(self, address, handler, *args, **kwargs):
+        # The socket family follows the host: an IPv6 literal such as ``::1``
+        # cannot bind on the default AF_INET socket (it fails in getaddrinfo).
+        host, port = address[0], address[1]
+        self.address_family = _bind_family(host)
+        super().__init__((_bind_host(host), port), handler, *args, **kwargs)
 
 
 _BODY_GUARDED_INVENTORY_ROUTES = _request_security.BODY_GUARDED_INVENTORY_ROUTES

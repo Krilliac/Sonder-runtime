@@ -170,14 +170,33 @@ def test_payload_is_manifested_and_excludes_private_state(monkeypatch, tmp_path)
     assert not (dest / "dist" / "pkg").exists()
 
 
+_FORBIDDEN_TRACKED = {
+    "combined_personal.jsonl",
+    "personal_dataset.jsonl",
+    "modelfile.personal",
+}
+
+
+def test_raw_git_listing_sees_files_the_payload_filter_hides(tmp_path, monkeypatch):
+    import subprocess
+
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    subprocess.run(["git", "-C", str(repo), "init", "-q"], check=True)
+    for name in ("personal_dataset.jsonl", "Modelfile.personal", "README.md"):
+        (repo / name).write_text("x", encoding="utf-8")
+    subprocess.run(["git", "-C", str(repo), "add", "-A"], check=True)
+    monkeypatch.setattr(package, "ROOT", repo)
+    raw = {path.name.lower() for path in package._raw_tracked_paths()}
+    assert {"personal_dataset.jsonl", "modelfile.personal"} <= raw
+    filtered = {path.name.lower() for path in package._tracked_files()}
+    assert filtered.isdisjoint(_FORBIDDEN_TRACKED)
+
+
 def test_repository_does_not_track_private_training_artifacts():
-    tracked = {path.name.lower() for path in package._tracked_files()}
-    forbidden = {
-        "combined_personal.jsonl",
-        "personal_dataset.jsonl",
-        "modelfile.personal",
-    }
-    assert tracked.isdisjoint(forbidden)
+    tracked = {path.name.lower() for path in package._raw_tracked_paths()}
+    assert tracked, "raw git listing must not be empty"
+    assert tracked.isdisjoint(_FORBIDDEN_TRACKED)
 
 
 def test_zip_is_deterministic_and_contains_manifest(monkeypatch, tmp_path):
@@ -494,6 +513,17 @@ def test_shipped_model_tool_policy_ships_in_the_desktop_payload():
     # The exemption is exact: other JSON stays out of the payload.
     assert not package._included(Path("sonder_runtime/adapters/data/other.json"))
     assert not package._included(Path("permissions.json"))
+
+
+def test_installer_consumed_packaging_assets_ship_in_the_payload():
+    import re
+
+    script = (package.ROOT / "packaging" / "install_sonder.sh").read_text(encoding="utf-8")
+    consumed = sorted(set(re.findall(r'\$RELEASE_DIR/(packaging/[A-Za-z0-9_./-]+)', script)))
+    assert consumed, "installer should consume packaging assets from the payload"
+    for rel in consumed:
+        assert package._included(Path(rel)), f"{rel} is dropped from the payload"
+        assert rel in package.REQUIRED_FILES, f"{rel} is not a required payload file"
 
 
 PACKAGING_INSTALLER_INPUTS = (
