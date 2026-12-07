@@ -378,7 +378,7 @@ def _check_typescript(code: str, timeout: float) -> dict[str, Any]:
         returncode, stdout, stderr, timed_out = code_check._run_external_process(
             [node, "-e", _STRIP_TYPES, path], timeout, cwd=tmp,
         )
-    if returncode == NO_STRIP_TYPES_EXIT or "stripTypeScriptTypes is not a function" in stderr:
+    if returncode == NO_STRIP_TYPES_EXIT:
         return _unsure()
     verdict = _tool_verdict(returncode, "", stderr, timed_out, tmp, pattern=r"Error")
     if verdict["error"] or verdict["inconclusive"]:

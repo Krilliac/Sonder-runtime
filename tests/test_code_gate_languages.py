@@ -6,6 +6,7 @@ run names which were skipped).  The static tier must never contain a checker
 that can execute code while checking.
 """
 import shutil
+import subprocess
 
 import pytest
 
@@ -21,6 +22,22 @@ def fence(tag, body):
 
 def have(*names):
     return any(shutil.which(n) for n in names)
+
+
+def _node_has_strip_types():
+    """True when node on PATH has node:module.stripTypeScriptTypes (Node 22.13+)."""
+    node = shutil.which("node")
+    if node is None:
+        return False
+    try:
+        probe = subprocess.run(
+            [node, "-e", "process.exit(typeof require('node:module').stripTypeScriptTypes==='function'?0:%d)"
+             % web_code_checks.NO_STRIP_TYPES_EXIT],
+            capture_output=True, timeout=30, check=False,
+        )
+    except (OSError, subprocess.TimeoutExpired):
+        return False
+    return probe.returncode == 0
 
 
 # --- selection --------------------------------------------------------------------------
@@ -159,7 +176,7 @@ def test_rust_has_no_checker_and_is_reviewed_as_an_unchecked_language():
         web_code_checks.check_block("rust", "fn main() {}", allow_execution=True)
 
 
-@pytest.mark.skipif(not have("node"), reason="node not installed")
+@pytest.mark.skipif(not _node_has_strip_types(), reason="node lacks stripTypeScriptTypes (needs 22.13+)")
 def test_typescript_types_are_stripped_not_executed():
     bad = web_code_checks.check_block(
         "typescript", "function f(a: string): void {\n", allow_execution=False,
@@ -176,18 +193,22 @@ def test_typescript_types_are_stripped_not_executed():
     assert enum["error"] is None and enum["inconclusive"] is True
 
 
-@pytest.mark.parametrize("stderr,returncode", [
-    # Node 18 has no node:module.stripTypeScriptTypes: the TypeError is the runtime's
-    # missing feature, not a defect in the model's code.
-    ("[eval]:1\nTypeError: m.stripTypeScriptTypes is not a function\n", 1),
-    # The guard in the strip script reports the same condition with a sentinel exit.
-    ("", web_code_checks.NO_STRIP_TYPES_EXIT),
+@pytest.mark.skipif(not _node_has_strip_types(), reason="node lacks stripTypeScriptTypes (needs 22.13+)")
+@pytest.mark.parametrize("code", [
+    "// m.stripTypeScriptTypes is not a function\nfunction f(a: string): void {\n",
+    "const s: string = 'stripTypeScriptTypes is not a function';\nfunction f( {\n",
 ])
-def test_typescript_without_strip_types_is_inconclusive_not_a_defect(monkeypatch, stderr, returncode):
+def test_typescript_error_is_reported_even_when_source_echoes_the_missing_feature_phrase(code):
+    bad = web_code_checks.check_block("typescript", code, allow_execution=False)
+    assert bad["error"]
+
+
+def test_typescript_without_strip_types_is_inconclusive_not_a_defect(monkeypatch):
+    # The guard in the strip script reports a missing feature with a sentinel exit.
     monkeypatch.setattr(web_code_checks, "_which", lambda *names: "node")
     monkeypatch.setattr(
         web_code_checks.code_check, "_run_external_process",
-        lambda *a, **k: (returncode, "", stderr, False),
+        lambda *a, **k: (web_code_checks.NO_STRIP_TYPES_EXIT, "", "", False),
     )
     verdict = web_code_checks.check_block(
         "typescript", "const x: number = 1;", allow_execution=False,
