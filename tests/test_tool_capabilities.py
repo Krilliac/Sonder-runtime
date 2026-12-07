@@ -40,6 +40,10 @@ def test_local_only_tools_are_absent_from_hosted_help_and_policy_surface():
     # CAPABILITIES intentionally describes only the initial inspection slice.
     # Lane control is separately described and must remain explicitly local.
     local_only |= {"agent_lane"}
+    # verify_artifact has no descriptor yet (it is absent from tool_manifest, so a
+    # DIRECT_MCP descriptor would fail the shadow check), but it returns a
+    # workspace file's resolved path, size and sha256 and so is host data.
+    local_only |= {"verify_artifact"}
     assert local_only == server._CLOUD_AGENT_LOCAL_ONLY_TOOLS
     assert local_only.isdisjoint(surface.hosted_agent_tools)
     for name in local_only:
