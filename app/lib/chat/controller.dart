@@ -928,6 +928,8 @@ class ChatController extends ChangeNotifier {
   ChatController(ChatBackend backend, {required String model})
       : _backend = backend,
         _model = model,
+        clientExecEnabled =
+            Settings.defaultClientExecEnabledFor(backend.serverUrl),
         connection =
             ValueNotifier(ConnectionStatus.connecting(backend.serverUrl));
 
@@ -1065,7 +1067,7 @@ class ChatController extends ChangeNotifier {
 
   static bool get _isWebClient => debugIsWeb ?? kIsWeb;
 
-  bool clientExecEnabled = Settings.defaultClientExecEnabled;
+  bool clientExecEnabled;
   String clientPermissionMode = 'manual';
   String clientWorkspaceRoot = '';
   String clientAgentUrl = Settings.defaultClientAgentUrl;
@@ -1198,8 +1200,16 @@ class ChatController extends ChangeNotifier {
   /// Point the controller at a different server/key/account. Resets
   /// everything that belonged to the old one.
   void updateBackend(ChatBackend next, {required bool identityChanged}) {
+    final previousOrigin = Settings.clientExecOriginKey(_backend.serverUrl);
+    final nextOrigin = Settings.clientExecOriginKey(next.serverUrl);
     _backend = next;
     if (identityChanged) {
+      clientPermissionMode = 'manual';
+      if (nextOrigin != previousOrigin) {
+        clientExecEnabled =
+            Settings.defaultClientExecEnabledFor(next.serverUrl);
+        clientWorkspaceRoot = '';
+      }
       _temperatureSync.reset();
       _topKSync.reset();
       _effortSync.reset();

@@ -1794,17 +1794,20 @@ class LocalManager {
   }
 
   static String _clientRoot(String workspaceRoot) {
-    if (workspaceRoot.isNotEmpty) {
-      _rejectUnsafeClientPathSpelling(workspaceRoot);
+    final rootRaw = workspaceRoot.trim();
+    if (rootRaw.isEmpty) {
+      throw const _ClientPathRefused(
+        'Client workspace root is not configured. Set an explicit absolute '
+        'workspace folder in Settings > Client PC before running local PC tools.',
+      );
     }
-    final rootRaw = workspaceRoot.trim().isEmpty
-        ? Directory.current.path
-        : workspaceRoot.trim();
-    final resolvedRoot = _canonicalizeWithExistingAncestor(
-      _isAbsolutePath(rootRaw)
-          ? rootRaw
-          : '${Directory.current.path}${Platform.pathSeparator}$rootRaw',
-    );
+    _rejectUnsafeClientPathSpelling(workspaceRoot);
+    if (!_isAbsolutePath(rootRaw)) {
+      throw _ClientPathRefused(
+        "Client workspace root '$rootRaw' must be an absolute path.",
+      );
+    }
+    final resolvedRoot = _canonicalizeWithExistingAncestor(rootRaw);
     _rejectUnsafeClientPathSpelling(resolvedRoot);
     return resolvedRoot;
   }
@@ -2455,13 +2458,14 @@ class LocalManager {
           return ClientToolExecResult(
               ok: true, output: 'Created directory $path');
         case 'directory_tree':
-          final base = _resolveClientPath(
+          final base = _resolveClientReadPath(
               args['path'] ?? '.', workspaceRoot, bypass: bypass);
           final dir = Directory(base);
           if (!await dir.exists()) {
             return ClientToolExecResult(
                 ok: false, error: 'Directory not found: $base');
           }
+          final rootForPolicy = _clientRoot(workspaceRoot);
           final depth =
               (int.tryParse('${args['depth'] ?? 2}') ?? 2).clamp(1, 5);
           final lines = <String>[];
@@ -2489,8 +2493,14 @@ class LocalManager {
                   .lastOrNull ?? '';
               final canon = _canonicalClientComponent(name);
               if (_excludedSearchDirs.contains(canon)) continue;
-              final indent = '  ' * (level - 1);
+              final (ctxParts, nameParts) =
+                  _clientComponentsUnder(entity.path, rootForPolicy);
+              final names = nameParts.map(_canonicalClientComponent).toList();
+              final context = ctxParts.map(_canonicalClientComponent).toList();
               final isDir = entity is Directory;
+              if (isDir && _credentialDirectories.contains(canon)) continue;
+              if (_isBlockedClientReadPath(names, context)) continue;
+              final indent = '  ' * (level - 1);
               lines.add('$indent$name${isDir ? '/' : ''}');
               if (lines.length >= 200) return;
               if (isDir && level < depth) await walk(entity, level + 1);
@@ -2502,7 +2512,7 @@ class LocalManager {
             output: lines.isEmpty ? '(empty)' : lines.join('\n'),
           );
         case 'file_find':
-          final base = _resolveClientPath(
+          final base = _resolveClientReadPath(
               args['root'] ?? '.', workspaceRoot, bypass: bypass);
           final dir = Directory(base);
           if (!await dir.exists()) {
