@@ -141,6 +141,10 @@ def _digest(value: Mapping[str, Any]) -> str:
     return hashlib.sha256(encoded).hexdigest()
 
 
+class _SpoolTombstoneInvalid(InvalidInput):
+    """A stage tombstone is unreadable or bound to another job."""
+
+
 class ArgumentPolicy(StrEnum):
     NONE = "none"
     BOUNDED = "bounded"
@@ -1094,9 +1098,11 @@ class ComputeJobWorker:
                 reason=payload["reason"],
             )
         except (ArtifactSpoolError, KeyError, OSError, TypeError, UnicodeError, ValueError) as exc:
-            raise InvalidInput("compute artifact spool tombstone is invalid") from exc
+            raise _SpoolTombstoneInvalid("compute artifact spool tombstone is invalid") from exc
         if marker.artifact_id != expected_artifact_id:
-            raise InvalidInput("compute artifact spool tombstone belongs to another job")
+            raise _SpoolTombstoneInvalid(
+                "compute artifact spool tombstone belongs to another job"
+            )
         return marker
 
     @staticmethod
@@ -1309,6 +1315,9 @@ class ComputeJobWorker:
                 except (KeyError, NotFound):
                     polled = None
                 except Exception:  # noqa: BLE001 - unprovable poll state must fail closed
+                    logger.warning(
+                        "compute stage poll failed for %s", marker_job_id, exc_info=True
+                    )
                     discovered.append(
                         ArtifactReference(
                             owner_id=marker_job_id,
@@ -1368,10 +1377,27 @@ class ComputeJobWorker:
         raw_candidates: list[ArtifactCacheEntry] = []
         discovered_tombstones: list[ArtifactTombstone] = []
         stage_meta: dict[str, tuple[Path, int, str | None, tuple[str | None, int, int]]] = {}
+        quarantined_bytes = 0
+        quarantined_jobs = 0
         for directory in counted_directories(root, max_directories=4096):
-            entry, stage_bytes, remote_job_id, stage_tombstone, fingerprint = (
-                self._inspect_spool_directory_locked(directory, now=current)
-            )
+            try:
+                entry, stage_bytes, remote_job_id, stage_tombstone, fingerprint = (
+                    self._inspect_spool_directory_locked(directory, now=current)
+                )
+            except _SpoolTombstoneInvalid:
+                # A corrupt tombstone may be a retention hold, so the stage is
+                # never planned for deletion; it still counts toward admission
+                # and must not block reclamation of the other stages.
+                logger.warning(
+                    "compute artifact spool stage %s has an invalid tombstone; "
+                    "skipping it for this GC pass",
+                    directory.name,
+                    exc_info=True,
+                )
+                fp = self._stage_fingerprint(directory)
+                quarantined_bytes += fp[2] if fp is not None else 0
+                quarantined_jobs += 1
+                continue
             raw_candidates.append(entry)
             stage_meta[entry.artifact_id] = (
                 directory, stage_bytes, remote_job_id, fingerprint,
@@ -1493,7 +1519,8 @@ class ComputeJobWorker:
             )
 
         decisions_by_id = {item.artifact_id: item for item in plan.decisions}
-        total = jobs = 0
+        total = quarantined_bytes
+        jobs = quarantined_jobs
         for entry in candidates:
             directory, stage_bytes, _job_id, expected_fp = stage_meta[entry.artifact_id]
             decision = decisions_by_id.get(entry.artifact_id)

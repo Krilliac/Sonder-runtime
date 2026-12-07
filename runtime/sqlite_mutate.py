@@ -470,6 +470,11 @@ def mutate_sqlite(path, sql, parameters, *, mode="preview",
             transaction = False
             applied = True
         else:
+            # Capture the apply fence's baseline while BEGIN IMMEDIATE still
+            # holds the writer lock: a writer blocked on that lock can commit
+            # as soon as rollback releases it, and that commit must not become
+            # the baseline the preview is compared against.
+            preview_data_version = int(conn.execute("PRAGMA data_version").fetchone()[0])
             conn.rollback()
             transaction = False
             _check_deadline(deadline)
@@ -480,9 +485,9 @@ def mutate_sqlite(path, sql, parameters, *, mode="preview",
         if not applied:
             # A caller can opt into optimistic preview/apply fencing by
             # returning this opaque token with the exact same request.  The
-            # connection remains idle (not in a transaction) until then.
-            data_version = int(conn.execute("PRAGMA data_version").fetchone()[0])
-            preview_token = _store_preview_lease(conn, binding, data_version)
+            # connection remains idle (not in a transaction) until then.  The
+            # baseline was captured under the preview's writer lock above.
+            preview_token = _store_preview_lease(conn, binding, preview_data_version)
             retained_preview = True
         return {
             "ok": True,

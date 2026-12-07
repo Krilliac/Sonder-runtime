@@ -589,6 +589,7 @@ def dispatch_post_account_and_policy_routes(
     error_envelope_fn: Callable[..., Any],
     login_throttle_http: Any,
     has_legacy_error_prefix_fn: Callable[[Any], bool],
+    has_legacy_store_error_prefix_fn: Callable[[Any], bool],
     thin_routes_serve: Callable[..., Any],
 ) -> bool:
     """Dispatch fanout, work-runs, approvals, client-tools, permission-mode, account, and thin routes."""
@@ -670,6 +671,17 @@ def dispatch_post_account_and_policy_routes(
             dev_flags=req.get("dev_flags", ""),
             banned=str(req.get("banned", "")),
         )
+        if has_legacy_store_error_prefix_fn(out):
+            handler._send_json_payload(
+                {
+                    "error": {
+                        "message": out.removeprefix("ERROR:").strip(),
+                        "type": "server_error",
+                    }
+                },
+                status=503,
+            )
+            return True
         if has_legacy_error_prefix_fn(out):
             handler._send_json_payload(
                 {

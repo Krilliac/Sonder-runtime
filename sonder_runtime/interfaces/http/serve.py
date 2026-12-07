@@ -783,7 +783,8 @@ _ACCOUNT_GLOBAL_MEMORY_TOOLS = frozenset((
     "extract_grounded", "game_generate_and_test", "game_generation_campaign",
     "learn_from_example", "learn_tool", "learning_health_status",
     "memory_embedding_backfill", "memory_export", "memory_interaction_embedding_backfill",
-    "memory_privacy_review", "memory_quality_report", "memory_search",
+    "memory_privacy_repair", "memory_privacy_review", "memory_quality_repair",
+    "memory_quality_report", "memory_search",
     "playbook_note", "playbook_read", "recall", "record_outcome",
     "session_export", "sonder_authoritative_indexes", "sonder_forget_fact",
     "sonder_remember_fact", "sonder_sessions", "sonder_stats",
@@ -3436,13 +3437,14 @@ class Handler(DeadlineRequestMixin, BaseHTTPRequestHandler):
             return
         if model_operation == "responses":
             path = "/v1/chat/completions"
-        from ...domain.cloud_access import has_legacy_error_prefix
+        from ...domain.cloud_access import has_legacy_error_prefix, has_legacy_store_error_prefix
 
         if _account_routes.dispatch_post_account_and_policy_routes(
             self, _SERVE_MOD, path, req, context,
             error_envelope_fn=sonder_lifecycle.error_envelope,
             login_throttle_http=login_throttle_http,
             has_legacy_error_prefix_fn=has_legacy_error_prefix,
+            has_legacy_store_error_prefix_fn=has_legacy_store_error_prefix,
             thin_routes_serve=thin_routes.serve,
         ):
             return

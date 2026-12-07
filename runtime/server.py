@@ -250,6 +250,7 @@ from sonder_runtime.domain.campaign_expectations import (
     campaign_expected as _campaign_expected,
 )
 from sonder_runtime.domain.cloud_access import (
+    LEGACY_STORE_ERROR_PREFIX as _LEGACY_STORE_ERROR_PREFIX,
     cloud_allowed as _cloud_allowed_policy,
     cloud_disabled_message as _cloud_disabled_message,
 )
@@ -888,6 +889,7 @@ def _private_cot_rule_allows() -> bool:
         # opt-in gate, so it cannot rely on permission_modes' generic
         # degraded-policy handling.
         rules, report = permission_rules.load_report(sonder_paths.default_home())
+        permission_rules.warn_if_degraded(report)
         if report.degraded:
             return False
         rule = permission_rules.rule_lookup(rules)(
@@ -9579,8 +9581,13 @@ def admin_set_account(
     banned: str = "",
 ) -> str:
     """Update role/tier/dev flags/ban state. Admin token required."""
+    import sqlite3
+
     _maybe_live_reload()
-    ok, msg, _ = _admin_require(token, "admin")
+    try:  # store failures (locked DB, disk I/O) are tagged so HTTP answers 5xx
+        ok, msg, _ = _admin_require(token, "admin")
+    except (sqlite3.Error, OSError) as e:
+        return "%s %s" % (_LEGACY_STORE_ERROR_PREFIX, e)
     if not ok:
         return "ERROR: %s." % msg
     changes = {}
@@ -9594,9 +9601,14 @@ def admin_set_account(
         changes["banned"] = True
     elif str(banned).strip().lower() in ("0", "false", "no", "off", "unban"):
         changes["banned"] = False
-    conn = _open_db()
+    try:
+        conn = _open_db()
+    except (sqlite3.Error, OSError) as e:
+        return "%s %s" % (_LEGACY_STORE_ERROR_PREFIX, e)
     try:
         account = admin_auth.set_account(conn, username, **changes)
+    except (sqlite3.Error, OSError) as e:
+        return "%s %s" % (_LEGACY_STORE_ERROR_PREFIX, e)
     except Exception as e:
         return "ERROR: %s" % e
     finally:
@@ -12120,13 +12132,13 @@ def workspace_run(
 # ── Sonder developer-workflow tools ──────────────────────────────────────
 
 
-_TEST_DISCOVER_STATIC_ONLY: contextvars.ContextVar[bool] = contextvars.ContextVar(
-    "sonder_test_discover_static_only", default=False,
-)
-
-
 def _static_test_discover(root: str = ".", framework: str = "auto") -> dict:
-    """Static-only test discovery for read-only / plan contexts.
+    """Static-only test discovery; the only discovery ``test_discover`` performs.
+
+    ``test_discover`` is graded "safe" (allowed without a prompt in every
+    permission mode), so it must never import conftest.py/test modules or build
+    repository code. Executing collection stays behind ``test_run`` /
+    ``workspace_run``, which are graded "execution".
 
     Resolves ``root`` through ``harness_tools._resolve_root`` for identical
     confinement, then inspects files via filename/AST scanning without spawning
@@ -12151,12 +12163,8 @@ def test_discover(
     _maybe_live_reload()
     started = time.time()
     args = {"root": root, "framework": framework}
-    static_only = _TEST_DISCOVER_STATIC_ONLY.get() or permission_modes.current_mode() == "plan"
     try:
-        if static_only:
-            data = _static_test_discover(root=root, framework=framework)
-        else:
-            data = harness_tools.test_discover(root=root, framework=framework)
+        data = _static_test_discover(root=root, framework=framework)
     except Exception as exc:
         _record_direct_tool("test_discover", args, ok=False, started=started, summary=str(exc))
         return "ERROR: %s" % exc
@@ -17665,12 +17673,6 @@ def _agent_dispatch(
         return offload(**(_kw("offload", args) | ({"learn": False, "session": "none"} if active_task_account_scope() is not None else {})))
     with harness_tools.authorized_root_scope(repository_extra_roots):
         if tool_name == "test_discover":
-            if read_only:
-                _td_token = _TEST_DISCOVER_STATIC_ONLY.set(True)
-                try:
-                    return test_discover(**_kw("test_discover", args))
-                finally:
-                    _TEST_DISCOVER_STATIC_ONLY.reset(_td_token)
             return test_discover(**_kw("test_discover", args))
         if tool_name == "test_run":
             return test_run(**_kw("test_run", args))
@@ -23436,20 +23438,23 @@ def _ensemble_codegen_build_loop(
 
     ``extra_roots`` is deliberately private to the dispatch path.  It is never
     model-controlled or exposed in the MCP schema: an agent gets it only after
-    the host binds the run to an existing project directory.
+    the host binds the run to an existing project directory. file_ops honours
+    ``extra_roots`` only under a bypass, so the root is granted via reach_scope.
     """
-    return codegen_build_loop(
-        project_dir=project_dir,
-        files_json=files_json,
-        build_program=build_program,
-        build_args_json=build_args_json,
-        tiers="code,reasoning",
-        attempts=2,
-        error_regex=error_regex,
-        slips_json=slips_json,
-        timeout=timeout,
-        extra_roots=extra_roots,
-    )
+    granted = extra_roots if isinstance(extra_roots, str) else ""
+    with file_ops.reach_scope(lambda: granted):
+        return codegen_build_loop(
+            project_dir=project_dir,
+            files_json=files_json,
+            build_program=build_program,
+            build_args_json=build_args_json,
+            tiers="code,reasoning",
+            attempts=2,
+            error_regex=error_regex,
+            slips_json=slips_json,
+            timeout=timeout,
+            extra_roots=extra_roots,
+        )
 
 
 @mcp.tool()
