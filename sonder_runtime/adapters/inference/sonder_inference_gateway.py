@@ -122,6 +122,7 @@ from ...domain.routing.prefix_locality import (
     digest_key_parts,
     score_endpoint_completion,
 )
+from ...platform.child_environment_policy import unsafe_child_secret_name
 from ...platform.metrics import default_registry
 from ..model_request_admission import HostModelRequestAdmission
 from ..observability import activity_tracker
@@ -1403,6 +1404,11 @@ def parse_private_workers(raw: str, *, allow_remote: bool,
         token_env = item["token_env"]
         if not isinstance(token_env, str) or not _TOKEN_ENV_NAME.fullmatch(token_env):
             raise InvalidInput("%s.token_env must be an upper-case environment variable name" % where)
+        if not unsafe_child_secret_name(token_env):
+            raise InvalidInput(
+                "%s.token_env must be a secret-classified variable name (e.g. SONDER_* or *_TOKEN/_KEY/_SECRET)"
+                % where
+            )
         if token_env == ENV_API_KEY:
             raise InvalidInput(
                 "%s.token_env must not reuse %s; each endpoint has its own token" % (where, ENV_API_KEY)
