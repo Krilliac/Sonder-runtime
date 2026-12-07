@@ -90,6 +90,11 @@ class FitDecision:
     reason: str = ""
     # True when ``estimated_tokens`` is the inference server's own count.
     counted: bool = False
+    # Opt-in bounded preview rendered via ``context_budget.preview_truncated_text``
+    # (never populated unless ``SONDER_SI_TRUNCATION_PREVIEW`` is enabled).
+    truncation_preview: str | None = None
+    truncation_preview_tokens: int | None = None
+    truncation_preview_source: str = ""
 
     @property
     def switched(self) -> bool:
@@ -146,6 +151,9 @@ class FitDecision:
             entry["to_tier"] = self.target.tier[:32]
         if self.reason and not self.switched:
             entry["reason"] = self.reason[:200]
+        if self.truncation_preview_source:
+            entry["truncation_preview_source"] = self.truncation_preview_source[:32]
+            entry["truncation_preview_tokens"] = int(self.truncation_preview_tokens or 0)
         return entry
 
     def telemetry(self) -> dict[str, object]:

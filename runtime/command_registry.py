@@ -224,19 +224,19 @@ COMMANDS = [
         "name": "/image",
         "category": "inspect",
         "risk": "ask",
-        "summary": "Inspect a guarded image's format, dimensions, size, and digest.",
+        "summary": "Inspect a guarded image's format, dimensions, size, and digest (console); over HTTP, /image generates an inline image instead -- use /inspectimage to inspect.",
     },
     {
         "name": "/img",
         "category": "creative",
         "risk": "ask",
-        "summary": "Generate an inline image via the local image model or procedural raster fallback.",
+        "summary": "Generate an inline image via the configured image model.",
     },
     {
         "name": "/gif",
         "category": "creative",
         "risk": "ask",
-        "summary": "Generate an animated GIF inline via the local image model or procedural GIF89a studio.",
+        "summary": "Generate an animated GIF inline via the configured image model (procedural GIF89a fallback if it fails).",
     },
     {
         "name": "/3d",

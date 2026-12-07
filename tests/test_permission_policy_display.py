@@ -365,6 +365,29 @@ def test_a_degraded_load_still_warns_through_the_effective_renderer(tmp_path):
     assert "file_delete" in out
 
 
+def test_a_degraded_load_shows_the_fail_closed_deny_real_dispatch_applies(tmp_path):
+    """The table must agree with dispatch when the policy is degraded.
+
+    Real dispatch (``_default_rule_lookup``) refuses every non-recovery tool
+    while a row is dropped; the snapshot lookup used to show the surviving
+    rule's verdict instead, so ``/permissions`` claimed allow for a tool
+    that would actually be denied.
+    """
+    _write_policy(tmp_path, [
+        {"pattern": "run_code", "action": "DENY!"},
+        {"pattern": "file_write", "action": "allow"},
+        {"pattern": "status", "action": "allow"},
+    ])
+    pm.set_mode(pm.AUTO)
+
+    for tool in ("file_write", "file_read"):
+        out = server.permission_policy(tool)
+        assert "  effective: deny" in out, out
+        assert "  governed by: rule" in out, out
+    out = server.permission_policy("status")
+    assert "  effective: allow" in out, out
+
+
 # --- the source is decided once, at the decision point ---------------------
 
 
