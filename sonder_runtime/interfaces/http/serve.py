@@ -128,8 +128,7 @@ from sonder_runtime.interfaces.http.facades.a2a_jsonrpc import (
 from sonder_runtime.interfaces.http.facades.control_plane import ControlPlaneFacade
 from sonder_runtime.interfaces.http.facades.model_request import ModelRequestFacade
 from sonder_runtime.interfaces.http.facades import observability_stream
-from sonder_runtime.interfaces.http.facades import observatory_routes
-from sonder_runtime.interfaces.http.facades import a2a_startup as _a2a_startup
+from sonder_runtime.interfaces.http.facades import observatory_routes, a2a_startup as _a2a_startup
 from sonder_runtime.interfaces.http.facades import account_routes as _account_routes
 from sonder_runtime.interfaces.http.facades import approval_routes as _approval_routes
 from sonder_runtime.interfaces.http.facades import chat_helpers as _chat_helpers
@@ -3591,8 +3590,7 @@ def main(
     memory_service = None
     memory_receiver = None
     session_facade = None
-    control_plane_service = None
-    a2a_request_handler = None
+    control_plane_service = a2a_request_handler = None
     artifact_binding = None
     app_control_binding = None
     thin_handlers = _THIN_HANDLERS
@@ -3671,10 +3669,7 @@ def main(
         # the direct compatibility entrypoint (which has no typed config)
         # selects a positional argument or SONDER_PORT.
         CONFIGURED_PORT = port
-        application, a2a_request_handler = _a2a_startup.wire_a2a_startup_handler(
-            _SERVE_MOD, application, config,
-            default_app_fn=lambda: _bootstrap_app.default_app(config=config),
-        )
+        application, a2a_request_handler = _a2a_startup.wire_a2a_startup_handler(_SERVE_MOD, application, config, default_app_fn=lambda: _bootstrap_app.default_app(config=config))
 
         _validate_bind_security(HOST, tls_terminated_by_proxy=TLS_TERMINATED_BY_PROXY)
         lifecycle = sonder_lifecycle.get()
