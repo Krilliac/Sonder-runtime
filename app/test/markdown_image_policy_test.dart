@@ -3,6 +3,7 @@
 // Only inline `data:` images render; everything else is a placeholder that
 // names the URL.
 import 'package:flutter/material.dart';
+import 'package:flutter/services.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:sonder_runtime/models.dart';
 import 'package:sonder_runtime/theme.dart';
@@ -63,6 +64,34 @@ void main() {
     await tester.tap(find.byTooltip('Close'));
     await tester.pumpAndSettle();
     expect(find.byType(InteractiveViewer), findsNothing);
+  });
+
+  for (final key in [LogicalKeyboardKey.enter, LogicalKeyboardKey.space]) {
+    testWidgets('the image opens from the keyboard with ${key.keyLabel}',
+        (tester) async {
+      await _pump(tester, '![dot]($_pngDataUri)');
+      await tester.pump();
+      // The image is the first focusable thing in the card.
+      await tester.sendKeyEvent(LogicalKeyboardKey.tab);
+      await tester.pump();
+      expect(find.byType(InteractiveViewer), findsNothing);
+      await tester.sendKeyEvent(key);
+      await tester.pumpAndSettle();
+      expect(find.byType(InteractiveViewer), findsOneWidget);
+    });
+  }
+
+  testWidgets('copying an image confirms with a toast', (tester) async {
+    tester.binding.defaultBinaryMessenger
+        .setMockMethodCallHandler(SystemChannels.platform, (call) async => null);
+    addTearDown(() => tester.binding.defaultBinaryMessenger
+        .setMockMethodCallHandler(SystemChannels.platform, null));
+    await _pump(tester, '![dot]($_pngDataUri)');
+    await tester.pump();
+    await tester.tap(find.byKey(const Key('markdown-image-copy')));
+    await tester.pump(const Duration(milliseconds: 300));
+    expect(find.text('Image copied for chat paste'), findsOneWidget);
+    await tester.pump(const Duration(seconds: 4));
   });
 
   test('the policy allows only bounded data: images', () {

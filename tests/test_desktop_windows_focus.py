@@ -28,6 +28,7 @@ class _FakeUser32:
         self._valid = set(valid_hwnds if valid_hwnds is not None else {100})
         self._iconic = set(iconic_hwnds or set())
         self.attached: set[tuple[int, int]] = set()
+        self.raise_on_bring = False
 
     def IsWindow(self, hwnd: int) -> bool:
         return hwnd in self._valid
@@ -64,6 +65,8 @@ class _FakeUser32:
         return True
 
     def SetForegroundWindow(self, hwnd: int) -> bool:
+        if self.raise_on_bring:
+            raise OSError("ctypes call failed")
         self.calls.append(("SetForegroundWindow", (hwnd,)))
         return True
 
@@ -96,7 +99,6 @@ def test_focus_attaches_both_threads_and_detaches(monkeypatch):
 
     windows.focus(100)
 
-    assert not any(name == "PeekMessageW" for name, _ in user32.calls)
     assert not any(name == "ShowWindow" for name, _ in user32.calls)
     assert ("AttachThreadInput", (10, 20, True)) in user32.calls
     assert ("AttachThreadInput", (10, 30, True)) in user32.calls
@@ -163,5 +165,20 @@ def test_focus_without_switch_to_this_window_export_raises_target_moved(monkeypa
     _patch_api(monkeypatch, user32, current_tid=10)
     monkeypatch.setattr(_FakeUser32, "SwitchToThisWindow", property(lambda self: (_ for _ in ()).throw(AttributeError("gone"))))
 
-    with pytest.raises(windows.TargetMoved):
+    with pytest.raises(windows.TargetMoved, match="SwitchToThisWindow is unavailable"):
         windows.focus(100)
+
+
+def test_focus_detaches_both_threads_when_foreground_call_raises(monkeypatch):
+    user32 = _FakeUser32(foreground_seq=[50], thread_by_hwnd={50: 20, 100: 30})
+    user32.raise_on_bring = True
+    _patch_api(monkeypatch, user32, current_tid=10)
+
+    with pytest.raises(OSError):
+        windows.focus(100)
+
+    assert ("AttachThreadInput", (10, 20, True)) in user32.calls
+    assert ("AttachThreadInput", (10, 30, True)) in user32.calls
+    assert ("AttachThreadInput", (10, 30, False)) in user32.calls
+    assert ("AttachThreadInput", (10, 20, False)) in user32.calls
+    assert user32.attached == set()

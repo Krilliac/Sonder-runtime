@@ -1859,7 +1859,8 @@ _GIT_TIMEOUT_SECONDS = 30
 # the list is restated here.
 #   core.hooksPath / core.fsmonitor / core.sshCommand: programs git would run.
 #   submodule/diff/status settings: never descend into a submodule, whose own
-#     config the driver probe below does not see.
+#     config the driver probe below does not see.  ignoreSubmodules=dirty
+#     still reports a moved gitlink commit without inspecting the submodule.
 #   safe.bareRepository=explicit: a directory the write tools filled with
 #     HEAD/objects/refs/config (no ``.git`` component, so the write guard
 #     allows it) is not discovered as a repository.
@@ -1871,7 +1872,7 @@ _GIT_STATIC_OVERRIDES: tuple[str, ...] = (
     "-c", "core.fsmonitor=false",
     "-c", "core.sshCommand=",
     "-c", "submodule.recurse=false",
-    "-c", "diff.ignoreSubmodules=all",
+    "-c", "diff.ignoreSubmodules=dirty",
     "-c", "diff.submodule=short",
     "-c", "status.submoduleSummary=false",
     "-c", "fetch.recurseSubmodules=false",

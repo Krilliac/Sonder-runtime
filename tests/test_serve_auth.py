@@ -3817,6 +3817,25 @@ def test_loop_global_memory_actions_refused_for_hosted_accounts(role, action_typ
     assert ts._loop_global_operation_refusal(payload, local) == ""
 
 
+@pytest.mark.parametrize("role", ["user", "developer", "admin"])
+@pytest.mark.parametrize("tool", ["memory_quality_repair", "memory_privacy_repair"])
+def test_global_memory_repair_tools_refused_for_hosted_accounts(role, tool):
+    """The repair tools rewrite the shared lesson table, like their report
+    siblings read it: hosted accounts of every role are refused on both the
+    direct and the /loop spelling; the local operator is not."""
+    account = {"mode": "account", "authorized": True, "api_key": False,
+               "account": {"username": role, "role": role}}
+    local = {"mode": "local-open", "authorized": True, "api_key": False, "account": None}
+    refused = ts._http_tool_refusal((tool,), "/" + tool, account)
+    assert "global memory tool is local-operator only" in refused
+    payload = json.dumps([{"type": tool, "apply": True}])
+    refused = ts._loop_global_operation_refusal(payload, account)
+    assert refused.startswith("refused /loop")
+    assert "global memory tool is local-operator only" in refused
+    assert ts._account_global_memory_refusal(tool, local) == ""
+    assert ts._loop_global_operation_refusal(payload, local) == ""
+
+
 class _ThinHandlerSpy:
     def __init__(self):
         self.bodies = []

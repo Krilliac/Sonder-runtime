@@ -5,6 +5,7 @@ import 'dart:math';
 import 'package:flutter/foundation.dart' show kIsWeb;
 import 'package:http/http.dart' as http;
 
+import 'context_defaults.dart';
 import 'account_session.dart';
 import 'agent_lanes.dart';
 import 'background_work.dart';
@@ -20,6 +21,8 @@ import 'models.dart';
 import 'runtime/ecosystem.dart';
 import 'runtime/model_catalog.dart';
 import 'settings/execution_mode_choice.dart' show normalizeExecutionMode;
+import 'settings/timeouts.dart'
+    show chatTimeoutDefaultSeconds, streamStallDefaultSeconds;
 
 // The API layer is split by domain under lib/api/; this file stays the
 // barrel so every `import 'api.dart'` keeps working.
@@ -380,7 +383,7 @@ class SonderLauncherApi {
 
   Future<LauncherStatus> action(
     String action, {
-    String contextSize = '8192',
+    String contextSize = contextSizeDefault,
     String? idempotencyKey,
     String? clientId,
     String? commandId,
@@ -1017,8 +1020,8 @@ class SonderApi implements SonderApiPort {
   /// only from the session token (`X-Sonder-Account-Token`), never from the
   /// request body. An assigned API key cannot use this route: the server
   /// refuses it, and the bearer here must be the deployment key.
-  Future<Map<String, dynamic>> listApiKeys() =>
-      _appControlPost('/v1/app-control/api-keys/list', 'Could not list API keys.');
+  Future<Map<String, dynamic>> listApiKeys() => _appControlPost(
+      '/v1/app-control/api-keys/list', 'Could not list API keys.');
 
   /// Generates a new API key for the signed-in session's account. The reply
   /// carries the key once (`key`) with its `key_id`; the server keeps only a
@@ -1103,7 +1106,7 @@ class SonderApi implements SonderApiPort {
       reply = await _chatOnce(
         [ChatMessage(role: Role.user, content: command)],
         model: 'sonder',
-        contextSize: '8192',
+        contextSize: contextSizeDefault,
         sessionId: '',
         project: project,
         allowApproximateLocation: false,
@@ -1213,13 +1216,17 @@ class SonderApi implements SonderApiPort {
   final String apiKey; // empty when the server has auth disabled
   final String localFallbackUrl;
 
-  /// Upper bound on a non-streamed turn (and on time-to-headers for a
-  /// streamed one). On expiry the request's client is closed.
-  final Duration chatTimeout;
+  /// Upper bound on a non-streamed turn and on time-to-headers for a streamed
+  /// one. A streamed turn's overall length is `ChatStreamRequest.maxDuration`
+  /// (30 minutes), not this. On expiry the request's client is closed. Mutable so a
+  /// saved Settings change applies to the next turn without replacing the
+  /// instance (which would orphan Stop for a turn in flight).
+  Duration chatTimeout;
 
   /// A streamed turn with no bytes (keep-alives included) for this long is
-  /// abandoned. The server sends a keep-alive every ~15 s.
-  final Duration streamStallTimeout;
+  /// abandoned. The server sends a keep-alive every ~15 s. Mutable like
+  /// [chatTimeout].
+  Duration streamStallTimeout;
 
   /// Tokens of the [chatDetailed]/[chatStream] turns in flight on this
   /// instance, for [cancelChat]. Passive calls ([chat], [recordFeedback])
@@ -1232,8 +1239,9 @@ class SonderApi implements SonderApiPort {
     this.accountSession,
     // A page served from another origin must not fire requests at 127.0.0.1.
     this.localFallbackUrl = kIsWeb ? '' : 'http://127.0.0.1:11435',
-    this.chatTimeout = const Duration(minutes: 5),
-    this.streamStallTimeout = const Duration(seconds: 45),
+    this.chatTimeout = const Duration(seconds: chatTimeoutDefaultSeconds),
+    this.streamStallTimeout =
+        const Duration(seconds: streamStallDefaultSeconds),
   });
 
   /// Cancel every [chatDetailed]/[chatStream] turn in flight on this
@@ -1536,7 +1544,8 @@ class SonderApi implements SonderApiPort {
   }) async {
     final cid = callId.trim().toLowerCase();
     if (!RegExp(r'^[0-9a-f]{8,64}$').hasMatch(cid)) {
-      throw ArgumentError.value(callId, 'callId', 'invalid client tool call id');
+      throw ArgumentError.value(
+          callId, 'callId', 'invalid client tool call id');
     }
     final cleanSession = session.trim();
     final boundedOutput =
@@ -2047,7 +2056,7 @@ class SonderApi implements SonderApiPort {
   Future<String> chat(
     List<ChatMessage> messages, {
     String model = 'sonder',
-    String contextSize = '8192',
+    String contextSize = contextSizeDefault,
     String sessionId = '',
     String project = '',
     bool allowApproximateLocation = false,
@@ -2075,7 +2084,7 @@ class SonderApi implements SonderApiPort {
   Future<void> recordFeedback(
     String command, {
     String model = 'sonder',
-    String contextSize = '8192',
+    String contextSize = contextSizeDefault,
     String sessionId = '',
     String project = '',
   }) async {
@@ -2172,7 +2181,7 @@ class SonderApi implements SonderApiPort {
   Future<ChatReply> chatDetailed(
     List<ChatMessage> messages, {
     String model = 'sonder',
-    String contextSize = '8192',
+    String contextSize = contextSizeDefault,
     String sessionId = '',
     String project = '',
     bool allowApproximateLocation = false,
@@ -2228,6 +2237,9 @@ class SonderApi implements SonderApiPort {
     bool clientExec = true,
     Duration? timeout,
   }) async {
+    // Read once: a Settings save while this turn runs must not change the
+    // limit its localhost fallback uses.
+    final turnTimeout = timeout ?? chatTimeout;
     final body = await _chatBody(
       messages,
       model: model,
@@ -2256,7 +2268,7 @@ class SonderApi implements SonderApiPort {
         _uri('/v1/chat/completions'),
         headers: chatHeaders,
         body: body,
-        timeout: timeout ?? chatTimeout,
+        timeout: turnTimeout,
         cancel: cancel,
       );
     } on SonderException {
@@ -2273,7 +2285,7 @@ class SonderApi implements SonderApiPort {
             'X-Sonder-Client-Exec': clientExec ? '1' : '0',
           },
           body: body,
-          timeout: timeout ?? chatTimeout,
+          timeout: turnTimeout,
           cancel: cancel,
         );
         warning = _fallbackWarning('chat', e);
@@ -2327,7 +2339,7 @@ class SonderApi implements SonderApiPort {
   Stream<ChatStreamEvent> chatStream(
     List<ChatMessage> messages, {
     String model = 'sonder',
-    String contextSize = '8192',
+    String contextSize = contextSizeDefault,
     String sessionId = '',
     String project = '',
     bool allowApproximateLocation = false,
@@ -2342,6 +2354,10 @@ class SonderApi implements SonderApiPort {
   }) async* {
     final token = cancel ?? CancelToken();
     _activeTurns.add(token);
+    // Read once: a Settings save while this turn runs must not change the
+    // limits its localhost fallback uses.
+    final headerTimeout = chatTimeout;
+    final stallTimeout = streamStallTimeout;
     try {
       final body = await _chatBody(
         messages,
@@ -2368,8 +2384,8 @@ class SonderApi implements SonderApiPort {
           },
           body: body,
           cancel: token,
-          headerTimeout: chatTimeout,
-          stallTimeout: streamStallTimeout,
+          headerTimeout: headerTimeout,
+          stallTimeout: stallTimeout,
         ),
         onConnectError: (error) {
           if (!_canFallback || !isPreRequestConnectFailure(error)) return null;
@@ -2382,8 +2398,8 @@ class SonderApi implements SonderApiPort {
             },
             body: body,
             cancel: token,
-            headerTimeout: chatTimeout,
-            stallTimeout: streamStallTimeout,
+            headerTimeout: headerTimeout,
+            stallTimeout: stallTimeout,
           );
         },
       );
@@ -2553,6 +2569,15 @@ class SystemInfo {
   final AllowedFeatures? allowedFeatures;
   final ServerCapabilities? capabilities;
 
+  /// True when the server withheld its host-wide reports from this caller
+  /// (`status: "restricted"`, or `operational.available == false`). The text
+  /// reports and the context, agent and activity maps are then absent by
+  /// design, not empty.
+  final bool diagnosticsUnavailable;
+
+  /// The server's own reason for withholding them, or '' when it gave none.
+  final String diagnosticsReason;
+
   const SystemInfo({
     required this.status,
     required this.stats,
@@ -2579,7 +2604,13 @@ class SystemInfo {
     this.hostBypassAllowed,
     this.allowedFeatures,
     this.capabilities,
+    this.diagnosticsUnavailable = false,
+    this.diagnosticsReason = '',
   });
+
+  /// What to tell the user in place of the withheld reports.
+  static const diagnosticsNotice =
+      'Host diagnostics need an administrator account.';
 
   SystemInfo withContext(ContextHealth? nextContext) => SystemInfo(
         status: status,
@@ -2607,9 +2638,15 @@ class SystemInfo {
         hostBypassAllowed: hostBypassAllowed,
         allowedFeatures: allowedFeatures,
         capabilities: capabilities,
+        diagnosticsUnavailable: diagnosticsUnavailable,
+        diagnosticsReason: diagnosticsReason,
       );
 
   factory SystemInfo.fromJson(Map<String, dynamic> json) {
+    final operational = json['operational'];
+    final restricted =
+        json['status']?.toString().trim().toLowerCase() == 'restricted' ||
+            (operational is Map && operational['available'] == false);
     final models = (json['models'] as List? ?? const [])
         .whereType<Map<String, dynamic>>()
         .map(SystemModel.fromJson)
@@ -2685,6 +2722,10 @@ class SystemInfo {
           ? ServerCapabilities.fromJson(
               Map<String, dynamic>.from(json['capabilities'] as Map))
           : null,
+      diagnosticsUnavailable: restricted,
+      diagnosticsReason: restricted && operational is Map
+          ? (operational['reason']?.toString().trim() ?? '')
+          : '',
     );
   }
 

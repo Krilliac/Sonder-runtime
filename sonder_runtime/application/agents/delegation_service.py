@@ -121,6 +121,14 @@ class DelegationService:
         self._correlations: OrderedDict[str, str | None] = OrderedDict()
         self._terminal_reported: OrderedDict[str, None] = OrderedDict()
 
+    @property
+    def worker_registry(self) -> WorkerRegistry | None:
+        return self._worker_registry
+
+    @property
+    def requires_host_root(self) -> bool:
+        return self._host_root_budget is not None
+
     def _remember_correlation(self, delegation_id: str, correlation_id: str | None) -> None:
         with self._telemetry_lock:
             self._correlations[delegation_id] = correlation_id
@@ -804,7 +812,7 @@ class DelegationService:
         return DelegatedResult(delegation_digest(request), result, evidence)
 
 
-__all__ = ["DelegatedResult", "DelegationService"]
+__all__ = ["DelegatedResult", "DelegationService", "TerminalChildWorkerRegistry"]
 
 
 def _bounded_child_annotations(output: str) -> dict[str, tuple[str, ...]]:

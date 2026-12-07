@@ -1630,10 +1630,39 @@ def test_explicit_work_uses_selected_workspace(monkeypatch, tmp_path):
     assert seen["prompt"] == "inspect it"
 
 
-def _drive_work_turn(monkeypatch, lines):
+class _StubPin:
+    def __init__(self, model):
+        self.model = model
+        self.ok = model is not None
+
+
+def _stub_work_routing(monkeypatch, tiers, installed):
+    """Resolve pins and routes from the test's own tables, with no network."""
+    names = {name for name, _size in installed}
+    monkeypatch.setattr(
+        sonder_repl._legacy_runtime, "_resolve_model_pin",
+        lambda selector: _StubPin(selector if selector in names else None),
+    )
+
+    def serve_target(tier, strict, **_kwargs):
+        name = tier or "code"
+        if name not in tiers:
+            return None, False, False, None
+        model = tiers[name]
+        return model, server._is_cloud_model_name(model), name == "code", name
+
+    monkeypatch.setattr(sonder_repl._legacy_runtime, "_serve_target", serve_target)
+    monkeypatch.setattr(sonder_repl._legacy_runtime, "_cloud_allowed_policy", lambda _environment: True)
+    monkeypatch.setattr(sonder_repl._legacy_runtime, "resolve_discovered_model_record", lambda _model: None)
+
+
+def _drive_work_turn(monkeypatch, lines, *, tiers=None, installed=None):
     seen = {}
-    monkeypatch.setattr(sonder_repl._legacy_runtime, "TIERS", {"code": "qwen2.5-coder:7b"})
-    monkeypatch.setattr(sonder_repl, "_installed_models", lambda: [("gemma3:12b", "8 GB")])
+    tiers = tiers or {"code": "qwen2.5-coder:7b"}
+    installed = installed or [("gemma3:12b", "8 GB")]
+    monkeypatch.setattr(sonder_repl._legacy_runtime, "TIERS", tiers)
+    monkeypatch.setattr(sonder_repl, "_installed_models", lambda: installed)
+    _stub_work_routing(monkeypatch, tiers, installed)
     monkeypatch.setattr(sonder_repl, "_read_input", lambda *_args, **_kwargs: next(lines))
     monkeypatch.setattr(sonder_repl, "_startup_banner", lambda *_args: "")
     monkeypatch.setattr(sonder_repl, "_maybe_live_reload", lambda: None)
@@ -1666,6 +1695,43 @@ def test_selected_tier_is_used_by_the_workbench_work_route(monkeypatch):
 def test_unpinned_work_route_still_lets_runtime_policy_pick(monkeypatch):
     seen = _drive_work_turn(monkeypatch, iter(("/workspace .", "create a script and run it", "/exit")))
     assert seen["tier"] == "auto"
+
+
+_MIXED_TIERS = {"code": "qwen2.5-coder:7b", "cloud-code": "kimi-k2:cloud"}
+_MIXED_INSTALLED = [("gemma3:12b", "8 GB"), ("glm-4.6:cloud", "-")]
+
+
+@pytest.mark.parametrize("work_line", ["create a script and run it", "/work inspect it"])
+def test_cloud_pin_on_a_local_route_is_refused_for_work(monkeypatch, capsys, work_line):
+    """Codex r3789061973: a pin must not drop the selected route's privacy contract."""
+    seen = _drive_work_turn(
+        monkeypatch,
+        iter(("/workspace .", "/model code", "/model glm-4.6:cloud", work_line, "/exit")),
+        tiers=_MIXED_TIERS, installed=_MIXED_INSTALLED,
+    )
+    output = capsys.readouterr().out
+    assert seen == {}
+    assert "work refused: model pin 'glm-4.6:cloud' is incompatible with the selected local route" in output
+
+
+def test_local_pin_on_a_cloud_route_is_refused_for_work(monkeypatch, capsys):
+    seen = _drive_work_turn(
+        monkeypatch,
+        iter(("/workspace .", "/model cloud-code", "/model gemma3:12b", "create a script and run it", "/exit")),
+        tiers=_MIXED_TIERS, installed=_MIXED_INSTALLED,
+    )
+    output = capsys.readouterr().out
+    assert seen == {}
+    assert "work refused: model pin 'gemma3:12b' is incompatible with the selected cloud route" in output
+
+
+def test_matching_cloud_pin_on_a_cloud_route_passes_the_tag_to_work(monkeypatch):
+    seen = _drive_work_turn(
+        monkeypatch,
+        iter(("/workspace .", "/model cloud-code", "/model glm-4.6:cloud", "create a script and run it", "/exit")),
+        tiers=_MIXED_TIERS, installed=_MIXED_INSTALLED,
+    )
+    assert seen["tier"] == "glm-4.6:cloud"
 
 
 def test_embedded_windows_path_selects_workspace_without_ask(monkeypatch, tmp_path, capsys):

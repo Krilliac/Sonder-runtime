@@ -1,6 +1,7 @@
 // P1-1: SSE client. Fixtures mirror serve.py `_chunk` / keep-alive framing.
 import 'dart:async';
 import 'dart:convert';
+import 'dart:io' show SocketException;
 
 import 'package:flutter_test/flutter_test.dart';
 import 'package:http/http.dart' as http;
@@ -145,8 +146,7 @@ void main() {
       expect(p.close().single.isDone, isTrue);
     });
 
-    test('a sonder-status comment carries its text; other comments do not',
-        () {
+    test('a sonder-status comment carries its text; other comments do not', () {
       final p = SseFrameParser();
       final status = p
           .addLine(': sonder-status waiting for memory to load m: '
@@ -161,7 +161,11 @@ void main() {
 
     test('an empty sonder-status comment is the clearing frame', () {
       final p = SseFrameParser();
-      for (final line in [': sonder-status', ':sonder-status', ': sonder-status ']) {
+      for (final line in [
+        ': sonder-status',
+        ':sonder-status',
+        ': sonder-status '
+      ]) {
         final frame = p.addLine(line).single;
         expect(frame.comment, isTrue, reason: line);
         expect(frame.status, '', reason: line);
@@ -296,6 +300,79 @@ void main() {
         error,
         isA<SonderException>()
             .having((e) => e.code, 'code', SonderException.stalledCode));
+  });
+
+  group('chat timeout is the wait for headers, not the whole turn', () {
+    test('chatStream passes the configured value as the header timeout',
+        () async {
+      late (List<ChatStreamEvent>, Object?) result;
+      await recordStreamingClients(() async {
+        result = await _collect(SonderApi(
+          baseUrl: 'http://127.0.0.1:11435',
+          localFallbackUrl: '',
+          chatTimeout: const Duration(milliseconds: 150),
+        ).chatStream(_hi));
+      }, (request, body) async {
+        // Headers come after the 150 ms limit; the 45 s stall limit and the
+        // 30 min overall limit are far away, so only the chat timeout acts.
+        await pause(600);
+        return _streamed([serverFixture('stream_ok.sse')]);
+      });
+      final error = result.$2;
+      expect(error, isA<SonderException>());
+      expect((error as SonderException).message,
+          contains('did not respond in time'));
+    });
+
+    test('a streamed reply runs past the chat timeout once headers arrive',
+        () async {
+      late (List<ChatStreamEvent>, Object?) result;
+      await recordStreamingClients(() async {
+        result = await _collect(SonderApi(
+          baseUrl: 'http://127.0.0.1:11435',
+          localFallbackUrl: '',
+          chatTimeout: const Duration(milliseconds: 150),
+        ).chatStream(_hi));
+      }, (request, body) async {
+        // About 400 ms in total: well past the 150 ms chat timeout.
+        return _streamed(_pieces(serverFixture('stream_ok.sse'), 40),
+            gapMs: 40);
+      });
+      expect(result.$2, isNull);
+      expect(result.$1.last, isA<ChatStreamDone>());
+    });
+
+    test('the localhost fallback keeps the limits the turn started with',
+        () async {
+      late (List<ChatStreamEvent>, Object?) result;
+      final api = SonderApi(
+        baseUrl: 'http://192.0.2.1:9',
+        chatTimeout: const Duration(milliseconds: 150),
+      );
+      var calls = 0;
+      await recordStreamingClients(() async {
+        result = await _collect(api.chatStream(_hi));
+      }, (request, body) async {
+        calls++;
+        if (calls == 1) {
+          // A Settings save lands while the first attempt is failing.
+          api.chatTimeout = const Duration(seconds: 30);
+          throw const SocketException('Connection refused');
+        }
+        await pause(600);
+        return _streamed([serverFixture('stream_ok.sse')]);
+      });
+      expect(calls, 2);
+      expect(result.$2, isA<SonderException>());
+    });
+
+    test('the overall stream limit stays 30 minutes', () {
+      final request = ChatStreamRequest(
+          uri: Uri.parse('http://127.0.0.1:11435/v1/chat/completions'),
+          headers: const {},
+          body: '{}');
+      expect(request.maxDuration, const Duration(minutes: 30));
+    });
   });
 
   test('keep-alive only, then the connection closes -> interrupted', () async {

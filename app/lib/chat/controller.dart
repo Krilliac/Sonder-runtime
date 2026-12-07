@@ -4,13 +4,15 @@ import 'dart:typed_data' show Uint16List;
 import 'package:flutter/foundation.dart';
 import 'package:flutter/widgets.dart' show AppLifecycleState;
 
+import '../context_defaults.dart';
 import '../api.dart';
 import '../chat_store.dart';
 import '../local_manager.dart';
 import '../models.dart';
 import '../runtime/model_routing.dart';
 import '../settings.dart';
-import '../settings/execution_mode_choice.dart' show normalizeExecutionMode;
+import '../settings/execution_mode_choice.dart'
+    show agentExecutionMode, agentModeAllowedFor, normalizeExecutionMode;
 import '../settings/persona_choice.dart' show normalizePersona;
 import '../settings/reasoning_effort.dart' show normalizeEffort;
 import 'backend.dart';
@@ -33,9 +35,7 @@ class ChatEntry {
   final List<ChatStreamToolEvent> toolCalls;
 
   const ChatEntry(this.id, this.message,
-      {this.retryable = false,
-      this.elapsedMs,
-      this.toolCalls = const []});
+      {this.retryable = false, this.elapsedMs, this.toolCalls = const []});
 
   ChatEntry withMessage(ChatMessage next,
           {bool? retryable,
@@ -1103,6 +1103,25 @@ class ChatController extends ChangeNotifier {
     return true;
   }
 
+  /// Whether this sign-in may use agent execution mode. The server refuses
+  /// `execution_mode: agent` unless the caller is a developer or an
+  /// administrator (`host_tools`); with nothing known yet, assume yes and
+  /// let the server decide.
+  bool get agentModeAllowed => agentModeAllowedFor(
+        whoami: _whoami,
+        capabilities: _capabilities,
+        statusFeatures: status.value?.allowedFeatures,
+      );
+
+  /// Agent mode must not outlive the permission for it: a saved `agent`
+  /// goes back to Auto (and is persisted through [onExecutionModeChanged])
+  /// once the signed-in identity is known not to be allowed it.
+  void _dropAgentIfNotAllowed() {
+    if (executionMode == agentExecutionMode && !agentModeAllowed) {
+      selectExecutionMode(null);
+    }
+  }
+
   bool get hostBypassAllowed {
     final who = _whoami;
     if (who != null) return who.hostBypassAllowed;
@@ -1344,6 +1363,7 @@ class ChatController extends ChangeNotifier {
       );
       if (_disposed || generation != _backendGeneration) return;
       status.value = _withThreadContext(info);
+      _dropAgentIfNotAllowed();
       _setConnection(ConnectionStatus(
           ConnState.connected, ConnectionStatus.hostOf(backend.serverUrl)));
       if (!_loadingThreads &&
@@ -1411,6 +1431,7 @@ class ChatController extends ChangeNotifier {
       final caps = await _backend.fetchCapabilities();
       if (_disposed || generation != _backendGeneration || caps == null) return;
       _capabilities = caps;
+      _dropAgentIfNotAllowed();
       _notify();
     } catch (_) {
       // Older server or offline: leave null.
@@ -1423,6 +1444,7 @@ class ChatController extends ChangeNotifier {
       final who = await _backend.fetchWhoami();
       if (_disposed || generation != _backendGeneration || who == null) return;
       _whoami = who;
+      _dropAgentIfNotAllowed();
       _notify();
     } catch (_) {
       // Unauthenticated or older server: leave null.
@@ -2109,10 +2131,10 @@ class ChatController extends ChangeNotifier {
 
       var title = existing.title;
       if (title.trim().isEmpty || title == 'New chat' || title == existing.id) {
-        final firstUser = replayed.where((m) => m.role == Role.user).firstOrNull;
+        final firstUser =
+            replayed.where((m) => m.role == Role.user).firstOrNull;
         if (firstUser != null) {
-          final text =
-              firstUser.content.replaceAll(RegExp(r'\s+'), ' ').trim();
+          final text = firstUser.content.replaceAll(RegExp(r'\s+'), ' ').trim();
           if (text.isNotEmpty) {
             title = text.length <= 42 ? text : '${text.substring(0, 42)}...';
           }
@@ -2327,8 +2349,8 @@ class ChatController extends ChangeNotifier {
       _sessionsDirty = true;
       await _persistSessions(retries: 1);
     }
-    return DeletedThread._(stored, index < 0 ? 0 : index, wasCurrent,
-        session, placeholder?.id);
+    return DeletedThread._(
+        stored, index < 0 ? 0 : index, wasCurrent, session, placeholder?.id);
   }
 
   /// Put back a thread [deleteThread] removed, at its old position, and
@@ -2643,10 +2665,10 @@ class ChatController extends ChangeNotifier {
     } else {
       updated.add(tool);
     }
-    final isWaiting = awaiting ??
-        (tool.isAwaitingApproval || tool.isAwaitingClientApproval);
-    final stillWaiting = updated
-        .any((t) => t.isAwaitingApproval || t.isAwaitingClientApproval);
+    final isWaiting =
+        awaiting ?? (tool.isAwaitingApproval || tool.isAwaitingClientApproval);
+    final stillWaiting =
+        updated.any((t) => t.isAwaitingApproval || t.isAwaitingClientApproval);
     final nextPhase = isWaiting
         ? 'awaiting approval'
         : (current.phase == 'awaiting approval' && !stillWaiting
@@ -2755,9 +2777,8 @@ class ChatController extends ChangeNotifier {
         tool.copyWith(
           state: 'awaiting_client_approval',
           error: execRes.error.isEmpty ? null : execRes.error,
-          companionApprovalToken: execRes.approvalToken.isNotEmpty
-              ? execRes.approvalToken
-              : null,
+          companionApprovalToken:
+              execRes.approvalToken.isNotEmpty ? execRes.approvalToken : null,
           companionArgsDigest:
               execRes.argsDigest.isNotEmpty ? execRes.argsDigest : null,
         ),
@@ -2767,7 +2788,8 @@ class ChatController extends ChangeNotifier {
     }
     final session = tool.session.isNotEmpty
         ? tool.session
-        : sessionFor(_turnThreadId.isNotEmpty ? _turnThreadId : _currentThreadId);
+        : sessionFor(
+            _turnThreadId.isNotEmpty ? _turnThreadId : _currentThreadId);
     try {
       await backend.submitClientToolResult(
         tool.callId,
@@ -2942,9 +2964,8 @@ class ChatController extends ChangeNotifier {
       final refreshed = ev.copyWith(
         state: 'awaiting_client_approval',
         error: execRes.error.isEmpty ? null : execRes.error,
-        companionApprovalToken: execRes.approvalToken.isNotEmpty
-            ? execRes.approvalToken
-            : null,
+        companionApprovalToken:
+            execRes.approvalToken.isNotEmpty ? execRes.approvalToken : null,
         companionArgsDigest:
             execRes.argsDigest.isNotEmpty ? execRes.argsDigest : null,
       );
@@ -2959,7 +2980,8 @@ class ChatController extends ChangeNotifier {
     }
     final session = ev.session.isNotEmpty
         ? ev.session
-        : sessionFor(_turnThreadId.isNotEmpty ? _turnThreadId : _currentThreadId);
+        : sessionFor(
+            _turnThreadId.isNotEmpty ? _turnThreadId : _currentThreadId);
     try {
       await backend.submitClientToolResult(
         callId,
@@ -3003,7 +3025,8 @@ class ChatController extends ChangeNotifier {
     final backend = _backend;
     final session = (ev?.session.isNotEmpty == true)
         ? ev!.session
-        : sessionFor(_turnThreadId.isNotEmpty ? _turnThreadId : _currentThreadId);
+        : sessionFor(
+            _turnThreadId.isNotEmpty ? _turnThreadId : _currentThreadId);
     try {
       await backend.submitClientToolResult(
         callId,
@@ -3042,7 +3065,7 @@ class ChatController extends ChangeNotifier {
   }
 
   /// Chat request settings the shell keeps in sync from [Settings].
-  String contextSize = '8192';
+  String contextSize = contextSizeDefault;
   bool allowApproximateLocation = false;
 
   /// Sampling temperature (null is Auto). Sent as `session_temperature` on
@@ -3109,8 +3132,8 @@ class ChatController extends ChangeNotifier {
     _notify();
   }
 
-  /// Execution mode override (`single`, `ensemble`, `fanout`), or null for
-  /// Auto (omitted from `/v1/chat/completions` so the difficulty router runs).
+  /// Execution mode override (`single`, `ensemble`, `fanout`, or `agent` for a
+  /// developer/administrator sign-in), or null for Auto (omitted from `/v1/chat/completions` so the difficulty router runs).
   String? executionMode;
   void Function(String? mode)? onExecutionModeChanged;
 
@@ -3257,9 +3280,13 @@ class ChatController extends ChangeNotifier {
     final elapsed = _liveElapsedMs();
     final liveTools = live.value?.toolCalls ?? const <ChatStreamToolEvent>[];
     final handoffTools = <ChatStreamToolEvent>[...liveTools];
-    final seenIds = {for (final t in liveTools) if (t.callId.isNotEmpty) t.callId};
+    final seenIds = {
+      for (final t in liveTools)
+        if (t.callId.isNotEmpty) t.callId
+    };
     final autoHandoffs = <ChatStreamToolEvent>[];
-    for (final h in reply.metadata?.clientToolHandoffs ?? const <ClientToolHandoff>[]) {
+    for (final h
+        in reply.metadata?.clientToolHandoffs ?? const <ClientToolHandoff>[]) {
       if (h.callId.isNotEmpty && !seenIds.contains(h.callId)) {
         seenIds.add(h.callId);
         final effectiveRisk = effectiveClientToolRisk(h.risk, h.tool);
@@ -3341,18 +3368,16 @@ class ChatController extends ChangeNotifier {
         (t) => t.copyWith(
           state: 'awaiting_client_approval',
           error: execRes.error.isEmpty ? null : execRes.error,
-          companionApprovalToken: execRes.approvalToken.isNotEmpty
-              ? execRes.approvalToken
-              : null,
+          companionApprovalToken:
+              execRes.approvalToken.isNotEmpty ? execRes.approvalToken : null,
           companionArgsDigest:
               execRes.argsDigest.isNotEmpty ? execRes.argsDigest : null,
         ),
       );
       return;
     }
-    final session = ev.session.isNotEmpty
-        ? ev.session
-        : sessionFor(_currentThreadId);
+    final session =
+        ev.session.isNotEmpty ? ev.session : sessionFor(_currentThreadId);
     try {
       await _backend.submitClientToolResult(
         ev.callId,
@@ -3632,6 +3657,6 @@ class DeletedThread {
   final int? _session;
   final String? _placeholderId;
 
-  const DeletedThread._(this.thread, this.index, this.wasCurrent,
-      this._session, this._placeholderId);
+  const DeletedThread._(this.thread, this.index, this.wasCurrent, this._session,
+      this._placeholderId);
 }
