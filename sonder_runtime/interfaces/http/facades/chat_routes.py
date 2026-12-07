@@ -729,7 +729,11 @@ def handle_chat_completions(
         if turn_stack is not None
         else []
     )
+    task_scope = serve_mod._task_account_scope(context)
+    account_boundary_fn = getattr(runtime, "scoped_task_account_boundary", None)
     if turn_stack is not None:
+        if task_scope is not None and callable(account_boundary_fn):
+            turn_stack.enter_context(account_boundary_fn(task_scope))
         turn_stack.enter_context(
             chat_request_mode_scope(
                 serve_mod.permission_policy,
@@ -763,6 +767,8 @@ def handle_chat_completions(
             state.lock,
             contextlib.ExitStack() as early_scope,
         ):
+            if turn_stack is None and task_scope is not None and callable(account_boundary_fn):
+                early_scope.enter_context(account_boundary_fn(task_scope))
             if account:
                 conn = runtime._open_db()
                 try:

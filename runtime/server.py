@@ -2554,7 +2554,7 @@ def _stable_system_context():
             _SYSTEM_CONTEXT.parts = None
 
 
-def _build_system(system, trace, persona, model="", cloud=False, provider=None):
+def _build_system(system, trace, persona, model="", cloud=False, provider=None, *, account_scoped=False):
     """Compose the effective system prompt from a base `system`, optional trace
     instruction, optional persona, editable profile, and emotion vectors.
 
@@ -2576,7 +2576,12 @@ def _build_system(system, trace, persona, model="", cloud=False, provider=None):
         trace_text = _prompts.render("trace_instructions")
         effective_system = "%s\n\n%s" % (system, trace_text) if system else trace_text
     from sonder_runtime.application.tasks.account_scope import active_task_account_scope
-    if cloud or _provider_bridge.is_hosted(provider) or active_task_account_scope() is not None:  # hosted/account: no local profile/goal
+    if (
+        cloud
+        or _provider_bridge.is_hosted(provider)
+        or account_scoped
+        or active_task_account_scope() is not None
+    ):  # hosted/account: no local profile/goal
         return _join_system_parts(
             _runtime_identity_block(model, cloud, provider), effective_system,
         )

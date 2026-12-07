@@ -790,3 +790,114 @@ def test_stream_keepalive_runs_during_work_intent_and_heartbeat_default(monkeypa
     assert raw_stream.count(": keep-alive") >= 2
     assert "work-done" in raw_stream
     assert "data: [DONE]" in raw_stream
+
+
+def test_hosted_account_chat_omits_local_operator_system_context(monkeypatch, tmp_path):
+    """M01-01: hosted HTTP chat binds scoped_task_account_boundary across plain, structured, and /v1/responses."""
+    _configure_public_host(monkeypatch, tmp_path)
+    conn = legacy_server._open_db()
+    try:
+        admin_auth.init(conn)
+        admin_auth.register(conn, "bob", "CorrectHorseBattery9!", role="user", trusted_local=True)
+        tok_bob, _ = admin_auth.login(conn, "bob", "CorrectHorseBattery9!")
+    finally:
+        conn.close()
+
+    markers = (
+        "OP_SECRET_PROFILE_CANARY",
+        "OP_SECRET_EMOTIONS_CANARY",
+        "OP_SECRET_GOAL_CANARY",
+        "OP_SECRET_PLAYBOOK_CANARY",
+        "OP_SECRET_SCRATCHPAD_CANARY",
+    )
+    monkeypatch.setattr(legacy_server, "_read_system_context", lambda: markers)
+    monkeypatch.setattr(legacy_server, "available_tiers", lambda: {"code": "qwen2.5:7b"})
+
+    captured: list[tuple[str | None, str]] = []
+
+    def fake_chat_req(payload, *, model, return_message=False, **_k):
+        sys_parts = [
+            str(m.get("content") or "")
+            for m in (payload.get("messages") or [])
+            if isinstance(m, dict) and m.get("role") == "system"
+        ]
+        captured.append((legacy_server.active_task_account_scope(), "\n".join(sys_parts)))
+        reply_text = '{"ok": true}' if payload.get("format") else "hello"
+        if return_message:
+            return {"prompt_eval_count": 1, "eval_count": 1}, {"role": "assistant", "content": reply_text}
+        return {"prompt_eval_count": 1, "eval_count": 1}, reply_text
+
+    monkeypatch.setattr(legacy_server, "_chat_request", fake_chat_req)
+
+    with _http_server(monkeypatch) as port:
+        # 1. Plain hosted /v1/chat/completions
+        st1, _, raw1 = _request(
+            port, "POST", "/v1/chat/completions",
+            body=json.dumps({
+                "model": "sonder",
+                "messages": [{"role": "user", "content": "Say hello"}],
+            }),
+            headers={"Content-Type": "application/json", "Authorization": f"Bearer {tok_bob}"},
+        )
+        assert st1 == 200, raw1
+
+        # 2. Structured response_format on hosted /v1/chat/completions
+        st2, _, raw2 = _request(
+            port, "POST", "/v1/chat/completions",
+            body=json.dumps({
+                "model": "sonder",
+                "messages": [{"role": "user", "content": "Return ok true"}],
+                "response_format": {
+                    "type": "json_schema",
+                    "json_schema": {
+                        "name": "ok_schema",
+                        "strict": True,
+                        "schema": {
+                            "type": "object",
+                            "properties": {"ok": {"type": "boolean"}},
+                            "required": ["ok"],
+                            "additionalProperties": False,
+                        },
+                    },
+                },
+            }),
+            headers={"Content-Type": "application/json", "Authorization": f"Bearer {tok_bob}"},
+        )
+        assert st2 == 200, raw2
+
+        # 3. Hosted /v1/responses
+        st3, _, raw3 = _request(
+            port, "POST", "/v1/responses",
+            body=json.dumps({
+                "model": "sonder",
+                "input": "Say hello via responses",
+            }),
+            headers={"Content-Type": "application/json", "Authorization": f"Bearer {tok_bob}"},
+        )
+        assert st3 == 200, raw3
+
+    assert len(captured) == 3, captured
+    for scope, sys_text in captured:
+        assert scope is not None and scope.startswith("ta-"), scope
+        for marker in markers:
+            assert marker not in sys_text, (marker, sys_text)
+
+    # Local-open operator turn still receives local operator context.
+    captured.clear()
+    monkeypatch.setattr(ts, "AUTH_MODE", "local-open")
+    monkeypatch.setattr(ts, "REQUIRE_ACCOUNT", False)
+    monkeypatch.setattr(ts, "PUBLIC_HOSTING", False)
+    with _http_server(monkeypatch) as port:
+        st_local, _, raw_local = _request(
+            port, "POST", "/v1/chat/completions",
+            body=json.dumps({
+                "model": "sonder",
+                "messages": [{"role": "user", "content": "Local operator hello"}],
+            }),
+            headers={"Content-Type": "application/json"},
+        )
+        assert st_local == 200, raw_local
+    assert len(captured) == 1
+    assert captured[0][0] is None
+    assert "OP_SECRET_PROFILE_CANARY" in captured[0][1]
+    assert "OP_SECRET_GOAL_CANARY" in captured[0][1]
