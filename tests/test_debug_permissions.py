@@ -326,7 +326,11 @@ def test_both_typed_facades_carry_the_debug_resolvers_next_to_the_build_ones():
 
     source = inspect.getsource(bootstrap_app.build_application)
     assert source.count("**debug_permission_resolvers(debug_tools)") == 2
-    assert source.count("_debug_executor_chain(debug_tools, developer_tools)") == 2
+    import re
+
+    # Each facade builds its chain from the same two executors (the call may wrap
+    # lines and carry keyword bindings after them).
+    assert len(re.findall(r"_debug_executor_chain\(\s*debug_tools,\s*developer_tools\b", source)) == 2
     assert source.count("grant_authorities=(build_grants,)") == 2
 
 

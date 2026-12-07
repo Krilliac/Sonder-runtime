@@ -29,6 +29,7 @@ STATE_DATABASES = (
     ("embed-cache.db", "SONDER_EMBED_CACHE_DB"),
     ("agent-effects.db", "SONDER_AGENT_EFFECTS_DB"),
     ("worker-effects.db", "SONDER_WORKER_EFFECTS_DB"),
+    ("workflow_recovery.db", "SONDER_WORKFLOW_RECOVERY_DB"),
     ("model-request-admission.sqlite3", ""),
 )
 

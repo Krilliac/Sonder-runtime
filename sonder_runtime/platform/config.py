@@ -978,6 +978,21 @@ def _is_loopback_host(host: object) -> bool:
         return False
 
 
+def _canonical_client_host(host: object) -> str:
+    """The host an Ollama client actually dials for ``host``.
+
+    Bind-style spellings are dialled on loopback: ``localhost``/``0.0.0.0``
+    become ``127.0.0.1`` and ``::`` becomes ``::1``. Only for client URLs --
+    a listener bound to ``0.0.0.0`` is not loopback.
+    """
+    text = str(host or "").casefold().rstrip(".")
+    if text in ("localhost", "0.0.0.0"):
+        return "127.0.0.1"
+    if text == "::":
+        return "::1"
+    return text
+
+
 def _redact_url_userinfo(value: object) -> str:
     """Return ``value`` as text with everything up to its last ``@`` replaced by ``***``.
 
@@ -1004,7 +1019,7 @@ def _canonical_ollama_origin(value: object) -> str | None:
     except ValueError:
         return None
     scheme = parts.scheme.casefold()
-    host = (parts.hostname or "").casefold().rstrip(".")
+    host = _canonical_client_host(parts.hostname)
     if (
         scheme not in ("http", "https")
         or not host
@@ -1016,10 +1031,6 @@ def _canonical_ollama_origin(value: object) -> str | None:
         or parts.fragment
     ):
         return None
-    if host in ("localhost", "0.0.0.0"):
-        host = "127.0.0.1"
-    elif host == "::":
-        host = "::1"
     try:
         host = ipaddress.ip_address(host).compressed
     except ValueError:
@@ -2437,13 +2448,13 @@ def _validate(config: SonderConfig, errors: list[str]) -> None:
         errors.append("[ollama].url must include an explicit port")
     elif parts.path not in ("", "/") or parts.query or parts.fragment:
         errors.append("[ollama].url must be an origin without a path, query, or fragment")
-    elif not effective_remote_allowed and not _is_loopback_host(parts.hostname):
+    elif not effective_remote_allowed and not _is_loopback_host(_canonical_client_host(parts.hostname)):
         errors.append(
             f"[ollama].url host {parts.hostname!r} is not loopback and "
             "allow_remote is false (remote-Ollama consent gate)"
         )
     elif (
-        not _is_loopback_host(parts.hostname)
+        not _is_loopback_host(_canonical_client_host(parts.hostname))
         and parts.scheme != "https"
     ):
         errors.append(

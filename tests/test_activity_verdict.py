@@ -130,7 +130,7 @@ def test_failed_test_discovery_is_not_recorded_as_success(monkeypatch, tmp_path)
     activity_tracker.reset_for_tests()
     monkeypatch.setattr(server, "_maybe_live_reload", lambda: None)
     monkeypatch.setattr(
-        server.harness_tools, "test_discover",
+        server, "_static_test_discover",
         lambda **kwargs: {
             "framework": "pytest", "test_count": 0, "test_files": [],
             "error": "collection failed: invalid configuration",

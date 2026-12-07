@@ -1000,6 +1000,57 @@ void main() {
     expect(info.models, isEmpty);
   });
 
+  test('system info recognises a restricted status response', () {
+    final info = SystemInfo.fromJson({
+      'status': 'restricted',
+      'public_hosting': true,
+      'client_exec_supported': true,
+      'models': const [],
+      'operational': {
+        'available': false,
+        'reason': 'host-wide diagnostics require administrator authorization',
+      },
+    });
+    expect(info.diagnosticsUnavailable, isTrue);
+    expect(info.diagnosticsReason,
+        'host-wide diagnostics require administrator authorization');
+    // The poll that refreshes context health must not drop the state.
+    final refreshed = info.withContext(null);
+    expect(refreshed.diagnosticsUnavailable, isTrue);
+    expect(refreshed.diagnosticsReason, info.diagnosticsReason);
+
+    // Either signal alone is enough, and a reason is optional.
+    expect(
+        SystemInfo.fromJson(const {'status': 'restricted'}).diagnosticsReason,
+        '');
+    expect(
+        SystemInfo.fromJson(const {'status': 'restricted'})
+            .diagnosticsUnavailable,
+        isTrue);
+    expect(
+        SystemInfo.fromJson(const {
+          'status': 'ready',
+          'operational': {'available': false},
+        }).diagnosticsUnavailable,
+        isTrue);
+
+    // A full status, an older server, and a malformed block are not restricted.
+    expect(SystemInfo.fromJson(const {}).diagnosticsUnavailable, isFalse);
+    expect(
+        SystemInfo.fromJson(const {'status': 'ready'}).diagnosticsUnavailable,
+        isFalse);
+    final available = SystemInfo.fromJson(const {
+      'status': 'ready',
+      'operational': {'available': true, 'reason': 'ignored'},
+    });
+    expect(available.diagnosticsUnavailable, isFalse);
+    expect(available.diagnosticsReason, '');
+    expect(
+        SystemInfo.fromJson(const {'status': 'ready', 'operational': 'no'})
+            .diagnosticsUnavailable,
+        isFalse);
+  });
+
   test('system info parses honest deployment capabilities', () {
     final info = SystemInfo.fromJson({
       'deployment': {

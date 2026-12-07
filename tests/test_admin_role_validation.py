@@ -215,6 +215,39 @@ def test_http_route_still_sets_a_known_role(store, monkeypatch):
     assert ("usr1", "developer") in [(row[0], row[1]) for row in _snapshot(path)[0]]
 
 
+def _locked(*_args, **_kwargs):
+    import sqlite3
+
+    raise sqlite3.OperationalError("database is locked")
+
+
+@pytest.mark.parametrize("broken", ["set_account", "open_db"])
+def test_http_route_reports_an_account_store_failure_as_a_server_error(store, monkeypatch, broken):
+    """A locked or unreadable account store is not a bad request."""
+    path, token, before = store
+    if broken == "set_account":
+        monkeypatch.setattr(server.admin_auth, "set_account", _locked)
+    else:
+        monkeypatch.setattr(server, "_open_db", _locked)
+
+    status, body = _post_admin_account(monkeypatch, token, {"username": "usr1", "tier": "pro"})
+
+    assert status == 503, body
+    assert body["error"]["type"] == "server_error"
+    assert "database is locked" in body["error"]["message"]
+    assert _snapshot(path) == before
+
+
+def test_mcp_tool_still_reports_an_account_store_failure_as_a_legacy_error(store, monkeypatch):
+    _path, token, _before = store
+    monkeypatch.setattr(server.admin_auth, "set_account", _locked)
+
+    out = server.admin_set_account(token=token, username="usr1", tier="pro")
+
+    assert out.startswith("ERROR:")
+    assert "database is locked" in out
+
+
 # --- consoles (/setaccount) --------------------------------------------------------
 
 

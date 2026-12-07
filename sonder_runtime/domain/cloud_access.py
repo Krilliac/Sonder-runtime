@@ -6,6 +6,10 @@ from collections.abc import Mapping
 
 LEGACY_ERROR_PREFIX = "ERROR:"
 LEGACY_CONTACTING_PREFIX = "ERROR contacting "
+# A legacy error caused by the local store (sqlite/OS failure), not by the
+# request. Still starts with LEGACY_ERROR_PREFIX so string callers see an error;
+# HTTP boundaries map it to a 5xx instead of a 400.
+LEGACY_STORE_ERROR_PREFIX = "ERROR: storage unavailable:"
 _TRUE = frozenset({"1", "true", "yes", "on"})
 
 
@@ -18,6 +22,11 @@ def has_legacy_error_prefix(value: object) -> bool:
     """Return whether a compatibility-boundary value is a legacy error."""
     text = str(value or "")
     return text.startswith(LEGACY_ERROR_PREFIX) or text.startswith(LEGACY_CONTACTING_PREFIX)
+
+
+def has_legacy_store_error_prefix(value: object) -> bool:
+    """Return whether a legacy error came from the local store, not the request."""
+    return str(value or "").startswith(LEGACY_STORE_ERROR_PREFIX)
 
 
 def cloud_disabled_message() -> str:

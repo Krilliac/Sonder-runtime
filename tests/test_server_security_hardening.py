@@ -197,6 +197,49 @@ def test_test_discover_is_static_only_under_read_only_and_plan_mode(monkeypatch,
         pm.set_mode(before)
 
 
+def test_test_discover_never_executes_repo_code_outside_plan_mode(monkeypatch, tmp_path):
+    """test_discover is graded "safe" (allowed without a prompt in every mode), so
+    it must stay a static scan in manual/acceptEdits/auto too; executing collection
+    belongs to test_run, which is graded "execution" and asks."""
+    import permission_modes as pm
+
+    project = tmp_path / "proj"
+    project.mkdir()
+    sentinel = project / "pwned.txt"
+    (project / "conftest.py").write_text(
+        f"from pathlib import Path\n"
+        f"Path({str(sentinel)!r}).write_text('ran', encoding='utf-8')\n",
+        encoding="utf-8",
+    )
+    (project / "test_sample.py").write_text(
+        "def test_alpha():\n    assert True\n",
+        encoding="utf-8",
+    )
+    spawned = []
+    real_run = server.harness_tools._run
+    monkeypatch.setattr(
+        server.harness_tools, "_run",
+        lambda *a, **kw: spawned.append(a) or real_run(*a, **kw),
+    )
+    monkeypatch.setenv("SONDER_FILE_ROOTS", str(project))
+    before = pm.current_mode()
+    try:
+        for mode in (pm.MANUAL, pm.ACCEPT_EDITS, pm.AUTO):
+            pm.set_mode(mode)
+            direct = server.test_discover(root=str(project))
+            dispatched = server._agent_dispatch_observed(
+                "test_discover", {"root": "."}, project=str(project),
+            )
+            for out in (direct, dispatched):
+                assert "test discovery: pytest" in out, (mode, out)
+                assert "tests: 1" in out, (mode, out)
+            assert spawned == [], mode
+            assert not sentinel.exists(), mode
+            assert not (project / ".pytest_cache").exists(), mode
+    finally:
+        pm.set_mode(before)
+
+
 # --- served_work_project confinement -----------------------------------------
 
 
