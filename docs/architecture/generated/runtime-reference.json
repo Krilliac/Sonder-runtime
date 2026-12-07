@@ -23921,11 +23921,11 @@
     "commands": 399,
     "configuration": 337,
     "events": 43,
-    "native_tools": 94,
+    "native_tools": 95,
     "schemas": 4,
     "tools": 275
   },
-  "digest": "b58a4179bedde665b451da274f1df9ee92b037f0b3ba1a276278fe0539b7b9da",
+  "digest": "063e982fa9e6dc93915744b5bcdeb286b362c1d7c42a8e67a410dc8f70e1d22c",
   "events": [
     {
       "name": "session.started",
@@ -26161,6 +26161,29 @@
         },
         "required": [
           "tool"
+        ],
+        "type": "object"
+      }
+    },
+    {
+      "description": "Load bounded SKILL.md content for one discovered skill from the scoped skill catalog, read-only",
+      "name": "load_skill",
+      "parameters": {
+        "additionalProperties": false,
+        "properties": {
+          "max_bytes": {
+            "maximum": 65536,
+            "minimum": 1,
+            "type": "integer"
+          },
+          "name": {
+            "maxLength": 128,
+            "minLength": 1,
+            "type": "string"
+          }
+        },
+        "required": [
+          "name"
         ],
         "type": "object"
       }
@@ -60855,7 +60878,7 @@
     "runtime/command_catalog.py": "55f0c863b38e1801b0bc5c60b0c997f4c2d6df7251e56798667394652e68e914",
     "runtime/server.py": "d313ec12cf71347a9d6b545245267f2cd7286b6926be50ffbbcb3cb1aad6bd81",
     "sonder_runtime/application/tools/generated_catalogs.py": "332f23bad788ee427203c64a35f9e36affa2ec11af0ea08889ac9aaa821b0d89",
-    "sonder_runtime/bootstrap/native_mcp.py": "77a4e11595e5adbd784dcc67c050b549fd66b063514d3efb63a1735a3a5bc744",
+    "sonder_runtime/bootstrap/native_mcp.py": "4ecfc58cb26396b2f89de0f501792931e54ab69bce1ecb47d84aee4f7a24c0b5",
     "sonder_runtime/domain/common/events.py": "00cef1ef3a8f1add797633486103af8de9864f53a451447133a792422d52a208",
     "sonder_runtime/domain/operational_capabilities.py": "6f8f2083343ac1b0de076cd4d545b5f99602a9916c185bd15d965ffa0c405fe6",
     "sonder_runtime/interfaces/sdk/discovery.py": "db8aeca8dd84d06cbbf834495db30b211956393375676f23899a28685aea015b",

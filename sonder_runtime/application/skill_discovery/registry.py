@@ -7,8 +7,10 @@ Discovery reads only small manifests. Full SKILL.md content is read by
 from __future__ import annotations
 
 from dataclasses import dataclass
+import os
 from pathlib import Path
 import re
+import stat
 from typing import Iterable
 
 
@@ -106,16 +108,53 @@ class ProgressiveSkillRegistry:
             summaries = (item for item in summaries if needle in (item.name + " " + item.description).casefold())
         return tuple(sorted(summaries, key=lambda item: item.name))
 
-    def skill(self, name: str) -> str:
+    def skill(self, name: str, *, max_bytes: int | None = None) -> str:
         """Load full content for one discovered skill, or raise ``KeyError``."""
+        if max_bytes is not None and (type(max_bytes) is not int or max_bytes < 1):
+            raise ValueError("max_bytes must be a positive integer")
         try:
             manifest = self._catalog[name]
         except KeyError as exc:
             raise KeyError(f"unknown skill: {name}") from exc
-        return manifest.content_path.read_text(encoding="utf-8")
+        if max_bytes is None:
+            return manifest.content_path.read_text(encoding="utf-8")
+        return _read_bounded_utf8(manifest.content_path, max_bytes)
 
     def __len__(self) -> int:
         return len(self._catalog)
+
+
+def _is_redirected(path: Path) -> bool:
+    is_junction = getattr(path, "is_junction", None)
+    return path.is_symlink() or bool(callable(is_junction) and is_junction())
+
+
+def _read_bounded_utf8(path: Path, max_bytes: int) -> str:
+    if _is_redirected(path) or _is_redirected(path.parent):
+        raise ValueError("skill path must not be a link")
+    flags = os.O_RDONLY | getattr(os, "O_BINARY", 0) | getattr(os, "O_NOFOLLOW", 0)
+    fd = os.open(path, flags)
+    try:
+        info = os.fstat(fd)
+        if not stat.S_ISREG(info.st_mode):
+            raise ValueError("skill path is not a regular file")
+        if info.st_size > max_bytes:
+            raise ValueError("skill content exceeds byte limit")
+        chunks: list[bytes] = []
+        total = 0
+        while True:
+            chunk = os.read(fd, min(65536, max_bytes - total + 1))
+            if not chunk:
+                break
+            chunks.append(chunk)
+            total += len(chunk)
+            if total > max_bytes:
+                raise ValueError("skill content exceeds byte limit")
+    finally:
+        os.close(fd)
+    if _is_redirected(path) or _is_redirected(path.parent):
+        raise ValueError("skill path must not be a link")
+    return b"".join(chunks).decode("utf-8")
 
 
 def _read_manifest(path: Path, source: str) -> _Manifest | None:
