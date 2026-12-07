@@ -112,6 +112,7 @@ class FakeChatBackend implements ChatBackend {
   SystemInfo Function(String? sessionId, String? project)? statusBuilder;
   PermissionMode? mode;
   Object? modeReadError;
+  int modeReads = 0;
   Object? modeWriteError;
   ClientSchemaEnvelope? clientSchema;
   Object? clientSchemaError;
@@ -226,6 +227,7 @@ class FakeChatBackend implements ChatBackend {
 
   @override
   Future<PermissionMode?> fetchPermissionMode() async {
+    modeReads++;
     final err = modeReadError;
     if (err != null) throw err;
     return mode;

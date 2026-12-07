@@ -133,8 +133,22 @@ void main() {
       await controller.refreshClientSchema();
     }
 
-    test('request_snapshot resets the watermark and retries once', () async {
+    test('request_snapshot resets a non-zero watermark and retries once',
+        () async {
       await setUpController([
+        const ClientReconnectResponse(
+          freshness: ClientSchemaFreshness(
+            state: 'current',
+            expectedDigest: _digestA,
+          ),
+          results: [
+            ClientStreamResumeResult(
+              streamId: 'control.inst1',
+              disposition: 'resumed',
+              batch: ClientResumeBatch(nextWatermark: 7, hasMore: true),
+            ),
+          ],
+        ),
         _response('request_snapshot'),
         const ClientReconnectResponse(
           freshness: ClientSchemaFreshness(
@@ -144,17 +158,35 @@ void main() {
         ),
       ]);
       await controller.reconcileClientStreams();
-      expect(requests, hasLength(2));
-      expect(requests[1].cursors.single.watermark, 0);
+      expect(requests, hasLength(3));
+      // The resumed batch advanced the cursor; the snapshot request must
+      // reset it, not merely inherit the schema refresh's zero.
+      expect(requests[0].cursors.single.watermark, 0);
+      expect(requests[1].cursors.single.watermark, 7);
+      expect(requests[2].cursors.single.watermark, 0);
     });
 
-    test('two request_snapshot responses give up after two requests', () async {
+    test('two request_snapshot responses give up and refresh the mode',
+        () async {
       await setUpController(
         const [],
         afterScript: _response('request_snapshot'),
       );
       await controller.reconcileClientStreams();
+      await _drain();
       expect(requests, hasLength(2));
+      expect(backend.modeReads, 1);
+    });
+
+    test('a single request_snapshot does not refresh the mode', () async {
+      await setUpController([
+        _response('request_snapshot'),
+        _response('resumed'),
+      ]);
+      await controller.reconcileClientStreams();
+      await _drain();
+      expect(requests, hasLength(2));
+      expect(backend.modeReads, 0);
     });
 
     test('two rejected responses give up after two requests', () async {
@@ -242,6 +274,33 @@ void main() {
       gate.complete(_response('resumed'));
       await first;
       expect(controller.clientSchema?.digest, _digestB);
+    });
+
+    test('offline then online reconciles exactly once', () async {
+      final (backend, controller, requests) = await make();
+      backend.statusError = Exception('socket closed');
+      await controller.pollStatus();
+      expect(controller.connection.value.isOffline, isTrue);
+      await _drain();
+      expect(requests, isEmpty);
+
+      backend.statusError = null;
+      await controller.pollStatus();
+      expect(controller.connection.value.isConnected, isTrue);
+      await _drain();
+      expect(requests, hasLength(1));
+    });
+
+    test('connected to connected polls send no reconnect', () async {
+      final (_, controller, requests) = await make();
+      await controller.pollStatus();
+      expect(controller.connection.value.isConnected, isTrue);
+      await _drain();
+      expect(requests, isEmpty);
+      await controller.pollStatus();
+      await controller.pollStatus();
+      await _drain();
+      expect(requests, isEmpty);
     });
   });
 }
