@@ -52,6 +52,15 @@ _SAFE_PROBE_BINARIES = frozenset({
     "magick", "godot", "godot4", "gimp", "gimp-console", "pandoc",
     "soffice", "libreoffice", "code", "dot", "neato", "yt-dlp",
 })
+# Closed subset of multi-subcommand CLIs safe to probe with `<binary> <subcommand> --help`.
+# Interpreters and script/package runners (python, node, bun, deno, npx, pytest, etc.)
+# are deliberately excluded because a positional operand executes a file or package.
+_SUBCOMMAND_PROBE_BINARIES = frozenset({
+    "git", "gh", "pip", "pip3", "uv", "ruff",
+    "cargo", "go", "zig", "meson",
+    "npm", "dotnet", "dart", "flutter",
+    "docker", "podman", "kubectl", "helm", "terraform",
+})
 _DENIED_PROBE_BINARIES = frozenset({
     "cmd", "powershell", "pwsh", "sh", "bash", "zsh", "fish", "csh", "tcsh", "ksh", "wsl",
     "shutdown", "reboot", "halt", "poweroff", "format", "diskpart", "bcdedit",
@@ -136,6 +145,33 @@ def _is_safe_probe_binary(binary_path: str) -> tuple[bool, str]:
         if stem not in _SAFE_PROBE_BINARIES and base_stem not in _SAFE_PROBE_BINARIES:
             return False, "unlisted_binary"
     return True, ""
+
+
+def _is_safe_subcommand_binary(binary_path: str) -> bool:
+    """Return True only when *binary_path* (and its symlink target) is a safe multi-subcommand CLI."""
+    p = Path(binary_path)
+    try:
+        resolved = p.resolve(strict=True)
+    except OSError:
+        return False
+    for candidate in (p, resolved):
+        stem = candidate.stem.lower()
+        base_stem = _canonical_binary_stem(candidate)
+        if stem not in _SUBCOMMAND_PROBE_BINARIES and base_stem not in _SUBCOMMAND_PROBE_BINARIES:
+            return False
+    return True
+
+
+def _in_plan_mode() -> bool:
+    """Return True when runtime permission mode is read-only ``plan`` mode."""
+    try:
+        from sonder_runtime.adapters.security.permission_policy import permission_policy
+
+        return str(permission_policy.current_mode() or "").strip().lower() == "plan"
+    except ModuleNotFoundError:
+        return False
+    except Exception:
+        return True
 
 
 def _sanitized_probe_env() -> dict[str, str]:
@@ -280,26 +316,27 @@ def discover_tool_binaries(query: NormalizedToolQuery) -> list[dict[str, str]]:
 
 def _run_fixed_probe(binary_path: str, argv: list[str], *, timeout: float) -> tuple[bool, str, bool]:
     """Run a single fixed non-interactive read-only probe (`shell=False`, no window, bounded output)."""
-    kwargs: dict[str, Any] = {
-        "stdin": subprocess.DEVNULL,
-        "stdout": subprocess.PIPE,
-        "stderr": subprocess.PIPE,
-        "timeout": max(1.0, min(12.0, float(timeout))),
-        "shell": False,
-        "cwd": tempfile.gettempdir(),
-        "env": _sanitized_probe_env(),
-    }
-    if sys.platform == "win32":
-        kwargs["creationflags"] = getattr(subprocess, "CREATE_NO_WINDOW", 0x08000000)
-
     try:
-        proc = subprocess.run([binary_path, *argv], **kwargs)
-        raw_out = (proc.stdout or b"")[:MAX_PROBE_BYTES]
-        raw_err = (proc.stderr or b"")[:MAX_PROBE_BYTES]
-        text_out = raw_out.decode("utf-8", errors="replace").strip()
-        text_err = raw_err.decode("utf-8", errors="replace").strip()
-        combined = text_out if len(text_out) >= len(text_err) else (f"{text_out}\n{text_err}".strip() if text_out else text_err)
-        return proc.returncode == 0 or bool(combined), combined[:MAX_PROBE_BYTES], False
+        with tempfile.TemporaryDirectory(prefix="sonder-learn-probe-") as probe_cwd:
+            kwargs: dict[str, Any] = {
+                "stdin": subprocess.DEVNULL,
+                "stdout": subprocess.PIPE,
+                "stderr": subprocess.PIPE,
+                "timeout": max(1.0, min(12.0, float(timeout))),
+                "shell": False,
+                "cwd": probe_cwd,
+                "env": _sanitized_probe_env(),
+            }
+            if sys.platform == "win32":
+                kwargs["creationflags"] = getattr(subprocess, "CREATE_NO_WINDOW", 0x08000000)
+
+            proc = subprocess.run([binary_path, *argv], **kwargs)
+            raw_out = (proc.stdout or b"")[:MAX_PROBE_BYTES]
+            raw_err = (proc.stderr or b"")[:MAX_PROBE_BYTES]
+            text_out = raw_out.decode("utf-8", errors="replace").strip()
+            text_err = raw_err.decode("utf-8", errors="replace").strip()
+            combined = text_out if len(text_out) >= len(text_err) else (f"{text_out}\n{text_err}".strip() if text_out else text_err)
+            return proc.returncode == 0 or bool(combined), combined[:MAX_PROBE_BYTES], False
     except subprocess.TimeoutExpired:
         return False, "", True
     except OSError as exc:
@@ -316,6 +353,8 @@ def _probe_binary_cli(
 
     Returns ``(probe_status, version_text, help_text)``.
     """
+    if subcommand and not _is_safe_subcommand_binary(binary_path):
+        return "probe_refused:subcommand_not_supported", "", ""
     version_text = ""
     help_text = ""
 
@@ -416,18 +455,21 @@ def learn_tool(
     help_text = ""
     local_docs: list[dict[str, str]] = []
 
-    if discovered and probe_cli:
+    effective_probe_cli = bool(probe_cli) and not _in_plan_mode()
+    if discovered and effective_probe_cli:
         primary_path = discovered[0]["path"]
         safe_ok, refuse_reason = _is_safe_probe_binary(primary_path)
-        if safe_ok:
+        if not safe_ok:
+            probe_status = f"probe_refused:{refuse_reason}"
+        elif clean_sub and not _is_safe_subcommand_binary(primary_path):
+            probe_status = "probe_refused:subcommand_not_supported"
+        else:
             probe_status, raw_ver, raw_help = _probe_binary_cli(
                 primary_path, subcommand=clean_sub, timeout=timeout,
             )
             # Sanitize all third-party CLI output against secrets & indirect prompt injection
             version_text = str(scan_untrusted_text(raw_ver, redact_secrets=True)["sanitized_text"]) if raw_ver else ""
             help_text = str(scan_untrusted_text(raw_help, redact_secrets=True)["sanitized_text"]) if raw_help else ""
-        else:
-            probe_status = f"probe_refused:{refuse_reason}"
         local_docs = _read_local_install_docs(primary_path)
     elif discovered:
         probe_status = "skipped_probe"
