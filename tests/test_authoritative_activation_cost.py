@@ -147,6 +147,25 @@ def test_journal_row_deleted_out_of_band_is_detected_on_next_activation(tmp_path
         pass
 
 
+def test_persisted_scope_changed_out_of_band_is_detected_on_read_only_reentry(tmp_path):
+    """Re-entry must re-check the persisted journal scope, not only on writes."""
+    path = tmp_path / "memory.db"
+    source = _populated(path, count=3)
+    with UnitOfWorkAdapter(str(path), authoritative_fact_source=source):
+        pass
+    raw = connect(path)
+    try:
+        raw.execute("UPDATE memory_replication_meta SET project_scope='some-other-scope'")
+        raw.commit()
+    finally:
+        raw.close()
+    with (
+        pytest.raises(MemoryReplicationError, match="scope"),
+        UnitOfWorkAdapter(str(path), authoritative_fact_source=source),
+    ):
+        pass
+
+
 def test_every_activation_runs_the_presence_check(tmp_path, monkeypatch):
     path = tmp_path / "memory.db"
     source = _populated(path, count=3)

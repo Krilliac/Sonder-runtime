@@ -457,18 +457,15 @@ class SQLiteAuthoritativeFactSource:
                 (self.project_scope,),
             ).fetchone()
             already_active = active is not None and active[0] == self.source_id
-            if not already_active:
-                self._require_scoped_facts_authoritative(
-                    connection, verify_journal_evidence=True,
-                )
-                self._activate_in_transaction(connection)
-                return
-            # Every unit of work re-runs the full fail-closed ownership and
-            # journal-presence check; no result is cached across entries, so
-            # out-of-band deletes are always detected.
             self._require_scoped_facts_authoritative(
-                connection, check_journal_presence=True,
+                connection,
+                verify_journal_evidence=not already_active,
+                check_journal_presence=already_active,
             )
+            if already_active:
+                self._source_cursor(connection)
+            else:
+                self._activate_in_transaction(connection)
 
     def _activate_in_transaction(self, connection) -> None:
         existing = connection.execute(
