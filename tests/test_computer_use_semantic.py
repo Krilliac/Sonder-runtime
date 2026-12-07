@@ -59,6 +59,8 @@ class FakeUia:
         self.cover = None
         self.fail = False
         self.effects = {}
+        # Runtime id of the control with keyboard focus; None reads as no focus.
+        self.focus = None
 
     def replace(self, n, **changes):
         self.raws = [dataclasses.replace(r, **changes) if r.runtime_id == rid(n) else r
@@ -107,6 +109,14 @@ class FakeTree:
 
     def set_focus(self, raw):
         self._act("set_focus", raw)
+        self.world.focus = raw.runtime_id
+
+    def focused(self):
+        if self.world.focus is None:
+            return None
+        # Focus on a control outside the session window reads as a stranger.
+        return (controls.find(self.world.raws, self.world.focus)
+                or RawControl(self.world.focus, 50000, "Elsewhere"))
 
 
 class FakeDesktop:
@@ -549,6 +559,122 @@ def test_task_step_key_by_ref_on_irreversible_button_pauses(rig, monkeypatch):
     assert result["paused"] == "confirmation required"
     assert "ref=%r" % delete in result["steps"][-1]["to_continue"]
     assert _acted(rig) == [] and rig.desk.calls == []
+
+
+# -- M02-09: activating keys with no ref act on the focused control --------------
+
+def _chords(rig):
+    return [c for c in rig.desk.calls if c[0] in {"chord", "type"}]
+
+
+def _tab_moves_focus_to(rig, n):
+    """Model the app: a tab keystroke moves keyboard focus onto control ``n``."""
+    pressed = rig.desk.chord
+
+    def chord(keys):
+        pressed(keys)
+        if keys == ("tab",):
+            rig.uia.focus = rid(n)
+
+    rig.desk.chord = chord
+
+
+@pytest.mark.parametrize("keys", ["space", "enter"])
+def test_tab_then_activating_key_on_focused_delete_button_requires_confirmation(rig, keys):
+    rig.uia.replace(7, name="Delete Account")
+    _observe(rig)
+    _tab_moves_focus_to(rig, 7)
+    # Tab sent by ref to a text field is not an activation: it runs unconfirmed.
+    tabbed = cu.perform("key", ref=_ref(rig, "Search"), keys="tab", label="Search")
+    assert tabbed["ok"] and not tabbed["confirmed"] and rig.uia.focus == rid(7)
+    calls_before = list(rig.desk.calls)
+    out = cu.perform("key", keys=keys)
+    assert not out["ok"] and out["confirmation_required"]
+    assert "Delete Account" in out["labels_seen"] and "delete" in out["reason"]
+    assert rig.desk.calls[len(calls_before):] == [("focus", 7)]
+    name, arguments = rig.decisions[-1]
+    assert name == cu.IRREVERSIBLE_DECISION and arguments["focused"] == "Button Delete Account"
+    rig.state["approve"] = True
+    approved = cu.perform("key", keys=keys)
+    assert approved["ok"] and approved["confirmed"]
+    assert _chords(rig)[-1] == ("chord", (keys,))
+    assert rig.decisions[-2][1] == rig.decisions[-1][1]
+
+
+def test_space_while_a_text_field_is_focused_runs_unconfirmed(rig):
+    rig.uia.focus = rid(3)  # the "Search" edit field
+    out = cu.perform("key", keys="space")
+    assert out["ok"] and not out["confirmed"] and rig.decisions == []
+    assert ("chord", ("space",)) in rig.desk.calls
+    typed = cu.perform("type", text="hello world\n")
+    assert typed["ok"] and not typed["confirmed"] and rig.decisions == []
+    assert ("type", "hello world\n") in rig.desk.calls
+
+
+@pytest.mark.parametrize("focus", [None, (42, 99, 1)])
+def test_unknown_focus_requires_confirmation_for_activating_keys(rig, focus):
+    # None: nothing reads as focused. (42, 99, 1): focus is outside the session window.
+    rig.uia.focus = focus
+    out = cu.perform("key", keys="space")
+    assert not out["ok"] and out["confirmation_required"]
+    assert "could not be read" in out["reason"]
+    assert rig.decisions[-1][1]["focused"] == "unknown"
+    assert _chords(rig) == []
+
+
+def test_absent_uia_means_unknown_focus(tmp_path, monkeypatch):
+    rig = _rig(tmp_path, monkeypatch, with_uia=False)
+    out = cu.perform("key", keys="enter")
+    assert out["confirmation_required"] and "could not be read" in out["reason"]
+    assert _chords(rig) == []
+
+
+def test_unreadable_tree_means_unknown_focus(rig):
+    rig.uia.focus = rid(3)
+    rig.uia.fail = True
+    out = cu.perform("key", keys="enter")
+    assert out["confirmation_required"] and "could not be read" in out["reason"]
+    assert _chords(rig) == []
+
+
+@pytest.mark.parametrize("button, name", [(7, "Delete Account"), (1, "Save")])
+def test_type_newline_onto_a_focused_button_requires_confirmation(rig, button, name):
+    # A button whose name reads safe is still not a text field: the newline
+    # would press it, so it is confirmed too (fail closed).
+    rig.uia.replace(7, name="Delete Account")
+    rig.uia.focus = rid(button)
+    out = cu.perform("type", text="\n")
+    assert not out["ok"] and out["confirmation_required"] and name in out["labels_seen"]
+    assert _chords(rig) == []
+
+
+def test_non_activating_keys_skip_the_focus_check(rig, monkeypatch):
+    monkeypatch.setattr(cu, "_read_focused", lambda session: pytest.fail("focus was read"))
+    rig.uia.focus = rid(7)
+    for keys in ("tab", "left", "ctrl+s"):
+        assert cu.perform("key", keys=keys)["ok"]
+    assert cu.perform("type", text="word")["ok"]
+    assert rig.decisions == []
+
+
+def test_focus_moving_after_the_check_refuses_the_key(rig, monkeypatch):
+    world = rig.uia.raws
+    reads = iter([controls.find(world, rid(3)), controls.find(world, rid(7))])
+    monkeypatch.setattr(cu, "_read_focused", lambda session: next(reads))
+    with pytest.raises(cu.rules.ActionRefused, match="focus moved"):
+        cu.perform("key", keys="space")
+    assert _chords(rig) == []
+
+
+def test_task_step_space_without_ref_on_focused_delete_button_pauses(rig, monkeypatch):
+    rig.uia.replace(7, name="Delete Account")
+    rig.uia.focus = rid(7)
+    monkeypatch.setattr(cu, "_vision", lambda image, prompt, **_: json.dumps(
+        {"action": "key", "keys": "space", "reason": "continue"}))
+    result = cu.run_task("finish the form", 3)
+    assert result["paused"] == "confirmation required"
+    assert "keys='space'" in result["steps"][-1]["to_continue"]
+    assert _chords(rig) == []
 
 
 def test_ref_actions_spend_the_session_budget(tmp_path, monkeypatch):
