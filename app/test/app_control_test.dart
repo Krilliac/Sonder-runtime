@@ -63,6 +63,59 @@ void main() {
     expect(client.mutationPending, isFalse);
   });
 
+  test(
+      '503 APP_CONTROL_UNAVAILABLE on a mutation is an unknown outcome: the command is held and retried with the same bytes',
+      () async {
+    final bodies = <String>[];
+    final client = AppControlClient(
+        context: context,
+        transportFactory: () => MockClient((r) async {
+              if (r.url.path.endsWith('/enroll')) {
+                return http.Response(jsonEncode(enrollment()), 201);
+              }
+              bodies.add(r.body);
+              if (bodies.length == 1) {
+                // The server's catch-all: it can follow a committed change.
+                return http.Response(
+                    jsonEncode({
+                      'ok': false,
+                      'error': {'code': 'APP_CONTROL_UNAVAILABLE'}
+                    }),
+                    503);
+              }
+              final id = (jsonDecode(r.body) as Map)['command_id'];
+              return http.Response(
+                  jsonEncode({
+                    'ok': true,
+                    'receipt': {
+                      'command_id': id,
+                      'action': 'create_binding',
+                      'result_code': 'COMMITTED',
+                      'entity_id': 'binding-1',
+                      'entity_revision': 1,
+                      'selection_epoch': null
+                    }
+                  }),
+                  200);
+            }));
+    addTearDown(client.dispose);
+    await client.enroll(project: 'demo', password: 'password');
+    await expectLater(
+        client.createBinding(title: 'Original'),
+        throwsA(isA<AppControlFailure>()
+            .having((e) => e.code, 'code', 'APP_CONTROL_UNAVAILABLE')
+            .having((e) => e.unknown, 'unknown', isTrue)));
+    expect(client.mutationPending, isTrue);
+    // A different change cannot be submitted while the outcome is unknown.
+    await expectLater(client.createBinding(title: 'Changed'),
+        throwsA(isA<AppControlFailure>()));
+    expect(bodies.length, 1);
+    await client.retryMutation();
+    expect(bodies.length, 2);
+    expect(bodies[0], bodies[1]);
+    expect(client.mutationPending, isFalse);
+  });
+
   test('clear projection retains epoch and uses it on next mutation', () async {
     final client = AppControlClient(
         context: context,

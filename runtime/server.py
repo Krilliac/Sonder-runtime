@@ -96,6 +96,7 @@ import local_service_probe as local_probe
 import web_intents
 import self_heal
 from sonder_runtime.adapters.execution_tools import grounding
+from sonder_runtime.adapters.execution_tools import web_code_checks as _web_code_checks
 from sonder_runtime.platform import paths as sonder_paths
 import harness_tools
 import memory_quality
@@ -237,7 +238,7 @@ from sonder_runtime.domain.master_timeout import (
 from sonder_runtime.domain.distillation_policy import (
     distillation_timeout_seconds as _distillation_timeout_policy,
 )
-from sonder_runtime.application.chat import model_fitness as _chat_model_fitness
+from sonder_runtime.application.chat import code_review as _code_review, model_fitness as _chat_model_fitness
 from sonder_runtime.application.session import event_turns as _event_turns
 from sonder_runtime.domain.fanout_policy import (
     declares_generative_capability as _fanout_declares_generative_capability,
@@ -1120,40 +1121,37 @@ def _gate_answer_code(response, *, iid, prompt, history, model, system,
     if _tool_lane_guard.denied(model, tier_label, _RUNTIME_POLICY):  # never auto-run; a user's /run or /runproject is their explicit approval
         return response, None, False, {}  # a blocked model's reply is never run or repaired
     captured = response
-    usage = {}
+    usage, review_usage = {}, {}
 
-    def _repair(repair_prompt):
-        nonlocal captured
+    def _generate(ask, base, sink=None):
         gen = _make_generate(
             model, system, temperature, num_predict, num_ctx, cloud=cloud,
             allow_cloud_fallback=_allow_cloud_fallback_for_target(tier_label, pinned), top_k=top_k,
         )
-        repair_history = list(history or []) + [
-            {"role": "user", "content": prompt},
-            {"role": "assistant", "content": captured},
-        ]
-        repaired = gen(repair_prompt, repair_history)
+        text = gen(ask, list(history or []) + [
+            {"role": "user", "content": prompt}, {"role": "assistant", "content": base},
+        ])
+        _code_review.merge_usage(usage if sink is None else sink, getattr(gen, "last_usage", None))
+        return text
+
+    def _repair(repair_prompt):
+        nonlocal captured
+        repaired = _generate(repair_prompt, captured)
         if repaired:
             captured = str(repaired)
-        step_usage = getattr(gen, "last_usage", None) or {}
-        if step_usage:
-            if not usage:
-                usage.update(step_usage)
-            else:
-                usage["tokens_in"] = int(usage.get("tokens_in") or 0) + int(step_usage.get("tokens_in") or 0)
-                usage["tokens_out"] = int(usage.get("tokens_out") or 0) + int(step_usage.get("tokens_out") or 0)
-                prev_src = str(usage.get("token_source") or "")
-                next_src = str(step_usage.get("token_source") or "")
-                if prev_src and next_src and prev_src != next_src:
-                    usage["token_source"] = "mixed"
-                elif next_src and not prev_src:
-                    usage["token_source"] = next_src
         return repaired
 
-    _code_gate_kwargs = {"interaction_id": iid, "regenerate": _repair}
-    if _callable_accepts_keyword(_apply_code_gate, "allow_execution"):
-        _code_gate_kwargs["allow_execution"] = _code_gate_allow_runtime_execution()
-    gated, verified, repaired = _apply_code_gate(response, **_code_gate_kwargs)
+    def _gate(text, *, repair=True):
+        kwargs = {"interaction_id": iid if repair else None, "regenerate": _repair if repair else None}
+        if _callable_accepts_keyword(_apply_code_gate, "allow_execution"):
+            kwargs["allow_execution"] = _code_gate_allow_runtime_execution()
+        return _apply_code_gate(text, **kwargs)
+
+    gated, verified, repaired = _code_review.gate_and_review(  # a review answer is never captured: only an accepted one replaces it
+        response, gate=_gate, ask=lambda p, b: _generate(p, b, review_usage),
+        on_accept=lambda: _code_review.merge_usage(usage, review_usage),
+        review_enabled=_code_gate_enabled() and _code_review.review_flag_enabled(os.environ.get("SONDER_CODE_REVIEW")),
+    )
     return gated, verified, repaired, usage
 
 
@@ -4037,7 +4035,7 @@ def _answer(conn, prompt, model, effective_system, temperature, num_predict,
 # Python block that defines real code (def/class/import), compile+smoke-run it
 # in the same sandbox; on failure do one repair round-trip, then append an
 # explicit NOT VERIFIED banner and record a negative outcome so broken code
-# never distills into lessons. Python-only for now; opt out with
+# never distills into lessons. Python, JS, HTML, SVG; opt out with
 # SONDER_CODE_GATE=0.
 _CODE_GATE_TIMEOUT = 8
 _CODE_GATE_DEFAULT_MAX_REPAIRS = 3
@@ -4536,6 +4534,8 @@ def _apply_code_gate(reply, interaction_id=None, regenerate=None, *, allow_execu
         run_code_detail_fn=grounding.run_code_detail,
         record_unavailable_fn=_record_unavailable,
         record_failure_fn=_record_code_gate_failure,
+        web_targets_fn=_web_code_checks.web_code_gate_targets,
+        web_check_fn=_web_code_checks.check_block,
     )
 
 

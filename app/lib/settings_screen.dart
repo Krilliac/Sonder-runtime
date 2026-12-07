@@ -18,6 +18,7 @@ import 'settings/execution_mode_choice.dart';
 import 'settings/persona_choice.dart';
 import 'settings/reasoning_effort.dart';
 import 'settings/temperature.dart';
+import 'settings/timeouts.dart';
 import 'settings/top_k.dart';
 import 'settings/model_picker.dart';
 import 'settings/widgets.dart';
@@ -107,6 +108,10 @@ class _SettingsScreenState extends State<SettingsScreen> {
   late final TextEditingController _key;
   late final TextEditingController _model;
   late final TextEditingController _contextSize;
+
+  /// Staged chat timeouts, in seconds as typed (blank is the default).
+  late final TextEditingController _chatTimeout;
+  late final TextEditingController _streamStall;
   late final TextEditingController _launcherUrl;
   late final TextEditingController _launcherToken;
   late final TextEditingController _observatoryExecutable;
@@ -199,6 +204,7 @@ class _SettingsScreenState extends State<SettingsScreen> {
   ActionOutcome? _launcherOutcome;
   ActionOutcome? _accountOutcome;
   ActionOutcome? _apiOutcome;
+  ActionOutcome? _swarmOutcome;
 
   /// A freshly generated API key, held only until the person dismisses it:
   /// the server keeps a hash and cannot show it again.
@@ -249,6 +255,8 @@ class _SettingsScreenState extends State<SettingsScreen> {
     _key = TextEditingController(text: s.apiKey);
     _model = TextEditingController(text: s.model);
     _contextSize = TextEditingController(text: s.contextSize);
+    _chatTimeout = TextEditingController(text: '${s.chatTimeoutSeconds}');
+    _streamStall = TextEditingController(text: '${s.streamStallSeconds}');
     _launcherUrl = TextEditingController(text: s.launcherUrl);
     _launcherToken = TextEditingController(text: s.launcherToken);
     _observatoryExecutable =
@@ -274,6 +282,8 @@ class _SettingsScreenState extends State<SettingsScreen> {
       _key,
       _model,
       _contextSize,
+      _chatTimeout,
+      _streamStall,
       _launcherUrl,
       _launcherToken,
       _observatoryExecutable,
@@ -374,6 +384,7 @@ class _SettingsScreenState extends State<SettingsScreen> {
       _newApiKey = null;
       _apiKeyIds = const <String>[];
       _apiOutcome = null;
+      _swarmOutcome = null;
       _accountOutcome = null;
       _profileNote = null;
       if (_needsBootstrap || _bootstrapSecret.text.isNotEmpty) {
@@ -544,6 +555,8 @@ class _SettingsScreenState extends State<SettingsScreen> {
     follow(_server, (s) => s.serverUrl);
     follow(_model, (s) => s.model);
     follow(_contextSize, (s) => s.contextSize);
+    follow(_chatTimeout, (s) => '${s.chatTimeoutSeconds}');
+    follow(_streamStall, (s) => '${s.streamStallSeconds}');
     follow(_launcherUrl, (s) => s.launcherUrl);
     // A token that follows belongs to the launcher it is saved with, even
     // when the launcher URL field holds something typed here and stays.
@@ -592,6 +605,7 @@ class _SettingsScreenState extends State<SettingsScreen> {
         _newApiKey = null;
         _apiKeyIds = const <String>[];
         _apiOutcome = null;
+        _swarmOutcome = null;
         // Who the last identity was says nothing about this one.
         _whoami = null;
       }
@@ -667,7 +681,9 @@ class _SettingsScreenState extends State<SettingsScreen> {
             _keyChanged ||
             _hostsChanged ||
             _launcherUrlChanged ||
-            _launcherTokenChanged,
+            _launcherTokenChanged ||
+            _chatTimeoutChanged ||
+            _streamStallChanged,
         SettingsCategory.account: _accountStaged,
         SettingsCategory.privacy:
             _approximateLocationChanged || _allowHostedChanged,
@@ -721,6 +737,8 @@ class _SettingsScreenState extends State<SettingsScreen> {
         contextSize: canonicalContextSize(_contextSize.text),
         temperature: _temperature,
         topK: _topK,
+        chatTimeoutSeconds: normalizeChatTimeoutSeconds(_chatTimeoutStaged),
+        streamStallSeconds: normalizeStreamStallSeconds(_streamStallStaged),
         reasoningEffort: _reasoningEffort,
         persona: _persona,
         executionMode: _executionMode,
@@ -765,6 +783,19 @@ class _SettingsScreenState extends State<SettingsScreen> {
     if (_contextNote != null) setState(() => _contextNote = null);
   }
 
+  /// Blank is the default; otherwise what was typed, or null when it does
+  /// not parse (that is refused on save).
+  int? get _chatTimeoutStaged => _chatTimeout.text.trim().isEmpty
+      ? chatTimeoutDefaultSeconds
+      : parseSeconds(_chatTimeout.text);
+  int? get _streamStallStaged => _streamStall.text.trim().isEmpty
+      ? streamStallDefaultSeconds
+      : parseSeconds(_streamStall.text);
+  bool get _chatTimeoutChanged =>
+      _chatTimeoutStaged != _saved.chatTimeoutSeconds;
+  bool get _streamStallChanged =>
+      _streamStallStaged != _saved.streamStallSeconds;
+
   void _contextFocusChanged() {
     if (!_contextFocus.hasFocus) _normalizeContextSize();
   }
@@ -803,8 +834,16 @@ class _SettingsScreenState extends State<SettingsScreen> {
   void _setPersona(String? value) =>
       _stage(() => _persona = normalizePersona(value));
 
-  void _setExecutionMode(String? value) =>
-      _stage(() => _executionMode = normalizeExecutionMode(value));
+  /// Staging agent mode asks first: it lets the agent change files and run
+  /// commands. Cancel leaves the staged mode as it was.
+  Future<void> _setExecutionMode(String? value) async {
+    final mode = normalizeExecutionMode(value);
+    if (mode == agentExecutionMode && _executionMode != mode) {
+      final accepted = await confirmAgentExecutionMode(context);
+      if (!accepted || !mounted) return;
+    }
+    _stage(() => _executionMode = mode);
+  }
 
   void _discard() {
     // The key before the server: restoring the server probes at once, and
@@ -813,6 +852,8 @@ class _SettingsScreenState extends State<SettingsScreen> {
     _setText(_server, _saved.serverUrl);
     _setText(_model, _saved.model);
     _setText(_contextSize, _saved.contextSize);
+    _setText(_chatTimeout, '${_saved.chatTimeoutSeconds}');
+    _setText(_streamStall, '${_saved.streamStallSeconds}');
     _setText(_launcherUrl, _saved.launcherUrl);
     _setText(_launcherToken, _saved.launcherToken);
     _launcherBinding.bind(_originKey(_saved.launcherUrl));
@@ -918,6 +959,13 @@ class _SettingsScreenState extends State<SettingsScreen> {
 
   bool get _isAccountAuthMode =>
       (_capabilities?.authMode ?? _whoami?.authMode ?? '') == 'account';
+
+  /// Whether agent mode is offered: the server takes it from a developer or
+  /// administrator only (`host_tools`). Unknown means offered.
+  bool get _agentModeAllowed => agentModeAllowedFor(
+        whoami: _whoami,
+        capabilities: _capabilities,
+      );
 
   bool get _isHostAdminFalse {
     final who = _whoami;
@@ -1293,6 +1341,7 @@ class _SettingsScreenState extends State<SettingsScreen> {
         _newApiKey = null;
         _apiKeyIds = const <String>[];
         _apiOutcome = null;
+        _swarmOutcome = null;
         _accountOutcome = ActionOutcome.ok('Signed in to $origin.',
             detail: 'Save to keep this session with the new server URL.');
       });
@@ -1305,6 +1354,7 @@ class _SettingsScreenState extends State<SettingsScreen> {
       _newApiKey = null;
       _apiKeyIds = const <String>[];
       _apiOutcome = null;
+      _swarmOutcome = null;
       _saved = _saved.copyWith(accountSession: session);
       _accountOutcome = result.blocked
           ? ActionOutcome(StatusKind.warn,
@@ -1335,6 +1385,7 @@ class _SettingsScreenState extends State<SettingsScreen> {
     _newApiKey = null;
     _apiKeyIds = const <String>[];
     _apiOutcome = null;
+    _swarmOutcome = null;
     _whoami = null;
     _password.clear();
     _saved = _saved.copyWith(withoutAccountSession: true);
@@ -1440,6 +1491,17 @@ class _SettingsScreenState extends State<SettingsScreen> {
       refuse('Context size: $contextError', page: SettingsCategory.general);
       return;
     }
+    final timeoutError = chatTimeoutError(_chatTimeout.text);
+    if (timeoutError != null) {
+      refuse('Chat timeout: $timeoutError', page: SettingsCategory.connection);
+      return;
+    }
+    final stallError = streamStallError(_streamStall.text);
+    if (stallError != null) {
+      refuse('Stream stall timeout: $stallError',
+          page: SettingsCategory.connection);
+      return;
+    }
     final s = _current();
     final launcherError = s.launcherConfigurationError;
     if (launcherError != null) {
@@ -1494,6 +1556,8 @@ class _SettingsScreenState extends State<SettingsScreen> {
     if (parseContextTokens(_contextSize.text) != null) {
       _setText(_contextSize, s.contextSize);
     }
+    _setText(_chatTimeout, '${s.chatTimeoutSeconds}');
+    _setText(_streamStall, '${s.streamStallSeconds}');
     setState(() {
       _saved = s.copyWith();
       _keyringWarning = result.warning;

@@ -6,7 +6,11 @@ import 'dart:math' as math;
 
 import 'package:flutter/material.dart';
 
+import '../context_defaults.dart';
 import '../theme.dart';
+
+/// The default request when the field is left empty.
+export '../context_defaults.dart' show contextSizeDefault;
 
 /// The smallest window worth requesting: the runtime floors every native
 /// window at 512 tokens (`platform/context_policy.py`, `MIN_CONTEXT`).
@@ -15,9 +19,6 @@ const contextSizeMin = 512;
 /// The largest window the runtime accepts
 /// (`application/lifecycle.py`, `MAX_CONTEXT_TOKENS`).
 const contextSizeMax = 1000000;
-
-/// The default request when the field is left empty.
-const contextSizeDefault = '8192';
 
 /// Slider stops, 4k to 128k.
 const contextSizePresets = [4096, 8192, 16384, 32768, 65536, 131072];
