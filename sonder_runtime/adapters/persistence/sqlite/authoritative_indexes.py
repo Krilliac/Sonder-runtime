@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import json
+import sqlite3
 from contextlib import contextmanager
 from datetime import datetime, timezone
 
@@ -93,6 +94,18 @@ def _validate_supersession(connection, record, predecessor: str) -> None:
         "WHERE project=? AND fact_id=?",
         (record.project, predecessor),
     ).fetchone()
+    if owner is None:
+        # A replica never writes the source-side state table; its ownership
+        # evidence for an already projected predecessor is the projection state.
+        try:
+            owner = connection.execute(
+                "SELECT source_id FROM memory_projection_state "
+                "WHERE project=? AND entity_kind='fact' AND entity_id=? "
+                "AND source_id=? AND operation='upsert'",
+                (record.project, predecessor, record.source_id),
+            ).fetchone()
+        except sqlite3.OperationalError:
+            owner = None
     if owner is None or owner[0] != record.source_id:
         raise MemoryReplicationError("superseded fact must belong to the same source and project")
     seen = {record.entity_id}

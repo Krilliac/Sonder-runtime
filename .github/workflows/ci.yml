@@ -306,7 +306,7 @@ jobs:
         env:
           PYTEST_MANAGED_OWNER_DIAGNOSTIC_DIR: ${{ runner.temp }}/sonder-owner-diagnostics
         run: >-
-          & "$env:RUNNER_TEMP\sonder-ci-venv\Scripts\python.exe" -m pytest -q
+          & "$env:RUNNER_TEMP\sonder-ci-venv\Scripts\python.exe" -m pytest -q -rs
           -p tests.fleet_stall_diagnostics
           --fleet-stall-evidence-dir "$env:RUNNER_TEMP/sonder-fleet-diagnostics"
           tests/test_managed_runtime_payload.py
@@ -343,6 +343,7 @@ jobs:
           tests/test_api003_subprocess_provider.py
           tests/test_api003_restart_recovery.py
           tests/test_runtime_owner_windows_containment.py
+          tests/test_b14_extension_hardening.py
           tests/test_start_selfmod_launcher.py
           tests/test_command_recovery.py
           tests/test_curriculum_store_durability.py

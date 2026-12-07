@@ -35,6 +35,7 @@ from .compute_inventory import dispatch_compute_inventory
 from .config_wiring import HTTPRequestError
 from .extensions import dispatch_extension_route
 from .host_tools import dispatch_tool_inventory
+from .lineage_reconcile import LINEAGE_ROUTE, dispatch_lineage_route
 from .observability import dispatch_trace_route
 from .operations_events import dispatch_operations_events_route
 from .session import dispatch_session_route
@@ -1174,6 +1175,27 @@ def dispatch_authenticated_get(
             serve_mod.server.activity_tracker.live_feed_for_owner(
                 serve_mod._feed_request_owner(context)
             )
+        )
+        return
+
+    if path == LINEAGE_ROUTE:
+        context = handler._request_auth_context()
+        if not context["authorized"]:
+            handler._send_auth_error()
+            return
+        if not serve_mod._admin_authorized(context):
+            _send_admin_forbidden(handler, envelope_fn=error_envelope_fn)
+            return
+        lineage_result = dispatch_lineage_route(
+            default_app_fn().lineage_query, "GET", path, parse_query(handler.path),
+        )
+        if lineage_result is None:
+            handler._send_not_found()
+            return
+        handler._send_json_payload(
+            lineage_result.body,
+            status=lineage_result.status_code,
+            headers={"Cache-Control": "no-store"},
         )
         return
 

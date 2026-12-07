@@ -148,3 +148,33 @@ def test_inventory_digest_covers_signature_metadata():
     )
     with pytest.raises(ValueError, match="provenance inventory digest"):
         ProvenanceInventory((tampered_record,), inventory.sbom, inventory.digest).verify()
+
+
+@pytest.mark.parametrize(
+    ("signer", "algorithm", "signature", "signed_digest"),
+    [
+        ("", "ed25519", "sig", "a" * 64),
+        ("release", " ", "sig", "a" * 64),
+        ("release", "ed25519", "", "a" * 64),
+        ("release", "ed25519", "sig", "not-a-sha256"),
+    ],
+)
+def test_signature_record_rejects_empty_fields_or_invalid_digest(
+    signer, algorithm, signature, signed_digest
+):
+    with pytest.raises(ValueError):
+        SignatureRecord(signer, algorithm, signature, signed_digest)
+
+
+def test_extension_provenance_and_verify_signatures_reject_invalid_records():
+    good = _record()
+    with pytest.raises(ValueError, match="bind the extension manifest digest"):
+        ExtensionProvenance(
+            good.extension_id, good.version, good.source, good.artifact_digest,
+            good.manifest_digest,
+            SignatureRecord("release-key", "ed25519", "sig", _hash("different-manifest")),
+            good.trust,
+        )
+    inventory = ProvenanceInventory.build([good])
+    with pytest.raises(ValueError, match="signature rejected"):
+        inventory.verify_signatures(lambda _material, _sig: False)

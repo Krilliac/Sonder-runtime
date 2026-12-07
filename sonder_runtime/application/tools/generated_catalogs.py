@@ -169,8 +169,16 @@ class GeneratedCatalogs:
         event_kinds: Iterable[EventKind | str] = EventKind,
         limits: CatalogLimits | None = None,
         selection: ToolSchemaSelection | None = None,
+        undeclared: Iterable[str] = (),
     ) -> CatalogBundle:
+        """Build the bundle.
+
+        ``undeclared`` names tools whose descriptor carries no declared
+        effects or execution class; they project as execution_class
+        ``unknown`` with no effects instead of the PURE default.
+        """
         limits = limits or CatalogLimits()
+        undeclared_names = frozenset(undeclared)
         source = registry.list_all() if hasattr(registry, "list_all") else tuple(registry)
         tools = tuple(sorted((_descriptor(item) for item in source), key=lambda item: item.name))
         if len(tools) > limits.max_tools:
@@ -192,8 +200,14 @@ class GeneratedCatalogs:
         # on internal descriptors and must not leak into SDK capabilities.
         tool_contracts = tuple({
             "description": tool.description,
-            "effects": sorted(_effect_name(effect) for effect in tool.effects),
-            "execution_class": tool.execution_class.name.lower(),
+            "effects": (
+                [] if tool.name in undeclared_names
+                else sorted(_effect_name(effect) for effect in tool.effects)
+            ),
+            "execution_class": (
+                "unknown" if tool.name in undeclared_names
+                else tool.execution_class.name.lower()
+            ),
             "input_schema": tool.input_schema,
             "name": tool.name,
         } for tool in visible_tools)

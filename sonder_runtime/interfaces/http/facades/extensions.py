@@ -27,7 +27,7 @@ def _manifest_payload(value: object):
     if not isinstance(value, dict):
         raise TypeError("manifest must be an object")
     required = {"extension_id", "version", "protocol"}
-    if set(value) - required - {"dependencies", "permissions", "memory_limit_bytes"} or not required.issubset(value):
+    if set(value) - required - {"dependencies", "permissions", "memory_limit_bytes", "argv"} or not required.issubset(value):
         raise ValueError("manifest requires extension_id, version, and protocol")
     extension_id, version, protocol = value["extension_id"], value["version"], value["protocol"]
     if not all(isinstance(item, str) for item in (extension_id, version, protocol)) or extension_id.count(".") != 1:
@@ -36,8 +36,9 @@ def _manifest_payload(value: object):
     dependencies = value.get("dependencies", [])
     permissions = value.get("permissions", [])
     memory_limit_bytes = value.get("memory_limit_bytes")
-    if not isinstance(dependencies, list) or not isinstance(permissions, list):
-        raise TypeError("manifest dependencies and permissions must be arrays")
+    argv = value.get("argv", [])
+    if not isinstance(dependencies, list) or not isinstance(permissions, list) or not isinstance(argv, list):
+        raise TypeError("manifest dependencies, permissions, and argv must be arrays")
     if memory_limit_bytes is not None and (
         isinstance(memory_limit_bytes, bool) or not isinstance(memory_limit_bytes, int)
     ):
@@ -45,7 +46,7 @@ def _manifest_payload(value: object):
     return build_extension_manifest(
         extension_id, version, protocol,
         dependencies=dependencies, permissions=permissions,
-        memory_limit_bytes=memory_limit_bytes,
+        memory_limit_bytes=memory_limit_bytes, argv=argv,
     )
 
 
@@ -220,27 +221,27 @@ def dispatch_extension_route(
 
     if path == "/v1/extensions/experiments/define-installed" and method == "POST":
         try:
-            required = {"experiment_id", "extension_id", "argv"}
-            optional = {"description", "environment", "scope", "project_id"}
+            required = {"experiment_id", "extension_id"}
+            optional = {"argv", "description", "environment", "scope", "project_id"}
             if set(payload) - required - optional or not required.issubset(payload):
-                raise ValueError("define-installed requires experiment_id, extension_id, and argv")
+                raise ValueError("define-installed requires experiment_id and extension_id")
             experiment_id = payload["experiment_id"]
             extension_id = payload["extension_id"]
-            argv = payload["argv"]
+            argv = payload.get("argv")
             scope = payload.get("scope", "global")
             project_id = payload.get("project_id")
             description = payload.get("description", "")
             environment = payload.get("environment")
             if not isinstance(experiment_id, str) or not isinstance(extension_id, str):
                 raise TypeError("experiment_id and extension_id must be text")
-            if not isinstance(argv, list) or not isinstance(scope, str):
-                raise TypeError("argv must be an array and scope must be text")
+            if (argv is not None and not isinstance(argv, list)) or not isinstance(scope, str):
+                raise TypeError("argv must be an array or omitted and scope must be text")
             if project_id is not None and not isinstance(project_id, str):
                 raise TypeError("project_id must be text or null")
             if not isinstance(description, str) or (environment is not None and not isinstance(environment, dict)):
                 raise TypeError("description must be text and environment must be an object")
             snapshot = facade.define_installed(
-                experiment_id, extension_id, tuple(argv), scope=scope,
+                experiment_id, extension_id, None if argv is None else tuple(argv), scope=scope,
                 project_id=project_id, description=description,
                 environment=environment, authority=authority,
             )
@@ -251,14 +252,23 @@ def dispatch_extension_route(
 
     if path == "/v1/extensions/experiments/define" and method == "POST":
         try:
-            required = {"experiment_id", "argv"}
-            optional = {"description", "environment", "memory_limit_bytes"}
+            required = {"experiment_id"}
+            optional = {"extension_id", "argv", "description", "environment", "memory_limit_bytes", "scope", "project_id"}
             if set(payload) - required - optional or not required.issubset(payload):
-                raise ValueError("define requires exactly experiment_id and argv plus optional fields")
+                raise ValueError("define requires experiment_id plus optional fields")
             experiment_id = payload["experiment_id"]
-            argv = payload["argv"]
-            if not isinstance(experiment_id, str) or not isinstance(argv, list):
-                raise TypeError("experiment_id must be text and argv must be an array")
+            extension_id = payload.get("extension_id")
+            argv = payload.get("argv")
+            scope = payload.get("scope", "global")
+            project_id = payload.get("project_id")
+            if not isinstance(experiment_id, str):
+                raise TypeError("experiment_id must be text")
+            if extension_id is not None and not isinstance(extension_id, str):
+                raise TypeError("extension_id must be text")
+            if argv is not None and not isinstance(argv, list):
+                raise TypeError("argv must be an array")
+            if not isinstance(scope, str) or (project_id is not None and not isinstance(project_id, str)):
+                raise TypeError("scope must be text and project_id must be text or null")
             description = payload.get("description", "")
             environment = payload.get("environment")
             memory_limit = payload.get("memory_limit_bytes")
@@ -269,7 +279,9 @@ def dispatch_extension_route(
             ):
                 raise TypeError("memory_limit_bytes must be an integer")
             snapshot = facade.define(
-                experiment_id, tuple(argv), authority=authority,
+                experiment_id, None if argv is None else tuple(argv),
+                extension_id=extension_id, scope=scope, project_id=project_id,
+                authority=authority,
                 description=description, environment=environment,
                 limits=ExperimentLimits(memory_limit) if memory_limit is not None else None,
             )

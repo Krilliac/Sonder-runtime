@@ -274,6 +274,47 @@ def test_listener_pid_parses_windows_netstat(monkeypatch):
     assert H._listener_pid("127.0.0.1", 11435) == 4567
 
 
+def _fake_netstat(monkeypatch, output):
+    monkeypatch.setattr(H.os, "name", "nt", raising=False)
+    monkeypatch.setattr(
+        H.subprocess,
+        "run",
+        lambda *args, **kwargs: subprocess.CompletedProcess(args[0], 0, output, ""),
+    )
+
+
+def test_listener_pid_matches_the_requested_address(monkeypatch):
+    _fake_netstat(monkeypatch, """
+  Proto  Local Address          Foreign Address        State           PID
+  TCP    0.0.0.0:11435          0.0.0.0:0              LISTENING       111
+  TCP    192.0.2.7:11435        0.0.0.0:0              LISTENING       222
+  TCP    127.0.0.1:11435        0.0.0.0:0              LISTENING       333
+  TCP    [::1]:11435            [::]:0                 LISTENING       444
+""")
+
+    # The exact-address owner wins over an earlier wildcard row, and unrelated
+    # specific addresses on the same port are never reported.
+    assert H._listener_pids("127.0.0.1", 11435) == [333, 111]
+    assert H._listener_pid("127.0.0.1", 11435) == 333
+    assert H._listener_pids("192.0.2.7", 11435) == [222, 111]
+    assert H._listener_pids("::1", 11435) == [444]
+    assert H._listener_pids("[::1]", 11435) == [444]
+    assert H._listener_pids("localhost", 11435) == [333, 111]
+    # A wildcard request covers every listener on the port.
+    assert sorted(H._listener_pids("0.0.0.0", 11435)) == [111, 222, 333, 444]
+
+
+def test_listener_pid_wildcard_owner_covers_a_specific_request(monkeypatch):
+    _fake_netstat(monkeypatch, """
+  TCP    0.0.0.0:11436          0.0.0.0:0              LISTENING       555
+  TCP    127.0.0.1:11437        0.0.0.0:0              LISTENING       666
+""")
+
+    assert H._listener_pids("127.0.0.1", 11436) == [555]
+    assert H._listener_pids("127.0.0.1", 11437) == [666]
+    assert H._listener_pids("192.0.2.7", 11437) == []
+
+
 def test_server_pid_port_match_rejects_another_managed_endpoint(monkeypatch):
     script = "-m sonder_runtime serve"
     monkeypatch.setattr(

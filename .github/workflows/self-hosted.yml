@@ -187,7 +187,7 @@ jobs:
           & "$env:RUNNER_TEMP\sonder-ci-venv\Scripts\uv.exe" pip install -r requirements-dev.txt --python "$env:RUNNER_TEMP\sonder-ci-venv\Scripts\python.exe"
       - name: Managed owner, artifact verifier and lifecycle regressions
         run: >-
-          & "$env:RUNNER_TEMP\sonder-ci-venv\Scripts\python.exe" -m pytest -q -p no:cacheprovider -rfE
+          & "$env:RUNNER_TEMP\sonder-ci-venv\Scripts\python.exe" -m pytest -q -p no:cacheprovider -rfEs
           --junitxml="$env:RUNNER_TEMP\pytest-windows.xml"
           tests/test_managed_runtime_payload.py
           tests/test_verified_bytecode.py
@@ -211,6 +211,7 @@ jobs:
           tests/test_process_tree_supervisor.py
           tests/test_api003_subprocess_provider.py
           tests/test_runtime_owner_windows_containment.py
+          tests/test_b14_extension_hardening.py
           tests/test_command_recovery.py
           tests/test_fleet_store.py
           tests/test_master_orchestrator.py
