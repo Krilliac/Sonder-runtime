@@ -10,11 +10,23 @@ from __future__ import annotations
 
 import collections
 import concurrent.futures
+import socket
 import threading
 import urllib.request
 from http.server import BaseHTTPRequestHandler
 
+import pytest
+
 import sonder_runtime.interfaces.http.serve as serve
+
+
+def _ipv6_loopback_available():
+    try:
+        with socket.socket(socket.AF_INET6, socket.SOCK_STREAM) as probe:
+            probe.bind(("::1", 0))
+    except OSError:
+        return False
+    return True
 
 
 def test_served_listener_backlog_covers_default_admission_capacity():
@@ -63,3 +75,24 @@ def test_served_listener_accepts_a_concurrent_post_burst_without_resets():
         httpd.server_close()
         thread.join(timeout=5)
     assert outcomes == {200: 540}, outcomes
+
+
+@pytest.mark.parametrize("host", ["::1", "[::1]"])
+def test_served_listener_binds_an_ipv6_loopback_host(host):
+    if not _ipv6_loopback_available():
+        pytest.skip("this machine has no IPv6 loopback")
+    httpd = serve.ServeHTTPServer((host, 0), BaseHTTPRequestHandler)
+    try:
+        assert httpd.address_family == socket.AF_INET6
+        assert httpd.server_address[0] == "::1"
+    finally:
+        httpd.server_close()
+
+
+def test_served_listener_keeps_ipv4_for_ipv4_hosts_and_names():
+    for host in ("127.0.0.1", "localhost"):
+        httpd = serve.ServeHTTPServer((host, 0), BaseHTTPRequestHandler)
+        try:
+            assert httpd.address_family == socket.AF_INET
+        finally:
+            httpd.server_close()

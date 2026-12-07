@@ -5,6 +5,7 @@ import math
 from threading import RLock
 
 from ...platform.runtime_threads import OwnedRuntimeThreads
+from .bind_family import bind_family, bind_host
 
 
 class ManagedHTTPServer(ThreadingHTTPServer):
@@ -27,7 +28,10 @@ class ManagedHTTPServer(ThreadingHTTPServer):
         # socket shutdown alone does not cancel an already-blocked Windows
         # makefile read. Set the explicit owned profile's timeout at setup.
         owned_handler = type("ManagedRequestHandler", (handler,), {"timeout": request_timeout_seconds})
-        super().__init__(address, owned_handler)
+        # The socket family follows the host: an IPv6 literal cannot bind on the
+        # default AF_INET socket.
+        self.address_family = bind_family(address[0])
+        super().__init__((bind_host(address[0]), address[1]), owned_handler)
 
     def process_request(self, request, address):
         with self._request_lock:
