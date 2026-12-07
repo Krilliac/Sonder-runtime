@@ -1769,10 +1769,7 @@ def _model_prompt_identity(model):
         primary = ollama_policy.normalize(BASE).rstrip("/")
         if (
             not ollama_endpoint.is_loopback(BASE)
-            or tuple(OLLAMA_POOL.configured_origins) != (primary,)
-            # live membership can differ from the construction-time origins
-            or tuple(getattr(OLLAMA_POOL, "origins", (primary,))) != (primary,)
-            or bool(getattr(OLLAMA_POOL, "enabled", False))
+            or not ollama_endpoint.pool_is_single_origin(OLLAMA_POOL, primary)
         ):
             return None, None
     except Exception:
@@ -3541,15 +3538,7 @@ def control_command(prompt: str, history=None, session="", project="",
     if cmd in ("/mission",):
         return _mission_command(arg, project=project, request_owner=autopilot_request_owner or "")
     if cmd in ("/ensemble",):
-        # Call ensemble_answer inside this branch rather than passing it as a value:
-        # command_catalog.console_tools() maps a branch to the tools it *calls*, so a
-        # bare reference would leave /ensemble mapped to nothing and ungated
-        # (tests/test_permission_gate_coverage.py).
-        return run_ensemble_command(
-            arg,
-            lambda question, **kwargs: ensemble_answer(question, **kwargs),
-            lambda: _resolve_project(project),
-        )
+        return run_ensemble_command(arg, lambda question, **kwargs: ensemble_answer(question, **kwargs), lambda: _resolve_project(project))
     if cmd in ("/mcp", "/convergence"):
         return _mcp_command(arg)
     if cmd in ("/learning", "/learnhealth", "/metrics"):
@@ -7364,8 +7353,7 @@ def structured_answer_with_history(
             model, system, 0.2, 1024, req_ctx, cloud=cloud, schema=schema, text_only=True,
             allow_cloud_fallback=_allow_cloud_fallback_for_target(tier_label),
         )(prompt, history or None)
-    if fallback_served:
-        _chat_observers.notify(target_observer, fallback_served[-1], tier_label, cloud)
+    _cloud_fallback.notify_served(fallback_served, lambda m: _chat_observers.notify(target_observer, m, tier_label, cloud))
     try:
         data = json.loads(
             response,

@@ -38,6 +38,12 @@ def note_served(requested: str | None, used: str | None) -> None:
         sink.append(used)
 
 
+def notify_served(served: list[str], notify: Callable[[str], None]) -> None:
+    """Report the model that answered in place of the requested one, if any."""
+    if served:
+        notify(served[-1])
+
+
 def extra_usage_fallback(
     model: str | None,
     error: object,
