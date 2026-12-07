@@ -487,3 +487,46 @@ def test_m03_07_deploy_h10_lockfile_selection_via_bash(tmp_path):
     recorded = log_file.read_text(encoding="utf-8")
     assert "-m pip install --require-hashes -r" in recorded
     assert "requirements-runtime.lock" in recorded
+
+
+@pytest.mark.skipif(_BASH is None, reason="bash unavailable")
+def test_m03_06_deploy_preflight_runs_as_root_for_root_owned_checkout(tmp_path):
+    deploy = _text("deploy_sonder.sh")
+    start = deploy.index("PREFLIGHT_RUNNER=()")
+    end = deploy.index("CLIENT_OLLAMA_HOST=")
+    block = deploy[start:end]
+
+    def run_case(owner: str) -> list[str]:
+        script = "\n".join(
+            [
+                "set -euo pipefail",
+                'SCRIPT_DIR="/checkout"',
+                'id() { if [ "${1:-}" = "-u" ]; then echo 0; fi; return 0; }',
+                f'stat() {{ echo "{owner}"; }}',
+                "sudo() { :; }",
+                "runuser() { :; }",
+                block,
+                'echo "RUNNER=${PREFLIGHT_RUNNER[*]-}"',
+                "",
+            ]
+        )
+        script_file = tmp_path / f"runner_{owner}.sh"
+        script_file.write_bytes(script.encode("utf-8"))
+        proc = subprocess.run(
+            [_BASH, script_file.as_posix()],
+            text=True,
+            capture_output=True,
+            timeout=60,
+            cwd=str(tmp_path),
+            check=False,
+        )
+        assert proc.returncode == 0, proc.stdout + proc.stderr
+        line = [l for l in proc.stdout.splitlines() if l.startswith("RUNNER=")][0]
+        return line[len("RUNNER="):].split()
+
+    # Root-owned checkout (e.g. cloned under /root, mode 0700): no privilege
+    # drop, otherwise the unprivileged user cannot read the checkout.
+    assert run_case("root") == []
+    # Non-root checkout owner keeps the M03-06/M03-07 drop to that owner.
+    dropped = run_case("alice")
+    assert dropped[:3] == ["sudo", "-u", "alice"]

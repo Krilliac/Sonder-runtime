@@ -112,7 +112,12 @@ PREFLIGHT_RUNNER=()
 if [ "$(id -u)" -eq 0 ]; then
   PREFLIGHT_USER=""
   SCRIPT_OWNER="$(stat -c '%U' "$SCRIPT_DIR" 2>/dev/null || echo "")"
-  if [ -n "$SCRIPT_OWNER" ] && [ "$SCRIPT_OWNER" != "root" ] && [ "$SCRIPT_OWNER" != "UNKNOWN" ] && id "$SCRIPT_OWNER" >/dev/null 2>&1; then
+  if [ "$SCRIPT_OWNER" = "root" ]; then
+    # A root-owned checkout is already trusted at root level (and is often
+    # unreadable to other users, e.g. under /root), so run the isolated
+    # preflight as root instead of dropping privileges.
+    PREFLIGHT_USER=""
+  elif [ -n "$SCRIPT_OWNER" ] && [ "$SCRIPT_OWNER" != "UNKNOWN" ] && id "$SCRIPT_OWNER" >/dev/null 2>&1; then
     PREFLIGHT_USER="$SCRIPT_OWNER"
   elif id sonder >/dev/null 2>&1; then
     PREFLIGHT_USER="sonder"
