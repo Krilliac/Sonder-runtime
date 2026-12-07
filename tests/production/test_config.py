@@ -554,6 +554,35 @@ def test_remote_ollama_requires_https_even_with_consent():
     assert any("must use https" in error for error in excinfo.value.errors)
 
 
+@pytest.mark.parametrize("host", ["0.0.0.0:11434", "[::]:11434", "localhost.:11434"])
+@pytest.mark.parametrize("allow", ["0", "1"])
+def test_ollama_bind_style_hosts_are_judged_by_their_canonical_loopback_client_host(host, allow):
+    # The client dials these as 127.0.0.1 / ::1, so neither the consent gate
+    # nor the https gate may treat them as remote.
+    try:
+        config = load_config(
+            env={"OLLAMA_HOST": host, "SONDER_ALLOW_REMOTE_INFERENCE": allow}
+        )
+        errors = ()
+    except ConfigError as exc:
+        config, errors = None, exc.errors
+    assert errors == ()
+    assert config.ollama.url.startswith("http://")
+
+
+def test_canonical_ollama_host_does_not_loosen_the_remote_gates():
+    with pytest.raises(ConfigError) as excinfo:
+        load_config(
+            env={"OLLAMA_HOST": "http://192.168.1.5:11434", "SONDER_ALLOW_REMOTE_INFERENCE": "0"}
+        )
+    assert any("remote-Ollama consent" in e for e in excinfo.value.errors)
+    with pytest.raises(ConfigError) as excinfo:
+        load_config(
+            env={"OLLAMA_HOST": "http://192.168.1.5:11434", "SONDER_ALLOW_REMOTE_INFERENCE": "1"}
+        )
+    assert any("must use https" in e for e in excinfo.value.errors)
+
+
 def test_remote_ollama_workers_require_consent_and_parse_lists():
     with pytest.raises(ConfigError) as excinfo:
         load_config(env={"SONDER_OLLAMA_WORKERS": "192.168.1.20:11434"})

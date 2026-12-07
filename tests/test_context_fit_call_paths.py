@@ -47,6 +47,7 @@ PROBE_ENTRY_POINTS = {
     r"\.model_profiles\(": {
         "sonder_runtime/adapters/inference/context_fit_route.py",
         "sonder_runtime/adapters/inference/sonder_inference_gateway.py",
+        "runtime/sonder_doctor.py",
     },
     r"\b_fetch_profile_catalog\(": {
         "sonder_runtime/adapters/inference/sonder_inference_gateway.py",

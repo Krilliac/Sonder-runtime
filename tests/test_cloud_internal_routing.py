@@ -3,6 +3,7 @@
 import pytest
 
 import server
+from sonder_runtime.application.chat import code_review
 
 
 BAD_REPLY = (
@@ -27,7 +28,8 @@ class _Connection:
 def _install_request_fakes(monkeypatch, *, model, cloud, tier_label):
     calls = []
     titles = []
-    responses = iter((BAD_REPLY, "Routed title", FIXED_REPLY))
+    # Answer, title, gate repair, then the final bug-review pass over the repaired answer.
+    responses = iter((BAD_REPLY, "Routed title", FIXED_REPLY, "NO BUGS FOUND"))
 
     monkeypatch.setattr(server, "_maybe_live_reload", lambda: None)
     monkeypatch.setattr(server, "control_command", lambda *args, **kwargs: None)
@@ -121,7 +123,9 @@ def test_cloud_only_route_stays_cloud_for_answer_title_and_repair(monkeypatch):
         ("qwen3-coder:test-cloud", True),
         ("qwen3-coder:test-cloud", True),
         ("qwen3-coder:test-cloud", True),
+        ("qwen3-coder:test-cloud", True),
     ]
+    assert calls[-1]["prompt"] == code_review.REVIEW_PROMPT
 
 
 def test_local_route_keeps_fast_title_behavior(monkeypatch):
@@ -142,7 +146,9 @@ def test_local_route_keeps_fast_title_behavior(monkeypatch):
         ("local-code-model", False),
         (server.TIERS["fast"], False),
         ("local-code-model", False),
+        ("local-code-model", False),
     ]
+    assert calls[-1]["prompt"] == code_review.REVIEW_PROMPT
 
 
 def test_cloud_only_route_propagates_to_overflow_summary(monkeypatch):

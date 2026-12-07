@@ -42,6 +42,7 @@ AGENT_TOOL_HELP: str = """Available tools:
 - archive_extract: {"source": "bundle.zip", "destination": "unpacked", "max_entries": 2000, "max_total_bytes": 256000000, "max_ratio": 100} -- creates a new directory; never overwrites
 - archive_create: {"root": ".", "inputs_json": ["src", "README.md"], "destination": "release.zip", "archive_format": "zip|tar", "deterministic": true} -- destination must be new and outside input directories
 - artifact_risk_inspect: {"path": "artifact.exe", "max_scan_bytes": 16777216, "max_seconds": 5} -- static indicators only; no content execution or raw content return
+- verify_artifact: {"path": "installer.msi", "expect_type": "pe|msi|zip|iso|elf", "expect_publisher": "<exact complete certificate organization O= value>", "sha256": "<64-hex digest>"}
 - process_list: {"max_processes": 128, "max_seconds": 0.5} -- requires exact host opt-in; names/PIDs/counts only
 - process_memory_risk_inspect: {"pid": 1234, "max_bytes": 4194304, "max_regions": 256, "max_seconds": 1} -- fixed aggregate indicators only; never raw memory
 - log_inspect: {"path": "logs/app.log", "tail_lines": 0, "context_lines": 2, "max_file_bytes": 64000000, "max_scan_bytes": 4000000, "max_lines": 10000, "max_line_bytes": 4096, "max_results": 100, "max_output_bytes": 256000, "timeout": 5}
@@ -414,7 +415,7 @@ CLOUD_AGENT_LOCAL_ONLY_TOOLS: frozenset[str] = frozenset({
     "tool_inventory", "output_digest",
     "workspace_inventory", "directory_tree", "file_find", "file_read",
     "file_read_range", "file_digest", "text_search", "repo_status",
-    "repo_diff", "artifact_risk_inspect", "process_list",
+    "repo_diff", "artifact_risk_inspect", "verify_artifact", "process_list",
     "process_memory_risk_inspect", "image_inspect", "document_extract", "media_inspect",
     "code_metrics", "schema_validate", "language_matrix", "math_eval", "logic_verify",
     "regex_lab", "code_graph", "diff_semantic", "symbol_verify", "citation_audit",

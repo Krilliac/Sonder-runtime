@@ -408,3 +408,102 @@ def test_call_signature_resolves_extended_length_local_path(prefix, allowed, rec
     extended = _signature("log_inspect", {"path": prefix + str(allowed / "app.log")})
     assert extended == _signature("log_inspect", {"path": str(allowed / "app.log")})
     assert recorder.calls == []
+
+
+# --------------------------------------------------------------------------- agent workflow
+# ``agent_workflow`` takes a caller ``workspace_root`` over MCP and HTTP; both go
+# through ``resolve_workflow_workspace``, which must refuse before any resolve.
+
+@pytest.mark.parametrize("form", FORMS)
+def test_agent_workflow_workspace_refuses_before_filesystem(form, recorder, allowed):
+    from types import SimpleNamespace
+
+    from sonder_runtime.application.agents.workflow_integration import AgentWorkflowService
+
+    service = AgentWorkflowService(
+        SimpleNamespace(), path_guard=file_ops._reject_network_path,  # type: ignore[arg-type]
+    )
+    _probe(recorder, form)
+    with pytest.raises(PermissionError, match=GUARD_REFUSAL):
+        service.resolve_workspace((allowed,), form, allow_write=False)
+    assert recorder.calls == []
+
+
+@pytest.mark.parametrize("form", FORMS)
+def test_agent_workflow_mcp_entry_refuses_before_filesystem(form, recorder, allowed):
+    from types import SimpleNamespace
+
+    from sonder_runtime.application.agents.workflow_integration import AgentWorkflowService
+    from sonder_runtime.bootstrap.agent_workflow_agent_tools import run_agent_workflow
+
+    service = AgentWorkflowService(
+        SimpleNamespace(), path_guard=file_ops._reject_network_path,  # type: ignore[arg-type]
+    )
+    graph = SimpleNamespace(
+        agent_workflow_service=lambda: service,
+        config=SimpleNamespace(state=SimpleNamespace(workspace_roots=(str(allowed),))),
+    )
+    _probe(recorder, form)
+    result = run_agent_workflow(lambda: graph, "plan it", workspace_root=form)
+    assert result["ok"] is False
+    assert GUARD_REFUSAL in result["error"]
+    assert recorder.calls == []
+
+
+@pytest.mark.parametrize("form", FORMS)
+def test_agent_workflow_http_entry_refuses_before_filesystem(form, recorder, allowed):
+    from types import SimpleNamespace
+
+    from sonder_runtime.application.agents.workflow_integration import AgentWorkflowService
+    from sonder_runtime.application.context import local_owner_context
+    from sonder_runtime.interfaces.http.facades.agent_workflow_routes import (
+        handle_agent_workflow,
+    )
+
+    sent: list[tuple[int, dict]] = []
+
+    class _Handler:
+        def _correlation(self) -> str:
+            return "corr"
+
+        def _send_auth_error(self) -> None:
+            sent.append((401, {}))
+
+        def _send_json_payload(self, payload, status=200, headers=None):  # type: ignore[no-untyped-def]
+            sent.append((status, payload))
+
+    class _Policy:
+        def allow_action(self) -> str:
+            return "allow"
+
+        def decide_for_caller(self, *_a, **_k):  # type: ignore[no-untyped-def]
+            return SimpleNamespace(action="allow", reason="")
+
+        def forget_spent_approval(self) -> None:
+            return None
+
+    serve_mod = SimpleNamespace(
+        _serve_logger=SimpleNamespace(exception=lambda *a, **k: None),
+        _admin_authorized=lambda _ctx: True,
+        _http_debug_context=lambda _ctx, corr: local_owner_context(
+            correlation_id=corr, source="http", workspace_roots=(allowed,),
+        ),
+        permission_policy=_Policy(),
+    )
+    service = AgentWorkflowService(
+        SimpleNamespace(), path_guard=file_ops._reject_network_path,  # type: ignore[arg-type]
+    )
+    _probe(recorder, form)
+    handle_agent_workflow(
+        _Handler(),
+        serve_mod,
+        {"prompt": "plan it", "workspace_root": form},
+        {"authorized": True},
+        default_app_fn=lambda: SimpleNamespace(agent_workflow_service=lambda: service),
+        error_envelope_fn=lambda code, message, corr, *, retryable=False: {
+            "error": {"code": code, "message": message}
+        },
+    )
+    assert sent[-1][0] == 403
+    assert GUARD_REFUSAL in sent[-1][1]["error"]["message"]
+    assert recorder.calls == []
