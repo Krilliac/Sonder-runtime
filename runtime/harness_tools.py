@@ -250,6 +250,8 @@ def _drain_pipe(pipe, sink, state, limit):
             sink.extend(block)
             if len(sink) > limit:
                 del sink[head_limit:len(sink) - (limit - head_limit)]
+    except (OSError, ValueError):
+        state["error"] = True
     finally:
         with contextlib.suppress(OSError):
             pipe.close()
@@ -319,7 +321,7 @@ def _run(cmd, *, cwd, timeout=DEFAULT_TIMEOUT, stdin_bytes=b"", env=None):
             launch = _windows_executable(cmd)
         except ValueError as exc:
             return {
-                "ok": False, "returncode": -1, "timed_out": False,
+                "ok": False, "returncode": -1, "timed_out": False, "truncated": False,
                 "elapsed_ms": int((time.time() - started) * 1000),
                 "stdout": "", "stderr": str(exc),
                 "command": [str(c) for c in cmd],
@@ -340,7 +342,7 @@ def _run(cmd, *, cwd, timeout=DEFAULT_TIMEOUT, stdin_bytes=b"", env=None):
         )
     except FileNotFoundError:
         return {
-            "ok": False, "returncode": -1, "timed_out": False,
+            "ok": False, "returncode": -1, "timed_out": False, "truncated": False,
             "elapsed_ms": int((time.time() - started) * 1000),
             "stdout": "", "stderr": "command not found: %s" % cmd[0],
             "command": [str(c) for c in cmd],
@@ -348,7 +350,7 @@ def _run(cmd, *, cwd, timeout=DEFAULT_TIMEOUT, stdin_bytes=b"", env=None):
     except OSError as exc:
         # e.g. WinError 216 for a .com file that is really batch text or a foreign binary.
         return {
-            "ok": False, "returncode": -1, "timed_out": False,
+            "ok": False, "returncode": -1, "timed_out": False, "truncated": False,
             "elapsed_ms": int((time.time() - started) * 1000),
             "stdout": "", "stderr": "could not start %s: %s" % (cmd[0], exc),
             "command": [str(c) for c in cmd],
@@ -363,6 +365,7 @@ def _run(cmd, *, cwd, timeout=DEFAULT_TIMEOUT, stdin_bytes=b"", env=None):
     stderr_state = {"bytes": 0}
     threads = []
     timed_out = False
+    still_running = False
     try:
         readers = [
             owned_runtime_thread(
@@ -413,17 +416,32 @@ def _run(cmd, *, cwd, timeout=DEFAULT_TIMEOUT, stdin_bytes=b"", env=None):
         if tree is not None:
             with contextlib.suppress(OSError):
                 tree.close()
-        for stream in (proc.stdin, proc.stdout, proc.stderr):
+        if proc.stdin is not None:
+            with contextlib.suppress(OSError, ValueError):
+                proc.stdin.close()
+        for thread in threads:
+            thread.join(timeout=2)
+        still_running = any(thread.is_alive() for thread in threads)
+        for stream in (proc.stdout, proc.stderr):
             if stream is not None:
                 with contextlib.suppress(OSError, ValueError):
                     stream.close()
-        for thread in threads:
-            thread.join(timeout=2)
+        if still_running:
+            for thread in threads:
+                thread.join(timeout=1)
     stdout = _format_captured_stream(stdout_bytes, stdout_state["bytes"], MAX_OUTPUT)
     stderr = _format_captured_stream(stderr_bytes, stderr_state["bytes"], MAX_OUTPUT)
+    truncated = (
+        stdout_state["bytes"] > MAX_OUTPUT
+        or stderr_state["bytes"] > MAX_OUTPUT
+        or bool(stdout_state.get("error"))
+        or bool(stderr_state.get("error"))
+        or still_running
+    )
     if timed_out:
         return {
             "ok": False, "returncode": -1, "timed_out": True,
+            "truncated": truncated,
             "elapsed_ms": int((time.time() - started) * 1000),
             "stdout": stdout,
             "stderr": stderr,
@@ -433,6 +451,7 @@ def _run(cmd, *, cwd, timeout=DEFAULT_TIMEOUT, stdin_bytes=b"", env=None):
         "ok": proc.returncode == 0,
         "returncode": proc.returncode,
         "timed_out": False,
+        "truncated": truncated,
         "elapsed_ms": int((time.time() - started) * 1000),
         "stdout": stdout,
         "stderr": stderr,

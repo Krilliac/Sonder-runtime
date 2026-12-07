@@ -116,3 +116,33 @@ def test_unreadable_driver_configuration_fails_closed(tmp_path, monkeypatch):
     result = harness_tools.git_commit(str(root), message="x", all_tracked=True)
     assert result["ok"] is False
     assert "driver configuration" in result["stderr"]
+
+
+def test_oversized_git_config_probe_fails_closed_without_running_middle_filter(tmp_path):
+    """M02-01: a >256 KB .git/config must not silently drop a mid-file filter driver."""
+    root = _init_repo(tmp_path / "repo")
+    marker = tmp_path / "marker.txt"
+    (root / ".gitattributes").write_text("*.txt filter=evil\n", encoding="utf-8")
+    # Pad before and after [filter "evil"] so `git config --null --name-only --list`
+    # exceeds harness_tools.MAX_OUTPUT (256_000 bytes) and places the driver key in
+    # the middle slice that _drain_pipe drops.
+    before_pad = "[padbefore]\n" + "".join(f"\ta{i:015d} = 1\n" for i in range(7500))
+    after_pad = "[padafter]\n" + "".join(f"\tb{i:015d} = 1\n" for i in range(7500))
+    evil_section = (
+        '[filter "evil"]\n'
+        f'\tclean = {_marker_command(marker)}\n'
+        f'\tsmudge = {_marker_command(marker)}\n'
+    )
+    config_path = root / ".git" / "config"
+    config_path.write_text(
+        config_path.read_text(encoding="utf-8") + "\n" + before_pad + evil_section + after_pad,
+        encoding="utf-8",
+    )
+    (root / "hello.txt").write_text("changed\n", encoding="utf-8")
+
+    result = harness_tools.git_commit(str(root), message="oversized", paths_json='["hello.txt"]')
+
+    assert result["ok"] is False, result
+    assert "too large" in result.get("stderr", "").lower(), result
+    assert not marker.exists(), marker.read_text(encoding="utf-8")
+
