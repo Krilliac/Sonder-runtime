@@ -42,6 +42,7 @@ import sonder_runtime.adapters.persistence.migrations as sonder_migrations
 from sonder_runtime.platform import version as sonder_version
 from sonder_runtime.adapters.persistence.operations_store import OperationsStore
 from ..platform import paths as platform_paths
+from ..platform import private_files
 from .persistence.sqlite.bridge_migration import (
     EPOCH,
     EPOCH2_DATABASES,
@@ -148,8 +149,61 @@ def _contained_member(root: Path, relative: Path) -> Path | None:
         return None
 
 
+def _harden_private_dir(path: Path) -> None:
+    """Apply owner-only POSIX mode and Windows protected DACL + no-read-up label."""
+    private_files.ensure_private_dir(path)
+    if os.name == "nt":
+        private_files.protect_private_dir_windows(path)
+
+
+def _harden_private_file(path: Path) -> None:
+    """Apply owner-only POSIX mode and Windows protected DACL + no-read-up label."""
+    private_files.restrict_to_owner(path)
+    if os.name == "nt":
+        private_files.protect_private_file_windows(path)
+
+
+def _write_private_text(path: Path, text: str) -> None:
+    """Create a fresh UTF-8 file with owner-only permissions from creation."""
+    data = text.encode("utf-8")
+    flags = (
+        os.O_WRONLY
+        | os.O_CREAT
+        | os.O_EXCL
+        | getattr(os, "O_BINARY", 0)
+        | getattr(os, "O_NOFOLLOW", 0)
+    )
+    fd = os.open(path, flags, private_files.PRIVATE_FILE_MODE)
+    try:
+        os.write(fd, data)
+    finally:
+        os.close(fd)
+    _harden_private_file(path)
+
+
+def _copy_private_file(source: Path, destination: Path) -> None:
+    """Copy file bytes into a fresh owner-only destination without copying loose modes."""
+    flags = (
+        os.O_WRONLY
+        | os.O_CREAT
+        | os.O_EXCL
+        | getattr(os, "O_BINARY", 0)
+        | getattr(os, "O_NOFOLLOW", 0)
+    )
+    with source.open("rb") as src_fh:
+        fd = os.open(destination, flags, private_files.PRIVATE_FILE_MODE)
+        try:
+            dst_fh = os.fdopen(fd, "wb")
+        except BaseException:
+            os.close(fd)
+            raise
+        with dst_fh:
+            shutil.copyfileobj(src_fh, dst_fh)
+    _harden_private_file(destination)
+
+
 def _online_backup_sqlite(source: str, destination: Path) -> None:
-    destination.parent.mkdir(parents=True, exist_ok=True)
+    _harden_private_dir(destination.parent)
     try:
         source_path = Path(source).expanduser().resolve(strict=True)
     except OSError as exc:
@@ -175,6 +229,7 @@ def _online_backup_sqlite(source: str, destination: Path) -> None:
             dst.close()
     finally:
         src.close()
+    _harden_private_file(destination)
 
 
 def _schema_versions(state_dir: Path) -> dict:
@@ -202,11 +257,12 @@ def create_backup(
 ) -> BackupResult:
     """Run the full SPEC-2 backup algorithm against the live state."""
     target_input = Path(target).expanduser()
-    target_input.mkdir(parents=True, exist_ok=True)
+    private_files.ensure_private_dir(target_input)
     # Anchor all later staging, verification, publication, and cleanup to the
     # canonical directory.  A stable symlink/junction spelling is fine, but a
     # later swap of that alias cannot redirect the already-derived paths.
     target_dir = target_input.resolve(strict=True)
+    _harden_private_dir(target_dir)
 
     build = sonder_version.build_info()
     ops = operations or OperationsStore()
@@ -217,8 +273,11 @@ def create_backup(
     backup_id = ops.start_backup_run(build.version)
     staging = target_dir / f".staging-{backup_id}"
     try:
+        staging.mkdir(mode=private_files.PRIVATE_DIR_MODE, exist_ok=False)
+        _harden_private_dir(staging)
         state_dir = staging / "state"
-        state_dir.mkdir(parents=True, exist_ok=False)
+        state_dir.mkdir(mode=private_files.PRIVATE_DIR_MODE, exist_ok=False)
+        _harden_private_dir(state_dir)
 
         copied: list[Path] = []
         for store, db_path in sonder_migrations.store_db_paths().items():
@@ -263,13 +322,13 @@ def create_backup(
                     f"{EPOCH2_RECEIPT_NAME} is not a regular file"
                 )
             destination = state_dir / EPOCH2_RECEIPT_NAME
-            shutil.copy2(receipt, destination)
+            _copy_private_file(receipt, destination)
             copied.append(destination)
 
         policy_file = runtime_policy.policy_path()
         if policy_file.exists():
             destination = state_dir / "runtime_policy.json"
-            shutil.copy2(policy_file, destination)
+            _copy_private_file(policy_file, destination)
             copied.append(destination)
 
         if not copied:
@@ -317,14 +376,15 @@ def create_backup(
             "files": files,
         }
         manifest_path = staging / "manifest.json"
-        manifest_path.write_text(
-            json.dumps(manifest, indent=2, ensure_ascii=False), encoding="utf-8"
+        _write_private_text(
+            manifest_path,
+            json.dumps(manifest, indent=2, ensure_ascii=False),
         )
         checksums = staging / "checksums.sha256"
-        checksums.write_text(
+        _write_private_text(
+            checksums,
             "".join(f"{f['sha256']}  {f['path']}\n" for f in files)
             + f"{_sha256_file(manifest_path)}  manifest.json\n",
-            encoding="utf-8",
         )
         _fsync_path(manifest_path)
         _fsync_path(checksums)

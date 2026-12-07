@@ -8,13 +8,15 @@ exception so callers never accidentally expose prompt material in diagnostics.
 """
 from __future__ import annotations
 
-import contextlib
 import os
+import time
 from pathlib import Path
 
 from cryptography.fernet import Fernet, InvalidToken
 
 import sonder_paths
+import sonder_runtime.adapters.secrets as sonder_secrets
+from sonder_runtime.platform import private_files
 
 
 class PromptVaultError(RuntimeError):
@@ -32,25 +34,50 @@ def key_path() -> Path:
     return sonder_paths.default_home() / "secrets" / "fanout.key"
 
 
-def _restrict(path: Path, mode: int) -> None:
-    # Windows ACL policy is deployed separately; chmod is still a useful
-    # best-effort restriction on POSIX and harmless where it has no effect.
-    with contextlib.suppress(OSError):
-        os.chmod(path, mode)
+_KEY_REREAD_ATTEMPTS = 5
+_KEY_REREAD_DELAY_SECONDS = 0.02
+
+
+def _reread_key(path: Path) -> bytes:
+    for attempt in range(_KEY_REREAD_ATTEMPTS):
+        try:
+            data = path.read_bytes().strip()
+        except OSError:
+            data = b""
+        if data:
+            return data
+        if attempt + 1 < _KEY_REREAD_ATTEMPTS:
+            time.sleep(_KEY_REREAD_DELAY_SECONDS)
+    return b""
 
 
 def _create_key(path: Path) -> bytes:
     try:
-        path.parent.mkdir(parents=True, exist_ok=True)
-        _restrict(path.parent, 0o700)
-        try:
-            with path.open("xb") as handle:
-                handle.write(Fernet.generate_key())
-        except FileExistsError:
-            pass
-        _restrict(path, 0o600)
-        return path.read_bytes().strip()
-    except (OSError, ValueError) as exc:
+        private_files.ensure_private_dir(path.parent)
+        if os.name == "nt":
+            private_files.protect_private_dir_windows(path.parent)
+        if path.is_symlink() or (
+            os.name == "nt"
+            and path.exists()
+            and private_files._is_reparse_point(os.fspath(path))
+        ):
+            raise PromptVaultError("fanout prompt vault is unavailable")
+        generated = Fernet.generate_key().decode("ascii")
+        created = sonder_secrets._create_private_if_missing(path, generated)
+        if os.name == "nt":
+            if not private_files.protect_private_file_windows(path):
+                raise PromptVaultError("fanout prompt vault is unavailable")
+        else:
+            private_files.restrict_to_owner(path)
+        if created:
+            return generated.encode("ascii")
+        material = _reread_key(path)
+        if not material:
+            raise PromptVaultError("fanout prompt vault is unavailable")
+        return material
+    except PromptVaultError:
+        raise
+    except (OSError, ValueError, sonder_secrets.RotationError) as exc:
         raise PromptVaultError("fanout prompt vault is unavailable") from exc
 
 
