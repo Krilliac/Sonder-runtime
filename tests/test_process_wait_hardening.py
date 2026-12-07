@@ -3,6 +3,7 @@ import json
 import os
 import socket
 import subprocess
+import threading
 import sys
 import time
 
@@ -129,3 +130,31 @@ def test_alias_transition_error_names_age_and_policy(tmp_path, monkeypatch):
     })
     with pytest.raises(RuntimeError, match="created_ts=12345 policy_path=foreign-policy.json"):
         adaptive_training._claim_shared_alias_transition("candidate", "unused-token")
+
+
+def test_migration_guard_wait_outlasts_one_timeout_while_holder_is_alive(tmp_path, monkeypatch):
+    from sonder_runtime.adapters.filesystem.durable_locks import exclusive_file_lock
+
+    legacy = tmp_path / "old.db"
+    target = tmp_path / "memory.db"
+    legacy.write_bytes(b"old content")
+    guard = tmp_path / ".memory.db.legacy-migrate.guard"
+    monkeypatch.setattr(sonder_paths, "_LEGACY_DB_MIGRATION_WAIT_SECONDS", 0.15)
+    held = threading.Event()
+    release = threading.Event()
+
+    def hold():
+        with exclusive_file_lock(guard, timeout=5, purpose="test holder"):
+            held.set()
+            release.wait(5)
+
+    holder = threading.Thread(target=hold)
+    holder.start()
+    assert held.wait(5)
+    threading.Timer(0.6, release.set).start()
+    try:
+        sonder_paths._migrate_legacy_memory_db(legacy, target)
+    finally:
+        release.set()
+        holder.join(5)
+    assert target.read_bytes() == b"old content"

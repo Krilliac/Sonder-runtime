@@ -956,6 +956,12 @@ class ChatController extends ChangeNotifier {
   final Map<String, int> _streamWatermarks = <String, int>{};
 
   ClientSchemaEnvelope? get clientSchema => _clientSchema;
+
+  /// Why the last `/v1/client/schema` read failed, or null when it succeeded
+  /// or the server simply does not offer the schema (404). While set, stream
+  /// recovery is off, so diagnostics can show it.
+  String? _lastSchemaError;
+  String? get lastSchemaError => _lastSchemaError;
   Map<String, int> get streamWatermarks => Map.unmodifiable(_streamWatermarks);
 
   /// Bumped when the server/key/account changes. A status, mode or model
@@ -1230,6 +1236,7 @@ class ChatController extends ChangeNotifier {
       _schemaInFlight = false;
       _reconnectInFlight = false;
       _clientSchema = null;
+      _lastSchemaError = null;
       _streamWatermarks.clear();
       _syncingSessions = false;
       _syncSessionsFuture = null;
@@ -1464,9 +1471,9 @@ class ChatController extends ChangeNotifier {
     final generation = _backendGeneration;
     try {
       final schema = await _backend.fetchClientSchema();
-      if (_disposed || generation != _backendGeneration || schema == null) {
-        return null;
-      }
+      if (_disposed || generation != _backendGeneration) return null;
+      _lastSchemaError = null;
+      if (schema == null) return null;
       _clientSchema = schema;
       final advertised = {for (final s in schema.streams) s.streamId};
       _streamWatermarks.removeWhere((id, _) => !advertised.contains(id));
@@ -1475,8 +1482,14 @@ class ChatController extends ChangeNotifier {
       }
       _notify();
       return schema;
-    } catch (_) {
-      // Older server, unauthenticated, or offline: leave null.
+    } catch (e) {
+      // A null result means "unsupported" and is handled above. Anything
+      // thrown (401, oversize, parse failure, offline) is recorded so the
+      // disabled recovery is explained instead of silent.
+      if (!_disposed && generation == _backendGeneration) {
+        _lastSchemaError = e is SonderException ? e.message : e.toString();
+        debugPrint('client schema refresh failed: $_lastSchemaError');
+      }
       return null;
     } finally {
       if (generation == _backendGeneration) {

@@ -2,11 +2,36 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
+from pathlib import PurePosixPath, PureWindowsPath
 import re
 from typing import Mapping
 
 
 _SHA256 = re.compile(r"^[0-9a-f]{64}$")
+
+
+def validate_receipt_path(path: str) -> None:
+    """Strict install-time check: absolute local path, no UNC, traversal or streams.
+
+    Not run when a persisted receipt is decoded, so rows written before this
+    check existed still load; the registry applies it to every new install.
+    """
+    if not isinstance(path, str) or not path.strip() or len(path) > 4096:
+        raise ValueError("artifact path must be bounded non-empty text")
+    if any(ord(ch) < 32 for ch in path):
+        raise ValueError("artifact path must not contain control characters")
+    win = PureWindowsPath(path)
+    posix = PurePosixPath(path)
+    if path.startswith(("\\\\", "//")) or win.drive.startswith("\\\\"):
+        raise ValueError("artifact path must not be a UNC path")
+    if not (posix.is_absolute() or (bool(win.drive) and win.is_absolute())):
+        raise ValueError("artifact path must be an absolute local path")
+    parts = path.replace("\\", "/").split("/")
+    if ".." in parts or "." in parts:
+        raise ValueError("artifact path must not contain traversal segments")
+    tail = parts[1:] if win.drive else parts
+    if any(":" in segment for segment in tail if segment):
+        raise ValueError("artifact path must not contain alternate data streams")
 
 
 @dataclass(frozen=True, slots=True)
