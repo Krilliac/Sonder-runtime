@@ -55,6 +55,8 @@ sonder_runtime/adapters/execution/output_batching.py
 sonder_runtime/adapters/execution/persistent_terminal.py
 sonder_runtime/adapters/execution/sandbox.py
 sonder_runtime/adapters/execution/subagent_dispatch_verifier.py
+sonder_runtime/adapters/execution_tools/markup_check_worker.py
+sonder_runtime/adapters/execution_tools/web_code_checks.py
 sonder_runtime/adapters/external_mcp.py
 sonder_runtime/adapters/fanout_execution.py
 sonder_runtime/adapters/fanout_synthesis.py
@@ -320,6 +322,7 @@ sonder_runtime/application/capabilities/observability.py
 sonder_runtime/application/chat/__init__.py
 sonder_runtime/application/chat/admission_wait_status.py
 sonder_runtime/application/chat/bidi.py
+sonder_runtime/application/chat/code_review.py
 sonder_runtime/application/chat/handle_chat.py
 sonder_runtime/application/chat/handoff_receipts.py
 sonder_runtime/application/chat/honesty.py
@@ -546,6 +549,7 @@ sonder_runtime/application/server_core/loop_helpers.py
 sonder_runtime/application/server_core/memory_backfill.py
 sonder_runtime/application/server_core/orchestration_helpers.py
 sonder_runtime/application/server_core/slash_commands.py
+sonder_runtime/application/server_core/web_code_gate.py
 sonder_runtime/application/server_core/workspace_tools.py
 sonder_runtime/application/session/__init__.py
 sonder_runtime/application/session/checkpoints.py
@@ -855,6 +859,7 @@ sonder_runtime/domain/training/reproducible.py
 sonder_runtime/domain/updates/__init__.py
 sonder_runtime/domain/updates/models.py
 sonder_runtime/domain/verification_progress.py
+sonder_runtime/domain/web_code_gate_policy.py
 sonder_runtime/domain/worker_capacity.py
 sonder_runtime/interfaces/__init__.py
 sonder_runtime/interfaces/a2a/__init__.py
