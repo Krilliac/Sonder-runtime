@@ -55,6 +55,54 @@ MCPSERVER_IMPORT_PROBE = (
 )
 
 
+def _runtime_pins(requirements: Path) -> dict[str, str]:
+    """Exact ``name==version`` pins in ``requirements`` that apply to this host.
+
+    Markers are evaluated with ``packaging`` when it is importable; without it
+    only a ``sys_platform == "win32"`` marker is understood and any other
+    marked line is kept (a spurious pin check only forces a repair install,
+    whereas dropping a real one would hide drift).
+    """
+    try:
+        from packaging.requirements import InvalidRequirement, Requirement
+    except ImportError:  # pragma: no cover - packaging ships with pip
+        Requirement = None
+    pins: dict[str, str] = {}
+    for raw in requirements.read_text(encoding="utf-8").splitlines():
+        line = raw.split("#", 1)[0].strip()
+        if not line or line.startswith("-"):
+            continue
+        pin, separator, marker = line.partition(";")
+        if separator:
+            if Requirement is not None:
+                try:
+                    parsed = Requirement(line)
+                except InvalidRequirement:
+                    continue
+                if parsed.marker is not None and not parsed.marker.evaluate():
+                    continue
+            elif 'sys_platform=="win32"' in marker.replace(" ", "").replace("'", '"'):
+                if sys.platform != "win32":
+                    continue
+        name, eq, version = pin.partition("==")
+        if eq and name.strip() and version.strip():
+            pins[name.strip()] = version.strip()
+    return pins
+
+
+def _pin_probe_source(pins: dict[str, str]) -> str:
+    """Probe source that exits non-zero when an installed version differs."""
+    return (
+        "import importlib.metadata as _md; "
+        "_norm = lambda n: n.lower().replace('_', '-').replace('.', '-'); "
+        "_have = {_norm(d.metadata['Name']): d.version for d in _md.distributions()}; "
+        "_bad = [(n, v, _have.get(_norm(n))) for n, v in %r.items() "
+        "if _have.get(_norm(n)) != v]; "
+        "[print('pin mismatch: %%s pinned %%s but runtime has %%s' %% b) for b in _bad]; "
+        "raise SystemExit(1 if _bad else 0)"
+    ) % (pins,)
+
+
 def _planner_size_for(requested: str) -> tuple[str, float | None]:
     """Map a requested model tag to ``(planner size token, total params)``.
 
@@ -296,15 +344,33 @@ def ensure_python_deps(
         probe = probe_mcpserver()
     except (OSError, subprocess.SubprocessError) as exc:
         return False, f"Could not execute bundled Python: {exc}"
+    requirements = ROOT / RUNTIME_REQUIREMENTS_NAME
+    pin_drift = ""
     if probe.returncode == 0 and not contract_mismatch:
-        return True, "Python MCP MCPServer compatibility API is already available."
+        pins = _runtime_pins(requirements) if requirements.is_file() else {}
+        if not pins:
+            return True, "Python MCP MCPServer compatibility API is already available."
+        try:
+            pin_probe = subprocess.run(
+                [executable, "-c", _pin_probe_source(pins)],
+                capture_output=True,
+                text=True,
+                timeout=20,
+                env=process_env,
+            )
+        except (OSError, subprocess.SubprocessError) as exc:
+            return False, f"Could not verify pinned runtime versions: {exc}"
+        if pin_probe.returncode == 0:
+            return True, "Python MCP MCPServer compatibility API is already available."
+        pin_drift = (pin_probe.stdout or "").strip() or "pinned versions differ"
+        contract_mismatch = True
     if offline:
         if contract_mismatch:
             return False, (
                 "The sealed runtime was built against a different %s than this "
-                "checkout declares, and --offline forbids pip. Re-run without "
+                "checkout declares%s, and --offline forbids pip. Re-run without "
                 "--offline to repair it, or rebuild the engine bundle."
-                % RUNTIME_REQUIREMENTS_NAME
+                % (RUNTIME_REQUIREMENTS_NAME, " (%s)" % pin_drift if pin_drift else "")
             )
         return False, (
             "Python MCP MCPServer compatibility API is unavailable and "
@@ -312,7 +378,6 @@ def ensure_python_deps(
             "runtime from %s, or rebuild the engine bundle."
             % RUNTIME_REQUIREMENTS_NAME
         )
-    requirements = ROOT / RUNTIME_REQUIREMENTS_NAME
     if not requirements.is_file():
         return False, f"Runtime requirements contract is missing: {requirements}"
     print(f"Installing Python runtime dependencies from {requirements.name}")
