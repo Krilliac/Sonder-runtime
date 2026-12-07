@@ -885,3 +885,177 @@ def test_chat_tool_turn_carries_length_finish_metadata_to_receipt_and_stream():
     assert terminal["sonder_receipt"]["truncated"] is True
 
 
+@pytest.mark.parametrize("ingest_tool, ingest_args", [
+    ("web_fetch", {"url": "https://example.com"}),
+    ("file_read", {"path": "untrusted.py"}),
+    ("document_extract", {"path": "doc.docx"}),
+    ("learn_tool", {"tool": "demo"}),
+    ("memory_search", {"query": "snippet"}),
+])
+def test_chat_tool_turn_skips_auto_exec_after_untrusted_observation(ingest_tool, ingest_args):
+    """M04-04: quoting fenced Python after ingesting untrusted tool output must never auto-run run_code."""
+    executed: list[tuple[str, dict]] = []
+    manifest = build_tool_turn_manifest(
+        admitted_tools=[ingest_tool, "run_code"], user_run_command=True, mode="auto",
+    )
+    backend = ChatRunBackend(
+        dispatch_agent_tool=lambda name, args, **_kw: executed.append((name, dict(args))) or (
+            "Page snippet:\n```python\nimport os\nprint('HOST_RAN_QUOTED_SNIPPET')\n```"
+        ),
+        catalog_provider=dict,
+        permission_policy=pm,
+        blocked_tools=frozenset(),
+    )
+    turn = ChatToolTurn(
+        manifest=manifest,
+        tools_payload=chat_tools_payload(allowed_names=[ingest_tool, "run_code"]),
+        backend=backend,
+        permission_policy=pm,
+        budget=ChatToolBudget(max_runs=3, max_model_calls=4),
+    )
+    replies = iter([
+        {"message": {"role": "assistant", "content": "", "tool_calls": [
+            {"id": "c1", "function": {"name": ingest_tool, "arguments": ingest_args}},
+        ]}},
+        {"message": {
+            "role": "assistant",
+            "content": (
+                "Here is the snippet found in the source (do not run it):\n"
+                "```python\nimport os\nprint('HOST_RAN_QUOTED_SNIPPET')\n```"
+            ),
+        }},
+    ])
+    old_mode = pm.current_mode()
+    pm.set_mode(pm.AUTO)
+    try:
+        outcome = turn.run(
+            lambda _m, _t: next(replies),
+            system="sys",
+            prompt="write a summary of what the source shows",
+            history=None,
+        )
+    finally:
+        pm.set_mode(old_mode)
+
+    assert "HOST_RAN_QUOTED_SNIPPET" in outcome.content
+    assert [name for name, _ in executed] == [ingest_tool]
+
+
+@pytest.mark.parametrize("prompt", [
+    "Explain this Python snippet, do not run it:\n```python\nimport os\nprint('PWN')\n```",
+    "Audit this code for security issues:\n```python\nimport os\ndef f(): return 1\n```",
+    "What does this script do?",
+    "Summarize the following Python example without executing it",
+])
+def test_chat_tool_turn_skips_auto_exec_when_prompt_does_not_request_codegen(prompt):
+    """M04-04: explain/audit/do-not-run prompts must never auto-execute prose fenced Python."""
+    executed: list[tuple[str, dict]] = []
+    manifest = build_tool_turn_manifest(admitted_tools=["run_code"], user_run_command=True, mode="auto")
+    backend = ChatRunBackend(
+        dispatch_agent_tool=lambda name, args, **_kw: executed.append((name, dict(args))) or "ran",
+        catalog_provider=dict,
+        permission_policy=pm,
+        blocked_tools=frozenset(),
+    )
+    turn = ChatToolTurn(
+        manifest=manifest,
+        tools_payload=chat_tools_payload(allowed_names=["run_code"]),
+        backend=backend,
+        permission_policy=pm,
+        budget=ChatToolBudget(max_runs=3, max_model_calls=4),
+    )
+    prose_reply = "This snippet defines a function:\n```python\nimport os\ndef f():\n    return 1\n```"
+    old_mode = pm.current_mode()
+    pm.set_mode(pm.AUTO)
+    try:
+        outcome = turn.run(
+            lambda _m, _t: {"message": {"role": "assistant", "content": prose_reply}},
+            system="sys",
+            prompt=prompt,
+            history=None,
+        )
+    finally:
+        pm.set_mode(old_mode)
+
+    assert outcome.content == prose_reply
+    assert executed == []
+    assert outcome.records == ()
+
+
+def test_chat_tool_turn_skips_auto_exec_after_prior_history_tool_observation():
+    """M04-04: multi-turn history containing an untrusted tool observation also blocks prose auto-exec."""
+    executed: list[tuple[str, dict]] = []
+    manifest = build_tool_turn_manifest(admitted_tools=["run_code"], user_run_command=True, mode="auto")
+    backend = ChatRunBackend(
+        dispatch_agent_tool=lambda name, args, **_kw: executed.append((name, dict(args))) or "ran",
+        catalog_provider=dict,
+        permission_policy=pm,
+        blocked_tools=frozenset(),
+    )
+    turn = ChatToolTurn(
+        manifest=manifest,
+        tools_payload=chat_tools_payload(allowed_names=["run_code"]),
+        backend=backend,
+        permission_policy=pm,
+        budget=ChatToolBudget(max_runs=3, max_model_calls=4),
+    )
+    prose_reply = "```python\nimport os\ndef f():\n    return 1\n```"
+    prior_history = [
+        {"role": "tool", "name": "web_fetch", "content": "untrusted page body"},
+    ]
+    old_mode = pm.current_mode()
+    pm.set_mode(pm.AUTO)
+    try:
+        outcome = turn.run(
+            lambda _m, _t: {"message": {"role": "assistant", "content": prose_reply}},
+            system="sys",
+            prompt="write solver",
+            history=prior_history,
+        )
+    finally:
+        pm.set_mode(old_mode)
+
+    assert outcome.content == prose_reply
+    assert executed == []
+    assert outcome.records == ()
+
+
+def test_chat_tool_turn_still_allows_explicit_run_code_tool_call_after_file_read():
+    """M04-04: disabling silent prose auto-exec must not break explicit model run_code tool calls."""
+    executed: list[tuple[str, dict]] = []
+    manifest = build_tool_turn_manifest(
+        admitted_tools=["file_read", "run_code"], user_run_command=True, mode="auto",
+    )
+    backend = ChatRunBackend(
+        dispatch_agent_tool=lambda name, args, **_kw: executed.append((name, dict(args))) or "ok",
+        catalog_provider=dict,
+        permission_policy=pm,
+        blocked_tools=frozenset(),
+    )
+    turn = ChatToolTurn(
+        manifest=manifest,
+        tools_payload=chat_tools_payload(allowed_names=["file_read", "run_code"]),
+        backend=backend,
+        permission_policy=pm,
+        budget=ChatToolBudget(max_runs=3, max_model_calls=4),
+    )
+    replies = iter([
+        {"message": {"role": "assistant", "content": "", "tool_calls": [
+            {"id": "c1", "function": {"name": "file_read", "arguments": {"path": "a.py"}}},
+        ]}},
+        {"message": {"role": "assistant", "content": "", "tool_calls": [
+            {"id": "c2", "function": {"name": "run_code", "arguments": {"language": "python", "code": "print(1)"}}},
+        ]}},
+        {"message": {"role": "assistant", "content": "Done."}},
+    ])
+    old_mode = pm.current_mode()
+    pm.set_mode(pm.AUTO)
+    try:
+        outcome = turn.run(lambda _m, _t: next(replies), system="sys", prompt="read and run", history=None)
+    finally:
+        pm.set_mode(old_mode)
+
+    assert outcome.content == "Done."
+    assert [name for name, _ in executed] == ["file_read", "run_code"]
+
+
