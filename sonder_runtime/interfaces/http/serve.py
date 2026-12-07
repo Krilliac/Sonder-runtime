@@ -1468,8 +1468,7 @@ def _loop_global_operation_refusal(actions_json, context=None, *, _depth=0):
         system_operation_for=_http_system_operation_for, role_tool_refusal=_role_tool_refusal_reason,
         admin_authorized=_admin_authorized, authority_error=_system_operation_authority_error,
         nested_slash_refusal=_nested_slash_authority_refusal,
-        account_global_memory_refusal=_account_global_memory_refusal,
-        project_refusal=server.served_project_refusal, depth=_depth,
+        account_global_memory_refusal=_account_global_memory_refusal, project_refusal=server.served_project_refusal, depth=_depth,
     )
 
 
@@ -1737,11 +1736,7 @@ def _handle_slash(content, messages=None, state=None, project="", context=None,
     if cmd in ("/improve", "/improvements"):
         return server.system_improvement_report()
     if cmd in ("/agents", "/masterstatus"):
-        task_boundary_error = _account_task_boundary_refusal(
-            "master_status", {}, context,
-        )
-        if task_boundary_error:
-            return task_boundary_error
+        if (task_boundary_error := _account_task_boundary_refusal("master_status", {}, context)): return task_boundary_error
         return server.master_status()
     if cmd in (
         "/capacity", "/agentcapacity", "/agentcancel", "/cancelagents",
@@ -1754,18 +1749,10 @@ def _handle_slash(content, messages=None, state=None, project="", context=None,
             if task_boundary_error:
                 return task_boundary_error
         elif cmd in ("/agentcancel", "/cancelagents"):
-            task_boundary_error = _account_task_boundary_refusal(
-                "master_cancel", {}, context,
-            )
-            if task_boundary_error:
-                return task_boundary_error
+            if (task_boundary_error := _account_task_boundary_refusal("master_cancel", {}, context)): return task_boundary_error
         return _control()
     if cmd in ("/activity", "/tools"):
-        task_boundary_error = _account_task_boundary_refusal(
-            "activity_status", {}, context,
-        )
-        if task_boundary_error:
-            return task_boundary_error
+        if (task_boundary_error := _account_task_boundary_refusal("activity_status", {}, context)): return task_boundary_error
         return server.activity_status()
     if cmd in ("/test", "/digest", "/build", "/fix-build", "/crash", "/profile"):
         return _developer_chat_reply(cmd, arg, context)

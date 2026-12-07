@@ -2576,12 +2576,7 @@ def _build_system(system, trace, persona, model="", cloud=False, provider=None, 
         trace_text = _prompts.render("trace_instructions")
         effective_system = "%s\n\n%s" % (system, trace_text) if system else trace_text
     from sonder_runtime.application.tasks.account_scope import active_task_account_scope
-    if (
-        cloud
-        or _provider_bridge.is_hosted(provider)
-        or account_scoped
-        or active_task_account_scope() is not None
-    ):  # hosted/account: no local profile/goal
+    if cloud or _provider_bridge.is_hosted(provider) or account_scoped or active_task_account_scope() is not None:  # hosted/account: no local profile/goal
         return _join_system_parts(
             _runtime_identity_block(model, cloud, provider), effective_system,
         )
@@ -8201,12 +8196,7 @@ def context_health(session: str = "", project: str = "") -> str:
 @mcp.tool()
 def activity_status(include_events: bool = True) -> str:
     """Show active and most recent observable response activity."""
-    _maybe_live_reload()
-    if active_task_account_scope() is not None:
-        return (
-            "refused /activity_status: global activity status is local-operator only; "
-            "use your owner-scoped feed."
-        )
+    if (_global_refusal := _loop_helpers_core.account_global_state_refusal("activity_status", _maybe_live_reload, active_task_account_scope)): return _global_refusal
     return _format_activity_status(activity_tracker.snapshot(), include_events)
 
 
@@ -9360,12 +9350,7 @@ def master_orchestrate(
 @mcp.tool()
 def master_status(include_finished: bool = True, limit: int = 20) -> str:
     """Show live master/subagent activity, token estimates, and recent actions."""
-    _maybe_live_reload()
-    if active_task_account_scope() is not None:
-        return (
-            "refused /master_status: account-scoped task state is not available for "
-            "global fleet status."
-        )
+    if (_global_refusal := _loop_helpers_core.account_global_state_refusal("master_status", _maybe_live_reload, active_task_account_scope)): return _global_refusal
     return master_orchestrator.format_snapshot(
         master_orchestrator.snapshot(include_finished=include_finished, limit=limit)
     )
@@ -9427,12 +9412,7 @@ def master_capacity(requested_agents: int = 0, worker_cap: int = 0) -> str:
 @mcp.tool()
 def master_cancel(agent_id: str) -> str:
     """Cooperatively cancel one active agent/master prefix or all active agents."""
-    _maybe_live_reload()
-    if active_task_account_scope() is not None:
-        return (
-            "refused /master_cancel: account-scoped task state is not available for "
-            "global fleet cancellation."
-        )
+    if (_global_refusal := _loop_helpers_core.account_global_state_refusal("master_cancel", _maybe_live_reload, active_task_account_scope)): return _global_refusal
     selector = str(agent_id or "").strip()
     if not selector:
         return "ERROR: agent_id is required; pass an exact ID, unique prefix, or 'all'."
@@ -15239,16 +15219,9 @@ def _loop_dispatch(action):
             return {**_loop_text_result("master_orchestrate", project_refusal), "ok": False}
         return _loop_text_result("master_orchestrate", master_orchestrate(**_kw("master_orchestrate", action)))
     if action_type in ("work", "agent", "workbench_agent"):
-        project_refusal = served_project_refusal(action.get("project", ""))
-        if project_refusal:
-            return {**_loop_text_result("workbench_agent", project_refusal), "ok": False}
+        if (project_refusal := served_project_refusal(action.get("project", ""))): return {**_loop_text_result("workbench_agent", project_refusal), "ok": False}
         with _restricted_tool_lane.suppressed():  # a model chose this action: never a restricted entry
-            return _loop_text_result(
-                "workbench_agent",
-                workbench_agent(
-                    **_kw("workbench_agent", action, host_location_consent=_env_location_consent()),
-                ),
-            )
+            return _loop_text_result("workbench_agent", workbench_agent(**_kw("workbench_agent", action, host_location_consent=_env_location_consent())))
     if action_type == "workspace_inventory":
         return _loop_text_result("workspace_inventory", workspace_inventory(**_kw("workspace_inventory", action)))
     if action_type == "directory_tree":

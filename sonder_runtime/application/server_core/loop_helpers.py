@@ -467,3 +467,28 @@ def format_unknown_loop_result(
         "summary": "unknown action type",
         "output": "Valid action types: %s." % ", ".join(valid_types),
     }
+
+
+_ACCOUNT_GLOBAL_STATE_REFUSALS: dict[str, str] = {
+    "activity_status": (
+        "refused /activity_status: global activity status is local-operator only; "
+        "use your owner-scoped feed."
+    ),
+    "master_status": (
+        "refused /master_status: account-scoped task state is not available for "
+        "global fleet status."
+    ),
+    "master_cancel": (
+        "refused /master_cancel: account-scoped task state is not available for "
+        "global fleet cancellation."
+    ),
+}
+
+
+def account_global_state_refusal(tool_name: str, live_reload: Any, account_scope: Any) -> str:
+    """Run ``live_reload()`` first, then return the refusal text for ``tool_name`` when an
+    account scope is active (``account_scope()`` is not None), else ``""``."""
+    live_reload()
+    if account_scope() is not None:
+        return _ACCOUNT_GLOBAL_STATE_REFUSALS[tool_name]
+    return ""
