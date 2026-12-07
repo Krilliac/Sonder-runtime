@@ -38,6 +38,8 @@ String appControlError(Object error) {
     // work (HTTP 503). Nothing was resumed or closed (plan P1-11).
     'APP_RECOVERY_UNAVAILABLE' =>
       'Recovery is unavailable on this server right now. Nothing was resumed or closed; the interrupted work stays on the PC. Refresh later, or resume or close it from the console.',
+    'APP_RECOVERY_BUSY' || 'APP_WORK_BUSY' =>
+      'The server is busy with another managed work or recovery step. Wait a moment, then try again.',
     'INVALID_LABEL' =>
       'Use at most 256 UTF-8 bytes without control characters.',
     'PASSWORD_REQUIRED' => 'Enter your account password.',

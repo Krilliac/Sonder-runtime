@@ -182,6 +182,12 @@ def test_no_tool_plan_allows_reaches_the_unconfined_root_resolver():
             src = inspect.getsource(getattr(fn, "fn", fn))
         except (OSError, TypeError):
             continue
+        # Follow one level of private server helpers (test_discover resolves
+        # its root through _static_test_discover).
+        for helper in set(re.findall(r"\b(_[A-Za-z0-9_]+)\(", src)):
+            helper_fn = getattr(server, helper, None)
+            if inspect.isfunction(helper_fn) and helper_fn.__module__ == server.__name__:
+                src += "\n" + inspect.getsource(helper_fn)
         if any(re.search(r"harness_tools\.%s\b" % u, src) for u in users):
             reached.append(tool)
     assert "test_discover" in reached, reached

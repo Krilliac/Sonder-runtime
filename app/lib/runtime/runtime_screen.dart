@@ -14,6 +14,7 @@ import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 
 import '../api.dart';
+import '../chat/links.dart' show externalLinkOpener;
 import '../local_manager.dart';
 import '../models.dart';
 import '../settings.dart';
@@ -320,6 +321,8 @@ class _RuntimeScreenState extends State<RuntimeScreen>
         baseUrl: s.serverUrl,
         apiKey: s.apiKey,
         accountSession: s.accountSession,
+        chatTimeout: Duration(seconds: s.chatTimeoutSeconds),
+        streamStallTimeout: Duration(seconds: s.streamStallSeconds),
       );
 
   SonderLauncherApi get _launcherApi => SonderLauncherApi(
@@ -987,7 +990,8 @@ class _RuntimeScreenState extends State<RuntimeScreen>
     }
     final entries = counts.entries.toList()
       ..sort((a, b) => b.value.compareTo(a.value));
-    final shown = entries.take(5).map((e) => '${e.key} (${e.value})').join(', ');
+    final shown =
+        entries.take(5).map((e) => '${e.key} (${e.value})').join(', ');
     return entries.length > 5 ? '$shown, +${entries.length - 5} more' : shown;
   }
 
@@ -1283,7 +1287,8 @@ class _RuntimeScreenState extends State<RuntimeScreen>
       setState(() {
         _bulkRevoking = false;
         _approvalOutcomes['_bulk'] = preFailure ??
-            const ActionOutcome(StatusKind.note, 'No open approvals to revoke.');
+            const ActionOutcome(
+                StatusKind.note, 'No open approvals to revoke.');
       });
       await _loadExtras();
       return;
@@ -1349,8 +1354,8 @@ class _RuntimeScreenState extends State<RuntimeScreen>
           'Revoked all $revokedCount open approval${revokedCount == 1 ? '' : 's'}.',
           word: 'done');
     } else if (revokedCount == 0) {
-      outcome = ActionOutcome.failed('No approvals were revoked',
-          detail: stopDetail);
+      outcome =
+          ActionOutcome.failed('No approvals were revoked', detail: stopDetail);
     } else {
       outcome = ActionOutcome(
         StatusKind.warn,
@@ -1381,8 +1386,7 @@ class _RuntimeScreenState extends State<RuntimeScreen>
           : const {401, 403}.contains(error.httpStatus)
               ? const ActionOutcome(
                   StatusKind.warn, SonderStrings.approvalsNeedAdmin)
-              : ActionOutcome.failed('Could not revoke',
-                  detail: error.message);
+              : ActionOutcome.failed('Could not revoke', detail: error.message);
     } finally {
       _approvalBusy.remove(nonce);
     }
@@ -1813,8 +1817,8 @@ class _RuntimeScreenState extends State<RuntimeScreen>
     } on SonderException catch (error) {
       result = LocalActionResult(false, error.message);
     } catch (error) {
-      result = LocalActionResult(
-          false, RequestFailure.read(error, resource: label.toLowerCase()).message);
+      result = LocalActionResult(false,
+          RequestFailure.read(error, resource: label.toLowerCase()).message);
     }
     if (!mounted || generation != _statusGeneration) return;
     final stopped = !result.ok && _stoppedWaitingByUser && id == 'server';
@@ -2158,7 +2162,8 @@ class _RuntimeScreenState extends State<RuntimeScreen>
   }
 
   bool get _hasUpdates =>
-      _hostAdminAllowed && (_updateStatus != null || _extensionRegistry != null);
+      _hostAdminAllowed &&
+      (_updateStatus != null || _extensionRegistry != null);
 
   bool get _hostAdminAllowed {
     final features =
@@ -2169,7 +2174,8 @@ class _RuntimeScreenState extends State<RuntimeScreen>
   }
 
   bool get _hostBypassAllowed {
-    final bypass = _info?.hostBypassAllowed ?? _info?.capabilities?.hostBypassAllowed;
+    final bypass =
+        _info?.hostBypassAllowed ?? _info?.capabilities?.hostBypassAllowed;
     if (bypass != null) return bypass;
     final features = _info?.allowedFeatures;
     if (features != null) return features.hostBypass;

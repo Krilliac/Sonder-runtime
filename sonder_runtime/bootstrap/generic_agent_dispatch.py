@@ -21,7 +21,7 @@ from ..domain.tools.builtin_traits import builtin_traits as _builtin_traits
 # authoritative. The generic path must never create recursive agent runs.
 RECURSIVE_ENTRYPOINTS = frozenset({
     "sonder", "agent", "workbench_agent", "loop", "offload",
-    "delegate_task", "spawn_agents",
+    "delegate_task", "spawn_agents", "agent_workflow",
     "master_orchestrate", "master_retry", "master_cancel", "master",
     "workflow_run", "agent_lane", "computer_task",
 })

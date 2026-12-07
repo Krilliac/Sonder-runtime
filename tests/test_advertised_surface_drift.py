@@ -86,6 +86,17 @@ def test_agent_help_and_file_check_have_complete_guarded_surfaces():
     assert "file_check" not in _help_advertised(server._agent_tool_help(cloud=True))
 
 
+def test_hosted_agents_cannot_read_workspace_artifact_metadata_through_verify_artifact():
+    """verify_artifact returns the resolved local path, size, sha256 and provenance
+    path of a workspace file -- the same host data image_inspect and file_digest are
+    denied for -- so a hosted run must be refused it, unsafe or not."""
+    assert "verify_artifact" in server._CLOUD_AGENT_LOCAL_ONLY_TOOLS
+    for unsafe in (False, True):
+        error = server._cloud_agent_tool_policy_error("verify_artifact", unsafe=unsafe)
+        assert error and "HOST POLICY" in error
+    assert "verify_artifact" not in _help_advertised(server._agent_tool_help(cloud=True))
+
+
 # Floors, not expected values: they exist so an empty extractor fails loudly
 # instead of satisfying every subset assertion below.
 _MIN_REGISTERED_TOOLS = 150

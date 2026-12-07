@@ -1931,6 +1931,32 @@
     },
     {
       "function": {
+        "description": "Load bounded SKILL.md content for one discovered skill from the scoped skill catalog, read-only",
+        "name": "load_skill",
+        "parameters": {
+          "additionalProperties": false,
+          "properties": {
+            "max_bytes": {
+              "maximum": 65536,
+              "minimum": 1,
+              "type": "integer"
+            },
+            "name": {
+              "maxLength": 128,
+              "minLength": 1,
+              "type": "string"
+            }
+          },
+          "required": [
+            "name"
+          ],
+          "type": "object"
+        }
+      },
+      "type": "function"
+    },
+    {
+      "function": {
         "description": "Inspect a bounded log file",
         "name": "log_inspect",
         "parameters": {

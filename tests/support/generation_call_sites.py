@@ -1092,7 +1092,7 @@ _ENTRIES = [
     ("runtime/server.py", "_game_generate_result", "sonder", 1, EXEC,
      "game code is compiled and run; both callers refuse first",
      ("runtime/server.py::game_generate_and_test", "runtime/server.py::game_generation_campaign")),
-    ("runtime/server.py", "_gate_answer_code._repair", "_make_generate", 1, EXEC, "repaired code is run"),
+    ("runtime/server.py", "_gate_answer_code._generate", "_make_generate", 1, EXEC, "repaired or bug-reviewed code is run"),
     ("runtime/server.py", "_generate_text", "_make_tier_generate", 1, CHOKE, "forwards text_only"),
     ("runtime/server.py", "_internal_generate_for_route", "_generate_text", 1, TEXT,
      "titles and history summaries"),
