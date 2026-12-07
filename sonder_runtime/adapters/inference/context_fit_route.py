@@ -23,6 +23,7 @@ calling thread; the only shared state is the gateway's profile cache
 """
 from __future__ import annotations
 
+import logging
 import os
 import threading
 from collections.abc import Callable, Mapping
@@ -45,6 +46,8 @@ import sonder_runtime.adapters.inference.launch_profile_cache as launch_profile_
 
 # Tiers a too-long turn may be moved off.  ``sonder`` is the default local
 # alias route; an exact model pin (any other label) is never rerouted.
+logger = logging.getLogger(__name__)
+
 _ELIGIBLE_REROUTE = frozenset(_rules.LOCAL_TIERS) | {"sonder"}
 PROVIDER_OLLAMA = "ollama"
 PROVIDER_INFERENCE = "sonder_inference"
@@ -67,7 +70,7 @@ REFINE_BAND = (0.25, 2.0)
 ENV_TRUNCATION_PREVIEW = "SONDER_SI_TRUNCATION_PREVIEW"
 _PREVIEW_ON_VALUES = frozenset({"1", "true", "yes", "on"})
 MAX_TRUNCATION_PREVIEW_TOKENS = 64
-# The preview tokenizes only this many trailing characters of the prompt, never
+# The preview tokenizes only this many leading characters (the head) of the prompt, never
 # the whole (by definition oversized) turn: twice the preview's character budget.
 _PREVIEW_INPUT_CHARS = MAX_TRUNCATION_PREVIEW_TOKENS * _context_budget.DEFAULT_CHARS_PER_TOKEN * 2
 
@@ -282,8 +285,9 @@ def _build_truncation_preview(
 ) -> _context_budget.TruncationPreview | None:
     """Render an opt-in bounded truncation preview via ``context_budget`` + SI ``/v1/detokenize``.
 
-    The preview covers the tail of the prompt (the newest text, which a
-    truncation keeps) and only that bounded tail is sent to ``/v1/tokenize``.
+    The preview shows the head of the prompt text (``preview_truncated_text``
+    keeps the first tokens) and only the first ``_PREVIEW_INPUT_CHARS`` characters
+    are sent to ``/v1/tokenize``.
     It follows ``SONDER_SI_TOKENIZE``: switched off, no SI call is made.
     """
     from .si_tokenize import enabled as tokenize_enabled
@@ -297,7 +301,7 @@ def _build_truncation_preview(
         settings = config_from_env(env)
         model = str(settings.tier_models.get(tier, settings.model))
         text, _messages = _prompt_text(prompt, history)
-        text = text[-_PREVIEW_INPUT_CHARS:]
+        text = text[:_PREVIEW_INPUT_CHARS]
         preview_budget = min(int(context_tokens), MAX_TRUNCATION_PREVIEW_TOKENS)
         return _context_budget.preview_truncated_text(
             text,
@@ -305,7 +309,10 @@ def _build_truncation_preview(
             gateway=_tokenize_gateway(),
             model=model,
         )
-    except Exception:  # noqa: BLE001 - optional preview must never fail routing
+    except Exception as exc:  # noqa: BLE001 - optional preview must never fail routing
+        logger.debug(
+            "truncation preview unavailable (%s: %s)", type(exc).__name__, exc,
+        )
         return None
 
 
