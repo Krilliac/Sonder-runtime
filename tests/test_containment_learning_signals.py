@@ -791,11 +791,10 @@ def test_direct_operator_loop_still_runs_learn_preference(monkeypatch, mode_sand
 @pytest.mark.parametrize("role", ["user", "developer"])
 @pytest.mark.parametrize("action", ["memory_privacy_repair", "memory_quality_repair"])
 def test_loop_spelling_meets_the_same_role_boundary_as_the_tool_route(role, action):
-    """`/loop [{"type": X}]` and `/X` agree on the served-role boundary for a
-    given account: both pass the role layer (developer) or both are refused
-    for lack of it (user). The remaining default-mode refusal on the direct
-    route is the permission gate, which `server.loop` applies per action
-    (see test_loop_dispatch_refuses_memory_repair_in_default_mode)."""
+    """`/loop [{"type": X}]` and `/X` agree on the hosted-account boundary:
+    the repair tools rewrite the shared lesson table, so both spellings are
+    refused as local-operator-only global memory work for every account role,
+    before the role layer or the permission gate is consulted."""
     import json
     import sonder_runtime.interfaces.http.serve as serve
     ctx = _http_context(role)
@@ -803,8 +802,8 @@ def test_loop_spelling_meets_the_same_role_boundary_as_the_tool_route(role, acti
     via_loop = serve._loop_global_operation_refusal(
         json.dumps([{"type": action}]), ctx,
     )
-    assert ("authorization" in direct) == ("authorization" in via_loop), (direct, via_loop)
-    assert ("authorization" in via_loop) == (role == "user"), via_loop
+    assert "global memory tool is local-operator only" in direct, direct
+    assert "global memory tool is local-operator only" in via_loop, via_loop
 
 
 @pytest.mark.parametrize("action", ["memory_privacy_repair", "memory_quality_repair"])

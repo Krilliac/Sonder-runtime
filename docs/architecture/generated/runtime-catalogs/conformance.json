@@ -3201,6 +3201,34 @@
       "input_schema": {
         "additionalProperties": false,
         "properties": {
+          "max_bytes": {
+            "maximum": 65536,
+            "minimum": 1,
+            "type": "integer"
+          },
+          "name": {
+            "maxLength": 128,
+            "minLength": 1,
+            "type": "string"
+          }
+        },
+        "required": [
+          "name"
+        ],
+        "type": "object"
+      },
+      "name": "load_skill",
+      "surfaces": {
+        "cli": "load_skill",
+        "client": "load_skill",
+        "mcp": "load_skill",
+        "openai": "load_skill"
+      }
+    },
+    {
+      "input_schema": {
+        "additionalProperties": false,
+        "properties": {
           "path": {
             "minLength": 1,
             "type": "string"

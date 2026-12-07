@@ -1,3 +1,4 @@
+import contextlib
 import logging
 
 import pytest
@@ -331,6 +332,14 @@ def test_direct_mcp_clamps_finite_resource_boundaries(
     )
     monkeypatch.setattr(
         server.isolated_runner, "_project_identity", lambda _project: ()
+    )
+    # The faked identity cannot match a real descriptor, and the POSIX pin
+    # compares fstat() of the opened directory rather than calling
+    # _project_identity, so the pin is stubbed too: this test is about limit
+    # clamping, and the pin has its own tests in test_isolated_runner.py.
+    monkeypatch.setattr(
+        server.isolated_runner, "_pin_project",
+        lambda _project, _identity: contextlib.nullcontext(),
     )
     def fake_run(argv, _runtime_name, _runtime_path, _runtime_prefix, _name,
                  _stdin, timeout, output_limit, *_rest):

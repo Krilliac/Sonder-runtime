@@ -2,6 +2,7 @@ import 'dart:convert';
 
 import 'package:http/http.dart' as http;
 
+import 'context_defaults.dart';
 import 'api/transport.dart' show requestGet, requestPost;
 import 'local_manager_models.dart';
 
@@ -24,7 +25,7 @@ class LocalManager {
   static Future<String> readLogTail(String path, {int maxLines = 40}) async =>
       '';
   static Map<String, String> processEnvironment(
-          {bool allowHosted = false, String contextSize = '8192'}) =>
+          {bool allowHosted = false, String contextSize = contextSizeDefault}) =>
       const {};
   static Future<bool> defaultServerReachable() async => false;
   static Future<bool> waitForServer({
@@ -50,11 +51,11 @@ class LocalManager {
       engineBundle: false,
       defaultServerReachable: false);
   static Future<LocalActionResult> setupEngine(
-          {bool allowHosted = false, String contextSize = '8192'}) async =>
+          {bool allowHosted = false, String contextSize = contextSizeDefault}) async =>
       const LocalActionResult(false, unavailableMessage);
   static Future<LocalActionResult> startServer({
     bool allowHosted = false,
-    String contextSize = '8192',
+    String contextSize = contextSizeDefault,
     bool persistOnAppClose = false,
     Duration readyTimeout = const Duration(seconds: 25),
     Future<bool> Function()? managedReachabilityProbe,
