@@ -9,6 +9,7 @@ from __future__ import annotations
 
 from sonder_runtime.application.ports.runtime_threads import ThreadPoolExecutor as owned_runtime_pool
 from contextlib import nullcontext, contextmanager
+from collections import deque
 from collections.abc import Mapping
 from dataclasses import replace
 from functools import wraps
@@ -65,7 +66,7 @@ from ..ports.tool_registry import ToolSchemaSelection
 from ..context_integration import ContextPlanningFacade
 from ..context_planner import CONTEXT_SECTIONS, ModelContext
 from ..context_manifests import ContextRecord
-from ..live_context import LiveAgentContextProducer
+from ..live_context import LiveAgentContextProducer, bound_live_context
 from ..execution.resume_reality import (
     ResumeBarrier,
     bound as bound_resume_barrier,
@@ -83,6 +84,7 @@ _LANE_TOOLS = frozenset(
         "directory_tree",
         "file_find",
         "text_search",
+        "load_skill",
         "write_file",
         "edit_file",
         "make_directory",
@@ -94,7 +96,14 @@ _LANE_TOOLS = frozenset(
 
 # Lane tools that only read. Every other lane tool changes the workspace.
 _LANE_READ_TOOLS = frozenset(
-    {"read_file", "file_read_range", "directory_tree", "file_find", "text_search"}
+    {
+        "read_file",
+        "file_read_range",
+        "directory_tree",
+        "file_find",
+        "text_search",
+        "load_skill",
+    }
 )
 # Workspace files the live context producer reloads as "Authoritative project
 # context" in the system prompt of every later turn (instruction_discovery's
@@ -157,6 +166,15 @@ def _retain_history_with_hysteresis(timeline, protected_count, cursor=None):
         # quantum. Keep its newest tool evidence whenever even one slot fits.
         drop = max(excess, min(drop, max(0, (len(ordinary) - 1) // 4) * 4))
     return ordinary[drop:], None
+
+
+def _index_recent_tool_context(recent_tool_context):
+    """Index bounded recent tool context entries by call_id in sequence order."""
+    indexed = {}
+    for sequence, source_call_id, item in recent_tool_context:
+        if isinstance(source_call_id, str) and source_call_id:
+            indexed.setdefault(source_call_id, deque()).append((sequence, item))
+    return indexed
 
 
 def _instruction_path(path, root):
@@ -2103,6 +2121,7 @@ class AgentLaneService:
                 summary=summary_range.model_authored,
             )
 
+        tool_context_by_call_id = _index_recent_tool_context(recent_tool_context)
         matched_tool_context = set()
         completed_calls = {
             event.payload.get("call_id") for event in canonical_events
@@ -2162,8 +2181,10 @@ class AgentLaneService:
                     # The canonical tool.result is already represented at its
                     # source sequence; avoid duplicating it on completion.
                     continue
-                for sequence, source_call_id, item in recent_tool_context:
-                    if source_call_id == call_id and sequence not in matched_tool_context:
+                candidates = tool_context_by_call_id.get(call_id)
+                while candidates:
+                    sequence, item = candidates.popleft()
+                    if sequence not in matched_tool_context:
                         add_history(event.sequence, item)
                         matched_tool_context.add(sequence)
                         break
@@ -3124,7 +3145,12 @@ class AgentLaneService:
                     int(lane["revision"]),
                     str(lane["workspace_root"]),
                 ))
-            with binding_context:
+            live_scope = (
+                bound_live_context(self._live_context)
+                if self._live_context is not None
+                else nullcontext()
+            )
+            with binding_context, live_scope:
                 receipt = self.tools.execute(request)
         if (barrier is not None and not has_mutating_effects(effects) and getattr(receipt, "success", False)
                 and name in {"file_read", "read_file", "file_read_range", "directory_tree", "file_find", "text_search"}):

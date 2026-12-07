@@ -133,6 +133,21 @@ void main() {
   });
 
   group('overview rows', () {
+    test('a restricted status is not reported as a healthy server', () {
+      final rows = overviewRows(
+        serverUrl: 'http://192.168.1.20:11435',
+        info: restrictedSystemInfo(),
+        offline: false,
+        now: runtimeNow,
+      );
+      final server = rows.firstWhere((row) => row.label == 'Server');
+      expect(server.status, isNot(StatusKind.ok));
+      expect(server.status.isProblem, isFalse);
+      expect(server.value, isNot(contains('restricted')));
+      expect(server.value, contains('administrator'));
+      expect(server.value, startsWith('192.168.1.20:11435'));
+    });
+
     test('healthy server with a running work run and pending approval', () {
       final rows = overviewRows(
         serverUrl: 'http://192.168.1.20:11435',
@@ -1648,6 +1663,32 @@ void main() {
           findsOneWidget);
       await tester.pump(const Duration(seconds: 3));
     }, () => client);
+  });
+
+  testWidgets('Memory says diagnostics are unavailable on a restricted status',
+      (tester) async {
+    await pumpRuntime(tester, info: restrictedSystemInfo(), category: 'memory');
+    expect(find.byKey(const Key('memory-report-memory-tiers')), findsNothing);
+    expect(find.text('(empty)'), findsNothing);
+    expect(find.byKey(const Key('memory-reports-restricted')), findsOneWidget);
+    expect(find.textContaining('administrator'), findsWidgets);
+  });
+
+  testWidgets('Developer explains a restricted status instead of echoing it',
+      (tester) async {
+    await pumpRuntime(tester,
+        info: restrictedSystemInfo(), category: 'developer');
+    expect(find.byKey(const Key('raw-status')), findsNothing);
+    expect(find.byKey(const Key('raw-status-restricted')), findsOneWidget);
+  });
+
+  testWidgets('a full status still shows its raw reports', (tester) async {
+    await pumpRuntime(tester, info: healthySystemInfo(), category: 'memory');
+    expect(find.byKey(const Key('memory-report-memory-tiers')), findsOneWidget);
+    expect(find.byKey(const Key('memory-reports-restricted')), findsNothing);
+    await openCategory(tester, 'developer');
+    expect(find.byKey(const Key('raw-status')), findsOneWidget);
+    expect(find.byKey(const Key('raw-status-restricted')), findsNothing);
   });
 
   testWidgets('polls pause while the shell shows another destination',

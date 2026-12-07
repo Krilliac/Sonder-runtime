@@ -375,7 +375,7 @@ def test_embed_passes_through_without_a_check(catalog):
 def test_nothing_else_is_reachable_through_the_wrapper(catalog):
     inner, tool = tool_gateway()
     public = sorted(name for name in dir(tool) if not name.startswith("_"))
-    assert public == ["embed", "generate", "resolve_route"]
+    assert public == ["embed", "generate", "infill", "resolve_route"]
     assert not hasattr(tool, "other_entry_point")
     with pytest.raises(AttributeError):
         tool.other_entry_point()

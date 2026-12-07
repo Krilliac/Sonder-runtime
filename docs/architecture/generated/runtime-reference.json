@@ -1,6 +1,6 @@
 {
   "capabilities": {
-    "catalog_digest": "16d2303ef0dc2dec31ce263ae3e3335c28216fa98e6ceb73e3bb6f0f0fc85af6",
+    "catalog_digest": "7b7fb91b131f74772e8b45ffb9112754d98d38d82d43c40427486d566e4f7c80",
     "operational": {
       "compute": {
         "configured_peer_count": "integer",
@@ -70,7 +70,7 @@
     "schema": "sonder-runtime-capability-reference-v1",
     "sdk": {
       "authorization": "runtime-evaluated",
-      "catalog_digest": "16d2303ef0dc2dec31ce263ae3e3335c28216fa98e6ceb73e3bb6f0f0fc85af6",
+      "catalog_digest": "7b7fb91b131f74772e8b45ffb9112754d98d38d82d43c40427486d566e4f7c80",
       "mcp_versions": [
         "2025-11-25",
         "2025-06-18",
@@ -407,6 +407,75 @@
             "type": "object"
           },
           "name": "agent_lane"
+        },
+        {
+          "description": "Run a bounded multi-role agent workflow with optional speculative hypothesis fan-in over durable child lineage.\n\nroles: ordered subset of the default chain (explorer, architect, editor, verifier, reviewer, integrator); aliases scout/researcher/general, planner/plan, coder/code, tester/build-test. Omit for the whole chain. timeout_seconds applies to each role step and each hypothesis child; the workflow deadline is that value times the number of steps.",
+          "effects": [],
+          "execution_class": "pure",
+          "input_schema": {
+            "properties": {
+              "allow_write": {
+                "default": false,
+                "title": "Allow Write",
+                "type": "boolean"
+              },
+              "hypotheses": {
+                "anyOf": [
+                  {
+                    "items": {
+                      "type": "string"
+                    },
+                    "type": "array"
+                  },
+                  {
+                    "type": "string"
+                  }
+                ],
+                "default": "",
+                "title": "Hypotheses"
+              },
+              "prompt": {
+                "title": "Prompt",
+                "type": "string"
+              },
+              "roles": {
+                "anyOf": [
+                  {
+                    "items": {
+                      "type": "string"
+                    },
+                    "type": "array"
+                  },
+                  {
+                    "type": "string"
+                  }
+                ],
+                "default": "",
+                "title": "Roles"
+              },
+              "timeout_seconds": {
+                "default": 120.0,
+                "title": "Timeout Seconds",
+                "type": "number"
+              },
+              "workflow_id": {
+                "default": "",
+                "title": "Workflow Id",
+                "type": "string"
+              },
+              "workspace_root": {
+                "default": "",
+                "title": "Workspace Root",
+                "type": "string"
+              }
+            },
+            "required": [
+              "prompt"
+            ],
+            "title": "agent_workflowArguments",
+            "type": "object"
+          },
+          "name": "agent_workflow"
         },
         {
           "description": "Show which learned lessons would be applied to a task.",
@@ -1791,6 +1860,45 @@
             "type": "object"
           },
           "name": "code_graph"
+        },
+        {
+          "description": "Fill in the middle of code: given the text before the cursor (prefix) and after it (suffix), return the code the bound tier model (default 'code') writes between them using fill-in-the-middle. Read-only: it returns text and never writes files. Fails clearly when the bound model's server does not advertise the 'fim' capability.",
+          "effects": [],
+          "execution_class": "pure",
+          "input_schema": {
+            "properties": {
+              "language": {
+                "default": "",
+                "title": "Language",
+                "type": "string"
+              },
+              "max_tokens": {
+                "default": 128,
+                "title": "Max Tokens",
+                "type": "integer"
+              },
+              "prefix": {
+                "title": "Prefix",
+                "type": "string"
+              },
+              "suffix": {
+                "default": "",
+                "title": "Suffix",
+                "type": "string"
+              },
+              "tier": {
+                "default": "code",
+                "title": "Tier",
+                "type": "string"
+              }
+            },
+            "required": [
+              "prefix"
+            ],
+            "title": "code_infillArguments",
+            "type": "object"
+          },
+          "name": "code_infill"
         },
         {
           "description": "Compute bounded language LOC, TODO/FIXME markers, largest files, and complexity hotspots.",
@@ -7166,6 +7274,53 @@
           "name": "repo_log"
         },
         {
+          "description": "Build a bounded, token-budgeted ranked repository symbol map with SHA-256 file evidence and relation hits. Read-only: indexes guarded repository files without executing code, starting subprocesses, or accessing the network.",
+          "effects": [],
+          "execution_class": "pure",
+          "input_schema": {
+            "properties": {
+              "glob": {
+                "default": "*",
+                "title": "Glob",
+                "type": "string"
+              },
+              "language": {
+                "default": "",
+                "title": "Language",
+                "type": "string"
+              },
+              "max_files": {
+                "default": 200,
+                "title": "Max Files",
+                "type": "integer"
+              },
+              "max_symbols": {
+                "default": 2000,
+                "title": "Max Symbols",
+                "type": "integer"
+              },
+              "path": {
+                "default": ".",
+                "title": "Path",
+                "type": "string"
+              },
+              "query": {
+                "default": "",
+                "title": "Query",
+                "type": "string"
+              },
+              "token_budget": {
+                "default": 2000,
+                "title": "Token Budget",
+                "type": "integer"
+              }
+            },
+            "title": "repo_ranked_mapArguments",
+            "type": "object"
+          },
+          "name": "repo_ranked_map"
+        },
+        {
           "description": "Read one bounded commit patch for a required safe contained file.",
           "effects": [],
           "execution_class": "pure",
@@ -10207,6 +10362,59 @@
       "tool": "agent_lane"
     },
     {
+      "aliases": [],
+      "category": "agents",
+      "name": "/agent_workflow",
+      "native": false,
+      "params": [
+        {
+          "default": null,
+          "name": "prompt",
+          "required": true,
+          "type": "str"
+        },
+        {
+          "default": "",
+          "name": "roles",
+          "required": false,
+          "type": "str"
+        },
+        {
+          "default": "",
+          "name": "hypotheses",
+          "required": false,
+          "type": "str"
+        },
+        {
+          "default": "",
+          "name": "workspace_root",
+          "required": false,
+          "type": "str"
+        },
+        {
+          "default": false,
+          "name": "allow_write",
+          "required": false,
+          "type": "bool"
+        },
+        {
+          "default": "",
+          "name": "workflow_id",
+          "required": false,
+          "type": "str"
+        },
+        {
+          "default": 120.0,
+          "name": "timeout_seconds",
+          "required": false,
+          "type": "num"
+        }
+      ],
+      "risk": "ask",
+      "summary": "Run a bounded multi-role agent workflow with optional speculative hypothesis fan-in over durable child lineage.",
+      "tool": "agent_workflow"
+    },
+    {
       "aliases": [
         "/cancelagents"
       ],
@@ -11914,6 +12122,47 @@
       "risk": "dangerous",
       "summary": "Show, enable, or revoke process-local hosted/cloud model consent.",
       "tool": "cloud_opt_in"
+    },
+    {
+      "aliases": [],
+      "category": "dev",
+      "name": "/code_infill",
+      "native": false,
+      "params": [
+        {
+          "default": null,
+          "name": "prefix",
+          "required": true,
+          "type": "str"
+        },
+        {
+          "default": "",
+          "name": "suffix",
+          "required": false,
+          "type": "str"
+        },
+        {
+          "default": "",
+          "name": "language",
+          "required": false,
+          "type": "str"
+        },
+        {
+          "default": 128,
+          "name": "max_tokens",
+          "required": false,
+          "type": "int"
+        },
+        {
+          "default": "code",
+          "name": "tier",
+          "required": false,
+          "type": "str"
+        }
+      ],
+      "risk": "ask",
+      "summary": "Fill in the middle of code: given the text before the cursor (prefix) and after it (suffix), return the code the bound tier model (default 'code') writes between them using fill-in-the-middle.",
+      "tool": "code_infill"
     },
     {
       "aliases": [],
@@ -14704,7 +14953,7 @@
       "native": true,
       "params": [],
       "risk": "ask",
-      "summary": "Generate an animated GIF inline via the local image model or procedural GIF89a studio.",
+      "summary": "Generate an animated GIF inline via the configured image model (procedural GIF89a fallback if it fails).",
       "tool": ""
     },
     {
@@ -15130,7 +15379,7 @@
       "native": true,
       "params": [],
       "risk": "ask",
-      "summary": "Inspect a guarded image's format, dimensions, size, and digest.",
+      "summary": "Inspect a guarded image's format, dimensions, size, and digest (console); over HTTP, /image generates an inline image instead -- use /inspectimage to inspect.",
       "tool": ""
     },
     {
@@ -15175,7 +15424,7 @@
       "native": true,
       "params": [],
       "risk": "ask",
-      "summary": "Generate an inline image via the local image model or procedural raster fallback.",
+      "summary": "Generate an inline image via the configured image model.",
       "tool": ""
     },
     {
@@ -18197,6 +18446,59 @@
       "risk": "safe",
       "summary": "Read bounded structured commit history from an exact repository root.",
       "tool": "repo_log"
+    },
+    {
+      "aliases": [],
+      "category": "dev",
+      "name": "/repo_ranked_map",
+      "native": false,
+      "params": [
+        {
+          "default": ".",
+          "name": "path",
+          "required": false,
+          "type": "str"
+        },
+        {
+          "default": "",
+          "name": "query",
+          "required": false,
+          "type": "str"
+        },
+        {
+          "default": 2000,
+          "name": "token_budget",
+          "required": false,
+          "type": "int"
+        },
+        {
+          "default": "*",
+          "name": "glob",
+          "required": false,
+          "type": "str"
+        },
+        {
+          "default": "",
+          "name": "language",
+          "required": false,
+          "type": "str"
+        },
+        {
+          "default": 200,
+          "name": "max_files",
+          "required": false,
+          "type": "int"
+        },
+        {
+          "default": 2000,
+          "name": "max_symbols",
+          "required": false,
+          "type": "int"
+        }
+      ],
+      "risk": "safe",
+      "summary": "Build a bounded, token-budgeted ranked repository symbol map with SHA-256 file evidence and relation hits.",
+      "tool": "repo_ranked_map"
     },
     {
       "aliases": [],
@@ -23737,15 +24039,15 @@
   ],
   "configuration_source": "sonder_runtime.platform.config._SECTION_TYPES plus sonder_runtime.platform.memory_replication_config",
   "counts": {
-    "capabilities": 273,
-    "commands": 397,
+    "capabilities": 276,
+    "commands": 400,
     "configuration": 337,
     "events": 43,
-    "native_tools": 94,
+    "native_tools": 95,
     "schemas": 4,
-    "tools": 273
+    "tools": 276
   },
-  "digest": "8cc9e38f28fc965309599d938546736c3fcdcc5bdbb11273b09f2583a589a53b",
+  "digest": "57e48b4d1aa26fe2e0b99aa19d53a8b9fbe3097cfd2a35032edd90cb11865ebc",
   "events": [
     {
       "name": "session.started",
@@ -25986,6 +26288,29 @@
       }
     },
     {
+      "description": "Load bounded SKILL.md content for one discovered skill from the scoped skill catalog, read-only",
+      "name": "load_skill",
+      "parameters": {
+        "additionalProperties": false,
+        "properties": {
+          "max_bytes": {
+            "maximum": 65536,
+            "minimum": 1,
+            "type": "integer"
+          },
+          "name": {
+            "maxLength": 128,
+            "minLength": 1,
+            "type": "string"
+          }
+        },
+        "required": [
+          "name"
+        ],
+        "type": "object"
+      }
+    },
+    {
       "description": "Inspect a bounded log file",
       "name": "log_inspect",
       "parameters": {
@@ -27276,9 +27601,9 @@
   ],
   "schema": "sonder-runtime-document-reference-v1",
   "schemas": {
-    "catalog_digest": "16d2303ef0dc2dec31ce263ae3e3335c28216fa98e6ceb73e3bb6f0f0fc85af6",
+    "catalog_digest": "7b7fb91b131f74772e8b45ffb9112754d98d38d82d43c40427486d566e4f7c80",
     "client": {
-      "digest": "16d2303ef0dc2dec31ce263ae3e3335c28216fa98e6ceb73e3bb6f0f0fc85af6",
+      "digest": "7b7fb91b131f74772e8b45ffb9112754d98d38d82d43c40427486d566e4f7c80",
       "events": [
         {
           "name": "approval.denied",
@@ -28456,6 +28781,7 @@
           "admin_whoami",
           "agent",
           "agent_lane",
+          "agent_workflow",
           "apply_learned",
           "apply_patch",
           "approximate_location_lookup",
@@ -28493,6 +28819,7 @@
           "cloud_opt_in",
           "code_audit",
           "code_graph",
+          "code_infill",
           "code_metrics",
           "codegen_build_loop",
           "command_registry_list",
@@ -28639,6 +28966,7 @@
           "repo_blame",
           "repo_diff",
           "repo_log",
+          "repo_ranked_map",
           "repo_show",
           "repo_status",
           "report_progress",
@@ -28780,6 +29108,11 @@
             "name": "agent_lane",
             "schema_available": true,
             "summary": "Control independent agent conversations with scoped parent authority.\n\nCall open_parent with an empty payload first; retain its parent_session_id\nand parent_token for subsequent commands. Never place the token in tasks,\nmessages or files. Actions also include rotate_parent and revoke_parent.\nOther actions: spawn, list, inspect, send_message, wait, interrupt, resume,\ncancel, reports and ack. Existing sessions cannot be claimed by name."
+          },
+          {
+            "name": "agent_workflow",
+            "schema_available": true,
+            "summary": "Run a bounded multi-role agent workflow with optional speculative hypothesis fan-in over durable child lineage.\n\nroles: ordered subset of the default chain (explorer, architect, editor, verifier, reviewer, integrator); aliases scout/researcher/general, planner/plan, coder/code, tester/build-test. Omit for the whole chain. timeout_seconds applies to each role step and each hypothesis child; the workflow deadline is that value times the number of steps."
           },
           {
             "name": "apply_learned",
@@ -28965,6 +29298,11 @@
             "name": "code_graph",
             "schema_available": true,
             "summary": "Analyze repository module dependencies, circular imports (Tarjan SCC), change blast-radius, and Python call graphs."
+          },
+          {
+            "name": "code_infill",
+            "schema_available": true,
+            "summary": "Fill in the middle of code: given the text before the cursor (prefix) and after it (suffix), return the code the bound tier model (default 'code') writes between them using fill-in-the-middle. Read-only: it returns text and never writes files. Fails clearly when the bound model's server does not advertise the 'fim' capability."
           },
           {
             "name": "code_metrics",
@@ -29697,6 +30035,11 @@
             "summary": "Read bounded structured commit history from an exact repository root."
           },
           {
+            "name": "repo_ranked_map",
+            "schema_available": true,
+            "summary": "Build a bounded, token-budgeted ranked repository symbol map with SHA-256 file evidence and relation hits. Read-only: indexes guarded repository files without executing code, starting subprocesses, or accessing the network."
+          },
+          {
             "name": "repo_show",
             "schema_available": true,
             "summary": "Read one bounded commit patch for a required safe contained file."
@@ -30417,6 +30760,75 @@
             "type": "object"
           },
           "name": "agent_lane"
+        },
+        {
+          "description": "Run a bounded multi-role agent workflow with optional speculative hypothesis fan-in over durable child lineage.\n\nroles: ordered subset of the default chain (explorer, architect, editor, verifier, reviewer, integrator); aliases scout/researcher/general, planner/plan, coder/code, tester/build-test. Omit for the whole chain. timeout_seconds applies to each role step and each hypothesis child; the workflow deadline is that value times the number of steps.",
+          "effects": [],
+          "execution_class": "pure",
+          "input_schema": {
+            "properties": {
+              "allow_write": {
+                "default": false,
+                "title": "Allow Write",
+                "type": "boolean"
+              },
+              "hypotheses": {
+                "anyOf": [
+                  {
+                    "items": {
+                      "type": "string"
+                    },
+                    "type": "array"
+                  },
+                  {
+                    "type": "string"
+                  }
+                ],
+                "default": "",
+                "title": "Hypotheses"
+              },
+              "prompt": {
+                "title": "Prompt",
+                "type": "string"
+              },
+              "roles": {
+                "anyOf": [
+                  {
+                    "items": {
+                      "type": "string"
+                    },
+                    "type": "array"
+                  },
+                  {
+                    "type": "string"
+                  }
+                ],
+                "default": "",
+                "title": "Roles"
+              },
+              "timeout_seconds": {
+                "default": 120.0,
+                "title": "Timeout Seconds",
+                "type": "number"
+              },
+              "workflow_id": {
+                "default": "",
+                "title": "Workflow Id",
+                "type": "string"
+              },
+              "workspace_root": {
+                "default": "",
+                "title": "Workspace Root",
+                "type": "string"
+              }
+            },
+            "required": [
+              "prompt"
+            ],
+            "title": "agent_workflowArguments",
+            "type": "object"
+          },
+          "name": "agent_workflow"
         },
         {
           "description": "Show which learned lessons would be applied to a task.",
@@ -31801,6 +32213,45 @@
             "type": "object"
           },
           "name": "code_graph"
+        },
+        {
+          "description": "Fill in the middle of code: given the text before the cursor (prefix) and after it (suffix), return the code the bound tier model (default 'code') writes between them using fill-in-the-middle. Read-only: it returns text and never writes files. Fails clearly when the bound model's server does not advertise the 'fim' capability.",
+          "effects": [],
+          "execution_class": "pure",
+          "input_schema": {
+            "properties": {
+              "language": {
+                "default": "",
+                "title": "Language",
+                "type": "string"
+              },
+              "max_tokens": {
+                "default": 128,
+                "title": "Max Tokens",
+                "type": "integer"
+              },
+              "prefix": {
+                "title": "Prefix",
+                "type": "string"
+              },
+              "suffix": {
+                "default": "",
+                "title": "Suffix",
+                "type": "string"
+              },
+              "tier": {
+                "default": "code",
+                "title": "Tier",
+                "type": "string"
+              }
+            },
+            "required": [
+              "prefix"
+            ],
+            "title": "code_infillArguments",
+            "type": "object"
+          },
+          "name": "code_infill"
         },
         {
           "description": "Compute bounded language LOC, TODO/FIXME markers, largest files, and complexity hotspots.",
@@ -37174,6 +37625,53 @@
             "type": "object"
           },
           "name": "repo_log"
+        },
+        {
+          "description": "Build a bounded, token-budgeted ranked repository symbol map with SHA-256 file evidence and relation hits. Read-only: indexes guarded repository files without executing code, starting subprocesses, or accessing the network.",
+          "effects": [],
+          "execution_class": "pure",
+          "input_schema": {
+            "properties": {
+              "glob": {
+                "default": "*",
+                "title": "Glob",
+                "type": "string"
+              },
+              "language": {
+                "default": "",
+                "title": "Language",
+                "type": "string"
+              },
+              "max_files": {
+                "default": 200,
+                "title": "Max Files",
+                "type": "integer"
+              },
+              "max_symbols": {
+                "default": 2000,
+                "title": "Max Symbols",
+                "type": "integer"
+              },
+              "path": {
+                "default": ".",
+                "title": "Path",
+                "type": "string"
+              },
+              "query": {
+                "default": "",
+                "title": "Query",
+                "type": "string"
+              },
+              "token_budget": {
+                "default": 2000,
+                "title": "Token Budget",
+                "type": "integer"
+              }
+            },
+            "title": "repo_ranked_mapArguments",
+            "type": "object"
+          },
+          "name": "repo_ranked_map"
         },
         {
           "description": "Read one bounded commit patch for a required safe contained file.",
@@ -41365,6 +41863,73 @@
           "name": "agent_lane"
         },
         {
+          "description": "Run a bounded multi-role agent workflow with optional speculative hypothesis fan-in over durable child lineage.\n\nroles: ordered subset of the default chain (explorer, architect, editor, verifier, reviewer, integrator); aliases scout/researcher/general, planner/plan, coder/code, tester/build-test. Omit for the whole chain. timeout_seconds applies to each role step and each hypothesis child; the workflow deadline is that value times the number of steps.",
+          "inputSchema": {
+            "properties": {
+              "allow_write": {
+                "default": false,
+                "title": "Allow Write",
+                "type": "boolean"
+              },
+              "hypotheses": {
+                "anyOf": [
+                  {
+                    "items": {
+                      "type": "string"
+                    },
+                    "type": "array"
+                  },
+                  {
+                    "type": "string"
+                  }
+                ],
+                "default": "",
+                "title": "Hypotheses"
+              },
+              "prompt": {
+                "title": "Prompt",
+                "type": "string"
+              },
+              "roles": {
+                "anyOf": [
+                  {
+                    "items": {
+                      "type": "string"
+                    },
+                    "type": "array"
+                  },
+                  {
+                    "type": "string"
+                  }
+                ],
+                "default": "",
+                "title": "Roles"
+              },
+              "timeout_seconds": {
+                "default": 120.0,
+                "title": "Timeout Seconds",
+                "type": "number"
+              },
+              "workflow_id": {
+                "default": "",
+                "title": "Workflow Id",
+                "type": "string"
+              },
+              "workspace_root": {
+                "default": "",
+                "title": "Workspace Root",
+                "type": "string"
+              }
+            },
+            "required": [
+              "prompt"
+            ],
+            "title": "agent_workflowArguments",
+            "type": "object"
+          },
+          "name": "agent_workflow"
+        },
+        {
           "description": "Show which learned lessons would be applied to a task.",
           "inputSchema": {
             "properties": {
@@ -42673,6 +43238,43 @@
             "type": "object"
           },
           "name": "code_graph"
+        },
+        {
+          "description": "Fill in the middle of code: given the text before the cursor (prefix) and after it (suffix), return the code the bound tier model (default 'code') writes between them using fill-in-the-middle. Read-only: it returns text and never writes files. Fails clearly when the bound model's server does not advertise the 'fim' capability.",
+          "inputSchema": {
+            "properties": {
+              "language": {
+                "default": "",
+                "title": "Language",
+                "type": "string"
+              },
+              "max_tokens": {
+                "default": 128,
+                "title": "Max Tokens",
+                "type": "integer"
+              },
+              "prefix": {
+                "title": "Prefix",
+                "type": "string"
+              },
+              "suffix": {
+                "default": "",
+                "title": "Suffix",
+                "type": "string"
+              },
+              "tier": {
+                "default": "code",
+                "title": "Tier",
+                "type": "string"
+              }
+            },
+            "required": [
+              "prefix"
+            ],
+            "title": "code_infillArguments",
+            "type": "object"
+          },
+          "name": "code_infill"
         },
         {
           "description": "Compute bounded language LOC, TODO/FIXME markers, largest files, and complexity hotspots.",
@@ -47756,6 +48358,51 @@
           "name": "repo_log"
         },
         {
+          "description": "Build a bounded, token-budgeted ranked repository symbol map with SHA-256 file evidence and relation hits. Read-only: indexes guarded repository files without executing code, starting subprocesses, or accessing the network.",
+          "inputSchema": {
+            "properties": {
+              "glob": {
+                "default": "*",
+                "title": "Glob",
+                "type": "string"
+              },
+              "language": {
+                "default": "",
+                "title": "Language",
+                "type": "string"
+              },
+              "max_files": {
+                "default": 200,
+                "title": "Max Files",
+                "type": "integer"
+              },
+              "max_symbols": {
+                "default": 2000,
+                "title": "Max Symbols",
+                "type": "integer"
+              },
+              "path": {
+                "default": ".",
+                "title": "Path",
+                "type": "string"
+              },
+              "query": {
+                "default": "",
+                "title": "Query",
+                "type": "string"
+              },
+              "token_budget": {
+                "default": 2000,
+                "title": "Token Budget",
+                "type": "integer"
+              }
+            },
+            "title": "repo_ranked_mapArguments",
+            "type": "object"
+          },
+          "name": "repo_ranked_map"
+        },
+        {
           "description": "Read one bounded commit patch for a required safe contained file.",
           "inputSchema": {
             "properties": {
@@ -50660,6 +51307,76 @@
         },
         {
           "function": {
+            "description": "Run a bounded multi-role agent workflow with optional speculative hypothesis fan-in over durable child lineage.\n\nroles: ordered subset of the default chain (explorer, architect, editor, verifier, reviewer, integrator); aliases scout/researcher/general, planner/plan, coder/code, tester/build-test. Omit for the whole chain. timeout_seconds applies to each role step and each hypothesis child; the workflow deadline is that value times the number of steps.",
+            "name": "agent_workflow",
+            "parameters": {
+              "properties": {
+                "allow_write": {
+                  "default": false,
+                  "title": "Allow Write",
+                  "type": "boolean"
+                },
+                "hypotheses": {
+                  "anyOf": [
+                    {
+                      "items": {
+                        "type": "string"
+                      },
+                      "type": "array"
+                    },
+                    {
+                      "type": "string"
+                    }
+                  ],
+                  "default": "",
+                  "title": "Hypotheses"
+                },
+                "prompt": {
+                  "title": "Prompt",
+                  "type": "string"
+                },
+                "roles": {
+                  "anyOf": [
+                    {
+                      "items": {
+                        "type": "string"
+                      },
+                      "type": "array"
+                    },
+                    {
+                      "type": "string"
+                    }
+                  ],
+                  "default": "",
+                  "title": "Roles"
+                },
+                "timeout_seconds": {
+                  "default": 120.0,
+                  "title": "Timeout Seconds",
+                  "type": "number"
+                },
+                "workflow_id": {
+                  "default": "",
+                  "title": "Workflow Id",
+                  "type": "string"
+                },
+                "workspace_root": {
+                  "default": "",
+                  "title": "Workspace Root",
+                  "type": "string"
+                }
+              },
+              "required": [
+                "prompt"
+              ],
+              "title": "agent_workflowArguments",
+              "type": "object"
+            }
+          },
+          "type": "function"
+        },
+        {
+          "function": {
             "description": "Show which learned lessons would be applied to a task.",
             "name": "apply_learned",
             "parameters": {
@@ -52074,6 +52791,46 @@
                 }
               },
               "title": "code_graphArguments",
+              "type": "object"
+            }
+          },
+          "type": "function"
+        },
+        {
+          "function": {
+            "description": "Fill in the middle of code: given the text before the cursor (prefix) and after it (suffix), return the code the bound tier model (default 'code') writes between them using fill-in-the-middle. Read-only: it returns text and never writes files. Fails clearly when the bound model's server does not advertise the 'fim' capability.",
+            "name": "code_infill",
+            "parameters": {
+              "properties": {
+                "language": {
+                  "default": "",
+                  "title": "Language",
+                  "type": "string"
+                },
+                "max_tokens": {
+                  "default": 128,
+                  "title": "Max Tokens",
+                  "type": "integer"
+                },
+                "prefix": {
+                  "title": "Prefix",
+                  "type": "string"
+                },
+                "suffix": {
+                  "default": "",
+                  "title": "Suffix",
+                  "type": "string"
+                },
+                "tier": {
+                  "default": "code",
+                  "title": "Tier",
+                  "type": "string"
+                }
+              },
+              "required": [
+                "prefix"
+              ],
+              "title": "code_infillArguments",
               "type": "object"
             }
           },
@@ -57600,6 +58357,54 @@
         },
         {
           "function": {
+            "description": "Build a bounded, token-budgeted ranked repository symbol map with SHA-256 file evidence and relation hits. Read-only: indexes guarded repository files without executing code, starting subprocesses, or accessing the network.",
+            "name": "repo_ranked_map",
+            "parameters": {
+              "properties": {
+                "glob": {
+                  "default": "*",
+                  "title": "Glob",
+                  "type": "string"
+                },
+                "language": {
+                  "default": "",
+                  "title": "Language",
+                  "type": "string"
+                },
+                "max_files": {
+                  "default": 200,
+                  "title": "Max Files",
+                  "type": "integer"
+                },
+                "max_symbols": {
+                  "default": 2000,
+                  "title": "Max Symbols",
+                  "type": "integer"
+                },
+                "path": {
+                  "default": ".",
+                  "title": "Path",
+                  "type": "string"
+                },
+                "query": {
+                  "default": "",
+                  "title": "Query",
+                  "type": "string"
+                },
+                "token_budget": {
+                  "default": 2000,
+                  "title": "Token Budget",
+                  "type": "integer"
+                }
+              },
+              "title": "repo_ranked_mapArguments",
+              "type": "object"
+            }
+          },
+          "type": "function"
+        },
+        {
+          "function": {
             "description": "Read one bounded commit patch for a required safe contained file.",
             "name": "repo_show",
             "parameters": {
@@ -60405,9 +61210,9 @@
   },
   "sources": {
     "runtime/command_catalog.py": "55f0c863b38e1801b0bc5c60b0c997f4c2d6df7251e56798667394652e68e914",
-    "runtime/server.py": "dc033e826e28540b78e5fd18fb313153e3bd7f1717042204db65c87018dc61c1",
+    "runtime/server.py": "d313ec12cf71347a9d6b545245267f2cd7286b6926be50ffbbcb3cb1aad6bd81",
     "sonder_runtime/application/tools/generated_catalogs.py": "332f23bad788ee427203c64a35f9e36affa2ec11af0ea08889ac9aaa821b0d89",
-    "sonder_runtime/bootstrap/native_mcp.py": "77a4e11595e5adbd784dcc67c050b549fd66b063514d3efb63a1735a3a5bc744",
+    "sonder_runtime/bootstrap/native_mcp.py": "4ecfc58cb26396b2f89de0f501792931e54ab69bce1ecb47d84aee4f7a24c0b5",
     "sonder_runtime/domain/common/events.py": "00cef1ef3a8f1add797633486103af8de9864f53a451447133a792422d52a208",
     "sonder_runtime/domain/operational_capabilities.py": "6f8f2083343ac1b0de076cd4d545b5f99602a9916c185bd15d965ffa0c405fe6",
     "sonder_runtime/interfaces/sdk/discovery.py": "db8aeca8dd84d06cbbf834495db30b211956393375676f23899a28685aea015b",
@@ -60715,6 +61520,73 @@
           "payload"
         ],
         "title": "agent_laneArguments",
+        "type": "object"
+      }
+    },
+    {
+      "description": "Run a bounded multi-role agent workflow with optional speculative hypothesis fan-in over durable child lineage.\n\nroles: ordered subset of the default chain (explorer, architect, editor, verifier, reviewer, integrator); aliases scout/researcher/general, planner/plan, coder/code, tester/build-test. Omit for the whole chain. timeout_seconds applies to each role step and each hypothesis child; the workflow deadline is that value times the number of steps.",
+      "name": "agent_workflow",
+      "parameters": {
+        "properties": {
+          "allow_write": {
+            "default": false,
+            "title": "Allow Write",
+            "type": "boolean"
+          },
+          "hypotheses": {
+            "anyOf": [
+              {
+                "items": {
+                  "type": "string"
+                },
+                "type": "array"
+              },
+              {
+                "type": "string"
+              }
+            ],
+            "default": "",
+            "title": "Hypotheses"
+          },
+          "prompt": {
+            "title": "Prompt",
+            "type": "string"
+          },
+          "roles": {
+            "anyOf": [
+              {
+                "items": {
+                  "type": "string"
+                },
+                "type": "array"
+              },
+              {
+                "type": "string"
+              }
+            ],
+            "default": "",
+            "title": "Roles"
+          },
+          "timeout_seconds": {
+            "default": 120.0,
+            "title": "Timeout Seconds",
+            "type": "number"
+          },
+          "workflow_id": {
+            "default": "",
+            "title": "Workflow Id",
+            "type": "string"
+          },
+          "workspace_root": {
+            "default": "",
+            "title": "Workspace Root",
+            "type": "string"
+          }
+        },
+        "required": [
+          "prompt"
+        ],
+        "title": "agent_workflowArguments",
         "type": "object"
       }
     },
@@ -62025,6 +62897,43 @@
           }
         },
         "title": "code_graphArguments",
+        "type": "object"
+      }
+    },
+    {
+      "description": "Fill in the middle of code: given the text before the cursor (prefix) and after it (suffix), return the code the bound tier model (default 'code') writes between them using fill-in-the-middle. Read-only: it returns text and never writes files. Fails clearly when the bound model's server does not advertise the 'fim' capability.",
+      "name": "code_infill",
+      "parameters": {
+        "properties": {
+          "language": {
+            "default": "",
+            "title": "Language",
+            "type": "string"
+          },
+          "max_tokens": {
+            "default": 128,
+            "title": "Max Tokens",
+            "type": "integer"
+          },
+          "prefix": {
+            "title": "Prefix",
+            "type": "string"
+          },
+          "suffix": {
+            "default": "",
+            "title": "Suffix",
+            "type": "string"
+          },
+          "tier": {
+            "default": "code",
+            "title": "Tier",
+            "type": "string"
+          }
+        },
+        "required": [
+          "prefix"
+        ],
+        "title": "code_infillArguments",
         "type": "object"
       }
     },
@@ -67106,6 +68015,51 @@
           }
         },
         "title": "repo_logArguments",
+        "type": "object"
+      }
+    },
+    {
+      "description": "Build a bounded, token-budgeted ranked repository symbol map with SHA-256 file evidence and relation hits. Read-only: indexes guarded repository files without executing code, starting subprocesses, or accessing the network.",
+      "name": "repo_ranked_map",
+      "parameters": {
+        "properties": {
+          "glob": {
+            "default": "*",
+            "title": "Glob",
+            "type": "string"
+          },
+          "language": {
+            "default": "",
+            "title": "Language",
+            "type": "string"
+          },
+          "max_files": {
+            "default": 200,
+            "title": "Max Files",
+            "type": "integer"
+          },
+          "max_symbols": {
+            "default": 2000,
+            "title": "Max Symbols",
+            "type": "integer"
+          },
+          "path": {
+            "default": ".",
+            "title": "Path",
+            "type": "string"
+          },
+          "query": {
+            "default": "",
+            "title": "Query",
+            "type": "string"
+          },
+          "token_budget": {
+            "default": 2000,
+            "title": "Token Budget",
+            "type": "integer"
+          }
+        },
+        "title": "repo_ranked_mapArguments",
         "type": "object"
       }
     },

@@ -44,6 +44,7 @@ import threading
 import time
 import urllib.error
 import urllib.request
+from collections import deque
 from collections.abc import Callable, Generator, Iterator, Mapping, Sequence
 from dataclasses import dataclass, field, replace
 from pathlib import Path
@@ -81,10 +82,12 @@ from .exchange_transport import (
 )
 from .log_safe import UNSENDABLE_URL_CHARS, redact_url, urlsplit_or_none
 from .si_text_capture import no_capture_headers
+from .sonder_inference_gateway import SonderInferencePreempted
 
 API_VERSION = 1
 DEFAULT_BASE_URL = "http://127.0.0.1:11437"
 DEFAULT_MODEL = "default"
+DEFAULT_SESSION_HISTORY_LIMIT = 32
 RESPONSES_PATH = "/v1/responses"
 
 ACCEPTED_LOOPBACK_HOSTS: tuple[str, ...] = ("127.0.0.1", "localhost", "::1")
@@ -1766,10 +1769,13 @@ def _parse_sse_frame(event_name: str, data_text: str) -> ResponsesStreamEvent:
     )
     if effective_type == "error" or ("error" in parsed_obj and "response" not in parsed_obj):
         code, message = _error_document_fields(parsed_obj)
-        raise DependencyUnavailable(
-            "sonder-inference /v1/responses failed while streaming (%s)%s"
-            % (code or "error", ": %s" % message if message else "")
+        text = "sonder-inference /v1/responses failed while streaming (%s)%s" % (
+            code or "error", ": %s" % message if message else ""
         )
+        if code == "preempted":
+            # The stream was already accepted: never replayable here.
+            raise SonderInferencePreempted(text, mid_stream=True)
+        raise DependencyUnavailable(text)
 
     if effective_type == "response.failed":
         resp_obj = parsed_obj.get("response")
@@ -1926,6 +1932,11 @@ def _classify_http_error(
 
     if status in (408, 504):
         return DeadlineExceeded("sonder-inference deadline exceeded (%s)%s" % (label, suffix))
+
+    if status == 503 and code == "preempted":
+        return SonderInferencePreempted(
+            "sonder-inference preempted the request (%s)%s" % (label, suffix)
+        )
 
     if status == 429 or (status == 503 and code == "overloaded"):
         return CapacityExceeded("sonder-inference is overloaded (%s)%s" % (label, suffix))
@@ -2378,6 +2389,7 @@ class SonderResponsesClient:
         deadline_ms: int | None = None,
         reasoning_budget: int | None = None,
         correlation: ResponsesCorrelationHeaders | None = None,
+        max_history: int = DEFAULT_SESSION_HISTORY_LIMIT,
     ) -> "SonderResponsesSession":
         """Create a stateful multi-turn ``previous_response_id`` session."""
         return SonderResponsesSession(
@@ -2399,6 +2411,7 @@ class SonderResponsesClient:
             deadline_ms=deadline_ms,
             reasoning_budget=reasoning_budget,
             correlation=correlation,
+            max_history=max_history,
         )
 
 
@@ -2427,7 +2440,10 @@ class SonderResponsesSession:
         reasoning_budget: int | None = None,
         correlation: ResponsesCorrelationHeaders | None = None,
         initial_response_id: str | None = None,
+        max_history: int = DEFAULT_SESSION_HISTORY_LIMIT,
     ) -> None:
+        if isinstance(max_history, bool) or not isinstance(max_history, int) or max_history < 0:
+            raise InvalidInput("max_history must be a non-negative integer")
         self._client = client
         self._model = model
         self._instructions = instructions
@@ -2446,10 +2462,17 @@ class SonderResponsesSession:
         self._deadline_ms = deadline_ms
         self._reasoning_budget = reasoning_budget
         self._correlation = correlation
+        self._max_history = max_history
         self._lock = threading.Lock()
+        self._send_lock = threading.Lock()
+        self._epoch = 0
         self._last_response_id: str | None = initial_response_id
         self._session_key: str | None = prompt_cache_key
-        self._history: list[ResponsesResult] = []
+        self._history: deque[ResponsesResult] = deque(maxlen=max_history)
+
+    @property
+    def max_history(self) -> int:
+        return self._max_history
 
     @property
     def last_response_id(self) -> str | None:
@@ -2469,9 +2492,35 @@ class SonderResponsesSession:
     def reset(self) -> None:
         """Clear retained chain state (for example after ``PreviousResponseNotFound``)."""
         with self._lock:
+            self._epoch += 1
             self._last_response_id = None
             self._session_key = self._prompt_cache_key
             self._history.clear()
+
+    def _acquire_send_lock(
+        self,
+        *,
+        context: OperationContext | None,
+        cancellation: object | None,
+    ) -> None:
+        combined_cancel = _combine_cancellation(context, cancellation)
+        if _cancelled_quietly(combined_cancel):
+            raise Cancelled("sonder-inference /v1/responses session send cancelled before start")
+        budget_seconds = _compute_budget_seconds(self._client._config, context)
+        deadline = time.monotonic() + budget_seconds
+        while True:
+            if _cancelled_quietly(combined_cancel):
+                raise Cancelled("sonder-inference /v1/responses session send cancelled while waiting")
+            remaining = deadline - time.monotonic()
+            if remaining <= 0.0:
+                raise DeadlineExceeded(
+                    "sonder-inference /v1/responses session send timed out waiting for in-flight turn"
+                )
+            if self._send_lock.acquire(timeout=min(0.025, remaining)):
+                if _cancelled_quietly(combined_cancel):
+                    self._send_lock.release()
+                    raise Cancelled("sonder-inference /v1/responses session send cancelled before start")
+                return
 
     def send(
         self,
@@ -2494,55 +2543,61 @@ class SonderResponsesSession:
         on_function_call_delta: Callable[[ResponsesStreamEvent], object] | None = None,
     ) -> ResponsesResult:
         """Send the next turn chained to ``last_response_id``."""
-        with self._lock:
-            prev_id = self._last_response_id
-        # Send default session instructions on the first turn, or explicit
-        # per-turn instructions whenever supplied.
-        effective_instructions = (
-            instructions if instructions is not None else (self._instructions if prev_id is None else None)
-        )
-        effective_tools = self._tools if tools is None else tuple(tools)
-        effective_tool_choice = self._tool_choice if tool_choice is None else tool_choice
-        request = ResponsesRequest(
-            input=input,
-            model=self._model,
-            instructions=effective_instructions,
-            previous_response_id=prev_id,
-            tools=effective_tools,
-            tool_choice=effective_tool_choice,
-            text_format=self._text_format,
-            reasoning_effort=self._reasoning_effort,
-            temperature=self._temperature if temperature is None else temperature,
-            top_p=self._top_p,
-            max_output_tokens=(
-                self._max_output_tokens if max_output_tokens is None else max_output_tokens
-            ),
-            logprobs=self._logprobs,
-            top_logprobs=self._top_logprobs,
-            stream=stream,
-            store=store,
-            prompt_cache_key=self._prompt_cache_key if prev_id is None else None,
-            priority=self._priority if priority is None else priority,
-            workload=self._workload if workload is None else workload,
-            deadline_ms=self._deadline_ms if deadline_ms is None else deadline_ms,
-            reasoning_budget=self._reasoning_budget,
-            correlation=self._correlation,
-        )
-        result = self._client.create(
-            request,
-            context=context,
-            cancellation=cancellation,
-            on_event=on_event,
-            on_text_delta=on_text_delta,
-            on_function_call_delta=on_function_call_delta,
-        )
-        with self._lock:
-            self._history.append(result)
-            if store and result.status == "completed":
-                self._last_response_id = result.id
-            if result.sonder.session_key:
-                self._session_key = result.sonder.session_key
-        return result
+        self._acquire_send_lock(context=context, cancellation=cancellation)
+        try:
+            with self._lock:
+                prev_id = self._last_response_id
+                send_epoch = self._epoch
+            # Send default session instructions on the first turn, or explicit
+            # per-turn instructions whenever supplied.
+            effective_instructions = (
+                instructions if instructions is not None else (self._instructions if prev_id is None else None)
+            )
+            effective_tools = self._tools if tools is None else tuple(tools)
+            effective_tool_choice = self._tool_choice if tool_choice is None else tool_choice
+            request = ResponsesRequest(
+                input=input,
+                model=self._model,
+                instructions=effective_instructions,
+                previous_response_id=prev_id,
+                tools=effective_tools,
+                tool_choice=effective_tool_choice,
+                text_format=self._text_format,
+                reasoning_effort=self._reasoning_effort,
+                temperature=self._temperature if temperature is None else temperature,
+                top_p=self._top_p,
+                max_output_tokens=(
+                    self._max_output_tokens if max_output_tokens is None else max_output_tokens
+                ),
+                logprobs=self._logprobs,
+                top_logprobs=self._top_logprobs,
+                stream=stream,
+                store=store,
+                prompt_cache_key=self._prompt_cache_key if prev_id is None else None,
+                priority=self._priority if priority is None else priority,
+                workload=self._workload if workload is None else workload,
+                deadline_ms=self._deadline_ms if deadline_ms is None else deadline_ms,
+                reasoning_budget=self._reasoning_budget,
+                correlation=self._correlation,
+            )
+            result = self._client.create(
+                request,
+                context=context,
+                cancellation=cancellation,
+                on_event=on_event,
+                on_text_delta=on_text_delta,
+                on_function_call_delta=on_function_call_delta,
+            )
+            with self._lock:
+                if self._epoch == send_epoch:
+                    self._history.append(result)
+                    if store and result.status == "completed":
+                        self._last_response_id = result.id
+                    if result.sonder.session_key:
+                        self._session_key = result.sonder.session_key
+            return result
+        finally:
+            self._send_lock.release()
 
     def submit_tool_outputs(
         self,
@@ -2594,6 +2649,7 @@ __all__ = [
     "API_VERSION",
     "DEFAULT_BASE_URL",
     "DEFAULT_MODEL",
+    "DEFAULT_SESSION_HISTORY_LIMIT",
     "MAX_DEADLINE_MS",
     "MAX_IMAGES_PER_REQUEST",
     "MAX_IMAGE_BASE64_CHARS",

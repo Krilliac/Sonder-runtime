@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import shutil
+import subprocess
 
 import pytest
 
@@ -29,6 +30,21 @@ _PROBE = {
 }
 
 
+def _node_strips_types() -> bool:
+    """True when the node on PATH accepts --experimental-strip-types (22.6+)."""
+    node = shutil.which("node")
+    if node is None:
+        return False
+    try:
+        probe = subprocess.run(
+            [node, "--experimental-strip-types", "-e", ""],
+            capture_output=True, timeout=30, check=False,
+        )
+    except (OSError, subprocess.TimeoutExpired):
+        return False
+    return probe.returncode == 0
+
+
 def test_all_new_languages_registered():
     for lang in NEW_LANGS:
         assert lang in code_runner.SUPPORTED_LANGUAGES
@@ -44,10 +60,23 @@ def test_language_runs_or_reports_missing(lang):
         pytest.skip("compatible bash not installed in this environment")
     if lang != "bash" and shutil.which(_PROBE[lang]) is None:
         pytest.skip(f"{_PROBE[lang]} not installed in this environment")
+    if lang == "typescript" and not _node_strips_types():
+        pytest.skip("node on PATH predates --experimental-strip-types (needs 22.6+)")
     result = code_runner.run_code(code, language=canonical, timeout=60)
     assert result["ok"], result.get("stderr") or result.get("error")
     assert expected in (result["stdout"] or "").replace(" ", "") or \
         expected in (result["stdout"] or "")
+
+
+def test_typescript_on_old_node_reports_node_error():
+    """An older node fails the run with its own error, not a false success."""
+    if shutil.which("node") is None or _node_strips_types():
+        pytest.skip("needs a node on PATH that predates --experimental-strip-types")
+    result = code_runner.run_code(
+        'const n: number = 42; console.log(n);', language="typescript", timeout=60,
+    )
+    assert not result["ok"]
+    assert "experimental-strip-types" in (result.get("stderr") or result.get("error") or "")
 
 
 @pytest.mark.parametrize("alias,canonical", [

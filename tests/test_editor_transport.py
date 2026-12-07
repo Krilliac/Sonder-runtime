@@ -93,6 +93,20 @@ def test_editor_stdio_transport_does_not_expose_handler_exception_details():
     assert "secret detail" not in transport._output.getvalue()
 
 
+def test_editor_stdio_transport_preserves_explicit_editor_transport_error_message():
+    outgoing = io.StringIO()
+    transport = EditorStdioTransport(
+        io.StringIO(_frame("session/initialize", {}) + _frame("rules/export", {})),
+        outgoing,
+        server=ImplementationInfo("sonder", "1"),
+        handler=lambda _: (_ for _ in ()).throw(EditorTransportError("bounded refusal reason")),
+    )
+    assert transport.serve() == 2
+    responses = [json.loads(line) for line in outgoing.getvalue().splitlines()]
+    assert responses[1]["message_type"] == "error"
+    assert responses[1]["payload"]["message"] == "bounded refusal reason"
+
+
 def test_editor_stdio_transport_rejects_malformed_capability_metadata():
     transport = EditorStdioTransport(
         io.StringIO(_frame("session/initialize", {

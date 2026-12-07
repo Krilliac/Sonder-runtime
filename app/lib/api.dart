@@ -11,6 +11,7 @@ import 'agent_lanes.dart';
 import 'background_work.dart';
 import 'api/approvals.dart';
 import 'api/chat.dart';
+import 'api/client_protocol.dart';
 import 'api/port.dart';
 import 'api/sessions.dart';
 import 'api/stream.dart';
@@ -27,6 +28,7 @@ import 'settings/timeouts.dart'
 // barrel so every `import 'api.dart'` keeps working.
 export 'api/approvals.dart';
 export 'api/chat.dart';
+export 'api/client_protocol.dart';
 export 'api/port.dart';
 export 'api/sessions.dart';
 export 'api/stream.dart';
@@ -187,11 +189,32 @@ class SonderLauncherApi {
   static const _actions = {'start', 'stop', 'restart'};
   static const _maxLauncherResponseBytes = 256 * 1024;
   static final Random _secureRandom = Random.secure();
+  static final RegExp _commandIdentifierPattern =
+      RegExp(r'^[A-Za-z0-9][A-Za-z0-9._:-]*$');
 
   final String baseUrl;
   final String token;
+  final String clientId;
 
-  const SonderLauncherApi({required this.baseUrl, required this.token});
+  const SonderLauncherApi({
+    required this.baseUrl,
+    required this.token,
+    this.clientId = '',
+  });
+
+  static String newClientId() => 'app-${_newIdempotencyKey()}';
+  static String newCommandId() => 'cmd-${_newIdempotencyKey()}';
+
+  static void _validateCommandIdentity(String clientId, String commandId) {
+    if (clientId.isEmpty ||
+        clientId.length > 64 ||
+        !_commandIdentifierPattern.hasMatch(clientId) ||
+        commandId.isEmpty ||
+        commandId.length > 128 ||
+        !_commandIdentifierPattern.hasMatch(commandId)) {
+      throw SonderException('Invalid host launcher command identity.');
+    }
+  }
 
   Uri _uri(String path) {
     final base = baseUrl.trim().replaceAll(RegExp(r'/+$'), '');
@@ -227,6 +250,37 @@ class SonderLauncherApi {
         httpStatus: 401,
       );
     }
+    Map<String, dynamic>? parsedBody;
+    try {
+      final decoded = jsonDecode(utf8.decode(response.bodyBytes));
+      if (decoded is Map<String, dynamic>) parsedBody = decoded;
+    } catch (_) {
+      parsedBody = null;
+    }
+    final commandState = parsedBody?['command_state']?.toString() ?? '';
+    if (commandState == 'uncertain') {
+      throw SonderException(
+        'The host launcher could not confirm whether that command started. '
+        'Refresh Host Launcher status before sending another command.',
+        httpStatus: response.statusCode,
+      );
+    }
+    if (commandState == 'acknowledged') {
+      throw SonderException(
+        'That host launcher command was already completed and acknowledged. '
+        'Refresh Host Launcher status before sending another command.',
+        httpStatus: response.statusCode,
+      );
+    }
+    // An in-flight duplicate of a tracked command: the launcher publishes
+    // `pending` (HTTP 202, ok=false) and has not produced a result yet.
+    if (commandState == 'pending') {
+      throw SonderException(
+        'That host launcher command is already in progress. '
+        'Refresh Host Launcher status before retrying.',
+        httpStatus: response.statusCode,
+      );
+    }
     if (response.statusCode < 200 || response.statusCode >= 300) {
       // responseException reads only string fields, so an envelope never
       // renders as a Dart map.
@@ -235,14 +289,10 @@ class SonderLauncherApi {
         'Host launcher returned HTTP ${response.statusCode}.',
       );
     }
-    Map<String, dynamic> body;
-    try {
-      body =
-          jsonDecode(utf8.decode(response.bodyBytes)) as Map<String, dynamic>;
-    } catch (_) {
+    if (parsedBody == null) {
       throw SonderException('Could not parse host launcher response.');
     }
-    return LauncherStatus.fromJson(body);
+    return LauncherStatus.fromJson(parsedBody);
   }
 
   Future<LauncherStatus> status() async {
@@ -265,10 +315,78 @@ class SonderLauncherApi {
     }
   }
 
+  Future<Map<String, dynamic>> acknowledgeCommand({
+    String? clientId,
+    required String commandId,
+  }) async {
+    if (baseUrl.trim().isEmpty) {
+      throw SonderException('Host launcher URL is not configured.');
+    }
+    final resolvedClient = (clientId ?? this.clientId).trim();
+    final resolvedCommand = commandId.trim();
+    _validateCommandIdentity(resolvedClient, resolvedCommand);
+    try {
+      final response = await sendRequest(
+        'POST',
+        _uri('/v1/launcher/commands/ack'),
+        headers: {
+          ..._headers(),
+          'Content-Type': 'application/json',
+          'X-Sonder-Client-Id': resolvedClient,
+          'X-Sonder-Command-Id': resolvedCommand,
+        },
+        body: '{}',
+        timeout: const Duration(seconds: 8),
+        maxBodyBytes: _maxLauncherResponseBytes,
+      );
+      if (response.statusCode >= 300 && response.statusCode < 400) {
+        throw SonderException(
+          'Host launcher returned an unexpected redirect (HTTP ${response.statusCode}).',
+          httpStatus: response.statusCode,
+        );
+      }
+      if (response.statusCode == 401) {
+        throw SonderException(
+          'Host launcher authentication failed.',
+          httpStatus: 401,
+        );
+      }
+      if (response.statusCode < 200 || response.statusCode >= 300) {
+        throw responseException(
+          response,
+          'Host launcher returned HTTP ${response.statusCode}.',
+        );
+      }
+      final decoded = jsonDecode(utf8.decode(response.bodyBytes));
+      if (decoded is! Map<String, dynamic> || decoded['ok'] != true) {
+        throw SonderException(
+          'Could not parse host launcher acknowledgement response.',
+        );
+      }
+      return decoded;
+    } on ResponseTooLargeException {
+      throw SonderException('Host launcher response was too large.');
+    } catch (error) {
+      if (error is SonderException) rethrow;
+      throw SonderException.transport(error, baseUrl);
+    }
+  }
+
+  Future<void> _acknowledgeBestEffort(String clientId, String commandId) async {
+    try {
+      await acknowledgeCommand(clientId: clientId, commandId: commandId);
+    } catch (_) {
+      // Older launchers without /v1/launcher/commands/ack or transient ack
+      // errors must not fail an already-completed launcher command.
+    }
+  }
+
   Future<LauncherStatus> action(
     String action, {
     String contextSize = contextSizeDefault,
     String? idempotencyKey,
+    String? clientId,
+    String? commandId,
     Duration maxWait = const Duration(minutes: 30),
     Duration pollInterval = const Duration(seconds: 1),
     void Function(LauncherStatus status)? onProgress,
@@ -280,9 +398,30 @@ class SonderLauncherApi {
     if (baseUrl.trim().isEmpty) {
       throw SonderException('Host launcher URL is not configured.');
     }
-    final requestKey = (idempotencyKey ?? _newIdempotencyKey()).trim();
-    if (!RegExp(r'^[A-Za-z0-9._:-]{8,128}$').hasMatch(requestKey)) {
-      throw SonderException('Invalid host launcher idempotency key.');
+    final effectiveClientId = (clientId ?? this.clientId).trim();
+    final explicitCommandId = commandId?.trim() ?? '';
+    if (idempotencyKey != null && explicitCommandId.isNotEmpty) {
+      throw SonderException(
+        'Tracked host launcher commands cannot also set an idempotency key.',
+      );
+    }
+    if (effectiveClientId.isEmpty && explicitCommandId.isNotEmpty) {
+      throw SonderException(
+        'Host launcher command tracking requires a client ID.',
+      );
+    }
+    final tracked = idempotencyKey == null && effectiveClientId.isNotEmpty;
+    String requestKey = '';
+    String trackedCommandId = '';
+    if (tracked) {
+      trackedCommandId =
+          explicitCommandId.isNotEmpty ? explicitCommandId : newCommandId();
+      _validateCommandIdentity(effectiveClientId, trackedCommandId);
+    } else {
+      requestKey = (idempotencyKey ?? _newIdempotencyKey()).trim();
+      if (!RegExp(r'^[A-Za-z0-9._:-]{8,128}$').hasMatch(requestKey)) {
+        throw SonderException('Invalid host launcher idempotency key.');
+      }
     }
     try {
       final response = await sendRequest(
@@ -291,13 +430,33 @@ class SonderLauncherApi {
         headers: {
           ..._headers(),
           'Content-Type': 'application/json',
-          'Idempotency-Key': requestKey,
+          if (tracked) ...{
+            'X-Sonder-Client-Id': effectiveClientId,
+            'X-Sonder-Command-Id': trackedCommandId,
+          } else
+            'Idempotency-Key': requestKey,
         },
         body: jsonEncode({'context_size': contextSize}),
         timeout: const Duration(seconds: 8),
         maxBodyBytes: _maxLauncherResponseBytes,
       );
+      if (tracked && response.statusCode == 409) {
+        String conflictCommandState = '';
+        try {
+          final raw = jsonDecode(utf8.decode(response.bodyBytes));
+          if (raw is Map) {
+            conflictCommandState = raw['command_state']?.toString() ?? '';
+          }
+        } catch (_) {}
+        if (conflictCommandState.isEmpty ||
+            conflictCommandState == 'completed') {
+          await _acknowledgeBestEffort(effectiveClientId, trackedCommandId);
+        }
+      }
       final accepted = _decode(response);
+      if (tracked) {
+        await _acknowledgeBestEffort(effectiveClientId, trackedCommandId);
+      }
       if (response.statusCode != 202) return accepted;
 
       final operation = accepted.operation;
@@ -1704,6 +1863,95 @@ class SonderApi implements SonderApiPort {
     }
   }
 
+  static const _clientSchemaBodyLimit = 4 * 1024 * 1024;
+
+  /// Portable client schema and control-stream metadata (`GET /v1/client/schema`).
+  ///
+  /// Returns null on older servers (404) or hosts without a composed protocol
+  /// facade (503 `CLIENT_SCHEMA_UNAVAILABLE`).
+  @override
+  Future<ClientSchemaEnvelope?> fetchClientSchema() async {
+    final http.Response resp;
+    try {
+      resp = await _get(
+        _uri('/v1/client/schema'),
+        const Duration(seconds: 15),
+        maxBodyBytes: _clientSchemaBodyLimit,
+      );
+    } on ResponseTooLargeException {
+      throw SonderException('Client schema exceeds the response limit.');
+    }
+    if (resp.statusCode == 404) return null;
+    if (resp.statusCode == 503) {
+      try {
+        final obj = decodeJsonObject(resp, 'the client schema');
+        final err = obj['error'];
+        if (err is Map && err['code'] == 'CLIENT_SCHEMA_UNAVAILABLE') {
+          return null;
+        }
+      } catch (_) {}
+    }
+    if (resp.statusCode != 200) {
+      throw _failure(
+        resp,
+        fallback:
+            resp.statusCode == 401 ? 'Unauthorized - check the API key.' : null,
+        action: 'read the client schema',
+      );
+    }
+    try {
+      return ClientSchemaEnvelope.tryFromJson(
+          decodeJsonObject(resp, 'the client schema'));
+    } catch (_) {
+      throw SonderException('Could not parse the client schema.');
+    }
+  }
+
+  /// Reconcile resumable control streams (`POST /v1/client/reconnect`).
+  ///
+  /// Returns null when the server does not expose the route (404 or 503
+  /// `CLIENT_RECONNECT_UNAVAILABLE`).
+  @override
+  Future<ClientReconnectResponse?> reconnectClient(
+      ClientReconnectRequest request) async {
+    late http.Response resp;
+    try {
+      resp = await requestPost(
+        _uri('/v1/client/reconnect'),
+        headers: _headers(),
+        body: jsonEncode(request.toJson()),
+        timeout: const Duration(seconds: 15),
+      );
+    } catch (e) {
+      if (e is SonderException) rethrow;
+      throw SonderException.transport(e, baseUrl);
+    }
+    if (resp.statusCode == 404) return null;
+    if (resp.statusCode == 503) {
+      try {
+        final obj = decodeJsonObject(resp, 'client reconnect');
+        final err = obj['error'];
+        if (err is Map && err['code'] == 'CLIENT_RECONNECT_UNAVAILABLE') {
+          return null;
+        }
+      } catch (_) {}
+    }
+    if (resp.statusCode != 200) {
+      throw _failure(
+        resp,
+        fallback:
+            resp.statusCode == 401 ? 'Unauthorized - check the API key.' : null,
+        action: 'reconnect client streams',
+      );
+    }
+    try {
+      return ClientReconnectResponse.fromJson(
+          decodeJsonObject(resp, 'client reconnect'));
+    } catch (_) {
+      throw SonderException('Could not parse client reconnect response.');
+    }
+  }
+
   /// The agent's current autonomy mode (GET /v1/permission-mode).
   ///
   /// Returns null when this server does not publish the route, so an older
@@ -2321,6 +2569,15 @@ class SystemInfo {
   final AllowedFeatures? allowedFeatures;
   final ServerCapabilities? capabilities;
 
+  /// True when the server withheld its host-wide reports from this caller
+  /// (`status: "restricted"`, or `operational.available == false`). The text
+  /// reports and the context, agent and activity maps are then absent by
+  /// design, not empty.
+  final bool diagnosticsUnavailable;
+
+  /// The server's own reason for withholding them, or '' when it gave none.
+  final String diagnosticsReason;
+
   const SystemInfo({
     required this.status,
     required this.stats,
@@ -2347,7 +2604,13 @@ class SystemInfo {
     this.hostBypassAllowed,
     this.allowedFeatures,
     this.capabilities,
+    this.diagnosticsUnavailable = false,
+    this.diagnosticsReason = '',
   });
+
+  /// What to tell the user in place of the withheld reports.
+  static const diagnosticsNotice =
+      'Host diagnostics need an administrator account.';
 
   SystemInfo withContext(ContextHealth? nextContext) => SystemInfo(
         status: status,
@@ -2375,9 +2638,15 @@ class SystemInfo {
         hostBypassAllowed: hostBypassAllowed,
         allowedFeatures: allowedFeatures,
         capabilities: capabilities,
+        diagnosticsUnavailable: diagnosticsUnavailable,
+        diagnosticsReason: diagnosticsReason,
       );
 
   factory SystemInfo.fromJson(Map<String, dynamic> json) {
+    final operational = json['operational'];
+    final restricted =
+        json['status']?.toString().trim().toLowerCase() == 'restricted' ||
+            (operational is Map && operational['available'] == false);
     final models = (json['models'] as List? ?? const [])
         .whereType<Map<String, dynamic>>()
         .map(SystemModel.fromJson)
@@ -2453,6 +2722,10 @@ class SystemInfo {
           ? ServerCapabilities.fromJson(
               Map<String, dynamic>.from(json['capabilities'] as Map))
           : null,
+      diagnosticsUnavailable: restricted,
+      diagnosticsReason: restricted && operational is Map
+          ? (operational['reason']?.toString().trim() ?? '')
+          : '',
     );
   }
 

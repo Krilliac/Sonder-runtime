@@ -8,7 +8,7 @@ from collections.abc import Iterable, Mapping, Sequence
 from typing import Any, Protocol
 
 from ..context import OperationContext
-from ...domain.common.errors import DependencyUnavailable, SonderError
+from ...domain.common.errors import DependencyUnavailable, ModelOutputEmpty, SonderError
 from ..security.prompt_provenance import (
     ContextPacket,
     ModelRequestProvenance,
@@ -164,11 +164,24 @@ class RerankScore:
             raise ValueError("rerank result document must be a string or None")
 
 
-def require_model_text(value: object) -> str:
-    """Validate provider output before it crosses the gateway boundary."""
-    if not isinstance(value, str) or not value.strip():
-        raise DependencyUnavailable("model provider returned no usable text")
-    return value
+def require_model_text(value: object, *, reasoning: object = None) -> str:
+    """Validate provider output before it crosses the gateway boundary.
+
+    Output of the wrong type is a broken provider (``DependencyUnavailable``).
+    A missing or blank answer from a provider that did reply is
+    ``ModelOutputEmpty``: it is not an outage, and ``reasoning`` (never
+    returned or echoed) only selects the more specific message.
+    """
+    if value is None or isinstance(value, str):
+        if isinstance(value, str) and value.strip():
+            return value
+        if isinstance(reasoning, str) and reasoning.strip():
+            raise ModelOutputEmpty(
+                "model produced reasoning but no answer; raise max_tokens "
+                "or disable thinking"
+            )
+        raise ModelOutputEmpty("model provider returned no usable text")
+    raise DependencyUnavailable("model provider returned no usable text")
 
 
 def optional_token_count(value: object, field_name: str) -> int | None:

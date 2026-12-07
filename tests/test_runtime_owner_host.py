@@ -325,7 +325,15 @@ def test_serve_main_skips_cloud_refresh_when_legacy_runtime_unavailable(monkeypa
     monkeypatch.setattr(serve, "_validate_bind_security", lambda _host, **_kwargs: None)
     monkeypatch.setattr(serve, "_machine_host_names", lambda: None)
     monkeypatch.setattr(serve, "_selected_listener_port", lambda _config: 0)
-    monkeypatch.setattr(serve, "_WORK_RUNNER", SimpleNamespace(reconcile=lambda: None))
+    monkeypatch.setattr(
+        serve,
+        "_WORK_RUNNER",
+        SimpleNamespace(
+            reconcile=lambda: None,
+            start_periodic_reconcile_logged=lambda _logger: None,
+            stop_periodic_reconcile=lambda: None,
+        ),
+    )
     monkeypatch.setattr(serve, "_register_telemetry_drain", lambda *_a, **_k: False)
     monkeypatch.setattr(serve, "_live_telemetry_application", lambda: None)
     monkeypatch.setattr(serve, "_warn_if_local_open", lambda: None)
