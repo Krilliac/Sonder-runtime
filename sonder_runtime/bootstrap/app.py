@@ -997,7 +997,12 @@ def build_application(
         worker_effect_reconciliation_report = reconcile_unresolved_effects(
             journal, owner_epoch=worker_owner_epoch, owns_worker=owned.__contains__,
             emit=emit, peer_hosts_live=peer_hosts_live,
-            claim_guard=reconcile_node_shared_run, **limits,
+            claim_guard=reconcile_node_shared_run,
+            # This process's own in-flight intents (current epoch) are live,
+            # not a crashed predecessor's: an operator-triggered pass must not
+            # fence them.
+            live_workers={worker: worker_owner_epoch for worker in owned},
+            **limits,
         )
         return worker_effect_reconciliation_report
 

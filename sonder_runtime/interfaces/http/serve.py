@@ -128,7 +128,7 @@ from sonder_runtime.interfaces.http.facades.a2a_jsonrpc import (
 from sonder_runtime.interfaces.http.facades.control_plane import ControlPlaneFacade
 from sonder_runtime.interfaces.http.facades.model_request import ModelRequestFacade
 from sonder_runtime.interfaces.http.facades import observability_stream
-from sonder_runtime.interfaces.http.facades import observatory_routes
+from sonder_runtime.interfaces.http.facades import observatory_routes, a2a_startup as _a2a_startup
 from sonder_runtime.interfaces.http.facades import account_routes as _account_routes
 from sonder_runtime.interfaces.http.facades import approval_routes as _approval_routes
 from sonder_runtime.interfaces.http.facades import chat_helpers as _chat_helpers
@@ -502,6 +502,7 @@ OBSERVATORY_ORIGINS = _parse_observatory_origins(
 TLS_TERMINATED_BY_PROXY = _env_flag("SONDER_TLS_TERMINATED_BY_PROXY")
 ALLOW_REGISTRATION = _env_flag("SONDER_ALLOW_REGISTRATION")
 PUBLIC_HOSTING = _env_flag("SONDER_PUBLIC_HOSTING")
+A2A_PREBUILD_HANDLER = _env_flag("SONDER_A2A_PREBUILD_HANDLER")
 _CLIENT_TOOL_BROKER = _client_tools_http.ClientToolBroker()
 MAX_REQUEST_BYTES = max(1, min(16 * 1024 * 1024, _env_int(
     "SONDER_MAX_REQUEST_BYTES", 1024 * 1024
@@ -3589,7 +3590,7 @@ def main(
     memory_service = None
     memory_receiver = None
     session_facade = None
-    control_plane_service = None
+    control_plane_service = a2a_request_handler = None
     artifact_binding = None
     app_control_binding = None
     thin_handlers = _THIN_HANDLERS
@@ -3631,21 +3632,18 @@ def main(
             artifact_binding = _ARTIFACT_TRANSFER_BINDING
             app_control_binding = _APP_CONTROL_BINDING
 
+        import sonder_runtime.bootstrap.app as _bootstrap_app
         if _SESSION_FACADE is None:
-            from sonder_runtime.bootstrap.app import default_app
-            application = default_app(config=config)
+            application = _bootstrap_app.default_app(config=config)
             configure_session_facade(application.session_http_facade())
             session_facade = _SESSION_FACADE
         if _CONTROL_PLANE_SERVICE is None:
-            from sonder_runtime.bootstrap.app import default_app
             if application is None:
-                application = default_app(config=config)
+                application = _bootstrap_app.default_app(config=config)
             configure_control_plane_service(application.control_plane_snapshot_service)
             control_plane_service = _CONTROL_PLANE_SERVICE
         if application is None and config is not None:
-            from sonder_runtime.bootstrap.app import default_app
-
-            application = default_app(config=config)
+            application = _bootstrap_app.default_app(config=config)
         if application is not None:
             graph_memory = getattr(application, "memory_replication", None)
             # The route starts and exposes the graph service, but replacement
@@ -3671,6 +3669,7 @@ def main(
         # the direct compatibility entrypoint (which has no typed config)
         # selects a positional argument or SONDER_PORT.
         CONFIGURED_PORT = port
+        application, a2a_request_handler = _a2a_startup.wire_a2a_startup_handler(_SERVE_MOD, application, config, default_app_fn=lambda: _bootstrap_app.default_app(config=config))
 
         _validate_bind_security(HOST, tls_terminated_by_proxy=TLS_TERMINATED_BY_PROXY)
         lifecycle = sonder_lifecycle.get()
@@ -3789,6 +3788,7 @@ def main(
             _SESSION_FACADE = None
         if _CONTROL_PLANE_SERVICE is control_plane_service:
             _CONTROL_PLANE_SERVICE = None
+        _a2a_startup.detach_a2a_startup_handler(_SERVE_MOD, a2a_request_handler)
         _detach_thin_handlers(handlers=thin_handlers)
         if artifact_binding is not None:
             cleanup("artifact-transfer", artifact_binding.close)
