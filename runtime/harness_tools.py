@@ -1796,7 +1796,7 @@ def git_checkout(root=".", ref="", timeout=10, extra_roots=""):
 def git_stash(root=".", action="push", message="", include_untracked=True, timeout=10, extra_roots=""):
     root = _resolve_root(root, extra_roots)
     if action == "list":
-        return _run_git(root, ["stash", "list"], timeout=timeout)
+        return _run_git(root, ["stash", "list", "--no-show-signature"], timeout=timeout)
     if action not in ("push", "pop", "drop"):
         return {"ok": False, "error": "unknown stash action: %s (use push/pop/list/drop)" % action}
     refused = _live_refusal("git_stash", root)
@@ -1972,7 +1972,7 @@ def git_merge(root=".", branch="", no_ff=True, message="", timeout=30, extra_roo
     err = _invalid_git_ref_error(branch, "branch name")
     if err:
         return {"ok": False, "error": err}
-    cmd = ["merge"]
+    cmd = ["merge", "--no-verify-signatures"]
     if no_ff:
         cmd.append("--no-ff")
     if message:

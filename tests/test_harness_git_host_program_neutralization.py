@@ -9,6 +9,7 @@ now runs git with those neutralized.
 """
 from __future__ import annotations
 
+import os
 import subprocess
 from pathlib import Path
 
@@ -220,5 +221,72 @@ def test_apply_patch_still_works_outside_a_git_repository(tmp_path):
     applied = harness_tools.apply_patch(str(plain), patch_text=patch, check_only=False)
     assert applied["ok"] is True, applied
     assert (plain / "hello.txt").read_text(encoding="utf-8") == "hello\nworld\n"
+
+
+def _gpg_marker_program(tmp_path: Path, marker: Path) -> str:
+    """A standalone executable path (git invokes gpg.program without a shell)."""
+    if os.name == "nt":
+        script = tmp_path / f"gpg-{marker.stem}.cmd"
+        script.write_text(f'@echo off\r\necho ran>>"{marker}"\r\nexit /b 0\r\n', encoding="utf-8")
+        return str(script)
+    script = tmp_path / f"gpg-{marker.stem}.sh"
+    script.write_text(f'#!/bin/sh\necho ran >> "{marker.as_posix()}"\nexit 0\n', encoding="utf-8")
+    script.chmod(0o755)
+    return str(script)
+
+
+def _forge_signed_commit(root: Path, ref: str, *, sig_type: str = "PGP") -> str:
+    """Create a commit identical to *ref* carrying a synthetic gpgsig header."""
+    raw = subprocess.run(
+        ["git", "-C", str(root), "cat-file", "commit", ref],
+        check=True, capture_output=True,
+    ).stdout.decode("utf-8")
+    head, sep, body = raw.partition("\n\n")
+    assert sep == "\n\n"
+    sig_block = (
+        f"gpgsig -----BEGIN {sig_type} SIGNATURE-----\n"
+        " \n"
+        " synthetic-signature-for-test\n"
+        f" -----END {sig_type} SIGNATURE-----"
+    )
+    signed_raw = (head + "\n" + sig_block + "\n\n" + body).encode("utf-8")
+    return subprocess.run(
+        ["git", "-C", str(root), "hash-object", "-t", "commit", "-w", "--stdin"],
+        input=signed_raw, check=True, capture_output=True,
+    ).stdout.decode("utf-8").strip()
+
+
+def test_git_stash_list_and_git_merge_do_not_run_gpg_program(tmp_path):
+    """M02-03: git_stash(list) and git_merge must not execute gpg.program on signed commits."""
+    root = _init_repo(tmp_path / "repo")
+    _git(root, "checkout", "-q", "-b", "side")
+    (root / "side.txt").write_text("side\n", encoding="utf-8")
+    _git(root, "add", "side.txt")
+    _git(root, "commit", "-q", "-m", "side")
+    signed_side = _forge_signed_commit(root, "HEAD")
+    _git(root, "update-ref", "refs/heads/side", signed_side)
+    _git(root, "checkout", "-q", "master")
+    # Create a real stash entry carrying a synthetic gpgsig header.
+    _git(root, "update-ref", "--create-reflog", "-m", "WIP signed", "refs/stash", signed_side)
+
+    marker = tmp_path / "gpg-marker.txt"
+    gpg_prog = _gpg_marker_program(tmp_path, marker)
+    _git(root, "config", "gpg.program", gpg_prog)
+    _git(root, "config", "gpg.openpgp.program", gpg_prog)
+    _git(root, "config", "log.showSignature", "true")
+    _git(root, "config", "merge.verifySignatures", "true")
+
+    stashed = harness_tools.git_stash(str(root), action="list")
+    assert stashed["ok"] is True, stashed
+    assert not marker.exists(), "git_stash(list) executed gpg.program"
+
+    merged = harness_tools.git_merge(str(root), branch="side", message="merge signed")
+    assert not marker.exists(), "git_merge executed gpg.program"
+    assert merged["ok"] is True, merged
+
+    # Positive control: plain `git stash list` invokes gpg.program under log.showSignature=true.
+    subprocess.run(["git", "-C", str(root), "stash", "list"], capture_output=True, check=False)
+    assert marker.exists(), "control: plain git stash list must trigger gpg.program"
+
 
 
