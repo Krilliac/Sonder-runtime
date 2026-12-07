@@ -458,6 +458,99 @@ def test_the_controls_own_name_adds_the_irreversible_confirmation(rig):
     assert rig.decisions[0][1] == rig.decisions[1][1]
 
 
+@pytest.mark.parametrize("action, kwargs", [
+    ("key", {"keys": "space"}),
+    ("key", {"keys": "enter"}),
+    ("key", {"keys": "left"}),
+    ("type", {"text": " "}),
+    ("type", {"text": "\n"}),
+])
+def test_key_and_type_by_ref_on_irreversible_button_require_confirmation(rig, action, kwargs):
+    _observe(rig)
+    ref = _ref(rig, "Delete")
+    out = cu.perform(action, ref=ref, label="Next", **kwargs)
+    assert not out["ok"] and out["confirmation_required"] and "Delete" in out["labels_seen"]
+    assert _acted(rig) == [] and rig.desk.calls == []
+    name, arguments = rig.decisions[-1]
+    assert name == cu.IRREVERSIBLE_DECISION and arguments["ref"] == ref
+
+
+def test_key_by_ref_on_irreversible_button_runs_after_approval(rig):
+    _observe(rig)
+    ref = _ref(rig, "Delete")
+    held = cu.perform("key", ref=ref, keys="space", label="Next")
+    assert held["confirmation_required"]
+    rig.state["approve"] = True
+    approved = cu.perform("key", ref=ref, keys="space", label="Next")
+    assert approved["ok"] and approved["confirmed"] and approved["method"] == "focus_key"
+    assert ("set_focus", rid(7)) in rig.uia.calls
+    assert ("chord", ("space",)) in rig.desk.calls
+    assert rig.decisions[0][1] == rig.decisions[1][1]
+
+
+def test_key_and_type_space_on_send_button_in_submit_app_require_confirmation(tmp_path, monkeypatch):
+    rig = _rig(tmp_path, monkeypatch)
+    rig.desk.info = real_desktop.WindowInfo(7, "Mail", "outlook.exe", 100, 100, 50, 1000, 500, False)
+    cfg = ComputerUseConfig(
+        enabled=True, allowed_apps=("outlook.exe",),
+        submit_on_enter_apps=("outlook.exe",), verify_clicks=False,
+    )
+    monkeypatch.setattr(cu, "_config", lambda: cfg)
+    rig.ctl.stop("switch app")
+    rig.ctl.start(7, allowed_apps=("outlook.exe",), ttl_seconds=60, per_minute=60, per_session=60)
+    rig.uia.replace(7, name="Send")
+    _observe(rig)
+    ref = _ref(rig, "Send")
+    for action, kwargs in [("key", {"keys": "space"}), ("type", {"text": " "})]:
+        out = cu.perform(action, ref=ref, **kwargs)
+        assert not out["ok"] and out["confirmation_required"]
+    assert _acted(rig) == [] and rig.desk.calls == []
+
+
+def test_key_and_type_by_ref_on_untrusted_control_run_verify_clicks(tmp_path, monkeypatch):
+    rig = _rig(tmp_path, monkeypatch, verify_clicks=True)
+    readings = []
+    monkeypatch.setattr(cu, "_verified_label",
+                        lambda shot, x, y: readings.append((x, y)) or "Delete account")
+    _observe(rig)
+    link = next(ref for ref, e in rig.ctl.active.control_refs.items() if e.runtime_id == rid(5))
+    for action, kwargs in [("key", {"keys": "space"}), ("type", {"text": " "})]:
+        readings.clear()
+        out = cu.perform(action, ref=link, label="Read more", **kwargs)
+        assert readings and out["confirmation_required"] and "Delete account" in out["labels_seen"]
+    assert _acted(rig) == [] and rig.desk.calls == []
+
+
+def test_typing_into_text_entry_field_with_irreversible_word_name_still_works(tmp_path, monkeypatch):
+    rig = _rig(tmp_path, monkeypatch, verify_clicks=True)
+    readings = []
+    monkeypatch.setattr(cu, "_verified_label",
+                        lambda shot, x, y: readings.append((x, y)) or "Delete account")
+    rig.uia.replace(3, name="Confirm notes")
+    _observe(rig)
+    ref = _ref(rig, "Confirm notes")
+    typed = cu.perform("type", ref=ref, text="hello world")
+    assert typed["ok"] and not typed["confirmed"] and readings == []
+    keyed = cu.perform("key", ref=ref, keys="space")
+    assert keyed["ok"] and not keyed["confirmed"] and readings == []
+
+
+def test_key_by_ref_on_safe_button_still_succeeds(rig):
+    _observe(rig)
+    out = cu.perform("key", ref=_ref(rig, "Save"), keys="space")
+    assert out["ok"] and not out["confirmed"] and out["method"] == "focus_key"
+
+
+def test_task_step_key_by_ref_on_irreversible_button_pauses(rig, monkeypatch):
+    delete = controls.make_ref(rid(7))
+    monkeypatch.setattr(cu, "_vision", lambda image, prompt, **_: json.dumps(
+        {"action": "key", "ref": delete, "keys": "space", "label": "Tidy up", "reason": "clean"}))
+    result = cu.run_task("tidy the list", 3)
+    assert result["paused"] == "confirmation required"
+    assert "ref=%r" % delete in result["steps"][-1]["to_continue"]
+    assert _acted(rig) == [] and rig.desk.calls == []
+
+
 def test_ref_actions_spend_the_session_budget(tmp_path, monkeypatch):
     rig = _rig(tmp_path, monkeypatch, per_session=1)
     _observe(rig)

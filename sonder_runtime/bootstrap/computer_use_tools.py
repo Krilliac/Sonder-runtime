@@ -268,13 +268,19 @@ def _perform_ref(action, ref, *, text, keys, scroll, label, surface) -> dict:
         # gets the vision reading exactly as an x/y click does.
         entry = session.control_refs.get(ref)
         untrusted = bool(getattr(entry, "untrusted", False))
-        if act.action in {"click", "double_click"} and (not name or untrusted) and cfg.verify_clicks:
+        is_text_entry = ui_controls.is_text_entry(raw)
+        needs_label_check = rules.action_checks_control_label(
+            act.action, chord=act.chord, text=act.text,
+            target_ref=True, target_role=raw.role, target_text_entry=is_text_entry,
+        )
+        if needs_label_check and (not name or untrusted) and cfg.verify_clicks:
             shot = desktop.capture(session.hwnd)
             session.last_capture = shot
             labels.append(_verified_label(shot, act.x, act.y))
         reason = rules.irreversible_reason(
             act.action, labels=labels, text=act.text, chord=act.chord, app=session.app,
             submit_on_enter_apps=cfg.submit_on_enter_apps,
+            target_ref=True, target_role=raw.role, target_text_entry=is_text_entry,
         )
         gate_arguments = {
             "session": session.id, "action": act.action, "x": act.x, "y": act.y,
@@ -293,6 +299,11 @@ def _perform_ref(action, ref, *, text, keys, scroll, label, surface) -> dict:
         info = desktop.window(session.hwnd)
         with provider.open_tree() as tree:
             raw, window = _resolve_ref(tree, session, info, ref)
+            if is_text_entry and not ui_controls.is_text_entry(raw):
+                raise rules.ActionRefused(
+                    "the control changed since it was read (its patterns differ); %s"
+                    % ui_controls.REOBSERVE
+                )
             px, py = ui_controls.client_point(raw, window)
             if not ui_controls.topmost(raw.runtime_id, tree.hit_chain(info.left + px, info.top + py)):
                 raise desktop.TargetMoved("another window or control covers the %s at its point; %s"
@@ -481,9 +492,14 @@ def run_task(goal: str, max_steps: int, surface="mcp") -> dict:
                 result = perform(step["action"], ref=ref, text=step["text"], keys=step["keys"],
                                  scroll=step["scroll"], label=step["label"], surface=surface)
             else:
+                non_ref_label = (
+                    step["label"]
+                    or (step["reason"][:80] or "unnamed control"
+                        if step["action"] in {"click", "double_click", "right_click"} else "")
+                )
                 result = perform(step["action"], x=step["x"], y=step["y"], coords="normalized",
                                  text=step["text"], keys=step["keys"], scroll=step["scroll"],
-                                 label=step["label"] or step["reason"][:80] or "unnamed control",
+                                 label=non_ref_label,
                                  surface=surface)
         except (rules.ActionRefused, desktop.TargetMoved) as exc:
             result = {"ok": False, "error": str(exc)}
@@ -497,8 +513,9 @@ def run_task(goal: str, max_steps: int, surface="mcp") -> dict:
         if result.get("confirmation_required"):
             if ref:
                 entry["to_continue"] = ("approve at the console, then call ui_action with action=%r "
-                                        "ref=%r target_label=%r%s" % (
+                                        "ref=%r target_label=%r%s%s" % (
                                             step["action"], ref, step["label"],
+                                            " keys=%r" % step["keys"] if step["keys"] else "",
                                             " text=..." if step["text"] else ""))
             else:
                 entry["to_continue"] = ("approve at the console, then call ui_action with action=%r x=%r "

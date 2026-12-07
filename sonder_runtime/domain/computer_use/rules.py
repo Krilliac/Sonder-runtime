@@ -54,6 +54,10 @@ _IRREVERSIBLE = re.compile(
     r"(?<![a-z])(" + "|".join(re.escape(w) for w in IRREVERSIBLE_WORDS) + r")(?![a-z])",
     re.IGNORECASE,
 )
+# Pure text-entry UIA control roles; typing/spacing into them edits text rather
+# than activating a button/link/menu item.
+TEXT_ENTRY_ROLES = frozenset({"Edit", "Document", "ComboBox", "Spinner"})
+_ACTIVATING_KEYS = frozenset({"enter", "space"})
 
 
 class ActionRefused(ValueError):
@@ -105,8 +109,39 @@ def parse_chord(keys) -> tuple[str, ...]:
     return chord
 
 
+def action_checks_control_label(
+    action: str,
+    *,
+    chord=(),
+    text: str = "",
+    target_ref: bool = False,
+    target_role: str = "",
+    target_text_entry: bool | None = None,
+) -> bool:
+    """Whether ``action`` can focus or activate a targeted control like a click."""
+    if action in {"click", "double_click"}:
+        return True
+    is_text_entry = (
+        bool(target_text_entry)
+        if target_text_entry is not None
+        else str(target_role or "") in TEXT_ENTRY_ROLES
+    )
+    if target_ref and action in {"key", "type"} and not is_text_entry:
+        return True
+    if not is_text_entry:
+        if action == "key":
+            chord_tuple = tuple(chord)
+            if chord_tuple[-1:] and chord_tuple[-1] in _ACTIVATING_KEYS:
+                return True
+        elif action == "type" and any(ch in str(text or "") for ch in (" ", "\n", "\r")):
+            return True
+    return False
+
+
 def irreversible_reason(action: str, *, labels=(), text: str = "", chord=(),
-                        app: str = "", submit_on_enter_apps=()) -> str:
+                        app: str = "", submit_on_enter_apps=(),
+                        target_ref: bool = False, target_role: str = "",
+                        target_text_entry: bool | None = None) -> str:
     """Why this action needs a person to confirm it, or ``""``.
 
     ``labels`` are every description of the target that is available: the
@@ -115,7 +150,10 @@ def irreversible_reason(action: str, *, labels=(), text: str = "", chord=(),
     """
     app = normalize_app(app)
     submit_app = app in {normalize_app(a) for a in submit_on_enter_apps}
-    if action in {"click", "double_click"}:
+    if action_checks_control_label(
+        action, chord=chord, text=text, target_ref=target_ref,
+        target_role=target_role, target_text_entry=target_text_entry,
+    ):
         for label in labels:
             match = _IRREVERSIBLE.search(str(label or ""))
             if match:
@@ -269,7 +307,7 @@ def parse_model_step(text) -> dict:
 
 __all__ = [
     "ACTIONS", "Action", "ActionBudget", "ActionRefused", "IRREVERSIBLE_WORDS",
-    "NORMALIZED_SCALE", "app_allowed", "build_action", "clean_text",
-    "irreversible_reason", "json_object_text", "normalize_app", "parse_chord", "parse_model_step",
-    "to_pixels",
+    "NORMALIZED_SCALE", "TEXT_ENTRY_ROLES", "action_checks_control_label", "app_allowed",
+    "build_action", "clean_text", "irreversible_reason", "json_object_text",
+    "normalize_app", "parse_chord", "parse_model_step", "to_pixels",
 ]
