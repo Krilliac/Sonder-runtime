@@ -149,3 +149,79 @@ def test_ensemble_codegen_loop_is_recorded_as_a_workspace_mutation():
     assert server._agent_tool_mutates(
         "ensemble_codegen_build_loop", {"files_json": "{}"},
     )
+
+
+def _real_file_ops_attempt_engine(written):
+    """Stand-in for the model attempt engine that drives codegen_build_loop's
+    real read/write hooks, so path resolution is exercised end to end."""
+    from sonder_runtime.application.server_core import codegen_helpers
+
+    def run(*, name, hooks, **_kwargs):
+        try:
+            hooks.write_file(name, "print('generated')\n")
+        except Exception as exc:  # noqa: BLE001 - surfaced as the loop's write failure
+            return codegen_helpers.CodegenFileStepResult(write_failure=("write", name, exc))
+        written.append(hooks.read_file(name))
+        return codegen_helpers.CodegenFileStepResult(row={"name": name, "note": "written"})
+
+    return run
+
+
+def test_host_bound_root_authorizes_real_file_resolution_outside_configured_roots(
+    monkeypatch, tmp_path,
+):
+    import sys
+
+    from sonder_runtime.adapters.filesystem import file_ops
+
+    workspace = tmp_path / "workspace"
+    workspace.mkdir()
+    project = tmp_path / "outside-project"
+    project.mkdir()
+    (project / "build.py").write_text("print('built')\n", encoding="utf-8")
+    monkeypatch.setattr(file_ops, "workspace_root", lambda: workspace)
+    monkeypatch.setenv("SONDER_FILE_ROOTS", str(workspace))
+    monkeypatch.setattr(server, "_agent_permission_gate_error", lambda _name, _args=None: "")
+    monkeypatch.setattr(server._tool_lane_guard, "selector_refusal", lambda *_a, **_k: "")
+    monkeypatch.setattr(server, "_ensemble_targets", lambda _tiers: ((), ()))
+    written = []
+    monkeypatch.setattr(
+        server._codegen_helpers_core, "run_codegen_file_attempts",
+        _real_file_ops_attempt_engine(written),
+    )
+    # Precondition: the project is genuinely outside every configured root.
+    try:
+        file_ops.resolve_path(str(project / "main.py"), bypass=False)
+    except PermissionError:
+        pass
+    else:
+        raise AssertionError("test project must start outside the allowed roots")
+
+    args = {
+        "project_dir": str(project), "files_json": '{"main.py": "print it"}',
+        "build_program": sys.executable, "build_args_json": '["build.py"]',
+        "timeout": 30,
+    }
+    out = server._agent_dispatch(
+        "ensemble_codegen_build_loop", dict(args), repository_extra_roots=str(project),
+    )
+    assert "outside allowed roots" not in out, out
+    assert (project / "main.py").is_file(), out
+    assert (project / "main.py").read_text(encoding="utf-8") == "print('generated')\n"
+    assert written == ["print('generated')\n"]
+    assert "build could not run" not in out, out
+
+    # The grant is the host-bound root only: no root, or a project_dir outside
+    # the bound root, is still refused by real resolution.
+    (project / "main.py").unlink()
+    other = tmp_path / "other-project"
+    other.mkdir()
+    public = server.ensemble_codegen_build_loop(**args)
+    assert "outside allowed roots" in public, public
+    assert not (project / "main.py").exists()
+    escaped = server._agent_dispatch(
+        "ensemble_codegen_build_loop", dict(args, project_dir=str(other)),
+        repository_extra_roots=str(project),
+    )
+    assert escaped.startswith("ERROR:") and "outside" in escaped, escaped
+    assert not (other / "main.py").exists()

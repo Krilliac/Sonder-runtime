@@ -19,8 +19,10 @@ import 'models.dart';
 import 'settings.dart';
 import 'settings/execution_mode_choice.dart'
     show
+        agentExecutionMode,
+        confirmAgentExecutionMode,
         executionModeDescription,
-        executionModeOptions,
+        executionModeOptionsFor,
         executionModeShortLabel;
 import 'settings/persona_choice.dart'
     show
@@ -504,10 +506,11 @@ class _ChatScreenState extends State<ChatScreen>
         ):
         if (invalidArg != null) {
           _snack("Unknown execution mode '$invalidArg'. Use: auto, single, "
-              'ensemble, or fanout.');
+              'ensemble, fanout, or agent.');
         } else if (hasValue) {
-          _selectExecutionMode(target);
-          _snack('Execution mode set to ${executionModeShortLabel(target)}.');
+          if (await _applyExecutionMode(target)) {
+            _snack('Execution mode set to ${executionModeShortLabel(target)}.');
+          }
         } else {
           await _openExecutionModePicker();
         }
@@ -592,6 +595,22 @@ class _ChatScreenState extends State<ChatScreen>
     widget.onSettingsChanged(widget.settings);
   }
 
+  /// Switches the mode. Turning agent mode on needs a developer or admin
+  /// sign-in and a confirm; false when that was refused or cancelled, with
+  /// the mode left as it was.
+  Future<bool> _applyExecutionMode(String? mode) async {
+    if (mode == agentExecutionMode && _chat.executionMode != mode) {
+      if (!_chat.agentModeAllowed) {
+        _snack('Agent mode needs a developer or administrator sign-in.');
+        return false;
+      }
+      final accepted = await confirmAgentExecutionMode(context);
+      if (!accepted || !mounted) return false;
+    }
+    _selectExecutionMode(mode);
+    return true;
+  }
+
   Future<void> _openExecutionModePicker() async {
     final current = _chat.executionMode;
     final picked = await showDialog<String>(
@@ -600,7 +619,8 @@ class _ChatScreenState extends State<ChatScreen>
         key: const Key('execution-mode-dialog'),
         title: const Text('Execution mode'),
         children: [
-          for (final opt in executionModeOptions)
+          for (final opt
+              in executionModeOptionsFor(agentAllowed: _chat.agentModeAllowed))
             SimpleDialogOption(
               key: Key('execution-mode-dialog-${opt ?? 'auto'}'),
               onPressed: () => Navigator.of(ctx).pop(opt ?? 'auto'),
@@ -620,7 +640,7 @@ class _ChatScreenState extends State<ChatScreen>
     );
     if (picked == null || !mounted) return;
     final next = picked == 'auto' ? null : picked;
-    _selectExecutionMode(next);
+    if (!await _applyExecutionMode(next)) return;
     _snack('Execution mode set to ${executionModeShortLabel(next)}.');
   }
 
@@ -1061,13 +1081,7 @@ class _ChatScreenState extends State<ChatScreen>
                 Padding(
                     padding: const EdgeInsets.fromLTRB(
                         SonderSpace.lg, SonderSpace.sm, SonderSpace.lg, 0),
-                    child: WorkspaceNotice(
-                      message:
-                          'A server conversation is selected. Running tasks is not available yet.',
-                      action: TextButton(
-                          onPressed: _openAppControl,
-                          child: const Text('Manage selection')),
-                    )),
+                    child: ServerConversationNotice(onManage: _openAppControl)),
               // Pinned while the server is unreachable and there is a
               // conversation to read (P2-13); the empty state carries the
               // same notice itself.
@@ -1125,6 +1139,7 @@ class _ChatScreenState extends State<ChatScreen>
                 paletteMatches: _paletteMatches,
                 paletteSelected: _paletteSelected,
                 paletteGrouped: _paletteGrouped,
+                paletteOffline: !_chat.catalogFromServer,
                 paletteCategories: _chat.catalog.categories,
                 onPalettePick: _pickCommand,
                 onKey: _onComposerKey,
@@ -1136,12 +1151,16 @@ class _ChatScreenState extends State<ChatScreen>
                 model: _chat.model,
                 routing: _chat.routing,
                 onModelChanged: _selectModel,
+                modelsOffline: _chat.connection.value.isOffline,
+                onRetryModels: () => unawaited(_chat.retryConnection()),
                 reasoningEffort: _chat.reasoningEffort,
                 onReasoningEffortChanged: _selectReasoningEffort,
                 persona: _chat.persona,
                 onPersonaChanged: _selectPersona,
                 executionMode: _chat.executionMode,
-                onExecutionModeChanged: _selectExecutionMode,
+                onExecutionModeChanged: (mode) =>
+                    unawaited(_applyExecutionMode(mode)),
+                executionModeAgentAllowed: _chat.agentModeAllowed,
                 status: _chat.status,
                 onSubmitCommand: _submit,
               ),
@@ -1282,4 +1301,21 @@ class _ChatHeader extends StatelessWidget {
   /// The project name ellipsizes past this, so a long one cannot push the
   /// title out of the bar.
   static const double _projectWidth = 220;
+}
+
+/// Shown above the transcript while a server conversation is selected: what
+/// that means, and the way to its managed work (Manage selection, then Open
+/// managed work).
+class ServerConversationNotice extends StatelessWidget {
+  final VoidCallback onManage;
+  const ServerConversationNotice({super.key, required this.onManage});
+
+  @override
+  Widget build(BuildContext context) => WorkspaceNotice(
+        key: const Key('server-conversation-notice'),
+        message:
+            'A server conversation is selected. Use Manage selection to open its managed work.',
+        action: TextButton(
+            onPressed: onManage, child: const Text('Manage selection')),
+      );
 }

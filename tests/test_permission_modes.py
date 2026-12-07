@@ -796,6 +796,45 @@ def test_partial_policy_cannot_relax_an_omitted_deny(tmp_path, monkeypatch):
     assert "degraded permission policy" in decision.reason
 
 
+def test_degraded_policy_denies_safe_class_tools_outside_the_recovery_set(tmp_path, monkeypatch):
+    """Only named policy/status recovery tools survive a degraded policy.
+
+    A written deny on a safe-class tool (file_read, web_search,
+    memory_export) must not become an unattended allow just because the
+    file is corrupt or one of its rows was dropped.
+    """
+    import sonder_paths
+
+    monkeypatch.setattr(sonder_paths, "default_home", lambda: tmp_path)
+    monkeypatch.setattr(pm, "_rule_lookup", pm._default_rule_lookup)
+    path = tmp_path / "permissions.json"
+    path.write_text(json.dumps([{"pattern": "file_read", "action": "deny"}]), encoding="utf-8")
+    assert pm.decide("file_read", interactive=False, mode=pm.AUTO).action == pm.DENY
+
+    path.write_text("{ not valid JSON", encoding="utf-8")
+    decision = pm.decide("file_read", interactive=False, mode=pm.AUTO)
+    assert decision.action == pm.DENY
+    assert decision.source == "rule"
+    assert "degraded permission policy" in decision.reason
+
+    path.write_text(
+        json.dumps([
+            {"pattern": "web_search", "action": "DENY!"},
+            {"pattern": "memory_export", "action": "DENY!"},
+            {"pattern": "status", "action": "allow"},
+        ]),
+        encoding="utf-8",
+    )
+    for tool in ("web_search", "memory_export"):
+        decision = pm.decide(tool, interactive=False, mode=pm.AUTO)
+        assert decision.action == pm.DENY, tool
+        assert "degraded permission policy" in decision.reason
+    for tool in ("status", "permission_policy", "/status"):
+        assert pm.decide(tool, interactive=False, mode=pm.AUTO).action == pm.ALLOW, tool
+    for tool in pm.DEGRADED_POLICY_RECOVERY_TOOLS:
+        assert pm.risk_of(tool) == "safe", tool
+
+
 # --- drift: EXECUTION_TOOLS vs the real surface ---------------------------
 
 

@@ -13,6 +13,7 @@ from sonder_runtime.application.context import bind_operation_context
 from sonder_runtime.application.ports.jobs import JobIdentity
 from ..serve_policy import extract_request_temperature
 from .a2a_jsonrpc import dispatch_a2a_jsonrpc_route
+from .agent_workflow_routes import AGENT_WORKFLOW_ROUTE, handle_agent_workflow
 from .compute_fabric import dispatch_compute_job_cancel, dispatch_compute_job_submit
 from .compute_inventory import dispatch_compute_refresh
 from .config_wiring import HTTPRequestError
@@ -302,6 +303,17 @@ def dispatch_post_control_routes(
         handler._send_json_payload(result.body, status=result.status_code)
         return True
 
+    if path == AGENT_WORKFLOW_ROUTE:
+        handle_agent_workflow(
+            handler,
+            serve_mod,
+            req,
+            context,
+            default_app_fn=default_app_fn,
+            error_envelope_fn=error_envelope_fn,
+        )
+        return True
+
     if path == "/a2a":
         if not context["authorized"]:
             handler._send_auth_error()
@@ -577,6 +589,7 @@ def dispatch_post_account_and_policy_routes(
     error_envelope_fn: Callable[..., Any],
     login_throttle_http: Any,
     has_legacy_error_prefix_fn: Callable[[Any], bool],
+    has_legacy_store_error_prefix_fn: Callable[[Any], bool],
     thin_routes_serve: Callable[..., Any],
 ) -> bool:
     """Dispatch fanout, work-runs, approvals, client-tools, permission-mode, account, and thin routes."""
@@ -658,6 +671,17 @@ def dispatch_post_account_and_policy_routes(
             dev_flags=req.get("dev_flags", ""),
             banned=str(req.get("banned", "")),
         )
+        if has_legacy_store_error_prefix_fn(out):
+            handler._send_json_payload(
+                {
+                    "error": {
+                        "message": out.removeprefix("ERROR:").strip(),
+                        "type": "server_error",
+                    }
+                },
+                status=503,
+            )
+            return True
         if has_legacy_error_prefix_fn(out):
             handler._send_json_payload(
                 {

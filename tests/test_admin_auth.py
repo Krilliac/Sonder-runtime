@@ -167,6 +167,42 @@ def test_ban_revokes_existing_sessions_even_after_unban():
     assert admin_auth.authenticate(conn, fresh_token)["username"] == "user1"
 
 
+def test_ban_committed_during_password_check_blocks_session_issuance(monkeypatch, tmp_path):
+    """A ban from another process between login's row read and its insert wins.
+
+    The in-process account lock cannot serialize a second process (an MCP
+    server beside ``serve``), so the ban is committed on a separate
+    connection while login is still verifying the password.
+    """
+    path = str(tmp_path / "accounts.sqlite")
+    conn = memory_store.connect(path)
+    other = memory_store.connect(path)
+    try:
+        admin_auth.register(conn, "user1", "password123")
+        real_verify = admin_auth._verify_password
+
+        def verify_then_ban_elsewhere(password, salt, digest):
+            matched = real_verify(password, salt, digest)
+            other.execute("UPDATE accounts SET banned=1 WHERE username='user1'")
+            other.execute(
+                "UPDATE account_sessions SET revoked=1 WHERE username='user1' AND revoked=0"
+            )
+            other.commit()
+            return matched
+
+        monkeypatch.setattr(admin_auth, "_verify_password", verify_then_ban_elsewhere)
+        with pytest.raises(PermissionError, match="banned"):
+            admin_auth.login(conn, "user1", "password123")
+        live = conn.execute(
+            "SELECT COUNT(*) FROM account_sessions WHERE username='user1' AND revoked=0"
+        ).fetchone()[0]
+        assert live == 0
+        assert not conn.in_transaction
+    finally:
+        other.close()
+        conn.close()
+
+
 def test_rate_limit_blocks_free_tier_after_limit():
     conn = memory_store.connect(":memory:")
     account = admin_auth.register(conn, "user1", "password123")

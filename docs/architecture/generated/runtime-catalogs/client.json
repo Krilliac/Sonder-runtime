@@ -1,5 +1,5 @@
 {
-  "digest": "32a76b70831fd23f560cc4242321658825ae6339fe1082c004068a141ffb4b36",
+  "digest": "5c8af9773df5dace6c1553f6ada25daf08f473e24e59382e3dd9fc7f585e7ed1",
   "events": [
     {
       "name": "approval.denied",
@@ -1219,6 +1219,7 @@
       "json_patch",
       "language_matrix",
       "learn_tool",
+      "load_skill",
       "log_inspect",
       "logic_verify",
       "make_directory",
@@ -1532,6 +1533,11 @@
         "name": "learn_tool",
         "schema_available": true,
         "summary": "Discover and figure out an unfamiliar/external tool or CLI (e.g. blender, ffmpeg, inkscape) via safe --help/metadata introspection"
+      },
+      {
+        "name": "load_skill",
+        "schema_available": true,
+        "summary": "Load bounded SKILL.md content for one discovered skill from the scoped skill catalog, read-only"
       },
       {
         "name": "log_inspect",
@@ -3664,6 +3670,33 @@
         "type": "object"
       },
       "name": "learn_tool"
+    },
+    {
+      "description": "Load bounded SKILL.md content for one discovered skill from the scoped skill catalog, read-only",
+      "effects": [
+        "read_files"
+      ],
+      "execution_class": "pure",
+      "input_schema": {
+        "additionalProperties": false,
+        "properties": {
+          "max_bytes": {
+            "maximum": 65536,
+            "minimum": 1,
+            "type": "integer"
+          },
+          "name": {
+            "maxLength": 128,
+            "minLength": 1,
+            "type": "string"
+          }
+        },
+        "required": [
+          "name"
+        ],
+        "type": "object"
+      },
+      "name": "load_skill"
     },
     {
       "description": "Inspect a bounded log file",
