@@ -73,6 +73,7 @@ MCP_TOOL_MANIFEST = {
     "learn_tool": "Autonomous foreign-tool discovery and learning engine: locates external CLIs/apps (e.g. blender, ffmpeg, inkscape) on PATH/App Paths/install folders, safely probes fixed --version/--help flags, inspects Python package metadata, ranks goal-relevant flags, and optionally searches docs online.",
     "task_create/task_list/task_update/task_show/task_delete/task_plan/task_progress/task_ledger/task_depend/checklist_create/checklist_update/checklist_show": "Visible todo, ordered checklist, and digest-bound manager ledger state shared by console, app, agents, and MCP. task_plan batch-creates a work plan with ordered steps and auto-dependencies. task_progress shows a compact summary; task_ledger exposes bounded dependencies and replan metadata.",
     "workbench_agent": "Run an autonomous local tool loop with a guaranteed checklist, exact action transcript, validation gate, and end report.",
+    "agent_workflow": "Run a bounded multi-role agent workflow (for example planner, coder, and reviewer) with opt-in speculative hypothesis fan-in over durable child lineage.",
     "command_registry_list": "Inspect available slash commands by category, name, or risk.",
     "tool_manifest/tool_capability_manifest/access_request_preview": "Inspect the human-readable MCP tool catalog, fingerprint the live registered capability schemas, or preview a non-authorizing scoped filesystem access request.",
     "activity_status": "Inspect active/latest response activity, tool calls, and file changes.",

@@ -1,6 +1,6 @@
 {
   "capabilities": {
-    "catalog_digest": "09d9d9b71fada6b60d911c79f6e3a166a248f72fcb0a224c886823b3aa78e9fe",
+    "catalog_digest": "7b7fb91b131f74772e8b45ffb9112754d98d38d82d43c40427486d566e4f7c80",
     "operational": {
       "compute": {
         "configured_peer_count": "integer",
@@ -70,7 +70,7 @@
     "schema": "sonder-runtime-capability-reference-v1",
     "sdk": {
       "authorization": "runtime-evaluated",
-      "catalog_digest": "09d9d9b71fada6b60d911c79f6e3a166a248f72fcb0a224c886823b3aa78e9fe",
+      "catalog_digest": "7b7fb91b131f74772e8b45ffb9112754d98d38d82d43c40427486d566e4f7c80",
       "mcp_versions": [
         "2025-11-25",
         "2025-06-18",
@@ -407,6 +407,75 @@
             "type": "object"
           },
           "name": "agent_lane"
+        },
+        {
+          "description": "Run a bounded multi-role agent workflow with optional speculative hypothesis fan-in over durable child lineage.\n\nroles: ordered subset of the default chain (explorer, architect, editor, verifier, reviewer, integrator); aliases scout/researcher/general, planner/plan, coder/code, tester/build-test. Omit for the whole chain. timeout_seconds applies to each role step and each hypothesis child; the workflow deadline is that value times the number of steps.",
+          "effects": [],
+          "execution_class": "pure",
+          "input_schema": {
+            "properties": {
+              "allow_write": {
+                "default": false,
+                "title": "Allow Write",
+                "type": "boolean"
+              },
+              "hypotheses": {
+                "anyOf": [
+                  {
+                    "items": {
+                      "type": "string"
+                    },
+                    "type": "array"
+                  },
+                  {
+                    "type": "string"
+                  }
+                ],
+                "default": "",
+                "title": "Hypotheses"
+              },
+              "prompt": {
+                "title": "Prompt",
+                "type": "string"
+              },
+              "roles": {
+                "anyOf": [
+                  {
+                    "items": {
+                      "type": "string"
+                    },
+                    "type": "array"
+                  },
+                  {
+                    "type": "string"
+                  }
+                ],
+                "default": "",
+                "title": "Roles"
+              },
+              "timeout_seconds": {
+                "default": 120.0,
+                "title": "Timeout Seconds",
+                "type": "number"
+              },
+              "workflow_id": {
+                "default": "",
+                "title": "Workflow Id",
+                "type": "string"
+              },
+              "workspace_root": {
+                "default": "",
+                "title": "Workspace Root",
+                "type": "string"
+              }
+            },
+            "required": [
+              "prompt"
+            ],
+            "title": "agent_workflowArguments",
+            "type": "object"
+          },
+          "name": "agent_workflow"
         },
         {
           "description": "Show which learned lessons would be applied to a task.",
@@ -10291,6 +10360,59 @@
       "risk": "execution",
       "summary": "Control independent agent conversations with scoped parent authority.",
       "tool": "agent_lane"
+    },
+    {
+      "aliases": [],
+      "category": "agents",
+      "name": "/agent_workflow",
+      "native": false,
+      "params": [
+        {
+          "default": null,
+          "name": "prompt",
+          "required": true,
+          "type": "str"
+        },
+        {
+          "default": "",
+          "name": "roles",
+          "required": false,
+          "type": "str"
+        },
+        {
+          "default": "",
+          "name": "hypotheses",
+          "required": false,
+          "type": "str"
+        },
+        {
+          "default": "",
+          "name": "workspace_root",
+          "required": false,
+          "type": "str"
+        },
+        {
+          "default": false,
+          "name": "allow_write",
+          "required": false,
+          "type": "bool"
+        },
+        {
+          "default": "",
+          "name": "workflow_id",
+          "required": false,
+          "type": "str"
+        },
+        {
+          "default": 120.0,
+          "name": "timeout_seconds",
+          "required": false,
+          "type": "num"
+        }
+      ],
+      "risk": "ask",
+      "summary": "Run a bounded multi-role agent workflow with optional speculative hypothesis fan-in over durable child lineage.",
+      "tool": "agent_workflow"
     },
     {
       "aliases": [
@@ -23917,15 +24039,15 @@
   ],
   "configuration_source": "sonder_runtime.platform.config._SECTION_TYPES plus sonder_runtime.platform.memory_replication_config",
   "counts": {
-    "capabilities": 275,
-    "commands": 399,
+    "capabilities": 276,
+    "commands": 400,
     "configuration": 337,
     "events": 43,
     "native_tools": 95,
     "schemas": 4,
-    "tools": 275
+    "tools": 276
   },
-  "digest": "063e982fa9e6dc93915744b5bcdeb286b362c1d7c42a8e67a410dc8f70e1d22c",
+  "digest": "57e48b4d1aa26fe2e0b99aa19d53a8b9fbe3097cfd2a35032edd90cb11865ebc",
   "events": [
     {
       "name": "session.started",
@@ -27479,9 +27601,9 @@
   ],
   "schema": "sonder-runtime-document-reference-v1",
   "schemas": {
-    "catalog_digest": "09d9d9b71fada6b60d911c79f6e3a166a248f72fcb0a224c886823b3aa78e9fe",
+    "catalog_digest": "7b7fb91b131f74772e8b45ffb9112754d98d38d82d43c40427486d566e4f7c80",
     "client": {
-      "digest": "09d9d9b71fada6b60d911c79f6e3a166a248f72fcb0a224c886823b3aa78e9fe",
+      "digest": "7b7fb91b131f74772e8b45ffb9112754d98d38d82d43c40427486d566e4f7c80",
       "events": [
         {
           "name": "approval.denied",
@@ -28659,6 +28781,7 @@
           "admin_whoami",
           "agent",
           "agent_lane",
+          "agent_workflow",
           "apply_learned",
           "apply_patch",
           "approximate_location_lookup",
@@ -28985,6 +29108,11 @@
             "name": "agent_lane",
             "schema_available": true,
             "summary": "Control independent agent conversations with scoped parent authority.\n\nCall open_parent with an empty payload first; retain its parent_session_id\nand parent_token for subsequent commands. Never place the token in tasks,\nmessages or files. Actions also include rotate_parent and revoke_parent.\nOther actions: spawn, list, inspect, send_message, wait, interrupt, resume,\ncancel, reports and ack. Existing sessions cannot be claimed by name."
+          },
+          {
+            "name": "agent_workflow",
+            "schema_available": true,
+            "summary": "Run a bounded multi-role agent workflow with optional speculative hypothesis fan-in over durable child lineage.\n\nroles: ordered subset of the default chain (explorer, architect, editor, verifier, reviewer, integrator); aliases scout/researcher/general, planner/plan, coder/code, tester/build-test. Omit for the whole chain. timeout_seconds applies to each role step and each hypothesis child; the workflow deadline is that value times the number of steps."
           },
           {
             "name": "apply_learned",
@@ -30632,6 +30760,75 @@
             "type": "object"
           },
           "name": "agent_lane"
+        },
+        {
+          "description": "Run a bounded multi-role agent workflow with optional speculative hypothesis fan-in over durable child lineage.\n\nroles: ordered subset of the default chain (explorer, architect, editor, verifier, reviewer, integrator); aliases scout/researcher/general, planner/plan, coder/code, tester/build-test. Omit for the whole chain. timeout_seconds applies to each role step and each hypothesis child; the workflow deadline is that value times the number of steps.",
+          "effects": [],
+          "execution_class": "pure",
+          "input_schema": {
+            "properties": {
+              "allow_write": {
+                "default": false,
+                "title": "Allow Write",
+                "type": "boolean"
+              },
+              "hypotheses": {
+                "anyOf": [
+                  {
+                    "items": {
+                      "type": "string"
+                    },
+                    "type": "array"
+                  },
+                  {
+                    "type": "string"
+                  }
+                ],
+                "default": "",
+                "title": "Hypotheses"
+              },
+              "prompt": {
+                "title": "Prompt",
+                "type": "string"
+              },
+              "roles": {
+                "anyOf": [
+                  {
+                    "items": {
+                      "type": "string"
+                    },
+                    "type": "array"
+                  },
+                  {
+                    "type": "string"
+                  }
+                ],
+                "default": "",
+                "title": "Roles"
+              },
+              "timeout_seconds": {
+                "default": 120.0,
+                "title": "Timeout Seconds",
+                "type": "number"
+              },
+              "workflow_id": {
+                "default": "",
+                "title": "Workflow Id",
+                "type": "string"
+              },
+              "workspace_root": {
+                "default": "",
+                "title": "Workspace Root",
+                "type": "string"
+              }
+            },
+            "required": [
+              "prompt"
+            ],
+            "title": "agent_workflowArguments",
+            "type": "object"
+          },
+          "name": "agent_workflow"
         },
         {
           "description": "Show which learned lessons would be applied to a task.",
@@ -41666,6 +41863,73 @@
           "name": "agent_lane"
         },
         {
+          "description": "Run a bounded multi-role agent workflow with optional speculative hypothesis fan-in over durable child lineage.\n\nroles: ordered subset of the default chain (explorer, architect, editor, verifier, reviewer, integrator); aliases scout/researcher/general, planner/plan, coder/code, tester/build-test. Omit for the whole chain. timeout_seconds applies to each role step and each hypothesis child; the workflow deadline is that value times the number of steps.",
+          "inputSchema": {
+            "properties": {
+              "allow_write": {
+                "default": false,
+                "title": "Allow Write",
+                "type": "boolean"
+              },
+              "hypotheses": {
+                "anyOf": [
+                  {
+                    "items": {
+                      "type": "string"
+                    },
+                    "type": "array"
+                  },
+                  {
+                    "type": "string"
+                  }
+                ],
+                "default": "",
+                "title": "Hypotheses"
+              },
+              "prompt": {
+                "title": "Prompt",
+                "type": "string"
+              },
+              "roles": {
+                "anyOf": [
+                  {
+                    "items": {
+                      "type": "string"
+                    },
+                    "type": "array"
+                  },
+                  {
+                    "type": "string"
+                  }
+                ],
+                "default": "",
+                "title": "Roles"
+              },
+              "timeout_seconds": {
+                "default": 120.0,
+                "title": "Timeout Seconds",
+                "type": "number"
+              },
+              "workflow_id": {
+                "default": "",
+                "title": "Workflow Id",
+                "type": "string"
+              },
+              "workspace_root": {
+                "default": "",
+                "title": "Workspace Root",
+                "type": "string"
+              }
+            },
+            "required": [
+              "prompt"
+            ],
+            "title": "agent_workflowArguments",
+            "type": "object"
+          },
+          "name": "agent_workflow"
+        },
+        {
           "description": "Show which learned lessons would be applied to a task.",
           "inputSchema": {
             "properties": {
@@ -51036,6 +51300,76 @@
                 "payload"
               ],
               "title": "agent_laneArguments",
+              "type": "object"
+            }
+          },
+          "type": "function"
+        },
+        {
+          "function": {
+            "description": "Run a bounded multi-role agent workflow with optional speculative hypothesis fan-in over durable child lineage.\n\nroles: ordered subset of the default chain (explorer, architect, editor, verifier, reviewer, integrator); aliases scout/researcher/general, planner/plan, coder/code, tester/build-test. Omit for the whole chain. timeout_seconds applies to each role step and each hypothesis child; the workflow deadline is that value times the number of steps.",
+            "name": "agent_workflow",
+            "parameters": {
+              "properties": {
+                "allow_write": {
+                  "default": false,
+                  "title": "Allow Write",
+                  "type": "boolean"
+                },
+                "hypotheses": {
+                  "anyOf": [
+                    {
+                      "items": {
+                        "type": "string"
+                      },
+                      "type": "array"
+                    },
+                    {
+                      "type": "string"
+                    }
+                  ],
+                  "default": "",
+                  "title": "Hypotheses"
+                },
+                "prompt": {
+                  "title": "Prompt",
+                  "type": "string"
+                },
+                "roles": {
+                  "anyOf": [
+                    {
+                      "items": {
+                        "type": "string"
+                      },
+                      "type": "array"
+                    },
+                    {
+                      "type": "string"
+                    }
+                  ],
+                  "default": "",
+                  "title": "Roles"
+                },
+                "timeout_seconds": {
+                  "default": 120.0,
+                  "title": "Timeout Seconds",
+                  "type": "number"
+                },
+                "workflow_id": {
+                  "default": "",
+                  "title": "Workflow Id",
+                  "type": "string"
+                },
+                "workspace_root": {
+                  "default": "",
+                  "title": "Workspace Root",
+                  "type": "string"
+                }
+              },
+              "required": [
+                "prompt"
+              ],
+              "title": "agent_workflowArguments",
               "type": "object"
             }
           },
@@ -61186,6 +61520,73 @@
           "payload"
         ],
         "title": "agent_laneArguments",
+        "type": "object"
+      }
+    },
+    {
+      "description": "Run a bounded multi-role agent workflow with optional speculative hypothesis fan-in over durable child lineage.\n\nroles: ordered subset of the default chain (explorer, architect, editor, verifier, reviewer, integrator); aliases scout/researcher/general, planner/plan, coder/code, tester/build-test. Omit for the whole chain. timeout_seconds applies to each role step and each hypothesis child; the workflow deadline is that value times the number of steps.",
+      "name": "agent_workflow",
+      "parameters": {
+        "properties": {
+          "allow_write": {
+            "default": false,
+            "title": "Allow Write",
+            "type": "boolean"
+          },
+          "hypotheses": {
+            "anyOf": [
+              {
+                "items": {
+                  "type": "string"
+                },
+                "type": "array"
+              },
+              {
+                "type": "string"
+              }
+            ],
+            "default": "",
+            "title": "Hypotheses"
+          },
+          "prompt": {
+            "title": "Prompt",
+            "type": "string"
+          },
+          "roles": {
+            "anyOf": [
+              {
+                "items": {
+                  "type": "string"
+                },
+                "type": "array"
+              },
+              {
+                "type": "string"
+              }
+            ],
+            "default": "",
+            "title": "Roles"
+          },
+          "timeout_seconds": {
+            "default": 120.0,
+            "title": "Timeout Seconds",
+            "type": "number"
+          },
+          "workflow_id": {
+            "default": "",
+            "title": "Workflow Id",
+            "type": "string"
+          },
+          "workspace_root": {
+            "default": "",
+            "title": "Workspace Root",
+            "type": "string"
+          }
+        },
+        "required": [
+          "prompt"
+        ],
+        "title": "agent_workflowArguments",
         "type": "object"
       }
     },

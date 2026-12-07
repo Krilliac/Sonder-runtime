@@ -191,6 +191,7 @@ _CATEGORY_BY_TOOL = {
     "ensemble_answer": "chat",
     "route_request": "chat",
     "agent": "agents",
+    "agent_workflow": "agents",
     "workbench_agent": "agents",
     "loop": "agents",
     "mission_start": "agents",

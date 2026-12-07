@@ -98,6 +98,12 @@
     },
     {
       "category": "agents",
+      "name": "/agent_workflow",
+      "risk": "ask",
+      "summary": "Run a bounded multi-role agent workflow with optional speculative hypothesis fan-in over durable child lineage."
+    },
+    {
+      "category": "agents",
       "name": "/agentcancel",
       "risk": "ask",
       "summary": "Cooperatively cancel an active agent/master prefix or all active agents."

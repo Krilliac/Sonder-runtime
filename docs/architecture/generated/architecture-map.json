@@ -1070,12 +1070,13 @@
       ]
     },
     {
-      "file_count": 100,
+      "file_count": 101,
       "name": "bootstrap",
       "python_files": [
         "sonder_runtime/bootstrap/__init__.py",
         "sonder_runtime/bootstrap/agent_help_tools.py",
         "sonder_runtime/bootstrap/agent_mode_wiring.py",
+        "sonder_runtime/bootstrap/agent_workflow_agent_tools.py",
         "sonder_runtime/bootstrap/anthropic_cli.py",
         "sonder_runtime/bootstrap/app.py",
         "sonder_runtime/bootstrap/app_control.py",
@@ -1534,7 +1535,7 @@
       ]
     },
     {
-      "file_count": 99,
+      "file_count": 100,
       "name": "interfaces",
       "python_files": [
         "sonder_runtime/interfaces/__init__.py",
@@ -1568,6 +1569,7 @@
         "sonder_runtime/interfaces/http/facades/a2a_jsonrpc.py",
         "sonder_runtime/interfaces/http/facades/account_routes.py",
         "sonder_runtime/interfaces/http/facades/agent_lanes.py",
+        "sonder_runtime/interfaces/http/facades/agent_workflow_routes.py",
         "sonder_runtime/interfaces/http/facades/approval_routes.py",
         "sonder_runtime/interfaces/http/facades/approvals.py",
         "sonder_runtime/interfaces/http/facades/artifact_transfer.py",

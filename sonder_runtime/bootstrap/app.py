@@ -1671,7 +1671,11 @@ def build_application(
     def get_agent_workflow_service() -> AgentWorkflowService:
         nonlocal agent_workflow
         if agent_workflow is None:
-            agent_workflow = AgentWorkflowService(get_delegation_service())
+            from ..adapters.filesystem.file_ops import _reject_network_path
+
+            agent_workflow = AgentWorkflowService(
+                get_delegation_service(), path_guard=_reject_network_path,
+            )
             logger.info("agent workflow service initialized")
         return agent_workflow
 
