@@ -467,6 +467,8 @@ def test_idempotent_ttl_recomputes_after_process_cache_expiry(monkeypatch):
 
 def test_auth_failure_limiter_and_events(http_server, monkeypatch):
     monkeypatch.setattr(sonder_serve, "API_KEY", "k" * 32)
+    # The test counts to the bucket capacity; it must not depend on runner speed.
+    monkeypatch.setattr(sonder_lifecycle, "_AUTH_BUCKET_REFILL_PER_SECOND", 0.0)
     saw_429 = False
     for _ in range(14):
         status, body, _ = _get(

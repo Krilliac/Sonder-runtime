@@ -74,6 +74,14 @@ class _DeveloperPage extends StatelessWidget {
           if (info == null)
             const RuntimeEmptyRow('No status loaded yet.',
                 icon: Icons.cloud_off_outlined)
+          else if (info.diagnosticsUnavailable)
+            RuntimeEmptyRow(
+                info.diagnosticsReason.isEmpty
+                    ? SystemInfo.diagnosticsNotice
+                    : '${SystemInfo.diagnosticsNotice} The server said: '
+                        '"${info.diagnosticsReason}".',
+                key: const Key('raw-status-restricted'),
+                icon: Icons.lock_outline)
           else
             RawDisclosure(
               key: const Key('raw-status'),

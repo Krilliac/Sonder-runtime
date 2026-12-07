@@ -283,4 +283,86 @@ void main() {
         throwsA(isA<AppControlFailure>()
             .having((e) => e.code, 'code', 'APP_CONTROL_REFUSED')));
   });
+
+  for (final (code, held) in const [
+    ('APP_CONTROL_UNAVAILABLE', true),
+    ('APP_WORK_UNAVAILABLE', false),
+  ]) {
+    test(
+        '503 $code on work preparation ${held ? 'keeps the held command for the same-ID retry' : 'is a pre-dispatch refusal that releases the command'}',
+        () async {
+      final bodies = <String>[];
+      final client = AppControlClient(
+          context: fixture.context,
+          transportFactory: () => MockClient((request) async {
+                if (request.url.path.endsWith('/enroll')) {
+                  return http.Response(jsonEncode(fixture.enrollment()), 201);
+                }
+                if (request.url.path.endsWith('/selection')) {
+                  return http.Response(
+                      jsonEncode({
+                        'ok': true,
+                        'selection': {
+                          'selection_id': 's1',
+                          'binding_id': 'b1',
+                          'binding_revision': 1,
+                          'epoch': 1
+                        }
+                      }),
+                      200);
+                }
+                bodies.add(request.body);
+                if (bodies.length == 1) {
+                  return http.Response(
+                      jsonEncode({
+                        'ok': false,
+                        'error': {'code': code}
+                      }),
+                      503);
+                }
+                final body = jsonDecode(request.body) as Map;
+                return http.Response(
+                    jsonEncode({
+                      'ok': true,
+                      'work': work(),
+                      'receipt': {
+                        'command_id': body['command_id'],
+                        'action': 'prepare_work',
+                        'result_code': 'COMMITTED',
+                        'entity_id': 'a' * 64,
+                        'entity_revision': 1,
+                        'selection_epoch': null
+                      }
+                    }),
+                    200);
+              }));
+      addTearDown(client.dispose);
+      await client.enroll(project: 'demo', password: 'disposable');
+      await client.loadSelection();
+      await expectLater(
+          client.prepareWork(prompt: 'Inspect the repository'),
+          throwsA(isA<AppControlFailure>()
+              .having((e) => e.code, 'code', code)
+              .having((e) => e.unknown, 'unknown', held)));
+      expect(client.workPreparationPending, held);
+      if (held) {
+        // The outcome is unknown, so a fresh command must be refused and the
+        // retry must resend the exact bytes (same command ID).
+        expect(
+            () => client.prepareWork(prompt: 'Inspect the repository'),
+            throwsA(isA<AppControlFailure>()
+                .having((e) => e.code, 'code', 'REQUEST_PENDING')));
+        await client.retryWorkPreparation();
+        expect(bodies, hasLength(2));
+        expect(bodies[0], bodies[1]);
+      } else {
+        // Nothing was dispatched: a new attempt is allowed with a new ID.
+        await client.prepareWork(prompt: 'Inspect the repository');
+        expect(bodies, hasLength(2));
+        expect((jsonDecode(bodies[0]) as Map)['command_id'],
+            isNot((jsonDecode(bodies[1]) as Map)['command_id']));
+      }
+      expect(client.work!.state, 'prepared');
+    });
+  }
 }

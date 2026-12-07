@@ -39,6 +39,9 @@ class WorkflowSnapshot:
     result: Any = None
     error: str = ""
     completed_resume_keys: Mapping[str, Any] = field(default_factory=dict)
+    # Process stamp of the owner (pid, identity, host, pid namespace).  Empty
+    # means the owner cannot be proven dead, so startup recovery leaves it be.
+    owner: Mapping[str, Any] = field(default_factory=dict)
 
     def __post_init__(self) -> None:
         if not self.workflow_id.strip() or not self.execution_id.strip():
@@ -74,6 +77,15 @@ class RestartRecoveryStore(Protocol):
     ) -> bool: ...
 
 
+def _copy_snapshot(item: WorkflowSnapshot) -> WorkflowSnapshot:
+    return replace(
+        item,
+        state=dict(item.state),
+        completed_resume_keys=dict(item.completed_resume_keys),
+        owner=dict(item.owner),
+    )
+
+
 class RestartRecoveryService:
     """Detect abandoned executions and resume them exactly once per key."""
 
@@ -82,7 +94,125 @@ class RestartRecoveryService:
 
     def snapshot(self, execution_id: str) -> WorkflowSnapshot:
         current = self._load(execution_id)
-        return replace(current, state=dict(current.state), completed_resume_keys=dict(current.completed_resume_keys))
+        return replace(current, state=dict(current.state), completed_resume_keys=dict(current.completed_resume_keys), owner=dict(current.owner))
+
+    def start(
+        self,
+        workflow_id: str,
+        execution_id: str,
+        *,
+        instance_id: str,
+        state: Mapping[str, Any] | None = None,
+        owner: Mapping[str, Any] | None = None,
+    ) -> WorkflowSnapshot:
+        if not isinstance(instance_id, str) or not instance_id.strip():
+            raise InvalidInput("instance_id is required")
+        initial = WorkflowSnapshot(
+            workflow_id=workflow_id,
+            execution_id=execution_id,
+            revision=0,
+            next_step=0,
+            status=JobStatus.RUNNING,
+            state=dict(state or {}),
+            owner_instance_id=instance_id,
+            owner=dict(owner or {}),
+        )
+        if not self._store.compare_and_set(initial, expected_revision=-1):
+            raise Conflict(f"workflow execution {execution_id!r} already exists")
+        return initial
+
+    def checkpoint(
+        self,
+        execution_id: str,
+        *,
+        instance_id: str,
+        next_step: int,
+        state: Mapping[str, Any] | None = None,
+        owner: Mapping[str, Any] | None = None,
+    ) -> WorkflowSnapshot:
+        if not isinstance(instance_id, str) or not instance_id.strip():
+            raise InvalidInput("instance_id is required")
+        current = self._load(execution_id)
+        if current.status in TERMINAL_STATUSES:
+            raise Conflict("terminal workflow cannot checkpoint")
+        if current.owner_instance_id and current.owner_instance_id != instance_id:
+            raise Conflict("workflow is owned by another instance")
+        updated = replace(
+            current,
+            revision=current.revision + 1,
+            next_step=next_step,
+            status=JobStatus.RUNNING,
+            state=dict(current.state if state is None else state),
+            owner_instance_id=instance_id,
+            owner=dict(current.owner if owner is None else owner),
+        )
+        if not self._store.compare_and_set(updated, expected_revision=current.revision):
+            raise Conflict("workflow snapshot changed during checkpoint")
+        return updated
+
+    def mark_interrupted(
+        self,
+        execution_id: str,
+        *,
+        expected_revision: int | None = None,
+    ) -> WorkflowSnapshot:
+        current = self._load(execution_id)
+        if current.status in TERMINAL_STATUSES or current.status is JobStatus.INTERRUPTED:
+            return current
+        revision_guard = current.revision if expected_revision is None else expected_revision
+        updated = replace(
+            current,
+            revision=current.revision + 1,
+            status=JobStatus.INTERRUPTED,
+        )
+        if not self._store.compare_and_set(updated, expected_revision=revision_guard):
+            raise Conflict("workflow snapshot changed during interrupt")
+        return updated
+
+    def list_active(
+        self, *, include_interrupted: bool = True,
+    ) -> tuple[WorkflowSnapshot, ...]:
+        """Non-terminal snapshots, oldest first.
+
+        ``include_interrupted=False`` leaves out snapshots already marked
+        ``INTERRUPTED`` so a startup scan is never crowded out by rows that
+        only an explicit resume can finish.
+        """
+        list_fn = getattr(self._store, "list_active", None)
+        if not callable(list_fn):
+            return ()
+        items = list_fn() if include_interrupted else list_fn(include_interrupted=False)
+        return tuple(_copy_snapshot(item) for item in items)
+
+    def list_active_page(
+        self,
+        *,
+        after: str | None = None,
+        limit: int = 256,
+        include_interrupted: bool = True,
+    ) -> tuple[tuple[WorkflowSnapshot, ...], str | None]:
+        """One page of non-terminal snapshots plus the cursor for the next page.
+
+        A store without paging support yields everything it lists in one page.
+        """
+        page_fn = getattr(self._store, "list_active_page", None)
+        if not callable(page_fn):
+            return self.list_active(include_interrupted=include_interrupted), None
+        items, cursor = page_fn(
+            after_execution_id=after,
+            limit=limit,
+            include_interrupted=include_interrupted,
+        )
+        return tuple(_copy_snapshot(item) for item in items), cursor
+
+    def prune_terminal(self, *, older_than_seconds: float) -> int:
+        """Delete terminal snapshots untouched for *older_than_seconds*."""
+        if isinstance(older_than_seconds, bool) or not isinstance(older_than_seconds, (int, float)) or older_than_seconds < 0:
+            raise InvalidInput("older_than_seconds must be a non-negative number")
+        prune_fn = getattr(self._store, "prune_terminal", None)
+        if not callable(prune_fn):
+            return 0
+        return int(prune_fn(older_than_seconds=float(older_than_seconds)))
 
     def detect_restart(self, execution_id: str, *, instance_id: str) -> RestartDecision:
         if not isinstance(instance_id, str) or not instance_id.strip():
@@ -103,6 +233,7 @@ class RestartRecoveryService:
         instance_id: str,
         resume_key: str,
         run: Callable[[WorkflowSnapshot], Any],
+        owner: Mapping[str, Any] | None = None,
     ) -> ResumeResult:
         """Run one recovery attempt; repeated keys replay without running again."""
         if not isinstance(resume_key, str) or not resume_key.strip():
@@ -120,6 +251,7 @@ class RestartRecoveryService:
             revision=current.revision + 1,
             status=JobStatus.RUNNING,
             owner_instance_id=instance_id,
+            owner=dict(current.owner if owner is None else owner),
             completed_resume_keys={**current.completed_resume_keys, resume_key: value},
         )
         if not self._store.compare_and_set(updated, expected_revision=current.revision):

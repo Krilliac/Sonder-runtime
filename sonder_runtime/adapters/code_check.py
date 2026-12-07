@@ -99,7 +99,9 @@ def _drain_stream(pipe, sink: bytearray, limit: int) -> None:
             pipe.close()
 
 
-def _run_external_process(command: list[str], remaining: float) -> tuple[int, str, str, bool]:
+def _run_external_process(
+    command: list[str], remaining: float, cwd: str | None = None,
+) -> tuple[int, str, str, bool]:
     """Run *command* with scrubbed env, DEVNULL stdin, and ProcessTree cleanup."""
     env = sonder_logging.child_environment()
     creationflags = getattr(subprocess, "CREATE_NO_WINDOW", 0) if os.name == "nt" else 0
@@ -117,6 +119,8 @@ def _run_external_process(command: list[str], remaining: float) -> tuple[int, st
         }
         if creationflags:
             run_kwargs["creationflags"] = creationflags
+        if cwd is not None:
+            run_kwargs["cwd"] = cwd
         try:
             completed = subprocess.run(command, **run_kwargs)
         except subprocess.TimeoutExpired:
@@ -130,6 +134,7 @@ def _run_external_process(command: list[str], remaining: float) -> tuple[int, st
         stderr=subprocess.PIPE,
         shell=False,
         env=env,
+        cwd=cwd,
         **process_tree.group_popen_kwargs(creationflags),
     )
     tree = (

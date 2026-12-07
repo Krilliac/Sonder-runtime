@@ -831,6 +831,8 @@ The opt-in overflow above is decided first.
 | `SONDER_OLLAMA_TIER_OPTIONS='{"code": {"num_ctx": 32768}}'` | an Ollama tier's request window (512..1048576), also the length the check measures it against; an explicit request context size still wins |
 | `SONDER_INFERENCE_PROFILE_TTL_SECONDS` | how long `/v1/models` profile metadata is cached per endpoint (default 60, 0..3600) |
 | `SONDER_SI_TOKENIZE=0` | turn off the exact token count: by default, for a long turn near a Sonder Inference tier's window, the prompt text is POSTed to the local Sonder Inference `/v1/tokenize` (local-only, never for cloud models or non-loopback endpoints) so the routing check uses the model's own count instead of characters / 4. Default on; any failure keeps the estimate |
+| `SONDER_SI_TRUNCATION_PREVIEW=1` | opt in (default off) to a bounded token-accurate preview for a turn rejected by the context-fit check: the last few hundred characters of the prompt go to `/v1/tokenize` and the first 64 tokens of that tail to `/v1/detokenize`. Obeys `SONDER_SI_TOKENIZE=0`; the preview never enters the error text or the receipt |
+| `SONDER_DOCTOR_PLAN=0` | turn off the `doctor` node report's `POST /v1/sonder/plan` placement-plan call (default on; results are cached 60 s, failures 15 s, and a refresh bypasses the cache). The summary carries the model file basename, never its path |
 
 `runtime_policy_status` lists the long-context tier and each tier's
 effective context. Details and an example:
@@ -1801,6 +1803,8 @@ The tables below group additional `SONDER_*` variables read directly by `sonder_
 | `SONDER_STREAM_IDLE_TIMEOUT_SECONDS` | `60` | Stream idle timeout exported from `[server].stream_idle_timeout_seconds`. |
 | `SONDER_REASONING_AUDIENCE` | `[server].reasoning_audience` | Controls reasoning exposure audience on HTTP responses. |
 | `SONDER_HTTP_MAX_CONNECTIONS` | `256` | Maximum concurrent HTTP sockets accepted by the stdlib server (clamped `16..4096`). |
+| `SONDER_REQUEST_HEADER_DEADLINE_SECONDS` | `10` (min `2`) | Total time to read one request's line and headers, independent of the per-`recv` idle timeout (`adapters/http_request_deadline.py`). |
+| `SONDER_REQUEST_BODY_DEADLINE_SECONDS` | `60` (min `5`) | Total time to read one request's declared body; raised to `content_length / 16 KiB/s` (capped at 16 MiB) so large uploads still finish. |
 | `SONDER_HTTP_SESSION_STATE_LIMIT` | `[server].session_state_limit` | Global cap on in-memory HTTP session states. |
 | `SONDER_HTTP_SESSION_STATE_OWNER_LIMIT` | `[server].session_state_owner_limit` | Per-owner cap on in-memory HTTP session states. |
 | `SONDER_HTTP_WORK_RUNS_DB` | `<state>/http_work_runs.db` | Override path for the durable routed HTTP work-runs SQLite database. |

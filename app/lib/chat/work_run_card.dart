@@ -213,13 +213,15 @@ class _WorkRunCardState extends State<WorkRunCard> with WidgetsBindingObserver {
 
   Future<void> _stop() async {
     if (_stopping || _stopRequested) return;
+    final targetRun = widget.run;
+    final requestGeneration = _requestGeneration;
     final confirmed = await showDialog<bool>(
       context: context,
       builder: (ctx) => AlertDialog(
         key: const Key('work-run-stop-confirm'),
         title: const Text('Stop this work run?'),
         content: Text(
-          'Work run ${widget.run.shortId} stops making changes at its next '
+          'Work run ${targetRun.shortId} stops making changes at its next '
           'step. A model step already running finishes first.',
         ),
         actions: [
@@ -235,11 +237,23 @@ class _WorkRunCardState extends State<WorkRunCard> with WidgetsBindingObserver {
         ],
       ),
     );
-    if (confirmed != true || !mounted) return;
+    if (confirmed != true ||
+        !mounted ||
+        requestGeneration != _requestGeneration ||
+        widget.run.id != targetRun.id ||
+        _resolved ||
+        _stopping ||
+        _stopRequested) {
+      return;
+    }
     setState(() => _stopping = true);
     try {
-      final info = await widget.cancel(widget.run.id);
-      if (!mounted) return;
+      final info = await widget.cancel(targetRun.id);
+      if (!mounted ||
+          requestGeneration != _requestGeneration ||
+          widget.run.id != targetRun.id) {
+        return;
+      }
       setState(() {
         _info = info;
         _stopRequested = true;
@@ -255,9 +269,17 @@ class _WorkRunCardState extends State<WorkRunCard> with WidgetsBindingObserver {
       _step = 0;
       _schedule();
     } on SonderException catch (e) {
-      if (mounted) setState(() => _error = e.message);
+      if (mounted &&
+          requestGeneration == _requestGeneration &&
+          widget.run.id == targetRun.id) {
+        setState(() => _error = e.message);
+      }
     } finally {
-      if (mounted) setState(() => _stopping = false);
+      if (mounted &&
+          requestGeneration == _requestGeneration &&
+          widget.run.id == targetRun.id) {
+        setState(() => _stopping = false);
+      }
     }
   }
 

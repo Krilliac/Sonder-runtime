@@ -13,6 +13,7 @@ from sonder_runtime.application.context import bind_operation_context
 from sonder_runtime.application.ports.jobs import JobIdentity
 from ..serve_policy import extract_request_temperature
 from .a2a_jsonrpc import dispatch_a2a_jsonrpc_route
+from .agent_workflow_routes import AGENT_WORKFLOW_ROUTE, handle_agent_workflow
 from .compute_fabric import dispatch_compute_job_cancel, dispatch_compute_job_submit
 from .compute_inventory import dispatch_compute_refresh
 from .config_wiring import HTTPRequestError
@@ -300,6 +301,17 @@ def dispatch_post_control_routes(
             )
             return True
         handler._send_json_payload(result.body, status=result.status_code)
+        return True
+
+    if path == AGENT_WORKFLOW_ROUTE:
+        handle_agent_workflow(
+            handler,
+            serve_mod,
+            req,
+            context,
+            default_app_fn=default_app_fn,
+            error_envelope_fn=error_envelope_fn,
+        )
         return True
 
     if path == "/a2a":
