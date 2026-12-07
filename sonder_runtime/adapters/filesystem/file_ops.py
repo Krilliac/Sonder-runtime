@@ -3350,7 +3350,7 @@ def copy_file(
         raise ValueError("overwrite must be a boolean")
     (
         src, dst, source_stat, _source_parent_stat,
-        destination_parent_stat, _destination_stat, destination_exists,
+        destination_parent_stat, destination_stat, destination_exists,
     ) = _prepare_transfer(
         source,
         destination,
@@ -3373,9 +3373,15 @@ def copy_file(
                 opened_stat,
                 dst,
                 destination_anchor,
-                overwrite=bool(overwrite),
-                pre_publish=lambda bytes_read: _require_open_source_unchanged(
-                    source_stream, src, opened_stat, bytes_read,
+                # Replace only the destination validated by _prepare_transfer:
+                # an absent one publishes through the no-clobber hard link, and
+                # an existing one must still be that same file at publication.
+                overwrite=destination_exists,
+                pre_publish=lambda bytes_read: (
+                    _require_open_source_unchanged(
+                        source_stream, src, opened_stat, bytes_read,
+                    ),
+                    _require_destination_identity(dst, destination_stat),
                 ),
             )
     return {
