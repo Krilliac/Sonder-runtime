@@ -4,8 +4,6 @@ from __future__ import annotations
 import io
 import json
 import urllib.error
-from dataclasses import dataclass
-from pathlib import Path
 
 import pytest
 
