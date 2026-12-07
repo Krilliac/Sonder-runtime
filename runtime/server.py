@@ -3942,11 +3942,10 @@ def _answer(conn, prompt, model, effective_system, temperature, num_predict,
     effective_system, playbook_selection = _chat_tool_manifest.manifest_last(effective_system, playbook_context.augment(  # the turn's own tools block stays last
         effective_system, prompt, cloud=cloud or _is_cloud_model_name(model) or _provider_bridge.hosted_rung_active() or not augment or _reference_lookup_lanes.lookup_turn(model),
     ))
-    gen = _reference_lookup_lanes.chat_generate(  # passages frame the user turn; the stored task stays raw
+    gen = _chat_observers.timed_generate(model_call_observer, cloud, _reference_lookup_lanes.chat_generate(  # passages frame the user turn; the stored task stays raw
         _make_generate, prompt, model, effective_system, temperature, num_predict, num_ctx,
         cloud=cloud, allow_cloud_fallback=allow_cloud_fallback, text_only=True, top_k=top_k,
-    )
-    gen = _chat_observers.timed_generate(model_call_observer, cloud, gen)  # samples only the generate call, not embedding/retrieval/DB
+    ))  # samples only the generate call, not embedding/retrieval/DB
     qv = embeddings.embed(prompt)
     if not embeddings.valid_vector(qv):
         qv = None
@@ -6938,8 +6937,7 @@ def _answer_with_history_impl(
     cache_scope="",
     cache_observer=None,
     capture_session=True,
-    persona="",
-    model_call_observer=None,
+    persona="", model_call_observer=None,
 ):
     """Answer a turn using caller-supplied prior `history` (list of {role, content}).
 
@@ -7058,7 +7056,6 @@ def _answer_with_history_impl(
             try:
                 from sonder_runtime.adapters import chat_run_backend as _chat_run_backend
                 _handled_tools, _tool_resp = _chat_run_backend.maybe_answer_chat_tools(
-                    # Each backend request of the tool loop is one sample; tool and approval waits are not.
                     chat_request=_chat_observers.timed_callable(model_call_observer, cloud, _chat_request), model=model, cloud=cloud, temperature=temperature,
                     num_predict=reply_num_predict, num_ctx=req_ctx, keep_alive=_keep_alive_for(model),
                     local_options_fn=lambda t, np, nc: _platform_local_model_options(t, np, nc, native_context=context_policy.native, environ=os.environ),
@@ -7080,8 +7077,7 @@ def _answer_with_history_impl(
                         # disabled.
                         tier=tier_label, cloud=cloud,
                         augment=bool(augment and model_augment),
-                        allow_cloud_fallback=_allow_cloud_fallback_for_target(tier_label),
-                        model_call_observer=model_call_observer, **top_k_kw,
+                        allow_cloud_fallback=_allow_cloud_fallback_for_target(tier_label), model_call_observer=model_call_observer, **top_k_kw,
                     )
                     _capture_turn(model, tier_label, trace_ctx, prompt, response, iid)
                     if iid is not None:
@@ -7172,8 +7168,7 @@ def _answer_with_history_impl(
                             response, iid=iid, prompt=prompt, history=history,
                             model=model, system=effective_system,
                             temperature=_chat_temperature.repair_temperature(temperature), num_predict=reply_num_predict,
-                            num_ctx=req_ctx, cloud=cloud, tier_label=tier_label, **top_k_kw,
-                            model_call_observer=model_call_observer,
+                            num_ctx=req_ctx, cloud=cloud, tier_label=tier_label, model_call_observer=model_call_observer, **top_k_kw,
                         )
                     )
                     reason = (
@@ -7272,8 +7267,7 @@ def answer_with_history(
     cache_scope="",
     cache_observer=None,
     capture_session=True,
-    persona="",
-    model_call_observer=None,
+    persona="", model_call_observer=None,
 ):
     label = "chat:%s" % ((tier or "sonder").strip() or "sonder")
     with activity_tracker.response_span(
@@ -7299,8 +7293,7 @@ def answer_with_history(
             cache_scope=cache_scope,
             cache_observer=cache_observer,
             capture_session=capture_session,
-            persona=persona,
-            model_call_observer=model_call_observer,
+            persona=persona, model_call_observer=model_call_observer,
         )
     return _append_activity(result, response=response, replace=True)
 
