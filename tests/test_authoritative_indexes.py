@@ -245,3 +245,36 @@ def test_supersession_requires_an_indexed_claim_and_acyclic_owned_target(tmp_pat
     assert [row["fact_id"] for row in entities_for_project(conn, "repo-a")] == ["second"]
     assert conn.execute("SELECT COUNT(*) FROM memory_replication_log").fetchone()[0] == 2
     conn.close()
+
+
+def test_replica_projection_accepts_superseding_fact_with_projected_predecessor(tmp_path):
+    from sonder_runtime.adapters.persistence.sqlite.memory_projection import (
+        SQLiteMemoryReplicationProjection,
+    )
+    from sonder_runtime.adapters.persistence.sqlite.memory_replication import (
+        SQLiteMemoryReplicationJournal,
+    )
+
+    path = tmp_path / "memory.db"
+    conn = connect(path)
+    source = SQLiteAuthoritativeFactSource("node-a", project_scope="repo-a")
+    source.add_fact(conn, "old", "repo-a", "old policy", metadata=AuthoritativeFactMetadata(
+        entities=("parser",), decision={"id": "parser-policy", "value": "old"},
+        valid_from="2026-01-01T00:00:00Z", provenance=("review:old",),
+    ))
+    source.add_fact(conn, "new", "repo-a", "new policy", metadata=AuthoritativeFactMetadata(
+        decision={"id": "parser-policy", "value": "new"}, supersedes="old",
+        valid_from="2026-02-01T00:00:00Z", provenance=("review:new",),
+    ))
+    conn.close()
+    journal = SQLiteMemoryReplicationJournal(path, source_id="node-a", project_scope="repo-a")
+    replica = connect(tmp_path / "replica.db")
+    try:
+        assert SQLiteMemoryReplicationProjection(replica).apply(journal.export(limit=10)) == 2
+        assert [
+            row["fact_id"]
+            for row in decisions_for_project(replica, "repo-a", now="2026-02-15T00:00:00Z")
+        ] == ["new"]
+    finally:
+        replica.close()
+        journal.close()
