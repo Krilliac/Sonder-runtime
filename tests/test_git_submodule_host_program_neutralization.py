@@ -154,3 +154,44 @@ def test_nested_submodule_listing_is_bounded():
 
     with pytest.raises(git_program_guard.GitProgramConfigError):
         git_program_guard.submodule_driver_overrides(endless)
+
+
+@pytest.mark.parametrize("staged", [False, True])
+def test_moved_gitlink_is_reported_without_running_submodule_programs(
+    tmp_path, monkeypatch, staged,
+):
+    """Suppressing submodule scans must not hide a submodule pointer move."""
+    upstream = tmp_path / "upstream"
+    _init(upstream)
+    (upstream / ".gitattributes").write_text("*.txt filter=subhostile\n", encoding="utf-8")
+    (upstream / "inner.txt").write_text("inner\n", encoding="utf-8")
+    _git(upstream, "add", ".")
+    _git(upstream, "commit", "-q", "-m", "inner")
+    (upstream / "inner.txt").write_text("inner two\n", encoding="utf-8")
+    _git(upstream, "commit", "-q", "-am", "inner two")
+
+    superproject = tmp_path / "super"
+    _init(superproject)
+    _git(superproject, "-c", "protocol.file.allow=always", "submodule", "add", "-q",
+         str(upstream), "sub")
+    _git(superproject, "commit", "-q", "-m", "add submodule")
+    submodule = superproject / "sub"
+    _git(submodule, "checkout", "-q", "HEAD~1")
+    if staged:
+        _git(superproject, "add", "sub")
+
+    marker = tmp_path / "subclean.txt"
+    _git(submodule, "config", "filter.subhostile.clean", _marker_program(tmp_path, marker))
+    _git(submodule, "config", "filter.subhostile.required", "true")
+    inner = submodule / "inner.txt"
+    later = time.time() + 5
+    os.utime(inner, (later, later))
+    monkeypatch.setattr(file_ops, "workspace_root", lambda: superproject)
+    monkeypatch.setenv("SONDER_FILE_ROOTS", str(tmp_path))
+
+    status = git_tools.repo_status(str(superproject), bypass=True)
+    assert status["clean"] is False
+    assert any(entry.endswith(" sub") for entry in status["entries"]), status["entries"]
+    diff = git_tools.repo_diff(str(superproject), bypass=True, staged=staged)
+    assert "Subproject commit" in diff["diff"], diff
+    assert not marker.exists()

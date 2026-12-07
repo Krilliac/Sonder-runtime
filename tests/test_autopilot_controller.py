@@ -724,6 +724,41 @@ def test_interrupted_running_task_is_not_automatically_replayed():
     )
 
 
+@pytest.mark.parametrize("review_decision", [None, "replan"])
+def test_second_resume_keeps_uncertain_task_fenced(review_decision):
+    run = autopilot_store.create_run("Never replay an uncertain mutation twice")
+    assert autopilot_store.claim_run(run["id"], "dead-owner", owner_pid=os.getpid())
+    plan = [
+        {"id": "task-01", "title": "Mutate workspace", "instruction": "write once",
+         "kind": "implement", "status": "running", "attempts": 1,
+         "output": "", "error": "", "history": []},
+    ]
+    if review_decision is None:
+        plan.append(
+            {"id": "task-02", "title": "Validate", "instruction": "check",
+             "kind": "validate", "status": "pending", "attempts": 0,
+             "output": "", "error": "", "history": []},
+        )
+    saved = autopilot_store.save_progress(
+        run["id"], "dead-owner", plan=plan, criteria=["validated"],
+        status="running", phase="execute",
+    )
+    assert autopilot_store.reconcile_stale_runs(now=saved["lease_until"] + 1) == 1
+
+    def refuse(*_args, **_kwargs):
+        pytest.fail("a fenced run must not plan, dispatch tools or ask the model")
+
+    for owner in ("resume-1", "resume-2"):
+        result = autopilot_controller.execute_run(
+            run["id"], owner, owner_pid=os.getpid(),
+            plan_fn=refuse, work_fn=refuse, review_fn=refuse,
+        )
+        assert result["status"] == "paused"
+        assert result["plan"][0]["status"] == "uncertain"
+        assert len(result["plan"]) == len(plan)
+        assert "operator review" in result["summary"]
+
+
 def test_observed_interrupted_task_restores_uncertainty_without_replay(tmp_path):
     run = autopilot_store.create_run("Never replay an uncertain mutation")
     claimed = autopilot_store.claim_run(run["id"], "dead-owner", owner_pid=os.getpid())

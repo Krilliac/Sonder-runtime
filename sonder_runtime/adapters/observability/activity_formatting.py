@@ -35,10 +35,11 @@ def _format_activity_status(source: dict, include_events: bool = True, *, scope=
     elif include_events:
         lines.append("  latest: (none yet)")
     if include_events:
-        lines.extend([
-            "",
-            activity_tracker.format_execution_feed(
-                activity_tracker.execution_feed(source)
-            ),
-        ])
+        feed = activity_tracker.execution_feed(source)
+        if scope:
+            # Sequence numbers are process-global; in a scoped (agent) view
+            # they would reveal how many events other responses emitted.
+            feed["oldest_seq"] = None
+            feed["next_seq"] = None
+        lines.extend(["", activity_tracker.format_execution_feed(feed)])
     return "\n".join(lines)
