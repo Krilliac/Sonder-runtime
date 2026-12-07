@@ -8,6 +8,7 @@ devices, runtime flags, privileges, environment variables, or a container user.
 """
 from __future__ import annotations
 
+import contextlib
 import json
 import math
 import os
@@ -596,6 +597,97 @@ def _verify_project_unchanged(project, expected_identity):
         raise ValueError("project identity changed between safety scan and launch")
 
 
+_WIN_FILE_LIST_DIRECTORY = 0x0001
+_WIN_FILE_READ_ATTRIBUTES = 0x0080
+_WIN_SYNCHRONIZE = 0x00100000
+_WIN_FILE_SHARE_READ = 0x00000001
+_WIN_FILE_SHARE_WRITE = 0x00000002
+_WIN_OPEN_EXISTING = 3
+_WIN_FILE_FLAG_BACKUP_SEMANTICS = 0x02000000
+_WIN_FILE_FLAG_OPEN_REPARSE_POINT = 0x00200000
+
+
+def _open_windows_directory_pin(project):
+    """Return a directory HANDLE that blocks rename/delete of the project.
+
+    FILE_LIST_DIRECTORY makes the open count for NTFS share-access checks; an
+    attribute-only open does not.  Omitting FILE_SHARE_DELETE then refuses any
+    later open for DELETE access, so neither the project directory nor any
+    ancestor can be renamed or removed while the handle is held.  Reads and
+    writes inside the tree (the engine's bind, the safety scan) still work.
+    """
+    import ctypes
+    from ctypes import wintypes
+
+    kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+    create_file = kernel32.CreateFileW
+    create_file.restype = wintypes.HANDLE
+    create_file.argtypes = [
+        wintypes.LPCWSTR, wintypes.DWORD, wintypes.DWORD, wintypes.LPVOID,
+        wintypes.DWORD, wintypes.DWORD, wintypes.HANDLE,
+    ]
+    close_handle = kernel32.CloseHandle
+    close_handle.restype = wintypes.BOOL
+    close_handle.argtypes = [wintypes.HANDLE]
+    handle = create_file(
+        project,
+        _WIN_FILE_LIST_DIRECTORY | _WIN_FILE_READ_ATTRIBUTES | _WIN_SYNCHRONIZE,
+        _WIN_FILE_SHARE_READ | _WIN_FILE_SHARE_WRITE,
+        None,
+        _WIN_OPEN_EXISTING,
+        _WIN_FILE_FLAG_BACKUP_SEMANTICS | _WIN_FILE_FLAG_OPEN_REPARSE_POINT,
+        None,
+    )
+    if handle is None or handle == ctypes.c_void_p(-1).value:
+        raise ValueError(
+            "project directory could not be pinned for launch (Windows error %d)"
+            % ctypes.get_last_error()
+        )
+    return lambda: close_handle(handle)
+
+
+@contextlib.contextmanager
+def _pin_project(project, expected_identity):
+    """Hold the scanned project directory open until the run is torn down.
+
+    The engine resolves the bind source by pathname after the CLI starts, so
+    identity checks alone leave a swap window.  On Windows the held handle
+    makes the filesystem refuse a rename or delete of the project or any
+    ancestor, which closes that window for the life of the CLI.  POSIX has no
+    equivalent: the ``O_DIRECTORY | O_NOFOLLOW`` descriptor ties the expected
+    identity to a live inode (it cannot be recycled for a substitute while
+    held), but a swap-and-restore by a process that can write the parent
+    directory is still undetectable, so authorized roots must not be writable
+    by untrusted processes (docs/security/ISOLATED_EXECUTION.md).
+
+    The pin is owned by the calling thread for the duration of the ``with``
+    block and is always released on exit.
+    """
+    if os.name == "nt":
+        release = _open_windows_directory_pin(project)
+        try:
+            # Once the handle is held the path can no longer be re-pointed, so
+            # a path-based identity read now names the pinned directory.
+            if _project_identity(project) != expected_identity:
+                raise ValueError("project identity changed between safety scan and pin")
+            yield
+        finally:
+            release()
+        return
+    flags = os.O_RDONLY | getattr(os, "O_DIRECTORY", 0) | getattr(os, "O_NOFOLLOW", 0)
+    try:
+        descriptor = os.open(project, flags)
+    except OSError as exc:
+        raise ValueError("project directory could not be pinned for launch: %s" % exc) from exc
+    try:
+        info = os.fstat(descriptor)
+        if (info.st_dev, info.st_ino, stat.S_IFMT(info.st_mode)) != tuple(expected_identity):
+            raise ValueError("project identity changed between safety scan and pin")
+        yield
+    finally:
+        os.close(descriptor)
+
+
 def build_runtime_argv(
     runtime_name,
     runtime_path,
@@ -890,11 +982,14 @@ def run_isolated(
         build_scratch_mb=build_scratch_mb,
     )
     expected_identity = _project_identity(resolved_project)
-    result = _run_bounded(
-        argv, runtime_name, runtime_path, runtime_prefix, name, stdin_bytes,
-        timeout, output_limit, resolved_project, expected_identity,
-        **({"verify_exit_cleanup": True} if verify_exit_cleanup else {}),
-    )
+    # Held from before the pre-launch recheck until the CLI is reaped and the
+    # container removal is verified inside _run_bounded.
+    with _pin_project(resolved_project, expected_identity):
+        result = _run_bounded(
+            argv, runtime_name, runtime_path, runtime_prefix, name, stdin_bytes,
+            timeout, output_limit, resolved_project, expected_identity,
+            **({"verify_exit_cleanup": True} if verify_exit_cleanup else {}),
+        )
     result.update({
         "runtime": runtime_name,
         "project": resolved_project,

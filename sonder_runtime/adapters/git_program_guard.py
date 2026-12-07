@@ -72,7 +72,10 @@ def static_overrides() -> list[str]:
     The submodule settings stop ``status``/``diff``/``checkout``/``merge``/
     ``fetch`` from descending into submodules at all: a child git in a
     submodule reads the SUBMODULE's own config, whose drivers the
-    superproject probe never sees.  ``git add`` still inspects populated
+    superproject probe never sees.  ``diff.ignoreSubmodules=dirty`` skips
+    that inspection of a submodule's worktree but still reports a moved
+    gitlink (the submodule HEAD, read in-process), so ``status``/``diff``
+    never hide a submodule pointer change.  ``git add`` still inspects populated
     submodules; callers that run it also apply
     :func:`submodule_driver_overrides`.
     """
@@ -84,7 +87,7 @@ def static_overrides() -> list[str]:
         "-c", "tag.gpgSign=false",
         "-c", "tag.forceSignAnnotated=false",
         "-c", "submodule.recurse=false",
-        "-c", "diff.ignoreSubmodules=all",
+        "-c", "diff.ignoreSubmodules=dirty",
         "-c", "diff.submodule=short",
         "-c", "status.submoduleSummary=false",
         "-c", "fetch.recurseSubmodules=false",

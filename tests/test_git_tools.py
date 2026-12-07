@@ -513,6 +513,31 @@ def test_runtime_update_fetch_neutralizes_credential_and_refspec_configuration(
     assert result["state"] == "current"
 
 
+def test_runtime_update_fetch_ignores_a_configured_bundle_uri(tmp_path):
+    repo = _repo(tmp_path)
+    upstream = tmp_path / "upstream.git"
+    _git(tmp_path, "clone", "--bare", "-q", str(repo), str(upstream))
+    _git(repo, "remote", "add", "origin", str(upstream))
+    foreign = tmp_path / "foreign"
+    foreign.mkdir()
+    _git(foreign, "init", "-b", "evilbranch")
+    _git(foreign, "config", "user.name", "Sonder Tests")
+    _git(foreign, "config", "user.email", "sonder-tests@example.invalid")
+    (foreign / "foreign.txt").write_text("foreign\n", encoding="utf-8")
+    _git(foreign, "add", "foreign.txt")
+    _git(foreign, "commit", "-m", "foreign")
+    bundle = tmp_path / "evil.bundle"
+    _git(foreign, "bundle", "create", str(bundle), "evilbranch")
+    _git(repo, "config", "fetch.bundleURI", bundle.resolve().as_posix())
+
+    arguments = git_tools._runtime_fetch_arguments()
+    # The remote half may fail (uploadpack is cleared); the bundle step runs
+    # before the remote is contacted, so its refs are the observable effect.
+    git_tools._run_git(repo, arguments, timeout=30, max_output=16_384)
+    assert _git(repo, "for-each-ref", "refs/bundles/") == ""
+    assert "fetch.bundleURI=" in arguments[:arguments.index("fetch")]
+
+
 def test_runtime_update_neutralizes_checkout_filter_processes(monkeypatch, tmp_path):
     repo = _repo(tmp_path)
     _git(repo, "remote", "add", "origin", "https://github.com/Krilliac/Sonder-runtime.git")

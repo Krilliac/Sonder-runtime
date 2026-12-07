@@ -152,52 +152,61 @@ def _create_private_if_missing(path: Path, content: str) -> bool:
     value across simultaneous first starts.  Replacing that file lets two
     processes each hash sessions with a different key during the race.
 
-    Returns ``True`` only to the process that created the file.  ``O_EXCL``
-    has the required create-once semantics on both POSIX and Windows.
+    The complete content is written and fsynced to a private, randomly named
+    temporary file next to ``path`` first, then published with no-replace
+    semantics: ``os.link`` on POSIX and ``os.rename`` on Windows both raise
+    ``FileExistsError`` when ``path`` already exists.  ``path`` is therefore
+    never visible empty or half-written, and a crash or write failure leaves
+    nothing at it.  The temporary file is removed on every path.
+
+    Returns ``True`` only to the process that published the file.
     """
     path = Path(path)
     path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = path.with_name(f".{path.name}.{_secrets.token_hex(8)}.tmp")
     data = content.encode("utf-8")
     if os.name == "nt":
         try:
-            private_files.create_private_windows_file(path)
+            private_files.create_private_windows_file(tmp)
+        except OSError as exc:
+            # Raised before the cleanup block: a FileExistsError names a file
+            # this call did not create, and it must not be unlinked.
+            raise RotationError(
+                f"could not create a private temporary secret file next to {path}: "
+                f"{type(exc).__name__}"
+            ) from exc
+    try:
+        if os.name == "nt":
+            fd = _open_private_windows_tmp(tmp)
+        else:
+            flags = (
+                os.O_WRONLY
+                | os.O_CREAT
+                | os.O_EXCL
+                | getattr(os, "O_BINARY", 0)
+                | getattr(os, "O_NOFOLLOW", 0)
+            )
+            fd = os.open(tmp, flags, 0o600)
+        try:
+            os.write(fd, data)
+            os.fsync(fd)
+        finally:
+            os.close(fd)
+        try:
+            if os.name == "nt":
+                # Windows rename never replaces an existing destination, and
+                # it keeps the temporary file's protected DACL.
+                os.rename(tmp, path)
+            else:
+                os.link(tmp, path)
         except FileExistsError:
             return False
-        except OSError as exc:
-            raise RotationError(
-                f"could not create a private secret file at {path}: {type(exc).__name__}"
-            ) from exc
-        try:
-            fd = _open_private_windows_tmp(path)
-            try:
-                os.write(fd, data)
-                os.fsync(fd)
-            finally:
-                os.close(fd)
-        except BaseException:
-            try:
-                path.unlink()
-            except OSError:
-                pass
-            raise
         return True
-    try:
-        flags = (
-            os.O_WRONLY
-            | os.O_CREAT
-            | os.O_EXCL
-            | getattr(os, "O_BINARY", 0)
-            | getattr(os, "O_NOFOLLOW", 0)
-        )
-        fd = os.open(path, flags, 0o600)
-    except FileExistsError:
-        return False
-    try:
-        os.write(fd, data)
-        os.fsync(fd)
     finally:
-        os.close(fd)
-    return True
+        try:
+            tmp.unlink()
+        except OSError:
+            pass
 
 
 def load_rotation_state(path: Path | None = None) -> dict | None:
