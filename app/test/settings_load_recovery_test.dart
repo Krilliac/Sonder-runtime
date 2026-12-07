@@ -350,6 +350,46 @@ void main() {
     expect(Settings.loadFailed, isTrue);
   });
 
+  test('top-k and the chat timeouts load, save and reset like the rest',
+      () async {
+    SharedPreferences.setMockInitialValues({
+      ..._stored(),
+      // Numbers where text is stored: reading them throws.
+      'sonder_top_k': 40,
+      'sonder_chat_timeout_seconds': 600,
+      'sonder_stream_stall_seconds': '90',
+    });
+
+    final settings = await Settings.load();
+
+    expect(Settings.loadFailed, isFalse);
+    expect(Settings.unreadableKeys.toSet(),
+        {'sonder_top_k', 'sonder_chat_timeout_seconds'});
+    expect(Settings.unreadableLabels,
+        unorderedEquals(['Top-k', 'Wait for a reply to start']));
+    expect(settings.topK, isNull);
+    expect(settings.chatTimeoutSeconds, 300);
+    expect(settings.streamStallSeconds, 90);
+
+    // A save that chose nothing for them leaves the damaged values alone.
+    settings.reasoningEffort = 'high';
+    await settings.save();
+    final p = await SharedPreferences.getInstance();
+    expect(p.get('sonder_top_k'), 40);
+    expect(p.get('sonder_chat_timeout_seconds'), 600);
+    expect(p.getString('sonder_stream_stall_seconds'), '90');
+
+    // A value chosen on purpose replaces the damaged one.
+    settings.topK = 25;
+    await settings.save();
+    expect(p.getString('sonder_top_k'), '25');
+    expect(p.get('sonder_chat_timeout_seconds'), 600);
+    expect(Settings.unreadableKeys, ['sonder_chat_timeout_seconds']);
+
+    await Settings.resetStored();
+    expect(p.getKeys().where((k) => k.startsWith('sonder_')), isEmpty);
+  });
+
   test('resetStored erases settings and credentials and lifts the block',
       () async {
     SharedPreferences.setMockInitialValues(_stored());

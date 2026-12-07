@@ -1,5 +1,5 @@
-# Grow this list; removing a module whose file still exists fails the gate.
 # Modules that pass `mypy --strict` and must keep passing (see scripts/check_typing_ratchet.py).
+# Grow this list; removing a module whose file still exists fails the gate.
 sonder_runtime/__init__.py
 sonder_runtime/adapters/__init__.py
 sonder_runtime/adapters/accelerators/__init__.py
@@ -10,6 +10,7 @@ sonder_runtime/adapters/admin_formatting.py
 sonder_runtime/adapters/agent_generation_budget.py
 sonder_runtime/adapters/agent_outcomes.py
 sonder_runtime/adapters/application_lifecycle.py
+sonder_runtime/adapters/asset_workspace.py
 sonder_runtime/adapters/build/__init__.py
 sonder_runtime/adapters/build/candidates.py
 sonder_runtime/adapters/build/fix_effect_verifier.py
@@ -18,6 +19,7 @@ sonder_runtime/adapters/chat_observers.py
 sonder_runtime/adapters/chat_run_backend.py
 sonder_runtime/adapters/chat_temperature.py
 sonder_runtime/adapters/chat_tool_manifest.py
+sonder_runtime/adapters/chat_top_k.py
 sonder_runtime/adapters/claim_checker.py
 sonder_runtime/adapters/cli_options.py
 sonder_runtime/adapters/client_config.py
@@ -87,6 +89,7 @@ sonder_runtime/adapters/inference/__init__.py
 sonder_runtime/adapters/inference/anthropic_gateway.py
 sonder_runtime/adapters/inference/anthropic_spend.py
 sonder_runtime/adapters/inference/capability_refresh.py
+sonder_runtime/adapters/inference/code_infill_gateway.py
 sonder_runtime/adapters/inference/context_fit_route.py
 sonder_runtime/adapters/inference/exchange_transport.py
 sonder_runtime/adapters/inference/gpu_admission.py
@@ -94,6 +97,7 @@ sonder_runtime/adapters/inference/gpu_admission_store.py
 sonder_runtime/adapters/inference/injected.py
 sonder_runtime/adapters/inference/launch_profile_cache.py
 sonder_runtime/adapters/inference/log_safe.py
+sonder_runtime/adapters/inference/model_context_probe.py
 sonder_runtime/adapters/inference/model_gateway_factory.py
 sonder_runtime/adapters/inference/ollama.py
 sonder_runtime/adapters/inference/ollama_cloud_metadata.py
@@ -108,8 +112,8 @@ sonder_runtime/adapters/inference/rpc_cluster.py
 sonder_runtime/adapters/inference/rpc_split_policy.py
 sonder_runtime/adapters/inference/runner_footprint.py
 sonder_runtime/adapters/inference/served_tier_models.py
-sonder_runtime/adapters/inference/model_context_probe.py
 sonder_runtime/adapters/inference/si_chat_codec.py
+sonder_runtime/adapters/inference/si_infill.py
 sonder_runtime/adapters/inference/si_pool_headers.py
 sonder_runtime/adapters/inference/si_response_meta.py
 sonder_runtime/adapters/inference/si_text_capture.py
@@ -209,8 +213,10 @@ sonder_runtime/adapters/persistence/sqlite/skill_catalog.py
 sonder_runtime/adapters/persistence/sqlite/training.py
 sonder_runtime/adapters/persistence/sqlite/updates.py
 sonder_runtime/adapters/persistence/sqlite/workflow_checkpoints.py
+sonder_runtime/adapters/persistence/sqlite/workflow_restart_recovery.py
 sonder_runtime/adapters/persistence/sqlite_factory.py
 sonder_runtime/adapters/playbook_search.py
+sonder_runtime/adapters/preflight.py
 sonder_runtime/adapters/preflight_executor.py
 sonder_runtime/adapters/process_liveness.py
 sonder_runtime/adapters/process_probe.py
@@ -228,6 +234,7 @@ sonder_runtime/adapters/reference_lookup_service.py
 sonder_runtime/adapters/reference_lookup_state.py
 sonder_runtime/adapters/repl_services.py
 sonder_runtime/adapters/repository_errors.py
+sonder_runtime/adapters/repository_intelligence.py
 sonder_runtime/adapters/reproducible_evaluation.py
 sonder_runtime/adapters/request_temperature_guard.py
 sonder_runtime/adapters/requirements_guard.py
@@ -254,6 +261,7 @@ sonder_runtime/adapters/selfmod/feature_refusal.py
 sonder_runtime/adapters/selfmod/store_guard.py
 sonder_runtime/adapters/selfmod/verification.py
 sonder_runtime/adapters/selfmod/workspace.py
+sonder_runtime/adapters/symbol_index.py
 sonder_runtime/adapters/system_clock.py
 sonder_runtime/adapters/task_events.py
 sonder_runtime/adapters/task_formatting.py
@@ -315,12 +323,15 @@ sonder_runtime/application/chat/bidi.py
 sonder_runtime/application/chat/handle_chat.py
 sonder_runtime/application/chat/handoff_receipts.py
 sonder_runtime/application/chat/honesty.py
+sonder_runtime/application/chat/lane_followups.py
 sonder_runtime/application/chat/model_fitness.py
 sonder_runtime/application/chat/reference_lookup.py
 sonder_runtime/application/chat/stream_sink.py
 sonder_runtime/application/chat/tool_intent.py
 sonder_runtime/application/chat/tool_loop.py
 sonder_runtime/application/chat/tool_manifest.py
+sonder_runtime/application/code_infill/__init__.py
+sonder_runtime/application/code_infill/use_cases.py
 sonder_runtime/application/command_surface/__init__.py
 sonder_runtime/application/command_surface/command_text.py
 sonder_runtime/application/command_surface/mcp.py
@@ -336,6 +347,7 @@ sonder_runtime/application/compute_fabric/placement_queue.py
 sonder_runtime/application/config/__init__.py
 sonder_runtime/application/config/saas_config.py
 sonder_runtime/application/context.py
+sonder_runtime/application/context_budget.py
 sonder_runtime/application/context_health.py
 sonder_runtime/application/context_integration.py
 sonder_runtime/application/context_overflow_recovery.py
@@ -431,6 +443,7 @@ sonder_runtime/application/ports/artifact_store.py
 sonder_runtime/application/ports/batch_jobs.py
 sonder_runtime/application/ports/child_migration.py
 sonder_runtime/application/ports/clock.py
+sonder_runtime/application/ports/code_infill.py
 sonder_runtime/application/ports/command_catalog.py
 sonder_runtime/application/ports/compaction.py
 sonder_runtime/application/ports/compute_fabric.py
@@ -542,6 +555,7 @@ sonder_runtime/application/session/event_turns.py
 sonder_runtime/application/session/projections.py
 sonder_runtime/application/session/query_export.py
 sonder_runtime/application/session/temperature_settings.py
+sonder_runtime/application/session/top_k_settings.py
 sonder_runtime/application/session/transcript_export.py
 sonder_runtime/application/session/transcript_view.py
 sonder_runtime/application/skill_discovery/__init__.py
@@ -580,11 +594,11 @@ sonder_runtime/application/updates/release_evidence.py
 sonder_runtime/application/vision/__init__.py
 sonder_runtime/application/vision/use_cases.py
 sonder_runtime/application/worker_registry/__init__.py
-sonder_runtime/application/worker_registry/service.py
 sonder_runtime/application/workflows/__init__.py
 sonder_runtime/application/workflows/restart_recovery.py
 sonder_runtime/bootstrap/__init__.py
 sonder_runtime/bootstrap/agent_mode_wiring.py
+sonder_runtime/bootstrap/agent_workflow_agent_tools.py
 sonder_runtime/bootstrap/anthropic_cli.py
 sonder_runtime/bootstrap/batch_job_executor.py
 sonder_runtime/bootstrap/batch_job_tools.py
@@ -593,6 +607,7 @@ sonder_runtime/bootstrap/chat_tools_wiring.py
 sonder_runtime/bootstrap/claim_check_agent_tools.py
 sonder_runtime/bootstrap/cloud_models_agent_tools.py
 sonder_runtime/bootstrap/cloud_models_cli.py
+sonder_runtime/bootstrap/code_infill_agent_tools.py
 sonder_runtime/bootstrap/config_loading.py
 sonder_runtime/bootstrap/container.py
 sonder_runtime/bootstrap/control_state_rehearsal.py
@@ -601,6 +616,8 @@ sonder_runtime/bootstrap/delegation_wiring.py
 sonder_runtime/bootstrap/diagnostics.py
 sonder_runtime/bootstrap/doctor_checks.py
 sonder_runtime/bootstrap/doctor_formatting.py
+sonder_runtime/bootstrap/editor_stdio_cli.py
+sonder_runtime/bootstrap/fanout_metering.py
 sonder_runtime/bootstrap/health_alerts.py
 sonder_runtime/bootstrap/job_startup_recovery.py
 sonder_runtime/bootstrap/legacy_model.py
@@ -611,6 +628,7 @@ sonder_runtime/bootstrap/mcp_lane_notifications.py
 sonder_runtime/bootstrap/model_gateways.py
 sonder_runtime/bootstrap/pool_wiring.py
 sonder_runtime/bootstrap/provider_bindings.py
+sonder_runtime/bootstrap/repo_ranked_map_agent_tools.py
 sonder_runtime/bootstrap/scratchpad.py
 sonder_runtime/bootstrap/security_eval_agent_tools.py
 sonder_runtime/bootstrap/thinking_ensemble.py
@@ -802,6 +820,7 @@ sonder_runtime/domain/runtime_model_configuration.py
 sonder_runtime/domain/runtime_policy/__init__.py
 sonder_runtime/domain/runtime_update_parsing.py
 sonder_runtime/domain/sampling_temperature.py
+sonder_runtime/domain/sampling_top_k.py
 sonder_runtime/domain/scheduler_partition.py
 sonder_runtime/domain/security/__init__.py
 sonder_runtime/domain/security/credential_egress.py
@@ -852,6 +871,7 @@ sonder_runtime/interfaces/http/chat_tool_stream.py
 sonder_runtime/interfaces/http/client_tools.py
 sonder_runtime/interfaces/http/facades/__init__.py
 sonder_runtime/interfaces/http/facades/account_routes.py
+sonder_runtime/interfaces/http/facades/agent_workflow_routes.py
 sonder_runtime/interfaces/http/facades/chat_helpers.py
 sonder_runtime/interfaces/http/facades/chat_routes.py
 sonder_runtime/interfaces/http/facades/client_protocol.py
@@ -889,6 +909,7 @@ sonder_runtime/platform/batch_jobs_config.py
 sonder_runtime/platform/child_environment_policy.py
 sonder_runtime/platform/claim_check_config.py
 sonder_runtime/platform/config_environment.py
+sonder_runtime/platform/config_files.py
 sonder_runtime/platform/feature_gates.py
 sonder_runtime/platform/gpu_admission_config.py
 sonder_runtime/platform/hardware_identity.py
@@ -914,3 +935,4 @@ sonder_runtime/platform/symbol_consent.py
 sonder_runtime/platform/tier_model_options.py
 sonder_runtime/platform/version.py
 sonder_runtime/sdk.py
+sonder_runtime/bootstrap/compute_tools.py

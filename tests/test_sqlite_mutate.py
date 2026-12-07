@@ -358,3 +358,57 @@ def test_custom_named_fanout_receipt_store_is_not_a_mutation_target(tmp_path, mo
 
     with pytest.raises(mutate.SqliteMutateError, match="protected Sonder secret/control-plane"):
         mutate.mutate_sqlite(receipt, "DELETE FROM fanout_results WHERE 1 = ?", [1])
+
+
+def test_self_referencing_cascade_counts_against_row_ceiling(tmp_path, monkeypatch):
+    """Rows removed by FK actions are not in cursor.rowcount but must hit max_rows."""
+    monkeypatch.setenv("SONDER_FILE_ROOTS", str(tmp_path))
+    path = tmp_path / "tree.db"
+    conn = sqlite3.connect(path)
+    conn.execute(
+        "CREATE TABLE tree (id INTEGER PRIMARY KEY, "
+        "parent INTEGER REFERENCES tree(id) ON DELETE CASCADE)"
+    )
+    conn.execute("INSERT INTO tree VALUES (1, NULL)")
+    conn.executemany(
+        "INSERT INTO tree VALUES (?, 1)", [(i,) for i in range(2, 52)],
+    )
+    conn.commit()
+    conn.close()
+
+    with pytest.raises(mutate.SqliteMutateError, match=r"exceeds row ceiling \(5\)"):
+        mutate.mutate_sqlite(
+            path, "DELETE FROM tree WHERE id = ?", [1], mode="preview", max_rows=5,
+        )
+    conn = sqlite3.connect(path)
+    try:
+        assert conn.execute("SELECT COUNT(*) FROM tree").fetchone()[0] == 51
+    finally:
+        conn.close()
+
+
+def test_memory_store_lessons_mutation_refused_because_version_triggers_fire(tmp_path, monkeypatch):
+    """Known limit: statements on lessons fire version triggers, which the authorizer denies."""
+    import struct
+    from sonder_runtime.adapters import memory_store
+
+    monkeypatch.setenv("SONDER_FILE_ROOTS", str(tmp_path))
+    path = tmp_path / "workspace_memory_copy.db"
+    conn = memory_store.connect(str(path))
+    try:
+        memory_store.add_lesson(
+            conn, "L1", "one", struct.pack("<2f", 1.0, 0.0), "i1",
+            embedding_model="m", embedding_revision="r", embedding_dim=2,
+        )
+    finally:
+        conn.close()
+
+    with pytest.raises(mutate.SqliteMutateError, match="rejected"):
+        mutate.mutate_sqlite(
+            path, "DELETE FROM lessons WHERE id = ?", ["L1"], mode="apply", max_rows=5,
+        )
+    conn = sqlite3.connect(path)
+    try:
+        assert conn.execute("SELECT COUNT(*) FROM lessons").fetchone()[0] == 1
+    finally:
+        conn.close()

@@ -452,12 +452,13 @@ def _public_account_row(row) -> dict:
 def login(
     conn: sqlite3.Connection, username: str, password: str, *,
     client_ip: str | None = None,
+    forwarded: bool = False,
 ) -> tuple[str, dict]:
     init(conn)
     username = _username(username, generic_error=True)
     password = _password(password, generic_error=True)
     throttle_key = _throttle_key(conn, username)
-    decision = login_throttle.check(throttle_key, client_ip)
+    decision = login_throttle.check(throttle_key, client_ip, forwarded=forwarded)
     if not decision.allowed:
         raise login_throttle.LoginThrottled(decision.retry_after_seconds)
     row = conn.execute("SELECT * FROM accounts WHERE username=?", (username,)).fetchone()
@@ -474,7 +475,10 @@ def login(
     if row["banned"]:
         login_throttle.record_failure(throttle_key)
         raise PermissionError("account is banned")
-    login_throttle.record_success(throttle_key, client_ip)
+    # A forwarded request resolving to loopback is not the direct operator:
+    # never mark the loopback address familiar from it.
+    familiar_ip = None if forwarded and login_throttle.is_loopback(client_ip) else client_ip
+    login_throttle.record_success(throttle_key, familiar_ip)
     now = _now()
     token = _new_token()
     # Two statements, each served by its own index (an OR across columns is a
@@ -599,6 +603,28 @@ def authenticate_session(conn: sqlite3.Connection, token: str):
     return read_session_reference(
         conn, "account-session-v1:" + token_hash + "." + _session_reference_mac(token_hash, secret)
     )
+
+
+def is_stale_session(conn: sqlite3.Connection, token: str) -> bool:
+    """Return True iff *token* matches an existing expired or revoked session row."""
+    if conn.in_transaction:
+        return False
+    if (type(token) is not str or not 1 <= len(token) <= 512
+            or any(not 33 <= ord(char) <= 126 for char in token)):
+        return False
+    try:
+        row = conn.execute(
+            "SELECT username, expires_ts, revoked FROM account_sessions WHERE token_hash=?",
+            (_hash_token(token),),
+        ).fetchone()
+    except sqlite3.OperationalError:
+        return False
+    if not row:
+        return False
+    if not (row["revoked"] or int(row["expires_ts"] or 0) <= _now()):
+        return False
+    account = public_account(conn, row["username"])
+    return bool(account and not account["banned"])
 
 
 def read_session_reference(conn: sqlite3.Connection, reference: str):
@@ -1045,4 +1071,3 @@ def api_key_account(conn: sqlite3.Connection, key: str) -> dict | None:
         return None
     account["via_api_key"] = True
     return account
-

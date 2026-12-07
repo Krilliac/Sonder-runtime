@@ -4,13 +4,15 @@ import 'dart:typed_data' show Uint16List;
 import 'package:flutter/foundation.dart';
 import 'package:flutter/widgets.dart' show AppLifecycleState;
 
+import '../context_defaults.dart';
 import '../api.dart';
 import '../chat_store.dart';
 import '../local_manager.dart';
 import '../models.dart';
 import '../runtime/model_routing.dart';
 import '../settings.dart';
-import '../settings/execution_mode_choice.dart' show normalizeExecutionMode;
+import '../settings/execution_mode_choice.dart'
+    show agentExecutionMode, agentModeAllowedFor, normalizeExecutionMode;
 import '../settings/persona_choice.dart' show normalizePersona;
 import '../settings/reasoning_effort.dart' show normalizeEffort;
 import 'backend.dart';
@@ -20,6 +22,7 @@ import 'permission_rules.dart';
 import 'session_effort.dart';
 import 'session_persona.dart';
 import 'session_temperature.dart';
+import 'session_top_k.dart';
 
 /// One transcript row: a stored [message] plus client-only facts that are
 /// never persisted or sent (a stable id for keys, whether Retry applies,
@@ -32,9 +35,7 @@ class ChatEntry {
   final List<ChatStreamToolEvent> toolCalls;
 
   const ChatEntry(this.id, this.message,
-      {this.retryable = false,
-      this.elapsedMs,
-      this.toolCalls = const []});
+      {this.retryable = false, this.elapsedMs, this.toolCalls = const []});
 
   ChatEntry withMessage(ChatMessage next,
           {bool? retryable,
@@ -400,7 +401,7 @@ bool _isSecretKey(String key,
 /// character is not one of those, so a run is scanned once however long it
 /// is. A quoted key may also hold spaces and ends at the first quote.
 final RegExp _keyAndSeparator = RegExp(
-  r'''(?:(["'])([\w .-]+)\1|(?<![\w.-])([\w.-]+))([ \t]*[:=]\s*)''',
+  r'''(?:(["'])([\w .-]+)\1|(?<![\w.-])((?:[Aa][Pp][Ii]|[Aa][Cc][Cc][Ee][Ss][Ss]|[Pp][Rr][Ii][Vv][Aa][Tt][Ee])[ \t]+[Kk][Ee][Yy]|[\w.-]+))([ \t]*[:=]\s*)''',
 );
 
 /// `--flag value` / `-flag value`: a command-line flag (group 1), the
@@ -587,6 +588,161 @@ String _redactMysqlPasswords(String text) {
   return lines.join('\n');
 }
 
+/// A `curl` invocation on the line.
+final RegExp _curlCommand = RegExp(r'\bcurl(?:\.exe)?\b', caseSensitive: false);
+
+/// `curl` basic-auth flags: `-u user:pass`, `-uuser:pass`, `--user user:pass`,
+/// `--user=user:pass`, `-U` / `--proxy-user`.
+final RegExp _curlUserFlag = RegExp(
+  r'(?<=\s)(?:--(?:proxy-)?user(?:=|[ \t]+)|-[uU][ \t]*)',
+);
+
+/// Index of the first `:` in [text] within `[from, to)`, or -1. Bounded to the
+/// value's own span so a run of colon-less `-u` flags stays linear.
+int _colonWithin(String text, int from, int to) {
+  for (var i = from; i < to; i++) {
+    if (text.codeUnitAt(i) == 0x3a) return i;
+  }
+  return -1;
+}
+
+// Known, accepted gaps: a curl command continued over lines with a trailing
+// backslash, and bundled short flags such as `-sSu user:pass`, are not
+// matched here.
+String _redactCurlUserPasswords(String text) {
+  if (!_curlCommand.hasMatch(text)) return text;
+  final lines = text.split('\n');
+  for (var idx = 0; idx < lines.length; idx++) {
+    final line = lines[idx];
+    final command = _curlCommand.firstMatch(line);
+    if (command == null) continue;
+    final tail = line.substring(command.end);
+    StringBuffer? out;
+    var copied = 0;
+    var from = 0;
+    while (from < tail.length) {
+      final matches = _curlUserFlag.allMatches(tail, from).iterator;
+      if (!matches.moveNext()) break;
+      final match = matches.current;
+      final start = match.end;
+      from = start > from ? start : from + 1;
+      if (start >= tail.length) break;
+      final first = tail.codeUnitAt(start);
+      if (first == _doubleQuote || first == _singleQuote) {
+        final quote = tail[start];
+        final end = _quotedEnd(tail, start);
+        final innerEnd = end < 0 ? tail.length : end - 1;
+        final colon = _colonWithin(tail, start + 1, innerEnd);
+        if (colon < 0) {
+          from = end < 0 ? tail.length : end;
+          continue;
+        }
+        (out ??= StringBuffer())
+          ..write(tail.substring(copied, colon + 1))
+          ..write(_redacted)
+          ..write(end < 0 ? '' : quote);
+        copied = end < 0 ? tail.length : end;
+        from = copied;
+      } else {
+        var valEnd = start;
+        while (valEnd < tail.length) {
+          final c = tail.codeUnitAt(valEnd);
+          if (c == 0x20 || c == 0x09 || c == 0x0d) break;
+          valEnd++;
+        }
+        final colon = _colonWithin(tail, start, valEnd);
+        if (colon < 0 || colon + 1 >= valEnd) {
+          from = valEnd;
+          continue;
+        }
+        var end = valEnd;
+        final last = tail.codeUnitAt(end - 1);
+        if (end - (colon + 1) > 1 &&
+            (last == _doubleQuote || last == _singleQuote)) {
+          end--;
+        }
+        (out ??= StringBuffer())
+          ..write(tail.substring(copied, colon + 1))
+          ..write(_redacted);
+        copied = end;
+        from = end;
+      }
+    }
+    if (out != null) {
+      out.write(tail.substring(copied));
+      lines[idx] = line.substring(0, command.end) + out.toString();
+    }
+  }
+  return lines.join('\n');
+}
+
+bool _isWordChar(int c) =>
+    (c >= 0x30 && c <= 0x39) ||
+    (c >= 0x41 && c <= 0x5a) ||
+    (c >= 0x61 && c <= 0x7a) ||
+    c == 0x5f;
+
+bool _isJwtChar(int c) => _isWordChar(c) || c == 0x2d;
+
+/// Linear-time JWT redaction that allows a preceding hyphen (`prefix-eyJ...`)
+/// without backtracking on long dotless runs (`-eyJ-eyJ-...`).
+String _redactJwts(String text) {
+  if (!text.contains('eyJ')) return text;
+  StringBuffer? out;
+  var copied = 0;
+  var pos = 0;
+  while (pos < text.length) {
+    final start = text.indexOf('eyJ', pos);
+    if (start < 0) break;
+    if (start > 0 && _isWordChar(text.codeUnitAt(start - 1))) {
+      pos = start + 3;
+      continue;
+    }
+    var i = start + 3;
+    while (i < text.length && _isJwtChar(text.codeUnitAt(i))) {
+      i++;
+    }
+    if (i >= text.length || text.codeUnitAt(i) != 0x2e) {
+      pos = i;
+      continue;
+    }
+    final dot1 = i;
+    if (dot1 - (start + 3) < 6) {
+      pos = dot1 + 1;
+      continue;
+    }
+    i = dot1 + 1;
+    while (i < text.length && _isJwtChar(text.codeUnitAt(i))) {
+      i++;
+    }
+    if (i >= text.length || text.codeUnitAt(i) != 0x2e) {
+      pos = dot1 + 1;
+      continue;
+    }
+    final dot2 = i;
+    if (dot2 - (dot1 + 1) < 6) {
+      pos = dot1 + 1;
+      continue;
+    }
+    i = dot2 + 1;
+    while (i < text.length && _isJwtChar(text.codeUnitAt(i))) {
+      i++;
+    }
+    if (i - (dot2 + 1) < 6) {
+      pos = dot1 + 1;
+      continue;
+    }
+    (out ??= StringBuffer())
+      ..write(text.substring(copied, start))
+      ..write(_redacted);
+    copied = i;
+    pos = i;
+  }
+  if (out == null) return text;
+  out.write(text.substring(copied));
+  return out.toString();
+}
+
 /// A private key block, to its END line or the end of the text.
 final RegExp _privateKeyBlock = RegExp(r'-----BEGIN [A-Z ]*PRIVATE KEY-----'
     r'[\s\S]*?(?:-----END [A-Z ]*PRIVATE KEY-----|$)');
@@ -595,9 +751,6 @@ final RegExp _privateKeyBlock = RegExp(r'-----BEGIN [A-Z ]*PRIVATE KEY-----'
 final List<(RegExp, String)> _secretShapes = [
   (RegExp(r'\bbearer\s+[A-Za-z0-9._~+/=-]+', caseSensitive: false),
     'Bearer [redacted]'),
-  // A JWT. It may not start inside a run of its own characters, so a long
-  // dotless run is scanned once.
-  (RegExp(r'(?<![\w-])eyJ[\w-]{6,}\.[\w-]{6,}\.[\w-]{6,}'), _redacted),
   (RegExp(r'\bsk-[\w-]{16,}'), _redacted),
   (RegExp(r'\bgh[pousr]_[A-Za-z0-9]{20,}'), _redacted),
   (RegExp(r'\bgithub_pat_\w{20,}'), _redacted),
@@ -661,7 +814,9 @@ String redactCredentials(String text) {
         _secretValue(flag.input, flag.end, bare: _bareWord, structured: false),
   );
   out = _redactMysqlPasswords(out);
+  out = _redactCurlUserPasswords(out);
   out = out.replaceAllMapped(_urlCredentials, (m) => '${m[1]}$_redacted@');
+  out = _redactJwts(out);
   for (final (pattern, replacement) in _secretShapes) {
     out = out.replaceAll(pattern, replacement);
   }
@@ -791,6 +946,14 @@ class ChatController extends ChangeNotifier {
   Timer? _liveTimer;
   bool _pollInFlight = false;
   bool _modeInFlight = false;
+  bool _schemaInFlight = false;
+  bool _reconnectInFlight = false;
+  final String _protocolClientId = newProtocolClientId();
+  ClientSchemaEnvelope? _clientSchema;
+  final Map<String, int> _streamWatermarks = <String, int>{};
+
+  ClientSchemaEnvelope? get clientSchema => _clientSchema;
+  Map<String, int> get streamWatermarks => Map.unmodifiable(_streamWatermarks);
 
   /// Bumped when the server/key/account changes. A status, mode or model
   /// read that started under an older generation is discarded on return,
@@ -934,6 +1097,25 @@ class ChatController extends ChangeNotifier {
     return true;
   }
 
+  /// Whether this sign-in may use agent execution mode. The server refuses
+  /// `execution_mode: agent` unless the caller is a developer or an
+  /// administrator (`host_tools`); with nothing known yet, assume yes and
+  /// let the server decide.
+  bool get agentModeAllowed => agentModeAllowedFor(
+        whoami: _whoami,
+        capabilities: _capabilities,
+        statusFeatures: status.value?.allowedFeatures,
+      );
+
+  /// Agent mode must not outlive the permission for it: a saved `agent`
+  /// goes back to Auto (and is persisted through [onExecutionModeChanged])
+  /// once the signed-in identity is known not to be allowed it.
+  void _dropAgentIfNotAllowed() {
+    if (executionMode == agentExecutionMode && !agentModeAllowed) {
+      selectExecutionMode(null);
+    }
+  }
+
   bool get hostBypassAllowed {
     final who = _whoami;
     if (who != null) return who.hostBypassAllowed;
@@ -989,6 +1171,7 @@ class ChatController extends ChangeNotifier {
     _started = true;
     unawaited(refreshCapabilities());
     unawaited(refreshWhoami());
+    unawaited(refreshClientSchema());
     unawaited(refreshModels());
     unawaited(refreshCommands());
     unawaited(refreshPermissionMode());
@@ -1015,6 +1198,7 @@ class ChatController extends ChangeNotifier {
     _backend = next;
     if (identityChanged) {
       _temperatureSync.reset();
+      _topKSync.reset();
       _effortSync.reset();
       _personaSync.reset();
       // A turn still running against the old server must not confirm its
@@ -1030,6 +1214,10 @@ class ChatController extends ChangeNotifier {
       _backendGeneration++;
       _pollInFlight = false;
       _modeInFlight = false;
+      _schemaInFlight = false;
+      _reconnectInFlight = false;
+      _clientSchema = null;
+      _streamWatermarks.clear();
       _syncingSessions = false;
       _syncSessionsFuture = null;
       _modeReadOnly = false;
@@ -1045,6 +1233,7 @@ class ChatController extends ChangeNotifier {
       unawaited(pollStatus());
       unawaited(refreshCapabilities());
       unawaited(refreshWhoami());
+      unawaited(refreshClientSchema());
       unawaited(refreshPermissionMode());
       unawaited(refreshModels());
       unawaited(refreshCommands());
@@ -1069,6 +1258,7 @@ class ChatController extends ChangeNotifier {
     } else if (state == AppLifecycleState.resumed && _paused) {
       _paused = false;
       unawaited(pollStatus());
+      unawaited(reconcileClientStreams());
       unawaited(refreshPermissionMode());
       if (!_loadingThreads) {
         unawaited(syncServerSessions(force: true));
@@ -1166,6 +1356,7 @@ class ChatController extends ChangeNotifier {
       );
       if (_disposed || generation != _backendGeneration) return;
       status.value = _withThreadContext(info);
+      _dropAgentIfNotAllowed();
       _setConnection(ConnectionStatus(
           ConnState.connected, ConnectionStatus.hostOf(backend.serverUrl)));
       if (!_loadingThreads &&
@@ -1190,12 +1381,22 @@ class ChatController extends ChangeNotifier {
   void _setConnection(ConnectionStatus next) {
     if (connection.value == next) return;
     final wasOffline = connection.value.isOffline;
+    final becameConnected =
+        !connection.value.isConnected && next.isConnected;
     connection.value = next;
     // Back from offline: the server may have restarted and lost sessions.
     if (wasOffline && !next.isOffline) {
       _temperatureSync.reset();
+      _topKSync.reset();
       _effortSync.reset();
       _personaSync.reset();
+    }
+    if (becameConnected) {
+      if (_clientSchema == null) {
+        unawaited(refreshClientSchema());
+      } else if (wasOffline) {
+        unawaited(reconcileClientStreams());
+      }
     }
     // The chip's enabled state depends on reachability.
     if (wasOffline != next.isOffline) _notify();
@@ -1209,6 +1410,9 @@ class ChatController extends ChangeNotifier {
       pollStatus(),
       refreshCapabilities(),
       refreshWhoami(),
+      _clientSchema == null
+          ? refreshClientSchema()
+          : reconcileClientStreams(),
       refreshPermissionMode(),
       refreshModels(),
     ]);
@@ -1220,6 +1424,7 @@ class ChatController extends ChangeNotifier {
       final caps = await _backend.fetchCapabilities();
       if (_disposed || generation != _backendGeneration || caps == null) return;
       _capabilities = caps;
+      _dropAgentIfNotAllowed();
       _notify();
     } catch (_) {
       // Older server or offline: leave null.
@@ -1232,9 +1437,172 @@ class ChatController extends ChangeNotifier {
       final who = await _backend.fetchWhoami();
       if (_disposed || generation != _backendGeneration || who == null) return;
       _whoami = who;
+      _dropAgentIfNotAllowed();
       _notify();
     } catch (_) {
       // Unauthenticated or older server: leave null.
+    }
+  }
+
+  /// Fetch `/v1/client/schema` on connect and adopt any advertised stream IDs.
+  Future<ClientSchemaEnvelope?> refreshClientSchema() async {
+    if (_schemaInFlight || _disposed) return _clientSchema;
+    _schemaInFlight = true;
+    final generation = _backendGeneration;
+    try {
+      final schema = await _backend.fetchClientSchema();
+      if (_disposed || generation != _backendGeneration || schema == null) {
+        return null;
+      }
+      _clientSchema = schema;
+      final advertised = {for (final s in schema.streams) s.streamId};
+      _streamWatermarks.removeWhere((id, _) => !advertised.contains(id));
+      for (final id in advertised) {
+        _streamWatermarks.putIfAbsent(id, () => 0);
+      }
+      _notify();
+      return schema;
+    } catch (_) {
+      // Older server, unauthenticated, or offline: leave null.
+      return null;
+    } finally {
+      if (generation == _backendGeneration) {
+        _schemaInFlight = false;
+      }
+    }
+  }
+
+  /// The permission mode a control snapshot names, or null when it names
+  /// none. The stream carries only the mode name, never elevation, the
+  /// bypass grant or the matrix, so it is a change signal and not a mode.
+  String? _controlSnapshotMode(Map<String, dynamic> state) {
+    final rawMode = state['permission_mode']?.toString().trim() ?? '';
+    return rawMode.isEmpty ? null : rawMode;
+  }
+
+  /// Re-read the permission mode after a control snapshot named [streamMode].
+  ///
+  /// A differing name drops the cached mode to "not known" and asks the
+  /// server for the whole mode, so a partial mode is never shown. While a
+  /// switch is in flight its own response decides the mode.
+  Future<void> _reconcileModeWithControlStream(String streamMode) async {
+    if (_switchingMode || _mode?.mode == streamMode) return;
+    if (_mode != null) {
+      _mode = null;
+      _notify();
+    }
+    await refreshPermissionMode();
+  }
+
+  /// Reconcile resumable control streams via `POST /v1/client/reconnect`.
+  Future<ClientReconnectResponse?> reconcileClientStreams() async {
+    if (_reconnectInFlight || _disposed) return null;
+    _reconnectInFlight = true;
+    final generation = _backendGeneration;
+    ClientReconnectResponse? lastResponse;
+    try {
+      var schema = _clientSchema ?? await refreshClientSchema();
+      if (_disposed || generation != _backendGeneration || schema == null) {
+        return null;
+      }
+      var schemaRefreshed = false;
+      var streamReset = false;
+      String? streamMode;
+      for (var step = 0; step < 8; step++) {
+        final cursors = [
+          for (final s in schema!.streams)
+            ClientStreamCursor(
+              streamId: s.streamId,
+              watermark: _streamWatermarks[s.streamId] ?? 0,
+            ),
+        ];
+        final response = await _backend.reconnectClient(
+          ClientReconnectRequest(
+            clientId: _protocolClientId,
+            schemaDigest: schema.digest,
+            cursors: cursors,
+          ),
+        );
+        if (_disposed ||
+            generation != _backendGeneration ||
+            response == null) {
+          return null;
+        }
+        lastResponse = response;
+
+        final needsSchemaRefresh = !response.freshness.isCurrent ||
+            response.results.any((r) => r.disposition == 'refresh_schema');
+        if (needsSchemaRefresh) {
+          if (schemaRefreshed) break;
+          schemaRefreshed = true;
+          schema = await refreshClientSchema();
+          unawaited(refreshCommands());
+          if (_disposed || generation != _backendGeneration || schema == null) {
+            return lastResponse;
+          }
+          continue;
+        }
+
+        final hasRejected =
+            response.results.any((r) => r.disposition == 'rejected');
+        if (hasRejected) {
+          if (streamReset) break;
+          streamReset = true;
+          schema = await refreshClientSchema();
+          if (_disposed || generation != _backendGeneration || schema == null) {
+            return lastResponse;
+          }
+          for (final s in schema.streams) {
+            _streamWatermarks[s.streamId] = 0;
+          }
+          continue;
+        }
+
+        final needsSnapshot =
+            response.results.any((r) => r.disposition == 'request_snapshot');
+        if (needsSnapshot) {
+          if (streamReset) {
+            unawaited(refreshPermissionMode());
+            break;
+          }
+          streamReset = true;
+          for (final r in response.results) {
+            if (r.disposition == 'request_snapshot') {
+              _streamWatermarks[r.streamId] = 0;
+            }
+          }
+          continue;
+        }
+
+        var hasMore = false;
+        for (final result in response.results) {
+          if (result.disposition != 'resumed') continue;
+          final batch = result.batch;
+          if (batch == null) continue;
+          if (batch.snapshot != null) {
+            streamMode =
+                _controlSnapshotMode(batch.snapshot!.state) ?? streamMode;
+          }
+          for (final event in batch.events) {
+            if (event.eventType == 'control.snapshot') {
+              streamMode = _controlSnapshotMode(event.payload) ?? streamMode;
+            }
+          }
+          _streamWatermarks[result.streamId] = batch.nextWatermark;
+          if (batch.hasMore) hasMore = true;
+        }
+        if (!hasMore) break;
+      }
+      if (streamMode != null) {
+        await _reconcileModeWithControlStream(streamMode);
+      }
+      return lastResponse;
+    } catch (_) {
+      return lastResponse;
+    } finally {
+      if (generation == _backendGeneration) {
+        _reconnectInFlight = false;
+      }
     }
   }
 
@@ -1750,10 +2118,10 @@ class ChatController extends ChangeNotifier {
 
       var title = existing.title;
       if (title.trim().isEmpty || title == 'New chat' || title == existing.id) {
-        final firstUser = replayed.where((m) => m.role == Role.user).firstOrNull;
+        final firstUser =
+            replayed.where((m) => m.role == Role.user).firstOrNull;
         if (firstUser != null) {
-          final text =
-              firstUser.content.replaceAll(RegExp(r'\s+'), ' ').trim();
+          final text = firstUser.content.replaceAll(RegExp(r'\s+'), ' ').trim();
           if (text.isNotEmpty) {
             title = text.length <= 42 ? text : '${text.substring(0, 42)}...';
           }
@@ -1968,8 +2336,8 @@ class ChatController extends ChangeNotifier {
       _sessionsDirty = true;
       await _persistSessions(retries: 1);
     }
-    return DeletedThread._(stored, index < 0 ? 0 : index, wasCurrent,
-        session, placeholder?.id);
+    return DeletedThread._(
+        stored, index < 0 ? 0 : index, wasCurrent, session, placeholder?.id);
   }
 
   /// Put back a thread [deleteThread] removed, at its old position, and
@@ -2153,6 +2521,8 @@ class ChatController extends ChangeNotifier {
     final tempSession = sessionFor(_currentThreadId);
     final tempSent = _temperatureSync.pending(tempSession, temperature);
     _tempInFlight = tempSent == null ? null : (tempSession, tempSent);
+    final topKSent = _topKSync.pending(tempSession, topK);
+    _topKInFlight = topKSent == null ? null : (tempSession, topKSent);
     final effortSent = _effortSync.pending(tempSession, reasoningEffort);
     _effortInFlight = effortSent == null ? null : (tempSession, effortSent);
     final personaSent = _personaSync.pending(tempSession, persona);
@@ -2165,6 +2535,7 @@ class ChatController extends ChangeNotifier {
       project: _project,
       allowApproximateLocation: allowApproximateLocation,
       sessionTemperature: tempSent,
+      sessionTopK: topKSent,
       sessionReasoningEffort: effortSent,
       persona: personaSent,
       executionMode: normalizeExecutionMode(executionMode),
@@ -2240,6 +2611,9 @@ class ChatController extends ChangeNotifier {
             identical(_turn, turn) &&
             turnGeneration == _backendGeneration) {
           _finishError(turn, e, expectedGeneration: turnGeneration);
+          if (e is SonderException && e.retryable && _clientSchema != null) {
+            unawaited(reconcileClientStreams());
+          }
         }
       },
       onDone: () {
@@ -2253,6 +2627,9 @@ class ChatController extends ChangeNotifier {
                   'The connection closed before the reply finished.',
                   retryable: true),
               expectedGeneration: turnGeneration);
+          if (_clientSchema != null) {
+            unawaited(reconcileClientStreams());
+          }
         }
       },
       cancelOnError: true,
@@ -2275,10 +2652,10 @@ class ChatController extends ChangeNotifier {
     } else {
       updated.add(tool);
     }
-    final isWaiting = awaiting ??
-        (tool.isAwaitingApproval || tool.isAwaitingClientApproval);
-    final stillWaiting = updated
-        .any((t) => t.isAwaitingApproval || t.isAwaitingClientApproval);
+    final isWaiting =
+        awaiting ?? (tool.isAwaitingApproval || tool.isAwaitingClientApproval);
+    final stillWaiting =
+        updated.any((t) => t.isAwaitingApproval || t.isAwaitingClientApproval);
     final nextPhase = isWaiting
         ? 'awaiting approval'
         : (current.phase == 'awaiting approval' && !stillWaiting
@@ -2387,9 +2764,8 @@ class ChatController extends ChangeNotifier {
         tool.copyWith(
           state: 'awaiting_client_approval',
           error: execRes.error.isEmpty ? null : execRes.error,
-          companionApprovalToken: execRes.approvalToken.isNotEmpty
-              ? execRes.approvalToken
-              : null,
+          companionApprovalToken:
+              execRes.approvalToken.isNotEmpty ? execRes.approvalToken : null,
           companionArgsDigest:
               execRes.argsDigest.isNotEmpty ? execRes.argsDigest : null,
         ),
@@ -2399,7 +2775,8 @@ class ChatController extends ChangeNotifier {
     }
     final session = tool.session.isNotEmpty
         ? tool.session
-        : sessionFor(_turnThreadId.isNotEmpty ? _turnThreadId : _currentThreadId);
+        : sessionFor(
+            _turnThreadId.isNotEmpty ? _turnThreadId : _currentThreadId);
     try {
       await backend.submitClientToolResult(
         tool.callId,
@@ -2574,9 +2951,8 @@ class ChatController extends ChangeNotifier {
       final refreshed = ev.copyWith(
         state: 'awaiting_client_approval',
         error: execRes.error.isEmpty ? null : execRes.error,
-        companionApprovalToken: execRes.approvalToken.isNotEmpty
-            ? execRes.approvalToken
-            : null,
+        companionApprovalToken:
+            execRes.approvalToken.isNotEmpty ? execRes.approvalToken : null,
         companionArgsDigest:
             execRes.argsDigest.isNotEmpty ? execRes.argsDigest : null,
       );
@@ -2591,7 +2967,8 @@ class ChatController extends ChangeNotifier {
     }
     final session = ev.session.isNotEmpty
         ? ev.session
-        : sessionFor(_turnThreadId.isNotEmpty ? _turnThreadId : _currentThreadId);
+        : sessionFor(
+            _turnThreadId.isNotEmpty ? _turnThreadId : _currentThreadId);
     try {
       await backend.submitClientToolResult(
         callId,
@@ -2635,7 +3012,8 @@ class ChatController extends ChangeNotifier {
     final backend = _backend;
     final session = (ev?.session.isNotEmpty == true)
         ? ev!.session
-        : sessionFor(_turnThreadId.isNotEmpty ? _turnThreadId : _currentThreadId);
+        : sessionFor(
+            _turnThreadId.isNotEmpty ? _turnThreadId : _currentThreadId);
     try {
       await backend.submitClientToolResult(
         callId,
@@ -2674,7 +3052,7 @@ class ChatController extends ChangeNotifier {
   }
 
   /// Chat request settings the shell keeps in sync from [Settings].
-  String contextSize = '8192';
+  String contextSize = contextSizeDefault;
   bool allowApproximateLocation = false;
 
   /// Sampling temperature (null is Auto). Sent as `session_temperature` on
@@ -2689,6 +3067,12 @@ class ChatController extends ChangeNotifier {
   /// The session and `session_temperature` value the live turn carries,
   /// confirmed when the turn succeeds and forgotten when it does not.
   (String, Object)? _tempInFlight;
+
+  /// Top-k (1..200; null is Auto). Sent as `session_top_k` under the same
+  /// rules as [temperature].
+  int? topK;
+  final SessionTopKSync _topKSync = SessionTopKSync();
+  (String, Object)? _topKInFlight;
 
   /// Reasoning effort (`off`, `minimal`, `low`, `medium`, `high`, `xhigh`),
   /// or null for Auto (server/model default).
@@ -2735,8 +3119,8 @@ class ChatController extends ChangeNotifier {
     _notify();
   }
 
-  /// Execution mode override (`single`, `ensemble`, `fanout`), or null for
-  /// Auto (omitted from `/v1/chat/completions` so the difficulty router runs).
+  /// Execution mode override (`single`, `ensemble`, `fanout`, or `agent` for a
+  /// developer/administrator sign-in), or null for Auto (omitted from `/v1/chat/completions` so the difficulty router runs).
   String? executionMode;
   void Function(String? mode)? onExecutionModeChanged;
 
@@ -2804,6 +3188,9 @@ class ChatController extends ChangeNotifier {
     final unconfirmed = _tempInFlight;
     _tempInFlight = null;
     if (unconfirmed != null) _temperatureSync.forget(unconfirmed.$1);
+    final unconfirmedTopK = _topKInFlight;
+    _topKInFlight = null;
+    if (unconfirmedTopK != null) _topKSync.forget(unconfirmedTopK.$1);
     final unconfirmedEffort = _effortInFlight;
     _effortInFlight = null;
     if (unconfirmedEffort != null) _effortSync.forget(unconfirmedEffort.$1);
@@ -2866,6 +3253,9 @@ class ChatController extends ChangeNotifier {
     final sent = _tempInFlight;
     if (sent != null) _temperatureSync.confirm(sent.$1, sent.$2);
     _tempInFlight = null;
+    final sentTopK = _topKInFlight;
+    if (sentTopK != null) _topKSync.confirm(sentTopK.$1, sentTopK.$2);
+    _topKInFlight = null;
     final sentEffort = _effortInFlight;
     if (sentEffort != null) _effortSync.confirm(sentEffort.$1, sentEffort.$2);
     _effortInFlight = null;
@@ -2877,9 +3267,13 @@ class ChatController extends ChangeNotifier {
     final elapsed = _liveElapsedMs();
     final liveTools = live.value?.toolCalls ?? const <ChatStreamToolEvent>[];
     final handoffTools = <ChatStreamToolEvent>[...liveTools];
-    final seenIds = {for (final t in liveTools) if (t.callId.isNotEmpty) t.callId};
+    final seenIds = {
+      for (final t in liveTools)
+        if (t.callId.isNotEmpty) t.callId
+    };
     final autoHandoffs = <ChatStreamToolEvent>[];
-    for (final h in reply.metadata?.clientToolHandoffs ?? const <ClientToolHandoff>[]) {
+    for (final h
+        in reply.metadata?.clientToolHandoffs ?? const <ClientToolHandoff>[]) {
       if (h.callId.isNotEmpty && !seenIds.contains(h.callId)) {
         seenIds.add(h.callId);
         final effectiveRisk = effectiveClientToolRisk(h.risk, h.tool);
@@ -2961,18 +3355,16 @@ class ChatController extends ChangeNotifier {
         (t) => t.copyWith(
           state: 'awaiting_client_approval',
           error: execRes.error.isEmpty ? null : execRes.error,
-          companionApprovalToken: execRes.approvalToken.isNotEmpty
-              ? execRes.approvalToken
-              : null,
+          companionApprovalToken:
+              execRes.approvalToken.isNotEmpty ? execRes.approvalToken : null,
           companionArgsDigest:
               execRes.argsDigest.isNotEmpty ? execRes.argsDigest : null,
         ),
       );
       return;
     }
-    final session = ev.session.isNotEmpty
-        ? ev.session
-        : sessionFor(_currentThreadId);
+    final session =
+        ev.session.isNotEmpty ? ev.session : sessionFor(_currentThreadId);
     try {
       await _backend.submitClientToolResult(
         ev.callId,
@@ -3009,6 +3401,7 @@ class ChatController extends ChangeNotifier {
     // A transport failure says nothing about what the server kept.
     if (e is! SonderException || e.httpStatus == null) {
       _temperatureSync.reset();
+      _topKSync.reset();
       _effortSync.reset();
       _personaSync.reset();
     }
@@ -3131,6 +3524,7 @@ class ChatController extends ChangeNotifier {
     final ChatMessage next;
     switch (run.status) {
       case 'returned':
+      case 'delegated':
       case 'refused':
         final acknowledgement = old.responseMetadata?.acknowledgement ?? '';
         final pendingRefusal = run.pendingRefusal;
@@ -3177,6 +3571,7 @@ class ChatController extends ChangeNotifier {
           'budget_exceeded' => 'ran out of time',
           'interrupted' => 'was interrupted',
           'failed' => 'failed',
+          'busy' => 'did not start because the host was busy',
           _ => 'ended with an unknown outcome',
         };
         final acknowledgement = old.responseMetadata?.acknowledgement ?? '';
@@ -3249,6 +3644,6 @@ class DeletedThread {
   final int? _session;
   final String? _placeholderId;
 
-  const DeletedThread._(this.thread, this.index, this.wasCurrent,
-      this._session, this._placeholderId);
+  const DeletedThread._(this.thread, this.index, this.wasCurrent, this._session,
+      this._placeholderId);
 }

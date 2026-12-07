@@ -173,64 +173,24 @@ class GifGenerationTests(unittest.TestCase):
             rgb_frames.add(img.convert("RGB").tobytes())
         self.assertGreaterEqual(len(rgb_frames), min_frames)
 
-    def test_procedural_gif_fallback_generates_valid_looping_gif(self):
+    def test_no_image_backend_raises_instead_of_drawing_a_placeholder_gif(self):
         def fake_open_url(req, timeout=30, **_kwargs):
             return _FakeResponse({"models": [{"name": "sonder:latest"}]})
-
-        with TemporaryDirectory() as tmp:
-            with mock.patch.dict(os.environ, {"SONDER_IMAGE_API_URL": "", "SONDER_IMAGE_MODEL": ""}, clear=False), \
-                 mock.patch.object(image_generation.ollama_endpoint, "open_url", side_effect=fake_open_url):
-                result = image_generation.generate_chat_gif(
-                    "neon waves",
-                    state_home=tmp,
-                    ollama_endpoints=("http://127.0.0.1:11434",),
-                )
-
-            self.assertIsInstance(result, image_generation.ImageGenerationResult)
-            self.assertEqual(result.mime_type, "image/gif")
-            self.assertEqual(result.backend_kind, "assetgen")
-            self.assertTrue(result.used_fallback)
-            self.assertGreater(result.width, 0)
-            self.assertGreater(result.height, 0)
-            self.assertGreaterEqual(result.frame_count, 10)
-            self.assertIn("](data:image/gif;base64,", result.markdown)
-            self.assertIn("Generated animated GIF via `", result.markdown)
-            self.assertIn(f"{result.frame_count} frames)", result.markdown)
-
-            saved = Path(result.saved_path)
-            self.assertTrue(saved.is_file())
-            self.assertEqual(saved.suffix, ".gif")
-            self.assertTrue(saved.is_relative_to(Path(tmp) / "generated-images"))
-
-            raw = saved.read_bytes()
-            self.assertEqual(raw, _extract_inline_gif_bytes(result.markdown))
-            self._assert_valid_animated_gif(raw, min_frames=10)
-
-            cleaned = image_generation.strip_inline_data_images(result.markdown)
-            self.assertNotIn("data:image/", cleaned)
-            self.assertIn("[Generated image: neon waves]", cleaned)
-            self.assertIn("Generated animated GIF via", cleaned)
-            self.assertLess(len(cleaned), 500)
-
-    def test_generic_gif_prompt_synthesizes_vivid_looping_gif(self):
-        def fake_open_url(req, timeout=30, **_kwargs):
-            return _FakeResponse({"models": []})
 
         gif_prompt = intents.classify_gif_generation("can you generate a gif?")
         self.assertIsNotNone(gif_prompt)
 
-        with TemporaryDirectory() as tmp:
-            with mock.patch.dict(os.environ, {"SONDER_IMAGE_API_URL": "", "SONDER_IMAGE_MODEL": ""}, clear=False), \
-                 mock.patch.object(image_generation.ollama_endpoint, "open_url", side_effect=fake_open_url):
-                result = image_generation.generate_chat_gif(
-                    gif_prompt,
-                    state_home=tmp,
-                    ollama_endpoints=("http://127.0.0.1:11434",),
-                )
-
-            saved = Path(result.saved_path)
-            self.assertTrue(saved.is_file())
-            self._assert_valid_animated_gif(saved.read_bytes(), min_frames=10)
+        for prompt in ("neon waves", gif_prompt):
+            with TemporaryDirectory() as tmp:
+                with mock.patch.dict(os.environ, {"SONDER_IMAGE_API_URL": "", "SONDER_IMAGE_MODEL": ""}, clear=False), \
+                     mock.patch.object(image_generation.ollama_endpoint, "open_url", side_effect=fake_open_url):
+                    with self.assertRaises(image_generation.ImageBackendUnavailable):
+                        image_generation.generate_chat_gif(
+                            prompt,
+                            state_home=tmp,
+                            ollama_endpoints=("http://127.0.0.1:11434",),
+                        )
+                self.assertFalse((Path(tmp) / "generated-images").exists())
 
     def test_openai_image_api_keyframe_animates_to_looping_gif(self):
         keyframe_png = _make_test_png(192, 192, filter_type=4)
@@ -297,7 +257,7 @@ class GifGenerationTests(unittest.TestCase):
 
             self._assert_valid_animated_gif(Path(result.saved_path).read_bytes(), min_frames=8)
 
-    def test_backend_error_falls_back_cleanly_to_procedural_gif(self):
+    def test_backend_error_yields_a_labelled_placeholder_gif(self):
         class _FailingOpener:
             def open(self, _req, timeout=30):
                 raise OSError("connection refused")
@@ -310,10 +270,28 @@ class GifGenerationTests(unittest.TestCase):
             ), mock.patch.object(image_generation.urllib.request, "build_opener", return_value=_FailingOpener()):
                 result = image_generation.generate_chat_gif("aurora borealis", state_home=tmp)
 
+            self.assertIsInstance(result, image_generation.ImageGenerationResult)
             self.assertTrue(result.used_fallback)
             self.assertEqual(result.backend_kind, "assetgen")
-            self.assertIn("procedural animated GIF fallback", result.fallback_note)
-            self._assert_valid_animated_gif(Path(result.saved_path).read_bytes(), min_frames=10)
+            self.assertEqual(result.mime_type, "image/gif")
+            self.assertIn("placeholder animation that was not generated from your prompt", result.fallback_note)
+            # Labelled as a placeholder, and never captioned with the prompt.
+            self.assertTrue(result.markdown.startswith(
+                "![Placeholder animation, not generated from your prompt](data:image/gif;base64,"
+            ))
+            self.assertIn("Placeholder animated GIF (", result.markdown)
+            self.assertNotIn("Generated animated GIF via", result.markdown)
+            self.assertIn(f"{result.frame_count} frames)", result.markdown)
+
+            saved = Path(result.saved_path)
+            self.assertTrue(saved.is_relative_to(Path(tmp) / "generated-images"))
+            raw = saved.read_bytes()
+            self.assertEqual(raw, _extract_inline_gif_bytes(result.markdown))
+            self._assert_valid_animated_gif(raw, min_frames=10)
+
+            cleaned = image_generation.strip_inline_data_images(result.markdown)
+            self.assertNotIn("data:image/", cleaned)
+            self.assertLess(len(cleaned), 500)
 
     def test_inline_gif_stripping_and_context_accounting(self):
         from sonder_runtime.adapters import memory_store

@@ -447,6 +447,12 @@ def idempotent_http_action(
             with contextlib.suppress(*storage_errors):
                 receipts_store.finish(cache_key, uncertain=True)
             raise
+        if getattr(result, "unadmitted_idempotent_refusal", False):
+            release_receipt = getattr(receipts_store, "release", None)
+            if callable(release_receipt):
+                with contextlib.suppress(*storage_errors):
+                    release_receipt(cache_key)
+            return result
         try:
             receipts_store.finish(
                 cache_key,
@@ -464,8 +470,11 @@ def idempotent_http_action(
         durable_factory,
         cache_ttl_seconds=receipts_store.completed_ttl_seconds(),
         cache_result=lambda result: not (
-            isinstance(result, IdempotencyRefusal)
-            and result.code in ("IDEMPOTENCY_CAPACITY_EXHAUSTED", "IDEMPOTENCY_KEY_REUSED")
+            (
+                isinstance(result, IdempotencyRefusal)
+                and result.code in ("IDEMPOTENCY_CAPACITY_EXHAUSTED", "IDEMPOTENCY_KEY_REUSED")
+            )
+            or bool(getattr(result, "unadmitted_idempotent_refusal", False))
         ),
     )
 
@@ -1111,7 +1120,41 @@ def validate_bind_security(
             f"host={host!r}, has_api_key={bool(resolved_api_key)}, has_auth_secret={bool(resolved_secret)}"
         )
         raise RuntimeError("both auth mode requires API key and account auth secret")
-    if serve_mod._is_loopback_host(host):
+    loopback = serve_mod._is_loopback_host(host)
+    if loopback and tls_terminated_by_proxy is not True:
+        return
+    strong_api = len(resolved_api_key) >= min_api_key_length
+    strong_account = len(resolved_secret) >= min_account_secret_length
+    secure = {
+        "api-key": strong_api,
+        "account": strong_account,
+        "both": strong_api and strong_account,
+        "either": strong_api and strong_account,
+        "local-open": False,
+    }.get(mode, False)
+    if loopback:
+        # A TLS-terminating proxy makes remote callers arrive from loopback,
+        # so loopback is no evidence of a local-only caller.
+        if not secure:
+            logger.critical(
+                f"bind security violation: loopback host={host!r} behind a TLS proxy "
+                f"with auth_mode={mode!r} lacks strong credentials, refusing to start"
+            )
+            problems = []
+            if mode == "local-open":
+                problems.append("local-open is never allowed behind a proxy")
+            if mode in ("api-key", "both", "either") and not strong_api:
+                problems.append(
+                    f"SONDER_API_KEY must be at least {min_api_key_length} characters"
+                )
+            if mode in ("account", "both", "either") and not strong_account:
+                problems.append(
+                    f"SONDER_AUTH_SECRET must be at least {min_account_secret_length} characters"
+                )
+            raise RuntimeError(
+                "tls_terminated_by_proxy requires explicitly configured strong "
+                f"authentication: {'; '.join(problems)}"
+            )
         return
     logger.warning(
         f"non-loopback bind requested, host={host!r}: verifying TLS proxy and strong auth requirements"
@@ -1124,15 +1167,6 @@ def validate_bind_security(
             "non-loopback bind requires SONDER_TLS_TERMINATED_BY_PROXY=1 "
             "for a TLS-terminating reverse proxy"
         )
-    strong_api = len(resolved_api_key) >= min_api_key_length
-    strong_account = len(resolved_secret) >= min_account_secret_length
-    secure = {
-        "api-key": strong_api,
-        "account": strong_account,
-        "both": strong_api and strong_account,
-        "either": strong_api and strong_account,
-        "local-open": False,
-    }.get(mode, False)
     if not secure:
         logger.critical(
             f"bind security violation: non-loopback host={host!r} with auth_mode={mode!r} "

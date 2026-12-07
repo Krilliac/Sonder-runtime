@@ -505,6 +505,8 @@ def test_artifact_verify_passes_stripped_extended_local_path(monkeypatch, tmp_pa
         return {"ok": True, "checked": 0, "grounding": {}, "root": path, "failures": []}
 
     monkeypatch.setattr(server.assetgen, "verify_pack", fake_verify)
+    # artifact_verify now applies the read guard to the pack path, like every read tool.
+    monkeypatch.setenv("SONDER_FILE_ROOTS", str(tmp_path))
     extended = "\\\\?\\" + str(pack)
     out = server.artifact_verify(extended)
     assert "artifact verification: PASS" in out

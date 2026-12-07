@@ -2669,7 +2669,7 @@ def _require_plain_name_spelling(path: str) -> None:
         )
 
 
-def _reject_network_path(path: str) -> str:
+def reject_network_path(path: str) -> str:
     """Refuse a UNC / extended / device-namespace spelling before any filesystem call.
 
     ``Path.resolve`` (and even ``lstat``) on ``//host/share`` opens an SMB
@@ -2691,6 +2691,9 @@ def _reject_network_path(path: str) -> str:
     if flat.startswith(("\\\\", "\\??\\")):
         raise PermissionError("refusing a UNC or network path spelling")
     return path
+
+
+_reject_network_path = reject_network_path
 
 
 def resolve_path(

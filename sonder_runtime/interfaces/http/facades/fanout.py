@@ -28,11 +28,13 @@ from .saas_auth import meter_account_usage, rate_limit_account
 class _UsageRefusal:
     """The monthly SaaS meter refused an action; nothing was started or charged.
 
-    Returned from inside the replay guard, so a same-key retry receives the
-    same refusal and is not charged again.  Treated as read-only.
+    Marked ``unadmitted_idempotent_refusal`` so the replay guard releases the
+    claimed ``Idempotency-Key`` and skips caching: a later retry (including
+    after a restart) is re-evaluated rather than rejected with 409.
     """
 
     __slots__ = ("message",)
+    unadmitted_idempotent_refusal = True
 
     def __init__(self, message: str) -> None:
         self.message = message

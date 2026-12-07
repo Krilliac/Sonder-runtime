@@ -76,7 +76,7 @@ def _install_request_fakes(monkeypatch, *, model, cloud, tier_label):
     def answer(
         conn, prompt, selected_model, effective_system, temperature, num_predict,
         num_ctx, session_id, project, history, trace=False, tier="sonder",
-        cloud=False, augment=True, allow_cloud_fallback=True,
+        cloud=False, augment=True, allow_cloud_fallback=True, top_k=None,
     ):
         generate = server._make_generate(
             selected_model, effective_system, temperature, num_predict, num_ctx,

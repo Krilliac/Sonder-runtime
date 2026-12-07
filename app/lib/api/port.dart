@@ -11,6 +11,7 @@ import '../runtime/ecosystem.dart' show EcosystemReading;
 import '../runtime/model_catalog.dart' show ModelCatalog;
 import 'approvals.dart';
 import 'chat.dart';
+import 'client_protocol.dart';
 import 'sessions.dart';
 import 'stream.dart';
 import 'transport.dart';
@@ -28,6 +29,9 @@ abstract interface class SonderApiPort {
   Future<WhoamiInfo?> fetchWhoami();
   Future<CommandCatalog> fetchCommands();
   Future<PermissionMode?> fetchPermissionMode();
+  Future<ClientSchemaEnvelope?> fetchClientSchema();
+  Future<ClientReconnectResponse?> reconnectClient(
+      ClientReconnectRequest request);
   Future<PermissionMode> setPermissionMode(String mode,
       {String? idempotencyKey, bool confirmBypass = false});
   Future<void> submitClientToolResult(
@@ -57,6 +61,7 @@ abstract interface class SonderApiPort {
     String project,
     bool allowApproximateLocation,
     Object? sessionTemperature,
+    Object? sessionTopK,
     Object? sessionReasoningEffort,
     String? persona,
     String? executionMode,
@@ -73,6 +78,7 @@ abstract interface class SonderApiPort {
     String project,
     bool allowApproximateLocation,
     Object? sessionTemperature,
+    Object? sessionTopK,
     Object? sessionReasoningEffort,
     String? persona,
     String? executionMode,

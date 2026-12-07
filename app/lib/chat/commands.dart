@@ -13,15 +13,17 @@ const quickCommands = <String, String>{
   '/env': 'Show host OS, Python, and toolchains',
   '/hardware': 'Show detected CPU/GPU hardware profile',
   '/route': 'Show which tier/model should handle a prompt',
-  '/img': 'Generate an inline image via local image model or fallback',
-  '/gif': 'Generate an animated GIF via local image model or GIF89a studio',
+  '/img': "Generate an inline image (needs the server's image model)",
+  '/gif': "Generate an animated GIF (needs the server's image model)",
   '/3d': 'Generate a 3D model (.glb) via local Hunyuan3D-2 with studio preview',
   '/temp': "Show or set this session's temperature (0-2, or auto)",
-  '/effort': "Show or set this session's reasoning effort (off|minimal|low|medium|high|xhigh|auto)",
+  '/topk': "Show or set this session's top-k (1-200, or auto)",
+  '/effort':
+      "Show or set this session's reasoning effort (off|minimal|low|medium|high|xhigh|auto)",
   '/persona':
       "Show or set this session's persona (auto|off|architect|coder|concise|creative|explainer|mathematician|reviewer|security|teacher)",
   '/exec_mode':
-      'Show or set execution mode override (auto|single|ensemble|fanout)',
+      'Show or set execution mode override (auto|single|ensemble|fanout, or agent for a developer/admin sign-in)',
   '/compact': 'Preview context compaction',
   '/commands': 'List command registry',
   '/activity': 'Show live tool/file activity',

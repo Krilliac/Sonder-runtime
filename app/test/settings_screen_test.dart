@@ -13,7 +13,9 @@ import 'package:sonder_runtime/account_session.dart';
 import 'package:sonder_runtime/api.dart';
 import 'package:sonder_runtime/settings.dart';
 import 'package:sonder_runtime/settings/context_size.dart';
+import 'package:sonder_runtime/chat/commands.dart';
 import 'package:sonder_runtime/settings/temperature.dart';
+import 'package:sonder_runtime/settings/top_k.dart';
 import 'package:sonder_runtime/settings_screen.dart';
 import 'package:sonder_runtime/theme.dart';
 import 'package:sonder_runtime/ui/kit.dart';
@@ -46,6 +48,25 @@ void _surface(WidgetTester tester, Size size) {
     tester.view.resetDevicePixelRatio();
   });
 }
+
+/// The Account page signed in with [token] on host.test. Pumping it again
+/// with another token hands the open screen a new identity, the way a shell
+/// does when the account changed elsewhere.
+Widget _accountScreen(String token) => MaterialApp(
+      theme: SonderTheme.dark,
+      home: SettingsScreen(
+        settings: Settings(
+          serverUrl: 'https://host.test',
+          apiKey: 'dep-key',
+          accountSession: AccountSession(
+            token: token,
+            origin: 'https://host.test',
+          ),
+        ),
+        onChanged: (_) {},
+        initialCategory: SettingsCategory.account,
+      ),
+    );
 
 void main() {
   setUp(() => SharedPreferences.setMockInitialValues({}));
@@ -361,8 +382,7 @@ void main() {
     expect(find.textContaining('Lowered to'), findsOneWidget);
 
     await enterAndLeave('1.5');
-    expect(find.textContaining('Use a whole number of tokens'),
-        findsOneWidget);
+    expect(find.textContaining('Use a whole number of tokens'), findsOneWidget);
     await tester.tap(find.byKey(const Key('settings-save')));
     await tester.pumpAndSettle();
     expect(find.textContaining('Context size: Use a whole number'),
@@ -377,8 +397,8 @@ void main() {
   });
 
   group('temperature', () {
-    Switch autoSwitch(WidgetTester tester) =>
-        tester.widget<Switch>(find.byKey(const Key('settings-temperature-auto')));
+    Switch autoSwitch(WidgetTester tester) => tester
+        .widget<Switch>(find.byKey(const Key('settings-temperature-auto')));
     Slider slider(WidgetTester tester) => tester
         .widget<Slider>(find.byKey(const Key('settings-temperature-slider')));
 
@@ -403,7 +423,11 @@ void main() {
           connection: FakeConnection(), category: SettingsCategory.general);
       expect(autoSwitch(tester).value, isTrue);
       expect(slider(tester).onChanged, isNull);
-      expect(find.text('auto'), findsOneWidget);
+      expect(
+          tester
+              .widget<Text>(find.byKey(const Key('settings-temperature-value')))
+              .data,
+          'auto');
       expect(find.byKey(const Key('settings-save')), findsNothing);
     });
 
@@ -446,6 +470,94 @@ void main() {
     });
   });
 
+  group('top-k', () {
+    Switch autoSwitch(WidgetTester tester) =>
+        tester.widget<Switch>(find.byKey(const Key('settings-top-k-auto')));
+    Slider slider(WidgetTester tester) =>
+        tester.widget<Slider>(find.byKey(const Key('settings-top-k-slider')));
+
+    test('normalizes to 1..200; garbled is Auto', () {
+      expect(normalizeTopK(40), 40);
+      expect(normalizeTopK(0), 1);
+      expect(normalizeTopK(-5), 1);
+      expect(normalizeTopK(500), 200);
+      expect(normalizeTopK(null), isNull);
+      expect(parseTopK('20'), 20);
+      expect(parseTopK(' 20 '), 20);
+      expect(parseTopK('999'), 200);
+      expect(parseTopK('0'), 1);
+      expect(parseTopK('40.5'), isNull);
+      expect(parseTopK('many'), isNull);
+      expect(parseTopK(null), isNull);
+      expect(topKLabel(40), '40');
+      expect(topKLabel(null), 'auto');
+    });
+
+    test('the /topk command is in the offline palette', () {
+      expect(quickCommands['/topk'], contains('1-200'));
+    });
+
+    testWidgets('Auto is on by default with the slider disabled',
+        (tester) async {
+      await pumpSettings(tester,
+          connection: FakeConnection(), category: SettingsCategory.general);
+      expect(autoSwitch(tester).value, isTrue);
+      expect(slider(tester).onChanged, isNull);
+      expect(find.byKey(const Key('settings-top-k-value')), findsOneWidget);
+      expect(
+          tester
+              .widget<Text>(find.byKey(const Key('settings-top-k-value')))
+              .data,
+          'auto');
+      expect(find.byKey(const Key('settings-save')), findsNothing);
+    });
+
+    testWidgets('Auto off enables the slider; the value saves; Auto saves null',
+        (tester) async {
+      await pumpSettings(tester,
+          connection: FakeConnection(), category: SettingsCategory.general);
+      await tester.tap(find.byKey(const Key('settings-top-k-auto')));
+      await tester.pumpAndSettle();
+      expect(autoSwitch(tester).value, isFalse);
+      expect(slider(tester).onChanged, isNotNull);
+      expect(slider(tester).value, topKStart.toDouble());
+
+      slider(tester).onChanged!(25);
+      await tester.pumpAndSettle();
+      expect(
+          tester
+              .widget<Text>(find.byKey(const Key('settings-top-k-value')))
+              .data,
+          '25');
+      await saveSettings(tester);
+      final preferences = await SharedPreferences.getInstance();
+      expect(preferences.getString('sonder_top_k'), '25');
+
+      await tester.tap(find.byKey(const Key('settings-top-k-auto')));
+      await tester.pumpAndSettle();
+      expect(slider(tester).onChanged, isNull);
+      await saveSettings(tester);
+      expect(preferences.containsKey('sonder_top_k'), isFalse);
+      expect((await Settings.load()).topK, isNull);
+    });
+
+    testWidgets('a saved value loads into the slider', (tester) async {
+      SharedPreferences.setMockInitialValues({'sonder_top_k': '30'});
+      final saved = await Settings.load();
+      expect(saved.topK, 30);
+      await pumpSettings(tester,
+          connection: FakeConnection(),
+          settings: saved,
+          category: SettingsCategory.general);
+      expect(autoSwitch(tester).value, isFalse);
+      expect(
+          tester
+              .widget<Text>(find.byKey(const Key('settings-top-k-value')))
+              .data,
+          '30');
+    });
+  });
+
   testWidgets('the model picker lists /v1/models, filters and picks',
       (tester) async {
     final connection = FakeConnection()
@@ -463,16 +575,16 @@ void main() {
     await tester.tap(find.byKey(const Key('settings-model')));
     await tester.pumpAndSettle();
     expect(find.text('Routes'), findsOneWidget);
-    expect(find.byKey(const Key('settings-model-option-sonder')),
-        findsOneWidget);
+    expect(
+        find.byKey(const Key('settings-model-option-sonder')), findsOneWidget);
     expect(find.byKey(const Key('settings-model-option-qwen3:14b')),
         findsOneWidget);
 
     await tester.enterText(
         find.byKey(const Key('settings-model-search')), 'llama');
     await tester.pumpAndSettle();
-    expect(find.byKey(const Key('settings-model-option-qwen3:14b')),
-        findsNothing);
+    expect(
+        find.byKey(const Key('settings-model-option-qwen3:14b')), findsNothing);
     expect(find.byKey(const Key('settings-model-free-text')), findsOneWidget);
     await tester.tap(find.byKey(const Key('settings-model-option-llama3:8b')));
     await tester.pumpAndSettle();
@@ -556,8 +668,7 @@ void main() {
     expect(opened, 1);
   });
 
-  testWidgets('an app shell can run the unsaved-changes guard',
-      (tester) async {
+  testWidgets('an app shell can run the unsaved-changes guard', (tester) async {
     _surface(tester, const Size(1200, 900));
     Future<bool> Function()? guard;
     await tester.pumpWidget(MaterialApp(
@@ -690,6 +801,158 @@ void main() {
 
       await tester.pumpWidget(const SizedBox());
     }, () => client);
+  });
+
+  testWidgets(
+      'a revoke confirmed after the account changed sends nothing and '
+      'reports nothing', (tester) async {
+    SharedPreferences.setMockInitialValues(
+        {'sonder_server_url': 'https://host.test'});
+    _surface(tester, const Size(1200, 1400));
+
+    final revokes = <http.Request>[];
+    final client = MockClient((r) async {
+      if (r.url.path.endsWith('/api-keys/list')) {
+        return http.Response(
+          jsonEncode({
+            'ok': true,
+            'keys': [
+              {'key_id': 'alice-key-1'}
+            ],
+          }),
+          200,
+        );
+      }
+      if (r.url.path.endsWith('/api-keys/revoke')) {
+        // The server deletes by username and key id, so another account's
+        // key id is refused.
+        revokes.add(r);
+        return http.Response(
+          jsonEncode({
+            'error': {'message': 'permission denied'}
+          }),
+          403,
+        );
+      }
+      return http.Response('{"ok":true}', 200);
+    });
+
+    await http.runWithClient(() async {
+      await tester.pumpWidget(_accountScreen('token-alice'));
+      await tester.pumpAndSettle();
+
+      // Alice lists her keys and opens the revoke confirmation.
+      await tester.tap(find.text('List Keys'));
+      await tester.pumpAndSettle();
+      final revoke = find.byKey(const Key('settings-revoke-key-alice-key-1'));
+      await tester.ensureVisible(revoke);
+      await tester.tap(revoke);
+      // The button stays busy while the dialog is open, so nothing settles.
+      await _frames(tester);
+      final confirm =
+          find.byKey(const Key('settings-revoke-key-confirm-button'));
+      expect(confirm, findsOneWidget);
+
+      // The account becomes Bob's while the dialog is still open.
+      await tester.pumpWidget(_accountScreen('token-bob'));
+      await _frames(tester);
+      expect(confirm, findsOneWidget);
+      final apiAccess = find.byKey(const Key('settings-api-access-section'));
+      expect(apiAccess, findsOneWidget);
+      expect(revoke, findsNothing);
+
+      await tester.tap(confirm);
+      await tester.pumpAndSettle();
+
+      // Alice's key id never goes out under Bob's session, and Bob's API
+      // Access row reports nothing.
+      expect(confirm, findsNothing);
+      expect(revokes, isEmpty);
+      expect(apiAccess, findsOneWidget);
+      expect(
+        find.descendant(of: apiAccess, matching: find.byType(OutcomeView)),
+        findsNothing,
+      );
+      expect(find.text('Revoke API key'), findsNothing);
+
+      await tester.pumpWidget(const SizedBox());
+    }, () => client);
+  });
+
+  group('the swarm outcome goes with the account context', () {
+    // Alice refreshes Swarm Status, [change] moves the screen to another
+    // account or server, and her result must not sit under the new one.
+    Future<void> swarmOutcomeGoes(
+      WidgetTester tester,
+      Future<void> Function() change,
+    ) async {
+      SharedPreferences.setMockInitialValues(
+          {'sonder_server_url': 'https://host.test'});
+      _surface(tester, const Size(1200, 1400));
+      final client = MockClient((r) async {
+        if (r.url.path.endsWith('/swarm/status')) {
+          return http.Response('{"ok":true,"agents":[]}', 200);
+        }
+        if (r.url.path.endsWith('/login')) {
+          return http.Response('{"ok":true,"token":"token-bob"}', 200);
+        }
+        return http.Response('{"ok":true}', 200);
+      });
+
+      await http.runWithClient(() async {
+        await tester.pumpWidget(_accountScreen('token-alice'));
+        await tester.pumpAndSettle();
+
+        final section = find.byKey(const Key('settings-swarm-status-section'));
+        final outcome =
+            find.descendant(of: section, matching: find.byType(OutcomeView));
+        final refresh = find.text('Refresh Swarm Status');
+        await tester.ensureVisible(refresh);
+        await tester.tap(refresh);
+        await tester.pumpAndSettle();
+        expect(outcome, findsOneWidget);
+
+        await change();
+        await tester.pumpAndSettle();
+
+        // The section is still on screen, so an empty find means the
+        // outcome went, not that there was nowhere to look.
+        expect(section, findsOneWidget);
+        expect(outcome, findsNothing);
+
+        await tester.pumpWidget(const SizedBox());
+      }, () => client);
+    }
+
+    testWidgets('another account handed to the open screen', (tester) async {
+      await swarmOutcomeGoes(tester, () async {
+        await tester.pumpWidget(_accountScreen('token-bob'));
+      });
+    });
+
+    testWidgets('sign out, then sign in as someone else', (tester) async {
+      await swarmOutcomeGoes(tester, () async {
+        final signOut = find.byKey(const Key('settings-sign-out'));
+        await tester.ensureVisible(signOut);
+        await tester.tap(signOut);
+        await tester.pumpAndSettle();
+        await tester.enterText(
+            find.byKey(const Key('settings-username')), 'bob');
+        await tester.enterText(
+            find.byKey(const Key('settings-password')), 'password123');
+        await tester.tap(find.byKey(const Key('settings-login')));
+      });
+    });
+
+    testWidgets('a different server address', (tester) async {
+      await swarmOutcomeGoes(tester, () async {
+        await openSettingsPage(tester, SettingsCategory.connection);
+        await tester.enterText(
+            settingsField('server-url'), 'https://other.test');
+        await tester.pumpAndSettle();
+        await openSettingsPage(tester, SettingsCategory.account);
+      });
+    });
   });
 
   testWidgets(

@@ -182,6 +182,7 @@ _CATEGORY_BY_TOOL = {
     "tool_help": "agents",
     "claim_check": "dev",
     "cloud_models_status": "system",
+    "code_infill": "dev",
     "file_check": "dev",
     "sonder": "chat",
     "offload": "chat",
@@ -190,6 +191,7 @@ _CATEGORY_BY_TOOL = {
     "ensemble_answer": "chat",
     "route_request": "chat",
     "agent": "agents",
+    "agent_workflow": "agents",
     "workbench_agent": "agents",
     "loop": "agents",
     "mission_start": "agents",
@@ -199,6 +201,7 @@ _CATEGORY_BY_TOOL = {
     "codegen_build_loop": "dev",
     "scaffold_project": "dev",
     "project_detect": "dev",
+    "repo_ranked_map": "dev",
     "repository_symbol_index": "dev",
     "dependency_inventory": "dev",
     "import_autofix": "dev",
@@ -373,7 +376,7 @@ _CATEGORY_BY_SLASH = {
     "/cot": "system", "/debug": "system", "/env": "system", "/toolstatus": "system",
     "/tools": "system", "/test": "dev", "/digest": "dev",
     "/crash": "dev", "/profile": "dev", "/build": "dev", "/fix-build": "dev",
-    "/trace": "system", "/strict": "system", "/temp": "system", "/effort": "system", "/dump": "system",
+    "/trace": "system", "/strict": "system", "/temp": "system", "/topk": "system", "/effort": "system", "/dump": "system",
     "/whoami": "security", "/admin": "security", "/accounts": "security",
     "/login": "security", "/register": "security", "/setaccount": "security",
     "/approve": "security", "/approvals": "security",
@@ -454,6 +457,9 @@ _READ_ONLY = frozenset({
     # Reads files the repository read guard allows and writes nothing
     # (bootstrap/claim_check_agent_tools.py; tests/test_claim_check_tool.py).
     "claim_check",
+    # Reads guarded repository source files into RepositoryIntelligenceFacade
+    # and returns a bounded ranked map; writes nothing (bootstrap/repo_ranked_map_agent_tools.py).
+    "repo_ranked_map",
     # Reads the cloud model refresh state files and model lists only; no
     # network, no writes (bootstrap/cloud_models_agent_tools.py).
     "cloud_models_status",

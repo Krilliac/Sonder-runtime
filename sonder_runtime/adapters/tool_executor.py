@@ -45,6 +45,9 @@ def _require_read(path, args, context: OperationContext) -> None:
 class ToolExecutorAdapter:
     """Execute the supported application tools through packaged guards."""
 
+    def __init__(self, *, live_context=None) -> None:
+        self._live_context = live_context
+
     def execute(self, call: ToolCall, context: OperationContext) -> ToolResult:
         args = dict(call.arguments or {})
         if context.expired:
@@ -77,13 +80,14 @@ class ToolExecutorAdapter:
             if call.tool == "image_inspect":
                 import sonder_runtime.adapters.filesystem.workbench as workbench
 
-                _require_read(args["path"], args, context)
-                res = workbench.image_inspect(**args)
+                res = workbench.image_inspect(
+                    **args,
+                    developer_authorized=context.auth_level in ("developer", "admin"),
+                )
                 return ToolResult(ok=True, output=json.dumps(res, sort_keys=True), evidence=res)
             if call.tool == "document_extract":
                 import sonder_runtime.adapters.inspection.document_extract as document_extract
 
-                _require_read(args["path"], args, context)
                 res = document_extract.extract_document(
                     **args,
                     developer_authorized=context.auth_level in ("developer", "admin"),
@@ -96,7 +100,6 @@ class ToolExecutorAdapter:
             if call.tool == "media_inspect":
                 import sonder_runtime.adapters.inspection.media_inspect as media_inspect
 
-                _require_read(args["path"], args, context)
                 res = media_inspect.inspect_media(
                     **args,
                     developer_authorized=context.auth_level in ("developer", "admin"),
@@ -608,6 +611,83 @@ class ToolExecutorAdapter:
                         "bytes": typed.observation.bytes_read,
                         "truncated": bool(typed.truncated),
                     },
+                )
+            if call.tool == "load_skill":
+                import hashlib
+                from pathlib import Path
+
+                from sonder_runtime.adapters.filesystem import file_ops
+                from sonder_runtime.application.live_context import (
+                    LiveAgentContextProducer,
+                    current_live_context,
+                )
+
+                skill_name = args.pop("name")
+                max_bytes = args.pop("max_bytes", None)
+                if args:
+                    raise TypeError(f"unsupported load_skill arguments: {sorted(args)}")
+                if context.workspace_roots:
+                    target_root = Path(context.workspace_roots[0])
+                else:
+                    target_root = Path(file_ops.workspace_root())
+                producer = current_live_context()
+                if producer is None:
+                    configured = self._live_context
+                    producer = (
+                        configured()
+                        if callable(configured)
+                        else (configured if configured is not None else LiveAgentContextProducer())
+                    )
+                try:
+                    content = producer.read_skill(target_root, skill_name, max_bytes=max_bytes)
+                except KeyError:
+                    msg = f"unknown skill: {str(skill_name).strip()}"
+                    return ToolResult(
+                        ok=False,
+                        error_code="SKILL_NOT_FOUND",
+                        output=json.dumps(
+                            {"ok": False, "error_code": "SKILL_NOT_FOUND", "message": msg},
+                            sort_keys=True,
+                            separators=(",", ":"),
+                        ),
+                    )
+                except ValueError as exc:
+                    text = str(exc)
+                    if "exceeds byte limit" in text:
+                        code = "SKILL_TOO_LARGE"
+                    elif (
+                        "untrusted path" in text
+                        or "must not be a link" in text
+                        or "unavailable" in text
+                    ):
+                        code = "UNTRUSTED_SKILL_PATH"
+                    else:
+                        code = "INVALID_SKILL_REQUEST"
+                    return ToolResult(
+                        ok=False,
+                        error_code=code,
+                        output=json.dumps(
+                            {"ok": False, "error_code": code, "message": text[:300]},
+                            sort_keys=True,
+                            separators=(",", ":"),
+                        ),
+                    )
+                encoded = content.encode("utf-8")
+                digest = hashlib.sha256(encoded).hexdigest()
+                clean_name = str(skill_name).strip()
+                payload = {
+                    "ok": True,
+                    "name": clean_name,
+                    "content": content,
+                    "bytes": len(encoded),
+                    "sha256": digest,
+                }
+                return ToolResult(
+                    ok=True,
+                    output=json.dumps(
+                        payload, ensure_ascii=False, sort_keys=True, separators=(",", ":")
+                    ),
+                    evidence={"name": clean_name, "bytes": len(encoded), "sha256": digest},
                 )
             if call.tool in {"write_file", "edit_file", "make_directory"}:
                 import sonder_runtime.adapters.filesystem.file_ops as file_ops

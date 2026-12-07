@@ -13,13 +13,18 @@ from __future__ import annotations
 import hashlib
 import hmac
 import json
+import logging
 import os
 import re
 import secrets as _secrets
+import stat
 import time
 from pathlib import Path
 
 from sonder_runtime.platform import paths as runtime_paths
+from sonder_runtime.platform import private_files
+
+_LOG = logging.getLogger(__name__)
 
 DEFAULT_OVERLAP_SECONDS = 24 * 3600
 MIN_OVERLAP_SECONDS = 60
@@ -44,15 +49,99 @@ def _hash_key(key: str) -> str:
 
 
 def _write_private(path: Path, content: str) -> None:
+    """Atomically replace ``path`` with ``content`` readable only by its owner.
+
+    The content goes to a fresh, randomly named temporary file next to
+    ``path`` and is renamed over it.  On POSIX the temporary file is created
+    ``O_EXCL | O_NOFOLLOW`` with mode ``0600``.  On Windows a mode is
+    meaningless, so the temporary file is created with a protected
+    owner/SYSTEM/Administrators DACL, opened, checked to be that same
+    single-link regular file, and its ACL restriction confirmed, all before a
+    secret byte is written; any failure raises :class:`RotationError` and
+    writes nothing.  The rename keeps the file's own security descriptor, and
+    the ACL is re-applied to ``path`` best-effort afterwards (a failure is
+    logged, not raised, because ``path`` is already committed on disk).
+    """
+    path = Path(path)
     path.parent.mkdir(parents=True, exist_ok=True)
-    tmp = path.with_name(path.name + f".tmp-{os.getpid()}")
-    fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    tmp = path.with_name(f".{path.name}.{_secrets.token_hex(8)}.tmp")
+    data = content.encode("utf-8")
+    if os.name == "nt":
+        try:
+            private_files.create_private_windows_file(tmp)
+        except OSError as exc:
+            # Raised before the cleanup block: a FileExistsError names a file
+            # this call did not create, and it must not be unlinked.
+            raise RotationError(
+                f"could not create a private temporary secret file next to {path}: "
+                f"{type(exc).__name__}"
+            ) from exc
     try:
-        os.write(fd, content.encode("utf-8"))
-        os.fsync(fd)
-    finally:
+        if os.name == "nt":
+            fd = _open_private_windows_tmp(tmp)
+        else:
+            flags = (
+                os.O_WRONLY
+                | os.O_CREAT
+                | os.O_EXCL
+                | getattr(os, "O_BINARY", 0)
+                | getattr(os, "O_NOFOLLOW", 0)
+            )
+            fd = os.open(tmp, flags, 0o600)
+        try:
+            os.write(fd, data)
+            os.fsync(fd)
+        finally:
+            os.close(fd)
+        os.replace(tmp, path)
+    except BaseException:
+        try:
+            tmp.unlink()
+        except OSError:
+            pass
+        raise
+    # ``tmp`` already carried the confirmed protected DACL before ``os.replace``
+    # (which preserves the file's own security descriptor).  Re-tightening the
+    # destination path is best-effort only: raising after ``os.replace`` would
+    # abort key rotation after ``path`` was already committed on disk.
+    if os.name == "nt":
+        try:
+            if not private_files.restrict_private_file_acl(path):
+                _LOG.warning("post-replace ACL re-check returned False for %s", path)
+        except Exception:
+            _LOG.warning("post-replace ACL re-check raised for %s", path, exc_info=True)
+
+
+def _open_private_windows_tmp(tmp: Path) -> int:
+    """Open the just-created private ``tmp`` for writing, or raise RotationError.
+
+    The returned descriptor is the caller's to close.  It is checked to name
+    the same single-link regular file as ``tmp`` both before and after the
+    owner-only ACL is applied, so the restriction confirmed here is the one
+    on the file the secret will be written to.
+    """
+    info = os.lstat(tmp)
+    if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1:
+        raise RotationError(f"temporary secret path is not an unlinked regular file: {tmp}")
+    fd = os.open(tmp, os.O_WRONLY | getattr(os, "O_BINARY", 0))
+    try:
+        opened = os.fstat(fd)
+        if (
+            not stat.S_ISREG(opened.st_mode)
+            or opened.st_nlink != 1
+            or (opened.st_dev, opened.st_ino) != (info.st_dev, info.st_ino)
+            or opened.st_size != 0
+        ):
+            raise RotationError(f"temporary secret file changed before it was written: {tmp}")
+        if not private_files.restrict_private_file_acl(tmp):
+            raise RotationError(f"could not restrict the ACL of temporary secret file {tmp}")
+        after = os.lstat(tmp)
+        if (after.st_dev, after.st_ino) != (opened.st_dev, opened.st_ino):
+            raise RotationError(f"temporary secret file changed before it was written: {tmp}")
+    except BaseException:
         os.close(fd)
-    os.replace(tmp, path)
+        raise
+    return fd
 
 
 def _create_private_if_missing(path: Path, content: str) -> bool:
@@ -66,13 +155,45 @@ def _create_private_if_missing(path: Path, content: str) -> bool:
     Returns ``True`` only to the process that created the file.  ``O_EXCL``
     has the required create-once semantics on both POSIX and Windows.
     """
+    path = Path(path)
     path.parent.mkdir(parents=True, exist_ok=True)
+    data = content.encode("utf-8")
+    if os.name == "nt":
+        try:
+            private_files.create_private_windows_file(path)
+        except FileExistsError:
+            return False
+        except OSError as exc:
+            raise RotationError(
+                f"could not create a private secret file at {path}: {type(exc).__name__}"
+            ) from exc
+        try:
+            fd = _open_private_windows_tmp(path)
+            try:
+                os.write(fd, data)
+                os.fsync(fd)
+            finally:
+                os.close(fd)
+        except BaseException:
+            try:
+                path.unlink()
+            except OSError:
+                pass
+            raise
+        return True
     try:
-        fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+        flags = (
+            os.O_WRONLY
+            | os.O_CREAT
+            | os.O_EXCL
+            | getattr(os, "O_BINARY", 0)
+            | getattr(os, "O_NOFOLLOW", 0)
+        )
+        fd = os.open(path, flags, 0o600)
     except FileExistsError:
         return False
     try:
-        os.write(fd, content.encode("utf-8"))
+        os.write(fd, data)
         os.fsync(fd)
     finally:
         os.close(fd)

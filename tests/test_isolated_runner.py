@@ -523,11 +523,14 @@ def test_metadata_probe_hard_caps_output_without_thread_leak(monkeypatch):
     monkeypatch.setattr(
         isolated_runner.subprocess, "Popen", lambda *_a, **_k: FakeProc()
     )
-    before = threading.active_count()
+    before = set(threading.enumerate())
     assert isolated_runner._bounded_probe(
         ["runtime", "image", "inspect"], output_limit=1024
     ) is None
-    assert threading.active_count() == before
+    # Compare thread identities, not counts: an unrelated thread started by an
+    # earlier test may exit while this one runs, which lowered the count and
+    # failed the old equality check without any reader thread being involved.
+    assert set(threading.enumerate()) - before == set()
 
 
 def test_probe_pipe_readers_finish_under_the_runtime_owner(monkeypatch):
@@ -597,7 +600,7 @@ def test_reader_owner_denial_reaps_child_and_preserves_container_uncertainty(
     cleanup = []
     monkeypatch.setattr(isolated_runner, "_cleanup", lambda *_a: cleanup.append(True) or container_cleanup)
 
-    before = threading.active_count()
+    before = set(threading.enumerate())
     assert isolated_runner._bounded_probe(["docker", "image", "inspect"]) is None
     assert processes[0].killed and processes[0].reaped
     assert processes[0].stdout.closed and processes[0].stderr.closed
@@ -615,7 +618,10 @@ def test_reader_owner_denial_reaps_child_and_preserves_container_uncertainty(
     assert "output reader unavailable" in result["error"]
     assert result["cleanup"] == container_cleanup
     assert len(cleanup) == 1
-    assert threading.active_count() == before
+    # Compare thread identities, not counts: an unrelated thread started by an
+    # earlier test may exit while this one runs, which lowered the count and
+    # failed the old equality check without any reader thread being involved.
+    assert set(threading.enumerate()) - before == set()
 
 
 def test_second_reader_denial_does_not_start_blocking_pipe_read(monkeypatch):
@@ -816,7 +822,7 @@ def test_ten_output_caps_have_no_reader_threads_and_verify_cleanup(monkeypatch):
             or "verified-absent"
         ),
     )
-    before = threading.active_count()
+    before = set(threading.enumerate())
     for _index in range(10):
         result = isolated_runner._run_bounded(
             ["/usr/bin/docker", "run"], "docker", "/usr/bin/docker",
@@ -826,7 +832,10 @@ def test_ten_output_caps_have_no_reader_threads_and_verify_cleanup(monkeypatch):
         assert result["ok"] is False
         assert len(result["stdout"].encode()) == 1024
         assert result["cleanup"] == "verified-absent"
-    assert threading.active_count() == before
+    # Compare thread identities, not counts: an unrelated thread started by an
+    # earlier test may exit while this one runs, which lowered the count and
+    # failed the old equality check without any reader thread being involved.
+    assert set(threading.enumerate()) - before == set()
     assert len(cleanup) == 10
 
 

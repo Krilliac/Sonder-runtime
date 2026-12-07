@@ -8,7 +8,11 @@ from __future__ import annotations
 
 import os
 import re
+import datetime
+import secrets
 import shutil
+import threading
+from pathlib import Path
 from concurrent.futures import ThreadPoolExecutor, as_completed
 
 import assetgen
@@ -199,14 +203,42 @@ def autofix_standard_library(code: str, language: str) -> str:
     return fixed
 
 
+def _require_real_dir(path: str, parent: str) -> None:
+    """Refuse ``path`` unless it is a real directory directly inside ``parent``.
+
+    Not a link, junction or reparse point, a directory, and its resolved
+    location is exactly ``realpath(parent)/<basename>``; this catches a swap
+    between the check and the use as well as a pre-planted link.
+    """
+    if assetgen._is_link(Path(path)):
+        raise ValueError("forge path is a link or junction: %s" % path)
+    if not os.path.isdir(path):
+        raise ValueError("forge path is not a directory: %s" % path)
+    expected = os.path.join(os.path.realpath(parent), os.path.basename(path))
+    if os.path.normcase(os.path.realpath(path)) != os.path.normcase(expected):
+        raise ValueError("forge path resolves outside its parent: %s" % path)
+
+
+def _copy_one(source: str, target: str) -> None:
+    flags = (
+        os.O_WRONLY | os.O_CREAT | os.O_EXCL
+        | getattr(os, "O_BINARY", 0) | getattr(os, "O_NOFOLLOW", 0)
+    )
+    descriptor = os.open(target, flags, 0o644)
+    with os.fdopen(descriptor, "wb") as out, open(source, "rb") as src:
+        shutil.copyfileobj(src, out)
+
+
 def _copy_assets(pack: dict, destination: str) -> None:
-    os.makedirs(destination, exist_ok=True)
+    os.mkdir(destination)
+    _require_real_dir(destination, os.path.dirname(destination))
     for row in pack.get("files", []):
         filename = row["path"]
-        source = os.path.join(pack["root"], filename)
-        target = os.path.join(destination, filename)
-        shutil.copy2(source, target)
-    shutil.copy2(pack["manifest"], os.path.join(destination, "manifest.json"))
+        if not assetgen._manifest_row_name_is_safe(filename):
+            raise ValueError("unsafe asset name in pack: %r" % (filename,))
+        _copy_one(os.path.join(pack["root"], filename), os.path.join(destination, filename))
+    _copy_one(pack["manifest"], os.path.join(destination, "manifest.json"))
+    _require_real_dir(destination, os.path.dirname(destination))
 
 
 def _pack_name(name: str, language: str, dimension: str) -> str:
@@ -223,12 +255,95 @@ def _pack_name(name: str, language: str, dimension: str) -> str:
     return stem + suffix
 
 
+def _new_run_dir(parent: str) -> str:
+    """Create a fresh, uniquely named run directory under ``parent``.
+
+    The asset workspace is writable by the model's file tools, so forge never
+    deletes, reuses or runs anything already there. Every component from the
+    workspace root down to ``parent`` is checked without following links (a
+    symlink, junction or reparse point is refused), ``parent`` must resolve
+    inside the resolved workspace, and the run directory is made with a plain
+    ``os.mkdir`` so an existing one is an error, never reused.
+    """
+    workspace = os.path.abspath(workspace_root())
+    parent = os.path.abspath(parent)
+    try:
+        relative = os.path.relpath(parent, workspace)
+    except ValueError:
+        relative = ".."
+    if relative == ".." or relative.startswith(".." + os.sep) or os.path.isabs(relative):
+        raise ValueError("unsafe forge project path")
+    current = workspace
+    for part in [piece for piece in relative.split(os.sep) if piece and piece != "."]:
+        current = os.path.join(current, part)
+        if not os.path.lexists(current):
+            try:
+                os.mkdir(current)
+            except FileExistsError:
+                pass  # a concurrent prepare_project made it; re-checked below
+        if assetgen._is_link(Path(current)):
+            raise ValueError("forge project path is a link or junction: %s" % current)
+        if not os.path.isdir(current):
+            raise ValueError("forge project path is not a directory: %s" % current)
+    real_workspace = os.path.realpath(workspace)
+    try:
+        inside = os.path.commonpath([real_workspace, os.path.realpath(parent)]) == real_workspace
+    except ValueError:
+        inside = False
+    if not inside:
+        raise ValueError("forge project path resolves outside the asset workspace: %s" % parent)
+    run = os.path.join(parent, "run-%s-%s" % (
+        datetime.datetime.now(datetime.timezone.utc).strftime("%Y%m%dT%H%M%SZ"),
+        secrets.token_hex(4),
+    ))
+    os.mkdir(run)
+    _prune_old_runs(parent, run)
+    return run
+
+
+RUN_KEEP = 5
+
+
+def _prune_old_runs(parent: str, current_run: str, keep: int = RUN_KEEP) -> None:
+    """Delete all but the newest ``keep`` ``run-*`` siblings of ``current_run``.
+
+    Newest is by name (the UTC stamp sorts).
+    Never follows links: a link or reparse point is skipped, never deleted or
+    entered. The run just created is always kept. A concurrent deleter is
+    tolerated (FileNotFoundError ignored); other OS errors are ignored too,
+    pruning is best effort and must not fail a prepare.
+    """
+    try:
+        names = [n for n in os.listdir(parent) if n.startswith("run-")]
+    except OSError:
+        return
+    keep_name = os.path.basename(current_run)
+    candidates = []
+    for name in names:
+        if name == keep_name:
+            continue
+        path = os.path.join(parent, name)
+        try:
+            if assetgen._is_link(Path(path)) or not os.path.isdir(path):
+                continue
+            candidates.append((name, path))
+        except OSError:
+            continue
+    candidates.sort(reverse=True)
+    for _name, path in candidates[max(keep - 1, 0):]:
+        try:
+            shutil.rmtree(path)
+        except FileNotFoundError:
+            continue
+        except OSError:
+            continue
+
+
 def prepare_project(name: str, language: str, dimension: str, theme: str = "arcane",
                     seed: int = 1337) -> dict:
     language = normalize_language(language)
     dimension = normalize_dimension(dimension)
-    root = project_dir(name, language, dimension)
-    os.makedirs(root, exist_ok=True)
+    root = _new_run_dir(project_dir(name, language, dimension))
     pack_name = _pack_name(name, language, dimension)
     pack = assetgen.generate_pack(pack_name, dimension, theme, seed)
     _copy_assets(pack, os.path.join(root, "assets"))
@@ -439,9 +554,30 @@ def save_source(project: dict, code: str) -> str:
     forbidden = validate_in_house(code, project["language"])
     if forbidden:
         raise ValueError("third-party dependency token(s): %s" % ", ".join(forbidden))
-    with open(project["source"], "w", encoding="utf-8") as handle:
-        handle.write(code.rstrip() + "\n")
-    return project["source"]
+    root = project["root"]
+    source = project["source"]
+    _require_real_dir(root, os.path.dirname(root))
+    if os.path.dirname(source) != root:
+        raise ValueError("forge source must sit directly in its run directory")
+    if os.path.lexists(source) and (assetgen._is_link(Path(source)) or not os.path.isfile(source)):
+        raise ValueError("forge source is a link or not a regular file: %s" % source)
+    temporary = os.path.join(root, ".%s.%s.tmp" % (os.path.basename(source), secrets.token_hex(4)))
+    descriptor = os.open(
+        temporary,
+        os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_BINARY", 0) | getattr(os, "O_NOFOLLOW", 0),
+        0o644,
+    )
+    try:
+        with os.fdopen(descriptor, "w", encoding="utf-8") as handle:
+            handle.write(code.rstrip() + "\n")
+        os.replace(temporary, source)
+    except BaseException:
+        try:
+            os.unlink(temporary)
+        except OSError:
+            pass
+        raise
+    return source
 
 
 def _valid_frame(path: str) -> bool:
@@ -459,8 +595,8 @@ _CPP_COMPILE_ERROR_RE = re.compile(r"\berror\s*:|\berror C\d{4}\b|\bfatal error\
 def _run_project_once(project: dict, code: str, timeout: int) -> dict:
     save_source(project, code)
     # Delete any frame left by a previous attempt, an earlier campaign, or the
-    # reference fallback -- the project root and frame path are deterministic
-    # and reused. Without this, _valid_frame below tests "does SOME frame
+    # reference fallback -- the frame path is fixed inside this run's own
+    # directory and reused across its repair attempts. Without this, _valid_frame below tests "does SOME frame
     # exist", not "did THIS run render one": a program that prints GAME_OK and
     # exits 0 but crashes before writing (or writes the frame to stdout, which
     # the prompt forbids) reads the stale frame, is graded PASS, and banks a
@@ -474,6 +610,7 @@ def _run_project_once(project: dict, code: str, timeout: int) -> dict:
         language=project["language"],
         timeout=max(2, min(int(timeout), 60)),
         cwd=project["root"],
+        allowed_root=workspace_root(),
     )
     output = ((result.get("stdout") or "") + "\n" + (result.get("stderr") or "")).strip()
     frame_ok = _valid_frame(project["frame"])
@@ -573,6 +710,33 @@ def generation_prompt(project: dict, concept: str = "") -> str:
     )
 
 
+_LEGACY_NOTICE_SHOWN = False
+_LEGACY_NOTICE_LOCK = threading.Lock()
+
+
+def legacy_forge_notice() -> str:
+    """One-time notice when pre-fix forge output still sits in the checkout."""
+    global _LEGACY_NOTICE_SHOWN
+    legacy = os.path.join(
+        os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "games", "forge")
+    with _LEGACY_NOTICE_LOCK:
+        if _LEGACY_NOTICE_SHOWN or not os.path.isdir(legacy):
+            return ""
+        try:
+            if os.path.abspath(legacy) == os.path.abspath(forge_root()):
+                return ""
+        except ValueError:
+            pass  # no usable workspace: the legacy output is still worth mentioning
+        _LEGACY_NOTICE_SHOWN = True
+    return "older forge output is in %s; move it if you want to keep it" % legacy
+
+
+def legacy_forge_notice_line() -> str:
+    """The notice as an appendable line (newline-prefixed), or an empty string."""
+    notice = legacy_forge_notice()
+    return (chr(10) + notice) if notice else ""
+
+
 def format_suite(suite: dict) -> str:
     rows = suite.get("results") or []
     passed = sum(1 for row in rows if row.get("ok"))
@@ -589,4 +753,7 @@ def format_suite(suite: dict) -> str:
             lines.append(str(row["output"])[:1000])
         if row.get("root"):
             lines.append("  root: %s" % row["root"])
+    notice = legacy_forge_notice()
+    if notice:
+        lines.append(notice)
     return "\n".join(lines)

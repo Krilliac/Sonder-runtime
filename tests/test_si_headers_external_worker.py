@@ -90,3 +90,73 @@ def test_worker_post_refuses_header_injection(wire):
     with pytest.raises(module.MembershipSourceError):
         _post(source, {"X-Sonder-Task-Id": "a\r\nX-Injected: 1"})
     assert sent == []
+
+
+@pytest.mark.parametrize(
+    "bad_headers",
+    [
+        {"X-Sonder-Task-Id": "a\r\nX-Injected: 1"},
+        {"X-Sonder-Task-Id": "bad\x00nul"},
+        {"X-Sonder-Task-Id": "bad\ttab"},
+        {"X-Sonder-Task-Id": "bad space"},
+        {"X-Sonder-Task-Id": "x" * 129},
+        {"X-Sonder-Deadline-Ms": "not-digits"},
+        {"X-Sonder-Deadline-Ms": str(2**31)},
+        {"X-Sonder-Deadline-Ms": "0"},
+        {"X-Sonder-No-Capture": "yes"},
+        {"X-Sonder-Local-Only": "true"},
+    ],
+)
+def test_worker_post_validates_headers_before_resolve_or_tls_connect(wire, monkeypatch, bad_headers):
+    source, sent = wire
+    resolved: list[tuple[object, object]] = []
+    connected: list[object] = []
+
+    def fail_resolve(host, port, **kw):
+        resolved.append((host, port))
+        return [(socket.AF_INET, socket.SOCK_STREAM, socket.IPPROTO_TCP, "", ("192.0.2.2", port))]
+
+    class SpyChannel:
+        def settimeout(self, value): pass
+        def connect(self, address): connected.append(address)
+        def sendall(self, data): sent.append(data)
+        def close(self): pass
+        def getpeercert(self): return {"subjectAltName": (("DNS", "worker.example"),)}
+        def makefile(self, *_a, **_kw):
+            return io.BytesIO(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\n{}")
+
+    monkeypatch.setattr(module.socket, "getaddrinfo", fail_resolve)
+    monkeypatch.setattr(module.socket, "socket", lambda *_a, **_kw: SpyChannel())
+
+    with pytest.raises(module.MembershipSourceError):
+        _post(source, bad_headers)
+    assert connected == []
+    assert resolved == []
+    assert sent == []
+
+
+def test_retrieve_validates_method_path_and_body_before_connect(wire, monkeypatch):
+    source, _sent = wire
+    connected: list[object] = []
+
+    class SpyChannel:
+        def settimeout(self, value): pass
+        def connect(self, address): connected.append(address)
+        def sendall(self, data): pass
+        def close(self): pass
+        def getpeercert(self): return {"subjectAltName": (("DNS", "registry.example"),)}
+        def makefile(self, *_a, **_kw):
+            return io.BytesIO(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\n{}")
+
+    monkeypatch.setattr(module.socket, "socket", lambda *_a, **_kw: SpyChannel())
+    policy = source._source_policy
+    for kwargs in (
+        {"path": "/v1/membership", "method": "DELETE", "timeout": 2, "max_bytes": 1024},
+        {"path": "no-leading-slash", "method": "GET", "timeout": 2, "max_bytes": 1024},
+        {"path": "/v1/bad\x00path", "method": "GET", "timeout": 2, "max_bytes": 1024},
+        {"path": "/v1/membership", "method": "POST", "data": b"x" * 1048577, "timeout": 2, "max_bytes": 1024},
+    ):
+        with pytest.raises(module.MembershipSourceError):
+            source._transport.retrieve(policy, **kwargs)
+    assert connected == []
+

@@ -82,6 +82,29 @@ extension _GeneralPage on _SettingsScreenState {
               ),
             ),
             SettingRow(
+              label: 'Top-k',
+              description: "Auto sends none, so the model's own default "
+                  'applies. Lower samples from fewer likely tokens (1 to 200; '
+                  'also via /topk).',
+              modified: _topKChanged,
+              trailing: Row(mainAxisSize: MainAxisSize.min, children: [
+                Text('Auto', style: Theme.of(context).textTheme.bodySmall),
+                const SizedBox(width: SonderSpace.sm),
+                Semantics(
+                  label: 'Automatic top-k',
+                  child: Switch(
+                    key: const Key('settings-top-k-auto'),
+                    value: _topK == null,
+                    onChanged: (auto) => _setTopK(auto ? null : topKStart),
+                  ),
+                ),
+              ]),
+              below: TopKSlider(
+                value: _topK,
+                onChanged: _setTopK,
+              ),
+            ),
+            SettingRow(
               label: 'Reasoning effort',
               description:
                   'Controls thinking depth per session (also via /effort or the '
@@ -114,7 +137,8 @@ extension _GeneralPage on _SettingsScreenState {
               modified: _executionModeChanged,
               below: ExecutionModeSelector(
                 value: _executionMode,
-                onChanged: _setExecutionMode,
+                onChanged: (mode) => unawaited(_setExecutionMode(mode)),
+                agentAllowed: _agentModeAllowed,
               ),
             ),
           ]),
@@ -143,103 +167,106 @@ extension _GeneralPage on _SettingsScreenState {
           modified: _clientExecEnabled != _saved.clientExecEnabled,
           onChanged: (v) => _stage(() => _clientExecEnabled = v),
         ),
-        SettingRow(
-          label: 'Client PC permission mode',
-          description: modeBlurbs[_clientPermissionMode] ??
-              'Controls when tools on your PC ask before running.',
-          modified: _clientPermissionMode != _saved.clientPermissionMode,
-          trailing: OutlinedButton(
-            key: const Key('settings-client-mode'),
-            onPressed: _pickClientPermissionMode,
-            child: Text(_clientPermissionMode),
+        // The detail rows only matter once it is on.
+        if (_clientExecEnabled) ...[
+          SettingRow(
+            label: 'Client PC permission mode',
+            description: modeBlurbs[_clientPermissionMode] ??
+                'Controls when tools on your PC ask before running.',
+            modified: _clientPermissionMode != _saved.clientPermissionMode,
+            trailing: OutlinedButton(
+              key: const Key('settings-client-mode'),
+              onPressed: _pickClientPermissionMode,
+              child: Text(_clientPermissionMode),
+            ),
+            below: _clientPermissionMode == PermissionMode.bypass
+                ? const FieldNote(
+                    StatusKind.warn,
+                    'Client bypass mode is active: tools on your PC execute '
+                    'without prompts or workspace root containment.',
+                  )
+                : null,
           ),
-          below: _clientPermissionMode == PermissionMode.bypass
-              ? const FieldNote(
-                  StatusKind.warn,
-                  'Client bypass mode is active: tools on your PC execute '
-                  'without prompts or workspace root containment.',
-                )
-              : null,
-        ),
-        SettingsFieldRow(
-          label: 'Client workspace root (optional)',
-          description: LocalManager.canRunLocalTools
-              ? 'Restricts file and command paths unless client bypass mode is on.'
-              : 'Shown in the companion launch command.',
-          modified: _textChanged(_clientWorkspaceRoot, _saved.clientWorkspaceRoot),
-          field: LabeledTextField(
-            fieldKey: const Key('settings-client-workspace'),
-            label: 'Client workspace root',
-            controller: _clientWorkspaceRoot,
-            hint: '.',
-            mono: true,
-          ),
-        ),
-        if (!LocalManager.canRunLocalTools) ...[
           SettingsFieldRow(
-            label: 'Client companion URL',
-            description: 'Loopback address of the local Python companion.',
-            modified: _textChanged(_clientAgentUrl, _saved.clientAgentUrl),
+            label: 'Client workspace root (optional)',
+            description: LocalManager.canRunLocalTools
+                ? 'Restricts file and command paths unless client bypass mode is on.'
+                : 'Shown in the companion launch command.',
+            modified: _textChanged(_clientWorkspaceRoot, _saved.clientWorkspaceRoot),
             field: LabeledTextField(
-              fieldKey: const Key('settings-client-agent-url'),
+              fieldKey: const Key('settings-client-workspace'),
+              label: 'Client workspace root',
+              controller: _clientWorkspaceRoot,
+              hint: '.',
+              mono: true,
+            ),
+          ),
+          if (!LocalManager.canRunLocalTools) ...[
+            SettingsFieldRow(
               label: 'Client companion URL',
-              controller: _clientAgentUrl,
-              hint: Settings.defaultClientAgentUrl,
-              mono: true,
-              keyboardType: TextInputType.url,
+              description: 'Loopback address of the local Python companion.',
+              modified: _textChanged(_clientAgentUrl, _saved.clientAgentUrl),
+              field: LabeledTextField(
+                fieldKey: const Key('settings-client-agent-url'),
+                label: 'Client companion URL',
+                controller: _clientAgentUrl,
+                hint: Settings.defaultClientAgentUrl,
+                mono: true,
+                keyboardType: TextInputType.url,
+              ),
             ),
-          ),
-          SettingsFieldRow(
-            label: 'Client companion token',
-            description: 'Printed by the companion when it starts.',
-            modified: _textChanged(_clientAgentToken, _saved.clientAgentToken),
-            field: LabeledTextField(
-              fieldKey: const Key('settings-client-agent-token'),
+            SettingsFieldRow(
               label: 'Client companion token',
-              controller: _clientAgentToken,
-              obscureText: _obscureClientAgentToken,
-              mono: true,
-              suffix: VisibilityToggle(
-                obscured: _obscureClientAgentToken,
-                what: 'companion token',
-                onPressed: () => _update(
-                    () => _obscureClientAgentToken = !_obscureClientAgentToken),
+              description: 'Printed by the companion when it starts.',
+              modified: _textChanged(_clientAgentToken, _saved.clientAgentToken),
+              field: LabeledTextField(
+                fieldKey: const Key('settings-client-agent-token'),
+                label: 'Client companion token',
+                controller: _clientAgentToken,
+                obscureText: _obscureClientAgentToken,
+                mono: true,
+                suffix: VisibilityToggle(
+                  obscured: _obscureClientAgentToken,
+                  what: 'companion token',
+                  onPressed: () => _update(
+                      () => _obscureClientAgentToken = !_obscureClientAgentToken),
+                ),
               ),
             ),
-          ),
-          _ActionRow(
-            buttons: [
-              AsyncActionButton(
-                buttonKey: const Key('settings-check-companion'),
-                label: 'Check companion',
-                busyLabel: 'Checking…',
-                doneLabel: null,
-                busy: _checkingCompanion,
-                icon: Icons.computer_outlined,
-                onPressed: _checkCompanion,
-              ),
-              OutlinedButton.icon(
-                key: const Key('settings-copy-companion-cmd'),
-                icon: const Icon(Icons.copy_outlined, size: 16),
-                label: const Text('Copy launch command'),
-                onPressed: () => _copyServerSetting(launchCmd),
-              ),
-            ],
-            outcome: companion == null
-                ? null
-                : ActionOutcome(
-                    companion.reachable && companion.authenticated
-                        ? StatusKind.ok
-                        : StatusKind.warn,
-                    companion.message,
-                    detail: (!companion.reachable || !companion.authenticated)
-                        ? 'Run on your PC: $launchCmd'
-                        : (companion.workspace.isEmpty
-                            ? null
-                            : 'Workspace: ${companion.workspace}'),
-                  ),
-            onDismiss: () => _update(() => _companionHealth = null),
-          ),
+            _ActionRow(
+              buttons: [
+                AsyncActionButton(
+                  buttonKey: const Key('settings-check-companion'),
+                  label: 'Check companion',
+                  busyLabel: 'Checking…',
+                  doneLabel: null,
+                  busy: _checkingCompanion,
+                  icon: Icons.computer_outlined,
+                  onPressed: _checkCompanion,
+                ),
+                OutlinedButton.icon(
+                  key: const Key('settings-copy-companion-cmd'),
+                  icon: const Icon(Icons.copy_outlined, size: 16),
+                  label: const Text('Copy launch command'),
+                  onPressed: () => _copyServerSetting(launchCmd),
+                ),
+              ],
+              outcome: companion == null
+                  ? null
+                  : ActionOutcome(
+                      companion.reachable && companion.authenticated
+                          ? StatusKind.ok
+                          : StatusKind.warn,
+                      companion.message,
+                      detail: (!companion.reachable || !companion.authenticated)
+                          ? 'Run on your PC: $launchCmd'
+                          : (companion.workspace.isEmpty
+                              ? null
+                              : 'Workspace: ${companion.workspace}'),
+                    ),
+              onDismiss: () => _update(() => _companionHealth = null),
+            ),
+          ],
         ],
       ],
     );

@@ -11,6 +11,7 @@ from typing import Any
 
 from sonder_runtime.adapters.security import role_tool_policy
 from sonder_runtime.application.agents.delegation_runtime import can_delegate
+from sonder_runtime.application.chat.tool_loop import _accepts_kwarg
 from sonder_runtime.domain.agents.delegation import DELEGATION_TOOLS
 from sonder_runtime.domain.agents.tool_help import match_catalog_tools, tool_help_text
 from sonder_runtime.domain.chat_tools import catalog_entry_to_ollama_tool, tool_backend_label
@@ -319,6 +320,26 @@ def _extract_backend_usage(out: Any) -> dict[str, int]:
     return {"tokens_in": tokens_in, "tokens_out": tokens_out}
 
 
+_KNOWN_FINISH_REASONS = frozenset({
+    "stop", "length", "content_filter", "tool_calls", "function_call",
+})
+
+
+def _extract_finish_reason(out: Any) -> str:
+    if not isinstance(out, Mapping):
+        return ""
+    candidates: list[Any] = [out.get("finish_reason"), out.get("done_reason")]
+    choices = out.get("choices")
+    if isinstance(choices, (list, tuple)) and choices and isinstance(choices[0], Mapping):
+        candidates.append(choices[0].get("finish_reason"))
+    for raw in candidates:
+        if isinstance(raw, str):
+            norm = raw.strip().lower()
+            if norm in _KNOWN_FINISH_REASONS:
+                return norm
+    return ""
+
+
 def run_chat_tool_turn(
     turn: Any,
     *,
@@ -332,7 +353,15 @@ def run_chat_tool_turn(
     history: list[dict[str, Any]] | None,
 ) -> Any:
     """Execute ``turn`` against ``server._chat_request`` and return ``ChatToolOutcome``."""
-    def step(messages: list[dict[str, Any]], tools_payload: list[dict[str, Any]] | None) -> dict[str, Any]:
+    accepts_timeout = _accepts_kwarg(chat_request, "timeout")
+    accepts_cancel = _accepts_kwarg(chat_request, "cancel_check")
+
+    def step(
+        messages: list[dict[str, Any]],
+        tools_payload: list[dict[str, Any]] | None,
+        *,
+        timeout: float | None = None,
+    ) -> dict[str, Any]:
         payload: dict[str, Any] = {
             "model": model,
             "messages": messages,
@@ -341,20 +370,32 @@ def run_chat_tool_turn(
         }
         if not cloud and keep_alive is not None:
             payload["keep_alive"] = keep_alive
-        out, message = chat_request(
-            payload,
-            model=model,
-            cloud=cloud,
-            tools=tools_payload,
-            return_message=True,
-            accept_native_tool_calls=True,
-        )
+        call_kwargs: dict[str, Any] = {
+            "model": model,
+            "cloud": cloud,
+            "tools": tools_payload,
+            "return_message": True,
+            "accept_native_tool_calls": True,
+        }
+        if timeout is not None and math.isfinite(timeout):
+            bounded_timeout = max(0.001, float(timeout))
+            if accepts_timeout:
+                call_kwargs["timeout"] = bounded_timeout
+        is_aborted_fn = getattr(turn, "_is_aborted", None)
+        if accepts_cancel and callable(is_aborted_fn):
+            call_kwargs["cancel_check"] = is_aborted_fn
+        out, message = chat_request(payload, **call_kwargs)
         msg_dict = message if isinstance(message, Mapping) else {"role": "assistant", "content": str(message or "")}
         out_map: Mapping[str, Any] = out if isinstance(out, Mapping) else {}
+        meta: dict[str, Any] = {"model": out_map.get("model") or model}
+        finish_reason = _extract_finish_reason(out_map)
+        if finish_reason:
+            meta["finish_reason"] = finish_reason
+            meta["done_reason"] = finish_reason
         return {
             "message": dict(msg_dict),
             "usage": _extract_backend_usage(out_map),
-            "meta": {"model": out_map.get("model") or model},
+            "meta": meta,
         }
 
     return turn.run(step, system=system, prompt=prompt, history=history)
@@ -373,6 +414,7 @@ def maybe_answer_chat_tools(
     system: str,
     prompt: str,
     history: list[dict[str, Any]] | None,
+    top_k: int | None = None,
 ) -> tuple[bool, str | None]:
     """If an active ``ChatToolTurn`` with callable tools is bound, run it and return ``(True, content)``."""
     from sonder_runtime.application.chat import tool_loop as _chat_tool_loop
@@ -383,6 +425,8 @@ def maybe_answer_chat_tools(
         {"num_predict": num_predict, **({} if temperature is None else {"temperature": temperature})}
         if cloud else local_options_fn(temperature, num_predict, num_ctx)
     )
+    if top_k is not None:  # unset: send none, the model default applies
+        tool_opts = {**tool_opts, "top_k": top_k}
     outcome = run_chat_tool_turn(
         active,
         chat_request=chat_request,

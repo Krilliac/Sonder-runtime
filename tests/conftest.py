@@ -105,12 +105,14 @@ def _isolate_runtime_home():
     that override behind makes later tests write into an earlier test's home
     even when they set their own database environment variables.
     """
-    from sonder_runtime.platform import paths
+    from sonder_runtime.platform import config_files, paths
 
     previous = paths._configured_home()
+    config_files.reset_config_paths()
     try:
         yield
     finally:
+        config_files.reset_config_paths()
         if previous is None:
             paths.reset_home()
         else:
@@ -179,6 +181,22 @@ def pytest_terminal_summary(terminalreporter, exitstatus, config):
 
 
 @pytest.fixture(autouse=True)
+def _isolated_asset_workspace(monkeypatch, tmp_path_factory):
+    """Point assetgen/game_forge/meshgen output at a per-test directory.
+
+    With SONDER_ASSET_WORKSPACE unset, assetgen.workspace_root() defaults to
+    <user home>/Sonder/workspaces/assetgen. Tests must not write there, so the
+    override is an existing absolute directory outside the checkout. Tests of
+    the unset default clear it with monkeypatch.delenv and redirect the
+    default workspace root themselves.
+    """
+    # A sibling of the test's tmp_path, not a child: tests that assert on the
+    # exact contents of tmp_path must not see an extra directory.
+    target = tmp_path_factory.mktemp("asset-workspace")
+    monkeypatch.setenv("SONDER_ASSET_WORKSPACE", str(target))
+
+
+@pytest.fixture(autouse=True)
 def _no_incidental_prewarm(request, monkeypatch):
     """Keep incidental HTTP chat tests from prewarming a real local model.
 
@@ -191,6 +209,20 @@ def _no_incidental_prewarm(request, monkeypatch):
     """
     if request.node.get_closest_marker("real_prewarm") is None:
         monkeypatch.setenv("SONDER_PREWARM", "0")
+
+
+@pytest.fixture(autouse=True)
+def _no_bound_serving_stop(monkeypatch):
+    """Start every test with no serving stop bound for prewarm loads.
+
+    An in-process ``serve.main`` binds its stop event in ``startup_prewarm`` and
+    leaves it bound (and set) after it returns, which would end the retries of a
+    later test's prewarm load. Only a module some test already imported can hold
+    a binding, so nothing is imported here.
+    """
+    module = sys.modules.get("sonder_runtime.adapters.inference.startup_prewarm")
+    if module is not None:
+        monkeypatch.setattr(module, "_serving_stop", None)
 
 
 @pytest.fixture(autouse=True)

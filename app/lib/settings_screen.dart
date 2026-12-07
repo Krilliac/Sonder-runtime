@@ -18,6 +18,8 @@ import 'settings/execution_mode_choice.dart';
 import 'settings/persona_choice.dart';
 import 'settings/reasoning_effort.dart';
 import 'settings/temperature.dart';
+import 'settings/timeouts.dart';
+import 'settings/top_k.dart';
 import 'settings/model_picker.dart';
 import 'settings/widgets.dart';
 import 'theme.dart';
@@ -106,6 +108,10 @@ class _SettingsScreenState extends State<SettingsScreen> {
   late final TextEditingController _key;
   late final TextEditingController _model;
   late final TextEditingController _contextSize;
+
+  /// Staged chat timeouts, in seconds as typed (blank is the default).
+  late final TextEditingController _chatTimeout;
+  late final TextEditingController _streamStall;
   late final TextEditingController _launcherUrl;
   late final TextEditingController _launcherToken;
   late final TextEditingController _observatoryExecutable;
@@ -129,6 +135,9 @@ class _SettingsScreenState extends State<SettingsScreen> {
   /// that PC only, so editing the URL forgets it rather than sending it to
   /// whatever host is typed next.
   String _bootstrapServer = '';
+  String _lastServerOrigin = '';
+  String _lastLauncherUrl = '';
+  String _lastLauncherOrigin = '';
 
   /// The origin (scheme, host, port) the staged API key is bound to. The app
   /// keeps one API key, so a key is only ever sent to that origin: pick a
@@ -136,15 +145,15 @@ class _SettingsScreenState extends State<SettingsScreen> {
   /// it is confirmed there or another key is entered from scratch.
   ///
   /// Typing never binds, editing a bound key never frees it, and every
-  /// key that was ever bound keeps its own origin (see [_SecretBinding]).
+  /// key that was ever bound keeps its own origin (see [SecretBinding]).
   /// A key entered from scratch is bound nowhere and is
   /// not sent by the probes that follow each keystroke in the server field;
   /// Test connection, Save and "Use this key" bind it to the address on
   /// screen at that moment.
-  late final _SecretBinding _keyBinding;
+  late final SecretBinding _keyBinding;
 
   /// The same for the host launcher token and the launcher origin.
-  late final _SecretBinding _launcherBinding;
+  late final SecretBinding _launcherBinding;
 
   /// Why the last "Save as profile" did nothing, until the next attempt.
   String? _profileNote;
@@ -153,6 +162,9 @@ class _SettingsScreenState extends State<SettingsScreen> {
 
   /// Staged sampling temperature; null is Auto.
   double? _temperature;
+
+  /// Staged top-k; null is Auto.
+  int? _topK;
 
   /// Staged reasoning effort; null is Auto.
   String? _reasoningEffort;
@@ -192,6 +204,7 @@ class _SettingsScreenState extends State<SettingsScreen> {
   ActionOutcome? _launcherOutcome;
   ActionOutcome? _accountOutcome;
   ActionOutcome? _apiOutcome;
+  ActionOutcome? _swarmOutcome;
 
   /// A freshly generated API key, held only until the person dismisses it:
   /// the server keeps a hash and cannot show it again.
@@ -242,6 +255,8 @@ class _SettingsScreenState extends State<SettingsScreen> {
     _key = TextEditingController(text: s.apiKey);
     _model = TextEditingController(text: s.model);
     _contextSize = TextEditingController(text: s.contextSize);
+    _chatTimeout = TextEditingController(text: '${s.chatTimeoutSeconds}');
+    _streamStall = TextEditingController(text: '${s.streamStallSeconds}');
     _launcherUrl = TextEditingController(text: s.launcherUrl);
     _launcherToken = TextEditingController(text: s.launcherToken);
     _observatoryExecutable =
@@ -253,6 +268,7 @@ class _SettingsScreenState extends State<SettingsScreen> {
     _username = TextEditingController(text: widget.initialUsername ?? '');
     _allowHosted = s.allowHosted;
     _temperature = s.temperature;
+    _topK = s.topK;
     _reasoningEffort = s.reasoningEffort;
     _persona = s.persona;
     _executionMode = s.executionMode;
@@ -266,6 +282,8 @@ class _SettingsScreenState extends State<SettingsScreen> {
       _key,
       _model,
       _contextSize,
+      _chatTimeout,
+      _streamStall,
       _launcherUrl,
       _launcherToken,
       _observatoryExecutable,
@@ -278,10 +296,14 @@ class _SettingsScreenState extends State<SettingsScreen> {
       controller.addListener(_stagedEdited);
     }
     _bootstrapServer = _server.text;
-    _keyBinding = _SecretBinding(_key, origin: _originKey(s.serverUrl));
+    _lastServerOrigin = _originKey(_server.text);
+    _lastLauncherUrl = _launcherUrl.text;
+    _lastLauncherOrigin = _originKey(_launcherUrl.text);
+    _keyBinding = SecretBinding(_key, origin: _originKey(s.serverUrl));
     _launcherBinding =
-        _SecretBinding(_launcherToken, origin: _originKey(s.launcherUrl));
+        SecretBinding(_launcherToken, origin: _originKey(s.launcherUrl));
     _server.addListener(_serverEdited);
+    _launcherUrl.addListener(_launcherUrlEdited);
     _key.addListener(_keyBinding.edited);
     _launcherToken.addListener(_launcherBinding.edited);
     _contextFocus.addListener(_contextFocusChanged);
@@ -324,6 +346,7 @@ class _SettingsScreenState extends State<SettingsScreen> {
       controller.removeListener(_stagedEdited);
     }
     _server.removeListener(_serverEdited);
+    _launcherUrl.removeListener(_launcherUrlEdited);
     _key.removeListener(_keyBinding.edited);
     _launcherToken.removeListener(_launcherBinding.edited);
     _contextFocus.removeListener(_contextFocusChanged);
@@ -347,6 +370,11 @@ class _SettingsScreenState extends State<SettingsScreen> {
   void _serverEdited() {
     if (_server.text == _bootstrapServer) return;
     _bootstrapServer = _server.text;
+    final nextOrigin = _originKey(_server.text);
+    if (nextOrigin != _lastServerOrigin) {
+      _lastServerOrigin = nextOrigin;
+      _keyBinding.leftOrigin();
+    }
     _accountGeneration++;
     setState(() {
       // A result for another address would mislead.
@@ -356,6 +384,7 @@ class _SettingsScreenState extends State<SettingsScreen> {
       _newApiKey = null;
       _apiKeyIds = const <String>[];
       _apiOutcome = null;
+      _swarmOutcome = null;
       _accountOutcome = null;
       _profileNote = null;
       if (_needsBootstrap || _bootstrapSecret.text.isNotEmpty) {
@@ -363,6 +392,19 @@ class _SettingsScreenState extends State<SettingsScreen> {
       }
     });
     unawaited(_probeServerPolicy());
+  }
+
+  void _launcherUrlEdited() {
+    if (_launcherUrl.text == _lastLauncherUrl) return;
+    _lastLauncherUrl = _launcherUrl.text;
+    final nextOrigin = _originKey(_launcherUrl.text);
+    if (nextOrigin != _lastLauncherOrigin) {
+      _lastLauncherOrigin = nextOrigin;
+      _launcherBinding.leftOrigin();
+    }
+    if (mounted && _launcherOutcome != null) {
+      setState(() => _launcherOutcome = null);
+    }
   }
 
   /// The origin a server address names, for comparing where a key belongs;
@@ -426,8 +468,8 @@ class _SettingsScreenState extends State<SettingsScreen> {
   }
 
   /// A paste into a secret field is starting, beside the address in
-  /// [beside] (see [_SecretBinding.pasting]).
-  void _observePaste(_SecretBinding binding, TextEditingController beside) {
+  /// [beside] (see [SecretBinding.pasting]).
+  void _observePaste(SecretBinding binding, TextEditingController beside) {
     unawaited(binding.pasting(_originKey(beside.text)).then((entered) {
       if (entered && mounted) setState(() {});
     }));
@@ -513,6 +555,8 @@ class _SettingsScreenState extends State<SettingsScreen> {
     follow(_server, (s) => s.serverUrl);
     follow(_model, (s) => s.model);
     follow(_contextSize, (s) => s.contextSize);
+    follow(_chatTimeout, (s) => '${s.chatTimeoutSeconds}');
+    follow(_streamStall, (s) => '${s.streamStallSeconds}');
     follow(_launcherUrl, (s) => s.launcherUrl);
     // A token that follows belongs to the launcher it is saved with, even
     // when the launcher URL field holds something typed here and stays.
@@ -528,6 +572,7 @@ class _SettingsScreenState extends State<SettingsScreen> {
     follow(_clientAgentToken, (s) => s.clientAgentToken);
     if (_allowHosted == before.allowHosted) _allowHosted = next.allowHosted;
     if (_temperature == before.temperature) _temperature = next.temperature;
+    if (_topK == before.topK) _topK = next.topK;
     if (_reasoningEffort == before.reasoningEffort) {
       _reasoningEffort = next.reasoningEffort;
     }
@@ -560,6 +605,7 @@ class _SettingsScreenState extends State<SettingsScreen> {
         _newApiKey = null;
         _apiKeyIds = const <String>[];
         _apiOutcome = null;
+        _swarmOutcome = null;
         // Who the last identity was says nothing about this one.
         _whoami = null;
       }
@@ -594,6 +640,7 @@ class _SettingsScreenState extends State<SettingsScreen> {
   }
 
   bool get _temperatureChanged => _temperature != _saved.temperature;
+  bool get _topKChanged => _topK != _saved.topK;
   bool get _effortChanged => _reasoningEffort != _saved.reasoningEffort;
   bool get _personaChanged => _persona != _saved.persona;
   bool get _executionModeChanged => _executionMode != _saved.executionMode;
@@ -625,6 +672,7 @@ class _SettingsScreenState extends State<SettingsScreen> {
         SettingsCategory.general: _modelChanged ||
             _contextChanged ||
             _temperatureChanged ||
+            _topKChanged ||
             _effortChanged ||
             _personaChanged ||
             _executionModeChanged ||
@@ -633,7 +681,9 @@ class _SettingsScreenState extends State<SettingsScreen> {
             _keyChanged ||
             _hostsChanged ||
             _launcherUrlChanged ||
-            _launcherTokenChanged,
+            _launcherTokenChanged ||
+            _chatTimeoutChanged ||
+            _streamStallChanged,
         SettingsCategory.account: _accountStaged,
         SettingsCategory.privacy:
             _approximateLocationChanged || _allowHostedChanged,
@@ -686,6 +736,9 @@ class _SettingsScreenState extends State<SettingsScreen> {
         allowHosted: _allowHosted,
         contextSize: canonicalContextSize(_contextSize.text),
         temperature: _temperature,
+        topK: _topK,
+        chatTimeoutSeconds: normalizeChatTimeoutSeconds(_chatTimeoutStaged),
+        streamStallSeconds: normalizeStreamStallSeconds(_streamStallStaged),
         reasoningEffort: _reasoningEffort,
         persona: _persona,
         executionMode: _executionMode,
@@ -730,6 +783,19 @@ class _SettingsScreenState extends State<SettingsScreen> {
     if (_contextNote != null) setState(() => _contextNote = null);
   }
 
+  /// Blank is the default; otherwise what was typed, or null when it does
+  /// not parse (that is refused on save).
+  int? get _chatTimeoutStaged => _chatTimeout.text.trim().isEmpty
+      ? chatTimeoutDefaultSeconds
+      : parseSeconds(_chatTimeout.text);
+  int? get _streamStallStaged => _streamStall.text.trim().isEmpty
+      ? streamStallDefaultSeconds
+      : parseSeconds(_streamStall.text);
+  bool get _chatTimeoutChanged =>
+      _chatTimeoutStaged != _saved.chatTimeoutSeconds;
+  bool get _streamStallChanged =>
+      _streamStallStaged != _saved.streamStallSeconds;
+
   void _contextFocusChanged() {
     if (!_contextFocus.hasFocus) _normalizeContextSize();
   }
@@ -760,14 +826,24 @@ class _SettingsScreenState extends State<SettingsScreen> {
   void _setTemperature(double? value) =>
       _stage(() => _temperature = normalizeTemperature(value));
 
+  void _setTopK(int? value) => _stage(() => _topK = normalizeTopK(value));
+
   void _setReasoningEffort(String? value) =>
       _stage(() => _reasoningEffort = normalizeEffort(value));
 
   void _setPersona(String? value) =>
       _stage(() => _persona = normalizePersona(value));
 
-  void _setExecutionMode(String? value) =>
-      _stage(() => _executionMode = normalizeExecutionMode(value));
+  /// Staging agent mode asks first: it lets the agent change files and run
+  /// commands. Cancel leaves the staged mode as it was.
+  Future<void> _setExecutionMode(String? value) async {
+    final mode = normalizeExecutionMode(value);
+    if (mode == agentExecutionMode && _executionMode != mode) {
+      final accepted = await confirmAgentExecutionMode(context);
+      if (!accepted || !mounted) return;
+    }
+    _stage(() => _executionMode = mode);
+  }
 
   void _discard() {
     // The key before the server: restoring the server probes at once, and
@@ -776,6 +852,8 @@ class _SettingsScreenState extends State<SettingsScreen> {
     _setText(_server, _saved.serverUrl);
     _setText(_model, _saved.model);
     _setText(_contextSize, _saved.contextSize);
+    _setText(_chatTimeout, '${_saved.chatTimeoutSeconds}');
+    _setText(_streamStall, '${_saved.streamStallSeconds}');
     _setText(_launcherUrl, _saved.launcherUrl);
     _setText(_launcherToken, _saved.launcherToken);
     _launcherBinding.bind(_originKey(_saved.launcherUrl));
@@ -787,6 +865,7 @@ class _SettingsScreenState extends State<SettingsScreen> {
     setState(() {
       _allowHosted = _saved.allowHosted;
       _temperature = _saved.temperature;
+      _topK = _saved.topK;
       _reasoningEffort = _saved.reasoningEffort;
       _persona = _saved.persona;
       _executionMode = _saved.executionMode;
@@ -880,6 +959,13 @@ class _SettingsScreenState extends State<SettingsScreen> {
 
   bool get _isAccountAuthMode =>
       (_capabilities?.authMode ?? _whoami?.authMode ?? '') == 'account';
+
+  /// Whether agent mode is offered: the server takes it from a developer or
+  /// administrator only (`host_tools`). Unknown means offered.
+  bool get _agentModeAllowed => agentModeAllowedFor(
+        whoami: _whoami,
+        capabilities: _capabilities,
+      );
 
   bool get _isHostAdminFalse {
     final who = _whoami;
@@ -1020,6 +1106,7 @@ class _SettingsScreenState extends State<SettingsScreen> {
   }
 
   Future<void> _testLauncher() async {
+    final launcherUrl = _launcherUrl.text;
     final settings = _current();
     final error = settings.launcherConfigurationError;
     if (!settings.hasHostLauncher || error != null) {
@@ -1069,7 +1156,8 @@ class _SettingsScreenState extends State<SettingsScreen> {
     } catch (_) {
       outcome = const ActionOutcome.failed('The launcher check failed.');
     }
-    if (mounted) setState(() => _launcherOutcome = outcome);
+    if (!mounted || _launcherUrl.text != launcherUrl) return;
+    setState(() => _launcherOutcome = outcome);
   }
 
   Future<void> _login() => _accountAction(register: false);
@@ -1253,6 +1341,7 @@ class _SettingsScreenState extends State<SettingsScreen> {
         _newApiKey = null;
         _apiKeyIds = const <String>[];
         _apiOutcome = null;
+        _swarmOutcome = null;
         _accountOutcome = ActionOutcome.ok('Signed in to $origin.',
             detail: 'Save to keep this session with the new server URL.');
       });
@@ -1265,6 +1354,7 @@ class _SettingsScreenState extends State<SettingsScreen> {
       _newApiKey = null;
       _apiKeyIds = const <String>[];
       _apiOutcome = null;
+      _swarmOutcome = null;
       _saved = _saved.copyWith(accountSession: session);
       _accountOutcome = result.blocked
           ? ActionOutcome(StatusKind.warn,
@@ -1295,6 +1385,7 @@ class _SettingsScreenState extends State<SettingsScreen> {
     _newApiKey = null;
     _apiKeyIds = const <String>[];
     _apiOutcome = null;
+    _swarmOutcome = null;
     _whoami = null;
     _password.clear();
     _saved = _saved.copyWith(withoutAccountSession: true);
@@ -1400,6 +1491,17 @@ class _SettingsScreenState extends State<SettingsScreen> {
       refuse('Context size: $contextError', page: SettingsCategory.general);
       return;
     }
+    final timeoutError = chatTimeoutError(_chatTimeout.text);
+    if (timeoutError != null) {
+      refuse('Chat timeout: $timeoutError', page: SettingsCategory.connection);
+      return;
+    }
+    final stallError = streamStallError(_streamStall.text);
+    if (stallError != null) {
+      refuse('Stream stall timeout: $stallError',
+          page: SettingsCategory.connection);
+      return;
+    }
     final s = _current();
     final launcherError = s.launcherConfigurationError;
     if (launcherError != null) {
@@ -1454,6 +1556,8 @@ class _SettingsScreenState extends State<SettingsScreen> {
     if (parseContextTokens(_contextSize.text) != null) {
       _setText(_contextSize, s.contextSize);
     }
+    _setText(_chatTimeout, '${s.chatTimeoutSeconds}');
+    _setText(_streamStall, '${s.streamStallSeconds}');
     setState(() {
       _saved = s.copyWith();
       _keyringWarning = result.warning;
@@ -1921,10 +2025,11 @@ class _SettingsScreenState extends State<SettingsScreen> {
 /// about what the text comes from. It only lets the pasted text count as
 /// bound nowhere for the one origin that was on screen when it was pasted
 /// ([originsAt]), so that an explicit test or Save there can bind it. The
-/// first time the binding is asked about any other origin, the paste is
-/// forgotten for good, and the text is held to what it comes from again:
-/// a paste never speaks for a second origin, nor for the first one after
-/// the person has been elsewhere.
+/// As soon as the address field leaves that origin, the screen calls
+/// [leftOrigin], forgetting the paste for good so the text is held to what
+/// it comes from again: a paste never speaks for a second origin, nor for
+/// the first one after the person has been elsewhere. [originsAt] itself is
+/// a pure query with no side effects.
 ///
 /// One allowance, for a recorded text that is shorter than half of every
 /// bound secret (the first letters left after deleting the rest): it is
@@ -1944,8 +2049,9 @@ class _SettingsScreenState extends State<SettingsScreen> {
 /// dispose. One per controller. UI isolate only. The bound secrets and the
 /// recorded edits stay in memory for the life of the screen, as the
 /// controller's own undo history does.
-class _SecretBinding {
-  _SecretBinding(this._controller, {required String origin})
+@visibleForTesting
+class SecretBinding {
+  SecretBinding(this._controller, {required String origin})
       : _last = _controller.value {
     final secret = _controller.text.trim();
     if (secret.isNotEmpty) {
@@ -1970,24 +2076,26 @@ class _SecretBinding {
   Set<String> _sources = const {};
 
   /// Text pasted over the whole field since the last [bind], and the
-  /// origin that was on screen then ([_pastedAt]). Both are forgotten as
-  /// soon as another origin is asked about.
+  /// origin that was on screen then ([_pastedAt]). Both are forgotten by
+  /// [leftOrigin] as soon as the address field moves to another origin.
   String? _pasted;
   String? _pastedAt;
 
-  /// The origins the staged text is held to when it is to go to [origin]
-  /// (the one on screen): empty when there is no text or it is bound
-  /// nowhere.
-  ///
-  /// Asking about another origin than the one a paste was made for ends
-  /// that paste's release, so this is not a pure query.
+  /// Forgets any paste release when the address field leaves its origin.
+  void leftOrigin() {
+    _pasted = null;
+    _pastedAt = null;
+  }
+
+  /// Pure query returning the origins the staged text is held to when it is
+  /// to go to [origin] (the one on screen): empty when there is no text or
+  /// it is bound nowhere (including a paste made while [origin] was on screen).
   Set<String> originsAt(String origin) {
-    if (_pasted != null && _pastedAt != origin) {
-      _pasted = null;
-      _pastedAt = null;
-    }
     final staged = _controller.text.trim();
-    if (staged.isEmpty || staged == _pasted) return const {};
+    if (staged.isEmpty ||
+        (_pasted != null && _pastedAt == origin && staged == _pasted)) {
+      return const {};
+    }
     return {for (final secret in _sources) _origins[secret]!};
   }
 

@@ -1,4 +1,5 @@
 import 'dart:convert';
+import 'context_defaults.dart';
 import 'account_session.dart';
 import 'api/transport.dart' show CleartextKeyPolicy;
 import 'local_manager.dart';
@@ -6,8 +7,15 @@ import 'settings/execution_mode_choice.dart'
     show normalizeExecutionMode, parseExecutionMode;
 import 'settings/persona_choice.dart' show normalizePersona, parsePersona;
 import 'settings/reasoning_effort.dart' show normalizeEffort, parseEffort;
-import 'settings/temperature.dart'
-    show normalizeTemperature, parseTemperature;
+import 'settings/temperature.dart' show normalizeTemperature, parseTemperature;
+import 'settings/timeouts.dart'
+    show
+        chatTimeoutDefaultSeconds,
+        normalizeChatTimeoutSeconds,
+        normalizeStreamStallSeconds,
+        parseSeconds,
+        streamStallDefaultSeconds;
+import 'settings/top_k.dart' show normalizeTopK, parseTopK;
 import 'package:flutter/foundation.dart';
 import 'package:flutter_secure_storage/flutter_secure_storage.dart';
 import 'package:shared_preferences/shared_preferences.dart';
@@ -226,6 +234,9 @@ class Settings {
   static const _kAllowHosted = 'sonder_allow_hosted';
   static const _kContextSize = 'sonder_context_size';
   static const _kTemperature = 'sonder_temperature';
+  static const _kTopK = 'sonder_top_k';
+  static const _kChatTimeout = 'sonder_chat_timeout_seconds';
+  static const _kStreamStall = 'sonder_stream_stall_seconds';
   static const _kReasoningEffort = 'sonder_reasoning_effort';
   static const _kPersona = 'sonder_persona';
   static const _kExecutionMode = 'sonder_execution_mode';
@@ -275,6 +286,9 @@ class Settings {
     _kAllowHosted: 'Hosted/cloud tiers',
     _kContextSize: 'Context size',
     _kTemperature: 'Temperature',
+    _kTopK: 'Top-k',
+    _kChatTimeout: 'Wait for a reply to start',
+    _kStreamStall: 'Stream stall timeout',
     _kReasoningEffort: 'Reasoning effort',
     _kPersona: 'Persona',
     _kExecutionMode: 'Execution mode',
@@ -430,8 +444,7 @@ class Settings {
 
   /// The server a fresh install talks to: the page origin in a browser, the
   /// local runtime on loopback elsewhere.
-  static String get defaultServerUrl =>
-      pageOrigin ?? 'http://127.0.0.1:11435';
+  static String get defaultServerUrl => pageOrigin ?? 'http://127.0.0.1:11435';
 
   String serverUrl;
   List<ConnectionProfile> connectionProfiles;
@@ -464,6 +477,21 @@ class Settings {
   /// Sampling temperature for new chat requests, 0 to 2 in steps of 0.05;
   /// null is Auto (the model's own preset applies).
   double? temperature;
+
+  /// Top-k sampling for new chat requests, an integer 1 to 200; null is
+  /// Auto (the model/backend default applies).
+  int? topK;
+
+  /// How long to wait for a chat reply to start, in seconds: the response
+  /// headers of a streamed turn, the whole reply of a non-streamed one. A
+  /// streamed turn stops at 30 minutes in total, this wait included. Clamped to
+  /// 30..1800; 300 by default. (Stored under `sonder_chat_timeout_seconds`,
+  /// a name that predates this wording.)
+  int chatTimeoutSeconds;
+
+  /// How long a streamed turn may send nothing before it is abandoned, in
+  /// seconds. Clamped to 20..600; 45 by default.
+  int streamStallSeconds;
 
   /// Reasoning effort for chat requests (`off`, `minimal`, `low`, `medium`,
   /// `high`, `xhigh`); null is Auto (the server/model default applies).
@@ -530,8 +558,11 @@ class Settings {
     String highContrast = defaultAccessibilityMode,
     this.model = defaultModel,
     this.allowHosted = false,
-    this.contextSize = '8192',
+    this.contextSize = contextSizeDefault,
     double? temperature,
+    int? topK,
+    int? chatTimeoutSeconds,
+    int? streamStallSeconds,
     String? reasoningEffort,
     String? persona,
     String? executionMode,
@@ -553,6 +584,9 @@ class Settings {
         reduceMotion = normalizeAccessibilityMode(reduceMotion),
         highContrast = normalizeAccessibilityMode(highContrast),
         temperature = normalizeTemperature(temperature),
+        topK = normalizeTopK(topK),
+        chatTimeoutSeconds = normalizeChatTimeoutSeconds(chatTimeoutSeconds),
+        streamStallSeconds = normalizeStreamStallSeconds(streamStallSeconds),
         reasoningEffort = normalizeEffort(reasoningEffort),
         _persona = normalizePersona(persona),
         _executionMode = normalizeExecutionMode(executionMode),
@@ -582,6 +616,10 @@ class Settings {
     String? contextSize,
     double? temperature,
     bool autoTemperature = false,
+    int? topK,
+    bool autoTopK = false,
+    int? chatTimeoutSeconds,
+    int? streamStallSeconds,
     String? reasoningEffort,
     bool autoReasoningEffort = false,
     String? persona,
@@ -618,15 +656,16 @@ class Settings {
         model: model ?? this.model,
         allowHosted: allowHosted ?? this.allowHosted,
         contextSize: contextSize ?? this.contextSize,
-        temperature:
-            autoTemperature ? null : temperature ?? this.temperature,
+        temperature: autoTemperature ? null : temperature ?? this.temperature,
+        topK: autoTopK ? null : topK ?? this.topK,
+        chatTimeoutSeconds: chatTimeoutSeconds ?? this.chatTimeoutSeconds,
+        streamStallSeconds: streamStallSeconds ?? this.streamStallSeconds,
         reasoningEffort: autoReasoningEffort
             ? null
             : reasoningEffort ?? this.reasoningEffort,
         persona: autoPersona ? null : persona ?? this.persona,
-        executionMode: autoExecutionMode
-            ? null
-            : executionMode ?? this.executionMode,
+        executionMode:
+            autoExecutionMode ? null : executionMode ?? this.executionMode,
         keepServerRunning: keepServerRunning ?? this.keepServerRunning,
         allowApproximateLocation:
             allowApproximateLocation ?? this.allowApproximateLocation,
@@ -792,9 +831,14 @@ class Settings {
       highContrast: normalizeAccessibilityMode(string(_kHighContrast)),
       model: string(_kModel) ?? defaultModel,
       allowHosted: boolean(_kAllowHosted) ?? false,
-      contextSize: string(_kContextSize) ?? '8192',
+      contextSize: string(_kContextSize) ?? contextSizeDefault,
       temperature: _read(unreadable, _kTemperature,
           () => parseTemperature(p.getString(_kTemperature))),
+      topK: _read(unreadable, _kTopK, () => parseTopK(p.getString(_kTopK))),
+      chatTimeoutSeconds: _read(unreadable, _kChatTimeout,
+          () => parseSeconds(p.getString(_kChatTimeout))),
+      streamStallSeconds: _read(unreadable, _kStreamStall,
+          () => parseSeconds(p.getString(_kStreamStall))),
       reasoningEffort: _read(unreadable, _kReasoningEffort,
           () => parseEffort(p.getString(_kReasoningEffort))),
       persona: _read(
@@ -985,8 +1029,19 @@ class Settings {
         _kHighContrast: normalizeAccessibilityMode(highContrast),
         _kModel: model,
         _kAllowHosted: allowHosted,
-        _kContextSize: contextSize.trim().isEmpty ? '8192' : contextSize.trim(),
+        _kContextSize: contextSize.trim().isEmpty
+            ? contextSizeDefault
+            : contextSize.trim(),
         _kTemperature: temperature == null ? null : '$temperature',
+        _kTopK: topK == null ? null : '$topK',
+        // The default is stored as "no value", so a later change to the
+        // default reaches installs that never chose one.
+        _kChatTimeout: chatTimeoutSeconds == chatTimeoutDefaultSeconds
+            ? null
+            : '$chatTimeoutSeconds',
+        _kStreamStall: streamStallSeconds == streamStallDefaultSeconds
+            ? null
+            : '$streamStallSeconds',
         _kReasoningEffort: reasoningEffort,
         _kPersona: persona,
         _kExecutionMode: executionMode,
@@ -1030,8 +1085,7 @@ class Settings {
   /// Like the other single-value savers below it also works while
   /// [loadFailed]: it stores one explicit choice and replaces nothing else.
   static Future<void> saveThemeMode(String themeMode) async {
-    final mode =
-        themeModes.contains(themeMode) ? themeMode : defaultThemeMode;
+    final mode = themeModes.contains(themeMode) ? themeMode : defaultThemeMode;
     final p = await SharedPreferences.getInstance();
     await p.setString(_kThemeMode, mode);
     // Kept for builds that still read the boolean.

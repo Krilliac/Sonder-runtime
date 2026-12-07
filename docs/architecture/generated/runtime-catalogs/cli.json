@@ -98,6 +98,12 @@
     },
     {
       "category": "agents",
+      "name": "/agent_workflow",
+      "risk": "ask",
+      "summary": "Run a bounded multi-role agent workflow with optional speculative hypothesis fan-in over durable child lineage."
+    },
+    {
+      "category": "agents",
       "name": "/agentcancel",
       "risk": "ask",
       "summary": "Cooperatively cancel an active agent/master prefix or all active agents."
@@ -401,6 +407,12 @@
       "name": "/cloud_opt_in",
       "risk": "dangerous",
       "summary": "Show, enable, or revoke process-local hosted/cloud model consent."
+    },
+    {
+      "category": "dev",
+      "name": "/code_infill",
+      "risk": "ask",
+      "summary": "Fill in the middle of code: given the text before the cursor (prefix) and after it (suffix), return the code the bound tier model (default 'code') writes between them using fill-in-the-middle."
     },
     {
       "category": "dev",
@@ -928,7 +940,7 @@
       "category": "creative",
       "name": "/gif",
       "risk": "ask",
-      "summary": "Generate an animated GIF inline via the local image model or procedural GIF89a studio."
+      "summary": "Generate an animated GIF inline via the configured image model (procedural GIF89a fallback if it fails)."
     },
     {
       "category": "repo",
@@ -1012,7 +1024,7 @@
       "category": "runtime",
       "name": "/image",
       "risk": "ask",
-      "summary": "Inspect a guarded image's format, dimensions, size, and digest."
+      "summary": "Inspect a guarded image's format, dimensions, size, and digest (console); over HTTP, /image generates an inline image instead -- use /inspectimage to inspect."
     },
     {
       "category": "creative",
@@ -1024,7 +1036,7 @@
       "category": "creative",
       "name": "/img",
       "risk": "ask",
-      "summary": "Generate an inline image via the local image model or procedural raster fallback."
+      "summary": "Generate an inline image via the configured image model."
     },
     {
       "category": "diagnostics",
@@ -1661,6 +1673,12 @@
       "name": "/repo_log",
       "risk": "safe",
       "summary": "Read bounded structured commit history from an exact repository root."
+    },
+    {
+      "category": "dev",
+      "name": "/repo_ranked_map",
+      "risk": "safe",
+      "summary": "Build a bounded, token-budgeted ranked repository symbol map with SHA-256 file evidence and relation hits."
     },
     {
       "category": "repo",
@@ -2595,6 +2613,10 @@
     {
       "name": "learn_tool",
       "summary": "Discover and figure out an unfamiliar/external tool or CLI (e.g. blender, ffmpeg, inkscape) via safe --help/metadata introspection"
+    },
+    {
+      "name": "load_skill",
+      "summary": "Load bounded SKILL.md content for one discovered skill from the scoped skill catalog, read-only"
     },
     {
       "name": "log_inspect",
