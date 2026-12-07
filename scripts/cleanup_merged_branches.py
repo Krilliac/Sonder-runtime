@@ -324,7 +324,14 @@ def cleanup(
                 })
                 continue
             actions.append("worktree_removed")
-        result = _git(repo, "branch", "-d", "--", candidate.branch, check=False)
+        # The audit proved the tip is in origin/main. ``branch -d`` would
+        # re-check against upstream/HEAD, which fails when local main is
+        # behind after the remote branch and worktree are already gone. Delete
+        # exactly the audited tip instead; a moved tip makes this refuse.
+        result = _git(
+            repo, "update-ref", "-d", f"refs/heads/{candidate.branch}",
+            candidate.local_tip, check=False,
+        )
         if result.returncode != 0:
             results.append({
                 "actions": actions,

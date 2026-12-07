@@ -99,9 +99,20 @@ def test_verified_artifact_admission_binds_digest_and_rejects_tampering():
     )
     assert installed.artifact == receipt
     with pytest.raises(ExtensionRegistryError, match="artifact digest"):
+        _registry(manifest).install_verified(
+            manifest,
+            ExtensionArtifactReceipt("C:/staging/search-tampered.pkg", _hash("wrong"), 5),
+            scope="global",
+        )
+
+
+def test_verified_artifact_admission_rejects_unlisted_version_even_with_matching_digest():
+    manifest = _manifest()
+    registry = _registry(manifest)
+    with pytest.raises(ExtensionRegistryError, match="version is not listed"):
         registry.install_verified(
             _manifest(version="1.2.4"),
-            ExtensionArtifactReceipt("C:/staging/search-new.pkg", _hash("wrong"), 5),
+            ExtensionArtifactReceipt("C:/staging/search.pkg", _hash("artifact"), 8),
             scope="global",
         )
 
@@ -166,7 +177,7 @@ def test_registry_without_provenance_fails_closed():
 
 def test_registry_without_provenance_rejects_unbound_artifact():
     receipt = ExtensionArtifactReceipt("C:/staging/search.pkg", _hash("artifact"), 8)
-    with pytest.raises(ExtensionRegistryError, match="artifact digest"):
+    with pytest.raises(ExtensionRegistryError, match="version is not listed"):
         ExtensionRegistry(signature_verifier=accept_all_signatures_for_tests).install_verified(
             _manifest(), receipt, scope="global",
         )

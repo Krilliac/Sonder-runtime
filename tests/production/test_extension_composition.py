@@ -128,15 +128,34 @@ def test_live_application_extension_registry_persists_and_rehydrates_manifest(
         bootstrap_app.reset_for_tests()
 
 
-def test_production_experiment_limit_reaches_native_host_boundary():
+def test_production_experiment_limit_reaches_native_host_boundary(tmp_path, monkeypatch):
+    monkeypatch.setenv("SONDER_HOME", str(tmp_path))
+    manifest = ExtensionManifest(
+        ExtensionIdentity("limited", "sonder"), "1.0.0", "extension-v1",
+        argv=tuple(_server()),
+    )
+    digest = manifest.digest()
+    artifact_digest = sha256(b"artifact").hexdigest()
+    inventory = ProvenanceInventory.build([ExtensionProvenance(
+        manifest.extension_id, manifest.version, "signed-registry",
+        artifact_digest, digest,
+        SignatureRecord("release", "ed25519", "signature", digest),
+        TrustRecord("signed-registry", TrustLevel.TRUSTED, "operator-approved"),
+    )])
     bootstrap_app.reset_for_tests()
     application = bootstrap_app.build_application(
+        extension_provenance=inventory,
+        extension_signature_verifier=accept_all_signatures_for_tests,
         extension_startup_authority=lambda _definition: True,
     )
     authority = ExtensionAuthority("operator", frozenset({"define", "start", "stop"}))
     try:
+        application.extension_registry().install(
+            manifest, scope="global",
+            artifact=ExtensionArtifactReceipt("C:/staging/limited.pkg", artifact_digest, 8),
+        )
         defined = application.extension_facade().define(
-            "limited", _server(), authority=authority,
+            "limited", _server(), extension_id="sonder.limited", authority=authority,
             limits=ExperimentLimits(256 * 1024 * 1024),
         )
         assert defined.state == ExperimentState.DEFINED
@@ -191,6 +210,7 @@ def test_persisted_healthy_installation_reaches_native_experiment_host(tmp_path,
     manifest = ExtensionManifest(
         ExtensionIdentity("installed", "sonder"), "1.0.0", "extension-v1",
         resources=ExtensionResources(256 * 1024 * 1024),
+        argv=tuple(_server()),
     )
     digest = manifest.digest()
     inventory = ProvenanceInventory.build([ExtensionProvenance(

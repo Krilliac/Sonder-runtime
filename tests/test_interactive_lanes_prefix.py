@@ -223,3 +223,18 @@ def test_history_matches_recent_tool_context_by_call_id_and_appends_unmatched(tm
     assert '"failed-b"' in tool_messages[1]
     assert '"second-a"' in tool_messages[2]
     assert '"tail-only"' in tool_messages[3]
+
+
+def test_history_evicts_old_archived_placeholder_before_newer_entries():
+    def entry(sequence, index):
+        return sequence, index, {"content": str(sequence)}, False
+
+    canonical = [entry(100 + n, n) for n in range(_LANE_HISTORY_MESSAGES + 2)]
+    # Archived placeholders are appended after every canonical event but carry
+    # the old source sequence of the evicted result.
+    placeholder = entry(1, len(canonical))
+    kept, _ = _retain_history_with_hysteresis(canonical + [placeholder], 0, None)
+    kept_sequences = [item[0] for item in kept]
+    assert 1 not in kept_sequences
+    assert kept_sequences[-1] == 100 + _LANE_HISTORY_MESSAGES + 1
+    assert kept_sequences == sorted(kept_sequences)

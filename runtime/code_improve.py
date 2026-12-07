@@ -136,7 +136,14 @@ def splice_function(original: str, reply: str) -> str | None:
         replacement.args, include_attributes=False
     ):
         return None
-    if [ast.dump(item, include_attributes=False) for item in current.decorator_list] != [
+    kept_decorators = ""
+    if current.decorator_list and not replacement.decorator_list:
+        # The block starts at the first decorator, but a reply that follows
+        # "from its def line" omits them; restore the original decorator lines.
+        kept_decorators = "".join(lines[first:current.lineno - 1])
+        if not kept_decorators.strip():
+            return None
+    elif [ast.dump(item, include_attributes=False) for item in current.decorator_list] != [
         ast.dump(item, include_attributes=False) for item in replacement.decorator_list
     ]:
         return None
@@ -148,7 +155,7 @@ def splice_function(original: str, reply: str) -> str | None:
     last_line = lines[last - 1]
     ending = last_line[len(last_line.rstrip("\r\n")):]
     body = text.rstrip().replace("\r\n", "\n").replace("\n", newline) + ending
-    candidate = "".join(lines[:first]) + body + "".join(lines[last:])
+    candidate = "".join(lines[:first]) + kept_decorators + body + "".join(lines[last:])
     try:
         ast.parse(candidate)
     except SyntaxError:
@@ -287,8 +294,9 @@ def improve_function(source: str, name: str, ask_fn, *, tier: str = "code",
     ask = (
         "Improve this ONE Python function. %s\n\n"
         "Rules:\n"
-        "- Output ONLY the function, complete, from its `def` line to its last "
-        "line. No prose, no fence, no surrounding code.\n"
+        "- Output ONLY the function, complete, from its first decorator "
+        "line (or its `def` line when it has none) to its last line, keeping "
+        "every decorator exactly. No prose, no fence, no surrounding code.\n"
         "- Keep its name, signature and indentation exactly.\n"
         "- Change as little as possible; do not reformat untouched lines.\n"
         "- Prefer a real fix (a missing guard, a wrong edge case, an inaccurate "

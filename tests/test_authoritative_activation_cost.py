@@ -126,3 +126,60 @@ def test_reentry_cost_stays_within_a_constant_of_the_reference_query(tmp_path):
     # a 2000 x 384-dim scope took well over a second per empty transaction.
     bound = max(0.25, 20 * min(reference))
     assert min(observed) < bound, (min(observed), min(reference))
+
+
+def test_journal_row_deleted_out_of_band_is_detected_on_next_activation(tmp_path):
+    """The same source instance must not trust an earlier validation."""
+    path = tmp_path / "memory.db"
+    source = _populated(path, count=3)
+    with UnitOfWorkAdapter(str(path), authoritative_fact_source=source):
+        pass
+    raw = connect(path)
+    try:
+        raw.execute("DELETE FROM memory_replication_log WHERE entity_id='fact-00001'")
+        raw.commit()
+    finally:
+        raw.close()
+    with (
+        pytest.raises(MemoryReplicationError, match="journal evidence|migration"),
+        UnitOfWorkAdapter(str(path), authoritative_fact_source=source),
+    ):
+        pass
+
+
+def test_persisted_scope_changed_out_of_band_is_detected_on_read_only_reentry(tmp_path):
+    """Re-entry must re-check the persisted journal scope, not only on writes."""
+    path = tmp_path / "memory.db"
+    source = _populated(path, count=3)
+    with UnitOfWorkAdapter(str(path), authoritative_fact_source=source):
+        pass
+    raw = connect(path)
+    try:
+        raw.execute("UPDATE memory_replication_meta SET project_scope='some-other-scope'")
+        raw.commit()
+    finally:
+        raw.close()
+    with (
+        pytest.raises(MemoryReplicationError, match="scope"),
+        UnitOfWorkAdapter(str(path), authoritative_fact_source=source),
+    ):
+        pass
+
+
+def test_every_activation_runs_the_presence_check(tmp_path, monkeypatch):
+    path = tmp_path / "memory.db"
+    source = _populated(path, count=3)
+    scans = []
+    original = SQLiteAuthoritativeFactSource._require_scoped_facts_authoritative
+
+    def counting(self, *args, **kwargs):
+        scans.append(True)
+        return original(self, *args, **kwargs)
+
+    monkeypatch.setattr(
+        SQLiteAuthoritativeFactSource, "_require_scoped_facts_authoritative", counting,
+    )
+    for _ in range(4):
+        with UnitOfWorkAdapter(str(path), authoritative_fact_source=source):
+            pass
+    assert len(scans) >= 4
