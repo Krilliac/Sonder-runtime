@@ -49,7 +49,7 @@ jobs:
     runs-on: [self-hosted, sonder-linux]
     timeout-minutes: 90
     env:
-      SONDER_HOME: ${{ github.workspace }}/../sonder-home-linux
+      SONDER_HOME: ${{ runner.temp }}/sonder-home-linux
       PYTHONUNBUFFERED: "1"
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
@@ -148,6 +148,56 @@ jobs:
           assert totals["skipped"] == totals["errors"] == totals["failures"] == 0, totals
           PY
 
+  container-qualification:
+    if: >-
+      github.actor == github.repository_owner &&
+      github.triggering_actor == github.repository_owner &&
+      (github.event_name == 'workflow_dispatch' ||
+       (github.event.pull_request.head.repo.full_name == github.repository &&
+        github.event.pull_request.user.login == github.repository_owner))
+    uses: ./.github/workflows/codegen-container-qualification.yml
+
+  linux-selfmod-isolation:
+    if: >-
+      github.actor == github.repository_owner &&
+      github.triggering_actor == github.repository_owner &&
+      (github.event_name == 'workflow_dispatch' ||
+       (github.event.pull_request.head.repo.full_name == github.repository &&
+        github.event.pull_request.user.login == github.repository_owner))
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@5fda3b95a4ea91299a34e894583c3862153e4b97 # v7
+        with:
+          python-version: "3.14"
+      - name: Install test dependencies
+        run: |
+          python -m pip install uv==0.12.19
+          uv pip install -r requirements-dev.txt --system
+      - name: Prove the root-only candidate boundary and refuse any skipped test
+        shell: bash
+        run: |
+          set -euo pipefail
+          python_bin="$(command -v python)"
+          sudo "$python_bin" -B -m pytest -q -rs -p no:cacheprovider \
+            tests/test_linux_candidate_isolation.py \
+            tests/test_wiring_selfmod_linux_nightly.py \
+            tests/test_selfmod_independent_oracle.py::test_clean_candidate_advances_with_an_independent_receipt \
+            tests/test_selfmod_independent_oracle.py::test_host_auto_approval_requires_the_independent_oracle_and_existing_gates \
+            --junitxml="$RUNNER_TEMP/selfmod-linux-isolation.xml"
+          python - "$RUNNER_TEMP/selfmod-linux-isolation.xml" <<'PY'
+          import sys
+          import xml.etree.ElementTree as ET
+          suites = list(ET.parse(sys.argv[1]).getroot().iter("testsuite"))
+          assert len(suites) == 1, suites
+          suite = suites[0]
+          assert int(suite.get("tests", "0")) > 0, suite.attrib
+          assert all(int(suite.get(key, "0")) == 0 for key in ("skipped", "errors", "failures")), suite.attrib
+          PY
+
   windows:
     name: self-hosted windows
     # Both runners live on the same main PC (the linux one in WSL), and running
@@ -168,7 +218,7 @@ jobs:
     runs-on: [self-hosted, sonder-win]
     timeout-minutes: 90
     env:
-      SONDER_HOME: ${{ github.workspace }}\..\sonder-home-windows
+      SONDER_HOME: ${{ runner.temp }}\sonder-home-windows
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
@@ -179,6 +229,7 @@ jobs:
       - name: Install dependencies in a fresh Windows venv
         id: venv
         run: |
+          if (Test-Path "$env:SONDER_HOME") { Remove-Item -Recurse -Force "$env:SONDER_HOME" }
           if (Test-Path "$env:RUNNER_TEMP\sonder-ci-venv") { Remove-Item -Recurse -Force "$env:RUNNER_TEMP\sonder-ci-venv" }
           py -3.14 -m venv "$env:RUNNER_TEMP\sonder-ci-venv"
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
@@ -188,6 +239,8 @@ jobs:
       - name: Managed owner, artifact verifier and lifecycle regressions
         run: >-
           & "$env:RUNNER_TEMP\sonder-ci-venv\Scripts\python.exe" -m pytest -q -p no:cacheprovider -rfEs
+          -p tests.fleet_stall_diagnostics
+          --fleet-stall-evidence-dir "$env:RUNNER_TEMP/sonder-fleet-diagnostics"
           --junitxml="$env:RUNNER_TEMP\pytest-windows.xml"
           tests/test_managed_runtime_payload.py
           tests/test_verified_bytecode.py
@@ -195,31 +248,86 @@ jobs:
           tests/test_artifact_fetch.py
           tests/test_artifact_authenticode_native_windows.py
           tests/test_legacy_tool_executor.py
+          tests/test_agent_execution_guard_grammar.py
+          tests/test_tool_call_classifier_argv_reading.py
           tests/test_selfmod_isolation_scope.py
+          tests/test_nightly_selfmod_model_selection.py
           tests/test_selfmod_verification_lifecycle.py
           tests/test_runtime_lifecycle_graceful_drain_bridge.py
           tests/test_application_lifecycle_adapter.py
           tests/test_repl_turn_interrupt.py
           tests/repl/test_repl_contracts.py
           tests/test_private_files_windows_owner.py
+          tests/test_surface_sweep_harness.py
+          tests/test_shared_model_request_admission.py
+          tests/test_host_model_request_admission.py
+          tests/test_openai_host_model_admission.py
+          tests/test_control_plane_inventory.py
+          tests/test_control_plane_deleted_paths.py
           tests/test_process_wait_hardening.py
           tests/test_job004_process_provider.py
           tests/test_process_output_batching.py
+          tests/test_crash_repro_attempts.py
+          tests/test_structured_test_run_real_optional.py::test_cargo_libtest_totals
           tests/test_process_cancellation_reaping.py
           tests/test_process_completion_race.py
           tests/test_process_group_absence.py
           tests/test_process_tree_supervisor.py
           tests/test_api003_subprocess_provider.py
+          tests/test_api003_restart_recovery.py
           tests/test_runtime_owner_windows_containment.py
           tests/test_b14_extension_hardening.py
+          tests/test_start_selfmod_launcher.py
           tests/test_command_recovery.py
+          tests/test_curriculum_store_durability.py
+          tests/test_safe_update.py
           tests/test_fleet_store.py
+          tests/test_adaptive_concurrency.py
+          tests/test_fleet_stall_diagnostics.py
           tests/test_master_orchestrator.py
+          tests/test_fleet_reservations.py
+          tests/test_tool_gateway_effect_crash_matrix.py
+          tests/test_autopilot_controller.py
+          tests/test_codegen_build_loop_server.py
           tests/test_launcher.py
+          tests/test_app_control_http.py
+          tests/test_app_recovery_http.py
+          tests/test_data004_multiprocess_qualification.py
+          tests/test_data005_migration_rehearsal.py
+          tests/test_data006_epoch_qualification.py
+          tests/test_data007_artifact_consumer_qualification.py
+          tests/test_ops006_telemetry_qualification.py
+      - name: Exercise Windows release smoke script
+        if: ${{ !cancelled() && steps.venv.outcome == 'success' }}
+        env:
+          SONDER_PYTHON: ${{ runner.temp }}\sonder-ci-venv\Scripts\python.exe
+          SONDER_HOME: ${{ runner.temp }}\sonder-windows-smoke
+        run: >-
+          & "$env:RUNNER_TEMP\sonder-ci-venv\Scripts\python.exe" -m pytest -q -p no:cacheprovider
+          tests/test_release_smoke.py::test_ps1_smoke_check_passes_on_this_development_checkout
+      - name: Exercise native low-integrity selfmod canaries
+        if: ${{ !cancelled() && steps.venv.outcome == 'success' }}
+        run: >-
+          & "$env:RUNNER_TEMP\sonder-ci-venv\Scripts\python.exe" -m pytest -q -p no:cacheprovider
+          tests/test_selfmod_low_integrity.py
+          -k 'not test_git_bash_cannot_start_at_low_integrity'
+      - name: Exercise the build, debug and host-tool Windows branches
+        if: ${{ !cancelled() && steps.venv.outcome == 'success' }}
+        timeout-minutes: 8
+        run: >-
+          & "$env:RUNNER_TEMP\sonder-ci-venv\Scripts\python.exe" -m pytest -q -rs -p no:cacheprovider
+          -n 4 --dist loadfile
           tests/test_build_environment_windows_fakes.py
           tests/test_debug_windows_fakes.py
           tests/test_host_tool_discovery_windows.py
+          tests/test_slash_menu_windows_keys.py
           tests/test_build_executor.py
+          tests/test_build_tree_reader.py
+          tests/test_build_preimages.py
+          tests/test_debug_launcher.py
+          tests/test_debug_capture_source.py
+          tests/test_debug_templates_symbol_path.py
+          tests/test_build_clang_cl_real.py
       - name: Upload pytest junit XML
         if: always()
         uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7
