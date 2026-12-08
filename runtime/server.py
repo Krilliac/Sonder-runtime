@@ -15118,6 +15118,8 @@ def _loop_permission_refusal(action_type, arguments=None):
     if str(action_type or "").strip().lower() not in _LOOP_ACTION_TYPES:
         return None
     tool = _loop_action_tool(action_type)
+    if blocked := _restricted_tool_lane.classifier_block_refusal(tool, _powershell_gate.loop_arguments(arguments)):
+        return {"ok": False, "type": str(action_type or ""), "summary": "refused by the safety classifier", "output": blocked}
     decision = permission_modes.decide(tool, interactive=False, surface="loop", arguments=_powershell_gate.loop_decision_arguments(tool, arguments))
     if decision.allowed:
         return None
