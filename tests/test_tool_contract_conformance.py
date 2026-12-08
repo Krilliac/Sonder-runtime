@@ -481,6 +481,27 @@ def test_an_unbound_durable_tool_keeps_its_actionable_refusal():
     assert "account role" in serve._http_tool_refusal(("admin_login",), "/login", _context("user"))
 
 
+def test_m01_06_unbound_durable_tools_still_require_admin_when_allowed_by_rule(
+    every_tool_allowed_by_rule,
+):
+    """M01-06: an operator allow rule for admin_register/admin_login must never
+    let a non-admin HTTP developer bypass the admin role boundary."""
+    assert "/login" in serve.DANGEROUS_HTTP_SLASH_COMMANDS
+
+    dev = _context("developer")
+    admin = _context("admin")
+
+    for tool, slash in (("admin_register", "/register"), ("admin_login", "/login")):
+        tool_refusal = serve._http_tool_refusal((tool,), slash, dev)
+        assert "administrator" in tool_refusal, (tool, tool_refusal)
+        slash_refusal = serve._http_slash_refusal(slash, "user pass", context=dev)
+        assert "administrator" in slash_refusal, (slash, slash_refusal)
+        nested_refusal = serve._nested_slash_authority_refusal(f"{slash} user pass", "/sonder", dev)
+        assert "administrator" in nested_refusal, (slash, nested_refusal)
+        assert serve._http_tool_refusal((tool,), slash, admin) == ""
+        assert serve._http_tool_refusal((tool,), slash, LOCAL_OPEN) == ""
+
+
 def test_a_binding_deleted_at_runtime_fails_closed_for_served_accounts(every_tool_allowed_by_rule, monkeypatch):
     """The deny-by-default rule at the real boundary, proven by deleting a
     binding: the tool stays declared (agent operator set) but unbound, and a

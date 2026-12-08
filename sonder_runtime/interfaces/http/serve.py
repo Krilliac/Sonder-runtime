@@ -1170,7 +1170,7 @@ DANGEROUS_HTTP_SLASH_COMMANDS = frozenset({
     "/dump", "/contextsize", "/ctxsize", "/permissions", "/perms",
     "/todo", "/task", "/tasks", "/qualityfix", "/emotion", "/emotions",
     "/vectors", "/mood", "/prefer", "/preference", "/preferences",
-    "/register", "/admin", "/accounts", "/setaccount", "/debug", "/inspect",
+    "/register", "/login", "/admin", "/accounts", "/setaccount", "/debug", "/inspect",
     # Belongs beside /debug rather than apart from it. It was omitted while it
     # could only ever refuse; an opted-in deployment now returns a turn's
     # reasoning through it, and an omission justified by a refusal must not
@@ -1475,16 +1475,18 @@ def _loop_global_operation_refusal(actions_json, context=None, *, _depth=0):
     )
 
 
-def _http_tool_authority_refusal(tools, label, context=None):
+def _http_tool_authority_refusal(tools, label, context=None, *, defer_unbound_durable=False):
     return _slash_helpers.http_tool_authority_refusal(
         _SERVE_MOD, tools, label, context=context,
         unbound_sentinel=tool_contract.SYSTEM_OPERATION_UNBOUND,
+        defer_unbound_durable=defer_unbound_durable,
     )
 
 
 def _http_tool_refusal(tools, label, context=None, arguments=None):
     return _slash_helpers.http_tool_refusal(
         _SERVE_MOD, tools, label, context=context, arguments=arguments,
+        unbound_sentinel=tool_contract.SYSTEM_OPERATION_UNBOUND,
     )
 
 

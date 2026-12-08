@@ -440,6 +440,7 @@ def http_tool_authority_refusal(
     context: Any = None,
     *,
     unbound_sentinel: Any,
+    defer_unbound_durable: bool = False,
 ) -> str:
     """Account-memory, system-operation, and role checks for *tools*."""
     for tool in tools:
@@ -449,7 +450,10 @@ def http_tool_authority_refusal(
         operation = serve_mod._http_system_operation_for(tool)
         if operation and context is not None:
             if operation == unbound_sentinel:
-                if serve_mod.permission_policy.is_durable_authority_tool(tool):
+                if (
+                    defer_unbound_durable
+                    and serve_mod.permission_policy.is_durable_authority_tool(tool)
+                ):
                     pass
                 elif not serve_mod._admin_authorized(context):
                     return (
@@ -481,10 +485,17 @@ def http_tool_refusal(
     label: str,
     context: Any = None,
     arguments: Any = None,
+    *,
+    unbound_sentinel: Any = None,
 ) -> str:
     """Authority + unattended permission-mode decision for HTTP tools."""
+    sentinel = (
+        unbound_sentinel
+        if unbound_sentinel is not None
+        else getattr(getattr(serve_mod, "tool_contract", None), "SYSTEM_OPERATION_UNBOUND", "")
+    )
     authority_refusal = serve_mod._http_tool_authority_refusal(
-        tools, label, context=context,
+        tools, label, context=context, defer_unbound_durable=True,
     )
     if authority_refusal:
         return str(authority_refusal)
@@ -499,14 +510,25 @@ def http_tool_refusal(
                 arguments if (len(tools) == 1 and isinstance(arguments, dict)) else None
             ),
         )
-        if decision is None:
-            continue
-        if decision.action == "deny":
+        if decision is not None and decision.action == "deny":
             return "refused %s: %s (mode: %s)" % (
                 label,
                 decision.reason,
                 policy.mode_label(decision.mode),
             )
+        if (
+            context is not None
+            and sentinel
+            and serve_mod._http_system_operation_for(tool) == sentinel
+            and policy.is_durable_authority_tool(tool)
+            and not serve_mod._admin_authorized(context)
+        ):
+            return (
+                "refused %s: administrator authorization is required "
+                "for an unclassified system operation" % label
+            )
+        if decision is None:
+            continue
         policy.note_preapproved_decision(tool, decision)
     return ""
 
