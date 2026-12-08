@@ -246,6 +246,15 @@ in the real process environment overrides the same key in the file
 (`config.py` `load_config`). The same secrets are removed from the
 environment of every child process Sonder launches.
 
+The list also covers secrets that only a helper process reads, so they are
+redacted from logs even though the server does not read them as configuration:
+`SONDER_TRAINING_LAUNCH_TOKEN` (set by the training controller for the
+`scripts/qlora_train.py` child; see `TRAINING.md`),
+`SONDER_SELFMOD_EVALUATOR_PRIVATE_KEY` (the self-modification evaluator's
+signing key, which only the evaluator account may hold; see `SELFMOD.md`), and
+`SONDER_TUF_KEYSTORE_PASSPHRASE` (encrypts the TUF release keystore key in
+`tools/tuf_repo.py`).
+
 Permissions:
 
 - Linux/macOS: the file must have no group or world bits (mode `0600`).
