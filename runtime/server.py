@@ -16254,6 +16254,7 @@ def memory_export(limit: int = 50, include_interactions: bool = False) -> str:
             ).fetchall()]
     finally:
         conn.close()
+    data = sonder_logging.redactor_for_config(getattr(_APP_GRAPH, "config", None)).redact_value(data)
     return json.dumps(data, indent=2, sort_keys=True)
 
 
