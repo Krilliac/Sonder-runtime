@@ -44,11 +44,13 @@ STOP_WAIT_SECONDS = 30.0
 
 
 def _child_environment() -> dict[str, str]:
-    """Return inherited state without the server-only health proof secret."""
+    """Return inherited state without launcher or server-only health proof secrets."""
     env = os.environ.copy()
     env.pop(sonder_health.TOKEN_ENV, None)
     env.pop(sonder_health.ROLE_ENV, None)
     env.pop(CONTROL_GATE_ENV, None)
+    env.pop("SONDER_LAUNCHER_TOKEN", None)
+    env.pop("SONDER_LAUNCHER_KEY", None)
     return env
 
 
