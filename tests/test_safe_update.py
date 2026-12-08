@@ -362,3 +362,147 @@ def test_windows_script_identifies_own_stash_after_concurrent_push(checkout_tmp_
     assert "stash apply FOREIGN" not in calls
     assert 'stash drop "stash@{1}"' in calls
     assert 'stash drop "stash@{0}"' not in calls
+
+
+def test_fetch_failure_preserves_local_edits_without_stranding_stash(tmp_path):
+    """M03-09: fetch failure must not wipe working-tree edits into an orphaned stash."""
+    if shutil.which("git") is None:
+        return
+    clone = _seed_repos(tmp_path)
+    git(clone, "remote", "set-url", "origin", str(tmp_path / "nonexistent-origin"))
+    (clone / "local.txt").write_text("keep me\n", encoding="utf-8")
+
+    assert safe_update.main(["--repo", str(clone)]) == 1
+    assert (clone / "local.txt").read_text(encoding="utf-8") == "keep me\n"
+    assert git(clone, "stash", "list").stdout.strip() == ""
+
+
+def test_refuses_non_main_branch_and_detached_head(tmp_path):
+    """M03-09: safe_update must refuse to rebase non-main branches or detached HEAD."""
+    if shutil.which("git") is None:
+        return
+    clone = _seed_repos(tmp_path)
+    git(clone, "checkout", "-b", "selfmod/topic")
+
+    assert safe_update.main(["--repo", str(clone)]) == 1
+    assert git(clone, "symbolic-ref", "--short", "HEAD").stdout.strip() == "selfmod/topic"
+    assert (clone / "README.md").read_text(encoding="utf-8") == "one\n"
+
+    git(clone, "checkout", "--detach", "HEAD")
+    assert safe_update.main(["--repo", str(clone)]) == 1
+    assert (clone / "README.md").read_text(encoding="utf-8") == "one\n"
+
+
+def test_disables_repo_local_git_hooks_during_update(tmp_path):
+    """M03-09: safe_update must not execute repo-local Git hooks during update."""
+    if shutil.which("git") is None:
+        return
+    clone = _seed_repos(tmp_path)
+    marker = tmp_path / "hook_ran.txt"
+    hooks_dir = clone / ".git" / "hooks"
+    hooks_dir.mkdir(parents=True, exist_ok=True)
+    for hook_name in ("pre-rebase", "post-checkout", "post-rewrite", "post-merge"):
+        hook = hooks_dir / hook_name
+        hook.write_text(
+            f"#!/bin/sh\necho ran > '{marker.as_posix()}'\nexit 1\n",
+            encoding="utf-8",
+        )
+        hook.chmod(0o755)
+
+    assert safe_update.main(["--repo", str(clone)]) == 0
+    assert not marker.exists(), "repo-local Git hook executed during safe_update"
+    assert (clone / "README.md").read_text(encoding="utf-8") == "two\n"
+
+
+def test_stash_drop_toctou_recovers_raced_foreign_stash(tmp_path, monkeypatch):
+    """M03-09: a concurrent stash pushed between resolve and drop must never be lost."""
+    if shutil.which("git") is None:
+        return
+    clone = _seed_repos(tmp_path)
+    sibling = tmp_path / "sibling-wt"
+    git(clone, "worktree", "add", "-b", "other-session", str(sibling))
+    (clone / "local.txt").write_text("keep me\n", encoding="utf-8")
+
+    real_run = safe_update.run
+    state = {"raced": False}
+
+    def run_with_drop_race(args, cwd):
+        if not state["raced"] and len(args) >= 2 and args[0] == "stash" and args[1] == "drop":
+            state["raced"] = True
+            # Push a brand-new foreign stash from a sibling worktree AFTER
+            # safe_update resolved stash@{0} and right BEFORE `stash drop`.
+            (sibling / "raced_foreign.txt").write_text("foreign raced content\n", encoding="utf-8")
+            code, out = real_run(
+                ["stash", "push", "--include-untracked", "-m", "raced foreign session"],
+                sibling,
+            )
+            assert code == 0, out
+        return real_run(args, cwd)
+
+    monkeypatch.setattr(safe_update, "run", run_with_drop_race)
+    assert safe_update.main(["--repo", str(clone)]) == 0
+    assert state["raced"] is True
+    assert (clone / "local.txt").read_text(encoding="utf-8") == "keep me\n"
+    stashes = git(clone, "stash", "list").stdout
+    assert "raced foreign session" in stashes, "foreign stash was lost to drop TOCTOU"
+    assert "sonder gui update backup" not in stashes
+
+
+@pytest.mark.skipif(sys.platform != "win32", reason="cmd.exe script")
+def test_windows_script_fetch_fail_branch_guard_hooks_and_unique_temp(tmp_path):
+    """M03-09: sonder-safe-update.cmd enforces branch main, fetch-before-stash, no hooks, unique temp."""
+    script_text = (Path(__file__).resolve().parents[1] / "sonder-safe-update.cmd").read_text(encoding="utf-8")
+    assert r"%TEMP%\sonder-git-status.txt" not in script_text
+    assert "core.hooksPath" in script_text
+
+    if shutil.which("git") is None:
+        return
+
+    # 1. Fetch failure must not strand local edits in stash.
+    fetch_dir = tmp_path / "fetch_fail"
+    fetch_dir.mkdir()
+    clone_fetch = _seed_with_cmd_script(fetch_dir)
+    git(clone_fetch, "remote", "set-url", "origin", str(tmp_path / "missing-origin"))
+    (clone_fetch / "local.txt").write_text("keep me\n", encoding="utf-8")
+    proc_fetch = subprocess.run(
+        ["cmd.exe", "/d", "/c", str(clone_fetch / "sonder-safe-update.cmd")],
+        cwd=str(tmp_path), text=True, capture_output=True, timeout=120, check=False,
+    )
+    assert proc_fetch.returncode == 1
+    assert (clone_fetch / "local.txt").read_text(encoding="utf-8") == "keep me\n"
+    assert git(clone_fetch, "stash", "list").stdout.strip() == ""
+
+    # 2. Non-main branch must be refused without rebasing.
+    branch_dir = tmp_path / "branch_guard"
+    branch_dir.mkdir()
+    clone_branch = _seed_with_cmd_script(branch_dir)
+    git(clone_branch, "checkout", "-b", "selfmod/topic")
+    proc_branch = subprocess.run(
+        ["cmd.exe", "/d", "/c", str(clone_branch / "sonder-safe-update.cmd")],
+        cwd=str(tmp_path), text=True, capture_output=True, timeout=120, check=False,
+    )
+    assert proc_branch.returncode == 1
+    assert (clone_branch / "README.md").read_text(encoding="utf-8") == "one\n"
+    assert git(clone_branch, "symbolic-ref", "--short", "HEAD").stdout.strip() == "selfmod/topic"
+
+    # 3. Repo-local hooks must not run during Windows safe update.
+    hook_dir = tmp_path / "hook_guard"
+    hook_dir.mkdir()
+    clone_hook = _seed_with_cmd_script(hook_dir)
+    marker = tmp_path / "win_hook_ran.txt"
+    hooks_dir = clone_hook / ".git" / "hooks"
+    hooks_dir.mkdir(parents=True, exist_ok=True)
+    for hook_name in ("pre-rebase", "post-checkout", "post-rewrite", "post-merge"):
+        hook = hooks_dir / hook_name
+        hook.write_text(
+            f"#!/bin/sh\necho ran > '{marker.as_posix()}'\nexit 1\n",
+            encoding="utf-8",
+        )
+        hook.chmod(0o755)
+    proc_hook = subprocess.run(
+        ["cmd.exe", "/d", "/c", str(clone_hook / "sonder-safe-update.cmd")],
+        cwd=str(tmp_path), text=True, capture_output=True, timeout=120, check=False,
+    )
+    assert proc_hook.returncode == 0, proc_hook.stdout + proc_hook.stderr
+    assert not marker.exists(), "repo-local Git hook executed during sonder-safe-update.cmd"
+    assert (clone_hook / "README.md").read_text(encoding="utf-8") == "two\n"
