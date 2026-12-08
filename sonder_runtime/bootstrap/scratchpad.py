@@ -35,13 +35,7 @@ def resolve_owner(explicit_owner: str | None = None) -> str:
     """Resolve the effective caller owner without trusting model-supplied inputs."""
     if explicit_owner and str(explicit_owner).strip():
         return str(explicit_owner).strip()
-    op = current_operation_context()
-    if op is not None:
-        for attr in ("owner_id", "principal", "account_id"):
-            val = getattr(op, attr, None)
-            if val and str(val).strip():
-                return str(val).strip()
-    return str(_approval_ledger.current_owner() or "local")
+    return _approval_ledger.owner_for_context(current_operation_context())
 
 
 def get_store(*, config: Any = None, home: str | Path | None = None) -> ScratchpadStore:

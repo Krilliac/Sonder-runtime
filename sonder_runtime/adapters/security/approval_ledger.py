@@ -71,6 +71,7 @@ from sonder_runtime.adapters.persistence.owned_sqlite import connect as owned_sq
 
 import contextlib
 import contextvars
+import hashlib
 import json
 import re
 import secrets
@@ -81,6 +82,7 @@ from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import Callable, Iterator, Sequence, Union
 
+from ...application.context import LOCAL_OWNER
 from ...platform import paths as runtime_paths
 
 DEFAULT_TTL_SECONDS = 900
@@ -215,6 +217,44 @@ def operator_scope() -> contextlib.AbstractContextManager[None]:
 
 def current_owner() -> str:
     return _OWNER_SCOPE.get() or ""
+
+
+def canonical_account_owner(principal: str) -> str:
+    """Map a non-local principal id to the same ``ap-<sha256>`` key as ``mode_scope``."""
+    raw = str(principal or "").strip()
+    if not raw:
+        return ""
+    if raw.startswith("ap-"):
+        return raw
+    prefixed = raw if raw.startswith("account:") else f"account:{raw}"
+    return "ap-" + hashlib.sha256(prefixed.encode("utf-8")).hexdigest()
+
+
+def owner_for_context(context: object | None) -> str:
+    """Resolve the effective owner key from an OperationContext and ledger scope.
+
+    Non-local ``OperationContext.principal_id`` values are canonicalized to the
+    same ``ap-<sha256>`` key that ``permission_modes.mode_scope`` binds for
+    ``account:`` principals, preventing collisions with the local ``"local"``
+    bucket or leakage across an unrelated ledger scope. Single-owner local
+    contexts (``principal_id == LOCAL_OWNER``) defer to
+    ``current_owner() or "local"``.
+    """
+    if context is not None:
+        principal_id = getattr(context, "principal_id", None)
+        principal = str(principal_id).strip() if principal_id else ""
+        if principal:
+            auth_level = str(getattr(context, "auth_level", "local") or "local").strip()
+            if principal == LOCAL_OWNER or (
+                principal.lower() == "local" and auth_level == "local"
+            ):
+                return str(current_owner() or "local")
+            return canonical_account_owner(principal)
+        for attr in ("owner_id", "principal", "account_id"):
+            val = getattr(context, attr, None)
+            if val and str(val).strip():
+                return str(val).strip()
+    return str(current_owner() or "local")
 
 
 def operator_view() -> bool:

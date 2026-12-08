@@ -280,3 +280,61 @@ def test_executor_scratchpad_applies_config_redactor(tmp_path, monkeypatch):
     assert seen, "executor did not build the store with the configured redactor"
     on_disk = "".join(p.read_text(encoding="utf-8") for p in tmp_path.rglob("parity-note.md"))
     assert on_disk and "CANARY-7Q" not in on_disk
+
+
+def test_m01_02_resolve_owner_and_tool_executor_isolate_operation_context_principals(tmp_path, monkeypatch):
+    from dataclasses import replace
+    from sonder_runtime.adapters.security import approval_ledger
+    from sonder_runtime.adapters.tool_executor import ToolExecutorAdapter
+    from sonder_runtime.application.context import bind_operation_context, local_owner_context
+    from sonder_runtime.application.ports.tool_executor import ToolCall
+    from sonder_runtime.bootstrap.scratchpad import resolve_owner
+
+    monkeypatch.setenv("SONDER_STATE_HOME", str(tmp_path))
+    alice_ctx = replace(local_owner_context(correlation_id="m01-02-alice", source="http"), principal_id="alice", auth_level="developer")
+    bob_ctx = replace(local_owner_context(correlation_id="m01-02-bob", source="http"), principal_id="bob", auth_level="developer")
+    local_user_ctx = replace(local_owner_context(correlation_id="m01-02-local-user", source="http"), principal_id="local", auth_level="developer")
+
+    # resolve_owner honors OperationContext.principal_id, isolates from "local" and unrelated ledger owners.
+    with bind_operation_context(alice_ctx):
+        alice_owner = resolve_owner()
+        assert alice_owner != "local"
+        with approval_ledger.owner_scope("acct-bob-9999"):
+            assert resolve_owner() == alice_owner
+    with bind_operation_context(bob_ctx):
+        bob_owner = resolve_owner()
+        assert bob_owner not in ("local", alice_owner)
+    with bind_operation_context(local_user_ctx):
+        assert resolve_owner() != "local"
+
+    # Canonical owner matches mode_scope("account:alice") so HTTP chat and executor share one bucket.
+    import permission_modes
+    with permission_modes.mode_scope("account:alice", "sess-1"):
+        assert approval_ledger.current_owner() == alice_owner
+
+    executor = ToolExecutorAdapter()
+
+    # Scratchpad isolation across principals via ToolExecutorAdapter.
+    w = executor.execute(ToolCall("scratchpad_write", {"name": "secret-note", "content": "alice only"}), alice_ctx)
+    assert w.ok is True, w.output
+    r_alice = executor.execute(ToolCall("scratchpad_read", {"name": "secret-note"}), alice_ctx)
+    assert r_alice.ok is True and r_alice.evidence.get("content") == "alice only"
+    r_bob = executor.execute(ToolCall("scratchpad_read", {"name": "secret-note"}), bob_ctx)
+    assert r_bob.ok is False
+    r_local = executor.execute(ToolCall("scratchpad_read", {"name": "secret-note"}), local_owner_context(correlation_id="m01-02-local"))
+    assert r_local.ok is False
+
+    # Reasoning board isolation across principals and ledger-scope fallback via ToolExecutorAdapter.
+    board_id = "m01-02-board"
+    rb_init = executor.execute(ToolCall("reasoning_board", {"action": "init", "board_id": board_id, "goal": "alice goal"}), alice_ctx)
+    assert rb_init.ok is True, rb_init.output
+    rb_bob = executor.execute(ToolCall("reasoning_board", {"action": "summary", "board_id": board_id}), bob_ctx)
+    assert rb_bob.evidence.get("goal", "") != "alice goal"
+    rb_local = executor.execute(ToolCall("reasoning_board", {"action": "summary", "board_id": board_id}), local_owner_context(correlation_id="m01-02-rb-local"))
+    assert rb_local.evidence.get("goal", "") != "alice goal"
+
+    with approval_ledger.owner_scope("ledger-scoped-owner"):
+        rb_scoped = executor.execute(ToolCall("reasoning_board", {"action": "init", "board_id": "m01-02-scoped", "goal": "scoped goal"}), local_owner_context(correlation_id="m01-02-rb-scoped"))
+        assert rb_scoped.ok is True
+    rb_unscoped = executor.execute(ToolCall("reasoning_board", {"action": "summary", "board_id": "m01-02-scoped"}), local_owner_context(correlation_id="m01-02-rb-unscoped"))
+    assert rb_unscoped.evidence.get("goal", "") != "scoped goal"
