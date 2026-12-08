@@ -263,7 +263,7 @@ child on every platform (`bootstrap_engine.py:444-447`).
 Python, in order: `SONDER_PYTHON`; the engine bundle's bundled Python; the
 checkout's `venv` (`venv\Scripts\python.exe`, or `venv/bin/python3`); then
 `python.exe`/`py.exe` (Windows) or `python3`/`python` (POSIX) on `PATH`
-(`sonder-runtime.cmd:23-73`, `sonder-runtime.sh:43-110`). The engine bundle is
+(`sonder-runtime.cmd:24-82`, `sonder-runtime.sh:43-122`). The engine bundle is
 `SONDER_ENGINE_BUNDLE` if set, else `engine/<platform>/ENGINE-BUNDLE.json` or
 `engine/ENGINE-BUNDLE.json` in the checkout. Before anything from a bundle is
 selected, the first non-bundled interpreter in that list (`SONDER_PYTHON`, the
@@ -274,14 +274,27 @@ public key). A bundle that fails, or that no such interpreter exists to check,
 is refused: the script prints the reason on stderr, clears `SONDER_PYTHON` and
 `SONDER_OLLAMA_EXE` and returns 4. On a machine with no Python of its own, set
 `SONDER_ENGINE_BUNDLE_ALLOW_UNVERIFIED=1` to run the bundle unverified; the
-script then prints a warning on every launch. When the bundled Python is
-selected the script sets `PYTHONDONTWRITEBYTECODE=1`, because bytecode written
-into the sealed bundle would fail the next launch's check. With a bundle that ships Ollama,
+script then prints a warning on every launch. A verified bundle's token (a
+digest of the manifest and each sealed file's size and modification time) is
+exported as `SONDER_ENGINE_BUNDLE_VERIFIED`, so the processes the launch
+starts check that nothing changed instead of hashing every file, model blobs
+included, again (`engine_bundle.py` `_load_verified_once`); a process that has
+no matching token hashes the bundle once and remembers it.
+
+Nothing may write into the sealed bundle. `scripts/assemble_engine_bundle.py`
+therefore seals hash-checked bytecode (`compileall --invalidation-mode
+checked-hash`) for every module of the bundled Python: an interpreter loads it
+and never rewrites it, including the runtime's many `python -I` children, which
+ignore `PYTHONDONTWRITEBYTECODE`. The launchers still set
+`PYTHONDONTWRITEBYTECODE=1` when they select the bundled Python, and
+`sonder_headless.py` starts a server on it with `-B`. A bundle assembled before
+sealed bytecode existed fails its check after the first run, with a message
+naming the `__pycache__` file; rebuild it. With a bundle that ships Ollama,
 `SONDER_OLLAMA_EXE` points at it, `OLLAMA_MODELS` defaults to
 `<sonder-home>/ollama-models` and `OLLAMA_NO_CLOUD=1`; otherwise
 `SONDER_OLLAMA_EXE` defaults to the literal `ollama` on Windows
-(`sonder-runtime.cmd:81`) and, on POSIX, to the path `command -v ollama`
-resolves, or empty when none is found (`sonder-runtime.sh:118`). `SONDER_HOME`
+(`sonder-runtime.cmd:90`) and, on POSIX, to the path `command -v ollama`
+resolves, or empty when none is found (`sonder-runtime.sh:130`). `SONDER_HOME`
 defaults to `%LOCALAPPDATA%\sonder` (else `%USERPROFILE%\.sonder`) on
 Windows. On POSIX, `$XDG_DATA_HOME/sonder` wins on every platform, including
 macOS (`sonder-runtime.sh:6-7`); otherwise it is
@@ -390,6 +403,12 @@ Detects RAM/GPU, picks a base model, makes sure the Python dependencies from
 | `--max-system-ram` | `SONDER_MAX_SYSTEM_RAM_GB` | Cap system RAM (GB) used for planning. |
 | `--offline` | off (on when a bundle is present for models) | Never use pip or an Ollama registry. |
 | `--bundle DIR` | auto-discovered | Directory containing `ENGINE-BUNDLE.json`. |
+
+It never runs pip with the bundled Python of a sealed engine bundle: pip would
+change sealed files and every launcher would then refuse the bundle. When that
+runtime does not meet `requirements-runtime.txt` (a different runtime contract
+or drifted pins) it exits 3 and says to rebuild the bundle from this checkout
+with `scripts/assemble_engine_bundle.py`.
 
 Exit codes: `0` ok; `2` Ollama could not be started; `3` Python dependencies
 could not be installed or verified; `4` invalid bundle, model selection or

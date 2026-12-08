@@ -33,6 +33,14 @@ SCHEMA_VERSION = 2
 MAX_MANIFEST_BYTES = 4 * 1024 * 1024
 ENGINE_BUNDLE_ENV = "SONDER_ENGINE_BUNDLE"
 ENGINE_BUNDLE_PUBLIC_KEY_ENV = "SONDER_ENGINE_BUNDLE_PUBLIC_KEY"
+# Set by sonder-runtime.{cmd,sh} to the `verification_token` of the bundle it
+# has just hash-verified, so the processes that launch inherits do not hash
+# every sealed file (model blobs included) again.
+ENGINE_BUNDLE_VERIFIED_ENV = "SONDER_ENGINE_BUNDLE_VERIFIED"
+_VERIFICATION_TOKEN_PREFIX = "v1:"
+# Tokens of bundles this process has hash-verified itself. Only ever grows by
+# whole-string adds, which the GIL makes atomic; read from any thread.
+_verified_tokens: set[str] = set()
 _SHA256_RE = re.compile(r"[0-9a-f]{64}")
 _MODEL_NAME_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9._/-]*(?::[A-Za-z0-9][A-Za-z0-9._-]*)?")
 
@@ -465,6 +473,14 @@ def load_engine_bundle(
         extras = sorted(actual_bundle_files - sealed_keys)
         missing = sorted(sealed_keys - actual_bundle_files)
         detail = extras[0] if extras else missing[0]
+        bytecode = next((item for item in extras if _is_bytecode_cache(item)), None)
+        if bytecode is not None:
+            raise ValueError(
+                f"engine bundle is not sealed exactly: {bytecode}: a Python "
+                "interpreter wrote bytecode into the sealed bundle. Bundles "
+                "assembled before sealed bytecode was added ship no .pyc files; "
+                "rebuild this one with scripts/assemble_engine_bundle.py"
+            )
         raise ValueError(f"engine bundle is not sealed exactly: {detail}")
 
     for model in (*base_models, embedding_model):
@@ -506,7 +522,77 @@ def discover_engine_bundle(
         seen.add(key)
         manifest = candidate if candidate.name == MANIFEST_NAME else candidate / MANIFEST_NAME
         if manifest.is_file():
-            return load_engine_bundle(candidate, verify_hashes=verify_hashes)
+            if not verify_hashes:
+                return load_engine_bundle(candidate, verify_hashes=False)
+            return _load_verified_once(candidate)
+    return None
+
+
+def _is_bytecode_cache(relative_posix: str) -> bool:
+    parts = relative_posix.split("/")
+    return "__pycache__" in parts[:-1] or parts[-1].endswith((".pyc", ".pyo"))
+
+
+def verification_token(bundle: EngineBundle) -> str:
+    """A cheap fingerprint of a loaded bundle's current on-disk state.
+
+    It binds the bundle root and manifest digest to each sealed file's size and
+    modification time (plus inode, device and inode-change time on POSIX, where
+    a process cannot set those). Computing it stats every sealed file but reads
+    none, so it lets a process skip re-hashing a bundle another process of the
+    same launch has just hash-verified, and re-hash it if anything changed.
+
+    It detects change, not tampering by someone who can also restore
+    modification times: Windows lets the file's owner set those. That user can
+    already rewrite the unsealed runtime code beside the bundle, so the token
+    adds no trust the launch did not already have.
+    """
+    digest = hashlib.sha256()
+    # realpath, so a launcher's %~dp0 spelling and the runtime's resolved
+    # checkout path name the same bundle.
+    digest.update(os.fsencode(os.path.normcase(os.path.realpath(bundle.root))))
+    digest.update(b"\0" + bundle.manifest_sha256.encode("ascii"))
+    for record in sorted(bundle.files, key=lambda item: item.relative.as_posix()):
+        info = (bundle.root / record.relative).stat()
+        fields = [record.relative.as_posix(), info.st_size, info.st_mtime_ns]
+        if os.name != "nt":
+            fields.extend((info.st_ino, info.st_dev, info.st_ctime_ns))
+        digest.update(b"\0" + os.fsencode("\x1f".join(str(field) for field in fields)))
+    return _VERIFICATION_TOKEN_PREFIX + digest.hexdigest()
+
+
+def _load_verified_once(candidate: Path) -> EngineBundle:
+    """Load *candidate* with full hash verification at most once per launch.
+
+    The structural load (manifest, signature when a key is configured, sizes,
+    exact seal of the file set, model manifests) always runs. Content hashing
+    is skipped only when this process already hash-verified the bundle in its
+    current state, or when the launcher that started it did and exported the
+    matching token in ``SONDER_ENGINE_BUNDLE_VERIFIED``.
+    """
+    bundle = load_engine_bundle(candidate, verify_hashes=False)
+    token = verification_token(bundle)
+    if token in _verified_tokens or os.environ.get(ENGINE_BUNDLE_VERIFIED_ENV, "") == token:
+        return bundle
+    bundle = load_engine_bundle(candidate, verify_hashes=True)
+    _verified_tokens.add(verification_token(bundle))
+    return bundle
+
+
+def containing_bundle_root(path: str | os.PathLike[str]) -> Path | None:
+    """The engine bundle directory that holds *path*, or None.
+
+    A bare command name is looked up on PATH first. Used to recognise the
+    bundled interpreter wherever it was chosen from (SONDER_PYTHON or
+    discovery) so nothing writes into its sealed tree.
+    """
+    raw = os.fspath(path)
+    if raw and not os.path.dirname(raw):
+        raw = shutil.which(raw) or raw
+    current = Path(raw).expanduser().absolute()
+    for directory in (current, *current.parents):
+        if (directory / MANIFEST_NAME).is_file():
+            return directory
     return None
 
 
@@ -651,13 +737,24 @@ def main(argv: list[str] | None = None) -> int:
         default="",
         help="optional Ed25519 public key PEM for detached manifest signature verification",
     )
+    parser.add_argument(
+        "--print-token",
+        action="store_true",
+        help=(
+            "after a successful verification print the bundle's verification "
+            f"token (for {ENGINE_BUNDLE_VERIFIED_ENV}) on stdout"
+        ),
+    )
     args = parser.parse_args(argv)
     pubkey = Path(args.public_key).expanduser() if args.public_key.strip() else None
     try:
-        load_engine_bundle(args.verify, verify_hashes=True, public_key=pubkey)
-    except ValueError as exc:
+        bundle = load_engine_bundle(args.verify, verify_hashes=True, public_key=pubkey)
+        token = verification_token(bundle)
+    except (OSError, ValueError) as exc:
         print(f"[sonder] engine bundle verification failed: {exc}", file=sys.stderr)
         return 4
+    if args.print_token:
+        print(token)
     return 0
 
 

@@ -695,3 +695,213 @@ def test_sh_launcher_bundle_survives_a_real_interpreter_run(tmp_path):
     )
     assert second.returncode == 0, second.stdout + second.stderr
     engine_bundle.load_engine_bundle(bundle, verify_hashes=True)
+
+
+def _reseal(root: Path) -> None:
+    """Re-seal every file now in a make_bundle tree, keeping executable flags."""
+    manifest_path = root / engine_bundle.MANIFEST_NAME
+    manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+    executables = {item["path"] for item in manifest["files"] if item["executable"]}
+    rels = sorted(
+        path.relative_to(root).as_posix()
+        for path in root.rglob("*")
+        if path.is_file() and path.name != engine_bundle.MANIFEST_NAME
+    )
+    manifest["files"] = [_record(root, rel, executable=rel in executables) for rel in rels]
+    manifest_path.write_text(
+        json.dumps(manifest, indent=2, sort_keys=True) + "\n", encoding="utf-8"
+    )
+
+
+def _bundle_snapshot(root: Path) -> dict[str, str]:
+    return {
+        path.relative_to(root).as_posix(): hashlib.sha256(path.read_bytes()).hexdigest()
+        for path in root.rglob("*")
+        if path.is_file()
+    }
+
+
+def test_sealed_bytecode_survives_an_isolated_child(tmp_path):
+    """Review G03: `python -I` children must not write into the sealed bundle.
+
+    The runtime starts many `sys.executable -I ...` children. -I implies -E,
+    so they ignore PYTHONDONTWRITEBYTECODE and, against a bundle that ships
+    no bytecode, write __pycache__ into it; every later launch then refused
+    the bundle. The assembler now seals hash-checked bytecode, which a child
+    loads and never rewrites whatever its flags. The host interpreter stands
+    in for the bundled one: both import from the bundle's Lib the same way.
+    """
+    import subprocess
+    import sys
+
+    from scripts import assemble_engine_bundle as assembler
+
+    root = make_bundle(tmp_path / "bundle")
+    lib = root / "runtime" / "python" / "Lib"
+    _seal_extra_file(root, "runtime/python/Lib/sonder_bundle_probe.py", b"VALUE = 1\n")
+    child = [
+        sys.executable, "-I", "-c",
+        (
+            f"import sys; sys.path.insert(0, {str(lib)!r}); "
+            "import sonder_bundle_probe; assert sonder_bundle_probe.VALUE == 1"
+        ),
+    ]
+    env = {**os.environ, "PYTHONDONTWRITEBYTECODE": "1"}
+    env.pop("PYTHONPYCACHEPREFIX", None)
+
+    # Control: without sealed bytecode the isolated child writes a cache even
+    # with PYTHONDONTWRITEBYTECODE=1, and the seal then fails with guidance.
+    subprocess.run(child, env=env, check=True, timeout=60)
+    assert list(lib.rglob("__pycache__/*.pyc")), "control: -I child wrote no bytecode"
+    with pytest.raises(ValueError, match="not sealed exactly.*rebuild"):
+        engine_bundle.load_engine_bundle(root, verify_hashes=True)
+    for cached in lib.rglob("__pycache__/*.pyc"):
+        cached.unlink()
+
+    assembler._precompile_python_bytecode(Path(sys.executable), root / "runtime" / "python")
+    sealed = list(lib.rglob("__pycache__/*.pyc"))
+    assert sealed, "the assembler sealed no bytecode"
+    assert str(tmp_path).encode() not in sealed[0].read_bytes(), "build path leaked into .pyc"
+    _reseal(root)
+    engine_bundle.load_engine_bundle(root, verify_hashes=True)
+    before = _bundle_snapshot(root)
+
+    for _ in range(2):
+        subprocess.run(child, env=env, check=True, timeout=60)
+        subprocess.run(child[:1] + ["-I", "-B"] + child[2:], env=env, check=True, timeout=60)
+
+    assert _bundle_snapshot(root) == before, "an isolated child changed the sealed bundle"
+    engine_bundle.load_engine_bundle(root, verify_hashes=True)
+
+
+def test_discover_hashes_a_bundle_once_per_launch(tmp_path, monkeypatch):
+    """Review G03: one launch must not hash every sealed file several times.
+
+    The launcher verifies and exports SONDER_ENGINE_BUNDLE_VERIFIED; the
+    processes it starts (python_exe, runtime_environment, `engine`) reuse it,
+    and a process re-hashes only when the bundle's files changed since.
+    """
+    root = make_bundle(tmp_path)
+    monkeypatch.setenv(engine_bundle.ENGINE_BUNDLE_ENV, str(root))
+    monkeypatch.delenv(engine_bundle.ENGINE_BUNDLE_VERIFIED_ENV, raising=False)
+    monkeypatch.setattr(engine_bundle, "_verified_tokens", set())
+    hashed = []
+    real_sha256_file = engine_bundle.sha256_file
+
+    def counting_sha256_file(path):
+        hashed.append(Path(path))
+        return real_sha256_file(path)
+
+    monkeypatch.setattr(engine_bundle, "sha256_file", counting_sha256_file)
+    sealed = len(engine_bundle.load_engine_bundle(root, verify_hashes=False).files)
+
+    # In-process: the second discovery reuses the first one's verification.
+    engine_bundle.discover_engine_bundle(tmp_path / "unrelated")
+    assert len(hashed) == sealed
+    engine_bundle.discover_engine_bundle(tmp_path / "unrelated")
+    assert len(hashed) == sealed
+
+    # Across processes: the launcher's token stands in for a fresh process's own hashing.
+    monkeypatch.setattr(engine_bundle, "_verified_tokens", set())
+    import contextlib
+    import io
+
+    out = io.StringIO()
+    with contextlib.redirect_stdout(out):
+        assert engine_bundle.main(["--verify", str(root), "--print-token"]) == 0
+    token = out.getvalue().strip()
+    assert token.startswith("v1:")
+    monkeypatch.setattr(engine_bundle, "_verified_tokens", set())
+    monkeypatch.setenv(engine_bundle.ENGINE_BUNDLE_VERIFIED_ENV, token)
+    hashed.clear()
+    engine_bundle.discover_engine_bundle(tmp_path / "unrelated")
+    assert hashed == []
+
+    # A same-size change after verification invalidates the token: full re-hash.
+    manifest = json.loads((root / engine_bundle.MANIFEST_NAME).read_text(encoding="utf-8"))
+    python_path = root / manifest["runtime"]["python"]
+    original = python_path.read_bytes()
+    stat_before = python_path.stat()
+    python_path.write_bytes(bytes([original[0] ^ 0xFF]) + original[1:])
+    os.utime(python_path, ns=(stat_before.st_atime_ns, stat_before.st_mtime_ns + 1_000_000))
+    with pytest.raises(ValueError, match="hash mismatch"):
+        engine_bundle.discover_engine_bundle(tmp_path / "unrelated")
+
+
+@pytest.mark.skipif(os.name != "nt", reason="cmd.exe launcher")
+def test_cmd_launcher_exports_the_verification_token(tmp_path):
+    """Review G03: sonder-runtime.cmd passes its verification on to its children."""
+    import subprocess
+    import sys
+
+    root = _copy_launcher_tree(tmp_path / "root")
+    bundle = make_bundle(tmp_path / "bundle")
+    env = _launcher_env(
+        bundle, str(Path(sys.executable).parent) + os.pathsep + os.environ.get("PATH", "")
+    )
+    env[engine_bundle.ENGINE_BUNDLE_VERIFIED_ENV] = "v1:stale"
+    probe_bat = tmp_path / "probe.cmd"
+    probe_bat.write_text(
+        f'@echo off\r\ncall "{root / "sonder-runtime.cmd"}"\r\n'
+        'set "RC=%ERRORLEVEL%"\r\n'
+        "echo TOKEN=%SONDER_ENGINE_BUNDLE_VERIFIED%\r\n"
+        "exit /b %RC%\r\n",
+        encoding="utf-8",
+    )
+
+    proc = subprocess.run(
+        ["cmd", "/c", str(probe_bat)], env=env, cwd=str(tmp_path),
+        capture_output=True, text=True, timeout=60, check=False,
+    )
+    assert proc.returncode == 0, proc.stdout + proc.stderr
+    expected = engine_bundle.verification_token(engine_bundle.load_engine_bundle(bundle))
+    assert f"TOKEN={expected}" in proc.stdout
+
+    _write(bundle / "runtime" / "python" / "Lib" / "planted.py", b"x = 1\n")
+    refused = subprocess.run(
+        ["cmd", "/c", str(probe_bat)], env=env, cwd=str(tmp_path),
+        capture_output=True, text=True, timeout=60, check=False,
+    )
+    assert refused.returncode == 4, refused.stdout + refused.stderr
+    assert "v1:" not in refused.stdout, "a stale or failed token survived a refused launch"
+
+
+@pytest.mark.skipif(os.name == "nt", reason="POSIX launcher")
+def test_sh_launcher_exports_the_verification_token(tmp_path):
+    """Review G03: sonder-runtime.sh passes its verification on to its children."""
+    import shutil
+    import subprocess
+    import sys
+
+    shell = shutil.which("sh")
+    assert shell, "sh is required for the POSIX launcher test"
+    root = _copy_launcher_tree(tmp_path / "root")
+    bundle = make_bundle(tmp_path / "bundle")
+    (bundle / "runtime" / "python" / "python3").chmod(0o755)
+    (bundle / "runtime" / "ollama" / "ollama").chmod(0o755)
+    tools = _posix_tool_dir(tmp_path / "tools")
+    host_dir = tmp_path / "host"
+    host_dir.mkdir()
+    (host_dir / "python3").symlink_to(sys.executable)
+    env = _launcher_env(bundle, str(host_dir) + os.pathsep + str(tools))
+    env[engine_bundle.ENGINE_BUNDLE_VERIFIED_ENV] = "v1:stale"
+    script = (
+        '. ./sonder-runtime.sh; rc=$?; '
+        'echo "TOKEN=${SONDER_ENGINE_BUNDLE_VERIFIED:-}"; exit $rc'
+    )
+
+    proc = subprocess.run(
+        [shell, "-c", script, str(root / "sonder-runtime.sh")], env=env, cwd=str(root),
+        capture_output=True, text=True, timeout=60, check=False,
+    )
+    assert proc.returncode == 0, proc.stdout + proc.stderr
+    expected = engine_bundle.verification_token(engine_bundle.load_engine_bundle(bundle))
+    assert f"TOKEN={expected}" in proc.stdout
+
+    _write(bundle / "runtime" / "python" / "lib" / "planted.py", b"x = 1\n")
+    refused = subprocess.run(
+        [shell, "-c", script, str(root / "sonder-runtime.sh")], env=env, cwd=str(root),
+        capture_output=True, text=True, timeout=60, check=False,
+    )
+    assert refused.returncode == 4, refused.stdout + refused.stderr
+    assert "v1:" not in refused.stdout, "a stale or failed token survived a refused launch"

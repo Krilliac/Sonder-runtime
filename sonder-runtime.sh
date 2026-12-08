@@ -54,6 +54,8 @@ if [ -z "$sonder_host_python" ]; then
 fi
 
 sonder_verify_rc=0
+sonder_verify_token=
+unset SONDER_ENGINE_BUNDLE_VERIFIED
 if [ -n "$SONDER_ENGINE_ROOT" ] && [ -z "$sonder_host_python" ]; then
   # No trusted interpreter can verify the bundle, and the bundled Python cannot
   # vouch for itself. Refuse unless the operator opted in explicitly.
@@ -65,14 +67,23 @@ if [ -n "$SONDER_ENGINE_ROOT" ] && [ -z "$sonder_host_python" ]; then
     sonder_verify_rc=4
   fi
 elif [ -n "$SONDER_ENGINE_ROOT" ]; then
+  # The verifier prints the bundle's verification token only after every file
+  # hashed clean. Child processes reuse it instead of hashing the bundle again.
   if [ -n "${SONDER_ENGINE_BUNDLE_PUBLIC_KEY:-}" ]; then
-    "$sonder_host_python" -I -B "$SONDER_RUNTIME_ROOT/runtime/engine_bundle.py" \
+    sonder_verify_token=$("$sonder_host_python" -I -B "$SONDER_RUNTIME_ROOT/runtime/engine_bundle.py" \
       --verify "$SONDER_ENGINE_ROOT" --public-key "$SONDER_ENGINE_BUNDLE_PUBLIC_KEY" \
-      || sonder_verify_rc=$?
+      --print-token) || sonder_verify_rc=$?
   else
-    "$sonder_host_python" -I -S -B "$SONDER_RUNTIME_ROOT/runtime/engine_bundle.py" \
-      --verify "$SONDER_ENGINE_ROOT" \
-      || sonder_verify_rc=$?
+    sonder_verify_token=$("$sonder_host_python" -I -S -B "$SONDER_RUNTIME_ROOT/runtime/engine_bundle.py" \
+      --verify "$SONDER_ENGINE_ROOT" --print-token) || sonder_verify_rc=$?
+  fi
+  case "$sonder_verify_token" in
+    v1:*) ;;
+    *) [ "$sonder_verify_rc" -ne 0 ] || sonder_verify_rc=4 ;;
+  esac
+  if [ "$sonder_verify_rc" -eq 0 ]; then
+    SONDER_ENGINE_BUNDLE_VERIFIED=$sonder_verify_token
+    export SONDER_ENGINE_BUNDLE_VERIFIED
   fi
   if [ "$sonder_verify_rc" -ne 0 ]; then
     echo "[sonder] ERROR: engine bundle failed integrity verification: $SONDER_ENGINE_ROOT" >&2
@@ -82,7 +93,7 @@ if [ "$sonder_verify_rc" -ne 0 ]; then
   SONDER_ENGINE_ROOT=""
   SONDER_PYTHON=""
   SONDER_OLLAMA_EXE=""
-  unset sonder_platform sonder_arch sonder_identity sonder_configured_python sonder_host_python sonder_verify_rc candidate
+  unset sonder_platform sonder_arch sonder_identity sonder_configured_python sonder_host_python sonder_verify_rc sonder_verify_token candidate
   unset sonder_native_home sonder_legacy_home
   return 4 2>/dev/null || exit 4
 fi
@@ -96,9 +107,10 @@ if [ -z "$SONDER_PYTHON" ] && [ -n "$SONDER_ENGINE_ROOT" ]; then
     "$SONDER_ENGINE_ROOT/runtime/python/python"; do
     if [ -x "$candidate" ]; then
       SONDER_PYTHON=$candidate
-      # The bundle ships its stdlib as .py files without bytecode and is
-      # sealed exactly, so a __pycache__ written into it would fail the next
-      # launch's verification. Never let the bundled interpreter write bytecode.
+      # The bundle is sealed exactly. scripts/assemble_engine_bundle.py seals
+      # hash-checked bytecode for every module it ships, so no interpreter,
+      # including `python -I` children that ignore this variable, writes any.
+      # The variable stays as a second guard for non-isolated children.
       PYTHONDONTWRITEBYTECODE=1
       export PYTHONDONTWRITEBYTECODE
       break
@@ -120,5 +132,5 @@ fi
 
 export SONDER_RUNTIME_ROOT SONDER_HOME SONDER_ENGINE_ROOT
 export SONDER_PYTHON SONDER_OLLAMA_EXE OLLAMA_MODELS OLLAMA_NO_CLOUD PATH
-unset sonder_platform sonder_arch sonder_identity sonder_configured_python sonder_host_python sonder_verify_rc candidate
+unset sonder_platform sonder_arch sonder_identity sonder_configured_python sonder_host_python sonder_verify_rc sonder_verify_token candidate
 unset sonder_native_home sonder_legacy_home

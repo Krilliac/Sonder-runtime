@@ -13,6 +13,7 @@ if not defined SONDER_HOME (
 set "SONDER_ENGINE_ID=windows-x86_64"
 if /I "%PROCESSOR_ARCHITECTURE%"=="ARM64" set "SONDER_ENGINE_ID=windows-arm64"
 set "SONDER_ENGINE_ROOT="
+set "SONDER_ENGINE_BUNDLE_VERIFIED="
 if defined SONDER_ENGINE_BUNDLE set "SONDER_ENGINE_ROOT=%SONDER_ENGINE_BUNDLE%"
 if not defined SONDER_ENGINE_ROOT if exist "%SONDER_RUNTIME_ROOT%engine\%SONDER_ENGINE_ID%\ENGINE-BUNDLE.json" set "SONDER_ENGINE_ROOT=%SONDER_RUNTIME_ROOT%engine\%SONDER_ENGINE_ID%"
 if not defined SONDER_ENGINE_ROOT if exist "%SONDER_RUNTIME_ROOT%engine\ENGINE-BUNDLE.json" set "SONDER_ENGINE_ROOT=%SONDER_RUNTIME_ROOT%engine"
@@ -44,15 +45,22 @@ echo [sonder] Install Python or set SONDER_PYTHON to a trusted interpreter. To r
 goto :sonder_refuse_bundle
 
 :sonder_verify_bundle
+rem The verifier prints the bundle's verification token only after every file
+rem hashed clean. Child processes reuse it instead of hashing the bundle again.
 if defined SONDER_ENGINE_BUNDLE_PUBLIC_KEY (
-  "%SONDER_HOST_PYTHON%" -I -B "%SONDER_RUNTIME_ROOT%runtime\engine_bundle.py" --verify "%SONDER_ENGINE_ROOT%" --public-key "%SONDER_ENGINE_BUNDLE_PUBLIC_KEY%"
+  for /f "usebackq delims=" %%T in (`""%SONDER_HOST_PYTHON%" -I -B "%SONDER_RUNTIME_ROOT%runtime\engine_bundle.py" --verify "%SONDER_ENGINE_ROOT%" --public-key "%SONDER_ENGINE_BUNDLE_PUBLIC_KEY%" --print-token"`) do set "SONDER_ENGINE_BUNDLE_VERIFIED=%%T"
 ) else (
-  "%SONDER_HOST_PYTHON%" -I -S -B "%SONDER_RUNTIME_ROOT%runtime\engine_bundle.py" --verify "%SONDER_ENGINE_ROOT%"
+  for /f "usebackq delims=" %%T in (`""%SONDER_HOST_PYTHON%" -I -S -B "%SONDER_RUNTIME_ROOT%runtime\engine_bundle.py" --verify "%SONDER_ENGINE_ROOT%" --print-token"`) do set "SONDER_ENGINE_BUNDLE_VERIFIED=%%T"
 )
-if not errorlevel 1 goto :sonder_select_python
+rem Two lines: %VAR:~0,3% of an undefined variable is not empty in cmd.
+if not defined SONDER_ENGINE_BUNDLE_VERIFIED goto :sonder_verify_failed
+if "%SONDER_ENGINE_BUNDLE_VERIFIED:~0,3%"=="v1:" goto :sonder_select_python
+
+:sonder_verify_failed
 echo [sonder] ERROR: engine bundle failed integrity verification: %SONDER_ENGINE_ROOT% 1>&2
 
 :sonder_refuse_bundle
+set "SONDER_ENGINE_BUNDLE_VERIFIED="
 set "SONDER_ENGINE_ROOT="
 set "SONDER_PYTHON="
 set "SONDER_OLLAMA_EXE="
@@ -65,9 +73,10 @@ set "SONDER_PYTHON=%SONDER_CONFIGURED_PYTHON%"
 set "SONDER_BUNDLED_PYTHON_SELECTED="
 if not defined SONDER_PYTHON if defined SONDER_ENGINE_ROOT if exist "%SONDER_ENGINE_ROOT%\runtime\python\python.exe" set "SONDER_BUNDLED_PYTHON_SELECTED=1"
 if defined SONDER_BUNDLED_PYTHON_SELECTED set "SONDER_PYTHON=%SONDER_ENGINE_ROOT%\runtime\python\python.exe"
-rem The bundle ships its stdlib as .py files without bytecode and is sealed
-rem exactly, so a __pycache__ written into it would fail the next launch's
-rem verification. Never let the bundled interpreter write bytecode.
+rem The bundle is sealed exactly. scripts/assemble_engine_bundle.py seals
+rem hash-checked bytecode for every module it ships, so no interpreter,
+rem including `python -I` children that ignore this variable, writes any. The
+rem variable stays as a second guard for non-isolated children.
 if defined SONDER_BUNDLED_PYTHON_SELECTED set "PYTHONDONTWRITEBYTECODE=1"
 set "SONDER_BUNDLED_PYTHON_SELECTED="
 if not defined SONDER_PYTHON if defined SONDER_HOST_PYTHON set "SONDER_PYTHON=%SONDER_HOST_PYTHON%"
