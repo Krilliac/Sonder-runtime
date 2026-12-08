@@ -34,6 +34,7 @@ from ..adapters.inference import ollama_endpoint
 from ..adapters.inference.code_infill_gateway import SonderInferenceCodeInfillGateway
 from ..adapters.inference.ollama_vision import OllamaVisionGateway
 from ..adapters.inspection_executor import InspectionExecutorAdapter
+from ..application.ports.model_target import target_resolver_without_identity
 from ..adapters.local_observability import LocalObservabilitySink
 from ..adapters.model_gateway_factory import build_model_gateway
 from ..adapters.operations_event_sink import OperationsEventSink
@@ -2221,7 +2222,7 @@ def build_application(
         chat=ChatService(
             ServedTierGateway(raw_gateway, bindings=provider_bindings),
             session_capture_service,
-            chat_default_tier=lambda: target_resolver("sonder", None).tier_label or "sonder",
+            chat_default_tier=lambda: target_resolver_without_identity(target_resolver)("sonder", None).tier_label or "sonder",
             strict_alias_provider_available="ollama" in provider_bindings.required_providers,
             session_capture_factory=(
                 None

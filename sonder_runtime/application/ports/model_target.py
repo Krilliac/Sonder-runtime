@@ -48,6 +48,17 @@ class ModelTargetResolver(Protocol):
     def __call__(self, tier: str, strict: bool | None = None) -> ModelTarget: ...
 
 
+def target_resolver_without_identity(resolver):
+    """Return the resolver variant that skips prompt-identity probing.
+
+    Only the identity-aware route path (``resolve_route``) reads a target's
+    tokenizer/template. Plain generation and tool-lane checks read only the
+    model and tier label, so they use the variant a resolver publishes as
+    ``without_identity`` and fall back to the resolver itself.
+    """
+    return getattr(resolver, "without_identity", resolver)
+
+
 class ModelSystemBuilder(Protocol):
     """Compose request-scoped system text for an already resolved target."""
 
