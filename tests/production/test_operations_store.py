@@ -119,3 +119,74 @@ def test_prune_events(store):
     store.record_event(component="x", event_code="OLD", summary="old")
     # Nothing is older than 1 day yet.
     assert store.prune_events(retention_days=1) == 0
+
+
+def test_event_redacts_windows_paths_escaped_secrets_credential_keys_and_metadata(tmp_path):
+    win_root = r"C:\Work\private_repo"
+    quoted_secret = 'sec"ret\\value999'
+    plain_secret = "plainsecret999"
+    redactor = Redactor(
+        secret_values=(quoted_secret, plain_secret),
+        path_prefixes=(win_root,),
+    )
+    op_store = OperationsStore(str(tmp_path / "operations.db"), redactor=redactor)
+
+    evt = op_store.record_event(
+        component=f"comp-{plain_secret}",
+        event_code=f"code-{plain_secret}",
+        summary=f"failed in {win_root}\\src\\app.py",
+        detail={
+            "path": f"{win_root}\\src\\app.py",
+            "quoted_sec": quoted_secret,
+            "api_key": "raw_key_abcdef1234",
+            "other_field": "important_diag",
+        },
+        correlation_id=f"corr-{plain_secret}",
+        principal_id=f"user-{plain_secret}",
+        operation_id=f"op-{plain_secret}",
+    )
+
+    assert win_root not in evt.detail["path"]
+    assert "[WORKSPACE]" in evt.detail["path"]
+    assert quoted_secret not in evt.detail["quoted_sec"]
+    assert evt.detail["api_key"] == "[REDACTED]"
+    assert evt.detail["other_field"] == "important_diag"
+    for field_val in (evt.component, evt.event_code, evt.correlation_id, evt.principal_id, evt.operation_id):
+        assert field_val is not None and plain_secret not in field_val
+
+    # Verify DB rows and both readers (recent_events and list_events) are also clean,
+    # including a legacy unredacted row inserted directly into SQLite.
+    with sqlite3.connect(str(tmp_path / "operations.db")) as conn:
+        conn.execute(
+            "INSERT INTO operation_event (event_id, occurred_at_utc, component,"
+            " event_code, severity, correlation_id, principal_id, operation_id,"
+            " summary, detail_json, redaction_version)"
+            " VALUES ('evt_legacy', '2020-01-01T00:00:00Z', ?, ?, 'INFO', ?, ?, ?, ?, ?, 0)",
+            (
+                f"comp-{plain_secret}",
+                f"code-{plain_secret}",
+                f"corr-{plain_secret}",
+                f"user-{plain_secret}",
+                f"op-{plain_secret}",
+                f"legacy {win_root}\\a.py",
+                json.dumps({
+                    "path": f"{win_root}\\a.py",
+                    "quoted_sec": quoted_secret,
+                    "api_key": "raw_legacy_key_999",
+                    "keep": "still_here",
+                }),
+            ),
+        )
+
+    for reader_events in (op_store.recent_events(10), op_store.list_events(10)[0]):
+        legacy = next(e for e in reader_events if e.event_id == "evt_legacy")
+        assert win_root not in legacy.detail["path"]
+        assert quoted_secret not in legacy.detail["quoted_sec"]
+        assert legacy.detail["api_key"] == "[REDACTED]"
+        assert legacy.detail["keep"] == "still_here"
+        for field_val in (
+            legacy.component, legacy.event_code, legacy.correlation_id,
+            legacy.principal_id, legacy.operation_id,
+        ):
+            assert field_val is not None and plain_secret not in field_val
+
