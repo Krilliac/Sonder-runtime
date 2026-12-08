@@ -31,7 +31,6 @@ With no readable controls (no UIA, a custom-drawn surface) vision is the path.
 """
 from __future__ import annotations
 
-import inspect
 import json
 import time
 import uuid
@@ -285,22 +284,6 @@ def _focused_reason(act, focused, *, app: str, submit_on_enter_apps) -> tuple[st
     return reason, labels
 
 
-def _desktop_type_text(hwnd: int, text: str) -> None:
-    func = desktop.type_text
-    if "hwnd" in inspect.signature(func).parameters:
-        func(text, hwnd=hwnd)
-    else:
-        func(text)
-
-
-def _desktop_chord(hwnd: int, keys: tuple[str, ...]) -> None:
-    func = desktop.chord
-    if "hwnd" in inspect.signature(func).parameters:
-        func(keys, hwnd=hwnd)
-    else:
-        func(keys)
-
-
 def _act_on_control(tree, session, act, raw, method: str, px: int, py: int) -> None:
     if method == "invoke":
         tree.invoke(raw)
@@ -312,10 +295,10 @@ def _act_on_control(tree, session, act, raw, method: str, px: int, py: int) -> N
         tree.set_value(raw, act.text)
     elif method == "focus_type":
         tree.set_focus(raw)
-        _desktop_type_text(session.hwnd, act.text)
+        desktop.type_text(act.text, hwnd=session.hwnd)
     elif method == "focus_key":
         tree.set_focus(raw)
-        _desktop_chord(session.hwnd, act.chord)
+        desktop.chord(act.chord, hwnd=session.hwnd)
     else:
         desktop.pointer(session.hwnd, act.action, px, py, notches=act.scroll)
 
@@ -509,9 +492,9 @@ def perform(action: str, *, x=None, y=None, coords="normalized", text="", keys="
         if act.action in rules.POINTER_ACTIONS:
             desktop.pointer(session.hwnd, act.action, act.x, act.y, notches=act.scroll)
         elif act.action == "type":
-            _desktop_type_text(session.hwnd, act.text)
+            desktop.type_text(act.text, hwnd=session.hwnd)
         else:
-            _desktop_chord(session.hwnd, act.chord)
+            desktop.chord(act.chord, hwnd=session.hwnd)
         ctl.note_input(session)
         session.actions.append({"action": act.action, "label": act.label, "at": time.time()})
         return {"ok": True, "action": act.action, "x": act.x, "y": act.y,

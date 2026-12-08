@@ -19,6 +19,7 @@ class FakeDesktop:
 
     def __init__(self):
         self.calls = []
+        self.input_hwnds = []
         self.info = real_desktop.WindowInfo(7, "Inbox", "notepad.exe", 100, 0, 0, 1000, 500, False)
 
     def window(self, hwnd):
@@ -39,11 +40,13 @@ class FakeDesktop:
     def pointer(self, hwnd, action, x, y, notches=0):
         self.calls.append((action, x, y))
 
-    def type_text(self, text):
+    def type_text(self, text, hwnd=None):
         self.calls.append(("type", text))
+        self.input_hwnds.append(("type", hwnd))
 
-    def chord(self, keys):
+    def chord(self, keys, hwnd=None):
         self.calls.append(("chord", keys))
+        self.input_hwnds.append(("chord", hwnd))
 
 
 class Helper:
@@ -298,3 +301,48 @@ def test_m02_10_human_input_during_focus_stops_before_input(rig, monkeypatch):
         cu.perform("type", text="hello")
     assert [c for c in rig.desk.calls if c[0] == "type"] == []
 
+
+
+def test_m02_10_windows_chord_refuses_when_foreground_is_not_the_session_window(monkeypatch):
+    """M02-10: chord must raise TargetMoved and send nothing if hwnd is not in front."""
+    import contextlib
+
+    sent = []
+
+    class FakeUser32:
+        def GetForegroundWindow(self):
+            return 99
+
+        def SendInput(self, count, _ptr, _size):
+            sent.append(count)
+            return count
+
+        def MapVirtualKeyW(self, vk, _kind):
+            return vk
+
+    fake_api = types.SimpleNamespace(user32=FakeUser32())
+
+    @contextlib.contextmanager
+    def fake_pixels():
+        yield fake_api
+
+    monkeypatch.setattr(real_desktop, "_physical_pixels", fake_pixels)
+    with pytest.raises(real_desktop.TargetMoved, match="focus"):
+        real_desktop.chord(("ctrl", "a"), hwnd=7)
+    assert sent == []
+
+
+def test_m02_10_type_by_coordinates_passes_the_session_window(rig):
+    """M02-10: the x/y path hands the session hwnd to type_text for its foreground check."""
+    _start(rig)
+    out = cu.perform("type", text="hello")
+    assert out["ok"] and ("type", "hello") in rig.desk.calls
+    assert rig.desk.input_hwnds == [("type", 7)]
+
+
+def test_m02_10_key_by_coordinates_passes_the_session_window(rig):
+    """M02-10: the x/y path hands the session hwnd to chord for its foreground check."""
+    _start(rig)
+    out = cu.perform("key", keys="tab")
+    assert out["ok"] and ("chord", ("tab",)) in rig.desk.calls
+    assert rig.desk.input_hwnds == [("chord", 7)]
