@@ -22,6 +22,7 @@ from sonder_runtime.adapters.training.artifacts import (
     bounded_error,
     model_show_status,
     ollama_executable,
+    sanitized_training_env,
     sha256_file,
     show_identity,
     write_json_atomic,
@@ -331,6 +332,7 @@ def deploy_locked(
                 sys.executable, "-I", "-c", stage_script, manifest["base_hf"],
                 manifest["hf_revision"], str(verified_base),
             ],
+            env=sanitized_training_env(allow_hf_token=True, strip_python_paths=True),
             timeout=300,
         )
         base_config = verified_base / "config.json"
@@ -359,13 +361,9 @@ def deploy_locked(
             "--outfile", str(gguf), "--outtype", "f16",
             "--base", str(verified_base),
         ]
-        converter_env = os.environ.copy()
-        converter_env.pop("PYTHONPATH", None)
-        converter_env.pop("PYTHONHOME", None)
-        converter_env.update({
-            "PYTHONNOUSERSITE": "1",
-            "PYTHONDONTWRITEBYTECODE": "1",
-        })
+        converter_env = sanitized_training_env(
+            allow_hf_token=False, strip_python_paths=True,
+        )
         converted = run(
             command,
             cwd=staged_converter_root,

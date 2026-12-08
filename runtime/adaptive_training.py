@@ -484,7 +484,7 @@ def _start_training_locked(plan, *, confirmed=False, dry_run=False, resume=False
         "rollback_model": _list_value('ROLLBACK_MODEL'),
     }
     _write_state(state)
-    env = os.environ.copy()
+    env = _artifacts.sanitized_training_env(allow_hf_token=True, include_training_knobs=True)
     env.update({
         "SONDER_BASE": manifest["base_hf"],
         "SONDER_HF_REVISION": manifest["hf_revision"],

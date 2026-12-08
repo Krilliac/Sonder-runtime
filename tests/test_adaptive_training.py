@@ -2341,3 +2341,101 @@ def test_owner_release_preserves_distinct_explicit_model_tags(monkeypatch, tmp_p
     assert released, message
     assert not adaptive_training._shared_alias_paths()["owner"].exists()
     assert runtime_policy.load(create=False)["local_models"]["code"] == different
+
+
+def test_start_training_sanitizes_child_env_and_disables_hf_telemetry(
+    monkeypatch, tmp_path, enough_training_disk,
+):
+    secret_vars = {
+        "SONDER_API_KEY": "synth-sonder-api-secret-m0512",
+        "SONDER_AUTH_SECRET": "synth-auth-secret-m0512",
+        "OPENROUTER_API_KEY": "synth-openrouter-secret-m0512",
+        "SONDER_OPENAI_API_KEY": "synth-openai-secret-m0512",
+        "SONDER_ANTHROPIC_API_KEY": "synth-anthropic-secret-m0512",
+        "SONDER_INFERENCE_API_KEY": "synth-inference-secret-m0512",
+    }
+    for k, v in secret_vars.items():
+        monkeypatch.setenv(k, v)
+    monkeypatch.setenv("HF_HOME", str(tmp_path / "hf-cache"))
+    monkeypatch.setenv("HF_TOKEN", "hf_SyntheticM0512Token")
+    monkeypatch.delenv("HF_HUB_DISABLE_TELEMETRY", raising=False)
+    monkeypatch.delenv("DO_NOT_TRACK", raising=False)
+
+    data = tmp_path / "training.jsonl"
+    data.write_text(
+        '{"messages":[{"role":"user","content":"x"},{"role":"assistant","content":"y"}]}\n',
+        encoding="utf-8",
+    )
+    monkeypatch.setenv("SONDER_TRAINING_STATE", str(tmp_path / "state.json"))
+    monkeypatch.setenv("SONDER_DATA", str(data))
+    monkeypatch.setenv("SONDER_LORA_OUT", str(tmp_path / "lora"))
+
+    captured: dict[str, dict[str, str]] = {}
+
+    def runner(command, *, cwd, env):
+        captured["env"] = dict(env)
+        return SimpleNamespace(returncode=1)
+
+    plan = adaptive_training.build_plan(
+        profile(8, 32), adaptive_training.PlanOptions(gpu_index=0),
+    )
+    adaptive_training.start_training(plan, confirmed=True, runner=runner)
+    child_env = captured["env"]
+    leaked = [k for k in secret_vars if k in child_env]
+    assert leaked == [], f"secrets leaked into qlora_train.py env: {leaked}"
+    assert child_env.get("HF_HOME") == str(tmp_path / "hf-cache")
+    assert child_env.get("HF_TOKEN") == "hf_SyntheticM0512Token"
+    assert child_env.get("HF_HUB_DISABLE_TELEMETRY") == "1"
+    assert child_env.get("DO_NOT_TRACK") == "1"
+    assert child_env.get("SONDER_TRAINING_LAUNCH_TOKEN")
+
+
+def test_deploy_sanitizes_hf_download_and_converter_child_envs_and_disables_telemetry(
+    monkeypatch, tmp_path,
+):
+    secret_vars = {
+        "SONDER_API_KEY": "synth-sonder-api-secret-m0512",
+        "SONDER_AUTH_SECRET": "synth-auth-secret-m0512",
+        "OPENROUTER_API_KEY": "synth-openrouter-secret-m0512",
+        "SONDER_OPENAI_API_KEY": "synth-openai-secret-m0512",
+        "SONDER_ANTHROPIC_API_KEY": "synth-anthropic-secret-m0512",
+        "SONDER_INFERENCE_API_KEY": "synth-inference-secret-m0512",
+    }
+    for k, v in secret_vars.items():
+        monkeypatch.setenv(k, v)
+    monkeypatch.setenv("HF_HOME", str(tmp_path / "hf-cache"))
+    monkeypatch.setenv("HF_TOKEN", "hf_SyntheticM0512Token")
+    monkeypatch.delenv("HF_HUB_DISABLE_TELEMETRY", raising=False)
+    monkeypatch.delenv("DO_NOT_TRACK", raising=False)
+
+    monkeypatch.setenv("SONDER_RUNTIME_POLICY", str(tmp_path / "runtime-policy.json"))
+    monkeypatch.setenv("SONDER_TRAINING_STATE", str(tmp_path / "training-state.json"))
+    monkeypatch.setattr(adaptive_training.shutil, "which", lambda _name: None)
+    adapter, _ = _trusted_adapter(monkeypatch, tmp_path)
+    converter = _converter(tmp_path)
+    _stub_promotion(monkeypatch)
+    calls = []
+    base_runner, _ = _ollama_runner(converter, calls)
+    envs_seen: dict[str, dict | None] = {}
+
+    def recording_runner(command, **kwargs):
+        if len(command) >= 4 and "hf_hub_download" in str(command[3]):
+            envs_seen["hf_download"] = kwargs.get("env")
+        elif any("convert_lora_to_gguf.py" in str(item) for item in command):
+            envs_seen["converter"] = kwargs.get("env")
+        return base_runner(command, **kwargs)
+
+    ok, message = adaptive_training.deploy(adapter, converter=str(converter), runner=recording_runner)
+    assert ok, message
+    hf_env = envs_seen.get("hf_download")
+    conv_env = envs_seen.get("converter")
+    assert hf_env is not None, "hf_hub_download must pass explicit sanitized env"
+    assert conv_env is not None, "converter must pass explicit sanitized env"
+    for label, env in (("hf_download", hf_env), ("converter", conv_env)):
+        leaked = [k for k in secret_vars if k in env]
+        assert leaked == [], f"secrets leaked into {label} env: {leaked}"
+        assert env.get("HF_HUB_DISABLE_TELEMETRY") == "1", label
+        assert env.get("DO_NOT_TRACK") == "1", label
+    assert hf_env.get("HF_TOKEN") == "hf_SyntheticM0512Token"
+    assert "HF_TOKEN" not in conv_env
+
