@@ -8,6 +8,7 @@ Two-Hundred-Ninety-Sixth Slice with its behaviour byte-for-byte intact.
 """
 from __future__ import annotations
 
+import bisect
 import re
 
 REDACTED_PROMPT = "<redacted prompt>"
@@ -105,7 +106,27 @@ def redact_prompt_echo(value: object, prompt: object) -> str:
 
     spans: list[tuple[int, int]] = []
     comparisons = 0
-    covered_diag: dict[int, int] = {}
+    # Maximal matching runs already extended, per diagonal
+    # (response - source): sorted left edges and left -> right edge. Runs on
+    # one diagonal are maximal, so they are disjoint, and any seed whose
+    # response start falls inside one would extend to exactly that run again.
+    # Seeds are not visited in position order, so only that containment test
+    # is a safe skip; a seed before or after a known run must be extended.
+    covered_lefts: dict[int, list[int]] = {}
+    covered_rights: dict[int, dict[int, int]] = {}
+
+    def _already_extended(diag: int, response_start: int) -> bool:
+        lefts = covered_lefts.get(diag)
+        if not lefts:
+            return False
+        index = bisect.bisect_right(lefts, response_start) - 1
+        return index >= 0 and response_start < covered_rights[diag][lefts[index]]
+
+    def _record_extended(diag: int, left: int, right: int) -> None:
+        rights = covered_rights.setdefault(diag, {})
+        if left not in rights:
+            bisect.insort(covered_lefts.setdefault(diag, []), left)
+        rights[left] = right
 
     def _scan_seeds(source_seeds: dict[str, list[int]], width: int) -> bool:
         nonlocal comparisons
@@ -120,7 +141,7 @@ def redact_prompt_echo(value: object, prompt: object) -> str:
             for source_start in source_positions:
                 for response_start in response_seeds.get(seed, ()):
                     diag = response_start - source_start
-                    if response_start < covered_diag.get(diag, -1):
+                    if _already_extended(diag, response_start):
                         continue
                     left_source, left_response = source_start, response_start
                     while left_source and left_response and question[left_source - 1] == rendered[left_response - 1]:
@@ -136,8 +157,7 @@ def redact_prompt_echo(value: object, prompt: object) -> str:
                         if comparisons > comparison_budget:
                             return False
                         right_source += 1; right_response += 1
-                    if right_response > covered_diag.get(diag, -1):
-                        covered_diag[diag] = right_response
+                    _record_extended(diag, left_response, right_response)
                     size = right_response - left_response
                     fragment = question[left_source:right_source]
                     labeled_secret = _LABELED_SECRET.search(fragment)
@@ -147,7 +167,9 @@ def redact_prompt_echo(value: object, prompt: object) -> str:
         return True
 
     # Sampling every seed_size characters guarantees catching every shared span
-    # of at least two seeds (>= 24 chars).
+    # of at least two seeds (>= 24 chars): such a span contains one complete
+    # sampled seed, and the per-diagonal skip above only drops seeds that lie
+    # inside a run that was already extended and recorded.
     if len(question) >= seed_size and len(rendered) >= seed_size:
         source_seeds: dict[str, list[int]] = {}
         for source_start in range(0, len(question) - seed_size + 1, seed_size):

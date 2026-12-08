@@ -59,3 +59,35 @@ def test_short_and_unaligned_prompt_credentials_are_redacted():
     assert "mysecretphrase" not in labeled_out
     assert "<redacted prompt>" in labeled_out
 
+
+def test_an_echo_sharing_a_diagonal_with_a_later_long_run_is_redacted():
+    # The 12-char pass extends the trailing tail on diagonal 0 first; the
+    # credential echoed earlier on the same diagonal must still be extended
+    # by the 8-char pass rather than skipped as "already covered".
+    cred = "k3Y9pQ2rT7vW1xZ8m"
+    tail = " please review the attached configuration file before deploying it"
+    prompt = "abcde" + cred + "!" + tail
+    rendered = "VWXYZ" + cred + "?" + tail
+    out = fanout_redaction.redact_prompt_echo(rendered, prompt)
+    assert cred not in out
+    assert out == "VWXYZ<redacted prompt>?<redacted prompt>"
+
+
+def test_a_repeated_aligned_block_does_not_hide_a_separate_echoed_run():
+    # 'A'*12 occurs at source 0 and 60; its later occurrence extends to the
+    # end of the response on diagonal 0, which must not hide the separate
+    # 35-char verbatim run at 24..59 that sits on the same diagonal.
+    tail = " and then the report continues with more ordinary prose"
+    prompt = (
+        "A" * 12 + "b" * 12 + "qrstuvwxyzab" + "cdefghijklmn" + "opqrstuvwxyz"
+        + "A" * 12 + tail
+    )
+    chars = list(prompt)
+    chars[12:24] = "#" * 12
+    chars[59] = "#"
+    rendered = "".join(chars)
+    leaked = "qrstuvwxyzabcdefghijklmnopqrstuvwxy"
+    assert leaked in rendered and leaked in prompt
+    out = fanout_redaction.redact_prompt_echo(rendered, prompt)
+    assert leaked not in out
+    assert out == "A" * 12 + "#" * 12 + "<redacted prompt>#<redacted prompt>"
