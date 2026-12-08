@@ -79,26 +79,27 @@ class _FailingStore implements ChatStoreBackend {
 /// Microseconds of the fastest of three runs, so one scheduler hiccup on a
 /// busy machine does not fail a linear scan.
 int _bestUs(String input) {
-  var best = 1 << 40;
+  int? best;
   for (var i = 0; i < 3; i++) {
     final watch = Stopwatch()..start();
     redactCredentials(input);
     watch.stop();
-    if (watch.elapsedMicroseconds < best) best = watch.elapsedMicroseconds;
+    final us = watch.elapsedMicroseconds;
+    if (best == null || us < best) best = us;
   }
-  return best;
+  return best!;
 }
 
 /// Asserts the scan is not superlinear: the 64K input is 16x the 4K input, so
 /// a linear scan costs about 16x and a quadratic one about 256x. A ratio is
 /// used instead of an absolute millisecond bound because hosted CI runners
-/// vary about 2x (a macOS runner measured 105 ms best-of-3 for 64K chars of
+/// differ several-fold in speed (a macOS runner measured 105 ms best-of-3 for 64K chars of
 /// repeated "a=", run 48089410252, against the old 100 ms bound). The 1 ms
 /// floor on the 4K time keeps a near-zero measurement from making the bound
 /// noise, and the 400 ms ceiling catches a scan that is slow at both sizes.
 void _expectGrowth(int t4, int t64, String what) {
-  final floor4 = t4 > 1000 ? t4 : 1000;
-  expect(t64, lessThanOrEqualTo(40 * floor4),
+  final base4 = t4 > 1000 ? t4 : 1000;
+  expect(t64, lessThanOrEqualTo(40 * base4),
       reason: '$what: 4K took $t4 us, 64K took $t64 us '
           '(limit 40x of max(4K, 1000) us)');
   expect(t64, lessThan(400000),
@@ -113,8 +114,8 @@ void main() {
   });
 
   group('redactCredentials scan time', () {
-    // Each unit is repeated to the size under test. Sizes ascend, so a
-    // superlinear scan fails at the smallest size that shows it.
+    // Each unit is repeated to 4K and 64K chars; _expectGrowth compares the
+    // two timings, so a superlinear scan fails on the growth between them.
     const units = <String>[
       '-token',
       'a-',
