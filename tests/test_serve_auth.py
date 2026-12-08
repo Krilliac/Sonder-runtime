@@ -934,12 +934,94 @@ def test_catalogued_global_controls_require_admin_on_shared_http(
     assert "administrator" in ts._http_tool_refusal(
         (tool_name,), "/" + tool_name, context=ordinary,
     )
-    assert ts._http_tool_refusal(
+    admin_result = ts._http_tool_refusal(
         (tool_name,), "/" + tool_name, context=admin,
-    ) == ""
+    )
+    if tool_name in ts._ACCOUNT_UNSCOPED_SAVED_WORKFLOW_TOOLS:
+        # The process-wide saved-workflow store is closed to every hosted
+        # account, admin included. The authority and role checks run before
+        # the account boundary, so reaching this refusal proves the admin gate
+        # passed.
+        assert "account-scoped saved workflows are not available" in admin_result
+        assert "administrator" not in admin_result
+    else:
+        assert admin_result == ""
     assert ts._http_tool_refusal(
         (tool_name,), "/" + tool_name, context=local_open,
     ) == ""
+
+
+_BOUNDARY_ADMIN = {
+    "mode": "account", "authorized": True, "api_key": False,
+    "account": {"username": "admin", "role": "admin"},
+}
+_BOUNDARY_ORDINARY = {
+    "mode": "account", "authorized": True, "api_key": False,
+    "account": {"username": "ordinary", "role": "user"},
+}
+_BOUNDARY_LOCAL_OPEN = {
+    "mode": "local-open", "authorized": True, "api_key": False,
+    "account": None,
+}
+
+
+def test_tool_authority_refusal_applies_account_task_boundary_after_role_checks(
+    monkeypatch,
+):
+    """The final boundary pass refuses unscoped tools for hosted accounts only."""
+    monkeypatch.setattr(
+        ts.permission_modes, "decide_for_caller", lambda *_args, **_kwargs: None,
+    )
+
+    def refusal(tool, context):
+        return ts._http_tool_authority_refusal((tool,), "/" + tool, context)
+
+    task_boundary = "account-scoped task state is not available"
+    workflow_boundary = "account-scoped saved workflows are not available"
+    for tool, boundary in (
+        ("master_status", task_boundary), ("workflow_run", workflow_boundary),
+    ):
+        admin_result = refusal(tool, _BOUNDARY_ADMIN)
+        assert boundary in admin_result
+        assert "administrator" not in admin_result
+        # Authority and role checks run first, so an ordinary account sees
+        # that refusal and never the boundary message.
+        ordinary_result = refusal(tool, _BOUNDARY_ORDINARY)
+        assert ordinary_result != ""
+        assert boundary not in ordinary_result
+        assert refusal(tool, _BOUNDARY_LOCAL_OPEN) == ""
+        assert refusal(tool, None) == ""
+    assert "administrator" in refusal("workflow_run", _BOUNDARY_ORDINARY)
+    assert "not available to this account role" in refusal(
+        "master_status", _BOUNDARY_ORDINARY,
+    )
+
+
+def test_dump_slash_refused_for_hosted_admin_and_runs_for_local_open(monkeypatch):
+    """/dump gathers master_status, so a hosted account must not reach it."""
+    monkeypatch.setattr(
+        ts.permission_modes, "decide_for_caller", lambda *_args, **_kwargs: None,
+    )
+    # /dump's chain also hits the global-memory refusal, which would mask the
+    # task boundary; neutralise it so this test isolates the boundary pass.
+    monkeypatch.setattr(ts, "_account_global_memory_refusal", lambda *_a, **_k: "")
+    calls = []
+    monkeypatch.setattr(
+        ts, "_dump_chat", lambda **kwargs: calls.append(kwargs) or "dump written",
+    )
+
+    refused = ts._handle_slash(
+        "/dump", state=ts.ConversationState(), context=_BOUNDARY_ADMIN,
+    )
+    assert "account-scoped task state is not available" in refused
+    assert "administrator" not in refused
+    assert calls == []
+
+    allowed = ts._handle_slash(
+        "/dump", state=ts.ConversationState(), context=_BOUNDARY_LOCAL_OPEN,
+    )
+    assert allowed == "dump written"
+    assert len(calls) == 1
 
 
 def test_shared_workflow_inventory_requires_lifecycle_authority(monkeypatch):

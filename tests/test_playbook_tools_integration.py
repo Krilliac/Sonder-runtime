@@ -16,7 +16,11 @@ def test_live_registry_and_server_export_both_callables():
         "topic", "category", "title", "body", "evidence", "triggers",
     }
     assert "non-obvious" in tools["playbook_note"].description
-    assert permission_modes.risk_of("playbook_note") == permission_modes.risk_of("sonder_remember_fact") == "ask"
+    # playbook_note only writes ``proposed`` entries that wait for owner review,
+    # so it stays ``ask``; sonder_remember_fact persists immediately and grades
+    # ``mutation`` (audit M04-07) so unattended manual-mode callers cannot run it.
+    assert permission_modes.risk_of("playbook_note") == "ask"
+    assert permission_modes.risk_of("sonder_remember_fact") == "mutation"
     assert permission_modes.risk_of("playbook_read") == "safe"
     assert permission_modes.risk_of("playbooks") == "dangerous"
     assert command_catalog.by_name("/playbook_note").category == "memory"

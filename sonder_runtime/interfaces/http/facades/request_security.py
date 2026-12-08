@@ -56,9 +56,10 @@ SCOPED_TASK_TOOLS = frozenset((
 ))
 
 ACCOUNT_UNSCOPED_TASK_TOOLS = frozenset((
-    "master_orchestrate", "master_retry",
-    "agent_retry", "self_heal_repair",
-    "mission_start", "mission_status", "composition_bindings",
+    "master_orchestrate", "master_retry", "master_cancel", "master_status",
+    "agent_retry", "agent_cancel", "agent_status", "activity_status",
+    "self_heal_repair", "mission_start", "mission_status",
+    "composition_bindings",
 ))
 
 ACCOUNT_UNSCOPED_SAVED_WORKFLOW_TOOLS = frozenset((
@@ -68,7 +69,8 @@ ACCOUNT_UNSCOPED_SAVED_WORKFLOW_TOOLS = frozenset((
 ACCOUNT_UNSCOPED_LOOP_ACTIONS = frozenset((
     "checklist_create", "checklist_update", "checklist_show",
     "work", "agent", "workbench_agent", "master", "master_orchestrate",
-    "master_retry", "agent_retry", "self_heal_repair",
+    "master_retry", "agent_retry", "master_cancel", "agent_cancel",
+    "master_status", "agent_status", "self_heal_repair",
     "mission_start", "mission_status", "goal",
 ))
 

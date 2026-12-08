@@ -307,6 +307,7 @@ def test_unsafe_lab_keeps_the_refusal(catalog, overlay, project, monkeypatch):
 def test_the_loop_action_never_opens_a_restricted_lane(catalog, overlay, project, monkeypatch):
     overlay()
     seen = []
+    monkeypatch.setenv("SONDER_FILE_ROOTS", str(project))
     monkeypatch.setattr(server, "agent", lambda **kwargs: seen.append(lane.entry("agent", kwargs.get("project"))) or "ok")
     monkeypatch.setattr(server, "_loop_permission_refusal", lambda *a, **k: None)
     server._loop_dispatch({"type": "agent", "task": "x", "tier": DENIED, "project": str(project)})

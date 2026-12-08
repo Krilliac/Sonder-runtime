@@ -260,6 +260,54 @@ def test_loop_sonder_master_command_refuses_a_project_outside_the_file_roots(
     assert [call["project"] for call in calls] == [str(repo)]
 
 
+@pytest.mark.parametrize("action_type", ["work", "agent", "workbench_agent"])
+def test_loop_workbench_agent_action_refuses_outside_project_and_strips_location(
+    monkeypatch, isolated_roots, action_type,
+):
+    import server
+    monkeypatch.setattr(server, "_loop_permission_refusal", lambda *a, **kw: None)
+    monkeypatch.delenv("SONDER_LOCATION_CONSENT", raising=False)
+    calls = []
+    monkeypatch.setattr(server, "workbench_agent", lambda **kw: calls.append(kw) or "done")
+    repo = _repo_dir(isolated_roots, "outside")
+    action = {
+        "type": action_type,
+        "prompt": "Inspect the project",
+        "project": str(repo),
+        "allow_location": True,
+    }
+    result = server._loop_dispatch(dict(action))
+    assert result["ok"] is False
+    assert "outside the allowed workspace roots" in result["output"]
+    assert calls == []
+    # Inside an allowed root the action runs, but allow_location stays False
+    # until the host explicitly opts in via SONDER_LOCATION_CONSENT.
+    monkeypatch.setenv("SONDER_FILE_ROOTS", str(isolated_roots))
+    allowed = server._loop_dispatch(dict(action))
+    assert allowed["ok"] is True
+    assert [call["project"] for call in calls] == [str(repo)]
+    assert calls[0]["allow_location"] is False
+    monkeypatch.setenv("SONDER_LOCATION_CONSENT", "1")
+    consented = server._loop_dispatch(dict(action))
+    assert consented["ok"] is True
+    assert calls[1]["allow_location"] is True
+
+
+@pytest.mark.parametrize("mode", ["api-key", "local-open"])
+@pytest.mark.parametrize("action_type", ["work", "agent", "workbench_agent", "master", "master_orchestrate", "sonder"])
+def test_http_loop_global_operation_refusal_blocks_outside_project(
+    monkeypatch, isolated_roots, mode, action_type,
+):
+    import json
+    repo = _repo_dir(isolated_roots, "outside")
+    ctx = {"authorized": True, "mode": mode, "api_key": mode == "api-key", "account": None}
+    payload = json.dumps([{"type": action_type, "prompt": "inspect", "project": str(repo)}])
+    refusal = serve._loop_global_operation_refusal(payload, ctx)
+    assert "outside the allowed workspace roots" in refusal
+    monkeypatch.setenv("SONDER_FILE_ROOTS", str(isolated_roots))
+    assert serve._loop_global_operation_refusal(payload, ctx) == ""
+
+
 def test_http_sonder_tool_refuses_a_project_outside_the_file_roots(
     monkeypatch, isolated_roots,
 ):

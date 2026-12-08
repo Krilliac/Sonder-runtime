@@ -777,7 +777,9 @@ def test_served_non_admin_loop_cannot_carry_an_operator_action(role, action):
     assert refusal.startswith("refused /loop"), (role, action, refusal)
 
 
-def test_direct_operator_loop_still_runs_learn_preference(monkeypatch, mode_sandbox):
+def test_direct_operator_loop_still_runs_learn_preference(
+    monkeypatch, mode_sandbox, unattended_effects_allowed,
+):
     """No narrowing of console / stdio MCP trust: `server.loop` called directly
     (REPL `/loop`, stdio MCP) still dispatches an operator action."""
     called = []

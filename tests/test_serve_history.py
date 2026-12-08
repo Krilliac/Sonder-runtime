@@ -325,7 +325,7 @@ def test_natural_execution_intent_requires_developer_authorization(monkeypatch):
     assert calls == [("edit the app files", "demo")]
 
 
-def test_contextsize_slash_shows_or_sets(monkeypatch):
+def test_contextsize_slash_shows_or_sets(monkeypatch, unattended_effects_allowed):
     monkeypatch.setattr(ts._legacy_runtime(), "context_policy_status", lambda: "policy")
     monkeypatch.setattr(ts._legacy_runtime(), "set_context_size", lambda size: "set " + size)
 

@@ -519,7 +519,7 @@
     {
       "category": "context",
       "name": "/contextsize",
-      "risk": "ask",
+      "risk": "mutation",
       "summary": "Select requested virtual context up to the configured max."
     },
     {
@@ -699,7 +699,7 @@
     {
       "category": "persona",
       "name": "/emotion",
-      "risk": "ask",
+      "risk": "mutation",
       "summary": "Show, set, reset, or live-tune emotion/tone vectors."
     },
     {
@@ -1089,7 +1089,7 @@
     {
       "category": "memory",
       "name": "/learn_preference",
-      "risk": "ask",
+      "risk": "mutation",
       "summary": "Teach Sonder a durable user preference immediately."
     },
     {
@@ -1503,7 +1503,7 @@
     {
       "category": "persona",
       "name": "/prefer",
-      "risk": "ask",
+      "risk": "mutation",
       "summary": "Show, teach, or forget learned user preferences."
     },
     {
@@ -1839,13 +1839,13 @@
     {
       "category": "memory",
       "name": "/scratchpad",
-      "risk": "ask",
+      "risk": "dangerous",
       "summary": "List, read, search, write/append, or delete persistent free-form Markdown scratchpad notes."
     },
     {
       "category": "memory",
       "name": "/scratchpad_delete",
-      "risk": "ask",
+      "risk": "dangerous",
       "summary": "Delete one named note from your persistent scratchpad."
     },
     {
@@ -1857,7 +1857,7 @@
     {
       "category": "memory",
       "name": "/scratchpad_write",
-      "risk": "ask",
+      "risk": "mutation",
       "summary": "Create, replace, or append to a persistent free-form Markdown scratchpad note."
     },
     {
@@ -1941,7 +1941,7 @@
     {
       "category": "context",
       "name": "/set_context_size",
-      "risk": "ask",
+      "risk": "mutation",
       "summary": "Select Sonder's requested virtual context size, up to 1m by default."
     },
     {
@@ -1977,7 +1977,7 @@
     {
       "category": "memory",
       "name": "/sonder_remember_fact",
-      "risk": "ask",
+      "risk": "mutation",
       "summary": "Store a durable fact sonder should ALWAYS know for a project."
     },
     {
@@ -2217,7 +2217,7 @@
     {
       "category": "persona",
       "name": "/tune_emotion_vectors",
-      "risk": "ask",
+      "risk": "mutation",
       "summary": "Live-tune emotion/tone vectors from plain-language feedback."
     },
     {
@@ -2253,13 +2253,13 @@
     {
       "category": "persona",
       "name": "/update_emotion_vectors",
-      "risk": "ask",
+      "risk": "mutation",
       "summary": "Merge, replace, or clear the live emotion/tone steering vectors."
     },
     {
       "category": "persona",
       "name": "/update_system_profile",
-      "risk": "ask",
+      "risk": "dangerous",
       "summary": "Append, replace, or clear sonder's editable standing instructions."
     },
     {

@@ -25,7 +25,12 @@ def _file_access_kwargs(action: Mapping[str, Any]) -> dict[str, Any]:
     }
 
 
-def loop_action_kwargs(canonical_type: str, action: Mapping[str, Any]) -> dict[str, Any]:
+def loop_action_kwargs(
+    canonical_type: str,
+    action: Mapping[str, Any],
+    *,
+    host_location_consent: bool = False,
+) -> dict[str, Any]:
     """Build exact keyword arguments for a ``_loop_dispatch`` target."""
     if canonical_type == "code":
         return {
@@ -173,7 +178,7 @@ def loop_action_kwargs(canonical_type: str, action: Mapping[str, Any]) -> dict[s
             "max_steps": action.get("max_steps", 12),
             "allow_web": action.get("allow_web", True),
             "project": action.get("project", ""),
-            "allow_location": action.get("allow_location", False),
+            "allow_location": bool(action.get("allow_location", False)) and bool(host_location_consent),
         }
     if canonical_type == "workspace_inventory":
         return {
@@ -462,3 +467,28 @@ def format_unknown_loop_result(
         "summary": "unknown action type",
         "output": "Valid action types: %s." % ", ".join(valid_types),
     }
+
+
+_ACCOUNT_GLOBAL_STATE_REFUSALS: dict[str, str] = {
+    "activity_status": (
+        "refused /activity_status: global activity status is local-operator only; "
+        "use your owner-scoped feed."
+    ),
+    "master_status": (
+        "refused /master_status: account-scoped task state is not available for "
+        "global fleet status."
+    ),
+    "master_cancel": (
+        "refused /master_cancel: account-scoped task state is not available for "
+        "global fleet cancellation."
+    ),
+}
+
+
+def account_global_state_refusal(tool_name: str, live_reload: Any, account_scope: Any) -> str:
+    """Run ``live_reload()`` first, then return the refusal text for ``tool_name`` when an
+    account scope is active (``account_scope()`` is not None), else ``""``."""
+    live_reload()
+    if account_scope() is not None:
+        return _ACCOUNT_GLOBAL_STATE_REFUSALS[tool_name]
+    return ""

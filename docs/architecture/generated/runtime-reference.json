@@ -1,6 +1,6 @@
 {
   "capabilities": {
-    "catalog_digest": "2a74ca408693ef4e74e2d41f892c12b35fb368e1904f8d39c7c0e80fdd437ba6",
+    "catalog_digest": "950f6f542fc3ee979ca877dac4042832e1dd18075522d3ed4be02d9d417f00c6",
     "operational": {
       "compute": {
         "configured_peer_count": "integer",
@@ -84,7 +84,7 @@
     "schema": "sonder-runtime-capability-reference-v1",
     "sdk": {
       "authorization": "runtime-evaluated",
-      "catalog_digest": "2a74ca408693ef4e74e2d41f892c12b35fb368e1904f8d39c7c0e80fdd437ba6",
+      "catalog_digest": "950f6f542fc3ee979ca877dac4042832e1dd18075522d3ed4be02d9d417f00c6",
       "mcp_versions": [
         "2025-11-25",
         "2025-06-18",
@@ -12618,7 +12618,7 @@
       "name": "/contextsize",
       "native": true,
       "params": [],
-      "risk": "ask",
+      "risk": "mutation",
       "summary": "Select requested virtual context up to the configured max.",
       "tool": ""
     },
@@ -13597,7 +13597,7 @@
       "name": "/emotion",
       "native": true,
       "params": [],
-      "risk": "ask",
+      "risk": "mutation",
       "summary": "Show, set, reset, or live-tune emotion/tone vectors.",
       "tool": ""
     },
@@ -15745,7 +15745,7 @@
           "type": "str"
         }
       ],
-      "risk": "ask",
+      "risk": "mutation",
       "summary": "Teach Sonder a durable user preference immediately.",
       "tool": "learn_preference"
     },
@@ -17685,7 +17685,7 @@
       "name": "/prefer",
       "native": true,
       "params": [],
-      "risk": "ask",
+      "risk": "mutation",
       "summary": "Show, teach, or forget learned user preferences.",
       "tool": ""
     },
@@ -19165,7 +19165,7 @@
       "name": "/scratchpad",
       "native": true,
       "params": [],
-      "risk": "ask",
+      "risk": "dangerous",
       "summary": "List, read, search, write/append, or delete persistent free-form Markdown scratchpad notes.",
       "tool": ""
     },
@@ -19182,7 +19182,7 @@
           "type": "str"
         }
       ],
-      "risk": "ask",
+      "risk": "dangerous",
       "summary": "Delete one named note from your persistent scratchpad.",
       "tool": "scratchpad_delete"
     },
@@ -19258,7 +19258,7 @@
           "type": "str"
         }
       ],
-      "risk": "ask",
+      "risk": "mutation",
       "summary": "Create, replace, or append to a persistent free-form Markdown scratchpad note.",
       "tool": "scratchpad_write"
     },
@@ -19697,7 +19697,7 @@
           "type": "str"
         }
       ],
-      "risk": "ask",
+      "risk": "mutation",
       "summary": "Select Sonder's requested virtual context size, up to 1m by default.",
       "tool": "set_context_size"
     },
@@ -19986,7 +19986,7 @@
           "type": "str"
         }
       ],
-      "risk": "ask",
+      "risk": "mutation",
       "summary": "Store a durable fact sonder should ALWAYS know for a project.",
       "tool": "sonder_remember_fact"
     },
@@ -21104,7 +21104,7 @@
           "type": "num"
         }
       ],
-      "risk": "ask",
+      "risk": "mutation",
       "summary": "Live-tune emotion/tone vectors from plain-language feedback.",
       "tool": "tune_emotion_vectors"
     },
@@ -21285,7 +21285,7 @@
           "type": "str"
         }
       ],
-      "risk": "ask",
+      "risk": "mutation",
       "summary": "Merge, replace, or clear the live emotion/tone steering vectors.",
       "tool": "update_emotion_vectors"
     },
@@ -21308,7 +21308,7 @@
           "type": "str"
         }
       ],
-      "risk": "ask",
+      "risk": "dangerous",
       "summary": "Append, replace, or clear sonder's editable standing instructions.",
       "tool": "update_system_profile"
     },
@@ -24097,7 +24097,7 @@
     "schemas": 4,
     "tools": 276
   },
-  "digest": "9e138e6bfc6e5e2ddd34c63849c8d1f4c8812b5e185ee54bcfc8819455e37722",
+  "digest": "cac4cd5cbb24751c37acf6be2cb5292179f53e11951846532002408557f1e8cf",
   "events": [
     {
       "name": "session.started",
@@ -27651,9 +27651,9 @@
   ],
   "schema": "sonder-runtime-document-reference-v1",
   "schemas": {
-    "catalog_digest": "2a74ca408693ef4e74e2d41f892c12b35fb368e1904f8d39c7c0e80fdd437ba6",
+    "catalog_digest": "950f6f542fc3ee979ca877dac4042832e1dd18075522d3ed4be02d9d417f00c6",
     "client": {
-      "digest": "2a74ca408693ef4e74e2d41f892c12b35fb368e1904f8d39c7c0e80fdd437ba6",
+      "digest": "950f6f542fc3ee979ca877dac4042832e1dd18075522d3ed4be02d9d417f00c6",
       "events": [
         {
           "name": "approval.denied",
@@ -61290,7 +61290,7 @@
   },
   "sources": {
     "runtime/command_catalog.py": "55f0c863b38e1801b0bc5c60b0c997f4c2d6df7251e56798667394652e68e914",
-    "runtime/server.py": "9a507a4bfd8ad5dc92cf41f8dc7e18b1cdb6b24ab5160fdfb1f79940a243b0d1",
+    "runtime/server.py": "3494ef88fe96662bf6e43f323fe5100769a387da49e42d0e4794feb5e680b484",
     "sonder_runtime/application/tools/generated_catalogs.py": "c6c628154532fa13815b9eac8afe5d2594fb2ea3b4eff93ade4432719b142a3a",
     "sonder_runtime/bootstrap/native_mcp.py": "4ecfc58cb26396b2f89de0f501792931e54ab69bce1ecb47d84aee4f7a24c0b5",
     "sonder_runtime/domain/common/events.py": "00cef1ef3a8f1add797633486103af8de9864f53a451447133a792422d52a208",
