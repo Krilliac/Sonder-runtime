@@ -93,8 +93,8 @@ _URI_CREDENTIAL = re.compile(
 _SENSITIVE_NAME = r"(?:api[_-]?key|access[_-]?key|authorization|token|secret|password|[a-z][a-z0-9_-]{0,40}_(?:token|secret|password))"
 _ASSIGNMENT = re.compile(r"(?i)\b(" + _SENSITIVE_NAME + r")\s*[:=]\s*([^\s,;]{4,})")
 _SENSITIVE_ASSIGNMENT = re.compile(r"(?i)\b(" + _SENSITIVE_NAME + r")\s*[:=]\s*([^\s,;]{4,})")
-_DOUBLE_QUOTED_ASSIGNMENT = re.compile(r"(?i)([\"']?" + _SENSITIVE_NAME + r"[\"']?\s*[:=]\s*)\"(?:\\.|[^\"])*\"")
-_SINGLE_QUOTED_ASSIGNMENT = re.compile(r"(?i)([\"']?" + _SENSITIVE_NAME + r"[\"']?\s*[:=]\s*)'(?:\\.|[^'])*'")
+_DOUBLE_QUOTED_ASSIGNMENT = re.compile(r"(?i)([\"']?" + _SENSITIVE_NAME + r"[\"']?\s*[:=]\s*)\"(?:\\.|[^\"\\]++)*+\"")
+_SINGLE_QUOTED_ASSIGNMENT = re.compile(r"(?i)([\"']?" + _SENSITIVE_NAME + r"[\"']?\s*[:=]\s*)'(?:\\.|[^'\\]++)*+'")
 _KEY = re.compile(r"\b(?:sk|rk|ghp)_[A-Za-z0-9_-]{16,}\b")
 _CONTROL = re.compile(r"[\x00-\x08\x0b\x0c\x0e-\x1f\x7f]")
 

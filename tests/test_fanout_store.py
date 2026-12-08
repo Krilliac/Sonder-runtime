@@ -898,3 +898,18 @@ def test_safe_text_scrubs_canonical_credentials_and_runtime_secrets(monkeypatch)
     ):
         assert leaked not in out, (leaked, out)
 
+
+def test_quoted_assignment_redaction_is_linear_on_unclosed_backslashes():
+    # Escaped quotes inside closed strings are still redacted.
+    assert "secretval" not in store._safe_text('token="a\\"secretval"', 1000)
+    assert "secretval" not in store._safe_text("token='a\\'secretval'", 1000)
+    # Unclosed quoted credential assignments with repeated backslashes must not
+    # trigger exponential Fibonacci backtracking in _DOUBLE/_SINGLE_QUOTED_ASSIGNMENT.
+    for quote in ('"', "'"):
+        payload = "(token=" + quote + ("\\" * 34)
+        started = time.perf_counter()
+        store._safe_text(payload, 1000)
+        elapsed = time.perf_counter() - started
+        assert elapsed < 0.05, f"ReDoS suspected for quote={quote!r}: {elapsed:.3f}s"
+
+
