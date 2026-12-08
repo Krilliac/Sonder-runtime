@@ -1867,6 +1867,9 @@ _GIT_TIMEOUT_SECONDS = 30
 #   protocol.allow=never (and GIT_NO_LAZY_FETCH): a promisor remote's
 #     upload-pack command never runs for a lazy fetch.
 #   log.showSignature=false: ``git log`` never runs gpg.program.
+#   color.ui/color.diff=false, diff.*Prefix / noprefix / relative / quotePath:
+#     keep ``git diff`` headers in canonical ``a/<path> b/<path>`` form with no
+#     ANSI color sequences so ``_filter_git_diff_secrets`` always parses them.
 _GIT_STATIC_OVERRIDES: tuple[str, ...] = (
     "-c", "core.hooksPath=" + os.devnull,
     "-c", "core.fsmonitor=false",
@@ -1879,6 +1882,14 @@ _GIT_STATIC_OVERRIDES: tuple[str, ...] = (
     "-c", "safe.bareRepository=explicit",
     "-c", "protocol.allow=never",
     "-c", "log.showSignature=false",
+    "-c", "color.ui=false",
+    "-c", "color.diff=false",
+    "-c", "diff.mnemonicPrefix=false",
+    "-c", "diff.noprefix=false",
+    "-c", "diff.srcPrefix=a/",
+    "-c", "diff.dstPrefix=b/",
+    "-c", "diff.relative=false",
+    "-c", "core.quotePath=false",
 )
 # ``git config`` arguments listing every configured filter/merge/diff driver
 # key (git's own regex syntax; Python never compiles it). ``git config``
@@ -2011,18 +2022,142 @@ def _hardened_git_prefix(git: str, cwd: Path, env: Mapping[str, str]) -> list[st
     return [*base, *_git_driver_overrides(out)]
 
 
-_DIFF_GIT_HEADER_RE = re.compile(r'^diff --git (?:"?a/(.+?)"?) (?:"?b/(.+?)"?)$')
+_GIT_C_ESCAPES: Mapping[str, int] = {
+    "a": 0x07, "b": 0x08, "f": 0x0C, "n": 0x0A, "r": 0x0D, "t": 0x09, "v": 0x0B,
+    "\\": ord("\\"), '"': ord('"'),
+}
+
+
+def _unquote_git_path(token: str) -> str | None:
+    """Decode one Git diff path token (C-quoted or plain), or ``None`` if malformed."""
+    if not token:
+        return None
+    if not token.startswith('"'):
+        return token
+    if len(token) < 2 or not token.endswith('"'):
+        return None
+    raw = bytearray()
+    inner = token[1:-1]
+    idx = 0
+    length = len(inner)
+    while idx < length:
+        ch = inner[idx]
+        if ch == '"':
+            return None
+        if ch != "\\":
+            raw.extend(ch.encode("utf-8"))
+            idx += 1
+            continue
+        idx += 1
+        if idx >= length:
+            return None
+        esc = inner[idx]
+        if esc in _GIT_C_ESCAPES:
+            raw.append(_GIT_C_ESCAPES[esc])
+            idx += 1
+        elif (
+            "0" <= esc <= "7"
+            and idx + 2 < length
+            and all("0" <= c <= "7" for c in inner[idx:idx + 3])
+        ):
+            value = int(inner[idx:idx + 3], 8)
+            if value > 0xFF:
+                return None
+            raw.append(value)
+            idx += 3
+        else:
+            return None
+    return bytes(raw).decode("utf-8", errors="replace")
+
+
+def _strip_diff_prefix(token: str, prefix: str) -> str | None:
+    decoded = _unquote_git_path(token)
+    if decoded is None or not decoded.startswith(prefix):
+        return None
+    stripped = decoded[len(prefix):]
+    return stripped if stripped else None
+
+
+def _scan_quoted_token_end(text: str) -> int | None:
+    if not text.startswith('"'):
+        return None
+    idx = 1
+    length = len(text)
+    while idx < length:
+        ch = text[idx]
+        if ch == "\\":
+            idx += 2
+            continue
+        if ch == '"':
+            return idx
+        idx += 1
+    return None
+
+
+def _parse_diff_header_paths(header: str) -> list[str] | None:
+    """Return paths named by a ``diff --git``/``--cc``/``--combined`` header, or ``None``."""
+    for combined_prefix in ("diff --cc ", "diff --combined "):
+        if header.startswith(combined_prefix):
+            decoded = _unquote_git_path(header[len(combined_prefix):])
+            return [decoded] if decoded else None
+    if not header.startswith("diff --git "):
+        return None
+    rest = header[len("diff --git "):]
+    if rest.startswith('"'):
+        end = _scan_quoted_token_end(rest)
+        if end is None or end + 1 >= len(rest) or rest[end + 1] != " ":
+            return None
+        lhs = _strip_diff_prefix(rest[:end + 1], "a/")
+        rhs = _strip_diff_prefix(rest[end + 2:], "b/")
+        if lhs is None or rhs is None:
+            return None
+        return [lhs, rhs]
+    if not rest.startswith("a/"):
+        return None
+    if rest.endswith('"'):
+        # An unquoted path cannot contain '"' (git always C-quotes '"'), so the
+        # boundary before a quoted rhs token is unambiguous.
+        sep = rest.find(' "b/')
+        if sep < 3:
+            return None
+        lhs = _strip_diff_prefix(rest[:sep], "a/")
+        rhs = _strip_diff_prefix(rest[sep + 1:], "b/")
+        if lhs is None or rhs is None:
+            return None
+        return [lhs, rhs]
+    mid = len(rest) // 2
+    if (
+        len(rest) % 2 == 1
+        and rest[mid] == " "
+        and rest[mid + 1:].startswith("b/")
+        and rest[2:mid] == rest[mid + 3:]
+    ):
+        same = rest[2:mid]
+        return [same] if same else None
+    candidates: list[str] = []
+    pos = rest.find(" b/", 3)
+    while pos != -1:
+        lhs_part = rest[2:pos]
+        rhs_part = rest[pos + 3:]
+        if lhs_part and rhs_part:
+            candidates.extend((lhs_part, rhs_part))
+        pos = rest.find(" b/", pos + 1)
+    return candidates or None
 
 
 def _diff_path_is_secret(rel_path: str, cwd: Path, root: Path) -> bool:
     clean = rel_path.strip()
     if not clean:
-        return False
-    candidate = cwd / clean
-    context_parts, parts = _components_under(candidate, root)
-    names = [_canonical_component(p) for p in parts]
-    context = [_canonical_component(p) for p in context_parts]
-    return _is_secret_read_path(names, context)
+        return True
+    bases = (cwd,) if cwd == root else (cwd, root)
+    for base in bases:
+        candidate = base / clean
+        context_parts, parts = _components_under(candidate, root)
+        names = [_canonical_component(p) for p in parts]
+        context = [_canonical_component(p) for p in context_parts]
+        if _is_secret_read_path(names, context):
+            return True
+    return False
 
 
 def _filter_git_diff_secrets(diff_text: str, cwd: Path, root: Path) -> str:
@@ -2031,12 +2166,9 @@ def _filter_git_diff_secrets(diff_text: str, cwd: Path, root: Path) -> str:
     kept: list[str] = []
     skipping = False
     for line in diff_text.splitlines(keepends=True):
-        if line.startswith("diff --git "):
-            match = _DIFF_GIT_HEADER_RE.match(line.rstrip("\r\n"))
-            if match and (
-                _diff_path_is_secret(match.group(1), cwd, root)
-                or _diff_path_is_secret(match.group(2), cwd, root)
-            ):
+        if line.startswith(("diff --git ", "diff --cc ", "diff --combined ")):
+            paths = _parse_diff_header_paths(line.rstrip("\r\n"))
+            if not paths or any(_diff_path_is_secret(path, cwd, root) for path in paths):
                 skipping = True
                 continue
             skipping = False
@@ -2050,11 +2182,10 @@ def _exec_git(tool: str, args: Mapping[str, Any], root: Path, *, bypass: bool) -
     if not cwd.is_dir():
         return ClientToolExecutionResult(ok=False, error=f"directory not found: {cwd}")
     subcommand: list[str]
-    rel_path = ""
     if tool == "git_status":
         subcommand = ["status", "--short"]
     elif tool == "git_diff":
-        subcommand = ["diff", "--no-ext-diff", "--no-textconv"]
+        subcommand = ["diff", "--no-ext-diff", "--no-textconv", "--no-color"]
         if args.get("staged") is True:
             subcommand.append("--staged")
         rel_path = str(args.get("path") or "").strip()
@@ -2076,7 +2207,7 @@ def _exec_git(tool: str, args: Mapping[str, Any], root: Path, *, bypass: bool) -
     git = _git_executable(root, cwd)
     argv = [*_hardened_git_prefix(git, cwd, env), *subcommand]
     rc, out, err = _run_process_sync(argv, cwd=cwd, timeout=_GIT_TIMEOUT_SECONDS, env=env)
-    if tool == "git_diff" and rc == 0 and not rel_path:
+    if tool == "git_diff" and out:
         out = _filter_git_diff_secrets(out, cwd, root)
     ok, stdout_msg, err_msg = _format_proc_output(rc, out, err)
     return ClientToolExecutionResult(ok=ok, output=stdout_msg, error=err_msg)

@@ -136,3 +136,102 @@ def test_new_typed_model_bootstrap_modules_have_no_root_imports():
         assert "server" not in imports
         assert "sonder_runtime.bootstrap.legacy_root" not in imports
         assert "sonder_runtime.bootstrap.legacy_model" not in imports
+
+
+def test_plain_target_resolution_never_probes_prompt_identity():
+    probes = []
+
+    def identity(model):
+        probes.append(model)
+        return ("qwen", "ollama-template-sha256:abc")
+
+    runtime = SimpleNamespace(
+        _serve_target=lambda tier, strict: ("model-x", False, True, tier),
+        _make_generate=lambda *args, **kwargs: lambda prompt, history=None: prompt,
+        _model_prompt_identity=identity,
+    )
+    resolve, _generate = lazy_legacy_model_provider_factories(
+        provider=LegacyModelBootstrapAdapter(runtime)
+    )
+
+    plain = resolve.without_identity("code", None)
+    assert plain.model == "model-x" and plain.tokenizer is None
+    assert probes == []
+    assert resolve("code", None).tokenizer == "qwen"
+    assert probes == ["model-x"]
+
+
+def test_gateway_generate_skips_identity_probe_but_resolve_route_uses_it():
+    from sonder_runtime.adapters.inference.ollama_gateway import OllamaGateway
+    from sonder_runtime.application.context import local_owner_context
+    from sonder_runtime.application.ports.model_gateway import ModelRequest
+
+    probes = []
+    runtime = SimpleNamespace(
+        _serve_target=lambda tier, strict: ("model-x", False, True, tier),
+        _make_generate=lambda *args, **kwargs: lambda prompt, history=None: "ok",
+        _model_prompt_identity=lambda model: probes.append(model) or ("qwen", "tpl"),
+    )
+    resolve, generate = lazy_legacy_model_provider_factories(
+        provider=LegacyModelBootstrapAdapter(runtime)
+    )
+    gateway = OllamaGateway(target_resolver=resolve, generate_factory=generate)
+    context = local_owner_context(correlation_id="req_probe")
+
+    gateway.generate(ModelRequest(prompt="hi", tier="code"), context)
+    assert probes == []
+    route = gateway.resolve_route(ModelRequest("hi", "code"), context)
+    assert probes == ["model-x"] and route.tokenizer == "qwen"
+
+
+def _probing_resolver():
+    probes = []
+    runtime = SimpleNamespace(
+        _serve_target=lambda tier, strict: ("model-x", False, True, tier),
+        _make_generate=lambda *args, **kwargs: lambda prompt, history=None: "ok",
+        _model_prompt_identity=lambda model: probes.append(model) or ("qwen", "tpl"),
+    )
+    resolve, _generate = lazy_legacy_model_provider_factories(
+        provider=LegacyModelBootstrapAdapter(runtime)
+    )
+    return resolve, probes
+
+
+def test_vision_analysis_skips_identity_probe(monkeypatch):
+    from sonder_runtime.adapters.inference.ollama_vision import OllamaVisionGateway
+    from sonder_runtime.application.context import local_owner_context
+    from sonder_runtime.application.ports.vision_gateway import VisionRequest
+
+    monkeypatch.setattr(
+        "sonder_runtime.adapters.inference.ollama_vision.ollama_endpoint.normalize",
+        lambda: "http://127.0.0.1:11434",
+    )
+    monkeypatch.setattr(
+        "sonder_runtime.adapters.inference.ollama_vision.ollama_endpoint.is_loopback",
+        lambda value: True,
+    )
+    resolve, probes = _probing_resolver()
+    gateway = OllamaVisionGateway(
+        target_resolver=resolve,
+        transport=lambda url, payload, timeout: {"message": {"content": "seen"}},
+    )
+    result = gateway.analyze(
+        VisionRequest("describe", b"pixels", "image/png"),
+        local_owner_context(correlation_id="vision_probe"),
+    )
+    assert result.text == "seen"
+    assert probes == []
+
+
+def test_chat_default_tier_resolution_skips_identity_probe():
+    import inspect
+
+    from sonder_runtime.bootstrap import app as app_module
+
+    source = inspect.getsource(app_module)
+    assert 'target_resolver_without_identity(target_resolver)("sonder", None)' in source
+    resolve, probes = _probing_resolver()
+    from sonder_runtime.application.ports.model_target import target_resolver_without_identity
+
+    label = target_resolver_without_identity(resolve)("sonder", None).tier_label
+    assert label == "sonder" and probes == []

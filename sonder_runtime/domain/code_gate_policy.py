@@ -7,12 +7,71 @@ import builtins
 import importlib
 import inspect
 import re
-from collections.abc import Callable
+from collections.abc import Callable, Sequence
 
 CODE_GATE_SIGNS = re.compile(
     r"^\s*(?:def\s+\w+|class\s+\w+|import\s+\w+|from\s+[\w.]+\s+import\s)",
     re.MULTILINE,
 )
+
+# Only pure local computation/status tools cannot inject untrusted external
+# content (web pages, files, documents, memory, CLI output, child boards).
+_TAINT_FREE_AUTO_VERIFY_TOOLS: frozenset[str] = frozenset({
+    "run_code", "tool_search", "tool_help", "math_eval",
+    "status", "diagnostics", "toolchain_status", "tool_inventory", "context_health",
+})
+_NO_RUN_INTENT_RE = re.compile(
+    r"(?i)\b(?:"
+    r"(?:do\s+not|don['’]?t|never|avoid|without)\s+(?:run(?:ning)?|execut(?:e|ing)|eval(?:uat(?:e|ing))?)"
+    r"|no\s+(?:code\s+)?execution"
+    r"|read[- ]only"
+    r"|static[- ]only"
+    r")\b"
+)
+_ANALYZE_OR_EXPLAIN_INTENT_RE = re.compile(
+    r"(?i)\b(?:"
+    r"explain|summari[sz]e|audit|review|analy[sz]e|inspect|describe|quote|echo|reproduce|"
+    r"what\s+does|is\s+this\s+safe|security\s+check|vulnerability|malicious|suspicious|"
+    r"read\s+(?:this|the)\s+(?:code|script|snippet|file|page|doc)"
+    r")\b"
+)
+_CODEGEN_OR_RUN_INTENT_RE = re.compile(
+    r"(?i)\b(?:"
+    r"write|implement|create|build|generate|code|program|script|function|class|algorithm|"
+    r"solver|solve|compute|calculate|run|execute|test|verify|benchmark|demo|example\s+script"
+    r")\b"
+)
+
+
+def auto_exec_fenced_python_allowed(
+    prompt: str,
+    *,
+    observed_tools: Sequence[str] = (),
+    peer_updates_seen: bool = False,
+) -> bool:
+    """Return True only when silent ``run_code`` on a prose fenced Python block is safe.
+
+    Blocks automatic execution whenever untrusted observations (non-taint-free tools
+    or peer board updates) entered the turn, when the prompt pastes fenced code or
+    forbids execution / asks to explain, audit, review, or summarize, or when the
+    user did not request code generation or execution.
+    """
+    if peer_updates_seen:
+        return False
+    for name in observed_tools:
+        norm = str(name or "").strip().lower()
+        if norm and norm not in _TAINT_FREE_AUTO_VERIFY_TOOLS:
+            return False
+    text = str(prompt or "")
+    if not text.strip():
+        return False
+    if "```" in text:
+        return False
+    if _NO_RUN_INTENT_RE.search(text):
+        return False
+    if _ANALYZE_OR_EXPLAIN_INTENT_RE.search(text):
+        return False
+    return bool(_CODEGEN_OR_RUN_INTENT_RE.search(text))
 
 _BUILTIN_NAMES: frozenset[str] = frozenset(dir(builtins))
 _MATCH_NAME_NODES = tuple(

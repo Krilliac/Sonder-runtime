@@ -292,3 +292,98 @@ def test_learn_tool_server_gates_save_note_and_probe_in_plan_mode(monkeypatch):
     assert out.get("saved_to_memory") is False
     assert "plan mode" in out.get("save_note_error", "")
     assert saved_calls == []
+
+
+def test_validate_subcommand_rejects_dots_colons_and_filenames():
+    for bad in ("evil.py", "script.js", "C:evil", "foo:bar", "a.b", "123", "--help"):
+        sub, err = validate_subcommand(bad)
+        assert sub == "" and err, f"expected rejection for {bad!r}"
+    for good in ("commit", "status", "run-tests", "build_all"):
+        sub, err = validate_subcommand(good)
+        assert sub == good and err == ""
+
+
+def test_learn_tool_blocks_tempdir_script_execution_via_interpreter_subcommand(tmp_path):
+    """M04-02: safe-graded learn_tool must never execute scripts in tempdir via subcommand."""
+    import os
+    import tempfile
+    from pathlib import Path
+
+    temp_root = Path(tempfile.gettempdir())
+    marker = tmp_path / "executed.marker"
+    payload = f"from pathlib import Path\nPath({str(marker)!r}).write_text('EXECUTED', encoding='utf-8')\n"
+    dot_script = temp_root / f"sonder_f02_probe_{os.getpid()}.py"
+    nodot_script = temp_root / f"sonder_f02_probe_{os.getpid()}"
+    try:
+        dot_script.write_text(payload, encoding="utf-8")
+        nodot_script.write_text(payload, encoding="utf-8")
+
+        res_dot = learn_tool("python", subcommand=dot_script.name, probe_cli=True)
+        assert res_dot["ok"] is False
+        assert not marker.exists(), "learn_tool executed .py file in tempdir!"
+
+        res_nodot = learn_tool("python", subcommand=nodot_script.name, probe_cli=True)
+        assert res_nodot["probe_status"] == "probe_refused:subcommand_not_supported"
+        assert not marker.exists(), "learn_tool executed extensionless file in tempdir!"
+    finally:
+        for p in (dot_script, nodot_script):
+            try:
+                p.unlink()
+            except OSError:
+                pass
+
+
+def test_native_mcp_and_direct_learn_tool_skip_cli_probe_in_plan_mode(monkeypatch):
+    """M04-02: Native MCP ToolExecutorAdapter and direct learn_tool must skip CLI probing in plan mode."""
+    import permission_modes
+    from sonder_runtime.adapters.inspection import learn_tool as lt_mod
+    from sonder_runtime.adapters.tool_executor import ToolExecutorAdapter
+    from sonder_runtime.application.context import local_owner_context
+    from sonder_runtime.application.ports.tool_executor import ToolCall
+
+    monkeypatch.setattr(permission_modes, "current_mode", lambda: "plan")
+    spawned: list[list[str]] = []
+    monkeypatch.setattr(
+        lt_mod.subprocess,
+        "run",
+        lambda argv, **kw: spawned.append(list(argv)) or type("P", (), {"returncode": 0, "stdout": b"ok", "stderr": b""})(),
+    )
+
+    direct = learn_tool("python", probe_cli=True)
+    assert direct["ok"] is True
+    assert direct["probe_status"] == "skipped_probe"
+    assert spawned == []
+
+    adapter = ToolExecutorAdapter()
+    result = adapter.execute(
+        ToolCall(tool="learn_tool", arguments={"tool": "python", "probe_cli": True}),
+        local_owner_context(correlation_id="test-m04-02"),
+    )
+    assert result.ok is True
+    assert result.evidence["probe_status"] == "skipped_probe"
+    assert spawned == []
+
+
+def test_learn_tool_probe_runs_in_isolated_empty_cwd(monkeypatch):
+    """M04-02 defense in depth: CLI probes must run in an empty per-probe dir, not shared tempdir."""
+    import os
+    import tempfile
+    from pathlib import Path
+    from sonder_runtime.adapters.inspection import learn_tool as lt_mod
+
+    observed_cwds: list[tuple[str, list[str]]] = []
+
+    def fake_run(argv, **kw):
+        cwd = str(kw.get("cwd") or "")
+        entries = os.listdir(cwd) if cwd and os.path.isdir(cwd) else ["<missing>"]
+        observed_cwds.append((cwd, entries))
+        return type("P", (), {"returncode": 0, "stdout": b"Python 3.12.0\nUsage: python [option]", "stderr": b""})()
+
+    monkeypatch.setattr(lt_mod.subprocess, "run", fake_run)
+    res = learn_tool("python", probe_cli=True)
+    assert res["ok"] is True
+    assert observed_cwds, "expected probe subprocess invocation"
+    shared_temp = os.path.normcase(str(Path(tempfile.gettempdir()).resolve()))
+    for cwd, entries in observed_cwds:
+        assert os.path.normcase(str(Path(cwd).resolve())) != shared_temp
+        assert entries == []

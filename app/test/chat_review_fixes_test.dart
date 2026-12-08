@@ -280,9 +280,14 @@ void main() {
     }));
     await Future<void>.delayed(Duration.zero);
 
-    expect((await c.approveClientTool('cafe0042deadbeef', 'run_code', '')).status,
+    final approveDigest = c.live.value!.toolCalls.single.clientApprovalDigest;
+    expect(
+        (await c.approveClientTool(
+                'cafe0042deadbeef', 'run_code', approveDigest))
+            .status,
         ApprovalStatus.approved);
-    final again = await c.approveClientTool('cafe0042deadbeef', 'run_code', '');
+    final again = await c.approveClientTool(
+        'cafe0042deadbeef', 'run_code', approveDigest);
     expect(again.status, ApprovalStatus.failed);
     expect(backend.clientToolExecs, hasLength(1));
 

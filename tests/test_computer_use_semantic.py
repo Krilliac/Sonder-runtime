@@ -59,6 +59,8 @@ class FakeUia:
         self.cover = None
         self.fail = False
         self.effects = {}
+        # Runtime id of the control with keyboard focus; None reads as no focus.
+        self.focus = None
 
     def replace(self, n, **changes):
         self.raws = [dataclasses.replace(r, **changes) if r.runtime_id == rid(n) else r
@@ -107,6 +109,14 @@ class FakeTree:
 
     def set_focus(self, raw):
         self._act("set_focus", raw)
+        self.world.focus = raw.runtime_id
+
+    def focused(self):
+        if self.world.focus is None:
+            return None
+        # Focus on a control outside the session window reads as a stranger.
+        return (controls.find(self.world.raws, self.world.focus)
+                or RawControl(self.world.focus, 50000, "Elsewhere"))
 
 
 class FakeDesktop:
@@ -456,6 +466,263 @@ def test_the_controls_own_name_adds_the_irreversible_confirmation(rig):
     approved = cu.perform("click", ref=ref, label="Next")
     assert approved["ok"] and approved["confirmed"] and ("invoke", rid(7)) in rig.uia.calls
     assert rig.decisions[0][1] == rig.decisions[1][1]
+
+
+@pytest.mark.parametrize("action, kwargs", [
+    ("key", {"keys": "space"}),
+    ("key", {"keys": "enter"}),
+    ("key", {"keys": "left"}),
+    ("type", {"text": " "}),
+    ("type", {"text": "\n"}),
+])
+def test_key_and_type_by_ref_on_irreversible_button_require_confirmation(rig, action, kwargs):
+    _observe(rig)
+    ref = _ref(rig, "Delete")
+    out = cu.perform(action, ref=ref, label="Next", **kwargs)
+    assert not out["ok"] and out["confirmation_required"] and "Delete" in out["labels_seen"]
+    assert _acted(rig) == [] and rig.desk.calls == []
+    name, arguments = rig.decisions[-1]
+    assert name == cu.IRREVERSIBLE_DECISION and arguments["ref"] == ref
+
+
+def test_key_by_ref_on_irreversible_button_runs_after_approval(rig):
+    _observe(rig)
+    ref = _ref(rig, "Delete")
+    held = cu.perform("key", ref=ref, keys="space", label="Next")
+    assert held["confirmation_required"]
+    rig.state["approve"] = True
+    approved = cu.perform("key", ref=ref, keys="space", label="Next")
+    assert approved["ok"] and approved["confirmed"] and approved["method"] == "focus_key"
+    assert ("set_focus", rid(7)) in rig.uia.calls
+    assert ("chord", ("space",)) in rig.desk.calls
+    assert rig.decisions[0][1] == rig.decisions[1][1]
+
+
+def test_key_and_type_space_on_send_button_in_submit_app_require_confirmation(tmp_path, monkeypatch):
+    rig = _rig(tmp_path, monkeypatch)
+    rig.desk.info = real_desktop.WindowInfo(7, "Mail", "outlook.exe", 100, 100, 50, 1000, 500, False)
+    cfg = ComputerUseConfig(
+        enabled=True, allowed_apps=("outlook.exe",),
+        submit_on_enter_apps=("outlook.exe",), verify_clicks=False,
+    )
+    monkeypatch.setattr(cu, "_config", lambda: cfg)
+    rig.ctl.stop("switch app")
+    rig.ctl.start(7, allowed_apps=("outlook.exe",), ttl_seconds=60, per_minute=60, per_session=60)
+    rig.uia.replace(7, name="Send")
+    _observe(rig)
+    ref = _ref(rig, "Send")
+    for action, kwargs in [("key", {"keys": "space"}), ("type", {"text": " "})]:
+        out = cu.perform(action, ref=ref, **kwargs)
+        assert not out["ok"] and out["confirmation_required"]
+    assert _acted(rig) == [] and rig.desk.calls == []
+
+
+def test_key_and_type_by_ref_on_untrusted_control_run_verify_clicks(tmp_path, monkeypatch):
+    rig = _rig(tmp_path, monkeypatch, verify_clicks=True)
+    readings = []
+    monkeypatch.setattr(cu, "_verified_label",
+                        lambda shot, x, y: readings.append((x, y)) or "Delete account")
+    _observe(rig)
+    link = next(ref for ref, e in rig.ctl.active.control_refs.items() if e.runtime_id == rid(5))
+    for action, kwargs in [("key", {"keys": "space"}), ("type", {"text": " "})]:
+        readings.clear()
+        out = cu.perform(action, ref=link, label="Read more", **kwargs)
+        assert readings and out["confirmation_required"] and "Delete account" in out["labels_seen"]
+    assert _acted(rig) == [] and rig.desk.calls == []
+
+
+def test_typing_into_text_entry_field_with_irreversible_word_name_still_works(tmp_path, monkeypatch):
+    rig = _rig(tmp_path, monkeypatch, verify_clicks=True)
+    readings = []
+    monkeypatch.setattr(cu, "_verified_label",
+                        lambda shot, x, y: readings.append((x, y)) or "Delete account")
+    rig.uia.replace(3, name="Confirm notes")
+    _observe(rig)
+    ref = _ref(rig, "Confirm notes")
+    typed = cu.perform("type", ref=ref, text="hello world")
+    assert typed["ok"] and not typed["confirmed"] and readings == []
+    keyed = cu.perform("key", ref=ref, keys="space")
+    assert keyed["ok"] and not keyed["confirmed"] and readings == []
+
+
+def test_key_by_ref_on_safe_button_still_succeeds(rig):
+    _observe(rig)
+    out = cu.perform("key", ref=_ref(rig, "Save"), keys="space")
+    assert out["ok"] and not out["confirmed"] and out["method"] == "focus_key"
+
+
+def test_task_step_key_by_ref_on_irreversible_button_pauses(rig, monkeypatch):
+    delete = controls.make_ref(rid(7))
+    monkeypatch.setattr(cu, "_vision", lambda image, prompt, **_: json.dumps(
+        {"action": "key", "ref": delete, "keys": "space", "label": "Tidy up", "reason": "clean"}))
+    result = cu.run_task("tidy the list", 3)
+    assert result["paused"] == "confirmation required"
+    assert "ref=%r" % delete in result["steps"][-1]["to_continue"]
+    assert _acted(rig) == [] and rig.desk.calls == []
+
+
+# -- M02-09: activating keys with no ref act on the focused control --------------
+
+def _chords(rig):
+    return [c for c in rig.desk.calls if c[0] in {"chord", "type"}]
+
+
+def _tab_moves_focus_to(rig, n):
+    """Model the app: a tab keystroke moves keyboard focus onto control ``n``."""
+    pressed = rig.desk.chord
+
+    def chord(keys):
+        pressed(keys)
+        if keys == ("tab",):
+            rig.uia.focus = rid(n)
+
+    rig.desk.chord = chord
+
+
+@pytest.mark.parametrize("keys", ["space", "enter"])
+def test_tab_then_activating_key_on_focused_delete_button_requires_confirmation(rig, keys):
+    rig.uia.replace(7, name="Delete Account")
+    _observe(rig)
+    _tab_moves_focus_to(rig, 7)
+    # Tab sent by ref to a text field is not an activation: it runs unconfirmed.
+    tabbed = cu.perform("key", ref=_ref(rig, "Search"), keys="tab", label="Search")
+    assert tabbed["ok"] and not tabbed["confirmed"] and rig.uia.focus == rid(7)
+    calls_before = list(rig.desk.calls)
+    out = cu.perform("key", keys=keys)
+    assert not out["ok"] and out["confirmation_required"]
+    assert "Delete Account" in out["labels_seen"] and "delete" in out["reason"]
+    assert rig.desk.calls[len(calls_before):] == [("focus", 7)]
+    name, arguments = rig.decisions[-1]
+    assert name == cu.IRREVERSIBLE_DECISION
+    assert arguments["focused"] == "Button Delete Account #2a.7.4.7"
+    rig.state["approve"] = True
+    approved = cu.perform("key", keys=keys)
+    assert approved["ok"] and approved["confirmed"]
+    assert _chords(rig)[-1] == ("chord", (keys,))
+    assert rig.decisions[-2][1] == rig.decisions[-1][1]
+
+
+def test_space_while_a_text_field_is_focused_runs_unconfirmed(rig):
+    rig.uia.focus = rid(3)  # the "Search" edit field
+    out = cu.perform("key", keys="space")
+    assert out["ok"] and not out["confirmed"] and rig.decisions == []
+    assert ("chord", ("space",)) in rig.desk.calls
+    typed = cu.perform("type", text="hello world\n")
+    assert typed["ok"] and not typed["confirmed"] and rig.decisions == []
+    assert ("type", "hello world\n") in rig.desk.calls
+
+
+@pytest.mark.parametrize("focus", [None, (42, 99, 1)])
+def test_unknown_focus_requires_confirmation_for_activating_keys(rig, focus):
+    # None: nothing reads as focused. (42, 99, 1): focus is outside the session window.
+    rig.uia.focus = focus
+    out = cu.perform("key", keys="space")
+    assert not out["ok"] and out["confirmation_required"]
+    assert "could not be read" in out["reason"]
+    assert rig.decisions[-1][1]["focused"] == "unknown"
+    assert _chords(rig) == []
+
+
+def test_absent_uia_means_unknown_focus(tmp_path, monkeypatch):
+    rig = _rig(tmp_path, monkeypatch, with_uia=False)
+    out = cu.perform("key", keys="enter")
+    assert out["confirmation_required"] and "could not be read" in out["reason"]
+    assert _chords(rig) == []
+
+
+def test_unreadable_tree_means_unknown_focus(rig):
+    rig.uia.focus = rid(3)
+    rig.uia.fail = True
+    out = cu.perform("key", keys="enter")
+    assert out["confirmation_required"] and "could not be read" in out["reason"]
+    assert _chords(rig) == []
+
+
+@pytest.mark.parametrize("button, name", [(7, "Delete Account"), (1, "Save")])
+def test_type_newline_onto_a_focused_button_requires_confirmation(rig, button, name):
+    # A button whose name reads safe is still not a text field: the newline
+    # would press it, so it is confirmed too (fail closed).
+    rig.uia.replace(7, name="Delete Account")
+    rig.uia.focus = rid(button)
+    out = cu.perform("type", text="\n")
+    assert not out["ok"] and out["confirmation_required"] and name in out["labels_seen"]
+    assert _chords(rig) == []
+
+
+@pytest.mark.parametrize("text", ["\t ", "\t\n", "name\tx y"])
+def test_typed_tab_then_activating_char_from_a_text_field_requires_confirmation(rig, text):
+    # The tab is a real Tab key: it moves focus off the field before the space
+    # or newline lands, onto a control nothing checked.
+    rig.uia.focus = rid(3)  # the "Search" edit field
+    out = cu.perform("type", text=text)
+    assert not out["ok"] and out["confirmation_required"] and "tabs out" in out["reason"]
+    assert _chords(rig) == []
+
+
+def test_typed_tab_then_space_by_ref_into_a_text_field_requires_confirmation(rig):
+    _observe(rig)
+    out = cu.perform("type", ref=_ref(rig, "Search"), text="\t ")
+    assert not out["ok"] and out["confirmation_required"] and "tabs out" in out["reason"]
+    assert _acted(rig) == [] and rig.desk.calls == []
+
+
+def test_typed_tab_with_nothing_activating_after_it_still_runs(rig):
+    rig.uia.focus = rid(3)
+    out = cu.perform("type", text="a\tb")
+    assert out["ok"] and not out["confirmed"] and ("type", "a\tb") in rig.desk.calls
+    _observe(rig)
+    by_ref = cu.perform("type", ref=_ref(rig, "Search"), text="a b\tc")
+    assert by_ref["ok"] and not by_ref["confirmed"]
+    assert rig.decisions == []
+
+
+def test_task_step_typing_tab_then_newline_pauses(rig, monkeypatch):
+    rig.uia.focus = rid(3)
+    monkeypatch.setattr(cu, "_vision", lambda image, prompt, **_: json.dumps(
+        {"action": "type", "text": "\t\n", "reason": "next"}))
+    result = cu.run_task("finish the form", 3)
+    assert result["paused"] == "confirmation required"
+    assert _chords(rig) == []
+
+
+def test_the_focused_approval_names_one_control_not_a_role(rig):
+    rig.uia.replace(1, name="")
+    rig.uia.replace(7, name="")
+    seen = []
+    for n in (1, 7):
+        rig.uia.focus = rid(n)
+        assert cu.perform("key", keys="space")["confirmation_required"]
+        seen.append(rig.decisions[-1][1]["focused"])
+    assert seen == ["Button (unnamed) #2a.7.4.1", "Button (unnamed) #2a.7.4.7"]
+
+
+def test_non_activating_keys_skip_the_focus_check(rig, monkeypatch):
+    monkeypatch.setattr(cu, "_read_focused", lambda session: pytest.fail("focus was read"))
+    rig.uia.focus = rid(7)
+    for keys in ("tab", "left", "ctrl+s"):
+        assert cu.perform("key", keys=keys)["ok"]
+    assert cu.perform("type", text="word")["ok"]
+    assert rig.decisions == []
+
+
+def test_focus_moving_after_the_check_refuses_the_key(rig, monkeypatch):
+    world = rig.uia.raws
+    reads = iter([controls.find(world, rid(3)), controls.find(world, rid(7))])
+    monkeypatch.setattr(cu, "_read_focused", lambda session: next(reads))
+    with pytest.raises(cu.rules.ActionRefused, match="focus moved"):
+        cu.perform("key", keys="space")
+    assert _chords(rig) == []
+
+
+def test_task_step_space_without_ref_on_focused_delete_button_pauses(rig, monkeypatch):
+    rig.uia.replace(7, name="Delete Account")
+    rig.uia.focus = rid(7)
+    monkeypatch.setattr(cu, "_vision", lambda image, prompt, **_: json.dumps(
+        {"action": "key", "keys": "space", "reason": "continue"}))
+    result = cu.run_task("finish the form", 3)
+    assert result["paused"] == "confirmation required"
+    assert "keys='space'" in result["steps"][-1]["to_continue"]
+    assert _chords(rig) == []
 
 
 def test_ref_actions_spend_the_session_budget(tmp_path, monkeypatch):

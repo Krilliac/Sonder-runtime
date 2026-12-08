@@ -2640,8 +2640,13 @@ class OllamaWorkerPool:
                             exc_info=error,
                         )
                         self._metrics["capability_probe_failures"] += 1
-                        state.capability_probe_failed = True
-                        if self._retryable(error):
+                        retryable = self._retryable(error)
+                        # A transient failure of an early renewal must not
+                        # discard evidence that is still unexpired: the old
+                        # capabilities keep serving until their original TTL.
+                        if not retryable or self._capabilities_stale(state, self._clock()):
+                            state.capability_probe_failed = True
+                        if retryable:
                             self._record_transport_failure(state, error)
                         else:
                             state.compatibility_error = self._redactor.redact(_safe_error(error))
@@ -2818,7 +2823,12 @@ class OllamaWorkerPool:
             return []
         wall_now = self._membership_clock() if self._membership_clock is not None else None
         selected = []
-        for state in self._states:
+        # Rotate from the shared cursor (advanced past each probed target by
+        # _refresh_capabilities) so a batch smaller than the roster still
+        # reaches every worker over successive misses.
+        count = len(self._states)
+        start = self._probe_cursor % count if count else 0
+        for state in self._states[start:] + self._states[:start]:
             if state.membership_state is None:
                 if not self._membership_admissible(state, now):
                     continue
