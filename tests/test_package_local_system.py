@@ -519,7 +519,7 @@ def test_installer_consumed_packaging_assets_ship_in_the_payload():
     import re
 
     script = (package.ROOT / "packaging" / "install_sonder.sh").read_text(encoding="utf-8")
-    consumed = sorted(set(re.findall(r'\$RELEASE_DIR/(packaging/[A-Za-z0-9_./-]+)', script)))
+    consumed = sorted(set(re.findall(r'\$RELEASE_DIR/(packaging/[A-Za-z0-9_./@-]+)', script)))
     assert consumed, "installer should consume packaging assets from the payload"
     for rel in consumed:
         assert package._included(Path(rel)), f"{rel} is dropped from the payload"
@@ -533,14 +533,12 @@ PACKAGING_INSTALLER_INPUTS = (
     "packaging/systemd/sonder-backup.timer",
     "packaging/systemd/sonder-restore-smoke.service",
     "packaging/systemd/sonder-restore-smoke.timer",
+    "packaging/systemd/sonder-runs.slice",
+    "packaging/systemd/sonder-run.socket",
+    "packaging/systemd/sonder-run@.service",
 )
 PACKAGING_SHIPPED = PACKAGING_INSTALLER_INPUTS + (
     "packaging/sonder.env.example",
-    # Reserved for the runner-unit PR (#1027); not tracked yet. They prove the
-    # suffix rule covers new unit types without listing file names.
-    "packaging/systemd/sonder-run.socket",
-    "packaging/systemd/sonder-run@.service",
-    "packaging/systemd/sonder-runs.slice",
 )
 
 

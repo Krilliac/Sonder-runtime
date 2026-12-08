@@ -17,6 +17,8 @@ import ntpath
 import re
 import shutil
 import signal
+import socket
+import struct
 import subprocess
 import sys
 import tempfile
@@ -27,6 +29,7 @@ from sonder_runtime.platform import logging as sonder_logging
 from sonder_runtime.platform import paths as sonder_paths
 from sonder_runtime.platform.runtime_threads import Thread as owned_runtime_thread
 from sonder_runtime.application.workflows import loop as workflow_loop
+import sonder_runtime.adapters.execution_tools.run_worker as _run_worker
 
 try:  # POSIX only: RunLimits sets the child's rlimits through it
     import resource as _resource
@@ -271,6 +274,28 @@ class RunLimits:
       ``process_limit`` active processes and ``job_memory_bytes`` of
       committed memory for the whole tree; the run is refused if the job
       cannot be configured.
+    * ``systemd_runner`` (Linux with the packaged ``sonder-run.socket``
+      listening at ``SONDER_RUNNER_SOCKET``, default /run/sonder/run.sock;
+      tried first): the child runs in its own instance of the system unit
+      ``sonder-run@.service``, started by socket activation, whose cgroup
+      files are root-owned, so the child cannot loosen ``MemoryMax``,
+      ``MemorySwapMax=0`` or ``TasksMax``. The limits are fixed by the unit,
+      not per call: the instance reports what its cgroup really has before
+      anything is sent, and it is used only when that is no looser than
+      ``job_memory_bytes`` / ``effective_task_limit`` with swap off
+      (``CPUQuota`` counts when it is within ``cpu_quota_percent``,
+      otherwise CPU is bounded only by the timeout). Anything else falls
+      back to the next mechanism. Per process it sets ``RLIMIT_FSIZE`` and
+      pins ``RLIMIT_STACK``. Teardown SIGKILLs everything left in the
+      instance's cgroup, and systemd kills the cgroup when the instance
+      ends. It runs as the service user (C1) in its own sandbox, the one
+      unit without MemoryDenyWriteExecute, so node and the JVM start. If
+      the worker answers with an error before starting anything (the
+      target never ran), the run falls back to the next mechanism; if the
+      connection fails or the start is not confirmed within 5 s, the run
+      is refused with a "could not apply run limits (runner)" error. If the
+      worker does not confirm teardown, the server SIGKILLs the instance's
+      cgroup itself.
     * ``systemd_scope`` (Linux with a systemd manager that delegates the
       memory and pids controllers, probed once per process): the child
       runs in its own transient scope with ``MemoryMax`` =
@@ -293,9 +318,12 @@ class RunLimits:
       the label, never teardown. Address
       space is not limited, so node, the JVM and Go can start; memory is
       charged when pages are touched, so an untouched calloc does not
-      count. A child that reaches the user's systemd bus itself (its
-      socket path is well known) can still start units outside the scope,
-      as it could escape the rlimits before.
+      count. A child can raise its own scope's ``memory.max`` and
+      ``pids.max`` (a user scope's files belong to its user), so this path
+      bounds runaway code, not code that loosens the limits on purpose; and
+      a child that reaches the user's systemd bus itself (its socket path
+      is well known) can still start units outside the scope, as it could
+      escape the rlimits before.
     * ``rlimit`` (any other POSIX host): ``RLIMIT_NPROC`` =
       ``process_limit``, ``RLIMIT_AS`` = ``job_memory_bytes`` and
       ``RLIMIT_FSIZE`` per process. RLIMIT_NPROC is charged against every
@@ -545,7 +573,13 @@ def _terminate_process_tree(proc):
     its own process group and tear down that whole group here.  This is still
     not an OS sandbox, but it makes the advertised execution deadline honest
     for ordinary descendants on both supported host families.
+
+    A target started by the runner unit is not this process's child: the
+    worker that started it kills its whole cgroup when asked.
     """
+    if isinstance(proc, _RunnerProcess):
+        proc.kill()
+        return
     if os.name == "nt":
         job = getattr(proc, "_sonder_job_handle", None)
         if job:
@@ -1356,6 +1390,569 @@ def _stop_scope(token):
         )
 
 
+# --- systemd_runner: socket-activated sonder-run@.service (run_worker.py) ---
+
+_RUNNER_DEFAULT_SOCKET = "/run/sonder/run.sock"
+_RUNNER_CONNECT_SECONDS = 5.0
+_RUNNER_HELLO_SECONDS = 5.0
+_RUNNER_START_SECONDS = 5.0
+_RUNNER_CLOSE_SECONDS = 10.0
+# Timeout for every later send and for each idle receive of the reader thread.
+_RUNNER_IO_SECONDS = 5.0
+_RUNNER_READ_BYTES = 65536
+_RUNNER_DETAIL_CHARS = 240
+# Reason -> monotonic time it was last logged; at most _RUNNER_REFUSALS_MAX
+# reasons are remembered (the oldest is dropped first).
+_RUNNER_REFUSALS_LOGGED = {}
+_RUNNER_REFUSALS_LOCK = threading.Lock()
+_RUNNER_REFUSALS_MAX = 64
+_RUNNER_REFUSAL_LOG_SECONDS = 600.0
+_DECIMAL_LIMIT_RE = re.compile(r"[0-9]{1,20}")
+_CPU_MAX_RE = re.compile(r"([0-9]{1,20}):([0-9]{1,20})")
+
+
+class _RunnerRefused(Exception):
+    """The runner did not start the target; the run is refused, not retried."""
+
+
+class _RunnerFallback(Exception):
+    """The worker answered ``error`` before starting anything: the target
+    never ran, so the run takes the next mechanism instead."""
+
+
+def _runner_socket_path():
+    """Where sonder-run.socket listens; read per call so tests can point it."""
+    return os.environ.get("SONDER_RUNNER_SOCKET", _RUNNER_DEFAULT_SOCKET)
+
+
+def _runner_supported():
+    """The runner needs Linux and SCM_RIGHTS (socket.send_fds, Python 3.9+)."""
+    return (
+        sys.platform.startswith("linux")
+        and hasattr(socket, "AF_UNIX") and hasattr(socket, "send_fds")
+    )
+
+
+def _connect_runner(path):
+    """A connected AF_UNIX stream socket to ``path`` (5 s connect timeout)."""
+    sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+    try:
+        sock.settimeout(_RUNNER_CONNECT_SECONDS)
+        sock.connect(path)
+    except BaseException:
+        sock.close()
+        raise
+    return sock
+
+
+def _runner_peer_uid(sock):
+    """The uid of the process that listens on the runner socket (SO_PEERCRED).
+
+    With ``Accept=yes`` that is systemd (PID 1, uid 0); anything else is
+    not the packaged socket unit.
+    """
+    creds = sock.getsockopt(socket.SOL_SOCKET, socket.SO_PEERCRED, struct.calcsize("3i"))
+    try:
+        _pid, uid, _gid = struct.unpack("3i", creds)
+    except struct.error as exc:
+        raise OSError("unreadable SO_PEERCRED: %s" % exc) from None
+    return uid
+
+
+def _note_runner_refusal(detail, now=None):
+    """Log why the runner was not used: each reason at most every 10 minutes.
+
+    Thread-safe; remembers at most ``_RUNNER_REFUSALS_MAX`` reasons.
+    """
+    now = time.monotonic() if now is None else now
+    with _RUNNER_REFUSALS_LOCK:
+        last = _RUNNER_REFUSALS_LOGGED.get(detail)
+        if last is not None and now - last < _RUNNER_REFUSAL_LOG_SECONDS:
+            return
+        if last is None and len(_RUNNER_REFUSALS_LOGGED) >= _RUNNER_REFUSALS_MAX:
+            oldest = min(_RUNNER_REFUSALS_LOGGED, key=_RUNNER_REFUSALS_LOGGED.__getitem__)
+            del _RUNNER_REFUSALS_LOGGED[oldest]
+        _RUNNER_REFUSALS_LOGGED[detail] = now
+    logging.getLogger(__name__).warning(
+        "systemd runner not used, falling back: %s", detail,
+    )
+
+
+def _runner_limits_acceptable(report, limits):
+    """Whether a worker's reported limits bound ``limits``: (ok, cpu_quota_enforced, detail).
+
+    Pure. ``report`` is the hello's ``limits`` object. The cgroup must be a
+    ``sonder-run@<instance>.service`` system unit (not under a user manager,
+    whose files the user may rewrite); ``memory.max`` and ``pids.max`` must
+    be numbers no larger than ``job_memory_bytes`` and
+    ``effective_task_limit``; swap must be capped at 0, or unaccounted with
+    no swap active. CPU never refuses: a quota within ``cpu_quota_percent``
+    counts as enforced, anything else (``max``, absent, looser) leaves CPU
+    bounded only by the timeout.
+    """
+    if not isinstance(report, dict):
+        return False, False, "malformed limits report"
+    cgroup = report.get("cgroup")
+    if not isinstance(cgroup, str) or not _run_worker.is_runner_cgroup(cgroup):
+        return False, False, "not a runner unit cgroup: %r" % (str(cgroup)[:_RUNNER_DETAIL_CHARS],)
+    memory_max = report.get("memory_max")
+    if not isinstance(memory_max, str) or not _DECIMAL_LIMIT_RE.fullmatch(memory_max):
+        return False, False, "memory.max is not capped (%r)" % (str(memory_max)[:40],)
+    if int(memory_max) > limits.job_memory_bytes:
+        return False, False, "memory.max %s is looser than the run's %d" % (
+            memory_max, limits.job_memory_bytes,
+        )
+    swap_max = report.get("swap_max")
+    active_swaps = report.get("active_swaps")
+    if swap_max != "0" and not (
+        swap_max == "absent" and type(active_swaps) is int and active_swaps == 0
+    ):
+        return False, False, "swap is not capped (memory.swap.max=%r, active swaps %r)" % (
+            str(swap_max)[:40], str(active_swaps)[:40],
+        )
+    pids_max = report.get("pids_max")
+    if not isinstance(pids_max, str) or not _DECIMAL_LIMIT_RE.fullmatch(pids_max):
+        return False, False, "pids.max is not capped (%r)" % (str(pids_max)[:40],)
+    if int(pids_max) > limits.effective_task_limit:
+        return False, False, "pids.max %s is looser than the run's %d" % (
+            pids_max, limits.effective_task_limit,
+        )
+    cpu_max = report.get("cpu_max")
+    match = _CPU_MAX_RE.fullmatch(cpu_max) if isinstance(cpu_max, str) else None
+    cpu_enforced = bool(
+        match is not None and int(match.group(2)) > 0
+        and int(match.group(1)) * 100 <= limits.cpu_quota_percent * int(match.group(2))
+    )
+    return True, cpu_enforced, "systemd runner unit %s; %s" % (
+        cgroup, "CPUQuota enforced" if cpu_enforced else "CPU bounded only by the timeout",
+    )
+
+
+def _encode_runner_header(header):
+    """The worker's length-prefixed header frame (ValueError past 1 MiB)."""
+    return _run_worker.encode_header(header)
+
+
+def _send_runner_header(sock, frame, fds):
+    """Send ``frame`` with ``fds`` riding only its first chunk."""
+    sent = socket.send_fds(sock, [frame], list(fds))
+    if sent < len(frame):
+        sock.sendall(frame[sent:])
+
+
+def _read_runner_hello(sock, seconds):
+    """The worker's hello limits and any bytes after it; ValueError if malformed."""
+    deadline = time.monotonic() + seconds
+    buffer = bytearray()
+    while b"\n" not in buffer:
+        if len(buffer) > _run_worker.MAX_MESSAGE_BYTES:
+            raise ValueError("runner hello is too long")
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            raise ValueError("no runner hello within %.0f s" % seconds)
+        sock.settimeout(remaining)
+        chunk = sock.recv(_RUNNER_READ_BYTES)
+        if not chunk:
+            raise ValueError("runner closed the connection before its hello")
+        buffer += chunk
+    line, _newline, rest = bytes(buffer).partition(b"\n")
+    if len(line) > _run_worker.MAX_MESSAGE_BYTES:
+        raise ValueError("runner hello is too long")
+    hello = json.loads(line.decode("utf-8"))
+    if not isinstance(hello, dict) or hello.get("v") != _run_worker.PROTOCOL_VERSION \
+            or type(hello.get("v")) is not int or not isinstance(hello.get("limits"), dict):
+        raise ValueError("runner hello is not protocol version %d" % _run_worker.PROTOCOL_VERSION)
+    return hello["limits"], rest
+
+
+def _open_runner(limits):
+    """A verified ``_RunnerSession``, or None to use the next mechanism.
+
+    Linux only; the socket must exist (no connect attempt otherwise), and
+    its listener must be root (SO_PEERCRED: systemd owns an ``Accept=yes``
+    socket), so a socket some other user put at that path is never used.
+    The worker's hello must arrive within 5 s and its limits must pass
+    ``_runner_limits_acceptable``; any failure closes the connection (the
+    worker then exits without starting anything) and returns None.
+    """
+    if not _runner_supported():
+        return None
+    path = _runner_socket_path()
+    if not path or not os.path.exists(path):
+        return None
+    try:
+        sock = _connect_runner(path)
+    except OSError as exc:
+        _note_runner_refusal("cannot connect to %s: %s" % (path, type(exc).__name__))
+        return None
+    try:
+        peer_uid = _runner_peer_uid(sock)
+        if peer_uid != 0:
+            sock.close()
+            _note_runner_refusal("runner socket %s is served by uid %s, not root" % (path, peer_uid))
+            return None
+        report, rest = _read_runner_hello(sock, _RUNNER_HELLO_SECONDS)
+        ok, cpu_enforced, detail = _runner_limits_acceptable(report, limits)
+        if not ok:
+            sock.close()
+            _note_runner_refusal(detail)
+            return None
+        sock.settimeout(_RUNNER_IO_SECONDS)
+        return _RunnerSession(
+            sock, rest, cpu_quota_enforced=cpu_enforced, detail=detail,
+            cgroup=report["cgroup"],
+        )
+    except (OSError, ValueError) as exc:
+        sock.close()
+        _note_runner_refusal("runner handshake failed: %s" % (
+            " ".join(str(exc).split())[:_RUNNER_DETAIL_CHARS] or type(exc).__name__,
+        ))
+        return None
+    except BaseException:
+        sock.close()
+        raise
+
+
+class _RunnerSession:
+    """One connection to sonder-run.socket: one worker, at most one target.
+
+    Owned by the ``_run_process`` call that opened it, which must call
+    ``close()`` (idempotent) on every path. Thread affinity: ``start``,
+    ``send_kill`` and ``close`` are called from the run's thread; one daemon
+    reader thread receives the worker's lines. Only the reader closes the
+    socket, and it does so under ``_send_lock``, so a send never reaches a
+    reused fd; worker state lives under ``_cond``. ``cgroup`` is the
+    instance's cgroup from the hello, which ``_runner_limits_acceptable``
+    validated before any untrusted code ran; ``close`` kills it from here if
+    the worker does not confirm teardown.
+    """
+
+    def __init__(self, sock, pending=b"", *, cpu_quota_enforced=False, detail="", cgroup=""):
+        self.cpu_quota_enforced = cpu_quota_enforced
+        self.detail = detail
+        self.cgroup = cgroup
+        self._sock = sock
+        self._send_lock = threading.Lock()
+        self._sock_closed = False
+        self._cond = threading.Condition()
+        self._started_pid = None
+        self._error = None
+        self._returncode = None
+        self._lost = False
+        self._gone = None
+        self._ended = False
+        self._header_sent = False
+        self._closed = False
+        self._reader = owned_runtime_thread(
+            target=self._read_loop, args=(bytes(pending),),
+            name="sonder-code-runner-worker", daemon=True,
+        )
+        self._reader.start()
+
+    # -- reader thread --------------------------------------------------
+
+    def _read_loop(self, pending):
+        buffer = bytearray(pending)
+        try:
+            while True:
+                newline = buffer.find(b"\n")
+                while newline >= 0:
+                    line = bytes(buffer[:newline])
+                    del buffer[:newline + 1]
+                    if not self._handle_line(line):
+                        return  # protocol violation: treat as a lost worker
+                    newline = buffer.find(b"\n")
+                if len(buffer) > _run_worker.MAX_MESSAGE_BYTES:
+                    return
+                try:
+                    chunk = self._sock.recv(_RUNNER_READ_BYTES)
+                except TimeoutError:
+                    continue
+                except OSError:
+                    return
+                if not chunk:
+                    return
+                buffer += chunk
+        finally:
+            with self._send_lock:
+                self._sock_closed = True
+                try:
+                    self._sock.close()
+                except OSError:
+                    pass
+            with self._cond:
+                self._ended = True
+                if self._returncode is None:
+                    # The worker went away before reporting an exit status
+                    # (the target killed it, or the unit hit RuntimeMaxSec).
+                    self._returncode = -9
+                    self._lost = True
+                self._cond.notify_all()
+
+    def _handle_line(self, line):
+        try:
+            message = json.loads(line.decode("utf-8"))
+        except ValueError:
+            return False
+        if not isinstance(message, dict) or len(message) != 1:
+            return False
+        (key, value), = message.items()
+        with self._cond:
+            try:
+                if key == "started":
+                    if type(value) is not int or value <= 0 or self._started_pid is not None \
+                            or self._error is not None:
+                        return False
+                    self._started_pid = value
+                elif key == "error":
+                    if not isinstance(value, str) or self._started_pid is not None:
+                        return False
+                    self._error = " ".join(value.split())[:_RUNNER_DETAIL_CHARS] or "unspecified"
+                elif key == "exit":
+                    if type(value) is not int or self._started_pid is None:
+                        return False
+                    if self._returncode is None:
+                        self._returncode = value
+                elif key == "gone":
+                    if type(value) is not bool:
+                        return False
+                    self._gone = value
+                else:
+                    return False
+                return True
+            finally:
+                self._cond.notify_all()
+
+    # -- run thread ------------------------------------------------------
+
+    def _send(self, data):
+        with self._send_lock:
+            if self._sock_closed:
+                return False
+            try:
+                self._sock.sendall(data)
+                return True
+            except OSError:
+                return False
+
+    def start(self, argv, *, cwd, env, timeout, file_size_bytes):
+        """Send the header and the target's pipes; a ``_RunnerProcess`` once started.
+
+        Raises ``_RunnerFallback`` when the worker answers ``error`` before
+        starting anything (bad header, spawn failure): the target never ran.
+        Raises ``_RunnerRefused`` when the connection fails or no start is
+        confirmed within 5 s: the target may be running anyway (it can stop
+        its worker between exec and the ``started`` report), so that run is
+        refused rather than retried elsewhere, and ``close`` kills the
+        instance's cgroup from this process whether or not ``started`` came.
+        """
+        try:
+            frame = _encode_runner_header({
+                "argv": list(argv), "cwd": cwd, "env": dict(env),
+                "timeout": float(timeout), "file_size_bytes": int(file_size_bytes),
+            })
+        except (TypeError, ValueError) as exc:
+            raise _RunnerRefused("run header: %s" % exc) from None
+        ours = []  # parent ends: stdin write, stdout read, stderr read
+        theirs = []  # the target's ends: stdin read, stdout write, stderr write
+        streams = []
+        try:
+            for index in range(3):
+                read_fd, write_fd = os.pipe()
+                ours.append(write_fd if index == 0 else read_fd)
+                theirs.append(read_fd if index == 0 else write_fd)
+            with self._send_lock:
+                if self._sock_closed:
+                    raise _RunnerRefused("the runner closed the connection")
+                self._header_sent = True
+                try:
+                    _send_runner_header(self._sock, frame, theirs)
+                except OSError as exc:
+                    raise _RunnerRefused("could not send the run header: %s" % exc) from None
+            # The worker holds its own copies now; ours would keep the
+            # target's stdin open and its output pipes from ever closing.
+            _close_fd_list(theirs)
+            pid = self._wait_started(_RUNNER_START_SECONDS)
+            while ours:
+                streams.append(open(ours[0], "wb" if not streams else "rb"))
+                del ours[0]  # the file object owns it now
+        except BaseException:
+            _close_fd_list(theirs)
+            _close_fd_list(ours)
+            for stream in streams:
+                try:
+                    stream.close()
+                except OSError:
+                    pass
+            raise
+        return _RunnerProcess(self, list(argv), pid, *streams)
+
+    def _wait_started(self, seconds):
+        end = time.monotonic() + seconds
+        with self._cond:
+            while self._started_pid is None and self._error is None and not self._ended:
+                remaining = end - time.monotonic()
+                if remaining <= 0:
+                    raise _RunnerRefused("no start confirmation within %.0f s" % seconds)
+                self._cond.wait(remaining)
+            if self._started_pid is not None:
+                return self._started_pid
+            if self._error is not None:
+                # The worker sends error only before it spawns (and closes
+                # the connection); an error after a start is a protocol
+                # violation and ends as a lost worker instead.
+                raise _RunnerFallback(self._error)
+        raise _RunnerRefused("the runner closed the connection before starting the program")
+
+    @property
+    def returncode(self):
+        with self._cond:
+            return self._returncode
+
+    @property
+    def lost(self):
+        """True when the worker went away before reporting the exit status."""
+        with self._cond:
+            return self._lost
+
+    @property
+    def gone(self):
+        with self._cond:
+            return self._gone
+
+    def wait_exit(self, timeout, args):
+        end = None if timeout is None else time.monotonic() + timeout
+        with self._cond:
+            while self._returncode is None:
+                if end is None:
+                    self._cond.wait()
+                    continue
+                remaining = end - time.monotonic()
+                if remaining <= 0:
+                    raise subprocess.TimeoutExpired(args, timeout)
+                self._cond.wait(remaining)
+            return self._returncode
+
+    def send_kill(self):
+        """Ask the worker to SIGKILL everything in its cgroup (idempotent)."""
+        if self._header_sent:
+            self._send(b"kill\n")
+
+    def close(self):
+        """End the run: kill, half-close, wait up to 10 s for ``gone`` or EOF.
+
+        Idempotent. Once the header (and the target's pipes) went out, a
+        target may be running even if ``started`` never arrived: it can stop
+        or kill its worker right after exec. So unless the worker answered
+        ``error`` (nothing was started) or confirmed an empty cgroup
+        (``gone`` true), this process SIGKILLs every pid still in the
+        instance's cgroup, worker included, so the instance ends and its
+        MaxConnections slot frees instead of lasting until RuntimeMaxSec.
+        The cgroup is the hello's, validated before the header was sent.
+        Logs a warning when it had to do that, and whether it emptied.
+        """
+        with self._cond:
+            if self._closed:
+                return
+            self._closed = True
+        self.send_kill()
+        with self._send_lock:
+            if not self._sock_closed:
+                try:
+                    self._sock.shutdown(socket.SHUT_WR)
+                except OSError:
+                    pass
+        end = time.monotonic() + _RUNNER_CLOSE_SECONDS
+        with self._cond:
+            while self._gone is None and not self._ended:
+                remaining = end - time.monotonic()
+                if remaining <= 0:
+                    break
+                self._cond.wait(remaining)
+            started, gone, error = self._started_pid, self._gone, self._error
+        with self._send_lock:
+            if not self._sock_closed:
+                try:
+                    self._sock.shutdown(socket.SHUT_RDWR)  # wakes the reader
+                except OSError:
+                    pass
+        self._reader.join(2.0)
+        if self._header_sent and error is None and gone is not True:
+            emptied = _kill_runner_cgroup(self.cgroup)
+            logging.getLogger(__name__).warning(
+                "runner did not confirm teardown (target pid %s, gone=%r); the server %s %s",
+                started if started is not None else "unreported", gone,
+                "emptied its cgroup" if emptied else "could not empty its cgroup",
+                self.cgroup,
+            )
+
+
+def _kill_runner_cgroup(cgroup):
+    """SIGKILL every pid in a runner instance's cgroup from the server.
+
+    ``cgroup`` comes from the worker's hello, recorded before any untrusted
+    code ran; ``kill_cgroup_members`` refuses anything that is not a runner
+    unit cgroup and checks each pid's membership through a pidfd before the
+    kill. Nothing is excluded: the worker goes too. True once empty.
+    """
+    try:
+        return _run_worker.kill_cgroup_members(cgroup or "")
+    except ValueError:
+        logging.getLogger(__name__).warning(
+            "not killing %r: not a runner unit cgroup", str(cgroup)[:_RUNNER_DETAIL_CHARS],
+        )
+        return False
+
+
+def _close_fd_list(fds):
+    for fd in fds:
+        try:
+            os.close(fd)
+        except OSError:
+            pass
+    del fds[:]
+
+
+class _RunnerProcess:
+    """Popen-shaped view of a target started by the runner worker.
+
+    Lets ``_collect_output`` and ``_abort_process`` run unchanged. ``pid``
+    is the target's pid as the worker saw it; it is not this process's
+    child, so only the worker signals it (``kill`` asks the worker to kill
+    the whole cgroup). ``returncode`` is the worker's ``exit`` report, or
+    -9 once the connection ended without one. The streams are owned here
+    and closed by ``_collect_output`` as for a real Popen.
+    """
+
+    def __init__(self, session, args, pid, stdin, stdout, stderr):
+        self.args = args
+        self.pid = pid
+        self.stdin = stdin
+        self.stdout = stdout
+        self.stderr = stderr
+        self._session = session
+        self._sonder_job_handle = None
+
+    @property
+    def returncode(self):
+        return self._session.returncode
+
+    @property
+    def lost(self):
+        return self._session.lost
+
+    def poll(self):
+        return self._session.returncode
+
+    def wait(self, timeout=None):
+        return self._session.wait_exit(timeout, self.args)
+
+    def kill(self):
+        self._session.send_kill()
+
+    terminate = kill
+
+
 def _limits_mechanism():
     """How RunLimits are enforced here: windows_job, systemd_scope or rlimit."""
     if os.name == "nt":
@@ -1366,17 +1963,43 @@ def _limits_mechanism():
 
 
 def _run_process(cmd, cwd, stdin, timeout, language, limits=None):
-    """Run ``cmd``; with ``limits`` the result also names ``limits_mechanism``."""
+    """Run ``cmd``; with ``limits`` the result also names ``limits_mechanism``.
+
+    On Linux a usable runner unit comes first (``systemd_runner``), then
+    ``_limits_mechanism()``'s choice. A worker that answers ``error``
+    before starting anything (the target never ran) also hands the run to
+    the next mechanism.
+    """
     if limits is None:
         return _run_child(cmd, cwd, stdin, timeout, language)
-    mechanism = _limits_mechanism()
-    result = _run_child(
-        cmd, cwd, stdin, timeout, language, limits=limits, mechanism=mechanism,
-    )
+    runner = _open_runner(limits) if os.name != "nt" else None
+    try:
+        result = None
+        if runner is not None:
+            mechanism = "systemd_runner"
+            try:
+                result = _run_child(
+                    cmd, cwd, stdin, timeout, language, limits=limits, mechanism=mechanism,
+                    runner=runner,
+                )
+            except _RunnerFallback as exc:
+                runner.close()
+                runner = None
+                _note_runner_refusal("runner could not start the program: %s" % exc)
+        if result is None:
+            mechanism = _limits_mechanism()
+            result = _run_child(
+                cmd, cwd, stdin, timeout, language, limits=limits, mechanism=mechanism,
+            )
+    finally:
+        if runner is not None:
+            # _run_child already closed it past the spawn; this covers its
+            # early returns (idempotent).
+            runner.close()
     return {**result, "limits_mechanism": mechanism}
 
 
-def _run_child(cmd, cwd, stdin, timeout, language, limits=None, mechanism=None):
+def _run_child(cmd, cwd, stdin, timeout, language, limits=None, mechanism=None, runner=None):
     if language == "bash" and not sonder_paths.bash_executable():
         return _error_result(language, cwd, timeout, SUPPORTED_LANGUAGES[language]["missing"])
     # Encode before anything is spawned: a failure here (an unpaired surrogate
@@ -1415,7 +2038,15 @@ def _run_child(cmd, cwd, stdin, timeout, language, limits=None, mechanism=None):
             )
         else:
             popen_kwargs["start_new_session"] = True
-            if limits is not None and mechanism == "systemd_scope":
+            if runner is not None:
+                # The worker execs an absolute path: resolve here, as the
+                # scope branch does, so a missing interpreter gets the
+                # runner's clean message.
+                program = shutil.which(cmd[0], path=popen_kwargs["env"].get("PATH")) if cmd else None
+                if program is None:
+                    raise FileNotFoundError(cmd[0] if cmd else "(empty)")
+                launch = [program, *cmd[1:]]
+            elif limits is not None and mechanism == "systemd_scope":
                 support = _linux_scope_support()
                 # Resolve here: the shim execs an absolute path, and a missing
                 # interpreter should get the runner's clean message.
@@ -1439,13 +2070,28 @@ def _run_child(cmd, cwd, stdin, timeout, language, limits=None, mechanism=None):
             elif limits is not None:
                 popen_kwargs["preexec_fn"] = _posix_limit_preexec(limits)
         try:
-            proc = subprocess.Popen(
-                launch,
-                **popen_kwargs,
-            )
+            if runner is not None:
+                proc = runner.start(
+                    launch, cwd=cwd, env=popen_kwargs["env"], timeout=timeout,
+                    file_size_bytes=limits.file_size_bytes,
+                )
+            else:
+                proc = subprocess.Popen(
+                    launch,
+                    **popen_kwargs,
+                )
         finally:
             if marker_write is not None:
                 os.close(marker_write)
+    except _RunnerRefused as exc:
+        # The connection failed or the start was not confirmed in time: the
+        # target may be running with its worker frozen. Refuse (do not run
+        # it a second time elsewhere); _run_process's close() kills the
+        # instance's cgroup from here, started report or not.
+        return _error_result(
+            language, cwd, timeout,
+            "could not apply run limits (runner): %s; refusing to run" % exc,
+        )
     except FileNotFoundError:
         if marker_read is not None:
             os.close(marker_read)
@@ -1502,6 +2148,10 @@ def _run_child(cmd, cwd, stdin, timeout, language, limits=None, mechanism=None):
             # descendants that left the process group. Nothing the target
             # can write, delete or print decides whether this runs.
             _stop_scope(scope)
+        if runner is not None:
+            # Always: the worker SIGKILLs everything left in its cgroup
+            # (setsid() descendants included) before the result is built.
+            runner.close()
         if marker_read is not None:
             scope_started = _scope_marker_seen(marker_read)
         _release_job(proc)
@@ -1533,6 +2183,18 @@ def _run_child(cmd, cwd, stdin, timeout, language, limits=None, mechanism=None):
             stderr=_decode_child_output(stderr),
         )
         return _timeout_result(language, cwd, timeout, timeout_exc)
+    if runner is not None and proc.lost:
+        # The connection ended without an exit report: the target killed
+        # its worker, or the unit hit RuntimeMaxSec. Never a success.
+        return {
+            **_error_result(
+                language, cwd, timeout,
+                "runner ended before the program reported its exit status",
+            ),
+            "returncode": -9,
+            "stdout": _trim_output(stdout),
+            "stderr": _trim_output(stderr),
+        }
     completed = subprocess.CompletedProcess(
         cmd, proc.returncode,
         _decode_child_output(stdout), _decode_child_output(stderr),
