@@ -40,6 +40,7 @@ _ESCAPE_CHORDS = frozenset({
     ("alt", "tab"), ("alt", "shift", "tab"), ("ctrl", "escape"), ("alt", "escape"),
     ("alt", "ctrl", "delete"), ("ctrl", "shift", "escape"), ("alt", "space"),
     ("alt", "ctrl", "tab"), ("alt", "ctrl", "shift", "tab"),
+    ("alt", "shift", "escape"), ("alt", "ctrl", "escape"), ("alt", "ctrl", "shift", "escape"),
 })
 
 # Words that, on the control being clicked, mean the click may not be undoable.

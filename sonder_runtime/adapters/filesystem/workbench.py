@@ -1809,16 +1809,23 @@ def _inline_code_refusal(key, args, stdin="", *, working=None):
 
 
 _PS_SWITCH_TRANS = str.maketrans({"\u2013": "-", "\u2014": "-", "\u2015": "-"})
-_PS_VALUE_FLAGS = frozenset({
+# Windows PowerShell 5.1 falls back to -Command mode for any unrecognised switch
+# (including pwsh 7-only switches like -SettingsFile/-CustomPipeName/-Login, and
+# -PSConsoleFile/-Version outside argv[0]). Keep host flag sets separate.
+_PS5_VALUE_FLAGS = frozenset({
     "-executionpolicy", "-ep", "-outputformat", "-of", "-inputformat", "-if",
     "-windowstyle", "-w", "-configurationname", "-config", "-workingdirectory",
-    "-wd", "-psconsolefile", "-settingsfile", "-custompipename",
-    "-encodedarguments", "-ea",
+    "-wd", "-encodedarguments", "-ea",
 })
-_PS_BOOL_FLAGS = frozenset({
+_PWSH_VALUE_FLAGS = _PS5_VALUE_FLAGS | frozenset({
+    "-settingsfile", "-custompipename", "-configurationfile",
+})
+_PS5_BOOL_FLAGS = frozenset({
     "-noprofile", "-nop", "-noninteractive", "-noni", "-nologo", "-nol",
-    "-noexit", "-noe", "-sta", "-mta", "-login", "-l", "-help", "-h", "-?",
-    "-v",
+    "-noexit", "-noe", "-sta", "-mta", "-help", "-h", "-?",
+})
+_PWSH_BOOL_FLAGS = _PS5_BOOL_FLAGS | frozenset({
+    "-login", "-l", "-v", "--help", "--version",
 })
 
 
@@ -2078,14 +2085,18 @@ def _refuse_inline_code(
         )
 
 
-def _powershell_inline_refusal(args, stdin=""):
+def _powershell_inline_refusal(args, stdin="", *, program="powershell"):
     """Refuse inline PowerShell commands, positional commands, and stdin code."""
     refusal = "inline PowerShell commands are disabled; use script_run"
+    is_pwsh = _strip_win_exec_ext(_normalized_program_basename(program)) == "pwsh"
+    value_flags = _PWSH_VALUE_FLAGS if is_pwsh else _PS5_VALUE_FLAGS
+    bool_flags = _PWSH_BOOL_FLAGS if is_pwsh else _PS5_BOOL_FLAGS
     file_seen = False
     reads_stdin = False
     pending = 0
     index = 0
     while index < len(args):
+        arg_pos = index
         raw = args[index]
         index += 1
         if _is_inline_powershell_arg(raw):
@@ -2108,12 +2119,17 @@ def _powershell_inline_refusal(args, stdin=""):
                 break
             file_seen = True
             break
-        if switch in _PS_VALUE_FLAGS:
+        if switch in value_flags or (not is_pwsh and arg_pos == 0 and switch == "-psconsolefile"):
             pending = 1
             continue
         if len(switch) >= 2 and "-version".startswith(switch):
-            # Windows PowerShell -Version takes a version operand unless it's
-            # the last arg or followed by another switch.
+            if is_pwsh:
+                # pwsh -v/-version is a boolean switch taking no operand.
+                continue
+            # Windows PowerShell 5.1 only recognises -Version in argv[0];
+            # later positions fall back to -Command mode.
+            if arg_pos != 0:
+                return refusal
             if index < len(args) and not _normalize_ps_switch(args[index])[0].startswith("-"):
                 pending = 1
             continue
@@ -2121,7 +2137,7 @@ def _powershell_inline_refusal(args, stdin=""):
             # -NoExit drops into the stdin command loop after running -File.
             reads_stdin = True
             continue
-        if switch in _PS_BOOL_FLAGS or switch in ("--help", "--version"):
+        if switch in bool_flags:
             continue
         if _is_stdin_operand(raw):
             reads_stdin = True
@@ -2201,19 +2217,11 @@ _LAUNCHER_SPECS = {
     "busybox": {"flags": frozenset(), "value": frozenset()},
     "toybox": {"flags": frozenset(), "value": frozenset()},
     "sudo": {
-        "flags": frozenset({
-            "-A", "-b", "-E", "-e", "-H", "-i", "-K", "-k", "-n", "-P", "-S", "-s", "-v",
-            "--askpass", "--background", "--preserve-env", "--edit", "--set-home",
-            "--login", "--remove-timestamp", "--reset-timestamp", "--non-interactive",
-            "--preserve-groups", "--stdin", "--shell", "--validate", "--version", "--help",
-        }),
-        "value": frozenset({
-            "-u", "-g", "-c", "-C", "-d", "-D", "-p", "-r", "-t", "-T", "-U",
-            "--user", "--group", "--close-from", "--chdir", "--prompt",
-            "--role", "--type", "--command-timeout", "--other-user",
-        }),
-        "stdin_flags": frozenset({"-s", "--shell", "-i", "--login"}),
-        "shell_flags": frozenset({"-s", "--shell", "-i", "--login"}),
+        # Shared with the agent guard (interpreter_argv) so both read sudo alike.
+        "flags": _interpreter_argv.SUDO_FLAGS,
+        "value": _interpreter_argv.SUDO_VALUE_OPTIONS,
+        "stdin_flags": _interpreter_argv.SUDO_SHELL_FLAGS,
+        "shell_flags": _interpreter_argv.SUDO_SHELL_FLAGS,
         "case_sensitive_short": True,
         "skip_env_assignments": True,
     },
@@ -2280,34 +2288,26 @@ def _is_windows_timeout_syntax(executable, args):
     return _is_windows_system_timeout(executable)
 
 
-# env's short options, read as getopt bundles ("+0iC:S:u:v" in GNU env, plus
-# -a/--argv0 in newer coreutils). P, L and U take a value in BSD env and are
-# invalid in GNU env; treating them as value options is right for both.
-_ENV_SHORT_FLAGS = frozenset("0iv")
-_ENV_SHORT_VALUE = frozenset("CuaPLU")
-# GNU env long options and how each takes its argument. getopt_long accepts
-# any unambiguous prefix ("--sp=...", "--split-str X"); an optional argument
-# is only ever given with "=", never as the next element.
-_ENV_LONG_OPTIONS = {
-    "ignore-environment": "none",
-    "null": "none",
-    "debug": "none",
-    "list-signal-handling": "none",
-    "help": "none",
-    "version": "none",
-    "unset": "required",
-    "chdir": "required",
-    "argv0": "required",
-    "split-string": "split",
-    "block-signal": "optional",
-    "default-signal": "optional",
-    "ignore-signal": "optional",
-}
+# env's getopt grammar is shared with the agent guard (interpreter_argv), so
+# both read env argv alike.
+_ENV_SHORT_FLAGS = _interpreter_argv.ENV_SHORT_FLAGS
+_ENV_SHORT_VALUE = _interpreter_argv.ENV_SHORT_VALUE
+_ENV_LONG_OPTIONS = _interpreter_argv.ENV_LONG_OPTIONS
 # env -S has its own escapes (\_ is a word break, \c ends the string), ${VAR}
 # expansion and "#" comments, none of which shlex reproduces; control
 # characters other than tab may split differently. Such strings are refused.
 _ENV_SPLIT_UNCHECKABLE = re.compile(r"[\\$#\x00-\x08\x0a-\x1f\x7f]")
 _ENV_MAX_SPLIT_DEPTH = 8
+
+
+def _reject_dangerous_env_assignment(launcher, token):
+    """Refuse NAME=VALUE assignments that inject interpreter code or redirect lookup."""
+    bad = _interpreter_argv.dangerous_env_assignment_name(token)
+    if bad:
+        raise PermissionError(
+            "%s setting %s injects code or redirects execution; use script_run"
+            % (launcher, bad)
+        )
 
 
 def _env_split(value, rest, depth):
@@ -2352,6 +2352,7 @@ def _unwrap_env(args, depth=0):
                 # "--" may be the value of the unknown option; keep parsing.
                 continue
             while index < len(args) and "=" in args[index]:
+                _reject_dangerous_env_assignment("env", args[index])
                 index += 1
             if index < len(args):
                 candidates.append((args[index], args[index + 1:]))
@@ -2422,6 +2423,7 @@ def _unwrap_env(args, depth=0):
             continue
         if "=" in arg:
             # NAME=VALUE assignment (or, when uncertain, an option's value).
+            _reject_dangerous_env_assignment("env", arg)
             index += 1
             continue
         candidates.append((arg, args[index + 1:]))
@@ -2597,12 +2599,14 @@ def _unwrap_launcher(key, args, stdin="", executable=""):
             skip_operands -= 1
             index += 1
             continue
-        if skip_env_assignments and re.match(r"^[A-Za-z_][A-Za-z0-9_]*=", arg):
+        if skip_env_assignments and re.match(r"^[A-Za-z_][A-Za-z0-9_%-]*=", arg):
+            _reject_dangerous_env_assignment(key, arg)
             index += 1
             continue
         break
     if skip_env_assignments:
-        while index < len(args) and re.match(r"^[A-Za-z_][A-Za-z0-9_]*=", args[index]):
+        while index < len(args) and re.match(r"^[A-Za-z_][A-Za-z0-9_%-]*=", args[index]):
+            _reject_dangerous_env_assignment(key, args[index])
             index += 1
     if index >= len(args):
         if spec.get("stdin_if_no_inner") or reads_stdin:
@@ -2697,7 +2701,7 @@ def _check_program_guards(
             )
         return
     if stem in ("powershell", "powershell_ise", "pwsh") or re.fullmatch(r"powers~\d+", stem):
-        refusal = _powershell_inline_refusal(args, stdin)
+        refusal = _powershell_inline_refusal(args, stdin, program=stem)
         if refusal:
             raise PermissionError(refusal)
         return
