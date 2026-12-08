@@ -1,8 +1,12 @@
 """Safely update a Sonder Git checkout while preserving local edits."""
 
 import argparse
+import contextlib
+import os
+import re
 import subprocess
 import sys
+import time
 import uuid
 from datetime import datetime
 from pathlib import Path
@@ -13,6 +17,12 @@ from pathlib import Path
 GIT_TIMEOUT_SECONDS = 120
 GIT_NETWORK_TIMEOUT_SECONDS = 300
 TIMEOUT_EXIT_CODE = 124
+_STASH_LOCK_TIMEOUT_SECONDS = 30.0
+_STASH_LOCK_STALE_SECONDS = 300.0
+# Shared with sonder-safe-update.cmd: a directory in git-common-dir, because
+# mkdir is the one atomic exclusive-create step both Python and cmd.exe have.
+STASH_LOCK_NAME = "sonder-safe-update-stash.lock.d"
+_DROPPED_SHA_RE = re.compile(r"Dropped\s+\S+\s+\(([0-9a-fA-F]{40})\)")
 
 
 def run(args, cwd):
@@ -20,9 +30,10 @@ def run(args, cwd):
         GIT_NETWORK_TIMEOUT_SECONDS if args and args[0] == "fetch"
         else GIT_TIMEOUT_SECONDS
     )
+    hooks_path = str(Path(cwd).resolve() / ".sonder-disabled-git-hooks")
     try:
         proc = subprocess.run(
-            ["git", *args],
+            ["git", "-c", f"core.hooksPath={hooks_path}", *args],
             cwd=str(cwd),
             text=True,
             capture_output=True,
@@ -78,6 +89,106 @@ def _stash_ref_for_sha(repo, sha):
     return None
 
 
+@contextlib.contextmanager
+def _repo_stash_lock(repo):
+    """Hold the stash lock shared by every updater of this repository.
+
+    Yields True while the lock is held and False when it could not be taken
+    (git-common-dir unknown, another updater still holding it at the deadline,
+    or a filesystem error).  Callers must not touch the shared stash stack on
+    False.  A lock directory older than ``_STASH_LOCK_STALE_SECONDS`` was left
+    by a crashed updater and is removed.
+    """
+    code, out = run(["rev-parse", "--git-common-dir"], repo)
+    if code != 0 or not out.strip():
+        yield False
+        return
+    common_dir = Path(out.strip())
+    if not common_dir.is_absolute():
+        common_dir = (Path(repo) / common_dir).resolve()
+    lock_dir = common_dir / STASH_LOCK_NAME
+    deadline = time.monotonic() + _STASH_LOCK_TIMEOUT_SECONDS
+    acquired = False
+    while True:
+        try:
+            os.mkdir(lock_dir)
+            acquired = True
+            break
+        except FileExistsError:
+            try:
+                age = time.time() - lock_dir.stat().st_mtime
+                if age > _STASH_LOCK_STALE_SECONDS:
+                    os.rmdir(lock_dir)
+                    continue
+            except OSError:
+                pass
+            if time.monotonic() >= deadline:
+                break
+            time.sleep(0.05)
+        except OSError:
+            break
+    try:
+        yield acquired
+    finally:
+        if acquired:
+            with contextlib.suppress(OSError):
+                os.rmdir(lock_dir)
+
+
+def _drop_stash_by_sha(repo, stash_sha):
+    """Drop exactly *stash_sha* under the repo lock, recovering any raced entry.
+
+    Returns False, keeping the stash, when the lock cannot be taken or the
+    drop does not settle; the user is told the backup stash was kept.
+    """
+    if not stash_sha:
+        return True
+    with _repo_stash_lock(repo) as locked:
+        if not locked:
+            print(
+                "NOTICE: could not take the stash lock, so your backup stash "
+                f"{stash_sha} was kept. When no other update is running, drop "
+                "it by hand. Run: git stash list"
+            )
+            return False
+        for _ in range(5):
+            ref = _stash_ref_for_sha(repo, stash_sha)
+            if ref is None:
+                return True
+            vcode, resolved = run(["rev-parse", "--verify", "-q", ref], repo)
+            if vcode == 0 and resolved.strip() and resolved.strip() != stash_sha:
+                continue
+            code, out = run(["stash", "drop", ref], repo)
+            match = _DROPPED_SHA_RE.search(out or "")
+            if match:
+                dropped_sha = match.group(1)
+                if dropped_sha.lower() != stash_sha.lower():
+                    # A concurrent process outside our lock shifted the stash
+                    # stack between resolve and drop; restore its entry before
+                    # retrying our own drop so foreign edits are never lost.
+                    scode, subj = run(
+                        ["show", "-s", "--format=%s", dropped_sha], repo
+                    )
+                    msg = subj.strip() if scode == 0 and subj.strip() else "restored stash"
+                    run(["stash", "store", "-m", msg, dropped_sha], repo)
+                    continue
+                return True
+            if code == 0 and _stash_ref_for_sha(repo, stash_sha) is None:
+                return True
+    print(
+        f"NOTICE: the stash list kept changing, so your backup stash {stash_sha} "
+        "may have been kept. Run: git stash list"
+    )
+    return False
+
+
+def _normalize_origin_url(url):
+    text = str(url or "").strip().rstrip("/")
+    if text.endswith(".git"):
+        text = text[:-4]
+    return text
+
+
 def _restore_after_failed_rebase(repo, pre_head, pre_branch, stash_sha):
     """Abort a failed rebase and put the checkout back where it started.
 
@@ -114,9 +225,7 @@ def _restore_after_failed_rebase(repo, pre_head, pre_branch, stash_sha):
                 "Run: git stash list"
             )
             return False
-        ref = _stash_ref_for_sha(repo, stash_sha)
-        if ref is not None:
-            run(["stash", "drop", ref], repo)
+        _drop_stash_by_sha(repo, stash_sha)
     return True
 
 
@@ -131,17 +240,24 @@ def main(argv=None):
             "instead of aborting it and restoring the previous revision"
         ),
     )
+    parser.add_argument(
+        "--expected-origin",
+        default=os.environ.get("SONDER_SAFE_UPDATE_EXPECTED_ORIGIN", ""),
+        help="optional expected origin URL to verify before fetching",
+    )
+    parser.add_argument(
+        "--verify-signatures",
+        action="store_true",
+        default=os.environ.get("SONDER_SAFE_UPDATE_VERIFY_SIGNATURES", "").strip().lower()
+        in {"1", "true", "yes", "on"},
+        help="require a valid Git commit signature on origin/main before rebasing",
+    )
     args = parser.parse_args(argv)
     repo = Path(args.repo).resolve()
 
     code, out = run(["rev-parse", "--is-inside-work-tree"], repo)
     if code != 0:
         print("ERROR: %s is not a Git checkout.\n%s" % (repo, out))
-        return 1
-
-    code, status = run(["status", "--porcelain"], repo)
-    if code != 0:
-        print("ERROR: could not inspect local changes.\n%s" % status)
         return 1
 
     code, pre_head = run(["rev-parse", "HEAD"], repo)
@@ -151,6 +267,53 @@ def main(argv=None):
     pre_head = pre_head.strip()
     code, pre_branch = run(["symbolic-ref", "--quiet", "--short", "HEAD"], repo)
     pre_branch = pre_branch.strip() if code == 0 else ""
+    if pre_branch != "main":
+        print(
+            "ERROR: safe update requires branch 'main' "
+            f"(current checkout: {pre_branch or 'detached HEAD'})."
+        )
+        return 1
+
+    code, origin_url = run(["remote", "get-url", "origin"], repo)
+    if code == 0 and origin_url.strip():
+        cleaned_origin = origin_url.strip()
+        if cleaned_origin.lower().startswith("ext::"):
+            print("ERROR: refusing unsafe Git ext:: origin remote.")
+            return 1
+        if args.expected_origin.strip() and (
+            _normalize_origin_url(cleaned_origin)
+            != _normalize_origin_url(args.expected_origin)
+        ):
+            print(
+                f"ERROR: origin remote {cleaned_origin!r} does not match expected "
+                f"{args.expected_origin.strip()!r}."
+            )
+            return 1
+    elif args.expected_origin.strip():
+        print("ERROR: could not verify origin remote URL.")
+        return 1
+
+    # Fetch before stashing so a network/remote failure never strands local
+    # edits in git stash.
+    print("[sonder] fetching latest main...")
+    code, out = run(["fetch", "origin", "main"], repo)
+    if out:
+        print(out)
+    if code != 0:
+        return 1
+
+    if args.verify_signatures:
+        code, out = run(["verify-commit", "origin/main"], repo)
+        if out:
+            print(out)
+        if code != 0:
+            print("ERROR: origin/main commit signature verification failed.")
+            return 1
+
+    code, status = run(["status", "--porcelain"], repo)
+    if code != 0:
+        print("ERROR: could not inspect local changes.\n%s" % status)
+        return 1
 
     stash_sha = None
     if status.strip():
@@ -182,14 +345,6 @@ def main(argv=None):
             )
             return 1
 
-    print("[sonder] fetching latest main...")
-    code, out = run(["fetch", "origin", "main"], repo)
-    print(out)
-    if code != 0:
-        if stash_sha:
-            print("Your local edits are saved in git stash. Run: git stash list")
-        return 1
-
     print("[sonder] rebasing local checkout...")
     code, out = run(["rebase", "origin/main"], repo)
     print(out)
@@ -217,12 +372,7 @@ def main(argv=None):
             )
             print("Your backup stash was kept. Run: git stash list")
             return 2
-        # Drop exactly our entry.  Its position may have shifted if another
-        # process pushed or popped stashes meanwhile, so re-resolve the SHA to
-        # its current stash@{n}; if it is already gone, there is nothing to do.
-        ref = _stash_ref_for_sha(repo, stash_sha)
-        if ref is not None:
-            run(["stash", "drop", ref], repo)
+        _drop_stash_by_sha(repo, stash_sha)
 
     print("[sonder] update complete.")
     return 0

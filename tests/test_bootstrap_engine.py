@@ -349,3 +349,49 @@ def test_runtime_pins_apply_platform_markers(tmp_path):
     assert pins["mcp"] == "2.2.0" and pins["cryptography"] == "50.0.0"
     assert "nonsuch" not in pins
     assert ("pywin32" in pins) == (bootstrap_engine.sys.platform == "win32")
+
+
+def test_a_sealed_bundle_runtime_is_never_repaired_in_place(monkeypatch, tmp_path):
+    """Review G03: pip into the bundled Python breaks the bundle's exact seal.
+
+    A contract mismatch (or pin drift) used to run ``<bundled python> -m pip
+    install`` into the bundle's own site-packages. pip rewrites sealed files,
+    adds dist-info and compiles bytecode, so every launcher then refused the
+    bundle with exit 4 and nothing said why. The repair must be refused with a
+    rebuild instruction, and the bundle must still verify afterwards.
+    """
+    from tests.test_engine_bundle import make_bundle
+
+    requirements = tmp_path / bootstrap_engine.RUNTIME_REQUIREMENTS_NAME
+    requirements.write_text("mcp==2.0.0\n", encoding="utf-8")
+    monkeypatch.setattr(bootstrap_engine, "ROOT", tmp_path)
+    bundle = engine_bundle.load_engine_bundle(make_bundle(tmp_path / "bundle"))
+    calls = []
+
+    def fake_run(command, **kwargs):
+        calls.append(command)
+        return SimpleNamespace(returncode=0, stdout="MCPServer\n", stderr="")
+
+    monkeypatch.setattr(bootstrap_engine.subprocess, "run", fake_run)
+
+    for offline in (False, True):
+        calls.clear()
+        ok, message = bootstrap_engine.ensure_python_deps(
+            bundle.python_executable, offline=offline, contract_mismatch=True,
+        )
+        assert ok is False
+        assert "Rebuild the bundle" in message and "assemble_engine_bundle.py" in message
+        assert str(bundle.root) in message
+        assert not any("pip" in part for command in calls for part in command), (
+            "pip ran against the sealed bundle's interpreter"
+        )
+
+    engine_bundle.load_engine_bundle(bundle.root, verify_hashes=True)
+
+    # An interpreter outside any bundle is still repaired as before.
+    calls.clear()
+    ok, message = bootstrap_engine.ensure_python_deps(
+        str(tmp_path / "venv" / "python"), contract_mismatch=True,
+    )
+    assert ok is True, message
+    assert any("pip" in part for command in calls for part in command)

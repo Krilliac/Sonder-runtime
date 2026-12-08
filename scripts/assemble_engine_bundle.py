@@ -256,6 +256,46 @@ def _remove_python_bytecode(root: Path) -> None:
             pass
 
 
+def _precompile_python_bytecode(python: Path, target: Path) -> None:
+    """Seal hash-checked bytecode for every module the runtime ships.
+
+    The bundle is sealed exactly, so any ``__pycache__`` an interpreter writes
+    into it makes every later launch refuse the bundle. PYTHONDONTWRITEBYTECODE
+    cannot prevent that: the runtime starts many ``python -I`` children, and -I
+    ignores every PYTHON* variable. A valid ``checked-hash`` .pyc is loaded and
+    never rewritten (its source hash, not an mtime, decides validity), so when
+    each module already has one nothing is written whatever the flags.
+
+    Run by the bundled interpreter itself so the cache tag and magic number
+    match. ``-s`` strips the staging path from the recorded source paths (the
+    loader replaces them with the real path at import time), so the build
+    machine's directories do not leak into the bundle. A file compileall cannot
+    compile cannot be imported either, so no bytecode is ever written for it;
+    those are reported, not fatal.
+    """
+    result = subprocess.run(
+        [
+            str(python), "-I", "-B", "-m", "compileall", "-q", "-f",
+            "--invalidation-mode", "checked-hash",
+            "-s", str(target),
+            str(target),
+        ],
+        capture_output=True,
+        text=True,
+        timeout=1800,
+        check=False,
+    )
+    if result.returncode not in (0, 1):
+        detail = (result.stderr or result.stdout).strip()
+        raise ValueError(f"could not precompile the bundled Python runtime: {detail}")
+    if result.returncode == 1:
+        print(
+            "warning: some bundled Python files did not compile and get no "
+            "sealed bytecode:\n" + (result.stdout + result.stderr).strip(),
+            file=sys.stderr,
+        )
+
+
 def _runtime_contract_pins() -> dict[str, str]:
     """The ``name == version`` pins the runtime contract declares.
 
@@ -502,6 +542,9 @@ def assemble_bundle(
                     )
 
         _remove_python_bytecode(python_target)
+        if python_runtime is None or validate_runtime:
+            # After the strip: the probes above ran the runtime without -B.
+            _precompile_python_bytecode(python_executable, python_target)
 
         ollama_executable = _copy_ollama_runtime(
             ollama_runtime,

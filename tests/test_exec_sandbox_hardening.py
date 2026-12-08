@@ -312,6 +312,54 @@ def test_harness_dependency_tools_reject_unsafe_packages(tmp_path, monkeypatch, 
         assert not harness_tools.dependency_update(root=str(tmp_path), packages_json=bad_packages)["ok"]
 
 
+@pytest.mark.parametrize("bad_packages", [
+    '["C:/Windows/Temp/local_pkg"]',
+    '["D:/anywhere/pkg"]',
+    '["C:relative_pkg"]',
+    '["demo-pkg@file:C:/anywhere/pkg"]',
+    '["demo-pkg@file:/tmp/evil_pkg"]',
+    '["demo-pkg@https://evil.invalid/pkg.whl"]',
+    '["subdir/evil.tar.gz"]',
+    '["subdir/pkg"]',
+    '["evil.whl"]',
+    '["evil.tar.gz"]',
+    '["evil.tgz"]',
+    '["evil.zip"]',
+    '["github:attacker/repo"]',
+    '["gitlab:attacker/repo"]',
+    '["owner/repo"]',
+    '["requests==1.0+evil.zip"]',
+])
+@pytest.mark.parametrize("marker_file", ["pyproject.toml", "package.json"])
+def test_m02_08_dependency_tools_reject_paths_direct_refs_archives_and_vcs(
+    tmp_path, monkeypatch, marker_file, bad_packages
+):
+    """M02-08: reject drive paths, PEP 508 direct refs, local archives, and VCS shorthands."""
+    (tmp_path / marker_file).write_text("{}", encoding="utf-8")
+    monkeypatch.setattr(harness_tools, "_run", lambda *a, **k: pytest.fail("should not execute _run"))
+    with harness_tools.authorized_root_scope(tmp_path):
+        add_res = harness_tools.dependency_add(root=str(tmp_path), packages_json=bad_packages)
+        upd_res = harness_tools.dependency_update(root=str(tmp_path), packages_json=bad_packages)
+        assert not add_res["ok"] and "unsafe package specifier" in add_res.get("error", "")
+        assert not upd_res["ok"] and "unsafe package specifier" in upd_res.get("error", "")
+
+
+@pytest.mark.parametrize(("manager", "packages_json"), [
+    ("pip", '["requests", "requests>=2.31,<3", "uvicorn[standard]==0.30.0"]'),
+    ("uv", '["pytest>=8.0"]'),
+    ("npm", '["lodash", "lodash@^4.17.21", "@types/node", "@types/node@^20.0.0", "highlight.js"]'),
+    ("pnpm", '["@scope/pkg@~1.2.3"]'),
+    ("go", '["golang.org/x/sync@v0.7.0"]'),
+    ("composer", '["monolog/monolog:^3.0"]'),
+    ("dart", '["http:^1.2.0"]'),
+    ("cargo", '["serde@1.0"]'),
+])
+def test_m02_08_parse_and_validate_packages_allows_registry_specifiers(manager, packages_json):
+    packages, err = harness_tools._parse_and_validate_packages(packages_json, manager=manager)
+    assert err is None
+    assert packages
+
+
 def test_harness_dependency_tools_enforce_live_refusal(tmp_path, monkeypatch):
     monkeypatch.setattr(harness_tools, "_live_refusal", lambda op, _root: {"ok": False, "error": f"live refusal: {op}"})
     monkeypatch.setattr(harness_tools, "_run", lambda *a, **k: pytest.fail("should not execute _run"))
