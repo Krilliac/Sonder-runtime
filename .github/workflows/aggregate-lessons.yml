@@ -26,44 +26,7 @@ jobs:
           python-version: "3.14"
 
       - name: Aggregate contrib/*.jsonl into community_lessons.jsonl
-        run: |
-          python - <<'PY'
-          import glob
-          import hashlib
-          import json
-
-          seen = {}
-          # Preserve existing community lessons too, so nothing already
-          # aggregated is ever dropped just because a contrib file was removed.
-          for path in ["community_lessons.jsonl"] + sorted(glob.glob("contrib/*.jsonl")):
-              try:
-                  with open(path, "r", encoding="utf-8") as f:
-                      for line in f:
-                          line = line.strip()
-                          if not line:
-                              continue
-                          try:
-                              item = json.loads(line)
-                          except ValueError:
-                              continue
-                          text = (item.get("text") or "").strip()
-                          if not text:
-                              continue
-                          key = text.lower()
-                          if key not in seen:
-                              safe_id = "lesson-" + hashlib.sha256(
-                                  text.encode("utf-8")
-                              ).hexdigest()[:24]
-                              seen[key] = {"id": safe_id, "text": text}
-              except FileNotFoundError:
-                  continue
-
-          with open("community_lessons.jsonl", "w", encoding="utf-8", newline="\n") as f:
-              for item in sorted(seen.values(), key=lambda x: x["id"]):
-                  f.write(json.dumps(item, ensure_ascii=False) + "\n")
-
-          print("aggregated %d unique community lessons" % len(seen))
-          PY
+        run: python scripts/aggregate_lessons.py
 
       - name: Commit updated community_lessons.jsonl if changed
         if: github.event_name == 'workflow_dispatch'
