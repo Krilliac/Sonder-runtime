@@ -746,8 +746,8 @@ void main() {
       expect(paused.companionArgsDigest, 'd' * 64);
       expect(backend.clientToolResults, isEmpty);
 
-      final outcome =
-          await c.approveClientTool('cafe0020deadbeef', 'file_write', '');
+      final outcome = await c.approveClientTool(
+          'cafe0020deadbeef', 'file_write', paused.clientApprovalDigest);
       expect(outcome.status, ApprovalStatus.approved);
       expect(backend.clientApprovalTokens.last, ('chal-auto-1', 'd' * 64));
       expect(backend.clientToolResults, hasLength(1));

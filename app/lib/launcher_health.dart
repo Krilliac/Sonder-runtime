@@ -106,6 +106,8 @@ bool _constantTimeEquals(String left, String right) {
   return difference == 0;
 }
 
+String sha256Hex(List<int> input) => _hex(_sha256(input));
+
 String _hex(List<int> bytes) =>
     bytes.map((byte) => byte.toRadixString(16).padLeft(2, '0')).join();
 
@@ -128,8 +130,13 @@ List<int> _sha256(List<int> input) {
     bytes.add(0);
   }
   final bitLength = input.length * 8;
-  for (var shift = 56; shift >= 0; shift -= 8) {
-    bytes.add((bitLength >> shift) & 0xff);
+  final highBits = (bitLength ~/ 0x100000000) & 0xffffffff;
+  final lowBits = bitLength & 0xffffffff;
+  for (var shift = 24; shift >= 0; shift -= 8) {
+    bytes.add((highBits >>> shift) & 0xff);
+  }
+  for (var shift = 24; shift >= 0; shift -= 8) {
+    bytes.add((lowBits >>> shift) & 0xff);
   }
 
   final hash = Uint32List.fromList(const <int>[
@@ -154,10 +161,10 @@ List<int> _sha256(List<int> input) {
     for (var i = 16; i < 64; i++) {
       final s0 = _rotateRight(words[i - 15], 7) ^
           _rotateRight(words[i - 15], 18) ^
-          (words[i - 15] >> 3);
+          (words[i - 15] >>> 3);
       final s1 = _rotateRight(words[i - 2], 17) ^
           _rotateRight(words[i - 2], 19) ^
-          (words[i - 2] >> 10);
+          (words[i - 2] >>> 10);
       words[i] = (words[i - 16] + s0 + words[i - 7] + s1) & 0xffffffff;
     }
 
@@ -205,7 +212,7 @@ List<int> _sha256(List<int> input) {
 }
 
 int _rotateRight(int value, int count) =>
-    ((value >> count) | (value << (32 - count))) & 0xffffffff;
+    ((value >>> count) | (value << (32 - count))) & 0xffffffff;
 
 const _roundConstants = <int>[
   0x428a2f98,

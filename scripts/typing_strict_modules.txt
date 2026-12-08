@@ -724,6 +724,7 @@ sonder_runtime/domain/distillation_policy.py
 sonder_runtime/domain/doctor_result.py
 sonder_runtime/domain/doctor_specs.py
 sonder_runtime/domain/doctor_status.py
+sonder_runtime/domain/ensemble_command.py
 sonder_runtime/domain/ensemble_synthesis.py
 sonder_runtime/domain/error_diagnosis.py
 sonder_runtime/domain/events.py

@@ -411,8 +411,9 @@ void main() {
       expect(c.live.value?.phase, 'awaiting approval');
       expect(c.live.value?.toolCalls.single.isAwaitingClientApproval, isTrue);
 
-      final outcome =
-          await c.approveClientTool('cafe0001deadbeef', 'run_code', '');
+      final approveDigest = c.live.value!.toolCalls.single.clientApprovalDigest;
+      final outcome = await c.approveClientTool(
+          'cafe0001deadbeef', 'run_code', approveDigest);
       expect(outcome.status, ApprovalStatus.approved);
       expect(c.live.value?.toolCalls.single.state, 'done');
       expect(c.live.value?.toolCalls.single.isAwaitingClientApproval, isFalse);

@@ -15,7 +15,7 @@ from typing import Any
 # Strict safe query validation: letters, digits, spaces, hyphen, underscore, dot, plus.
 # Rejects path separators, shell metacharacters, leading dashes, and traversal.
 _SAFE_TOOL_QUERY_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9 _ .+-]{0,63}$")
-_SAFE_SUBCOMMAND_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.:-]{0,47}$")
+_SAFE_SUBCOMMAND_RE = re.compile(r"^[A-Za-z][A-Za-z0-9_-]{0,31}$")
 
 # Friendly display-name aliases -> candidate executable stems & common Windows folder hints.
 # This is purely a discovery convenience; ANY unknown tool name works identically via normalization.
@@ -238,7 +238,7 @@ def validate_subcommand(subcommand: str) -> tuple[str, str]:
     if not clean:
         return "", ""
     if clean.startswith("-") or not _SAFE_SUBCOMMAND_RE.fullmatch(clean):
-        return "", "subcommand must be a plain command word (letters, digits, '-', '_', ':')"
+        return "", "subcommand must be a plain command word (letters, digits, '-', '_')"
     return clean, ""
 
 

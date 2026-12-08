@@ -16,6 +16,7 @@ import '../settings/execution_mode_choice.dart'
 import '../settings/persona_choice.dart' show normalizePersona;
 import '../settings/reasoning_effort.dart' show normalizeEffort;
 import 'backend.dart';
+import 'client_tool_payload.dart' show clientToolApprovalDigest;
 import 'commands.dart';
 import 'connection.dart';
 import 'permission_rules.dart';
@@ -927,6 +928,8 @@ class ChatController extends ChangeNotifier {
   ChatController(ChatBackend backend, {required String model})
       : _backend = backend,
         _model = model,
+        clientExecEnabled =
+            Settings.defaultClientExecEnabledFor(backend.serverUrl),
         connection =
             ValueNotifier(ConnectionStatus.connecting(backend.serverUrl));
 
@@ -1070,13 +1073,14 @@ class ChatController extends ChangeNotifier {
 
   static bool get _isWebClient => debugIsWeb ?? kIsWeb;
 
-  bool clientExecEnabled = Settings.defaultClientExecEnabled;
+  bool clientExecEnabled;
   String clientPermissionMode = 'manual';
   String clientWorkspaceRoot = '';
   String clientAgentUrl = Settings.defaultClientAgentUrl;
   String clientAgentToken = '';
   void Function(String mode)? onClientModeChanged;
   final Set<String> _handledClientCalls = <String>{};
+  final Set<String> _conflictedClientCalls = <String>{};
 
   bool get isRestrictedUser {
     final who = _whoami;
@@ -1189,6 +1193,7 @@ class ChatController extends ChangeNotifier {
   /// signing in/out never lets replies bleed or persist across identities (RC8).
   void _discardActiveTurn() {
     _handledClientCalls.clear();
+    _conflictedClientCalls.clear();
     final turn = _turn;
     if (turn == null) return;
     if (_turnThreadId == _currentThreadId) {
@@ -1201,8 +1206,16 @@ class ChatController extends ChangeNotifier {
   /// Point the controller at a different server/key/account. Resets
   /// everything that belonged to the old one.
   void updateBackend(ChatBackend next, {required bool identityChanged}) {
+    final previousOrigin = Settings.clientExecOriginKey(_backend.serverUrl);
+    final nextOrigin = Settings.clientExecOriginKey(next.serverUrl);
     _backend = next;
     if (identityChanged) {
+      clientPermissionMode = 'manual';
+      if (nextOrigin != previousOrigin) {
+        clientExecEnabled =
+            Settings.defaultClientExecEnabledFor(next.serverUrl);
+        clientWorkspaceRoot = '';
+      }
       _temperatureSync.reset();
       _topKSync.reset();
       _effortSync.reset();
@@ -2650,16 +2663,87 @@ class ChatController extends ChangeNotifier {
     return done.future;
   }
 
+  static const _conflictingClientCallMessage =
+      'Conflicting duplicate client tool call_id rejected.';
+
+  ChatStreamToolEvent? _findExistingLiveByCallId(String callId) {
+    final liveTools = live.value?.toolCalls;
+    if (liveTools == null || callId.isEmpty) return null;
+    for (final t in liveTools) {
+      if (t.callId == callId) return t;
+    }
+    return null;
+  }
+
+  bool _hasCallIdConflict(ChatStreamToolEvent tool) {
+    final callId = tool.callId;
+    if (callId.isEmpty) return false;
+    if (_conflictedClientCalls.contains(callId)) return true;
+    final liveTools = live.value?.toolCalls;
+    if (liveTools != null) {
+      for (final t in liveTools) {
+        if (t.callId != callId) continue;
+        final idMismatch =
+            t.id.isNotEmpty && tool.id.isNotEmpty && t.id != tool.id;
+        if (idMismatch || t.isClientTarget != tool.isClientTarget) {
+          return true;
+        }
+      }
+    }
+    for (final e in _entries) {
+      for (final t in e.toolCalls) {
+        if (t.callId == callId) return true;
+      }
+    }
+    return false;
+  }
+
   void _upsertLiveTool(ChatStreamToolEvent tool, {bool? awaiting}) {
     final current = live.value;
     if (current == null) return;
     final updated = List<ChatStreamToolEvent>.of(current.toolCalls);
-    final key = tool.id.isNotEmpty ? tool.id : tool.callId;
-    final idx = key.isEmpty
-        ? -1
-        : updated.indexWhere(
-            (t) => (t.id.isNotEmpty ? t.id : t.callId) == key,
+    // Client tools are keyed strictly by callId so a server cannot emit a
+    // second card with a distinct `id` and the same `call_id`.
+    int idx = -1;
+    if (tool.callId.isNotEmpty) {
+      idx = updated.indexWhere((t) => t.callId == tool.callId);
+      if (idx >= 0 &&
+          (tool.isClientTarget || updated[idx].isClientTarget)) {
+        final existing = updated[idx];
+        final idMismatch = existing.id.isNotEmpty &&
+            tool.id.isNotEmpty &&
+            existing.id != tool.id;
+        if (idMismatch || existing.isClientTarget != tool.isClientTarget) {
+          _conflictedClientCalls.add(tool.callId);
+          updated[idx] = existing.copyWith(
+            state: 'error',
+            phase: 'error',
+            ok: false,
+            denied: true,
+            error: _conflictingClientCallMessage,
           );
+          final stillWaiting = updated
+              .any((t) => t.isAwaitingApproval || t.isAwaitingClientApproval);
+          final nextPhase =
+              current.phase == 'awaiting approval' && !stillWaiting
+                  ? 'running'
+                  : null;
+          live.value = current.copyWith(
+            phase: nextPhase,
+            toolCalls: List.unmodifiable(updated),
+          );
+          return;
+        }
+      }
+    }
+    if (idx < 0) {
+      final key = tool.id.isNotEmpty ? tool.id : tool.callId;
+      idx = key.isEmpty
+          ? -1
+          : updated.indexWhere(
+              (t) => (t.id.isNotEmpty ? t.id : t.callId) == key,
+            );
+    }
     if (idx >= 0) {
       updated[idx] = tool.mergedOnto(updated[idx]);
     } else {
@@ -2690,14 +2774,16 @@ class ChatController extends ChangeNotifier {
     int turnGeneration,
   ) {
     if (tool.isAwaitingClientResult && tool.callId.isNotEmpty) {
-      final firstSeen = _handledClientCalls.add(tool.callId);
-      if (!firstSeen) return;
-      if (!clientExecEnabled) {
+      if (_hasCallIdConflict(tool)) {
+        _conflictedClientCalls.add(tool.callId);
+        _handledClientCalls.add(tool.callId);
         _upsertLiveTool(
           tool.copyWith(
-            state: 'denied',
-            phase: 'denied',
-            error: _clientExecDisabledMessage,
+            state: 'error',
+            phase: 'error',
+            ok: false,
+            denied: true,
+            error: _conflictingClientCallMessage,
           ),
           awaiting: false,
         );
@@ -2709,6 +2795,35 @@ class ChatController extends ChangeNotifier {
             .submitClientToolResult(
               tool.callId,
               ok: false,
+              error: _conflictingClientCallMessage,
+              denied: true,
+              session: session,
+            )
+            .catchError((Object _) {}));
+        return;
+      }
+      final firstSeen = _handledClientCalls.add(tool.callId);
+      if (!firstSeen) return;
+      final existing = _findExistingLiveByCallId(tool.callId);
+      final effectiveTool =
+          existing != null ? tool.mergedOnto(existing) : tool;
+      if (!clientExecEnabled) {
+        _upsertLiveTool(
+          effectiveTool.copyWith(
+            state: 'denied',
+            phase: 'denied',
+            error: _clientExecDisabledMessage,
+          ),
+          awaiting: false,
+        );
+        final session = effectiveTool.session.isNotEmpty
+            ? effectiveTool.session
+            : sessionFor(
+                _turnThreadId.isNotEmpty ? _turnThreadId : _currentThreadId);
+        unawaited(_backend
+            .submitClientToolResult(
+              effectiveTool.callId,
+              ok: false,
               error: _clientExecDisabledMessage,
               denied: true,
               session: session,
@@ -2716,21 +2831,33 @@ class ChatController extends ChangeNotifier {
             .catchError((Object _) {}));
         return;
       }
-      final risk = effectiveClientToolRisk(tool.risk, tool.tool);
-      if (clientModeAllowsWithoutPrompt(clientPermissionMode, risk)) {
-        _upsertLiveTool(tool, awaiting: false);
+      final risk = effectiveClientToolRisk(
+          effectiveTool.risk, effectiveTool.tool);
+      if (!effectiveTool.rawArgsTruncated &&
+          clientModeAllowsWithoutPrompt(clientPermissionMode, risk)) {
+        _upsertLiveTool(effectiveTool, awaiting: false);
         unawaited(_executeAndSubmitClientTool(
-          tool,
+          effectiveTool,
           expectedGeneration: turnGeneration,
           approved: true,
         ));
       } else {
         _upsertLiveTool(
-          tool.copyWith(state: 'awaiting_client_approval'),
+          effectiveTool.copyWith(state: 'awaiting_client_approval'),
           awaiting: true,
         );
       }
       return;
+    }
+    if (tool.isClientTarget) {
+      if (tool.callId.isNotEmpty && _conflictedClientCalls.contains(tool.callId)) {
+        return;
+      }
+      if (tool.state == 'awaiting_client_approval' &&
+          (tool.callId.isEmpty || !_handledClientCalls.contains(tool.callId))) {
+        _upsertLiveTool(tool.copyWith(state: 'running'), awaiting: false);
+        return;
+      }
     }
     _upsertLiveTool(tool);
   }
@@ -2829,18 +2956,22 @@ class ChatController extends ChangeNotifier {
   }
 
   ChatStreamToolEvent? _findClientToolEvent(String callId) {
+    if (callId.isEmpty || _conflictedClientCalls.contains(callId)) return null;
+    final matches = <ChatStreamToolEvent>[];
     final liveTools = live.value?.toolCalls;
     if (liveTools != null) {
       for (final t in liveTools) {
-        if (t.callId == callId) return t;
+        if (t.callId == callId) matches.add(t);
       }
     }
     for (final e in _entries) {
       for (final t in e.toolCalls) {
-        if (t.callId == callId) return t;
+        if (t.callId == callId) matches.add(t);
       }
     }
-    return null;
+    if (matches.length != 1) return null;
+    final matched = matches.single;
+    return matched.isClientTarget ? matched : null;
   }
 
   void _updateEntryTool(
@@ -2883,6 +3014,12 @@ class ChatController extends ChangeNotifier {
         message: _clientExecDisabledMessage,
       );
     }
+    if (_conflictedClientCalls.contains(callId)) {
+      return const ApprovalOutcome(
+        ApprovalStatus.failed,
+        message: _conflictingClientCallMessage,
+      );
+    }
     final ev = _findClientToolEvent(callId);
     if (ev == null) {
       return const ApprovalOutcome(ApprovalStatus.failed,
@@ -2894,6 +3031,19 @@ class ChatController extends ChangeNotifier {
     if (!ev.isAwaitingClientApproval) {
       return const ApprovalOutcome(ApprovalStatus.failed,
           message: 'Client tool call is not awaiting approval.');
+    }
+    if (!ev.hasPayload) {
+      return const ApprovalOutcome(
+        ApprovalStatus.failed,
+        message: 'Client tool call has no arguments payload to approve.',
+      );
+    }
+    if (ev.isClientPayloadTruncated) {
+      return const ApprovalOutcome(
+        ApprovalStatus.failed,
+        message: 'Client tool payload is truncated and cannot be approved '
+            'inline.',
+      );
     }
     final expectedTool = ev.tool.trim();
     final suppliedTool = toolName.trim();
@@ -2910,19 +3060,20 @@ class ChatController extends ChangeNotifier {
         message: 'Client tool approval mismatch: missing tool name.',
       );
     }
-    final expectedDigest = ev.digest.trim().toLowerCase();
+    final verifiedTool = expectedTool.isNotEmpty ? expectedTool : suppliedTool;
+    final expectedClientDigest =
+        clientToolApprovalDigest(verifiedTool, ev.rawArgs);
     final suppliedDigest = digest.trim().toLowerCase();
-    if (expectedDigest != suppliedDigest) {
+    if (suppliedDigest != expectedClientDigest) {
       return const ApprovalOutcome(
         ApprovalStatus.failed,
         message: 'Client tool approval mismatch: digest does not match '
             'the approved payload.',
       );
     }
-    final verifiedTool = expectedTool.isNotEmpty ? expectedTool : suppliedTool;
     final generation = _backendGeneration;
     final backend = _backend;
-    var execRes = await backend.executeClientTool(
+    final execRes = await backend.executeClientTool(
       callId: callId,
       tool: verifiedTool,
       args: ev.rawArgs,
@@ -2939,27 +3090,9 @@ class ChatController extends ChangeNotifier {
       return const ApprovalOutcome(ApprovalStatus.failed,
           message: 'Server or account changed.');
     }
-    if (execRes.needsApproval &&
-        ev.companionApprovalToken.isEmpty &&
-        execRes.approvalToken.isNotEmpty) {
-      execRes = await backend.executeClientTool(
-        callId: callId,
-        tool: verifiedTool,
-        args: ev.rawArgs,
-        risk: ev.risk,
-        mode: clientPermissionMode,
-        workspaceRoot: clientWorkspaceRoot,
-        approved: true,
-        approvalToken: execRes.approvalToken,
-        argsDigest: execRes.argsDigest,
-        companionUrl: clientAgentUrl,
-        companionToken: clientAgentToken,
-      );
-      if (_disposed || generation != _backendGeneration) {
-        return const ApprovalOutcome(ApprovalStatus.failed,
-            message: 'Server or account changed.');
-      }
-    }
+    // Never blindly auto-echo a freshly minted companion approval challenge on
+    // the same click: store the token/digest on the card so the person can
+    // inspect and explicitly confirm it.
     if (execRes.companionUnavailable || execRes.needsApproval) {
       final refreshed = ev.copyWith(
         state: 'awaiting_client_approval',

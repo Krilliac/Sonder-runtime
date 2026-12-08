@@ -207,6 +207,16 @@ def test_nested_agent_report_preserves_an_unverified_outer_response(monkeypatch)
     assert "result: unverified" in report
 
 
+def test_nested_agent_does_not_complete_a_still_running_outer_span(monkeypatch):
+    activity_tracker.reset_for_tests()
+    monkeypatch.setattr(server, "_agent_impl", lambda _prompt, **_kwargs: "inner result")
+    with activity_tracker.response_span("work", "outer request") as outer:
+        outer_started = dict(outer)
+        server.agent("nested work", checklist=False)
+        assert outer["status"] == "running", "nested agent() completed the live outer span"
+        assert outer.get("elapsed_ms") == outer_started.get("elapsed_ms")
+
+
 @pytest.mark.parametrize("counts", [UNMEASURED_RECORD, POOR_RECORD])
 def test_the_standing_quotes_the_measured_reason_verbatim(
     monkeypatch, tmp_path, counts,

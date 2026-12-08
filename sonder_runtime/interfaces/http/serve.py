@@ -29,6 +29,7 @@ from dataclasses import replace
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
+from sonder_runtime.domain.ensemble_command import split_ensemble_tiers
 from sonder_runtime.interfaces.http.artifact_transfer import handle_artifact_transfer, is_artifact_route
 from sonder_runtime.interfaces.http import web_app
 from sonder_runtime.adapters.http_request_deadline import DeadlineRequestMixin
@@ -1679,11 +1680,7 @@ def _handle_slash(content, messages=None, state=None, project="", context=None,
                 "Asks each bound local model the question, then compounds one\n"
                 "answer. Sequential by design -- only one model fits on the card."
             )
-        tiers = ""
-        if text.lower().startswith("tiers="):
-            head, _, rest = text.partition(" ")
-            tiers = head.split("=", 1)[1]
-            text = rest.strip()
+        tiers, text = split_ensemble_tiers(text)
         if not text:
             return "usage: /ensemble [tiers=a,b] <question>"
         scope = _task_account_scope(context)

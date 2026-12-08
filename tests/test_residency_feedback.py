@@ -171,3 +171,23 @@ def test_server_origin_change_discards_old_residency_ceiling(monkeypatch):
     second = server._residency_feedback()
     assert second is not first
     assert second.ceiling("qwen:27b") is None
+
+
+def test_untagged_model_matches_latest_tagged_ps_row_and_back():
+    for configured, row_name in (("llama3", "llama3:latest"), ("llama3:latest", "llama3")):
+        row = dict(spill_row(), name=row_name)
+        feedback = tracker([row], Clock())
+        feedback.note_selection(configured, 16384)
+
+        verdict = feedback.refresh(configured, geometry=None, kv_type="f16")
+
+        assert verdict is not None and verdict.placement == "gpu+ram-hybrid"
+        assert feedback.ceiling(configured) == 8192
+        assert feedback.ceiling("llama3") == 8192
+
+
+def test_registry_host_port_name_is_not_mangled_by_latest_normalisation():
+    key = ResidencyFeedback._key
+    assert key("Host:5000/Team/Model") == "host:5000/team/model:latest"
+    assert key("host:5000/team/model:q4") == "host:5000/team/model:q4"
+    assert key("") == ""

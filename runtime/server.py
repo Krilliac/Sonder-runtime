@@ -374,10 +374,8 @@ from sonder_runtime.domain.loop_actions import (
     loop_action_tool as _loop_action_tool,
     loop_verdict_result as _loop_verdict_result_policy,
 )
-from sonder_runtime.domain.serve_selection import (
-    allow_cloud_fallback_for_target as _allow_cloud_fallback_for_target,
-    explicit_serve_selection as _explicit_serve_selection,
-)
+from sonder_runtime.domain.ensemble_command import run_ensemble_command
+from sonder_runtime.domain.serve_selection import allow_cloud_fallback_for_target as _allow_cloud_fallback_for_target, explicit_serve_selection as _explicit_serve_selection
 from sonder_runtime.domain.context.compaction_plan_formatting import format_context_compaction_plan
 from sonder_runtime.adapters.fanout_failures import (
     failure_class as _fanout_failure_class,
@@ -430,9 +428,7 @@ from sonder_runtime.domain.model_catalog import (
 from sonder_runtime.domain.project_scope_keys import (
     project_scoped_path_key as _project_scoped_path_key,
 )
-from sonder_runtime.domain.automation.selfmod_test_commands import (
-    selfmod_test_commands as _selfmod_test_commands,
-)
+from sonder_runtime.domain.automation.selfmod_test_commands import selfmod_test_commands as _selfmod_test_commands, selfmod_tests_refusal as _selfmod_tests_refusal
 from sonder_runtime.domain.approvals_limit import (
     approvals_limit as _approvals_limit,
 )
@@ -449,6 +445,7 @@ def _fanout_worker_id():
     return _fanout_worker_id_impl(_FANOUT_WORKER_INSTANCE, os.getpid(), threading.get_ident())
 
 
+from sonder_runtime.adapters import cloud_fallback as _cloud_fallback
 from sonder_runtime.adapters.cloud_fallback import (
     chat_request_with_cloud_fallback as _chat_request_with_cloud_fallback_policy,
     extra_usage_fallback as _extra_usage_fallback_policy,
@@ -1115,7 +1112,7 @@ def _redact_code_gate_text(text: str) -> str:
 
 
 def _gate_answer_code(response, *, iid, prompt, history, model, system,
-                      temperature, num_predict, num_ctx, cloud, tier_label, top_k=None):
+                      temperature, num_predict, num_ctx, cloud, tier_label, top_k=None, pinned=False):
     """Run the code gate on one chat answer with a repair bound to its model."""
     from sonder_runtime.application.chat import tool_loop as _chat_tool_loop
     active_turn = _chat_tool_loop.current_turn()
@@ -1129,7 +1126,7 @@ def _gate_answer_code(response, *, iid, prompt, history, model, system,
     def _generate(ask, base, sink=None):
         gen = _make_generate(
             model, system, temperature, num_predict, num_ctx, cloud=cloud,
-            allow_cloud_fallback=_allow_cloud_fallback_for_target(tier_label), top_k=top_k,
+            allow_cloud_fallback=_allow_cloud_fallback_for_target(tier_label, pinned), top_k=top_k,
         )
         text = gen(ask, list(history or []) + [
             {"role": "user", "content": prompt}, {"role": "assistant", "content": base},
@@ -1770,7 +1767,7 @@ def _model_prompt_identity(model):
         primary = ollama_policy.normalize(BASE).rstrip("/")
         if (
             not ollama_endpoint.is_loopback(BASE)
-            or tuple(OLLAMA_POOL.configured_origins) != (primary,)
+            or not ollama_endpoint.pool_is_single_origin(OLLAMA_POOL, primary)
         ):
             return None, None
     except Exception:
@@ -2004,6 +2001,7 @@ def _make_generate(
                     compact_cloud_reasoning=compact_cloud_reasoning,
                     allow_cloud_fallback=allow_cloud_fallback, text_only=text_only,
                 )
+                _cloud_fallback.note_served(model, used_model)
             else:
                 local_chat_options = {}
                 if reasoning_continuation:
@@ -2966,6 +2964,7 @@ def _execute_selfmod_run(run_id, explicit_tests=None, *, unisolated=False, opera
     run's audit events record as such.  Both are settled before a backup or
     workspace exists.
     """
+    if (_tests_refusal := _selfmod_tests_refusal(explicit_tests, "run")): return _tests_refusal
     try:
         isolated = selfmod.operator_candidate_isolation(
             unisolated_requested=bool(unisolated),
@@ -3284,6 +3283,7 @@ def _selfmod_command(arg: str, *, repository_root="", operator_approved=False) -
             objective, files, tests = selfmod.parse_plan_text(parsed_rest)
             if not files:
                 return "usage: /selfmod %s <objective> --files path.py,test_path.py [--tests python -m pytest ...] [--maintenance] [%s]" % (action, selfmod.UNISOLATED_FLAG)
+            if (_tests_refusal := _selfmod_tests_refusal(tests, action)): return _tests_refusal
             if action == "run":
                 try:
                     selfmod.operator_candidate_isolation(
@@ -3538,7 +3538,7 @@ def control_command(prompt: str, history=None, session="", project="",
     if cmd in ("/mission",):
         return _mission_command(arg, project=project, request_owner=autopilot_request_owner or "")
     if cmd in ("/ensemble",):
-        return ensemble_answer(arg.strip(), project=_resolve_project(project)) if arg.strip() else "usage: /ensemble <question>   (polls several local tiers, then compounds one answer)"
+        return run_ensemble_command(arg, lambda question, **kwargs: ensemble_answer(question, **kwargs), lambda: _resolve_project(project))
     if cmd in ("/mcp", "/convergence"):
         return _mcp_command(arg)
     if cmd in ("/learning", "/learnhealth", "/metrics"):
@@ -6658,7 +6658,7 @@ def _sonder_impl_serialized(
                     conn, prompt, tgt_model, effective_system, temperature, num_predict,
                     num_ctx_eff, session_id, project_id, history, trace=trace,
                     tier=tier_label, cloud=cloud, augment=augment,
-                    allow_cloud_fallback=_allow_cloud_fallback_for_target(tier_label), **top_k_kw,
+                    allow_cloud_fallback=_allow_cloud_fallback_for_target(tier_label, bool(model_override)), **top_k_kw,
                 )
             except ModelCallError as error:
                 reason = (
@@ -6689,7 +6689,8 @@ def _sonder_impl_serialized(
                             response, iid=iid, prompt=prompt, history=history,
                             model=tgt_model, system=effective_system,
                             temperature=_chat_temperature.repair_temperature(temperature), num_predict=num_predict,
-                            num_ctx=num_ctx_eff, cloud=cloud, tier_label=tier_label, **top_k_kw,
+                            num_ctx=num_ctx_eff, cloud=cloud, tier_label=tier_label,
+                            pinned=bool(model_override), **top_k_kw,
                         )
                     )
                     reason = (
@@ -7026,6 +7027,7 @@ def _answer_with_history_impl(
             # model that answered -- including a pre-routed first attempt,
             # which is not the route the request resolved to.
             _observe_target(model, tier_label, cloud)
+            fallback_served = rung_scope.enter_context(_cloud_fallback.served_scope())
             from sonder_runtime.application.chat import tool_loop as _chat_tool_loop
             _active_tool_turn = _chat_tool_loop.current_turn()
             _has_chat_tools = _active_tool_turn is not None and bool(_active_tool_turn.manifest.tools)
@@ -7181,6 +7183,9 @@ def _answer_with_history_impl(
                             # answered, not the rung's Ollama model name.
                             model = rung_binding.served_model
                             _observe_target(model, tier_label, cloud)
+                        elif fallback_served:
+                            model = fallback_served[-1]  # the receipt names the fallback
+                            _observe_target(model, tier_label, cloud)
                         break
                     detail = tier_escalation.VERIFIER_DETAIL
                 # The empty or unverified attempt was captured; it must not
@@ -7208,7 +7213,7 @@ def _answer_with_history_impl(
         db_scope.close()
     # The serve handler already routes web intents pre-model (no double routing
     # here); this is only the post-hoc net for denial phrasings it missed.
-    replacement = _web_denial_guard(prompt, response, history=history)
+    replacement = None if _explicit_serve_selection(tier, "") else _web_denial_guard(prompt, response, history=history)  # explicit tier: no rerouting
     if replacement is not None:
         _discard_interaction(iid)
         return _append_activity(_reference_lookup_lanes.replaced(replacement))  # a replacement reply carries no lookup Sources
@@ -7330,11 +7335,7 @@ def structured_answer_with_history(
             "`sonder:latest` Ollama alias not found. Run setup_alias.py, or call "
             "with strict=False to fall back to the base coder.",
         )
-    if target_observer is not None:
-        try:
-            target_observer(model, tier_label, cloud)
-        except Exception:
-            pass
+    _chat_observers.notify(target_observer, model, tier_label, cloud)
     bridged_provider = _bridge_provider_for_tier(tier_label, cloud)
     req_ctx = (
         _platform_requested_context(context_size, default_value=SESSION_NUM_CTX)
@@ -7347,11 +7348,12 @@ def structured_answer_with_history(
         _legacy_chat_bridge.prompt_identity_model(model, tier_label, bridged_provider, _APP_GRAPH))), prompt, file_guidance=False)
     # A non-Ollama rung refuses decoder schemas with a 400 (the bridge
     # cannot carry ``format``) instead of reaching an absent Ollama.
-    with _provider_bridge.bind_rung(bridged_provider, tier_label):
+    with _provider_bridge.bind_rung(bridged_provider, tier_label), _cloud_fallback.served_scope() as fallback_served:
         response = _make_generate(
             model, system, 0.2, 1024, req_ctx, cloud=cloud, schema=schema, text_only=True,
             allow_cloud_fallback=_allow_cloud_fallback_for_target(tier_label),
         )(prompt, history or None)
+    _cloud_fallback.notify_served(fallback_served, lambda m: _chat_observers.notify(target_observer, m, tier_label, cloud))
     try:
         data = json.loads(
             response,
@@ -18663,7 +18665,7 @@ def _agent_turn(
     )
     _spec_prefetcher = sonder_speculation.FilePrefetcher()
     from sonder_runtime.bootstrap import delegation_wiring as _dw
-    _delegation_bridge = _dw.open_agent_run(sys.modules[__name__], prompt=prompt, model=model, max_steps=max_steps, cloud=cloud, read_only=read_only, project_scope=project_scope)
+    _delegation_bridge = _dw.open_agent_run(sys.modules[__name__], prompt=prompt, model=model, max_steps=max_steps, cloud=cloud, read_only=read_only, project_scope=project_scope, tool_allowlist=allowed_tools, tool_policy=tool_policy, cancel_check=cancel_check)
     checklist_id, checklist_states = (
         _start_agent_checklist(prompt, project, read_only)
         if auto_checklist else ("", {})
@@ -19397,6 +19399,7 @@ def agent(
         # response to unverified (or terminally failed/cancelled). Completing
         # the nested span must not overwrite that host-observed outcome merely
         # to format an end report.
+        response = dict(response)  # the live outer span must not be completed
         if response.get("status") in ("", "running"):
             response["status"] = "complete"
         response["elapsed_ms"] = int((time.time() - response["started_at"]) * 1000)

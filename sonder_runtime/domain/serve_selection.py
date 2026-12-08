@@ -9,15 +9,16 @@ behaviour byte-for-byte intact.
 from __future__ import annotations
 
 
-def allow_cloud_fallback_for_target(tier_label):
+def allow_cloud_fallback_for_target(tier_label, pinned=False):
     """Whether an availability fallback may replace this resolved target.
 
     A configured cloud *tier* is an operator-selected route and can use its
     documented K3-to-K2.7 availability fallback. A ``model:<name>`` label came
     from an exact user-supplied live-catalog selector, so it must never spend
-    tokens on, or return a response from, a different model.
+    tokens on, or return a response from, a different model. ``pinned`` is an
+    exact ``/model`` pin applied over a tier route and has the same contract.
     """
-    return not str(tier_label or "").casefold().startswith("model:")
+    return not pinned and not str(tier_label or "").casefold().startswith("model:")
 
 
 def explicit_serve_selection(tier, model_override):
