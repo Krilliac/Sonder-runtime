@@ -648,7 +648,7 @@ class UpdateManager:
                     if raw_path is not None:
                         backup_path = Path(raw_path)
                     else:
-                        from .. import backup as sonder_backup
+                        import sonder_runtime.adapters.backup as sonder_backup
 
                         for entry in sonder_backup.list_backups(target):
                             if entry.get("backup_id") == backup_id:
@@ -965,8 +965,8 @@ class UpdateManager:
     @staticmethod
     def _live_backup_target_map() -> dict[str, Path]:
         """Map backup state filenames (``<name>``) to their live on-disk paths."""
-        from .. import backup as sonder_backup
-        from .. import runtime_policy
+        import sonder_runtime.adapters.backup as sonder_backup
+        import sonder_runtime.adapters.runtime_policy as runtime_policy
 
         targets: dict[str, Path] = {}
         for store, db_path in sonder_migrations.store_db_paths().items():
@@ -1009,7 +1009,7 @@ class UpdateManager:
         pre_migration_state: dict[str, dict] | None,
     ) -> tuple[bool, str, dict]:
         """Restore non-``updates`` live state from the pre-install backup and verify schemas."""
-        from .. import backup as sonder_backup
+        import sonder_runtime.adapters.backup as sonder_backup
 
         restored_files: list[str] = []
         removed_new_stores: list[str] = []
