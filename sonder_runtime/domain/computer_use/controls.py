@@ -23,7 +23,7 @@ import json
 import re
 from dataclasses import dataclass, field
 
-from .rules import NORMALIZED_SCALE, clean_text
+from .rules import NORMALIZED_SCALE, TEXT_ENTRY_ROLES, clean_text
 
 MAX_ROWS = 200
 # Controls the walker may visit to build one table (visible or not).
@@ -290,7 +290,13 @@ def topmost(runtime_id, hit_chain) -> bool:
 
 # Methods, strongest first. Patterns act on the control itself, not a point.
 PATTERN_METHODS = frozenset({"invoke", "toggle", "select", "set_value"})
+_ACTIVATABLE_PATTERNS = frozenset({"invoke", "toggle", "selection_item"})
 _SET_VALUE_ROLES = frozenset({"Edit", "ComboBox", "Spinner"})
+
+
+def is_text_entry(raw: RawControl) -> bool:
+    """Whether ``raw`` is a pure text-entry control rather than an activatable control."""
+    return raw.role in TEXT_ENTRY_ROLES and not (raw.patterns & _ACTIVATABLE_PATTERNS)
 
 
 def choose_method(action: str, raw: RawControl, text: str = "") -> str:
@@ -361,6 +367,6 @@ def parse_ref(text) -> str:
 __all__ = [
     "CONTROL_TYPES", "ControlTable", "MAX_NODES", "MAX_ROWS", "PATTERN_METHODS", "PATTERNS",
     "REOBSERVE", "RawControl", "RefEntry", "build_table", "check_target", "choose_method",
-    "client_point", "find", "fingerprint", "make_ref", "parse_ref", "render_rows", "topmost",
-    "verify",
+    "client_point", "find", "fingerprint", "is_text_entry", "make_ref", "parse_ref",
+    "render_rows", "topmost", "verify",
 ]

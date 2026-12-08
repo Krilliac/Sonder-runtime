@@ -9,10 +9,11 @@ from __future__ import annotations
 
 import os
 import posixpath
+import stat
 import tarfile
 import zipfile
 from dataclasses import dataclass
-from pathlib import Path
+from pathlib import Path, PurePosixPath, PureWindowsPath
 from typing import Iterable
 
 from .bounded_archives import (
@@ -56,23 +57,81 @@ class ArchiveLimits:
             raise ValueError("archive limits must be positive")
 
 
+_WINDOWS_DEVICES: frozenset[str] = frozenset({
+    "con",
+    "prn",
+    "aux",
+    "nul",
+    "conin$",
+    "conout$",
+    *(f"com{suffix}" for suffix in "0123456789\u00b9\u00b2\u00b3"),
+    *(f"lpt{suffix}" for suffix in "0123456789\u00b9\u00b2\u00b3"),
+})
+
+
+def _reject_root_or_drive(value: str) -> None:
+    win = PureWindowsPath(value)
+    posix = PurePosixPath(value)
+    if (
+        value.startswith(("/", "\\", "//", "\\\\"))
+        or posix.is_absolute()
+        or win.is_absolute()
+        or bool(win.drive)
+        or bool(win.anchor)
+        or (len(value) >= 2 and value[1] == ":")
+    ):
+        raise UnsafePathError("absolute, UNC, or drive-qualified archive member path")
+
+
 def _normalized_member_name(name: str, limit: int) -> str:
     if not isinstance(name, str) or not name or len(name) > limit:
         raise UnsafePathError("archive member name is empty or too long")
-    # Archives use POSIX separators even on Windows.  Reject alternate drive
-    # and UNC spellings before normalizing so they cannot become local paths.
+    if "\x00" in name or any(ord(ch) < 32 for ch in name):
+        raise UnsafePathError("archive member contains NUL or control character")
+    _reject_root_or_drive(name)
     candidate = name.replace("\\", "/")
-    if candidate.startswith("/") or candidate.startswith("//") or len(candidate) >= 2 and candidate[1] == ":":
-        raise UnsafePathError("absolute archive member path")
-    parts = candidate.split("/")
-    if any(part in {"", "."} for part in parts):
-        parts = [part for part in parts if part not in {"", "."}]
-    if any(part == ".." for part in parts):
+    _reject_root_or_drive(candidate)
+    while candidate.startswith("./"):
+        candidate = candidate[2:]
+        if not candidate:
+            raise UnsafePathError("archive path traversal")
+        _reject_root_or_drive(candidate)
+    raw_parts = candidate.split("/")
+    if any(part == ".." for part in raw_parts):
         raise UnsafePathError("archive path traversal")
-    normalized = posixpath.normpath("/".join(parts))
+    parts = [part for part in raw_parts if part not in {"", "."}]
+    if not parts:
+        raise UnsafePathError("archive path traversal")
+    for part in parts:
+        if ":" in part or any(ord(ch) < 32 for ch in part):
+            raise UnsafePathError("archive member contains drive, stream, or control syntax")
+        if part.rstrip(" .") != part:
+            raise UnsafePathError("archive member has trailing dot or space")
+        stem = part.split(".", 1)[0].rstrip(" ").casefold()
+        if stem in _WINDOWS_DEVICES:
+            raise UnsafePathError("archive member uses reserved device name")
+    rejoined = "/".join(parts)
+    _reject_root_or_drive(rejoined)
+    normalized = posixpath.normpath(rejoined)
     if normalized in {"", ".", ".."} or normalized.startswith("../"):
         raise UnsafePathError("archive path traversal")
+    _reject_root_or_drive(normalized)
     return normalized
+
+
+def _is_reparse_component(path: Path) -> bool:
+    if path.is_symlink():
+        return True
+    is_junction = getattr(path, "is_junction", None)
+    if callable(is_junction) and bool(is_junction()):
+        return True
+    try:
+        st = path.lstat()
+    except FileNotFoundError:
+        return False
+    attrs = int(getattr(st, "st_file_attributes", 0))
+    reparse_flag = int(getattr(stat, "FILE_ATTRIBUTE_REPARSE_POINT", 0x400))
+    return bool(attrs & reparse_flag)
 
 
 def authorized_path(path: str | os.PathLike[str], roots: Iterable[str | os.PathLike[str]]) -> Path:
@@ -95,8 +154,8 @@ def authorized_path(path: str | os.PathLike[str], roots: Iterable[str | os.PathL
     for component in raw.parts[1:]:
         current /= component
         try:
-            if current.is_symlink():
-                raise UnsafePathError("symlink path component")
+            if _is_reparse_component(current):
+                raise UnsafePathError("symlink or reparse path component")
         except OSError as exc:
             raise UnsafePathError("path could not be inspected") from exc
     for root in root_paths:

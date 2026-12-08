@@ -44,6 +44,7 @@ from ...application.ports.model_target import (
     ModelTarget,
     ModelTargetResolver,
     ResolvedModelRoute,
+    target_resolver_without_identity,
 )
 from ...platform import context_policy
 from ...platform.tier_model_options import tier_num_ctx as _configured_tier_num_ctx
@@ -272,7 +273,9 @@ class OllamaGateway:
             raise InvalidInput("resolved routes cannot be supplied as model options")
         resolved_route = request._resolved_route
         if resolved_route is None:
-            target = self._target_resolver(request.tier or "sonder", None)
+            target = target_resolver_without_identity(self._target_resolver)(
+                request.tier or "sonder", None,
+            )
             if not isinstance(target, ModelTarget):
                 raise DependencyUnavailable("model target provider returned invalid target")
             model, cloud, tier_label = target.model, target.cloud, target.tier_label

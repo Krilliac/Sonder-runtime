@@ -38,7 +38,7 @@
   ],
   "layers": [
     {
-      "file_count": 557,
+      "file_count": 558,
       "name": "adapters",
       "python_files": [
         "sonder_runtime/adapters/__init__.py",
@@ -585,6 +585,7 @@
         "sonder_runtime/adapters/vision_input.py",
         "sonder_runtime/adapters/weather.py",
         "sonder_runtime/adapters/web/__init__.py",
+        "sonder_runtime/adapters/web/bind_family.py",
         "sonder_runtime/adapters/web/deferred_tls.py",
         "sonder_runtime/adapters/web/lifecycle.py",
         "sonder_runtime/adapters/web/listener_probe.py",
@@ -1182,7 +1183,7 @@
       ]
     },
     {
-      "file_count": 353,
+      "file_count": 354,
       "name": "domain",
       "python_files": [
         "sonder_runtime/domain/__init__.py",
@@ -1316,6 +1317,7 @@
         "sonder_runtime/domain/doctor_result.py",
         "sonder_runtime/domain/doctor_specs.py",
         "sonder_runtime/domain/doctor_status.py",
+        "sonder_runtime/domain/ensemble_command.py",
         "sonder_runtime/domain/ensemble_synthesis.py",
         "sonder_runtime/domain/error_diagnosis.py",
         "sonder_runtime/domain/events.py",
@@ -1541,7 +1543,7 @@
       ]
     },
     {
-      "file_count": 100,
+      "file_count": 102,
       "name": "interfaces",
       "python_files": [
         "sonder_runtime/interfaces/__init__.py",
@@ -1573,6 +1575,7 @@
         "sonder_runtime/interfaces/http/facades/__init__.py",
         "sonder_runtime/interfaces/http/facades/a2a.py",
         "sonder_runtime/interfaces/http/facades/a2a_jsonrpc.py",
+        "sonder_runtime/interfaces/http/facades/a2a_startup.py",
         "sonder_runtime/interfaces/http/facades/account_routes.py",
         "sonder_runtime/interfaces/http/facades/agent_lanes.py",
         "sonder_runtime/interfaces/http/facades/agent_workflow_routes.py",
@@ -1593,6 +1596,7 @@
         "sonder_runtime/interfaces/http/facades/fanout.py",
         "sonder_runtime/interfaces/http/facades/health_status.py",
         "sonder_runtime/interfaces/http/facades/host_tools.py",
+        "sonder_runtime/interfaces/http/facades/lineage_reconcile.py",
         "sonder_runtime/interfaces/http/facades/local_open_authority.py",
         "sonder_runtime/interfaces/http/facades/model_catalog.py",
         "sonder_runtime/interfaces/http/facades/model_request.py",

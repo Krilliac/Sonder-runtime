@@ -9,9 +9,39 @@ byte-for-byte intact.
 """
 from __future__ import annotations
 
-from typing import Any, Callable, Mapping
+import contextlib
+import contextvars
+from typing import Any, Callable, Iterator, Mapping
 
 from sonder_runtime.adapters.model_transport import ModelCallError
+
+
+_SERVED_MODELS: contextvars.ContextVar[list[str] | None] = contextvars.ContextVar(
+    "sonder_fallback_served_models", default=None)
+
+
+@contextlib.contextmanager
+def served_scope() -> Iterator[list[str]]:
+    """Collect the models that answered in place of a requested cloud model."""
+    served: list[str] = []
+    token = _SERVED_MODELS.set(served)
+    try:
+        yield served
+    finally:
+        _SERVED_MODELS.reset(token)
+
+
+def note_served(requested: str | None, used: str | None) -> None:
+    """Record ``used`` when a fallback answered instead of ``requested``."""
+    sink = _SERVED_MODELS.get()
+    if sink is not None and used and used != requested:
+        sink.append(used)
+
+
+def notify_served(served: list[str], notify: Callable[[str], None]) -> None:
+    """Report the model that answered in place of the requested one, if any."""
+    if served:
+        notify(served[-1])
 
 
 def extra_usage_fallback(

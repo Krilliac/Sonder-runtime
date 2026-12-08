@@ -746,7 +746,12 @@ def test_http_receipt_says_the_runtime_system_prompt_was_not_sent(lane, monkeypa
 def test_web_denial_replacement_carries_no_sources(lane, monkeypatch):
     replacement = "Here is what the web search found."
     monkeypatch.setattr(server, "_web_denial_guard", lambda *a, **k: replacement)
-    text, receipt = _finish("http_learning", _http_learning(monkeypatch, LOOKUP_MODEL))
+    # The guard only applies to the default route; an explicit tier keeps its reply.
+    _bind_general(monkeypatch, LOOKUP_MODEL)
+    monkeypatch.setattr(server, "_should_learn", lambda *_a: True)
+    monkeypatch.setattr(server, "_explicit_serve_selection", lambda *_a: False)
+    text, receipt = _finish(
+        "http_learning", server._answer_with_history_impl(QUESTION, [], tier="general"))
     assert lane.answers(), "the lookup turn ran before its reply was replaced"
     assert replacement in text and "Sources:" not in text
     assert receipt == {}
@@ -931,3 +936,13 @@ def test_an_unbound_record_is_not_reused_for_another_binding(lane, monkeypatch):
     with provider_bridge.bind_rung("sonder_inference", "general"):
         again = lanes._record(PLAIN_MODEL)
     assert again is not plain and again.applies is True
+
+
+def test_explicit_tier_http_reply_is_not_replaced_by_web_denial_guard(lane, monkeypatch):
+    seen = []
+    monkeypatch.setattr(
+        server, "_web_denial_guard", lambda *a, **k: seen.append(a) or "code-tier web answer",
+    )
+    text = _http_learning(monkeypatch, PLAIN_MODEL)
+    assert seen == [], "the post-hoc guard ran for an explicit tier"
+    assert "code-tier web answer" not in text

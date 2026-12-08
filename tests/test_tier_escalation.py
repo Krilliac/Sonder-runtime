@@ -652,3 +652,35 @@ def test_routed_work_names_the_tier_that_answered(monkeypatch):
     assert "tier: general -> m-general" in output
     assert "model escalation: code (m-code) -> general (m-general): failed" in output
     assert output.rstrip().endswith("work complete")
+
+
+def test_served_chat_observer_names_the_cloud_fallback_model(monkeypatch):
+    _install_chat_fakes(
+        monkeypatch, {}, target=("kimi-k3:cloud", True, False, "cloud-code"),
+    )
+
+    def answer(conn, prompt, model, effective_system, temperature, num_predict,
+               num_ctx, session_id, project, history, trace=False, tier="sonder",
+               cloud=False, augment=True, allow_cloud_fallback=True, top_k=None,
+               model_call_observer=None):
+        gen = server._make_generate(
+            model, "", 0.2, 64, 0, cloud=cloud, text_only=True,
+            allow_cloud_fallback=allow_cloud_fallback,
+        )
+        return gen(prompt, history), "iid-fallback", None
+
+    monkeypatch.setattr(server, "_answer", answer)
+    monkeypatch.setattr(
+        server, "_chat_request_with_cloud_fallback",
+        lambda payload, **kwargs: ({"model": "fallback-model:cloud"}, "fallback reply", "fallback-model:cloud"),
+    )
+    observed = []
+
+    out = server._answer_with_history_impl(
+        "hello", [], tier="cloud-code", raise_model_errors=True,
+        target_observer=lambda model, label, cloud: observed.append((model, label, cloud)),
+    )
+
+    assert "fallback reply" in out
+    assert observed[0] == ("kimi-k3:cloud", "cloud-code", True)
+    assert observed[-1] == ("fallback-model:cloud", "cloud-code", True)

@@ -107,7 +107,15 @@ class ResidencyFeedback:
 
     @staticmethod
     def _key(model: str) -> str:
-        return str(model or "").strip().casefold()
+        """Canonical model key: an untagged name is ``:latest``, as Ollama reports it.
+
+        Only the last path segment is checked for a tag so a registry
+        ``host:port/repo`` prefix is not mistaken for one.
+        """
+        text = str(model or "").strip().casefold()
+        if not text or ":" in text.rsplit("/", 1)[-1]:
+            return text
+        return text + ":latest"
 
     def _state_key(self, model: str, origin: str | None = None) -> tuple[str, str] | None:
         model_key = self._key(model)
