@@ -236,3 +236,208 @@ def test_a_sound_maintenance_deploy_records_a_passing_rollback_check(scratch):
     assert rows[0]["passed"] is True, rows[0]["output"][-800:]
     assert "SELFMOD-ROLLBACK-RECEIPT" in rows[0]["output"]
     assert (scratch / "selfmod.py").read_text(encoding="utf-8").endswith(NOTE_MARKER)
+
+
+def _runtime_layout_scratch(monkeypatch, tmp_path):
+    """Scratch repository using the real ``runtime/`` layout."""
+    state = tmp_path / "state"
+    monkeypatch.setenv("SONDER_SELFMOD_HOME", str(state))
+    monkeypatch.setenv("SONDER_SELFMOD_DB", str(state / "selfmod.db"))
+    monkeypatch.delenv("SONDER_SELFMOD_ACTIVE", raising=False)
+    # Supporting modules resolve from this checkout; the deployed files live
+    # under ``root/runtime/`` just like the real repository.
+    monkeypatch.setenv("PYTHONPATH", str(REPO_ROOT / "runtime") + os.pathsep + str(REPO_ROOT))
+
+    root = tmp_path / "repo"
+    runtime_dir = root / "runtime"
+    runtime_dir.mkdir(parents=True)
+    shutil.copy2(REPO_ROOT / "runtime" / "selfmod.py", runtime_dir / "selfmod.py")
+    shutil.copy2(REPO_ROOT / "runtime" / "selfmod_recover.py", runtime_dir / "selfmod_recover.py")
+    (runtime_dir / "server.py").write_text(SERVER_STUB, encoding="utf-8")
+    _git(root, "init", "--initial-branch=main")
+    _git(root, "config", "user.email", "selfmod@test.invalid")
+    _git(root, "config", "user.name", "Selfmod Health Test")
+    _git(root, "add", ".")
+    _git(root, "commit", "-m", "initial")
+    selfmod.set_mode("propose")
+    return root
+
+
+def _approved_runtime_layout_run(root, *, changes, files, reproducer):
+    run = selfmod.create_plan(
+        "publish a selfmod version marker under runtime/", root,
+        problem="runtime/ selfmod exposes no version marker",
+        evidence=["the marker probe exits 1 against untouched runtime/ source"],
+        files=list(files),
+        criteria=["the marker probe passes after the edit"],
+        expected_benefit="callers can read the marker",
+        rollback_plan="restore immutable backup",
+        maintenance_authorized=True,
+    )
+    run_id = run["id"]
+    selfmod.create_backup(run_id)
+    selfmod.prepare_workspace(run_id)
+    selfmod.apply_candidate_changes(run_id, changes)
+    selfmod.record_reproducer_before(run_id, reproducer)
+    selfmod.begin_testing(run_id)
+    checks = {
+        "syntax": [sys.executable, "-m", "py_compile", "runtime/selfmod.py", "runtime/selfmod_recover.py"],
+        "targeted": reproducer,
+        "regression": [sys.executable, "-c", "import sys; sys.path.insert(0, 'runtime'); import server; print(server.status())"],
+        "smoke": [sys.executable, "-c", "import sys; sys.path.insert(0, 'runtime'); import selfmod_recover; print(selfmod_recover.restore)"],
+        "security": [sys.executable, "-c", "print('no new network or credential surface')"],
+    }
+    for kind, command in checks.items():
+        row = selfmod.record_test(run_id, kind, command)
+        assert row["passed"], "pre-deploy %s check did not pass: %r" % (kind, row["output"][-400:])
+    reviewed = selfmod.review(run_id)
+    assert reviewed["phase"] == "reviewing", reviewed["last_error"]
+    selfmod.approve(run_id, approver="explicit local/developer user")
+    return run_id
+
+
+def test_rollback_probe_loads_deployed_runtime_selfmod_not_parent_fallback(monkeypatch, tmp_path):
+    """M03-03: rollback probe must import deployed ``runtime/selfmod.py`` ahead of fallback."""
+    root = _runtime_layout_scratch(monkeypatch, tmp_path)
+    reproducer = [
+        sys.executable, "-c",
+        "import sys; sys.path.insert(0, 'runtime'); import selfmod; "
+        "raise SystemExit(0 if getattr(selfmod, 'SELFMOD_NOTE', '') == 'v2' else 1)",
+    ]
+    broken = _mutate(root / "runtime" / "selfmod.py", INTREE_GOOD, INTREE_BROKEN) + NOTE_MARKER
+    run_id = _approved_runtime_layout_run(
+        root,
+        changes={"runtime/selfmod.py": broken},
+        files=["runtime/selfmod.py"],
+        reproducer=reproducer,
+    )
+    with pytest.raises(RuntimeError) as caught:
+        selfmod.deploy(run_id, commit=False)
+    assert "rollback" in str(caught.value).lower()
+    assert selfmod.get_run(run_id)["phase"] == "restored"
+
+
+def test_rollback_probe_loads_deployed_runtime_selfmod_recover_not_parent_fallback(monkeypatch, tmp_path):
+    """M03-03: rollback probe must import deployed ``runtime/selfmod_recover.py`` ahead of fallback."""
+    root = _runtime_layout_scratch(monkeypatch, tmp_path)
+    reproducer = [
+        sys.executable, "-c",
+        "import sys; sys.path.insert(0, 'runtime'); import selfmod_recover; "
+        "raise SystemExit(0 if getattr(selfmod_recover, 'SELFMOD_NOTE', '') == 'v2' else 1)",
+    ]
+    broken = _mutate(root / "runtime" / "selfmod_recover.py", RECOVER_GOOD, RECOVER_BROKEN) + NOTE_MARKER
+    run_id = _approved_runtime_layout_run(
+        root,
+        changes={"runtime/selfmod_recover.py": broken},
+        files=["runtime/selfmod_recover.py"],
+        reproducer=reproducer,
+    )
+    with pytest.raises(RuntimeError) as caught:
+        selfmod.deploy(run_id, commit=False)
+    assert "rollback" in str(caught.value).lower()
+    assert selfmod.get_run(run_id)["phase"] == "restored"
+
+
+@pytest.mark.parametrize(
+    ("deployed_path", "expected_module"),
+    [
+        ("runtime/self_heal.py", "self_heal"),
+        ("sonder_runtime/adapters/task_store.py", "sonder_runtime.adapters.task_store"),
+    ],
+)
+def test_selfmod_deploy_triggers_live_reload_and_rolls_back_on_error(
+    monkeypatch, tmp_path, deployed_path, expected_module,
+):
+    """M03-03: /selfmod deploy must map runtime/ and sonder_runtime/ paths into LIVE_RELOAD_MODULES."""
+    import contextlib
+    import server
+
+    class _FakeStages:
+        def journaled_stage(self, _run_id, _stage, _payload, fn):
+            return fn()
+
+    run_state = {
+        "id": "run-live-reload-test",
+        "phase": "approved",
+        "files": [deployed_path],
+        "repository_root": str(tmp_path),
+    }
+    reload_calls = []
+    snapshot_calls = []
+    rollback_calls = []
+
+    monkeypatch.setattr(server, "_selfmod_stage_journal", lambda: _FakeStages())
+    monkeypatch.setattr(server, "_selfmod_operator_lease", lambda _rid: contextlib.nullcontext())
+    monkeypatch.setattr(server.selfmod, "get_run", lambda _rid: dict(run_state))
+    monkeypatch.setattr(server.selfmod, "deploy", lambda _rid, **_kw: dict(run_state, phase="deployed"))
+    monkeypatch.setattr(
+        server.selfmod, "rollback",
+        lambda rid, reason="": rollback_calls.append((rid, reason)) or dict(run_state, phase="restored"),
+    )
+    monkeypatch.setattr(server, "_maybe_live_reload", lambda **_kw: reload_calls.append(True))
+    monkeypatch.setattr(
+        server.live_reload, "snapshot",
+        lambda names: snapshot_calls.append(list(names)) or [{"name": n, "error": "SyntaxError: bad"} for n in names],
+    )
+
+    reply = server._selfmod_command(
+        "deploy run-live-reload-test",
+        repository_root=str(tmp_path),
+        operator_approved=True,
+    )
+
+    assert reload_calls == [True], "post-deploy live reload was skipped for %s" % deployed_path
+    assert snapshot_calls == [[expected_module]]
+    assert rollback_calls == [("run-live-reload-test", "in-process live reload health failed")]
+    assert reply.startswith("ERROR: live reload failed; automatic rollback completed:")
+
+
+def test_selfmod_deploy_health_command_works_without_pythonpath(monkeypatch, tmp_path):
+    """M03-03: /selfmod deploy health_command must import runtime/server.py without PYTHONPATH."""
+    import contextlib
+    import server
+
+    class _FakeStages:
+        def journaled_stage(self, _run_id, _stage, _payload, fn):
+            return fn()
+
+    root = tmp_path / "repo"
+    (root / "runtime").mkdir(parents=True)
+    (root / "runtime" / "server.py").write_text(
+        "def status():\n    return {'ok': True, 'source': 'runtime_dir'}\n",
+        encoding="utf-8",
+    )
+
+    captured = {}
+    run_state = {
+        "id": "run-health-cmd-test",
+        "phase": "approved",
+        "files": ["docs/note.md"],
+        "repository_root": str(root),
+    }
+
+    monkeypatch.setattr(server, "_selfmod_stage_journal", lambda: _FakeStages())
+    monkeypatch.setattr(server, "_selfmod_operator_lease", lambda _rid: contextlib.nullcontext())
+    monkeypatch.setattr(server.selfmod, "get_run", lambda _rid: dict(run_state))
+    monkeypatch.setattr(
+        server.selfmod, "deploy",
+        lambda _rid, **kw: captured.update(kw) or dict(run_state, phase="deployed"),
+    )
+    monkeypatch.setattr(server.selfmod, "format_run", lambda rid: f"deployed {rid}")
+
+    reply = server._selfmod_command(
+        "deploy run-health-cmd-test",
+        repository_root=str(root),
+        operator_approved=True,
+    )
+    assert reply == "deployed run-health-cmd-test"
+    health_command = captured["health_command"]
+
+    clean_env = {k: v for k, v in os.environ.items() if k.upper() != "PYTHONPATH"}
+    result = subprocess.run(
+        health_command, cwd=str(root), env=clean_env,
+        text=True, capture_output=True, check=False,
+    )
+    assert result.returncode == 0, "health_command failed without PYTHONPATH: %s" % result.stderr
+    assert "runtime_dir" in result.stdout
+

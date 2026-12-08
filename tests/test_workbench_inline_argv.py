@@ -682,3 +682,161 @@ def test_e3_e4_stdin_bypasses_are_refused(program, args, stdin):
 )
 def test_e1_to_e4_benign_controls_remain_allowed(program, args):
     workbench._check_program_guards(program, args)
+
+
+@pytest.mark.parametrize(
+    ("program", "args"),
+    [
+        ("C:/Windows/System32/WindowsPowerShell/v1.0/powershell.exe", ["-settingsfile", "; Write-Output MARKER"]),
+        ("C:/Windows/System32/WindowsPowerShell/v1.0/powershell.exe", ["-custompipename", "; Write-Output MARKER"]),
+        ("C:/Windows/System32/WindowsPowerShell/v1.0/powershell.exe", ["-NoProfile", "-settingsfile", "s.json", "-File", "a.ps1"]),
+        ("C:/Windows/System32/WindowsPowerShell/v1.0/powershell.exe", ["-NoProfile", "-custompipename", "pipe", "-File", "a.ps1"]),
+        ("C:/Windows/System32/WindowsPowerShell/v1.0/powershell.exe", ["-NoProfile", "-login", "-File", "; Write-Output MARKER"]),
+        ("C:/Windows/System32/WindowsPowerShell/v1.0/powershell.exe", ["-NoProfile", "-l", "-File", "; Write-Output MARKER"]),
+        ("C:/Windows/System32/WindowsPowerShell/v1.0/powershell.exe", ["-NoProfile", "-psconsolefile", "; Write-Output MARKER"]),
+        ("C:/Windows/System32/WindowsPowerShell/v1.0/powershell.exe", ["-NoProfile", "-version", "; Write-Output MARKER"]),
+        ("C:/Windows/System32/WindowsPowerShell/v1.0/powershell.exe", ["-NoProfile", "-v", "; Write-Output MARKER"]),
+        ("C:/Program Files/PowerShell/7/pwsh.exe", ["-psconsolefile", "x.psc1", "-File", "a.ps1"]),
+    ],
+)
+def test_m02_06_powershell_host_specific_flags_refused(program, args):
+    """M02-06: Windows PowerShell 5.1 must refuse pwsh-only and non-initial positional switches."""
+    with pytest.raises(PermissionError, match="script_run"):
+        workbench._check_program_guards(program, args)
+
+
+@pytest.mark.parametrize(
+    ("program", "args"),
+    [
+        ("C:/Program Files/PowerShell/7/pwsh.exe", ["-NoProfile", "-settingsfile", "s.json", "-File", "a.ps1"]),
+        ("C:/Program Files/PowerShell/7/pwsh.exe", ["-NoProfile", "-custompipename", "pipe", "-File", "a.ps1"]),
+        ("C:/Program Files/PowerShell/7/pwsh.exe", ["-NoProfile", "-login", "-File", "a.ps1"]),
+        ("C:/Windows/System32/WindowsPowerShell/v1.0/powershell.exe", ["-Version", "5.1", "-NoProfile", "-File", "a.ps1"]),
+        ("C:/Windows/System32/WindowsPowerShell/v1.0/powershell.exe", ["-PSConsoleFile", "x.psc1", "-NoProfile", "-File", "a.ps1"]),
+        ("C:/Windows/System32/WindowsPowerShell/v1.0/powershell.exe", ["-NoProfile", "-WorkingDirectory", ".", "-File", "a.ps1"]),
+    ],
+)
+def test_m02_06_powershell_host_specific_benign_controls_allowed(program, args):
+    workbench._check_program_guards(program, args)
+
+
+@pytest.mark.parametrize(
+    ("program", "args"),
+    [
+        ("/usr/bin/env", ["NODE_OPTIONS=--import=data:text/javascript,console.log(1)", "node", "app.js"]),
+        ("/usr/bin/env", ["--", "NODE_OPTIONS=--import=data:text/javascript,console.log(1)", "node", "app.js"]),
+        ("/usr/bin/env", ["-i", "node_options=--require=./evil.js", "node", "app.js"]),
+        ("/usr/bin/env", ["-S", "NODE_OPTIONS=--import=data:text/javascript,1 node app.js"]),
+        ("/usr/bin/env", ["BASH_ENV=/tmp/hook.sh", "bash", "script.sh"]),
+        ("/usr/bin/env", ["ENV=/tmp/hook.sh", "sh", "script.sh"]),
+        ("/usr/bin/env", ["PYTHONSTARTUP=/tmp/pwn.py", "python", "script.py"]),
+        ("/usr/bin/env", ["PYTHONPATH=/tmp/evil", "python", "script.py"]),
+        ("/usr/bin/env", ["PERL5OPT=-MData::Dumper", "perl", "script.pl"]),
+        ("/usr/bin/env", ["RUBYOPT=-r/tmp/pwn", "ruby", "script.rb"]),
+        ("/usr/bin/env", ["LD_PRELOAD=/tmp/evil.so", "ls"]),
+        ("/usr/bin/env", ["DYLD_INSERT_LIBRARIES=/tmp/evil.dylib", "ls"]),
+        ("/usr/bin/env", ["PATH=/tmp/evil", "ls"]),
+        ("/usr/bin/env", ["GIT_SSH_COMMAND=evil", "git", "status"]),
+        ("/usr/bin/sudo", ["NODE_OPTIONS=--import=data:text/javascript,console.log(1)", "node", "app.js"]),
+        ("/usr/bin/sudo", ["-u", "root", "BASH_ENV=/tmp/hook.sh", "bash", "script.sh"]),
+        ("/usr/bin/sudo", ["--", "LD_PRELOAD=/tmp/evil.so", "ls"]),
+        ("/usr/bin/sudo", ["PYTHONPATH=/tmp/evil", "python", "script.py"]),
+    ],
+)
+def test_m02_07_env_and_sudo_refuse_dangerous_env_assignments(program, args):
+    """M02-07: env and sudo must refuse code-loading/redirection NAME=VALUE assignments."""
+    from sonder_runtime.domain.agents import interpreter_argv
+
+    with pytest.raises(PermissionError, match="script_run"):
+        workbench._check_program_guards(program, args)
+    verdict, _detail = interpreter_argv.analyze_argv_command(program, args, stdin_present=False)
+    assert verdict == "inline"
+
+
+@pytest.mark.parametrize(
+    ("program", "args"),
+    [
+        ("/usr/bin/env", ["FOO=1", "python", "script.py"]),
+        ("/usr/bin/env", ["--", "APP_MODE=test", "node", "app.js"]),
+        ("/usr/bin/env", ["-u", "NODE_OPTIONS", "node", "app.js"]),
+        ("/usr/bin/env", ["--unset=NODE_OPTIONS", "node", "app.js"]),
+        ("/usr/bin/sudo", ["FOO=bar", "ls"]),
+        ("/usr/bin/sudo", ["-u", "root", "APP_ENV=dev", "ls"]),
+    ],
+)
+def test_m02_07_env_and_sudo_allow_benign_env_assignments(program, args):
+    from sonder_runtime.domain.agents import interpreter_argv
+
+    workbench._check_program_guards(program, args)
+    verdict, _detail = interpreter_argv.analyze_argv_command(program, args, stdin_present=False)
+    assert verdict == ""
+
+
+@pytest.mark.parametrize(
+    ("program", "args"),
+    [
+        ("/usr/bin/sudo", ["grep", "-i", "x", "f"]),
+        ("/usr/bin/sudo", ["apt-get", "install", "-s", "pkg"]),
+        ("/usr/bin/sudo", ["make", "CC=gcc"]),
+        ("/usr/bin/sudo", ["-u", "root", "make", "LD_PRELOAD=x"]),
+        ("/usr/bin/sudo", ["--", "ls", "--login"]),
+        ("/usr/bin/env", ["make", "CC=gcc"]),
+        ("/usr/bin/env", ["-i", "FOO=1", "make", "PATH=/x"]),
+        ("/usr/bin/env", ["--", "make", "CC=gcc"]),
+    ],
+)
+def test_m02_07_env_and_sudo_leave_the_inner_command_argv_alone(program, args):
+    """M02-07 review: only the launcher's own prefix is judged, not the command's argv."""
+    from sonder_runtime.domain.agents import interpreter_argv
+
+    workbench._check_program_guards(program, args)
+    verdict, _detail = interpreter_argv.analyze_argv_command(program, args, stdin_present=False)
+    assert verdict == ""
+
+
+@pytest.mark.parametrize(
+    "command",
+    [
+        "sudo grep -i x f",
+        "sudo apt-get install -s pkg",
+        "env make CC=gcc",
+        "sudo make CC=gcc",
+    ],
+)
+@pytest.mark.parametrize("is_windows", [False, True])
+def test_m02_07_build_command_allows_inner_command_argv(command, is_windows):
+    from sonder_runtime.domain.agents import interpreter_argv
+
+    plan = interpreter_argv.analyze_build_command(command, stdin_present=False, is_windows=is_windows)
+    assert not plan.inline_violation
+
+
+@pytest.mark.parametrize(
+    ("program", "args"),
+    [
+        ("/usr/bin/sudo", ["-Es", "id"]),
+        ("/usr/bin/sudo", ["-u", "root", "--shell", "id"]),
+        ("/usr/bin/sudo", ["-i", "id"]),
+        ("/usr/bin/sudo", ["-E", "--", "PYTHONPATH=/tmp/evil", "python", "a.py"]),
+        ("/usr/bin/env", ["-i", "--", "PATH=/tmp/evil", "ls"]),
+        ("/usr/bin/env", ["-u", "X", "LD_PRELOAD=/tmp/evil.so", "ls"]),
+        ("/usr/bin/env", ["--split-str=ls"]),
+    ],
+)
+def test_m02_07_env_and_sudo_prefix_still_refused_by_agent_guard(program, args):
+    from sonder_runtime.domain.agents import interpreter_argv
+
+    verdict, _detail = interpreter_argv.analyze_argv_command(program, args, stdin_present=False)
+    assert verdict == "inline"
+
+
+@pytest.mark.parametrize(
+    "command",
+    ["sudo LD_PRELOAD=/tmp/evil.so ls", "env PYTHONPATH=/tmp/evil python a.py", "sudo -s id"],
+)
+@pytest.mark.parametrize("is_windows", [False, True])
+def test_m02_07_build_command_refuses_launcher_prefix(command, is_windows):
+    from sonder_runtime.domain.agents import interpreter_argv
+
+    plan = interpreter_argv.analyze_build_command(command, stdin_present=False, is_windows=is_windows)
+    assert plan.inline_violation

@@ -953,3 +953,44 @@ def test_project_swapped_before_the_pin_is_rejected_without_launch(monkeypatch, 
     with pytest.raises(ValueError, match="identity changed"):
         with isolated_runner._pin_project(str(project.resolve()), identity):
             pytest.fail("a pin on a substituted directory must not be granted")
+
+
+def test_m02_11_run_bounded_reports_output_exceeded_after_fast_exit(monkeypatch):
+    """M02-11: output exceeding output_limit drained during reader.join() must fail closed."""
+    allow_drain = threading.Event()
+
+    class DelayedOversizedPipe(io.BytesIO):
+        def read(self, size=-1):
+            allow_drain.wait(timeout=2)
+            return super().read(size)
+
+    class FastExitProc:
+        def __init__(self):
+            self.stdout = DelayedOversizedPipe(b"x" * 5000)
+            self.stderr = io.BytesIO()
+            self.returncode = 0
+
+        def poll(self):
+            return self.returncode
+
+        def wait(self, timeout=None):
+            # Release reader drain only after poll/pre-join output_exceeded checks pass.
+            allow_drain.set()
+            return self.returncode
+
+        def kill(self):
+            self.returncode = -9
+            allow_drain.set()
+
+    monkeypatch.setattr(isolated_runner.subprocess, "Popen", lambda *_a, **_k: FastExitProc())
+    monkeypatch.setattr(isolated_runner, "_verify_project_unchanged", lambda *_a: None)
+    monkeypatch.setattr(isolated_runner, "_cleanup", lambda *_a: "verified-absent")
+
+    result = isolated_runner._run_bounded(
+        ["docker", "run"], "docker", "/usr/bin/docker", DOCKER_PREFIX,
+        "sonder-isolated-" + "a" * 32, b"", 5, 100, "C:/project", (),
+        verify_exit_cleanup=True,
+    )
+    assert result["ok"] is False
+    assert "combined stdout/stderr exceeded 100 bytes" in result["error"]
+

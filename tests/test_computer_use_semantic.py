@@ -126,6 +126,7 @@ class FakeDesktop:
 
     def __init__(self, with_uia=True):
         self.calls = []
+        self.input_hwnds = []
         self.info = real_desktop.WindowInfo(7, "Inbox", "notepad.exe", 100, 100, 50, 1000, 500, False)
         if with_uia:
             self.uia = FakeUia()
@@ -148,11 +149,13 @@ class FakeDesktop:
     def pointer(self, hwnd, action, x, y, notches=0):
         self.calls.append((action, x, y))
 
-    def type_text(self, text):
+    def type_text(self, text, hwnd=None):
         self.calls.append(("type", text))
+        self.input_hwnds.append(("type", hwnd))
 
-    def chord(self, keys):
+    def chord(self, keys, hwnd=None):
         self.calls.append(("chord", keys))
+        self.input_hwnds.append(("chord", hwnd))
 
 
 class Helper:
@@ -380,6 +383,8 @@ def test_typing_by_ref_into_a_field_with_text_inserts_and_never_replaces(rig):
     assert out["method"] == "focus_type"
     assert [c for c in rig.uia.calls if c[0] == "set_value"] == []
     assert ("set_focus", rid(3)) in rig.uia.calls and ("type", "weather") in rig.desk.calls
+    # M02-10: the ref path hands the session hwnd to type_text for its foreground check.
+    assert rig.desk.input_hwnds == [("type", 7)]
 
 
 def test_typing_into_a_document_focuses_it_then_types(rig):
@@ -549,6 +554,8 @@ def test_key_by_ref_on_safe_button_still_succeeds(rig):
     _observe(rig)
     out = cu.perform("key", ref=_ref(rig, "Save"), keys="space")
     assert out["ok"] and not out["confirmed"] and out["method"] == "focus_key"
+    # M02-10: the ref path hands the session hwnd to chord for its foreground check.
+    assert rig.desk.input_hwnds == [("chord", 7)]
 
 
 def test_task_step_key_by_ref_on_irreversible_button_pauses(rig, monkeypatch):
@@ -571,8 +578,8 @@ def _tab_moves_focus_to(rig, n):
     """Model the app: a tab keystroke moves keyboard focus onto control ``n``."""
     pressed = rig.desk.chord
 
-    def chord(keys):
-        pressed(keys)
+    def chord(keys, hwnd=None):
+        pressed(keys, hwnd=hwnd)
         if keys == ("tab",):
             rig.uia.focus = rid(n)
 

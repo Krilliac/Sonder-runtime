@@ -285,7 +285,7 @@ def sanitize_tool_observation(
     detected in untrusted tool output.
     """
     text = str(observation or "")
-    if not text or tool_name == "prompt_shield":
+    if not text:
         return text, {"secrets_redacted": False, "injection_flagged": False, "unicode_stripped": False}
 
     report = scan_untrusted_text(text, redact_secrets=True, max_findings=12)

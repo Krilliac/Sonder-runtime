@@ -23,6 +23,13 @@ RATE_WINDOW_SECONDS = 60
 RATE_RETENTION_WINDOWS = 2
 BOOTSTRAP_SECRET_MIN_LENGTH = 16
 MAX_USERNAME_CHARS = 128
+# Server-built OperationContext principals for an account have the form
+# ``account:<sha256(username)>`` (request_security.build_principal,
+# app_control_http._principal), while the chat path carries the raw username.
+# Both reach approval_ledger.owner_for_context as a plain string, so a username
+# spelled like a built principal would resolve to that account's scratchpad
+# and reasoning-board owner key.  New accounts may not use the prefix.
+RESERVED_USERNAME_PREFIX = "account:"
 MAX_PASSWORD_CHARS = 1_024
 # The only role values an account row may hold.  ``require`` ranks exactly
 # these and the session lookup refuses any other stored value.
@@ -416,6 +423,8 @@ def register(
     """
     init(conn)
     username = _username(username)
+    if username.startswith(RESERVED_USERNAME_PREFIX):
+        raise ValueError(f"username must not start with {RESERVED_USERNAME_PREFIX!r}")
     password = _password(password, strong=bool(public_hosting), username=username)
     role = role if role in ("user", "developer", "admin") else "user"
     salt, digest = _hash_password(password)

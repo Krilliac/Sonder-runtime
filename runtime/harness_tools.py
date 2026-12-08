@@ -1305,11 +1305,111 @@ def _detect_package_manager(root):
     return "pip"
 
 
-_SAFE_PACKAGE_SPEC_RE = re.compile(r"^[A-Za-z0-9@][A-Za-z0-9._/@:^~<>=!,+\-\[\]*]*$")
-_DISALLOWED_PACKAGE_PREFIXES = ("file:", "git+", "hg+", "svn+", "bzr+", "http:", "https:", "ssh:")
+_DISALLOWED_PACKAGE_PREFIXES = (
+    "file:", "git+", "hg+", "svn+", "bzr+", "http:", "https:", "ssh:",
+    "github:", "gitlab:", "bitbucket:", "gist:", "npm:", "jsr:",
+    "link:", "portal:", "workspace:", "patch:", "catalog:",
+)
+_PACKAGE_ARCHIVE_SUFFIXES = (
+    ".zip", ".whl", ".tar", ".tar.gz", ".tgz", ".tar.bz2", ".tbz",
+    ".tar.xz", ".txz", ".tlz", ".tar.lz", ".tar.lzma", ".gem", ".nupkg", ".crate",
+)
+_WINDOWS_DRIVE_PREFIX_RE = re.compile(r"^[A-Za-z]:")
+_PIP_PACKAGE_SPEC_RE = re.compile(
+    r"^[A-Za-z0-9][A-Za-z0-9._-]*"
+    r"(?:\[[A-Za-z0-9._,-]+\])?"
+    r"(?:(?:==|!=|<=|>=|<|>|~=)[A-Za-z0-9._*+-]+"
+    r"(?:,(?:==|!=|<=|>=|<|>|~=)[A-Za-z0-9._*+-]+)*)?$"
+)
+_NPM_PACKAGE_SPEC_RE = re.compile(
+    r"^(?:@[A-Za-z0-9][A-Za-z0-9._-]*/)?[A-Za-z0-9][A-Za-z0-9._-]*"
+    r"(?:@[A-Za-z0-9._^~<>=|+*-]+)?$"
+)
+_GO_PACKAGE_SPEC_RE = re.compile(
+    r"^[A-Za-z0-9](?:[A-Za-z0-9-]*\.)+[A-Za-z]{2,}(?:/[A-Za-z0-9._-]+)+(?:@[A-Za-z0-9._+-]+)?$"
+)
+_COMPOSER_PACKAGE_SPEC_RE = re.compile(
+    r"^[a-z0-9](?:[a-z0-9._-]*[a-z0-9])?/[a-z0-9](?:[a-z0-9._-]*[a-z0-9])?"
+    r"(?::[A-Za-z0-9._^~<>=|,*+-]+)?$",
+    re.IGNORECASE,
+)
+_DART_PACKAGE_SPEC_RE = re.compile(
+    r"^[a-z][a-z0-9_]*(?::(?:\^|>=?|<=?)?[0-9][0-9A-Za-z._+-]*)?$"
+)
+_GENERIC_PACKAGE_SPEC_RE = re.compile(
+    r"^[A-Za-z0-9][A-Za-z0-9._-]*(?:@[A-Za-z0-9._^~<>=|+*-]+)?$"
+)
 
 
-def _parse_and_validate_packages(packages_json, *, allow_empty=False):
+def _has_archive_suffix(text):
+    lowered = text.lower()
+    if lowered.endswith(_PACKAGE_ARCHIVE_SUFFIXES):
+        return True
+    base = lowered.partition("[")[0].partition(";")[0]
+    if base.endswith(_PACKAGE_ARCHIVE_SUFFIXES):
+        return True
+    version_at = base.find("@", 1) if base.startswith("@") else base.find("@")
+    if version_at > 0 and base[:version_at].endswith(_PACKAGE_ARCHIVE_SUFFIXES):
+        return True
+    return False
+
+
+def _validate_pip_specifier(spec):
+    if "/" in spec or ":" in spec or "@" in spec or _has_archive_suffix(spec):
+        return False
+    if _PEP508Requirement is not None:
+        try:
+            req = _parse_requirement(spec)
+        except ValueError:
+            return False
+        if (
+            req.url
+            or "/" in req.name
+            or "\\" in req.name
+            or _has_archive_suffix(req.name)
+            or any(item.operator == "===" for item in req.specifier)
+        ):
+            return False
+        return True
+    return bool(_PIP_PACKAGE_SPEC_RE.fullmatch(spec))
+
+
+def _is_safe_package_spec(spec, manager=None):
+    lowered = spec.lower()
+    if (
+        "://" in spec
+        or "${" in spec
+        or _WINDOWS_DRIVE_PREFIX_RE.match(spec)
+        or ".." in spec
+        or "\\" in spec
+        or spec.startswith(("/", "."))
+        or any(ch in spec for ch in ("\0", "\r", "\n", "#", "?"))
+        or re.search(r"\s", spec)
+        or _has_archive_suffix(spec)
+    ):
+        return False
+    if manager in ("dart", "flutter"):
+        # Dart `pub add` uses `<pkg>:<semver>` (e.g. `http:^1.2.0`), so allow a
+        # strict semver suffix after `:` while forbidding paths/URLs/non-semver.
+        return "/" not in spec and "@" not in spec and bool(_DART_PACKAGE_SPEC_RE.fullmatch(spec))
+    if lowered.startswith(_DISALLOWED_PACKAGE_PREFIXES):
+        return False
+    if manager in ("pip", "uv"):
+        return _validate_pip_specifier(spec)
+    if manager in ("npm", "pnpm", "yarn", "bun"):
+        return ":" not in spec and bool(_NPM_PACKAGE_SPEC_RE.fullmatch(spec))
+    if manager == "go":
+        return ":" not in spec and bool(_GO_PACKAGE_SPEC_RE.fullmatch(spec))
+    if manager == "composer":
+        return "@" not in spec and bool(_COMPOSER_PACKAGE_SPEC_RE.fullmatch(spec))
+    if manager is not None:
+        return "/" not in spec and ":" not in spec and bool(_GENERIC_PACKAGE_SPEC_RE.fullmatch(spec))
+    return _validate_pip_specifier(spec) or (
+        ":" not in spec and bool(_NPM_PACKAGE_SPEC_RE.fullmatch(spec))
+    )
+
+
+def _parse_and_validate_packages(packages_json, *, allow_empty=False, manager=None):
     """Parse and validate a JSON list of safe package specifiers (no flag/URL/path injection)."""
     if allow_empty and (packages_json is None or str(packages_json).strip() == ""):
         return [], None
@@ -1328,17 +1428,7 @@ def _parse_and_validate_packages(packages_json, *, allow_empty=False):
             return None, "invalid package specifier: %r" % item
         if spec.startswith("-"):
             return None, "package specifier must not start with '-': %r" % spec
-        lowered = spec.lower()
-        if (
-            "://" in spec
-            or lowered.startswith(_DISALLOWED_PACKAGE_PREFIXES)
-            or ".." in spec
-            or "\\" in spec
-            or spec.startswith("/")
-            or any(ch in spec for ch in ("\0", "\r", "\n"))
-            or re.search(r"\s", spec)
-            or not _SAFE_PACKAGE_SPEC_RE.fullmatch(spec)
-        ):
+        if not _is_safe_package_spec(spec, manager=manager):
             return None, "unsafe package specifier: %r" % spec
         cleaned.append(spec)
     return cleaned, None
@@ -1466,7 +1556,8 @@ def _sanitized_requirements_file(root, extra_roots=""):
 def dependency_add(root=".", packages_json="[]", dev=False, timeout=60, extra_roots=""):
     root = _resolve_root(root, extra_roots)
     timeout = _bounded_int(timeout, 60, 5, MAX_TIMEOUT)
-    packages, err = _parse_and_validate_packages(packages_json, allow_empty=False)
+    mgr = _detect_package_manager(root)
+    packages, err = _parse_and_validate_packages(packages_json, allow_empty=False, manager=mgr)
     if err:
         return {"ok": False, "error": err}
     live = _live_refusal("dependency_add", root)
@@ -1476,7 +1567,6 @@ def dependency_add(root=".", packages_json="[]", dev=False, timeout=60, extra_ro
     if refused:
         return {"ok": False, "error": refused}
 
-    mgr = _detect_package_manager(root)
     if mgr == "pip":
         pip, pip_err = _project_pip(root, "install")
         if pip_err:
@@ -1516,7 +1606,8 @@ def dependency_add(root=".", packages_json="[]", dev=False, timeout=60, extra_ro
 def dependency_remove(root=".", packages_json="[]", timeout=60, extra_roots=""):
     root = _resolve_root(root, extra_roots)
     timeout = _bounded_int(timeout, 60, 5, MAX_TIMEOUT)
-    packages, err = _parse_and_validate_packages(packages_json, allow_empty=False)
+    mgr = _detect_package_manager(root)
+    packages, err = _parse_and_validate_packages(packages_json, allow_empty=False, manager=mgr)
     if err:
         return {"ok": False, "error": err}
     live = _live_refusal("dependency_remove", root)
@@ -1526,7 +1617,6 @@ def dependency_remove(root=".", packages_json="[]", timeout=60, extra_roots=""):
     if refused:
         return {"ok": False, "error": refused}
 
-    mgr = _detect_package_manager(root)
     if mgr == "pip":
         pip, pip_err = _project_pip(root, "uninstall")
         if pip_err:
@@ -1564,7 +1654,8 @@ def dependency_remove(root=".", packages_json="[]", timeout=60, extra_roots=""):
 def dependency_update(root=".", packages_json="[]", timeout=120, extra_roots=""):
     root = _resolve_root(root, extra_roots)
     timeout = _bounded_int(timeout, 120, 5, MAX_TIMEOUT)
-    packages, err = _parse_and_validate_packages(packages_json, allow_empty=True)
+    mgr = _detect_package_manager(root)
+    packages, err = _parse_and_validate_packages(packages_json, allow_empty=True, manager=mgr)
     if err:
         return {"ok": False, "error": err}
     live = _live_refusal("dependency_update", root)
@@ -1574,7 +1665,6 @@ def dependency_update(root=".", packages_json="[]", timeout=120, extra_roots="")
     if refused:
         return {"ok": False, "error": refused}
 
-    mgr = _detect_package_manager(root)
     if mgr == "pip":
         pip, pip_err = _project_pip(root, "install")
         if pip_err:

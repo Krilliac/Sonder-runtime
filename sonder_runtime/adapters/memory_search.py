@@ -32,7 +32,9 @@ from __future__ import annotations
 
 import os
 import sqlite3
-from collections.abc import Callable
+from collections.abc import Callable, Iterator
+from contextlib import contextmanager
+from contextvars import ContextVar
 from typing import Any
 
 from sonder_runtime.platform.logging import Redactor
@@ -40,6 +42,28 @@ from sonder_runtime.platform.logging import Redactor
 _MATCH_FUNCTION = "sonder_bound_project"
 _MAX_MATCHER_CACHE = 4096
 _MAX_SEARCH_LIMIT = 200
+_BOUND_PROJECT: ContextVar[str] = ContextVar("sonder_bound_project", default="")
+
+
+def current_bound_project() -> str:
+    """Return the active host-bound project root for memory search, or ``""``."""
+    return _BOUND_PROJECT.get()
+
+
+@contextmanager
+def bound_project_scope(bound_project: str) -> Iterator[None]:
+    """Confine memory searches inside the block to ``bound_project``.
+
+    An empty ``bound_project`` preserves any enclosing bound scope rather than
+    widening back to the operator-wide view.
+    """
+    if bound_project and not isinstance(bound_project, str):
+        raise TypeError("bound_project must be a project root path string")
+    token = _BOUND_PROJECT.set(bound_project or _BOUND_PROJECT.get())
+    try:
+        yield
+    finally:
+        _BOUND_PROJECT.reset(token)
 
 
 def _normalized(value: str) -> str:
@@ -80,17 +104,18 @@ def search_memory(
     if bound_project and not isinstance(bound_project, str):
         # Fail closed: a bound scope must never degrade to the global view.
         raise TypeError("bound_project must be a project root path string")
+    effective_bound_project = bound_project or _BOUND_PROJECT.get()
     if isinstance(limit, bool) or not isinstance(limit, int):
         raise ValueError("limit must be a positive integer")
     limit = max(1, min(limit, _MAX_SEARCH_LIMIT))
-    bound = bool(bound_project)
+    bound = bool(effective_bound_project)
     escaped_query = (
         query.replace("\\", "\\\\").replace("%", r"\%").replace("_", r"\_")
     )
     like = "%%%s%%" % escaped_query
     if bound:
         conn.create_function(
-            _MATCH_FUNCTION, 1, bound_project_matcher(bound_project),
+            _MATCH_FUNCTION, 1, bound_project_matcher(effective_bound_project),
             deterministic=True,
         )
     redactor = Redactor()
@@ -220,4 +245,9 @@ def search_memory(
     return "\n".join(lines)
 
 
-__all__ = ["bound_project_matcher", "search_memory"]
+__all__ = [
+    "bound_project_matcher",
+    "bound_project_scope",
+    "current_bound_project",
+    "search_memory",
+]

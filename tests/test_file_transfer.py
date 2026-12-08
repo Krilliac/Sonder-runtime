@@ -383,3 +383,19 @@ def test_transfer_rejects_symlink_and_destination_parent_symlink(workspace):
         file_ops.copy_file("source-link.bin", "out.bin")
     with pytest.raises(PermissionError, match="symlink or junction"):
         file_ops.copy_file("source.bin", "dir-link/out.bin")
+
+
+@pytest.mark.skipif(os.name != "nt", reason="Windows NTFS directory share-delete lock")
+def test_directory_anchor_blocks_windows_rename_and_delete(workspace):
+    """M02-05: _DirectoryAnchor must request FILE_LIST_DIRECTORY so NTFS enforces share-delete."""
+    folder = workspace / "anchored"
+    moved = workspace / "anchored-moved"
+    folder.mkdir()
+    with file_ops._DirectoryAnchor(folder, folder.lstat()):
+        with pytest.raises(PermissionError):
+            os.rename(folder, moved)
+        with pytest.raises(PermissionError):
+            folder.rmdir()
+    os.rename(folder, moved)
+    assert moved.is_dir() and not folder.exists()
+

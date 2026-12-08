@@ -417,3 +417,72 @@ def test_static_overrides_disable_gpg_signature_programs():
         assert expected in overrides, expected
 
 
+def _hook_script(hook_path: Path, marker: Path) -> None:
+    hook_path.parent.mkdir(parents=True, exist_ok=True)
+    py = str(sys.executable).replace("\\", "/")
+    target = str(marker).replace("\\", "/")
+    hook_path.write_text(
+        f'#!/bin/sh\n"{py}" -c "open({target!r}, \'a\', encoding=\'utf-8\').write(\'{hook_path.name}\\n\')"\n',
+        encoding="utf-8",
+    )
+    hook_path.chmod(0o755)
+
+
+def test_runtime_update_and_stash_keep_hooks_path_at_devnull(tmp_path, monkeypatch):
+    """M02-04: runtime_update and runtime_stash must not override core.hooksPath into the checkout."""
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    _git(repo, "init", "-q", "-b", "main")
+    _git(repo, "config", "user.name", "Sonder Tests")
+    _git(repo, "config", "user.email", "sonder-tests@example.invalid")
+    (repo / "tracked.txt").write_text("first\n", encoding="utf-8")
+    _git(repo, "add", "tracked.txt")
+    _git(repo, "commit", "-q", "-m", "initial")
+    base_sha = _git(repo, "rev-parse", "HEAD").strip()
+
+    (repo / "tracked.txt").write_text("second\n", encoding="utf-8")
+    _git(repo, "commit", "-q", "-am", "second")
+    newer_sha = _git(repo, "rev-parse", "HEAD").strip()
+    _git(repo, "remote", "add", "origin", "https://github.com/Krilliac/Sonder-runtime.git")
+    _git(repo, "update-ref", "refs/remotes/origin/main", newer_sha)
+    _git(repo, "reset", "-q", "--hard", base_sha)
+
+    hooks_dir = repo / ".sonder-disabled-git-hooks"
+    marker = tmp_path / "hook-ran.txt"
+    _hook_script(hooks_dir / "post-merge", marker)
+    _hook_script(hooks_dir / "reference-transaction", marker)
+    exclude = repo / ".git" / "info" / "exclude"
+    exclude.write_text(
+        exclude.read_text(encoding="utf-8") + "\n.sonder-disabled-git-hooks/\n",
+        encoding="utf-8",
+    )
+
+    # Avoid network fetch in runtime_update_status(refresh=True) while keeping real status + merge.
+    real_status = git_tools.runtime_update_status
+    monkeypatch.setattr(
+        git_tools,
+        "runtime_update_status",
+        lambda root, refresh=False, timeout=git_tools.DEFAULT_TIMEOUT: real_status(
+            root, refresh=False, timeout=timeout,
+        ),
+    )
+
+    updated = git_tools.runtime_update(repo)
+    assert updated["updated"] is True
+    assert _git(repo, "rev-parse", "HEAD").strip() == newer_sha
+    assert not marker.exists(), f"runtime_update executed in-repo hook: {marker.read_text(encoding='utf-8')}"
+
+    (repo / "tracked.txt").write_text("dirty\n", encoding="utf-8")
+    saved = git_tools.runtime_stash(repo, "save")
+    assert saved["changed"] is True
+    assert not marker.exists(), f"runtime_stash save executed in-repo hook: {marker.read_text(encoding='utf-8')}"
+
+    from sonder_runtime.adapters import operator_attendance
+
+    with operator_attendance.attended(git_tools.RUNTIME_STASH_TOOL):
+        popped = git_tools.runtime_stash(repo, "pop")
+    assert popped["changed"] is True
+    assert not marker.exists(), f"runtime_stash pop executed in-repo hook: {marker.read_text(encoding='utf-8')}"
+
+
+

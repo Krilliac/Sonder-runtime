@@ -953,7 +953,7 @@ def _restore_manifest_files(manifest):
             _remove_bytecode_cache(target)
             if _sha(target) != record["sha256_before"]:
                 raise RuntimeError("restored hash mismatch for %s" % record["path"])
-        elif target.exists():
+        elif target.is_symlink() or target.exists():
             target.unlink()
             _remove_bytecode_cache(target)
 
