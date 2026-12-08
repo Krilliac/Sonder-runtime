@@ -146,7 +146,8 @@ jobs:
             echo "Could not read the release certificate from the keystore." >&2
             exit 1
           fi
-          if keytool -list -v -keystore "$keystore_path" -alias "$ANDROID_KEY_ALIAS" -storepass:env ANDROID_KEYSTORE_PASSWORD | grep -Fq 'CN=Android Debug'; then
+          keystore_listing="$(keytool -list -v -keystore "$keystore_path" -alias "$ANDROID_KEY_ALIAS" -storepass:env ANDROID_KEYSTORE_PASSWORD)"
+          if printf '%s\n' "$keystore_listing" | grep -Fq 'CN=Android Debug'; then
             echo "ANDROID_KEYSTORE_BASE64 holds an Android Debug certificate; refusing." >&2
             exit 1
           fi
@@ -164,7 +165,7 @@ jobs:
           def _esc(val: str) -> str:
               # java.util.Properties.load(InputStream) decodes ISO-8859-1, so
               # write pure ASCII with \uXXXX escapes for everything else.
-              val = val.replace("\\", "\\\\").replace("\n", "").replace("\r", "")
+              val = val.replace("\\", "\\\\")  # newlines and controls: \u-escaped below
               if val[:1] == " ":  # tabs and other controls are \u-escaped below
                   val = "\\" + val
               units = val.encode("utf-16-be", "surrogatepass")
