@@ -252,3 +252,43 @@ def test_de_escalation_is_scoped_to_the_disarmed_branch_only():
     assert _by_name("/delete").risk != "dangerous"
     assert permission_modes.risk_of("file_delete") == "dangerous"
     assert _by_name("/file_delete").risk == "dangerous"
+
+
+def test_m01_05_image_and_dump_refused_in_plan_mode(monkeypatch):
+    """M01-05: HTTP /image must grade as media generation (not dead image_inspect)
+    and /dump must grade non-safe so plan mode blocks server-side writes."""
+    import sonder_runtime.interfaces.http.serve as serve
+
+    assert command_catalog.http_slash_tools().get("/image") == ("img",)
+    assert "image_inspect" in command_catalog.console_tools().get("/image", ())
+    assert "dump" in command_catalog.http_slash_tools().get("/dump", ())
+    assert "dump" in command_catalog.console_tools().get("/dump", ())
+    assert permission_modes.risk_of("dump") == "ask"
+
+    dev_ctx = {
+        "mode": "account", "authorized": True, "api_key": False,
+        "account": {"username": "dev-m01-05", "role": "developer"},
+    }
+    api_key_ctx = {"mode": "api-key", "authorized": True, "api_key": True, "account": None}
+    local_ctx = {"mode": "local-open", "authorized": True, "api_key": False, "account": None}
+
+    called = []
+    monkeypatch.setattr(serve, "_dump_chat", lambda **_kw: called.append("dump") or "dumped")
+    monkeypatch.setattr(
+        serve._media_routes, "run_media_slash",
+        lambda *a, **kw: called.append("media") or "generated",
+    )
+    monkeypatch.setattr(permission_modes, "current_mode", lambda *a, **kw: "plan")
+
+    for ctx in (dev_ctx, api_key_ctx, local_ctx):
+        refusal = serve._http_slash_refusal("/image", "a red fox", context=ctx)
+        assert refusal and "plan" in refusal, (ctx, refusal)
+    for ctx in (api_key_ctx, local_ctx):
+        refusal = serve._http_slash_refusal("/dump", "debug", context=ctx)
+        assert refusal and "plan" in refusal, (ctx, refusal)
+
+    r_img = serve._handle_slash("/image a red fox", state=serve.ConversationState(), context=dev_ctx)
+    r_dump = serve._handle_slash("/dump debug", state=serve.ConversationState(), context=local_ctx)
+    assert "refused /image" in r_img and "plan" in r_img
+    assert "refused /dump" in r_dump and "plan" in r_dump
+    assert called == []

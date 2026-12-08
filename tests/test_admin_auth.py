@@ -332,6 +332,23 @@ def test_registration_rejects_unbounded_or_nonprintable_usernames(username):
         admin_auth.register(conn, username, "password123")
 
 
+@pytest.mark.parametrize("username", [
+    "account:" + "0" * 64,
+    "ACCOUNT:" + "ab" * 32,
+    "  account:alice",
+    "account:",
+])
+def test_m01_02_registration_rejects_built_principal_prefix(username):
+    """A username spelled like a built ``account:<sha256>`` principal is refused."""
+    conn = memory_store.connect(":memory:")
+    with pytest.raises(ValueError, match="username must not start with"):
+        admin_auth.register(conn, username, "password123")
+    assert admin_auth.account_count(conn) == 0
+    # The prefix is reserved only at the start: an ordinary name may contain it.
+    admin_auth.register(conn, "my-account:alice", "password123")
+    assert admin_auth.account_count(conn) == 1
+
+
 def test_registration_and_login_bound_password_work():
     conn = memory_store.connect(":memory:")
     admin_auth.register(conn, "bounded-user", "p" * admin_auth.MAX_PASSWORD_CHARS)

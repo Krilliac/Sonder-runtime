@@ -149,7 +149,11 @@ def test_hosted_ordinary_account_cannot_enumerate_privileged_tool_schemas(monkey
     assert "/permission_mode" not in names
     assert "/admin_accounts" not in names
     assert "/autopilot_start" not in names
-    assert "/task_list" in names
+    # Tooled commands follow the role tool allowlist: an allowlisted tool is
+    # listed, a tool the role may not run (task_list is not allowlisted) is not.
+    assert "/status" in names
+    assert "/tool_help" in names
+    assert "/task_list" not in names
     assert completion["matches"] == []
     assert "available to this account" in help_payload["text"]
 
@@ -406,3 +410,74 @@ def test_served_capability_digest_covers_full_tool_schema(monkeypatch):
     monkeypatch.setattr(tool, "description", str(tool.description) + " drifted")
     after = json.loads(ts._served_tool_capability_manifest(context))["sha256"]
     assert before != after
+
+
+def test_m01_07_help_slash_and_untooled_visibility_filter_for_hosted_user():
+    """M01-07: /help must filter by caller context for hosted accounts and
+    non-allowlisted untooled commands must stay hidden from role='user'."""
+    user_ctx = {
+        "mode": "account", "authorized": True, "api_key": False,
+        "account": {"username": "ordinary-m01-07", "role": "user"},
+    }
+    admin_help = ts._handle_slash("/help admin", context=user_ctx)
+    assert "/cot" not in admin_help
+    assert "/setaccount" not in admin_help
+    assert "/admin_accounts" not in admin_help
+    assert "/runtime_policy_update" not in admin_help
+
+    cot_help = ts._handle_slash("/help /cot", context=user_ctx)
+    assert "available to this account" in cot_help
+
+    visible_names = {cmd.name for cmd in ts._served_commands(user_ctx)}
+    assert "/help" in visible_names
+    assert "/temp" in visible_names
+    assert "/version" not in visible_names
+    assert "/cot" not in visible_names
+
+
+def test_m01_07_tooled_commands_follow_role_allowlist_for_hosted_user(monkeypatch):
+    """M01-07(b): role='user' does not see tooled commands its role may not run,
+    on /v1/commands, completion, or '/help <section>'; an admin still does."""
+    user = {"username": "ordinary-m01-07b", "role": "user"}
+    user_ctx = {"mode": "account", "authorized": True, "api_key": False, "account": user}
+    admin_ctx = {
+        "mode": "account", "authorized": True, "api_key": False,
+        "account": {"username": "admin-m01-07b", "role": "admin"},
+    }
+    hidden = ("/debug_inspect", "/process_list")
+
+    visible = {cmd.name for cmd in ts._served_commands(user_ctx)}
+    for name in hidden:
+        assert name not in visible
+    assert "/status" in visible
+    admin_visible = {cmd.name for cmd in ts._served_commands(admin_ctx)}
+    for name in hidden:
+        assert name in admin_visible
+
+    by_name = {cmd.name: cmd for cmd in ts.command_catalog.catalog()}
+    for name in hidden:
+        section = by_name[name].category
+        assert name not in ts._handle_slash(f"/help {section}", context=user_ctx)
+        assert name in ts._handle_slash(f"/help {section}", context=admin_ctx)
+        assert "available to this account" in ts._handle_slash(
+            f"/help {name}", context=user_ctx,
+        )
+    assert "/debug_inspect" not in ts._handle_slash("/help admin", context=user_ctx)
+    assert "/process_list" not in ts._handle_slash("/help admin", context=user_ctx)
+
+    with _http_server(monkeypatch) as port:
+        monkeypatch.setattr(ts, "API_KEY", "")
+        monkeypatch.setattr(ts, "AUTH_MODE", "account")
+        monkeypatch.setattr(ts, "REQUIRE_ACCOUNT", True)
+        monkeypatch.setattr(ts, "_auth_account", lambda _header: user)
+        headers = {"Authorization": "Bearer ordinary-token"}
+        status, payload = _get(port, "/v1/commands", headers)
+        complete_status, completion = _get(
+            port, "/v1/commands/complete?q=process_list", headers,
+        )
+    assert status == complete_status == 200
+    names = {entry["name"] for entry in payload["commands"]}
+    for name in hidden:
+        assert name not in names
+    assert "/status" in names
+    assert completion["matches"] == []

@@ -198,8 +198,9 @@ class ToolExecutorAdapter:
                 )
             if call.tool == "reasoning_board":
                 import sonder_runtime.adapters.inspection.reasoning_board as reasoning_board_mod
+                from sonder_runtime.adapters.security import approval_ledger as _approval_ledger
 
-                owner = str(getattr(context, "owner_id", "") or getattr(context, "principal", "") or "local")
+                owner = _approval_ledger.owner_for_context(context)
                 clean_args = {k: v for k, v in args.items() if k != "owner"}
                 res = reasoning_board_mod.reasoning_board(owner=owner, **clean_args)
                 return ToolResult(
@@ -221,13 +222,7 @@ class ToolExecutorAdapter:
                 # (bootstrap/scratchpad.py resolve_owner and get_store), so a note
                 # written through either path lands in the same bucket, redacted
                 # the same way.
-                owner = ""
-                for attr in ("owner_id", "principal", "account_id"):
-                    val = getattr(context, attr, None)
-                    if val and str(val).strip():
-                        owner = str(val).strip()
-                        break
-                owner = owner or str(_approval_ledger.current_owner() or "local")
+                owner = _approval_ledger.owner_for_context(context)
                 home = getattr(context, "sonder_home", None) or _runtime_paths.default_home()
                 cfg_file = _Path(home) / "sonder.toml"
                 store = ScratchpadStore(
