@@ -115,6 +115,8 @@ def test_every_advertised_native_spelling_is_handled_by_http_dispatcher(monkeypa
 
     handled = command_catalog.http_native_names()
     for entry in payload["commands"]:
+        if entry["native"] and entry["tool"]:
+            continue  # served by _dispatch_catalogued_tool via its tool name
         if entry["native"]:
             assert entry["name"] in handled
             assert set(entry["aliases"]) <= handled
@@ -355,3 +357,52 @@ def test_fallback_never_shadows_an_explicit_branch(monkeypatch):
     )
 
     assert ts._handle_slash("/read README.md") == "explicit branch: README.md"
+
+
+def test_local_open_category_help_hides_console_only_commands(monkeypatch):
+    from sonder_runtime.interfaces.http.facades import slash_helpers
+
+    command_catalog.reset_cache()
+    visible = {n for c in command_catalog.http_catalog() for n in c.all_names}
+    hidden = next(
+        c for c in command_catalog.catalog()
+        if c.native and not any(n in visible for n in c.all_names)
+    )
+    text = slash_helpers.commands_help_payload(ts, hidden.category)["text"]
+    assert hidden.name not in text.split()
+
+
+def test_local_open_help_reports_unavailable_registry(monkeypatch):
+    from sonder_runtime.interfaces.http.facades import slash_helpers
+
+    def boom(*_a, **_k):
+        raise command_catalog.CatalogUnavailable("registry unreadable")
+
+    monkeypatch.setattr(command_catalog, "by_name", boom)
+    text = slash_helpers.commands_help_payload(ts, "/file_read")["text"]
+    assert "Command catalog unavailable" in text
+
+
+def test_commands_index_survives_unavailable_registry(monkeypatch):
+    from sonder_runtime.interfaces.http.facades import slash_helpers
+
+    def boom(*_a, **_k):
+        raise command_catalog.CatalogUnavailable("registry unreadable")
+
+    monkeypatch.setattr(command_catalog, "catalog", boom)
+    payload = slash_helpers.commands_index_payload(ts)
+    assert payload["commands"] == []
+    assert payload["popular"] == []
+    assert "registry unreadable" in payload["error"]
+
+
+def test_served_capability_digest_covers_full_tool_schema(monkeypatch):
+    context = {"mode": "local-open", "authorized": True, "api_key": False}
+    served = ts._served_commands(context)
+    registered = ts.server.mcp._tool_manager._tools
+    command = next(c for c in served if c.tool in registered)
+    tool = registered[command.tool]
+    before = json.loads(ts._served_tool_capability_manifest(context))["sha256"]
+    monkeypatch.setattr(tool, "description", str(tool.description) + " drifted")
+    after = json.loads(ts._served_tool_capability_manifest(context))["sha256"]
+    assert before != after

@@ -367,3 +367,16 @@ def test_native_command_with_no_backing_tool_returns_none():
 @pytest.mark.parametrize("line", ["", "   ", "hello world", "file_read x"])
 def test_non_slash_line_returns_none(line):
     assert parse_invocation(line) is None
+
+
+def test_http_catalog_keeps_tool_backed_native_commands_without_direct_branch():
+    catalog_module.reset_cache()
+    direct = catalog_module.http_native_names()
+    served = {c.name for c in catalog_module.http_catalog()}
+    tool_backed = [
+        c for c in catalog_module.catalog()
+        if c.native and c.tool and not any(n in direct for n in c.all_names)
+    ]
+    assert tool_backed, "fixture assumption: some native command has a tool but no direct branch"
+    for command in tool_backed:
+        assert command.name in served, command.name

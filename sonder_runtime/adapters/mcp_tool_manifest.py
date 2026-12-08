@@ -49,6 +49,7 @@ MCP_TOOL_MANIFEST = {
     "data_inspect/data_query/sqlite_mutate": "Preview structured data, run bounded read-only queries, or explicitly preview/apply one guarded parameterized SQLite DML statement.",
     "data_convert": "Preview or atomically create a non-overwriting JSON/JSONL/CSV/TSV/Markdown/TOML conversion with explicit ordered fields.",
     "program_search/script_search/workspace_run/script_run/image_inspect": "Discover installed programs and workspace scripts, run bounded argv-only processes, and inspect image metadata; script_run applies the operator execution-risk policy before launch.",
+    "vision_analyze": "Analyze one guarded local raster image with the local vision model; image bytes never leave the machine.",
     "document_extract": "Extract structured text, tables, slides, metadata, or subtitle cues from guarded DOCX, XLSX, PPTX, HTML, SVG, SRT, and VTT files without external dependencies.",
     "media_inspect": "Inspect guarded WAV audio (PCM/loudness/clipping), MIDI tracks, AVI video, and GLB/glTF/OBJ/STL 3D meshes (counts, animations, bounding boxes) without external dependencies.",
     "code_metrics": "Compute bounded language-aware LOC, TODO/FIXME/HACK markers, largest files, and Python AST / brace-language complexity hotspots for a guarded file or directory.",

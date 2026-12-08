@@ -287,3 +287,17 @@ def test_command_prefixes_do_not_hijack_longer_prose_or_drop_followup_work():
         "delete the file scratch.txt unless it is still used",
     ):
         assert cr.resolve(text) is None, text
+
+
+def test_whole_turn_rules_accept_terminal_punctuation():
+    assert cr.resolve("who am i?") == "/whoami"
+    assert cr.resolve("what is the current project?") == "/project"
+    assert cr.resolve("help!") == "/help"
+    assert cr.resolve("help.") == "/help"
+    assert cr.resolve("help me debug this crash") is None
+
+
+def test_up_to_date_accepts_hyphens():
+    assert cr.resolve("is Sonder up-to-date?") == "/updatecheck"
+    assert cr.resolve("please check whether sonder is up-to-date") == "/updatecheck"
+    assert cr.resolve("is Sonder up-to-date and also reset my session") is None

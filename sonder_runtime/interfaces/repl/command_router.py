@@ -371,7 +371,7 @@ _RULES = [
     _rule(r"^resume(?:\s+session)?\s+(?P<arg>.+)$", _with_arg("/resume")),
     _rule(r"^(?:switch(?:\s+to)?|set|use|change(?:\s+to)?)\s+(?:the\s+)?project"
           r"(?:\s+(?P<to>to))?\s+(?P<arg>.+)$", _project_action),
-    _rule(r"^(?:current project|what(?:'s| is)\s+(?:the\s+)?(?:current\s+)?project)\b",
+    _rule(r"^(?:current project|what(?:'s| is)\s+(?:the\s+)?(?:current\s+)?project)\b\s*[?!.]*$",
           _fixed("/project")),
     _rule(r"^(?:switch(?:\s+to)?|set|use|change(?:\s+to)?)\s+(?:the\s+)?"
           r"(?:workspace|working\s+(?:directory|folder))\s*(?:to)?\s+(?P<arg>.+)$",
@@ -380,12 +380,12 @@ _RULES = [
           r"(?:workspace|working\s+(?:directory|folder))\b", _fixed("/workspace")),
     _rule(r"^(?:create|make)\s+(?:a\s+)?(?:new\s+)?(?:workspace|project\s+(?:directory|folder))"
           r"\s+(?:at|in)\s+(?P<arg>.+)$", _with_arg("/workspace-create")),
-    _rule(r"^(?:exit|quit|goodbye|bye|leave)\b", _fixed("/exit")),
+    _rule(r"^(?:exit|quit|goodbye|bye|leave)\b\s*[?!.]*$", _fixed("/exit")),
 
     # --- identity / admin ---
-    _rule(r"^who\s+am\s+i\b", _fixed("/whoami")),
-    _rule(r"^(?:admin status|show admin)\b", _fixed("/admin")),
-    _rule(r"^(?:list|show)?\s*accounts\b", _fixed("/accounts")),
+    _rule(r"^who\s+am\s+i\b\s*[?!.]*$", _fixed("/whoami")),
+    _rule(r"^(?:admin status|show admin)\b\s*[?!.]*$", _fixed("/admin")),
+    _rule(r"^(?:list|show)?\s*accounts\b\s*[?!.]*$", _fixed("/accounts")),
 
     # --- memory / facts / lessons ---
     _rule(r"^(?P<verb>remember|note|memorize)(?P<cue>\s+(?:that|this)|:)?\s+(?P<arg>.+)$",
@@ -422,7 +422,7 @@ _RULES = [
     # former is read-only, while the latter changes the running checkout and
     # keeps its explicit confirmation/authority boundary.
     _rule(r"^(?:check(?:\s+for)?|show)\s+(?:runtime\s+|sonder\s+)?updates?\s*\??$|"
-          r"^(?:is|am)\s+(?:sonder|the\s+runtime)\s+(?:up\s+to\s+date|current)\s*\??$",
+          r"^(?:is|am)\s+(?:sonder|the\s+runtime)\s+(?:up(?:\s+|-)to(?:\s+|-)date|current)\s*\??$",
           _fixed("/updatecheck")),
     _rule(r"^(?:dump|save)\s+(?:the\s+)?(?:chat|debug)(?:\s+log|\s+dump)?\b"
           r"(?:\s+(?P<arg>\S+))?", lambda m: ("/dump %s" % (m.group("arg") or "")).strip()),
@@ -433,7 +433,7 @@ _RULES = [
     # out of a page (or a request to do more after checking) cannot become an
     # update check by accident.
     _rule(r"^(?:can\s+you\s+|could\s+you\s+|please\s+)?"
-          r"check\s+(?:whether\s+)?(?:sonder\s+)?(?:is\s+)?up\s+to\s+date\s*[?!.]*$",
+          r"check\s+(?:whether\s+)?(?:sonder\s+)?(?:is\s+)?up(?:\s+|-)to(?:\s+|-)date\s*[?!.]*$",
           _fixed("/updatecheck")),
     _rule(r"^(?:can\s+you\s+|could\s+you\s+|please\s+)?"
           r"check\s+for\s+(?:a\s+)?(?:sonder\s+)?updates?\s*[?!.]*$",
@@ -866,7 +866,7 @@ _RULES = [
           r"(?:\s+command)?(?:\s+do)?\s*[?!.]*$", _with_arg("/help")),
     _rule(r"^how\s+do\s+i\s+use\s+(?P<arg>/[A-Za-z][A-Za-z0-9_-]*)\s*[?!.]*$",
           _with_arg("/help")),
-    _rule(r"^(?:help|what\s+can\s+you\s+do|show\s+help)\b", _fixed("/help")),
+    _rule(r"^(?:help|what\s+can\s+you\s+do|show\s+help)\b\s*[?!.]*$", _fixed("/help")),
 ]
 
 

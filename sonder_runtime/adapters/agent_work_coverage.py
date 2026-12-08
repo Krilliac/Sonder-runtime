@@ -17,6 +17,7 @@ import re
 import sonder_runtime.adapters.filesystem.file_ops as file_ops
 import sonder_runtime.adapters.filesystem.text_patch as text_patch_ops
 from sonder_runtime.domain.agents.activity_command import agent_argv, batch_operations
+from sonder_runtime.domain.context.pack_arguments import pack_paths
 
 
 # Flags that make a program report on itself instead of on the project. Taken
@@ -307,6 +308,43 @@ def mutation_record(tool_name, args) -> dict:
     return records[0] if records else {"tool": tool_name, "path": ""}
 
 
+_FILE_READ_VALIDATION_EXTENSIONS = frozenset({".md", ".txt", ".json", ".csv", ".yaml", ".yml", ".toml", ".xml"})
+
+
+_CONTEXT_PACK_ERRORS_ZERO = re.compile(r"(?:^|\s)errors=0(?:\s|$)")
+
+
+def context_pack_header(observation):
+    """Return the host-written ``(summary, truncation)`` lines of a pack, or None.
+
+    The pack is ``summary``, a blank line, ``truncation``, a blank line, then
+    file bodies. Only the first two blocks are host text; bodies may quote any
+    header string, so nothing past the second block is ever consulted.
+    """
+    parts = str(observation or "").split("\n\n", 2)
+    if len(parts) < 2:
+        return None
+    summary = parts[0]
+    truncation = parts[1].split("\n", 1)[0]
+    if "\n" in summary or not summary.startswith("context pack:"):
+        return None
+    if not truncation.startswith("pack-truncated:"):
+        return None
+    return summary, truncation
+
+
+def context_pack_header_clean(observation):
+    """True when the pack's own header reports errors=0 and pack-truncated: false."""
+    header = context_pack_header(observation)
+    if header is None:
+        return False
+    summary, truncation = header
+    return bool(
+        _CONTEXT_PACK_ERRORS_ZERO.search(summary)
+        and truncation.rstrip() == "pack-truncated: false"
+    )
+
+
 def validation_covers(tool_name, args, mutations, observation=""):
     """Require validators to touch changed disk state, not equivalent draft code."""
     args = args if isinstance(args, dict) else {}
@@ -515,11 +553,29 @@ def validation_covers(tool_name, args, mutations, observation=""):
             and os.path.splitext(target)[1].lower()
             in {".wav", ".mid", ".midi", ".avi", ".glb", ".gltf", ".obj", ".stl"}
         )
+    if tool_name == "context_pack":
+        # A multi-file reread: every changed path must be in the pack, each a
+        # document/data file (the file_read set), and the pack must report no
+        # per-file error and no truncation or omission.
+        try:
+            pack = {normalized_path(item) for item in pack_paths(
+                args.get("paths_json", args.get("paths", [])))}
+        except ValueError:
+            return False
+        text = str(observation or "")
+        return bool(
+            paths
+            and context_pack_header_clean(text)
+            and all(
+                path in pack
+                and os.path.splitext(path)[1].lower() in _FILE_READ_VALIDATION_EXTENSIONS
+                for path in paths
+            )
+        )
     if tool_name in {"file_read", "file_read_range"}:
         return bool(
             target in paths
-            and os.path.splitext(target)[1].lower()
-            in {".md", ".txt", ".json", ".csv", ".yaml", ".yml", ".toml", ".xml"}
+            and os.path.splitext(target)[1].lower() in _FILE_READ_VALIDATION_EXTENSIONS
         )
     if tool_name in {"workspace_inventory", "directory_tree", "file_find", "text_search"}:
         root = normalized_path(args.get("root", args.get("path", ".")))
