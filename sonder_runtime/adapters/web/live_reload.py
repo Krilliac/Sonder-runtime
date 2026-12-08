@@ -250,3 +250,55 @@ def snapshot(module_names):
                 "error": _ERRORS.get(name, ""),
             })
     return rows
+
+
+def deploy_health_command(executable=None):
+    """Build the post-deploy health probe command for ``/selfmod deploy``.
+
+    Under ``python -m sonder_runtime``, ``runtime/`` is added only to the
+    parent process's ``sys.path``, not to ``PYTHONPATH``.  Prepend the deployed
+    repository root and its ``runtime/`` and ``scripts/`` directories so the
+    child imports the deployed ``server`` module in both ``runtime/`` and flat
+    test layouts.
+    """
+    return [
+        executable or sys.executable,
+        "-c",
+        "import os, sys; root = os.getcwd(); "
+        "sys.path[:0] = [root, os.path.join(root, 'runtime'), os.path.join(root, 'scripts')]; "
+        "import server; print(server.status())",
+    ]
+
+
+def module_names_for_paths(paths, watched=None, repo_root=None):
+    """Map repository-relative Python paths to live-reloadable module names."""
+    candidates = set()
+    resolved_targets = set()
+    base = os.path.abspath(os.fspath(repo_root)) if repo_root is not None else None
+    for raw in paths or ():
+        rel = str(raw or "").replace("\\", "/").strip()
+        while rel.startswith("./"):
+            rel = rel[2:]
+        rel = rel.lstrip("/")
+        if not rel.endswith(".py"):
+            continue
+        if base is not None:
+            resolved_targets.add(os.path.normcase(os.path.abspath(os.path.join(base, rel))))
+        stem = rel[:-len("/__init__.py")] if rel.endswith("/__init__.py") else rel[:-3]
+        if stem and stem != "__init__":
+            candidates.add(stem.replace("/", "."))
+        if rel.startswith("runtime/"):
+            sub = rel[len("runtime/"):]
+            sub_stem = sub[:-len("/__init__.py")] if sub.endswith("/__init__.py") else sub[:-3]
+            if sub_stem and sub_stem != "__init__":
+                candidates.add(sub_stem.replace("/", "."))
+    if watched is None:
+        return candidates
+    watched_set = set(watched)
+    matched = candidates & watched_set
+    if resolved_targets:
+        for name in watched_set - matched:
+            source = _source_path(sys.modules.get(name))
+            if source and os.path.normcase(source) in resolved_targets:
+                matched.add(name)
+    return matched

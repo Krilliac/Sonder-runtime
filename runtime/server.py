@@ -3332,16 +3332,14 @@ def _selfmod_command(arg: str, *, repository_root="", operator_approved=False) -
             )
             return selfmod.format_run(approved["id"])
         if action == "deploy":
-            health_command = [sys.executable, "-c", "import server; print(server.status())"]
+            health_command = live_reload.deploy_health_command(sys.executable)
             run = stages.journaled_stage(
                 rest, "deploy", {"health_command": health_command, "commit": True},
                 lambda: selfmod.deploy(rest, health_command=health_command),
             )
-            module_names = {
-                Path(path).stem for path in run["files"]
-                if path.endswith(".py") and "/" not in path
-            }
-            reloadable = module_names & set(LIVE_RELOAD_MODULES)
+            reloadable = live_reload.module_names_for_paths(
+                run["files"], LIVE_RELOAD_MODULES, repo_root=run.get("repository_root"),
+            )
             if reloadable:
                 _maybe_live_reload()
                 failures = [

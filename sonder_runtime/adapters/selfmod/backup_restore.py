@@ -488,8 +488,10 @@ def rollback_probe_command(
         sys.executable,
         "-c",
         "import os, sys; os.environ.update(%r); "
-        "sys.path[:0] = ['.']; sys.path.extend(%r); import selfmod; "
-        "selfmod.verify_rollback_ready(%r)" % (probe_state, fallback, str(run_id)),
+        "root = os.getcwd(); local = [root, os.path.join(root, 'runtime')]; "
+        "sys.path[:0] = local; sys.path.extend(%r); import selfmod; "
+        "sys.path[:0] = local; selfmod.verify_rollback_ready(%r)"
+        % (probe_state, fallback, str(run_id)),
     ]
 
 
