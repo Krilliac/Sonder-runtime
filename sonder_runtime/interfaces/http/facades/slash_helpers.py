@@ -812,6 +812,14 @@ def served_command_visible(
         name = str(getattr(command, "name", "") or "")
         if serve_mod._dangerous_http_slash(name) and not serve_mod._developer_authorized(context):
             return False
+        role = serve_mod._restricted_tool_role(context)
+        if role:
+            try:
+                untooled = serve_mod.command_catalog.http_slash_untooled()
+            except serve_mod.command_catalog.CatalogUnavailable:
+                return False
+            if name in untooled and serve_mod.role_tool_policy.untooled_refusal_reason(name, role):
+                return False
     return True
 
 

@@ -406,3 +406,26 @@ def test_served_capability_digest_covers_full_tool_schema(monkeypatch):
     monkeypatch.setattr(tool, "description", str(tool.description) + " drifted")
     after = json.loads(ts._served_tool_capability_manifest(context))["sha256"]
     assert before != after
+
+
+def test_m01_07_help_slash_and_untooled_visibility_filter_for_hosted_user():
+    """M01-07: /help must filter by caller context for hosted accounts and
+    non-allowlisted untooled commands must stay hidden from role='user'."""
+    user_ctx = {
+        "mode": "account", "authorized": True, "api_key": False,
+        "account": {"username": "ordinary-m01-07", "role": "user"},
+    }
+    admin_help = ts._handle_slash("/help admin", context=user_ctx)
+    assert "/cot" not in admin_help
+    assert "/setaccount" not in admin_help
+    assert "/admin_accounts" not in admin_help
+    assert "/runtime_policy_update" not in admin_help
+
+    cot_help = ts._handle_slash("/help /cot", context=user_ctx)
+    assert "available to this account" in cot_help
+
+    visible_names = {cmd.name for cmd in ts._served_commands(user_ctx)}
+    assert "/help" in visible_names
+    assert "/temp" in visible_names
+    assert "/version" not in visible_names
+    assert "/cot" not in visible_names

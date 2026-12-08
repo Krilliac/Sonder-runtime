@@ -1628,7 +1628,7 @@ def _handle_slash(content, messages=None, state=None, project="", context=None,
         # The catalog derives every command from the dispatch chains and the
         # live tool registry, so /help cannot drift behind them the way the
         # hand-written text it replaced did.
-        return command_catalog.help_text(arg.strip())
+        return _served_help_text(arg.strip(), context) if context is not None and context.get("mode") != "local-open" else command_catalog.help_text(arg.strip())
     if cmd == "/dump":
         return _dump_chat(
             messages=messages, label=arg.strip() or "chat", state=state
