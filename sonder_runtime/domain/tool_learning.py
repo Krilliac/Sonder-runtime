@@ -374,6 +374,8 @@ def synthesize_tool_card(
     local_docs: list[dict[str, str]] | None = None,
     memory_notes: list[str] | None = None,
     web_research: list[dict[str, str]] | None = None,
+    security_warnings: list[str] | None = None,
+    security_findings: list[dict[str, Any]] | None = None,
 ) -> dict[str, Any]:
     """Assemble a grounded, actionable Tool Knowledge Card from observed evidence only."""
     installed = bool(discovered_binaries)
@@ -477,6 +479,11 @@ def synthesize_tool_card(
         "local_docs": local_docs or [],
         "memory_notes": memory_notes or [],
         "web_research": web_research or [],
+        "injection_detected": bool(
+            any(str(f.get("rule_id") or "").startswith("PI") for f in (security_findings or []))
+        ),
+        "security_warnings": list(security_warnings or []),
+        "security_findings": list(security_findings or []),
         "recommended_workflow": workflow,
         "research_queries": research_queries,
         "playbook_summary": playbook_summary,

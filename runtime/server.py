@@ -13951,7 +13951,8 @@ def learn_tool(
         )
         _learn_tool.maybe_save_playbook_note(
             data, save_note=bool(save_note), in_plan_mode=in_plan_mode,
-            decide_fn=permission_modes.decide, remember_fn=sonder_remember_fact,
+            decide_fn=lambda name, call_args: permission_modes.decide(name, interactive=False, surface="mcp", arguments=call_args),
+            remember_fn=sonder_remember_fact,
         )
     except Exception as exc:
         _record_direct_tool("learn_tool", args, ok=False, started=started, summary=str(exc))
