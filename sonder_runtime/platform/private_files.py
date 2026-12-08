@@ -166,7 +166,7 @@ def supported() -> bool:
 # conversations, and subdirectories whose every file is secret.
 _SECRET_NAMES = frozenset({"fleet-principal.json"})
 _SECRET_SUFFIXES = (".env", ".key", ".pem", ".pfx", ".p12")
-_SECRET_DIRECTORIES = ("secrets", "certs", "audit")
+_SECRET_DIRECTORIES = ("secrets", "certs", "audit", "backups")
 _MAX_SECRET_FILES = 4096
 # Mandatory-label SIDs at or above medium integrity (SDDL aliases).
 _MEDIUM_OR_HIGHER_LABELS = frozenset({"ME", "MP", "HI", "SI"})
@@ -438,6 +438,30 @@ def restrict_private_file_acl(path: str | os.PathLike[str]) -> bool:
     return _is_regular(text) and _windows_restrict(text, directory=False, label=False)
 
 
+def protect_private_file_windows(path: str | os.PathLike[str]) -> bool:
+    """Protect an owned regular Windows file with owner-only DACL and no-read-up label."""
+    if os.name != "nt":
+        return False
+    text = os.fspath(path)
+    if not _is_regular(text):
+        return False
+    if not _windows_restrict(text, directory=False, label=True):
+        return False
+    return not low_integrity_readable(text)
+
+
+def protect_private_dir_windows(path: str | os.PathLike[str]) -> bool:
+    """Protect an owned Windows directory with owner-only DACL and inheritable no-read-up label."""
+    if _windows_api() is None:
+        return False
+    text = os.fspath(path)
+    if _never_tighten_windows(text) or _is_reparse_point(text) or not os.path.isdir(text):
+        return False
+    if not _windows_restrict(text, directory=True, label=False):
+        return False
+    return label_new_tree_no_read_up(text)
+
+
 def low_integrity_readable(path: str | os.PathLike[str]) -> bool:
     """Whether a low-integrity process of this user could read *path*.
 
@@ -493,9 +517,10 @@ def state_secret_files(home: str | os.PathLike[str]) -> list[str]:
     """Secret-bearing files of a state home (cap plus one; never follows links).
 
     Store files (``_STORE_SUFFIXES``) and credential files directly in the
-    home, plus every regular file below its ``secrets``/``certs``/``audit``
-    directories. Candidate workspaces, logs and other state are not listed.
-    One file beyond the cap signals an incomplete inventory to callers.
+    home, plus every regular file below its ``secrets``/``certs``/``audit``/
+    ``backups`` directories. Candidate workspaces, logs and other state are
+    not listed. One file beyond the cap signals an incomplete inventory to
+    callers.
     """
     directory = os.fspath(home)
     found: list[str] = []
@@ -564,7 +589,9 @@ def _windows_tighten_state_home(directory: str) -> int:
     for root in _SECRET_DIRECTORIES:
         path = os.path.join(directory, root)
         if os.path.isdir(path) and not _is_reparse_point(path):
-            changed += int(_windows_restrict(path, directory=True, label=False))
+            if _windows_restrict(path, directory=True, label=False):
+                changed += 1
+                changed += int(label_new_tree_no_read_up(path))
     for path in state_secret_files(directory):
         changed += int(_windows_restrict(path, directory=False, label=True))
     return changed
@@ -723,6 +750,14 @@ def tighten_existing_stores(home: str | os.PathLike[str]) -> int:
             continue
         if restrict_to_owner(path):
             changed += 1
+    for root in _SECRET_DIRECTORIES:
+        subdir = os.path.join(directory, root)
+        if os.path.isdir(subdir) and not os.path.islink(subdir):
+            if restrict_to_owner(subdir):
+                changed += 1
+    for path in state_secret_files(directory):
+        if restrict_to_owner(path):
+            changed += 1
     return changed
 
 
@@ -770,10 +805,13 @@ __all__ = [
     "SQLITE_SIDECAR_SUFFIXES",
     "create_private_windows_file",
     "ensure_private_dir",
+    "label_new_tree_no_read_up",
     "low_integrity_readable",
     "low_integrity_readable_state_files",
     "parse_local_root",
     "prepare_private_file",
+    "protect_private_dir_windows",
+    "protect_private_file_windows",
     "protect_state_from_low_integrity",
     "prepare_private_sqlite",
     "restrict_private_file_acl",

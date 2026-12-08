@@ -8,6 +8,7 @@ import logging.handlers
 import os
 from pathlib import Path
 import re
+import stat
 import time
 from typing import Iterable
 
@@ -51,7 +52,97 @@ SECRET_ENV_VARS = (
     "OPENROUTER_API_KEY",
     "SONDER_ANTHROPIC_API_KEY",
     "SONDER_ANTHROPIC_API_KEY_2",
+    "SONDER_IMAGE_API_KEY",
+    "SONDER_3D_API_KEY",
+    "SONDER_BOOTSTRAP_SECRET",
+    "SONDER_TRAINING_LAUNCH_TOKEN",
+    "SONDER_CLIENT_AGENT_TOKEN",
+    "SONDER_LAUNCHER_TOKEN",
+    "SONDER_LAUNCHER_KEY",
+    "SONDER_SELFMOD_EVALUATOR_PRIVATE_KEY",
+    "SONDER_TUF_KEYSTORE_PASSPHRASE",
 )
+
+_SECRET_FILE_MAX_BYTES = 4096
+_PRIVATE_WORKERS_MAX_CHARS = 16_384
+_PRIVATE_WORKERS_MAX_ITEMS = 64
+_PRIVATE_WORKER_TOKEN_ENV_RE = re.compile(r"[A-Z_][A-Z0-9_]{0,127}\Z")
+_ENV_INFERENCE_API_KEY_FILE = "SONDER_INFERENCE_API_KEY_FILE"
+_ENV_INFERENCE_PRIVATE_WORKERS = "SONDER_INFERENCE_PRIVATE_WORKERS"
+
+
+def _read_bounded_secret_file(raw_path: object) -> str:
+    """Best-effort bounded read of a key file for log redaction (never raises)."""
+    if not isinstance(raw_path, str):
+        return ""
+    cleaned = raw_path.strip()
+    if not cleaned or any(ord(ch) < 32 or ord(ch) == 127 for ch in cleaned):
+        return ""
+    try:
+        path = Path(cleaned).expanduser()
+        if path.is_symlink():
+            return ""
+        st = os.lstat(path)
+        if not stat.S_ISREG(st.st_mode) or st.st_size > _SECRET_FILE_MAX_BYTES:
+            return ""
+        flags = (
+            os.O_RDONLY
+            | getattr(os, "O_BINARY", 0)
+            | getattr(os, "O_NOFOLLOW", 0)
+        )
+        fd = os.open(path, flags)
+        stream = None
+        try:
+            opened = os.fstat(fd)
+            if not stat.S_ISREG(opened.st_mode):
+                return ""
+            stream = os.fdopen(fd, "rb")
+            raw = stream.read(_SECRET_FILE_MAX_BYTES + 1)
+        finally:
+            if stream is not None:
+                stream.close()
+            else:
+                os.close(fd)
+    except OSError:
+        return ""
+    if len(raw) > _SECRET_FILE_MAX_BYTES:
+        return ""
+    try:
+        text = raw.decode("utf-8").strip()
+    except UnicodeDecodeError:
+        return ""
+    if len(text) < 4 or any(ord(ch) < 32 or ord(ch) == 127 for ch in text):
+        return ""
+    return text
+
+
+def _private_worker_token_env_names(raw: object) -> tuple[str, ...]:
+    """Extract declared ``token_env`` variable names from ``SONDER_INFERENCE_PRIVATE_WORKERS``."""
+    if not isinstance(raw, str):
+        return ()
+    text = raw.strip()
+    if not text or len(text) > _PRIVATE_WORKERS_MAX_CHARS:
+        return ()
+    try:
+        document = json.loads(text)
+    except (ValueError, RecursionError):
+        return ()
+    if not isinstance(document, list):
+        return ()
+    names: list[str] = []
+    seen: set[str] = set()
+    for item in document[:_PRIVATE_WORKERS_MAX_ITEMS]:
+        if not isinstance(item, dict):
+            continue
+        name = item.get("token_env")
+        if (
+            isinstance(name, str)
+            and _PRIVATE_WORKER_TOKEN_ENV_RE.fullmatch(name)
+            and name not in seen
+        ):
+            seen.add(name)
+            names.append(name)
+    return tuple(names)
 
 _unsafe_child_secret_name = unsafe_child_secret_name
 
@@ -60,11 +151,19 @@ def child_environment(base=None):
     """Copy the environment while removing control-plane secrets."""
     source = os.environ if base is None else base
     secret = set(SECRET_ENV_VARS)
+    worker_token_envs = {
+        name.upper()
+        for name in _private_worker_token_env_names(
+            source.get(_ENV_INFERENCE_PRIVATE_WORKERS, "")
+        )
+    }
     # Child tools must never receive a secret merely because the unsafe-lab
     # policy is inactive.  The shared classifier deliberately covers both
     # typed Sonder names and common provider/authority names.
     secret.update(
-        key for key, value in source.items() if unsafe_child_environment_entry(key, value)
+        key
+        for key, value in source.items()
+        if key.upper() in worker_token_envs or unsafe_child_environment_entry(key, value)
     )
     return {key: value for key, value in source.items() if key not in secret}
 
@@ -321,6 +420,23 @@ class Redactor:
             value = source.get(name, "")
             if len(value) >= 4:
                 values.add(value)
+            stripped = value.strip()
+            if len(stripped) >= 4:
+                values.add(stripped)
+        key_file_secret = _read_bounded_secret_file(
+            source.get(_ENV_INFERENCE_API_KEY_FILE, "")
+        )
+        if key_file_secret:
+            values.add(key_file_secret)
+        for token_env in _private_worker_token_env_names(
+            source.get(_ENV_INFERENCE_PRIVATE_WORKERS, "")
+        ):
+            value = source.get(token_env, "")
+            if len(value) >= 4:
+                values.add(value)
+            stripped = value.strip()
+            if len(stripped) >= 4:
+                values.add(stripped)
         self._values = sorted(values, key=len, reverse=True)
         self._path_prefixes = tuple(p for p in path_prefixes if p)
         self._failure_hook = failure_hook
@@ -365,14 +481,30 @@ def redactor_for_config(config, *, env=None) -> Redactor:
     path here.  The function accepts the config structurally to keep the
     platform logging boundary independent of config loading.
     """
-    secret_values: tuple[str, ...] = ()
+    source = os.environ if env is None else env
+    collected_secrets: list[str] = []
     secrets = getattr(config, "secrets", None)
     if is_dataclass(secrets):
-        secret_values = tuple(
+        collected_secrets.extend(
             value
             for item in fields(secrets)
             if isinstance((value := getattr(secrets, item.name, "")), str) and value
         )
+    inference = getattr(config, "inference", None)
+    if inference is not None:
+        key_file_secret = _read_bounded_secret_file(getattr(inference, "api_key_file", ""))
+        if key_file_secret:
+            collected_secrets.append(key_file_secret)
+        for token_env in _private_worker_token_env_names(
+            getattr(inference, "private_workers", "")
+        ):
+            value = source.get(token_env, "")
+            if len(value) >= 4:
+                collected_secrets.append(value)
+            stripped = value.strip()
+            if len(stripped) >= 4 and stripped != value:
+                collected_secrets.append(stripped)
+    secret_values = tuple(collected_secrets)
     private_paths = getattr(config, "private_source_paths", ())
     path_prefixes = (
         tuple(path for path in private_paths if isinstance(path, str) and path)

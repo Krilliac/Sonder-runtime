@@ -8,7 +8,7 @@ in ``sonder_runtime.adapters.image_generation``.
 from __future__ import annotations
 
 import re
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 
 # Keep inline data URIs safely below Flutter's 2 MiB markdownDataImageMaxBytes.
 MAX_INLINE_IMAGE_BYTES = 1_500_000
@@ -166,7 +166,7 @@ class ImageBackend:
     kind: str  # "openai_api" | "ollama" | "assetgen"
     model: str
     endpoint: str = ""
-    api_key: str = ""
+    api_key: str = field(default="", repr=False)
 
 
 @dataclass(frozen=True)

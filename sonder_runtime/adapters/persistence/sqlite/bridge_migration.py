@@ -17,6 +17,7 @@ from __future__ import annotations
 from sonder_runtime.adapters.persistence.owned_sqlite import connect as owned_sqlite_connect
 
 import json
+import os
 import sqlite3
 from dataclasses import dataclass
 from datetime import datetime, timezone
@@ -38,6 +39,7 @@ from ....application.persistence.migration_safety import (
     verify_backup_before_migration,
 )
 from ....domain.common.errors import MigrationRequired
+from ....platform import private_files
 
 
 EPOCH = 2
@@ -119,7 +121,12 @@ def _backup_db(db_path: Path, backup_dir: Path) -> Path | None:
     """Copy ``db_path`` with the SQLite backup API so committed WAL frames are included."""
     if not db_path.exists():
         return None
-    backup_dir.mkdir(parents=True, exist_ok=True)
+    private_files.ensure_private_dir(backup_dir.parent)
+    if os.name == "nt":
+        private_files.protect_private_dir_windows(backup_dir.parent)
+    private_files.ensure_private_dir(backup_dir)
+    if os.name == "nt":
+        private_files.protect_private_dir_windows(backup_dir)
     dest = backup_dir / db_path.name
     source = owned_sqlite_connect(db_path.as_uri() + "?mode=ro", uri=True, timeout=5)
     try:
@@ -135,6 +142,9 @@ def _backup_db(db_path: Path, backup_dir: Path) -> Path | None:
             target.close()
     finally:
         source.close()
+    private_files.restrict_to_owner(dest)
+    if os.name == "nt":
+        private_files.protect_private_file_windows(dest)
     return dest
 
 
