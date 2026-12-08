@@ -31,8 +31,11 @@ import time
 import uuid
 from pathlib import Path
 
+from sonder_runtime.adapters import memory_store as _memory_store
+from sonder_runtime.adapters import secrets as _sonder_secrets
 from sonder_runtime.domain.automation import state_machine as _sm
 from sonder_runtime.platform import paths as _platform_paths
+from sonder_runtime.platform import private_files as _private_files
 from sonder_runtime.adapters.persistence.interactive_root_reconciliation import (
     finish_cancelled_interactive_root,
 )
@@ -259,7 +262,15 @@ def _authenticate_principal(
 def local_principal_credentials() -> tuple[str, str]:
     """Load or atomically publish the per-user stable fleet credential."""
     path = Path(principal_credentials_path()).expanduser().resolve()
-    path.parent.mkdir(parents=True, exist_ok=True)
+    _private_files.ensure_private_dir(path.parent)
+    if os.name == "nt":
+        _private_files.protect_private_dir_windows(path.parent)
+    if path.is_symlink() or (
+        os.name == "nt"
+        and path.exists()
+        and _private_files._is_reparse_point(os.fspath(path))
+    ):
+        raise RuntimeError("invalid fleet principal credential file")
     for _ in range(3):
         try:
             payload = json.loads(path.read_text(encoding="utf-8"))
@@ -272,27 +283,18 @@ def local_principal_credentials() -> tuple[str, str]:
                 "principal_id": "principal-%s" % uuid.uuid4().hex,
                 "secret": secrets.token_hex(32),
             }
-            temporary = path.with_name(
-                ".%s.%s.tmp" % (path.name, uuid.uuid4().hex)
-            )
+            serialized = json.dumps(payload, sort_keys=True) + "\n"
             try:
-                with temporary.open("x", encoding="utf-8", newline="\n") as handle:
-                    json.dump(payload, handle, sort_keys=True)
-                    handle.write("\n")
-                    handle.flush()
-                    os.fsync(handle.fileno())
-                if os.name != "nt":
-                    with contextlib.suppress(OSError):
-                        os.chmod(temporary, 0o600)
-                # A hard-link publishes a fully-written inode atomically while
-                # failing if another process won the destination name. Unlike
-                # os.replace(), it cannot clobber an established credential.
-                os.link(temporary, path)
-            except FileExistsError:
+                created = _sonder_secrets._create_private_if_missing(path, serialized)
+                if os.name == "nt":
+                    if not _private_files.protect_private_file_windows(path):
+                        raise RuntimeError("invalid fleet principal credential file")
+                else:
+                    _private_files.restrict_to_owner(path)
+            except _sonder_secrets.RotationError as exc:
+                raise RuntimeError("invalid fleet principal credential file") from exc
+            if not created:
                 continue
-            finally:
-                with contextlib.suppress(FileNotFoundError):
-                    temporary.unlink()
             register_principal(payload["principal_id"], payload["secret"])
             return payload["principal_id"], payload["secret"]
         except PermissionError:
@@ -302,9 +304,15 @@ def local_principal_credentials() -> tuple[str, str]:
     raise RuntimeError("could not establish fleet principal credentials")
 
 
-def _clamp_text(value, limit: int) -> str:
+def _redact_text(value) -> str:
     text = str(value or "")
-    return text[:limit]
+    if not text:
+        return ""
+    return str(_memory_store.redact_text_for_storage(text) or "")
+
+
+def _clamp_text(value, limit: int) -> str:
+    return _redact_text(value)[:limit]
 
 
 def _files_json(value) -> str:
@@ -1876,6 +1884,7 @@ def queue_agent_message(
         raise ValueError("message body is required")
     if len(message_body) > MAX_MESSAGE_CHARS:
         raise ValueError("message body exceeds %s characters" % MAX_MESSAGE_CHARS)
+    message_body = _redact_text(message_body)
     current = float(now if now is not None else time.time())
     ttl = max(60, min(int(pending_ttl_seconds), 7 * 24 * 60 * 60))
     with _write_transaction() as conn:

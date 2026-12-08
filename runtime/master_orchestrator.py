@@ -993,12 +993,12 @@ def _finish(
         if stored and stored.get("status") in ("failed", "task_drift"):
             events.emit(
                 events.FLEET_AGENT_FAILED, "fleet", agent_id,
-                {"error": str(stored.get("error") or "")},
+                {"error": fleet_store._clamp_text(stored.get("error") or "", fleet_store.MAX_ERROR_CHARS)},
             )
         elif stored:
             events.emit(
                 events.FLEET_AGENT_DONE, "fleet", agent_id,
-                {"result": (stored.get("output") or "")[:500], "duration": _duration},
+                {"result": fleet_store._clamp_text(stored.get("output") or "", 500), "duration": _duration},
             )
     return final
 

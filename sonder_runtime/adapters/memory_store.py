@@ -22,7 +22,56 @@ from sonder_runtime.adapters.persistence.sqlite.memory_replication import (
 from sonder_runtime.adapters.persistence.sqlite.authoritative_indexes import (
     AUTHORITATIVE_INDEX_DDL,
 )
-from sonder_runtime.platform.logging import Redactor
+from dataclasses import fields, is_dataclass
+
+from sonder_runtime.platform.logging import Redactor, redactor_for_config
+
+
+_STORAGE_REDACTOR_LOCK = globals().get("_STORAGE_REDACTOR_LOCK", threading.RLock())
+_STORAGE_SECRET_VALUES: tuple[str, ...] = globals().get("_STORAGE_SECRET_VALUES", ())
+_STORAGE_PATH_PREFIXES: tuple[str, ...] = globals().get("_STORAGE_PATH_PREFIXES", ())
+
+
+def configure_storage_redactor(
+    *,
+    secret_values=(),
+    path_prefixes=(),
+) -> None:
+    """Configure config-scoped secret values and private path prefixes for durable stores."""
+    global _STORAGE_SECRET_VALUES, _STORAGE_PATH_PREFIXES
+    with _STORAGE_REDACTOR_LOCK:
+        _STORAGE_SECRET_VALUES = tuple(v for v in secret_values if isinstance(v, str) and v)
+        _STORAGE_PATH_PREFIXES = tuple(p for p in path_prefixes if isinstance(p, str) and p)
+
+
+def configure_storage_redactor_from_config(config) -> None:
+    """Bind secret values and private source paths from a validated ``SonderConfig``."""
+    if config is None:
+        configure_storage_redactor()
+        return
+    collected_secrets: list[str] = []
+    secrets_obj = getattr(config, "secrets", None)
+    if is_dataclass(secrets_obj):
+        collected_secrets.extend(
+            value
+            for item in fields(secrets_obj)
+            if isinstance((value := getattr(secrets_obj, item.name, "")), str) and value
+        )
+    # Also harvest file-loaded inference keys / private worker tokens via redactor_for_config.
+    cfg_redactor = redactor_for_config(config, env={})
+    for value in getattr(cfg_redactor, "_values", ()):
+        if isinstance(value, str) and value:
+            collected_secrets.append(value)
+    private_paths = getattr(config, "private_source_paths", ())
+    path_prefixes = (
+        tuple(p for p in private_paths if isinstance(p, str) and p)
+        if isinstance(private_paths, (tuple, list))
+        else ()
+    )
+    configure_storage_redactor(
+        secret_values=tuple(dict.fromkeys(collected_secrets)),
+        path_prefixes=path_prefixes,
+    )
 
 
 def _redact_text_for_storage(value):
@@ -32,7 +81,16 @@ def _redact_text_for_storage(value):
     text = value if isinstance(value, str) else str(value)
     if not text:
         return text
-    return Redactor().redact(text)
+    with _STORAGE_REDACTOR_LOCK:
+        extra_secrets = _STORAGE_SECRET_VALUES
+        extra_paths = _STORAGE_PATH_PREFIXES
+    return Redactor(
+        secret_values=extra_secrets,
+        path_prefixes=extra_paths,
+    ).redact(text)
+
+
+redact_text_for_storage = _redact_text_for_storage
 
 
 _ABANDONED_SESSION_CLAIMS_LOCK = globals().get(
@@ -1916,6 +1974,7 @@ def _insert_lesson_rows(
         if metadata_error is not None or stored_dimension != actual_dimension:
             raise ValueError("lesson embedding dimension does not match blob")
         embedding_dim = stored_dimension
+    safe_text = _redact_text_for_storage(text)
     conn.execute(
         "INSERT INTO lessons(id, text, embedding, source_interaction, "
         "embedding_model, embedding_revision, embedding_dim) "
@@ -1926,12 +1985,12 @@ def _insert_lesson_rows(
             # successfully-embedded lesson (non-null model + dim) store a NULL
             # revision, contradicting the provenance contract and its dedupe
             # comparison (which still normalizes "" and None together below).
-            lesson_id, text, embedding, source_interaction,
+            lesson_id, safe_text, embedding, source_interaction,
             embedding_model, embedding_revision, embedding_dim,
         ),
     )
     conn.execute(
-        "INSERT INTO lessons_fts(lesson_id, text) VALUES(?, ?)", (lesson_id, text)
+        "INSERT INTO lessons_fts(lesson_id, text) VALUES(?, ?)", (lesson_id, safe_text)
     )
     return lesson_id
 
@@ -3146,7 +3205,12 @@ def _task_scope_predicate(account_scope):
 def log_task_event(conn, task_id, event, note=""):
     conn.execute(
         "INSERT INTO task_events(id, task_id, event, note) VALUES(?, ?, ?, ?)",
-        (new_id(), task_id, event, note or ""),
+        (
+            new_id(),
+            task_id,
+            _redact_text_for_storage(event or ""),
+            _redact_text_for_storage(note or ""),
+        ),
     )
     conn.commit()
 
@@ -3154,9 +3218,10 @@ def log_task_event(conn, task_id, event, note=""):
 def create_task(conn, title, detail="", status="pending", priority=2,
                 project="", owner="", parent_id="", task_id=None,
                 account_scope=None):
-    title = (title or "").strip()
+    title = _redact_text_for_storage((title or "").strip())
     if not title:
         raise ValueError("task title is required")
+    detail = _redact_text_for_storage(detail or "")
     task_id = task_id or new_id()
     normalized = _normalize_task_status(status)
     scope = _normalize_task_account_scope(account_scope)
@@ -3241,11 +3306,11 @@ def update_task(conn, task_id, status=None, title=None, detail=None,
         event_bits.append("status=%s" % normalized)
     if title is not None and str(title).strip():
         fields.append("title=?")
-        values.append(str(title).strip())
+        values.append(_redact_text_for_storage(str(title).strip()))
         event_bits.append("title")
     if detail is not None:
         fields.append("detail=?")
-        values.append(detail or "")
+        values.append(_redact_text_for_storage(detail or ""))
         event_bits.append("detail")
     if priority is not None and str(priority).strip():
         p = _normalize_priority(priority)

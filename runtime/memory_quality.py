@@ -113,6 +113,14 @@ def choose_exact_duplicate_keeper(group, stats=None):
     )[0]
 
 
+def _safe_preview(text, limit=120):
+    """Return a privacy-redacted preview suitable for audit reports and samples."""
+    raw = text or ""
+    if contribute.private_reasons(raw):
+        return contribute.privacy_preview(raw, max_chars=limit)
+    return _truncate(memory_store.redact_text_for_storage(raw) or "", limit)
+
+
 def exact_duplicate_plan(conn):
     """Build a no-mutation plan for deleting exact duplicate lesson rows."""
     groups = collections.defaultdict(list)
@@ -130,9 +138,9 @@ def exact_duplicate_plan(conn):
         losers = [r for r in rows if r["id"] != keeper["id"]]
         plan.append({
             "keeper_id": keeper["id"],
-            "keeper_text": keeper.get("text") or "",
+            "keeper_text": _safe_preview(keeper.get("text") or "", 500),
             "prune_ids": [r["id"] for r in losers],
-            "prune_texts": [r.get("text") or "" for r in losers],
+            "prune_texts": [_safe_preview(r.get("text") or "", 500) for r in losers],
             "cluster_size": len(rows),
         })
     plan.sort(key=lambda item: (-len(item["prune_ids"]), item["keeper_text"].lower()))
@@ -245,8 +253,8 @@ def contradiction_findings(conn, sim_threshold=None, limit=20):
                     "mean_reward": round(b["score"], 3),
                     "population": b["population"],
                 },
-                "a_preview": _truncate(a["text"]),
-                "b_preview": _truncate(b["text"]),
+                "a_preview": _safe_preview(a["text"]),
+                "b_preview": _safe_preview(b["text"]),
             })
     findings.sort(key=lambda f: (-f["similarity"], f["a_id"], f["b_id"]))
     return findings[:limit]
@@ -323,7 +331,7 @@ def stale_lesson_findings(
             continue
         findings.append({
             "id": lesson_id,
-            "preview": _truncate(texts[lesson_id]),
+            "preview": _safe_preview(texts[lesson_id]),
             "age_days": round(age_days, 1),
             "effective_score": round(effective, 4),
             "mean_reward": round(mean, 3),
@@ -363,7 +371,7 @@ def duplicate_fact_findings(conn):
             "project": project,
             "keeper_id": keeper["id"],
             "duplicate_ids": [m["id"] for m in members[1:]],
-            "preview": _truncate(keeper.get("text") or ""),
+            "preview": _safe_preview(keeper.get("text") or ""),
             "cluster_size": len(members),
         })
     findings.sort(key=lambda f: (-len(f["duplicate_ids"]), str(f["project"] or "")))
@@ -597,7 +605,7 @@ def format_audit(report, sample_limit=5):
                     row["b_evidence"]["mean_reward"],
                     row["b_evidence"]["population"],
                     row["similarity"],
-                    row["a_preview"],
+                    _safe_preview(row["a_preview"]),
                 )
             )
     dups = report.get("samples", {}).get("duplicates", [])[:sample_limit]
@@ -606,7 +614,7 @@ def format_audit(report, sample_limit=5):
         for entry in dups:
             lines.append("    keep %s, prune %d: %s" % (
                 entry["keeper_id"], len(entry["prune_ids"]),
-                _truncate(entry["keeper_text"]),
+                _safe_preview(entry["keeper_text"]),
             ))
     private_rows = report.get("samples", {}).get("path_or_secret", [])[:sample_limit]
     if private_rows:

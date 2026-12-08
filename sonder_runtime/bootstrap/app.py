@@ -2078,8 +2078,10 @@ def build_application(
     # permission decisions leave their content-free receipts on this same
     # sink, replacing the default the legacy module installs when it loads
     # before a graph exists.
+    from ..adapters import memory_store as _memory_store
     from ..platform.logging import redactor_for_config
 
+    _memory_store.configure_storage_redactor_from_config(config)
     runtime_redactor = redactor_for_config(config or SonderConfig())
     live_telemetry = _compose_live_telemetry(
         config, runtime_redactor, provider_bindings,
