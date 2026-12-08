@@ -54,6 +54,24 @@ _IRREVERSIBLE = re.compile(
     r"(?<![a-z])(" + "|".join(re.escape(w) for w in IRREVERSIBLE_WORDS) + r")(?![a-z])",
     re.IGNORECASE,
 )
+# Pure text-entry UIA control roles; typing/spacing into them edits text rather
+# than activating a button/link/menu item.
+TEXT_ENTRY_ROLES = frozenset({"Edit", "Document", "ComboBox", "Spinner"})
+_ACTIVATING_KEYS = frozenset({"enter", "space"})
+# Typed characters that press a focused button, link or menu item.
+_ACTIVATING_CHARS = (" ", "\n", "\r")
+
+
+def type_leaves_field(text) -> bool:
+    """Whether typed ``text`` tabs out of its field and then presses something.
+
+    The desktop types a tab as a real Tab key, which moves focus to a control
+    nothing has checked; a space or newline after it would press that control.
+    Text with a tab but nothing activating after it, or no tab, is ordinary.
+    """
+    value = str(text or "")
+    tab = value.find("\t")
+    return tab >= 0 and any(ch in value[tab + 1:] for ch in _ACTIVATING_CHARS)
 
 
 class ActionRefused(ValueError):
@@ -105,8 +123,43 @@ def parse_chord(keys) -> tuple[str, ...]:
     return chord
 
 
+def action_checks_control_label(
+    action: str,
+    *,
+    chord=(),
+    text: str = "",
+    target_ref: bool = False,
+    target_role: str = "",
+    target_text_entry: bool | None = None,
+) -> bool:
+    """Whether ``action`` can focus or activate a targeted control like a click."""
+    if action in {"click", "double_click"}:
+        return True
+    if action == "type" and type_leaves_field(text):
+        # The text-entry exemption covers the field, not whatever the tab
+        # moves focus onto.
+        return True
+    is_text_entry = (
+        bool(target_text_entry)
+        if target_text_entry is not None
+        else str(target_role or "") in TEXT_ENTRY_ROLES
+    )
+    if target_ref and action in {"key", "type"} and not is_text_entry:
+        return True
+    if not is_text_entry:
+        if action == "key":
+            chord_tuple = tuple(chord)
+            if chord_tuple[-1:] and chord_tuple[-1] in _ACTIVATING_KEYS:
+                return True
+        elif action == "type" and any(ch in str(text or "") for ch in _ACTIVATING_CHARS):
+            return True
+    return False
+
+
 def irreversible_reason(action: str, *, labels=(), text: str = "", chord=(),
-                        app: str = "", submit_on_enter_apps=()) -> str:
+                        app: str = "", submit_on_enter_apps=(),
+                        target_ref: bool = False, target_role: str = "",
+                        target_text_entry: bool | None = None) -> str:
     """Why this action needs a person to confirm it, or ``""``.
 
     ``labels`` are every description of the target that is available: the
@@ -115,11 +168,18 @@ def irreversible_reason(action: str, *, labels=(), text: str = "", chord=(),
     """
     app = normalize_app(app)
     submit_app = app in {normalize_app(a) for a in submit_on_enter_apps}
-    if action in {"click", "double_click"}:
+    if action_checks_control_label(
+        action, chord=chord, text=text, target_ref=target_ref,
+        target_role=target_role, target_text_entry=target_text_entry,
+    ):
         for label in labels:
             match = _IRREVERSIBLE.search(str(label or ""))
             if match:
                 return f"the control reads as '{match.group(1).lower()}'"
+    if action == "type" and type_leaves_field(text):
+        # The control focus lands on after the tab is unknown: fail closed.
+        return ("the text tabs out of the field and then types a space or newline, "
+                "which may press whatever control the tab focuses")
     if action == "key":
         chord = tuple(chord)
         if chord == ("shift", "delete"):
@@ -269,7 +329,7 @@ def parse_model_step(text) -> dict:
 
 __all__ = [
     "ACTIONS", "Action", "ActionBudget", "ActionRefused", "IRREVERSIBLE_WORDS",
-    "NORMALIZED_SCALE", "app_allowed", "build_action", "clean_text",
-    "irreversible_reason", "json_object_text", "normalize_app", "parse_chord", "parse_model_step",
-    "to_pixels",
+    "NORMALIZED_SCALE", "TEXT_ENTRY_ROLES", "action_checks_control_label", "app_allowed",
+    "build_action", "clean_text", "irreversible_reason", "json_object_text",
+    "normalize_app", "parse_chord", "parse_model_step", "to_pixels", "type_leaves_field",
 ]

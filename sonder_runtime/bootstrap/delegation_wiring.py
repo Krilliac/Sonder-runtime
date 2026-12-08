@@ -8,7 +8,7 @@ import logging
 import os
 import threading
 import time
-from collections.abc import Callable, Iterator, Mapping, Sequence
+from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence
 from pathlib import Path
 from typing import Any
 
@@ -46,6 +46,68 @@ _SOFT_ERRORS = (RuntimeError, ValueError, TypeError, AttributeError, OSError, Ke
 _PARENT_CLOUD: contextvars.ContextVar[bool | None] = contextvars.ContextVar(
     "delegation_parent_cloud", default=None,
 )
+_PARENT_TOOL_ALLOWLIST: contextvars.ContextVar[frozenset[str] | None] = contextvars.ContextVar(
+    "delegation_parent_tool_allowlist", default=None,
+)
+_PARENT_TOOL_POLICY: contextvars.ContextVar[Callable[[str, dict[str, Any]], Any] | None] = contextvars.ContextVar(
+    "delegation_parent_tool_policy", default=None,
+)
+_PARENT_CANCEL_CHECK: contextvars.ContextVar[Callable[[], Any] | None] = contextvars.ContextVar(
+    "delegation_parent_cancel_check", default=None,
+)
+_DELEGATION_SPAWN_TOOLS: frozenset[str] = frozenset({"delegate_task", "spawn_agents"})
+
+
+def _is_cancelled(cancel_check: Callable[[], Any] | None) -> bool:
+    if cancel_check is None:
+        return False
+    try:
+        return bool(cancel_check())
+    except Exception:
+        return True
+
+
+def _merge_allowlist(
+    outer: frozenset[str] | None,
+    inner: Iterable[str] | None,
+) -> frozenset[str] | None:
+    inner_set = frozenset(str(name) for name in inner if name) if inner is not None else None
+    if outer is None:
+        return inner_set
+    if inner_set is None:
+        return outer
+    return outer & inner_set
+
+
+def _merge_tool_policy(
+    outer: Callable[[str, dict[str, Any]], Any] | None,
+    inner: Callable[[str, dict[str, Any]], Any] | None,
+) -> Callable[[str, dict[str, Any]], Any] | None:
+    if outer is None:
+        return inner
+    if inner is None:
+        return outer
+
+    def _combined(tool_name: str, args: dict[str, Any]) -> str:
+        err = str(outer(tool_name, args) or "")
+        return err if err else str(inner(tool_name, args) or "")
+
+    return _combined
+
+
+def _merge_cancel_check(
+    outer: Callable[[], Any] | None,
+    inner: Callable[[], Any] | None,
+) -> Callable[[], Any] | None:
+    if outer is None:
+        return inner
+    if inner is None:
+        return outer
+
+    def _combined() -> bool:
+        return _is_cancelled(outer) or _is_cancelled(inner)
+
+    return _combined
 
 
 @contextlib.contextmanager
@@ -540,6 +602,11 @@ def _run_one_child(
         stream_sink.armed(None),
     ):
         try:
+            parent_allowlist = _PARENT_TOOL_ALLOWLIST.get()
+            parent_policy = _PARENT_TOOL_POLICY.get()
+            parent_cancel = _PARENT_CANCEL_CHECK.get()
+            if _is_cancelled(parent_cancel):
+                raise RuntimeError("cancelled: parent agent run was cancelled")
             call_kwargs: dict[str, Any] = {
                 "tier": spec.model or tier,
                 "max_steps": spec.max_steps,
@@ -549,6 +616,12 @@ def _run_one_child(
                 "auto_checklist": False,
                 "return_host_receipt": False,
             }
+            if parent_allowlist is not None:
+                call_kwargs["tool_allowlist"] = parent_allowlist - _DELEGATION_SPAWN_TOOLS
+            if parent_policy is not None:
+                call_kwargs["tool_policy"] = parent_policy
+            if parent_cancel is not None:
+                call_kwargs["cancel_check"] = parent_cancel
             thinking_section = _child_thinking_section()
             child_prompt = f"{preamble}{thinking_section}\n\n[DELEGATED TASK]\n{spec.task}"
             output = str(server._agent_impl(child_prompt, **call_kwargs) or "")
@@ -1192,6 +1265,9 @@ def open_agent_run(
     cloud: bool,
     read_only: bool,
     project_scope: str = "",
+    tool_allowlist: Iterable[str] | None = None,
+    tool_policy: Callable[[str, dict[str, Any]], Any] | None = None,
+    cancel_check: Callable[[], Any] | None = None,
 ) -> AgentImplBridge:
     """Bind board, executor, identity, and observers around one ``_agent_impl`` run."""
     stack = contextlib.ExitStack()
@@ -1213,6 +1289,24 @@ def open_agent_run(
             )
         if _rt.current_depth() == 0:
             stack.enter_context(_reset_cvar(_PARENT_CLOUD, bool(cloud)))
+            stack.enter_context(
+                _reset_cvar(
+                    _PARENT_TOOL_ALLOWLIST,
+                    _merge_allowlist(_PARENT_TOOL_ALLOWLIST.get(), tool_allowlist),
+                )
+            )
+            stack.enter_context(
+                _reset_cvar(
+                    _PARENT_TOOL_POLICY,
+                    _merge_tool_policy(_PARENT_TOOL_POLICY.get(), tool_policy),
+                )
+            )
+            stack.enter_context(
+                _reset_cvar(
+                    _PARENT_CANCEL_CHECK,
+                    _merge_cancel_check(_PARENT_CANCEL_CHECK.get(), cancel_check),
+                )
+            )
             stack.enter_context(
                 _rt.agent_identity_scope("coordinator", role="coordinator", model=model, origin=origin_hint)
             )

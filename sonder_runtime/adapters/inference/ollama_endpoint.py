@@ -210,6 +210,16 @@ def is_loopback(value: object = None) -> bool:
     return ollama_policy.is_loopback(value)
 
 
+def pool_is_single_origin(pool: Any, primary: str) -> bool:
+    """True when ``pool`` is configured and live as only the ``primary`` origin."""
+    return (
+        tuple(pool.configured_origins) == (primary,)
+        # live membership can differ from the construction-time origins
+        and tuple(getattr(pool, "origins", (primary,))) == (primary,)
+        and not bool(getattr(pool, "enabled", False))
+    )
+
+
 def policy_error(value: object = None, *, allow_remote: bool | None = None) -> str:
     consent = remote_allowed() if allow_remote is None else allow_remote is True
     return ollama_policy.policy_error(value, allow_remote=consent)
