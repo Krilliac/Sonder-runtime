@@ -32,3 +32,19 @@ def test_repl_routes_ensemble_as_a_control_command():
         encoding="utf-8"
     )
     assert '"/goal", "/goals", "/ensemble"' in source
+
+
+def test_ensemble_control_command_parses_tiers_selector(monkeypatch):
+    calls = []
+    monkeypatch.setattr(server, "_resolve_project", lambda value: f"resolved:{value}")
+    monkeypatch.setattr(
+        server,
+        "ensemble_answer",
+        lambda prompt, **kwargs: calls.append((prompt, kwargs)) or "answer",
+    )
+
+    assert server.control_command("/ensemble tiers=fast,reasoning why", project="p") == "answer"
+    assert calls == [("why", {"project": "resolved:p", "tiers": "fast,reasoning"})]
+    assert server.control_command("/ensemble tiers=fast") == (
+        "usage: /ensemble [tiers=a,b] <question>"
+    )

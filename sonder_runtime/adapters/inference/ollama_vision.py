@@ -8,7 +8,7 @@ import time
 import urllib.request
 
 from ...application.context import OperationContext
-from ...application.ports.model_target import ModelTargetResolver
+from ...application.ports.model_target import ModelTargetResolver, target_resolver_without_identity
 from ...application.ports.vision_gateway import VisionRequest, VisionResponse, require_vision_text
 from ...domain.common.errors import (
     Cancelled, Conflict, DeadlineExceeded, DependencyUnavailable, Forbidden,
@@ -95,7 +95,7 @@ class OllamaVisionGateway:
         logger.debug(f"OllamaVisionGateway.analyze: endpoint={redact_url(endpoint)!r}, tier={request.tier!r}")
         if not ollama_endpoint.is_loopback(endpoint):
             raise Forbidden("vision analysis requires a loopback Sonder Inference endpoint")
-        target = self._target_resolver(request.tier, True)
+        target = target_resolver_without_identity(self._target_resolver)(request.tier, True)
         if not getattr(target, "model", None):
             logger.warning(
                 f"vision model unavailable for tier={request.tier!r}, "

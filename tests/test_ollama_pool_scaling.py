@@ -605,3 +605,37 @@ def test_admin_page_omits_unsafe_provider_model_and_version_text():
     assert page["workers"][0]["version"] == "unknown"
     assert "private" not in json.dumps(page)
     assert "secret" not in json.dumps(page)
+
+
+def test_model_miss_refresh_rotates_across_workers_when_batch_is_smaller_than_roster():
+    clock = type("Clock", (), {"now": 1_000.0, "__call__": lambda self: self.now})()
+    primary, workers = _roster(2)
+    inventory = {primary: ["base"], workers[0]: ["base"]}
+    probes: list[str] = []
+
+    def prober(origin):
+        probes.append(origin)
+        return {"models": list(inventory[origin])}
+
+    pool = OllamaWorkerPool(
+        primary, workers, clock=clock, capability_ttl_seconds=3_000,
+        capability_probe_batch_size=1, capability_prober=prober,
+    )
+    pool.refresh_capabilities()
+    pool.refresh_capabilities()
+    probes.clear()
+    # Only the second worker pulled the model, after both inventories were cached.
+    inventory[workers[0]] = ["base", "pulled"]
+
+    def attempt():
+        try:
+            return pool.request(lambda origin: origin, model="pulled")
+        except ollama_pool_module.WorkerCapabilityUnavailable:
+            return None
+
+    assert attempt() is None
+    assert probes == [primary]
+
+    clock.now += 60
+    assert attempt() == workers[0]
+    assert probes == [primary, workers[0]]

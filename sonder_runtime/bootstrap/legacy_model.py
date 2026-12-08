@@ -34,10 +34,22 @@ def configure_legacy_model_providers(
     """Install typed model providers at the explicit compatibility boundary."""
     selected = _provider(runtime, provider)
 
+    resolve: Callable[..., ModelTarget] = selected.resolve_target
+    plain = getattr(selected, "resolve_target_plain", None)
+    if plain is not None:
+        def resolve(tier: str, strict: bool | None = None) -> ModelTarget:
+            return selected.resolve_target(tier, strict)
+
+        resolve.without_identity = plain  # type: ignore[attr-defined]
     OllamaGateway.configure_default_providers(
-        target_resolver=selected.resolve_target,
+        target_resolver=resolve,
         generate_factory=selected.make_generate,
     )
+
+
+def _plain_resolver(provider: ModelBootstrapProvider) -> Callable[..., ModelTarget]:
+    """The provider's identity-free resolver, else its only resolver."""
+    return getattr(provider, "resolve_target_plain", provider.resolve_target)
 
 
 def _legacy_runtime(runtime: ModuleType | None = None) -> LegacyModelRuntime:
@@ -84,6 +96,11 @@ def lazy_legacy_model_provider_factories(
 
     def resolve(tier: str, strict: bool | None = None) -> ModelTarget:
         return ensure().resolve_target(tier, strict)
+
+    def resolve_plain(tier: str, strict: bool | None = None) -> ModelTarget:
+        return _plain_resolver(ensure())(tier, strict)
+
+    resolve.without_identity = resolve_plain  # type: ignore[attr-defined]
 
     def generate(
         model: str,

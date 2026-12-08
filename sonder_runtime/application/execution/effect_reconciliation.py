@@ -40,7 +40,7 @@ Guarantees:
 from __future__ import annotations
 
 import logging
-from collections.abc import Callable
+from collections.abc import Callable, Mapping
 from contextlib import AbstractContextManager, nullcontext
 from dataclasses import dataclass
 from time import monotonic
@@ -129,6 +129,7 @@ def reconcile_unresolved_effects(
     emit: Callable[[str, dict[str, object]], None] | None = None,
     peer_hosts_live: Callable[[], bool] | None = None,
     claim_guard: Callable[[str, str], AbstractContextManager[object]] | None = None,
+    live_workers: Mapping[str, int] | None = None,
 ) -> StartupReconciliationReport:
     """Reconcile unresolved intents owned by this host, within fixed bounds.
 
@@ -136,6 +137,12 @@ def reconcile_unresolved_effects(
     before the run's owner is claimed and exited once its reconciliation
     ends; entering raises (an ``EffectJournalError``) when a live peer owns
     the run.
+
+    ``live_workers`` maps worker ids to the owner epoch of workers this
+    process is running right now.  An INTENT row admitted by such a worker at
+    exactly that epoch is reattached instead of orphaned, so a pass run while
+    the host is serving never fences its own in-flight effects.  Rows from any
+    other epoch, and every UNCERTAIN row, are still treated as orphans.
     """
     if type(owner_epoch) is not int or owner_epoch < 1:
         raise ValueError("owner_epoch must be positive")
@@ -197,6 +204,7 @@ def reconcile_unresolved_effects(
                     else claim_guard(run_id, worker_id)
                 ):
                     report = binding.reconcile_before_restart(
+                        live_workers=live_workers,
                         max_records=page_limit,
                         verifier_timeout_seconds=verifier_timeout_seconds,
                         deadline_monotonic=deadline,
