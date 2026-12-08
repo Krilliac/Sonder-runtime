@@ -745,7 +745,8 @@ def agent_tool_kwargs(
         return {
             "text": args.get("text", ""),
             "path": args.get("path", ""),
-            "redact_secrets": bool(args.get("redact_secrets", True)),
+            # Model-initiated scans must never disable secret redaction.
+            "redact_secrets": True,
             "include_sanitized": bool(args.get("include_sanitized", True)),
             "max_findings": int(args.get("max_findings", 40)),
         }
