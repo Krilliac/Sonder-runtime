@@ -321,6 +321,7 @@ class _RuntimeScreenState extends State<RuntimeScreen>
         baseUrl: s.serverUrl,
         apiKey: s.apiKey,
         accountSession: s.accountSession,
+        localFallbackUrl: '',
         chatTimeout: Duration(seconds: s.chatTimeoutSeconds),
         streamStallTimeout: Duration(seconds: s.streamStallSeconds),
       );
@@ -744,6 +745,8 @@ class _RuntimeScreenState extends State<RuntimeScreen>
         [ChatMessage(role: Role.user, content: command)],
         model: widget.settings.model,
         contextSize: widget.settings.contextSize,
+        allowFallback: false,
+        clientExec: false,
       );
       return ActionOutcome.ok(title ?? command, output: reply, word: 'done');
     } on SonderException catch (e) {

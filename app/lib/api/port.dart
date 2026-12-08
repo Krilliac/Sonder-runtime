@@ -50,6 +50,8 @@ abstract interface class SonderApiPort {
     String sessionId,
     String project,
     bool allowApproximateLocation,
+    bool allowFallback,
+    bool clientExec,
     CancelToken? cancel,
   });
 
