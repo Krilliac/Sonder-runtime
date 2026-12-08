@@ -13935,15 +13935,6 @@ def learn_tool(
         "probe_cli": bool(probe_cli), "research_web": bool(research_web),
     }
 
-    def _mem_recall(query_text: str) -> list[str]:
-        try:
-            raw = _memory_search_scoped(query_text, 4)
-            if not raw or "no matches" in raw.lower() or "empty query" in raw.lower():
-                return []
-            return [ln.strip() for ln in raw.splitlines() if ln.strip()][:4]
-        except Exception:
-            return []
-
     def _web_cb(query_text: str) -> str:
         return web_search(query=query_text, limit=4)
 
@@ -13956,7 +13947,7 @@ def learn_tool(
             probe_cli=bool(probe_cli) and not in_plan_mode,
             research_web=bool(research_web), timeout=float(timeout),
             web_search_fn=_web_cb if research_web else None,
-            memory_search_fn=_mem_recall,
+            memory_search_fn=_learn_tool.make_memory_recall(_memory_search_scoped),
         )
         _learn_tool.maybe_save_playbook_note(
             data, save_note=bool(save_note), in_plan_mode=in_plan_mode,
@@ -17503,7 +17494,9 @@ def _agent_dispatch(
     if tool_name == "data_transform":
         return data_transform(**_kw("data_transform", args))
     if tool_name == "learn_tool":
-        return learn_tool(**_kw("learn_tool", args, allow_web=allow_web, read_only=read_only))
+        from sonder_runtime.adapters.memory_search import bound_project_scope
+        with bound_project_scope(repository_extra_roots):
+            return learn_tool(**_kw("learn_tool", args, allow_web=allow_web, read_only=read_only))
     if tool_name == "ground_artifact":
         return ground_artifact(
             args.get("artifact", ""),

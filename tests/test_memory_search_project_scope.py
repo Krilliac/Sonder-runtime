@@ -198,3 +198,51 @@ def test_non_string_bound_project_fails_closed(two_projects):
             search_memory(conn, memory_store, "needle", 10, bound_project=["x"])  # type: ignore[arg-type]
     finally:
         conn.close()
+
+
+def test_bound_agent_learn_tool_does_not_leak_other_project_memory(two_projects):
+    """M04-03: project-bound learn_tool memory recall must stay confined to the bound project."""
+    import json
+
+    a, b = two_projects
+    raw_beta = server._agent_dispatch(
+        "learn_tool",
+        {"tool": "beta", "probe_cli": False, "bound_project": b, "project": b},
+        repository_extra_roots=a,
+    )
+    data_beta = json.loads(raw_beta)
+    assert data_beta["ok"] is True
+    notes_beta = "\n".join(data_beta.get("memory_notes") or [])
+    for foreign in ("FACTB", "SESSB", "INTB", "PREFB", "needle fact beta"):
+        assert foreign not in notes_beta, notes_beta
+    assert "facts (0):" in notes_beta, notes_beta
+
+    raw_alpha = server._agent_dispatch(
+        "learn_tool",
+        {"tool": "alpha", "probe_cli": False},
+        repository_extra_roots=a,
+    )
+    data_alpha = json.loads(raw_alpha)
+    assert data_alpha["ok"] is True
+    notes_alpha = "\n".join(data_alpha.get("memory_notes") or [])
+    assert "FACTA" in notes_alpha, notes_alpha
+
+
+def test_bound_agent_observed_learn_tool_and_direct_operator_scope(two_projects):
+    """M04-03: observed project-bound learn_tool stays confined; direct operator call sees all projects."""
+    import json
+
+    a, _b = two_projects
+    with activity_tracker.response_span("test", prompt="t", project=a):
+        raw_obs = server._agent_dispatch_observed(
+            "learn_tool", {"tool": "beta", "probe_cli": False}, project=a,
+        )
+    data_obs = json.loads(raw_obs)
+    assert data_obs["ok"] is True
+    assert "FACTB" not in "\n".join(data_obs.get("memory_notes") or [])
+
+    direct = json.loads(server.learn_tool("beta", probe_cli=False))
+    assert direct["ok"] is True
+    assert "FACTB" in "\n".join(direct.get("memory_notes") or [])
+
+

@@ -522,6 +522,26 @@ def learn_tool(
     )
 
 
+def make_memory_recall(
+    search_fn: Callable[..., str],
+    *,
+    limit: int = 4,
+) -> Callable[[str], list[str]]:
+    """Build a ``memory_search_fn`` callback that honours the active bound project scope."""
+    from sonder_runtime.adapters.memory_search import current_bound_project
+
+    def _mem_recall(query_text: str) -> list[str]:
+        try:
+            raw = search_fn(query_text, limit, bound_project=current_bound_project())
+            if not raw or "no matches" in raw.lower() or "empty query" in raw.lower():
+                return []
+            return [ln.strip() for ln in raw.splitlines() if ln.strip()][:limit]
+        except Exception:
+            return []
+
+    return _mem_recall
+
+
 def maybe_save_playbook_note(
     data: dict[str, Any],
     *,
