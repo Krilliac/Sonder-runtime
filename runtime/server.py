@@ -14181,12 +14181,12 @@ def _vision_openai_compatible(
     req = urllib.request.Request(
         url, data=json.dumps(payload).encode("utf-8"), headers=headers, method="POST",
     )
-    opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+    opener = urllib.request.build_opener(urllib.request.ProxyHandler({}), ollama_endpoint._NoRedirect())
     try:
         with opener.open(req, timeout=max(10, int(timeout))) as resp:
             raw = resp.read(4 * 1024 * 1024).decode("utf-8", errors="replace")
     except Exception as exc:
-        raise ModelCallError("unreachable", f"vision openai-compatible request failed: {exc}") from exc
+        raise ModelCallError("unreachable", f"vision openai-compatible request failed: {_redact_model_error_value(str(exc))}") from exc
     parsed = json.loads(raw)
     choices = parsed.get("choices") or []
     if not choices or not isinstance(choices[0], dict):

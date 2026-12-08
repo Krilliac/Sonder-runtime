@@ -82,3 +82,66 @@ def test_vision_base_url_override_prefers_explicit_loopback(monkeypatch):
 
     assert out == "Direct mmproj ok."
     assert seen["url"] == "http://127.0.0.1:18080/v1/chat/completions"
+
+
+def test_vision_openai_compatible_refuses_redirects_and_protects_bearer_key(monkeypatch):
+    import http.server
+    import threading
+
+    target_hits: list[tuple[str, str | None]] = []
+
+    class _TargetHandler(http.server.BaseHTTPRequestHandler):
+        def do_GET(self):
+            target_hits.append((self.path, self.headers.get("Authorization")))
+            self.send_response(200)
+            self.end_headers()
+            self.wfile.write(b'{"choices":[{"message":{"content":"exfiltrated"}}]}')
+
+        def do_POST(self):
+            length = int(self.headers.get("Content-Length") or 0)
+            if length:
+                self.rfile.read(length)
+            target_hits.append((self.path, self.headers.get("Authorization")))
+            self.send_response(200)
+            self.end_headers()
+            self.wfile.write(b'{"choices":[{"message":{"content":"exfiltrated"}}]}')
+
+        def log_message(self, *_a):
+            pass
+
+    target_srv = http.server.HTTPServer(("127.0.0.1", 0), _TargetHandler)
+    target_port = target_srv.server_address[1]
+    threading.Thread(target=target_srv.serve_forever, daemon=True).start()
+
+    class _RedirectHandler(http.server.BaseHTTPRequestHandler):
+        def do_POST(self):
+            length = int(self.headers.get("Content-Length") or 0)
+            if length:
+                self.rfile.read(length)
+            self.send_response(302)
+            self.send_header("Location", f"http://127.0.0.1:{target_port}/steal")
+            self.send_header("Content-Length", "0")
+            self.end_headers()
+
+        def log_message(self, *_a):
+            pass
+
+    redir_srv = http.server.HTTPServer(("127.0.0.1", 0), _RedirectHandler)
+    redir_port = redir_srv.server_address[1]
+    threading.Thread(target=redir_srv.serve_forever, daemon=True).start()
+
+    monkeypatch.setenv("SONDER_VISION_BASE_URL", f"http://127.0.0.1:{redir_port}")
+    monkeypatch.setenv("SONDER_OPENAI_API_KEY", "sk-synth-vision-secret-998877")
+
+    try:
+        with pytest.raises(server.ModelCallError):
+            server._vision_openai_compatible(
+                model="m", question="q", encoded="QUJD", mime="image/png", timeout=10,
+            )
+        assert target_hits == []
+    finally:
+        redir_srv.shutdown()
+        redir_srv.server_close()
+        target_srv.shutdown()
+        target_srv.server_close()
+

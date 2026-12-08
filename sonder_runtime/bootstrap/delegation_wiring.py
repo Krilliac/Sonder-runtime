@@ -1149,6 +1149,38 @@ def fleet_model_name() -> str:
         return ""
 
 
+_MAX_FLEET_MODELS_RESPONSE_BYTES = 4 * 1024 * 1024
+
+
+def probe_fleet_model_bytes(wanted: str) -> int:
+    """Query the configured inference endpoint's ``/v1/models`` for ``wanted``'s size.
+
+    Routes through :func:`ollama_endpoint.open_url` so remote-inference opt-in,
+    HTTPS-off-loopback, proxy bypass, and redirect refusal are all enforced,
+    and bounds the response body size.
+    """
+    target = str(wanted or "").strip()
+    if not target:
+        return 0
+    import json
+    import os
+    from sonder_runtime.adapters.inference import ollama_endpoint
+
+    host = os.environ.get("SONDER_INFERENCE_BASE_URL", "http://127.0.0.1:11437").strip()
+    host = host.replace("0.0.0.0", "127.0.0.1")
+    if not host.startswith(("http://", "https://")):
+        host = "http://" + host
+    with ollama_endpoint.open_url(host.rstrip("/") + "/v1/models", timeout=5) as resp:
+        raw = resp.read(_MAX_FLEET_MODELS_RESPONSE_BYTES + 1)
+    if len(raw) > _MAX_FLEET_MODELS_RESPONSE_BYTES:
+        return 0
+    payload = json.loads(raw.decode("utf-8"))
+    for model in (payload.get("data") or payload.get("models") or []):
+        if isinstance(model, Mapping) and str(model.get("id") or model.get("name") or "").strip() == target:
+            return int(model.get("size") or 0)
+    return 0
+
+
 def fleet_pool_route(server: Any) -> tuple[Any, str, dict[str, int]] | None:
     """``(pool, model, slot counts)`` when the pool serves the fleet model.
 
