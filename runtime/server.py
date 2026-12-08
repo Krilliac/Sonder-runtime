@@ -15217,9 +15217,7 @@ def _loop_dispatch(action):
     if action_type in ("master_retry", "agent_retry"):
         return _loop_text_result("master_retry", master_retry(**_kw("master_retry", action)))
     if action_type in ("master", "master_orchestrate"):
-        project_refusal = served_project_refusal(action.get("project", ""))
-        if project_refusal:
-            return {**_loop_text_result("master_orchestrate", project_refusal), "ok": False}
+        if (project_refusal := served_project_refusal(action.get("project", ""))): return {**_loop_text_result("master_orchestrate", project_refusal), "ok": False}
         return _loop_text_result("master_orchestrate", master_orchestrate(**_kw("master_orchestrate", action)))
     if action_type in ("work", "agent", "workbench_agent"):
         if (project_refusal := served_project_refusal(action.get("project", ""))): return {**_loop_text_result("workbench_agent", project_refusal), "ok": False}
