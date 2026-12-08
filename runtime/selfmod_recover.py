@@ -82,20 +82,31 @@ def _validated_manifest(manifest_path, manifest):
         existed = record.get("existed_before")
         if not isinstance(relative, str) or not relative or len(relative) > MAX_RECOVERY_PATH_LENGTH:
             raise RuntimeError("manifest contains an invalid path")
-        if "\\" in relative or PurePosixPath(relative).is_absolute() or ".." in PurePosixPath(relative).parts:
+        segments = relative.split("/")
+        if (
+            "\\" in relative
+            or PurePosixPath(relative).is_absolute()
+            or Path(relative).drive
+            or any(part in ("", ".", "..") for part in segments)
+        ):
             raise RuntimeError("manifest path is not a relative repository path")
         if relative in seen:
             raise RuntimeError("manifest contains duplicate path %s" % relative)
         seen.add(relative)
         if not isinstance(existed, bool):
             raise RuntimeError("manifest existence flag is invalid for %s" % relative)
-        # Keep the lexical leaf so rollback can unlink a dangling symlink.
-        # Resolve a separate containment probe: ``Path.resolve()`` turns a
-        # dangling leaf link into its target path and would otherwise make the
-        # created link invisible to the restore phase.
-        target = root / relative
-        resolved_target = target.resolve()
-        if not _within(resolved_target, root):
+        # Validate every intermediate directory component and resolve only the
+        # parent directory for containment.  Resolving the leaf ``target``
+        # follows an outside-pointing leaf symlink and breaks recovery, whereas
+        # ``os.replace`` / ``unlink`` operate on the leaf link entry itself.
+        ancestor = root
+        for part in segments[:-1]:
+            ancestor = ancestor / part
+            if ancestor.is_symlink() or (hasattr(ancestor, "is_junction") and ancestor.is_junction()):
+                raise RuntimeError("manifest path traverses a symlinked directory")
+        target = root.joinpath(*segments)
+        resolved_parent = target.parent.resolve()
+        if not _within(resolved_parent, root):
             raise RuntimeError("manifest path escapes repository")
 
         if existed:

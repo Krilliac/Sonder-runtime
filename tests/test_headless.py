@@ -601,6 +601,45 @@ def test_start_sonder_explicit_host_and_port_win_over_inherited_env(monkeypatch)
     assert seen["env"]["SONDER_PORT"] == "11435"
 
 
+@pytest.mark.parametrize("bundled", [True, False])
+def test_start_sonder_stops_a_bundled_server_writing_bytecode(monkeypatch, tmp_path, bundled):
+    """Review G03: a server run on the bundled Python must not write into the seal.
+
+    Started directly (not through sonder-runtime.{cmd,sh}) nothing set
+    PYTHONDONTWRITEBYTECODE, so the long-lived server could write __pycache__
+    into the exactly sealed bundle and every later launch refused it.
+    """
+    root = tmp_path / "engine"
+    python = root / "runtime" / "python" / "python.exe"
+    python.parent.mkdir(parents=True)
+    python.write_bytes(b"portable python")
+    if bundled:
+        (root / H.engine_bundle.MANIFEST_NAME).write_text("{}", encoding="utf-8")
+    seen = {}
+    monkeypatch.delenv("PYTHONDONTWRITEBYTECODE", raising=False)
+    monkeypatch.setattr(H, "port_open", lambda host, port: False)
+    monkeypatch.setattr(H, "wait_until", lambda fn, seconds: True)
+    monkeypatch.setattr(H, "python_exe", lambda: str(python))
+    monkeypatch.setattr(H, "runtime_environment", lambda: {"PATH": "fixture"})
+    monkeypatch.setattr(H, "_listener_pid", lambda host, port: None)
+    monkeypatch.setattr(H.unsafe_lab, "require_startup", lambda env, host: True)
+
+    def fake_popen(command, name, env=None):
+        seen.update(command=command, env=env)
+        return 123
+
+    monkeypatch.setattr(H, "_popen", fake_popen)
+
+    H.start_sonder("127.0.0.1", 11435)
+
+    if bundled:
+        assert seen["command"][:2] == [str(python), "-B"]
+        assert seen["env"]["PYTHONDONTWRITEBYTECODE"] == "1"
+    else:
+        assert seen["command"][:2] == [str(python), "-m"]
+        assert "PYTHONDONTWRITEBYTECODE" not in seen["env"]
+
+
 def test_start_sonder_preserves_only_managed_runtime_role(monkeypatch):
     seen = {}
     monkeypatch.setenv(H.sonder_health.ROLE_ENV, H.sonder_health.MANAGED_ROLE)

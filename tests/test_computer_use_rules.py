@@ -27,6 +27,20 @@ def test_chords_that_leave_the_window_or_are_malformed_are_refused(keys):
         rules.parse_chord(keys)
 
 
+@pytest.mark.parametrize("keys", [
+    "alt+shift+escape",
+    "shift+alt+esc",
+    "alt+ctrl+escape",
+    "ctrl+alt+esc",
+    "alt+ctrl+shift+escape",
+    "ctrl+shift+alt+esc",
+])
+def test_m02_10_escape_chords_refuse_reverse_window_switchers(keys):
+    """M02-10: alt+shift+escape and ctrl+alt+[shift+]escape leave the driven window."""
+    with pytest.raises(rules.ActionRefused):
+        rules.parse_chord(keys)
+
+
 @pytest.mark.parametrize("label", [
     "Send", "Delete account", "Place order", "Pay now", "Submit", "Publish post",
     "Empty Recycle Bin", "Uninstall", "unverified control (treat as submit)",

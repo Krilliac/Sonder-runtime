@@ -183,6 +183,14 @@ class BundleManifest:
                 raise UpdateError(
                     f"manifest path escapes bundle: {entry['path']!r}"
                 )
+        rollback = raw["rollback"]
+        if not isinstance(rollback, dict):
+            raise UpdateError("manifest rollback policy must be an object")
+        if (
+            "code_rollback_supported" in rollback
+            and not isinstance(rollback["code_rollback_supported"], bool)
+        ):
+            raise UpdateError("manifest rollback.code_rollback_supported must be a boolean")
         return cls(raw=raw)
 
     @classmethod
@@ -324,6 +332,8 @@ def build_bundle(
     architecture: str | None = None,
     health_checks: list | None = None,
     minimum_compatible_previous_version: str = "",
+    code_rollback_supported: bool = True,
+    requires_state_restore_below: str = "",
     excludes: tuple[str, ...] = DEFAULT_BUNDLE_EXCLUDES,
 ) -> dict:
     """Build a release bundle: tar.gz archive + manifest (SPEC-4 WP3).
@@ -417,10 +427,10 @@ def build_bundle(
             }
         ],
         "rollback": {
-            "code_rollback_supported": True,
+            "code_rollback_supported": bool(code_rollback_supported),
             "minimum_compatible_previous_version":
                 minimum_compatible_previous_version,
-            "requires_state_restore_below": "",
+            "requires_state_restore_below": requires_state_restore_below,
         },
         "archive": {
             "name": archive_name,
@@ -1509,7 +1519,11 @@ class UpdateRepository:
         status: str,
         manifest_sha256: str,
         state_schema: dict,
+        rollback: dict | None = None,
     ) -> None:
+        schema_payload = dict(state_schema)
+        if rollback is not None:
+            schema_payload["_rollback"] = dict(rollback)
         conn = self._connect()
         try:
             conn.execute(
@@ -1520,7 +1534,7 @@ class UpdateRepository:
                 (
                     release_id, version, commit_sha, platform_name,
                     architecture, install_path, _utc_now(), status,
-                    manifest_sha256, json.dumps(state_schema),
+                    manifest_sha256, json.dumps(schema_payload),
                 ),
             )
         finally:
@@ -1543,8 +1557,8 @@ class UpdateRepository:
             row = conn.execute(
                 "SELECT release_id, version, commit_sha, platform,"
                 " architecture, install_path, activated_at_utc, status,"
-                " manifest_sha256 FROM installed_release WHERE status = ?"
-                " ORDER BY activated_at_utc DESC LIMIT 1",
+                " manifest_sha256, state_schema_json FROM installed_release"
+                " WHERE status = ? ORDER BY activated_at_utc DESC LIMIT 1",
                 (status,),
             ).fetchone()
         finally:
@@ -1556,7 +1570,17 @@ class UpdateRepository:
             "architecture", "install_path", "activated_at_utc", "status",
             "manifest_sha256",
         )
-        return dict(zip(keys, row))
+        record = dict(zip(keys, row[:9], strict=True))
+        try:
+            parsed_schema = json.loads(row[9]) if row[9] else {}
+        except ValueError:
+            parsed_schema = {}
+        if not isinstance(parsed_schema, dict):
+            parsed_schema = {}
+        raw_rollback = parsed_schema.pop("_rollback", None)
+        record["state_schema"] = parsed_schema
+        record["rollback"] = dict(raw_rollback) if isinstance(raw_rollback, dict) else {}
+        return record
 
     def list_releases(self) -> list[dict]:
         """Every recorded release's id, install path and status."""
@@ -1610,6 +1634,9 @@ class UpdateRepository:
                 if changed.rowcount != 1:
                     raise UpdateError("rollback release is no longer previous")
             else:
+                schema_payload = dict(new_release["state_schema"])
+                if new_release.get("rollback") is not None:
+                    schema_payload["_rollback"] = dict(new_release["rollback"])
                 conn.execute(
                     "INSERT INTO installed_release (release_id, version, commit_sha,"
                     " platform, architecture, install_path, activated_at_utc, status,"
@@ -1620,7 +1647,7 @@ class UpdateRepository:
                         new_release["commit_sha"], new_release["platform_name"],
                         new_release["architecture"], new_release["install_path"],
                         _utc_now(), new_release["manifest_sha256"],
-                        json.dumps(new_release["state_schema"]),
+                        json.dumps(schema_payload),
                     ),
                 )
             conn.execute("COMMIT")
