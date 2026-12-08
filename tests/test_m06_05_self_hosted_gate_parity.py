@@ -55,16 +55,44 @@ def test_self_hosted_includes_container_qualification_and_linux_selfmod_isolatio
     assert '("skipped", "errors", "failures")' in isolation
 
 
+def _job_level_env(job: str) -> str:
+    """Return the text of the job-level `env:` mapping (4-space indent), or empty."""
+    lines = job.splitlines()
+    out: list[str] = []
+    inside = False
+    for line in lines:
+        if line.rstrip() == "    env:":
+            inside = True
+            continue
+        if inside:
+            if line.strip() and not line.startswith("      "):
+                break
+            out.append(line)
+    return "\n".join(out)
+
+
 def test_self_hosted_isolates_and_cleans_sonder_home_under_runner_temp():
     sh = (WORKFLOWS / "self-hosted.yml").read_text(encoding="utf-8")
 
     linux = _job_block(sh, "linux")
-    assert "SONDER_HOME: ${{ runner.temp }}/sonder-home-linux" in linux
+    assert 'echo "SONDER_HOME=$RUNNER_TEMP/sonder-home-linux" >> "$GITHUB_ENV"' in linux
     assert '"$SONDER_HOME"' in linux
 
     windows = _job_block(sh, "windows")
-    assert r"SONDER_HOME: ${{ runner.temp }}\sonder-home-windows" in windows
+    assert r'SONDER_HOME=$env:RUNNER_TEMP\sonder-home-windows' in windows
+    assert "$env:GITHUB_ENV" in windows
     assert 'Remove-Item -Recurse -Force "$env:SONDER_HOME"' in windows
+
+
+def test_self_hosted_job_level_env_does_not_use_runner_context():
+    # GitHub rejects the `runner` context in jobs.<id>.env, invalidating the whole file.
+    sh = (WORKFLOWS / "self-hosted.yml").read_text(encoding="utf-8")
+    jobs_text = sh.split("\njobs:", 1)[1]
+    for name in re.findall(r"(?m)^  ([A-Za-z0-9_-]+):\s*$", jobs_text):
+        env = _job_level_env(_job_block(sh, name))
+        assert "runner." not in env, f"job {name}: job-level env must not reference the runner context"
+    assert "SONDER_HOME" not in _job_level_env(_job_block(sh, "linux"))
+    assert "SONDER_HOME" not in _job_level_env(_job_block(sh, "windows"))
 
 
 def test_self_hosted_linux_check_waits_for_container_and_isolation_gates():

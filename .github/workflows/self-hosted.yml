@@ -52,9 +52,11 @@ jobs:
     runs-on: [self-hosted, sonder-linux]
     timeout-minutes: 90
     env:
-      SONDER_HOME: ${{ runner.temp }}/sonder-home-linux
       PYTHONUNBUFFERED: "1"
     steps:
+      # The runner context is not allowed in job-level env; export SONDER_HOME here.
+      - name: Isolate SONDER_HOME under RUNNER_TEMP
+        run: echo "SONDER_HOME=$RUNNER_TEMP/sonder-home-linux" >> "$GITHUB_ENV"
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
           fetch-depth: 0
@@ -220,9 +222,9 @@ jobs:
         github.event.pull_request.user.login == github.repository_owner)) }}
     runs-on: [self-hosted, sonder-win]
     timeout-minutes: 90
-    env:
-      SONDER_HOME: ${{ runner.temp }}\sonder-home-windows
     steps:
+      - name: Isolate SONDER_HOME under RUNNER_TEMP
+        run: Add-Content -Path $env:GITHUB_ENV -Value "SONDER_HOME=$env:RUNNER_TEMP\sonder-home-windows"
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
           persist-credentials: false
