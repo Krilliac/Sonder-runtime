@@ -156,6 +156,47 @@ _PYTHON_INLINE_MODULES = frozenset({
 })
 _PERL_MODULE_NAME_RE = re.compile(r"[A-Za-z_][A-Za-z0-9_:]*(?:'[A-Za-z0-9_:]+)*")
 _RUBY_STDIN_REPL_SCRIPTS = frozenset({"irb", "pry"})
+# Environment variables that inject code, preload modules/libraries, or redirect
+# interpreter/toolchain/shell lookup when assigned through `env` or `sudo`.
+_DANGEROUS_ENV_EXACT = frozenset({
+    "NODE_OPTIONS", "NODE_PATH",
+    "BASH_ENV", "ENV", "ZDOTDIR", "FPATH", "PROMPT_COMMAND", "PS4",
+    "SHELLOPTS", "BASHOPTS", "IFS", "SHELL",
+    "__PYVENV_LAUNCHER__",
+    "DLN_LIBRARY_PATH",
+    "AWKPATH", "AWKLIBPATH",
+    "JAVA_TOOL_OPTIONS", "_JAVA_OPTIONS", "JDK_JAVA_OPTIONS", "IBM_JAVA_OPTIONS", "CLASSPATH",
+    "DOTNET_STARTUP_HOOKS", "CORECLR_PROFILER", "CORECLR_PROFILER_PATH",
+    "COR_PROFILER", "COR_PROFILER_PATH", "COMPLUS_STARTUP_HOOKS",
+    "DART_VM_OPTIONS", "RUSTC_WRAPPER", "RUSTC_WORKSPACE_WRAPPER", "GOFLAGS",
+    "CC", "CXX", "GCC_EXEC_PREFIX", "COMPILER_PATH",
+    "MAKEFLAGS", "MFLAGS", "GNUMAKEFLAGS", "MAKEFILES",
+    "CL", "_CL_", "LINK", "_LINK_",
+    "GCONV_PATH", "GETCONF_DIR", "HOSTALIASES", "LOCALDOMAIN", "RES_OPTIONS",
+    "LOCPATH", "NLSPATH",
+    "PATH", "PATHEXT", "COMSPEC", "SYSTEMROOT", "WINDIR",
+    "PSMODULEPATH", "PSEXECUTIONPOLICYPREFERENCE",
+})
+_DANGEROUS_ENV_PREFIXES = (
+    "PYTHON", "PERL", "RUBY", "PHP", "LUA_",
+    "LD_", "DYLD_", "GIT_", "SSH_", "BASH_FUNC_",
+    "SONDER_", "PIP_", "NPM_CONFIG_",
+)
+
+
+def dangerous_env_assignment_name(token: str) -> str:
+    """Return the variable name if ``token`` assigns a dangerous env var, else ''."""
+    text = str(token)
+    if "=" not in text or text.startswith("-"):
+        return ""
+    name, _sep, _val = text.partition("=")
+    key = name.strip()
+    if not key:
+        return ""
+    upper = key.upper()
+    if upper in _DANGEROUS_ENV_EXACT or upper.startswith(_DANGEROUS_ENV_PREFIXES):
+        return key
+    return ""
 _WIN_EXT = r"(?:\.(?:exe|cmd|bat|com))?"
 _VERSION = r"(?:\d+(?:\.\d+)*)?%s" % _WIN_EXT
 
@@ -204,6 +245,8 @@ def interpreter_family(name: str) -> str:
         return "awk"
     if re.fullmatch(r"env%s" % _WIN_EXT, name):
         return "env"
+    if re.fullmatch(r"sudo%s" % _WIN_EXT, name):
+        return "sudo"
     if re.fullmatch(r"(?:powershell(?:_ise)?|powers~\d+)%s" % _WIN_EXT, name):
         return "powershell"
     if re.fullmatch(r"pwsh%s" % _WIN_EXT, name):
@@ -375,7 +418,13 @@ def token_runs_inline_code(family: str, token: str) -> bool:
     if family == "env":
         if text.startswith("--"):
             return text.split("=", 1)[0] == "--split-string"
-        return text.startswith("-") and len(text) >= 2 and "S" in text[1:]
+        if text.startswith("-") and len(text) >= 2 and "S" in text[1:]:
+            return True
+        return bool(dangerous_env_assignment_name(text))
+    if family == "sudo":
+        if text in {"-s", "-i", "--shell", "--login"}:
+            return True
+        return bool(dangerous_env_assignment_name(text))
     if family == "deno":
         return text.strip().casefold() == "eval"
     grammar = _GETOPT_GRAMMAR.get(family)

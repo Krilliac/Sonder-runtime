@@ -2326,6 +2326,16 @@ _ENV_SPLIT_UNCHECKABLE = re.compile(r"[\\$#\x00-\x08\x0a-\x1f\x7f]")
 _ENV_MAX_SPLIT_DEPTH = 8
 
 
+def _reject_dangerous_env_assignment(launcher, token):
+    """Refuse NAME=VALUE assignments that inject interpreter code or redirect lookup."""
+    bad = _interpreter_argv.dangerous_env_assignment_name(token)
+    if bad:
+        raise PermissionError(
+            "%s setting %s injects code or redirects execution; use script_run"
+            % (launcher, bad)
+        )
+
+
 def _env_split(value, rest, depth):
     """Split an env -S string and re-read it, then ``rest``, as env argv."""
     if _ENV_SPLIT_UNCHECKABLE.search(value):
@@ -2368,6 +2378,7 @@ def _unwrap_env(args, depth=0):
                 # "--" may be the value of the unknown option; keep parsing.
                 continue
             while index < len(args) and "=" in args[index]:
+                _reject_dangerous_env_assignment("env", args[index])
                 index += 1
             if index < len(args):
                 candidates.append((args[index], args[index + 1:]))
@@ -2438,6 +2449,7 @@ def _unwrap_env(args, depth=0):
             continue
         if "=" in arg:
             # NAME=VALUE assignment (or, when uncertain, an option's value).
+            _reject_dangerous_env_assignment("env", arg)
             index += 1
             continue
         candidates.append((arg, args[index + 1:]))
@@ -2613,12 +2625,14 @@ def _unwrap_launcher(key, args, stdin="", executable=""):
             skip_operands -= 1
             index += 1
             continue
-        if skip_env_assignments and re.match(r"^[A-Za-z_][A-Za-z0-9_]*=", arg):
+        if skip_env_assignments and re.match(r"^[A-Za-z_][A-Za-z0-9_%-]*=", arg):
+            _reject_dangerous_env_assignment(key, arg)
             index += 1
             continue
         break
     if skip_env_assignments:
-        while index < len(args) and re.match(r"^[A-Za-z_][A-Za-z0-9_]*=", args[index]):
+        while index < len(args) and re.match(r"^[A-Za-z_][A-Za-z0-9_%-]*=", args[index]):
+            _reject_dangerous_env_assignment(key, args[index])
             index += 1
     if index >= len(args):
         if spec.get("stdin_if_no_inner") or reads_stdin:

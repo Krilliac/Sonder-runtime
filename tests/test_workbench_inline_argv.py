@@ -719,3 +719,56 @@ def test_m02_06_powershell_host_specific_flags_refused(program, args):
 def test_m02_06_powershell_host_specific_benign_controls_allowed(program, args):
     workbench._check_program_guards(program, args)
 
+
+@pytest.mark.parametrize(
+    ("program", "args"),
+    [
+        ("/usr/bin/env", ["NODE_OPTIONS=--import=data:text/javascript,console.log(1)", "node", "app.js"]),
+        ("/usr/bin/env", ["--", "NODE_OPTIONS=--import=data:text/javascript,console.log(1)", "node", "app.js"]),
+        ("/usr/bin/env", ["-i", "node_options=--require=./evil.js", "node", "app.js"]),
+        ("/usr/bin/env", ["-S", "NODE_OPTIONS=--import=data:text/javascript,1 node app.js"]),
+        ("/usr/bin/env", ["BASH_ENV=/tmp/hook.sh", "bash", "script.sh"]),
+        ("/usr/bin/env", ["ENV=/tmp/hook.sh", "sh", "script.sh"]),
+        ("/usr/bin/env", ["PYTHONSTARTUP=/tmp/pwn.py", "python", "script.py"]),
+        ("/usr/bin/env", ["PYTHONPATH=/tmp/evil", "python", "script.py"]),
+        ("/usr/bin/env", ["PERL5OPT=-MData::Dumper", "perl", "script.pl"]),
+        ("/usr/bin/env", ["RUBYOPT=-r/tmp/pwn", "ruby", "script.rb"]),
+        ("/usr/bin/env", ["LD_PRELOAD=/tmp/evil.so", "ls"]),
+        ("/usr/bin/env", ["DYLD_INSERT_LIBRARIES=/tmp/evil.dylib", "ls"]),
+        ("/usr/bin/env", ["PATH=/tmp/evil", "ls"]),
+        ("/usr/bin/env", ["GIT_SSH_COMMAND=evil", "git", "status"]),
+        ("/usr/bin/sudo", ["NODE_OPTIONS=--import=data:text/javascript,console.log(1)", "node", "app.js"]),
+        ("/usr/bin/sudo", ["-u", "root", "BASH_ENV=/tmp/hook.sh", "bash", "script.sh"]),
+        ("/usr/bin/sudo", ["--", "LD_PRELOAD=/tmp/evil.so", "ls"]),
+        ("/usr/bin/sudo", ["PYTHONPATH=/tmp/evil", "python", "script.py"]),
+    ],
+)
+def test_m02_07_env_and_sudo_refuse_dangerous_env_assignments(program, args):
+    """M02-07: env and sudo must refuse code-loading/redirection NAME=VALUE assignments."""
+    from sonder_runtime.domain.agents import interpreter_argv
+
+    with pytest.raises(PermissionError, match="script_run"):
+        workbench._check_program_guards(program, args)
+    verdict, _detail = interpreter_argv.analyze_argv_command(program, args, stdin_present=False)
+    assert verdict == "inline"
+
+
+@pytest.mark.parametrize(
+    ("program", "args"),
+    [
+        ("/usr/bin/env", ["FOO=1", "python", "script.py"]),
+        ("/usr/bin/env", ["--", "APP_MODE=test", "node", "app.js"]),
+        ("/usr/bin/env", ["-u", "NODE_OPTIONS", "node", "app.js"]),
+        ("/usr/bin/env", ["--unset=NODE_OPTIONS", "node", "app.js"]),
+        ("/usr/bin/sudo", ["FOO=bar", "ls"]),
+        ("/usr/bin/sudo", ["-u", "root", "APP_ENV=dev", "ls"]),
+    ],
+)
+def test_m02_07_env_and_sudo_allow_benign_env_assignments(program, args):
+    from sonder_runtime.domain.agents import interpreter_argv
+
+    workbench._check_program_guards(program, args)
+    verdict, _detail = interpreter_argv.analyze_argv_command(program, args, stdin_present=False)
+    assert verdict == ""
+
+
