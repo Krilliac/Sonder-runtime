@@ -13951,7 +13951,7 @@ def learn_tool(
         )
         _learn_tool.maybe_save_playbook_note(
             data, save_note=bool(save_note), in_plan_mode=in_plan_mode,
-            decide_fn=lambda name, call_args: permission_modes.decide(name, interactive=False, surface="mcp", arguments=call_args),
+            decide_fn=lambda name, call_args: permission_modes.decide(name, interactive=False, surface=_learn_tool.current_caller_surface(), arguments=call_args),
             remember_fn=sonder_remember_fact,
         )
     except Exception as exc:
@@ -17498,9 +17498,10 @@ def _agent_dispatch(
     if tool_name == "data_transform":
         return data_transform(**_kw("data_transform", args))
     if tool_name == "learn_tool":
+        from sonder_runtime.adapters.inspection.learn_tool import caller_surface
         from sonder_runtime.adapters.memory_search import bound_project_scope
-        with bound_project_scope(repository_extra_roots):
-            return learn_tool(**_kw("learn_tool", args, allow_web=allow_web, read_only=read_only))
+        with bound_project_scope(repository_extra_roots), caller_surface("agent"):
+            return learn_tool(**_kw("learn_tool", args, allow_web=allow_web, read_only=read_only, repository_extra_roots=repository_extra_roots))
     if tool_name == "ground_artifact":
         return ground_artifact(
             args.get("artifact", ""),

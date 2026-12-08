@@ -246,3 +246,69 @@ def test_bound_agent_observed_learn_tool_and_direct_operator_scope(two_projects)
     assert "FACTB" in "\n".join(direct.get("memory_notes") or [])
 
 
+
+
+def test_bound_agent_learn_tool_save_note_never_writes_operator_memory(two_projects, monkeypatch):
+    """A project-bound agent's learn_tool(save_note=True) saves nothing, even in auto mode.
+
+    ``sonder_remember_fact`` is outside the project-bound tool set and the note
+    would land in the operator-wide default scope.
+    """
+    import json
+
+    import permission_modes
+
+    a, _b = two_projects
+    saved = []
+    monkeypatch.setattr(server, "sonder_remember_fact", lambda **kw: saved.append(kw) or "ok")
+    monkeypatch.setattr(permission_modes, "current_mode", lambda: "auto")
+    raw = server._agent_dispatch(
+        "learn_tool",
+        {"tool": "totallyfakecad-999", "goal": "export", "probe_cli": False, "save_note": True},
+        repository_extra_roots=a,
+    )
+    data = json.loads(raw)
+    assert data["ok"] is True
+    assert data.get("saved_to_memory") is not True
+    assert saved == []
+
+    # Defense in depth: a save_note that reaches the server tool inside a bound
+    # scope is refused there too.
+    from sonder_runtime.adapters.memory_search import bound_project_scope
+
+    with bound_project_scope(a):
+        direct = json.loads(server.learn_tool(
+            "totallyfakecad-999", goal="export", probe_cli=False, save_note=True,
+        ))
+    assert direct.get("saved_to_memory") is False
+    assert "project-bound" in str(direct.get("save_note_error") or "")
+    assert saved == []
+
+
+def test_unbound_agent_learn_tool_save_note_is_decided_on_the_agent_surface(two_projects, monkeypatch):
+    """The save_note permission decision names the agent surface, not 'mcp'."""
+    import json
+
+    import permission_modes
+
+    surfaces = []
+    real_decide = permission_modes.decide
+
+    def _spy(name, **kw):
+        if name == "sonder_remember_fact":
+            surfaces.append(kw.get("surface"))
+        return real_decide(name, **kw)
+
+    monkeypatch.setattr(permission_modes, "decide", _spy)
+    monkeypatch.setattr(permission_modes, "current_mode", lambda: "auto")
+    monkeypatch.setattr(server, "sonder_remember_fact", lambda **kw: "ok")
+    data = json.loads(server._agent_dispatch(
+        "learn_tool",
+        {"tool": "totallyfakecad-999", "goal": "export", "probe_cli": False, "save_note": True},
+    ))
+    assert data["ok"] is True
+    assert surfaces == ["agent"], surfaces
+
+    surfaces.clear()
+    json.loads(server.learn_tool("totallyfakecad-999", goal="export", probe_cli=False, save_note=True))
+    assert surfaces == ["mcp"], surfaces

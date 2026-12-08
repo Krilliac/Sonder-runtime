@@ -783,7 +783,9 @@ def agent_tool_kwargs(
             "subcommand": args.get("subcommand", ""),
             "probe_cli": bool(args.get("probe_cli", True)),
             "research_web": bool(args.get("research_web", False)) and bool(allow_web),
-            "save_note": bool(args.get("save_note", False)) and not bool(read_only),
+            # A project-bound agent may not write operator-wide memory.
+            "save_note": bool(args.get("save_note", False)) and not bool(read_only)
+            and not str(repository_extra_roots or "").strip(),
             "timeout": float(args.get("timeout", 6.0)),
         }
     if tool_name == "task_create":

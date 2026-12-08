@@ -21,8 +21,10 @@ import shutil
 import subprocess
 import sys
 import tempfile
+from contextlib import contextmanager
+from contextvars import ContextVar
 from pathlib import Path
-from typing import Any, Callable
+from typing import Any, Callable, Iterator
 
 from sonder_runtime.domain.prompt_defense import scan_untrusted_text
 from sonder_runtime.domain.tool_learning import (
@@ -642,6 +644,27 @@ def make_memory_recall(
     return _mem_recall
 
 
+# Which permission surface a ``learn_tool`` call arrived on.  The MCP tool is
+# the default; the agent dispatcher sets ``"agent"`` so the save_note
+# permission decision is recorded against the surface that really asked.
+_CALLER_SURFACE: ContextVar[str] = ContextVar("learn_tool_caller_surface", default="mcp")
+
+
+@contextmanager
+def caller_surface(surface: str) -> Iterator[None]:
+    """Label ``learn_tool`` calls inside the block as coming from ``surface``."""
+    token = _CALLER_SURFACE.set(str(surface or "mcp"))
+    try:
+        yield
+    finally:
+        _CALLER_SURFACE.reset(token)
+
+
+def current_caller_surface() -> str:
+    """Return the permission surface of the active ``learn_tool`` call."""
+    return _CALLER_SURFACE.get()
+
+
 def maybe_save_playbook_note(
     data: dict[str, Any],
     *,
@@ -650,12 +673,30 @@ def maybe_save_playbook_note(
     decide_fn: Callable[[str, dict[str, Any]], Any],
     remember_fn: Callable[..., Any],
 ) -> None:
-    """Persist ``playbook_summary`` only when permitted outside read-only plan mode."""
+    """Persist ``playbook_summary`` only when permitted outside read-only plan mode.
+
+    The note is saved operator-wide (no project), so a host-bound project
+    caller is refused: ``sonder_remember_fact`` is outside the project-bound
+    tool set.  A card whose untrusted inputs tripped the injection or unicode
+    scanners is never persisted, because the summary carries parsed CLI text.
+    """
     if not (save_note and data.get("ok") and data.get("playbook_summary")):
         return
     if in_plan_mode:
         data["saved_to_memory"] = False
         data["save_note_error"] = "refused save_note in read-only plan mode"
+        return
+    from sonder_runtime.adapters.memory_search import current_bound_project
+
+    if current_bound_project():
+        data["saved_to_memory"] = False
+        data["save_note_error"] = (
+            "refused save_note for a project-bound caller: the note would be saved operator-wide"
+        )
+        return
+    if data.get("injection_detected") or data.get("security_findings"):
+        data["saved_to_memory"] = False
+        data["save_note_error"] = "refused save_note: untrusted tool output tripped the injection scanner"
         return
     decision = decide_fn("sonder_remember_fact", {"text": str(data["playbook_summary"])})
     if not decision.allowed:
