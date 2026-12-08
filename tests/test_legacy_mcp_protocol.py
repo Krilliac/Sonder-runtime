@@ -275,3 +275,27 @@ def test_real_stdio_answers_every_malformed_frame_and_keeps_serving(tmp_path):
     ]
     assert rows[-1] == {"jsonrpc": "2.0", "id": 9, "result": {}}
     assert all(row.get("id") != 66 for row in rows), "the oversized frame's tail ran"
+
+
+def test_m01_10_deeply_nested_json_returns_parse_error_without_recursion_crash():
+    """M01-10: deeply nested JSON frames must return JSON-RPC -32700 instead of
+    raising RecursionError and terminating the stdio MCP server."""
+    deep_array = b"[" * 5000 + b"]" * 5000 + b"\n"
+    rej_arr = _frame_rejection(deep_array)
+    assert rej_arr is not None
+    assert rej_arr[0] is None and rej_arr[1] == -32700
+    assert "nesting" in rej_arr[2].lower()
+
+    deep_obj = b'{"a":' * 5000 + b"1" + b"}" * 5000 + b"\n"
+    rej_obj = _frame_rejection(deep_obj)
+    assert rej_obj is not None
+    assert rej_obj[0] is None and rej_obj[1] == -32700
+
+    # Braces inside a JSON string literal must not trip the nesting guard.
+    braces_in_string = json.dumps({
+        "jsonrpc": "2.0",
+        "id": 11,
+        "method": "tools/call",
+        "params": {"name": "echo", "arguments": {"text": "{" * 500 + "}" * 500}},
+    }).encode("utf-8") + b"\n"
+    assert _frame_rejection(braces_in_string) is None
