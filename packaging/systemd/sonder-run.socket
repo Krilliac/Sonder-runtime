@@ -1,0 +1,23 @@
+# Socket activation for bounded code runs (see sonder-run@.service).
+# Install to /etc/systemd/system/sonder-run.socket, then:
+#   systemctl enable --now sonder-run.socket
+#
+# Each accepted connection starts one sonder-run@<n>.service instance, so the
+# runtime gets a root-owned cgroup per run without any privilege, polkit rule
+# or user bus. Only the service user may connect (mode 0600). Without this
+# socket the runtime falls back to its other RunLimits mechanisms.
+
+[Unit]
+Description=Sonder bounded code run socket
+
+[Socket]
+ListenStream=/run/sonder/run.sock
+Accept=yes
+SocketUser=sonder
+SocketGroup=sonder
+SocketMode=0600
+DirectoryMode=0755
+MaxConnections=8
+
+[Install]
+WantedBy=sockets.target

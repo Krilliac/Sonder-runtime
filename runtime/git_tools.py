@@ -487,11 +487,13 @@ def runtime_update_status(root, *, refresh=False, timeout=DEFAULT_TIMEOUT):
         "branch": branch,
         "installed_commit": local,
         "installed_commit_time": _runtime_git_text(
-            top, ["show", "-s", "--format=%cI", "HEAD"], operation="installed commit time",
+            top, ["show", "-s", "--no-show-signature", "--format=%cI", "HEAD"],
+            operation="installed commit time",
         ),
         "newest_commit": newest_commit,
         "newest_commit_time": _runtime_git_text(
-            top, ["show", "-s", "--format=%cI", remote_ref], operation="remote commit time",
+            top, ["show", "-s", "--no-show-signature", "--format=%cI", remote_ref],
+            operation="remote commit time",
         ),
         "ahead": ahead,
         "behind": behind,
@@ -545,7 +547,7 @@ def _runtime_update_unguarded(root, *, timeout):
         [
          "-c", "core.hooksPath=" + hooks_path,
          "-c", "core.sshCommand=",
-         "merge", "--ff-only", "--no-edit", "--no-overwrite-ignore",
+         "merge", "--ff-only", "--no-edit", "--no-overwrite-ignore", "--no-verify-signatures",
          "%s/%s" % (RUNTIME_UPDATE_REMOTE, RUNTIME_UPDATE_BRANCH)],
         timeout=timeout, max_output=64_000, operation="fast-forward update",
     )
@@ -581,7 +583,7 @@ def _stash_entries(top, *, timeout):
     """Every stash entry as ``(reference, commit id, subject)``, newest first."""
     listed = _checked_git(
         top,
-        ["stash", "list", "--format=%gd%x00%H%x00%gs"],
+        ["stash", "list", "--no-show-signature", "--format=%gd%x00%H%x00%gs"],
         timeout=timeout, max_output=64_000, operation="stash list",
     )
     entries = []
@@ -967,7 +969,8 @@ def _drop_recorded_stash(top, commit, *, timeout):
     try:
         if not subject:
             subject = _runtime_git_text(
-                top, ["show", "-s", "--format=%s", dropped], operation="stash subject probe", timeout=timeout,
+                top, ["show", "-s", "--no-show-signature", "--format=%s", dropped],
+                operation="stash subject probe", timeout=timeout,
             )
         _checked_git(
             top,

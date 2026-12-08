@@ -40,6 +40,13 @@ scope_only = pytest.mark.skipif(
 _node = pytest.mark.skipif(shutil.which("node") is None, reason="node not on PATH")
 
 
+@pytest.fixture(autouse=True)
+def _without_the_runner_unit(monkeypatch):
+    """These tests pin the scope and rlimit paths: a host with sonder-run.socket
+    enabled must not divert them (tests/test_code_runner_runner_unit.py covers it)."""
+    monkeypatch.setattr(code_runner, "_open_runner", lambda limits: None)
+
+
 def test_run_limits_defaults_match_the_design():
     limits = code_runner.RunLimits()
     assert limits.process_limit == 16

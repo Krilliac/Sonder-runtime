@@ -1,0 +1,82 @@
+# One bounded code run, started per connection by sonder-run.socket.
+# Install to /etc/systemd/system/sonder-run@.service.
+#
+# Why it exists: RunLimits needs a cgroup the run cannot loosen. A user scope's
+# limit files belong to its user, so a child can raise its own memory.max and
+# pids.max there; this system unit's cgroup files are root-owned, and the run
+# cannot raise them or leave the cgroup. The worker (run_worker.py) reports the
+# limits its cgroup really has before anything is sent, and the runtime refuses
+# to use a runner whose limits are looser than the run asked for (it falls back
+# to its other mechanisms). Keep every limit below set: removing MemoryMax,
+# MemorySwapMax or TasksMax, or raising one above what a run asks for (the
+# RunLimits defaults are 512M and 128 tasks), makes those runs fall back.
+#
+# This is the only Sonder unit without MemoryDenyWriteExecute=: the node and JVM
+# JITs need writable+executable memory. The main sonder.service keeps it.
+# KillMode=control-group with SIGKILL ends everything a run left (setsid()
+# descendants included) when the worker exits, and RuntimeMaxSec ends a run
+# even if the runtime died. JoinsNamespaceOf=sonder.service with PrivateTmp=
+# on both units shares the runtime's private /tmp, where run_code writes its
+# snippets.
+#
+# PrivateUsers=true puts the run in its own user namespace. It keeps the
+# sonder uid (C1), so it can still signal the runtime, but the ptrace-mode
+# access checks on any process outside that namespace now need CAP_SYS_PTRACE
+# in the host namespace: the run cannot open the runtime's /proc/<pid>/root,
+# environ, fd or mem, which would otherwise reach /var/lib/sonder,
+# /etc/sonder/sonder.env and /run/sonder/run.sock past InaccessiblePaths=.
+# HOME is a per-instance RuntimeDirectory (/run/sonder-run/<instance>, removed
+# when the run ends) and /dev/shm is a per-instance tmpfs. Runs still share
+# files: /tmp is the runtime's PrivateTmp, shared by every run and the
+# runtime, and files a run writes there outlive it (on a host whose /tmp is
+# tmpfs they stay charged to sonder-runs.slice); and another run's HOME is
+# readable by the same uid (read-only here, because of ProtectSystem=strict).
+
+[Unit]
+Description=Sonder bounded code run (%i)
+JoinsNamespaceOf=sonder.service
+CollectMode=inactive-or-failed
+
+[Service]
+Type=simple
+User=sonder
+Group=sonder
+ExecStart=/opt/sonder/current/venv/bin/python -I -S /opt/sonder/current/sonder_runtime/adapters/execution_tools/run_worker.py
+StandardInput=socket
+StandardOutput=socket
+StandardError=journal
+Slice=sonder-runs.slice
+MemoryMax=512M
+MemorySwapMax=0
+TasksMax=128
+CPUQuota=200%
+RuntimeMaxSec=300
+OOMPolicy=continue
+KillMode=control-group
+KillSignal=SIGKILL
+TimeoutStopSec=5
+RuntimeDirectory=sonder-run/%i
+RuntimeDirectoryMode=0700
+UMask=0077
+NoNewPrivileges=true
+PrivateUsers=true
+PrivateTmp=true
+TemporaryFileSystem=/dev/shm:mode=1777
+PrivateDevices=true
+ProtectSystem=strict
+ProtectHome=true
+ProtectKernelTunables=true
+ProtectKernelModules=true
+ProtectKernelLogs=true
+ProtectControlGroups=true
+ProtectClock=true
+ProtectHostname=true
+RestrictNamespaces=true
+RestrictRealtime=true
+ReadWritePaths=/srv/sonder/workspaces
+InaccessiblePaths=-/run/sonder -/var/lib/sonder -/var/log/sonder -/var/backups/sonder -/etc/sonder
+RestrictSUIDSGID=true
+LockPersonality=true
+RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6
+SystemCallArchitectures=native
+LimitNOFILE=4096

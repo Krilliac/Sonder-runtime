@@ -327,6 +327,43 @@ comma-separated list that drops `*` and is global, applying to every route
 to the three Observatory GET routes only, so prefer it for a dashboard
 (`serve.py`).
 
+## Bounded code runs (server-private, Linux)
+
+`packaging/install_sonder.sh` installs `sonder-run.socket`,
+`sonder-run@.service` and `sonder-runs.slice` but does not enable them. With
+`systemctl enable --now sonder-run.socket`, a code run with `RunLimits` gets
+its own `sonder-run@<n>.service` instance whose cgroup limits (memory, no
+swap, tasks, CPU) are root-owned, so the run cannot raise them or leave the
+cgroup; the result reports `limits_mechanism: "systemd_runner"`. The
+runtime checks each instance's real limits and falls back to its other
+mechanisms if they are looser than the run asked for, so keep `MemoryMax`,
+`MemorySwapMax=0` and `TasksMax` set in any drop-in. That unit is the only
+one without `MemoryDenyWriteExecute` (node and the JVM need it);
+`sonder.service` keeps its hardening. In the run unit, `/run/sonder`,
+`/var/lib/sonder`, `/var/log/sonder`, `/var/backups/sonder` and `/etc/sonder`
+are inaccessible, HOME is a per-run directory under `/run/sonder-run/`
+removed when the run ends, and `/dev/shm` is a per-run tmpfs. Runs are not
+isolated from each other's files: `/tmp` is the runtime's private `/tmp`,
+shared by every run and the runtime, and what a run writes there outlives it
+(on a host whose `/tmp` is tmpfs it stays charged to `sonder-runs.slice`);
+another run's HOME is readable by the same uid (read-only inside a run,
+because of `ProtectSystem=strict`). `PrivateUsers=true` gives each run its
+own user namespace, so it cannot open the runtime's `/proc/<pid>/root`,
+`environ`, `fd` or `mem` (the route around those hidden paths and to the
+secrets in the runtime's environment); keep `PrivateUsers=true` in any
+drop-in. A run still has the `sonder` uid, so it can stop or kill the
+runtime and other runs with signals; a PID namespace (`PrivatePIDs=`) that
+would hide them needs systemd 257 or later.
+
+The runner applies only to runs that get it. A run on a fallback path
+(`systemd_scope` or `rlimit`, for example when the socket is not enabled) is
+a child of the runtime in the runtime's own namespaces: it can reach
+`run.sock` like the runtime can, though every run it starts there is still
+bounded by the unit. When all `MaxConnections=8` slots of
+`sonder-run.socket` are busy, further runs fall back, which on the packaged
+service means the `rlimit` path; the result's `limits_mechanism` shows which
+path a run took.
+
 ## Unsafe lab
 
 Unsafe lab mode removes the host-tool guardrails and is for disposable,
