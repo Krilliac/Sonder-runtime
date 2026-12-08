@@ -102,7 +102,7 @@
   "directory_digest": "safe",
   "directory_tree": "safe",
   "doc": "safe",
-  "dump": "safe",
+  "dump": "ask",
   "edit": "mutation",
   "effort": "safe",
   "elevate": "dangerous",

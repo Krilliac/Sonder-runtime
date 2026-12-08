@@ -1998,3 +1998,280 @@ def test_launcher_server_bounds_concurrent_connections(tmp_path):
         server.shutdown()
         server.server_close()
         thread.join(timeout=5)
+
+
+def test_m01_08_launcher_strips_launcher_token_from_managed_child_and_config_secrets(
+    monkeypatch, tmp_path,
+):
+    import sonder_headless
+    from sonder_runtime.platform import config as runtime_config
+    from sonder_runtime.platform import logging as runtime_logging
+
+    synthetic_tok = "syn-m01-08-launcher-token-0123456789abcdef"
+    synthetic_key = "syn-m01-08-launcher-key-fedcba9876543210"
+    monkeypatch.setenv("SONDER_LAUNCHER_TOKEN", synthetic_tok)
+    monkeypatch.setenv("SONDER_LAUNCHER_KEY", synthetic_key)
+
+    assert "SONDER_LAUNCHER_TOKEN" in runtime_config.SECRET_ENV_KEYS
+    assert "SONDER_LAUNCHER_TOKEN" in runtime_logging.SECRET_ENV_VARS
+    assert synthetic_tok not in runtime_logging.Redactor().redact(f"leaked {synthetic_tok}")
+
+    headless_env = sonder_headless._child_environment()
+    assert "SONDER_LAUNCHER_TOKEN" not in headless_env
+    assert "SONDER_LAUNCHER_KEY" not in headless_env
+
+    (tmp_path / "sonder_headless.py").write_text("# fixture", encoding="utf-8")
+    captured = {}
+
+    def fake_popen(command, **kwargs):
+        captured["env"] = dict(kwargs.get("env") or {})
+        return FakeProcess()
+
+    monkeypatch.setattr(sonder_launcher.subprocess, "Popen", fake_popen)
+    monkeypatch.setattr(
+        sonder_launcher, "_process_start_identity", lambda pid: "test-process",
+    )
+    controller = make_controller(tmp_path, python="python-test")
+    rc, _, _ = controller._run("start")
+    assert rc == 0
+    assert "SONDER_LAUNCHER_TOKEN" not in captured["env"]
+    assert "SONDER_LAUNCHER_KEY" not in captured["env"]
+
+
+def test_m01_08_launcher_throttles_repeated_auth_failures_without_locking_valid_token(
+    launcher_server,
+):
+    import http.client
+
+    base, token, _controller = launcher_server
+    parsed = urllib.parse.urlsplit(base)
+
+    def _get(auth_value: str):
+        conn = http.client.HTTPConnection(parsed.hostname, parsed.port, timeout=5)
+        try:
+            conn.request("GET", "/v1/launcher/status", headers={"Authorization": auth_value})
+            resp = conn.getresponse()
+            resp.read()
+            return resp.status, resp.getheader("Retry-After")
+        finally:
+            conn.close()
+
+    statuses = []
+    retry_after = None
+    for _ in range(15):
+        code, ra = _get("Bearer wrong-token-0000000000000000")
+        statuses.append(code)
+        if code == 429:
+            retry_after = ra
+            break
+    assert 401 in statuses, f"expected initial 401 before throttle, got {statuses}"
+    assert 429 in statuses, f"expected 429 throttle, got {statuses}"
+    assert retry_after and int(retry_after) >= 1
+
+    # Valid token still works during lockout and does not clear attacker lockout.
+    good_status, _ = _get(f"Bearer {token}")
+    assert good_status == 200
+    bad_status, _ = _get("Bearer still-wrong-0000000000000000")
+    assert bad_status == 429
+
+
+def test_m01_08_launcher_rejects_duplicate_framing_headers_and_deep_json(
+    launcher_server,
+):
+    base, token, controller = launcher_server
+    parsed = urllib.parse.urlsplit(base)
+
+    def _raw_exchange(raw_bytes: bytes) -> bytes:
+        with socket.create_connection((parsed.hostname, parsed.port), timeout=3) as client:
+            client.sendall(raw_bytes)
+            out = b""
+            while True:
+                chunk = client.recv(4096)
+                if not chunk:
+                    break
+                out += chunk
+            return out
+
+    # 1. Empty first Transfer-Encoding header followed by Transfer-Encoding: chunked.
+    resp_te = _raw_exchange(
+        (
+            "POST /v1/launcher/start HTTP/1.1\r\n"
+            "Host: 127.0.0.1\r\n"
+            f"Authorization: Bearer {token}\r\n"
+            "Content-Type: application/json\r\n"
+            "Transfer-Encoding:\r\n"
+            "Transfer-Encoding: chunked\r\n"
+            "Content-Length: 2\r\n"
+            "Connection: close\r\n\r\n{}"
+        ).encode("ascii")
+    )
+    assert b" 400 " in resp_te.split(b"\r\n", 1)[0]
+    assert b"transfer encoding is not supported" in resp_te
+
+    # 2. Duplicate Content-Length headers.
+    resp_cl = _raw_exchange(
+        (
+            "POST /v1/launcher/start HTTP/1.1\r\n"
+            "Host: 127.0.0.1\r\n"
+            f"Authorization: Bearer {token}\r\n"
+            "Content-Type: application/json\r\n"
+            "Content-Length: 2\r\n"
+            "Content-Length: 5\r\n"
+            "Connection: close\r\n\r\n{}"
+        ).encode("ascii")
+    )
+    assert b" 400 " in resp_cl.split(b"\r\n", 1)[0]
+    assert b"Content-Length" in resp_cl
+
+    # 3. Deeply nested JSON triggering RecursionError must return 400 invalid JSON.
+    deep_body = b"[" * 6000 + b"]" * 6000
+    resp_deep = _raw_exchange(
+        (
+            "POST /v1/launcher/start HTTP/1.1\r\n"
+            "Host: 127.0.0.1\r\n"
+            f"Authorization: Bearer {token}\r\n"
+            "Content-Type: application/json\r\n"
+            f"Content-Length: {len(deep_body)}\r\n"
+            "Connection: close\r\n\r\n"
+        ).encode("ascii") + deep_body
+    )
+    assert resp_deep, "server dropped connection instead of returning 400"
+    assert b" 400 " in resp_deep.split(b"\r\n", 1)[0]
+    assert b"invalid JSON" in resp_deep
+    assert controller.actions == []
+
+    # 4. Nesting just past the launcher's explicit bound is refused on every
+    # interpreter, including ones whose json parser would not raise
+    # RecursionError at this depth (or at all, as on Python 3.14).
+    from sonder_runtime.adapters.launcher.http_handler import DEFAULT_MAX_JSON_DEPTH
+
+    over = DEFAULT_MAX_JSON_DEPTH + 1
+    shallow_over_body = b'{"a":' * over + b"1" + b"}" * over
+    resp_over = _raw_exchange(
+        (
+            "POST /v1/launcher/start HTTP/1.1\r\n"
+            "Host: 127.0.0.1\r\n"
+            f"Authorization: Bearer {token}\r\n"
+            "Content-Type: application/json\r\n"
+            f"Content-Length: {len(shallow_over_body)}\r\n"
+            "Connection: close\r\n\r\n"
+        ).encode("ascii") + shallow_over_body
+    )
+    assert b" 400 " in resp_over.split(b"\r\n", 1)[0]
+    assert b"invalid JSON: nesting too deep" in resp_over
+    assert controller.actions == []
+
+
+def test_m01_08_json_nesting_exceeds_counts_only_structural_brackets():
+    from sonder_runtime.adapters.launcher.http_handler import json_nesting_exceeds
+
+    assert not json_nesting_exceeds(b"{}", 1)
+    assert not json_nesting_exceeds(b'{"a":[1,2]}', 2)
+    assert json_nesting_exceeds(b'{"a":[1,2]}', 1)
+    # Brackets inside strings, including after an escaped quote, do not count.
+    assert not json_nesting_exceeds(b'{"k":"[[[[{{{{\\"[[[["}', 1)
+    # A deep body is caught without parsing it.
+    assert json_nesting_exceeds(b"[" * 6000 + b"]" * 6000, 64)
+    # Many sibling containers are wide, not deep.
+    assert not json_nesting_exceeds(b"[" + b"[]," * 500 + b"[]]", 2)
+
+
+def test_m01_09_launcher_auth_handles_non_ascii_token_headers_without_crashing(
+    launcher_server,
+):
+    base, _token, _controller = launcher_server
+    parsed = urllib.parse.urlsplit(base)
+
+    for header_line in (
+        b"Authorization: Bearer " + b"\xe9" * 32 + b"\r\n",
+        b"X-Sonder-Launcher-Token: " + b"\xe9" * 32 + b"\r\n",
+    ):
+        with socket.create_connection((parsed.hostname, parsed.port), timeout=3) as client:
+            client.sendall(
+                b"GET /v1/launcher/status HTTP/1.1\r\n"
+                b"Host: 127.0.0.1\r\n"
+                + header_line
+                + b"Connection: close\r\n\r\n"
+            )
+            response = b""
+            while True:
+                chunk = client.recv(4096)
+                if not chunk:
+                    break
+                response += chunk
+        assert response, "server dropped connection on non-ASCII auth header"
+        assert b" 401 " in response.split(b"\r\n", 1)[0]
+
+
+def test_m01_08_auth_throttle_delays_failed_attempts_and_longer_during_lockout():
+    from sonder_runtime.adapters.launcher.http_handler import AuthFailureThrottle
+
+    now = [100.0]
+    slept: list[float] = []
+    throttle = AuthFailureThrottle(
+        threshold=3, window_seconds=60.0, lockout_seconds=30.0,
+        clock=lambda: now[0], failure_delay_seconds=0.25,
+        lockout_delay_seconds=2.0, sleep=slept.append,
+    )
+    results = []
+    for _ in range(5):
+        retry_after = throttle.record_failure("10.0.0.9")
+        throttle.delay_failure(retry_after)
+        results.append(retry_after)
+    # Two plain failures, the third trips the lockout, the rest land inside it.
+    assert results[:2] == [0, 0] and all(r >= 1 for r in results[2:])
+    assert slept == [0.25, 0.25, 2.0, 2.0, 2.0]
+
+
+def test_m01_08_launcher_delays_failed_auth_but_not_valid_token(tmp_path):
+    import http.client
+
+    from sonder_runtime.adapters.launcher.http_handler import AuthFailureThrottle
+
+    token = "b" * 32
+    server = sonder_launcher.LauncherServer(
+        ("127.0.0.1", 0), sonder_launcher.LauncherHandler,
+        controller=FakeController(), token=token,
+        command_journal=sonder_launcher.command_recovery.CommandJournal(
+            tmp_path / "launcher-commands.jsonl"
+        ),
+    )
+    slept: list[float] = []
+    sleep_lock = threading.Lock()
+
+    def _record_sleep(seconds: float) -> None:
+        with sleep_lock:
+            slept.append(seconds)
+
+    server._auth_throttle = AuthFailureThrottle(
+        threshold=2, failure_delay_seconds=0.5, lockout_delay_seconds=3.0,
+        sleep=_record_sleep,
+    )
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    port = server.server_address[1]
+
+    def _get(auth_value: str) -> int:
+        conn = http.client.HTTPConnection("127.0.0.1", port, timeout=5)
+        try:
+            conn.request("GET", "/v1/launcher/status", headers={"Authorization": auth_value})
+            resp = conn.getresponse()
+            resp.read()
+            return resp.status
+        finally:
+            conn.close()
+
+    try:
+        assert _get("Bearer wrong-token-0000000000000000") == 401
+        assert _get("Bearer wrong-token-0000000000000000") == 429
+        assert _get("Bearer wrong-token-0000000000000000") == 429
+        with sleep_lock:
+            assert slept == [0.5, 3.0, 3.0]
+        # The valid token is still served during the lockout and is never delayed.
+        assert _get(f"Bearer {token}") == 200
+        with sleep_lock:
+            assert slept == [0.5, 3.0, 3.0]
+    finally:
+        server.shutdown()
+        server.server_close()
+        thread.join(timeout=2)

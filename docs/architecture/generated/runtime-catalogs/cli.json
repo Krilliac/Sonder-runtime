@@ -669,7 +669,7 @@
     {
       "category": "diagnostics",
       "name": "/dump",
-      "risk": "safe",
+      "risk": "ask",
       "summary": "Write the current chat and debug state to a text file."
     },
     {

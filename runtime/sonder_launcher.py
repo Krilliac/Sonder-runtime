@@ -467,7 +467,7 @@ class LauncherController:
         ])
         if action in {"start", "restart"}:
             command.extend(["--context-size", normalize_context_size(context_size)])
-        env = os.environ.copy()
+        env = {k: v for k, v in os.environ.items() if k not in {"SONDER_LAUNCHER_TOKEN", "SONDER_LAUNCHER_KEY"}}
         # Controller configuration is authoritative; stale parent variables must
         # not redirect the child to a different interface or port.
         env["SONDER_HOST"] = self.server_host

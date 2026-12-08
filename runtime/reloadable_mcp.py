@@ -288,6 +288,35 @@ LEGACY_MCP_MAX_FRAME_BYTES = 3 * 4_128_000 + 64 * 1024
 
 _PARSE_ERROR = -32700
 _INVALID_REQUEST = -32600
+LEGACY_MCP_MAX_JSON_DEPTH = 256
+
+
+def _exceeds_json_depth(text: str, max_depth: int = LEGACY_MCP_MAX_JSON_DEPTH) -> bool:
+    """Return True if *text* nests JSON containers deeper than *max_depth*."""
+    if text.count("{") + text.count("[") <= max_depth:
+        return False
+    depth = 0
+    in_string = False
+    escape = False
+    for ch in text:
+        if escape:
+            escape = False
+            continue
+        if in_string:
+            if ch == "\\":
+                escape = True
+            elif ch == '"':
+                in_string = False
+            continue
+        if ch == '"':
+            in_string = True
+        elif ch in "{[":
+            depth += 1
+            if depth > max_depth:
+                return True
+        elif ch in "}]" and depth > 0:
+            depth -= 1
+    return False
 
 
 def _frame_rejection(raw: bytes):
@@ -308,8 +337,12 @@ def _frame_rejection(raw: bytes):
         text = raw.decode("utf-8")
     except UnicodeDecodeError:
         return None, _PARSE_ERROR, "Parse error: frame is not valid UTF-8"
+    if _exceeds_json_depth(text):
+        return None, _PARSE_ERROR, "Parse error: frame JSON nesting exceeds limit"
     try:
         value = json.loads(text)
+    except RecursionError:
+        return None, _PARSE_ERROR, "Parse error: frame JSON nesting exceeds limit"
     except ValueError:
         return None, _PARSE_ERROR, "Parse error: frame is not valid JSON"
     if not isinstance(value, dict):
