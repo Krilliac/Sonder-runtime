@@ -295,10 +295,10 @@ def _act_on_control(tree, session, act, raw, method: str, px: int, py: int) -> N
         tree.set_value(raw, act.text)
     elif method == "focus_type":
         tree.set_focus(raw)
-        desktop.type_text(act.text)
+        desktop.type_text(act.text, hwnd=session.hwnd)
     elif method == "focus_key":
         tree.set_focus(raw)
-        desktop.chord(act.chord)
+        desktop.chord(act.chord, hwnd=session.hwnd)
     else:
         desktop.pointer(session.hwnd, act.action, px, py, notches=act.scroll)
 
@@ -381,11 +381,10 @@ def _perform_ref(action, ref, *, text, keys, scroll, label, surface) -> dict:
             if spent:
                 raise rules.ActionRefused(spent)
             desktop.focus(session.hwnd)
-            try:
-                _act_on_control(tree, session, act, raw, method, px, py)
-            finally:
-                if synthetic:
-                    ctl.note_input(session)
+            session = ctl.require_live(cfg.allowed_apps)
+            _act_on_control(tree, session, act, raw, method, px, py)
+            if synthetic:
+                ctl.note_input(session)
         session.actions.append({"action": act.action, "label": act.label, "at": time.time(),
                                 "ref": ref, "method": method})
         time.sleep(_REF_SETTLE_SECONDS)
@@ -489,15 +488,14 @@ def perform(action: str, *, x=None, y=None, coords="normalized", text="", keys="
         if spent:
             raise rules.ActionRefused(spent)
         desktop.focus(session.hwnd)
-        try:
-            if act.action in rules.POINTER_ACTIONS:
-                desktop.pointer(session.hwnd, act.action, act.x, act.y, notches=act.scroll)
-            elif act.action == "type":
-                desktop.type_text(act.text)
-            else:
-                desktop.chord(act.chord)
-        finally:
-            ctl.note_input(session)
+        session = ctl.require_live(cfg.allowed_apps)
+        if act.action in rules.POINTER_ACTIONS:
+            desktop.pointer(session.hwnd, act.action, act.x, act.y, notches=act.scroll)
+        elif act.action == "type":
+            desktop.type_text(act.text, hwnd=session.hwnd)
+        else:
+            desktop.chord(act.chord, hwnd=session.hwnd)
+        ctl.note_input(session)
         session.actions.append({"action": act.action, "label": act.label, "at": time.time()})
         return {"ok": True, "action": act.action, "x": act.x, "y": act.y,
                 "confirmed": bool(reason), "labels_seen": labels,

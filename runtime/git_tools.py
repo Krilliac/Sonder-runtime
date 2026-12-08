@@ -541,11 +541,9 @@ def _runtime_update_unguarded(root, *, timeout):
         raise PermissionError("runtime update refuses local commits; reconcile them manually")
     if before["state"] == "current":
         return {"updated": False, "before": before, "after": before}
-    hooks_path = str(Path(before["root"]) / ".sonder-disabled-git-hooks")
     _checked_git(
         Path(before["root"]),
         [
-         "-c", "core.hooksPath=" + hooks_path,
          "-c", "core.sshCommand=",
          "merge", "--ff-only", "--no-edit", "--no-overwrite-ignore", "--no-verify-signatures",
          "%s/%s" % (RUNTIME_UPDATE_REMOTE, RUNTIME_UPDATE_BRANCH)],
@@ -570,10 +568,14 @@ def _require_runtime_checkout(root, *, timeout):
 
 
 def _runtime_mutation_arguments(root, subcommand):
-    """Keep checkout filters and hooks inert for runtime recovery actions."""
-    hooks_path = str(Path(root) / ".sonder-disabled-git-hooks")
+    """Keep checkout filters and hooks inert for runtime recovery actions.
+
+    ``_run_git`` prepends ``git_program_guard.static_overrides()``, which
+    already disables ``core.hooksPath`` via ``os.devnull``; do not override it
+    with a path inside the writable checkout.
+    """
+    del root
     return [
-        "-c", "core.hooksPath=" + hooks_path,
         "-c", "core.sshCommand=",
         *subcommand,
     ]

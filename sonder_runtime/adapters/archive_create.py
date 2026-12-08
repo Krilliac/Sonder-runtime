@@ -127,11 +127,11 @@ class _DestinationDirectory:
                 ctypes.c_void_p,
             ]
             create.restype = ctypes.c_void_p
-            # Request the narrowest sharing and expose, rather than follow, a
-            # late junction or directory symlink. The named staging handle
-            # opened before preflight supplies the Windows rename anchor.
+            # FILE_LIST_DIRECTORY makes NTFS enforce share-access checks so
+            # omitting FILE_SHARE_DELETE blocks directory rename/delete across
+            # pre-staging, write, publish, and cleanup.
             self.handle = create(
-                str(self.path), 0x00000080, 0x00000001 | 0x00000002,
+                str(self.path), 0x00000001 | 0x00000080, 0x00000001 | 0x00000002,
                 None, 3, 0x02000000 | 0x00200000, None,
             )
             if self.handle in (None, ctypes.c_void_p(-1).value):
@@ -232,6 +232,7 @@ class _DestinationDirectory:
             )
 
     def unlink(self, name: str) -> None:
+        self.validate()
         if os.name == "nt":
             (self.path / name).unlink()
         else:

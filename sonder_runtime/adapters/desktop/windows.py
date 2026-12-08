@@ -420,15 +420,17 @@ def pointer(hwnd: int, action: str, x: int, y: int, *, notches: int = 0) -> None
         _send(api, [_mouse(api, flag) for _ in range(clicks) for flag in (down, up)])
 
 
-def chord(keys: tuple[str, ...]) -> None:
+def chord(keys: tuple[str, ...], *, hwnd: int | None = None) -> None:
     """Press a validated chord: modifiers down, key, modifiers up."""
     with _physical_pixels() as api:
+        if hwnd is not None and int(api.user32.GetForegroundWindow() or 0) != hwnd:
+            raise TargetMoved("another window took focus before sending key chord")
         codes = [_vk(k) for k in keys]
         strokes = [(c, False) for c in codes] + [(c, True) for c in reversed(codes)]
         _send_keys(api, strokes)
 
 
-def type_text(text: str) -> None:
+def type_text(text: str, *, hwnd: int | None = None) -> None:
     """Type text as Unicode key events; newline and tab become Enter and Tab."""
     with _physical_pixels() as api:
         items = []
@@ -447,6 +449,8 @@ def type_text(text: str) -> None:
                     item.u.ki = api.KEYBDINPUT(0, unit, 0x4 | (0x2 if up else 0), 0, 0)
                     items.append(item)
         for start in range(0, len(items), 200):
+            if hwnd is not None and int(api.user32.GetForegroundWindow() or 0) != hwnd:
+                raise TargetMoved("another window took focus while typing")
             _send(api, items[start:start + 200])
 
 

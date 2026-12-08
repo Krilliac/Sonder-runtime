@@ -156,6 +156,238 @@ _PYTHON_INLINE_MODULES = frozenset({
 })
 _PERL_MODULE_NAME_RE = re.compile(r"[A-Za-z_][A-Za-z0-9_:]*(?:'[A-Za-z0-9_:]+)*")
 _RUBY_STDIN_REPL_SCRIPTS = frozenset({"irb", "pry"})
+# Environment variables that inject code, preload modules/libraries, or redirect
+# interpreter/toolchain/shell lookup when assigned through `env` or `sudo`.
+_DANGEROUS_ENV_EXACT = frozenset({
+    "NODE_OPTIONS", "NODE_PATH",
+    "BASH_ENV", "ENV", "ZDOTDIR", "FPATH", "PROMPT_COMMAND", "PS4",
+    "SHELLOPTS", "BASHOPTS", "IFS", "SHELL",
+    "__PYVENV_LAUNCHER__",
+    "DLN_LIBRARY_PATH",
+    "AWKPATH", "AWKLIBPATH",
+    "JAVA_TOOL_OPTIONS", "_JAVA_OPTIONS", "JDK_JAVA_OPTIONS", "IBM_JAVA_OPTIONS", "CLASSPATH",
+    "DOTNET_STARTUP_HOOKS", "CORECLR_PROFILER", "CORECLR_PROFILER_PATH",
+    "COR_PROFILER", "COR_PROFILER_PATH", "COMPLUS_STARTUP_HOOKS",
+    "DART_VM_OPTIONS", "RUSTC_WRAPPER", "RUSTC_WORKSPACE_WRAPPER", "GOFLAGS",
+    "CC", "CXX", "GCC_EXEC_PREFIX", "COMPILER_PATH",
+    "MAKEFLAGS", "MFLAGS", "GNUMAKEFLAGS", "MAKEFILES",
+    "CL", "_CL_", "LINK", "_LINK_",
+    "GCONV_PATH", "GETCONF_DIR", "HOSTALIASES", "LOCALDOMAIN", "RES_OPTIONS",
+    "LOCPATH", "NLSPATH",
+    "PATH", "PATHEXT", "COMSPEC", "SYSTEMROOT", "WINDIR",
+    "PSMODULEPATH", "PSEXECUTIONPOLICYPREFERENCE",
+})
+_DANGEROUS_ENV_PREFIXES = (
+    "PYTHON", "PERL", "RUBY", "PHP", "LUA_",
+    "LD_", "DYLD_", "GIT_", "SSH_", "BASH_FUNC_",
+    "SONDER_", "PIP_", "NPM_CONFIG_",
+)
+
+
+def dangerous_env_assignment_name(token: str) -> str:
+    """Return the variable name if ``token`` assigns a dangerous env var, else ''."""
+    text = str(token)
+    if "=" not in text or text.startswith("-"):
+        return ""
+    name, _sep, _val = text.partition("=")
+    key = name.strip()
+    if not key:
+        return ""
+    upper = key.upper()
+    if upper in _DANGEROUS_ENV_EXACT or upper.startswith(_DANGEROUS_ENV_PREFIXES):
+        return key
+    return ""
+
+
+# env's short options, read as getopt bundles ("+0iC:S:u:v" in GNU env, plus
+# -a/--argv0 in newer coreutils). P, L and U take a value in BSD env and are
+# invalid in GNU env; treating them as value options is right for both.
+# Shared with workbench._unwrap_env so both guards read env argv alike.
+ENV_SHORT_FLAGS = frozenset("0iv")
+ENV_SHORT_VALUE = frozenset("CuaPLU")
+# GNU env long options and how each takes its argument. getopt_long accepts
+# any unambiguous prefix ("--sp=...", "--split-str X"); an optional argument
+# is only ever given with "=", never as the next element.
+ENV_LONG_OPTIONS = {
+    "ignore-environment": "none",
+    "null": "none",
+    "debug": "none",
+    "list-signal-handling": "none",
+    "help": "none",
+    "version": "none",
+    "unset": "required",
+    "chdir": "required",
+    "argv0": "required",
+    "split-string": "split",
+    "block-signal": "optional",
+    "default-signal": "optional",
+    "ignore-signal": "optional",
+}
+# sudo's options as workbench._LAUNCHER_SPECS["sudo"] reads them. Short
+# options are case-sensitive (-S reads the password from stdin, -s runs a
+# shell); -s/-i/--shell/--login hand the command line to a shell.
+SUDO_FLAGS = frozenset({
+    "-A", "-b", "-E", "-e", "-H", "-i", "-K", "-k", "-n", "-P", "-S", "-s", "-v",
+    "--askpass", "--background", "--preserve-env", "--edit", "--set-home",
+    "--login", "--remove-timestamp", "--reset-timestamp", "--non-interactive",
+    "--preserve-groups", "--stdin", "--shell", "--validate", "--version", "--help",
+})
+SUDO_VALUE_OPTIONS = frozenset({
+    "-u", "-g", "-c", "-C", "-d", "-D", "-p", "-r", "-t", "-T", "-U",
+    "--user", "--group", "--close-from", "--chdir", "--prompt",
+    "--role", "--type", "--command-timeout", "--other-user",
+})
+SUDO_SHELL_FLAGS = frozenset({"-s", "--shell", "-i", "--login"})
+# A NAME=VALUE token sudo reads as an environment assignment.
+SUDO_ASSIGNMENT_RE = re.compile(r"[A-Za-z_][A-Za-z0-9_%-]*=")
+_SUDO_SHORT_FLAGS = frozenset(f[1] for f in SUDO_FLAGS if len(f) == 2)
+_SUDO_SHORT_VALUE = frozenset(f[1] for f in SUDO_VALUE_OPTIONS if len(f) == 2)
+_SUDO_SHORT_SHELL = frozenset(f[1] for f in SUDO_SHELL_FLAGS if len(f) == 2)
+
+
+def _env_prefix_runs_inline_code(tokens: Sequence[str]) -> bool:
+    """Whether ``env``'s own prefix re-reads a command string or sets a
+    dangerous variable.
+
+    Only env's options and ``NAME=VALUE`` tokens before the command are read,
+    the way workbench._unwrap_env reads them; the command's own argv
+    (``env make CC=gcc``) is not env's to judge. After an option that cannot
+    be parsed, every later ``NAME=VALUE`` token may still be env's, so the
+    scan goes on to the end, as workbench._unwrap_env does. A split string
+    (``-S``, ``--split-str``) counts as inline code.
+    """
+    texts = [str(token) for token in tokens]
+    uncertain = False
+    index = 0
+    while index < len(texts):
+        text = texts[index]
+        if text == "--":
+            index += 1
+            if uncertain:
+                # "--" may be the value of the unknown option; keep parsing.
+                continue
+            while index < len(texts) and "=" in texts[index]:
+                if dangerous_env_assignment_name(texts[index]):
+                    return True
+                index += 1
+            return False
+        if text == "-":
+            index += 1
+            continue
+        if text.startswith("--"):
+            name, has_eq, _value = text[2:].partition("=")
+            if name in ENV_LONG_OPTIONS:
+                matches = [name]
+            elif name:
+                matches = [opt for opt in ENV_LONG_OPTIONS if opt.startswith(name)]
+            else:
+                matches = []
+            kinds = {ENV_LONG_OPTIONS[opt] for opt in matches}
+            if "split" in kinds:
+                return True
+            if len(matches) != 1:
+                uncertain = True
+                index += 1
+                continue
+            kind = kinds.pop()
+            if kind == "required" and not has_eq:
+                index += 2
+                continue
+            if kind == "none" and has_eq:
+                uncertain = True
+            index += 1
+            continue
+        if text.startswith("-"):
+            bundle = text[1:]
+            step = 1
+            for pos, letter in enumerate(bundle):
+                if letter in ENV_SHORT_FLAGS:
+                    continue
+                if letter == "S":
+                    return True
+                if letter in ENV_SHORT_VALUE:
+                    if pos + 1 == len(bundle):
+                        step = 2
+                    break
+                if "S" in bundle[pos + 1:]:
+                    return True
+                uncertain = True
+                break
+            index += step
+            continue
+        if "=" in text:
+            if dangerous_env_assignment_name(text):
+                return True
+            index += 1
+            continue
+        if not uncertain:
+            return False
+        index += 1
+    return False
+
+
+def _sudo_prefix_runs_inline_code(tokens: Sequence[str]) -> bool:
+    """Whether ``sudo``'s own prefix runs a shell or sets a dangerous variable.
+
+    Only sudo's options and ``NAME=VALUE`` tokens before the command are read,
+    the way workbench._unwrap_launcher reads the ``sudo`` spec: ``sudo grep -i
+    x f`` and ``sudo make CC=gcc`` pass the command's argv through untouched.
+    A shell flag (``-s``, ``-i``, ``--shell``, ``--login``, also inside a
+    bundle such as ``-Es``) counts even with no command after it, which only
+    refuses more than workbench does.
+    """
+    texts = [str(token) for token in tokens]
+    shell = False
+    index = 0
+    while index < len(texts):
+        text = texts[index]
+        if text == "--":
+            index += 1
+            break
+        is_short = text.startswith("-") and not text.startswith("--")
+        match = text if is_short else text.lower()
+        head, has_eq, _value = match.partition("=")
+        if match in SUDO_SHELL_FLAGS:
+            shell = True
+        if match in SUDO_FLAGS:
+            index += 1
+            continue
+        if head in SUDO_VALUE_OPTIONS:
+            index += 1 if has_eq else 2
+            continue
+        if is_short and len(text) > 2:
+            bundle = text[1:]
+            all_known = True
+            consumed_next = False
+            for pos, letter in enumerate(bundle):
+                if letter in _SUDO_SHORT_SHELL:
+                    shell = True
+                if letter in _SUDO_SHORT_VALUE:
+                    consumed_next = pos + 1 == len(bundle)
+                    break
+                if letter not in _SUDO_SHORT_FLAGS:
+                    all_known = False
+                    break
+            if all_known:
+                index += 2 if consumed_next else 1
+                continue
+        if text.startswith("-"):
+            # Unknown option: skip it, as workbench does (uncertain).
+            index += 1
+            continue
+        if SUDO_ASSIGNMENT_RE.match(text):
+            if dangerous_env_assignment_name(text):
+                return True
+            index += 1
+            continue
+        break
+    while index < len(texts) and SUDO_ASSIGNMENT_RE.match(texts[index]):
+        if dangerous_env_assignment_name(texts[index]):
+            return True
+        index += 1
+    return shell
+
+
 _WIN_EXT = r"(?:\.(?:exe|cmd|bat|com))?"
 _VERSION = r"(?:\d+(?:\.\d+)*)?%s" % _WIN_EXT
 
@@ -204,6 +436,8 @@ def interpreter_family(name: str) -> str:
         return "awk"
     if re.fullmatch(r"env%s" % _WIN_EXT, name):
         return "env"
+    if re.fullmatch(r"sudo%s" % _WIN_EXT, name):
+        return "sudo"
     if re.fullmatch(r"(?:powershell(?:_ise)?|powers~\d+)%s" % _WIN_EXT, name):
         return "powershell"
     if re.fullmatch(r"pwsh%s" % _WIN_EXT, name):
@@ -375,6 +609,8 @@ def token_runs_inline_code(family: str, token: str) -> bool:
     if family == "env":
         if text.startswith("--"):
             return text.split("=", 1)[0] == "--split-string"
+        # NAME=VALUE assignments are judged only in env's own prefix
+        # (:func:`runs_inline_code`), never in the command's argv.
         return text.startswith("-") and len(text) >= 2 and "S" in text[1:]
     if family == "deno":
         return text.strip().casefold() == "eval"
@@ -455,12 +691,18 @@ def runs_inline_code(family: str, tokens: Sequence[str]) -> bool:
     """Whether ``family`` invoked with ``tokens`` runs code given in argv.
 
     For PowerShell this reads the whole argv (positional code, parameter
-    values); for the other families any token selecting inline code counts.
+    values); for ``env`` and ``sudo`` the launcher's own prefix (options and
+    ``NAME=VALUE`` tokens before the command); for the other families any
+    token selecting inline code counts.
     """
     if family in _POWERSHELL_FAMILIES:
         return _powershell_scan(family, tokens)[0]
     if family == "awk":
         return _awk_runs_inline_code(tokens)
+    if family == "sudo":
+        return _sudo_prefix_runs_inline_code(tokens)
+    if family == "env" and _env_prefix_runs_inline_code(tokens):
+        return True
     if any(token_runs_inline_code(family, str(token)) for token in tokens):
         return True
     if family == "python":
