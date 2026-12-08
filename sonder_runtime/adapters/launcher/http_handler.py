@@ -297,11 +297,11 @@ class LauncherHTTPHandler(BaseHTTPRequestHandler):
         return True
 
     def _auth_throttle(self) -> AuthFailureThrottle:
-        server = self._launcher_server()
+        server = cast(Any, self._launcher_server())
         throttle = getattr(server, "_auth_throttle", None)
         if throttle is None:
             throttle = AuthFailureThrottle()
-            setattr(server, "_auth_throttle", throttle)
+            server._auth_throttle = throttle
         return cast(AuthFailureThrottle, throttle)
 
     def _auth(self) -> bool:
