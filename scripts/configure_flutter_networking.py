@@ -25,11 +25,16 @@ EXECUTABLE_NAME = "sonder"
 
 _SIGNING_SENTINEL = "// sonder-release-signing-begin"
 
+_KTS_IMPORTS = """import java.io.FileInputStream
+import java.util.Properties
+
+"""
+
 _KTS_SIGNING_PRELUDE = """// sonder-release-signing-begin
-val sonderKeyProperties = java.util.Properties()
+val sonderKeyProperties = Properties()
 val sonderKeyPropertiesFile = rootProject.file("key.properties")
 if (sonderKeyPropertiesFile.exists()) {
-    java.io.FileInputStream(sonderKeyPropertiesFile).use { sonderKeyProperties.load(it) }
+    FileInputStream(sonderKeyPropertiesFile).use { sonderKeyProperties.load(it) }
 }
 val sonderRequireReleaseSigning =
     (project.findProperty("requireReleaseSigning")?.toString()?.equals("true", ignoreCase = true) == true) ||
@@ -100,6 +105,9 @@ def _configure_android_gradle_signing(text: str, *, kotlin_dsl: bool) -> str:
     """Wire persistent key.properties release signing and fail-closed tag enforcement."""
     if _SIGNING_SENTINEL in text or "buildTypes" not in text:
         return text
+    if kotlin_dsl:
+        # Kotlin imports must precede every other statement, including plugins {}.
+        text = _KTS_IMPORTS + text
     prelude = _KTS_SIGNING_PRELUDE if kotlin_dsl else _GROOVY_SIGNING_PRELUDE
     configs = _KTS_SIGNING_CONFIGS if kotlin_dsl else _GROOVY_SIGNING_CONFIGS
     text, android_count = re.subn(r"(?m)^android\s*\{", prelude + "android {", text, count=1)

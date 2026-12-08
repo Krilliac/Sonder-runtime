@@ -128,3 +128,25 @@ def test_build_apps_release_attests_all_artifacts_and_checksums_with_sha_pinned_
         "sonder-runtime-provenance.intoto.json",
     ):
         assert subject in attest_block, f"attestation missing subject {subject}"
+
+
+def test_kotlin_signing_prelude_imports_java_types_before_plugins(tmp_path):
+    # Inside build.gradle.kts, `java` resolves to the project's java extension,
+    # so java.util.Properties() does not compile; the types must be imported.
+    kts = _write_android_fixture(tmp_path, kotlin_dsl=True)
+    configure_android(tmp_path)
+    text = kts.read_text(encoding="utf-8")
+    assert "java.util.Properties()" not in text
+    assert "java.io.FileInputStream(" not in text
+    assert text.startswith("import java.io.FileInputStream\nimport java.util.Properties\n")
+    assert text.index("import java.util.Properties") < text.index("plugins {")
+    assert "val sonderKeyProperties = Properties()" in text
+
+
+def test_windows_setup_and_training_launchers_keep_their_console_open():
+    # START runs a batch file with CMD /K so failures stay visible; the inner
+    # cmd.exe must keep /k, not /c, or bootstrap and training errors vanish.
+    source = (ROOT / "app" / "lib" / "local_manager_native.dart").read_text(encoding="utf-8")
+    for script in ("bootstrap-engine.cmd", "endless-train.cmd"):
+        assert f"'start', '', 'cmd.exe', '/d', '/k', r'.\{script}'" in source
+        assert f"'/c', r'.\{script}'" not in source

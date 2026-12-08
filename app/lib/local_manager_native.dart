@@ -365,7 +365,7 @@ class LocalManager {
           // system.path (such as &, ^, %) are never parsed by cmd.exe.
           await Process.start(
             'cmd.exe',
-            ['/d', '/c', 'start', '', 'cmd.exe', '/d', '/c', r'.\bootstrap-engine.cmd'],
+            ['/d', '/c', 'start', '', 'cmd.exe', '/d', '/k', r'.\bootstrap-engine.cmd'],
             workingDirectory: system.path,
             environment: processEnvironment(
               allowHosted: allowHosted,
@@ -981,7 +981,7 @@ class LocalManager {
         if (await script.exists()) {
           await Process.start(
             'cmd.exe',
-            ['/d', '/c', 'start', '', 'cmd.exe', '/d', '/c', r'.\endless-train.cmd'],
+            ['/d', '/c', 'start', '', 'cmd.exe', '/d', '/k', r'.\endless-train.cmd'],
             workingDirectory: system.path,
             environment: processEnvironment(),
           );

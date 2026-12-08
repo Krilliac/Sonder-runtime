@@ -65,3 +65,12 @@ def test_self_hosted_isolates_and_cleans_sonder_home_under_runner_temp():
     windows = _job_block(sh, "windows")
     assert r"SONDER_HOME: ${{ runner.temp }}\sonder-home-windows" in windows
     assert 'Remove-Item -Recurse -Force "$env:SONDER_HOME"' in windows
+
+
+def test_self_hosted_linux_check_waits_for_container_and_isolation_gates():
+    sh = (WORKFLOWS / "self-hosted.yml").read_text(encoding="utf-8")
+    linux = _job_block(sh, "linux")
+    match = re.search(r"(?m)^    needs:\s*\[([^\]]*)\]", linux)
+    assert match, "self-hosted linux job must declare needs: so the watched check waits for the gates"
+    needs = {item.strip() for item in match.group(1).split(",")}
+    assert {"container-qualification", "linux-selfmod-isolation"} <= needs

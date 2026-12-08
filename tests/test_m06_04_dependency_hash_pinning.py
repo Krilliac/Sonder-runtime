@@ -148,3 +148,58 @@ def test_self_hosted_and_ci_jobs_enforce_require_hashes():
     assert "--require-hashes" in pg
     assert "requirements-dev.lock" in pg
     assert "requirements-postgres.lock" in pg
+
+
+def _txt_pins(path: Path, seen: set[Path] | None = None) -> dict[str, str]:
+    seen = seen if seen is not None else set()
+    if path in seen:
+        return {}
+    seen.add(path)
+    pins: dict[str, str] = {}
+    for raw in path.read_text(encoding="utf-8").splitlines():
+        line = raw.split("#", 1)[0].strip()
+        if not line:
+            continue
+        if line.startswith("-r "):
+            pins.update(_txt_pins(path.parent / line[3:].strip(), seen))
+            continue
+        spec = line.split(";", 1)[0].strip()
+        if "==" not in spec:
+            continue  # ranges (requirements-anthropic.txt) have no single pin to compare
+        name, _, version = spec.partition("==")
+        name = name.split("[", 1)[0]
+        pins[name.strip().lower().replace("_", "-")] = version.strip()
+    return pins
+
+
+def _lock_versions(path: Path) -> dict[str, str]:
+    versions: dict[str, str] = {}
+    for raw in path.read_text(encoding="utf-8").splitlines():
+        line = raw.strip().rstrip("\\").strip()
+        if not line or line.startswith(("#", "--hash=")):
+            continue
+        spec = line.split(";", 1)[0].strip()
+        name, _, version = spec.partition("==")
+        versions[name.split("[", 1)[0].strip().lower().replace("_", "-")] = version.strip()
+    return versions
+
+
+def test_every_lockfile_pin_matches_its_requirements_txt():
+    for txt in sorted(ROOT.glob("requirements-*.txt")):
+        lock = txt.with_suffix(".lock")
+        if not lock.is_file():
+            continue
+        locked = _lock_versions(lock)
+        for name, version in _txt_pins(txt).items():
+            assert locked.get(name) == version, (
+                f"{lock.name} is out of step with {txt.name}: {name}=={version} "
+                f"vs locked {locked.get(name)!r}; regenerate with uv pip compile "
+                "--universal --python-version 3.11 --generate-hashes"
+            )
+
+
+def test_every_ci_and_workflow_install_of_dev_requirements_is_hashed():
+    for workflow in sorted(WORKFLOWS.glob("*.yml")):
+        for line in workflow.read_text(encoding="utf-8").splitlines():
+            if re.search(r"pip install\b", line) and re.search(r"-r\s+requirements-[a-z]+\.txt", line):
+                raise AssertionError(f"{workflow.name} installs unhashed requirements: {line.strip()}")

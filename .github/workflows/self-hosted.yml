@@ -40,6 +40,9 @@ permissions:
 jobs:
   linux:
     name: self-hosted linux
+    # bypass-train.sh only watches this check, so it must not go green before
+    # the hosted container and Linux selfmod isolation gates have passed.
+    needs: [container-qualification, linux-selfmod-isolation]
     if: >-
       github.actor == github.repository_owner &&
       github.triggering_actor == github.repository_owner &&

@@ -57,7 +57,7 @@ jobs:
         id: install-core-deps
         run: |
           python -m pip install uv==0.12.19
-          uv pip install -r requirements-dev.txt --system
+          uv pip install --require-hashes -r requirements-dev.lock --system
       # The release workflow calls this same job at the tag's exact SHA. A
       # broken runtime smoke or mismatched version triad must block publication.
       - name: Run tag-time runtime smoke
@@ -162,7 +162,8 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          uv pip install -r requirements-dev.txt -r requirements-update.txt --system
+          uv pip install --require-hashes -r requirements-dev.lock --system
+          uv pip install --require-hashes -r requirements-update.lock --system
           python -m pytest -q -rs -p no:cacheprovider \
             tests/production/test_tuf_publisher.py tests/test_update_manifest_trust.py \
             tests/test_update_trusted_root.py \
