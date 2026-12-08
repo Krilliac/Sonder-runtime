@@ -682,3 +682,40 @@ def test_e3_e4_stdin_bypasses_are_refused(program, args, stdin):
 )
 def test_e1_to_e4_benign_controls_remain_allowed(program, args):
     workbench._check_program_guards(program, args)
+
+
+@pytest.mark.parametrize(
+    ("program", "args"),
+    [
+        ("C:/Windows/System32/WindowsPowerShell/v1.0/powershell.exe", ["-settingsfile", "; Write-Output MARKER"]),
+        ("C:/Windows/System32/WindowsPowerShell/v1.0/powershell.exe", ["-custompipename", "; Write-Output MARKER"]),
+        ("C:/Windows/System32/WindowsPowerShell/v1.0/powershell.exe", ["-NoProfile", "-settingsfile", "s.json", "-File", "a.ps1"]),
+        ("C:/Windows/System32/WindowsPowerShell/v1.0/powershell.exe", ["-NoProfile", "-custompipename", "pipe", "-File", "a.ps1"]),
+        ("C:/Windows/System32/WindowsPowerShell/v1.0/powershell.exe", ["-NoProfile", "-login", "-File", "; Write-Output MARKER"]),
+        ("C:/Windows/System32/WindowsPowerShell/v1.0/powershell.exe", ["-NoProfile", "-l", "-File", "; Write-Output MARKER"]),
+        ("C:/Windows/System32/WindowsPowerShell/v1.0/powershell.exe", ["-NoProfile", "-psconsolefile", "; Write-Output MARKER"]),
+        ("C:/Windows/System32/WindowsPowerShell/v1.0/powershell.exe", ["-NoProfile", "-version", "; Write-Output MARKER"]),
+        ("C:/Windows/System32/WindowsPowerShell/v1.0/powershell.exe", ["-NoProfile", "-v", "; Write-Output MARKER"]),
+        ("C:/Program Files/PowerShell/7/pwsh.exe", ["-psconsolefile", "x.psc1", "-File", "a.ps1"]),
+    ],
+)
+def test_m02_06_powershell_host_specific_flags_refused(program, args):
+    """M02-06: Windows PowerShell 5.1 must refuse pwsh-only and non-initial positional switches."""
+    with pytest.raises(PermissionError, match="script_run"):
+        workbench._check_program_guards(program, args)
+
+
+@pytest.mark.parametrize(
+    ("program", "args"),
+    [
+        ("C:/Program Files/PowerShell/7/pwsh.exe", ["-NoProfile", "-settingsfile", "s.json", "-File", "a.ps1"]),
+        ("C:/Program Files/PowerShell/7/pwsh.exe", ["-NoProfile", "-custompipename", "pipe", "-File", "a.ps1"]),
+        ("C:/Program Files/PowerShell/7/pwsh.exe", ["-NoProfile", "-login", "-File", "a.ps1"]),
+        ("C:/Windows/System32/WindowsPowerShell/v1.0/powershell.exe", ["-Version", "5.1", "-NoProfile", "-File", "a.ps1"]),
+        ("C:/Windows/System32/WindowsPowerShell/v1.0/powershell.exe", ["-PSConsoleFile", "x.psc1", "-NoProfile", "-File", "a.ps1"]),
+        ("C:/Windows/System32/WindowsPowerShell/v1.0/powershell.exe", ["-NoProfile", "-WorkingDirectory", ".", "-File", "a.ps1"]),
+    ],
+)
+def test_m02_06_powershell_host_specific_benign_controls_allowed(program, args):
+    workbench._check_program_guards(program, args)
+

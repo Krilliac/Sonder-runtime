@@ -1809,16 +1809,23 @@ def _inline_code_refusal(key, args, stdin="", *, working=None):
 
 
 _PS_SWITCH_TRANS = str.maketrans({"\u2013": "-", "\u2014": "-", "\u2015": "-"})
-_PS_VALUE_FLAGS = frozenset({
+# Windows PowerShell 5.1 falls back to -Command mode for any unrecognised switch
+# (including pwsh 7-only switches like -SettingsFile/-CustomPipeName/-Login, and
+# -PSConsoleFile/-Version outside argv[0]). Keep host flag sets separate.
+_PS5_VALUE_FLAGS = frozenset({
     "-executionpolicy", "-ep", "-outputformat", "-of", "-inputformat", "-if",
     "-windowstyle", "-w", "-configurationname", "-config", "-workingdirectory",
-    "-wd", "-psconsolefile", "-settingsfile", "-custompipename",
-    "-encodedarguments", "-ea",
+    "-wd", "-encodedarguments", "-ea",
 })
-_PS_BOOL_FLAGS = frozenset({
+_PWSH_VALUE_FLAGS = _PS5_VALUE_FLAGS | frozenset({
+    "-settingsfile", "-custompipename", "-configurationfile",
+})
+_PS5_BOOL_FLAGS = frozenset({
     "-noprofile", "-nop", "-noninteractive", "-noni", "-nologo", "-nol",
-    "-noexit", "-noe", "-sta", "-mta", "-login", "-l", "-help", "-h", "-?",
-    "-v",
+    "-noexit", "-noe", "-sta", "-mta", "-help", "-h", "-?",
+})
+_PWSH_BOOL_FLAGS = _PS5_BOOL_FLAGS | frozenset({
+    "-login", "-l", "-v", "--help", "--version",
 })
 
 
@@ -2078,14 +2085,18 @@ def _refuse_inline_code(
         )
 
 
-def _powershell_inline_refusal(args, stdin=""):
+def _powershell_inline_refusal(args, stdin="", *, program="powershell"):
     """Refuse inline PowerShell commands, positional commands, and stdin code."""
     refusal = "inline PowerShell commands are disabled; use script_run"
+    is_pwsh = _strip_win_exec_ext(_normalized_program_basename(program)) == "pwsh"
+    value_flags = _PWSH_VALUE_FLAGS if is_pwsh else _PS5_VALUE_FLAGS
+    bool_flags = _PWSH_BOOL_FLAGS if is_pwsh else _PS5_BOOL_FLAGS
     file_seen = False
     reads_stdin = False
     pending = 0
     index = 0
     while index < len(args):
+        arg_pos = index
         raw = args[index]
         index += 1
         if _is_inline_powershell_arg(raw):
@@ -2108,12 +2119,17 @@ def _powershell_inline_refusal(args, stdin=""):
                 break
             file_seen = True
             break
-        if switch in _PS_VALUE_FLAGS:
+        if switch in value_flags or (not is_pwsh and arg_pos == 0 and switch == "-psconsolefile"):
             pending = 1
             continue
         if len(switch) >= 2 and "-version".startswith(switch):
-            # Windows PowerShell -Version takes a version operand unless it's
-            # the last arg or followed by another switch.
+            if is_pwsh:
+                # pwsh -v/-version is a boolean switch taking no operand.
+                continue
+            # Windows PowerShell 5.1 only recognises -Version in argv[0];
+            # later positions fall back to -Command mode.
+            if arg_pos != 0:
+                return refusal
             if index < len(args) and not _normalize_ps_switch(args[index])[0].startswith("-"):
                 pending = 1
             continue
@@ -2121,7 +2137,7 @@ def _powershell_inline_refusal(args, stdin=""):
             # -NoExit drops into the stdin command loop after running -File.
             reads_stdin = True
             continue
-        if switch in _PS_BOOL_FLAGS or switch in ("--help", "--version"):
+        if switch in bool_flags:
             continue
         if _is_stdin_operand(raw):
             reads_stdin = True
@@ -2697,7 +2713,7 @@ def _check_program_guards(
             )
         return
     if stem in ("powershell", "powershell_ise", "pwsh") or re.fullmatch(r"powers~\d+", stem):
-        refusal = _powershell_inline_refusal(args, stdin)
+        refusal = _powershell_inline_refusal(args, stdin, program=stem)
         if refusal:
             raise PermissionError(refusal)
         return
