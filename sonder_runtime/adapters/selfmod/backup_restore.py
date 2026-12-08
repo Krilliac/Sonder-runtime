@@ -252,7 +252,7 @@ def backup_rehearsal(
                 shutil.copy2(record["backup_path"], target)
                 if sha256_file(target) != record["sha256_before"]:
                     return False
-            elif target.exists():
+            elif target.is_symlink() or target.exists():
                 target.unlink()
     return True
 
@@ -266,7 +266,7 @@ def manifest_live_mismatches(manifest: Mapping[str, Any]) -> list[str]:
         if record["existed_before"]:
             if not target.is_file() or sha256_file(target) != record["sha256_before"]:
                 mismatches.append(record["path"])
-        elif target.exists():
+        elif target.is_symlink() or target.exists():
             mismatches.append(record["path"])
     return mismatches
 
@@ -288,7 +288,7 @@ def restore_manifest_files(
             remove_bytecode_cache_fn(target)
             if sha256_file(target) != record["sha256_before"]:
                 raise RuntimeError("restored hash mismatch for %s" % record["path"])
-        elif target.exists():
+        elif target.is_symlink() or target.exists():
             target.unlink()
             remove_bytecode_cache_fn(target)
 
@@ -350,7 +350,7 @@ def deployed_file_mismatches(
                 and target.stat().st_mode & 0o777 != int(row["mode_after"])
             ):
                 mismatches.append(row["path"])
-        elif target.exists():
+        elif target.is_symlink() or target.exists():
             mismatches.append(row["path"])
     return mismatches
 
@@ -399,7 +399,7 @@ def probe_digest(
                 raise RuntimeError("rollback did not restore %s" % rel)
             pairs.append((rel, sha256_file(target)))
         else:
-            if target.exists():
+            if target.is_symlink() or target.exists():
                 raise RuntimeError("rollback did not remove %s" % rel)
             pairs.append((rel, ""))
     return receipt_digest(pairs)
@@ -638,7 +638,7 @@ def deploy_run(
                     )
                     hooks.atomic_copy(source, target, mode)
                     hooks.remove_bytecode_cache(target)
-                elif target.exists():
+                elif target.is_symlink() or target.exists():
                     target.unlink()
                     hooks.remove_bytecode_cache(target)
             mismatched = digest_mismatches(root, diff["changed_files"], bound_digests)
