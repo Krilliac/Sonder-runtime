@@ -220,14 +220,19 @@ def current_owner() -> str:
 
 
 def canonical_account_owner(principal: str) -> str:
-    """Map a non-local principal id to the same ``ap-<sha256>`` key as ``mode_scope``."""
+    """Map a raw account principal id to the ``ap-<sha256>`` key ``mode_scope`` binds.
+
+    ``mode_scope("account:<username>")`` keys the ledger owner as
+    ``"ap-" + sha256("account:<username>")``.  The input here is always the raw
+    username, so it is always prefixed and hashed: a value that already looks
+    like ``ap-<hex>`` or ``account:<name>`` is an ordinary (attacker-choosable)
+    username, never a pre-computed key, and passing it through would let an
+    account named after another account's key share that account's bucket.
+    """
     raw = str(principal or "").strip()
     if not raw:
         return ""
-    if raw.startswith("ap-"):
-        return raw
-    prefixed = raw if raw.startswith("account:") else f"account:{raw}"
-    return "ap-" + hashlib.sha256(prefixed.encode("utf-8")).hexdigest()
+    return "ap-" + hashlib.sha256(f"account:{raw}".encode()).hexdigest()
 
 
 def owner_for_context(context: object | None) -> str:
@@ -236,17 +241,19 @@ def owner_for_context(context: object | None) -> str:
     Non-local ``OperationContext.principal_id`` values are canonicalized to the
     same ``ap-<sha256>`` key that ``permission_modes.mode_scope`` binds for
     ``account:`` principals, preventing collisions with the local ``"local"``
-    bucket or leakage across an unrelated ledger scope. Single-owner local
-    contexts (``principal_id == LOCAL_OWNER``) defer to
-    ``current_owner() or "local"``.
+    bucket or leakage across an unrelated ledger scope. Only single-owner local
+    contexts (``principal_id == LOCAL_OWNER`` or ``"local"`` *and*
+    ``auth_level == "local"``) defer to ``current_owner() or "local"``; an
+    account context always carries a role auth level, so an account that is
+    merely named ``owner`` or ``local`` is hashed like any other username.
     """
     if context is not None:
         principal_id = getattr(context, "principal_id", None)
         principal = str(principal_id).strip() if principal_id else ""
         if principal:
             auth_level = str(getattr(context, "auth_level", "local") or "local").strip()
-            if principal == LOCAL_OWNER or (
-                principal.lower() == "local" and auth_level == "local"
+            if auth_level == "local" and (
+                principal == LOCAL_OWNER or principal.lower() == "local"
             ):
                 return str(current_owner() or "local")
             return canonical_account_owner(principal)

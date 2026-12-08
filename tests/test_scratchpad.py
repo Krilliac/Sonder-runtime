@@ -338,3 +338,37 @@ def test_m01_02_resolve_owner_and_tool_executor_isolate_operation_context_princi
         assert rb_scoped.ok is True
     rb_unscoped = executor.execute(ToolCall("reasoning_board", {"action": "summary", "board_id": "m01-02-scoped"}), local_owner_context(correlation_id="m01-02-rb-unscoped"))
     assert rb_unscoped.evidence.get("goal", "") != "scoped goal"
+
+
+def test_m01_02_crafted_principal_cannot_resolve_to_another_accounts_owner(tmp_path, monkeypatch):
+    """A username shaped like another account's owner key is hashed, not passed through."""
+    import hashlib
+    from dataclasses import replace
+    from sonder_runtime.adapters.security import approval_ledger
+    from sonder_runtime.application.context import LOCAL_OWNER, bind_operation_context, local_owner_context
+    from sonder_runtime.bootstrap.scratchpad import resolve_owner
+
+    monkeypatch.setenv("SONDER_STATE_HOME", str(tmp_path))
+    victim_owner = approval_ledger.canonical_account_owner("alice")
+    assert victim_owner == "ap-" + hashlib.sha256(b"account:alice").hexdigest()
+
+    def _ctx(principal, auth_level="user"):
+        base = local_owner_context(correlation_id="m01-02-crafted", source="http")
+        return replace(base, principal_id=principal, auth_level=auth_level)
+
+    crafted = (victim_owner, "account:alice", " account:alice ")
+    for principal in crafted:
+        assert approval_ledger.canonical_account_owner(principal) != victim_owner
+        assert approval_ledger.owner_for_context(_ctx(principal)) != victim_owner
+        with bind_operation_context(_ctx(principal)):
+            assert resolve_owner() != victim_owner
+            # The prompt-index path also runs under the ledger scope mode_scope binds
+            # for the crafted account; the crafted principal must not reach alice there either.
+            with approval_ledger.owner_scope(approval_ledger.canonical_account_owner(principal)):
+                assert resolve_owner() != victim_owner
+
+    # An account merely named "owner" or "local" (role auth level) never lands in the
+    # single-owner local bucket; only a local-auth context does.
+    for name in (LOCAL_OWNER, "local"):
+        assert approval_ledger.owner_for_context(_ctx(name, "user")) not in ("local", victim_owner)
+        assert approval_ledger.owner_for_context(_ctx(name, "local")) == "local"
