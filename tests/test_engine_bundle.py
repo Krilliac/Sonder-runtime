@@ -441,3 +441,257 @@ def test_optional_detached_ed25519_signature_verification(tmp_path, monkeypatch)
     manifest_path.write_text(manifest_path.read_text(encoding="utf-8") + " ", encoding="utf-8")
     with pytest.raises(ValueError, match="signature verification failed"):
         engine_bundle.load_engine_bundle(root, public_key=pub_path)
+
+
+def _seal_extra_file(root: Path, rel: str, data: bytes) -> None:
+    """Add *rel* to a bundle built by make_bundle and re-seal its manifest."""
+    _write(root / rel, data)
+    manifest_path = root / engine_bundle.MANIFEST_NAME
+    manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+    manifest["files"] = sorted(
+        [*manifest["files"], _record(root, rel)], key=lambda item: item["path"]
+    )
+    manifest_path.write_text(
+        json.dumps(manifest, indent=2, sort_keys=True) + "\n", encoding="utf-8"
+    )
+
+
+def _launcher_env(bundle: Path, path_value: str) -> dict[str, str]:
+    env = dict(os.environ)
+    for name in (
+        "SONDER_PYTHON",
+        "SONDER_OLLAMA_EXE",
+        "SONDER_ENGINE_BUNDLE_PUBLIC_KEY",
+        "SONDER_ENGINE_BUNDLE_ALLOW_UNVERIFIED",
+        "PYTHONDONTWRITEBYTECODE",
+        "PYTHONPYCACHEPREFIX",
+    ):
+        env.pop(name, None)
+    env["SONDER_ENGINE_BUNDLE"] = str(bundle)
+    env["PATH"] = path_value
+    return env
+
+
+def _copy_launcher_tree(dest: Path) -> Path:
+    """A launcher root with no venv, so the only interpreters are on PATH."""
+    repo_root = Path(__file__).resolve().parents[1]
+    _write(dest / "sonder-runtime.cmd", (repo_root / "sonder-runtime.cmd").read_bytes())
+    _write(dest / "sonder-runtime.sh", (repo_root / "sonder-runtime.sh").read_bytes().replace(b"\r\n", b"\n"))
+    _write(
+        dest / "runtime" / "engine_bundle.py",
+        (repo_root / "runtime" / "engine_bundle.py").read_bytes(),
+    )
+    return dest
+
+
+def test_planted_bytecode_cache_in_bundle_fails_the_seal(tmp_path):
+    """Review G03: __pycache__ files stay inside the exact seal.
+
+    A planted .pyc whose header matches its source's mtime and size is loaded
+    instead of the source, so bytecode must never be exempt from the seal.
+    """
+    root = make_bundle(tmp_path)
+    _seal_extra_file(root, "runtime/python/Lib/sonder_bundle_probe.py", b"VALUE = 1\n")
+    engine_bundle.load_engine_bundle(root, verify_hashes=True)
+    _write(
+        root / "runtime/python/Lib/__pycache__/sonder_bundle_probe.cpython-312.pyc",
+        b"planted bytecode",
+    )
+    with pytest.raises(ValueError, match="not sealed exactly"):
+        engine_bundle.load_engine_bundle(root, verify_hashes=True)
+
+
+@pytest.mark.skipif(os.name != "nt", reason="cmd.exe launcher")
+def test_cmd_launcher_bundle_survives_a_real_interpreter_run(tmp_path):
+    """Review G03: running the selected bundled Python must not break the next launch.
+
+    The bundle's stdlib ships as .py without bytecode. Without
+    PYTHONDONTWRITEBYTECODE the first import writes __pycache__ into the
+    sealed tree and every later launch refuses the bundle. The fake bundle's
+    python.exe cannot run, so the host interpreter imports a module from the
+    bundle's Lib under the environment the launcher left behind.
+    """
+    import subprocess
+    import sys
+
+    repo_root = Path(__file__).resolve().parents[1]
+    bundle = make_bundle(tmp_path / "bundle")
+    lib = bundle / "runtime" / "python" / "Lib"
+    _seal_extra_file(bundle, "runtime/python/Lib/sonder_bundle_probe.py", b"VALUE = 1\n")
+    env = _launcher_env(
+        bundle, str(Path(sys.executable).parent) + os.pathsep + os.environ.get("PATH", "")
+    )
+    env["SONDER_TEST_INTERPRETER"] = sys.executable
+    run_bat = tmp_path / "run_bundled.cmd"
+    run_bat.write_text(
+        f'@echo off\r\ncall "{repo_root / "sonder-runtime.cmd"}"\r\n'
+        "if errorlevel 1 exit /b %ERRORLEVEL%\r\n"
+        "echo PY=%SONDER_PYTHON%\r\n"
+        "echo NOBYTECODE=%PYTHONDONTWRITEBYTECODE%\r\n"
+        f'"%SONDER_TEST_INTERPRETER%" -c "import sys; sys.path.insert(0, r\'{lib}\'); '
+        'import sonder_bundle_probe; assert sonder_bundle_probe.VALUE == 1"\r\n'
+        "exit /b %ERRORLEVEL%\r\n",
+        encoding="utf-8",
+    )
+
+    first = subprocess.run(
+        ["cmd", "/c", str(run_bat)], env=env, cwd=str(tmp_path),
+        capture_output=True, text=True, timeout=60, check=False,
+    )
+    assert first.returncode == 0, first.stdout + first.stderr
+    assert f"PY={bundle / 'runtime' / 'python' / 'python.exe'}" in first.stdout
+    assert "NOBYTECODE=1" in first.stdout
+    assert not list(bundle.rglob("__pycache__")), "bundled interpreter wrote bytecode into the bundle"
+
+    second = subprocess.run(
+        ["cmd", "/c", str(run_bat)], env=env, cwd=str(tmp_path),
+        capture_output=True, text=True, timeout=60, check=False,
+    )
+    assert second.returncode == 0, second.stdout + second.stderr
+    engine_bundle.load_engine_bundle(bundle, verify_hashes=True)
+
+
+@pytest.mark.skipif(os.name != "nt", reason="cmd.exe launcher")
+def test_cmd_launcher_refuses_bundle_without_a_verifier_unless_opted_in(tmp_path):
+    """Review G03: no host or venv Python means the bundle cannot be verified.
+
+    The launcher must refuse it (exit 4, nothing selected, nothing on PATH)
+    unless SONDER_ENGINE_BUNDLE_ALLOW_UNVERIFIED=1, which selects it with a
+    loud warning.
+    """
+    import subprocess
+
+    root = _copy_launcher_tree(tmp_path / "root")
+    bundle = make_bundle(tmp_path / "bundle")
+    system32 = Path(os.environ.get("SystemRoot", r"C:\Windows")) / "System32"
+    # System32 holds `where` but no python.exe or py.exe (py.exe lives in
+    # %SystemRoot% itself), and the copied root has no venv.
+    env = _launcher_env(bundle, str(system32))
+    probe_bat = tmp_path / "probe.cmd"
+    probe_bat.write_text(
+        f'@echo off\r\ncall "{root / "sonder-runtime.cmd"}"\r\n'
+        'set "RC=%ERRORLEVEL%"\r\n'
+        "echo RC=%RC%\r\n"
+        "echo PY=%SONDER_PYTHON%\r\n"
+        "echo PATH=%PATH%\r\n"
+        "exit /b %RC%\r\n",
+        encoding="utf-8",
+    )
+
+    refused = subprocess.run(
+        ["cmd", "/c", str(probe_bat)], env=env, cwd=str(tmp_path),
+        capture_output=True, text=True, timeout=60, check=False,
+    )
+    assert refused.returncode == 4, refused.stdout + refused.stderr
+    assert "cannot be verified" in refused.stderr
+    assert "SONDER_ENGINE_BUNDLE_ALLOW_UNVERIFIED=1" in refused.stderr
+    assert str(bundle / "runtime") not in refused.stdout
+
+    env["SONDER_ENGINE_BUNDLE_ALLOW_UNVERIFIED"] = "1"
+    allowed = subprocess.run(
+        ["cmd", "/c", str(probe_bat)], env=env, cwd=str(tmp_path),
+        capture_output=True, text=True, timeout=60, check=False,
+    )
+    assert allowed.returncode == 0, allowed.stdout + allowed.stderr
+    assert "WITHOUT integrity verification" in allowed.stderr
+    assert f"PY={bundle / 'runtime' / 'python' / 'python.exe'}" in allowed.stdout
+    assert str(bundle / "runtime" / "ollama") in allowed.stdout
+
+
+def _posix_tool_dir(dest: Path) -> Path:
+    """PATH holding only the tools sonder-runtime.sh needs, and no Python.
+
+    The tests pass the script path as ``$0`` because sonder-runtime.sh finds
+    its root from ``dirname "$0"``, which a sourced script inherits.
+    """
+    import shutil
+
+    dest.mkdir(parents=True, exist_ok=True)
+    for tool in ("dirname", "uname"):
+        found = shutil.which(tool)
+        assert found, f"{tool} is required for the POSIX launcher test"
+        (dest / tool).symlink_to(found)
+    return dest
+
+
+@pytest.mark.skipif(os.name == "nt", reason="POSIX launcher")
+def test_sh_launcher_refuses_bundle_without_a_verifier_unless_opted_in(tmp_path):
+    """Review G03: sonder-runtime.sh fails closed with no trusted interpreter."""
+    import shutil
+    import subprocess
+
+    shell = shutil.which("sh")
+    assert shell, "sh is required for the POSIX launcher test"
+    root = _copy_launcher_tree(tmp_path / "root")
+    bundle = make_bundle(tmp_path / "bundle")
+    (bundle / "runtime" / "python" / "python3").chmod(0o755)
+    (bundle / "runtime" / "ollama" / "ollama").chmod(0o755)
+    tools = _posix_tool_dir(tmp_path / "tools")
+    env = _launcher_env(bundle, str(tools))
+    script = (
+        '. ./sonder-runtime.sh; rc=$?; echo "RC=$rc"; echo "PY=$SONDER_PYTHON"; '
+        'echo "PATH=$PATH"; exit $rc'
+    )
+
+    refused = subprocess.run(
+        [shell, "-c", script, str(root / "sonder-runtime.sh")], env=env, cwd=str(root),
+        capture_output=True, text=True, timeout=60, check=False,
+    )
+    assert refused.returncode == 4, refused.stdout + refused.stderr
+    assert "cannot be verified" in refused.stderr
+    assert str(bundle / "runtime") not in refused.stdout
+
+    env["SONDER_ENGINE_BUNDLE_ALLOW_UNVERIFIED"] = "1"
+    allowed = subprocess.run(
+        [shell, "-c", script, str(root / "sonder-runtime.sh")], env=env, cwd=str(root),
+        capture_output=True, text=True, timeout=60, check=False,
+    )
+    assert allowed.returncode == 0, allowed.stdout + allowed.stderr
+    assert "WITHOUT integrity verification" in allowed.stderr
+    assert f"PY={bundle / 'runtime' / 'python' / 'python3'}" in allowed.stdout
+    assert str(bundle / "runtime" / "ollama") in allowed.stdout
+
+
+@pytest.mark.skipif(os.name == "nt", reason="POSIX launcher")
+def test_sh_launcher_bundle_survives_a_real_interpreter_run(tmp_path):
+    """Review G03: sonder-runtime.sh stops the bundled Python writing bytecode."""
+    import shutil
+    import subprocess
+    import sys
+
+    shell = shutil.which("sh")
+    assert shell, "sh is required for the POSIX launcher test"
+    root = _copy_launcher_tree(tmp_path / "root")
+    bundle = make_bundle(tmp_path / "bundle")
+    (bundle / "runtime" / "python" / "python3").chmod(0o755)
+    (bundle / "runtime" / "ollama" / "ollama").chmod(0o755)
+    lib = bundle / "runtime" / "python" / "lib"
+    _seal_extra_file(bundle, "runtime/python/lib/sonder_bundle_probe.py", b"VALUE = 1\n")
+    tools = _posix_tool_dir(tmp_path / "tools")
+    host_dir = tmp_path / "host"
+    host_dir.mkdir()
+    (host_dir / "python3").symlink_to(sys.executable)
+    env = _launcher_env(bundle, str(host_dir) + os.pathsep + str(tools))
+    env["SONDER_TEST_INTERPRETER"] = sys.executable
+    script = (
+        '. ./sonder-runtime.sh || exit $?; echo "PY=$SONDER_PYTHON"; '
+        'echo "NOBYTECODE=${PYTHONDONTWRITEBYTECODE:-}"; '
+        f'"$SONDER_TEST_INTERPRETER" -c "import sys; sys.path.insert(0, \'{lib}\'); '
+        'import sonder_bundle_probe; assert sonder_bundle_probe.VALUE == 1"'
+    )
+
+    first = subprocess.run(
+        [shell, "-c", script, str(root / "sonder-runtime.sh")], env=env, cwd=str(root),
+        capture_output=True, text=True, timeout=60, check=False,
+    )
+    assert first.returncode == 0, first.stdout + first.stderr
+    assert f"PY={bundle / 'runtime' / 'python' / 'python3'}" in first.stdout
+    assert "NOBYTECODE=1" in first.stdout
+    assert not list(bundle.rglob("__pycache__")), "bundled interpreter wrote bytecode into the bundle"
+
+    second = subprocess.run(
+        [shell, "-c", script, str(root / "sonder-runtime.sh")], env=env, cwd=str(root),
+        capture_output=True, text=True, timeout=60, check=False,
+    )
+    assert second.returncode == 0, second.stdout + second.stderr
+    engine_bundle.load_engine_bundle(bundle, verify_hashes=True)

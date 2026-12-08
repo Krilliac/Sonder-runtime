@@ -31,7 +31,19 @@ if not defined SONDER_HOST_PYTHON for %%P in (python.exe py.exe) do if not defin
 )
 
 if not defined SONDER_ENGINE_ROOT goto :sonder_select_python
-if not defined SONDER_HOST_PYTHON goto :sonder_select_python
+if defined SONDER_HOST_PYTHON goto :sonder_verify_bundle
+rem No trusted interpreter can verify the bundle, and the bundled Python cannot
+rem vouch for itself. Refuse unless the operator opted in explicitly.
+if not "%SONDER_ENGINE_BUNDLE_ALLOW_UNVERIFIED%"=="1" goto :sonder_no_verifier
+echo [sonder] WARNING: SONDER_ENGINE_BUNDLE_ALLOW_UNVERIFIED=1: running engine bundle %SONDER_ENGINE_ROOT% WITHOUT integrity verification. 1>&2
+goto :sonder_select_python
+
+:sonder_no_verifier
+echo [sonder] ERROR: engine bundle %SONDER_ENGINE_ROOT% cannot be verified: no host or venv Python was found to check it. 1>&2
+echo [sonder] Install Python or set SONDER_PYTHON to a trusted interpreter. To run the bundle unverified, set SONDER_ENGINE_BUNDLE_ALLOW_UNVERIFIED=1. 1>&2
+goto :sonder_refuse_bundle
+
+:sonder_verify_bundle
 if defined SONDER_ENGINE_BUNDLE_PUBLIC_KEY (
   "%SONDER_HOST_PYTHON%" -I -B "%SONDER_RUNTIME_ROOT%runtime\engine_bundle.py" --verify "%SONDER_ENGINE_ROOT%" --public-key "%SONDER_ENGINE_BUNDLE_PUBLIC_KEY%"
 ) else (
@@ -39,6 +51,8 @@ if defined SONDER_ENGINE_BUNDLE_PUBLIC_KEY (
 )
 if not errorlevel 1 goto :sonder_select_python
 echo [sonder] ERROR: engine bundle failed integrity verification: %SONDER_ENGINE_ROOT% 1>&2
+
+:sonder_refuse_bundle
 set "SONDER_ENGINE_ROOT="
 set "SONDER_PYTHON="
 set "SONDER_OLLAMA_EXE="
@@ -48,7 +62,14 @@ exit /b 4
 
 :sonder_select_python
 set "SONDER_PYTHON=%SONDER_CONFIGURED_PYTHON%"
-if not defined SONDER_PYTHON if defined SONDER_ENGINE_ROOT if exist "%SONDER_ENGINE_ROOT%\runtime\python\python.exe" set "SONDER_PYTHON=%SONDER_ENGINE_ROOT%\runtime\python\python.exe"
+set "SONDER_BUNDLED_PYTHON_SELECTED="
+if not defined SONDER_PYTHON if defined SONDER_ENGINE_ROOT if exist "%SONDER_ENGINE_ROOT%\runtime\python\python.exe" set "SONDER_BUNDLED_PYTHON_SELECTED=1"
+if defined SONDER_BUNDLED_PYTHON_SELECTED set "SONDER_PYTHON=%SONDER_ENGINE_ROOT%\runtime\python\python.exe"
+rem The bundle ships its stdlib as .py files without bytecode and is sealed
+rem exactly, so a __pycache__ written into it would fail the next launch's
+rem verification. Never let the bundled interpreter write bytecode.
+if defined SONDER_BUNDLED_PYTHON_SELECTED set "PYTHONDONTWRITEBYTECODE=1"
+set "SONDER_BUNDLED_PYTHON_SELECTED="
 if not defined SONDER_PYTHON if defined SONDER_HOST_PYTHON set "SONDER_PYTHON=%SONDER_HOST_PYTHON%"
 
 if defined SONDER_ENGINE_ROOT if exist "%SONDER_ENGINE_ROOT%\runtime\ollama\ollama.exe" (

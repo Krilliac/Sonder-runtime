@@ -53,8 +53,18 @@ if [ -z "$sonder_host_python" ]; then
   sonder_host_python=$(command -v python3 2>/dev/null || command -v python 2>/dev/null || true)
 fi
 
-if [ -n "$SONDER_ENGINE_ROOT" ] && [ -n "$sonder_host_python" ]; then
-  sonder_verify_rc=0
+sonder_verify_rc=0
+if [ -n "$SONDER_ENGINE_ROOT" ] && [ -z "$sonder_host_python" ]; then
+  # No trusted interpreter can verify the bundle, and the bundled Python cannot
+  # vouch for itself. Refuse unless the operator opted in explicitly.
+  if [ "${SONDER_ENGINE_BUNDLE_ALLOW_UNVERIFIED:-}" = "1" ]; then
+    echo "[sonder] WARNING: SONDER_ENGINE_BUNDLE_ALLOW_UNVERIFIED=1: running engine bundle $SONDER_ENGINE_ROOT WITHOUT integrity verification." >&2
+  else
+    echo "[sonder] ERROR: engine bundle $SONDER_ENGINE_ROOT cannot be verified: no host or venv Python was found to check it." >&2
+    echo "[sonder] Install Python or set SONDER_PYTHON to a trusted interpreter. To run the bundle unverified, set SONDER_ENGINE_BUNDLE_ALLOW_UNVERIFIED=1." >&2
+    sonder_verify_rc=4
+  fi
+elif [ -n "$SONDER_ENGINE_ROOT" ]; then
   if [ -n "${SONDER_ENGINE_BUNDLE_PUBLIC_KEY:-}" ]; then
     "$sonder_host_python" -I -B "$SONDER_RUNTIME_ROOT/runtime/engine_bundle.py" \
       --verify "$SONDER_ENGINE_ROOT" --public-key "$SONDER_ENGINE_BUNDLE_PUBLIC_KEY" \
@@ -66,13 +76,15 @@ if [ -n "$SONDER_ENGINE_ROOT" ] && [ -n "$sonder_host_python" ]; then
   fi
   if [ "$sonder_verify_rc" -ne 0 ]; then
     echo "[sonder] ERROR: engine bundle failed integrity verification: $SONDER_ENGINE_ROOT" >&2
-    SONDER_ENGINE_ROOT=""
-    SONDER_PYTHON=""
-    SONDER_OLLAMA_EXE=""
-    unset sonder_platform sonder_arch sonder_identity sonder_configured_python sonder_host_python sonder_verify_rc candidate
-    unset sonder_native_home sonder_legacy_home
-    return 4 2>/dev/null || exit 4
   fi
+fi
+if [ "$sonder_verify_rc" -ne 0 ]; then
+  SONDER_ENGINE_ROOT=""
+  SONDER_PYTHON=""
+  SONDER_OLLAMA_EXE=""
+  unset sonder_platform sonder_arch sonder_identity sonder_configured_python sonder_host_python sonder_verify_rc candidate
+  unset sonder_native_home sonder_legacy_home
+  return 4 2>/dev/null || exit 4
 fi
 
 SONDER_PYTHON=$sonder_configured_python
@@ -82,7 +94,15 @@ if [ -z "$SONDER_PYTHON" ] && [ -n "$SONDER_ENGINE_ROOT" ]; then
     "$SONDER_ENGINE_ROOT/runtime/python/python3" \
     "$SONDER_ENGINE_ROOT/runtime/python/bin/python" \
     "$SONDER_ENGINE_ROOT/runtime/python/python"; do
-    if [ -x "$candidate" ]; then SONDER_PYTHON=$candidate; break; fi
+    if [ -x "$candidate" ]; then
+      SONDER_PYTHON=$candidate
+      # The bundle ships its stdlib as .py files without bytecode and is
+      # sealed exactly, so a __pycache__ written into it would fail the next
+      # launch's verification. Never let the bundled interpreter write bytecode.
+      PYTHONDONTWRITEBYTECODE=1
+      export PYTHONDONTWRITEBYTECODE
+      break
+    fi
   done
 fi
 if [ -z "$SONDER_PYTHON" ]; then
