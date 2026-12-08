@@ -93,3 +93,63 @@ def test_platform_entry_check_matches_the_domain_parser(entry):
     except ValueError:
         expected = False
     assert watched_job_entry_valid(entry, 26.0) is expected
+
+
+@pytest.mark.parametrize("bad_url", [
+    "http://ntfy.example.invalid/topic-s3cr3t",
+    "http://192.168.1.10/topic-s3cr3t",
+    "http://0.0.0.0:8080/topic-s3cr3t",
+])
+def test_remote_plaintext_http_ntfy_url_is_rejected_without_echo(tmp_path, bad_url):
+    with pytest.raises(ConfigError) as caught:
+        load(tmp_path, "[health_alerts]\nntfy = true\n", env={"SONDER_HEALTH_ALERT_NTFY_URL": bad_url})
+    assert "https" in str(caught.value).lower()
+    assert "s3cr3t" not in str(caught.value)
+
+
+@pytest.mark.parametrize("loopback_url", [
+    "http://127.0.0.1:8080/topic-local",
+    "http://localhost:8080/topic-local",
+    "http://[::1]:8080/topic-local",
+])
+def test_loopback_http_ntfy_url_is_allowed(tmp_path, loopback_url):
+    config = load(tmp_path, "[health_alerts]\nntfy = true\n", env={"SONDER_HEALTH_ALERT_NTFY_URL": loopback_url})
+    assert config.secrets.health_alert_ntfy_url == loopback_url
+
+
+def test_build_notifier_wires_config_redactor_for_secrets_and_paths(tmp_path):
+    from sonder_runtime.domain.health_alerts import Alert, AlertKind
+
+    secret_file = tmp_path / "private-key.txt"
+    secret_file.write_text("opaque-config-secret-xyz987\n", encoding="utf-8")
+    config = load(
+        tmp_path,
+        "[health_alerts]\nntfy = true\n",
+        env={
+            "SONDER_HEALTH_ALERT_NTFY_URL": URL,
+            "SONDER_API_KEY": "opaque-runtime-api-key-778899",
+            "SONDER_INFERENCE_API_KEY_FILE": str(secret_file),
+        },
+    )
+    fanout = build_notifier(config)
+    ntfy = next(ch for ch in fanout._channels if ch.channel == "ntfy")
+    captured = {}
+
+    def fake_post(url, body, headers, timeout):
+        captured["body"] = body.decode("utf-8")
+        captured["title"] = headers["Title"]
+        return 200
+
+    ntfy._post = fake_post
+    alert = Alert(
+        AlertKind.DOCTOR_CHECK,
+        "storage",
+        f"Failed reading {secret_file} with opaque-runtime-api-key-778899",
+        f"path={secret_file} state={config.state.home}\\memory.db key=opaque-config-secret-xyz987 api=opaque-runtime-api-key-778899",
+    )
+    (res,) = ntfy.send(alert)
+    assert res.delivered
+    for leaked in ("opaque-config-secret-xyz987", "opaque-runtime-api-key-778899", str(secret_file), config.state.home):
+        assert leaked not in captured["body"], (leaked, captured["body"])
+        assert leaked not in captured["title"], (leaked, captured["title"])
+

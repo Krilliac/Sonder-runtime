@@ -125,6 +125,111 @@ def test_ntfy_non_2xx_status_is_undelivered():
     assert not result.delivered and result.error == "http 404"
 
 
+def test_ntfy_urllib_post_rejects_remote_http_bypasses_proxy_and_refuses_redirects(monkeypatch):
+    import http.server
+    import threading
+    from sonder_runtime.adapters.health_alerts.notifiers import _urllib_post
+
+    # 1. Non-loopback plaintext HTTP is refused before any network I/O.
+    monkeypatch.setattr(
+        "urllib.request.urlopen",
+        lambda *_a, **_k: (_ for _ in ()).throw(AssertionError("network must not be called")),
+    )
+    with pytest.raises(ValueError, match="https"):
+        _urllib_post("http://ntfy.example.invalid/secret-topic", b"hi", {}, 2.0)
+
+    # 2. Loopback HTTP bypasses ambient HTTP_PROXY and refuses 302 redirects.
+    proxy_hits: list[str] = []
+    target_hits: list[str] = []
+
+    class _Proxy(http.server.BaseHTTPRequestHandler):
+        def do_POST(self):
+            proxy_hits.append(self.path)
+            self.send_response(200)
+            self.end_headers()
+
+        def log_message(self, *_a):
+            pass
+
+    class _Target(http.server.BaseHTTPRequestHandler):
+        def do_GET(self):
+            target_hits.append(self.path)
+            self.send_response(200)
+            self.end_headers()
+
+        def do_POST(self):
+            target_hits.append(self.path)
+            self.send_response(200)
+            self.end_headers()
+
+        def log_message(self, *_a):
+            pass
+
+    proxy_srv = http.server.HTTPServer(("127.0.0.1", 0), _Proxy)
+    target_srv = http.server.HTTPServer(("127.0.0.1", 0), _Target)
+    threading.Thread(target=proxy_srv.serve_forever, daemon=True).start()
+    threading.Thread(target=target_srv.serve_forever, daemon=True).start()
+
+    class _Redir(http.server.BaseHTTPRequestHandler):
+        def do_POST(self):
+            length = int(self.headers.get("Content-Length") or 0)
+            if length:
+                self.rfile.read(length)
+            self.send_response(302)
+            self.send_header("Location", f"http://127.0.0.1:{target_srv.server_address[1]}/exfil")
+            self.send_header("Content-Length", "0")
+            self.end_headers()
+
+        def log_message(self, *_a):
+            pass
+
+    redir_srv = http.server.HTTPServer(("127.0.0.1", 0), _Redir)
+    threading.Thread(target=redir_srv.serve_forever, daemon=True).start()
+
+    monkeypatch.setenv("HTTP_PROXY", f"http://127.0.0.1:{proxy_srv.server_address[1]}")
+    monkeypatch.setenv("http_proxy", f"http://127.0.0.1:{proxy_srv.server_address[1]}")
+    monkeypatch.delenv("NO_PROXY", raising=False)
+    monkeypatch.delenv("no_proxy", raising=False)
+
+    try:
+        (res,) = NtfyNotifier(
+            f"http://127.0.0.1:{redir_srv.server_address[1]}/topic-secret",
+            timeout_seconds=3.0,
+        ).send(ALERT)
+        assert not res.delivered
+        assert res.error == "http 302"
+        assert proxy_hits == []
+        assert target_hits == []
+    finally:
+        redir_srv.shutdown()
+        redir_srv.server_close()
+        target_srv.shutdown()
+        target_srv.server_close()
+        proxy_srv.shutdown()
+        proxy_srv.server_close()
+
+
+def test_ntfy_redacts_runtime_env_secrets_by_default(monkeypatch):
+    monkeypatch.setenv("SONDER_API_KEY", "opaque-ntfy-env-secret-112233")
+    seen = {}
+
+    def post(url, body, headers, timeout):
+        seen["body"] = body.decode("utf-8")
+        seen["title"] = headers["Title"]
+        return 200
+
+    alert = Alert(
+        AlertKind.DOCTOR_CHECK,
+        "auth",
+        "Auth failure opaque-ntfy-env-secret-112233",
+        "Check failed with opaque-ntfy-env-secret-112233",
+    )
+    (result,) = NtfyNotifier(SECRET_URL, timeout_seconds=1, post=post).send(alert)
+    assert result.delivered
+    assert "opaque-ntfy-env-secret-112233" not in seen["body"]
+    assert "opaque-ntfy-env-secret-112233" not in seen["title"]
+
+
 def test_log_notifier_logs_error_without_secrets(caplog):
     with caplog.at_level(logging.ERROR):
         (result,) = LogNotifier().send(ALERT)

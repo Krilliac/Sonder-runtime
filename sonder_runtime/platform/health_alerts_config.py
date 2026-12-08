@@ -3,11 +3,45 @@
 The ntfy push URL is secret-like and lives in ``Secrets.health_alert_ntfy_url``
 (``SONDER_HEALTH_ALERT_NTFY_URL``), never in this section or in TOML.
 """
+import ipaddress
 import re
+import urllib.parse
 from dataclasses import dataclass
 from typing import Any
 
 _HTTP_URL = re.compile(r"https?://[^\s/?#@]+(?:[/?#]\S*)?", re.IGNORECASE)
+
+
+def is_loopback_host(host: str | None) -> bool:
+    """True for ``localhost`` (optional trailing dot) or a loopback IP literal."""
+    text = (host or "").strip().lower()
+    if text.endswith("."):
+        text = text[:-1]
+    if not text:
+        return False
+    if text == "localhost":
+        return True
+    try:
+        return ipaddress.ip_address(text).is_loopback
+    except ValueError:
+        return False
+
+
+def ntfy_url_error(url: str) -> str | None:
+    """Return a URL-free validation error if ``url`` is not a safe ntfy target."""
+    if not _HTTP_URL.fullmatch(url):
+        return "SONDER_HEALTH_ALERT_NTFY_URL must be an http(s) URL"
+    try:
+        parsed = urllib.parse.urlsplit(url)
+        host = parsed.hostname
+        _ = parsed.port
+    except ValueError:
+        return "SONDER_HEALTH_ALERT_NTFY_URL must be a valid http(s) URL"
+    if not host or parsed.username is not None or parsed.password is not None or "%" in parsed.netloc:
+        return "SONDER_HEALTH_ALERT_NTFY_URL must be a valid http(s) URL without credentials"
+    if parsed.scheme.lower() == "http" and not is_loopback_host(host):
+        return "SONDER_HEALTH_ALERT_NTFY_URL must use https for non-loopback hosts"
+    return None
 
 
 def watched_job_entry_valid(entry: str, default_window_hours: float) -> bool:
@@ -81,7 +115,8 @@ def health_alerts_errors(config: Any) -> list[str]:
     if c.ntfy and not url:
         errors.append("[health_alerts] ntfy enabled but SONDER_HEALTH_ALERT_NTFY_URL is not set")
     if url:
-        if not _HTTP_URL.fullmatch(url):
+        url_err = ntfy_url_error(url)
+        if url_err is not None:
             # The URL itself is never echoed.
-            errors.append("SONDER_HEALTH_ALERT_NTFY_URL must be an http(s) URL")
+            errors.append(url_err)
     return errors

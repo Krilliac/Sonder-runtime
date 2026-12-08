@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 from collections.abc import Mapping
+from pathlib import Path
 
 from sonder_runtime.adapters.health_alerts.notifiers import (
     FanoutNotifier,
@@ -22,6 +23,7 @@ from sonder_runtime.application.ports.health_alerts import Notifier
 from sonder_runtime.domain.health_alerts import parse_watched_task
 from sonder_runtime.platform import paths
 from sonder_runtime.platform.config import SonderConfig
+from sonder_runtime.platform.logging import redactor_for_config
 
 
 def build_notifier(config: SonderConfig) -> Notifier:
@@ -30,8 +32,17 @@ def build_notifier(config: SonderConfig) -> Notifier:
     if settings.toast:
         channels.append(ToastNotifier(timeout_seconds=settings.timeout_seconds))
     if settings.ntfy and config.secrets.health_alert_ntfy_url:
+        home_prefixes: list[str] = []
+        for raw_dir in (getattr(getattr(config, "state", None), "home", ""), str(Path.home())):
+            if raw_dir:
+                p = Path(raw_dir)
+                home_prefixes.extend((str(p), p.as_posix()))
         channels.append(NtfyNotifier(
-            config.secrets.health_alert_ntfy_url, timeout_seconds=settings.timeout_seconds))
+            config.secrets.health_alert_ntfy_url,
+            timeout_seconds=settings.timeout_seconds,
+            redactor=redactor_for_config(config),
+            path_prefixes=tuple(dict.fromkeys(p for p in home_prefixes if len(p) > 3)),
+        ))
     return FanoutNotifier(channels)
 
 
