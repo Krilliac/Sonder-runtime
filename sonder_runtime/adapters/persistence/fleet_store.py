@@ -31,8 +31,13 @@ import time
 import uuid
 from pathlib import Path
 
-from sonder_runtime.adapters import memory_store as _memory_store
-from sonder_runtime.adapters import secrets as _sonder_secrets
+from sonder_runtime.adapters.memory_store import (
+    redact_text_for_storage as _redact_text_for_storage,
+)
+from sonder_runtime.adapters.secrets import (
+    RotationError as _SecretRotationError,
+    _create_private_if_missing,
+)
 from sonder_runtime.domain.automation import state_machine as _sm
 from sonder_runtime.platform import paths as _platform_paths
 from sonder_runtime.platform import private_files as _private_files
@@ -285,13 +290,13 @@ def local_principal_credentials() -> tuple[str, str]:
             }
             serialized = json.dumps(payload, sort_keys=True) + "\n"
             try:
-                created = _sonder_secrets._create_private_if_missing(path, serialized)
+                created = _create_private_if_missing(path, serialized)
                 if os.name == "nt":
                     if not _private_files.protect_private_file_windows(path):
                         raise RuntimeError("invalid fleet principal credential file")
                 else:
                     _private_files.restrict_to_owner(path)
-            except _sonder_secrets.RotationError as exc:
+            except _SecretRotationError as exc:
                 raise RuntimeError("invalid fleet principal credential file") from exc
             if not created:
                 continue
@@ -308,7 +313,7 @@ def _redact_text(value) -> str:
     text = str(value or "")
     if not text:
         return ""
-    return str(_memory_store.redact_text_for_storage(text) or "")
+    return str(_redact_text_for_storage(text) or "")
 
 
 def _clamp_text(value, limit: int) -> str:

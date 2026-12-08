@@ -5,7 +5,6 @@ import atexit
 import contextlib
 import ctypes
 import itertools
-import json
 import logging
 import os
 import re

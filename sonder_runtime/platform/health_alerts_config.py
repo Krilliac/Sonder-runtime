@@ -5,11 +5,53 @@ The ntfy push URL is secret-like and lives in ``Secrets.health_alert_ntfy_url``
 """
 import ipaddress
 import re
-import urllib.parse
 from dataclasses import dataclass
 from typing import Any
 
 _HTTP_URL = re.compile(r"https?://[^\s/?#@]+(?:[/?#]\S*)?", re.IGNORECASE)
+
+
+def _parse_url_host(url: str) -> tuple[str, str] | None:
+    """Parse ``(scheme_lower, host)`` for an http(s) URL without importing urllib."""
+    scheme, sep, rest = url.partition("://")
+    if not sep:
+        return None
+    scheme_l = scheme.lower()
+    if scheme_l not in ("http", "https"):
+        return None
+    end = len(rest)
+    for ch in ("/", "?", "#"):
+        idx = rest.find(ch)
+        if 0 <= idx < end:
+            end = idx
+    netloc = rest[:end]
+    if not netloc or "@" in netloc or "%" in netloc or "\\" in netloc:
+        return None
+    if netloc.startswith("["):
+        close = netloc.find("]")
+        if close <= 1:
+            return None
+        host = netloc[1:close]
+        port_part = netloc[close + 1 :]
+        if port_part:
+            if not port_part.startswith(":") or not port_part[1:].isdigit():
+                return None
+            if not (1 <= int(port_part[1:]) <= 65535):
+                return None
+        try:
+            ipaddress.ip_address(host)
+        except ValueError:
+            return None
+        return scheme_l, host
+    if "[" in netloc or "]" in netloc:
+        return None
+    host, colon, port_str = netloc.partition(":")
+    if colon:
+        if ":" in port_str or not port_str.isdigit() or not (1 <= int(port_str) <= 65535):
+            return None
+    if not host:
+        return None
+    return scheme_l, host
 
 
 def is_loopback_host(host: str | None) -> bool:
@@ -31,15 +73,11 @@ def ntfy_url_error(url: str) -> str | None:
     """Return a URL-free validation error if ``url`` is not a safe ntfy target."""
     if not _HTTP_URL.fullmatch(url):
         return "SONDER_HEALTH_ALERT_NTFY_URL must be an http(s) URL"
-    try:
-        parsed = urllib.parse.urlsplit(url)
-        host = parsed.hostname
-        _ = parsed.port
-    except ValueError:
-        return "SONDER_HEALTH_ALERT_NTFY_URL must be a valid http(s) URL"
-    if not host or parsed.username is not None or parsed.password is not None or "%" in parsed.netloc:
+    parsed = _parse_url_host(url)
+    if parsed is None:
         return "SONDER_HEALTH_ALERT_NTFY_URL must be a valid http(s) URL without credentials"
-    if parsed.scheme.lower() == "http" and not is_loopback_host(host):
+    scheme_l, host = parsed
+    if scheme_l == "http" and not is_loopback_host(host):
         return "SONDER_HEALTH_ALERT_NTFY_URL must use https for non-loopback hosts"
     return None
 

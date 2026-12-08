@@ -23,7 +23,9 @@ import time
 import uuid
 from pathlib import Path
 
-from sonder_runtime.adapters import memory_store as _memory_store
+from sonder_runtime.adapters.memory_store import (
+    redact_text_for_storage as _redact_text_for_storage,
+)
 from sonder_runtime.adapters.process_liveness import pid_alive as _process_pid_alive
 from sonder_runtime.domain.automation import state_machine as _sm
 from sonder_runtime.domain.security.redaction import redact_structure as _redact_structure
@@ -141,13 +143,13 @@ def _clamp_text(value, limit: int) -> str:
     text = str(value or "")
     if not text:
         return ""
-    return str(_memory_store.redact_text_for_storage(text) or "")[:limit]
+    return str(_redact_text_for_storage(text) or "")[:limit]
 
 
 def _json_text(value, limit=MAX_PLAN_CHARS) -> str:
     safe_value = _redact_structure(
         value,
-        redact=lambda s: str(_memory_store.redact_text_for_storage(s) or ""),
+        redact=lambda s: str(_redact_text_for_storage(s) or ""),
         sensitive_keys=False,
     )
     text = json.dumps(safe_value, ensure_ascii=False, sort_keys=True)
