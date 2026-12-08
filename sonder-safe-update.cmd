@@ -119,34 +119,90 @@ popd >nul
 exit /b 1
 
 :drop_stash
+rem Resolve and drop our stash entry while holding the lock every Sonder
+rem updater of this repository shares (sibling worktrees and
+rem runtime/safe_update.py): the directory sonder-safe-update-stash.lock.d in
+rem the Git common dir, created with mkdir, which is atomic. Without the lock
+rem the backup stash is kept rather than risk dropping another entry.
 set "COMMON_DIR="
 for /f "delims=" %%D in ('git rev-parse --git-common-dir 2^>nul') do set "COMMON_DIR=%%D"
-set "STASH_LOCK_DIR="
-set "STASH_LOCK_HELD=0"
-if defined COMMON_DIR set "STASH_LOCK_DIR=%COMMON_DIR%\sonder-safe-update-stash.lock.d"
-if defined STASH_LOCK_DIR for /l %%T in (1,1,50) do call :try_stash_lock
-set "STASH_INDEX=0"
-set "STASH_DROPPED=0"
-for /f "delims=" %%S in ('git stash list --format^=%%H') do call :drop_if_ours %%S
-if "%STASH_LOCK_HELD%"=="1" rmdir "%STASH_LOCK_DIR%" >nul 2>nul
+if not defined COMMON_DIR goto stash_lock_unavailable
+set "STASH_LOCK_DIR=%COMMON_DIR:/=\%\sonder-safe-update-stash.lock.d"
+set "STASH_LOCK_WAIT=30"
+if defined SONDER_SAFE_UPDATE_STASH_LOCK_WAIT set /a STASH_LOCK_WAIT=SONDER_SAFE_UPDATE_STASH_LOCK_WAIT
+mkdir "%STASH_LOCK_DIR%" >nul 2>nul && goto stash_lock_held
+call :clear_stale_stash_lock
+set "STASH_LOCK_TRIES=0"
+:stash_lock_wait
+mkdir "%STASH_LOCK_DIR%" >nul 2>nul && goto stash_lock_held
+if %STASH_LOCK_TRIES% GEQ %STASH_LOCK_WAIT% goto stash_lock_unavailable
+set /a STASH_LOCK_TRIES+=1
+rem About one second per try.
+ping -n 2 127.0.0.1 >nul
+goto stash_lock_wait
+
+:stash_lock_unavailable
+echo NOTICE: could not take the stash lock, so your backup stash %STASH_SHA% was kept.
+echo When no other update is running, drop it by hand. Run: git stash list
 exit /b 0
 
-:try_stash_lock
-if "%STASH_LOCK_HELD%"=="1" exit /b 0
-mkdir "%STASH_LOCK_DIR%" 2>nul
-if not errorlevel 1 set "STASH_LOCK_HELD=1"
+:stash_lock_held
+rem Parse "Dropped stash@{n} (sha)" in a fixed locale.
+set "LC_ALL=C"
+set "STASH_DROP_TRIES=0"
+:drop_stash_retry
+set /a STASH_DROP_TRIES+=1
+set "STASH_INDEX=0"
+set "STASH_DROPPED=0"
+set "STASH_SHIFTED=0"
+set "DROPPED_SHA="
+for /f "delims=" %%S in ('git stash list --format^=%%H') do call :drop_if_ours %%S
+rem The substring test lives in a subroutine: %VAR:~n,m% on an undefined
+rem variable breaks the parse of the whole line.
+if defined DROPPED_SHA call :check_dropped_sha
+if "%STASH_SHIFTED%"=="1" if %STASH_DROP_TRIES% LSS 5 goto drop_stash_retry
+if "%STASH_SHIFTED%"=="1" echo NOTICE: the stash list kept changing, so your backup stash %STASH_SHA% may have been kept. Run: git stash list
+rmdir "%STASH_LOCK_DIR%" >nul 2>nul
+exit /b 0
+
+:clear_stale_stash_lock
+rem A lock directory older than 300 seconds was left by a crashed updater
+rem (runtime/safe_update.py uses the same age).
+powershell -NoProfile -Command "$p = $env:STASH_LOCK_DIR; try { $d = Get-Item -LiteralPath $p -Force -ErrorAction Stop; if (((Get-Date) - $d.LastWriteTime).TotalSeconds -gt 300) { [IO.Directory]::Delete($d.FullName) } } catch { }" >nul 2>nul
+exit /b 0
+
+:check_dropped_sha
+rem Only a full object id (40+ characters) other than ours is an entry to restore.
+if "%DROPPED_SHA:~39,1%"=="" exit /b 0
+if /I "%DROPPED_SHA%"=="%STASH_SHA%" exit /b 0
+goto restore_foreign_stash
+
+:restore_foreign_stash
+rem A process outside the lock changed the stack between resolve and drop, so
+rem the drop removed another entry. Put it back, then retry our own drop.
+set "STASH_SHIFTED=1"
+git stash store -m "sonder safe-update restored stash %DROPPED_SHA%" %DROPPED_SHA% >nul 2>nul
+if errorlevel 1 (
+  echo WARNING: a concurrent stash entry %DROPPED_SHA% was dropped and could not be restored. Recover it with: git stash store %DROPPED_SHA%
+  exit /b 0
+)
+echo NOTICE: restored stash entry %DROPPED_SHA%, which a concurrent stash change made this update drop.
 exit /b 0
 
 :drop_if_ours
 if "%STASH_DROPPED%"=="1" exit /b 0
+if "%STASH_SHIFTED%"=="1" exit /b 0
 if not "%~1"=="%STASH_SHA%" (
   set /a STASH_INDEX+=1
   exit /b 0
 )
 set "VERIFY_SHA="
 for /f "delims=" %%V in ('git rev-parse -q --verify "stash@{%STASH_INDEX%}" 2^>nul') do set "VERIFY_SHA=%%V"
-if defined VERIFY_SHA if not "%VERIFY_SHA%"=="%STASH_SHA%" exit /b 0
-git stash drop "stash@{%STASH_INDEX%}" >nul 2>nul
+if defined VERIFY_SHA if not "%VERIFY_SHA%"=="%STASH_SHA%" (
+  set "STASH_SHIFTED=1"
+  exit /b 0
+)
+for /f "tokens=3 delims=() " %%D in ('git stash drop "stash@{%STASH_INDEX%}" 2^>nul') do set "DROPPED_SHA=%%D"
 set "STASH_DROPPED=1"
 exit /b 0
 

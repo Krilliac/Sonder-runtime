@@ -19,6 +19,9 @@ GIT_NETWORK_TIMEOUT_SECONDS = 300
 TIMEOUT_EXIT_CODE = 124
 _STASH_LOCK_TIMEOUT_SECONDS = 30.0
 _STASH_LOCK_STALE_SECONDS = 300.0
+# Shared with sonder-safe-update.cmd: a directory in git-common-dir, because
+# mkdir is the one atomic exclusive-create step both Python and cmd.exe have.
+STASH_LOCK_NAME = "sonder-safe-update-stash.lock.d"
 _DROPPED_SHA_RE = re.compile(r"Dropped\s+\S+\s+\(([0-9a-fA-F]{40})\)")
 
 
@@ -88,31 +91,34 @@ def _stash_ref_for_sha(repo, sha):
 
 @contextlib.contextmanager
 def _repo_stash_lock(repo):
-    """Serialize stash resolve+drop across worktrees sharing ``git-common-dir``."""
+    """Hold the stash lock shared by every updater of this repository.
+
+    Yields True while the lock is held and False when it could not be taken
+    (git-common-dir unknown, another updater still holding it at the deadline,
+    or a filesystem error).  Callers must not touch the shared stash stack on
+    False.  A lock directory older than ``_STASH_LOCK_STALE_SECONDS`` was left
+    by a crashed updater and is removed.
+    """
     code, out = run(["rev-parse", "--git-common-dir"], repo)
     if code != 0 or not out.strip():
-        yield
+        yield False
         return
     common_dir = Path(out.strip())
     if not common_dir.is_absolute():
         common_dir = (Path(repo) / common_dir).resolve()
-    lock_path = common_dir / "sonder-safe-update-stash.lock"
+    lock_dir = common_dir / STASH_LOCK_NAME
     deadline = time.monotonic() + _STASH_LOCK_TIMEOUT_SECONDS
     acquired = False
     while True:
         try:
-            fd = os.open(str(lock_path), os.O_CREAT | os.O_EXCL | os.O_RDWR)
-            try:
-                os.write(fd, f"{os.getpid()}\n".encode("ascii"))
-            finally:
-                os.close(fd)
+            os.mkdir(lock_dir)
             acquired = True
             break
         except FileExistsError:
             try:
-                age = time.time() - lock_path.stat().st_mtime
+                age = time.time() - lock_dir.stat().st_mtime
                 if age > _STASH_LOCK_STALE_SECONDS:
-                    lock_path.unlink(missing_ok=True)
+                    os.rmdir(lock_dir)
                     continue
             except OSError:
                 pass
@@ -122,18 +128,29 @@ def _repo_stash_lock(repo):
         except OSError:
             break
     try:
-        yield
+        yield acquired
     finally:
         if acquired:
             with contextlib.suppress(OSError):
-                lock_path.unlink(missing_ok=True)
+                os.rmdir(lock_dir)
 
 
 def _drop_stash_by_sha(repo, stash_sha):
-    """Drop exactly *stash_sha* under a repo lock, recovering any raced entry."""
+    """Drop exactly *stash_sha* under the repo lock, recovering any raced entry.
+
+    Returns False, keeping the stash, when the lock cannot be taken or the
+    drop does not settle; the user is told the backup stash was kept.
+    """
     if not stash_sha:
         return True
-    with _repo_stash_lock(repo):
+    with _repo_stash_lock(repo) as locked:
+        if not locked:
+            print(
+                "NOTICE: could not take the stash lock, so your backup stash "
+                f"{stash_sha} was kept. When no other update is running, drop "
+                "it by hand. Run: git stash list"
+            )
+            return False
         for _ in range(5):
             ref = _stash_ref_for_sha(repo, stash_sha)
             if ref is None:
@@ -158,6 +175,10 @@ def _drop_stash_by_sha(repo, stash_sha):
                 return True
             if code == 0 and _stash_ref_for_sha(repo, stash_sha) is None:
                 return True
+    print(
+        f"NOTICE: the stash list kept changing, so your backup stash {stash_sha} "
+        "may have been kept. Run: git stash list"
+    )
     return False
 
 

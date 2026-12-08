@@ -210,11 +210,12 @@ def test_git_calls_are_bounded_by_a_timeout(monkeypatch):
     assert "timed out" in out
 
 
-def _seed_with_cmd_script(tmp_path):
+def _seed_with_cmd_script(tmp_path, script_text=None):
     """Seed repos whose tracked tree carries sonder-safe-update.cmd.
 
     The Windows script updates the checkout it lives in (``%~dp0``), so it
     must be a tracked file; an untracked copy would be stashed mid-run.
+    ``script_text`` replaces the script's content (for shimmed variants).
     """
     from pathlib import Path
 
@@ -227,8 +228,11 @@ def _seed_with_cmd_script(tmp_path):
     git(work, "config", "user.email", "test@example.com")
     git(work, "config", "user.name", "Test User")
     git(work, "config", "core.autocrlf", "false")
+    script_bytes = (
+        script.read_bytes() if script_text is None else script_text.encode("utf-8")
+    )
     (work / "sonder-safe-update.cmd").write_bytes(
-        script.read_bytes().replace(b"\r\n", b"\n").replace(b"\n", b"\r\n")
+        script_bytes.replace(b"\r\n", b"\n").replace(b"\n", b"\r\n")
     )
     (work / "README.md").write_text("one\n", encoding="utf-8")
     git(work, "add", "README.md", "sonder-safe-update.cmd")
@@ -309,6 +313,7 @@ def test_windows_script_identifies_own_stash_after_concurrent_push(checkout_tmp_
         "echo %*>> calls.log\n"
         'if "%1 %2"=="rev-parse --is-inside-work-tree" goto inside\n'
         'if "%1 %2"=="rev-parse HEAD" goto head\n'
+        'if "%1 %2"=="rev-parse --git-common-dir" goto commondir\n'
         'if "%1 %2"=="symbolic-ref --quiet" goto branch\n'
         'if "%1 %2"=="status --porcelain" goto status\n'
         'if "%1 %2"=="stash push" goto push\n'
@@ -320,6 +325,9 @@ def test_windows_script_identifies_own_stash_after_concurrent_push(checkout_tmp_
         "exit /b 0\n"
         ":head\n"
         "echo prehead\n"
+        "exit /b 0\n"
+        ":commondir\n"
+        "echo .\n"
         "exit /b 0\n"
         ":branch\n"
         "echo main\n"
@@ -506,3 +514,168 @@ def test_windows_script_fetch_fail_branch_guard_hooks_and_unique_temp(tmp_path):
     assert proc_hook.returncode == 0, proc_hook.stdout + proc_hook.stderr
     assert not marker.exists(), "repo-local Git hook executed during sonder-safe-update.cmd"
     assert (clone_hook / "README.md").read_text(encoding="utf-8") == "two\n"
+
+
+def _stash_lock_dir(clone):
+    return clone / ".git" / safe_update.STASH_LOCK_NAME
+
+
+def _age_path(path, seconds):
+    old = path.stat().st_mtime - seconds
+    os.utime(path, (old, old))
+
+
+def test_python_keeps_backup_stash_when_stash_lock_is_held(tmp_path, monkeypatch, capsys):
+    """Review G03: without the stash lock the drop must not run unlocked."""
+    if shutil.which("git") is None:
+        return
+    clone = _seed_repos(tmp_path)
+    (clone / "local.txt").write_text("keep me\n", encoding="utf-8")
+    lock_dir = _stash_lock_dir(clone)
+    lock_dir.mkdir()
+    monkeypatch.setattr(safe_update, "_STASH_LOCK_TIMEOUT_SECONDS", 0.3)
+
+    assert safe_update.main(["--repo", str(clone)]) == 0
+
+    out = capsys.readouterr().out
+    assert "could not take the stash lock" in out
+    assert (clone / "README.md").read_text(encoding="utf-8") == "two\n"
+    assert (clone / "local.txt").read_text(encoding="utf-8") == "keep me\n"
+    assert "sonder gui update backup" in git(clone, "stash", "list").stdout
+    assert lock_dir.is_dir(), "another updater's lock must not be removed"
+
+
+def test_python_clears_a_stale_stash_lock(tmp_path):
+    """Review G03: a lock left by a crashed updater does not block forever."""
+    if shutil.which("git") is None:
+        return
+    clone = _seed_repos(tmp_path)
+    (clone / "local.txt").write_text("keep me\n", encoding="utf-8")
+    lock_dir = _stash_lock_dir(clone)
+    lock_dir.mkdir()
+    _age_path(lock_dir, safe_update._STASH_LOCK_STALE_SECONDS + 60)
+
+    assert safe_update.main(["--repo", str(clone)]) == 0
+
+    assert (clone / "local.txt").read_text(encoding="utf-8") == "keep me\n"
+    assert "sonder gui update backup" not in git(clone, "stash", "list").stdout
+    assert not lock_dir.exists()
+
+
+def test_cmd_and_python_updaters_share_one_stash_lock():
+    """Review G03: both updaters must block each other on the same lock."""
+    script_text = (
+        Path(__file__).resolve().parents[1] / "sonder-safe-update.cmd"
+    ).read_text(encoding="utf-8")
+    assert safe_update.STASH_LOCK_NAME.endswith(".lock.d")
+    assert "\\" + safe_update.STASH_LOCK_NAME + '"' in script_text
+    assert 'mkdir "%STASH_LOCK_DIR%"' in script_text
+
+
+@pytest.mark.skipif(sys.platform != "win32", reason="cmd.exe script")
+def test_windows_script_keeps_backup_stash_when_stash_lock_is_held(tmp_path):
+    """Review G03: the .cmd waits for the lock, then keeps the stash on timeout."""
+    if shutil.which("git") is None:
+        return
+    clone = _seed_with_cmd_script(tmp_path)
+    (clone / "local.txt").write_text("keep me\n", encoding="utf-8")
+    lock_dir = _stash_lock_dir(clone)
+    lock_dir.mkdir()
+    env = os.environ.copy()
+    env["SONDER_SAFE_UPDATE_STASH_LOCK_WAIT"] = "2"
+
+    proc = subprocess.run(
+        ["cmd.exe", "/d", "/c", str(clone / "sonder-safe-update.cmd")],
+        cwd=str(tmp_path), env=env, text=True, capture_output=True,
+        timeout=300, check=False,
+    )
+
+    assert proc.returncode == 0, proc.stdout + proc.stderr
+    assert "could not take the stash lock" in proc.stdout
+    assert (clone / "README.md").read_text(encoding="utf-8") == "two\n"
+    assert (clone / "local.txt").read_text(encoding="utf-8") == "keep me\n"
+    assert "sonder gui update backup" in git(clone, "stash", "list").stdout
+    assert lock_dir.is_dir(), "another updater's lock must not be removed"
+
+
+@pytest.mark.skipif(sys.platform != "win32", reason="cmd.exe script")
+def test_windows_script_clears_a_stale_stash_lock(tmp_path):
+    """Review G03: the .cmd removes a lock left by a crashed updater."""
+    if shutil.which("git") is None:
+        return
+    clone = _seed_with_cmd_script(tmp_path)
+    (clone / "local.txt").write_text("keep me\n", encoding="utf-8")
+    lock_dir = _stash_lock_dir(clone)
+    lock_dir.mkdir()
+    _age_path(lock_dir, safe_update._STASH_LOCK_STALE_SECONDS + 60)
+    env = os.environ.copy()
+    env["SONDER_SAFE_UPDATE_STASH_LOCK_WAIT"] = "2"
+
+    proc = subprocess.run(
+        ["cmd.exe", "/d", "/c", str(clone / "sonder-safe-update.cmd")],
+        cwd=str(tmp_path), env=env, text=True, capture_output=True,
+        timeout=300, check=False,
+    )
+
+    assert proc.returncode == 0, proc.stdout + proc.stderr
+    assert "could not take the stash lock" not in proc.stdout
+    assert (clone / "local.txt").read_text(encoding="utf-8") == "keep me\n"
+    assert "sonder gui update backup" not in git(clone, "stash", "list").stdout
+    assert not lock_dir.exists()
+
+
+@pytest.mark.skipif(sys.platform != "win32", reason="cmd.exe script")
+def test_windows_script_restores_a_stash_raced_into_its_drop(tmp_path):
+    """Review G03: a foreign stash pushed between resolve and drop is put back.
+
+    A git shim pushes a stash from a sibling worktree right before the
+    script's first ``stash drop`` reaches Git, so the positional drop removes
+    the foreign entry; the script must restore it and drop its own.
+    """
+    real_git = shutil.which("git")
+    if real_git is None:
+        return
+    script = Path(__file__).resolve().parents[1] / "sonder-safe-update.cmd"
+    # A batch script must use CALL when its Git executable is a test .cmd shim.
+    clone = _seed_with_cmd_script(
+        tmp_path, script.read_text(encoding="utf-8").replace("git ", "call git ")
+    )
+    sibling = tmp_path / "sibling-wt"
+    git(clone, "worktree", "add", "-b", "other-session", str(sibling))
+    (sibling / "raced_foreign.txt").write_text("foreign raced content\n", encoding="utf-8")
+    (clone / "local.txt").write_text("keep me\n", encoding="utf-8")
+    shim = tmp_path / "shim"
+    shim.mkdir()
+    flag = tmp_path / "raced.flag"
+    (shim / "git.cmd").write_text(
+        "@echo off\r\n"
+        'if not "%1 %2"=="stash drop" goto forward\r\n'
+        f'if exist "{flag}" goto forward\r\n'
+        f'echo raced> "{flag}"\r\n'
+        f'pushd "{sibling}"\r\n'
+        f'"{real_git}" stash push --include-untracked -m "raced foreign session" >nul 2>nul\r\n'
+        "popd\r\n"
+        ":forward\r\n"
+        f'"{real_git}" %*\r\n'
+        "exit /b %ERRORLEVEL%\r\n",
+        encoding="utf-8",
+    )
+    env = os.environ.copy()
+    env["PATH"] = str(shim) + os.pathsep + env["PATH"]
+
+    proc = subprocess.run(
+        ["cmd.exe", "/d", "/c", str(clone / "sonder-safe-update.cmd")],
+        cwd=str(tmp_path), env=env, text=True, capture_output=True,
+        timeout=300, check=False,
+    )
+
+    assert proc.returncode == 0, proc.stdout + proc.stderr
+    assert flag.exists(), "the race was never injected"
+    assert (clone / "README.md").read_text(encoding="utf-8") == "two\n"
+    assert (clone / "local.txt").read_text(encoding="utf-8") == "keep me\n"
+    stashes = git(clone, "stash", "list").stdout
+    assert "sonder gui update backup" not in stashes
+    assert len(stashes.strip().splitlines()) == 1, stashes
+    raced = git(clone, "show", "stash@{0}^3:raced_foreign.txt").stdout
+    assert raced == "foreign raced content\n", "foreign stash was lost to drop TOCTOU"
+    assert not _stash_lock_dir(clone).exists()
