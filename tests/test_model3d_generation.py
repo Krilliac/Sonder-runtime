@@ -387,3 +387,13 @@ def test_serve_media_generation_errors_return_sanitized_message(monkeypatch):
     gif_msg = http_serve._format_media_generation_error("gif", OSError("disk full"))
     assert "gif generation failed" in gif_msg.lower()
     assert "disk full" not in gif_msg
+
+
+def test_m01_09_verify_model_download_ticket_handles_non_ascii_without_crashing():
+    valid = adapter.mint_model_download_ticket("sample-model.glb")
+    assert adapter.verify_model_download_ticket("sample-model.glb", valid) is True
+    # Non-ASCII signature previously raised TypeError in hmac.compare_digest(str, str).
+    assert adapter.verify_model_download_ticket("sample-model.glb", "9999999999." + "\u00e9" * 32) is False
+    # Non-ASCII Unicode digits (e.g. superscripts) previously passed isdigit() and raised ValueError.
+    assert adapter.verify_model_download_ticket("sample-model.glb", "\u00b2" * 10 + "." + "a" * 32) is False
+    assert adapter.verify_model_download_ticket("sample-model.glb", "9999999999." + "g" * 32) is False

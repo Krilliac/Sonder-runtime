@@ -244,7 +244,9 @@ class LauncherHTTPHandler(BaseHTTPRequestHandler):
             supplied = supplied[7:].strip()
         else:
             supplied = self.headers.get("X-Sonder-Launcher-Token", "").strip()
-        return bool(supplied) and hmac.compare_digest(supplied, expected)
+        return bool(supplied) and hmac.compare_digest(
+            supplied.encode("utf-8"), expected.encode("utf-8"),
+        )
 
     def _send(
         self,

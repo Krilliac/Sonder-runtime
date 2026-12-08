@@ -2139,3 +2139,30 @@ def test_m01_08_launcher_rejects_duplicate_framing_headers_and_deep_json(
     assert b" 400 " in resp_deep.split(b"\r\n", 1)[0]
     assert b"invalid JSON" in resp_deep
     assert controller.actions == []
+
+
+def test_m01_09_launcher_auth_handles_non_ascii_token_headers_without_crashing(
+    launcher_server,
+):
+    base, _token, _controller = launcher_server
+    parsed = urllib.parse.urlsplit(base)
+
+    for header_line in (
+        b"Authorization: Bearer " + b"\xe9" * 32 + b"\r\n",
+        b"X-Sonder-Launcher-Token: " + b"\xe9" * 32 + b"\r\n",
+    ):
+        with socket.create_connection((parsed.hostname, parsed.port), timeout=3) as client:
+            client.sendall(
+                b"GET /v1/launcher/status HTTP/1.1\r\n"
+                b"Host: 127.0.0.1\r\n"
+                + header_line
+                + b"Connection: close\r\n\r\n"
+            )
+            response = b""
+            while True:
+                chunk = client.recv(4096)
+                if not chunk:
+                    break
+                response += chunk
+        assert response, "server dropped connection on non-ASCII auth header"
+        assert b" 401 " in response.split(b"\r\n", 1)[0]
