@@ -212,6 +212,112 @@ def test_git_diff_refuses_credential_path_and_filters_unfiltered_diff(tmp_path: 
     assert ".env" not in unfiltered.output
 
 
+@pytest.mark.skipif(shutil.which("git") is None, reason="git not installed")
+@pytest.mark.parametrize("staged", [False, True])
+def test_git_diff_filters_secrets_when_path_is_a_directory(tmp_path: Path, staged: bool):
+    """M01-03: passing path='.' or a subdirectory must still filter tracked secret diffs."""
+    ws = tmp_path / "repo"
+    ws.mkdir()
+    subprocess.run(["git", "init", "-q"], cwd=ws, check=True, capture_output=True)
+    subprocess.run(["git", "config", "user.email", "t@example.com"], cwd=ws, check=True, capture_output=True)
+    subprocess.run(["git", "config", "user.name", "Test"], cwd=ws, check=True, capture_output=True)
+    subprocess.run(["git", "config", "commit.gpgSign", "false"], cwd=ws, check=True, capture_output=True)
+    (ws / "sub").mkdir()
+    (ws / "app.py").write_text("x = 1\n", encoding="utf-8")
+    (ws / ".env").write_text("API_KEY=old\n", encoding="utf-8")
+    (ws / "sub" / "ok.py").write_text("sub_ok = 1\n", encoding="utf-8")
+    (ws / "sub" / ".env").write_text("SUB_KEY=old\n", encoding="utf-8")
+    subprocess.run(["git", "add", "."], cwd=ws, check=True, capture_output=True)
+    subprocess.run(["git", "commit", "-q", "-m", "init"], cwd=ws, check=True, capture_output=True)
+
+    (ws / "app.py").write_text("x = 2\n", encoding="utf-8")
+    (ws / ".env").write_text("API_KEY=SUPER_SECRET_ROOT\n", encoding="utf-8")
+    (ws / "sub" / "ok.py").write_text("sub_ok = 2\n", encoding="utf-8")
+    (ws / "sub" / ".env").write_text("SUB_KEY=SUPER_SECRET_SUB\n", encoding="utf-8")
+    if staged:
+        subprocess.run(["git", "add", "."], cwd=ws, check=True, capture_output=True)
+
+    policy = ClientAgentPolicy(workspace_root=ws, mode="plan")
+
+    dot = execute_client_tool("git_diff", {"path": ".", "staged": staged}, policy=policy)
+    assert dot.ok is True, dot.error
+    assert "+x = 2" in dot.output
+    assert "+sub_ok = 2" in dot.output
+    assert "SUPER_SECRET_ROOT" not in dot.output
+    assert "SUPER_SECRET_SUB" not in dot.output
+    assert ".env" not in dot.output
+
+    sub = execute_client_tool("git_diff", {"path": "sub", "staged": staged}, policy=policy)
+    assert sub.ok is True, sub.error
+    assert "+sub_ok = 2" in sub.output
+    assert "SUPER_SECRET_SUB" not in sub.output
+    assert ".env" not in sub.output
+
+
+@pytest.mark.skipif(shutil.which("git") is None, reason="git not installed")
+@pytest.mark.parametrize(
+    "git_cfg",
+    [
+        [("diff.mnemonicPrefix", "true")],
+        [("diff.noprefix", "true")],
+        [("diff.srcPrefix", "src/"), ("diff.dstPrefix", "dst/")],
+        [("color.diff", "always"), ("color.ui", "always")],
+    ],
+)
+def test_git_diff_filters_secrets_under_custom_diff_config(tmp_path: Path, git_cfg: list[tuple[str, str]]):
+    """M01-03: mnemonicPrefix, noprefix, custom src/dstPrefix, and forced color must not bypass filtering."""
+    ws = tmp_path / "repo"
+    ws.mkdir()
+    subprocess.run(["git", "init", "-q"], cwd=ws, check=True, capture_output=True)
+    subprocess.run(["git", "config", "user.email", "t@example.com"], cwd=ws, check=True, capture_output=True)
+    subprocess.run(["git", "config", "user.name", "Test"], cwd=ws, check=True, capture_output=True)
+    subprocess.run(["git", "config", "commit.gpgSign", "false"], cwd=ws, check=True, capture_output=True)
+    (ws / "app.py").write_text("x = 1\n", encoding="utf-8")
+    (ws / ".env").write_text("API_KEY=old\n", encoding="utf-8")
+    subprocess.run(["git", "add", "."], cwd=ws, check=True, capture_output=True)
+    subprocess.run(["git", "commit", "-q", "-m", "init"], cwd=ws, check=True, capture_output=True)
+
+    for key, value in git_cfg:
+        subprocess.run(["git", "config", key, value], cwd=ws, check=True, capture_output=True)
+
+    (ws / "app.py").write_text("x = 2\n", encoding="utf-8")
+    (ws / ".env").write_text("API_KEY=SUPER_SECRET_CFG\n", encoding="utf-8")
+
+    policy = ClientAgentPolicy(workspace_root=ws, mode="plan")
+
+    for args in ({}, {"path": "."}):
+        res = execute_client_tool("git_diff", args, policy=policy)
+        assert res.ok is True, (git_cfg, args, res.error)
+        assert "+x = 2" in res.output
+        assert "SUPER_SECRET_CFG" not in res.output
+        assert ".env" not in res.output
+
+
+def test_filter_git_diff_secrets_handles_quoting_combined_diffs_and_fails_closed(tmp_path: Path):
+    """M01-03: unparseable headers, C-quoted secret paths, and combined diffs must fail closed."""
+    from sonder_runtime.interfaces.client_agent import executor as executor_mod
+
+    diff_text = (
+        "diff --git i/.env w/.env\n"
+        "+LEAK_UNPARSEABLE=1\n"
+        "diff --cc .env\n"
+        "++LEAK_COMBINED=1\n"
+        'diff --git "a/\\056env" "b/\\056env"\n'
+        "+LEAK_OCTAL=1\n"
+        "diff --git a/my dir/.env b/my dir/.env\n"
+        "+LEAK_SPACE=1\n"
+        "diff --git a/app.py b/.env\n"
+        "+LEAK_RENAME=1\n"
+        "diff --git a/my dir/app.py b/my dir/app.py\n"
+        "+SAFE_CHANGE=1\n"
+    )
+    filtered = executor_mod._filter_git_diff_secrets(diff_text, tmp_path, tmp_path)
+    for leaked in ("LEAK_UNPARSEABLE", "LEAK_COMBINED", "LEAK_OCTAL", "LEAK_SPACE", "LEAK_RENAME"):
+        assert leaked not in filtered, (leaked, filtered)
+    assert "+SAFE_CHANGE=1" in filtered
+
+
+
 # ---------------------------------------------------------------------------
 # 2. Prevent remote bypass escalation & plan-mode override
 # ---------------------------------------------------------------------------

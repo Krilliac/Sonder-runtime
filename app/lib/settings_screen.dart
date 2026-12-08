@@ -374,6 +374,12 @@ class _SettingsScreenState extends State<SettingsScreen> {
     if (nextOrigin != _lastServerOrigin) {
       _lastServerOrigin = nextOrigin;
       _keyBinding.leftOrigin();
+      final scoped = _saved.clientExecPolicyFor(_server.text);
+      _clientExecEnabled = scoped.enabled;
+      _clientPermissionMode = nextOrigin == _originKey(_saved.serverUrl)
+          ? scoped.permissionMode
+          : 'manual';
+      _setText(_clientWorkspaceRoot, scoped.workspaceRoot);
     }
     _accountGeneration++;
     setState(() {
@@ -753,6 +759,7 @@ class _SettingsScreenState extends State<SettingsScreen> {
         clientExecEnabled: _clientExecEnabled,
         clientPermissionMode: _clientPermissionMode,
         clientWorkspaceRoot: _clientWorkspaceRoot.text.trim(),
+        clientExecByOrigin: _saved.clientExecByOrigin,
         clientAgentUrl: _clientAgentUrl.text.trim().isEmpty
             ? Settings.defaultClientAgentUrl
             : _clientAgentUrl.text.trim(),

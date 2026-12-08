@@ -218,6 +218,59 @@ List<ConnectionProfile> normalizeConnectionProfiles(
   return [for (final key in order) byKey[key]!];
 }
 
+/// Per-server-origin client PC tool execution settings so elevated permission
+/// modes and workspace roots never leak from a trusted local server onto a
+/// remote or newly selected server.
+class ClientExecPolicy {
+  final bool enabled;
+  final String permissionMode;
+  final String workspaceRoot;
+
+  const ClientExecPolicy({
+    required this.enabled,
+    this.permissionMode = 'manual',
+    this.workspaceRoot = '',
+  });
+
+  factory ClientExecPolicy.defaultsFor(String serverUrl) => ClientExecPolicy(
+        enabled: Settings.defaultClientExecEnabledFor(serverUrl),
+        permissionMode: 'manual',
+        workspaceRoot: '',
+      );
+
+  Map<String, dynamic> toJson() => {
+        'enabled': enabled,
+        'mode': Settings.normalizeClientPermissionMode(permissionMode),
+        'workspace_root': workspaceRoot.trim(),
+      };
+
+  static ClientExecPolicy? tryFromJson(Object? raw) {
+    if (raw is! Map) return null;
+    final enabled = raw['enabled'];
+    if (enabled is! bool) return null;
+    final mode = Settings.normalizeClientPermissionMode(
+        raw['mode'] is String ? raw['mode'] as String : null);
+    final workspace = raw['workspace_root'] is String
+        ? (raw['workspace_root'] as String).trim()
+        : '';
+    return ClientExecPolicy(
+      enabled: enabled,
+      permissionMode: mode,
+      workspaceRoot: workspace,
+    );
+  }
+
+  @override
+  bool operator ==(Object other) =>
+      other is ClientExecPolicy &&
+      other.enabled == enabled &&
+      other.permissionMode == permissionMode &&
+      other.workspaceRoot == workspaceRoot;
+
+  @override
+  int get hashCode => Object.hash(enabled, permissionMode, workspaceRoot);
+}
+
 /// Persisted connection settings (server URL, API key, theme).
 class Settings {
   static const _kServer = 'sonder_server_url';
@@ -250,6 +303,7 @@ class Settings {
   static const _kClientExecEnabled = 'sonder_client_exec_enabled';
   static const _kClientPermissionMode = 'sonder_client_permission_mode';
   static const _kClientWorkspaceRoot = 'sonder_client_workspace_root';
+  static const _kClientExecByOrigin = 'sonder_client_exec_by_origin';
   static const _kClientAgentUrl = 'sonder_client_agent_url';
   static const _kClientAgentToken = 'sonder_client_agent_token';
   static const _credentials = PlatformCredentialStore();
@@ -301,6 +355,7 @@ class Settings {
     _kClientExecEnabled: 'Tool execution on this device',
     _kClientPermissionMode: 'Tool permission mode',
     _kClientWorkspaceRoot: 'Workspace folder',
+    _kClientExecByOrigin: 'Tool execution settings per server',
     _kClientAgentUrl: 'Client companion URL',
   };
 
@@ -397,11 +452,62 @@ class Settings {
   @visibleForTesting
   static bool? debugDefaultClientExecEnabled;
 
-  /// Default value of [clientExecEnabled] on the current platform: enabled on
-  /// desktop where native tools run in-process, disabled on Web/mobile so
-  /// remote and phone users do not get stuck waiting for a local companion.
+  /// Default value of [clientExecEnabled] on the current platform for a local
+  /// loopback server: enabled on desktop where native tools run in-process,
+  /// disabled on Web/mobile so remote and phone users do not get stuck waiting
+  /// for a local companion.
   static bool get defaultClientExecEnabled =>
       debugDefaultClientExecEnabled ?? LocalManager.canRunLocalTools;
+
+  static const _validClientPermissionModes = <String>{
+    'plan',
+    'manual',
+    'acceptEdits',
+    'auto',
+    'bypass',
+  };
+
+  /// Normalizes a client-local permission mode, defaulting unknown/blank values
+  /// to `'manual'`.
+  static String normalizeClientPermissionMode(String? value) {
+    final trimmed = value?.trim() ?? '';
+    return _validClientPermissionModes.contains(trimmed) ? trimmed : 'manual';
+  }
+
+  /// Whether [url] points at the local loopback interface (`127.0.0.0/8`,
+  /// `localhost`, or `::1`) with an `http` or `https` scheme and no embedded
+  /// credentials.
+  static bool isLoopbackServerUrl(String url) {
+    final uri = Uri.tryParse(url.trim());
+    if (uri == null ||
+        !const {'http', 'https'}.contains(uri.scheme.toLowerCase()) ||
+        uri.host.isEmpty ||
+        uri.userInfo.isNotEmpty) {
+      return false;
+    }
+    return _isStrictLoopbackHost(uri.host);
+  }
+
+  /// Canonical origin key used to scope client PC tool execution policies per
+  /// server (`scheme://host[:port]` in lower case).
+  static String clientExecOriginKey(String url) {
+    final trimmed = url.trim();
+    final uri = Uri.tryParse(trimmed);
+    if (uri != null &&
+        const {'http', 'https'}.contains(uri.scheme.toLowerCase()) &&
+        uri.host.isNotEmpty) {
+      try {
+        return uri.origin.toLowerCase();
+      } catch (_) {}
+    }
+    return trimmed.toLowerCase();
+  }
+
+  /// Platform default of [clientExecEnabled] for [serverUrl]: off-loopback
+  /// remote servers ALWAYS default disabled so connecting to a remote server
+  /// never advertises client PC tools without explicit opt-in.
+  static bool defaultClientExecEnabledFor(String serverUrl) =>
+      defaultClientExecEnabled && isLoopbackServerUrl(serverUrl);
 
   /// On the web, bearer keys are kept in memory only by default: browser
   /// storage is readable by any script on the origin (plan P2-20).
@@ -535,8 +641,13 @@ class Settings {
   /// User's own client-local permission mode (`plan|manual|acceptEdits|auto|bypass`).
   String clientPermissionMode;
 
-  /// Client PC workspace root for native desktop execution (empty = current dir).
+  /// Client PC workspace root for native desktop execution (must be explicitly
+  /// set to an absolute path; empty refuses local execution).
   String clientWorkspaceRoot;
+
+  /// Per-server-origin client PC execution settings keyed by
+  /// [clientExecOriginKey].
+  Map<String, ClientExecPolicy> clientExecByOrigin;
 
   /// Loopback URL of the optional web client companion (default `http://127.0.0.1:11439`).
   String clientAgentUrl;
@@ -574,11 +685,16 @@ class Settings {
     this.observatoryWebUrl = '',
     this.cleartextKeyHosts = const [],
     bool? clientExecEnabled,
-    this.clientPermissionMode = 'manual',
+    String clientPermissionMode = 'manual',
     this.clientWorkspaceRoot = '',
+    Map<String, ClientExecPolicy> clientExecByOrigin = const {},
     this.clientAgentUrl = defaultClientAgentUrl,
     this.clientAgentToken = '',
-  })  : clientExecEnabled = clientExecEnabled ?? defaultClientExecEnabled,
+  })  : clientExecEnabled = clientExecEnabled ??
+            defaultClientExecEnabledFor(serverUrl ?? defaultServerUrl),
+        clientPermissionMode =
+            normalizeClientPermissionMode(clientPermissionMode),
+        clientExecByOrigin = _normalizeClientExecByOrigin(clientExecByOrigin),
         textScale = normalizeTextScale(textScale),
         readingWidth = normalizeReadingWidth(readingWidth),
         reduceMotion = normalizeAccessibilityMode(reduceMotion),
@@ -598,8 +714,64 @@ class Settings {
 
   bool get isConfigured => serverUrl.trim().isNotEmpty;
 
+  static Map<String, ClientExecPolicy> _normalizeClientExecByOrigin(
+      Map<String, ClientExecPolicy> raw) {
+    final out = <String, ClientExecPolicy>{};
+    for (final entry in raw.entries) {
+      final key = clientExecOriginKey(entry.key);
+      if (key.isEmpty) continue;
+      if (!out.containsKey(key) && out.length >= maxConnectionProfiles) {
+        continue;
+      }
+      out[key] = ClientExecPolicy(
+        enabled: entry.value.enabled,
+        permissionMode:
+            normalizeClientPermissionMode(entry.value.permissionMode),
+        workspaceRoot: entry.value.workspaceRoot.trim(),
+      );
+    }
+    return out;
+  }
+
+  /// Effective per-origin client PC execution policy for [url]: returns the
+  /// current fields when [url] matches [serverUrl], else the saved policy for
+  /// [url]'s origin, else safe defaults (disabled off-loopback, manual mode,
+  /// empty workspace root).
+  ClientExecPolicy clientExecPolicyFor(String url) {
+    final key = clientExecOriginKey(url);
+    if (key.isNotEmpty && key == clientExecOriginKey(serverUrl)) {
+      return ClientExecPolicy(
+        enabled: clientExecEnabled,
+        permissionMode: normalizeClientPermissionMode(clientPermissionMode),
+        workspaceRoot: clientWorkspaceRoot.trim(),
+      );
+    }
+    return clientExecByOrigin[key] ?? ClientExecPolicy.defaultsFor(url);
+  }
+
+  Map<String, ClientExecPolicy> _mergedClientExecByOrigin() {
+    final merged = _normalizeClientExecByOrigin(clientExecByOrigin);
+    final key = clientExecOriginKey(serverUrl);
+    if (key.isNotEmpty) {
+      if (!merged.containsKey(key) && merged.length >= maxConnectionProfiles) {
+        merged.remove(merged.keys.first);
+      }
+      merged[key] = ClientExecPolicy(
+        enabled: clientExecEnabled,
+        permissionMode: normalizeClientPermissionMode(clientPermissionMode),
+        workspaceRoot: clientWorkspaceRoot.trim(),
+      );
+    }
+    return merged;
+  }
+
   /// A copy with the given fields replaced. A null [accountSession] keeps
   /// the current one; [withoutAccountSession] drops it (sign out, forget).
+  ///
+  /// Switching [serverUrl] to a different origin does not carry over the old
+  /// origin's [clientExecEnabled], [clientPermissionMode], or
+  /// [clientWorkspaceRoot]: it resolves the target origin's own scoped policy
+  /// (resetting permission mode to `manual`) unless explicitly overridden.
   Settings copyWith({
     String? serverUrl,
     List<ConnectionProfile>? connectionProfiles,
@@ -636,51 +808,65 @@ class Settings {
     bool? clientExecEnabled,
     String? clientPermissionMode,
     String? clientWorkspaceRoot,
+    Map<String, ClientExecPolicy>? clientExecByOrigin,
     String? clientAgentUrl,
     String? clientAgentToken,
-  }) =>
-      Settings(
-        serverUrl: serverUrl ?? this.serverUrl,
-        connectionProfiles: [
-          ...connectionProfiles ?? this.connectionProfiles,
-        ],
-        apiKey: apiKey ?? this.apiKey,
-        accountSession: withoutAccountSession
-            ? null
-            : accountSession ?? this.accountSession,
-        themeMode: themeMode ?? this.themeMode,
-        textScale: textScale ?? this.textScale,
-        readingWidth: readingWidth ?? this.readingWidth,
-        reduceMotion: reduceMotion ?? this.reduceMotion,
-        highContrast: highContrast ?? this.highContrast,
-        model: model ?? this.model,
-        allowHosted: allowHosted ?? this.allowHosted,
-        contextSize: contextSize ?? this.contextSize,
-        temperature: autoTemperature ? null : temperature ?? this.temperature,
-        topK: autoTopK ? null : topK ?? this.topK,
-        chatTimeoutSeconds: chatTimeoutSeconds ?? this.chatTimeoutSeconds,
-        streamStallSeconds: streamStallSeconds ?? this.streamStallSeconds,
-        reasoningEffort: autoReasoningEffort
-            ? null
-            : reasoningEffort ?? this.reasoningEffort,
-        persona: autoPersona ? null : persona ?? this.persona,
-        executionMode:
-            autoExecutionMode ? null : executionMode ?? this.executionMode,
-        keepServerRunning: keepServerRunning ?? this.keepServerRunning,
-        allowApproximateLocation:
-            allowApproximateLocation ?? this.allowApproximateLocation,
-        launcherUrl: launcherUrl ?? this.launcherUrl,
-        launcherToken: launcherToken ?? this.launcherToken,
-        observatoryExecutable:
-            observatoryExecutable ?? this.observatoryExecutable,
-        observatoryWebUrl: observatoryWebUrl ?? this.observatoryWebUrl,
-        cleartextKeyHosts: [...cleartextKeyHosts ?? this.cleartextKeyHosts],
-        clientExecEnabled: clientExecEnabled ?? this.clientExecEnabled,
-        clientPermissionMode: clientPermissionMode ?? this.clientPermissionMode,
-        clientWorkspaceRoot: clientWorkspaceRoot ?? this.clientWorkspaceRoot,
-        clientAgentUrl: clientAgentUrl ?? this.clientAgentUrl,
-        clientAgentToken: clientAgentToken ?? this.clientAgentToken,
-      );
+  }) {
+    final nextServerUrl = serverUrl ?? this.serverUrl;
+    final mergedByOrigin = _mergedClientExecByOrigin();
+    final originChanged =
+        clientExecOriginKey(nextServerUrl) != clientExecOriginKey(this.serverUrl);
+    final scopedNext = originChanged
+        ? (mergedByOrigin[clientExecOriginKey(nextServerUrl)] ??
+            ClientExecPolicy.defaultsFor(nextServerUrl))
+        : null;
+    return Settings(
+      serverUrl: nextServerUrl,
+      connectionProfiles: [
+        ...connectionProfiles ?? this.connectionProfiles,
+      ],
+      apiKey: apiKey ?? this.apiKey,
+      accountSession: withoutAccountSession
+          ? null
+          : accountSession ?? this.accountSession,
+      themeMode: themeMode ?? this.themeMode,
+      textScale: textScale ?? this.textScale,
+      readingWidth: readingWidth ?? this.readingWidth,
+      reduceMotion: reduceMotion ?? this.reduceMotion,
+      highContrast: highContrast ?? this.highContrast,
+      model: model ?? this.model,
+      allowHosted: allowHosted ?? this.allowHosted,
+      contextSize: contextSize ?? this.contextSize,
+      temperature: autoTemperature ? null : temperature ?? this.temperature,
+      topK: autoTopK ? null : topK ?? this.topK,
+      chatTimeoutSeconds: chatTimeoutSeconds ?? this.chatTimeoutSeconds,
+      streamStallSeconds: streamStallSeconds ?? this.streamStallSeconds,
+      reasoningEffort: autoReasoningEffort
+          ? null
+          : reasoningEffort ?? this.reasoningEffort,
+      persona: autoPersona ? null : persona ?? this.persona,
+      executionMode:
+          autoExecutionMode ? null : executionMode ?? this.executionMode,
+      keepServerRunning: keepServerRunning ?? this.keepServerRunning,
+      allowApproximateLocation:
+          allowApproximateLocation ?? this.allowApproximateLocation,
+      launcherUrl: launcherUrl ?? this.launcherUrl,
+      launcherToken: launcherToken ?? this.launcherToken,
+      observatoryExecutable:
+          observatoryExecutable ?? this.observatoryExecutable,
+      observatoryWebUrl: observatoryWebUrl ?? this.observatoryWebUrl,
+      cleartextKeyHosts: [...cleartextKeyHosts ?? this.cleartextKeyHosts],
+      clientExecEnabled: clientExecEnabled ??
+          (originChanged ? scopedNext!.enabled : this.clientExecEnabled),
+      clientPermissionMode: clientPermissionMode ??
+          (originChanged ? 'manual' : this.clientPermissionMode),
+      clientWorkspaceRoot: clientWorkspaceRoot ??
+          (originChanged ? scopedNext!.workspaceRoot : this.clientWorkspaceRoot),
+      clientExecByOrigin: clientExecByOrigin ?? mergedByOrigin,
+      clientAgentUrl: clientAgentUrl ?? this.clientAgentUrl,
+      clientAgentToken: clientAgentToken ?? this.clientAgentToken,
+    );
+  }
 
   static const themeModes = ['dark', 'light', 'system'];
 
@@ -818,10 +1004,35 @@ class Settings {
             () => p.getStringList(_kCleartextKeyHosts)) ??
         const <String>[];
     CleartextKeyPolicy.allowOnly(cleartextKeyHosts);
+    final loadedServerUrl = _storedServer(p, unreadable);
+    final loadedByOrigin = _clientExecByOriginFrom(p, unreadable);
+    final loadedOriginKey = clientExecOriginKey(loadedServerUrl);
+    final scopedPolicy = loadedByOrigin[loadedOriginKey];
+    final bool loadedClientExecEnabled;
+    final String loadedClientPermissionMode;
+    final String loadedClientWorkspaceRoot;
+    if (scopedPolicy != null) {
+      loadedClientExecEnabled = scopedPolicy.enabled;
+      loadedClientPermissionMode = scopedPolicy.permissionMode;
+      loadedClientWorkspaceRoot = scopedPolicy.workspaceRoot;
+    } else if (isLoopbackServerUrl(loadedServerUrl)) {
+      loadedClientExecEnabled =
+          boolean(_kClientExecEnabled) ??
+              defaultClientExecEnabledFor(loadedServerUrl);
+      loadedClientPermissionMode =
+          normalizeClientPermissionMode(string(_kClientPermissionMode));
+      loadedClientWorkspaceRoot = string(_kClientWorkspaceRoot) ?? '';
+    } else {
+      // Never inherit legacy global client PC execution permissions onto a
+      // remote (non-loopback) server origin.
+      loadedClientExecEnabled = false;
+      loadedClientPermissionMode = 'manual';
+      loadedClientWorkspaceRoot = '';
+    }
     final settings = Settings(
       cleartextKeyHosts: cleartextKeyHosts,
       accountSession: account,
-      serverUrl: _storedServer(p, unreadable),
+      serverUrl: loadedServerUrl,
       connectionProfiles: _connectionProfilesFrom(p, unreadable),
       apiKey: apiKey,
       themeMode: _themeModeFrom(p, unreadable),
@@ -851,10 +1062,10 @@ class Settings {
       launcherToken: launcherToken,
       observatoryExecutable: string(_kObservatoryExecutable) ?? '',
       observatoryWebUrl: string(_kObservatoryWebUrl) ?? '',
-      clientExecEnabled:
-          boolean(_kClientExecEnabled) ?? defaultClientExecEnabled,
-      clientPermissionMode: string(_kClientPermissionMode) ?? 'manual',
-      clientWorkspaceRoot: string(_kClientWorkspaceRoot) ?? '',
+      clientExecEnabled: loadedClientExecEnabled,
+      clientPermissionMode: loadedClientPermissionMode,
+      clientWorkspaceRoot: loadedClientWorkspaceRoot,
+      clientExecByOrigin: loadedByOrigin,
       clientAgentUrl: string(_kClientAgentUrl) ?? defaultClientAgentUrl,
       clientAgentToken: clientAgentToken,
     );
@@ -866,6 +1077,29 @@ class Settings {
       for (final key in unreadable) key: fallbacks[key],
     };
     return settings;
+  }
+
+  static Map<String, ClientExecPolicy> _clientExecByOriginFrom(
+      SharedPreferences p, List<String> unreadable) {
+    final decoded = _read<Object>(unreadable, _kClientExecByOrigin, () {
+      final raw = p.getString(_kClientExecByOrigin);
+      if (raw == null || raw.isEmpty) return null;
+      final value = jsonDecode(raw);
+      if (value is! Map) throw const FormatException('not a map');
+      return value;
+    });
+    if (decoded is! Map) return const <String, ClientExecPolicy>{};
+    final out = <String, ClientExecPolicy>{};
+    for (final entry in decoded.entries) {
+      final key = clientExecOriginKey(entry.key.toString());
+      final policy = ClientExecPolicy.tryFromJson(entry.value);
+      if (key.isEmpty || policy == null) continue;
+      if (!out.containsKey(key) && out.length >= maxConnectionProfiles) {
+        continue;
+      }
+      out[key] = policy;
+    }
+    return out;
   }
 
   /// Stored named connection profiles. Missing data is an empty list; data
@@ -993,6 +1227,7 @@ class Settings {
     // save would only put the fallback in its place: a silent save from Chat
     // must not turn, say, a profile list with one bad character into [].
     // A value that differs from the fallback was chosen on purpose.
+    clientExecByOrigin = _mergedClientExecByOrigin();
     final chosen = <String>[];
     for (final entry in _preferenceValues().entries) {
       final key = entry.key;
@@ -1051,11 +1286,15 @@ class Settings {
         _kObservatoryExecutable: observatoryExecutable.trim(),
         _kObservatoryWebUrl: observatoryWebUrl.trim(),
         _kCleartextKeyHosts: cleartextKeyHosts,
-        _kClientExecEnabled: clientExecEnabled,
-        _kClientPermissionMode: clientPermissionMode.trim().isEmpty
-            ? 'manual'
-            : clientPermissionMode.trim(),
-        _kClientWorkspaceRoot: clientWorkspaceRoot.trim(),
+        _kClientExecByOrigin: jsonEncode({
+          for (final entry in _mergedClientExecByOrigin().entries)
+            entry.key: entry.value.toJson(),
+        }),
+        // Legacy global keys are superseded by per-origin storage; remove them
+        // on save so a prior local bypass mode cannot resurface later.
+        _kClientExecEnabled: null,
+        _kClientPermissionMode: null,
+        _kClientWorkspaceRoot: null,
         _kClientAgentUrl: clientAgentUrl.trim().isEmpty
             ? defaultClientAgentUrl
             : clientAgentUrl.trim(),

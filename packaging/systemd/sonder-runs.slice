@@ -1,0 +1,17 @@
+# Aggregate bound for every concurrent bounded code run (sonder-run@.service).
+# Install to /etc/systemd/system/sonder-runs.slice.
+#
+# Each run has its own per-instance limits in sonder-run@.service; this slice
+# caps all of them together (sonder-run.socket admits MaxConnections=8 at
+# once). Admins size it for the host: a drop-in may raise or lower these
+# values (CPUQuota=400% is four cores for all runs together). The per-run
+# limits are what the runtime checks before each run.
+
+[Unit]
+Description=Sonder bounded code runs
+
+[Slice]
+MemoryMax=2G
+MemorySwapMax=0
+TasksMax=512
+CPUQuota=400%
