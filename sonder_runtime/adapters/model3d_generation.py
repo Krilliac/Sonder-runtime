@@ -42,6 +42,7 @@ from sonder_runtime.application.model3d_generation import (
     parse_model3d_prompt,
     slug_from_3d_prompt,
 )
+from sonder_runtime.platform.logging import Redactor
 import sonder_runtime.platform.paths as runtime_paths
 
 logger = logging.getLogger(__name__)
@@ -611,10 +612,13 @@ def generate_chat_3d_model(
         with opener.open(req, timeout=max(30.0, eff_timeout)) as resp:
             glb_bytes = resp.read(_MAX_GLB_RESPONSE_BYTES + 1)
     except urllib.error.HTTPError as exc:
-        err_body = _blender_runner.bound_text(exc.read(4096).decode("utf-8", errors="replace"), 500)
+        err_body = Redactor().redact(
+            _blender_runner.bound_text(exc.read(4096).decode("utf-8", errors="replace"), 500)
+        )
         raise RuntimeError(f"Hunyuan3D generation failed (HTTP {exc.code}): {err_body}") from exc
     except Exception as exc:
-        raise RuntimeError(f"Hunyuan3D request failed: {_blender_runner.bound_text(exc, 300)}") from exc
+        err_detail = Redactor().redact(_blender_runner.bound_text(exc, 300))
+        raise RuntimeError(f"Hunyuan3D request failed: {err_detail}") from exc
 
     if not glb_bytes:
         raise RuntimeError("Hunyuan3D returned an empty model payload")
