@@ -936,6 +936,18 @@ class UpdateManager:
         except Exception:
             logger.exception("could not settle update %s after %s", update_id, type(exc).__name__)
 
+    @staticmethod
+    def _store_status_read_only(store: str, db_paths: dict[str, str]):
+        """Inspect one store's migration ledger without writing to it.
+
+        ``sonder_migrations.status`` opens a read-write connection and runs the
+        ledger DDL, so it creates a missing database (and its
+        ``schema_migrations`` table).  Rollback verification must never do
+        that: it would recreate the stores a rollback just removed.  A missing
+        database reads as "no migrations applied".
+        """
+        return sonder_migrations.status_read_only(store, db_paths[store])
+
     def _snapshot_store_states(self) -> dict[str, dict]:
         """Record each store's existence and applied migrations before ``migrate``."""
         snapshot: dict[str, dict] = {}
@@ -948,7 +960,7 @@ class UpdateManager:
             readable = True
             if exists:
                 try:
-                    st = sonder_migrations.status(store)
+                    st = self._store_status_read_only(store, db_paths)
                     applied = tuple(st.applied)
                     unknown = tuple(st.unknown)
                 except Exception:
@@ -1061,9 +1073,10 @@ class UpdateManager:
         active = self.repository.release_by_status("active")
         active_schema = (active or {}).get("state_schema") or {}
         schema_problems: list[str] = []
+        db_paths = sonder_migrations.store_db_paths()
         for store in sonder_migrations.STORE_NAMES:
             try:
-                st = sonder_migrations.status(store)
+                st = self._store_status_read_only(store, db_paths)
             except Exception as exc:
                 schema_problems.append(f"{store}: unreadable ({type(exc).__name__})")
                 continue
@@ -1392,9 +1405,10 @@ class UpdateManager:
                 f"(below {restore_below})"
             )
         prev_schema = previous.get("state_schema") or {}
+        db_paths = sonder_migrations.store_db_paths()
         for store in sonder_migrations.STORE_NAMES:
             try:
-                st = sonder_migrations.status(store)
+                st = self._store_status_read_only(store, db_paths)
             except Exception as exc:
                 raise UpdateError(
                     f"store {store} schema could not be read ({type(exc).__name__}); "

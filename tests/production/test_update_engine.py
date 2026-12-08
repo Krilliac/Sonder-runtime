@@ -939,3 +939,94 @@ def test_operator_rollback_refuses_when_live_store_has_forward_migrations(env):
     with pytest.raises(sonder_updates.UpdateError, match="state restore|unknown|newer"):
         manager.rollback(confirm=previous["release_id"][-8:])
     assert manager.repository.release_by_status("active")["version"] == "2.0.0"
+
+
+def test_rollback_verification_does_not_recreate_store_created_by_migrate(env):
+    """Review G03: a store database created by migrate must stay gone after rollback.
+
+    The post-rollback schema check used to call ``migrations.status``, which
+    opens the database read-write and runs the ledger DDL, so it recreated the
+    store files the rollback had just removed.  The install and backup steps
+    open every store, so the pre-migration snapshot is taken here directly,
+    after the store is removed, exactly as ``install`` takes it before migrate.
+    """
+    import sqlite3
+
+    import sonder_runtime.adapters.backup as sonder_backup
+    from sonder_runtime.adapters.persistence import migrations as sonder_migrations
+    from sonder_runtime.bootstrap.app import default_app
+
+    manager = _manager(env)
+    first = _import_ok(manager, env, version="1.0.0")
+    manager.install(
+        first["update_id"], confirm=confirm_nonce_for(first), allow_unverified=True,
+    )
+    target = str(env / "backups-direct")
+    created = default_app().backup.create(target)
+    raw_path = getattr(created, "path", None)
+    if raw_path is not None:
+        backup_path = Path(raw_path)
+    else:
+        backup_path = next(
+            Path(entry["path"])
+            for entry in sonder_backup.list_backups(target)
+            if entry.get("backup_id") == created.backup_id
+        )
+
+    new_db = Path(sonder_migrations.store_db_paths()["jobs"])
+    for suffix in ("", "-wal", "-shm"):
+        new_db.with_name(new_db.name + suffix).unlink(missing_ok=True)
+    snapshot = manager._snapshot_store_states()
+    assert snapshot["jobs"]["exists"] is False
+    assert not new_db.exists(), "snapshot must not create a missing store"
+
+    # What a forward migrate does to a store that did not exist yet.
+    conn = sqlite3.connect(str(new_db))
+    conn.execute("CREATE TABLE v2_only_state (k TEXT PRIMARY KEY)")
+    conn.commit()
+    conn.close()
+
+    ok, detail, evidence = manager._restore_post_migration_state(
+        {"backup_id": created.backup_id},
+        backup_path=backup_path,
+        pre_migration_state=snapshot,
+    )
+
+    assert ok, detail
+    assert "jobs.db" in evidence["removed_new_stores"]
+    assert not new_db.exists(), "rollback verification recreated a removed store"
+
+
+def test_operator_rollback_compatibility_check_creates_no_store_files(env):
+    """Review G03: the code-only rollback schema check must be read-only."""
+    from sonder_runtime.adapters.persistence import migrations as sonder_migrations
+
+    manager = _manager(env)
+    first = _import_ok(manager, env, version="1.0.0")
+    manager.install(
+        first["update_id"], confirm=confirm_nonce_for(first),
+        allow_unverified=True, skip_backup=True,
+    )
+    second = _import_ok(manager, env, version="2.0.0")
+    manager.install(
+        second["update_id"], confirm=confirm_nonce_for(second),
+        allow_unverified=True, skip_backup=True,
+    )
+
+    db_paths = {
+        store: Path(path) for store, path in sonder_migrations.store_db_paths().items()
+    }
+    # Installs open every store; remove one that holds nothing yet so the
+    # rollback has a missing database it must leave missing.
+    jobs_db = db_paths["jobs"]
+    for suffix in ("", "-wal", "-shm"):
+        jobs_db.with_name(jobs_db.name + suffix).unlink(missing_ok=True)
+    missing_before = {store for store, path in db_paths.items() if not path.exists()}
+    assert "jobs" in missing_before
+
+    previous = manager.repository.release_by_status("previous")
+    manager.rollback(confirm=previous["release_id"][-8:])
+
+    assert manager.repository.release_by_status("active")["version"] == "1.0.0"
+    created = sorted(store for store in missing_before if db_paths[store].exists())
+    assert created == [], f"rollback compatibility check created store databases: {created}"
