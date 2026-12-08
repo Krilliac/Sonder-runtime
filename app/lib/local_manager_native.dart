@@ -45,7 +45,13 @@ class LocalManager {
     return exe.parent;
   }
 
+  /// Test-only override for [bundledSystemDirectory].
+  @visibleForTesting
+  static Directory? debugBundledSystemDirectoryOverride;
+
   static Directory bundledSystemDirectory() {
+    final override = debugBundledSystemDirectoryOverride;
+    if (override != null) return override;
     final desktopSibling = Directory(
         '${appDirectory().path}${Platform.pathSeparator}local-system');
     if (desktopSibling.existsSync()) return desktopSibling;
@@ -184,8 +190,7 @@ class LocalManager {
       ...Platform.environment,
       'SONDER_HOME': sharedHomePath(),
       'SONDER_ALLOW_CLOUD': allowHosted ? '1' : '0',
-      'SONDER_CONTEXT_SIZE':
-          contextSize.trim().isEmpty ? contextSizeDefault : contextSize.trim(),
+      'SONDER_CONTEXT_SIZE': normalizeContextSize(contextSize),
     };
   }
 
@@ -356,15 +361,17 @@ class LocalManager {
         final script =
             File('${system.path}${Platform.pathSeparator}bootstrap-engine.cmd');
         if (await script.exists()) {
+          // Run cmd.exe directly without double-shell wrapping and invoke the
+          // script relative to workingDirectory so metacharacters in
+          // system.path (such as &, ^, %) are never parsed by cmd.exe.
           await Process.start(
             'cmd.exe',
-            ['/c', 'start', '', script.path],
+            ['/d', '/c', 'start', '', 'cmd.exe', '/d', '/c', r'.\bootstrap-engine.cmd'],
             workingDirectory: system.path,
             environment: processEnvironment(
               allowHosted: allowHosted,
               contextSize: contextSize,
             ),
-            runInShell: true,
           );
           return const LocalActionResult(true, 'Host runtime setup started.');
         }
@@ -597,14 +604,15 @@ class LocalManager {
     required Duration readyTimeout,
     Future<bool> Function()? reachabilityProbe,
   }) async {
+    final normalizedContextSize = normalizeContextSize(contextSize);
     final serverEnvironment = await _managedServerEnvironment(
       allowHosted: allowHosted,
-      contextSize: contextSize,
+      contextSize: normalizedContextSize,
     );
     final args = <String>[
       'start',
       '--context-size',
-      contextSize.trim().isEmpty ? contextSizeDefault : contextSize.trim(),
+      normalizedContextSize,
     ];
     if (Platform.isWindows) {
       final script = File(
@@ -616,10 +624,10 @@ class LocalManager {
       }
       await Process.start(
         'cmd.exe',
-        ['/c', 'start', '', '/min', script.path, ...args],
+        ['/d', '/c', r'.\sonder-headless.cmd', ...args],
         workingDirectory: system.path,
         environment: serverEnvironment,
-        runInShell: true,
+        mode: ProcessStartMode.detached,
       );
     } else {
       final script = File(
@@ -974,10 +982,9 @@ class LocalManager {
         if (await script.exists()) {
           await Process.start(
             'cmd.exe',
-            ['/c', 'start', '', script.path],
+            ['/d', '/c', 'start', '', 'cmd.exe', '/d', '/c', r'.\endless-train.cmd'],
             workingDirectory: system.path,
             environment: processEnvironment(),
-            runInShell: true,
           );
           return const LocalActionResult(true, 'Grounded practice started.');
         }
