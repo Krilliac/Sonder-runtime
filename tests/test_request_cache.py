@@ -218,6 +218,8 @@ def test_serve_temperature_default_and_clamping(monkeypatch):
 
 # --- server: generation wiring --------------------------------------------
 
+_REAL_ANSWER = server._answer
+
 
 class _Connection:
     def close(self):
@@ -272,7 +274,7 @@ def _install_generation_fakes(monkeypatch, *, model, cloud, tier_label,
     def fake_answer(conn, prompt, selected_model, effective_system, temperature,
                     num_predict, num_ctx, session_id, project, history,
                     trace=False, tier="sonder", cloud=False, augment=True,
-                    allow_cloud_fallback=True, top_k=None):
+                    allow_cloud_fallback=True, top_k=None, model_call_observer=None):
         calls.append({"model": selected_model, "temperature": temperature,
                       "learning": True})
         return "learned answer", None, {}
@@ -725,3 +727,161 @@ def test_http_streaming_chat_never_offers_a_cache_scope(monkeypatch):
     assert status == 200
     assert headers["Content-Type"].startswith("text/event-stream")
     assert captured["cache_scope"] == ""
+
+
+# --- model-call metric wiring in the real server answer path --------------
+
+
+def _model_call_recorder():
+    seen = []
+    return seen, lambda cloud, result, seconds: seen.append((cloud, result, seconds))
+
+
+def test_answer_with_history_emits_one_model_call_sample_per_generate(monkeypatch):
+    monkeypatch.delenv("SONDER_REQUEST_CACHE", raising=False)
+    calls = _install_generation_fakes(
+        monkeypatch, model="local:latest", cloud=False, tier_label="general",
+    )
+    seen, observer = _model_call_recorder()
+
+    # The public entry point must accept and forward the observer.
+    server.answer_with_history("hello", [], tier="general", model_call_observer=observer)
+
+    assert len(calls) == 1
+    assert [(cloud, result) for cloud, result, _ in seen] == [(False, "ok")]
+    assert seen[0][2] >= 0
+
+
+def test_code_gate_repair_emits_a_second_model_call_sample(monkeypatch):
+    calls = _install_generation_fakes(
+        monkeypatch, model="local:latest", cloud=False, tier_label="general",
+        responses=["first answer", "repaired answer"],
+    )
+
+    def repairing_gate(response, interaction_id=None, regenerate=None):
+        return regenerate("please repair"), True, True
+
+    monkeypatch.setattr(server, "_apply_code_gate", repairing_gate)
+    monkeypatch.setattr(server, "_persist_verified_code_repair", lambda *a, **k: True)
+    seen, observer = _model_call_recorder()
+
+    reply = server.answer_with_history(
+        "hello", [], tier="general", model_call_observer=observer,
+    )
+
+    assert len(calls) == 2
+    assert "repaired answer" in reply
+    assert [(cloud, result) for cloud, result, _ in seen] == [(False, "ok"), (False, "ok")]
+
+
+def test_request_cache_hit_emits_no_model_call_sample(monkeypatch):
+    monkeypatch.setenv("SONDER_REQUEST_CACHE", "1")
+    monkeypatch.setenv("SONDER_SERVE_TEMPERATURE", "0")
+    calls = _install_generation_fakes(
+        monkeypatch, model="local:latest", cloud=False, tier_label="general",
+    )
+    seen, observer = _model_call_recorder()
+    statuses = []
+
+    for _ in range(2):
+        server.answer_with_history(
+            "hello", [], tier="general", cache_scope="qc-owner",
+            cache_observer=statuses.append, model_call_observer=observer,
+        )
+
+    assert statuses == ["miss", "hit"]
+    assert len(calls) == 1
+    assert len(seen) == 1
+
+
+def test_failed_generation_reports_error_model_call_sample(monkeypatch):
+    _install_generation_fakes(
+        monkeypatch, model="local:latest", cloud=False, tier_label="general",
+        responses=[server.ModelCallError("timeout", "backend timed out"),
+                   "ERROR: backend said no"],
+    )
+    seen, observer = _model_call_recorder()
+
+    server.answer_with_history("hello", [], tier="general", model_call_observer=observer)
+    server.answer_with_history("hello", [], tier="general", model_call_observer=observer)
+
+    assert [(cloud, result) for cloud, result, _ in seen] == [(False, "error"), (False, "error")]
+
+
+def test_tool_loop_reports_one_sample_per_backend_request_excluding_tool_time(monkeypatch):
+    import time
+    from sonder_runtime.adapters import chat_run_backend
+
+    calls = _install_generation_fakes(
+        monkeypatch, model="local:latest", cloud=False, tier_label="general",
+    )
+    monkeypatch.setattr(
+        server, "_chat_request",
+        lambda payload, **kwargs: ({}, {"role": "assistant", "content": "step"}),
+    )
+
+    def fake_tool_turn(*, chat_request, **kwargs):
+        chat_request({}, model="local:latest")
+        time.sleep(0.4)  # a slow tool or approval wait between two requests
+        chat_request({}, model="local:latest")
+        return True, "final"
+
+    monkeypatch.setattr(chat_run_backend, "maybe_answer_chat_tools", fake_tool_turn)
+    seen, observer = _model_call_recorder()
+
+    reply = server.answer_with_history("hello", [], tier="general", model_call_observer=observer)
+
+    assert "final" in reply
+    assert calls == []
+    assert [(cloud, result) for cloud, result, _ in seen] == [(False, "ok"), (False, "ok")]
+    assert all(seconds < 0.2 for _, _, seconds in seen)
+
+
+def test_learn_route_samples_only_the_generate_call(monkeypatch):
+    """Embedding, retrieval and DB writes in ``_answer`` are not model time."""
+    import time
+    import orchestrator
+
+    real_answer = _REAL_ANSWER
+    calls = _install_generation_fakes(
+        monkeypatch, model="local:latest", cloud=False, tier_label="general",
+        learn=True,
+    )
+    monkeypatch.setattr(server, "_answer", real_answer)
+    from sonder_runtime.adapters import chat_run_backend
+    monkeypatch.setattr(
+        chat_run_backend, "maybe_answer_chat_tools", lambda **kwargs: (False, None),
+    )
+    monkeypatch.setattr(
+        server.playbook_context, "augment", lambda system, *a, **k: (system, None),
+    )
+    monkeypatch.setattr(
+        server._chat_tool_manifest, "manifest_last", lambda system, pair: pair,
+    )
+
+    def slow_embed(_prompt):
+        time.sleep(0.4)  # context preparation, not model time
+        return None
+
+    monkeypatch.setattr(server.embeddings, "embed", slow_embed)
+    monkeypatch.setattr(server.embeddings, "valid_vector", lambda _vector: False)
+
+    def fake_run_with_learning(conn, prompt, tier, gen, **kwargs):
+        time.sleep(0.4)  # retrieval / DB writes before the generate call
+        response = gen(prompt)
+        time.sleep(0.4)  # DB writes after it
+        return response, "iid"
+
+    monkeypatch.setattr(orchestrator, "run_with_learning", fake_run_with_learning)
+    monkeypatch.setattr(server._reference_lookup_lanes, "mark_learning_skip", lambda *a: None)
+    monkeypatch.setattr(server.playbook_context, "record_usage", lambda *a: None)
+    monkeypatch.setattr(server._prefix_cache, "observe_chat_turn", lambda *a, **k: None)
+    monkeypatch.setattr(server, "_capture_preferences", lambda *a, **k: None)
+    monkeypatch.setattr(server.memory_store, "get_interaction", lambda *a: {})
+    seen, observer = _model_call_recorder()
+
+    server.answer_with_history("hello", [], tier="general", model_call_observer=observer)
+
+    assert [model for model in (c["model"] for c in calls)] == ["local:latest"]
+    assert [(cloud, result) for cloud, result, _ in seen] == [(False, "ok")]
+    assert seen[0][2] < 0.2

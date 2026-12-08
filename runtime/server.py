@@ -1112,7 +1112,8 @@ def _redact_code_gate_text(text: str) -> str:
 
 
 def _gate_answer_code(response, *, iid, prompt, history, model, system,
-                      temperature, num_predict, num_ctx, cloud, tier_label, top_k=None, pinned=False):
+                      temperature, num_predict, num_ctx, cloud, tier_label, top_k=None, pinned=False,
+                      model_call_observer=None):
     """Run the code gate on one chat answer with a repair bound to its model."""
     from sonder_runtime.application.chat import tool_loop as _chat_tool_loop
     active_turn = _chat_tool_loop.current_turn()
@@ -1128,7 +1129,7 @@ def _gate_answer_code(response, *, iid, prompt, history, model, system,
             model, system, temperature, num_predict, num_ctx, cloud=cloud,
             allow_cloud_fallback=_allow_cloud_fallback_for_target(tier_label, pinned), top_k=top_k,
         )
-        text = gen(ask, list(history or []) + [
+        text = _chat_observers.timed_model_call(model_call_observer, cloud, gen, ask, list(history or []) + [
             {"role": "user", "content": prompt}, {"role": "assistant", "content": base},
         ])
         _code_review.merge_usage(usage if sink is None else sink, getattr(gen, "last_usage", None))
@@ -3919,7 +3920,7 @@ def _capture_preferences(conn, text, source_interaction=None, scope="global"):
 def _answer(conn, prompt, model, effective_system, temperature, num_predict,
             num_ctx, session_id, project, history, trace=False,
             tier="sonder", cloud=False, augment=True,
-            allow_cloud_fallback=True, top_k=None):
+            allow_cloud_fallback=True, top_k=None, model_call_observer=None):
     """Core answer path shared by the tool and serve: (optionally) augment
     (facts/lessons/recall), generate with `history`, capture. Returns
     (response, interaction_id, trace_ctx).
@@ -3942,10 +3943,10 @@ def _answer(conn, prompt, model, effective_system, temperature, num_predict,
     effective_system, playbook_selection = _chat_tool_manifest.manifest_last(effective_system, playbook_context.augment(  # the turn's own tools block stays last
         effective_system, prompt, cloud=cloud or _is_cloud_model_name(model) or _provider_bridge.hosted_rung_active() or not augment or _reference_lookup_lanes.lookup_turn(model),
     ))
-    gen = _reference_lookup_lanes.chat_generate(  # passages frame the user turn; the stored task stays raw
+    gen = _chat_observers.timed_generate(model_call_observer, cloud, _reference_lookup_lanes.chat_generate(  # passages frame the user turn; the stored task stays raw
         _make_generate, prompt, model, effective_system, temperature, num_predict, num_ctx,
         cloud=cloud, allow_cloud_fallback=allow_cloud_fallback, text_only=True, top_k=top_k,
-    )
+    ))  # samples only the generate call, not embedding/retrieval/DB
     qv = embeddings.embed(prompt)
     if not embeddings.valid_vector(qv):
         qv = None
@@ -6938,7 +6939,7 @@ def _answer_with_history_impl(
     cache_scope="",
     cache_observer=None,
     capture_session=True,
-    persona="",
+    persona="", model_call_observer=None,
 ):
     """Answer a turn using caller-supplied prior `history` (list of {role, content}).
 
@@ -7058,7 +7059,7 @@ def _answer_with_history_impl(
             try:
                 from sonder_runtime.adapters import chat_run_backend as _chat_run_backend
                 _handled_tools, _tool_resp = _chat_run_backend.maybe_answer_chat_tools(
-                    chat_request=_chat_request, model=model, cloud=cloud, temperature=temperature,
+                    chat_request=_chat_observers.timed_callable(model_call_observer, cloud, _chat_request), model=model, cloud=cloud, temperature=temperature,
                     num_predict=reply_num_predict, num_ctx=req_ctx, keep_alive=_keep_alive_for(model),
                     local_options_fn=lambda t, np, nc: _platform_local_model_options(t, np, nc, native_context=context_policy.native, environ=os.environ),
                     system=effective_system, prompt=prompt, history=history, **top_k_kw,
@@ -7079,7 +7080,7 @@ def _answer_with_history_impl(
                         # disabled.
                         tier=tier_label, cloud=cloud,
                         augment=bool(augment and model_augment),
-                        allow_cloud_fallback=_allow_cloud_fallback_for_target(tier_label), **top_k_kw,
+                        allow_cloud_fallback=_allow_cloud_fallback_for_target(tier_label), model_call_observer=model_call_observer, **top_k_kw,
                     )
                     _capture_turn(model, tier_label, trace_ctx, prompt, response, iid)
                     if iid is not None:
@@ -7136,7 +7137,7 @@ def _answer_with_history_impl(
                             cloud=cloud, text_only=True, **top_k_kw,
                             allow_cloud_fallback=_allow_cloud_fallback_for_target(tier_label),
                         )
-                        response = gen(prompt, history or None)
+                        response = _chat_observers.timed_model_call(model_call_observer, cloud, gen, prompt, history or None)
                         # Success-only: a raised ModelCallError never reaches this
                         # store, and request_cache.put refuses in-band error text.
                         if request_cache_key is not None and str(response or "").strip():
@@ -7170,7 +7171,7 @@ def _answer_with_history_impl(
                             response, iid=iid, prompt=prompt, history=history,
                             model=model, system=effective_system,
                             temperature=_chat_temperature.repair_temperature(temperature), num_predict=reply_num_predict,
-                            num_ctx=req_ctx, cloud=cloud, tier_label=tier_label, **top_k_kw,
+                            num_ctx=req_ctx, cloud=cloud, tier_label=tier_label, model_call_observer=model_call_observer, **top_k_kw,
                         )
                     )
                     reason = (
@@ -7272,7 +7273,7 @@ def answer_with_history(
     cache_scope="",
     cache_observer=None,
     capture_session=True,
-    persona="",
+    persona="", model_call_observer=None,
 ):
     label = "chat:%s" % ((tier or "sonder").strip() or "sonder")
     with activity_tracker.response_span(
@@ -7298,7 +7299,7 @@ def answer_with_history(
             cache_scope=cache_scope,
             cache_observer=cache_observer,
             capture_session=capture_session,
-            persona=persona,
+            persona=persona, model_call_observer=model_call_observer,
         )
     return _append_activity(result, response=response, replace=True)
 
