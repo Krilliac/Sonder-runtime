@@ -48,6 +48,8 @@ _LIST_KEYS = {'MODEL_SMALL': 'bootstrap_models.small', 'MODEL_MEDIUM': 'bootstra
 
 ROOT = Path(__file__).resolve().parents[1]
 RUNTIME_REQUIREMENTS_NAME = "requirements-runtime.txt"
+RUNTIME_LOCK_NAME = "requirements-runtime.lock"
+REQUIRE_HASHES_ENV = "SONDER_REQUIRE_HASHES"
 MCPSERVER_IMPORT_PROBE = (
     "from mcp.server.mcpserver import MCPServer; "
     "from mcp.server.mcpserver.tools import ToolManager; "
@@ -396,26 +398,48 @@ def ensure_python_deps(
             "runtime from %s, or rebuild the engine bundle."
             % RUNTIME_REQUIREMENTS_NAME
         )
-    if not requirements.is_file():
-        return False, f"Runtime requirements contract is missing: {requirements}"
-    print(f"Installing Python runtime dependencies from {requirements.name}")
+    lock_file = ROOT / RUNTIME_LOCK_NAME
+    require_hashes = (process_env.get(REQUIRE_HASHES_ENV) or "").strip() == "1"
+    if lock_file.is_file():
+        install_spec = lock_file
+        pip_args = [
+            executable,
+            "-m",
+            "pip",
+            "install",
+            "--only-binary=:all:",
+            "--require-hashes",
+            "-r",
+            str(lock_file),
+        ]
+    elif require_hashes:
+        return False, (
+            f"{REQUIRE_HASHES_ENV}=1 requires {RUNTIME_LOCK_NAME}, "
+            f"but it is missing: {lock_file}"
+        )
+    else:
+        if not requirements.is_file():
+            return False, f"Runtime requirements contract is missing: {requirements}"
+        install_spec = requirements
+        pip_args = [
+            executable,
+            "-m",
+            "pip",
+            "install",
+            "--only-binary=:all:",
+            "-r",
+            str(requirements),
+        ]
+    print(f"Installing Python runtime dependencies from {install_spec.name}")
     try:
         result = subprocess.run(
-            [
-                executable,
-                "-m",
-                "pip",
-                "install",
-                "--only-binary=:all:",
-                "-r",
-                str(requirements),
-            ],
+            pip_args,
             env=process_env,
         )
     except (OSError, subprocess.SubprocessError) as exc:
         return False, f"Could not launch pip: {exc}"
     if result.returncode != 0:
-        return False, f"Could not install {requirements.name} with pip."
+        return False, f"Could not install {install_spec.name} with pip."
     try:
         probe = probe_mcpserver()
     except (OSError, subprocess.SubprocessError) as exc:
@@ -425,7 +449,7 @@ def ensure_python_deps(
             "Installed runtime requirements, but the MCP MCPServer compatibility "
             "API is still unavailable."
         )
-    return True, f"Installed Python runtime dependencies from {requirements.name}."
+    return True, f"Installed Python runtime dependencies from {install_spec.name}."
 
 
 def _load_bundle(args) -> engine_bundle.EngineBundle | None:

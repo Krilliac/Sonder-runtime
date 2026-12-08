@@ -120,7 +120,73 @@ jobs:
       - name: Bundle local system
         run: python ../scripts/package_local_system.py --out app/build/local-system --zip app/assets/local-system.zip
       - run: flutter pub get --enforce-lockfile
-      - name: Build APK (release, debug-signed so it installs directly)
+      - name: Configure Android release signing
+        if: startsWith(github.ref, 'refs/tags/app-v')
+        shell: bash
+        env:
+          ANDROID_KEYSTORE_BASE64: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
+          ANDROID_KEYSTORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
+          ANDROID_KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
+          ANDROID_KEY_PASSWORD: ${{ secrets.ANDROID_KEY_PASSWORD }}
+          ANDROID_RELEASE_CERT_SHA256_PIN: ${{ vars.ANDROID_RELEASE_CERT_SHA256 }}
+        run: |
+          set -euo pipefail
+          umask 077
+          for var in ANDROID_KEYSTORE_BASE64 ANDROID_KEYSTORE_PASSWORD ANDROID_KEY_ALIAS ANDROID_KEY_PASSWORD; do
+            if [ -z "${!var:-}" ]; then
+              echo "Release tag build requires $var secret; refusing to publish an ephemeral debug-signed APK." >&2
+              exit 1
+            fi
+          done
+          keystore_path="$RUNNER_TEMP/sonder-release.jks"
+          printf '%s' "$ANDROID_KEYSTORE_BASE64" | base64 -d > "$keystore_path"
+          chmod 600 "$keystore_path"
+          expected_sha256="$(keytool -exportcert -keystore "$keystore_path" -alias "$ANDROID_KEY_ALIAS" -storepass:env ANDROID_KEYSTORE_PASSWORD | sha256sum | cut -d' ' -f1)"
+          if ! printf '%s' "$expected_sha256" | grep -Eq '^[0-9a-f]{64}$'; then
+            echo "Could not read the release certificate from the keystore." >&2
+            exit 1
+          fi
+          keystore_listing="$(keytool -list -v -keystore "$keystore_path" -alias "$ANDROID_KEY_ALIAS" -storepass:env ANDROID_KEYSTORE_PASSWORD)"
+          if printf '%s\n' "$keystore_listing" | grep -Fq 'CN=Android Debug'; then
+            echo "ANDROID_KEYSTORE_BASE64 holds an Android Debug certificate; refusing." >&2
+            exit 1
+          fi
+          pinned="$(printf '%s' "${ANDROID_RELEASE_CERT_SHA256_PIN:-}" | tr -d ': [:space:]' | tr 'A-F' 'a-f')"
+          if [ -n "$pinned" ] && [ "$pinned" != "$expected_sha256" ]; then
+            echo "Keystore certificate $expected_sha256 does not match vars.ANDROID_RELEASE_CERT_SHA256." >&2
+            exit 1
+          fi
+          echo "SONDER_ANDROID_RELEASE_CERT_SHA256=$expected_sha256" >> "$GITHUB_ENV"
+          python - "$keystore_path" <<'PY'
+          import os
+          import sys
+          from pathlib import Path
+
+          def _esc(val: str) -> str:
+              # java.util.Properties.load(InputStream) decodes ISO-8859-1, so
+              # write pure ASCII with \uXXXX escapes for everything else.
+              val = val.replace("\\", "\\\\")  # newlines and controls: \u-escaped below
+              if val[:1] == " ":  # tabs and other controls are \u-escaped below
+                  val = "\\" + val
+              units = val.encode("utf-16-be", "surrogatepass")
+              out = []
+              for i in range(0, len(units), 2):
+                  u = int.from_bytes(units[i:i + 2], "big")
+                  out.append(chr(u) if 0x20 <= u < 0x7F else "\\u%04x" % u)
+              return "".join(out)
+
+          props = (
+              f"storeFile={_esc(sys.argv[1])}\n"
+              f"storePassword={_esc(os.environ['ANDROID_KEYSTORE_PASSWORD'])}\n"
+              f"keyAlias={_esc(os.environ['ANDROID_KEY_ALIAS'])}\n"
+              f"keyPassword={_esc(os.environ['ANDROID_KEY_PASSWORD'])}\n"
+          )
+          out = Path("android/key.properties")
+          out.write_text(props, encoding="ascii")
+          os.chmod(out, 0o600)
+          PY
+          echo "SONDER_REQUIRE_ANDROID_RELEASE_SIGNING=1" >> "$GITHUB_ENV"
+      - name: Build APK (release)
         shell: bash
         run: |
           set -o pipefail
@@ -144,6 +210,42 @@ jobs:
           done
       - name: Rename APK
         run: cp build/app/outputs/flutter-apk/app-release.apk sonder-runtime-android.apk
+      - name: Verify release APK is signed with the release certificate
+        if: startsWith(github.ref, 'refs/tags/app-v')
+        shell: bash
+        run: |
+          set -euo pipefail
+          expected="${SONDER_ANDROID_RELEASE_CERT_SHA256:-}"
+          if ! printf '%s' "$expected" | grep -Eq '^[0-9a-f]{64}$'; then
+            echo "No expected release certificate digest; the signing step did not run." >&2
+            exit 1
+          fi
+          sdk="${ANDROID_HOME:-${ANDROID_SDK_ROOT:-}}"
+          apksigner="$(ls "$sdk"/build-tools/*/apksigner 2>/dev/null | sort -V | tail -n 1 || true)"
+          if [ -z "$sdk" ] || [ -z "$apksigner" ]; then
+            echo "apksigner not found under ANDROID_HOME build-tools; cannot verify the release APK." >&2
+            exit 1
+          fi
+          test -s sonder-runtime-android.apk
+          certs="$("$apksigner" verify --print-certs sonder-runtime-android.apk)"
+          if printf '%s\n' "$certs" | grep -Fq 'CN=Android Debug'; then
+            echo "Refusing release APK signed with an ephemeral Android Debug certificate." >&2
+            exit 1
+          fi
+          digests="$(printf '%s\n' "$certs" | sed -nE 's/^Signer .*certificate SHA-256 digest: ([0-9a-f]{64})$/\1/p' | sort -u)"
+          if [ -z "$digests" ]; then
+            echo "apksigner reported no signer certificate; refusing an unsigned or unreadable APK." >&2
+            exit 1
+          fi
+          if [ "$digests" != "$expected" ]; then
+            echo "Release APK signer(s) [$digests] do not match the release keystore certificate $expected." >&2
+            exit 1
+          fi
+          echo "Release APK signer certificate SHA-256: $digests"
+      - name: Clean up Android signing material
+        if: always() && startsWith(github.ref, 'refs/tags/app-v')
+        shell: bash
+        run: rm -f android/key.properties "$RUNNER_TEMP/sonder-release.jks"
       - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7
         id: upload-artifact
         with:
@@ -386,6 +488,8 @@ jobs:
     timeout-minutes: 15
     permissions:
       contents: write
+      id-token: write
+      attestations: write
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
@@ -401,6 +505,17 @@ jobs:
       - uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8
         with:
           path: dist
+      - name: Attest release artifacts and integrity metadata
+        uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
+        with:
+          subject-path: |
+            dist/sonder-runtime-android-apk/sonder-runtime-android.apk
+            dist/sonder-runtime-linux-x64/sonder-runtime-linux-x64.tar.gz
+            dist/sonder-runtime-windows-x64/sonder-runtime-windows-x64.zip
+            dist/sonder-runtime-macos/sonder-runtime-macos.zip
+            dist/sonder-runtime-release-integrity/SHA256SUMS
+            dist/sonder-runtime-release-integrity/sonder-runtime-sbom.cdx.json
+            dist/sonder-runtime-release-integrity/sonder-runtime-provenance.intoto.json
       - name: Publish release
         uses: softprops/action-gh-release@3d0d9888cb7fd7b750713d6e236d1fcb99157228 # v3
         with:
@@ -417,6 +532,9 @@ jobs:
           body: |
             Sonder Runtime builds — install on your phone or desktop, then
             point the app at your `python -m sonder_runtime serve` server (Settings → Server URL).
+
+            Verify any downloaded release asset or `SHA256SUMS` cryptographically via GitHub Artifact Attestations:
+            `gh attestation verify <file> --repo Krilliac/Sonder-runtime`
 
             | Platform | Download |
             |---|---|

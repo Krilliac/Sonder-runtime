@@ -338,7 +338,7 @@ def test_ci_runs_the_tuf_update_trust_suites_and_refuses_skips():
     deps = _step_block(job, "Install deps (stdlib core + mcp for server import)")
     assert "id: install-core-deps" in deps
     assert "python -m pip install uv==0.12.19" in deps
-    assert "uv pip install -r requirements-dev.txt --system" in deps
+    assert "uv pip install --require-hashes -r requirements-dev.lock --system" in deps
     assert "continue-on-error" not in deps
     assert job.index("Install deps (stdlib core + mcp for server import)") < job.index(
         "Run the TUF update-trust suites (no skips allowed)"
@@ -348,7 +348,8 @@ def test_ci_runs_the_tuf_update_trust_suites_and_refuses_skips():
     assert "steps.full-suite" not in step
     assert "success()" not in step
     assert "continue-on-error" not in step
-    assert "uv pip install -r requirements-dev.txt -r requirements-update.txt --system" in step
+    assert "uv pip install --require-hashes -r requirements-dev.lock --system" in step
+    assert "uv pip install --require-hashes -r requirements-update.lock --system" in step
     assert "tests/production/test_tuf_publisher.py" in step
     assert "tests/test_update_manifest_trust.py" in step
     assert '--junitxml="$RUNNER_TEMP/update-trust.xml"' in step

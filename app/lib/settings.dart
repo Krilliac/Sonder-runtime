@@ -578,7 +578,9 @@ class Settings {
   // Inference route/model identifier exposed by the Sonder Runtime server.
   String model;
   bool allowHosted;
-  String contextSize;
+  String _contextSize;
+  String get contextSize => _contextSize;
+  set contextSize(String value) => _contextSize = normalizeContextSize(value);
 
   /// Sampling temperature for new chat requests, 0 to 2 in steps of 0.05;
   /// null is Auto (the model's own preset applies).
@@ -669,7 +671,7 @@ class Settings {
     String highContrast = defaultAccessibilityMode,
     this.model = defaultModel,
     this.allowHosted = false,
-    this.contextSize = contextSizeDefault,
+    String contextSize = contextSizeDefault,
     double? temperature,
     int? topK,
     int? chatTimeoutSeconds,
@@ -699,6 +701,7 @@ class Settings {
         readingWidth = normalizeReadingWidth(readingWidth),
         reduceMotion = normalizeAccessibilityMode(reduceMotion),
         highContrast = normalizeAccessibilityMode(highContrast),
+        _contextSize = normalizeContextSize(contextSize),
         temperature = normalizeTemperature(temperature),
         topK = normalizeTopK(topK),
         chatTimeoutSeconds = normalizeChatTimeoutSeconds(chatTimeoutSeconds),
@@ -1042,7 +1045,7 @@ class Settings {
       highContrast: normalizeAccessibilityMode(string(_kHighContrast)),
       model: string(_kModel) ?? defaultModel,
       allowHosted: boolean(_kAllowHosted) ?? false,
-      contextSize: string(_kContextSize) ?? contextSizeDefault,
+      contextSize: normalizeContextSize(string(_kContextSize)),
       temperature: _read(unreadable, _kTemperature,
           () => parseTemperature(p.getString(_kTemperature))),
       topK: _read(unreadable, _kTopK, () => parseTopK(p.getString(_kTopK))),
@@ -1264,9 +1267,7 @@ class Settings {
         _kHighContrast: normalizeAccessibilityMode(highContrast),
         _kModel: model,
         _kAllowHosted: allowHosted,
-        _kContextSize: contextSize.trim().isEmpty
-            ? contextSizeDefault
-            : contextSize.trim(),
+        _kContextSize: normalizeContextSize(contextSize),
         _kTemperature: temperature == null ? null : '$temperature',
         _kTopK: topK == null ? null : '$topK',
         // The default is stored as "no value", so a later change to the

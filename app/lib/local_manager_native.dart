@@ -10,7 +10,6 @@ import 'launcher_health.dart';
 import 'local_manager_models.dart';
 
 class LocalManager {
-  static const _repoUrl = 'https://github.com/Krilliac/Sonder-runtime.git';
   static const _serverLogName = 'sonder_serve.log';
   static const _logTailBytes = 64 * 1024;
   static const _managedOutputLineLimit = 60;
@@ -45,7 +44,13 @@ class LocalManager {
     return exe.parent;
   }
 
+  /// Test-only override for [bundledSystemDirectory].
+  @visibleForTesting
+  static Directory? debugBundledSystemDirectoryOverride;
+
   static Directory bundledSystemDirectory() {
+    final override = debugBundledSystemDirectoryOverride;
+    if (override != null) return override;
     final desktopSibling = Directory(
         '${appDirectory().path}${Platform.pathSeparator}local-system');
     if (desktopSibling.existsSync()) return desktopSibling;
@@ -184,8 +189,7 @@ class LocalManager {
       ...Platform.environment,
       'SONDER_HOME': sharedHomePath(),
       'SONDER_ALLOW_CLOUD': allowHosted ? '1' : '0',
-      'SONDER_CONTEXT_SIZE':
-          contextSize.trim().isEmpty ? contextSizeDefault : contextSize.trim(),
+      'SONDER_CONTEXT_SIZE': normalizeContextSize(contextSize),
     };
   }
 
@@ -356,15 +360,17 @@ class LocalManager {
         final script =
             File('${system.path}${Platform.pathSeparator}bootstrap-engine.cmd');
         if (await script.exists()) {
+          // Run cmd.exe directly without double-shell wrapping and invoke the
+          // script relative to workingDirectory so metacharacters in
+          // system.path (such as &, ^, %) are never parsed by cmd.exe.
           await Process.start(
             'cmd.exe',
-            ['/c', 'start', '', script.path],
+            ['/d', '/c', 'start', '', 'cmd.exe', '/d', '/k', r'.\bootstrap-engine.cmd'],
             workingDirectory: system.path,
             environment: processEnvironment(
               allowHosted: allowHosted,
               contextSize: contextSize,
             ),
-            runInShell: true,
           );
           return const LocalActionResult(true, 'Host runtime setup started.');
         }
@@ -597,14 +603,15 @@ class LocalManager {
     required Duration readyTimeout,
     Future<bool> Function()? reachabilityProbe,
   }) async {
+    final normalizedContextSize = normalizeContextSize(contextSize);
     final serverEnvironment = await _managedServerEnvironment(
       allowHosted: allowHosted,
-      contextSize: contextSize,
+      contextSize: normalizedContextSize,
     );
     final args = <String>[
       'start',
       '--context-size',
-      contextSize.trim().isEmpty ? contextSizeDefault : contextSize.trim(),
+      normalizedContextSize,
     ];
     if (Platform.isWindows) {
       final script = File(
@@ -616,10 +623,10 @@ class LocalManager {
       }
       await Process.start(
         'cmd.exe',
-        ['/c', 'start', '', '/min', script.path, ...args],
+        ['/d', '/c', r'.\sonder-headless.cmd', ...args],
         workingDirectory: system.path,
         environment: serverEnvironment,
-        runInShell: true,
+        mode: ProcessStartMode.detached,
       );
     } else {
       final script = File(
@@ -974,10 +981,9 @@ class LocalManager {
         if (await script.exists()) {
           await Process.start(
             'cmd.exe',
-            ['/c', 'start', '', script.path],
+            ['/d', '/c', 'start', '', 'cmd.exe', '/d', '/k', r'.\endless-train.cmd'],
             workingDirectory: system.path,
             environment: processEnvironment(),
-            runInShell: true,
           );
           return const LocalActionResult(true, 'Grounded practice started.');
         }
@@ -1002,7 +1008,9 @@ class LocalManager {
     }
   }
 
-  static Future<LocalActionResult> updateFromGit() async {
+  static Future<LocalActionResult> updateFromGit({
+    bool allowUnsignedGitCheckout = false,
+  }) async {
     if (!canRunLocalTools) {
       return const LocalActionResult(false, 'Git update is desktop-only.');
     }
@@ -1014,7 +1022,20 @@ class LocalManager {
     try {
       final gitDir = Directory('${system.path}${Platform.pathSeparator}.git');
       if (!await gitDir.exists()) {
-        return await _replaceBundledSystemFromGit(system);
+        return const LocalActionResult(
+          false,
+          'Bundled release installs cannot be replaced from unsigned Git HEAD. '
+          'Use signed releases in Updates & extensions (sonder update install) '
+          'to preserve PACKAGE-MANIFEST.json and TUF verification.',
+        );
+      }
+      if (!allowUnsignedGitCheckout) {
+        return const LocalActionResult(
+          false,
+          'Updating from Git pulls unsigned commits from main and bypasses '
+          'PACKAGE-MANIFEST.json and TUF verification. Confirm developer Git '
+          'update explicitly to proceed.',
+        );
       }
       final safeUpdater =
           File('${system.path}${Platform.pathSeparator}safe_update.py');
@@ -1281,47 +1302,6 @@ class LocalManager {
       if (output.trim().isEmpty) 'Git exited with code $exitCode.',
     ];
     return lines.join('\n');
-  }
-
-  static Future<LocalActionResult> _replaceBundledSystemFromGit(
-    Directory system,
-  ) async {
-    final parent = system.parent;
-    final next = Directory(
-      '${parent.path}${Platform.pathSeparator}local-system-next',
-    );
-    final backup = Directory(
-      '${parent.path}${Platform.pathSeparator}local-system-backup',
-    );
-    if (await next.exists()) await next.delete(recursive: true);
-    if (await backup.exists()) await backup.delete(recursive: true);
-
-    final clone = await runBoundedProcess(
-      'git',
-      ['clone', '--depth=1', _repoUrl, next.path],
-      workingDirectory: parent.path,
-      environment: _gitEnvironment(),
-      timeout: const Duration(minutes: 5),
-    );
-    if (clone.timedOut) {
-      return const LocalActionResult(
-        false,
-        'Could not download update: the download did not finish within 5 '
-        'minutes and was stopped.',
-      );
-    }
-    if (clone.exitCode != 0) {
-      return LocalActionResult(
-        false,
-        'Could not download update:\n${clone.stderr}',
-      );
-    }
-
-    await swapInBundledSystem(system, next, backup);
-    return const LocalActionResult(
-      true,
-      'Updated local-system from Git. Restart any running server window to use the new files.',
-    );
   }
 
   /// Moves [next] into [system]'s place, keeping the live tree in [backup]

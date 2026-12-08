@@ -2052,6 +2052,11 @@ class SonderApi implements SonderApiPort {
   /// Callers that want the model's reasoning alongside the answer should use
   /// [chatDetailed]; this returns the answer only. It is not tied to
   /// [cancelChat]; pass [cancel] to stop it.
+  ///
+  /// Defaults [allowFallback] to `false` so single-shot slash/admin commands
+  /// fail loudly when the configured server is unreachable instead of silently
+  /// mutating [localFallbackUrl], and defaults [clientExec] to `false` because
+  /// non-streaming calls do not handle client-tool SSE approvals.
   @override
   Future<String> chat(
     List<ChatMessage> messages, {
@@ -2060,6 +2065,8 @@ class SonderApi implements SonderApiPort {
     String sessionId = '',
     String project = '',
     bool allowApproximateLocation = false,
+    bool allowFallback = false,
+    bool clientExec = false,
     CancelToken? cancel,
   }) async {
     final reply = await _chatOnce(
@@ -2069,8 +2076,9 @@ class SonderApi implements SonderApiPort {
       sessionId: sessionId,
       project: project,
       allowApproximateLocation: allowApproximateLocation,
+      clientExec: clientExec,
       cancel: cancel ?? CancelToken(),
-      allowFallback: true,
+      allowFallback: allowFallback,
     );
     return reply.text;
   }

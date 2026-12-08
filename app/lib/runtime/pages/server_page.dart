@@ -398,27 +398,68 @@ class _InstallSection extends StatelessWidget {
           below:
               _trackedView(s, 'setup', failureKey: const Key('setup-failure')),
         ),
-        SettingRow(
-          label: 'Update from Git',
-          description: localInfo.gitCheckout
-              ? 'Pulls the latest runtime into the bundled folder.'
-              : 'The first update replaces the bundled folder from Git.',
-          enabled: local,
-          trailing: AsyncActionButton(
-            label: 'Update',
-            icon: Icons.system_update_alt,
-            busyLabel: 'Updating…',
-            doneLabel: null,
-            busy: s._busy('git-update'),
-            onPressed: local
-                ? () => s._runLocal(
-                    'git-update', 'Update from Git', LocalManager.updateFromGit)
-                : null,
-            onError: (_, __) {},
+        if (localInfo.gitCheckout)
+          SettingRow(
+            label: 'Developer Git update (unsigned)',
+            description:
+                'Pulls unsigned commits from Git main into this developer '
+                'checkout, bypassing PACKAGE-MANIFEST.json and TUF verification.',
+            enabled: local,
+            trailing: AsyncActionButton(
+              key: const Key('developer-git-update'),
+              label: 'Update',
+              icon: Icons.system_update_alt,
+              busyLabel: 'Updating…',
+              doneLabel: null,
+              busy: s._busy('git-update'),
+              onPressed: local
+                  ? () async {
+                      final confirmed = await showDialog<bool>(
+                        context: context,
+                        builder: (context) => AlertDialog(
+                          key: const Key('git-update-confirm-dialog'),
+                          title: const Text('Update from unsigned Git main?'),
+                          content: const Text(
+                            'This pulls commits directly from Git main without '
+                            'PACKAGE-MANIFEST.json or TUF signature verification. '
+                            'Use signed releases (Updates & extensions) for '
+                            'production installs.',
+                          ),
+                          actions: [
+                            TextButton(
+                              onPressed: () => Navigator.of(context).pop(false),
+                              child: const Text('Cancel'),
+                            ),
+                            FilledButton(
+                              key: const Key('git-update-confirm-submit'),
+                              onPressed: () => Navigator.of(context).pop(true),
+                              child: const Text('Update unsigned checkout'),
+                            ),
+                          ],
+                        ),
+                      );
+                      if (confirmed != true) return;
+                      await s._runLocal(
+                        'git-update',
+                        'Developer Git update (unsigned)',
+                        () => LocalManager.updateFromGit(
+                          allowUnsignedGitCheckout: true,
+                        ),
+                      );
+                    }
+                  : null,
+              onError: (_, __) {},
+            ),
+            below: _trackedView(s, 'git-update',
+                failureKey: const Key('git-update-failure')),
+          )
+        else
+          const ValueRow(
+            label: 'Updates',
+            value:
+                'Signed releases only — use Updates & extensions '
+                '(sonder update install)',
           ),
-          below: _trackedView(s, 'git-update',
-              failureKey: const Key('git-update-failure')),
-        ),
       ],
     );
   }
