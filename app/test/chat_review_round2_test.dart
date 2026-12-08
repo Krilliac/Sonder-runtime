@@ -76,17 +76,33 @@ class _FailingStore implements ChatStoreBackend {
   }
 }
 
-/// Milliseconds of the fastest of three runs, so one scheduler hiccup on a
+/// Microseconds of the fastest of three runs, so one scheduler hiccup on a
 /// busy machine does not fail a linear scan.
-int _bestMs(String input) {
-  var best = 1 << 30;
+int _bestUs(String input) {
+  var best = 1 << 40;
   for (var i = 0; i < 3; i++) {
     final watch = Stopwatch()..start();
     redactCredentials(input);
     watch.stop();
-    if (watch.elapsedMilliseconds < best) best = watch.elapsedMilliseconds;
+    if (watch.elapsedMicroseconds < best) best = watch.elapsedMicroseconds;
   }
   return best;
+}
+
+/// Asserts the scan is not superlinear: the 64K input is 16x the 4K input, so
+/// a linear scan costs about 16x and a quadratic one about 256x. A ratio is
+/// used instead of an absolute millisecond bound because hosted CI runners
+/// vary about 2x (a macOS runner measured 105 ms best-of-3 for 64K chars of
+/// repeated "a=", run 48089410252, against the old 100 ms bound). The 1 ms
+/// floor on the 4K time keeps a near-zero measurement from making the bound
+/// noise, and the 400 ms ceiling catches a scan that is slow at both sizes.
+void _expectGrowth(int t4, int t64, String what) {
+  final floor4 = t4 > 1000 ? t4 : 1000;
+  expect(t64, lessThanOrEqualTo(40 * floor4),
+      reason: '$what: 4K took $t4 us, 64K took $t64 us '
+          '(limit 40x of max(4K, 1000) us)');
+  expect(t64, lessThan(400000),
+      reason: '$what: 64K took $t64 us (ceiling 400000 us)');
 }
 
 void main() {
@@ -131,24 +147,26 @@ void main() {
       test('linear on repeated ${unit.trim()}', () {
         // Warm the patterns so the first measurement is not compilation.
         redactCredentials(unit * 8);
+        final times = <int>[];
         for (final size in const [4 * 1024, 64 * 1024]) {
           final input = unit * (size ~/ unit.length + 1);
           expect(input.length, greaterThanOrEqualTo(size));
-          expect(_bestMs(input), lessThan(100),
-              reason: '${input.length} chars of repeated "$unit"');
+          times.add(_bestUs(input));
         }
+        _expectGrowth(times[0], times[1], 'repeated "$unit"');
       });
     }
 
     for (final unit in const [' -u a', ' -u "a', ' -uа']) {
       test('linear on curl then repeated ${unit.trim()}', () {
         redactCredentials('curl${unit * 8}');
+        final times = <int>[];
         for (final size in const [4 * 1024, 64 * 1024]) {
           final input = 'curl${unit * (size ~/ unit.length + 1)}';
           expect(input.length, greaterThanOrEqualTo(size));
-          expect(_bestMs(input), lessThan(100),
-              reason: '${input.length} chars of curl then "$unit"');
+          times.add(_bestUs(input));
         }
+        _expectGrowth(times[0], times[1], 'curl then "$unit"');
       });
     }
 
