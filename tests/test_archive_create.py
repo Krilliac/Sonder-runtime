@@ -447,3 +447,39 @@ def test_relative_path_checks_the_root_itself(project):
     with pytest.raises(PermissionError, match="sensitive"):
         archive_create._relative_path(parent, parent)
     assert archive_create._relative_path(project, project) == Path(".")
+
+
+@pytest.mark.skipif(os.name != "nt", reason="Windows NTFS directory share-delete lock")
+def test_destination_directory_blocks_windows_rename_and_delete(project):
+    """M02-05: _DestinationDirectory must request FILE_LIST_DIRECTORY so NTFS enforces share-delete."""
+    folder = project / "release"
+    moved = project / "release-moved"
+    folder.mkdir()
+    with archive_create._DestinationDirectory(folder):
+        with pytest.raises(PermissionError):
+            os.rename(folder, moved)
+        with pytest.raises(PermissionError):
+            folder.rmdir()
+    os.rename(folder, moved)
+    assert moved.is_dir() and not folder.exists()
+
+
+def test_destination_directory_unlink_validates_identity(project, monkeypatch):
+    """M02-05: _DestinationDirectory.unlink must validate directory identity before unlinking."""
+    folder = project / "release"
+    folder.mkdir()
+    stage = folder / "stage.tmp"
+    stage.write_bytes(b"tmp")
+    with archive_create._DestinationDirectory(folder) as parent:
+        calls = []
+        real_validate = parent.validate
+
+        def tracking_validate():
+            calls.append(True)
+            return real_validate()
+
+        monkeypatch.setattr(parent, "validate", tracking_validate)
+        parent.unlink("stage.tmp")
+        assert calls, "unlink must call validate()"
+        assert not stage.exists()
+
