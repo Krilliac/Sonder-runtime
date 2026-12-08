@@ -31,6 +31,7 @@ With no readable controls (no UIA, a custom-drawn surface) vision is the path.
 """
 from __future__ import annotations
 
+import inspect
 import json
 import time
 import uuid
@@ -284,6 +285,22 @@ def _focused_reason(act, focused, *, app: str, submit_on_enter_apps) -> tuple[st
     return reason, labels
 
 
+def _desktop_type_text(hwnd: int, text: str) -> None:
+    func = desktop.type_text
+    if "hwnd" in inspect.signature(func).parameters:
+        func(text, hwnd=hwnd)
+    else:
+        func(text)
+
+
+def _desktop_chord(hwnd: int, keys: tuple[str, ...]) -> None:
+    func = desktop.chord
+    if "hwnd" in inspect.signature(func).parameters:
+        func(keys, hwnd=hwnd)
+    else:
+        func(keys)
+
+
 def _act_on_control(tree, session, act, raw, method: str, px: int, py: int) -> None:
     if method == "invoke":
         tree.invoke(raw)
@@ -295,10 +312,10 @@ def _act_on_control(tree, session, act, raw, method: str, px: int, py: int) -> N
         tree.set_value(raw, act.text)
     elif method == "focus_type":
         tree.set_focus(raw)
-        desktop.type_text(act.text)
+        _desktop_type_text(session.hwnd, act.text)
     elif method == "focus_key":
         tree.set_focus(raw)
-        desktop.chord(act.chord)
+        _desktop_chord(session.hwnd, act.chord)
     else:
         desktop.pointer(session.hwnd, act.action, px, py, notches=act.scroll)
 
@@ -381,11 +398,10 @@ def _perform_ref(action, ref, *, text, keys, scroll, label, surface) -> dict:
             if spent:
                 raise rules.ActionRefused(spent)
             desktop.focus(session.hwnd)
-            try:
-                _act_on_control(tree, session, act, raw, method, px, py)
-            finally:
-                if synthetic:
-                    ctl.note_input(session)
+            session = ctl.require_live(cfg.allowed_apps)
+            _act_on_control(tree, session, act, raw, method, px, py)
+            if synthetic:
+                ctl.note_input(session)
         session.actions.append({"action": act.action, "label": act.label, "at": time.time(),
                                 "ref": ref, "method": method})
         time.sleep(_REF_SETTLE_SECONDS)
@@ -489,15 +505,14 @@ def perform(action: str, *, x=None, y=None, coords="normalized", text="", keys="
         if spent:
             raise rules.ActionRefused(spent)
         desktop.focus(session.hwnd)
-        try:
-            if act.action in rules.POINTER_ACTIONS:
-                desktop.pointer(session.hwnd, act.action, act.x, act.y, notches=act.scroll)
-            elif act.action == "type":
-                desktop.type_text(act.text)
-            else:
-                desktop.chord(act.chord)
-        finally:
-            ctl.note_input(session)
+        session = ctl.require_live(cfg.allowed_apps)
+        if act.action in rules.POINTER_ACTIONS:
+            desktop.pointer(session.hwnd, act.action, act.x, act.y, notches=act.scroll)
+        elif act.action == "type":
+            _desktop_type_text(session.hwnd, act.text)
+        else:
+            _desktop_chord(session.hwnd, act.chord)
+        ctl.note_input(session)
         session.actions.append({"action": act.action, "label": act.label, "at": time.time()})
         return {"ok": True, "action": act.action, "x": act.x, "y": act.y,
                 "confirmed": bool(reason), "labels_seen": labels,

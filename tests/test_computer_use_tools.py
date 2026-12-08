@@ -214,3 +214,87 @@ def test_a_stop_during_click_verification_wins_over_the_click(rig, monkeypatch):
     with pytest.raises(cu.SessionRefused, match="kill hotkey"):
         cu.perform("click", x=10, y=10, coords="normalized", label="Edit")
     assert [c for c in rig.desk.calls if c[0] in {"focus", "click"}] == []
+
+
+def test_m02_10_windows_type_text_rechecks_foreground_between_chunks(monkeypatch):
+    """M02-10: type_text must abort if another window takes focus between SendInput batches."""
+    import contextlib
+    import ctypes
+
+    sent_batches = []
+    fg_window = {"hwnd": 7}
+
+    class FakeKEYBDINPUT(ctypes.Structure):
+        _fields_ = [
+            ("wVk", ctypes.c_uint16), ("wScan", ctypes.c_uint16),
+            ("dwFlags", ctypes.c_uint32), ("time", ctypes.c_uint32),
+            ("dwExtraInfo", ctypes.c_size_t),
+        ]
+
+    class FakeUnion(ctypes.Union):
+        _fields_ = [("ki", FakeKEYBDINPUT)]
+
+    class FakeINPUT(ctypes.Structure):
+        _fields_ = [("type", ctypes.c_uint32), ("u", FakeUnion)]
+
+    class FakeUser32:
+        def GetForegroundWindow(self):
+            return fg_window["hwnd"]
+
+        def SendInput(self, count, _ptr, _size):
+            sent_batches.append(count)
+            # Simulate a popup stealing focus after the first 200-INPUT batch.
+            fg_window["hwnd"] = 99
+            return count
+
+    fake_api = types.SimpleNamespace(
+        INPUT=FakeINPUT,
+        KEYBDINPUT=FakeKEYBDINPUT,
+        user32=FakeUser32(),
+    )
+
+    @contextlib.contextmanager
+    def fake_pixels():
+        yield fake_api
+
+    monkeypatch.setattr(real_desktop, "_physical_pixels", fake_pixels)
+    with pytest.raises(real_desktop.TargetMoved, match="focus"):
+        real_desktop.type_text("a" * 150, hwnd=7)
+    assert sent_batches == [200]
+
+
+def test_m02_10_failed_input_does_not_mask_human_input(rig, monkeypatch):
+    """M02-10: TargetMoved must not advance last_input_mark and erase human input."""
+    _start(rig)
+    ticks = {"now": 1000, "last": 900}
+    monkeypatch.setattr(rig.desk, "idle_ticks", lambda: (ticks["now"], ticks["last"]))
+    initial_mark = rig.ctl.active.last_input_mark
+
+    def failing_pointer(hwnd, action, x, y, notches=0):
+        # Human clicked another window right before pointer ran.
+        ticks["now"], ticks["last"] = 5000, 4900
+        raise real_desktop.TargetMoved("another window covers that point")
+
+    monkeypatch.setattr(rig.desk, "pointer", failing_pointer)
+    with pytest.raises(real_desktop.TargetMoved):
+        cu.perform("click", x=500, y=500, coords="normalized", label="Edit")
+    assert rig.ctl.active.last_input_mark == initial_mark
+    with pytest.raises(cu.SessionRefused, match="mouse or keyboard"):
+        cu.perform("click", x=500, y=500, coords="normalized", label="Edit")
+
+
+def test_m02_10_human_input_during_focus_stops_before_input(rig, monkeypatch):
+    """M02-10: human input arriving during focus() must end the session before typing."""
+    _start(rig)
+    ticks = {"now": 1000, "last": 900}
+    monkeypatch.setattr(rig.desk, "idle_ticks", lambda: (ticks["now"], ticks["last"]))
+
+    def focus_with_human_input(hwnd):
+        rig.desk.calls.append(("focus", hwnd))
+        ticks["now"], ticks["last"] = 5000, 4900
+
+    monkeypatch.setattr(rig.desk, "focus", focus_with_human_input)
+    with pytest.raises(cu.SessionRefused, match="mouse or keyboard"):
+        cu.perform("type", text="hello")
+    assert [c for c in rig.desk.calls if c[0] == "type"] == []
+
