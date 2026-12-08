@@ -128,6 +128,7 @@ jobs:
           ANDROID_KEYSTORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
           ANDROID_KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
           ANDROID_KEY_PASSWORD: ${{ secrets.ANDROID_KEY_PASSWORD }}
+          ANDROID_RELEASE_CERT_SHA256_PIN: ${{ vars.ANDROID_RELEASE_CERT_SHA256 }}
         run: |
           set -euo pipefail
           umask 077
@@ -140,13 +141,38 @@ jobs:
           keystore_path="$RUNNER_TEMP/sonder-release.jks"
           printf '%s' "$ANDROID_KEYSTORE_BASE64" | base64 -d > "$keystore_path"
           chmod 600 "$keystore_path"
+          expected_sha256="$(keytool -exportcert -keystore "$keystore_path" -alias "$ANDROID_KEY_ALIAS" -storepass:env ANDROID_KEYSTORE_PASSWORD | sha256sum | cut -d' ' -f1)"
+          if ! printf '%s' "$expected_sha256" | grep -Eq '^[0-9a-f]{64}$'; then
+            echo "Could not read the release certificate from the keystore." >&2
+            exit 1
+          fi
+          if keytool -list -v -keystore "$keystore_path" -alias "$ANDROID_KEY_ALIAS" -storepass:env ANDROID_KEYSTORE_PASSWORD | grep -Fq 'CN=Android Debug'; then
+            echo "ANDROID_KEYSTORE_BASE64 holds an Android Debug certificate; refusing." >&2
+            exit 1
+          fi
+          pinned="$(printf '%s' "${ANDROID_RELEASE_CERT_SHA256_PIN:-}" | tr -d ': [:space:]' | tr 'A-F' 'a-f')"
+          if [ -n "$pinned" ] && [ "$pinned" != "$expected_sha256" ]; then
+            echo "Keystore certificate $expected_sha256 does not match vars.ANDROID_RELEASE_CERT_SHA256." >&2
+            exit 1
+          fi
+          echo "SONDER_ANDROID_RELEASE_CERT_SHA256=$expected_sha256" >> "$GITHUB_ENV"
           python - "$keystore_path" <<'PY'
           import os
           import sys
           from pathlib import Path
 
           def _esc(val: str) -> str:
-              return val.replace("\\", "\\\\").replace("\n", "").replace("\r", "")
+              # java.util.Properties.load(InputStream) decodes ISO-8859-1, so
+              # write pure ASCII with \uXXXX escapes for everything else.
+              val = val.replace("\\", "\\\\").replace("\n", "").replace("\r", "")
+              if val[:1] == " ":  # tabs and other controls are \u-escaped below
+                  val = "\\" + val
+              units = val.encode("utf-16-be", "surrogatepass")
+              out = []
+              for i in range(0, len(units), 2):
+                  u = int.from_bytes(units[i:i + 2], "big")
+                  out.append(chr(u) if 0x20 <= u < 0x7F else "\\u%04x" % u)
+              return "".join(out)
 
           props = (
               f"storeFile={_esc(sys.argv[1])}\n"
@@ -155,7 +181,7 @@ jobs:
               f"keyPassword={_esc(os.environ['ANDROID_KEY_PASSWORD'])}\n"
           )
           out = Path("android/key.properties")
-          out.write_text(props, encoding="utf-8")
+          out.write_text(props, encoding="ascii")
           os.chmod(out, 0o600)
           PY
           echo "SONDER_REQUIRE_ANDROID_RELEASE_SIGNING=1" >> "$GITHUB_ENV"
@@ -183,16 +209,38 @@ jobs:
           done
       - name: Rename APK
         run: cp build/app/outputs/flutter-apk/app-release.apk sonder-runtime-android.apk
-      - name: Verify release APK is not debug-signed
+      - name: Verify release APK is signed with the release certificate
         if: startsWith(github.ref, 'refs/tags/app-v')
         shell: bash
         run: |
           set -euo pipefail
-          cert_info="$(keytool -printcert -jarfile sonder-runtime-android.apk)"
-          if printf '%s\n' "$cert_info" | grep -Fq 'CN=Android Debug'; then
+          expected="${SONDER_ANDROID_RELEASE_CERT_SHA256:-}"
+          if ! printf '%s' "$expected" | grep -Eq '^[0-9a-f]{64}$'; then
+            echo "No expected release certificate digest; the signing step did not run." >&2
+            exit 1
+          fi
+          sdk="${ANDROID_HOME:-${ANDROID_SDK_ROOT:-}}"
+          apksigner="$(ls "$sdk"/build-tools/*/apksigner 2>/dev/null | sort -V | tail -n 1 || true)"
+          if [ -z "$sdk" ] || [ -z "$apksigner" ]; then
+            echo "apksigner not found under ANDROID_HOME build-tools; cannot verify the release APK." >&2
+            exit 1
+          fi
+          test -s sonder-runtime-android.apk
+          certs="$("$apksigner" verify --print-certs sonder-runtime-android.apk)"
+          if printf '%s\n' "$certs" | grep -Fq 'CN=Android Debug'; then
             echo "Refusing release APK signed with an ephemeral Android Debug certificate." >&2
             exit 1
           fi
+          digests="$(printf '%s\n' "$certs" | sed -nE 's/^Signer .*certificate SHA-256 digest: ([0-9a-f]{64})$/\1/p' | sort -u)"
+          if [ -z "$digests" ]; then
+            echo "apksigner reported no signer certificate; refusing an unsigned or unreadable APK." >&2
+            exit 1
+          fi
+          if [ "$digests" != "$expected" ]; then
+            echo "Release APK signer(s) [$digests] do not match the release keystore certificate $expected." >&2
+            exit 1
+          fi
+          echo "Release APK signer certificate SHA-256: $digests"
       - name: Clean up Android signing material
         if: always() && startsWith(github.ref, 'refs/tags/app-v')
         shell: bash
