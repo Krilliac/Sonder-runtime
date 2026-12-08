@@ -66,7 +66,7 @@ jobs:
           python3 -m venv "$RUNNER_TEMP/boot"
           "$RUNNER_TEMP/boot/bin/python" -m pip install -q uv==0.12.19
           "$RUNNER_TEMP/boot/bin/uv" venv --python 3.14 "$RUNNER_TEMP/venv"
-          "$RUNNER_TEMP/boot/bin/uv" pip install -r requirements-dev.txt --python "$RUNNER_TEMP/venv/bin/python"
+          "$RUNNER_TEMP/boot/bin/uv" pip install --require-hashes -r requirements-dev.lock --python "$RUNNER_TEMP/venv/bin/python"
           echo "$RUNNER_TEMP/boot/bin" >> "$GITHUB_PATH"
           echo "$RUNNER_TEMP/venv/bin" >> "$GITHUB_PATH"
       - name: Verify MCP compatibility API
@@ -132,7 +132,7 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          uv pip install -r requirements-dev.txt -r requirements-update.txt --python "$RUNNER_TEMP/venv/bin/python"
+          uv pip install --require-hashes -r requirements-dev.lock -r requirements-update.lock --python "$RUNNER_TEMP/venv/bin/python"
           python -m pytest -q -rs -p no:cacheprovider \
             tests/production/test_tuf_publisher.py tests/test_update_manifest_trust.py \
             tests/test_update_trusted_root.py \
@@ -176,7 +176,7 @@ jobs:
       - name: Install test dependencies
         run: |
           python -m pip install uv==0.12.19
-          uv pip install -r requirements-dev.txt --system
+          uv pip install --require-hashes -r requirements-dev.lock --system
       - name: Prove the root-only candidate boundary and refuse any skipped test
         shell: bash
         run: |
@@ -235,7 +235,7 @@ jobs:
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           & "$env:RUNNER_TEMP\sonder-ci-venv\Scripts\python.exe" -m pip install -q uv==0.12.19
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          & "$env:RUNNER_TEMP\sonder-ci-venv\Scripts\uv.exe" pip install -r requirements-dev.txt --python "$env:RUNNER_TEMP\sonder-ci-venv\Scripts\python.exe"
+          & "$env:RUNNER_TEMP\sonder-ci-venv\Scripts\uv.exe" pip install --require-hashes -r requirements-dev.lock --python "$env:RUNNER_TEMP\sonder-ci-venv\Scripts\python.exe"
       - name: Managed owner, artifact verifier and lifecycle regressions
         run: >-
           & "$env:RUNNER_TEMP\sonder-ci-venv\Scripts\python.exe" -m pytest -q -p no:cacheprovider -rfEs

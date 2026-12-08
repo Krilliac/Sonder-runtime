@@ -210,7 +210,7 @@ jobs:
       - name: Install test dependencies
         run: |
           python -m pip install uv==0.12.19
-          uv pip install -r requirements-dev.txt --system
+          uv pip install --require-hashes -r requirements-dev.lock --system
       - name: Enforce architecture boundaries on 3.12
         run: python scripts/check_architecture.py
       - name: Run runtime ownership and MCP suites on 3.12
@@ -249,7 +249,7 @@ jobs:
       - name: Install test dependencies
         run: |
           python -m pip install uv==0.12.19
-          uv pip install -r requirements-dev.txt --system
+          uv pip install --require-hashes -r requirements-dev.lock --system
       - name: Prove the root-only candidate boundary and refuse any skipped test
         shell: bash
         # -B keeps root-owned bytecode out of the checkout. The candidate uid
@@ -297,7 +297,7 @@ jobs:
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           python -m pip install uv==0.12.19
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          uv pip install -r requirements-dev.txt --python "$env:RUNNER_TEMP\sonder-ci-venv\Scripts\python.exe"
+          uv pip install --require-hashes -r requirements-dev.lock --python "$env:RUNNER_TEMP\sonder-ci-venv\Scripts\python.exe"
       # This step stays serial: under -n auto --dist loadfile it hit a 300 s
       # faulthandler timeout in test_app_recovery_http.py and a worker access
       # violation. The devtools step below is verified under xdist.
