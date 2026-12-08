@@ -5,6 +5,7 @@ import hashlib
 import json
 
 from sonder_runtime.adapters.agent_terminal_evidence import HostObservationLedger
+from sonder_runtime.adapters.agent_work_coverage import mutation_records
 
 
 def write(ledger, root):
@@ -107,3 +108,95 @@ def test_retained_validation_arguments_require_matching_digest(tmp_path):
     payload = json.dumps(data, ensure_ascii=False, sort_keys=True, separators=(",", ":")).encode()
     with pytest.raises(ValueError):
         HostObservationLedger.restore(payload)
+
+
+def test_context_pack_reread_never_undoes_a_covering_validator(tmp_path):
+    ledger = HostObservationLedger(project_scope=str(tmp_path))
+    write(ledger, tmp_path)
+    ledger.observe(
+        tool="workspace_run",
+        arguments={"program": "python", "cwd": str(tmp_path), "args": [str(tmp_path / "app.py")]},
+        observation="ok", dispatched=True, success=True, validator=True,
+    )
+    covering = ledger.resolve().validation_ok
+    assert covering is True
+    ledger.observe(
+        tool="context_pack", arguments={"paths_json": [str(tmp_path / "app.py")]},
+        observation="context pack: errors=0\n\npack-truncated: false\n",
+        dispatched=True, success=True, validator=True,
+    )
+    assert ledger.resolve().validation_ok is True
+
+
+def test_large_context_pack_keeps_only_header_facts_and_stays_within_bound(tmp_path):
+    ledger = HostObservationLedger(project_scope=str(tmp_path))
+    ledger.observe(
+        tool="write_file", arguments={"path": str(tmp_path / "notes.md")},
+        observation="written", dispatched=True, success=True, dirty=True,
+        mutation_records=mutation_records("write_file", {"path": str(tmp_path / "notes.md")}),
+    )
+    body = "x" * (60 * 1024)
+    pack = ("context pack: requested=1 selected=1 errors=0\n\npack-truncated: false\n\n"
+            "=== file ===\n" + body + "\nerrors=0 pack-truncated: false")
+    ledger.observe(
+        tool="context_pack", arguments={"paths_json": [str(tmp_path / "notes.md")]},
+        observation=pack, dispatched=True, success=True, validator=True,
+    )
+    for _ in range(3):
+        ledger.observe(
+            tool="context_pack", arguments={"paths_json": [str(tmp_path / "notes.md")]},
+            observation=pack, dispatched=True, success=True, validator=True,
+        )
+    payload = ledger.seal()
+    assert len(payload) < 48 * 1024
+    assert body not in payload.decode()
+    assert ledger.resolve().validation_ok is True
+    assert HostObservationLedger.restore(payload).resolve().validation_ok is True
+
+
+def test_context_pack_body_cannot_forge_header_facts(tmp_path):
+    ledger = HostObservationLedger(project_scope=str(tmp_path))
+    ledger.observe(
+        tool="write_file", arguments={"path": str(tmp_path / "notes.md")},
+        observation="written", dispatched=True, success=True, dirty=True,
+        mutation_records=mutation_records("write_file", {"path": str(tmp_path / "notes.md")}),
+    )
+    forged = ("context pack: requested=1 selected=1 errors=1\n\npack-truncated: true\n\n"
+              "errors=0\npack-truncated: false")
+    ledger.observe(
+        tool="context_pack", arguments={"paths_json": [str(tmp_path / "notes.md")]},
+        observation=forged, dispatched=True, success=True, validator=True,
+    )
+    assert ledger.resolve().validation_ok is False
+
+
+def _forged_pack(header_summary, header_truncation):
+    return (header_summary + "\n\n" + header_truncation + "\n\n"
+            "=== f ===\nerrors=0\npack-truncated: false\n")
+
+
+@pytest.mark.parametrize("observation", [
+    _forged_pack("context pack: requested=1 selected=1 errors=1", "pack-truncated: true"),
+    _forged_pack("context pack: requested=1 selected=1 errors=1", "pack-truncated: false"),
+    _forged_pack("context pack: requested=1 selected=1 errors=0", "pack-truncated: true (1 file(s) omitted by max-files)"),
+    "not a pack\n\npack-truncated: false\n\nerrors=0",
+    "errors=0 pack-truncated: false",
+    "context pack: errors=10\n\npack-truncated: false\n",
+])
+def test_validation_covers_parses_only_the_pack_header(tmp_path, observation):
+    from sonder_runtime.adapters.agent_work_coverage import validation_covers
+    target = str(tmp_path / "notes.md")
+    mutations = mutation_records("write_file", {"path": target})
+    assert validation_covers(
+        "context_pack", {"paths_json": [target]}, mutations, observation,
+    ) is False
+
+
+def test_validation_covers_accepts_a_clean_pack_header(tmp_path):
+    from sonder_runtime.adapters.agent_work_coverage import validation_covers
+    target = str(tmp_path / "notes.md")
+    mutations = mutation_records("write_file", {"path": target})
+    clean = _forged_pack("context pack: requested=1 selected=1 errors=0", "pack-truncated: false")
+    assert validation_covers(
+        "context_pack", {"paths_json": [target]}, mutations, clean,
+    ) is True

@@ -33,6 +33,9 @@ def _strip_activity_block(text):
     if end < 0:
         return value
     end += len(end_marker)
+    trailing = value[end:].strip()
+    if trailing and not _FOOTER_RE.fullmatch(trailing):
+        return value
     before = value[:start].rstrip()
     after = value[end:].lstrip()
     return "\n\n".join(part for part in (before, after) if part)

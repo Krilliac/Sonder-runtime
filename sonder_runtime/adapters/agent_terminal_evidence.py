@@ -9,7 +9,7 @@ from dataclasses import dataclass
 import json
 import hashlib
 
-from .agent_work_coverage import validation_covers, verification_covers
+from .agent_work_coverage import context_pack_header, validation_covers, verification_covers
 
 _MAX_BYTES = 48 * 1024
 _MAX_RECORDS = 256
@@ -32,6 +32,19 @@ class ParentEvidenceVerdict:
         # Terminal failure dominance and completion blockers belong to the
         # enclosing host projection. This is only the parent effects predicate.
         return not self.dirty or self.validation_ok or self.verification_ok
+
+
+def _context_pack_facts(observation):
+    """Keep only the host-written summary and truncation header of a pack.
+
+    Coverage reads just ``errors=0`` and ``pack-truncated: false``; the file
+    bodies that follow are unbounded (and may quote those strings), so they are
+    never retained in the bounded ledger.
+    """
+    header = context_pack_header(observation)
+    if header is not None:
+        return header[0][:1024] + "\n\n" + header[1][:256]
+    return ""
 
 
 class HostObservationLedger:
@@ -59,6 +72,8 @@ class HostObservationLedger:
                            (dispatched, success, dirty, verifier, validator))
                     or (dirty and not dispatched)):
                 raise ValueError("invalid host observation")
+            if tool == "context_pack":
+                observation = _context_pack_facts(observation)
             mutations = list(mutation_records)
             if any(not isinstance(m, dict) or set(m) - {"tool", "path", "source"}
                    or not {"tool", "path"} <= set(m)
@@ -158,7 +173,10 @@ class HostObservationLedger:
                                             mutations, self._scope))
             if record["validator"]:
                 attempted = True
-                validation_ok = bool(record["dispatched"] and record["success"]
+                covered = bool(record["dispatched"] and record["success"]
                     and validation_covers(record["tool"], record["arguments"],
                                           mutations, record["observation"]))
+                # A context_pack reread only adds evidence; it never undoes a
+                # validator that already covered the changed paths.
+                validation_ok = covered or (record["tool"] == "context_pack" and validation_ok)
         return ParentEvidenceVerdict(dirty, attempted, validation_ok, verification_ok)

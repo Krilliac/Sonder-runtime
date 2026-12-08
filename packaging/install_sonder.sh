@@ -239,6 +239,9 @@ install -m 0644 "$RELEASE_DIR/packaging/systemd/sonder-backup.service" /etc/syst
 install -m 0644 "$RELEASE_DIR/packaging/systemd/sonder-backup.timer" /etc/systemd/system/
 install -m 0644 "$RELEASE_DIR/packaging/systemd/sonder-restore-smoke.service" /etc/systemd/system/
 install -m 0644 "$RELEASE_DIR/packaging/systemd/sonder-restore-smoke.timer" /etc/systemd/system/
+install -m 0644 "$RELEASE_DIR/packaging/systemd/sonder-runs.slice" /etc/systemd/system/
+install -m 0644 "$RELEASE_DIR/packaging/systemd/sonder-run.socket" /etc/systemd/system/
+install -m 0644 "$RELEASE_DIR/packaging/systemd/sonder-run@.service" /etc/systemd/system/
 systemctl daemon-reload
 
 cat <<'EOF'
@@ -248,6 +251,8 @@ Next steps:
   1. Review /etc/sonder/sonder.toml (loopback bind is the default and the
      only supported direct bind).
   2. Ensure Ollama is running, then: systemctl enable --now sonder
+     For bounded code runs in their own root-owned cgroup (node and the JVM
+     included): systemctl enable --now sonder-run.socket
   3. Enable backups: systemctl enable --now sonder-backup.timer sonder-restore-smoke.timer
   4. For remote access install a TLS reverse proxy; see
      packaging/reverse-proxy/nginx-sonder.conf and docs/runbooks/secure-remote-access.md.

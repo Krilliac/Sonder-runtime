@@ -12,6 +12,7 @@ import contextlib
 import hashlib
 import inspect
 import json
+import re
 import uuid
 from collections.abc import Callable, Iterator, Mapping, Sequence
 from typing import Any
@@ -74,24 +75,64 @@ def dangerous_http_slash(
 
 
 def strip_footer(text: Any, *, runtime: Any) -> str:
-    """Strip interaction footer and observable activity block from model output."""
+    """Strip a trailing interaction footer and activity block from model output."""
     value = str(text or "")
-    idx = value.find(runtime.FOOTER_PREFIX)
-    if idx == -1:
-        return str(runtime._strip_activity_block(value))
-    return str(runtime._strip_activity_block(value[:idx]))
+    idx = value.rfind(runtime.FOOTER_PREFIX)
+    if idx != -1:
+        tail = value[idx + len(runtime.FOOTER_PREFIX):].rstrip()
+        if "\n" not in tail and tail.endswith("]"):
+            value = value[:idx]
+    return str(runtime._strip_activity_block(value))
+
+
+_TRACE_START = "=== TRACE (how Sonder Runtime decided) ==="
+_TRACE_END = "=== END TRACE ==="
+# Blocks the host itself appends after a trace: the unsaved-file note, the
+# interaction footer, the Sources block and the activity block.  The last two
+# may contain blank lines, so everything after them is part of the decoration.
+_TRACE_NOTE_PREFIXES = ("(Not saved", "[interaction_id: ")
+_TRACE_TAIL_PREFIXES = ("Sources:", "=== ACTIVITY (observable work) ===")
+
+
+def _host_trace_suffix(suffix: str) -> bool:
+    for block in re.split(r"\n[ \t]*\n", suffix.strip()):
+        block = block.strip()
+        if not block or block.startswith(_TRACE_NOTE_PREFIXES):
+            continue
+        return block.startswith(_TRACE_TAIL_PREFIXES)
+    return True
+
+
+def _line_anchored(raw: str, marker: str, *, end: bool = False) -> list[int]:
+    """Offsets of ``marker`` occurring as a whole line (not quoted mid-line)."""
+    found: list[int] = []
+    pos = raw.find(marker)
+    while pos != -1:
+        stop = pos + len(marker)
+        if (pos == 0 or raw[pos - 1] == "\n") and (
+            not end or stop == len(raw) or raw[stop] in "\r\n"
+        ):
+            found.append(pos)
+        pos = raw.find(marker, pos + 1)
+    return found
 
 
 def strip_trace(text: Any) -> str:
-    """Strip the inline trace section from a model answer."""
+    """Strip a trailing inline trace section from a model answer.
+
+    The trace is a line-anchored start marker through a line-anchored end
+    marker followed only by the host's own decoration.  Markers quoted inside
+    the answer mid-line, or inside the trace's exact-prompt section, are kept
+    or skipped rather than cutting the text.
+    """
     raw = str(text or "")
-    marker = "\n=== TRACE (how Sonder Runtime decided) ==="
-    idx = raw.find(marker)
-    if idx == -1:
-        idx = raw.find("=== TRACE (how Sonder Runtime decided) ===")
-    if idx == -1:
+    starts = _line_anchored(raw, _TRACE_START)
+    if not starts:
         return raw
-    return raw[:idx].rstrip()
+    for end in reversed(_line_anchored(raw, _TRACE_END, end=True)):
+        if end > starts[0] and _host_trace_suffix(raw[end + len(_TRACE_END):]):
+            return raw[:starts[0]].rstrip()
+    return raw
 
 
 def record_chat(
@@ -808,9 +849,24 @@ def served_tool_manifest(serve_mod: Any, context: Any) -> str:
 
 def served_tool_capability_manifest(serve_mod: Any, context: Any) -> str:
     """Fingerprint the served, caller-visible command schema surface only."""
-    rows = [command.to_dict() for command in serve_mod._served_commands(context)]
+    commands = serve_mod._served_commands(context)
+    registered = getattr(serve_mod.server.mcp._tool_manager, "_tools", {})
+    records: dict[str, Any] = {}
+    for command in commands:
+        tool = registered.get(command.tool) if command.tool else None
+        if tool is None:
+            records["command:" + command.name] = command.to_dict()
+        else:
+            records["tool:" + str(command.tool)] = {
+                "name": str(command.tool),
+                "description": str(getattr(tool, "description", "")),
+                "parameters": getattr(tool, "parameters", {}),
+                "output_schema": getattr(tool, "output_schema", {}),
+            }
+    rows = [records[key] for key in sorted(records)]
     canonical = json.dumps(
         rows, ensure_ascii=False, sort_keys=True, separators=(",", ":"),
+        default=str,
     )
     return json.dumps(
         {
@@ -829,17 +885,15 @@ def commands_index_payload(serve_mod: Any, context: Any = None) -> dict[str, Any
     catalog = serve_mod.command_catalog
     try:
         commands = [command.to_dict() for command in serve_mod._served_http_commands(context)]
+        served_names = {command.name for command in serve_mod._served_commands(context)}
+        popular = [name for name in catalog.POPULAR if name in served_names]
         error = ""
     except catalog.CatalogUnavailable as exc:
-        commands, error = [], str(exc)
+        commands, popular, error = [], [], str(exc)
     payload: dict[str, Any] = {
         "commands": commands,
         "categories": dict(catalog.CATEGORIES),
-        "popular": [
-            name
-            for name in catalog.POPULAR
-            if any(command.name == name for command in serve_mod._served_commands(context))
-        ],
+        "popular": popular,
     }
     if error:
         payload["error"] = error
@@ -869,26 +923,38 @@ def commands_complete_payload(
     return {"matches": matches[: completion_limit_fn(limit)]}
 
 
+def _local_open_help_text(catalog: Any, topic: str) -> str:
+    """``help_text`` with category listings limited to the HTTP catalog."""
+    key = topic.lstrip("/").lower()
+    if key and key in catalog.categories():
+        served = {command.name for command in catalog.http_catalog()}
+        return str(catalog.help_category(topic, only=served))
+    return str(catalog.help_text(topic))
+
+
 def commands_help_payload(
     serve_mod: Any, topic: str = "", context: Any = None,
 ) -> dict[str, str]:
     """Build ``GET /v1/commands/help`` response payload."""
     catalog = serve_mod.command_catalog
     if context is None or context.get("mode") == "local-open":
-        requested = str(topic or "").strip()
-        catalogued = catalog.by_name(requested) if requested else None
-        if catalogued is not None and catalogued.native:
-            wanted = requested.lower()
-            if not wanted.startswith("/"):
-                wanted = "/" + wanted
-            http_spellings = {
-                spelling.lower()
-                for command in catalog.http_catalog()
-                for spelling in command.all_names
-            }
-            if wanted not in http_spellings:
-                return {"text": "no HTTP command '%s'." % requested}
-        return {"text": str(catalog.help_text(topic))}
+        try:
+            requested = str(topic or "").strip()
+            catalogued = catalog.by_name(requested) if requested else None
+            if catalogued is not None and catalogued.native:
+                wanted = requested.lower()
+                if not wanted.startswith("/"):
+                    wanted = "/" + wanted
+                http_spellings = {
+                    spelling.lower()
+                    for command in catalog.http_catalog()
+                    for spelling in command.all_names
+                }
+                if wanted not in http_spellings:
+                    return {"text": "no HTTP command '%s'." % requested}
+            return {"text": _local_open_help_text(catalog, requested)}
+        except catalog.CatalogUnavailable as exc:
+            return {"text": "Command catalog unavailable: %s" % exc}
     try:
         return {"text": str(serve_mod._served_help_text(topic, context))}
     except catalog.CatalogUnavailable as exc:

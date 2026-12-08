@@ -439,8 +439,9 @@ def test_run_prompt_emits_bounded_primary_model_outcome(monkeypatch):
         def observe_model_call(self, **kwargs):
             self.calls.append(kwargs)
 
-    def fake_answer(prompt, history, *, target_observer=None, **kwargs):
+    def fake_answer(prompt, history, *, target_observer=None, model_call_observer=None, **kwargs):
         target_observer("private-model-name:latest", "model:private-model-name:latest", False)
+        model_call_observer(False, "ok", 0.25)
         return "ok"
 
     metrics = Metrics()
@@ -452,7 +453,44 @@ def test_run_prompt_emits_bounded_primary_model_outcome(monkeypatch):
     assert len(metrics.calls) == 1
     assert metrics.calls[0]["cloud"] is False
     assert metrics.calls[0]["result"] == "ok"
-    assert metrics.calls[0]["elapsed_seconds"] >= 0
+    assert metrics.calls[0]["elapsed_seconds"] == 0.25
+
+
+def test_run_prompt_emits_no_model_call_without_a_generate_attempt(monkeypatch):
+    class Metrics:
+        def __init__(self):
+            self.calls = []
+
+        def observe_model_call(self, **kwargs):
+            self.calls.append(kwargs)
+
+    def fake_answer(prompt, history, *, target_observer=None, **kwargs):
+        # Target resolved, then a failure before any backend generate call.
+        target_observer("cloud-model:latest", "model:cloud-model:latest", True)
+        raise RuntimeError("db failure before generation")
+
+    metrics = Metrics()
+    monkeypatch.setattr(ts._legacy_runtime(), "answer_with_history", fake_answer)
+    try:
+        ts._run_prompt("hi", metrics=metrics)
+    except RuntimeError:
+        pass
+    assert metrics.calls == []
+
+
+def test_timed_model_call_reports_each_attempt_with_generate_time_only():
+    from sonder_runtime.adapters import chat_observers
+
+    seen = []
+    obs = lambda cloud, result, secs: seen.append((cloud, result, secs))
+    assert chat_observers.timed_model_call(obs, True, lambda: "answer") == "answer"
+    assert chat_observers.timed_model_call(obs, False, lambda: "ERROR: x") == "ERROR: x"
+    try:
+        chat_observers.timed_model_call(obs, False, lambda: 1 / 0)
+    except ZeroDivisionError:
+        pass
+    assert [(c, r) for c, r, _ in seen] == [(True, "ok"), (False, "error"), (False, "error")]
+    assert all(secs >= 0 for _, _, secs in seen)
 
 
 def test_run_prompt_records_error_outcome_after_target_selected(monkeypatch):
@@ -463,8 +501,9 @@ def test_run_prompt_records_error_outcome_after_target_selected(monkeypatch):
         def observe_model_call(self, **kwargs):
             self.calls.append(kwargs)
 
-    def fake_answer(prompt, history, *, target_observer=None, **kwargs):
+    def fake_answer(prompt, history, *, target_observer=None, model_call_observer=None, **kwargs):
         target_observer("cloud-private-model:latest", "model:cloud-private-model:latest", True)
+        model_call_observer(True, "error", 0.1)
         raise RuntimeError("simulated backend failure")
 
     metrics = Metrics()
@@ -888,3 +927,70 @@ def test_chat_events_are_isolated_per_conversation():
 
     assert alpha.events == [{"role": "user/message", "content": "alpha"}]
     assert beta.events == [{"role": "user/message", "content": "beta"}]
+
+
+def test_history_keeps_quoted_markers_that_are_not_trailing_decoration():
+    quoted_footer = "Look for \n\n[interaction_id: abc] at the end, then run X."
+    quoted_trace = "The \n=== TRACE (how Sonder Runtime decided) === header precedes details."
+    quoted_activity = (
+        "Intro\n\n=== ACTIVITY (observable work) ===\nx\n=== END ACTIVITY ===\n\nmore text"
+    )
+    for content in (quoted_footer, quoted_trace, quoted_activity):
+        hist = ts._history_from_messages([
+            {"role": "assistant", "content": content},
+            {"role": "user", "content": "next"},
+        ])
+        assert hist == [{"role": "assistant", "content": content}]
+
+
+def test_history_still_strips_real_trailing_decoration():
+    content = (
+        "answer\n\n=== ACTIVITY (observable work) ===\nx\n=== END ACTIVITY ===\n\n"
+        "[interaction_id: abc123]"
+    )
+    hist = ts._history_from_messages([
+        {"role": "assistant", "content": content},
+        {"role": "user", "content": "next"},
+    ])
+    assert hist == [{"role": "assistant", "content": "answer"}]
+    traced = (
+        "answer\n=== TRACE (how Sonder Runtime decided) ===\nm\n=== END TRACE ===\n\n"
+        "[interaction_id: abc123]"
+    )
+    assert ts._answer_only(traced) == "answer"
+
+
+_TRACE_BLOCK = "=== TRACE (how Sonder Runtime decided) ===\nmodel: x\n=== END TRACE ==="
+
+
+def test_history_strips_trace_followed_by_host_suffixes():
+    for suffix in (
+        "\n\nSources:\n[1] doc.md",
+        "\n\nSources: none (no match)",
+        "\n\n(Not saved \u2014 ask me to create it and I will write it to C:/x.)",
+        "\n\n(Not saved \u2014 ask me.)\n\nSources:\n[1] a\n\n[2] b",
+        "\n\n=== ACTIVITY (observable work) ===\nx\n\ny\n=== END ACTIVITY ===",
+    ):
+        content = "answer\n" + _TRACE_BLOCK + suffix
+        assert ts._answer_only(content) == "answer", suffix
+        hist = ts._history_from_messages([
+            {"role": "assistant", "content": content},
+            {"role": "user", "content": "next"},
+        ])
+        assert hist == [{"role": "assistant", "content": "answer"}]
+
+
+def test_history_strips_trace_whose_prompt_section_quotes_both_markers():
+    trace = (
+        "=== TRACE (how Sonder Runtime decided) ===\nexact prompt:\n"
+        "the user wrote:\n=== TRACE (how Sonder Runtime decided) ===\nq\n=== END TRACE ===\nmore\n"
+        "=== END TRACE ==="
+    )
+    content = "answer\n" + trace + "\n\nSources:\n[1] doc.md"
+    assert ts._answer_only(content) == "answer"
+    assert ts._answer_only("answer\n" + trace) == "answer"
+
+
+def test_history_keeps_text_after_trace_that_is_not_host_decoration():
+    content = "answer\n" + _TRACE_BLOCK + "\n\nand then the user kept talking"
+    assert ts._answer_only(content) == content

@@ -91,3 +91,30 @@ def test_validators_must_touch_the_changed_disk_state(tmp_path):
     assert not covers("workspace_run", pytest_args, mutations, observation="collected 0 items")
     assert not covers("workspace_run", {"program": "pytest", "cwd": str(project), "args": ["--help"]}, mutations)
     assert not covers("run_code", {}, mutations)
+
+
+def test_context_pack_reread_validates_changed_doc_files(tmp_path):
+    from sonder_runtime.application.server_core import agent_prompts
+
+    project = (tmp_path / "proj").resolve()
+    project.mkdir()
+    note = str(project / "notes.md")
+    other = str(project / "other.md")
+    code = str(project / "app.py")
+    mutations = coverage.mutation_records("file_write", {"path": note})
+    clean = "context pack: requested=1 selected=1 errors=0\n\npack-truncated: false\n"
+    covers = coverage.validation_covers
+    assert "context_pack" in agent_prompts.WORK_VALIDATION_TOOLS
+    assert covers("context_pack", {"paths_json": [note]}, mutations, clean)
+    assert covers("context_pack", {"paths_json": '["%s"]' % note.replace("\\", "/")}, mutations, clean)
+    assert covers("context_pack", {"paths_json": [note, other]}, mutations, clean)
+    assert not covers("context_pack", {"paths_json": [other]}, mutations, clean)
+    assert not covers("context_pack", {"paths_json": "not json"}, mutations, clean)
+    assert not covers("context_pack", {"paths_json": [note]}, mutations, "context pack: errors=1\n\npack-truncated: false")
+    assert not covers("context_pack", {"paths_json": [note]}, mutations, "context pack: errors=0\n\npack-truncated: true")
+    assert not covers("context_pack", {"paths_json": [note]}, mutations, "")
+    code_mut = coverage.mutation_records("file_write", {"path": code})
+    assert not covers("context_pack", {"paths_json": [code]}, code_mut, clean)
+    two = mutations + coverage.mutation_records("file_write", {"path": other})
+    assert not covers("context_pack", {"paths_json": [note]}, two, clean)
+    assert covers("context_pack", {"paths_json": [note, other]}, two, clean)

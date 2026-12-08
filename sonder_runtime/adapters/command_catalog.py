@@ -1941,6 +1941,10 @@ def http_catalog() -> tuple[CatalogCommand, ...]:
             continue
         spellings = [name for name in command.all_names if name in direct]
         if not spellings:
+            # A tool-backed native command is still served over HTTP by
+            # ``_dispatch_catalogued_tool``; keep it under its own spellings.
+            if command.tool:
+                commands.append(command)
             continue
         canonical = command.name if command.name in direct else spellings[0]
         aliases = tuple(name for name in spellings if name != canonical)
@@ -2391,9 +2395,17 @@ def unknown_command(cmd: str, width: int = 80, sep: str = " · ",
     return line if _cells(line) <= limit else _fit(line, limit, ellipsis)
 
 
-def help_category(name: str) -> str:
+def help_category(name: str, only: "Optional[set[str]]" = None) -> str:
+    """List one category; ``only`` restricts rows to those command names."""
     key = ascii_lower(str(name or "").strip()).lstrip("/")
     grouped = categories()
+    if only is not None:
+        grouped = {
+            cat: kept for cat, kept in (
+                (cat, [c for c in rows if c.name in only])
+                for cat, rows in grouped.items()
+            ) if kept
+        }
     if key not in grouped:
         close = [k for k in grouped if k.startswith(key) or key in k]
         if len(close) == 1:
