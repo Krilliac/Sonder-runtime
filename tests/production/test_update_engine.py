@@ -717,3 +717,225 @@ def test_symlink_switch_does_not_read_an_unreadable_stale_pointer(tmp_path, monk
     monkeypatch.setattr(Path, "read_bytes", guarded_read_bytes)
     sonder_updates.switch_active_pointer(link, target)
     assert link.is_dir()
+
+
+def _mutating_migrate_source(
+    tmp_path,
+    name: str,
+    *,
+    db_path: Path,
+    migration_id: str,
+    migrate_rc: int = 0,
+):
+    """Build a release whose ``migrate --json`` writes a forward migration into ``db_path``."""
+    source = tmp_path / name
+    package = source / "sonder_runtime"
+    package.mkdir(parents=True)
+    (package / "__init__.py").write_text("", encoding="utf-8")
+    (package / "__main__.py").write_text(
+        "import sqlite3, sys\n"
+        "if 'migrate' in sys.argv:\n"
+        f"    conn = sqlite3.connect({str(db_path)!r})\n"
+        "    conn.execute('CREATE TABLE IF NOT EXISTS v2_only_state (k TEXT PRIMARY KEY)')\n"
+        "    conn.execute(\"INSERT OR REPLACE INTO v2_only_state VALUES ('migrated')\")\n"
+        "    conn.execute(\n"
+        "        'INSERT OR IGNORE INTO schema_migrations '\n"
+        "        '(migration_id, applied_at_utc, application_version, checksum_sha256, duration_ms) '\n"
+        f"        \"VALUES ({migration_id!r}, '2026-12-08T00:00:00Z', '2.0.0', '0'*64, 1)\"\n"
+        "    )\n"
+        "    conn.commit()\n"
+        "    conn.close()\n"
+        f"    print({_STUB_MIGRATE_REPORT!r})\n"
+        f"    sys.exit({migrate_rc})\n"
+        "print('{\"ok\": true}')\n"
+        "sys.exit(0)\n",
+        encoding="utf-8",
+    )
+    (source / "app.py").write_text("print('app')\n", encoding="utf-8")
+    return source
+
+
+def test_health_failure_after_forward_migration_restores_pre_install_backup(env):
+    """M03-08: post-migration health failure must restore live state from the pre-install backup."""
+    import sqlite3
+    from sonder_runtime.adapters.persistence import migrations as sonder_migrations
+
+    sonder_migrations.migrate_store("memory")
+    mem_db = Path(sonder_migrations.store_db_paths()["memory"])
+    conn = sqlite3.connect(str(mem_db))
+    conn.execute("CREATE TABLE pre_upgrade_marker (val TEXT)")
+    conn.execute("INSERT INTO pre_upgrade_marker VALUES ('v1_intact')")
+    conn.commit()
+    conn.close()
+
+    manager = _manager(env)
+    first = _import_ok(manager, env, version="1.0.0")
+    manager.install(
+        first["update_id"], confirm=confirm_nonce_for(first), allow_unverified=True,
+    )
+
+    src_v2 = _mutating_migrate_source(
+        env, "v2-health-fail", db_path=mem_db, migration_id="9999_v2_only", migrate_rc=0,
+    )
+    bundle_v2 = env / "bundle-v2-health-fail"
+    build_bundle(
+        src_v2, bundle_v2, version="2.0.0",
+        health_checks=[{
+            "kind": "command",
+            "argv": ["{python}", "-c", "import sys; sys.exit(3)"],
+            "timeout_seconds": 30,
+        }],
+    )
+    plan_v2 = manager.import_offline(bundle_v2, allow_unverified=True)
+    result = manager.install(
+        plan_v2["update_id"], confirm=confirm_nonce_for(plan_v2), allow_unverified=True,
+    )
+
+    assert result["status"] == "rolled_back"
+    assert result["error_code"] == "HEALTH_FAILED"
+    assert manager.repository.release_by_status("active")["version"] == "1.0.0"
+
+    # Forward-migrated table and unknown ledger row must be gone; pre-upgrade data intact.
+    status = sonder_migrations.status("memory")
+    assert status.unknown == (), f"unknown forward migration survived rollback: {status.unknown}"
+    conn = sqlite3.connect(str(mem_db))
+    try:
+        tables = {r[0] for r in conn.execute("SELECT name FROM sqlite_master WHERE type='table'").fetchall()}
+        assert "v2_only_state" not in tables, "forward-migrated table survived rollback"
+        marker = conn.execute("SELECT val FROM pre_upgrade_marker").fetchone()
+        assert marker == ("v1_intact",)
+    finally:
+        conn.close()
+    steps = {s["step_name"]: s["status"] for s in manager.repository.steps(plan_v2["update_id"])}
+    assert steps.get("state-restore") == "ok"
+
+
+def test_partial_migration_failure_without_backup_flags_state_restore_required(env):
+    """M03-08: post-migration failure with skip_backup=True must not falsely report rolled_back."""
+    from sonder_runtime.adapters.persistence import migrations as sonder_migrations
+
+    sonder_migrations.migrate_store("memory")
+    mem_db = Path(sonder_migrations.store_db_paths()["memory"])
+
+    manager = _manager(env)
+    first = _import_ok(manager, env, version="1.0.0")
+    manager.install(
+        first["update_id"], confirm=confirm_nonce_for(first),
+        allow_unverified=True, skip_backup=True,
+    )
+
+    src_v2 = _mutating_migrate_source(
+        env, "v2-partial-fail", db_path=mem_db, migration_id="9999_v2_partial", migrate_rc=1,
+    )
+    bundle_v2 = env / "bundle-v2-partial-fail"
+    build_bundle(src_v2, bundle_v2, version="2.0.0")
+    plan_v2 = manager.import_offline(bundle_v2, allow_unverified=True)
+    result = manager.install(
+        plan_v2["update_id"], confirm=confirm_nonce_for(plan_v2),
+        allow_unverified=True, skip_backup=True,
+    )
+
+    assert result["status"] == "failed"
+    assert result["error_code"] == "ROLLBACK_REQUIRES_STATE_RESTORE"
+
+
+def test_operator_rollback_refuses_when_code_rollback_supported_is_false(env):
+    """M03-08: rollback() must enforce manifest rollback.code_rollback_supported."""
+    import json
+
+    manager = _manager(env)
+    first = _import_ok(manager, env, version="1.0.0")
+    manager.install(
+        first["update_id"], confirm=confirm_nonce_for(first),
+        allow_unverified=True, skip_backup=True,
+    )
+
+    src_v2 = _mini_source(env, "src-no-code-rollback")
+    bundle_v2 = env / "bundle-no-code-rollback"
+    built = build_bundle(src_v2, bundle_v2, version="2.0.0")
+    manifest_path = Path(built["manifest"])
+    raw = json.loads(manifest_path.read_text(encoding="utf-8"))
+    raw["rollback"]["code_rollback_supported"] = False
+    manifest_path.write_text(json.dumps(raw, indent=2, sort_keys=True), encoding="utf-8")
+
+    plan_v2 = manager.import_offline(bundle_v2, allow_unverified=True)
+    manager.install(
+        plan_v2["update_id"], confirm=confirm_nonce_for(plan_v2),
+        allow_unverified=True, skip_backup=True,
+    )
+    previous = manager.repository.release_by_status("previous")
+    with pytest.raises(sonder_updates.UpdateError, match="code-only rollback|state restore"):
+        manager.rollback(confirm=previous["release_id"][-8:])
+    assert manager.repository.release_by_status("active")["version"] == "2.0.0"
+
+
+@pytest.mark.parametrize(
+    ("policy_key", "policy_value"),
+    [
+        ("minimum_compatible_previous_version", "1.5.0"),
+        ("requires_state_restore_below", "1.5.0"),
+    ],
+)
+def test_operator_rollback_enforces_version_compatibility_bounds(env, policy_key, policy_value):
+    """M03-08: rollback() must enforce minimum_compatible_previous_version and requires_state_restore_below."""
+    import json
+
+    manager = _manager(env)
+    first = _import_ok(manager, env, version="1.0.0")
+    manager.install(
+        first["update_id"], confirm=confirm_nonce_for(first),
+        allow_unverified=True, skip_backup=True,
+    )
+
+    src_v2 = _mini_source(env, f"src-{policy_key}")
+    bundle_v2 = env / f"bundle-{policy_key}"
+    built = build_bundle(src_v2, bundle_v2, version="2.0.0")
+    manifest_path = Path(built["manifest"])
+    raw = json.loads(manifest_path.read_text(encoding="utf-8"))
+    raw["rollback"][policy_key] = policy_value
+    manifest_path.write_text(json.dumps(raw, indent=2, sort_keys=True), encoding="utf-8")
+
+    plan_v2 = manager.import_offline(bundle_v2, allow_unverified=True)
+    manager.install(
+        plan_v2["update_id"], confirm=confirm_nonce_for(plan_v2),
+        allow_unverified=True, skip_backup=True,
+    )
+    previous = manager.repository.release_by_status("previous")
+    with pytest.raises(sonder_updates.UpdateError, match="state restore"):
+        manager.rollback(confirm=previous["release_id"][-8:])
+    assert manager.repository.release_by_status("active")["version"] == "2.0.0"
+
+
+def test_operator_rollback_refuses_when_live_store_has_forward_migrations(env):
+    """M03-08: rollback() must refuse code-only rollback when live stores are newer than previous."""
+    import sqlite3
+    from sonder_runtime.adapters.persistence import migrations as sonder_migrations
+
+    sonder_migrations.migrate_store("memory")
+    mem_db = Path(sonder_migrations.store_db_paths()["memory"])
+
+    manager = _manager(env)
+    first = _import_ok(manager, env, version="1.0.0")
+    manager.install(
+        first["update_id"], confirm=confirm_nonce_for(first),
+        allow_unverified=True, skip_backup=True,
+    )
+    second = _import_ok(manager, env, version="2.0.0")
+    manager.install(
+        second["update_id"], confirm=confirm_nonce_for(second),
+        allow_unverified=True, skip_backup=True,
+    )
+
+    conn = sqlite3.connect(str(mem_db))
+    conn.execute(
+        "INSERT INTO schema_migrations "
+        "(migration_id, applied_at_utc, application_version, checksum_sha256, duration_ms) "
+        "VALUES ('9999_future_v2', '2026-12-08T00:00:00Z', '2.0.0', '0000000000000000000000000000000000000000000000000000000000000000', 1)"
+    )
+    conn.commit()
+    conn.close()
+
+    previous = manager.repository.release_by_status("previous")
+    with pytest.raises(sonder_updates.UpdateError, match="state restore|unknown|newer"):
+        manager.rollback(confirm=previous["release_id"][-8:])
+    assert manager.repository.release_by_status("active")["version"] == "2.0.0"

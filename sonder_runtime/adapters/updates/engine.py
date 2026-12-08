@@ -555,6 +555,9 @@ class UpdateManager:
         staging: Path | None = None
         private: Path | None = None
         final_dir: Path | None = None
+        backup_path: Path | None = None
+        migration_started = False
+        pre_migration_state: dict[str, dict] | None = None
         activation_begun = False
         try:
             # downloading/verified/staged: offline bundles are already local;
@@ -641,6 +644,16 @@ class UpdateManager:
                 try:
                     result = default_app().backup.create(target)
                     backup_id = result.backup_id
+                    raw_path = getattr(result, "path", None)
+                    if raw_path is not None:
+                        backup_path = Path(raw_path)
+                    else:
+                        from .. import backup as sonder_backup
+
+                        for entry in sonder_backup.list_backups(target):
+                            if entry.get("backup_id") == backup_id:
+                                backup_path = Path(entry["path"])
+                                break
                     self.repository.record_step(
                         update_id, step, "backup", "ok",
                         evidence={"backup_id": backup_id},
@@ -699,6 +712,8 @@ class UpdateManager:
 
             # Run migrations using the target release's code (R-M9).
             step += 1
+            pre_migration_state = self._snapshot_store_states()
+            migration_started = True
             try:
                 migrate_result = self._run_in_release(
                     final_dir, ["-m", "sonder_runtime", "migrate", "--json"],
@@ -713,6 +728,9 @@ class UpdateManager:
                 return self._roll_back_activation(
                     plan, final_dir, step,
                     error_code="MIGRATION_FAILED",
+                    migration_started=migration_started,
+                    backup_path=backup_path,
+                    pre_migration_state=pre_migration_state,
                 )
             if migrate_result.returncode != 0:
                 self.repository.record_step(
@@ -723,6 +741,9 @@ class UpdateManager:
                 return self._roll_back_activation(
                     plan, final_dir, step,
                     error_code="MIGRATION_FAILED",
+                    migration_started=migration_started,
+                    backup_path=backup_path,
+                    pre_migration_state=pre_migration_state,
                 )
             # This step asked for `--json` and then threw the answer away,
             # accepting exit 0 as proof that the schema was migrated. It is not.
@@ -739,6 +760,9 @@ class UpdateManager:
                 return self._roll_back_activation(
                     plan, final_dir, step,
                     error_code="MIGRATION_FAILED",
+                    migration_started=migration_started,
+                    backup_path=backup_path,
+                    pre_migration_state=pre_migration_state,
                 )
             self.repository.record_step(update_id, step, "migrate", "ok")
             plan = self.repository.advance(plan, "health_check")
@@ -756,7 +780,11 @@ class UpdateManager:
                     error_code="HEALTH_FAILED",
                 )
                 return self._roll_back_activation(
-                    plan, final_dir, step, error_code="HEALTH_FAILED",
+                    plan, final_dir, step,
+                    error_code="HEALTH_FAILED",
+                    migration_started=migration_started,
+                    backup_path=backup_path,
+                    pre_migration_state=pre_migration_state,
                 )
             executed = len(manifest["health_checks"]) - len(skipped_checks)
             if executed > 0:
@@ -805,13 +833,14 @@ class UpdateManager:
                 expected_active_id=active["release_id"] if active else None,
                 target_release_id=release_id,
                 new_release=dict(
-                version=manifest["version"],
-                commit_sha=manifest["commit_sha"],
-                platform_name=manifest["platform"],
-                architecture=manifest["architecture"],
-                install_path=str(final_dir),
-                manifest_sha256=plan["target_manifest_sha256"],
-                state_schema=manifest["state_schema"],
+                    version=manifest["version"],
+                    commit_sha=manifest["commit_sha"],
+                    platform_name=manifest["platform"],
+                    architecture=manifest["architecture"],
+                    install_path=str(final_dir),
+                    manifest_sha256=plan["target_manifest_sha256"],
+                    state_schema=manifest["state_schema"],
+                    rollback=dict(manifest.get("rollback") or {}),
                 ),
             )
             plan = self.repository.advance(plan, "committed")
@@ -826,7 +855,12 @@ class UpdateManager:
             return plan
         except Exception as exc:
             if not activation_begun:
-                self._settle_failed_install(update_id, final_dir, step, exc)
+                self._settle_failed_install(
+                    update_id, final_dir, step, exc,
+                    migration_started=migration_started,
+                    backup_path=backup_path,
+                    pre_migration_state=pre_migration_state,
+                )
             raise
         finally:
             if staging is not None:
@@ -837,7 +871,15 @@ class UpdateManager:
                 ops.release_maintenance_lock("update", owner_id=owner)
 
     def _settle_failed_install(
-        self, update_id: str, final_dir: Path | None, step: int, exc: Exception
+        self,
+        update_id: str,
+        final_dir: Path | None,
+        step: int,
+        exc: Exception,
+        *,
+        migration_started: bool = False,
+        backup_path: Path | None = None,
+        pre_migration_state: dict[str, dict] | None = None,
     ) -> None:
         """Drive a plan stranded by an unexpected pre-activation exception to
         a terminal state.  Best effort: the original exception is re-raised by
@@ -875,7 +917,13 @@ class UpdateManager:
                     update_id, step + 1, "install-exception", "failed",
                     error_code=code, evidence={"error": detail},
                 )
-                self._roll_back_activation(plan, final_dir, step + 1, error_code=code)
+                self._roll_back_activation(
+                    plan, final_dir, step + 1,
+                    error_code=code,
+                    migration_started=migration_started,
+                    backup_path=backup_path,
+                    pre_migration_state=pre_migration_state,
+                )
             elif status == "draining":
                 self.repository.record_step(
                     update_id, step, "drain", "failed", error_code="DRAIN_FAILED",
@@ -888,16 +936,195 @@ class UpdateManager:
         except Exception:
             logger.exception("could not settle update %s after %s", update_id, type(exc).__name__)
 
+    def _snapshot_store_states(self) -> dict[str, dict]:
+        """Record each store's existence and applied migrations before ``migrate``."""
+        snapshot: dict[str, dict] = {}
+        db_paths = sonder_migrations.store_db_paths()
+        for store in sonder_migrations.STORE_NAMES:
+            db_path = Path(db_paths[store])
+            exists = db_path.exists()
+            applied: tuple[str, ...] = ()
+            unknown: tuple[str, ...] = ()
+            readable = True
+            if exists:
+                try:
+                    st = sonder_migrations.status(store)
+                    applied = tuple(st.applied)
+                    unknown = tuple(st.unknown)
+                except Exception:
+                    readable = False
+            snapshot[store] = {
+                "path": db_path,
+                "exists": exists,
+                "applied": applied,
+                "unknown": unknown,
+                "readable": readable,
+            }
+        return snapshot
+
+    @staticmethod
+    def _live_backup_target_map() -> dict[str, Path]:
+        """Map backup state filenames (``<name>``) to their live on-disk paths."""
+        from .. import backup as sonder_backup
+        from .. import runtime_policy
+
+        targets: dict[str, Path] = {}
+        for store, db_path in sonder_migrations.store_db_paths().items():
+            if store == "updates":
+                continue
+            targets[f"{store}.db"] = Path(db_path)
+        home = sonder_paths.default_home()
+        for filename in sonder_backup.EPOCH2_DATABASES:
+            targets.setdefault(filename, home / filename)
+        for filename, env_var in sonder_backup.AUXILIARY_STATE_DATABASES:
+            targets.setdefault(filename, Path(sonder_paths.state_path(filename, env_var)))
+        targets[sonder_backup.EPOCH2_RECEIPT_NAME] = home / sonder_backup.EPOCH2_RECEIPT_NAME
+        targets["runtime_policy.json"] = Path(runtime_policy.policy_path())
+        return targets
+
+    @staticmethod
+    def _atomic_restore_file(source: Path, destination: Path, expected_sha256: str) -> None:
+        destination.parent.mkdir(parents=True, exist_ok=True)
+        fd, temp_name = tempfile.mkstemp(
+            prefix=f".{destination.name}.rollback-", dir=str(destination.parent)
+        )
+        os.close(fd)
+        temp_path = Path(temp_name)
+        try:
+            shutil.copy2(source, temp_path)
+            if _sha256_file(temp_path) != expected_sha256:
+                raise UpdateError(f"restored backup file corrupt: {destination.name}")
+            os.replace(temp_path, destination)
+            if destination.suffix == ".db":
+                for suffix in ("-wal", "-shm"):
+                    destination.with_name(destination.name + suffix).unlink(missing_ok=True)
+        finally:
+            temp_path.unlink(missing_ok=True)
+
+    def _restore_post_migration_state(
+        self,
+        plan: dict,
+        *,
+        backup_path: Path | None,
+        pre_migration_state: dict[str, dict] | None,
+    ) -> tuple[bool, str, dict]:
+        """Restore non-``updates`` live state from the pre-install backup and verify schemas."""
+        from .. import backup as sonder_backup
+
+        restored_files: list[str] = []
+        removed_new_stores: list[str] = []
+        if backup_path is not None:
+            problems = sonder_backup.verify_backup(backup_path)
+            if problems:
+                return (
+                    False,
+                    "pre-install backup failed verification during rollback",
+                    {"backup_id": plan.get("backup_id"), "problems": problems[:5]},
+                )
+            try:
+                manifest = json.loads((backup_path / "manifest.json").read_text(encoding="utf-8"))
+                target_map = self._live_backup_target_map()
+                for entry in manifest.get("files") or []:
+                    rel = Path(entry["path"])
+                    if rel.name == "updates.db":
+                        continue
+                    live_target = target_map.get(rel.name)
+                    if live_target is None:
+                        continue
+                    source_member = sonder_backup._contained_member(backup_path, rel)
+                    if source_member is None:
+                        return (
+                            False,
+                            f"backup member missing during rollback: {rel.name}",
+                            {"backup_id": plan.get("backup_id"), "member": rel.name},
+                        )
+                    self._atomic_restore_file(source_member, live_target, entry["sha256"])
+                    restored_files.append(rel.name)
+                if pre_migration_state:
+                    for store, info in pre_migration_state.items():
+                        if store == "updates" or info["exists"]:
+                            continue
+                        db_path = info["path"]
+                        if db_path.exists():
+                            db_path.unlink(missing_ok=True)
+                            for suffix in ("-wal", "-shm"):
+                                db_path.with_name(db_path.name + suffix).unlink(missing_ok=True)
+                            removed_new_stores.append(f"{store}.db")
+            except Exception as exc:
+                return (
+                    False,
+                    f"state restore failed ({type(exc).__name__}); manual restore from backup required",
+                    {"backup_id": plan.get("backup_id"), "error": type(exc).__name__},
+                )
+
+        # Verify every live store is compatible with pre-migration / active schema.
+        active = self.repository.release_by_status("active")
+        active_schema = (active or {}).get("state_schema") or {}
+        schema_problems: list[str] = []
+        for store in sonder_migrations.STORE_NAMES:
+            try:
+                st = sonder_migrations.status(store)
+            except Exception as exc:
+                schema_problems.append(f"{store}: unreadable ({type(exc).__name__})")
+                continue
+            if st.unknown:
+                schema_problems.append(f"{store}: unknown migrations {list(st.unknown)}")
+            if st.checksum_mismatches:
+                schema_problems.append(
+                    f"{store}: checksum mismatches {list(st.checksum_mismatches)}"
+                )
+            if pre_migration_state and store in pre_migration_state:
+                before = pre_migration_state[store]
+                added = sorted(set(st.applied) - set(before["applied"]))
+                if added:
+                    schema_problems.append(f"{store}: forward migrations still applied {added}")
+            if active_schema and f"{store}_target" in active_schema:
+                target = int(active_schema[f"{store}_target"])
+                if len(st.applied) > target:
+                    schema_problems.append(
+                        f"{store}: schema ({len(st.applied)}) exceeds active release ({target})"
+                    )
+        if schema_problems:
+            detail = (
+                "live state retains forward migrations after rollback; "
+                "state restore from backup is required: " + "; ".join(schema_problems[:5])
+            )
+            return (
+                False,
+                detail[:512],
+                {
+                    "backup_id": plan.get("backup_id"),
+                    "problems": schema_problems[:5],
+                    "restored_files": restored_files,
+                },
+            )
+        return (
+            True,
+            "",
+            {
+                "backup_id": plan.get("backup_id"),
+                "restored_files": restored_files,
+                "removed_new_stores": removed_new_stores,
+            },
+        )
+
     def _roll_back_activation(
-        self, plan: dict, failed_dir: Path, step: int, *, error_code: str
+        self,
+        plan: dict,
+        failed_dir: Path,
+        step: int,
+        *,
+        error_code: str,
+        migration_started: bool = False,
+        backup_path: Path | None = None,
+        pre_migration_state: dict[str, dict] | None = None,
     ) -> dict:
-        """Migration/health failure after staging: keep the pointer where it
-        is, retain the failed release for evidence (R-M11), and record."""
+        """Migration/health failure after staging: restore pre-migration state
+        when migrations ran, retain the failed release for evidence (R-M11),
+        and record."""
         plan = self.repository.advance(
             plan, "rolling_back", error_code=error_code
         )
-        # The pointer was never switched, so the previous release is still
-        # active; nothing to restore beyond marking the failed target.
         release_id = f"rel_{plan['update_id'][4:]}"
         self.repository.record_release(
             release_id=release_id,
@@ -910,6 +1137,41 @@ class UpdateManager:
             manifest_sha256=plan["target_manifest_sha256"],
             state_schema={},
         )
+        if migration_started:
+            restored_ok, restore_detail, restore_evidence = self._restore_post_migration_state(
+                plan,
+                backup_path=backup_path,
+                pre_migration_state=pre_migration_state,
+            )
+            if not restored_ok:
+                self.repository.record_step(
+                    plan["update_id"], step + 1, "state-restore", "failed",
+                    error_code="ROLLBACK_REQUIRES_STATE_RESTORE",
+                    evidence=restore_evidence,
+                )
+                plan = self.repository.advance(
+                    plan,
+                    "failed",
+                    error_code="ROLLBACK_REQUIRES_STATE_RESTORE",
+                    error_detail=restore_detail,
+                )
+                self._event(
+                    "UPDATE_ROLLBACK_REQUIRES_STATE_RESTORE",
+                    f"activation failed ({error_code}) and live state requires restore",
+                    {
+                        "error_code": error_code,
+                        "failed_release": str(failed_dir),
+                        **restore_evidence,
+                    },
+                    severity="ERROR",
+                    operation_id=plan["update_id"],
+                )
+                return plan
+            if restore_evidence.get("restored_files") or restore_evidence.get("removed_new_stores"):
+                self.repository.record_step(
+                    plan["update_id"], step + 1, "state-restore", "ok",
+                    evidence=restore_evidence,
+                )
         plan = self.repository.advance(plan, "rolled_back")
         self._event(
             "UPDATE_ROLLED_BACK",
@@ -1106,6 +1368,57 @@ class UpdateManager:
             self._assert_activation_consistent()
             return self._rollback_locked(confirm=confirm)
 
+    def _assert_code_rollback_compatible(
+        self, active: dict | None, previous: dict
+    ) -> None:
+        """Refuse code-only rollback when manifest rollback policy or live schemas require state restore."""
+        prev_version = str(previous.get("version") or "")
+        policy = (active or {}).get("rollback") or {}
+        if policy.get("code_rollback_supported") is False:
+            raise UpdateError(
+                f"active release {(active or {}).get('version', 'unknown')} does not support "
+                "code-only rollback; state restore from backup is required"
+            )
+        min_compat = str(policy.get("minimum_compatible_previous_version") or "").strip()
+        if min_compat and _release_order(prev_version) < _release_order(min_compat):
+            raise UpdateError(
+                f"previous release {prev_version} is below minimum_compatible_previous_version "
+                f"{min_compat}; state restore from backup is required"
+            )
+        restore_below = str(policy.get("requires_state_restore_below") or "").strip()
+        if restore_below and _release_order(prev_version) < _release_order(restore_below):
+            raise UpdateError(
+                f"rolling back to {prev_version} requires state restore from backup "
+                f"(below {restore_below})"
+            )
+        prev_schema = previous.get("state_schema") or {}
+        for store in sonder_migrations.STORE_NAMES:
+            try:
+                st = sonder_migrations.status(store)
+            except Exception as exc:
+                raise UpdateError(
+                    f"store {store} schema could not be read ({type(exc).__name__}); "
+                    "refusing code-only rollback"
+                ) from exc
+            if st.unknown:
+                raise UpdateError(
+                    f"store {store} has unknown migrations ({list(st.unknown)}); "
+                    "state restore from backup is required"
+                )
+            if st.checksum_mismatches:
+                raise UpdateError(
+                    f"store {store} migration history was modified "
+                    f"({list(st.checksum_mismatches)}); refusing code-only rollback"
+                )
+            if prev_schema:
+                target = int(prev_schema.get(f"{store}_target", 0))
+                if len(st.applied) > target:
+                    raise UpdateError(
+                        f"store {store} schema ({len(st.applied)}) is newer than previous "
+                        f"release {prev_version} supports ({target}); "
+                        "state restore from backup is required"
+                    )
+
     def _rollback_locked(self, *, confirm: str) -> dict:
         active = self.repository.release_by_status("active")
         previous = self.repository.release_by_status("previous")
@@ -1122,6 +1435,7 @@ class UpdateManager:
                 f"previous release directory {target} is missing; "
                 "state restore from backup is required"
             )
+        self._assert_code_rollback_compatible(active, previous)
         self._write_activation_intent({
             "kind": "rollback", "from_release_id": active["release_id"] if active else None,
             "from_path": sonder_updates._read_pointer(self.current_link),
