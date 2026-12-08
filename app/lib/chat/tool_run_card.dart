@@ -9,30 +9,24 @@ import '../ui/status_row.dart' show StatusMark;
 import '../ui/strings.dart';
 import '../workspace_ui.dart' show StatusKind, WorkspaceNotice;
 import 'backend.dart' show ApprovalOutcome, ApprovalStatus;
+import 'client_tool_payload.dart'
+    show
+        clientArgsSha256,
+        clientToolApprovalDigest,
+        detectHiddenChars,
+        detectHiddenCharsInValue,
+        maxClientApprovalDisplayChars;
 
 /// Callback to approve or deny a paused `sonder_tool` call inline without
 /// re-submitting the prompt.
 typedef ToolDecisionCallback = Future<ApprovalOutcome> Function(
     String callId, String tool, String digest);
 
-/// Detects bidirectional override/isolate or zero-width hidden characters
-/// client-side as defense-in-depth alongside the server's `bidi_warning`.
-List<String> detectHiddenBidiChars(String text) {
-  if (text.isEmpty) return const [];
-  final found = <String>{};
-  for (final rune in text.runes) {
-    final isBidi = (rune >= 0x202A && rune <= 0x202E) ||
-        (rune >= 0x2066 && rune <= 0x2069) ||
-        rune == 0x200E ||
-        rune == 0x200F ||
-        (rune >= 0x200B && rune <= 0x200D) ||
-        rune == 0xFEFF;
-    if (isBidi) {
-      found.add('U+${rune.toRadixString(16).toUpperCase().padLeft(4, '0')}');
-    }
-  }
-  return found.toList(growable: false);
-}
+/// Detects bidirectional override/isolate, zero-width/invisible formatting,
+/// C0/C1 control characters (other than tab/newline), and Unicode Tag
+/// characters client-side as defense-in-depth alongside the server's
+/// `bidi_warning`.
+List<String> detectHiddenBidiChars(String text) => detectHiddenChars(text);
 
 /// Renders one `sonder_tool` event in a chat turn:
 ///
@@ -171,13 +165,17 @@ class _ToolRunCardState extends State<ToolRunCard> {
   ) async {
     final callId = widget.event.callId;
     if (callId.isEmpty || callback == null || _busy) return;
+    if (action == 'approve' && widget.event.isClientPayloadTruncated) return;
     setState(() {
       _busy = true;
       _pendingAction = action;
       _outcome = null;
     });
-    final outcome =
-        await callback(callId, widget.event.tool, widget.event.digest);
+    final decisionDigest =
+        (action == 'approve' && widget.event.isClientTarget)
+            ? clientToolApprovalDigest(widget.event.tool, widget.event.rawArgs)
+            : widget.event.digest;
+    final outcome = await callback(callId, widget.event.tool, decisionDigest);
     if (!mounted) return;
     final isClient = widget.event.isClientTarget;
     setState(() {
@@ -220,15 +218,27 @@ class _ToolRunCardState extends State<ToolRunCard> {
     final (kind, word) = _statusFor(effectiveState);
     final detectedChars = <String>{
       ...e.bidiChars,
-      ...detectHiddenBidiChars(e.code),
-      ...detectHiddenBidiChars(e.preview),
-      ...detectHiddenBidiChars(e.detail),
-      for (final val in e.args.values) ...detectHiddenBidiChars(val),
+      ...detectHiddenBidiChars(e.tool),
+      ...detectHiddenCharsInValue(e.rawArgs),
+      if (!e.isClientTarget) ...[
+        ...detectHiddenBidiChars(e.code),
+        ...detectHiddenBidiChars(e.preview),
+        ...detectHiddenBidiChars(e.detail),
+        for (final val in e.args.values) ...detectHiddenBidiChars(val),
+      ],
     }.toList(growable: false);
     final showBidi = e.bidiWarning || detectedChars.isNotEmpty;
+    final clientCanonicalText =
+        e.isClientTarget ? e.clientCanonicalArgsDisplay : '';
+    final clientTruncated = e.isClientPayloadTruncated;
+    final companionDigestMismatch = e.isClientTarget &&
+        e.companionArgsDigest.trim().isNotEmpty &&
+        e.companionArgsDigest.trim().toLowerCase() !=
+            clientArgsSha256(e.rawArgs);
     final awaitingDecision = effectiveState == 'awaiting_approval' ||
         (e.isClientTarget && effectiveState == 'awaiting_client_approval');
     final liveStreamingDelta = !widget.turnEnded &&
+        !e.isClientTarget &&
         effectiveState == 'running' &&
         e.result == null &&
         e.error == null &&
@@ -240,6 +250,9 @@ class _ToolRunCardState extends State<ToolRunCard> {
         e.callId.isNotEmpty &&
         _submittedNotice.isEmpty &&
         (widget.onApprove != null || widget.onDeny != null);
+    final canApproveInline = canAct &&
+        widget.onApprove != null &&
+        !clientTruncated;
 
     return Container(
       key: Key('tool-run-card-${e.id.isEmpty ? e.tool : e.id}'),
@@ -302,83 +315,140 @@ class _ToolRunCardState extends State<ToolRunCard> {
                   : 'Found ${detectedChars.join(', ')}. Inspect carefully before approving.',
             ),
           ],
-          if (e.code.isNotEmpty || e.detail.isNotEmpty) ...[
+          if (companionDigestMismatch) ...[
             const SizedBox(height: SonderSpace.sm),
-            Container(
-              key: const Key('tool-run-code'),
-              constraints: const BoxConstraints(maxHeight: 220),
-              padding: const EdgeInsets.all(SonderSpace.sm),
-              decoration: BoxDecoration(
-                color: tokens.sunken,
-                borderRadius: BorderRadius.circular(SonderRadius.control),
-                border: Border.all(color: tokens.hairline),
-              ),
-              child: NotificationListener<ScrollNotification>(
-                onNotification: _onCodeScroll,
-                child: SingleChildScrollView(
-                  controller: _codeScroll,
-                  child: SelectableText(
-                    e.code.isNotEmpty ? e.code : e.detail,
-                    style: tokens.mono(12, color: tokens.text),
+            const WorkspaceNotice(
+              key: Key('tool-run-companion-digest-warning'),
+              framed: false,
+              liveRegion: false,
+              kind: StatusKind.warn,
+              title: 'Companion digest does not match rendered arguments',
+              detail:
+                  'Verify the exact arguments below before confirming on your PC.',
+            ),
+          ],
+          if (e.isClientTarget) ...[
+            if (e.rawArgs.isNotEmpty) ...[
+              const SizedBox(height: SonderSpace.sm),
+              Container(
+                key: const Key('tool-run-args'),
+                constraints: const BoxConstraints(maxHeight: 220),
+                padding: const EdgeInsets.all(SonderSpace.sm),
+                decoration: BoxDecoration(
+                  color: tokens.sunken,
+                  borderRadius: BorderRadius.circular(SonderRadius.control),
+                  border: Border.all(color: tokens.hairline),
+                ),
+                child: NotificationListener<ScrollNotification>(
+                  onNotification: _onCodeScroll,
+                  child: SingleChildScrollView(
+                    controller: _codeScroll,
+                    child: SelectableText(
+                      clientCanonicalText.length > maxClientApprovalDisplayChars
+                          ? '${clientCanonicalText.substring(0, maxClientApprovalDisplayChars)}\n… (truncated)'
+                          : clientCanonicalText,
+                      style: tokens.mono(12, color: tokens.text),
+                    ),
                   ),
                 ),
               ),
-            ),
-          ] else if (e.args.isNotEmpty) ...[
-            const SizedBox(height: SonderSpace.sm),
-            Container(
-              key: const Key('tool-run-args'),
-              padding: const EdgeInsets.all(SonderSpace.sm),
-              decoration: BoxDecoration(
-                color: tokens.sunken,
-                borderRadius: BorderRadius.circular(SonderRadius.control),
-                border: Border.all(color: tokens.hairline),
+            ] else if (e.argumentsReported) ...[
+              const SizedBox(height: SonderSpace.sm),
+              Text(
+                'No arguments.',
+                key: const Key('tool-run-no-arguments'),
+                style: tokens.mono(12, color: tokens.text2),
               ),
-              child: Column(
-                crossAxisAlignment: CrossAxisAlignment.start,
-                children: [
-                  for (final entry in e.args.entries)
-                    Padding(
-                      padding: const EdgeInsets.only(bottom: SonderSpace.xxs),
-                      child: SelectableText(
-                        '${entry.key}: ${entry.value}',
-                        style: tokens.mono(12, color: tokens.text),
-                      ),
+            ],
+            if (clientTruncated) ...[
+              const SizedBox(height: SonderSpace.xs),
+              Text(
+                'This PC tool payload is too large or truncated to inspect in '
+                'full (${clientCanonicalText.length} characters). Inline '
+                'approval is disabled; deny this call.',
+                key: const Key('tool-run-truncated'),
+                style: tokens.mono(12, color: tokens.warn),
+              ),
+            ],
+          ] else ...[
+            if (e.code.isNotEmpty || e.detail.isNotEmpty) ...[
+              const SizedBox(height: SonderSpace.sm),
+              Container(
+                key: const Key('tool-run-code'),
+                constraints: const BoxConstraints(maxHeight: 220),
+                padding: const EdgeInsets.all(SonderSpace.sm),
+                decoration: BoxDecoration(
+                  color: tokens.sunken,
+                  borderRadius: BorderRadius.circular(SonderRadius.control),
+                  border: Border.all(color: tokens.hairline),
+                ),
+                child: NotificationListener<ScrollNotification>(
+                  onNotification: _onCodeScroll,
+                  child: SingleChildScrollView(
+                    controller: _codeScroll,
+                    child: SelectableText(
+                      e.code.isNotEmpty ? e.code : e.detail,
+                      style: tokens.mono(12, color: tokens.text),
                     ),
-                ],
+                  ),
+                ),
               ),
-            ),
-          ] else if (e.preview.isNotEmpty) ...[
-            const SizedBox(height: SonderSpace.sm),
-            Container(
-              key: const Key('tool-run-preview'),
-              padding: const EdgeInsets.all(SonderSpace.sm),
-              decoration: BoxDecoration(
-                color: tokens.sunken,
-                borderRadius: BorderRadius.circular(SonderRadius.control),
-                border: Border.all(color: tokens.hairline),
+            ] else if (e.args.isNotEmpty) ...[
+              const SizedBox(height: SonderSpace.sm),
+              Container(
+                key: const Key('tool-run-args'),
+                padding: const EdgeInsets.all(SonderSpace.sm),
+                decoration: BoxDecoration(
+                  color: tokens.sunken,
+                  borderRadius: BorderRadius.circular(SonderRadius.control),
+                  border: Border.all(color: tokens.hairline),
+                ),
+                child: Column(
+                  crossAxisAlignment: CrossAxisAlignment.start,
+                  children: [
+                    for (final entry in e.args.entries)
+                      Padding(
+                        padding: const EdgeInsets.only(bottom: SonderSpace.xxs),
+                        child: SelectableText(
+                          '${entry.key}: ${entry.value}',
+                          style: tokens.mono(12, color: tokens.text),
+                        ),
+                      ),
+                  ],
+                ),
               ),
-              child: SelectableText(
-                e.preview,
-                style: tokens.mono(12, color: tokens.text),
+            ] else if (e.preview.isNotEmpty) ...[
+              const SizedBox(height: SonderSpace.sm),
+              Container(
+                key: const Key('tool-run-preview'),
+                padding: const EdgeInsets.all(SonderSpace.sm),
+                decoration: BoxDecoration(
+                  color: tokens.sunken,
+                  borderRadius: BorderRadius.circular(SonderRadius.control),
+                  border: Border.all(color: tokens.hairline),
+                ),
+                child: SelectableText(
+                  e.preview,
+                  style: tokens.mono(12, color: tokens.text),
+                ),
               ),
-            ),
-          ] else if (e.argumentsReported) ...[
-            const SizedBox(height: SonderSpace.sm),
-            Text(
-              'No arguments.',
-              key: const Key('tool-run-no-arguments'),
-              style: tokens.mono(12, color: tokens.text2),
-            ),
-          ],
-          if (e.detailTruncated) ...[
-            const SizedBox(height: SonderSpace.xs),
-            Text(
-              'Only the first part is shown (${e.detailChars} characters in '
-              'all). Deny it if you cannot judge the rest.',
-              key: const Key('tool-run-truncated'),
-              style: tokens.mono(12, color: tokens.warn),
-            ),
+            ] else if (e.argumentsReported) ...[
+              const SizedBox(height: SonderSpace.sm),
+              Text(
+                'No arguments.',
+                key: const Key('tool-run-no-arguments'),
+                style: tokens.mono(12, color: tokens.text2),
+              ),
+            ],
+            if (e.detailTruncated) ...[
+              const SizedBox(height: SonderSpace.xs),
+              Text(
+                'Only the first part is shown (${e.detailChars} characters in '
+                'all). Deny it if you cannot judge the rest.',
+                key: const Key('tool-run-truncated'),
+                style: tokens.mono(12, color: tokens.warn),
+              ),
+            ],
           ],
           if (awaitingDecision && !e.hasPayload) ...[
             const SizedBox(height: SonderSpace.sm),
@@ -403,7 +473,7 @@ class _ToolRunCardState extends State<ToolRunCard> {
               spacing: SonderSpace.sm,
               runSpacing: SonderSpace.xs,
               children: [
-                if (widget.onApprove != null)
+                if (canApproveInline)
                   FilledButton.tonal(
                     key: const Key('tool-run-approve'),
                     onPressed:

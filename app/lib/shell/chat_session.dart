@@ -42,6 +42,7 @@ class ChatSession {
     _controlScope = _contextFor(settings);
     appControl = AppControlClient(context: () => _contextFor(_settings));
     _identity = _identityOf(settings);
+    _serverOrigin = Settings.clientExecOriginKey(settings.serverUrl);
     api = _apiFor(settings);
     chat = ChatController(_backendFor(settings), model: settings.model)
       ..contextSize = settings.contextSize
@@ -78,6 +79,7 @@ class ChatSession {
   final ChatBackendFactory? _backendFactory;
   late AppControlContext _controlScope;
   late String _identity;
+  late String _serverOrigin;
   bool _started = false;
   bool _disposed = false;
 
@@ -141,6 +143,48 @@ class ChatSession {
     _settings = next;
     _controlScope = _contextFor(next);
     appControl.synchronize();
+    final identity = _identityOf(next);
+    final changed = identity != _identity;
+    final nextOrigin = Settings.clientExecOriginKey(next.serverUrl);
+    final originChanged = nextOrigin != _serverOrigin;
+    _identity = identity;
+    _serverOrigin = nextOrigin;
+    if (changed) {
+      api = _apiFor(next);
+      _identityGeneration++;
+      var needsSave = false;
+      // A new sign-in never inherits agent mode: it has to be confirmed again.
+      if (next.executionMode == agentExecutionMode) {
+        next.executionMode = null;
+        needsSave = true;
+      }
+      // Never leak elevated client PC execution permissions across servers or
+      // accounts: a different server origin uses only its own scoped policy
+      // (disabled off-loopback by default, empty workspace) and resets
+      // permission mode to manual; an account/key switch on the same server
+      // also resets elevated permission mode to manual.
+      if (originChanged) {
+        final scoped = next.clientExecByOrigin[nextOrigin];
+        final targetEnabled = scoped?.enabled ??
+            Settings.defaultClientExecEnabledFor(next.serverUrl);
+        final targetWorkspace = scoped?.workspaceRoot ?? '';
+        if (next.clientExecEnabled != targetEnabled ||
+            next.clientPermissionMode != 'manual' ||
+            next.clientWorkspaceRoot != targetWorkspace) {
+          next.clientExecEnabled = targetEnabled;
+          next.clientPermissionMode = 'manual';
+          next.clientWorkspaceRoot = targetWorkspace;
+          needsSave = true;
+        }
+      } else if (next.clientPermissionMode != 'manual') {
+        next.clientPermissionMode = 'manual';
+        needsSave = true;
+      }
+      if (needsSave) {
+        unawaited(next.save());
+      }
+      chat.updateBackend(_backendFor(next), identityChanged: true);
+    }
     chat
       ..contextSize = next.contextSize
       ..temperature = next.temperature
@@ -152,19 +196,6 @@ class ChatSession {
       ..clientWorkspaceRoot = next.clientWorkspaceRoot
       ..clientAgentUrl = next.clientAgentUrl
       ..clientAgentToken = next.clientAgentToken;
-    final identity = _identityOf(next);
-    final changed = identity != _identity;
-    _identity = identity;
-    if (changed) {
-      api = _apiFor(next);
-      _identityGeneration++;
-      // A new sign-in never inherits agent mode: it has to be confirmed again.
-      if (next.executionMode == agentExecutionMode) {
-        next.executionMode = null;
-        unawaited(next.save());
-      }
-      chat.updateBackend(_backendFor(next), identityChanged: true);
-    }
     // Timeouts are not identity: the same instance takes them for its next
     // turn, and a turn in flight keeps the ones it started with.
     api
