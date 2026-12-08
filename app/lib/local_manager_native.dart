@@ -10,7 +10,6 @@ import 'launcher_health.dart';
 import 'local_manager_models.dart';
 
 class LocalManager {
-  static const _repoUrl = 'https://github.com/Krilliac/Sonder-runtime.git';
   static const _serverLogName = 'sonder_serve.log';
   static const _logTailBytes = 64 * 1024;
   static const _managedOutputLineLimit = 60;
@@ -1009,7 +1008,9 @@ class LocalManager {
     }
   }
 
-  static Future<LocalActionResult> updateFromGit() async {
+  static Future<LocalActionResult> updateFromGit({
+    bool allowUnsignedGitCheckout = false,
+  }) async {
     if (!canRunLocalTools) {
       return const LocalActionResult(false, 'Git update is desktop-only.');
     }
@@ -1021,7 +1022,20 @@ class LocalManager {
     try {
       final gitDir = Directory('${system.path}${Platform.pathSeparator}.git');
       if (!await gitDir.exists()) {
-        return await _replaceBundledSystemFromGit(system);
+        return const LocalActionResult(
+          false,
+          'Bundled release installs cannot be replaced from unsigned Git HEAD. '
+          'Use signed releases in Updates & extensions (sonder update install) '
+          'to preserve PACKAGE-MANIFEST.json and TUF verification.',
+        );
+      }
+      if (!allowUnsignedGitCheckout) {
+        return const LocalActionResult(
+          false,
+          'Updating from Git pulls unsigned commits from main and bypasses '
+          'PACKAGE-MANIFEST.json and TUF verification. Confirm developer Git '
+          'update explicitly to proceed.',
+        );
       }
       final safeUpdater =
           File('${system.path}${Platform.pathSeparator}safe_update.py');
@@ -1288,47 +1302,6 @@ class LocalManager {
       if (output.trim().isEmpty) 'Git exited with code $exitCode.',
     ];
     return lines.join('\n');
-  }
-
-  static Future<LocalActionResult> _replaceBundledSystemFromGit(
-    Directory system,
-  ) async {
-    final parent = system.parent;
-    final next = Directory(
-      '${parent.path}${Platform.pathSeparator}local-system-next',
-    );
-    final backup = Directory(
-      '${parent.path}${Platform.pathSeparator}local-system-backup',
-    );
-    if (await next.exists()) await next.delete(recursive: true);
-    if (await backup.exists()) await backup.delete(recursive: true);
-
-    final clone = await runBoundedProcess(
-      'git',
-      ['clone', '--depth=1', _repoUrl, next.path],
-      workingDirectory: parent.path,
-      environment: _gitEnvironment(),
-      timeout: const Duration(minutes: 5),
-    );
-    if (clone.timedOut) {
-      return const LocalActionResult(
-        false,
-        'Could not download update: the download did not finish within 5 '
-        'minutes and was stopped.',
-      );
-    }
-    if (clone.exitCode != 0) {
-      return LocalActionResult(
-        false,
-        'Could not download update:\n${clone.stderr}',
-      );
-    }
-
-    await swapInBundledSystem(system, next, backup);
-    return const LocalActionResult(
-      true,
-      'Updated local-system from Git. Restart any running server window to use the new files.',
-    );
   }
 
   /// Moves [next] into [system]'s place, keeping the live tree in [backup]
