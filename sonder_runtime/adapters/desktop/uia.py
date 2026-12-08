@@ -1,7 +1,7 @@
 """UI Automation access to the vetted session window, over plain ctypes COM.
 
 This reads a window's control tree (``walk``), hit-tests a screen point
-(``hit_chain``) and performs UI Automation patterns (Invoke, Toggle,
+(``hit_chain``), reads the keyboard-focused element (``focused``) and performs UI Automation patterns (Invoke, Toggle,
 SelectionItem, Value) and ``SetFocus`` on one control. It uses the system's
 ``UIAutomationCore`` through its COM vtables, so it needs no dependency beyond
 the standard library (``comtypes``/``pywinauto`` are not runtime dependencies).
@@ -51,6 +51,7 @@ INVOKE, TOGGLE, SELECTION_ITEM, VALUE = 10000, 10015, 10010, 10002
 _RELEASE = 2
 _UIA_ELEMENT_FROM_HANDLE_BUILD_CACHE = 10
 _UIA_ELEMENT_FROM_POINT = 7
+_UIA_GET_FOCUSED_ELEMENT_BUILD_CACHE = 12
 _UIA_CONTROL_VIEW_WALKER = 14
 _UIA_RAW_VIEW_WALKER = 16
 _UIA_CREATE_CACHE_REQUEST = 20
@@ -306,6 +307,20 @@ class UiaTree:
                 element = self._hold(_out(walker, _WALKER_GET_PARENT, "parent",
                                           ctypes.c_void_p(element), argtypes=(ctypes.c_void_p,)))
             return chain
+
+    def focused(self) -> RawControl | None:
+        """The element that has keyboard focus on the desktop, or ``None``.
+
+        It may belong to any window: the caller proves it is one of the
+        session window's own controls (by runtime id, against ``walk``).
+        """
+        with _physical_pixels():
+            element = self._hold(_out(self._uia, _UIA_GET_FOCUSED_ELEMENT_BUILD_CACHE,
+                                      "focused element", ctypes.c_void_p(self._cache),
+                                      argtypes=(ctypes.c_void_p,)))
+            if not element:
+                return None
+            return self._record(element, 0, -1)
 
     def _pattern(self, control: RawControl, pattern: int) -> int:
         iid, _ = _PATTERN_IIDS[pattern]

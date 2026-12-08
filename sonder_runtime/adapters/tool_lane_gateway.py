@@ -32,6 +32,7 @@ from sonder_runtime.adapters.tool_lane_guard import (
     tier_serving_refusal,
 )
 from sonder_runtime.application.context import OperationContext
+from sonder_runtime.application.ports.model_target import target_resolver_without_identity
 from sonder_runtime.application.ports.code_infill import CodeInfillRequest, CodeInfillResponse
 from sonder_runtime.application.ports.model_gateway import (
     Embedding,
@@ -57,7 +58,7 @@ class ToolLaneGateway:
         bindings: Any,
     ) -> None:
         self._gateway = gateway
-        self._resolve_target = resolve_target
+        self._resolve_target = target_resolver_without_identity(resolve_target)
         self._bindings = bindings
 
     def _check(self, request: ModelRequest) -> None:
