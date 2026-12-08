@@ -13,7 +13,10 @@ acceleration until this script is re-run against the new revision.
 
 Usage (from the repo root, inside the runtime venv, Ollama serving):
 
-    python scripts/npu_provision_embedder.py
+    python scripts/npu_provision_embedder.py \\
+        --revision <40-hex-hf-commit-sha> \\
+        --model-sha256 <64-hex-onnx-sha256> \\
+        --tokenizer-sha256 <64-hex-tokenizer-sha256>
     python scripts/npu_provision_embedder.py --min-cosine 0.999 --skip-download
 
 Requires network access for the one-time download plus ``onnxruntime`` and
@@ -23,8 +26,14 @@ from __future__ import annotations
 
 import argparse
 import hashlib
+import hmac
+import ipaddress
 import json
+import os
+import re
 import sys
+import urllib.error
+import urllib.parse
 import urllib.request
 from pathlib import Path
 
@@ -32,6 +41,13 @@ _REPO_ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(_REPO_ROOT))
 
 _DEFAULT_REPO = "nomic-ai/nomic-embed-text-v1.5"
+_REPO_RE = re.compile(r"^[A-Za-z0-9._-]+/[A-Za-z0-9._-]+$")
+_COMMIT_SHA_RE = re.compile(r"^[0-9a-f]{40}$")
+_SHA256_RE = re.compile(r"^[0-9a-f]{64}$")
+_ALLOWED_HF_HOSTS = ("huggingface.co", "hf.co")
+_MAX_MODEL_BYTES = 2 * 1024 * 1024 * 1024
+_MAX_TOKENIZER_BYTES = 32 * 1024 * 1024
+_MAX_REDIRECTS = 5
 _PROBES = [
     "Fix the failing unit test in the storage layer and rerun the suite.",
     "What is the capital of France?",
@@ -42,17 +58,124 @@ _PROBES = [
 ]
 
 
-def _download(url: str, dest: Path) -> None:
-    print("downloading %s" % url)
-    request = urllib.request.Request(url, headers={"User-Agent": "sonder-npu-provision"})
-    with urllib.request.urlopen(request, timeout=120) as response, \
-            dest.open("wb") as sink:
+def _is_allowed_hf_host(host: str) -> bool:
+    normalized = (host or "").strip().rstrip(".").lower()
+    if not normalized:
+        return False
+    try:
+        ipaddress.ip_address(normalized)
+        return False
+    except ValueError:
+        pass
+    return any(
+        normalized == suffix or normalized.endswith("." + suffix)
+        for suffix in _ALLOWED_HF_HOSTS
+    )
+
+
+def _validate_hf_https_url(url: str) -> str:
+    parsed = urllib.parse.urlsplit(str(url or "").strip())
+    if parsed.scheme.lower() != "https" or not parsed.hostname:
+        raise ValueError("download URL must use https with a host")
+    if parsed.username is not None or parsed.password is not None or "%" in parsed.netloc:
+        raise ValueError("download URL must not contain credentials or percent-encoded authority")
+    if not _is_allowed_hf_host(parsed.hostname):
+        raise ValueError("download URL host is outside the Hugging Face allowlist")
+    return urllib.parse.urlunsplit(parsed)
+
+
+class _HttpsHfRedirectHandler(urllib.request.HTTPRedirectHandler):
+    """Allow bounded HTTPS redirects only within Hugging Face / CDN hosts."""
+
+    max_redirections = _MAX_REDIRECTS
+
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        resolved = urllib.parse.urljoin(req.full_url, newurl)
+        try:
+            _validate_hf_https_url(resolved)
+        except ValueError as exc:
+            raise urllib.error.HTTPError(
+                req.full_url, code, f"refused unsafe redirect: {exc}", headers, fp,
+            ) from exc
+        return super().redirect_request(req, fp, code, msg, headers, resolved)
+
+
+def _build_download_opener() -> urllib.request.OpenerDirector:
+    from sonder_runtime.adapters.tls_contexts import https_handler
+
+    return urllib.request.build_opener(
+        urllib.request.ProxyHandler({}),
+        _HttpsHfRedirectHandler(),
+        https_handler(),
+    )
+
+
+def _validate_sha256_arg(value: str, label: str) -> str:
+    cleaned = str(value or "").strip().lower()
+    if not _SHA256_RE.fullmatch(cleaned):
+        raise ValueError(f"{label} must be a 64-character lowercase hex SHA-256 digest")
+    return cleaned
+
+
+def _verify_file_sha256(path: Path, expected_sha256: str) -> str:
+    expected = _validate_sha256_arg(expected_sha256, "expected_sha256")
+    if path.is_symlink() or not path.is_file():
+        raise ValueError(f"artifact is missing or is a symlink: {path}")
+    digest = hashlib.sha256()
+    with path.open("rb") as handle:
         while True:
-            chunk = response.read(1 << 20)
+            chunk = handle.read(1 << 20)
             if not chunk:
                 break
-            sink.write(chunk)
-    print("  -> %s (%d bytes)" % (dest, dest.stat().st_size))
+            digest.update(chunk)
+    actual = digest.hexdigest()
+    if not hmac.compare_digest(actual, expected):
+        raise ValueError(
+            f"sha256 digest mismatch for {path.name}: expected {expected}, got {actual}"
+        )
+    return actual
+
+
+def _download(url: str, dest: Path, *, expected_sha256: str, max_bytes: int) -> str:
+    safe_url = _validate_hf_https_url(url)
+    expected = _validate_sha256_arg(expected_sha256, "expected_sha256")
+    if max_bytes <= 0:
+        raise ValueError("max_bytes must be positive")
+    if dest.is_symlink():
+        raise ValueError(f"refusing to write through symlink destination: {dest}")
+    print("downloading %s" % safe_url)
+    request = urllib.request.Request(safe_url, headers={"User-Agent": "sonder-npu-provision"})
+    opener = _build_download_opener()
+    tmp_path = dest.with_name(f".{dest.name}.{os.getpid()}.tmp")
+    digest = hashlib.sha256()
+    total = 0
+    try:
+        with opener.open(request, timeout=120) as response, tmp_path.open("wb") as sink:
+            while True:
+                chunk = response.read(1 << 20)
+                if not chunk:
+                    break
+                total += len(chunk)
+                if total > max_bytes:
+                    raise ValueError(
+                        f"download exceeds size limit ({max_bytes} bytes) for {dest.name}"
+                    )
+                digest.update(chunk)
+                sink.write(chunk)
+        actual = digest.hexdigest()
+        if not hmac.compare_digest(actual, expected):
+            raise ValueError(
+                f"sha256 digest mismatch for {dest.name}: expected {expected}, got {actual}"
+            )
+        os.replace(tmp_path, dest)
+    except Exception:
+        try:
+            tmp_path.unlink(missing_ok=True)
+        except OSError:
+            pass
+        raise
+    print("  -> %s (%d bytes, sha256=%s)" % (dest, total, actual[:12]))
+    return actual
 
 
 def _pin(base: Path, rel: str) -> dict:
@@ -118,26 +241,74 @@ def verify_equivalence(models_dir: Path, min_cosine: float) -> float:
     return worst
 
 
-def main() -> int:
+def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     parser.add_argument("--hf-repo", default=_DEFAULT_REPO)
+    parser.add_argument(
+        "--revision", default="",
+        help="immutable 40-hex Hugging Face commit SHA (required unless --skip-download)",
+    )
+    parser.add_argument(
+        "--model-sha256", default="",
+        help="expected 64-hex SHA-256 of onnx/model.onnx (verified before loading)",
+    )
+    parser.add_argument(
+        "--tokenizer-sha256", default="",
+        help="expected 64-hex SHA-256 of tokenizer.json (verified before loading)",
+    )
     parser.add_argument("--manifest-dir", default="")
     parser.add_argument("--min-cosine", type=float, default=0.999)
     parser.add_argument("--skip-download", action="store_true",
                         help="verify and pin already-downloaded files only")
-    args = parser.parse_args()
+    args = parser.parse_args(argv)
 
     import sonder_runtime.adapters.embeddings as embeddings
     import sonder_runtime.adapters.accelerators.npu.manifest as npu_manifest
 
     manifest_dir = Path(args.manifest_dir or npu_manifest.manifest_dir())
     models_dir = manifest_dir / "models"
-    models_dir.mkdir(parents=True, exist_ok=True)
 
     if not args.skip_download:
-        root = "https://huggingface.co/%s/resolve/main" % args.hf_repo
-        _download(root + "/onnx/model.onnx", models_dir / "embedder.onnx")
-        _download(root + "/tokenizer.json", models_dir / "tokenizer.json")
+        repo = str(args.hf_repo or "").strip()
+        if not _REPO_RE.fullmatch(repo):
+            raise SystemExit(f"invalid --hf-repo {repo!r}: expected '<owner>/<name>'")
+        commit_sha = str(args.revision or "").strip().lower()
+        if not _COMMIT_SHA_RE.fullmatch(commit_sha):
+            raise SystemExit(
+                "--revision must be an immutable 40-hex Hugging Face commit SHA "
+                "(mutable branches like 'main' are not permitted)"
+            )
+        try:
+            expected_model_sha = _validate_sha256_arg(args.model_sha256, "--model-sha256")
+            expected_tok_sha = _validate_sha256_arg(args.tokenizer_sha256, "--tokenizer-sha256")
+        except ValueError as exc:
+            raise SystemExit(str(exc)) from exc
+        models_dir.mkdir(parents=True, exist_ok=True)
+        root = f"https://huggingface.co/{repo}/resolve/{commit_sha}"
+        try:
+            _download(
+                root + "/onnx/model.onnx",
+                models_dir / "embedder.onnx",
+                expected_sha256=expected_model_sha,
+                max_bytes=_MAX_MODEL_BYTES,
+            )
+            _download(
+                root + "/tokenizer.json",
+                models_dir / "tokenizer.json",
+                expected_sha256=expected_tok_sha,
+                max_bytes=_MAX_TOKENIZER_BYTES,
+            )
+        except (ValueError, OSError, urllib.error.URLError) as exc:
+            raise SystemExit(f"download verification failed: {exc}") from exc
+    else:
+        models_dir.mkdir(parents=True, exist_ok=True)
+        try:
+            if args.model_sha256:
+                _verify_file_sha256(models_dir / "embedder.onnx", args.model_sha256)
+            if args.tokenizer_sha256:
+                _verify_file_sha256(models_dir / "tokenizer.json", args.tokenizer_sha256)
+        except ValueError as exc:
+            raise SystemExit(f"artifact verification failed: {exc}") from exc
 
     identity = embeddings.EMBED_IDENTITY
     revision = embeddings.current_revision()
