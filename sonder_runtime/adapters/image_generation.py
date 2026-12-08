@@ -23,11 +23,17 @@ import urllib.error
 import urllib.parse
 import urllib.request
 import zlib
+from contextlib import nullcontext
 from pathlib import Path
 from typing import Any, Sequence, cast
 
 from sonder_runtime.adapters.inference import ollama_endpoint
 from sonder_runtime.adapters.repl_services import assetgen
+from sonder_runtime.application.context import (
+    OperationContext,
+    bind_operation_context,
+    current_operation_context,
+)
 from sonder_runtime.application.image_generation import (
     GeneratedImageResult,
     ImageBackend,
@@ -54,6 +60,7 @@ from sonder_runtime.application.image_generation import (
     is_image_generation_model_name,
     strip_inline_data_images as strip_inline_data_images,
 )
+from sonder_runtime.domain import cloud_access
 import sonder_runtime.platform.paths as runtime_paths
 
 logger = logging.getLogger(__name__)
@@ -375,7 +382,41 @@ def _fit_inline_budget(data: bytes, mime: str) -> tuple[bytes, str]:
     )
 
 
+def _remote_cloud_consent_error(
+    url: str,
+    *,
+    label: str = "SONDER_IMAGE_API_URL",
+    context: OperationContext | None = None,
+) -> str | None:
+    if not url or ollama_endpoint.is_loopback(url):
+        return None
+    if not cloud_access.cloud_allowed(os.environ):
+        return (
+            f"Non-loopback {label} requires explicit cloud opt-in "
+            "(set SONDER_ALLOW_CLOUD=1)"
+        )
+    active_context = context if context is not None else current_operation_context()
+    if active_context is not None and not active_context.cloud_allowed:
+        return (
+            f"Non-loopback {label} is forbidden by the current operation context "
+            "(cloud_allowed=False)"
+        )
+    return None
+
+
+def _enforce_remote_cloud_consent(
+    url: str,
+    *,
+    label: str = "SONDER_IMAGE_API_URL",
+    context: OperationContext | None = None,
+) -> None:
+    err = _remote_cloud_consent_error(url, label=label, context=context)
+    if err is not None:
+        raise PermissionError(err)
+
+
 def _call_openai_image_api(backend: ImageBackend, prompt: str, *, timeout: float) -> tuple[bytes, str]:
+    _enforce_remote_cloud_consent(backend.endpoint)
     headers = {"Content-Type": "application/json", "Accept": "application/json"}
     if backend.api_key:
         headers["Authorization"] = f"Bearer {backend.api_key}"
@@ -430,6 +471,7 @@ def generate_chat_image(
     model_override: str = "",
     ollama_endpoints: Sequence[str] | None = None,
     timeout: float = _DEFAULT_GENERATE_TIMEOUT_SECONDS,
+    context: OperationContext | None = None,
 ) -> GeneratedImageResult:
     """Generate an image and format it as an inline Markdown ``data:`` reply."""
     clean_prompt = re.sub(r"\s+", " ", str(prompt or "").strip()) or "a random image"
@@ -445,6 +487,7 @@ def generate_chat_image(
     # Checked before anything is written: no backend means no image, never a
     # stand-in drawing presented under the caller's prompt.
     _require_configured_backend(backend, "images")
+    _enforce_remote_cloud_consent(backend.endpoint, context=context)
     out_dir = _output_dir(state_home)
     out_dir.mkdir(parents=True, exist_ok=True)
     slug = _slug_from_prompt(effective_prompt)
@@ -453,8 +496,12 @@ def generate_chat_image(
 
     active_kind = backend.kind
     active_model = backend.model
+    ctx_scope = bind_operation_context(context) if context is not None else nullcontext()
     try:
-        raw_bytes, mime = _call_openai_image_api(backend, effective_prompt, timeout=timeout)
+        with ctx_scope:
+            raw_bytes, mime = _call_openai_image_api(backend, effective_prompt, timeout=timeout)
+    except PermissionError:
+        raise
     except Exception as err:
         logger.warning("OpenAI-compatible image API failed (%s); no image produced", err)
         raise RuntimeError(
@@ -1289,6 +1336,7 @@ def generate_chat_gif(
     timeout: float = _DEFAULT_GENERATE_TIMEOUT_SECONDS,
     frame_count: int = _DEFAULT_GIF_FRAMES,
     duration_ms: int = _DEFAULT_GIF_DURATION_MS,
+    context: OperationContext | None = None,
 ) -> GeneratedImageResult:
     """Synthesize a looping animated GIF89a and return an inline Markdown reply."""
     clean_prompt = re.sub(r"\s+", " ", str(prompt or "").strip()) or "a random animated gif"
@@ -1309,6 +1357,7 @@ def generate_chat_gif(
     )
     # No backend means no animation: see generate_chat_image.
     _require_configured_backend(backend, "animated GIFs")
+    _enforce_remote_cloud_consent(backend.endpoint, context=context)
     out_dir = _output_dir(state_home)
     out_dir.mkdir(parents=True, exist_ok=True)
     slug = _slug_from_prompt(effective_prompt)
@@ -1321,10 +1370,12 @@ def generate_chat_gif(
     active_model = backend.model
     gif_bytes: bytes | None = None
 
+    ctx_scope = bind_operation_context(context) if context is not None else nullcontext()
     try:
-        keyframe_bytes, _keyframe_mime = _call_openai_image_api(
-            backend, effective_prompt, timeout=timeout,
-        )
+        with ctx_scope:
+            keyframe_bytes, _keyframe_mime = _call_openai_image_api(
+                backend, effective_prompt, timeout=timeout,
+            )
         gif_bytes = _animate_keyframe_pillow(
             keyframe_bytes,
             frame_count=clamped_frames,

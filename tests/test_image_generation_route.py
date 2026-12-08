@@ -326,6 +326,56 @@ class ImageHardeningTests(unittest.TestCase):
         self.assertLess(snap["estimated_tokens"], 100)
         self.assertEqual(snap["status"], "healthy")
 
+    def test_remote_image_api_requires_cloud_opt_in_and_operation_context(self):
+        from sonder_runtime.application.context import bind_operation_context, local_owner_context
+
+        called = []
+
+        def _forbid_network(*_args, **_kwargs):
+            called.append(True)
+            raise AssertionError("network must not be contacted without cloud consent")
+
+        with TemporaryDirectory() as tmp:
+            env_no_cloud = {
+                "SONDER_IMAGE_API_URL": "https://images.example.com/v1",
+                "SONDER_IMAGE_MODEL": "flux-schnell",
+                "SONDER_ALLOW_CLOUD": "",
+            }
+            with mock.patch.dict(os.environ, env_no_cloud, clear=False), \
+                 mock.patch.object(image_generation.urllib.request, "build_opener", side_effect=_forbid_network):
+                with self.assertRaisesRegex(PermissionError, "SONDER_ALLOW_CLOUD"):
+                    image_generation.generate_chat_image("a red fox", state_home=tmp)
+                with self.assertRaisesRegex(PermissionError, "SONDER_ALLOW_CLOUD"):
+                    image_generation.generate_chat_gif("a red fox", state_home=tmp)
+                backend = image_generation.discover_image_backend()
+                with self.assertRaisesRegex(PermissionError, "SONDER_ALLOW_CLOUD"):
+                    image_generation._call_openai_image_api(backend, "a red fox", timeout=5.0)
+            self.assertEqual(called, [])
+
+            env_cloud = dict(env_no_cloud, SONDER_ALLOW_CLOUD="1")
+            local_only_ctx = local_owner_context(correlation_id="m05-01-local", cloud_allowed=False)
+            with mock.patch.dict(os.environ, env_cloud, clear=False), \
+                 bind_operation_context(local_only_ctx), \
+                 mock.patch.object(image_generation.urllib.request, "build_opener", side_effect=_forbid_network):
+                with self.assertRaisesRegex(PermissionError, "cloud_allowed"):
+                    image_generation.generate_chat_image("a red fox", state_home=tmp)
+                with self.assertRaisesRegex(PermissionError, "cloud_allowed"):
+                    image_generation.generate_chat_gif("a red fox", state_home=tmp)
+            self.assertEqual(called, [])
+
+            cloud_ctx = local_owner_context(correlation_id="m05-01-cloud", cloud_allowed=True)
+            fake_payload = {"data": [{"b64_json": base64.b64encode(_TINY_PNG).decode("ascii")}]}
+
+            class _FakeOpener:
+                def open(self, _req, timeout=None):
+                    return _FakeResponse(fake_payload)
+
+            with mock.patch.dict(os.environ, env_cloud, clear=False), \
+                 bind_operation_context(cloud_ctx), \
+                 mock.patch.object(image_generation.urllib.request, "build_opener", return_value=_FakeOpener()):
+                result = image_generation.generate_chat_image("a red fox", state_home=tmp)
+            self.assertFalse(result.used_fallback)
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -9,6 +9,7 @@ inference, and rendering a 2x2 turnaround preview PNG via headless Blender (SOND
 from __future__ import annotations
 
 import base64
+from contextlib import nullcontext
 import hashlib
 import hmac
 import importlib
@@ -29,6 +30,11 @@ from typing import Any
 
 from sonder_runtime.adapters.inference import ollama_endpoint
 from sonder_runtime.adapters.meshgen import blender_runner as _blender_runner
+from sonder_runtime.application.context import (
+    OperationContext,
+    bind_operation_context,
+    current_operation_context,
+)
 from sonder_runtime.application.model3d_generation import (
     DEFAULT_3D_FACE_COUNT,
     DEFAULT_3D_OCTREE_RESOLUTION,
@@ -42,6 +48,7 @@ from sonder_runtime.application.model3d_generation import (
     parse_model3d_prompt,
     slug_from_3d_prompt,
 )
+from sonder_runtime.domain import cloud_access
 from sonder_runtime.platform.logging import Redactor
 import sonder_runtime.platform.paths as runtime_paths
 
@@ -263,7 +270,31 @@ def _loopback_opener() -> urllib.request.OpenerDirector:
     return urllib.request.build_opener(urllib.request.ProxyHandler({}), _NoRedirectHandler())
 
 
+def _remote_cloud_consent_error(
+    url: str,
+    *,
+    label: str = "SONDER_3D_API_URL",
+    context: OperationContext | None = None,
+) -> str | None:
+    if not url or ollama_endpoint.is_loopback(url):
+        return None
+    if not cloud_access.cloud_allowed(os.environ):
+        return (
+            f"Non-loopback {label} requires explicit cloud opt-in "
+            "(set SONDER_ALLOW_CLOUD=1)"
+        )
+    active_context = context if context is not None else current_operation_context()
+    if active_context is not None and not active_context.cloud_allowed:
+        return (
+            f"Non-loopback {label} is forbidden by the current operation context "
+            "(cloud_allowed=False)"
+        )
+    return None
+
+
 def _probe_hunyuan3d(base_url: str, timeout: float = _PROBE_TIMEOUT_SECONDS) -> dict[str, Any] | None:
+    if _remote_cloud_consent_error(base_url) is not None:
+        return None
     opener = _loopback_opener()
     headers = _hunyuan3d_auth_headers()
     for path in ("/health", "/docs"):
@@ -285,7 +316,7 @@ def _probe_hunyuan3d(base_url: str, timeout: float = _PROBE_TIMEOUT_SECONDS) -> 
     return None
 
 
-def discover_3d_backend() -> Model3DBackend:
+def discover_3d_backend(*, context: OperationContext | None = None) -> Model3DBackend:
     """Resolve the active local Hunyuan3D backend."""
     raw = os.environ.get("SONDER_3D_API_URL", "").strip()
     candidate = raw or _DEFAULT_HUNYUAN3D_URL
@@ -297,6 +328,14 @@ def discover_3d_backend() -> Model3DBackend:
             endpoint="",
             model_id="hunyuan3d-2",
             detail=str(exc),
+        )
+    consent_err = _remote_cloud_consent_error(base_url, context=context)
+    if consent_err is not None:
+        return Model3DBackend(
+            kind="unavailable",
+            endpoint="",
+            model_id="hunyuan3d-2",
+            detail=consent_err,
         )
     info = _probe_hunyuan3d(base_url)
     if info is not None:
@@ -368,7 +407,11 @@ def _studio_concept_prompt(prompt: str) -> str:
     )
 
 
-def _generate_concept_image_bytes(prompt: str) -> tuple[bytes, str] | None:
+def _generate_concept_image_bytes(
+    prompt: str,
+    *,
+    context: OperationContext | None = None,
+) -> tuple[bytes, str] | None:
     """Use configured local fast image API (e.g. SDXL-Turbo) to synthesize a clean concept PNG."""
     if not os.environ.get("SONDER_IMAGE_API_URL", "").strip():
         return None
@@ -376,6 +419,8 @@ def _generate_concept_image_bytes(prompt: str) -> tuple[bytes, str] | None:
 
     backend = _image_gen.discover_image_backend()
     if backend.kind not in ("openai_api", "image_api") or not backend.endpoint:
+        return None
+    if _image_gen._remote_cloud_consent_error(backend.endpoint, context=context) is not None:
         return None
     try:
         raw, mime = _image_gen._call_openai_image_api(
@@ -486,15 +531,29 @@ def render_glb_preview(model_path: Path, sheet_path: Path, *, tile_px: int = 384
         return {"ok": False, "error": f"Blender exited {proc.returncode}: {stderr_tail}"}
 
 
+def _is_supported_input_image(data: bytes) -> bool:
+    if data.startswith(b"\x89PNG\r\n\x1a\n"):
+        return True
+    if data.startswith(b"\xff\xd8\xff"):
+        return True
+    if len(data) >= 12 and data.startswith(b"RIFF") and data[8:12] == b"WEBP":
+        return True
+    return False
+
+
 def _read_guarded_input_image(image_path: str) -> bytes:
     import sonder_runtime.adapters.filesystem.file_ops as file_ops
 
     resolved = file_ops.require_read_access(image_path)
     if not resolved.is_file():
         raise FileNotFoundError(f"Input image not found: {resolved}")
-    raw = resolved.read_bytes()
-    if not raw or len(raw) > 20 * 1024 * 1024:
+    max_bytes = 20 * 1024 * 1024
+    with resolved.open("rb") as handle:
+        raw = handle.read(max_bytes + 1)
+    if not raw or len(raw) > max_bytes:
         raise ValueError("Input image is empty or exceeds 20 MiB")
+    if not _is_supported_input_image(raw):
+        raise ValueError("Input image must be a valid PNG, JPEG, or WebP file")
     return raw
 
 
@@ -509,8 +568,35 @@ def generate_chat_3d_model(
     seed: int | None = None,
     file_format: str = "",
     timeout: float | None = None,
+    context: OperationContext | None = None,
 ) -> GeneratedModel3DResult:
     """Generate a 3D model via local Hunyuan3D-2, render a Blender studio preview, and return chat markdown."""
+    with (bind_operation_context(context) if context is not None else nullcontext()):
+        return _generate_chat_3d_model_impl(
+            prompt,
+            image_path=image_path,
+            texture=texture,
+            steps=steps,
+            octree_resolution=octree_resolution,
+            face_count=face_count,
+            seed=seed,
+            file_format=file_format,
+            timeout=timeout,
+        )
+
+
+def _generate_chat_3d_model_impl(
+    prompt: str,
+    *,
+    image_path: str = "",
+    texture: bool | None = None,
+    steps: int | None = None,
+    octree_resolution: int | None = None,
+    face_count: int | None = None,
+    seed: int | None = None,
+    file_format: str = "",
+    timeout: float | None = None,
+) -> GeneratedModel3DResult:
     started = time.perf_counter()
     parsed = parse_model3d_prompt(prompt)
     clean_prompt = parsed.prompt
@@ -598,6 +684,10 @@ def generate_chat_3d_model(
     unloaded = _yield_llamaserver_vram()
     if unloaded:
         notes.append(f"Temporarily yielded GPU VRAM ({', '.join(unloaded)}; auto-reloads on next chat).")
+
+    consent_err = _remote_cloud_consent_error(backend.endpoint)
+    if consent_err is not None:
+        raise PermissionError(consent_err)
 
     req = urllib.request.Request(
         f"{backend.endpoint}/generate",

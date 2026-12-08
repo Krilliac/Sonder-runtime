@@ -387,3 +387,61 @@ def test_serve_media_generation_errors_return_sanitized_message(monkeypatch):
     gif_msg = http_serve._format_media_generation_error("gif", OSError("disk full"))
     assert "gif generation failed" in gif_msg.lower()
     assert "disk full" not in gif_msg
+
+
+def test_remote_3d_backend_and_concept_image_require_cloud_consent(monkeypatch):
+    from sonder_runtime.application.context import bind_operation_context, local_owner_context
+
+    monkeypatch.setenv("SONDER_3D_API_URL", "https://remote-3d.example.com")
+    monkeypatch.setenv("SONDER_IMAGE_API_URL", "https://remote-img.example.com/v1")
+    monkeypatch.delenv("SONDER_ALLOW_CLOUD", raising=False)
+
+    probed: list[str] = []
+
+    class _ForbidOpener:
+        def open(self, req, timeout=None):
+            probed.append(req.full_url)
+            raise AssertionError(f"unexpected network call to {req.full_url}")
+
+    monkeypatch.setattr(adapter, "_loopback_opener", lambda: _ForbidOpener())
+
+    backend = adapter.discover_3d_backend()
+    assert backend.kind == "unavailable"
+    assert "SONDER_ALLOW_CLOUD" in backend.detail
+    assert probed == []
+    assert adapter._generate_concept_image_bytes("a brass lantern") is None
+    assert probed == []
+
+    monkeypatch.setenv("SONDER_ALLOW_CLOUD", "1")
+    local_only_ctx = local_owner_context(correlation_id="m05-01-3d-local", cloud_allowed=False)
+    with bind_operation_context(local_only_ctx):
+        backend = adapter.discover_3d_backend()
+        assert backend.kind == "unavailable"
+        assert "cloud_allowed" in backend.detail
+        assert adapter._generate_concept_image_bytes("a brass lantern") is None
+    assert probed == []
+
+
+def test_read_guarded_input_image_rejects_non_image_files_and_accepts_images(monkeypatch, tmp_path):
+    import sonder_runtime.adapters.filesystem.file_ops as file_ops
+
+    text_file = tmp_path / "notes.txt"
+    text_file.write_text("sensitive project source code", encoding="utf-8")
+    png_file = tmp_path / "concept.png"
+    png_bytes = b"\x89PNG\r\n\x1a\n" + b"\x00" * 16
+    png_file.write_bytes(png_bytes)
+    jpg_file = tmp_path / "concept.jpg"
+    jpg_bytes = b"\xff\xd8\xff\xe0" + b"\x00" * 16
+    jpg_file.write_bytes(jpg_bytes)
+    webp_file = tmp_path / "concept.webp"
+    webp_bytes = b"RIFF\x10\x00\x00\x00WEBP" + b"\x00" * 16
+    webp_file.write_bytes(webp_bytes)
+
+    monkeypatch.setattr(file_ops, "require_read_access", lambda p: Path(p))
+
+    with pytest.raises(ValueError, match="PNG, JPEG, or WebP"):
+        adapter._read_guarded_input_image(str(text_file))
+    assert adapter._read_guarded_input_image(str(png_file)) == png_bytes
+    assert adapter._read_guarded_input_image(str(jpg_file)) == jpg_bytes
+    assert adapter._read_guarded_input_image(str(webp_file)) == webp_bytes
+
