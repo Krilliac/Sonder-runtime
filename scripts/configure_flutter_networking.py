@@ -23,6 +23,110 @@ APPLICATION_ID = "com.sonder.runtime"
 EXECUTABLE_NAME = "sonder"
 
 
+_SIGNING_SENTINEL = "// sonder-release-signing-begin"
+
+_KTS_SIGNING_PRELUDE = """// sonder-release-signing-begin
+val sonderKeyProperties = java.util.Properties()
+val sonderKeyPropertiesFile = rootProject.file("key.properties")
+if (sonderKeyPropertiesFile.exists()) {
+    java.io.FileInputStream(sonderKeyPropertiesFile).use { sonderKeyProperties.load(it) }
+}
+val sonderRequireReleaseSigning =
+    (project.findProperty("requireReleaseSigning")?.toString()?.equals("true", ignoreCase = true) == true) ||
+        (System.getenv("SONDER_REQUIRE_ANDROID_RELEASE_SIGNING") == "1")
+if (sonderRequireReleaseSigning && !sonderKeyPropertiesFile.exists()) {
+    throw org.gradle.api.GradleException(
+        "Release Android signing requires android/key.properties; refusing ephemeral debug signing."
+    )
+}
+// sonder-release-signing-end
+
+"""
+
+_KTS_SIGNING_CONFIGS = """    signingConfigs {
+        if (sonderKeyPropertiesFile.exists()) {
+            create("release") {
+                storeFile = file(sonderKeyProperties.getProperty("storeFile"))
+                storePassword = sonderKeyProperties.getProperty("storePassword")
+                keyAlias = sonderKeyProperties.getProperty("keyAlias")
+                keyPassword = sonderKeyProperties.getProperty("keyPassword")
+            }
+        }
+    }
+    buildTypes {"""
+
+_KTS_RELEASE_SIGNING_LINE = """signingConfig = if (sonderKeyPropertiesFile.exists()) {
+                signingConfigs.getByName("release")
+            } else {
+                signingConfigs.getByName("debug")
+            }"""
+
+_GROOVY_SIGNING_PRELUDE = """// sonder-release-signing-begin
+def sonderKeyProperties = new java.util.Properties()
+def sonderKeyPropertiesFile = rootProject.file("key.properties")
+if (sonderKeyPropertiesFile.exists()) {
+    sonderKeyPropertiesFile.withInputStream { sonderKeyProperties.load(it) }
+}
+def sonderRequireReleaseSigning =
+    (project.findProperty("requireReleaseSigning")?.toString()?.equalsIgnoreCase("true") == true) ||
+        (System.getenv("SONDER_REQUIRE_ANDROID_RELEASE_SIGNING") == "1")
+if (sonderRequireReleaseSigning && !sonderKeyPropertiesFile.exists()) {
+    throw new org.gradle.api.GradleException(
+        "Release Android signing requires android/key.properties; refusing ephemeral debug signing."
+    )
+}
+// sonder-release-signing-end
+
+"""
+
+_GROOVY_SIGNING_CONFIGS = """    signingConfigs {
+        if (sonderKeyPropertiesFile.exists()) {
+            release {
+                storeFile file(sonderKeyProperties["storeFile"])
+                storePassword sonderKeyProperties["storePassword"]
+                keyAlias sonderKeyProperties["keyAlias"]
+                keyPassword sonderKeyProperties["keyPassword"]
+            }
+        }
+    }
+    buildTypes {"""
+
+_GROOVY_RELEASE_SIGNING_LINE = (
+    "signingConfig sonderKeyPropertiesFile.exists() ? signingConfigs.release : signingConfigs.debug"
+)
+
+
+def _configure_android_gradle_signing(text: str, *, kotlin_dsl: bool) -> str:
+    """Wire persistent key.properties release signing and fail-closed tag enforcement."""
+    if _SIGNING_SENTINEL in text or "buildTypes" not in text:
+        return text
+    prelude = _KTS_SIGNING_PRELUDE if kotlin_dsl else _GROOVY_SIGNING_PRELUDE
+    configs = _KTS_SIGNING_CONFIGS if kotlin_dsl else _GROOVY_SIGNING_CONFIGS
+    text, android_count = re.subn(r"(?m)^android\s*\{", prelude + "android {", text, count=1)
+    if android_count != 1:
+        raise ValueError("generated Android Gradle file has no top-level android block")
+    text, bt_count = re.subn(r"(?m)^[ \t]*buildTypes\s*\{", configs, text, count=1)
+    if bt_count != 1:
+        raise ValueError("generated Android Gradle file has no buildTypes block")
+    if kotlin_dsl:
+        text, sc_count = re.subn(
+            r'signingConfig\s*=\s*signingConfigs\.getByName\("debug"\)',
+            _KTS_RELEASE_SIGNING_LINE,
+            text,
+            count=1,
+        )
+    else:
+        text, sc_count = re.subn(
+            r"signingConfig\s*=?\s*signingConfigs\.debug\b",
+            _GROOVY_RELEASE_SIGNING_LINE,
+            text,
+            count=1,
+        )
+    if sc_count != 1:
+        raise ValueError("generated Android Gradle file has no debug release signingConfig")
+    return text
+
+
 def _write_text(path: Path, text: str) -> bool:
     current = path.read_text(encoding="utf-8")
     if current == text:
@@ -117,6 +221,9 @@ def configure_android(app_root: Path, allow_cleartext: bool = False) -> list[Pat
             r'applicationId\s+"[^"]+"',
             'applicationId "%s"' % APPLICATION_ID,
             text,
+        )
+        text = _configure_android_gradle_signing(
+            text, kotlin_dsl=relative.endswith(".kts")
         )
         if _write_text(gradle, text):
             changed.append(gradle)
