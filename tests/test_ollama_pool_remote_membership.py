@@ -375,3 +375,31 @@ def test_prewarm_gate_wait_is_bounded_and_never_self_blocking():
     finally:
         prewarm_gate.finish("m")
     assert prewarm_gate.await_prewarm("m", 5) is True
+
+
+def test_early_renewal_probe_failure_keeps_unexpired_member_evidence():
+    mono = Monotonic()
+    failing = []
+
+    def prober(origin):
+        if origin == REMOTE and failing:
+            raise URLError("connection reset")
+        return {"models": ["m"]}
+
+    pool = OllamaWorkerPool(LOCAL, (REMOTE,), allow_remote=True, clock=mono,
+                            capability_ttl_seconds=100, capability_prober=prober)
+    control = controller(Source(signed_snapshot()), pool, Clock())
+    try:
+        control.refresh(timeout_seconds=2)
+        pool.refresh_capabilities()
+        assert pool.summary()["eligible_worker_count"] == 2
+        # Capabilities are 55 s old: renewal-due but well inside the 100 s TTL.
+        mono.now += 55
+        failing.append(True)
+        pool.refresh_membership_capabilities(renew_within_seconds=60)
+        assert pool.summary()["eligible_worker_count"] == 2
+        # Once the original evidence truly expires, the worker is rejected.
+        mono.now += 50
+        assert pool.summary()["eligible_worker_count"] == 1
+    finally:
+        assert control.close(timeout=2)

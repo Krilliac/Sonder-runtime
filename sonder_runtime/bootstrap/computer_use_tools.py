@@ -221,6 +221,69 @@ def _resolve_ref(tree, session, info, ref: str):
     return raw, window
 
 
+def _read_focused(session):
+    """The session window's keyboard-focused control, or ``None`` when unknown.
+
+    Unknown covers: no UI Automation, a reader without focus support, a tree
+    that cannot be read, and focus on anything that is not one of the session
+    window's own controls (found by runtime id in a walk of that window). The
+    caller treats unknown as "may press a button".
+    """
+    provider = _uia()
+    if provider is None:
+        return None
+    try:
+        with provider.open_tree() as tree:
+            reader = getattr(tree, "focused", None)
+            if reader is None:
+                return None
+            raw = reader()
+            if raw is None or not raw.runtime_id:
+                return None
+            return ui_controls.find(tree.walk(session.hwnd), raw.runtime_id)
+    except Exception:
+        # No reading is not evidence the focused control is harmless.
+        return None
+
+
+def _focus_identity(focused) -> str:
+    """A stable description of the focused control for the approval: role, name, runtime id."""
+    if focused is None:
+        return "unknown"
+    # Runtime id parts are 32-bit ints; masked so a negative part prints stably.
+    rid = ".".join(format(int(part) & 0xFFFFFFFF, "x") for part in focused.runtime_id)
+    return "%s %s #%s" % (focused.role, rules.clean_text(focused.name) or "(unnamed)", rid)
+
+
+def _focused_reason(act, focused, *, app: str, submit_on_enter_apps) -> tuple[str, list[str]]:
+    """Why an activating non-ref key or type needs confirmation, and the labels seen.
+
+    Space, enter or typed whitespace act on whatever has keyboard focus, which
+    an earlier step (``key tab`` sent to a harmless field) can move onto any
+    button. The focused control's name and role are checked as a ref target's
+    are, and unless it is a pure text-entry control the action is confirmed.
+    """
+    if focused is None:
+        return ("the focused control could not be read and %s may press a button"
+                % ("this key" if act.action == "key" else "this text"), [])
+    name = rules.clean_text(focused.name)
+    labels = [name] if name else []
+    # A tab in the text moves focus off this control before the space or
+    # newline after it lands, so this control's exemption does not cover it.
+    is_text_entry = ui_controls.is_text_entry(focused) and not (
+        act.action == "type" and rules.type_leaves_field(act.text))
+    reason = rules.irreversible_reason(
+        act.action, labels=[act.label] + labels, text=act.text, chord=act.chord, app=app,
+        submit_on_enter_apps=submit_on_enter_apps,
+        target_role=focused.role, target_text_entry=is_text_entry,
+    )
+    if not reason and not is_text_entry:
+        reason = "the focused %s%s is not a text field and %s may press it" % (
+            focused.role, " '%s'" % name if name else "",
+            "this key" if act.action == "key" else "this text")
+    return reason, labels
+
+
 def _act_on_control(tree, session, act, raw, method: str, px: int, py: int) -> None:
     if method == "invoke":
         tree.invoke(raw)
@@ -268,13 +331,19 @@ def _perform_ref(action, ref, *, text, keys, scroll, label, surface) -> dict:
         # gets the vision reading exactly as an x/y click does.
         entry = session.control_refs.get(ref)
         untrusted = bool(getattr(entry, "untrusted", False))
-        if act.action in {"click", "double_click"} and (not name or untrusted) and cfg.verify_clicks:
+        is_text_entry = ui_controls.is_text_entry(raw)
+        needs_label_check = rules.action_checks_control_label(
+            act.action, chord=act.chord, text=act.text,
+            target_ref=True, target_role=raw.role, target_text_entry=is_text_entry,
+        )
+        if needs_label_check and (not name or untrusted) and cfg.verify_clicks:
             shot = desktop.capture(session.hwnd)
             session.last_capture = shot
             labels.append(_verified_label(shot, act.x, act.y))
         reason = rules.irreversible_reason(
             act.action, labels=labels, text=act.text, chord=act.chord, app=session.app,
             submit_on_enter_apps=cfg.submit_on_enter_apps,
+            target_ref=True, target_role=raw.role, target_text_entry=is_text_entry,
         )
         gate_arguments = {
             "session": session.id, "action": act.action, "x": act.x, "y": act.y,
@@ -293,6 +362,11 @@ def _perform_ref(action, ref, *, text, keys, scroll, label, surface) -> dict:
         info = desktop.window(session.hwnd)
         with provider.open_tree() as tree:
             raw, window = _resolve_ref(tree, session, info, ref)
+            if is_text_entry and not ui_controls.is_text_entry(raw):
+                raise rules.ActionRefused(
+                    "the control changed since it was read (its patterns differ); %s"
+                    % ui_controls.REOBSERVE
+                )
             px, py = ui_controls.client_point(raw, window)
             if not ui_controls.topmost(raw.runtime_id, tree.hit_chain(info.left + px, info.top + py)):
                 raise desktop.TargetMoved("another window or control covers the %s at its point; %s"
@@ -370,16 +444,43 @@ def perform(action: str, *, x=None, y=None, coords="normalized", text="", keys="
             act.action, labels=labels, text=act.text, chord=act.chord, app=session.app,
             submit_on_enter_apps=cfg.submit_on_enter_apps,
         )
+        # An activating key or text with no ref acts on the focused control,
+        # whatever the caller's label says: read it in the session window.
+        focus_checked = act.action in {"key", "type"} and rules.action_checks_control_label(
+            act.action, chord=act.chord, text=act.text, target_text_entry=False)
+        focused = None
+        if focus_checked:
+            # The window's own focused control is the one input will reach once
+            # it is in front; bringing it forward is not input.
+            desktop.focus(session.hwnd)
+            focused = _read_focused(session)
+            focus_reason, focus_labels = _focused_reason(
+                act, focused, app=session.app, submit_on_enter_apps=cfg.submit_on_enter_apps)
+            labels.extend(focus_labels)
+            reason = reason or focus_reason
         gate_arguments = {
             "session": session.id, "action": act.action, "x": act.x, "y": act.y,
             "text": act.text, "keys": "+".join(act.chord), "scroll": act.scroll,
             "label": act.label,
         }
+        if focus_checked:
+            # The approval names the one control the key will reach (its runtime
+            # id tells two same-named controls apart), so it cannot be reused
+            # after focus moves to another.
+            gate_arguments["focused"] = _focus_identity(focused)
         if reason:
             refusal = _gate_irreversible(reason, gate_arguments, surface)
             if refusal:
                 return {"ok": False, "confirmation_required": True, "reason": reason,
                         "detail": refusal, "labels_seen": labels}
+        if focus_checked and focused is not None:
+            # The gate can take time; the control that was checked must still
+            # be the one with focus, or the check proved nothing.
+            desktop.focus(session.hwnd)
+            now = _read_focused(session)
+            if now is None or tuple(now.runtime_id) != tuple(focused.runtime_id):
+                raise rules.ActionRefused(
+                    "the keyboard focus moved since it was checked; repeat the action")
         # Click verification and the confirmation gate can take seconds; a kill
         # hotkey, Stop, or the operator's own input in that time must stop the
         # action, so the whole session premise is proved again right before input.
@@ -481,9 +582,14 @@ def run_task(goal: str, max_steps: int, surface="mcp") -> dict:
                 result = perform(step["action"], ref=ref, text=step["text"], keys=step["keys"],
                                  scroll=step["scroll"], label=step["label"], surface=surface)
             else:
+                non_ref_label = (
+                    step["label"]
+                    or (step["reason"][:80] or "unnamed control"
+                        if step["action"] in {"click", "double_click", "right_click"} else "")
+                )
                 result = perform(step["action"], x=step["x"], y=step["y"], coords="normalized",
                                  text=step["text"], keys=step["keys"], scroll=step["scroll"],
-                                 label=step["label"] or step["reason"][:80] or "unnamed control",
+                                 label=non_ref_label,
                                  surface=surface)
         except (rules.ActionRefused, desktop.TargetMoved) as exc:
             result = {"ok": False, "error": str(exc)}
@@ -497,13 +603,15 @@ def run_task(goal: str, max_steps: int, surface="mcp") -> dict:
         if result.get("confirmation_required"):
             if ref:
                 entry["to_continue"] = ("approve at the console, then call ui_action with action=%r "
-                                        "ref=%r target_label=%r%s" % (
+                                        "ref=%r target_label=%r%s%s" % (
                                             step["action"], ref, step["label"],
+                                            " keys=%r" % step["keys"] if step["keys"] else "",
                                             " text=..." if step["text"] else ""))
             else:
                 entry["to_continue"] = ("approve at the console, then call ui_action with action=%r x=%r "
-                                        "y=%r coords='normalized' target_label=%r%s" % (
+                                        "y=%r coords='normalized' target_label=%r%s%s" % (
                                             step["action"], step["x"], step["y"], step["label"],
+                                            " keys=%r" % step["keys"] if step["keys"] else "",
                                             " text=..." if step["text"] else ""))
             return {"ok": False, "done": False, "paused": "confirmation required", "steps": transcript}
         if ref:

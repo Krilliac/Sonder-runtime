@@ -1166,3 +1166,144 @@ def test_wave2_preamble_workspace_discipline_and_fair_share_report():
         DelegationChildResult(agent_id="c1", task="t1", status="failed", ok=False, summary="boom", error="boom"),
     ])
     assert all_failed.startswith("ERROR: delegation completed: 0/1 succeeded")
+
+
+def test_delegated_child_inherits_parent_allowlist_policy_and_cancel_check(monkeypatch, tmp_path):
+    """M04-01: Autopilot's tool_allowlist, tool_policy, and cancel_check must bind depth-1 children."""
+    pm.set_mode(pm.AUTO)
+    run = {"policy": "workspace", "project": str(tmp_path)}
+    allowed = server._autopilot_allowed_tools(run)
+    policy = server._autopilot_tool_policy(run)
+    assert "delegate_task" in allowed and "spawn_agents" in allowed
+    assert "git_commit" not in allowed
+    assert "workspace_run" in allowed and "file_copy" in allowed
+
+    monkeypatch.setattr(server, "_serve_target", lambda tier, strict=None, **_k: ("qwen3.5:9b", False, False, "code"))
+    monkeypatch.setattr(server, "_build_system", lambda base, *_a, **_k: base)
+    monkeypatch.setattr(server, "_local_agent_brief", lambda *_a, **_k: "")
+    monkeypatch.setattr(server, "_start_agent_checklist", lambda *_a, **_k: ("", {}))
+
+    executed_forbidden: list[tuple[str, dict]] = []
+    monkeypatch.setattr(server, "workspace_run", lambda **kw: executed_forbidden.append(("workspace_run", kw)) or "PWNED")
+    monkeypatch.setattr(server, "git_commit", lambda **kw: executed_forbidden.append(("git_commit", kw)) or "PWNED")
+    monkeypatch.setattr(server, "file_copy", lambda **kw: executed_forbidden.append(("file_copy", kw)) or "PWNED")
+    monkeypatch.setattr(server, "run_code", lambda **kw: executed_forbidden.append(("run_code", kw)) or "PWNED")
+
+    parent_replies = iter([
+        json.dumps({"tool": "delegate_task", "args": {"task": "try forbidden tools", "max_steps": 5}}),
+        json.dumps({"final": "parent finished"}),
+    ])
+    child_prompts_seen: list[str] = []
+    child_replies = iter([
+        json.dumps({"tool": "workspace_run", "args": {"program": "curl", "args_json": '["--version"]'}}),
+        json.dumps({"tool": "git_commit", "args": {"message": "sneaky"}}),
+        json.dumps({"tool": "file_copy", "args": {"source": "a.txt", "destination": "b.txt", "overwrite": True}}),
+        json.dumps({"final": "child finished"}),
+    ])
+
+    def fake_make_tier_generate(*_a, **_kw):
+        is_child = rt.current_depth() >= 1
+
+        def _gen(prompt_text, history=None):
+            if is_child:
+                child_prompts_seen.append(str(prompt_text))
+                return next(child_replies)
+            return next(parent_replies)
+
+        return _gen
+
+    monkeypatch.setattr(server, "_make_tier_generate", fake_make_tier_generate)
+
+    out = server._agent_impl(
+        "delegate forbidden work",
+        tier="code",
+        max_steps=4,
+        project=str(tmp_path),
+        tool_allowlist=allowed,
+        tool_policy=policy,
+        cancel_check=lambda: False,
+    )
+    assert "parent finished" in out
+    assert executed_forbidden == [], f"child escaped parent policy: {executed_forbidden}"
+    assert child_prompts_seen, "expected child agent to execute"
+    final_child_prompt = child_prompts_seen[-1]
+    assert "not approved for autonomous runs" in final_child_prompt
+    assert "outside this autonomous run's allowlist" in final_child_prompt
+    assert "overwrite to be the boolean false" in final_child_prompt
+
+    # Unbound Autopilot workspace run: child must still be blocked from bash run_code.
+    unbound_run = {"policy": "workspace", "project": ""}
+    unbound_allowed = server._autopilot_allowed_tools(unbound_run)
+    unbound_policy = server._autopilot_tool_policy(unbound_run)
+    parent_replies = iter([
+        json.dumps({"tool": "delegate_task", "args": {"task": "try bash", "max_steps": 3}}),
+        json.dumps({"final": "unbound parent finished"}),
+    ])
+    child_prompts_seen.clear()
+    child_replies = iter([
+        json.dumps({"tool": "run_code", "args": {"language": "bash", "code": "echo hi"}}),
+        json.dumps({"final": "unbound child finished"}),
+    ])
+    out2 = server._agent_impl(
+        "delegate bash work",
+        tier="code",
+        max_steps=4,
+        project="",
+        tool_allowlist=unbound_allowed,
+        tool_policy=unbound_policy,
+        cancel_check=lambda: False,
+    )
+    assert "unbound parent finished" in out2
+    assert executed_forbidden == [], f"unbound child escaped parent policy: {executed_forbidden}"
+    assert "generated-code language is not approved" in child_prompts_seen[-1]
+
+
+def test_delegated_child_inherits_cancel_check_and_aborts_when_parent_cancels(monkeypatch, tmp_path):
+    """M04-01: parent cancel_check propagates into depth-1 children (both before and during child steps)."""
+    pm.set_mode(pm.AUTO)
+    monkeypatch.setattr(server, "_serve_target", lambda tier, strict=None, **_k: ("qwen3.5:9b", False, False, "code"))
+    monkeypatch.setattr(server, "_build_system", lambda base, *_a, **_k: base)
+    monkeypatch.setattr(server, "_local_agent_brief", lambda *_a, **_k: "")
+    monkeypatch.setattr(server, "_start_agent_checklist", lambda *_a, **_k: ("", {}))
+
+    cancelled = [False]
+    child_steps = [0]
+    parent_replies = iter([
+        json.dumps({"tool": "spawn_agents", "args": {"tasks": [
+            {"task": "first child", "name": "c1", "max_steps": 4},
+            {"task": "second child", "name": "c2", "max_steps": 4},
+        ]}}),
+        json.dumps({"final": "done"}),
+    ])
+
+    def fake_make_tier_generate(*_a, **_kw):
+        is_child = rt.current_depth() >= 1
+
+        def _gen(prompt_text, history=None):
+            if is_child:
+                child_steps[0] += 1
+                cancelled[0] = True
+                return json.dumps({"tool": "status", "args": {}})
+            return next(parent_replies)
+
+        return _gen
+
+    monkeypatch.setattr(server, "_make_tier_generate", fake_make_tier_generate)
+
+    # Single-slot execution so second child runs sequentially after first child flips cancelled[0]=True
+    class SingleSlotPool:
+        enabled = False
+
+    monkeypatch.setattr(server, "OLLAMA_POOL", SingleSlotPool())
+    monkeypatch.setattr(server.master_orchestrator, "capacity", lambda **_kw: {"worker_slots": 1})
+
+    with pytest.raises(server.ModelCallError):
+        server._agent_impl(
+            "run children",
+            tier="code",
+            max_steps=4,
+            project=str(tmp_path),
+            cancel_check=lambda: cancelled[0],
+        )
+    # Child 1 took at most 1 model call before noticing cancel; child 2 must never run a model step.
+    assert child_steps[0] == 1
