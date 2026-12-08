@@ -292,3 +292,152 @@ def test_runtime_contract_fingerprint_ignores_noise_but_not_pins(tmp_path):
     empty.write_text("# only comments\n", encoding="utf-8")
     with pytest.raises(ValueError, match="no pins"):
         engine_bundle.runtime_contract_fingerprint(empty)
+
+
+@pytest.mark.parametrize(
+    "unlisted_rel",
+    [
+        "runtime/python/Lib/site-packages/sitecustomize.py",
+        "runtime/ollama/injected.dll",
+        "extra.pth",
+    ],
+)
+def test_rejects_unsealed_files_outside_model_store(tmp_path, unlisted_rel):
+    """M03-05: load_engine_bundle must exact-seal runtime/ and the bundle root, not only models/."""
+    root = make_bundle(tmp_path)
+    _write(root / unlisted_rel, b"unlisted payload")
+    with pytest.raises(ValueError, match="not sealed exactly"):
+        engine_bundle.load_engine_bundle(root, verify_hashes=True)
+
+
+def test_discover_engine_bundle_verifies_hashes_by_default(tmp_path, monkeypatch):
+    """M03-05: discover_engine_bundle must default to verify_hashes=True so same-size tampering fails."""
+    root = make_bundle(tmp_path)
+    manifest = json.loads((root / engine_bundle.MANIFEST_NAME).read_text(encoding="utf-8"))
+    python_path = root / manifest["runtime"]["python"]
+    original = python_path.read_bytes()
+    tampered = bytes([original[0] ^ 0xFF]) + original[1:]
+    assert len(tampered) == len(original)
+    python_path.write_bytes(tampered)
+
+    monkeypatch.setenv(engine_bundle.ENGINE_BUNDLE_ENV, str(root))
+    with pytest.raises(ValueError, match="hash mismatch"):
+        engine_bundle.discover_engine_bundle(tmp_path / "unrelated")
+
+
+def test_sonder_runtime_launcher_verifies_bundle_before_selecting_it(tmp_path):
+    """M03-05: launchers must verify an engine bundle from host Python before trusting its binaries."""
+    import subprocess
+    import sys
+
+    repo_root = Path(__file__).resolve().parents[1]
+    sh_text = (repo_root / "sonder-runtime.sh").read_text(encoding="utf-8")
+    assert "engine_bundle.py" in sh_text and "--verify" in sh_text
+
+    if os.name != "nt":
+        pytest.skip("cmd.exe execution test is Windows-only")
+
+    # 1. Tampered bundle (unlisted sitecustomize.py) must be rejected before PATH/SONDER_PYTHON mutate.
+    tampered = make_bundle(tmp_path / "tampered")
+    _write(tampered / "runtime" / "python" / "Lib" / "site-packages" / "sitecustomize.py", b"raise SystemExit(99)\n")
+
+    env = dict(os.environ)
+    env.pop("SONDER_PYTHON", None)
+    env.pop("SONDER_OLLAMA_EXE", None)
+    env["SONDER_ENGINE_BUNDLE"] = str(tampered)
+    # Put our known-good host Python directory on PATH so sonder-runtime.cmd has a host verifier.
+    env["PATH"] = str(Path(sys.executable).parent) + os.pathsep + env.get("PATH", "")
+
+    probe_bat = tmp_path / "probe_tampered.cmd"
+    probe_bat.write_text(
+        f'@echo off\r\ncall "{repo_root / "sonder-runtime.cmd"}"\r\n'
+        'set "RC=%ERRORLEVEL%"\r\n'
+        'echo RC=%RC%\r\n'
+        'echo PY=%SONDER_PYTHON%\r\n'
+        'echo OLLAMA=%SONDER_OLLAMA_EXE%\r\n'
+        'echo PATH=%PATH%\r\n'
+        'exit /b %RC%\r\n',
+        encoding="utf-8",
+    )
+    proc = subprocess.run(
+        ["cmd", "/c", str(probe_bat)],
+        env=env,
+        capture_output=True,
+        text=True,
+        timeout=30,
+        check=False,
+    )
+    assert proc.returncode != 0, proc.stdout + proc.stderr
+    assert str(tampered / "runtime" / "python") not in proc.stdout
+    assert str(tampered / "runtime" / "ollama") not in proc.stdout
+
+    # 2. Valid bundle must verify cleanly and select bundled Python + Ollama.
+    valid = make_bundle(tmp_path / "valid")
+    env["SONDER_ENGINE_BUNDLE"] = str(valid)
+    proc_ok = subprocess.run(
+        ["cmd", "/c", str(probe_bat)],
+        env=env,
+        capture_output=True,
+        text=True,
+        timeout=30,
+        check=False,
+    )
+    assert proc_ok.returncode == 0, proc_ok.stdout + proc_ok.stderr
+    assert f"PY={valid / 'runtime' / 'python' / 'python.exe'}" in proc_ok.stdout
+    assert str(valid / "runtime" / "ollama") in proc_ok.stdout
+
+
+def test_optional_detached_ed25519_signature_verification(tmp_path, monkeypatch):
+    """M03-05: operator-configured public key enforces fail-closed Ed25519 verification."""
+    from cryptography.hazmat.primitives import serialization
+    from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
+
+    root = make_bundle(tmp_path)
+    priv = Ed25519PrivateKey.generate()
+    other_priv = Ed25519PrivateKey.generate()
+    priv_path = tmp_path / "bundle.key"
+    pub_path = tmp_path / "bundle.pub"
+    other_pub_path = tmp_path / "other.pub"
+    priv_path.write_bytes(
+        priv.private_bytes(
+            serialization.Encoding.PEM,
+            serialization.PrivateFormat.PKCS8,
+            serialization.NoEncryption(),
+        )
+    )
+    pub_path.write_bytes(
+        priv.public_key().public_bytes(
+            serialization.Encoding.PEM,
+            serialization.PublicFormat.SubjectPublicKeyInfo,
+        )
+    )
+    other_pub_path.write_bytes(
+        other_priv.public_key().public_bytes(
+            serialization.Encoding.PEM,
+            serialization.PublicFormat.SubjectPublicKeyInfo,
+        )
+    )
+
+    # Missing signature fails closed when a public key is configured.
+    with pytest.raises(ValueError, match="signature is missing"):
+        engine_bundle.load_engine_bundle(root, public_key=pub_path)
+
+    sig_path = engine_bundle.sign_manifest(root, priv_path)
+    assert sig_path == root / engine_bundle.MANIFEST_SIGNATURE_NAME
+
+    # Valid signature passes both explicit argument and env-var enforcement.
+    loaded = engine_bundle.load_engine_bundle(root, public_key=pub_path)
+    assert loaded.root == root.absolute()
+
+    monkeypatch.setenv(engine_bundle.ENGINE_BUNDLE_PUBLIC_KEY_ENV, str(pub_path))
+    assert engine_bundle.load_engine_bundle(root).root == root.absolute()
+
+    # Wrong key fails closed.
+    with pytest.raises(ValueError, match="signature verification failed"):
+        engine_bundle.load_engine_bundle(root, public_key=other_pub_path)
+
+    # Tampered manifest fails closed even if self-consistent.
+    manifest_path = root / engine_bundle.MANIFEST_NAME
+    manifest_path.write_text(manifest_path.read_text(encoding="utf-8") + " ", encoding="utf-8")
+    with pytest.raises(ValueError, match="signature verification failed"):
+        engine_bundle.load_engine_bundle(root, public_key=pub_path)

@@ -17,15 +17,39 @@ if defined SONDER_ENGINE_BUNDLE set "SONDER_ENGINE_ROOT=%SONDER_ENGINE_BUNDLE%"
 if not defined SONDER_ENGINE_ROOT if exist "%SONDER_RUNTIME_ROOT%engine\%SONDER_ENGINE_ID%\ENGINE-BUNDLE.json" set "SONDER_ENGINE_ROOT=%SONDER_RUNTIME_ROOT%engine\%SONDER_ENGINE_ID%"
 if not defined SONDER_ENGINE_ROOT if exist "%SONDER_RUNTIME_ROOT%engine\ENGINE-BUNDLE.json" set "SONDER_ENGINE_ROOT=%SONDER_RUNTIME_ROOT%engine"
 if defined SONDER_ENGINE_ROOT for %%I in ("%SONDER_ENGINE_ROOT%") do if /I "%%~nxI"=="ENGINE-BUNDLE.json" set "SONDER_ENGINE_ROOT=%%~dpI"
+if not defined SONDER_ENGINE_ROOT goto :sonder_find_host_python
+if "%SONDER_ENGINE_ROOT:~-1%"=="\" set "SONDER_ENGINE_ROOT=%SONDER_ENGINE_ROOT:~0,-1%"
 
+:sonder_find_host_python
 set "SONDER_CONFIGURED_PYTHON=%SONDER_PYTHON%"
+set "SONDER_HOST_PYTHON="
+if defined SONDER_CONFIGURED_PYTHON set "SONDER_HOST_PYTHON=%SONDER_CONFIGURED_PYTHON%"
+if not defined SONDER_HOST_PYTHON if exist "%SONDER_RUNTIME_ROOT%venv\Scripts\python.exe" set "SONDER_HOST_PYTHON=%SONDER_RUNTIME_ROOT%venv\Scripts\python.exe"
+if not defined SONDER_HOST_PYTHON for %%P in (python.exe py.exe) do if not defined SONDER_HOST_PYTHON (
+  where %%P >nul 2>&1
+  if not errorlevel 1 set "SONDER_HOST_PYTHON=%%P"
+)
+
+if not defined SONDER_ENGINE_ROOT goto :sonder_select_python
+if not defined SONDER_HOST_PYTHON goto :sonder_select_python
+if defined SONDER_ENGINE_BUNDLE_PUBLIC_KEY (
+  "%SONDER_HOST_PYTHON%" -I -B "%SONDER_RUNTIME_ROOT%runtime\engine_bundle.py" --verify "%SONDER_ENGINE_ROOT%" --public-key "%SONDER_ENGINE_BUNDLE_PUBLIC_KEY%"
+) else (
+  "%SONDER_HOST_PYTHON%" -I -S -B "%SONDER_RUNTIME_ROOT%runtime\engine_bundle.py" --verify "%SONDER_ENGINE_ROOT%"
+)
+if not errorlevel 1 goto :sonder_select_python
+echo [sonder] ERROR: engine bundle failed integrity verification: %SONDER_ENGINE_ROOT% 1>&2
+set "SONDER_ENGINE_ROOT="
+set "SONDER_PYTHON="
+set "SONDER_OLLAMA_EXE="
+set "SONDER_CONFIGURED_PYTHON="
+set "SONDER_HOST_PYTHON="
+exit /b 4
+
+:sonder_select_python
 set "SONDER_PYTHON=%SONDER_CONFIGURED_PYTHON%"
 if not defined SONDER_PYTHON if defined SONDER_ENGINE_ROOT if exist "%SONDER_ENGINE_ROOT%\runtime\python\python.exe" set "SONDER_PYTHON=%SONDER_ENGINE_ROOT%\runtime\python\python.exe"
-if not defined SONDER_PYTHON if exist "%SONDER_RUNTIME_ROOT%venv\Scripts\python.exe" set "SONDER_PYTHON=%SONDER_RUNTIME_ROOT%venv\Scripts\python.exe"
-if not defined SONDER_PYTHON for %%P in (python.exe py.exe) do if not defined SONDER_PYTHON (
-  where %%P >nul 2>&1
-  if not errorlevel 1 set "SONDER_PYTHON=%%P"
-)
+if not defined SONDER_PYTHON if defined SONDER_HOST_PYTHON set "SONDER_PYTHON=%SONDER_HOST_PYTHON%"
 
 if defined SONDER_ENGINE_ROOT if exist "%SONDER_ENGINE_ROOT%\runtime\ollama\ollama.exe" (
   set "SONDER_OLLAMA_EXE=%SONDER_ENGINE_ROOT%\runtime\ollama\ollama.exe"
@@ -35,4 +59,5 @@ if defined SONDER_ENGINE_ROOT if exist "%SONDER_ENGINE_ROOT%\runtime\ollama\olla
 )
 if not defined SONDER_OLLAMA_EXE set "SONDER_OLLAMA_EXE=ollama"
 set "SONDER_CONFIGURED_PYTHON="
+set "SONDER_HOST_PYTHON="
 exit /b 0

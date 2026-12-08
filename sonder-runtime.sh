@@ -41,6 +41,40 @@ if [ -z "$SONDER_ENGINE_ROOT" ] && [ -f "$SONDER_RUNTIME_ROOT/engine/ENGINE-BUND
 fi
 
 sonder_configured_python=${SONDER_PYTHON:-}
+sonder_host_python=$sonder_configured_python
+if [ -z "$sonder_host_python" ]; then
+  for candidate in \
+    "$SONDER_RUNTIME_ROOT/venv/bin/python3" \
+    "$SONDER_RUNTIME_ROOT/venv/bin/python"; do
+    if [ -x "$candidate" ]; then sonder_host_python=$candidate; break; fi
+  done
+fi
+if [ -z "$sonder_host_python" ]; then
+  sonder_host_python=$(command -v python3 2>/dev/null || command -v python 2>/dev/null || true)
+fi
+
+if [ -n "$SONDER_ENGINE_ROOT" ] && [ -n "$sonder_host_python" ]; then
+  sonder_verify_rc=0
+  if [ -n "${SONDER_ENGINE_BUNDLE_PUBLIC_KEY:-}" ]; then
+    "$sonder_host_python" -I -B "$SONDER_RUNTIME_ROOT/runtime/engine_bundle.py" \
+      --verify "$SONDER_ENGINE_ROOT" --public-key "$SONDER_ENGINE_BUNDLE_PUBLIC_KEY" \
+      || sonder_verify_rc=$?
+  else
+    "$sonder_host_python" -I -S -B "$SONDER_RUNTIME_ROOT/runtime/engine_bundle.py" \
+      --verify "$SONDER_ENGINE_ROOT" \
+      || sonder_verify_rc=$?
+  fi
+  if [ "$sonder_verify_rc" -ne 0 ]; then
+    echo "[sonder] ERROR: engine bundle failed integrity verification: $SONDER_ENGINE_ROOT" >&2
+    SONDER_ENGINE_ROOT=""
+    SONDER_PYTHON=""
+    SONDER_OLLAMA_EXE=""
+    unset sonder_platform sonder_arch sonder_identity sonder_configured_python sonder_host_python sonder_verify_rc candidate
+    unset sonder_native_home sonder_legacy_home
+    return 4 2>/dev/null || exit 4
+  fi
+fi
+
 SONDER_PYTHON=$sonder_configured_python
 if [ -z "$SONDER_PYTHON" ] && [ -n "$SONDER_ENGINE_ROOT" ]; then
   for candidate in \
@@ -52,14 +86,7 @@ if [ -z "$SONDER_PYTHON" ] && [ -n "$SONDER_ENGINE_ROOT" ]; then
   done
 fi
 if [ -z "$SONDER_PYTHON" ]; then
-  for candidate in \
-    "$SONDER_RUNTIME_ROOT/venv/bin/python3" \
-    "$SONDER_RUNTIME_ROOT/venv/bin/python"; do
-    if [ -x "$candidate" ]; then SONDER_PYTHON=$candidate; break; fi
-  done
-fi
-if [ -z "$SONDER_PYTHON" ]; then
-  SONDER_PYTHON=$(command -v python3 2>/dev/null || command -v python 2>/dev/null || true)
+  SONDER_PYTHON=$sonder_host_python
 fi
 
 if [ -n "$SONDER_ENGINE_ROOT" ] && [ -x "$SONDER_ENGINE_ROOT/runtime/ollama/ollama" ]; then
@@ -73,5 +100,5 @@ fi
 
 export SONDER_RUNTIME_ROOT SONDER_HOME SONDER_ENGINE_ROOT
 export SONDER_PYTHON SONDER_OLLAMA_EXE OLLAMA_MODELS OLLAMA_NO_CLOUD PATH
-unset sonder_platform sonder_arch sonder_identity sonder_configured_python candidate
+unset sonder_platform sonder_arch sonder_identity sonder_configured_python sonder_host_python sonder_verify_rc candidate
 unset sonder_native_home sonder_legacy_home

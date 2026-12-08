@@ -6,6 +6,8 @@ both runtimes and a complete Ollama model-store subset without network access.
 """
 from __future__ import annotations
 
+import argparse
+import base64
 import hashlib
 import json
 import math
@@ -14,12 +16,14 @@ import platform as platform_module
 import re
 import shutil
 import stat
+import sys
 import tempfile
 from dataclasses import dataclass
 from pathlib import Path, PurePosixPath
 
 
 MANIFEST_NAME = "ENGINE-BUNDLE.json"
+MANIFEST_SIGNATURE_NAME = "ENGINE-BUNDLE.json.sig"
 # 2 adds the required `runtime_contract` fingerprint. A schema-1 bundle is
 # rejected rather than upgraded in place: it was sealed before anything
 # recorded which dependency set it holds, so there is no way to tell a
@@ -28,6 +32,7 @@ MANIFEST_NAME = "ENGINE-BUNDLE.json"
 SCHEMA_VERSION = 2
 MAX_MANIFEST_BYTES = 4 * 1024 * 1024
 ENGINE_BUNDLE_ENV = "SONDER_ENGINE_BUNDLE"
+ENGINE_BUNDLE_PUBLIC_KEY_ENV = "SONDER_ENGINE_BUNDLE_PUBLIC_KEY"
 _SHA256_RE = re.compile(r"[0-9a-f]{64}")
 _MODEL_NAME_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9._/-]*(?::[A-Za-z0-9][A-Za-z0-9._-]*)?")
 
@@ -244,12 +249,89 @@ def _validate_ollama_model(
             raise ValueError(f"Ollama model blob size disagrees with manifest: {blob.as_posix()}")
 
 
+def sign_manifest(
+    bundle_dir: str | os.PathLike[str],
+    private_key_path: str | os.PathLike[str],
+    *,
+    signature_path: str | os.PathLike[str] | None = None,
+) -> Path:
+    """Write a detached Ed25519 signature over ``ENGINE-BUNDLE.json``."""
+    try:
+        from cryptography.hazmat.primitives import serialization
+        from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
+    except ImportError as exc:
+        raise RuntimeError(
+            "cryptography is required to sign an engine bundle manifest"
+        ) from exc
+    root = Path(bundle_dir).expanduser().absolute()
+    manifest_path = root if root.name == MANIFEST_NAME else root / MANIFEST_NAME
+    root = manifest_path.parent
+    _assert_safe_source(root, manifest_path, "engine bundle manifest")
+    _, manifest_bytes = _read_manifest(manifest_path)
+    key = serialization.load_pem_private_key(
+        Path(private_key_path).expanduser().read_bytes(), password=None
+    )
+    if not isinstance(key, Ed25519PrivateKey):
+        raise ValueError("engine bundle signing key must be an Ed25519 private key")
+    signature = key.sign(manifest_bytes)
+    out_path = (
+        Path(signature_path).expanduser()
+        if signature_path is not None
+        else root / MANIFEST_SIGNATURE_NAME
+    )
+    out_path.write_text(base64.b64encode(signature).decode("ascii") + "\n", encoding="ascii")
+    return out_path
+
+
+def verify_manifest_signature(
+    manifest_bytes: bytes,
+    signature_path: str | os.PathLike[str],
+    public_key_path: str | os.PathLike[str],
+) -> None:
+    """Verify a detached Ed25519 signature over *manifest_bytes* (fail closed)."""
+    try:
+        from cryptography.exceptions import InvalidSignature
+        from cryptography.hazmat.primitives import serialization
+        from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PublicKey
+    except ImportError as exc:
+        raise ValueError(
+            "cryptography is required for engine bundle signature verification"
+        ) from exc
+    sig_file = Path(signature_path).expanduser()
+    if _is_reparse(sig_file):
+        raise ValueError("engine bundle manifest signature must not be a symlink")
+    if not sig_file.is_file():
+        raise ValueError("engine bundle manifest signature is missing")
+    pub_file = Path(public_key_path).expanduser()
+    if _is_reparse(pub_file) or not pub_file.is_file():
+        raise ValueError("engine bundle public key is missing or unsafe")
+    try:
+        pub = serialization.load_pem_public_key(pub_file.read_bytes())
+    except Exception as exc:
+        raise ValueError("engine bundle public key is invalid") from exc
+    if not isinstance(pub, Ed25519PublicKey):
+        raise ValueError("engine bundle public key must be an Ed25519 key")
+    try:
+        raw_sig = sig_file.read_text(encoding="ascii").strip()
+        sig_bytes = base64.b64decode(raw_sig, validate=True)
+    except Exception as exc:
+        raise ValueError("engine bundle manifest signature is malformed") from exc
+    if len(sig_bytes) != 64:
+        raise ValueError("engine bundle manifest signature is malformed")
+    try:
+        pub.verify(sig_bytes, manifest_bytes)
+    except InvalidSignature as exc:
+        raise ValueError("engine bundle manifest signature verification failed") from exc
+
+
 def load_engine_bundle(
     path: str | os.PathLike[str],
     *,
     verify_hashes: bool = True,
     expected_platform: str | None = None,
     expected_architecture: str | None = None,
+    public_key: str | os.PathLike[str] | None = None,
+    signature_path: str | os.PathLike[str] | None = None,
 ) -> EngineBundle:
     """Load and fail-closed validate an engine bundle directory or manifest."""
     supplied = Path(path).expanduser().absolute()
@@ -259,6 +341,20 @@ def load_engine_bundle(
     if not manifest_path.is_file() or _is_reparse(manifest_path):
         raise ValueError("engine bundle manifest is missing or unsafe")
     raw, manifest_bytes = _read_manifest(manifest_path)
+    effective_pubkey = public_key
+    if effective_pubkey is None:
+        env_pubkey = os.environ.get(ENGINE_BUNDLE_PUBLIC_KEY_ENV, "").strip()
+        if env_pubkey:
+            effective_pubkey = Path(env_pubkey)
+    if effective_pubkey is not None:
+        effective_sig = (
+            Path(signature_path).expanduser()
+            if signature_path is not None
+            else root / MANIFEST_SIGNATURE_NAME
+        )
+        if effective_sig.parent.absolute() == root:
+            _assert_safe_source(root, effective_sig, "engine bundle manifest signature")
+        verify_manifest_signature(manifest_bytes, effective_sig, effective_pubkey)
     if raw.get("schema") != SCHEMA_VERSION:
         raise ValueError("engine bundle manifest has an unsupported schema")
 
@@ -311,7 +407,7 @@ def load_engine_bundle(
             raise ValueError(f"files[{index}] must be an object")
         relative = _relative_path(item.get("path"), f"files[{index}].path")
         key = relative.as_posix()
-        if key == MANIFEST_NAME or key in records:
+        if key in (MANIFEST_NAME, MANIFEST_SIGNATURE_NAME) or key in records:
             raise ValueError("engine bundle contains a duplicate or self-referential file path")
         size = item.get("size")
         digest = item.get("sha256")
@@ -347,25 +443,29 @@ def load_engine_bundle(
     model_records = {key for key in records if key.startswith(store_key)}
     if not model_records:
         raise ValueError("engine bundle model_store has no sealed files")
-    actual_model_files = set()
     model_store_path = root / model_store_relative
     if not model_store_path.is_dir() or _is_reparse(model_store_path):
         raise ValueError("engine bundle model_store is missing or unsafe")
-    for directory, dirs, files in os.walk(model_store_path, followlinks=False):
+    actual_bundle_files: set[str] = set()
+    for directory, dirs, files in os.walk(root, followlinks=False):
         directory_path = Path(directory)
         for name in dirs:
             if _is_reparse(directory_path / name):
-                raise ValueError("engine bundle model_store contains a symlink or junction")
+                raise ValueError("engine bundle contains a symlink or junction")
         for name in files:
             target = directory_path / name
             if _is_reparse(target):
-                raise ValueError("engine bundle model_store contains a symlink or junction")
-            actual_model_files.add(target.relative_to(root).as_posix())
-    if actual_model_files != model_records:
-        extras = sorted(actual_model_files - model_records)
-        missing = sorted(model_records - actual_model_files)
+                raise ValueError("engine bundle contains a symlink or junction")
+            rel_posix = target.relative_to(root).as_posix()
+            if rel_posix in (MANIFEST_NAME, MANIFEST_SIGNATURE_NAME):
+                continue
+            actual_bundle_files.add(rel_posix)
+    sealed_keys = set(records)
+    if actual_bundle_files != sealed_keys:
+        extras = sorted(actual_bundle_files - sealed_keys)
+        missing = sorted(sealed_keys - actual_bundle_files)
         detail = extras[0] if extras else missing[0]
-        raise ValueError(f"engine bundle model_store is not sealed exactly: {detail}")
+        raise ValueError(f"engine bundle is not sealed exactly: {detail}")
 
     for model in (*base_models, embedding_model):
         _validate_ollama_model(root, model_store_relative, model, records)
@@ -389,7 +489,7 @@ def load_engine_bundle(
 def discover_engine_bundle(
     system_root: Path,
     *,
-    verify_hashes: bool = False,
+    verify_hashes: bool = True,
 ) -> EngineBundle | None:
     """Find an explicit or conventionally bundled runtime for this platform."""
     candidates: list[Path] = []
@@ -537,3 +637,29 @@ def runtime_environment(bundle: EngineBundle, model_store: Path) -> dict[str, st
             bundle.root / bundle.embedding_model.manifest
         ),
     }
+
+
+def main(argv: list[str] | None = None) -> int:
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument(
+        "--verify",
+        required=True,
+        help=f"bundle directory or {MANIFEST_NAME} path to verify",
+    )
+    parser.add_argument(
+        "--public-key",
+        default="",
+        help="optional Ed25519 public key PEM for detached manifest signature verification",
+    )
+    args = parser.parse_args(argv)
+    pubkey = Path(args.public_key).expanduser() if args.public_key.strip() else None
+    try:
+        load_engine_bundle(args.verify, verify_hashes=True, public_key=pubkey)
+    except ValueError as exc:
+        print(f"[sonder] engine bundle verification failed: {exc}", file=sys.stderr)
+        return 4
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
