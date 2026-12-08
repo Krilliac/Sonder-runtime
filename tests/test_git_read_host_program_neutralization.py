@@ -317,3 +317,103 @@ def test_guard_refuses_non_ascii_driver_names():
 
     with pytest.raises(git_program_guard.GitProgramConfigError):
         git_program_guard.driver_overrides(["filter.caf\u00e9.clean"])
+
+
+def _gpg_marker_executable(tmp_path: Path, marker: Path) -> str:
+    if os.name == "nt":
+        script = tmp_path / f"gpg-{marker.stem}.cmd"
+        script.write_text(f'@echo off\r\necho ran>>"{marker}"\r\nexit /b 0\r\n', encoding="utf-8")
+        return str(script)
+    script = tmp_path / f"gpg-{marker.stem}.sh"
+    script.write_text(f'#!/bin/sh\necho ran >> "{marker.as_posix()}"\nexit 0\n', encoding="utf-8")
+    script.chmod(0o755)
+    return str(script)
+
+
+def _forge_signed_commit(repo: Path, ref: str, *, sig_type: str = "PGP") -> str:
+    raw = subprocess.run(
+        ["git", "-C", str(repo), "cat-file", "commit", ref],
+        check=True, capture_output=True,
+    ).stdout.decode("utf-8")
+    head, sep, body = raw.partition("\n\n")
+    assert sep == "\n\n"
+    sig_block = (
+        f"gpgsig -----BEGIN {sig_type} SIGNATURE-----\n"
+        " \n"
+        " synthetic-signature-for-test\n"
+        f" -----END {sig_type} SIGNATURE-----"
+    )
+    proc = subprocess.run(
+        ["git", "-C", str(repo), "hash-object", "-t", "commit", "-w", "--stdin"],
+        input=(head + "\n" + sig_block + "\n\n" + body).encode("utf-8"),
+        check=True, capture_output=True,
+    )
+    return proc.stdout.decode("utf-8").strip()
+
+
+@pytest.mark.parametrize(
+    ("sig_type", "gpg_format", "program_key"),
+    [
+        ("PGP", "openpgp", "gpg.program"),
+        ("PGP", "openpgp", "gpg.openpgp.program"),
+        ("SSH", "ssh", "gpg.ssh.program"),
+    ],
+)
+def test_git_tools_read_paths_do_not_run_gpg_program(tmp_path, sig_type, gpg_format, program_key):
+    """M02-03: runtime_update_status and stash_entries must not execute gpg*.program."""
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    _git(repo, "init", "-q", "-b", "main")
+    _git(repo, "config", "user.name", "Sonder Tests")
+    _git(repo, "config", "user.email", "sonder-tests@example.invalid")
+    (repo / "tracked.txt").write_text("first\n", encoding="utf-8")
+    _git(repo, "add", "tracked.txt")
+    _git(repo, "commit", "-q", "-m", "initial")
+
+    signed_sha = _forge_signed_commit(repo, "HEAD", sig_type=sig_type)
+    _git(repo, "update-ref", "refs/heads/main", signed_sha)
+    _git(repo, "remote", "add", "origin", "https://github.com/Krilliac/Sonder-runtime.git")
+    _git(repo, "update-ref", "refs/remotes/origin/main", signed_sha)
+    _git(repo, "update-ref", "--create-reflog", "-m", "WIP signed", "refs/stash", signed_sha)
+
+    marker = tmp_path / "gpg.txt"
+    gpg_prog = _gpg_marker_executable(tmp_path, marker)
+    _git(repo, "config", "gpg.format", gpg_format)
+    _git(repo, "config", program_key, gpg_prog)
+    if gpg_format == "ssh":
+        allowed = tmp_path / "allowed_signers"
+        allowed.write_text("test@example.invalid ssh-ed25519 AAAA\n", encoding="utf-8")
+        _git(repo, "config", "gpg.ssh.allowedSignersFile", str(allowed))
+    _git(repo, "config", "log.showSignature", "true")
+
+    status = git_tools.runtime_update_status(repo, refresh=False)
+    assert status["installed_commit"] == signed_sha
+    assert not marker.exists(), f"runtime_update_status executed {program_key}"
+    entries = git_tools.stash_entries(repo)
+    assert len(entries) == 1 and entries[0][1] == signed_sha
+    assert not marker.exists(), f"stash_entries executed {program_key}"
+
+    # Positive control: plain `git show -s --format=%cI HEAD` invokes the configured program.
+    subprocess.run(
+        ["git", "-C", str(repo), "show", "-s", "--format=%cI", "HEAD"],
+        capture_output=True, check=False,
+    )
+    assert marker.exists(), f"control: plain git show must trigger {program_key}"
+
+
+def test_static_overrides_disable_gpg_signature_programs():
+    from sonder_runtime.adapters import git_program_guard
+
+    overrides = git_program_guard.static_overrides()
+    for expected in (
+        "log.showSignature=false",
+        "merge.verifySignatures=false",
+        "gpg.program=",
+        "gpg.openpgp.program=",
+        "gpg.x509.program=",
+        "gpg.ssh.program=",
+        "gpg.ssh.defaultKeyCommand=",
+    ):
+        assert expected in overrides, expected
+
+

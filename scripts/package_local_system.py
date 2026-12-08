@@ -2,6 +2,9 @@
 from __future__ import annotations
 
 import argparse
+import base64
+import hashlib
+import hmac
 import json
 import os
 import re
@@ -71,6 +74,23 @@ PACKAGING_EXACT_FILES = {
     "packaging/sonder.toml.example",
     "packaging/sonder.env.example",
 }
+MANIFEST_SIGNATURE_NAME = "PACKAGE-MANIFEST.json.sig"
+MAX_MANIFEST_BYTES = 16 * 1024 * 1024
+FORBIDDEN_IMPORT_HOOK_NAMES = frozenset({
+    "sitecustomize.py",
+    "usercustomize.py",
+})
+BUNDLED_SYSTEM_README_TEXT = (
+    "This folder is the bundled Sonder Runtime local system.\n"
+    "Run bootstrap-engine.cmd for one-click local model setup on Windows.\n"
+    "Run ./bootstrap-engine.sh on Linux or macOS.\n"
+    "Run sonder-headless.cmd or ./sonder-headless.sh for the managed server.\n"
+    "Run sonder-launcher.cmd or ./sonder-launcher.sh on a powered-on host so\n"
+    "authenticated mobile clients can start, stop, or restart that server.\n"
+    "If engine/<platform>-<architecture>/ exists, setup verifies and uses its sealed\n"
+    "Python, Ollama, and model payload without network access. Code-only packages use\n"
+    "host runtimes and may install mcp or pull missing models on first setup.\n"
+)
 PRIVATE_FILES = {
     "emotion_vectors.json",
     "file_roots.local",
@@ -397,12 +417,16 @@ def _included(rel: Path) -> bool:
     if rel.as_posix() in PACKAGE_DATA_FILES or rel.as_posix() in INSTALLER_ASSET_FILES:
         return True
     name = rel.name.lower()
+    if name in FORBIDDEN_IMPORT_HOOK_NAMES or rel.suffix.lower() == ".pth":
+        return False
     if name in PRIVATE_FILES or name.startswith("modelfile."):
         return False
     if name.endswith((".db", ".db-wal", ".db-shm", ".local", ".json", ".jsonl")):
         return False
-    if len(parts) == 1 and name == "license":
+    if len(parts) == 1 and name in ("license", "requirements-runtime.lock"):
         return True
+    if len(parts) == 1 and rel.suffix.lower() == ".py":
+        return False
     if len(parts) > 1 and parts[0] == "packaging":
         posix = rel.as_posix()
         if posix in PACKAGING_EXACT_FILES:
@@ -415,6 +439,21 @@ def _included(rel: Path) -> bool:
     if rel.suffix.lower() not in ALLOWED_SUFFIXES:
         return False
     return len(parts) == 1 or parts[0] in ALLOWED_DIRS
+
+
+def _manifest_path_allowed(rel: Path) -> bool:
+    parts = rel.parts
+    if not parts or any(part.startswith(".") for part in parts):
+        return False
+    name = rel.name.lower()
+    if name in FORBIDDEN_IMPORT_HOOK_NAMES or rel.suffix.lower() == ".pth":
+        return False
+    posix = rel.as_posix()
+    if posix in ("sonder_build.json", "requirements-runtime.lock"):
+        return True
+    if parts[0] == "engine":
+        return len(parts) >= 3
+    return _included(rel)
 
 
 def _raw_tracked_paths() -> list[Path]:
@@ -468,6 +507,53 @@ def _privacy_scan_binary(path: Path) -> None:
             overlap = sample[-512:]
 
 
+def _privacy_scan_bytes(data: bytes, name: str, *, allow_binary: bool = False) -> None:
+    if not data:
+        return  # empty file: nothing to leak
+    if b"\0" in data:
+        if allow_binary:
+            home = str(Path.home())
+            if len(home) > 3:
+                lowered = data.lower()
+                for needle in (
+                    home.encode("utf-8", errors="ignore").lower(),
+                    home.encode("utf-16-le", errors="ignore").lower(),
+                ):
+                    if needle and needle in lowered:
+                        raise ValueError(f"payload binary contains an absolute user-home path: {name}")
+            return
+        raise ValueError(f"payload text contains NUL bytes: {name}")
+    try:
+        text = data.decode("utf-8")
+    except UnicodeDecodeError as exc:
+        if allow_binary:
+            home = str(Path.home())
+            if len(home) > 3:
+                lowered = data.lower()
+                for needle in (
+                    home.encode("utf-8", errors="ignore").lower(),
+                    home.encode("utf-16-le", errors="ignore").lower(),
+                ):
+                    if needle and needle in lowered:
+                        raise ValueError(f"payload binary contains an absolute user-home path: {name}") from None
+            return
+        raise ValueError(f"payload text is not valid UTF-8: {name}") from exc
+    home = str(Path.home())
+    home_pattern = re.compile(
+        r"(?<![A-Za-z0-9_])" + re.escape(home) + r"(?:[\\/]|$)",
+        re.IGNORECASE,
+    )
+    if len(home) > 3 and home_pattern.search(text):
+        raise ValueError(f"payload contains an absolute user-home path: {name}")
+    if not allow_binary:
+        for pattern in HOME_PATH_PATTERNS:
+            if pattern.search(text):
+                raise ValueError(f"payload contains an absolute user-home path: {name}")
+    for pattern in SECRET_PATTERNS:
+        if pattern.search(text):
+            raise ValueError(f"payload contains a secret-like value: {name}")
+
+
 def _privacy_scan(path: Path, *, allow_binary: bool = False) -> None:
     # An empty file and a file too large to read both produce b"" here, but
     # they are opposite situations: the oversized one was never inspected, the
@@ -482,34 +568,7 @@ def _privacy_scan(path: Path, *, allow_binary: bool = False) -> None:
             return
         raise ValueError(f"payload text is too large to inspect safely: {path.name}")
     data = path.read_bytes()
-    if not data:
-        return  # empty file: nothing to leak
-    if b"\0" in data:
-        if allow_binary:
-            _privacy_scan_binary(path)
-            return
-        raise ValueError(f"payload text contains NUL bytes: {path.name}")
-    try:
-        text = data.decode("utf-8")
-    except UnicodeDecodeError as exc:
-        if allow_binary:
-            _privacy_scan_binary(path)
-            return
-        raise ValueError(f"payload text is not valid UTF-8: {path.name}") from exc
-    home = str(Path.home())
-    home_pattern = re.compile(
-        r"(?<![A-Za-z0-9_])" + re.escape(home) + r"(?:[\\/]|$)",
-        re.IGNORECASE,
-    )
-    if len(home) > 3 and home_pattern.search(text):
-        raise ValueError(f"payload contains an absolute user-home path: {path.name}")
-    if not allow_binary:
-        for pattern in HOME_PATH_PATTERNS:
-            if pattern.search(text):
-                raise ValueError(f"payload contains an absolute user-home path: {path.name}")
-    for pattern in SECRET_PATTERNS:
-        if pattern.search(text):
-            raise ValueError(f"payload contains a secret-like value: {path.name}")
+    _privacy_scan_bytes(data, path.name, allow_binary=allow_binary)
 
 
 def _engine_executables(stage: Path) -> set[str]:
@@ -628,15 +687,7 @@ def copy_payload(
         if engine_bundle_source is not None:
             _copy_engine_bundle(engine_bundle_source, stage)
         (stage / "BUNDLED_SYSTEM_README.txt").write_text(
-            "This folder is the bundled Sonder Runtime local system.\n"
-            "Run bootstrap-engine.cmd for one-click local model setup on Windows.\n"
-            "Run ./bootstrap-engine.sh on Linux or macOS.\n"
-            "Run sonder-headless.cmd or ./sonder-headless.sh for the managed server.\n"
-            "Run sonder-launcher.cmd or ./sonder-launcher.sh on a powered-on host so\n"
-            "authenticated mobile clients can start, stop, or restart that server.\n"
-            "If engine/<platform>-<architecture>/ exists, setup verifies and uses its sealed\n"
-            "Python, Ollama, and model payload without network access. Code-only packages use\n"
-            "host runtimes and may install mcp or pull missing models on first setup.\n",
+            BUNDLED_SYSTEM_README_TEXT,
             encoding="utf-8",
         )
         (stage / "sonder_build.json").write_text(
@@ -679,13 +730,123 @@ def _manifest_relative(raw: object) -> Path:
     return Path(*pure.parts)
 
 
-def _verified_manifest_files(src: Path) -> tuple[bytes, list[tuple[Path, Path, int]]]:
-    manifest_path = src / "PACKAGE-MANIFEST.json"
-    _assert_no_reparse(manifest_path, src)
-    if not manifest_path.is_file() or _is_reparse(manifest_path):
-        raise ValueError("package manifest is missing or unsafe")
-    _privacy_scan(manifest_path)
-    manifest_bytes = manifest_path.read_bytes()
+def _open_regular_file_nofollow(root: Path, rel: Path):
+    """Open *root / rel* once without following symlinks or non-regular files."""
+    target = root / rel
+    _assert_no_reparse(target, root)
+    flags = os.O_RDONLY | getattr(os, "O_BINARY", 0)
+    nofollow = getattr(os, "O_NOFOLLOW", 0)
+    o_dir = getattr(os, "O_DIRECTORY", 0)
+    if os.name == "posix" and nofollow and o_dir:
+        dir_fd = os.open(root, os.O_RDONLY | o_dir | nofollow)
+        try:
+            for part in rel.parts[:-1]:
+                next_fd = os.open(part, os.O_RDONLY | o_dir | nofollow, dir_fd=dir_fd)
+                os.close(dir_fd)
+                dir_fd = next_fd
+            fd = os.open(rel.parts[-1], flags | nofollow, dir_fd=dir_fd)
+        finally:
+            os.close(dir_fd)
+    else:
+        if _is_reparse(target):
+            raise ValueError(f"manifest-listed file is missing or unsafe: {rel.as_posix()}")
+        fd = os.open(target, flags | nofollow)
+    try:
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode):
+            raise ValueError(f"manifest-listed file is missing or unsafe: {rel.as_posix()}")
+        return os.fdopen(fd, "rb")
+    except Exception:
+        os.close(fd)
+        raise
+
+
+def _sha256_stream(stream) -> tuple[int, str]:
+    digest = hashlib.sha256()
+    total = 0
+    for chunk in iter(lambda: stream.read(1024 * 1024), b""):
+        total += len(chunk)
+        digest.update(chunk)
+    return total, digest.hexdigest()
+
+
+def sign_manifest(
+    package_dir: Path,
+    private_key_path: Path,
+    *,
+    signature_path: Path | None = None,
+) -> Path:
+    """Write a detached Ed25519 signature over PACKAGE-MANIFEST.json."""
+    try:
+        from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
+        from cryptography.hazmat.primitives.serialization import load_pem_private_key
+    except ImportError as exc:
+        raise ValueError(
+            "cryptography is required to sign a package manifest"
+        ) from exc
+    package_dir = Path(package_dir).resolve(strict=True)
+    with _open_regular_file_nofollow(package_dir, Path("PACKAGE-MANIFEST.json")) as handle:
+        manifest_bytes = handle.read(MAX_MANIFEST_BYTES + 1)
+    if len(manifest_bytes) > MAX_MANIFEST_BYTES:
+        raise ValueError("package manifest exceeds size limit")
+    key = load_pem_private_key(Path(private_key_path).read_bytes(), password=None)
+    if not isinstance(key, Ed25519PrivateKey):
+        raise ValueError("package manifest signing key must be an Ed25519 private key")
+    signature = key.sign(manifest_bytes)
+    out_path = Path(signature_path) if signature_path is not None else (package_dir / MANIFEST_SIGNATURE_NAME)
+    out_path.write_text(base64.b64encode(signature).decode("ascii") + "\n", encoding="ascii")
+    return out_path
+
+
+def verify_manifest_signature(
+    manifest_bytes: bytes,
+    signature_path: Path,
+    public_key_path: Path,
+) -> None:
+    """Verify a detached Ed25519 signature over *manifest_bytes* (fail closed)."""
+    try:
+        from cryptography.exceptions import InvalidSignature
+        from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PublicKey
+        from cryptography.hazmat.primitives.serialization import load_pem_public_key
+    except ImportError as exc:
+        raise ValueError(
+            "cryptography is required for package manifest signature verification"
+        ) from exc
+    sig_file = Path(signature_path)
+    pub_file = Path(public_key_path)
+    if not pub_file.is_file():
+        raise ValueError("package manifest public key is missing")
+    if not sig_file.is_file():
+        raise ValueError("package manifest signature is missing")
+    try:
+        pub = load_pem_public_key(pub_file.read_bytes())
+    except (OSError, ValueError) as exc:
+        raise ValueError("package manifest public key is invalid") from exc
+    if not isinstance(pub, Ed25519PublicKey):
+        raise ValueError("package manifest public key must be an Ed25519 key")
+    try:
+        raw_sig = sig_file.read_text(encoding="ascii").strip()
+        sig_bytes = base64.b64decode(raw_sig, validate=True)
+    except (OSError, UnicodeDecodeError, ValueError) as exc:
+        raise ValueError("package manifest signature is malformed") from exc
+    if len(sig_bytes) != 64:
+        raise ValueError("package manifest signature is malformed")
+    try:
+        pub.verify(sig_bytes, manifest_bytes)
+    except InvalidSignature as exc:
+        raise ValueError("package manifest signature verification failed") from exc
+
+
+def _parse_manifest(src: Path) -> tuple[bytes, list[tuple[Path, int, str, int]]]:
+    manifest_rel = Path("PACKAGE-MANIFEST.json")
+    try:
+        with _open_regular_file_nofollow(src, manifest_rel) as handle:
+            manifest_bytes = handle.read(MAX_MANIFEST_BYTES + 1)
+    except OSError as exc:
+        raise ValueError("package manifest is missing or unsafe") from exc
+    if len(manifest_bytes) > MAX_MANIFEST_BYTES:
+        raise ValueError("payload text is too large to inspect safely: PACKAGE-MANIFEST.json")
+    _privacy_scan_bytes(manifest_bytes, "PACKAGE-MANIFEST.json")
     try:
         manifest = json.loads(manifest_bytes.decode("utf-8"))
     except (OSError, UnicodeDecodeError, json.JSONDecodeError) as exc:
@@ -696,8 +857,9 @@ def _verified_manifest_files(src: Path) -> tuple[bytes, list[tuple[Path, Path, i
     if not isinstance(records, list):
         raise ValueError("package manifest files must be a list")
 
-    verified = []
-    seen = set()
+    parsed: list[tuple[Path, int, str, int]] = []
+    seen: set[str] = set()
+    engine_identities: set[str] = set()
     for record in records:
         if not isinstance(record, dict):
             raise ValueError("package manifest contains an invalid record")
@@ -707,41 +869,133 @@ def _verified_manifest_files(src: Path) -> tuple[bytes, list[tuple[Path, Path, i
             raise ValueError("package manifest may not list itself")
         if key in seen:
             raise ValueError("package manifest contains duplicate paths")
+        if not _manifest_path_allowed(rel):
+            raise ValueError(f"package manifest path is not allowed: {key}")
         seen.add(key)
-        target = src / rel
-        _assert_no_reparse(target, src)
-        if not target.is_file() or _is_reparse(target):
-            raise ValueError(f"manifest-listed file is missing or unsafe: {key}")
-        allow_binary = bool(rel.parts and rel.parts[0] == "engine")
-        _privacy_scan(target, allow_binary=allow_binary)
+        if rel.parts and rel.parts[0] == "engine":
+            engine_identities.add(rel.parts[1])
         expected_size = record.get("size")
         expected_hash = record.get("sha256")
         mode = record.get("mode", 0o644)
         if mode not in (0o644, 0o755):
             raise ValueError(f"manifest mode is invalid: {key}")
-        if type(expected_size) is not int or expected_size != target.stat().st_size:
+        if type(expected_size) is not int or expected_size < 0:
             raise ValueError(f"manifest size mismatch: {key}")
-        if (
-            not isinstance(expected_hash, str)
-            or not re.fullmatch(r"[0-9a-f]{64}", expected_hash)
-            or engine_bundle.sha256_file(target) != expected_hash
-        ):
+        if not isinstance(expected_hash, str) or not re.fullmatch(r"[0-9a-f]{64}", expected_hash):
             raise ValueError(f"manifest hash mismatch: {key}")
-        verified.append((rel, target, mode))
+        parsed.append((rel, expected_size, expected_hash, mode))
+    for identity in sorted(engine_identities):
+        manifest_entry = f"engine/{identity}/{engine_bundle.MANIFEST_NAME}"
+        if manifest_entry not in seen:
+            raise ValueError(f"package manifest engine bundle is missing {manifest_entry}")
     missing = sorted(REQUIRED_FILES - seen)
     if missing:
         raise ValueError("package manifest is missing required files: " + ", ".join(missing))
+    return manifest_bytes, parsed
+
+
+def _verified_manifest_files(src: Path) -> tuple[bytes, list[tuple[Path, Path, int]]]:
+    manifest_bytes, parsed = _parse_manifest(src)
+    verified = []
+    for rel, expected_size, expected_hash, mode in parsed:
+        key = rel.as_posix()
+        target = src / rel
+        allow_binary = bool(rel.parts and rel.parts[0] == "engine")
+        try:
+            with _open_regular_file_nofollow(src, rel) as handle:
+                actual_size, actual_hash = _sha256_stream(handle)
+        except OSError as exc:
+            raise ValueError(f"manifest-listed file is missing or unsafe: {key}") from exc
+        if actual_size != expected_size:
+            raise ValueError(f"manifest size mismatch: {key}")
+        if not hmac.compare_digest(actual_hash, expected_hash):
+            raise ValueError(f"manifest hash mismatch: {key}")
+        _privacy_scan(target, allow_binary=allow_binary)
+        verified.append((rel, target, mode))
     return manifest_bytes, verified
 
 
-def copy_verified_payload(src: Path, dest: Path) -> None:
+def _verify_against_trusted_root(
+    rel: Path,
+    staged_target: Path,
+    staged_sha256: str,
+    trusted_root: Path,
+) -> None:
+    key = rel.as_posix()
+    if key == "sonder_build.json":
+        try:
+            payload = json.loads(staged_target.read_text(encoding="utf-8"))
+        except (OSError, UnicodeDecodeError, json.JSONDecodeError) as exc:
+            raise ValueError("staged sonder_build.json is invalid") from exc
+        if not isinstance(payload, dict) or set(payload.keys()) != {"version", "commit_sha"}:
+            raise ValueError("staged sonder_build.json has unexpected fields")
+        _safe_build_field(payload["version"], "build version")
+        revision = _safe_build_field(payload["commit_sha"], "build revision")
+        if revision != "unknown" and not re.fullmatch(r"[0-9a-f]{40}", revision):
+            raise ValueError("staged sonder_build.json has invalid commit_sha")
+        return
+    if key == "BUNDLED_SYSTEM_README.txt":
+        if staged_target.read_text(encoding="utf-8") != BUNDLED_SYSTEM_README_TEXT:
+            raise ValueError("manifest file does not match trusted root: BUNDLED_SYSTEM_README.txt")
+        return
+    if rel.parts and rel.parts[0] == "engine":
+        raise ValueError("engine bundle entries require a signed or pinned package manifest")
+    try:
+        with _open_regular_file_nofollow(trusted_root, rel) as handle:
+            _, trusted_sha256 = _sha256_stream(handle)
+    except (OSError, ValueError) as exc:
+        raise ValueError(f"manifest file does not match trusted root: {key}") from exc
+    if not hmac.compare_digest(trusted_sha256, staged_sha256):
+        raise ValueError(f"manifest file does not match trusted root: {key}")
+
+
+def _mkdir_parents_mode(dest_root: Path, parent: Path) -> None:
+    relative = parent.relative_to(dest_root)
+    current = dest_root
+    for part in relative.parts:
+        current = current / part
+        if not current.exists():
+            current.mkdir(mode=0o755)
+            if os.name == "posix":
+                os.chmod(current, 0o755)
+
+
+def _cleanup_destination(dest: Path, *, remove_root: bool) -> None:
+    if remove_root:
+        shutil.rmtree(dest, ignore_errors=True)
+        return
+    if not dest.is_dir():
+        return
+    for entry in list(dest.iterdir()):
+        if entry.is_dir() and not entry.is_symlink():
+            shutil.rmtree(entry, ignore_errors=True)
+        else:
+            try:
+                entry.unlink()
+            except OSError:
+                pass
+
+
+def copy_verified_payload(
+    src: Path,
+    dest: Path,
+    *,
+    trusted_root: Path | None = None,
+    manifest_pubkey: Path | None = None,
+    manifest_sig: Path | None = None,
+    manifest_sha256: str | None = None,
+) -> None:
     """Copy only manifest-listed files from an existing package into *dest*.
 
     Production installation must not fall back to copying an entire checkout:
     a developer tree can contain ignored credentials, model state, personal
     datasets, and unrelated build artifacts.  The package manifest is the
-    audited allowlist.  Verify every listed byte first, reject reparse points,
-    and copy nothing that is not in that manifest.
+    audited allowlist, authenticated by either an operator-supplied Ed25519
+    public key, a pinned manifest SHA-256, or byte-for-byte verification
+    against *trusted_root* (defaulting to this verifier's checkout root).
+    Each file is opened once without following symlinks and hashed as it is
+    streamed into *dest* so an unprivileged source owner cannot swap bytes
+    between verification and copy.
 
     ``dest`` must be a new or empty staging directory.  The caller owns the
     final atomic rename into its release location.
@@ -752,6 +1006,7 @@ def copy_verified_payload(src: Path, dest: Path) -> None:
         raise ValueError("package source must be an existing directory")
     _assert_no_reparse_tree(src, "package source")
 
+    created_dest = False
     if dest.exists():
         if not dest.is_dir() or _is_reparse(dest):
             raise ValueError("package destination must be a safe directory")
@@ -759,22 +1014,113 @@ def copy_verified_payload(src: Path, dest: Path) -> None:
             raise ValueError("package destination must be empty")
     else:
         dest.mkdir(parents=True)
+        if os.name == "posix":
+            os.chmod(dest, 0o755)
+        created_dest = True
     _assert_no_reparse_tree(dest, "package destination")
 
     dest_root = dest.resolve(strict=True)
     if dest_root == src or src in dest_root.parents:
         raise ValueError("package destination must be outside the package source")
 
-    manifest_bytes, verified = _verified_manifest_files(src)
-    for rel, source, mode in verified:
-        target = dest / rel
-        target.parent.mkdir(parents=True, exist_ok=True)
-        target_root = target.resolve(strict=False)
-        if dest_root not in target_root.parents:
-            raise ValueError(f"package destination escapes staging root: {rel.as_posix()}")
-        shutil.copyfile(source, target)
-        os.chmod(target, mode)
-    (dest / "PACKAGE-MANIFEST.json").write_bytes(manifest_bytes)
+    try:
+        manifest_bytes, parsed = _parse_manifest(src)
+
+        authenticated_by_crypto = False
+        if manifest_pubkey is not None:
+            pubkey_path = Path(manifest_pubkey).resolve(strict=True)
+            if pubkey_path == src or src in pubkey_path.parents:
+                raise ValueError("manifest public key must be outside the package source")
+            sig_path = Path(manifest_sig) if manifest_sig is not None else (src / MANIFEST_SIGNATURE_NAME)
+            sig_resolved = sig_path.resolve(strict=False)
+            if sig_resolved == src or src in sig_resolved.parents:
+                _assert_no_reparse(sig_path, src)
+            verify_manifest_signature(manifest_bytes, sig_path, pubkey_path)
+            authenticated_by_crypto = True
+
+        if manifest_sha256 is not None:
+            expected_manifest_digest = str(manifest_sha256).strip().lower()
+            if not re.fullmatch(r"[0-9a-f]{64}", expected_manifest_digest):
+                raise ValueError("package manifest SHA-256 pin must be 64 hex characters")
+            actual_manifest_digest = hashlib.sha256(manifest_bytes).hexdigest()
+            if not hmac.compare_digest(actual_manifest_digest, expected_manifest_digest):
+                raise ValueError("package manifest SHA-256 mismatch")
+            authenticated_by_crypto = True
+
+        effective_trusted_root: Path | None = None
+        if not authenticated_by_crypto:
+            effective_trusted_root = (
+                Path(trusted_root) if trusted_root is not None else ROOT
+            ).resolve(strict=True)
+            if effective_trusted_root == src or src in effective_trusted_root.parents:
+                raise ValueError("trusted root must be outside the package source")
+            if not effective_trusted_root.is_dir():
+                raise ValueError("trusted root must be an existing directory")
+
+        write_flags = (
+            os.O_WRONLY
+            | os.O_CREAT
+            | os.O_EXCL
+            | getattr(os, "O_NOFOLLOW", 0)
+            | getattr(os, "O_BINARY", 0)
+        )
+        for rel, expected_size, expected_hash, mode in parsed:
+            key = rel.as_posix()
+            target = dest_root / rel
+            target_root = target.resolve(strict=False)
+            if dest_root not in target_root.parents:
+                raise ValueError(f"package destination escapes staging root: {key}")
+            _mkdir_parents_mode(dest_root, target.parent)
+
+            digest = hashlib.sha256()
+            written = 0
+            try:
+                with _open_regular_file_nofollow(src, rel) as incoming:
+                    out_fd = os.open(target, write_flags, 0o600)
+                    try:
+                        outgoing = os.fdopen(out_fd, "wb")
+                    except Exception:
+                        os.close(out_fd)
+                        raise
+                    with outgoing:
+                        while True:
+                            remaining = expected_size - written
+                            chunk = incoming.read(min(1024 * 1024, remaining + 1))
+                            if not chunk:
+                                break
+                            written += len(chunk)
+                            if written > expected_size:
+                                raise ValueError(f"manifest size mismatch: {key}")
+                            digest.update(chunk)
+                            outgoing.write(chunk)
+            except OSError as exc:
+                raise ValueError(f"manifest-listed file is missing or unsafe: {key}") from exc
+
+            if written != expected_size:
+                raise ValueError(f"manifest size mismatch: {key}")
+            actual_hash = digest.hexdigest()
+            if not hmac.compare_digest(actual_hash, expected_hash):
+                raise ValueError(f"manifest hash mismatch: {key}")
+
+            allow_binary = bool(rel.parts and rel.parts[0] == "engine")
+            _privacy_scan(target, allow_binary=allow_binary)
+            if effective_trusted_root is not None:
+                _verify_against_trusted_root(rel, target, actual_hash, effective_trusted_root)
+            os.chmod(target, mode)
+
+        manifest_target = dest_root / "PACKAGE-MANIFEST.json"
+        out_fd = os.open(manifest_target, write_flags, 0o644)
+        try:
+            manifest_handle = os.fdopen(out_fd, "wb")
+        except Exception:
+            os.close(out_fd)
+            raise
+        with manifest_handle:
+            manifest_handle.write(manifest_bytes)
+        os.chmod(manifest_target, 0o644)
+    except Exception:
+        _cleanup_destination(dest, remove_root=created_dest)
+        raise
 
 
 def zip_payload(src: Path, zip_path: Path) -> None:
@@ -782,7 +1128,7 @@ def zip_payload(src: Path, zip_path: Path) -> None:
     if not src.is_dir():
         raise ValueError("package source must be an existing exact package output")
     _assert_no_reparse_tree(src, "package source")
-    manifest_bytes, verified = _verified_manifest_files(src)
+    manifest_bytes, parsed = _parse_manifest(src)
     zip_path = validate_zip_path(zip_path)
     zip_path.parent.mkdir(parents=True, exist_ok=True)
     zip_path = validate_zip_path(zip_path)
@@ -798,13 +1144,59 @@ def zip_payload(src: Path, zip_path: Path) -> None:
             manifest_info.compress_type = zipfile.ZIP_DEFLATED
             manifest_info.external_attr = (stat.S_IFREG | 0o644) << 16
             zf.writestr(manifest_info, manifest_bytes)
-            for rel, source, mode in sorted(verified, key=lambda item: item[0].as_posix()):
+            for rel, expected_size, expected_hash, mode in sorted(
+                parsed, key=lambda item: item[0].as_posix()
+            ):
+                key = rel.as_posix()
                 arcname = (Path(src.name) / rel).as_posix()
                 info = zipfile.ZipInfo(arcname, date_time=(1980, 1, 1, 0, 0, 0))
                 info.compress_type = zipfile.ZIP_DEFLATED
                 info.external_attr = (stat.S_IFREG | mode) << 16
-                with source.open("rb") as incoming, zf.open(info, "w") as outgoing:
-                    shutil.copyfileobj(incoming, outgoing, length=1024 * 1024)
+                allow_binary = bool(rel.parts and rel.parts[0] == "engine")
+                digest = hashlib.sha256()
+                written = 0
+                scan_chunks: list[bytes] = []
+                binary_overlap = b""
+                home = str(Path.home())
+                binary_needles = (
+                    (
+                        home.encode("utf-8", errors="ignore").lower(),
+                        home.encode("utf-16-le", errors="ignore").lower(),
+                    )
+                    if len(home) > 3
+                    else ()
+                )
+                try:
+                    with _open_regular_file_nofollow(src, rel) as incoming, zf.open(info, "w") as outgoing:
+                        while True:
+                            remaining = expected_size - written
+                            chunk = incoming.read(min(1024 * 1024, remaining + 1))
+                            if not chunk:
+                                break
+                            written += len(chunk)
+                            if written > expected_size:
+                                raise ValueError(f"manifest size mismatch: {key}")
+                            if written <= 16 * 1024 * 1024:
+                                scan_chunks.append(chunk)
+                            elif not allow_binary:
+                                raise ValueError(f"payload text is too large to inspect safely: {rel.name}")
+                            if allow_binary and binary_needles:
+                                sample = (binary_overlap + chunk).lower()
+                                if any(needle and needle in sample for needle in binary_needles):
+                                    raise ValueError(
+                                        f"payload binary contains an absolute user-home path: {rel.name}"
+                                    )
+                                binary_overlap = (binary_overlap + chunk)[-512:]
+                            digest.update(chunk)
+                            outgoing.write(chunk)
+                except OSError as exc:
+                    raise ValueError(f"manifest-listed file is missing or unsafe: {key}") from exc
+                if written != expected_size:
+                    raise ValueError(f"manifest size mismatch: {key}")
+                if not hmac.compare_digest(digest.hexdigest(), expected_hash):
+                    raise ValueError(f"manifest hash mismatch: {key}")
+                if written <= 16 * 1024 * 1024:
+                    _privacy_scan_bytes(b"".join(scan_chunks), rel.name, allow_binary=allow_binary)
         os.replace(temp_path, zip_path)
     finally:
         if temp_path.exists():
@@ -830,6 +1222,11 @@ def main() -> int:
         default=os.environ.get("SONDER_BUILD_REVISION", ""),
         help="full Git commit SHA to stamp (defaults to the checkout HEAD)",
     )
+    parser.add_argument(
+        "--sign-key",
+        default="",
+        help="optional Ed25519 private key PEM used to write PACKAGE-MANIFEST.json.sig",
+    )
     args = parser.parse_args()
 
     if Path(args.out).is_absolute():
@@ -843,6 +1240,8 @@ def main() -> int:
             build_version=args.build_version or None,
             build_revision=args.build_revision or None,
         )
+        if args.sign_key:
+            sign_manifest(out, Path(args.sign_key).expanduser())
     except (RuntimeError, ValueError) as exc:
         raise SystemExit(str(exc)) from exc
     if args.zip:
