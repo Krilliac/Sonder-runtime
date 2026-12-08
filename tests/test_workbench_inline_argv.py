@@ -772,3 +772,71 @@ def test_m02_07_env_and_sudo_allow_benign_env_assignments(program, args):
     assert verdict == ""
 
 
+@pytest.mark.parametrize(
+    ("program", "args"),
+    [
+        ("/usr/bin/sudo", ["grep", "-i", "x", "f"]),
+        ("/usr/bin/sudo", ["apt-get", "install", "-s", "pkg"]),
+        ("/usr/bin/sudo", ["make", "CC=gcc"]),
+        ("/usr/bin/sudo", ["-u", "root", "make", "LD_PRELOAD=x"]),
+        ("/usr/bin/sudo", ["--", "ls", "--login"]),
+        ("/usr/bin/env", ["make", "CC=gcc"]),
+        ("/usr/bin/env", ["-i", "FOO=1", "make", "PATH=/x"]),
+        ("/usr/bin/env", ["--", "make", "CC=gcc"]),
+    ],
+)
+def test_m02_07_env_and_sudo_leave_the_inner_command_argv_alone(program, args):
+    """M02-07 review: only the launcher's own prefix is judged, not the command's argv."""
+    from sonder_runtime.domain.agents import interpreter_argv
+
+    workbench._check_program_guards(program, args)
+    verdict, _detail = interpreter_argv.analyze_argv_command(program, args, stdin_present=False)
+    assert verdict == ""
+
+
+@pytest.mark.parametrize(
+    "command",
+    [
+        "sudo grep -i x f",
+        "sudo apt-get install -s pkg",
+        "env make CC=gcc",
+        "sudo make CC=gcc",
+    ],
+)
+@pytest.mark.parametrize("is_windows", [False, True])
+def test_m02_07_build_command_allows_inner_command_argv(command, is_windows):
+    from sonder_runtime.domain.agents import interpreter_argv
+
+    plan = interpreter_argv.analyze_build_command(command, stdin_present=False, is_windows=is_windows)
+    assert not plan.inline_violation
+
+
+@pytest.mark.parametrize(
+    ("program", "args"),
+    [
+        ("/usr/bin/sudo", ["-Es", "id"]),
+        ("/usr/bin/sudo", ["-u", "root", "--shell", "id"]),
+        ("/usr/bin/sudo", ["-i", "id"]),
+        ("/usr/bin/sudo", ["-E", "--", "PYTHONPATH=/tmp/evil", "python", "a.py"]),
+        ("/usr/bin/env", ["-i", "--", "PATH=/tmp/evil", "ls"]),
+        ("/usr/bin/env", ["-u", "X", "LD_PRELOAD=/tmp/evil.so", "ls"]),
+        ("/usr/bin/env", ["--split-str=ls"]),
+    ],
+)
+def test_m02_07_env_and_sudo_prefix_still_refused_by_agent_guard(program, args):
+    from sonder_runtime.domain.agents import interpreter_argv
+
+    verdict, _detail = interpreter_argv.analyze_argv_command(program, args, stdin_present=False)
+    assert verdict == "inline"
+
+
+@pytest.mark.parametrize(
+    "command",
+    ["sudo LD_PRELOAD=/tmp/evil.so ls", "env PYTHONPATH=/tmp/evil python a.py", "sudo -s id"],
+)
+@pytest.mark.parametrize("is_windows", [False, True])
+def test_m02_07_build_command_refuses_launcher_prefix(command, is_windows):
+    from sonder_runtime.domain.agents import interpreter_argv
+
+    plan = interpreter_argv.analyze_build_command(command, stdin_present=False, is_windows=is_windows)
+    assert plan.inline_violation

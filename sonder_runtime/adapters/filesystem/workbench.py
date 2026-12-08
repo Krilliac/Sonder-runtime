@@ -2217,19 +2217,11 @@ _LAUNCHER_SPECS = {
     "busybox": {"flags": frozenset(), "value": frozenset()},
     "toybox": {"flags": frozenset(), "value": frozenset()},
     "sudo": {
-        "flags": frozenset({
-            "-A", "-b", "-E", "-e", "-H", "-i", "-K", "-k", "-n", "-P", "-S", "-s", "-v",
-            "--askpass", "--background", "--preserve-env", "--edit", "--set-home",
-            "--login", "--remove-timestamp", "--reset-timestamp", "--non-interactive",
-            "--preserve-groups", "--stdin", "--shell", "--validate", "--version", "--help",
-        }),
-        "value": frozenset({
-            "-u", "-g", "-c", "-C", "-d", "-D", "-p", "-r", "-t", "-T", "-U",
-            "--user", "--group", "--close-from", "--chdir", "--prompt",
-            "--role", "--type", "--command-timeout", "--other-user",
-        }),
-        "stdin_flags": frozenset({"-s", "--shell", "-i", "--login"}),
-        "shell_flags": frozenset({"-s", "--shell", "-i", "--login"}),
+        # Shared with the agent guard (interpreter_argv) so both read sudo alike.
+        "flags": _interpreter_argv.SUDO_FLAGS,
+        "value": _interpreter_argv.SUDO_VALUE_OPTIONS,
+        "stdin_flags": _interpreter_argv.SUDO_SHELL_FLAGS,
+        "shell_flags": _interpreter_argv.SUDO_SHELL_FLAGS,
         "case_sensitive_short": True,
         "skip_env_assignments": True,
     },
@@ -2296,29 +2288,11 @@ def _is_windows_timeout_syntax(executable, args):
     return _is_windows_system_timeout(executable)
 
 
-# env's short options, read as getopt bundles ("+0iC:S:u:v" in GNU env, plus
-# -a/--argv0 in newer coreutils). P, L and U take a value in BSD env and are
-# invalid in GNU env; treating them as value options is right for both.
-_ENV_SHORT_FLAGS = frozenset("0iv")
-_ENV_SHORT_VALUE = frozenset("CuaPLU")
-# GNU env long options and how each takes its argument. getopt_long accepts
-# any unambiguous prefix ("--sp=...", "--split-str X"); an optional argument
-# is only ever given with "=", never as the next element.
-_ENV_LONG_OPTIONS = {
-    "ignore-environment": "none",
-    "null": "none",
-    "debug": "none",
-    "list-signal-handling": "none",
-    "help": "none",
-    "version": "none",
-    "unset": "required",
-    "chdir": "required",
-    "argv0": "required",
-    "split-string": "split",
-    "block-signal": "optional",
-    "default-signal": "optional",
-    "ignore-signal": "optional",
-}
+# env's getopt grammar is shared with the agent guard (interpreter_argv), so
+# both read env argv alike.
+_ENV_SHORT_FLAGS = _interpreter_argv.ENV_SHORT_FLAGS
+_ENV_SHORT_VALUE = _interpreter_argv.ENV_SHORT_VALUE
+_ENV_LONG_OPTIONS = _interpreter_argv.ENV_LONG_OPTIONS
 # env -S has its own escapes (\_ is a word break, \c ends the string), ${VAR}
 # expansion and "#" comments, none of which shlex reproduces; control
 # characters other than tab may split differently. Such strings are refused.
