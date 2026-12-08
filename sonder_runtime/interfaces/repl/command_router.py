@@ -950,7 +950,9 @@ _MAX_POLITE_PREFIX = 4
 # what stops "file", "run" or "code" from electing a command on their own.
 _MAX_DISTINCTIVE_DF = 3
 
-_RISKY = frozenset({"mutation", "dangerous"})
+# "execution" runs host code (builds, tests, scripts), so it gets the same
+# naming, adjacency and read-verb guards as file-changing commands.
+_RISKY = frozenset({"mutation", "execution", "dangerous"})
 
 # A one-word command name is weaker evidence than a compound name.  Permit it
 # generically only when the catalog summary says that the command reports or

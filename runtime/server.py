@@ -13935,15 +13935,6 @@ def learn_tool(
         "probe_cli": bool(probe_cli), "research_web": bool(research_web),
     }
 
-    def _mem_recall(query_text: str) -> list[str]:
-        try:
-            raw = _memory_search_scoped(query_text, 4)
-            if not raw or "no matches" in raw.lower() or "empty query" in raw.lower():
-                return []
-            return [ln.strip() for ln in raw.splitlines() if ln.strip()][:4]
-        except Exception:
-            return []
-
     def _web_cb(query_text: str) -> str:
         return web_search(query=query_text, limit=4)
 
@@ -13956,11 +13947,12 @@ def learn_tool(
             probe_cli=bool(probe_cli) and not in_plan_mode,
             research_web=bool(research_web), timeout=float(timeout),
             web_search_fn=_web_cb if research_web else None,
-            memory_search_fn=_mem_recall,
+            memory_search_fn=_learn_tool.make_memory_recall(_memory_search_scoped),
         )
         _learn_tool.maybe_save_playbook_note(
             data, save_note=bool(save_note), in_plan_mode=in_plan_mode,
-            decide_fn=permission_modes.decide, remember_fn=sonder_remember_fact,
+            decide_fn=lambda name, call_args: permission_modes.decide(name, interactive=False, surface=_learn_tool.current_caller_surface(), arguments=call_args),
+            remember_fn=sonder_remember_fact,
         )
     except Exception as exc:
         _record_direct_tool("learn_tool", args, ok=False, started=started, summary=str(exc))
@@ -15127,6 +15119,8 @@ def _loop_permission_refusal(action_type, arguments=None):
     if str(action_type or "").strip().lower() not in _LOOP_ACTION_TYPES:
         return None
     tool = _loop_action_tool(action_type)
+    if blocked := _restricted_tool_lane.classifier_block_refusal(tool, _powershell_gate.loop_arguments(arguments)):
+        return {"ok": False, "type": str(action_type or ""), "summary": "refused by the safety classifier", "output": blocked}
     decision = permission_modes.decide(tool, interactive=False, surface="loop", arguments=_powershell_gate.loop_decision_arguments(tool, arguments))
     if decision.allowed:
         return None
@@ -16261,6 +16255,7 @@ def memory_export(limit: int = 50, include_interactions: bool = False) -> str:
             ).fetchall()]
     finally:
         conn.close()
+    data = sonder_logging.redactor_for_config(getattr(_APP_GRAPH, "config", None)).redact_value(data)
     return json.dumps(data, indent=2, sort_keys=True)
 
 
@@ -17503,7 +17498,10 @@ def _agent_dispatch(
     if tool_name == "data_transform":
         return data_transform(**_kw("data_transform", args))
     if tool_name == "learn_tool":
-        return learn_tool(**_kw("learn_tool", args, allow_web=allow_web, read_only=read_only))
+        from sonder_runtime.adapters.inspection.learn_tool import caller_surface
+        from sonder_runtime.adapters.memory_search import bound_project_scope
+        with bound_project_scope(repository_extra_roots), caller_surface("agent"):
+            return learn_tool(**_kw("learn_tool", args, allow_web=allow_web, read_only=read_only, repository_extra_roots=repository_extra_roots))
     if tool_name == "ground_artifact":
         return ground_artifact(
             args.get("artifact", ""),

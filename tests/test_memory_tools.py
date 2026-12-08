@@ -54,3 +54,65 @@ def test_tool_manifest_mentions_workflows():
     assert "workflow" in out
     assert "memory_search" in out
     assert "memory_interaction_embedding_backfill" in out
+
+
+def test_memory_export_redacts_legacy_secrets_config_secrets_and_private_paths(monkeypatch, tmp_path):
+    """M04-12: memory_export must apply redactor_for_config at read time like session_export."""
+    from dataclasses import dataclass
+    from types import SimpleNamespace
+
+    @dataclass(frozen=True)
+    class _Secrets:
+        custom_token: str
+
+    legacy_secret = "sk-" + "legacyexport" + "0123456789abcdef"
+    config_secret = "opaque-custom-secret-fixture-987654"
+    private_root = r"D:\private\synthetic-project"
+
+    monkeypatch.setattr(server, "_DB_PATH", str(tmp_path / "mem.db"))
+    monkeypatch.setattr(
+        server,
+        "_APP_GRAPH",
+        SimpleNamespace(
+            config=SimpleNamespace(
+                secrets=_Secrets(custom_token=config_secret),
+                private_source_paths=(private_root,),
+            )
+        ),
+    )
+
+    conn = server._open_db()
+    try:
+        memory_store.add_fact(conn, "F_LEG", private_root, "placeholder", None)
+        # Simulate a legacy DB row written before write-time redaction existed.
+        conn.execute(
+            "UPDATE facts SET text = ? WHERE id = ?",
+            (f"legacy api_key={legacy_secret} token={config_secret} at {private_root}\\app.py", "F_LEG"),
+        )
+        memory_store.upsert_preference(
+            conn, "P_CFG", "global", "k1", f"prefer {config_secret} from {private_root}",
+        )
+        memory_store.touch_session(conn, "S_PRIV", private_root)
+        memory_store.set_session_title(conn, "S_PRIV", f"work in {private_root}")
+        memory_store.log_interaction(
+            conn, "I_LEG", "placeholder", "", "placeholder", "code", session_id="S_PRIV",
+        )
+        conn.execute(
+            "UPDATE interactions SET task = ?, response = ? WHERE id = ?",
+            (f"check {legacy_secret}", f"saw {config_secret} in {private_root}", "I_LEG"),
+        )
+        conn.commit()
+    finally:
+        conn.close()
+
+    raw = server.memory_export(limit=10, include_interactions=True)
+    data = json.loads(raw)
+    assert legacy_secret not in raw, raw
+    assert config_secret not in raw, raw
+    assert private_root not in raw and private_root.replace("\\", "\\\\") not in raw, raw
+    assert "[REDACTED]" in raw, raw
+    assert "[WORKSPACE]" in raw, raw
+    assert isinstance(data["outcomes"], dict)
+    assert any(f["id"] == "F_LEG" for f in data["facts"])
+    assert any(i["id"] == "I_LEG" for i in data["interactions"])
+

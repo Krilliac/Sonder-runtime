@@ -745,7 +745,8 @@ def agent_tool_kwargs(
         return {
             "text": args.get("text", ""),
             "path": args.get("path", ""),
-            "redact_secrets": bool(args.get("redact_secrets", True)),
+            # Model-initiated scans must never disable secret redaction.
+            "redact_secrets": True,
             "include_sanitized": bool(args.get("include_sanitized", True)),
             "max_findings": int(args.get("max_findings", 40)),
         }
@@ -782,7 +783,9 @@ def agent_tool_kwargs(
             "subcommand": args.get("subcommand", ""),
             "probe_cli": bool(args.get("probe_cli", True)),
             "research_web": bool(args.get("research_web", False)) and bool(allow_web),
-            "save_note": bool(args.get("save_note", False)) and not bool(read_only),
+            # A project-bound agent may not write operator-wide memory.
+            "save_note": bool(args.get("save_note", False)) and not bool(read_only)
+            and not str(repository_extra_roots or "").strip(),
             "timeout": float(args.get("timeout", 6.0)),
         }
     if tool_name == "task_create":
