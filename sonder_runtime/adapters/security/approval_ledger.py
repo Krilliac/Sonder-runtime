@@ -220,14 +220,28 @@ def current_owner() -> str:
 
 
 def canonical_account_owner(principal: str) -> str:
-    """Map a raw account principal id to the ``ap-<sha256>`` key ``mode_scope`` binds.
+    """Map an ``OperationContext.principal_id`` to an ``ap-<sha256>`` owner key.
 
-    ``mode_scope("account:<username>")`` keys the ledger owner as
-    ``"ap-" + sha256("account:<username>")``.  The input here is always the raw
-    username, so it is always prefixed and hashed: a value that already looks
-    like ``ap-<hex>`` or ``account:<name>`` is an ordinary (attacker-choosable)
-    username, never a pre-computed key, and passing it through would let an
-    account named after another account's key share that account's bucket.
+    The value is always prefixed and hashed, never passed through, so a value
+    that already looks like ``ap-<hex>`` cannot name a pre-computed key.
+
+    ``principal_id`` comes in two account formats:
+
+    * the raw username (the chat path, ``adapters/web/lifecycle.py``).  This
+      maps to ``"ap-" + sha256("account:<username>")``, the key
+      ``mode_scope("account:<username>")`` binds, so chat and its ledger
+      scope share one bucket;
+    * ``account:<sha256(username)>`` (``request_security.build_principal`` for
+      /delegate and agent workflows, ``app_control_http._principal`` for app
+      work, and lanes that inherit those contexts).  This maps to a different
+      key, so one account's lane/app data and chat data are in separate
+      buckets: the username cannot be recovered from the hash, and merging
+      them needs one principal format or a changed ledger key.
+
+    The two formats are told apart only by spelling, so
+    ``admin_auth.register`` refuses usernames that start with ``account:``.
+    An account created before that check under such a name can still reach
+    the bucket of the account whose built principal it spells.
     """
     raw = str(principal or "").strip()
     if not raw:

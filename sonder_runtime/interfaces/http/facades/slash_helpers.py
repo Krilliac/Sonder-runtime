@@ -808,6 +808,10 @@ def served_command_visible(
             return bool(serve_mod._admin_authorized(context))
         if operation and serve_mod._system_operation_authority_error(operation, context):
             return False
+        # The same role gate the served dispatch applies (http_tool_authority_refusal):
+        # a tooled command the caller's role may not run is not listed either.
+        if serve_mod._role_tool_refusal_reason(tool, context):
+            return False
     if bool(getattr(command, "native", False)):
         name = str(getattr(command, "name", "") or "")
         if serve_mod._dangerous_http_slash(name) and not serve_mod._developer_authorized(context):

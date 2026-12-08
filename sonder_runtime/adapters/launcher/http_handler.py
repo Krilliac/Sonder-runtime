@@ -48,6 +48,48 @@ DEFAULT_AUTH_THROTTLE_MAX_CLIENTS = 1024
 # guesses per second even if it ignores ``Retry-After`` or drops the socket.
 DEFAULT_AUTH_FAILURE_DELAY_SECONDS = 0.05
 DEFAULT_AUTH_LOCKOUT_DELAY_SECONDS = 1.0
+# Launcher request bodies are flat objects; this bound is far above any real
+# body.  It is checked before ``json.loads`` because the parser's own limit
+# depends on the interpreter: 3.12 raises RecursionError near 1000 levels,
+# while 3.14 parses thousands of levels without raising.
+DEFAULT_MAX_JSON_DEPTH = 64
+
+_OPEN_BRACKETS = frozenset(b"[{")
+_CLOSE_BRACKETS = frozenset(b"]}")
+_QUOTE = ord('"')
+_BACKSLASH = ord("\\")
+
+
+def json_nesting_exceeds(raw: bytes, max_depth: int) -> bool:
+    """Return True if the JSON bytes *raw* nest containers deeper than *max_depth*.
+
+    One linear pass, no allocation beyond the iterator; brackets inside JSON
+    strings are skipped.  It scans bytes, which is exact for UTF-8 (no byte of
+    a multi-byte UTF-8 sequence is ASCII).  For a UTF-16/32 body it can
+    miscount, so ``json.loads`` keeps its RecursionError backstop.
+    """
+    if raw.count(b"[") + raw.count(b"{") <= max_depth:
+        return False
+    depth = 0
+    in_string = False
+    escape = False
+    for byte in raw:
+        if escape:
+            escape = False
+        elif in_string:
+            if byte == _BACKSLASH:
+                escape = True
+            elif byte == _QUOTE:
+                in_string = False
+        elif byte == _QUOTE:
+            in_string = True
+        elif byte in _OPEN_BRACKETS:
+            depth += 1
+            if depth > max_depth:
+                return True
+        elif byte in _CLOSE_BRACKETS and depth > 0:
+            depth -= 1
+    return False
 
 
 class AuthFailureThrottle:
@@ -227,6 +269,7 @@ class LauncherHTTPHandler(BaseHTTPRequestHandler):
     command_journal_error_type: type[Exception] = RuntimeError
     conflict_error_type: type[LauncherConflictError] = LauncherConflictError
     max_body_bytes: int = DEFAULT_MAX_BODY
+    max_json_depth: int = DEFAULT_MAX_JSON_DEPTH
     body_read_timeout_seconds: float = DEFAULT_BODY_READ_TIMEOUT_SECONDS
     terminal_phases: Sequence[str] = TERMINAL_PHASES
 
@@ -437,6 +480,9 @@ class LauncherHTTPHandler(BaseHTTPRequestHandler):
                 pass
         if len(raw_body) != length:
             self._send({"ok": False, "error": "request body is incomplete"}, 400)
+            return None
+        if json_nesting_exceeds(raw_body, int(self.max_json_depth)):
+            self._send({"ok": False, "error": "invalid JSON: nesting too deep"}, 400)
             return None
         try:
             body = json.loads(raw_body or b"{}")

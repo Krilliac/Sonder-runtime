@@ -372,3 +372,44 @@ def test_m01_02_crafted_principal_cannot_resolve_to_another_accounts_owner(tmp_p
     for name in (LOCAL_OWNER, "local"):
         assert approval_ledger.owner_for_context(_ctx(name, "user")) not in ("local", victim_owner)
         assert approval_ledger.owner_for_context(_ctx(name, "local")) == "local"
+
+
+def test_m01_02_built_account_principal_cannot_be_registered_as_a_username(tmp_path, monkeypatch):
+    """The lane/debug principal ``account:<sha256(alice)>`` is not a registrable name.
+
+    ``owner_for_context`` cannot tell a raw username from a built principal by
+    anything but spelling, so the registration refusal is what keeps another
+    account out of the owner key of alice's delegated lanes.
+    """
+    from dataclasses import replace
+
+    import admin_auth
+    import memory_store
+
+    from sonder_runtime.adapters.security import approval_ledger
+    from sonder_runtime.application.context import local_owner_context
+    from sonder_runtime.interfaces.http.facades.request_security import build_principal
+
+    monkeypatch.setenv("SONDER_STATE_HOME", str(tmp_path))
+    lane_principal = build_principal({"account": {"username": "alice"}})
+    assert lane_principal.startswith(admin_auth.RESERVED_USERNAME_PREFIX)
+
+    def _ctx(principal):
+        base = local_owner_context(correlation_id="m01-02-built", source="http")
+        return replace(base, principal_id=principal, auth_level="user")
+
+    alice_lane_owner = approval_ledger.owner_for_context(_ctx(lane_principal))
+    assert alice_lane_owner not in ("", "local")
+    # Any registrable username (raw-username chat path) lands elsewhere.
+    for name in ("alice", "bob", lane_principal[len("account:"):]):
+        assert approval_ledger.owner_for_context(_ctx(name)) != alice_lane_owner
+
+    conn = memory_store.connect(":memory:")
+    try:
+        with pytest.raises(ValueError, match="username must not start with"):
+            admin_auth.register(conn, lane_principal, "password123")
+        with pytest.raises(ValueError, match="username must not start with"):
+            admin_auth.register(conn, lane_principal.upper(), "password123")
+        assert admin_auth.account_count(conn) == 0
+    finally:
+        conn.close()

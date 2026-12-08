@@ -2140,6 +2140,41 @@ def test_m01_08_launcher_rejects_duplicate_framing_headers_and_deep_json(
     assert b"invalid JSON" in resp_deep
     assert controller.actions == []
 
+    # 4. Nesting just past the launcher's explicit bound is refused on every
+    # interpreter, including ones whose json parser would not raise
+    # RecursionError at this depth (or at all, as on Python 3.14).
+    from sonder_runtime.adapters.launcher.http_handler import DEFAULT_MAX_JSON_DEPTH
+
+    over = DEFAULT_MAX_JSON_DEPTH + 1
+    shallow_over_body = b'{"a":' * over + b"1" + b"}" * over
+    resp_over = _raw_exchange(
+        (
+            "POST /v1/launcher/start HTTP/1.1\r\n"
+            "Host: 127.0.0.1\r\n"
+            f"Authorization: Bearer {token}\r\n"
+            "Content-Type: application/json\r\n"
+            f"Content-Length: {len(shallow_over_body)}\r\n"
+            "Connection: close\r\n\r\n"
+        ).encode("ascii") + shallow_over_body
+    )
+    assert b" 400 " in resp_over.split(b"\r\n", 1)[0]
+    assert b"invalid JSON: nesting too deep" in resp_over
+    assert controller.actions == []
+
+
+def test_m01_08_json_nesting_exceeds_counts_only_structural_brackets():
+    from sonder_runtime.adapters.launcher.http_handler import json_nesting_exceeds
+
+    assert not json_nesting_exceeds(b"{}", 1)
+    assert not json_nesting_exceeds(b'{"a":[1,2]}', 2)
+    assert json_nesting_exceeds(b'{"a":[1,2]}', 1)
+    # Brackets inside strings, including after an escaped quote, do not count.
+    assert not json_nesting_exceeds(b'{"k":"[[[[{{{{\\"[[[["}', 1)
+    # A deep body is caught without parsing it.
+    assert json_nesting_exceeds(b"[" * 6000 + b"]" * 6000, 64)
+    # Many sibling containers are wide, not deep.
+    assert not json_nesting_exceeds(b"[" + b"[]," * 500 + b"[]]", 2)
+
 
 def test_m01_09_launcher_auth_handles_non_ascii_token_headers_without_crashing(
     launcher_server,
