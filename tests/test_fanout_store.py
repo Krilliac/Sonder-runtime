@@ -868,3 +868,33 @@ def test_reads_survive_a_busy_reconcile_but_other_faults_still_raise(monkeypatch
     monkeypatch.setattr(store, "reconcile_stale_runs", broken)
     with pytest.raises(sqlite3.OperationalError):
         store.get_run(run["id"])
+
+
+def test_safe_text_scrubs_canonical_credentials_and_runtime_secrets(monkeypatch):
+    monkeypatch.setenv("SONDER_API_KEY", "synth-runtime-fanout-secret-998877")
+    pem = (
+        "-----BEGIN PRIVATE KEY-----\n"
+        "MIIBVQIBADANBgSECRETBODY555\n"
+        "-----END PRIVATE KEY-----"
+    )
+    jwt = "eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiJhZG1pbjEyMzQifQ.SflKxwRJSMeKKF2QT4fwpMeJf36POk6yJV_adQssw5c"
+    sample = (
+        f"{pem}\n"
+        f"jwt={jwt} aws=AKIAIOSFODNN7EXAMPLE "
+        "gh=github_pat_11AABBCCDD1234567890_xyz "
+        "hf=hf_AbCdEfGhIjKlMnOpQrSt\n"
+        "Cookie: sid=secretcookieval123\n"
+        "raw=synth-runtime-fanout-secret-998877"
+    )
+    out = store._safe_text(sample, 10_000)
+    for leaked in (
+        "SECRETBODY555",
+        "eyJhbGciOiJIUzI1NiJ9",
+        "AKIAIOSFODNN7EXAMPLE",
+        "github_pat_11AABBCCDD",
+        "hf_AbCdEfGhIjKlMnOpQrSt",
+        "secretcookieval123",
+        "synth-runtime-fanout-secret-998877",
+    ):
+        assert leaked not in out, (leaked, out)
+

@@ -14,6 +14,10 @@ REDACTED_PROMPT = "<redacted prompt>"
 REDACTED_ANSWER = "<redacted fanout answer>"
 
 _CREDENTIAL_RUN = re.compile(r"[A-Za-z0-9_./:+-]{8,}")
+_LABELED_SECRET = re.compile(
+    r"(?:api[ _-]?key|token|secret|password|bearer|authorization)",
+    re.IGNORECASE,
+)
 _DIGIT = re.compile(r"\d")
 
 
@@ -36,6 +40,47 @@ def _has_compact_credential(fragment: str) -> bool:
     return False
 
 
+def _credential_seed_positions(question: str, cred_seed_size: int) -> dict[str, list[int]]:
+    """Index 8-char seeds inside credential-shaped runs and secret labels.
+
+    The general 12-char block index guarantees catching any echoed span of
+    length >= 23, which leaves 8-22 char credentials straddling a 12-char
+    boundary unseeded. Extracting targeted 8-char seeds only from digit-bearing
+    credential runs and secret-label prefixes closes that gap without adding
+    common English n-grams that would exhaust the comparison budget on prose.
+    """
+    seeds: dict[str, list[int]] = {}
+    qlen = len(question)
+    if qlen < cred_seed_size:
+        return seeds
+    budget = 4096
+
+    def _add(pos: int) -> None:
+        nonlocal budget
+        if budget <= 0 or pos < 0 or pos + cred_seed_size > qlen:
+            return
+        bucket = seeds.setdefault(question[pos:pos + cred_seed_size], [])
+        if not bucket or bucket[-1] != pos:
+            bucket.append(pos)
+            budget -= 1
+
+    for match in _CREDENTIAL_RUN.finditer(question):
+        token = match.group(0)
+        if _DIGIT.search(token) is None:
+            continue
+        start, end = match.start(), match.end()
+        step = 1 if (end - start) <= 64 else 4
+        for pos in range(start, end - cred_seed_size + 1, step):
+            _add(pos)
+        _add(end - cred_seed_size)
+
+    for match in _LABELED_SECRET.finditer(question):
+        pos = min(match.start(), qlen - cred_seed_size)
+        _add(pos)
+
+    return seeds
+
+
 def redact_prompt_echo(value: object, prompt: object) -> str:
     """Remove verbatim request material before a durable receipt is written.
 
@@ -54,48 +99,66 @@ def redact_prompt_echo(value: object, prompt: object) -> str:
         return rendered
     if question in rendered:
         return rendered.replace(question, "<redacted prompt>")
-    seed_size, minimum_span, comparison_budget = 12, 24, 128_000
-    if len(question) < seed_size or len(rendered) < seed_size:
+    seed_size, cred_seed_size, minimum_span, comparison_budget = 12, 8, 24, 128_000
+    if len(question) < cred_seed_size or len(rendered) < cred_seed_size:
         return rendered
-    # Sampling every seed_size characters is sufficient: a shared span of at
-    # least two seeds necessarily contains one complete sampled seed. Index
-    # response windows once, then expand only matching candidates.
-    source_seeds: dict[str, list[int]] = {}
-    for source_start in range(0, len(question) - seed_size + 1, seed_size):
-        source_seeds.setdefault(question[source_start:source_start + seed_size], []).append(source_start)
-    response_seeds: dict[str, list[int]] = {}
-    for response_start in range(0, len(rendered) - seed_size + 1):
-        seed = rendered[response_start:response_start + seed_size]
-        if seed in source_seeds:
-            response_seeds.setdefault(seed, []).append(response_start)
+
     spans: list[tuple[int, int]] = []
     comparisons = 0
-    for seed, source_positions in source_seeds.items():
-        for source_start in source_positions:
-            for response_start in response_seeds.get(seed, ()):
-                left_source, left_response = source_start, response_start
-                while left_source and left_response and question[left_source - 1] == rendered[left_response - 1]:
-                    comparisons += 1
-                    if comparisons > comparison_budget:
-                        return "<redacted fanout answer>"
-                    left_source -= 1; left_response -= 1
-                right_source = source_start + seed_size
-                right_response = response_start + seed_size
-                while (right_source < len(question) and right_response < len(rendered)
-                       and question[right_source] == rendered[right_response]):
-                    comparisons += 1
-                    if comparisons > comparison_budget:
-                        return "<redacted fanout answer>"
-                    right_source += 1; right_response += 1
-                size = right_response - left_response
-                fragment = question[left_source:right_source]
-                labeled_secret = re.search(
-                    r"(?:api[ _-]?key|token|secret|password|bearer|authorization)",
-                    fragment, re.IGNORECASE,
-                )
-                compact_credential = _has_compact_credential(fragment)
-                if size >= minimum_span or (size >= 8 and (labeled_secret or compact_credential)):
-                    spans.append((left_response, right_response))
+    covered_diag: dict[int, int] = {}
+
+    def _scan_seeds(source_seeds: dict[str, list[int]], width: int) -> bool:
+        nonlocal comparisons
+        if not source_seeds or len(rendered) < width:
+            return True
+        response_seeds: dict[str, list[int]] = {}
+        for response_start in range(0, len(rendered) - width + 1):
+            seed = rendered[response_start:response_start + width]
+            if seed in source_seeds:
+                response_seeds.setdefault(seed, []).append(response_start)
+        for seed, source_positions in source_seeds.items():
+            for source_start in source_positions:
+                for response_start in response_seeds.get(seed, ()):
+                    diag = response_start - source_start
+                    if response_start < covered_diag.get(diag, -1):
+                        continue
+                    left_source, left_response = source_start, response_start
+                    while left_source and left_response and question[left_source - 1] == rendered[left_response - 1]:
+                        comparisons += 1
+                        if comparisons > comparison_budget:
+                            return False
+                        left_source -= 1; left_response -= 1
+                    right_source = source_start + width
+                    right_response = response_start + width
+                    while (right_source < len(question) and right_response < len(rendered)
+                           and question[right_source] == rendered[right_response]):
+                        comparisons += 1
+                        if comparisons > comparison_budget:
+                            return False
+                        right_source += 1; right_response += 1
+                    if right_response > covered_diag.get(diag, -1):
+                        covered_diag[diag] = right_response
+                    size = right_response - left_response
+                    fragment = question[left_source:right_source]
+                    labeled_secret = _LABELED_SECRET.search(fragment)
+                    compact_credential = _has_compact_credential(fragment)
+                    if size >= minimum_span or (size >= cred_seed_size and (labeled_secret or compact_credential)):
+                        spans.append((left_response, right_response))
+        return True
+
+    # Sampling every seed_size characters guarantees catching every shared span
+    # of at least two seeds (>= 24 chars).
+    if len(question) >= seed_size and len(rendered) >= seed_size:
+        source_seeds: dict[str, list[int]] = {}
+        for source_start in range(0, len(question) - seed_size + 1, seed_size):
+            source_seeds.setdefault(question[source_start:source_start + seed_size], []).append(source_start)
+        if not _scan_seeds(source_seeds, seed_size):
+            return "<redacted fanout answer>"
+
+    cred_seeds = _credential_seed_positions(question, cred_seed_size)
+    if not _scan_seeds(cred_seeds, cred_seed_size):
+        return "<redacted fanout answer>"
+
     if not spans:
         return rendered
     # SequenceMatcher reports non-overlapping blocks, but merge defensively so

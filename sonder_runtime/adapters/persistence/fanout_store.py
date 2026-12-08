@@ -161,6 +161,8 @@ def database_path() -> str:
 
 
 def _safe_text(value, limit: int) -> str:
+    from sonder_runtime.platform.logging import Redactor
+
     text = str(value or "")
     text = _BEARER.sub("Bearer <redacted>", text)
     text = _URI_CREDENTIAL.sub(r"\1<redacted>@", text)
@@ -173,6 +175,7 @@ def _safe_text(value, limit: int) -> str:
         text = _ASSIGNMENT.sub(lambda m: "%s=<redacted>" % m.group(1), text)
         text = _SENSITIVE_ASSIGNMENT.sub(lambda m: "%s=<redacted>" % m.group(1), text)
     text = _KEY.sub("<redacted-key>", text)
+    text = Redactor().redact(text)
     return _CONTROL.sub("?", text)[:limit]
 
 
