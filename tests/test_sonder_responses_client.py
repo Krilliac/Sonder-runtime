@@ -1538,3 +1538,106 @@ def test_session_serializes_concurrent_sends_tool_outputs_and_in_flight_reset() 
     assert reset_session.history == ()
     assert reset_session.session_key == "init-key"
 
+
+def test_build_request_headers_emits_local_only_unless_cloud_allowed() -> None:
+    cfg = SonderResponsesConfig()
+    req = ResponsesRequest(input="hi")
+    assert build_request_headers(req, config=cfg, context=None).get("X-Sonder-Local-Only") == "1"
+    local_ctx = local_owner_context(correlation_id="m12-01-local", cloud_allowed=False)
+    assert build_request_headers(req, config=cfg, context=local_ctx).get("X-Sonder-Local-Only") == "1"
+    cloud_ctx = local_owner_context(correlation_id="m12-01-cloud", cloud_allowed=True)
+    assert "X-Sonder-Local-Only" not in build_request_headers(req, config=cfg, context=cloud_ctx)
+
+
+def test_loopback_responses_client_enforces_cloud_consent_for_ollama_cloud_backend(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    posts: list[tuple[str, dict[str, str], dict[str, object]]] = []
+    health_doc = {
+        "status": "ok",
+        "backends": [{"name": "ollama_cloud", "capabilities": ["chat", "remote_process"]}],
+        "models": [{"id": "gpt-oss:120b", "backend": "ollama_cloud", "default": True}],
+    }
+
+    class _CloudSIHandler(BaseHTTPRequestHandler):
+        protocol_version = "HTTP/1.1"
+
+        def log_message(self, *args: object) -> None:
+            pass
+
+        def do_GET(self) -> None:
+            if self.path == "/v1/sonder/health":
+                raw = json.dumps(health_doc).encode("utf-8")
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(raw)))
+                self.end_headers()
+                self.wfile.write(raw)
+                return
+            self.send_response(404)
+            self.send_header("Content-Length", "0")
+            self.end_headers()
+
+        def do_POST(self) -> None:
+            length = int(self.headers.get("Content-Length", "0"))
+            body = json.loads(self.rfile.read(length).decode("utf-8"))
+            headers_lower = {k.lower(): v for k, v in self.headers.items()}
+            posts.append((self.path, headers_lower, body))
+            raw = json.dumps(_sample_response_doc(output_text="cloud-ok", model="gpt-oss:120b")).encode("utf-8")
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(raw)))
+            self.end_headers()
+            self.wfile.write(raw)
+
+    srv = ThreadingHTTPServer(("127.0.0.1", 0), _CloudSIHandler)
+    port = srv.server_address[1]
+    thread = threading.Thread(target=srv.serve_forever, daemon=True)
+    thread.start()
+    try:
+        client = SonderResponsesClient(SonderResponsesConfig(base_url=f"http://127.0.0.1:{port}"))
+        monkeypatch.delenv("SONDER_ALLOW_CLOUD", raising=False)
+
+        # 1. context=None refused before POST
+        with pytest.raises(Forbidden, match="cloud"):
+            client.create(ResponsesRequest(input="secret prompt"), context=None)
+        # 2. cloud_allowed=False refused before POST (even if SONDER_ALLOW_CLOUD=1)
+        monkeypatch.setenv("SONDER_ALLOW_CLOUD", "1")
+        with pytest.raises(Forbidden, match="cloud"):
+            client.create(
+                ResponsesRequest(input="secret prompt"),
+                context=local_owner_context(correlation_id="m12-01-a", cloud_allowed=False),
+            )
+        # 3. cloud_allowed=True without SONDER_ALLOW_CLOUD=1 refused before POST
+        monkeypatch.delenv("SONDER_ALLOW_CLOUD", raising=False)
+        with pytest.raises(Forbidden, match="SONDER_ALLOW_CLOUD"):
+            client.create(
+                ResponsesRequest(input="secret prompt"),
+                context=local_owner_context(correlation_id="m12-01-b", cloud_allowed=True),
+            )
+        # 3b. streaming path also fails closed before POST
+        with pytest.raises(Forbidden, match="cloud"):
+            next(client.stream(ResponsesRequest(input="secret prompt"), context=None))
+        # 3c. :cloud model names fail closed even in validate_endpoint_policy without health doc
+        with pytest.raises(Forbidden, match="cloud"):
+            validate_endpoint_policy(
+                SonderResponsesConfig(base_url=f"http://127.0.0.1:{port}"),
+                model="gpt-oss:120b:cloud",
+                context=None,
+            )
+        assert posts == [], f"POST /v1/responses must not fire without full cloud consent: {posts}"
+
+        # 4. Both cloud_allowed=True and SONDER_ALLOW_CLOUD=1 succeeds and omits X-Sonder-Local-Only
+        monkeypatch.setenv("SONDER_ALLOW_CLOUD", "1")
+        result = client.create(
+            ResponsesRequest(input="public prompt"),
+            context=local_owner_context(correlation_id="m12-01-c", cloud_allowed=True),
+        )
+        assert result.output_text == "cloud-ok"
+        assert len(posts) == 1
+        assert "x-sonder-local-only" not in posts[0][1]
+    finally:
+        srv.shutdown()
+        srv.server_close()
+
+
