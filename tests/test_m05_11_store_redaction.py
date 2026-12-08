@@ -1,6 +1,7 @@
 """Regression tests for M05-11: durable store redaction, memory_quality previews, and fleet-principal.json ACLs."""
 from __future__ import annotations
 
+import contextlib
 import json
 import os
 import sqlite3
@@ -205,3 +206,104 @@ def test_autopilot_store_redacts_objective_steering_and_reports(monkeypatch, tmp
         })
     assert SECRET_KEY not in dump, dump
     assert SECRET_GH not in dump, dump
+
+
+def test_fleet_principal_file_from_older_install_is_tightened_on_load(monkeypatch, tmp_path):
+    """A credential written before the hardening (default ACL / lax mode) is protected on read."""
+    legacy_secret = "legacy0011" * 4
+    cred_path = tmp_path / "secrets" / "fleet-principal.json"
+    cred_path.parent.mkdir(parents=True)
+    cred_path.write_text(
+        json.dumps({"principal_id": "principal-legacy", "secret": legacy_secret}) + "\n",
+        encoding="utf-8",
+    )
+    if os.name == "nt":
+        assert private_files.low_integrity_readable(cred_path) is True
+    else:
+        os.chmod(cred_path, 0o644)
+    monkeypatch.setenv("SONDER_FLEET_DB", str(tmp_path / "fleet.db"))
+    monkeypatch.setenv("SONDER_FLEET_PRINCIPAL_FILE", str(cred_path))
+    fleet_store.reset_schema_cache_for_tests()
+
+    assert fleet_store.local_principal_credentials() == ("principal-legacy", legacy_secret)
+    if os.name == "nt":
+        assert private_files.low_integrity_readable(cred_path) is False
+    else:
+        assert (cred_path.stat().st_mode & 0o777) == 0o600
+
+
+@pytest.mark.parametrize("store", [fleet_store, autopilot_store], ids=["fleet", "autopilot"])
+def test_store_clamp_redacts_only_a_bounded_prefix(monkeypatch, store):
+    seen: list[int] = []
+    real = store._redact_text_for_storage
+
+    def recording(text):
+        seen.append(len(text))
+        return real(text)
+
+    monkeypatch.setattr(store, "_redact_text_for_storage", recording)
+    limit = 2_000
+    huge = "x" * (4 * 1024 * 1024)
+    assert store._clamp_text(huge, limit) == "x" * limit
+    assert seen and max(seen) <= limit + store._REDACT_MARGIN_CHARS
+
+    # A secret straddling the storage limit is still matched whole, so no
+    # unredacted prefix of it survives the cut.
+    straddling = "y" * (limit - 12) + " " + SECRET_KEY + " tail"
+    clamped = store._clamp_text(straddling, limit)
+    assert len(clamped) <= limit
+    assert SECRET_KEY[:11] not in clamped, clamped
+
+
+def test_fleet_finish_agent_redacts_output_outside_the_write_transaction(monkeypatch, tmp_path):
+    monkeypatch.setenv("SONDER_FLEET_DB", str(tmp_path / "fleet.db"))
+    monkeypatch.setenv("SONDER_FLEET_PRINCIPAL_FILE", str(tmp_path / "secrets" / "fleet-principal.json"))
+    fleet_store.reset_schema_cache_for_tests()
+    principal_id, principal_secret = fleet_store.local_principal_credentials()
+    owner = "owner-m0511-lock"
+    fleet_store.register_owner(owner, os.getpid())
+    fleet_store.create_agent(
+        {"id": "ag-lock", "project": "p1", "task": "t", "status": "running"},
+        owner_id=owner,
+        owner_pid=os.getpid(),
+        principal_id=principal_id,
+        principal_secret=principal_secret,
+    )
+
+    in_txn = {"active": False}
+    real_txn = fleet_store._write_transaction
+
+    @contextlib.contextmanager
+    def tracking_txn():
+        with real_txn() as conn:
+            in_txn["active"] = True
+            try:
+                yield conn
+            finally:
+                in_txn["active"] = False
+
+    marker = "OUTPUT-MARKER-M0511"
+    redacted_under_lock: list[str] = []
+    real_redact = fleet_store._redact_text_for_storage
+
+    def recording(text):
+        if in_txn["active"] and (marker in text or SECRET_GH in text):
+            redacted_under_lock.append(text[:80])
+        return real_redact(text)
+
+    monkeypatch.setattr(fleet_store, "_write_transaction", tracking_txn)
+    monkeypatch.setattr(fleet_store, "_redact_text_for_storage", recording)
+    output = f"{marker} {SECRET_KEY} " + "z" * 300_000
+    fleet_store.finish_agent("ag-lock", owner, output=output, error=f"boom {SECRET_GH}")
+    assert redacted_under_lock == []
+
+    with sqlite3.connect(str(tmp_path / "fleet.db")) as conn:
+        activity, summary, stored_output, error = conn.execute(
+            "SELECT activity, summary, output, error FROM fleet_agents WHERE id='ag-lock'"
+        ).fetchone()
+    assert stored_output.startswith(marker)
+    assert len(stored_output) == fleet_store.MAX_OUTPUT_CHARS
+    assert summary.startswith(marker) and len(summary) <= fleet_store.MAX_SUMMARY_CHARS
+    assert activity.startswith("failed: boom ")
+    for value in (activity, summary, stored_output, error):
+        assert SECRET_KEY not in value and SECRET_GH not in value

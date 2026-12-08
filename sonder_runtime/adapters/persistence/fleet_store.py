@@ -264,6 +264,15 @@ def _authenticate_principal(
     return principal
 
 
+def _protect_principal_file(path: Path) -> None:
+    """Owner-only access for the principal credential; fail closed on Windows."""
+    if os.name == "nt":
+        if not _private_files.protect_private_file_windows(path):
+            raise RuntimeError("invalid fleet principal credential file")
+    else:
+        _private_files.restrict_to_owner(path)
+
+
 def local_principal_credentials() -> tuple[str, str]:
     """Load or atomically publish the per-user stable fleet credential."""
     path = Path(principal_credentials_path()).expanduser().resolve()
@@ -281,6 +290,9 @@ def local_principal_credentials() -> tuple[str, str]:
             payload = json.loads(path.read_text(encoding="utf-8"))
             principal = str(payload.get("principal_id") or "")
             secret = str(payload.get("secret") or "")
+            # Existing installs predate the owner-only ACL / no-read-up label
+            # and the parent label only reaches new children: tighten here too.
+            _protect_principal_file(path)
             register_principal(principal, secret)
             return principal, secret
         except FileNotFoundError:
@@ -291,11 +303,7 @@ def local_principal_credentials() -> tuple[str, str]:
             serialized = json.dumps(payload, sort_keys=True) + "\n"
             try:
                 created = _create_private_if_missing(path, serialized)
-                if os.name == "nt":
-                    if not _private_files.protect_private_file_windows(path):
-                        raise RuntimeError("invalid fleet principal credential file")
-                else:
-                    _private_files.restrict_to_owner(path)
+                _protect_principal_file(path)
             except _SecretRotationError as exc:
                 raise RuntimeError("invalid fleet principal credential file") from exc
             if not created:
@@ -316,8 +324,17 @@ def _redact_text(value) -> str:
     return str(_redact_text_for_storage(text) or "")
 
 
+# Context kept past the storage limit before redacting, so a secret that
+# straddles the cut (for example a PEM block) is still matched whole. The
+# redaction cost stays O(limit) instead of O(len(value)).
+_REDACT_MARGIN_CHARS = 16_384
+
+
 def _clamp_text(value, limit: int) -> str:
-    return _redact_text(value)[:limit]
+    text = str(value or "")
+    if not text:
+        return ""
+    return _redact_text(text[: limit + _REDACT_MARGIN_CHARS])[:limit]
 
 
 def _files_json(value) -> str:
@@ -1404,6 +1421,10 @@ def finish_agent(
     task_drift: bool = False, drift_metrics: dict | None = None,
 ) -> tuple[dict | None, str]:
     now = time.time()
+    # Redact once, outside the fleet.db write lock: the regex passes are the
+    # expensive part, and summary/activity are prefixes of these values.
+    safe_output = _clamp_text(output, MAX_OUTPUT_CHARS)
+    safe_error = _clamp_text(error, MAX_ERROR_CHARS)
     with _write_transaction() as conn:
         row = conn.execute(
             "SELECT * FROM fleet_agents WHERE id=? AND owner_id=?",
@@ -1432,15 +1453,15 @@ def finish_agent(
             activity = "task drift; result rejected before aggregation"
             summary = "task drift; authoritative objective coverage failed"
             final_output = ""
-            final_error = _clamp_text(error or summary, MAX_ERROR_CHARS)
+            final_error = safe_error if error else summary
             marker = "TASK_DRIFT"
             tokens_out = 0
         else:
             status = "failed" if error else "done"
-            activity = "failed: %s" % _clamp_text(error, 160) if error else "finished"
-            summary = _clamp_text(output or error, MAX_SUMMARY_CHARS)
-            final_output = _clamp_text(output, MAX_OUTPUT_CHARS)
-            final_error = _clamp_text(error, MAX_ERROR_CHARS)
+            activity = "failed: %s" % safe_error[:160] if error else "finished"
+            summary = (safe_output if output else safe_error)[:MAX_SUMMARY_CHARS]
+            final_output = safe_output
+            final_error = safe_error
             marker = output
             tokens_out = max(0, (len(output or "") + 3) // 4)
         # State machine is the single source of truth for valid transitions.

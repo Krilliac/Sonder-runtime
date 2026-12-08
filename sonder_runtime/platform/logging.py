@@ -10,7 +10,7 @@ from pathlib import Path
 import re
 import stat
 import time
-from typing import Iterable
+from typing import Iterable, Mapping
 
 from sonder_runtime.platform.child_environment_policy import (
     unsafe_child_environment_entry,
@@ -147,7 +147,7 @@ def _private_worker_token_env_names(raw: object) -> tuple[str, ...]:
 _unsafe_child_secret_name = unsafe_child_secret_name
 
 
-def child_environment(base=None):
+def child_environment(base: Mapping[str, str] | None = None) -> dict[str, str]:
     """Copy the environment while removing control-plane secrets."""
     source = os.environ if base is None else base
     secret = set(SECRET_ENV_VARS)

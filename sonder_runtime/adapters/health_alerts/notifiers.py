@@ -14,6 +14,8 @@ import urllib.error
 import urllib.parse
 import urllib.request
 from collections.abc import Callable, Mapping, Sequence
+from http.client import HTTPMessage
+from typing import IO
 
 from sonder_runtime.adapters.health_alerts._child import minimal_environment, system32_path
 from sonder_runtime.adapters.tls_contexts import https_handler
@@ -89,7 +91,15 @@ class ToastNotifier:
 
 
 class _NoRedirect(urllib.request.HTTPRedirectHandler):
-    def redirect_request(self, req, fp, code, msg, headers, newurl):
+    def redirect_request(
+        self,
+        req: urllib.request.Request,
+        fp: IO[bytes],
+        code: int,
+        msg: str,
+        headers: HTTPMessage,
+        newurl: str,
+    ) -> urllib.request.Request | None:
         return None
 
 
@@ -98,7 +108,7 @@ def _urllib_post(url: str, body: bytes, headers: Mapping[str, str], timeout: flo
     if url_err is not None:
         raise ValueError(url_err)
     parsed = urllib.parse.urlsplit(url)
-    handlers: list[object] = [_NoRedirect(), https_handler()]
+    handlers: list[urllib.request.BaseHandler] = [_NoRedirect(), https_handler()]
     if parsed.scheme.lower() == "http" or is_loopback_host(parsed.hostname):
         handlers.append(urllib.request.ProxyHandler({}))
     opener = urllib.request.build_opener(*handlers)

@@ -139,11 +139,17 @@ def database_path() -> str:
     return _platform_paths.state_path("autopilot.db", "SONDER_AUTOPILOT_DB")
 
 
+# Context kept past the storage limit before redacting, so a secret that
+# straddles the cut (for example a PEM block) is still matched whole. The
+# redaction cost stays O(limit) instead of O(len(value)).
+_REDACT_MARGIN_CHARS = 16_384
+
+
 def _clamp_text(value, limit: int) -> str:
     text = str(value or "")
     if not text:
         return ""
-    return str(_redact_text_for_storage(text) or "")[:limit]
+    return str(_redact_text_for_storage(text[: limit + _REDACT_MARGIN_CHARS]) or "")[:limit]
 
 
 def _json_text(value, limit=MAX_PLAN_CHARS) -> str:
