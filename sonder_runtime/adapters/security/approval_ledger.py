@@ -71,6 +71,7 @@ from sonder_runtime.adapters.persistence.owned_sqlite import connect as owned_sq
 
 import contextlib
 import contextvars
+import hashlib
 import json
 import re
 import secrets
@@ -81,6 +82,7 @@ from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import Callable, Iterator, Sequence, Union
 
+from ...application.context import LOCAL_OWNER
 from ...platform import paths as runtime_paths
 
 DEFAULT_TTL_SECONDS = 900
@@ -215,6 +217,65 @@ def operator_scope() -> contextlib.AbstractContextManager[None]:
 
 def current_owner() -> str:
     return _OWNER_SCOPE.get() or ""
+
+
+def canonical_account_owner(principal: str) -> str:
+    """Map an ``OperationContext.principal_id`` to an ``ap-<sha256>`` owner key.
+
+    The value is always prefixed and hashed, never passed through, so a value
+    that already looks like ``ap-<hex>`` cannot name a pre-computed key.
+
+    ``principal_id`` comes in two account formats:
+
+    * the raw username (the chat path, ``adapters/web/lifecycle.py``).  This
+      maps to ``"ap-" + sha256("account:<username>")``, the key
+      ``mode_scope("account:<username>")`` binds, so chat and its ledger
+      scope share one bucket;
+    * ``account:<sha256(username)>`` (``request_security.build_principal`` for
+      /delegate and agent workflows, ``app_control_http._principal`` for app
+      work, and lanes that inherit those contexts).  This maps to a different
+      key, so one account's lane/app data and chat data are in separate
+      buckets: the username cannot be recovered from the hash, and merging
+      them needs one principal format or a changed ledger key.
+
+    The two formats are told apart only by spelling, so
+    ``admin_auth.register`` refuses usernames that start with ``account:``.
+    An account created before that check under such a name can still reach
+    the bucket of the account whose built principal it spells.
+    """
+    raw = str(principal or "").strip()
+    if not raw:
+        return ""
+    return "ap-" + hashlib.sha256(f"account:{raw}".encode()).hexdigest()
+
+
+def owner_for_context(context: object | None) -> str:
+    """Resolve the effective owner key from an OperationContext and ledger scope.
+
+    Non-local ``OperationContext.principal_id`` values are canonicalized to the
+    same ``ap-<sha256>`` key that ``permission_modes.mode_scope`` binds for
+    ``account:`` principals, preventing collisions with the local ``"local"``
+    bucket or leakage across an unrelated ledger scope. Only single-owner local
+    contexts (``principal_id == LOCAL_OWNER`` or ``"local"`` *and*
+    ``auth_level == "local"``) defer to ``current_owner() or "local"``; an
+    account context always carries a role auth level, so an account that is
+    merely named ``owner`` or ``local`` is hashed like any other username.
+    """
+    if context is not None:
+        principal_id = getattr(context, "principal_id", None)
+        principal = str(principal_id).strip() if principal_id else ""
+        if principal:
+            auth_level = str(getattr(context, "auth_level", "local") or "local").strip()
+            if auth_level == "local" and (
+                principal == LOCAL_OWNER or principal.lower() == "local"
+            ):
+                return str(current_owner() or "local")
+            return canonical_account_owner(principal)
+        for attr in ("owner_id", "principal", "account_id"):
+            val = getattr(context, attr, None)
+            if val and str(val).strip():
+                return str(val).strip()
+    return str(current_owner() or "local")
 
 
 def operator_view() -> bool:

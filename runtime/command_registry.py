@@ -54,7 +54,7 @@ COMMANDS = [
     {
         "name": "/dump",
         "category": "inspect",
-        "risk": "safe",
+        "risk": "ask",
         "summary": "Write the current chat and debug state to a text file.",
     },
     {

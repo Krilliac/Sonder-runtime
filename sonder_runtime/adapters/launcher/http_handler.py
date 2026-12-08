@@ -7,6 +7,9 @@ import json
 import os
 import secrets
 import sqlite3
+import threading
+import time
+from collections import OrderedDict
 from collections.abc import Callable, Mapping, Sequence
 from http.server import BaseHTTPRequestHandler
 from typing import Any, Protocol, cast
@@ -33,6 +36,127 @@ valid_command_replay = cast(Callable[[Any], bool], _raw_valid_command_replay)
 
 DEFAULT_MAX_BODY = 16_384
 DEFAULT_BODY_READ_TIMEOUT_SECONDS = 5.0
+DEFAULT_AUTH_FAILURE_THRESHOLD = 10
+DEFAULT_AUTH_FAILURE_WINDOW_SECONDS = 60.0
+DEFAULT_AUTH_LOCKOUT_SECONDS = 60.0
+DEFAULT_AUTH_THROTTLE_MAX_CLIENTS = 1024
+# Server-side delay on every failed authentication (mirrors the client agent's
+# ``_AUTH_FAILURE_DELAY_SECONDS``), and the longer delay applied to each failed
+# attempt made while the client is locked out.  The delay holds the handler
+# thread and its bounded connection slot, so with ``max_connections`` slots a
+# locked-out guesser is capped near ``max_connections / lockout delay``
+# guesses per second even if it ignores ``Retry-After`` or drops the socket.
+DEFAULT_AUTH_FAILURE_DELAY_SECONDS = 0.05
+DEFAULT_AUTH_LOCKOUT_DELAY_SECONDS = 1.0
+# Launcher request bodies are flat objects; this bound is far above any real
+# body.  It is checked before ``json.loads`` because the parser's own limit
+# depends on the interpreter: 3.12 raises RecursionError near 1000 levels,
+# while 3.14 parses thousands of levels without raising.
+DEFAULT_MAX_JSON_DEPTH = 64
+
+_OPEN_BRACKETS = frozenset(b"[{")
+_CLOSE_BRACKETS = frozenset(b"]}")
+_QUOTE = ord('"')
+_BACKSLASH = ord("\\")
+
+
+def json_nesting_exceeds(raw: bytes, max_depth: int) -> bool:
+    """Return True if the JSON bytes *raw* nest containers deeper than *max_depth*.
+
+    One linear pass, no allocation beyond the iterator; brackets inside JSON
+    strings are skipped.  It scans bytes, which is exact for UTF-8 (no byte of
+    a multi-byte UTF-8 sequence is ASCII).  For a UTF-16/32 body it can
+    miscount, so ``json.loads`` keeps its RecursionError backstop.
+    """
+    if raw.count(b"[") + raw.count(b"{") <= max_depth:
+        return False
+    depth = 0
+    in_string = False
+    escape = False
+    for byte in raw:
+        if escape:
+            escape = False
+        elif in_string:
+            if byte == _BACKSLASH:
+                escape = True
+            elif byte == _QUOTE:
+                in_string = False
+        elif byte == _QUOTE:
+            in_string = True
+        elif byte in _OPEN_BRACKETS:
+            depth += 1
+            if depth > max_depth:
+                return True
+        elif byte in _CLOSE_BRACKETS and depth > 0:
+            depth -= 1
+    return False
+
+
+class AuthFailureThrottle:
+    """Bounded per-IP failed-authentication limiter for launcher HTTP routes.
+
+    Only failing requests are recorded and throttled: a legitimate caller
+    presenting the valid token is still served during a lockout window and
+    does not clear an attacker's failure counter.  Because the token is still
+    evaluated during lockout, the throttle slows guessing by delaying every
+    failed attempt (:meth:`delay_failure`), and delaying it much longer while
+    the client is locked out, rather than by refusing the valid token.
+
+    Thread-safe: one instance is shared by all handler threads of a server;
+    state is guarded by an internal lock, and the delay sleeps outside it.
+    """
+
+    def __init__(
+        self,
+        *,
+        threshold: int = DEFAULT_AUTH_FAILURE_THRESHOLD,
+        window_seconds: float = DEFAULT_AUTH_FAILURE_WINDOW_SECONDS,
+        lockout_seconds: float = DEFAULT_AUTH_LOCKOUT_SECONDS,
+        max_clients: int = DEFAULT_AUTH_THROTTLE_MAX_CLIENTS,
+        clock: Callable[[], float] = time.monotonic,
+        failure_delay_seconds: float = DEFAULT_AUTH_FAILURE_DELAY_SECONDS,
+        lockout_delay_seconds: float = DEFAULT_AUTH_LOCKOUT_DELAY_SECONDS,
+        sleep: Callable[[float], None] = time.sleep,
+    ) -> None:
+        self._threshold = max(1, int(threshold))
+        self._window = max(1.0, float(window_seconds))
+        self._lockout = max(1.0, float(lockout_seconds))
+        self._max_clients = max(1, int(max_clients))
+        self._clock = clock
+        self._failure_delay = max(0.0, float(failure_delay_seconds))
+        self._lockout_delay = max(0.0, float(lockout_delay_seconds))
+        self._sleep = sleep
+        self._lock = threading.Lock()
+        self._clients: OrderedDict[str, tuple[list[float], float]] = OrderedDict()
+
+    def record_failure(self, client_ip: str) -> int:
+        """Record one failed auth attempt for ``client_ip``; return retry-after seconds or 0."""
+        key = str(client_ip or "unknown")
+        with self._lock:
+            now = float(self._clock())
+            failures, blocked_until = self._clients.get(key, ([], 0.0))
+            if key in self._clients:
+                self._clients.move_to_end(key)
+            if now < blocked_until:
+                return max(1, int(blocked_until - now) + 1)
+            cutoff = now - self._window
+            failures = [ts for ts in failures if ts > cutoff]
+            failures.append(now)
+            retry_after = 0
+            if len(failures) >= self._threshold:
+                blocked_until = now + self._lockout
+                failures = []
+                retry_after = max(1, int(self._lockout))
+            self._clients[key] = (failures, blocked_until)
+            while len(self._clients) > self._max_clients:
+                self._clients.popitem(last=False)
+            return retry_after
+
+    def delay_failure(self, retry_after: int) -> None:
+        """Sleep after one failed attempt; longer when ``record_failure`` reported a lockout."""
+        delay = self._lockout_delay if retry_after else self._failure_delay
+        if delay > 0.0:
+            self._sleep(delay)
 
 
 class LauncherControllerProtocol(Protocol):
@@ -145,6 +269,7 @@ class LauncherHTTPHandler(BaseHTTPRequestHandler):
     command_journal_error_type: type[Exception] = RuntimeError
     conflict_error_type: type[LauncherConflictError] = LauncherConflictError
     max_body_bytes: int = DEFAULT_MAX_BODY
+    max_json_depth: int = DEFAULT_MAX_JSON_DEPTH
     body_read_timeout_seconds: float = DEFAULT_BODY_READ_TIMEOUT_SECONDS
     terminal_phases: Sequence[str] = TERMINAL_PHASES
 
@@ -188,7 +313,9 @@ class LauncherHTTPHandler(BaseHTTPRequestHandler):
             supplied = supplied[7:].strip()
         else:
             supplied = self.headers.get("X-Sonder-Launcher-Token", "").strip()
-        return bool(supplied) and hmac.compare_digest(supplied, expected)
+        return bool(supplied) and hmac.compare_digest(
+            supplied.encode("utf-8"), expected.encode("utf-8"),
+        )
 
     def _send(
         self,
@@ -238,9 +365,31 @@ class LauncherHTTPHandler(BaseHTTPRequestHandler):
         )
         return True
 
+    def _auth_throttle(self) -> AuthFailureThrottle:
+        server = cast(Any, self._launcher_server())
+        throttle = getattr(server, "_auth_throttle", None)
+        if throttle is None:
+            throttle = AuthFailureThrottle()
+            server._auth_throttle = throttle
+        return cast(AuthFailureThrottle, throttle)
+
     def _auth(self) -> bool:
         if self._authorized():
             return True
+        client_ip = str(self.client_address[0]) if self.client_address else "unknown"
+        throttle = self._auth_throttle()
+        retry_after = throttle.record_failure(client_ip)
+        throttle.delay_failure(retry_after)
+        if retry_after:
+            self._send(
+                {
+                    "ok": False,
+                    "error": "too many failed authentication attempts; retry later",
+                },
+                429,
+                headers={"Retry-After": str(retry_after)},
+            )
+            return False
         self._send({"ok": False, "error": "launcher authentication required"}, 401)
         return False
 
@@ -291,15 +440,22 @@ class LauncherHTTPHandler(BaseHTTPRequestHandler):
         self._send(server.controller.operation_payload(operation))
 
     def _read_post_json(self) -> dict[str, Any] | None:
-        if self.headers.get("Transfer-Encoding"):
+        if self.headers.get_all("Transfer-Encoding"):
             self._send({"ok": False, "error": "transfer encoding is not supported"}, 400)
             return None
         content_type = self.headers.get("Content-Type", "")
         if content_type.split(";", 1)[0].strip().lower() != "application/json":
             self._send({"ok": False, "error": "Content-Type must be application/json"}, 415)
             return None
-        raw_length = self.headers.get("Content-Length")
-        if raw_length is None or not raw_length.isdigit():
+        content_lengths = self.headers.get_all("Content-Length") or []
+        if not content_lengths:
+            self._send({"ok": False, "error": "valid Content-Length is required"}, 411)
+            return None
+        if len(content_lengths) > 1:
+            self._send({"ok": False, "error": "duplicate Content-Length header"}, 400)
+            return None
+        raw_length = content_lengths[0].strip()
+        if not raw_length or not raw_length.isascii() or not raw_length.isdigit():
             self._send({"ok": False, "error": "valid Content-Length is required"}, 411)
             return None
         try:
@@ -325,9 +481,12 @@ class LauncherHTTPHandler(BaseHTTPRequestHandler):
         if len(raw_body) != length:
             self._send({"ok": False, "error": "request body is incomplete"}, 400)
             return None
+        if json_nesting_exceeds(raw_body, int(self.max_json_depth)):
+            self._send({"ok": False, "error": "invalid JSON: nesting too deep"}, 400)
+            return None
         try:
             body = json.loads(raw_body or b"{}")
-        except (ValueError, UnicodeDecodeError):
+        except (ValueError, UnicodeDecodeError, RecursionError):
             self._send({"ok": False, "error": "invalid JSON"}, 400)
             return None
         if not isinstance(body, dict):
