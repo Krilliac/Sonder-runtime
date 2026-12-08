@@ -44,6 +44,7 @@ from sonder_runtime.domain.code_audit import (
 )
 from sonder_runtime.domain.code_gate_policy import (
     CODE_GATE_SIGNS,
+    auto_exec_fenced_python_allowed,
     check_python_static_errors,
     uses_interactive_stdin,
 )
@@ -997,6 +998,12 @@ class ChatToolTurn:
         verified_code_hashes: set[str] = set()
         failed_auto_verify_hashes: set[str] = set()
         auto_verify_blocked = False
+        observed_tools: list[str] = [
+            str(item.get("name") or "<unknown_tool>")
+            for item in (history or ())
+            if isinstance(item, Mapping) and item.get("role") == "tool"
+        ]
+        peer_updates_seen = False
         tools_disabled_by_fallback = False
         failed_tools: set[str] = set()
         call_signatures: dict[str, int] = {}
@@ -1120,10 +1127,16 @@ class ChatToolTurn:
                             model=str(last_meta.get("model") or ""),
                         )
                     if not isinstance(tool_calls, (list, tuple)) or not tool_calls:
+                        allow_auto_exec = auto_exec_fenced_python_allowed(
+                            prompt,
+                            observed_tools=observed_tools,
+                            peer_updates_seen=peer_updates_seen,
+                        )
                         candidate_code = (
                             _extract_fenced_python(content)
                             if (
                                 has_run_code_tool
+                                and allow_auto_exec
                                 and not auto_verify_blocked
                                 and not self.client_handoffs
                                 and not self._is_aborted()
@@ -1256,6 +1269,11 @@ class ChatToolTurn:
                             started=started,
                         )
                         latest_rec = self.records[-1] if len(self.records) > prior_len else None
+                        if (
+                            latest_rec is not None
+                            and latest_rec.status not in {"refused", "denied", "budget_exceeded", "aborted"}
+                        ):
+                            observed_tools.append(tool_label)
                         if latest_rec is not None and latest_rec.status == "aborted":
                             aborted = True
                             stopped_early = True
@@ -1301,6 +1319,7 @@ class ChatToolTurn:
                         break
                     digest, board_cursor = _delegation.unseen_peer_board_digest(board_cursor)
                     if digest:
+                        peer_updates_seen = True
                         messages.append({"role": "user", "content": "[PEER BOARD UPDATES]\n" + digest})
                 else:
                     if self._wall_exceeded(started) and not final_content.strip():

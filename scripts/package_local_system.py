@@ -258,6 +258,18 @@ REQUIRED_FILES = {
     "sonder_runtime/adapters/data/model_tool_policy.json",
     "sonder_runtime/adapters/data/model_lists.json",
 }
+# Files install_sonder.sh installs from the staged payload. Their suffixes
+# (.example, .service, .timer) are not allowlisted, so they ship by exact
+# path; a payload without them fails the install after ``current`` is flipped.
+INSTALLER_ASSET_FILES = frozenset({
+    "packaging/sonder.toml.example",
+    "packaging/systemd/sonder.service",
+    "packaging/systemd/sonder-backup.service",
+    "packaging/systemd/sonder-backup.timer",
+    "packaging/systemd/sonder-restore-smoke.service",
+    "packaging/systemd/sonder-restore-smoke.timer",
+})
+REQUIRED_FILES = REQUIRED_FILES | INSTALLER_ASSET_FILES
 # Package data that is JSON. ``_included`` drops every other ``.json`` file,
 # because JSON in a checkout is usually private state; these exact tracked
 # paths are versioned code data and must ship.
@@ -382,7 +394,7 @@ def _included(rel: Path) -> bool:
     parts = rel.parts
     if not parts or any(part.startswith(".") for part in parts):
         return False
-    if rel.as_posix() in PACKAGE_DATA_FILES:
+    if rel.as_posix() in PACKAGE_DATA_FILES or rel.as_posix() in INSTALLER_ASSET_FILES:
         return True
     name = rel.name.lower()
     if name in PRIVATE_FILES or name.startswith("modelfile."):
@@ -405,7 +417,8 @@ def _included(rel: Path) -> bool:
     return len(parts) == 1 or parts[0] in ALLOWED_DIRS
 
 
-def _tracked_files() -> list[Path]:
+def _raw_tracked_paths() -> list[Path]:
+    """Every path Git tracks, before any payload filtering."""
     try:
         result = subprocess.run(
             ["git", "-C", str(ROOT), "ls-files", "-z", "--"],
@@ -414,11 +427,12 @@ def _tracked_files() -> list[Path]:
         )
     except (OSError, subprocess.CalledProcessError) as exc:
         raise RuntimeError("git ls-files is required to build a fail-closed payload") from exc
+    return [Path(os.fsdecode(raw)) for raw in result.stdout.split(b"\0") if raw]
+
+
+def _tracked_files() -> list[Path]:
     paths = []
-    for raw in result.stdout.split(b"\0"):
-        if not raw:
-            continue
-        rel = Path(os.fsdecode(raw))
+    for rel in _raw_tracked_paths():
         if not _included(rel):
             continue
         source = ROOT / rel

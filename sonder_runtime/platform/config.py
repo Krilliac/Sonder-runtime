@@ -206,6 +206,11 @@ class ServerConfig:
     # chat never waits on a cold load (SONDER_PREWARM_ON_START).  Still gated by
     # the global prewarm switch and by GPU admission.
     prewarm_on_start: bool = True
+    # Pre-build and register the A2A JSON-RPC handler once at HTTP startup
+    # (SONDER_A2A_PREBUILD_HANDLER) instead of building lazily per request.
+    # Off by default.  Does NOT disable POST /a2a or GET /.well-known/agent-card.json;
+    # both routes remain admin-gated regardless of this setting.
+    a2a_prebuild_handler: bool = False
 
 
 @dataclass(frozen=True)
@@ -1720,6 +1725,13 @@ def _apply_environment(
                 "SONDER_PUBLIC_HOSTING", env, server.public_hosting, errors,
             ),
         )
+    if "SONDER_A2A_PREBUILD_HANDLER" in env:
+        server = replace(
+            server,
+            a2a_prebuild_handler=env_bool_checked(
+                "SONDER_A2A_PREBUILD_HANDLER", env, server.a2a_prebuild_handler, errors,
+            ),
+        )
     if env.get("SONDER_REASONING_AUDIENCE", "").strip():
         server = replace(
             server, reasoning_audience=env["SONDER_REASONING_AUDIENCE"].strip().lower()
@@ -2234,6 +2246,8 @@ def _validate(config: SonderConfig, errors: list[str]) -> None:
         errors.append("[server].web_app_enabled must be a boolean")
     if type(server.public_hosting) is not bool:
         errors.append("[server].public_hosting must be a boolean")
+    if type(server.a2a_prebuild_handler) is not bool:
+        errors.append("[server].a2a_prebuild_handler must be a boolean")
     if type(server.web_app_dir) is not str or (
             server.web_app_dir and not Path(server.web_app_dir).is_absolute()):
         errors.append("[server].web_app_dir must be an absolute path")

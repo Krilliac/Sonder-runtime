@@ -360,8 +360,12 @@ class ToolExecutorAdapter:
                 )
             if call.tool == "learn_tool":
                 import sonder_runtime.adapters.inspection.learn_tool as learn_tool_mod
+                from sonder_runtime.adapters.security.permission_policy import permission_policy
 
-                res = learn_tool_mod.learn_tool(**args)
+                learn_args = dict(args)
+                if str(permission_policy.current_mode() or "").strip().lower() == "plan":
+                    learn_args["probe_cli"] = False
+                res = learn_tool_mod.learn_tool(**learn_args)
                 return ToolResult(
                     ok=bool(res.get("ok")),
                     output=json.dumps(res, sort_keys=True),
