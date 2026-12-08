@@ -40,6 +40,14 @@ DEFAULT_AUTH_FAILURE_THRESHOLD = 10
 DEFAULT_AUTH_FAILURE_WINDOW_SECONDS = 60.0
 DEFAULT_AUTH_LOCKOUT_SECONDS = 60.0
 DEFAULT_AUTH_THROTTLE_MAX_CLIENTS = 1024
+# Server-side delay on every failed authentication (mirrors the client agent's
+# ``_AUTH_FAILURE_DELAY_SECONDS``), and the longer delay applied to each failed
+# attempt made while the client is locked out.  The delay holds the handler
+# thread and its bounded connection slot, so with ``max_connections`` slots a
+# locked-out guesser is capped near ``max_connections / lockout delay``
+# guesses per second even if it ignores ``Retry-After`` or drops the socket.
+DEFAULT_AUTH_FAILURE_DELAY_SECONDS = 0.05
+DEFAULT_AUTH_LOCKOUT_DELAY_SECONDS = 1.0
 
 
 class AuthFailureThrottle:
@@ -47,7 +55,13 @@ class AuthFailureThrottle:
 
     Only failing requests are recorded and throttled: a legitimate caller
     presenting the valid token is still served during a lockout window and
-    does not clear an attacker's failure counter.
+    does not clear an attacker's failure counter.  Because the token is still
+    evaluated during lockout, the throttle slows guessing by delaying every
+    failed attempt (:meth:`delay_failure`), and delaying it much longer while
+    the client is locked out, rather than by refusing the valid token.
+
+    Thread-safe: one instance is shared by all handler threads of a server;
+    state is guarded by an internal lock, and the delay sleeps outside it.
     """
 
     def __init__(
@@ -58,12 +72,18 @@ class AuthFailureThrottle:
         lockout_seconds: float = DEFAULT_AUTH_LOCKOUT_SECONDS,
         max_clients: int = DEFAULT_AUTH_THROTTLE_MAX_CLIENTS,
         clock: Callable[[], float] = time.monotonic,
+        failure_delay_seconds: float = DEFAULT_AUTH_FAILURE_DELAY_SECONDS,
+        lockout_delay_seconds: float = DEFAULT_AUTH_LOCKOUT_DELAY_SECONDS,
+        sleep: Callable[[float], None] = time.sleep,
     ) -> None:
         self._threshold = max(1, int(threshold))
         self._window = max(1.0, float(window_seconds))
         self._lockout = max(1.0, float(lockout_seconds))
         self._max_clients = max(1, int(max_clients))
         self._clock = clock
+        self._failure_delay = max(0.0, float(failure_delay_seconds))
+        self._lockout_delay = max(0.0, float(lockout_delay_seconds))
+        self._sleep = sleep
         self._lock = threading.Lock()
         self._clients: OrderedDict[str, tuple[list[float], float]] = OrderedDict()
 
@@ -89,6 +109,12 @@ class AuthFailureThrottle:
             while len(self._clients) > self._max_clients:
                 self._clients.popitem(last=False)
             return retry_after
+
+    def delay_failure(self, retry_after: int) -> None:
+        """Sleep after one failed attempt; longer when ``record_failure`` reported a lockout."""
+        delay = self._lockout_delay if retry_after else self._failure_delay
+        if delay > 0.0:
+            self._sleep(delay)
 
 
 class LauncherControllerProtocol(Protocol):
@@ -308,7 +334,9 @@ class LauncherHTTPHandler(BaseHTTPRequestHandler):
         if self._authorized():
             return True
         client_ip = str(self.client_address[0]) if self.client_address else "unknown"
-        retry_after = self._auth_throttle().record_failure(client_ip)
+        throttle = self._auth_throttle()
+        retry_after = throttle.record_failure(client_ip)
+        throttle.delay_failure(retry_after)
         if retry_after:
             self._send(
                 {

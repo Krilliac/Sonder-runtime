@@ -2166,3 +2166,77 @@ def test_m01_09_launcher_auth_handles_non_ascii_token_headers_without_crashing(
                 response += chunk
         assert response, "server dropped connection on non-ASCII auth header"
         assert b" 401 " in response.split(b"\r\n", 1)[0]
+
+
+def test_m01_08_auth_throttle_delays_failed_attempts_and_longer_during_lockout():
+    from sonder_runtime.adapters.launcher.http_handler import AuthFailureThrottle
+
+    now = [100.0]
+    slept: list[float] = []
+    throttle = AuthFailureThrottle(
+        threshold=3, window_seconds=60.0, lockout_seconds=30.0,
+        clock=lambda: now[0], failure_delay_seconds=0.25,
+        lockout_delay_seconds=2.0, sleep=slept.append,
+    )
+    results = []
+    for _ in range(5):
+        retry_after = throttle.record_failure("10.0.0.9")
+        throttle.delay_failure(retry_after)
+        results.append(retry_after)
+    # Two plain failures, the third trips the lockout, the rest land inside it.
+    assert results[:2] == [0, 0] and all(r >= 1 for r in results[2:])
+    assert slept == [0.25, 0.25, 2.0, 2.0, 2.0]
+
+
+def test_m01_08_launcher_delays_failed_auth_but_not_valid_token(tmp_path):
+    import http.client
+
+    from sonder_runtime.adapters.launcher.http_handler import AuthFailureThrottle
+
+    token = "b" * 32
+    server = sonder_launcher.LauncherServer(
+        ("127.0.0.1", 0), sonder_launcher.LauncherHandler,
+        controller=FakeController(), token=token,
+        command_journal=sonder_launcher.command_recovery.CommandJournal(
+            tmp_path / "launcher-commands.jsonl"
+        ),
+    )
+    slept: list[float] = []
+    sleep_lock = threading.Lock()
+
+    def _record_sleep(seconds: float) -> None:
+        with sleep_lock:
+            slept.append(seconds)
+
+    server._auth_throttle = AuthFailureThrottle(
+        threshold=2, failure_delay_seconds=0.5, lockout_delay_seconds=3.0,
+        sleep=_record_sleep,
+    )
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    port = server.server_address[1]
+
+    def _get(auth_value: str) -> int:
+        conn = http.client.HTTPConnection("127.0.0.1", port, timeout=5)
+        try:
+            conn.request("GET", "/v1/launcher/status", headers={"Authorization": auth_value})
+            resp = conn.getresponse()
+            resp.read()
+            return resp.status
+        finally:
+            conn.close()
+
+    try:
+        assert _get("Bearer wrong-token-0000000000000000") == 401
+        assert _get("Bearer wrong-token-0000000000000000") == 429
+        assert _get("Bearer wrong-token-0000000000000000") == 429
+        with sleep_lock:
+            assert slept == [0.5, 3.0, 3.0]
+        # The valid token is still served during the lockout and is never delayed.
+        assert _get(f"Bearer {token}") == 200
+        with sleep_lock:
+            assert slept == [0.5, 3.0, 3.0]
+    finally:
+        server.shutdown()
+        server.server_close()
+        thread.join(timeout=2)
