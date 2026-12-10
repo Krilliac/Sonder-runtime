@@ -10,6 +10,7 @@ import pytest
 
 import sonder_runtime.adapters.persistence.fleet_store as fleet_store
 from sonder_runtime.adapters.process_liveness import PROCESS_ALIVE
+from sonder_runtime.platform import private_files
 
 
 def test_fleet_paths_use_packaged_platform_seam(monkeypatch):
@@ -928,6 +929,18 @@ def test_first_run_principal_publication_is_atomic_and_retry_safe(
     assert list(tmp_path.glob(".fleet-principal.json.*.tmp")) == []
 
 
+def _write_private_credential(path, text):
+    """Create a credential the way production does (owner is the token user on Windows)."""
+    if os.name == "nt":
+        private_files.create_private_windows_file(path)
+        # Opening the existing file keeps its explicit owner and protected DACL.
+        with open(path, "w", encoding="utf-8") as handle:
+            handle.write(text)
+    else:
+        path.write_text(text, encoding="utf-8")
+        os.chmod(path, 0o600)
+
+
 def test_existing_principal_file_with_wrong_secret_fails_closed_without_clobber(
     monkeypatch, tmp_path,
 ):
@@ -942,7 +955,7 @@ def test_existing_principal_file_with_wrong_secret_fails_closed_without_clobber(
         "secret": "wrong-secret-" + "e" * 48,
     }
     original = json.dumps(payload, sort_keys=True) + "\n"
-    credential.write_text(original, encoding="utf-8")
+    _write_private_credential(credential, original)
 
     with pytest.raises(PermissionError, match="authentication"):
         fleet_store.local_principal_credentials()

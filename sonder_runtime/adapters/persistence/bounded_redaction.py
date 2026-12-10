@@ -8,6 +8,11 @@ to match. Redaction can also shrink the window (for example a long
 beyond the storage limit to inside it. ``clamp_redacted`` therefore only
 trusts a redacted window when the last ``REDACT_MARGIN_CHARS`` characters of
 its output still lie beyond ``limit``; otherwise it doubles the window.
+
+Known limit: a secret longer than ``REDACT_MARGIN_CHARS`` (16K) characters that
+straddles the cut can still have its prefix stored, because a prefix of that
+length is not recognisable as a secret to any pattern. The margin covers
+secrets up to that length; it is not a guarantee beyond it.
 """
 
 from __future__ import annotations

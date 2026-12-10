@@ -267,6 +267,14 @@ def _authenticate_principal(
     return principal
 
 
+def _sid_or_unknown(lookup, *args: str) -> str:
+    """A SID string for a diagnostic message, or "unknown" when it cannot be read."""
+    try:
+        return str(lookup(*args))
+    except OSError:
+        return "unknown"
+
+
 def _protect_principal_file(path: Path, *, existing: bool = False) -> None:
     """Owner-only access for the principal credential.
 
@@ -283,10 +291,22 @@ def _protect_principal_file(path: Path, *, existing: bool = False) -> None:
         if not existing:
             raise RuntimeError("invalid fleet principal credential file")
         if not _private_files.owned_by_current_user(path):
-            raise RuntimeError(
-                "fleet principal credential file %s is owned by another account; "
-                "refusing to load it (possible planted credential)" % path
+            owner = _sid_or_unknown(_private_files._windows_owner_sid, os.fspath(path))
+            user = _sid_or_unknown(_private_files._windows_user_sid)
+            detail = (
+                "fleet principal credential file %s is owned by %s, not the current "
+                "user %s; refusing to load it (possible planted credential)"
+                % (path, owner, user)
             )
+            default_owner = _sid_or_unknown(_private_files._windows_token_owner_sid)
+            if owner != "unknown" and owner == default_owner and owner != user:
+                detail += (
+                    ". %s is this process's default owner (an elevated administrator "
+                    "token): files created by an elevated process without Sonder's "
+                    "private-file helper are owned by Administrators. Recreate the file "
+                    "through Sonder, or set its owner to the current user" % owner
+                )
+            raise RuntimeError(detail)
         if not _private_files.dacl_grants_only_owner_system_admins(path):
             raise RuntimeError(
                 "fleet principal credential file %s may be readable by other accounts "
@@ -294,7 +314,8 @@ def _protect_principal_file(path: Path, *, existing: bool = False) -> None:
                 "NTFS volume, or restrict the file's ACL to the current user, then retry" % path
             )
         logger.warning(
-            "could not apply the no-read-up label to fleet principal credential file %s; "
+            "could not apply the no-read-up label to fleet principal credential file %s, "
+            "so low-integrity processes of the same user may be able to read it; "
             "its ACL already limits access to this user, SYSTEM and Administrators",
             path,
         )
@@ -316,12 +337,26 @@ def local_principal_credentials() -> tuple[str, str]:
         raise RuntimeError("invalid fleet principal credential file")
     for _ in range(3):
         try:
-            payload = json.loads(path.read_text(encoding="utf-8"))
+            with open(path, "rb") as handle:
+                opened = os.fstat(handle.fileno())
+                # Existing installs predate the owner-only ACL / no-read-up label
+                # and the parent label only reaches new children: tighten here too.
+                _protect_principal_file(path, existing=True)
+                # The checks above ran on the path: the file must still be the
+                # one opened, or it was swapped between open and check.
+                try:
+                    current = os.lstat(path)
+                except OSError as exc:
+                    raise RuntimeError(
+                        "fleet principal credential file changed while loading"
+                    ) from exc
+                if (current.st_dev, current.st_ino) != (opened.st_dev, opened.st_ino):
+                    raise RuntimeError(
+                        "fleet principal credential file changed while loading"
+                    )
+                payload = json.loads(handle.read().decode("utf-8"))
             principal = str(payload.get("principal_id") or "")
             secret = str(payload.get("secret") or "")
-            # Existing installs predate the owner-only ACL / no-read-up label
-            # and the parent label only reaches new children: tighten here too.
-            _protect_principal_file(path, existing=True)
             register_principal(principal, secret)
             return principal, secret
         except FileNotFoundError:

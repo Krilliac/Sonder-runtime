@@ -1889,6 +1889,8 @@ The tables below group additional `SONDER_*` variables read directly by `sonder_
 | `SONDER_NO_MENU` | unset | Set non-empty to disable the interactive REPL slash-command menu. |
 | `SONDER_LINTER_PATH` | unset | Explicit path to external linter binary (`adapters/code_check.py`). |
 | `SONDER_LLAMA_CPP` | unset | Path to a local `llama.cpp` checkout for GGUF adapter conversion (`adapters/training/artifacts.py`). |
+| `SONDER_LORA_R`, `SONDER_LORA_ALPHA`, `SONDER_LORA_DROPOUT` | `16`, `32`, `0.05` | LoRA rank, alpha and dropout read by `scripts/qlora_train.py`. The sanitized training child environment (`sanitized_training_env(include_training_knobs=True)` in `adapters/training/artifacts.py`) forwards them only when set. See `TRAINING.md`. |
+| `SONDER_EPOCHS`, `SONDER_LR` | `3`, `2e-4` | Epoch count and learning rate read by `scripts/qlora_train.py`, passed through the same sanitized training environment. |
 | `SONDER_POWERSHELL` | auto | Explicit PowerShell executable path for Windows Authenticode checks (`adapters/artifact_fetch.py`). |
 | `SONDER_AUTHENTICODE_PATH` | internal | Target path passed into the Authenticode verification helper. |
 | `SONDER_RUN_WINDOW_DIR` | unset | Override directory for interactive `code_runner` run-window logs. |
