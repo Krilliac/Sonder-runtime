@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import http.client
 import json
+import time
 import urllib.error
 import urllib.request
 from collections.abc import Callable
@@ -16,6 +17,8 @@ from typing import Any
 
 import sonder_runtime.adapters.inference.ollama_endpoint as ollama_endpoint
 from sonder_runtime.domain.cloud_model_refresh import (
+    MAX_CAPABILITIES,
+    MAX_TEXT_CHARS,
     ProbeResult,
     ProbeStatus,
     is_cloud_stub_name,
@@ -51,8 +54,82 @@ def _decode_json(raw: bytes) -> object:
     return json.loads(raw.decode("utf-8"))
 
 
+def _short_meta_text(value: object) -> str | None:
+    if not isinstance(value, str):
+        return None
+    text = value.strip()
+    return text[:MAX_TEXT_CHARS] if text else None
+
+
+def _normalize_capabilities(raw: object) -> tuple[str, ...]:
+    if not isinstance(raw, (list, tuple)):
+        return ()
+    out: list[str] = []
+    for item in raw:
+        text = _short_meta_text(item)
+        if text is not None and text not in out:
+            out.append(text)
+        if len(out) >= MAX_CAPABILITIES:
+            break
+    return tuple(out)
+
+
+def _merge_capabilities(*groups: tuple[str, ...]) -> tuple[str, ...]:
+    out: list[str] = []
+    for group in groups:
+        for cap in group:
+            if cap not in out:
+                out.append(cap)
+            if len(out) >= MAX_CAPABILITIES:
+                return tuple(out)
+    return tuple(out)
+
+
+def _extract_backend_caps(backends_raw: object) -> dict[str, tuple[str, ...]]:
+    backend_caps: dict[str, tuple[str, ...]] = {}
+    if not isinstance(backends_raw, list):
+        return backend_caps
+    for entry in backends_raw:
+        if isinstance(entry, dict) and isinstance(entry.get("name"), str):
+            name = entry["name"].strip().lower()
+            if name:
+                caps = _normalize_capabilities(entry.get("capabilities"))
+                if caps:
+                    backend_caps[name] = caps
+    return backend_caps
+
+
+def _find_health_model_row(
+    health_doc: dict[str, Any] | None, model: str,
+) -> dict[str, Any] | None:
+    if not isinstance(health_doc, dict):
+        return None
+    rows = health_doc.get("models")
+    if not isinstance(rows, list):
+        return None
+    for row in rows[:MAX_TAG_ROWS]:
+        if not isinstance(row, dict):
+            continue
+        row_id = str(row.get("id") or row.get("name") or row.get("model") or "")
+        if row_id == model:
+            return row
+    return None
+
+
+def _error_probe(model: str, raw_error: object) -> ProbeResult | None:
+    if not isinstance(raw_error, str) or not raw_error.strip():
+        return None
+    retired = parse_retirement(raw_error)
+    if retired is not None:
+        return ProbeResult(model, ProbeStatus.RETIRED, retired, detail="retired")
+    return ProbeResult(model, ProbeStatus.ERROR, detail="upstream_error")
+
+
+_HEALTH_CACHE_TTL_SECONDS = 5.0
+
+
 class OllamaCloudMetadata:
-    """Bounded metadata requests to Sonder Inference ``/v1/models``; immutable after construction."""
+    """Bounded metadata requests to Sonder Inference ``/v1/models`` and ``/v1/sonder/health``."""
 
     def __init__(
         self,
@@ -68,6 +145,7 @@ class OllamaCloudMetadata:
         self._show_timeout = show_timeout
         self._tags_timeout = tags_timeout
         self._pull_timeout = pull_timeout
+        self._health_cache: tuple[float, dict[str, Any] | None] | None = None
 
     def _request(self, path: str, body: dict[str, Any] | None) -> urllib.request.Request:
         from sonder_runtime.adapters.inference.sonder_inference_gateway import si_auth_headers
@@ -127,42 +205,81 @@ class OllamaCloudMetadata:
                 stubs.append({"name": name, "remote_host": remote})
         return tuple(stubs)
 
+    def _health_envelope(self, timeout: float) -> dict[str, Any] | None:
+        """Best-effort cached read of ``/v1/sonder/health`` for real SI backend capabilities."""
+        now = time.monotonic()
+        cached = self._health_cache
+        if cached is not None and (now - cached[0]) < _HEALTH_CACHE_TTL_SECONDS:
+            return cached[1]
+        doc: dict[str, Any] | None = None
+        try:
+            _status, payload = self._open(self._request("/v1/sonder/health", None), timeout)
+            if isinstance(payload, dict):
+                doc = payload
+        except (urllib.error.HTTPError, OllamaTransportError):
+            doc = None
+        self._health_cache = (now, doc)
+        return doc
+
     def show(self, model: str) -> ProbeResult:
         """Check whether ``model`` is currently served by Sonder Inference ``/v1/models``."""
         if not valid_model_name(model):
             return ProbeResult(str(model)[:120], ProbeStatus.ERROR, detail="invalid_name")
         rows, outer_sonder = self._models_envelope(self._show_timeout)
-        backends_list = outer_sonder.get("backends")
-        backend_caps: dict[str, tuple[str, ...]] = {}
-        if isinstance(backends_list, list):
-            for b in backends_list:
-                if isinstance(b, dict) and isinstance(b.get("name"), str):
-                    raw_bc = b.get("capabilities")
-                    if isinstance(raw_bc, list):
-                        backend_caps[b["name"].strip().lower()] = tuple(str(c) for c in raw_bc)
+        has_outer_backends = isinstance(outer_sonder.get("backends"), list)
+        backend_caps = _extract_backend_caps(outer_sonder.get("backends"))
+        health_doc: dict[str, Any] | None = None
+        health_fetched = False
+
+        def load_health() -> dict[str, Any] | None:
+            nonlocal health_doc, health_fetched
+            if not health_fetched:
+                health_fetched = True
+                health_doc = self._health_envelope(self._show_timeout)
+            return health_doc
+
         for row in rows:
             row_id = str(row.get("id") or row.get("name") or row.get("model") or "")
             if row_id == model:
                 raw_sonder = row.get("sonder")
                 sonder_meta: dict[str, Any] = raw_sonder if isinstance(raw_sonder, dict) else {}
-                raw_error = row.get("error") or sonder_meta.get("error")
-                if isinstance(raw_error, str) and raw_error.strip():
-                    retired = parse_retirement(raw_error)
-                    if retired is not None:
-                        return ProbeResult(model, ProbeStatus.RETIRED, retired, detail="retired")
-                    return ProbeResult(model, ProbeStatus.ERROR, detail="upstream_error")
+                err_probe = _error_probe(model, row.get("error") or sonder_meta.get("error"))
+                if err_probe is not None:
+                    return err_probe
                 from sonder_runtime.adapters.inference.model_context_probe import (
                     extract_si_context_length,
                 )
                 ctx_int = extract_si_context_length(sonder_meta)
                 backend = str(sonder_meta.get("backend") or "").strip().lower()
-                caps = backend_caps.get(backend, ())
+                row_caps = _normalize_capabilities(sonder_meta.get("capabilities"))
+                health_row_caps: tuple[str, ...] = ()
+                if not has_outer_backends:
+                    hdoc = load_health()
+                    health_row = _find_health_model_row(hdoc, model)
+                    if health_row is not None:
+                        health_err = _error_probe(model, health_row.get("error"))
+                        if health_err is not None:
+                            return health_err
+                        health_row_caps = _normalize_capabilities(health_row.get("capabilities"))
+                    if backend and backend not in backend_caps and hdoc is not None:
+                        backend_caps.update(_extract_backend_caps(hdoc.get("backends")))
+                caps = _merge_capabilities(backend_caps.get(backend, ()), row_caps, health_row_caps)
+                raw_profile = sonder_meta.get("profile")
+                profile_meta = raw_profile if isinstance(raw_profile, dict) else {}
+                parameters = _short_meta_text(profile_meta.get("parameter_size"))
+                family = _short_meta_text(profile_meta.get("family"))
                 return ProbeResult(
                     model, ProbeStatus.LIVE, None,
-                    None, ctx_int, caps,
-                    None,
+                    parameters, ctx_int, caps,
+                    family,
                     "ok",
                 )
+        if not has_outer_backends:
+            health_row = _find_health_model_row(load_health(), model)
+            if health_row is not None:
+                health_err = _error_probe(model, health_row.get("error"))
+                if health_err is not None:
+                    return health_err
         return ProbeResult(model, ProbeStatus.NOT_FOUND, detail="not_found")
 
     def pull_stub(self, model: str) -> None:

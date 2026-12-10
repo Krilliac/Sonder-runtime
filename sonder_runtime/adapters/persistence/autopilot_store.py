@@ -23,8 +23,15 @@ import time
 import uuid
 from pathlib import Path
 
+from sonder_runtime.adapters.memory_store import (
+    redact_text_for_storage as _redact_text_for_storage,
+)
+from sonder_runtime.adapters.persistence.bounded_redaction import (
+    clamp_redacted as _clamp_redacted,
+)
 from sonder_runtime.adapters.process_liveness import pid_alive as _process_pid_alive
 from sonder_runtime.domain.automation import state_machine as _sm
+from sonder_runtime.domain.security.redaction import redact_structure as _redact_structure
 from sonder_runtime.platform import paths as _platform_paths
 from sonder_runtime.adapters.creation_workspace import writing_project
 
@@ -136,11 +143,18 @@ def database_path() -> str:
 
 
 def _clamp_text(value, limit: int) -> str:
-    return str(value or "")[:limit]
+    return _clamp_redacted(
+        value, limit, lambda s: str(_redact_text_for_storage(s) or "")
+    )
 
 
 def _json_text(value, limit=MAX_PLAN_CHARS) -> str:
-    text = json.dumps(value, ensure_ascii=False, sort_keys=True)
+    safe_value = _redact_structure(
+        value,
+        redact=lambda s: str(_redact_text_for_storage(s) or ""),
+        sensitive_keys=False,
+    )
+    text = json.dumps(safe_value, ensure_ascii=False, sort_keys=True)
     if len(text) > limit:
         raise ValueError("autopilot JSON state exceeds %d characters" % limit)
     return text

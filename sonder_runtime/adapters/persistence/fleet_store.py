@@ -31,8 +31,19 @@ import time
 import uuid
 from pathlib import Path
 
+from sonder_runtime.adapters.memory_store import (
+    redact_text_for_storage as _redact_text_for_storage,
+)
+from sonder_runtime.adapters.persistence.bounded_redaction import (
+    clamp_redacted as _clamp_redacted,
+)
+from sonder_runtime.adapters.secrets import (
+    RotationError as _SecretRotationError,
+    _create_private_if_missing,
+)
 from sonder_runtime.domain.automation import state_machine as _sm
 from sonder_runtime.platform import paths as _platform_paths
+from sonder_runtime.platform import private_files as _private_files
 from sonder_runtime.adapters.persistence.interactive_root_reconciliation import (
     finish_cancelled_interactive_root,
 )
@@ -256,13 +267,94 @@ def _authenticate_principal(
     return principal
 
 
+def _sid_or_unknown(lookup, *args: str) -> str:
+    """A SID string for a diagnostic message, or "unknown" when it cannot be read."""
+    try:
+        return str(lookup(*args))
+    except OSError:
+        return "unknown"
+
+
+def _protect_principal_file(path: Path, *, existing: bool = False) -> None:
+    """Owner-only access for the principal credential.
+
+    A freshly minted file fails closed on Windows. An existing file whose
+    protection cannot be applied (FAT/exFAT/SMB, ACL write refused) still
+    loads only when it is ours and its current DACL already admits nobody but
+    the user, SYSTEM and Administrators; a foreign-owned or other-readable
+    file is refused. The file is never deleted or rotated, so rows tied to
+    its principal_id stay reachable.
+    """
+    if os.name == "nt":
+        if _private_files.protect_private_file_windows(path):
+            return
+        if not existing:
+            raise RuntimeError("invalid fleet principal credential file")
+        if not _private_files.owned_by_current_user(path):
+            owner = _sid_or_unknown(_private_files._windows_owner_sid, os.fspath(path))
+            user = _sid_or_unknown(_private_files._windows_user_sid)
+            detail = (
+                "fleet principal credential file %s is owned by %s, not the current "
+                "user %s; refusing to load it (possible planted credential)"
+                % (path, owner, user)
+            )
+            default_owner = _sid_or_unknown(_private_files._windows_token_owner_sid)
+            if owner != "unknown" and owner == default_owner and owner != user:
+                detail += (
+                    ". %s is this process's default owner (an elevated administrator "
+                    "token): files created by an elevated process without Sonder's "
+                    "private-file helper are owned by Administrators. Recreate the file "
+                    "through Sonder, or set its owner to the current user" % owner
+                )
+            raise RuntimeError(detail)
+        if not _private_files.dacl_grants_only_owner_system_admins(path):
+            raise RuntimeError(
+                "fleet principal credential file %s may be readable by other accounts "
+                "and protection could not be applied; move the state directory to an "
+                "NTFS volume, or restrict the file's ACL to the current user, then retry" % path
+            )
+        logger.warning(
+            "could not apply the no-read-up label to fleet principal credential file %s, "
+            "so low-integrity processes of the same user may be able to read it; "
+            "its ACL already limits access to this user, SYSTEM and Administrators",
+            path,
+        )
+    else:
+        _private_files.restrict_to_owner(path)
+
+
 def local_principal_credentials() -> tuple[str, str]:
     """Load or atomically publish the per-user stable fleet credential."""
     path = Path(principal_credentials_path()).expanduser().resolve()
-    path.parent.mkdir(parents=True, exist_ok=True)
+    _private_files.ensure_private_dir(path.parent)
+    if os.name == "nt":
+        _private_files.protect_private_dir_windows(path.parent)
+    if path.is_symlink() or (
+        os.name == "nt"
+        and path.exists()
+        and _private_files._is_reparse_point(os.fspath(path))
+    ):
+        raise RuntimeError("invalid fleet principal credential file")
     for _ in range(3):
         try:
-            payload = json.loads(path.read_text(encoding="utf-8"))
+            with open(path, "rb") as handle:
+                opened = os.fstat(handle.fileno())
+                # Existing installs predate the owner-only ACL / no-read-up label
+                # and the parent label only reaches new children: tighten here too.
+                _protect_principal_file(path, existing=True)
+                # The checks above ran on the path: the file must still be the
+                # one opened, or it was swapped between open and check.
+                try:
+                    current = os.lstat(path)
+                except OSError as exc:
+                    raise RuntimeError(
+                        "fleet principal credential file changed while loading"
+                    ) from exc
+                if (current.st_dev, current.st_ino) != (opened.st_dev, opened.st_ino):
+                    raise RuntimeError(
+                        "fleet principal credential file changed while loading"
+                    )
+                payload = json.loads(handle.read().decode("utf-8"))
             principal = str(payload.get("principal_id") or "")
             secret = str(payload.get("secret") or "")
             register_principal(principal, secret)
@@ -272,27 +364,14 @@ def local_principal_credentials() -> tuple[str, str]:
                 "principal_id": "principal-%s" % uuid.uuid4().hex,
                 "secret": secrets.token_hex(32),
             }
-            temporary = path.with_name(
-                ".%s.%s.tmp" % (path.name, uuid.uuid4().hex)
-            )
+            serialized = json.dumps(payload, sort_keys=True) + "\n"
             try:
-                with temporary.open("x", encoding="utf-8", newline="\n") as handle:
-                    json.dump(payload, handle, sort_keys=True)
-                    handle.write("\n")
-                    handle.flush()
-                    os.fsync(handle.fileno())
-                if os.name != "nt":
-                    with contextlib.suppress(OSError):
-                        os.chmod(temporary, 0o600)
-                # A hard-link publishes a fully-written inode atomically while
-                # failing if another process won the destination name. Unlike
-                # os.replace(), it cannot clobber an established credential.
-                os.link(temporary, path)
-            except FileExistsError:
+                created = _create_private_if_missing(path, serialized)
+                _protect_principal_file(path)
+            except _SecretRotationError as exc:
+                raise RuntimeError("invalid fleet principal credential file") from exc
+            if not created:
                 continue
-            finally:
-                with contextlib.suppress(FileNotFoundError):
-                    temporary.unlink()
             register_principal(payload["principal_id"], payload["secret"])
             return payload["principal_id"], payload["secret"]
         except PermissionError:
@@ -302,9 +381,15 @@ def local_principal_credentials() -> tuple[str, str]:
     raise RuntimeError("could not establish fleet principal credentials")
 
 
-def _clamp_text(value, limit: int) -> str:
+def _redact_text(value) -> str:
     text = str(value or "")
-    return text[:limit]
+    if not text:
+        return ""
+    return str(_redact_text_for_storage(text) or "")
+
+
+def _clamp_text(value, limit: int) -> str:
+    return _clamp_redacted(value, limit, _redact_text)
 
 
 def _files_json(value) -> str:
@@ -1391,6 +1476,10 @@ def finish_agent(
     task_drift: bool = False, drift_metrics: dict | None = None,
 ) -> tuple[dict | None, str]:
     now = time.time()
+    # Redact once, outside the fleet.db write lock: the regex passes are the
+    # expensive part, and summary/activity are prefixes of these values.
+    safe_output = _clamp_text(output, MAX_OUTPUT_CHARS)
+    safe_error = _clamp_text(error, MAX_ERROR_CHARS)
     with _write_transaction() as conn:
         row = conn.execute(
             "SELECT * FROM fleet_agents WHERE id=? AND owner_id=?",
@@ -1419,15 +1508,15 @@ def finish_agent(
             activity = "task drift; result rejected before aggregation"
             summary = "task drift; authoritative objective coverage failed"
             final_output = ""
-            final_error = _clamp_text(error or summary, MAX_ERROR_CHARS)
+            final_error = safe_error if error else summary
             marker = "TASK_DRIFT"
             tokens_out = 0
         else:
             status = "failed" if error else "done"
-            activity = "failed: %s" % _clamp_text(error, 160) if error else "finished"
-            summary = _clamp_text(output or error, MAX_SUMMARY_CHARS)
-            final_output = _clamp_text(output, MAX_OUTPUT_CHARS)
-            final_error = _clamp_text(error, MAX_ERROR_CHARS)
+            activity = "failed: %s" % safe_error[:160] if error else "finished"
+            summary = (safe_output if output else safe_error)[:MAX_SUMMARY_CHARS]
+            final_output = safe_output
+            final_error = safe_error
             marker = output
             tokens_out = max(0, (len(output or "") + 3) // 4)
         # State machine is the single source of truth for valid transitions.
@@ -1876,6 +1965,7 @@ def queue_agent_message(
         raise ValueError("message body is required")
     if len(message_body) > MAX_MESSAGE_CHARS:
         raise ValueError("message body exceeds %s characters" % MAX_MESSAGE_CHARS)
+    message_body = _redact_text(message_body)
     current = float(now if now is not None else time.time())
     ttl = max(60, min(int(pending_ttl_seconds), 7 * 24 * 60 * 60))
     with _write_transaction() as conn:

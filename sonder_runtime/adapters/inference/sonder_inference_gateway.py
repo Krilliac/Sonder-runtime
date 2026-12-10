@@ -1748,6 +1748,97 @@ def correlation_headers(
     return headers
 
 
+def is_remote_cloud_backend(entry: Mapping[str, Any]) -> bool:
+    """Whether a ``/v1/sonder/health`` ``backends[]`` entry names a remote cloud provider."""
+    if entry.get("remote") is True:
+        return True
+    for key in ("name", "backend", "provider"):
+        raw = entry.get(key)
+        if isinstance(raw, str) and raw.strip().lower() == "ollama_cloud":
+            return True
+    return False
+
+
+def health_model_matches(row: Mapping[str, Any], model: str) -> bool:
+    """Whether a ``/v1/sonder/health`` ``models[]`` row resolves ``model``."""
+    row_id = str(row.get("id") or row.get("model") or "").strip()
+    if not row_id:
+        return True
+    if row_id == model:
+        return True
+    if model == DEFAULT_MODEL:
+        if row.get("default") is True:
+            return True
+        sonder_meta = row.get("sonder")
+        return isinstance(sonder_meta, Mapping) and sonder_meta.get("default") is True
+    if model.casefold().endswith(_LATEST_SUFFIX) and row_id == model[: -len(_LATEST_SUFFIX)]:
+        return True
+    if ":" not in model and row_id == model + _LATEST_SUFFIX:
+        return True
+    return False
+
+
+def is_remote_cloud_model(document: Mapping[str, Any] | None, model: str) -> bool:
+    """Return True if SI health/model metadata marks ``model`` or backend as remote/cloud."""
+    from ...domain.model_routing import is_cloud_model_name
+
+    normalized_model = str(model or "").strip()
+    if is_cloud_model_name(normalized_model):
+        return True
+    if not isinstance(document, Mapping):
+        return False
+    backend = str(document.get("backend") or "").strip().lower()
+    if backend == "ollama_cloud":
+        return True
+
+    backends_raw = document.get("backends")
+    backends = [
+        entry for entry in backends_raw if isinstance(entry, Mapping)
+    ] if isinstance(backends_raw, (list, tuple)) else []
+    remote_backend_names = {"ollama_cloud"}
+    any_remote_backend = False
+    for entry in backends:
+        if is_remote_cloud_backend(entry):
+            any_remote_backend = True
+            for key in ("name", "backend", "provider"):
+                raw = entry.get(key)
+                if isinstance(raw, str) and raw.strip():
+                    remote_backend_names.add(raw.strip().lower())
+
+    models_raw = document.get("models")
+    models = [
+        row for row in models_raw if isinstance(row, Mapping)
+    ] if isinstance(models_raw, (list, tuple)) else []
+    matched_rows = [row for row in models if health_model_matches(row, normalized_model)]
+
+    all_matched_explicitly_local = bool(matched_rows)
+    for row in matched_rows:
+        row_id = str(row.get("id") or row.get("model") or "").strip()
+        if is_cloud_model_name(row_id):
+            return True
+        if row.get("remote") is True:
+            return True
+        sonder_meta = row.get("sonder")
+        if isinstance(sonder_meta, Mapping) and sonder_meta.get("remote") is True:
+            return True
+        row_backends: list[str] = []
+        for candidate in (row.get("backend"), row.get("provider")):
+            if isinstance(candidate, str) and candidate.strip():
+                row_backends.append(candidate.strip().lower())
+        if isinstance(sonder_meta, Mapping):
+            for candidate in (sonder_meta.get("backend"), sonder_meta.get("provider")):
+                if isinstance(candidate, str) and candidate.strip():
+                    row_backends.append(candidate.strip().lower())
+        if any(name in remote_backend_names for name in row_backends):
+            return True
+        if not row_backends:
+            all_matched_explicitly_local = False
+
+    if all_matched_explicitly_local:
+        return False
+    return any_remote_backend
+
+
 def _traceparent_header(context: OperationContext) -> str | None:
     """A valid W3C ``traceparent`` for this turn, or ``None``.
 
@@ -2122,92 +2213,16 @@ class SonderInferenceGateway(OpenAICompatibleGateway):
     @staticmethod
     def _is_remote_cloud_backend(entry: Mapping[str, Any]) -> bool:
         """Whether a ``/v1/sonder/health`` ``backends[]`` entry names a remote cloud provider."""
-        if entry.get("remote") is True:
-            return True
-        for key in ("name", "backend", "provider"):
-            raw = entry.get(key)
-            if isinstance(raw, str) and raw.strip().lower() == "ollama_cloud":
-                return True
-        return False
+        return is_remote_cloud_backend(entry)
 
     @staticmethod
     def _health_model_matches(row: Mapping[str, Any], model: str) -> bool:
         """Whether a ``/v1/sonder/health`` ``models[]`` row resolves ``model``."""
-        row_id = str(row.get("id") or row.get("model") or "").strip()
-        if not row_id:
-            return True
-        if row_id == model:
-            return True
-        if model == DEFAULT_MODEL:
-            if row.get("default") is True:
-                return True
-            sonder_meta = row.get("sonder")
-            return isinstance(sonder_meta, Mapping) and sonder_meta.get("default") is True
-        if model.casefold().endswith(_LATEST_SUFFIX) and row_id == model[: -len(_LATEST_SUFFIX)]:
-            return True
-        if ":" not in model and row_id == model + _LATEST_SUFFIX:
-            return True
-        return False
+        return health_model_matches(row, model)
 
     def _is_remote_cloud_model(self, document: Mapping[str, Any] | None, model: str) -> bool:
         """Return True if SI health/model metadata marks ``model`` or backend as remote/cloud."""
-        from ...domain.model_routing import is_cloud_model_name
-
-        normalized_model = str(model or "").strip()
-        if is_cloud_model_name(normalized_model):
-            return True
-        if not isinstance(document, Mapping):
-            return False
-        backend = str(document.get("backend") or "").strip().lower()
-        if backend == "ollama_cloud":
-            return True
-
-        backends_raw = document.get("backends")
-        backends = [
-            entry for entry in backends_raw if isinstance(entry, Mapping)
-        ] if isinstance(backends_raw, (list, tuple)) else []
-        remote_backend_names = {"ollama_cloud"}
-        any_remote_backend = False
-        for entry in backends:
-            if self._is_remote_cloud_backend(entry):
-                any_remote_backend = True
-                for key in ("name", "backend", "provider"):
-                    raw = entry.get(key)
-                    if isinstance(raw, str) and raw.strip():
-                        remote_backend_names.add(raw.strip().lower())
-
-        models_raw = document.get("models")
-        models = [
-            row for row in models_raw if isinstance(row, Mapping)
-        ] if isinstance(models_raw, (list, tuple)) else []
-        matched_rows = [row for row in models if self._health_model_matches(row, normalized_model)]
-
-        all_matched_explicitly_local = bool(matched_rows)
-        for row in matched_rows:
-            row_id = str(row.get("id") or row.get("model") or "").strip()
-            if is_cloud_model_name(row_id):
-                return True
-            if row.get("remote") is True:
-                return True
-            sonder_meta = row.get("sonder")
-            if isinstance(sonder_meta, Mapping) and sonder_meta.get("remote") is True:
-                return True
-            row_backends: list[str] = []
-            for candidate in (row.get("backend"), row.get("provider")):
-                if isinstance(candidate, str) and candidate.strip():
-                    row_backends.append(candidate.strip().lower())
-            if isinstance(sonder_meta, Mapping):
-                for candidate in (sonder_meta.get("backend"), sonder_meta.get("provider")):
-                    if isinstance(candidate, str) and candidate.strip():
-                        row_backends.append(candidate.strip().lower())
-            if any(name in remote_backend_names for name in row_backends):
-                return True
-            if not row_backends:
-                all_matched_explicitly_local = False
-
-        if all_matched_explicitly_local:
-            return False
-        return any_remote_backend
+        return is_remote_cloud_model(document, model)
 
     def _enforce_remote_model_consent(
         self, document: Mapping[str, Any] | None, model: str, context: OperationContext,

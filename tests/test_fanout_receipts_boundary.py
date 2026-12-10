@@ -69,3 +69,31 @@ def test_safe_answer_scrubs_prefixed_credential_names_and_bare_provider_keys():
     # A name that merely contains a credential word stays readable.
     keep = "max_tokens: 512 and secretary: Bob"
     assert receipts.safe_answer(keep, "unrelated prompt") == keep
+
+
+def test_safe_answer_scrubs_canonical_credential_formats_pem_jwt_and_cookie():
+    pem = (
+        "-----BEGIN RSA PRIVATE KEY-----\n"
+        "MIIEowIBAAKCAQEASECRETKEYBODY12345\n"
+        "-----END RSA PRIVATE KEY-----"
+    )
+    jwt = "eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiJ1c2VyMTIzNCJ9.SflKxwRJSMeKKF2QT4fwpMeJf36POk6yJV_adQssw5c"
+    text = (
+        f"PEM:\n{pem}\n"
+        f"JWT: {jwt}\n"
+        "AWS: AKIAIOSFODNN7EXAMPLE\n"
+        "GH: github_pat_11AABBCCDD1234567890_abcdef\n"
+        "HF: hf_AbCdEfGhIjKlMnOpQrSt\n"
+        "Cookie: session_id=supersecretcookie99\n"
+    )
+    out = receipts.safe_answer(text, "unrelated prompt")
+    for leaked in (
+        "SECRETKEYBODY12345",
+        "eyJhbGciOiJIUzI1NiJ9",
+        "AKIAIOSFODNN7EXAMPLE",
+        "github_pat_11AABBCCDD",
+        "hf_AbCdEfGhIjKlMnOpQrSt",
+        "supersecretcookie99",
+    ):
+        assert leaked not in out, (leaked, out)
+

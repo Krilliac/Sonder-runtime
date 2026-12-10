@@ -11,13 +11,19 @@ import re
 import subprocess
 import sys
 import urllib.error
+import urllib.parse
 import urllib.request
 from collections.abc import Callable, Mapping, Sequence
+from http.client import HTTPMessage
+from typing import IO
 
 from sonder_runtime.adapters.health_alerts._child import minimal_environment, system32_path
+from sonder_runtime.adapters.tls_contexts import https_handler
 from sonder_runtime.application.ports.health_alerts import LOG_CHANNEL, DeliveryResult, Notifier
 from sonder_runtime.domain.health_alerts import Alert
 from sonder_runtime.domain.security.redaction import redact_text
+from sonder_runtime.platform.health_alerts_config import is_loopback_host, ntfy_url_error
+from sonder_runtime.platform.logging import Redactor
 
 logger = logging.getLogger(__name__)
 
@@ -84,9 +90,30 @@ class ToastNotifier:
         return (DeliveryResult(self.channel, True),)
 
 
+class _NoRedirect(urllib.request.HTTPRedirectHandler):
+    def redirect_request(
+        self,
+        req: urllib.request.Request,
+        fp: IO[bytes],
+        code: int,
+        msg: str,
+        headers: HTTPMessage,
+        newurl: str,
+    ) -> urllib.request.Request | None:
+        return None
+
+
 def _urllib_post(url: str, body: bytes, headers: Mapping[str, str], timeout: float) -> int:
+    url_err = ntfy_url_error(url)
+    if url_err is not None:
+        raise ValueError(url_err)
+    parsed = urllib.parse.urlsplit(url)
+    handlers: list[urllib.request.BaseHandler] = [_NoRedirect(), https_handler()]
+    if parsed.scheme.lower() == "http" or is_loopback_host(parsed.hostname):
+        handlers.append(urllib.request.ProxyHandler({}))
+    opener = urllib.request.build_opener(*handlers)
     request = urllib.request.Request(url, data=body, headers=dict(headers), method="POST")
-    with urllib.request.urlopen(request, timeout=timeout) as response:  # noqa: S310 - scheme checked by config
+    with opener.open(request, timeout=timeout) as response:  # noqa: S310 - scheme/host checked above
         return int(response.status)
 
 
@@ -97,19 +124,32 @@ class NtfyNotifier:
 
     def __init__(
         self, url: str, *, timeout_seconds: float, post: HttpPost = _urllib_post,
+        redactor: Redactor | None = None,
+        path_prefixes: Sequence[str] = (),
     ) -> None:
         self._url = url
         self._timeout = timeout_seconds
         self._post = post
+        self._redactor = redactor
+        self._path_prefixes = tuple(p for p in path_prefixes if p)
 
     def __repr__(self) -> str:
         return "NtfyNotifier(url=<redacted>)"
 
     def send(self, alert: Alert) -> tuple[DeliveryResult, ...]:
         secrets = (self._url,)
-        title = redact_text(_plain(alert.title, 120), secret_values=secrets)
+        active_redactor = self._redactor if self._redactor is not None else Redactor(secret_values=secrets)
+        title = redact_text(
+            active_redactor.redact(_plain(alert.title, 120)),
+            secret_values=secrets,
+            path_prefixes=self._path_prefixes,
+        )
         title = title.encode("ascii", "replace").decode("ascii")
-        body = redact_text(alert.detail, secret_values=secrets)
+        body = redact_text(
+            active_redactor.redact(alert.detail),
+            secret_values=secrets,
+            path_prefixes=self._path_prefixes,
+        )
         headers = {"Title": title, "Priority": "high", "Tags": "warning",
                    "Content-Type": "text/plain; charset=utf-8"}
         try:

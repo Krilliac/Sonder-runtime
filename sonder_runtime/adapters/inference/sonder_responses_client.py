@@ -37,6 +37,7 @@ import http.client
 import ipaddress
 import json
 import math
+import os
 import re
 import socket
 import ssl
@@ -49,7 +50,7 @@ from collections.abc import Callable, Generator, Iterator, Mapping, Sequence
 from dataclasses import dataclass, field, replace
 from pathlib import Path
 from types import MappingProxyType
-from typing import Literal, Protocol, cast
+from typing import Any, Literal, Protocol, cast
 from urllib.parse import urlsplit, urlunsplit
 
 from ...application.context import OperationContext, current_operation_context
@@ -434,10 +435,40 @@ class SonderResponsesConfig:
         return "%s%s" % (self.base_url, RESPONSES_PATH)
 
 
+def enforce_remote_model_consent(
+    model: str,
+    *,
+    health_document: Mapping[str, Any] | None = None,
+    context: OperationContext | None = None,
+    env: Mapping[str, object] | None = None,
+) -> None:
+    """Fail closed before send when a loopback SI serves a remote cloud model (RET-02)."""
+    from ...domain import cloud_access
+    from .sonder_inference_gateway import is_remote_cloud_model
+
+    if not is_remote_cloud_model(health_document, model):
+        return
+    effective_context = context if context is not None else current_operation_context()
+    if effective_context is None or not effective_context.cloud_allowed:
+        raise Forbidden(
+            "model %r is served by a remote cloud provider on Sonder Inference and "
+            "this operation context does not allow cloud prompts" % model
+        )
+    source_env = os.environ if env is None else env
+    if not cloud_access.cloud_allowed(source_env):
+        raise Forbidden(
+            "model %r is served by a remote cloud provider on Sonder Inference; "
+            "set SONDER_ALLOW_CLOUD=1 to opt in" % model
+        )
+
+
 def validate_endpoint_policy(
     config: SonderResponsesConfig,
     *,
     context: OperationContext | None = None,
+    model: str | None = None,
+    health_document: Mapping[str, Any] | None = None,
+    env: Mapping[str, object] | None = None,
 ) -> None:
     """Enforce fail-closed TLS, token, private-worker, and cloud-consent rules.
 
@@ -451,6 +482,13 @@ def validate_endpoint_policy(
                 % config.display_base_url
             )
     if config.loopback and not config.private_worker:
+        if model is not None or health_document is not None:
+            enforce_remote_model_consent(
+                model or config.model,
+                health_document=health_document,
+                context=context,
+                env=env,
+            )
         return
     if (
         config.private_worker
@@ -1384,6 +1422,9 @@ def build_request_headers(
         ),
     )
     headers.update(merged.to_headers())
+    effective_context = context if context is not None else current_operation_context()
+    if effective_context is None or not effective_context.cloud_allowed:
+        headers["X-Sonder-Local-Only"] = "1"
     headers.update(no_capture_headers())
     return headers
 
@@ -2038,13 +2079,60 @@ class SonderResponsesClient:
         opener_factory: OpenerFactory | None = None,
     ) -> None:
         self._config = config if config is not None else SonderResponsesConfig()
+        self._custom_opener = opener_factory is not None
         self._opener_factory: OpenerFactory = (
             opener_factory if opener_factory is not None else _default_opener
         )
+        self._health_cache: tuple[float, dict[str, Any] | None] | None = None
 
     @property
     def config(self) -> SonderResponsesConfig:
         return self._config
+
+    def _probe_loopback_health(self, budget_seconds: float) -> dict[str, Any] | None:
+        if self._custom_opener or not self._config.loopback or self._config.private_worker:
+            return None
+        now = time.monotonic()
+        cached = self._health_cache
+        if cached is not None and (now - cached[0]) < 5.0:
+            return cached[1]
+        headers: dict[str, str] = {"Accept": "application/json"}
+        if self._config.api_key:
+            headers["Authorization"] = "Bearer %s" % self._config.api_key
+        probe_req = urllib.request.Request(
+            "%s/v1/sonder/health" % self._config.base_url,
+            headers=headers,
+            method="GET",
+        )
+        probe_timeout = min(2.0, max(0.5, float(budget_seconds)))
+        doc: dict[str, Any] | None = None
+        try:
+            with (
+                trust_scope(self._config.ca_bundle),
+                _ExchangeBudget(probe_timeout) as probe_budget,
+            ):
+                opener = self._opener_factory(probe_budget)
+                response = cast(
+                    _ReadableHTTPResponse,
+                    opener.open(probe_req, timeout=probe_timeout),
+                )
+                with response:
+                    raw = _read_bounded(response, 256 * 1024)
+            parsed = json.loads(raw.decode("utf-8"))
+            if isinstance(parsed, dict):
+                doc = parsed
+        except (
+            urllib.error.URLError,
+            http.client.HTTPException,
+            OSError,
+            TimeoutError,
+            ValueError,
+            UnicodeDecodeError,
+            SonderError,
+        ):
+            doc = None
+        self._health_cache = (now, doc)
+        return doc
 
     def _prepare_exchange(
         self,
@@ -2053,13 +2141,22 @@ class SonderResponsesClient:
         context: OperationContext | None,
         cancellation: object | None,
     ) -> tuple[urllib.request.Request, float, object | None]:
-        validate_endpoint_policy(self._config, context=context)
-        combined_cancel = _combine_cancellation(context, cancellation)
+        effective_context = context if context is not None else current_operation_context()
+        target_model = request.model or self._config.model
+        validate_endpoint_policy(self._config, context=effective_context, model=target_model)
+        combined_cancel = _combine_cancellation(effective_context, cancellation)
         if _cancelled_quietly(combined_cancel):
             raise Cancelled("sonder-inference /v1/responses exchange cancelled before send")
-        budget_seconds = _compute_budget_seconds(self._config, context)
+        budget_seconds = _compute_budget_seconds(self._config, effective_context)
+        health_doc = self._probe_loopback_health(budget_seconds)
+        if health_doc is not None:
+            enforce_remote_model_consent(
+                target_model,
+                health_document=health_doc,
+                context=effective_context,
+            )
         payload = build_request_payload(request, default_model=self._config.model)
-        headers = build_request_headers(request, config=self._config, context=context)
+        headers = build_request_headers(request, config=self._config, context=effective_context)
         data = json.dumps(payload, separators=(",", ":")).encode("utf-8")
         http_request = urllib.request.Request(
             self._config.endpoint_url,

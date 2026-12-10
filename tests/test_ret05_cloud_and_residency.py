@@ -2,7 +2,9 @@
 from __future__ import annotations
 
 import inspect
+import io
 import json
+import urllib.error
 
 import pytest
 
@@ -135,6 +137,8 @@ def test_ollama_cloud_metadata_uses_si_models_and_retires_stub_pulls():
                 ],
                 "sonder": {"api_version": 1},
             })
+        if req.full_url.endswith("/v1/sonder/health"):
+            return _FakeResp(_real_si_health(backend="ollama_cloud"))
         raise AssertionError(f"unexpected URL: {req.full_url}")
 
     client = OllamaCloudMetadata("http://127.0.0.1:11437", opener=fake_open)
@@ -147,6 +151,7 @@ def test_ollama_cloud_metadata_uses_si_models_and_retires_stub_pulls():
 
     live = client.show("gpt-oss:120b")
     assert live.status is ProbeStatus.LIVE
+    assert live.capabilities == ("streaming", "remote_process", "tool_calling")
     missing = client.show("retired-model:cloud")
     assert missing.status is ProbeStatus.NOT_FOUND
 
@@ -759,4 +764,154 @@ def test_is_remote_cloud_model_mixed_backends_and_latest_alias():
     }
     assert gw._is_remote_cloud_model(omitted_row_backend, "default") is True
     assert gw._is_remote_cloud_model(omitted_row_backend, "gpt-oss:120b") is True
+
+
+def test_ollama_cloud_metadata_reads_real_si_health_and_row_capabilities():
+    """M12-08: real SI /v1/models omits outer sonder.backends; capabilities come from /v1/sonder/health and row sonder."""
+    seen_paths: list[str] = []
+    real_si_models = {
+        "object": "list",
+        "data": [
+            {
+                "id": "gpt-oss:120b",
+                "object": "model",
+                "owned_by": "sonder-inference",
+                "sonder": {
+                    "backend": "ollama_cloud",
+                    "default": True,
+                    "synthetic": False,
+                    "capabilities": ["fim"],
+                    "runtime": {"context": {"fitted_ctx": 131072}},
+                    "profile": {"family": "gpt-oss", "parameter_size": "120B", "context_length": 131072},
+                },
+            },
+        ],
+        # Real SI build_models_body emits health_features here, never "backends".
+        "sonder": {"api_version": 1, "features": ["responses"], "pins": {}},
+    }
+    real_si_health = _real_si_health(
+        backend="ollama_cloud",
+        capabilities=["streaming", "remote_process", "tool_calling"],
+    )
+
+    class _Resp:
+        status = 200
+
+        def __init__(self, payload: dict) -> None:
+            self._raw = json.dumps(payload).encode("utf-8")
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *a):
+            return False
+
+        def read(self, n=-1):
+            return self._raw
+
+    def fake_open(req, timeout=5.0, allow_remote=None):
+        seen_paths.append(req.full_url)
+        if req.full_url.endswith("/v1/models"):
+            return _Resp(real_si_models)
+        if req.full_url.endswith("/v1/sonder/health"):
+            return _Resp(real_si_health)
+        raise AssertionError(f"unexpected URL: {req.full_url}")
+
+    client = OllamaCloudMetadata("http://127.0.0.1:11437", opener=fake_open)
+    probe = client.show("gpt-oss:120b")
+    assert probe.status is ProbeStatus.LIVE
+    assert probe.context_length == 131072
+    assert probe.capabilities == ("streaming", "remote_process", "tool_calling", "fim")
+    assert probe.family == "gpt-oss"
+    assert probe.parameters == "120B"
+
+    # Second show reuses cached /v1/sonder/health instead of refetching it.
+    probe2 = client.show("gpt-oss:120b")
+    assert probe2.capabilities == ("streaming", "remote_process", "tool_calling", "fim")
+    assert sum(1 for u in seen_paths if u.endswith("/v1/sonder/health")) == 1
+
+    # Graceful degradation when /v1/sonder/health returns 404: row sonder.capabilities still preserved.
+    def fake_open_no_health(req, timeout=5.0, allow_remote=None):
+        if req.full_url.endswith("/v1/models"):
+            return _Resp(real_si_models)
+        raise urllib.error.HTTPError(
+            req.full_url, 404, "Not Found", hdrs=None, fp=io.BytesIO(b"{}")  # type: ignore[arg-type]
+        )
+
+    fallback_probe = OllamaCloudMetadata(
+        "http://127.0.0.1:11437", opener=fake_open_no_health
+    ).show("gpt-oss:120b")
+    assert fallback_probe.status is ProbeStatus.LIVE
+    assert fallback_probe.capabilities == ("fim",)
+
+
+def test_ollama_cloud_metadata_parses_health_model_retirement_error():
+    """M12-08: retirement notices emitted on /v1/sonder/health models[] are parsed into ProbeStatus.RETIRED."""
+    retirement_notice = (
+        "deepseek-v4-flash:0731 was retired on September 25, 2026. "
+        "Try glm-5.3-flash:cloud. (ref: 59bcf5d7-6731-4254-858b-f8c8705b9dbe)"
+    )
+    models_body = {
+        "object": "list",
+        "data": [
+            {
+                "id": "deepseek-v4-flash:cloud",
+                "object": "model",
+                "owned_by": "sonder-inference",
+                "sonder": {"backend": "ollama_cloud", "default": False, "synthetic": False},
+            },
+        ],
+        "sonder": {"api_version": 1, "features": []},
+    }
+    health_body = _real_si_health(
+        backend="ollama_cloud",
+        models=[
+            {
+                "id": "deepseek-v4-flash:cloud",
+                "backend": "ollama_cloud",
+                "default": False,
+                "error": retirement_notice,
+            },
+            {
+                "id": "unlisted-retired:cloud",
+                "backend": "ollama_cloud",
+                "default": False,
+                "error": retirement_notice,
+            },
+        ],
+    )
+
+    class _Resp:
+        status = 200
+
+        def __init__(self, payload: dict) -> None:
+            self._raw = json.dumps(payload).encode("utf-8")
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *a):
+            return False
+
+        def read(self, n=-1):
+            return self._raw
+
+    def fake_open(req, timeout=5.0, allow_remote=None):
+        if req.full_url.endswith("/v1/models"):
+            return _Resp(models_body)
+        if req.full_url.endswith("/v1/sonder/health"):
+            return _Resp(health_body)
+        raise AssertionError(f"unexpected URL: {req.full_url}")
+
+    client = OllamaCloudMetadata("http://127.0.0.1:11437", opener=fake_open)
+    listed = client.show("deepseek-v4-flash:cloud")
+    assert listed.status is ProbeStatus.RETIRED
+    assert listed.retirement is not None
+    assert listed.retirement.provider_name == "deepseek-v4-flash:0731"
+    assert listed.retirement.suggestion == "glm-5.3-flash:cloud"
+
+    unlisted = client.show("unlisted-retired:cloud")
+    assert unlisted.status is ProbeStatus.RETIRED
+    assert unlisted.retirement is not None
+    assert unlisted.retirement.suggestion == "glm-5.3-flash:cloud"
 

@@ -176,6 +176,7 @@ _LABEL_SECURITY_INFORMATION = 0x10
 _SDDL_REVISION_1 = 1
 _TOKEN_QUERY = 0x0008
 _TOKEN_USER = 1
+_TOKEN_OWNER = 4
 
 
 def _windows_api():
@@ -263,8 +264,12 @@ def _windows_set_sddl(path: str, information: int, sddl: str) -> None:
         kernel32.LocalFree(descriptor)
 
 
-def _windows_user_sid() -> str:
-    ctypes, wintypes, advapi32, kernel32 = _windows_api()
+def _windows_token_sid(information_class: int) -> str:
+    """String SID from the first field of a TOKEN_USER / TOKEN_OWNER query."""
+    api = _windows_api()
+    if api is None:
+        raise OSError("Windows token information is unavailable")
+    ctypes, wintypes, advapi32, kernel32 = api
     token = wintypes.HANDLE()
     if not advapi32.OpenProcessToken(
         kernel32.GetCurrentProcess(), _TOKEN_QUERY, ctypes.byref(token),
@@ -272,10 +277,10 @@ def _windows_user_sid() -> str:
         raise ctypes.WinError(ctypes.get_last_error())
     try:
         needed = wintypes.DWORD(0)
-        advapi32.GetTokenInformation(token, _TOKEN_USER, None, 0, ctypes.byref(needed))
+        advapi32.GetTokenInformation(token, information_class, None, 0, ctypes.byref(needed))
         buffer = ctypes.create_string_buffer(needed.value)
         if not advapi32.GetTokenInformation(
-            token, _TOKEN_USER, buffer, needed, ctypes.byref(needed),
+            token, information_class, buffer, needed, ctypes.byref(needed),
         ):
             raise ctypes.WinError(ctypes.get_last_error())
         sid = ctypes.cast(buffer, ctypes.POINTER(ctypes.c_void_p))[0]
@@ -288,6 +293,19 @@ def _windows_user_sid() -> str:
             kernel32.LocalFree(text)
     finally:
         kernel32.CloseHandle(token)
+
+
+def _windows_user_sid() -> str:
+    return _windows_token_sid(_TOKEN_USER)
+
+
+def _windows_token_owner_sid() -> str:
+    """The token's default owner for new objects (TokenOwner).
+
+    Equals the user SID for a normal token; an elevated administrator token
+    defaults to the built-in Administrators group (S-1-5-32-544).
+    """
+    return _windows_token_sid(_TOKEN_OWNER)
 
 
 def _windows_owner_sid(path: str) -> str:
@@ -327,11 +345,150 @@ def _windows_owner_sid(path: str) -> str:
 
 
 def _windows_owned_by_me(path: str) -> bool:
+    """Owner is the token user (fail closed).
+
+    Files Sonder creates carry an explicit O:<user> owner, so only the token
+    user counts. A file owned by the token's default owner (the built-in
+    Administrators group for an elevated administrator) is NOT ours.
+    """
     try:
         # SDDL may abbreviate an owner; compare numeric SID identities.
         return _windows_owner_sid(path) == _windows_user_sid()
     except OSError:
         return False
+
+
+def owned_by_current_user(path: str | os.PathLike[str]) -> bool:
+    """True when *path* is owned by the current Windows token user (False elsewhere or on error)."""
+    if os.name != "nt":
+        return False
+    return _windows_owned_by_me(os.fspath(path))
+
+
+# Plain and object allow ACEs are judged by their trustee; plain and object deny
+# ACEs only take access away, so they are skipped. Every other type makes the
+# DACL unsafe: audit, alarm, label and resource-attribute ACEs do not belong in
+# a DACL, and callback (conditional) ACEs (XA, XD, ZA, ...) never appear on a
+# credential file this code wrote. Refusing callback ACEs also keeps their
+# expression text out of the parse: Windows renders a '"' inside a conditional
+# string literal unescaped, so quote tracking over SDDL text can be fooled into
+# hiding a following allow ACE (reproduced on Windows 11 with an Everyone:F ACE).
+_ALLOW_ACE_TYPES = frozenset({"A", "OA"})
+_DENY_ACE_TYPES = frozenset({"D", "OD"})
+
+
+def _sddl_dacl_aces(sddl: str) -> list[str] | None:
+    """The ACE bodies of *sddl*'s DACL, or None when the text is not canonical SDDL.
+
+    Expects Windows' own rendering: optional ``O:`` and ``G:`` sections (no
+    ACEs), one ``D:`` section, then optionally ``S:``. Anything else returns
+    None, and so counts as unsafe: any ``"`` (a conditional string literal), an
+    ACE outside the DACL before ``D:``, a second ``D:``, an ``O:``/``G:`` after
+    the DACL, or unbalanced parentheses. Parentheses are tracked by depth so a
+    nested expression cannot end an ACE early; its ACE type is refused later.
+    """
+    if '"' in sddl:
+        return None
+    aces: list[str] = []
+    seen_dacl = False
+    in_dacl = False
+    depth = 0
+    start = -1
+    i = 0
+    n = len(sddl)
+    while i < n:
+        ch = sddl[i]
+        if depth > 0:
+            if ch == "(":
+                depth += 1
+            elif ch == ")":
+                depth -= 1
+                if depth == 0:
+                    aces.append(sddl[start:i])
+        elif ch == "(":
+            if not in_dacl:
+                return None
+            depth = 1
+            start = i + 1
+        elif ch == ")":
+            return None
+        elif i + 1 < n and sddl[i + 1] == ":" and ch in "OGDS":
+            if ch == "D":
+                if seen_dacl:
+                    return None
+                seen_dacl = in_dacl = True
+            elif in_dacl:
+                if ch != "S":
+                    return None
+                break
+            i += 1
+        i += 1
+    if depth != 0 or not seen_dacl:
+        return None
+    return aces
+
+
+def _sddl_dacl_only_trusted(sddl: str, trusted_sids: frozenset[str]) -> bool:
+    """True when *sddl* has a DACL whose every allow ACE names a trusted SID.
+
+    A missing or empty DACL (no ACEs; a NULL DACL grants everyone), any ACE
+    that cannot be parsed and any ACE type other than plain/object allow or
+    deny count as unsafe. Types and trustees must match exactly (Windows emits
+    uppercase).
+    """
+    aces = _sddl_dacl_aces(sddl)
+    if not aces:
+        return False
+    for ace in aces:
+        fields = ace.split(";")
+        if len(fields) != 6:
+            return False
+        ace_type = fields[0]
+        if ace_type in _DENY_ACE_TYPES:
+            continue
+        if ace_type not in _ALLOW_ACE_TYPES:
+            return False
+        if fields[5] not in trusted_sids:
+            return False
+    return True
+
+
+_FIXED_ACCOUNT_ALIASES = {"S-1-5-18": "SY", "S-1-5-19": "LS", "S-1-5-20": "NS"}
+
+
+def _sddl_alias_for_user_sid(user_sid: str) -> str | None:
+    """The SDDL alias Windows may print for *user_sid*, or None.
+
+    Only the fixed well-known accounts S-1-5-18/19/20 (SY/LS/NS) are mapped.
+    LA / LG are deliberately not: Windows prints them only for RID 500/501 of
+    the local machine's own account domain, so mapping any ``S-1-5-21-...-500``
+    would make a domain Administrator/Guest trust the *local* one (a different
+    principal). Such accounts see their own file refused on the fallback path,
+    which fails closed.
+    """
+    return _FIXED_ACCOUNT_ALIASES.get(user_sid.upper())
+
+
+def dacl_grants_only_owner_system_admins(path: str | os.PathLike[str]) -> bool:
+    """True when *path*'s DACL allows only the current user, SYSTEM and Administrators.
+
+    SDDL aliases (OW/SY/BA) are accepted. OW (owner rights) is trusted here
+    without checking who the owner is: callers must check ownership first (see
+    owned_by_current_user). A NULL or unreadable DACL, a non-Windows host or
+    any other allowed trustee returns False.
+    """
+    if os.name != "nt" or _windows_api() is None:
+        return False
+    try:
+        sddl = _windows_sddl(os.fspath(path), _DACL_SECURITY_INFORMATION)
+        user_sid = _windows_user_sid().upper()
+    except OSError:
+        return False
+    trusted = {user_sid, "S-1-5-18", "S-1-5-32-544", "OW", "SY", "BA"}
+    alias = _sddl_alias_for_user_sid(user_sid)
+    if alias is not None:
+        trusted.add(alias)
+    return _sddl_dacl_only_trusted(sddl, frozenset(trusted))
 
 
 def _is_reparse_point(path: str) -> bool:
@@ -807,7 +964,9 @@ __all__ = [
     "ensure_private_dir",
     "label_new_tree_no_read_up",
     "low_integrity_readable",
+    "dacl_grants_only_owner_system_admins",
     "low_integrity_readable_state_files",
+    "owned_by_current_user",
     "parse_local_root",
     "prepare_private_file",
     "protect_private_dir_windows",

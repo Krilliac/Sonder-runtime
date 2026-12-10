@@ -12,6 +12,7 @@ import json
 import re
 
 from sonder_runtime.domain.fanout_redaction import redact_prompt_echo
+from sonder_runtime.domain.security.redaction import redact_text
 
 
 def safe_answer(value, prompt):
@@ -20,19 +21,21 @@ def safe_answer(value, prompt):
     Fanout answers are deliberately returned to the caller, but they are also
     durable receipt fields.  A model can repeat a credential from context or
     emit one while demonstrating a configuration snippet, so prompt-echo
-    removal alone is not sufficient for that persistence boundary.  This is
-    intentionally a narrow marker-based scrubber: ordinary prose remains
-    useful, while recognizable bearer/header/key values are never stored.
+    removal alone is not sufficient for that persistence boundary.  Canonical
+    credential-format redaction (PEM, JWT, AWS/GitHub/HF keys, Cookie headers,
+    URL userinfo, escaped quotes) runs first, followed by the narrow
+    receipt-marker pass so existing ``<redacted>`` formatting stays intact.
     """
     rendered = redact_prompt_echo(value, prompt)
+    rendered = redact_text(rendered)
     rendered = re.sub(
         r"(?i)\b(?:authorization|proxy-authorization)\s*:\s*"
-        r"(?:(?:bearer|basic)\s+)?[^\s\"',;}\]]+",
+        r"(?:\[REDACTED\]|(?:(?:bearer|basic)\s+)?[^\s\"',;}\]]+)",
         "Authorization: <redacted>",
         rendered,
     )
     rendered = re.sub(
-        r"(?i)\bbearer\s+[A-Za-z0-9._~+/-]{8,}",
+        r"(?i)\bbearer\s+(?:\[REDACTED\]|[A-Za-z0-9._~+/-]{8,})",
         "Bearer <redacted>",
         rendered,
     )
@@ -42,7 +45,7 @@ def safe_answer(value, prompt):
     rendered = re.sub(
         r"(?i)(^|[\s,{])([\"']?[\w-]*(?:password|passwd|secret|token|api[-_]?key|"
         r"access[-_]?key|secret[-_]?key|private[-_]?key|credentials?)[\"']?)"
-        r"\s*[:=]\s*(?!<(?:redacted|nested)>)(?:\"[^\"]*\"|'[^']*'|[^\s,;}\]]+)",
+        r"\s*[:=]\s*(?!<(?:redacted|nested)>)(?:\[REDACTED\]|\"[^\"]*\"|'[^']*'|[^\s,;}\]]+)",
         r"\1\2=<redacted>",
         rendered,
     )

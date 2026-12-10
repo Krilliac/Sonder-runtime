@@ -5,7 +5,6 @@ import atexit
 import contextlib
 import ctypes
 import itertools
-import json
 import logging
 import os
 import re
@@ -13,7 +12,6 @@ import subprocess
 import sys
 import threading
 import time
-import urllib.request
 import uuid
 from concurrent.futures import ThreadPoolExecutor, wait
 
@@ -370,16 +368,7 @@ def fleet_model_bytes() -> int:
         wanted = "" if route else _dw.fleet_model_name()
         size = int(route[0].model_size_bytes(route[1]) or 0) if route else 0
         if wanted:
-            host = os.environ.get("SONDER_INFERENCE_BASE_URL", "http://127.0.0.1:11437").strip()
-            host = host.replace("0.0.0.0", "127.0.0.1")
-            if not host.startswith("http"):
-                host = "http://" + host
-            with urllib.request.urlopen(host.rstrip("/") + "/v1/models", timeout=5) as resp:
-                payload = json.loads(resp.read().decode("utf-8"))
-            for model in (payload.get("data") or payload.get("models") or []):
-                if str(model.get("id") or model.get("name") or "").strip() == wanted:
-                    size = int(model.get("size") or 0)
-                    break
+            size = _dw.probe_fleet_model_bytes(wanted)
     except Exception:
         size = 0
     globals()["_FLEET_MODEL_CACHE"] = (time.time(), size)
@@ -1003,12 +992,12 @@ def _finish(
         if stored and stored.get("status") in ("failed", "task_drift"):
             events.emit(
                 events.FLEET_AGENT_FAILED, "fleet", agent_id,
-                {"error": str(stored.get("error") or "")},
+                {"error": fleet_store._clamp_text(stored.get("error") or "", fleet_store.MAX_ERROR_CHARS)},
             )
         elif stored:
             events.emit(
                 events.FLEET_AGENT_DONE, "fleet", agent_id,
-                {"result": (stored.get("output") or "")[:500], "duration": _duration},
+                {"result": fleet_store._clamp_text(stored.get("output") or "", 500), "duration": _duration},
             )
     return final
 

@@ -1704,14 +1704,23 @@ def cmd_drain(args) -> int:
     except sonder_config.ConfigError as exc:
         print(str(exc), file=sys.stderr)
         return 2
+    class _NoRedirect(urllib.request.HTTPRedirectHandler):
+        def redirect_request(self, req, fp, code, msg, headers, newurl):
+            return None
+
     url = f"http://127.0.0.1:{config.server.port}/v1/admin/drain"
     request = urllib.request.Request(url, method="POST", data=b"")
     if config.secrets.api_key:
         request.add_header("Authorization", f"Bearer {config.secrets.api_key}")
     request.add_header("Idempotency-Key", f"drain-{uuid.uuid4().hex}")
+    opener = urllib.request.build_opener(urllib.request.ProxyHandler({}), _NoRedirect())
     try:
-        with urllib.request.urlopen(request, timeout=10) as response:
-            payload = json.loads(response.read().decode("utf-8"))
+        with opener.open(request, timeout=10) as response:
+            raw = response.read(1024 * 1024 + 1)
+            if len(raw) > 1024 * 1024:
+                print("drain response exceeded 1 MiB limit", file=sys.stderr)
+                return 1
+            payload = json.loads(raw.decode("utf-8"))
     except urllib.error.HTTPError as exc:
         print(f"drain request rejected: HTTP {exc.code}", file=sys.stderr)
         return 1

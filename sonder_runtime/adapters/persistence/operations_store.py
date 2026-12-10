@@ -18,11 +18,27 @@ from dataclasses import dataclass
 from pathlib import Path
 
 import sonder_runtime.adapters.persistence.migrations as sonder_migrations
+from sonder_runtime.domain.security.redaction import redact_structure
 from sonder_runtime.platform.logging import REDACTION_FAILED, Redactor
 
 REDACTION_VERSION = 1
 
 SEVERITIES = ("DEBUG", "INFO", "WARNING", "ERROR", "CRITICAL")
+
+
+class _RedactionFailedError(RuntimeError):
+    """Internal signal that leaf redaction returned REDACTION_FAILED."""
+
+
+def _redact_mapping_keys(value: object, redact_fn) -> object:
+    if isinstance(value, dict):
+        return {
+            (redact_fn(k) if isinstance(k, str) else k): _redact_mapping_keys(v, redact_fn)
+            for k, v in value.items()
+        }
+    if isinstance(value, list):
+        return [_redact_mapping_keys(item, redact_fn) for item in value]
+    return value
 
 
 def _utc_now() -> str:
@@ -80,6 +96,33 @@ class OperationsStore:
 
     # -- events ------------------------------------------------------------
 
+    def _redact_text_strict(self, text: str) -> str:
+        out = self._redactor.redact(text)
+        if out == REDACTION_FAILED:
+            raise _RedactionFailedError()
+        return out
+
+    def _redact_optional(self, value: str | None) -> str | None:
+        return None if value is None else self._redactor.redact(value)
+
+    def _redact_detail_object(self, detail: object) -> dict:
+        try:
+            normalized = json.loads(json.dumps(detail or {}, ensure_ascii=False, default=str))
+            if not isinstance(normalized, dict):
+                return {"detail": REDACTION_FAILED}
+            redacted = redact_structure(
+                normalized,
+                redact=self._redact_text_strict,
+                sensitive_keys=True,
+            )
+            redacted = _redact_mapping_keys(redacted, self._redact_text_strict)
+            if not isinstance(redacted, dict):
+                return {"detail": REDACTION_FAILED}
+            json.dumps(redacted, ensure_ascii=False)
+            return redacted
+        except (_RedactionFailedError, TypeError, ValueError):
+            return {"detail": REDACTION_FAILED}
+
     def record_event(
         self,
         *,
@@ -94,28 +137,18 @@ class OperationsStore:
     ) -> OperationEvent:
         if severity not in SEVERITIES:
             raise ValueError(f"invalid severity {severity!r}")
-        try:
-            detail_json = json.dumps(detail or {}, ensure_ascii=False, default=str)
-            redacted = self._redactor.redact(detail_json)
-            # A failed redaction replaces the whole detail payload.
-            if redacted == REDACTION_FAILED:
-                detail_json = json.dumps({"detail": REDACTION_FAILED})
-            else:
-                detail_json = redacted
-                json.loads(detail_json)
-        except (TypeError, ValueError):
-            detail_json = json.dumps({"detail": REDACTION_FAILED})
+        safe_detail = self._redact_detail_object(detail)
         event = OperationEvent(
             event_id=f"evt_{uuid.uuid4().hex}",
             occurred_at_utc=_utc_now(),
-            component=component,
-            event_code=event_code,
+            component=self._redactor.redact(component),
+            event_code=self._redactor.redact(event_code),
             severity=severity,
             summary=self._redactor.redact(summary),
-            detail=json.loads(detail_json),
-            correlation_id=correlation_id,
-            principal_id=principal_id,
-            operation_id=operation_id,
+            detail=safe_detail,
+            correlation_id=self._redact_optional(correlation_id),
+            principal_id=self._redact_optional(principal_id),
+            operation_id=self._redact_optional(operation_id),
         )
         with self._lock:
             conn = self._connect()
@@ -161,14 +194,14 @@ class OperationsStore:
             OperationEvent(
                 event_id=row[0],
                 occurred_at_utc=row[1],
-                component=row[2],
-                event_code=row[3],
+                component=self._redactor.redact(row[2]),
+                event_code=self._redactor.redact(row[3]),
                 severity=row[4],
-                correlation_id=row[5],
-                principal_id=row[6],
-                operation_id=row[7],
-                summary=row[8],
-                detail=json.loads(row[9]),
+                correlation_id=self._redact_optional(row[5]),
+                principal_id=self._redact_optional(row[6]),
+                operation_id=self._redact_optional(row[7]),
+                summary=self._redactor.redact(row[8]),
+                detail=self._redact_detail(row[9]),
             )
             for row in rows
         ]
@@ -215,12 +248,12 @@ class OperationsStore:
             OperationEvent(
                 event_id=row[0],
                 occurred_at_utc=row[1],
-                component=row[2],
-                event_code=row[3],
+                component=self._redactor.redact(row[2]),
+                event_code=self._redactor.redact(row[3]),
                 severity=row[4],
-                correlation_id=row[5],
-                principal_id=row[6],
-                operation_id=row[7],
+                correlation_id=self._redact_optional(row[5]),
+                principal_id=self._redact_optional(row[6]),
+                operation_id=self._redact_optional(row[7]),
                 summary=self._redactor.redact(row[8]),
                 detail=self._redact_detail(row[9]),
             )
@@ -234,14 +267,13 @@ class OperationsStore:
         return events, next_cursor
 
     def _redact_detail(self, detail_json: str) -> dict:
-        redacted = self._redactor.redact(detail_json)
-        if redacted == REDACTION_FAILED:
-            return {"detail": REDACTION_FAILED}
         try:
-            value = json.loads(redacted)
-        except ValueError:
+            value = json.loads(detail_json)
+        except (TypeError, ValueError):
             return {"detail": REDACTION_FAILED}
-        return value if isinstance(value, dict) else {"detail": REDACTION_FAILED}
+        if not isinstance(value, dict):
+            return {"detail": REDACTION_FAILED}
+        return self._redact_detail_object(value)
 
     def prune_events(self, retention_days: int) -> int:
         cutoff = time.strftime(

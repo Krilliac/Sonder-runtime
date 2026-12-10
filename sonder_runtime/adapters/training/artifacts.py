@@ -312,6 +312,67 @@ def _execute_si_lora_alias_command(
     )
 
 
+_HF_PASSTHROUGH_ENV = (
+    "HF_HOME",
+    "HF_HUB_CACHE",
+    "HUGGINGFACE_HUB_CACHE",
+    "TRANSFORMERS_CACHE",
+    "HF_HUB_OFFLINE",
+    "TRANSFORMERS_OFFLINE",
+    "HF_TOKEN",
+)
+_TRAINING_KNOB_ENV = (
+    "SONDER_LORA_R",
+    "SONDER_LORA_ALPHA",
+    "SONDER_LORA_DROPOUT",
+    "SONDER_EPOCHS",
+    "SONDER_LR",
+)
+
+
+def sanitized_training_env(
+    extra: Mapping[str, str] | None = None,
+    *,
+    allow_hf_token: bool = True,
+    include_training_knobs: bool = False,
+    strip_python_paths: bool = False,
+    base: Mapping[str, str] | None = None,
+) -> dict[str, str]:
+    """Build a scrubbed child environment for training/converter subprocesses.
+
+    Starts from :func:`sonder_runtime.platform.logging.child_environment` so no
+    runtime, auth, or cloud API secrets leak to third-party ML/converter stacks,
+    explicitly forwards only safe Hugging Face cache/offline knobs (plus
+    ``HF_TOKEN`` only where hub access is required), and disables Hugging Face
+    Hub telemetry by default.
+    """
+    from sonder_runtime.platform.logging import child_environment
+
+    source = os.environ if base is None else base
+    env = child_environment(source)
+    for name in _HF_PASSTHROUGH_ENV:
+        if name == "HF_TOKEN" and not allow_hf_token:
+            continue
+        value = source.get(name)
+        if value:
+            env[name] = value
+    if include_training_knobs:
+        for name in _TRAINING_KNOB_ENV:
+            value = source.get(name)
+            if value:
+                env[name] = value
+    if strip_python_paths:
+        env.pop("PYTHONPATH", None)
+        env.pop("PYTHONHOME", None)
+        env["PYTHONNOUSERSITE"] = "1"
+        env["PYTHONDONTWRITEBYTECODE"] = "1"
+    env.setdefault("HF_HUB_DISABLE_TELEMETRY", "1")
+    env.setdefault("DO_NOT_TRACK", "1")
+    if extra:
+        env.update(extra)
+    return env
+
+
 def run_external(
     runner: RunnerFn,
     command: list[str],
