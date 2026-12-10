@@ -58,7 +58,8 @@ def test_a_busy_loop_in_the_recorder_is_killed_too(tmp_path):
 
 
 def test_a_worker_that_exhausts_memory_fails_closed(tmp_path):
-    worker = _worker(tmp_path, "blocks = []\nfor _ in range(64):\n    blocks.append(bytearray(64 * 1024 * 1024))\n"
+    # One oversized allocation: with the cap it is refused outright, so nothing is ever touched or committed.
+    worker = _worker(tmp_path, "blocks = bytearray(2 * 1024 ** 3)\n"
                                "open(result, 'w').write(json.dumps({'ok': False, 'line': 1, 'message': 'survived'}))\n")
     with pytest.raises(ScriptError) as info:
         record_runner.record_script(GOOD, timeout=30, memory_mb=256, worker=worker)

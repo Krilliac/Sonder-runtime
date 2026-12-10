@@ -1,5 +1,4 @@
 """A cold load is admitted against host RAM and commit headroom, not VRAM alone."""
-import threading
 import time
 
 import pytest
@@ -76,22 +75,34 @@ def test_a_loaded_model_needs_no_host_memory_check(monkeypatch, tmp_path):
 
 def test_queue_mode_remeasures_until_memory_frees(monkeypatch, tmp_path):
     fake = FakeOllama()
-    state = {"available": 12 * GIB}
+    # Memory frees after a fixed number of reads, not after wall-clock time, so a
+    # loaded runner cannot make the test pass or fail by scheduling alone.
+    reads = {"count": 0}
+    low_reads = 3
     service = make_service(tmp_path, fake, host=LOW_HOST, on_host_floor="queue",
                            host_recheck_interval_ms=100)
     if service is not None:
         domain_reading = type(service._host_reader())
-        service._host_reader = lambda: domain_reading(
-            available_physical_bytes=state["available"], total_physical_bytes=64 * GIB,
-            commit_limit_bytes=96 * GIB, commit_available_bytes=64 * GIB, commit_enforced=True)
+
+        def counting_reader():
+            reads["count"] += 1
+            available = 12 * GIB if reads["count"] <= low_reads else 40 * GIB
+            return domain_reading(
+                available_physical_bytes=available, total_physical_bytes=64 * GIB,
+                commit_limit_bytes=96 * GIB, commit_available_bytes=64 * GIB,
+                commit_enforced=True)
+
+        service._host_reader = counting_reader
     wire(monkeypatch, server, fake, service)
     _seed_measured(service)
-    threading.Timer(0.3, lambda: state.update(available=40 * GIB)).start()
 
     started = time.monotonic()
     server._post_model("/v1/chat/completions", chat_body(16384), model=MODEL, timeout=10)
+    elapsed = time.monotonic() - started
 
-    assert time.monotonic() - started >= 0.25
+    assert reads["count"] >= low_reads + 1
+    # Three 100 ms rechecks is a floor; load can only lengthen it.
+    assert elapsed >= 0.25
     assert len(fake.chat_bodies) == 1
 
 

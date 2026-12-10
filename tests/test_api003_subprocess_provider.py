@@ -36,12 +36,12 @@ def _frame(request_id, method, params=None):
     }, separators=(",", ":")) + "\n"
 
 
-def _start_provider():
+def _start_provider(timeout_seconds=30):
     return McpSubprocessProvider(
         [sys.executable, str(_PROVIDER)],
         cwd=REPO_ROOT,
         env=_PROVIDER_ENV,
-        timeout_seconds=2,
+        timeout_seconds=timeout_seconds,
     )
 
 
@@ -72,7 +72,7 @@ def test_subprocess_provider_negotiates_calls_and_rejects_oversized_arguments():
 
 
 def test_subprocess_provider_is_terminated_on_bounded_call_timeout():
-    provider = _start_provider()
+    provider = _start_provider(timeout_seconds=2)
     request = "".join([
         _frame(1, "initialize", {"protocolVersion": "2.0"}),
         _frame(2, "tools/call", {"name": "hang", "arguments": {}}),
@@ -100,7 +100,7 @@ def test_subprocess_provider_forwards_negotiated_subscription_notifications():
         [sys.executable, str(_PROVIDER), "--notifications"],
         cwd=REPO_ROOT,
         env=_PROVIDER_ENV,
-        timeout_seconds=2,
+        timeout_seconds=30,
     )
     request = "".join([
         _frame(1, "initialize", {

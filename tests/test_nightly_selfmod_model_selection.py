@@ -4,6 +4,7 @@ import json
 import os
 import sys
 import subprocess
+import time
 import hashlib
 from pathlib import Path
 
@@ -831,7 +832,7 @@ def test_held_out_timeout_terminates_windows_descendants(tmp_path, monkeypatch):
         "import time\n\n"
         "def test_answer_is_stable():\n"
         "    assert answer() == 42\n"
-        "    time.sleep(30)\n",
+        "    time.sleep(300)\n",
         encoding="utf-8",
     )
     candidate = tmp_path / "candidate"
@@ -840,25 +841,31 @@ def test_held_out_timeout_terminates_windows_descendants(tmp_path, monkeypatch):
     (candidate / "reflection.py").write_text(
         "import subprocess, sys\n"
         "from pathlib import Path\n"
-        "child = subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(30)'])\n"
+        "child = subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(300)'])\n"
         "Path(%r).write_text(str(child.pid), encoding='ascii')\n"
         "def answer():\n    return 42\n" % str(marker),
         encoding="utf-8",
     )
-    prepared = nightly_selfmod._prepare_held_out("reflection.py", candidate, 1)
+    prepared = nightly_selfmod._prepare_held_out("reflection.py", candidate, 10)
     try:
         result = subprocess.run(
             prepared["command"], cwd=candidate, text=True,
-            capture_output=True, timeout=20,
+            capture_output=True, timeout=90,
         )
         assert result.returncode == 124, result.stdout + result.stderr
-        if marker.is_file():
-            child_pid = marker.read_text(encoding="ascii")
+        assert marker.is_file(), result.stdout + result.stderr
+        child_pid = marker.read_text(encoding="ascii")
+        deadline = time.monotonic() + 10
+        while True:
             tasklist = subprocess.run(
-                ["tasklist", "/FI", "PID eq %s" % child_pid],
+                ["tasklist", "/FI", "PID eq %s" % child_pid, "/FO", "CSV", "/NH"],
                 capture_output=True, text=True, check=False,
             )
-            assert child_pid not in tasklist.stdout
+            assert tasklist.returncode == 0, tasklist.stdout + tasklist.stderr
+            if '"%s"' % child_pid not in tasklist.stdout or time.monotonic() >= deadline:
+                break
+            time.sleep(0.25)
+        assert '"%s"' % child_pid not in tasklist.stdout, tasklist.stdout + tasklist.stderr
     finally:
         if prepared["cleanup"] is not None:
             prepared["cleanup"].cleanup()
