@@ -1,8 +1,8 @@
 -r requirements-runtime.txt
-# Minor-bounded: pytest 9.2 changed MonkeyPatch.setattr undo semantics for instances,
-# so a new minor must be adopted deliberately, not picked up silently by CI.
-pytest>=9.2,<9.3
-pytest-xdist>=3.2
+# Exact pins: pytest 9.2 changed MonkeyPatch.setattr undo semantics for instances,
+# so bumps must be adopted deliberately together with requirements-dev.lock.
+pytest==9.2.0
+pytest-xdist==3.8.0
 # The REPL screen tests drive the real REPL in a pseudo-terminal. pexpect's
 # spawn needs a POSIX pty, so these are not installed on Windows, where the
 # screen tests skip as a platform decision and the piped contracts still run.

@@ -72,7 +72,9 @@ def test_local_caller_waits_for_capacity_and_environment_controls_default(monkey
     pool = OllamaWorkerPool(
         "http://127.0.0.1:11434", max_inflight_per_worker=1,
         queue_depth=2, admission_timeout_seconds=0.01,
-        local_admission_timeout_seconds=0.3,
+        # Long enough that a slow sleep(0.05) on a loaded runner cannot let the
+        # waiter time out before the is_alive() check; release.set() ends it early.
+        local_admission_timeout_seconds=5.0,
     )
     entered = threading.Event()
     release = threading.Event()
@@ -93,8 +95,8 @@ def test_local_caller_waits_for_capacity_and_environment_controls_default(monkey
     time.sleep(0.05)
     assert waiting.is_alive()
     release.set()
-    active.join(2)
-    waiting.join(2)
+    active.join(5)
+    waiting.join(5)
     assert result == ["http://127.0.0.1:11434"]
 
     monkeypatch.setenv("SONDER_POOL_ADMISSION_TIMEOUT_SECONDS", "0.2")

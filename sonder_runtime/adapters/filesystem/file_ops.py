@@ -2970,16 +2970,22 @@ class _DirectoryAnchor:
                 ctypes.c_void_p,
             ]
             create_file.restype = ctypes.c_void_p
+            close_handle = kernel32.CloseHandle
+            close_handle.argtypes = [ctypes.c_void_p]
+            close_handle.restype = ctypes.c_int
+            # FILE_LIST_DIRECTORY makes NTFS enforce share-access checks so
+            # omitting FILE_SHARE_DELETE actually blocks directory rename/delete
+            # (a metadata-only dwDesiredAccess=0 open does not).
             handle = create_file(
                 str(self.path),
-                0,
+                0x00000001 | 0x00000080,  # FILE_LIST_DIRECTORY | FILE_READ_ATTRIBUTES
                 0x00000001 | 0x00000002,  # share read/write, never delete
                 None,
                 3,  # OPEN_EXISTING
                 0x02000000 | 0x00200000,  # BACKUP_SEMANTICS | OPEN_REPARSE_POINT
                 None,
             )
-            if handle == ctypes.c_void_p(-1).value:
+            if handle in (None, ctypes.c_void_p(-1).value):
                 raise ctypes.WinError(ctypes.get_last_error())
             self._windows_handle = (kernel32, handle)
         try:

@@ -631,9 +631,11 @@ _UNREGISTERED_BRANCH_WORK = {
     "/crash": "crash_digest",
     "/profile": "profile_capture_digest",
     # ``/img`` and ``/gif`` invoke the local/configured image-generation adapter
-    # and persist outputs under ``<state_home>/generated-images/``. Record them
-    # here so ``/permissions`` and ``plan`` mode govern media generation just
+    # and persist outputs under ``<state_home>/generated-images/``. ``/dump``
+    # writes chat/debug logs under ``<state_home>/dumps/``. Record them here so
+    # ``/permissions`` and ``plan`` mode govern these disk/service actions just
     # like ``/location`` and ``/hardware``.
+    "/dump": "dump",
     "/img": "img",
     "/gif": "gif",
     "/3d": "generate_3d_model",
@@ -1461,6 +1463,9 @@ def _http_slash_chain() -> tuple:
             untooled.add(slash)
     for slash in ("/todo", "/task", "/tasks"):
         merged[slash] = _HTTP_SCOPED_TASK_ALIAS_TOOLS
+    # Over HTTP, ``/image`` dispatches to inline image generation (not console's
+    # read-only ``image_inspect``). Grade it identically to ``/img``.
+    merged["/image"] = ("img",)
     mapped = _with_unregistered_work(merged)
     return mapped, frozenset(untooled - set(mapped))
 

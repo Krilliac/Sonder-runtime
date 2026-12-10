@@ -44,11 +44,13 @@ STOP_WAIT_SECONDS = 30.0
 
 
 def _child_environment() -> dict[str, str]:
-    """Return inherited state without the server-only health proof secret."""
+    """Return inherited state without launcher or server-only health proof secrets."""
     env = os.environ.copy()
     env.pop(sonder_health.TOKEN_ENV, None)
     env.pop(sonder_health.ROLE_ENV, None)
     env.pop(CONTROL_GATE_ENV, None)
+    env.pop("SONDER_LAUNCHER_TOKEN", None)
+    env.pop("SONDER_LAUNCHER_KEY", None)
     return env
 
 
@@ -527,7 +529,8 @@ def start_sonder(host=DEFAULT_HOST, port=DEFAULT_PORT, env=None) -> str:
         pid = _managed_pid("sonder_serve", host, port)
         suffix = " pid=%s" % pid if pid else " (unmanaged listener)"
         return "sonder: already listening on http://%s:%s%s" % (host, port, suffix)
-    cmd = [python_exe(), "-m", "sonder_runtime", "serve", str(port)]
+    python = python_exe()
+    cmd = [python, "-m", "sonder_runtime", "serve", str(port)]
     merged_env = runtime_environment()
     child_overrides = dict(env or {})
     health_token = child_overrides.pop(
@@ -553,6 +556,12 @@ def start_sonder(host=DEFAULT_HOST, port=DEFAULT_PORT, env=None) -> str:
     # SONDER_HOST/SONDER_PORT must never make the child bind elsewhere.
     merged_env["SONDER_HOST"] = str(host)
     merged_env["SONDER_PORT"] = str(port)
+    if engine_bundle.containing_bundle_root(python) is not None:
+        # The engine bundle is sealed exactly; bytecode the server wrote into
+        # it would make every later launch refuse the bundle. -B covers this
+        # process, the variable its non-isolated children.
+        cmd.insert(1, "-B")
+        merged_env["PYTHONDONTWRITEBYTECODE"] = "1"
     pid = _popen(cmd, "sonder_serve", env=merged_env)
     # ``wait_until`` can expire at the same instant the child binds the port;
     # perform one final direct probe before reporting a failed startup.  The

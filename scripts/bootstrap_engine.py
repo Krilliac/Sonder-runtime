@@ -48,6 +48,8 @@ _LIST_KEYS = {'MODEL_SMALL': 'bootstrap_models.small', 'MODEL_MEDIUM': 'bootstra
 
 ROOT = Path(__file__).resolve().parents[1]
 RUNTIME_REQUIREMENTS_NAME = "requirements-runtime.txt"
+RUNTIME_LOCK_NAME = "requirements-runtime.lock"
+REQUIRE_HASHES_ENV = "SONDER_REQUIRE_HASHES"
 MCPSERVER_IMPORT_PROBE = (
     "from mcp.server.mcpserver import MCPServer; "
     "from mcp.server.mcpserver.tools import ToolManager; "
@@ -327,6 +329,10 @@ def ensure_python_deps(
     two MCP symbols resolve, so a bundle whose only drift is, say, a changed
     ``cryptography`` pin passes it and the runtime then carries on with a
     dependency set the checkout explicitly says it does not support.
+
+    An interpreter inside a sealed engine bundle is never repaired in place:
+    the bundle's exact seal would then fail on every launch. The caller is
+    told to rebuild the bundle instead.
     """
     executable = str(python_executable or sys.executable)
     process_env = env or os.environ.copy()
@@ -364,6 +370,20 @@ def ensure_python_deps(
             return True, "Python MCP MCPServer compatibility API is already available."
         pin_drift = (pin_probe.stdout or "").strip() or "pinned versions differ"
         contract_mismatch = True
+    sealed_root = engine_bundle.containing_bundle_root(executable)
+    if sealed_root is not None:
+        # pip would rewrite sealed files, add dist-info and compile bytecode
+        # inside the bundle, which is sealed exactly: every launcher would then
+        # refuse it (exit 4) with nothing saying why. Refuse here instead.
+        drift = f" ({pin_drift})" if pin_drift else ""
+        return False, (
+            f"The bundled Python in the sealed engine bundle {sealed_root} does "
+            f"not satisfy this checkout's {RUNTIME_REQUIREMENTS_NAME}{drift}. "
+            "Installing into it would break the bundle's integrity seal and every "
+            "launcher would then refuse it. Rebuild the bundle from this checkout "
+            "with scripts/assemble_engine_bundle.py, or use the checkout revision "
+            "the bundle was built for."
+        )
     if offline:
         if contract_mismatch:
             return False, (
@@ -378,26 +398,48 @@ def ensure_python_deps(
             "runtime from %s, or rebuild the engine bundle."
             % RUNTIME_REQUIREMENTS_NAME
         )
-    if not requirements.is_file():
-        return False, f"Runtime requirements contract is missing: {requirements}"
-    print(f"Installing Python runtime dependencies from {requirements.name}")
+    lock_file = ROOT / RUNTIME_LOCK_NAME
+    require_hashes = (process_env.get(REQUIRE_HASHES_ENV) or "").strip() == "1"
+    if lock_file.is_file():
+        install_spec = lock_file
+        pip_args = [
+            executable,
+            "-m",
+            "pip",
+            "install",
+            "--only-binary=:all:",
+            "--require-hashes",
+            "-r",
+            str(lock_file),
+        ]
+    elif require_hashes:
+        return False, (
+            f"{REQUIRE_HASHES_ENV}=1 requires {RUNTIME_LOCK_NAME}, "
+            f"but it is missing: {lock_file}"
+        )
+    else:
+        if not requirements.is_file():
+            return False, f"Runtime requirements contract is missing: {requirements}"
+        install_spec = requirements
+        pip_args = [
+            executable,
+            "-m",
+            "pip",
+            "install",
+            "--only-binary=:all:",
+            "-r",
+            str(requirements),
+        ]
+    print(f"Installing Python runtime dependencies from {install_spec.name}")
     try:
         result = subprocess.run(
-            [
-                executable,
-                "-m",
-                "pip",
-                "install",
-                "--only-binary=:all:",
-                "-r",
-                str(requirements),
-            ],
+            pip_args,
             env=process_env,
         )
     except (OSError, subprocess.SubprocessError) as exc:
         return False, f"Could not launch pip: {exc}"
     if result.returncode != 0:
-        return False, f"Could not install {requirements.name} with pip."
+        return False, f"Could not install {install_spec.name} with pip."
     try:
         probe = probe_mcpserver()
     except (OSError, subprocess.SubprocessError) as exc:
@@ -407,7 +449,7 @@ def ensure_python_deps(
             "Installed runtime requirements, but the MCP MCPServer compatibility "
             "API is still unavailable."
         )
-    return True, f"Installed Python runtime dependencies from {requirements.name}."
+    return True, f"Installed Python runtime dependencies from {install_spec.name}."
 
 
 def _load_bundle(args) -> engine_bundle.EngineBundle | None:
@@ -565,8 +607,7 @@ def main(argv=None):
         if contract_mismatch:
             print(
                 "  bundle: sealed for a different runtime contract than this "
-                "checkout declares; reinstalling dependencies from %s"
-                % RUNTIME_REQUIREMENTS_NAME
+                f"checkout declares in {RUNTIME_REQUIREMENTS_NAME}"
             )
 
     ok, msg = ensure_python_deps(

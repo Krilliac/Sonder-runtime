@@ -125,7 +125,7 @@ def test_most_multi_word_commands_are_reachable_by_name():
     """
     population = [
         c for c in command_catalog.catalog()
-        if len(cr._tokenize(c.name)) >= 2 and c.risk not in ("mutation", "dangerous")
+        if len(cr._tokenize(c.name)) >= 2 and c.risk in ("safe", "ask")
     ]
     assert len(population) > 100, "catalog did not load; the rest is vacuous"
     reached = [
@@ -371,6 +371,32 @@ def test_the_read_verb_gate_does_not_disarm_named_mutations(turn, expected):
 
 def test_a_read_verb_still_reaches_a_read_only_command():
     assert cr.resolve("show the task progress") == "/task_progress"
+
+
+@pytest.mark.parametrize(
+    "turn",
+    [
+        "show build run",
+        "list test run",
+        "inspect script run",
+        "show workspace run",
+        "show run code",
+        "list isolated run",
+        "show format code",
+        "show computer task",
+    ],
+)
+def test_a_read_verb_never_runs_an_execution_command(turn):
+    """M04-09: execution-graded commands run host code, so a read verb that
+    names one is a question, not a request to build, test or run a script."""
+    assert cr.resolve(turn) is None
+
+
+def test_execution_commands_get_the_risky_guards():
+    """The catalog publishes "execution" as a risk class; the router must
+    treat it as risky or the three guards above silently skip it."""
+    assert "execution" in cr._RISKY
+    assert any(c.risk == "execution" for c in command_catalog.catalog())
 
 
 def test_structured_match_survives_an_unavailable_catalog(monkeypatch):

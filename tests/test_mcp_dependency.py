@@ -60,7 +60,7 @@ def test_installers_use_the_shared_runtime_dependency_contract():
     assert not _has_bare_mcp_install(workflow)
     assert not _has_bare_mcp_install(deploy)
     assert not _has_bare_mcp_install(readme)
-    assert "pip install -r requirements-dev.txt" in workflow
+    assert "pip install --require-hashes -r requirements-dev.lock" in workflow
     assert 'pip install -r "$CLONE_DIR/requirements-runtime.txt"' in deploy
     assert "from mcp.server.mcpserver import MCPServer" in workflow
     assert "from mcp.server.mcpserver import MCPServer" in deploy

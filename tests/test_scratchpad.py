@@ -280,3 +280,136 @@ def test_executor_scratchpad_applies_config_redactor(tmp_path, monkeypatch):
     assert seen, "executor did not build the store with the configured redactor"
     on_disk = "".join(p.read_text(encoding="utf-8") for p in tmp_path.rglob("parity-note.md"))
     assert on_disk and "CANARY-7Q" not in on_disk
+
+
+def test_m01_02_resolve_owner_and_tool_executor_isolate_operation_context_principals(tmp_path, monkeypatch):
+    from dataclasses import replace
+    from sonder_runtime.adapters.security import approval_ledger
+    from sonder_runtime.adapters.tool_executor import ToolExecutorAdapter
+    from sonder_runtime.application.context import bind_operation_context, local_owner_context
+    from sonder_runtime.application.ports.tool_executor import ToolCall
+    from sonder_runtime.bootstrap.scratchpad import resolve_owner
+
+    monkeypatch.setenv("SONDER_STATE_HOME", str(tmp_path))
+    alice_ctx = replace(local_owner_context(correlation_id="m01-02-alice", source="http"), principal_id="alice", auth_level="developer")
+    bob_ctx = replace(local_owner_context(correlation_id="m01-02-bob", source="http"), principal_id="bob", auth_level="developer")
+    local_user_ctx = replace(local_owner_context(correlation_id="m01-02-local-user", source="http"), principal_id="local", auth_level="developer")
+
+    # resolve_owner honors OperationContext.principal_id, isolates from "local" and unrelated ledger owners.
+    with bind_operation_context(alice_ctx):
+        alice_owner = resolve_owner()
+        assert alice_owner != "local"
+        with approval_ledger.owner_scope("acct-bob-9999"):
+            assert resolve_owner() == alice_owner
+    with bind_operation_context(bob_ctx):
+        bob_owner = resolve_owner()
+        assert bob_owner not in ("local", alice_owner)
+    with bind_operation_context(local_user_ctx):
+        assert resolve_owner() != "local"
+
+    # Canonical owner matches mode_scope("account:alice") so HTTP chat and executor share one bucket.
+    import permission_modes
+    with permission_modes.mode_scope("account:alice", "sess-1"):
+        assert approval_ledger.current_owner() == alice_owner
+
+    executor = ToolExecutorAdapter()
+
+    # Scratchpad isolation across principals via ToolExecutorAdapter.
+    w = executor.execute(ToolCall("scratchpad_write", {"name": "secret-note", "content": "alice only"}), alice_ctx)
+    assert w.ok is True, w.output
+    r_alice = executor.execute(ToolCall("scratchpad_read", {"name": "secret-note"}), alice_ctx)
+    assert r_alice.ok is True and r_alice.evidence.get("content") == "alice only"
+    r_bob = executor.execute(ToolCall("scratchpad_read", {"name": "secret-note"}), bob_ctx)
+    assert r_bob.ok is False
+    r_local = executor.execute(ToolCall("scratchpad_read", {"name": "secret-note"}), local_owner_context(correlation_id="m01-02-local"))
+    assert r_local.ok is False
+
+    # Reasoning board isolation across principals and ledger-scope fallback via ToolExecutorAdapter.
+    board_id = "m01-02-board"
+    rb_init = executor.execute(ToolCall("reasoning_board", {"action": "init", "board_id": board_id, "goal": "alice goal"}), alice_ctx)
+    assert rb_init.ok is True, rb_init.output
+    rb_bob = executor.execute(ToolCall("reasoning_board", {"action": "summary", "board_id": board_id}), bob_ctx)
+    assert rb_bob.evidence.get("goal", "") != "alice goal"
+    rb_local = executor.execute(ToolCall("reasoning_board", {"action": "summary", "board_id": board_id}), local_owner_context(correlation_id="m01-02-rb-local"))
+    assert rb_local.evidence.get("goal", "") != "alice goal"
+
+    with approval_ledger.owner_scope("ledger-scoped-owner"):
+        rb_scoped = executor.execute(ToolCall("reasoning_board", {"action": "init", "board_id": "m01-02-scoped", "goal": "scoped goal"}), local_owner_context(correlation_id="m01-02-rb-scoped"))
+        assert rb_scoped.ok is True
+    rb_unscoped = executor.execute(ToolCall("reasoning_board", {"action": "summary", "board_id": "m01-02-scoped"}), local_owner_context(correlation_id="m01-02-rb-unscoped"))
+    assert rb_unscoped.evidence.get("goal", "") != "scoped goal"
+
+
+def test_m01_02_crafted_principal_cannot_resolve_to_another_accounts_owner(tmp_path, monkeypatch):
+    """A username shaped like another account's owner key is hashed, not passed through."""
+    import hashlib
+    from dataclasses import replace
+    from sonder_runtime.adapters.security import approval_ledger
+    from sonder_runtime.application.context import LOCAL_OWNER, bind_operation_context, local_owner_context
+    from sonder_runtime.bootstrap.scratchpad import resolve_owner
+
+    monkeypatch.setenv("SONDER_STATE_HOME", str(tmp_path))
+    victim_owner = approval_ledger.canonical_account_owner("alice")
+    assert victim_owner == "ap-" + hashlib.sha256(b"account:alice").hexdigest()
+
+    def _ctx(principal, auth_level="user"):
+        base = local_owner_context(correlation_id="m01-02-crafted", source="http")
+        return replace(base, principal_id=principal, auth_level=auth_level)
+
+    crafted = (victim_owner, "account:alice", " account:alice ")
+    for principal in crafted:
+        assert approval_ledger.canonical_account_owner(principal) != victim_owner
+        assert approval_ledger.owner_for_context(_ctx(principal)) != victim_owner
+        with bind_operation_context(_ctx(principal)):
+            assert resolve_owner() != victim_owner
+            # The prompt-index path also runs under the ledger scope mode_scope binds
+            # for the crafted account; the crafted principal must not reach alice there either.
+            with approval_ledger.owner_scope(approval_ledger.canonical_account_owner(principal)):
+                assert resolve_owner() != victim_owner
+
+    # An account merely named "owner" or "local" (role auth level) never lands in the
+    # single-owner local bucket; only a local-auth context does.
+    for name in (LOCAL_OWNER, "local"):
+        assert approval_ledger.owner_for_context(_ctx(name, "user")) not in ("local", victim_owner)
+        assert approval_ledger.owner_for_context(_ctx(name, "local")) == "local"
+
+
+def test_m01_02_built_account_principal_cannot_be_registered_as_a_username(tmp_path, monkeypatch):
+    """The lane/debug principal ``account:<sha256(alice)>`` is not a registrable name.
+
+    ``owner_for_context`` cannot tell a raw username from a built principal by
+    anything but spelling, so the registration refusal is what keeps another
+    account out of the owner key of alice's delegated lanes.
+    """
+    from dataclasses import replace
+
+    import admin_auth
+    import memory_store
+
+    from sonder_runtime.adapters.security import approval_ledger
+    from sonder_runtime.application.context import local_owner_context
+    from sonder_runtime.interfaces.http.facades.request_security import build_principal
+
+    monkeypatch.setenv("SONDER_STATE_HOME", str(tmp_path))
+    lane_principal = build_principal({"account": {"username": "alice"}})
+    assert lane_principal.startswith(admin_auth.RESERVED_USERNAME_PREFIX)
+
+    def _ctx(principal):
+        base = local_owner_context(correlation_id="m01-02-built", source="http")
+        return replace(base, principal_id=principal, auth_level="user")
+
+    alice_lane_owner = approval_ledger.owner_for_context(_ctx(lane_principal))
+    assert alice_lane_owner not in ("", "local")
+    # Any registrable username (raw-username chat path) lands elsewhere.
+    for name in ("alice", "bob", lane_principal[len("account:"):]):
+        assert approval_ledger.owner_for_context(_ctx(name)) != alice_lane_owner
+
+    conn = memory_store.connect(":memory:")
+    try:
+        with pytest.raises(ValueError, match="username must not start with"):
+            admin_auth.register(conn, lane_principal, "password123")
+        with pytest.raises(ValueError, match="username must not start with"):
+            admin_auth.register(conn, lane_principal.upper(), "password123")
+        assert admin_auth.account_count(conn) == 0
+    finally:
+        conn.close()

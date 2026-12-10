@@ -68,7 +68,9 @@ class LocalManager {
       const LocalActionResult(false, unavailableMessage);
   static Future<LocalActionResult> startEndlessTraining() async =>
       const LocalActionResult(false, unavailableMessage);
-  static Future<LocalActionResult> updateFromGit() async =>
+  static Future<LocalActionResult> updateFromGit({
+    bool allowUnsignedGitCheckout = false,
+  }) async =>
       const LocalActionResult(false, unavailableMessage);
 
   /// A browser cannot start processes: this returns the unavailable result

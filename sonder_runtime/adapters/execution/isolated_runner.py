@@ -922,6 +922,10 @@ def _run_bounded(
                     pass
             for reader in readers:
                 reader.join(timeout=1)
+        if output_exceeded.is_set() and "combined stdout/stderr exceeded" not in reason:
+            reason = (reason + "; " if reason else "") + (
+                "combined stdout/stderr exceeded %d bytes" % output_limit
+            )
         if any(reader.is_alive() for reader in readers):
             reason = (reason + "; " if reason else "") + "output reader teardown uncertain"
         return {

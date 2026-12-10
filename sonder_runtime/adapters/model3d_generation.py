@@ -179,13 +179,19 @@ def verify_model_download_ticket(filename: str, ticket: str) -> bool:
     if not is_safe_model_filename(filename) or not ticket or "." not in ticket:
         return False
     exp_s, _, sig = str(ticket).partition(".")
-    if not exp_s.isdigit() or len(sig) != 32:
+    if (
+        not exp_s.isascii()
+        or not exp_s.isdigit()
+        or len(sig) != 32
+        or not sig.isascii()
+        or any(ch not in "0123456789abcdef" for ch in sig)
+    ):
         return False
     exp = int(exp_s)
     if exp < int(time.time()):
         return False
     expected = hmac.new(_DOWNLOAD_TICKET_KEY, f"{filename}:{exp}".encode("utf-8"), hashlib.sha256).hexdigest()[:32]
-    return hmac.compare_digest(sig, expected)
+    return hmac.compare_digest(sig.encode("utf-8"), expected.encode("utf-8"))
 
 
 def attach_signed_download_url(markdown: str, filename: str, *, origin: str) -> str:

@@ -445,3 +445,12 @@ def test_read_guarded_input_image_rejects_non_image_files_and_accepts_images(mon
     assert adapter._read_guarded_input_image(str(jpg_file)) == jpg_bytes
     assert adapter._read_guarded_input_image(str(webp_file)) == webp_bytes
 
+
+def test_m01_09_verify_model_download_ticket_handles_non_ascii_without_crashing():
+    valid = adapter.mint_model_download_ticket("sample-model.glb")
+    assert adapter.verify_model_download_ticket("sample-model.glb", valid) is True
+    # Non-ASCII signature previously raised TypeError in hmac.compare_digest(str, str).
+    assert adapter.verify_model_download_ticket("sample-model.glb", "9999999999." + "\u00e9" * 32) is False
+    # Non-ASCII Unicode digits (e.g. superscripts) previously passed isdigit() and raised ValueError.
+    assert adapter.verify_model_download_ticket("sample-model.glb", "\u00b2" * 10 + "." + "a" * 32) is False
+    assert adapter.verify_model_download_ticket("sample-model.glb", "9999999999." + "g" * 32) is False

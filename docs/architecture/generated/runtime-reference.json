@@ -1,6 +1,6 @@
 {
   "capabilities": {
-    "catalog_digest": "950f6f542fc3ee979ca877dac4042832e1dd18075522d3ed4be02d9d417f00c6",
+    "catalog_digest": "f3e2f6e159f8d756c2a5cfc5ca5fd80d6e7b21d45ed1281fd0e55f389b66036d",
     "operational": {
       "compute": {
         "configured_peer_count": "integer",
@@ -84,7 +84,7 @@
     "schema": "sonder-runtime-capability-reference-v1",
     "sdk": {
       "authorization": "runtime-evaluated",
-      "catalog_digest": "950f6f542fc3ee979ca877dac4042832e1dd18075522d3ed4be02d9d417f00c6",
+      "catalog_digest": "f3e2f6e159f8d756c2a5cfc5ca5fd80d6e7b21d45ed1281fd0e55f389b66036d",
       "mcp_versions": [
         "2025-11-25",
         "2025-06-18",
@@ -13520,7 +13520,7 @@
       "name": "/dump",
       "native": true,
       "params": [],
-      "risk": "safe",
+      "risk": "ask",
       "summary": "Write the current chat and debug state to a text file.",
       "tool": ""
     },
@@ -24097,7 +24097,7 @@
     "schemas": 4,
     "tools": 276
   },
-  "digest": "6fbd05f7ad5c0f947f69201c47375b5d8ec6c3a1586d65b13cc5d662d342e5b3",
+  "digest": "e113d2ad32e3c465d04cec403e324d893a14132b6705d5e085477ed7dfced752",
   "events": [
     {
       "name": "session.started",
@@ -27651,9 +27651,9 @@
   ],
   "schema": "sonder-runtime-document-reference-v1",
   "schemas": {
-    "catalog_digest": "950f6f542fc3ee979ca877dac4042832e1dd18075522d3ed4be02d9d417f00c6",
+    "catalog_digest": "f3e2f6e159f8d756c2a5cfc5ca5fd80d6e7b21d45ed1281fd0e55f389b66036d",
     "client": {
-      "digest": "950f6f542fc3ee979ca877dac4042832e1dd18075522d3ed4be02d9d417f00c6",
+      "digest": "f3e2f6e159f8d756c2a5cfc5ca5fd80d6e7b21d45ed1281fd0e55f389b66036d",
       "events": [
         {
           "name": "approval.denied",
@@ -61290,13 +61290,13 @@
   },
   "sources": {
     "runtime/command_catalog.py": "55f0c863b38e1801b0bc5c60b0c997f4c2d6df7251e56798667394652e68e914",
-    "runtime/server.py": "4242557d8097a4cf21362b78c94c5754e5925d35b80326ee6608062ce2430f5e",
+    "runtime/server.py": "f16769f9aee3f3506c4601c143ff863c932bba47097dbabd4a2f3572b392dc2e",
     "sonder_runtime/application/tools/generated_catalogs.py": "c6c628154532fa13815b9eac8afe5d2594fb2ea3b4eff93ade4432719b142a3a",
     "sonder_runtime/bootstrap/native_mcp.py": "4ecfc58cb26396b2f89de0f501792931e54ab69bce1ecb47d84aee4f7a24c0b5",
     "sonder_runtime/domain/common/events.py": "00cef1ef3a8f1add797633486103af8de9864f53a451447133a792422d52a208",
     "sonder_runtime/domain/operational_capabilities.py": "6f8f2083343ac1b0de076cd4d545b5f99602a9916c185bd15d965ffa0c405fe6",
     "sonder_runtime/interfaces/sdk/discovery.py": "db8aeca8dd84d06cbbf834495db30b211956393375676f23899a28685aea015b",
-    "sonder_runtime/platform/config.py": "3520cc81ea259a7d7ce664dcfafb902ab953db6cb3177fa70c90a581eaafa965",
+    "sonder_runtime/platform/config.py": "664ffc783312fd595025528d5c24fa84d871550ceb70fcada79d4d6b1152c0c1",
     "sonder_runtime/platform/memory_replication_config.py": "f9fc0a642812bdc456ac082f0f8c52f051822f0160e16882b634895feb0cea61"
   },
   "tool_source": "server.mcp._tool_manager.list_tools",

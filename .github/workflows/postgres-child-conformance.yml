@@ -5,6 +5,8 @@ on:
     paths:
       - .github/workflows/postgres-child-conformance.yml
       - requirements-postgres.txt
+      - requirements-postgres.lock
+      - requirements-dev.lock
       - scripts/run_disposable_postgres_pair.py
       - sonder_runtime/application/subagents/**
       - sonder_runtime/application/ports/subagents.py
@@ -39,16 +41,15 @@ jobs:
           python-version: "3.14"
           cache: pip
           cache-dependency-path: |
-            requirements-dev.txt
-            requirements-runtime.txt
-            requirements-postgres.txt
+            requirements-dev.lock
+            requirements-postgres.lock
       - name: Install pinned Python drivers and test dependencies
         # uv installs the same requirement files into setup-python's
         # interpreter (--system), where the pip install used to land. uv
         # itself is pinned like the actions above; bump it deliberately.
         run: |
           python -m pip install uv==0.12.19
-          uv pip install -r requirements-dev.txt -r requirements-postgres.txt --system
+          uv pip install --require-hashes -r requirements-dev.lock -r requirements-postgres.lock --system
       - name: Install PostgreSQL 18 from the official PGDG repository
         run: |
           sudo apt-get update

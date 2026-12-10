@@ -1129,6 +1129,115 @@ def test_rollback_removes_a_created_file_that_became_a_dangling_symlink(tmp_path
     assert not link.is_symlink() and not link.exists()
 
 
+@pytest.mark.parametrize("bad_path", [".", "./a.py", "sub/./a.py", "sub//a.py", "sub/"])
+def test_selfmod_recover_rejects_dot_and_noncanonical_paths(tmp_path, bad_path):
+    """M03-04: manifest validation must reject '.' and empty/dot path segments."""
+    _root, _bundle, manifest_path = _recovery_bundle(
+        tmp_path,
+        [{"path": bad_path, "existed_before": False}],
+        {},
+    )
+    with pytest.raises(RuntimeError, match="relative repository path"):
+        selfmod_recover.restore(manifest_path)
+
+
+@pytest.mark.parametrize("create_outside_target", [False, True])
+def test_selfmod_recover_unlinks_outside_pointing_leaf_symlink(tmp_path, create_outside_target):
+    """M03-04: emergency recovery must unlink an outside-pointing leaf symlink without touching its target."""
+    root, _bundle, manifest_path = _recovery_bundle(
+        tmp_path,
+        [{"path": "created.py", "existed_before": False}],
+        {},
+    )
+    outside = tmp_path / "outside-target.py"
+    if create_outside_target:
+        outside.write_text("keep outside\n", encoding="utf-8")
+    link = root / "created.py"
+    try:
+        link.symlink_to(outside)
+    except (OSError, NotImplementedError):
+        pytest.skip("symlinks unavailable on this platform/privilege level")
+
+    selfmod_recover.restore(manifest_path)
+    assert not link.is_symlink() and not link.exists()
+    if create_outside_target:
+        assert outside.read_text(encoding="utf-8") == "keep outside\n"
+
+
+def test_selfmod_recover_replaces_outside_pointing_leaf_symlink_for_existing_file(tmp_path):
+    """M03-04: emergency recovery must atomically replace an outside-pointing leaf symlink."""
+    bundle_dir = tmp_path / "recover-bundle"
+    bundle_dir.mkdir()
+    rec = _existing_record(bundle_dir, "orig.py", "original content\n")
+    root, _bundle, manifest_path = _recovery_bundle(tmp_path, [rec], {})
+    outside = tmp_path / "outside-secret.py"
+    outside.write_text("do not overwrite\n", encoding="utf-8")
+    link = root / "orig.py"
+    try:
+        link.symlink_to(outside)
+    except (OSError, NotImplementedError):
+        pytest.skip("symlinks unavailable on this platform/privilege level")
+
+    selfmod_recover.restore(manifest_path)
+    assert not link.is_symlink()
+    assert link.read_text(encoding="utf-8") == "original content\n"
+    assert outside.read_text(encoding="utf-8") == "do not overwrite\n"
+
+
+def test_selfmod_recover_refuses_symlinked_parent_directory(tmp_path):
+    """M03-04: intermediate symlinked directories must still be rejected."""
+    outside_dir = tmp_path / "outside-dir"
+    outside_dir.mkdir()
+    sentinel = outside_dir / "file.py"
+    sentinel.write_text("outside file\n", encoding="utf-8")
+    root, _bundle, manifest_path = _recovery_bundle(
+        tmp_path,
+        [{"path": "sub/file.py", "existed_before": False}],
+        {},
+    )
+    sub_link = root / "sub"
+    try:
+        sub_link.symlink_to(outside_dir, target_is_directory=True)
+    except (OSError, NotImplementedError):
+        pytest.skip("symlinks unavailable on this platform/privilege level")
+
+    with pytest.raises(RuntimeError, match="symlink|escapes"):
+        selfmod_recover.restore(manifest_path)
+    assert sentinel.read_text(encoding="utf-8") == "outside file\n"
+
+
+def test_in_tree_rollback_and_checks_handle_dangling_symlinks(isolated):
+    """M03-04: in-tree mismatch, probe_digest, and restore must handle dangling symlinks."""
+    from sonder_runtime.adapters.selfmod import backup_restore
+
+    root = repository(isolated, use_git=False)
+    run = plan(root, files=("created_link.py",))
+    selfmod.create_backup(run["id"])
+    selfmod._record_deployed_files(run["id"], root, ["created_link.py"])
+    manifest = selfmod._load_manifest(run["id"])
+
+    link = root / "created_link.py"
+    outside_missing = isolated / "nowhere-outside.py"
+    try:
+        link.symlink_to(outside_missing)
+    except (OSError, NotImplementedError):
+        pytest.skip("symlinks unavailable on this platform/privilege level")
+
+    assert "created_link.py" in selfmod._manifest_live_mismatches(manifest)
+    assert "created_link.py" in selfmod._deployed_file_mismatches(run["id"])
+    with pytest.raises(RuntimeError, match="rollback did not remove"):
+        backup_restore.probe_digest(root, manifest["files"])
+
+    # In-tree restore via selfmod._restore_manifest_files must remove the dangling symlink.
+    selfmod._restore_manifest_files(manifest)
+    assert not link.is_symlink() and not link.exists()
+
+    # And backup_restore.restore_manifest_files must likewise remove a dangling symlink.
+    link.symlink_to(outside_missing)
+    backup_restore.restore_manifest_files(manifest)
+    assert not link.is_symlink() and not link.exists()
+
+
 def test_tested_bytes_are_persisted_and_required_for_later_human_deploy(isolated):
     root = repository(isolated)
     proposed = reviewed(root)

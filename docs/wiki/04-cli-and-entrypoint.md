@@ -254,7 +254,7 @@ child on every platform (`bootstrap_engine.py:444-447`).
 | `sonder-headless.cmd` / `sonder-headless.sh` | Background supervisor for Ollama and the API server: `start` (default), `engine`, `status`, `stop`, `restart`. `sonder-headless-start.cmd`, `-stop.cmd`, `-status.cmd` and `-restart.cmd` are one-word wrappers. |
 | `sonder-launcher.cmd` / `sonder-launcher.sh` | Authenticated start/stop supervisor for mobile apps; see [Mobile host control](../../MOBILE_HOST_CONTROL.md) for the token and TLS setup. `sonder-launcher-autostart.cmd` installs a Windows Startup entry and refuses (exit 2) without `SONDER_LAUNCHER_TOKEN`, `SONDER_LAUNCHER_CERT` and `SONDER_LAUNCHER_KEY` (the cert and key must name existing files). The entry runs `sonder-launcher.cmd --host 0.0.0.0`, so the launcher listens on all interfaces at logon (`sonder-launcher-autostart.cmd:31`). `sonder-launcher-autostart.cmd uninstall` removes the entry. |
 | `sonder-remote.cmd` | Runs `sonder_client.py`, the thin client for a hosted server; see [Client](../../CLIENT.md). |
-| `sonder-safe-update.cmd` | Updates a **git checkout**: refuses outside a git work tree, saves local edits to a uniquely tagged stash, `git fetch origin main`, `git rebase origin/main`, then re-applies the edits. On a failed rebase it aborts and restores the previous revision. Exit 0 updated, 1 failed or restored, 2 updated but the saved edits conflict (stash kept). For signed bundle updates use `update`, see [Update Manager](13-update-manager.md). |
+| `sonder-safe-update.cmd` | Updates a **git checkout**: refuses outside a git work tree, saves local edits to a uniquely tagged stash, `git fetch origin main`, `git rebase origin/main`, then re-applies the edits. On a failed rebase it aborts and restores the previous revision. It drops its backup stash only while holding `sonder-safe-update-stash.lock.d` in the Git common dir, the lock `runtime/safe_update.py` also takes; it waits up to 30 seconds (`SONDER_SAFE_UPDATE_STASH_LOCK_WAIT`), removes a lock older than 300 seconds, and otherwise keeps the stash and says so. Exit 0 updated, 1 failed or restored, 2 updated but the saved edits conflict (stash kept). For signed bundle updates use `update`, see [Update Manager](13-update-manager.md). |
 | `bootstrap-engine.cmd` / `bootstrap-engine.sh` | Wrapper for `bootstrap_engine.py` (flags below). Exit 3 with no Python. |
 | `endless-train.cmd` / `endless-train.sh` | Endless grounded-practice loop (`endless_train.py`) until Ctrl+C or a round with no useful progress; tuned by `SONDER_ENDLESS_*` variables. See [Training](15-training.md). |
 
@@ -263,14 +263,38 @@ child on every platform (`bootstrap_engine.py:444-447`).
 Python, in order: `SONDER_PYTHON`; the engine bundle's bundled Python; the
 checkout's `venv` (`venv\Scripts\python.exe`, or `venv/bin/python3`); then
 `python.exe`/`py.exe` (Windows) or `python3`/`python` (POSIX) on `PATH`
-(`sonder-runtime.cmd:21-28`, `sonder-runtime.sh:43-63`). The engine bundle is
+(`sonder-runtime.cmd:24-82`, `sonder-runtime.sh:43-122`). The engine bundle is
 `SONDER_ENGINE_BUNDLE` if set, else `engine/<platform>/ENGINE-BUNDLE.json` or
-`engine/ENGINE-BUNDLE.json` in the checkout. With a bundle that ships Ollama,
+`engine/ENGINE-BUNDLE.json` in the checkout. Before anything from a bundle is
+selected, the first non-bundled interpreter in that list (`SONDER_PYTHON`, the
+`venv`, or `PATH`) runs `runtime/engine_bundle.py --verify` with `-I -S -B`,
+which checks every file against the exact seal in `ENGINE-BUNDLE.json` (and the
+detached signature when `SONDER_ENGINE_BUNDLE_PUBLIC_KEY` names an Ed25519
+public key). A bundle that fails, or that no such interpreter exists to check,
+is refused: the script prints the reason on stderr, clears `SONDER_PYTHON` and
+`SONDER_OLLAMA_EXE` and returns 4. On a machine with no Python of its own, set
+`SONDER_ENGINE_BUNDLE_ALLOW_UNVERIFIED=1` to run the bundle unverified; the
+script then prints a warning on every launch. A verified bundle's token (a
+digest of the manifest and each sealed file's size and modification time) is
+exported as `SONDER_ENGINE_BUNDLE_VERIFIED`, so the processes the launch
+starts check that nothing changed instead of hashing every file, model blobs
+included, again (`engine_bundle.py` `_load_verified_once`); a process that has
+no matching token hashes the bundle once and remembers it.
+
+Nothing may write into the sealed bundle. `scripts/assemble_engine_bundle.py`
+therefore seals hash-checked bytecode (`compileall --invalidation-mode
+checked-hash`) for every module of the bundled Python: an interpreter loads it
+and never rewrites it, including the runtime's many `python -I` children, which
+ignore `PYTHONDONTWRITEBYTECODE`. The launchers still set
+`PYTHONDONTWRITEBYTECODE=1` when they select the bundled Python, and
+`sonder_headless.py` starts a server on it with `-B`. A bundle assembled before
+sealed bytecode existed fails its check after the first run, with a message
+naming the `__pycache__` file; rebuild it. With a bundle that ships Ollama,
 `SONDER_OLLAMA_EXE` points at it, `OLLAMA_MODELS` defaults to
 `<sonder-home>/ollama-models` and `OLLAMA_NO_CLOUD=1`; otherwise
 `SONDER_OLLAMA_EXE` defaults to the literal `ollama` on Windows
-(`sonder-runtime.cmd:36`) and, on POSIX, to the path `command -v ollama`
-resolves, or empty when none is found (`sonder-runtime.sh:71`). `SONDER_HOME`
+(`sonder-runtime.cmd:90`) and, on POSIX, to the path `command -v ollama`
+resolves, or empty when none is found (`sonder-runtime.sh:130`). `SONDER_HOME`
 defaults to `%LOCALAPPDATA%\sonder` (else `%USERPROFILE%\.sonder`) on
 Windows. On POSIX, `$XDG_DATA_HOME/sonder` wins on every platform, including
 macOS (`sonder-runtime.sh:6-7`); otherwise it is
@@ -379,6 +403,12 @@ Detects RAM/GPU, picks a base model, makes sure the Python dependencies from
 | `--max-system-ram` | `SONDER_MAX_SYSTEM_RAM_GB` | Cap system RAM (GB) used for planning. |
 | `--offline` | off (on when a bundle is present for models) | Never use pip or an Ollama registry. |
 | `--bundle DIR` | auto-discovered | Directory containing `ENGINE-BUNDLE.json`. |
+
+It never runs pip with the bundled Python of a sealed engine bundle: pip would
+change sealed files and every launcher would then refuse the bundle. When that
+runtime does not meet `requirements-runtime.txt` (a different runtime contract
+or drifted pins) it exits 3 and says to rebuild the bundle from this checkout
+with `scripts/assemble_engine_bundle.py`.
 
 Exit codes: `0` ok; `2` Ollama could not be started; `3` Python dependencies
 could not be installed or verified; `4` invalid bundle, model selection or

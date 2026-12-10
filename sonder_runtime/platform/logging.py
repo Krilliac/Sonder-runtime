@@ -470,6 +470,19 @@ class Redactor:
                     pass
             return REDACTION_FAILED
 
+    def redact_value(self, value):
+        """Recursively redact strings, dict keys/values, and list/tuple items."""
+        if isinstance(value, str):
+            return self.redact(value)
+        if isinstance(value, dict):
+            return {
+                self.redact(str(key)): self.redact_value(item)
+                for key, item in value.items()
+            }
+        if isinstance(value, (list, tuple)):
+            return [self.redact_value(item) for item in value]
+        return value
+
 
 def redactor_for_config(config, *, env=None) -> Redactor:
     """Build one redactor for a validated typed configuration.
@@ -550,16 +563,7 @@ class JsonFormatter(logging.Formatter):
         )
 
     def _redact_value(self, value):
-        if isinstance(value, str):
-            return self._redactor.redact(value)
-        if isinstance(value, dict):
-            return {
-                self._redactor.redact(str(key)): self._redact_value(item)
-                for key, item in value.items()
-            }
-        if isinstance(value, (list, tuple)):
-            return [self._redact_value(item) for item in value]
-        return value
+        return self._redactor.redact_value(value)
 
 
 class RedactingTextFormatter(logging.Formatter):
