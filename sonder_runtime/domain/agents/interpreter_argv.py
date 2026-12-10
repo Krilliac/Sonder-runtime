@@ -177,15 +177,55 @@ _DANGEROUS_ENV_EXACT = frozenset({
     "PATH", "PATHEXT", "COMSPEC", "SYSTEMROOT", "WINDIR",
     "PSMODULEPATH", "PSEXECUTIONPOLICYPREFERENCE",
 })
+# Further exact names: toolchain binaries and flag/search-path variables that
+# make a build tool, linker or compiler load or run a chosen program or file,
+# plus home/temp/config roots that redirect dotfile and plugin lookup.
+_DANGEROUS_ENV_EXACT_MORE = frozenset({
+    "HOME", "USERPROFILE", "HOMEDRIVE", "HOMEPATH", "APPDATA", "LOCALAPPDATA",
+    "PROGRAMDATA", "TMPDIR", "TMP", "TEMP",
+    "EDITOR", "VISUAL", "PAGER", "MANPAGER", "BROWSER", "LESSOPEN", "LESSCLOSE",
+    "CDPATH", "MANPATH", "INPUTRC", "HISTFILE", "MAIL", "TERMINFO", "TERMINFO_DIRS",
+    "TERMCAP", "KUBECONFIG", "VIRTUAL_ENV",
+    "GLIBC_TUNABLES", "LIBRARY_PATH", "CPATH", "C_INCLUDE_PATH",
+    "CPLUS_INCLUDE_PATH", "OBJC_INCLUDE_PATH", "INCLUDE", "LIB", "LIBPATH",
+    "TCLLIBPATH", "RUSTFLAGS", "RUSTDOCFLAGS", "CFLAGS", "CXXFLAGS", "CPPFLAGS",
+    "LDFLAGS", "CPP", "AR", "AS", "LD", "NM", "STRIP", "OBJCOPY", "RANLIB",
+    "MAKE", "LEX", "YACC", "RC", "GOENV", "GOROOT", "GOPATH", "GOTOOLCHAIN",
+    "GOPROXY", "GOCACHEPROG", "GOEXPERIMENT", "GOWORK", "GOTMPDIR",
+    "SSL_CERT_FILE", "SSL_CERT_DIR", "REQUESTS_CA_BUNDLE", "CURL_CA_BUNDLE",
+})
 _DANGEROUS_ENV_PREFIXES = (
     "PYTHON", "PERL", "RUBY", "PHP", "LUA_",
     "LD_", "DYLD_", "GIT_", "SSH_", "BASH_FUNC_",
     "SONDER_", "PIP_", "NPM_CONFIG_",
+    "OPENSSL_", "CARGO_", "RUSTC", "RUSTDOC", "RUSTUP_", "CGO_",
+    "XDG_", "GEM_", "BUNDLE", "GTK", "QT_", "R_", "TCL", "TK_", "JULIA_",
+    "LUAROCKS_", "LUA", "NODE_", "NPM_", "YARN_", "PNPM_", "BUN_", "DENO_",
+    "UV_", "POETRY_", "PIPENV_", "PYENV_", "CONDA_", "RBENV_", "NVM_",
+    "JAVA_", "JDK_", "MAVEN_", "GRADLE_", "DOTNET_", "CORECLR_", "COR_",
+    "COMPLUS_", "CMAKE_", "PKG_CONFIG_", "MALLOC_", "POWERSHELL_",
+    "DOCKER_", "KUBE", "CURL_", "SSL_", "NSS_", "GCONV_", "LESS",
+)
+# Suffixes that name options, wrappers, search paths or startup files for some
+# tool (MAVEN_OPTS, ASAN_OPTIONS, CARGO_TARGET_X_RUNNER, FOO_WRAPPER, ...).
+_DANGEROUS_ENV_SUFFIXES = (
+    "_OPTS", "_OPTIONS", "FLAGS", "_RUNNER", "_WRAPPER", "_LINKER", "_PRELOAD",
+    "_HOOKS", "_STARTUP", "_PATH", "_PATHS", "_HOME", "_CONF", "_CONFIG",
+    "_MODULES", "_PROFILE", "_INIT", "_RC", "_PROXY", "_SCRIPT", "_DIRS",
 )
 
 
 def dangerous_env_assignment_name(token: str) -> str:
-    """Return the variable name if ``token`` assigns a dangerous env var, else ''."""
+    """Return the variable name if ``token`` assigns a dangerous env var, else ''.
+
+    This is a denylist, not an allowlist: ordinary application settings
+    (``FOO=1``, ``APP_MODE=test``, ``DEBUG=1``) must keep
+    passing. Matching is case-insensitive on every platform: POSIX names are
+    case-sensitive, but folding refuses more (``path=`` is refused too), which
+    is the safe direction. Anything that loads code, redirects lookup of
+    config/plugins/modules, or wraps a tool is matched by exact name, prefix or
+    suffix above.
+    """
     text = str(token)
     if "=" not in text or text.startswith("-"):
         return ""
@@ -194,7 +234,12 @@ def dangerous_env_assignment_name(token: str) -> str:
     if not key:
         return ""
     upper = key.upper()
-    if upper in _DANGEROUS_ENV_EXACT or upper.startswith(_DANGEROUS_ENV_PREFIXES):
+    if (
+        upper in _DANGEROUS_ENV_EXACT
+        or upper in _DANGEROUS_ENV_EXACT_MORE
+        or upper.startswith(_DANGEROUS_ENV_PREFIXES)
+        or upper.endswith(_DANGEROUS_ENV_SUFFIXES)
+    ):
         return key
     return ""
 

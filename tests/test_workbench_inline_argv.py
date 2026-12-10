@@ -840,3 +840,114 @@ def test_m02_07_build_command_refuses_launcher_prefix(command, is_windows):
 
     plan = interpreter_argv.analyze_build_command(command, stdin_present=False, is_windows=is_windows)
     assert plan.inline_violation
+
+
+# Snapshot of the names and prefixes refused before the env gate was widened
+# (M02-07). A change that drops one of these would weaken an existing refusal.
+_OLD_DANGEROUS_ENV_EXACT = (
+    "NODE_OPTIONS", "NODE_PATH",
+    "BASH_ENV", "ENV", "ZDOTDIR", "FPATH", "PROMPT_COMMAND", "PS4",
+    "SHELLOPTS", "BASHOPTS", "IFS", "SHELL",
+    "__PYVENV_LAUNCHER__",
+    "DLN_LIBRARY_PATH",
+    "AWKPATH", "AWKLIBPATH",
+    "JAVA_TOOL_OPTIONS", "_JAVA_OPTIONS", "JDK_JAVA_OPTIONS", "IBM_JAVA_OPTIONS", "CLASSPATH",
+    "DOTNET_STARTUP_HOOKS", "CORECLR_PROFILER", "CORECLR_PROFILER_PATH",
+    "COR_PROFILER", "COR_PROFILER_PATH", "COMPLUS_STARTUP_HOOKS",
+    "DART_VM_OPTIONS", "RUSTC_WRAPPER", "RUSTC_WORKSPACE_WRAPPER", "GOFLAGS",
+    "CC", "CXX", "GCC_EXEC_PREFIX", "COMPILER_PATH",
+    "MAKEFLAGS", "MFLAGS", "GNUMAKEFLAGS", "MAKEFILES",
+    "CL", "_CL_", "LINK", "_LINK_",
+    "GCONV_PATH", "GETCONF_DIR", "HOSTALIASES", "LOCALDOMAIN", "RES_OPTIONS",
+    "LOCPATH", "NLSPATH",
+    "PATH", "PATHEXT", "COMSPEC", "SYSTEMROOT", "WINDIR",
+    "PSMODULEPATH", "PSEXECUTIONPOLICYPREFERENCE",
+)
+_OLD_DANGEROUS_ENV_PREFIXES = (
+    "PYTHON", "PERL", "RUBY", "PHP", "LUA_",
+    "LD_", "DYLD_", "GIT_", "SSH_", "BASH_FUNC_",
+    "SONDER_", "PIP_", "NPM_CONFIG_",
+)
+
+_NEW_REFUSED_ENV_ASSIGNMENTS = [
+    "OPENSSL_CONF=/tmp/x", "OPENSSL_MODULES=/tmp/x", "CARGO_HOME=/tmp/x",
+    "CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUNNER=/tmp/x", "RUSTFLAGS=-Clink-arg=x",
+    "RUSTDOCFLAGS=--runtool=/tmp/x", "RUSTC_WRAPPER=/tmp/x", "HOME=/tmp/x",
+    "XDG_CONFIG_HOME=/tmp/x", "XDG_DATA_DIRS=/tmp/x", "GEM_HOME=/tmp/x",
+    "GEM_PATH=/tmp/x", "BUNDLE_GEMFILE=/tmp/x", "BUNDLE_PATH=/tmp/x",
+    "RUBYOPT=-r/tmp/x", "GLIBC_TUNABLES=glibc.malloc.check=1", "GTK_MODULES=/tmp/x",
+    "QT_PLUGIN_PATH=/tmp/x", "R_PROFILE=/tmp/x", "R_PROFILE_USER=/tmp/x",
+    "TCLLIBPATH=/tmp/x", "JULIA_LOAD_PATH=/tmp/x", "JULIA_DEPOT_PATH=/tmp/x",
+    "LIBRARY_PATH=/tmp/x", "MAVEN_OPTS=-javaagent:x", "ASAN_OPTIONS=x",
+    "CFLAGS=-fplugin=x", "SOMETOOL_RUNNER=/tmp/x", "SOMETOOL_WRAPPER=/tmp/x",
+    "EDITOR=/tmp/x", "NODE_EXTRA_CA_CERTS=/tmp/x", "SSL_CERT_FILE=/tmp/x",
+    "HTTPS_PROXY=http://x", "USERPROFILE=C:/x", "APPDATA=C:/x",
+]
+
+
+def test_m02_07_widened_env_gate_keeps_every_old_refusal():
+    from sonder_runtime.domain.agents import interpreter_argv
+
+    for name in _OLD_DANGEROUS_ENV_EXACT:
+        for variant in (name, name.lower()):
+            assert interpreter_argv.dangerous_env_assignment_name(variant + "=x") == variant
+    for prefix in _OLD_DANGEROUS_ENV_PREFIXES:
+        for variant in (prefix + "X", (prefix + "x").lower()):
+            assert interpreter_argv.dangerous_env_assignment_name(variant + "=x") == variant
+
+
+@pytest.mark.parametrize("token", _NEW_REFUSED_ENV_ASSIGNMENTS)
+def test_m02_07_env_gate_refuses_code_loading_names(token):
+    from sonder_runtime.domain.agents import interpreter_argv
+
+    name = token.partition("=")[0]
+    assert interpreter_argv.dangerous_env_assignment_name(token) == name
+    assert interpreter_argv.dangerous_env_assignment_name(token.lower()) == name.lower()
+
+
+@pytest.mark.parametrize(
+    "token",
+    ["FOO=1", "APP_MODE=test", "APP_ENV=dev", "LANG=C", "LC_ALL=C", "TZ=UTC", "TERM=xterm",
+     "NO_COLOR=1", "CI=1", "COLUMNS=80", "LINES=24", "FORCE_COLOR=1", "DEBUG=1", "PORT=3000"],
+)
+def test_m02_07_env_gate_still_allows_harmless_names(token):
+    from sonder_runtime.domain.agents import interpreter_argv
+
+    assert interpreter_argv.dangerous_env_assignment_name(token) == ""
+
+
+@pytest.mark.parametrize(
+    ("program", "args"),
+    [
+        ("/usr/bin/env", ["OPENSSL_CONF=/tmp/x", "python", "script.py"]),
+        ("/usr/bin/env", ["RUSTC_WRAPPER=/tmp/x", "cargo", "build"]),
+        ("/usr/bin/env", ["CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUNNER=/tmp/x", "cargo", "test"]),
+        ("/usr/bin/env", ["RUSTFLAGS=-Clinker=/tmp/x", "cargo", "build"]),
+        ("/usr/bin/env", ["HOME=/tmp/x", "git", "status"]),
+        ("/usr/bin/env", ["XDG_CONFIG_HOME=/tmp/x", "ls"]),
+        ("/usr/bin/env", ["GEM_HOME=/tmp/x", "ruby", "script.rb"]),
+        ("/usr/bin/env", ["GLIBC_TUNABLES=x", "ls"]),
+        ("/usr/bin/env", ["R_PROFILE_USER=/tmp/x", "Rscript", "a.R"]),
+        ("/usr/bin/sudo", ["OPENSSL_CONF=/tmp/x", "python", "script.py"]),
+        ("/usr/bin/sudo", ["RUSTC_WRAPPER=/tmp/x", "cargo", "build"]),
+    ],
+)
+def test_m02_07_env_and_sudo_refuse_widened_env_assignments(program, args):
+    from sonder_runtime.domain.agents import interpreter_argv
+
+    with pytest.raises(PermissionError, match="script_run"):
+        workbench._check_program_guards(program, args)
+    verdict, _detail = interpreter_argv.analyze_argv_command(program, args, stdin_present=False)
+    assert verdict == "inline"
+
+
+@pytest.mark.parametrize(
+    "command",
+    ["env OPENSSL_CONF=/tmp/x python script.py", "sudo RUSTC_WRAPPER=/tmp/x cargo build"],
+)
+@pytest.mark.parametrize("is_windows", [False, True])
+def test_m02_07_build_command_refuses_widened_env_prefix(command, is_windows):
+    from sonder_runtime.domain.agents import interpreter_argv
+
+    plan = interpreter_argv.analyze_build_command(command, stdin_present=False, is_windows=is_windows)
+    assert plan.inline_violation
