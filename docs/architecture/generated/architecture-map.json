@@ -38,7 +38,7 @@
   ],
   "layers": [
     {
-      "file_count": 559,
+      "file_count": 560,
       "name": "adapters",
       "python_files": [
         "sonder_runtime/adapters/__init__.py",
@@ -407,6 +407,7 @@
         "sonder_runtime/adapters/persistence/autopilot_store.py",
         "sonder_runtime/adapters/persistence/background_work.py",
         "sonder_runtime/adapters/persistence/batch_store.py",
+        "sonder_runtime/adapters/persistence/bounded_redaction.py",
         "sonder_runtime/adapters/persistence/checkpoint_store.py",
         "sonder_runtime/adapters/persistence/child_migration.py",
         "sonder_runtime/adapters/persistence/composition_store.py",
