@@ -73,7 +73,10 @@ def _leading_assignments(argv):
                 continue
             options_done = True
             if base == "sudo":
-                if not interpreter_argv.sudo_assignment_like(follower):
+                # sudo's own is_envar rule (src/parse_args.c), written out here
+                # rather than calling the guard's helper, so the oracle stays
+                # independent of the code under test.
+                if "=" not in follower or follower[:1] in ("/", "="):
                     break
             elif "=" not in follower:
                 break
