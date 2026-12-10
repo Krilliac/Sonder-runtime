@@ -22,6 +22,12 @@ import sonder_launcher
 # as soon as its condition holds.
 SYNC_TIMEOUT = 30.0
 
+# Client-side socket/urlopen timeouts in the HTTP helpers. This only bounds a hung
+# test; it is not a latency assertion. A loaded runner can take well over a few
+# seconds to answer (journalled replies), and a client that gives up early makes
+# the server hit WinError 10053.
+HTTP_HANG_GUARD_SECONDS = 30
+
 
 def test_linux_group_liveness_ignores_zombie_only_groups(monkeypatch, tmp_path):
     monkeypatch.setattr(sonder_launcher.sys, "platform", "linux")
@@ -214,7 +220,7 @@ def request(url, token="", method="GET", body=None, extra_headers=None):
         data = json.dumps(body).encode()
         headers["Content-Type"] = "application/json"
     req = urllib.request.Request(url, data=data, headers=headers, method=method)
-    with urllib.request.urlopen(req, timeout=3) as response:
+    with urllib.request.urlopen(req, timeout=HTTP_HANG_GUARD_SECONDS) as response:
         return response.status, json.loads(response.read())
 
 
@@ -520,13 +526,13 @@ def test_launcher_rejects_unsafe_http_body_framing(launcher_server):
             headers={"Authorization": "Bearer " + token, **headers},
             method="POST",
         )
-        return urllib.request.urlopen(request_object, timeout=3)
+        return urllib.request.urlopen(request_object, timeout=HTTP_HANG_GUARD_SECONDS)
 
     with pytest.raises(urllib.error.HTTPError) as error:
         raw(b"{}", {})
     assert error.value.code == 415
     parsed = urllib.parse.urlsplit(base)
-    with socket.create_connection((parsed.hostname, parsed.port), timeout=3) as client:
+    with socket.create_connection((parsed.hostname, parsed.port), timeout=HTTP_HANG_GUARD_SECONDS) as client:
         client.sendall(
             (
                 "POST /v1/launcher/start HTTP/1.1\r\n"
@@ -559,7 +565,7 @@ def test_launcher_rejects_unsafe_http_body_framing(launcher_server):
 def test_launcher_rejects_incomplete_request_body(launcher_server):
     base, token, controller = launcher_server
     parsed = urllib.parse.urlsplit(base)
-    with socket.create_connection((parsed.hostname, parsed.port), timeout=3) as client:
+    with socket.create_connection((parsed.hostname, parsed.port), timeout=HTTP_HANG_GUARD_SECONDS) as client:
         client.sendall(
             (
                 "POST /v1/launcher/start HTTP/1.1\r\n"
@@ -2082,7 +2088,7 @@ def test_m01_08_launcher_rejects_duplicate_framing_headers_and_deep_json(
     parsed = urllib.parse.urlsplit(base)
 
     def _raw_exchange(raw_bytes: bytes) -> bytes:
-        with socket.create_connection((parsed.hostname, parsed.port), timeout=3) as client:
+        with socket.create_connection((parsed.hostname, parsed.port), timeout=HTTP_HANG_GUARD_SECONDS) as client:
             client.sendall(raw_bytes)
             out = b""
             while True:
@@ -2186,7 +2192,7 @@ def test_m01_09_launcher_auth_handles_non_ascii_token_headers_without_crashing(
         b"Authorization: Bearer " + b"\xe9" * 32 + b"\r\n",
         b"X-Sonder-Launcher-Token: " + b"\xe9" * 32 + b"\r\n",
     ):
-        with socket.create_connection((parsed.hostname, parsed.port), timeout=3) as client:
+        with socket.create_connection((parsed.hostname, parsed.port), timeout=HTTP_HANG_GUARD_SECONDS) as client:
             client.sendall(
                 b"GET /v1/launcher/status HTTP/1.1\r\n"
                 b"Host: 127.0.0.1\r\n"

@@ -353,7 +353,7 @@ def test_stop_removes_stale_serve_pidfile_for_reused_pid(monkeypatch, tmp_path):
     H.pid_file("sonder_serve").write_text("4567", encoding="ascii")
     monkeypatch.setattr(H, "pid_alive", lambda pid: pid == 4567)
     monkeypatch.setattr(H, "_listener_pids", lambda host, port: [])
-    monkeypatch.setattr(H, "_pid_command_line", lambda pid: '"C:\editor.exe" file.txt')
+    monkeypatch.setattr(H, "_pid_command_line", lambda pid: r'"C:\editor.exe" file.txt')
     _fail_on_kill(monkeypatch)
 
     result = H.stop_pid("sonder_serve", port=11435)
@@ -368,7 +368,7 @@ def test_stop_serve_kills_listener_when_recorded_pid_was_reused(monkeypatch, tmp
     monkeypatch.setattr(H, "pid_alive", lambda pid: pid in (4567, 9001))
     monkeypatch.setattr(H, "_listener_pids", lambda host, port: [9001])
     commands = {
-        4567: '"C:\editor.exe" file.txt',
+        4567: r'"C:\editor.exe" file.txt',
         9001: "python -m sonder_runtime serve 11435",
     }
     monkeypatch.setattr(H, "_pid_command_line", lambda pid: commands[pid])

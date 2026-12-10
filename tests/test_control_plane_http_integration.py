@@ -13,6 +13,11 @@ from sonder_runtime.application.control_plane import (
 from sonder_runtime.bootstrap import app as bootstrap_app
 import sonder_runtime.interfaces.http.serve as serve
 
+# Hang guard for urlopen only, not a latency assertion. The default application
+# graph imports and compiles modules lazily on the first request (about 3.5 s idle),
+# which exceeded 10 s on a loaded runner.
+HTTP_HANG_GUARD_SECONDS = 60
+
 
 def _providers():
     return {name: (lambda name=name: ({"section": name},)) for name in CONTROL_PLANE_SECTIONS}
@@ -36,7 +41,7 @@ def test_production_handler_serves_control_plane_snapshot(monkeypatch):
     thread.start()
     try:
         url = f"http://127.0.0.1:{httpd.server_address[1]}/v1/admin/control-plane"
-        with urllib.request.urlopen(url, timeout=10) as response:
+        with urllib.request.urlopen(url, timeout=HTTP_HANG_GUARD_SECONDS) as response:
             payload = json.loads(response.read())
         assert response.status == 200
         assert payload["snapshot"]["sections"]["health"]["count"] == 1
@@ -64,7 +69,7 @@ def test_production_handler_rejects_non_admin_control_plane_access(monkeypatch):
     try:
         url = f"http://127.0.0.1:{httpd.server_address[1]}/v1/admin/control-plane"
         try:
-            urllib.request.urlopen(url, timeout=10)
+            urllib.request.urlopen(url, timeout=HTTP_HANG_GUARD_SECONDS)
         except urllib.error.HTTPError as error:
             assert error.code == 403
         else:
@@ -92,7 +97,7 @@ def test_production_handler_fails_closed_when_service_is_absent(monkeypatch):
     try:
         url = f"http://127.0.0.1:{httpd.server_address[1]}/v1/admin/control-plane"
         try:
-            urllib.request.urlopen(url, timeout=10)
+            urllib.request.urlopen(url, timeout=HTTP_HANG_GUARD_SECONDS)
         except urllib.error.HTTPError as error:
             assert error.code == 503
             assert json.loads(error.read()) == {"error": "control_plane_unavailable"}
@@ -123,7 +128,7 @@ def test_default_application_graph_serves_control_plane(monkeypatch, tmp_path):
     thread.start()
     try:
         url = f"http://127.0.0.1:{httpd.server_address[1]}/v1/admin/control-plane"
-        with urllib.request.urlopen(url, timeout=10) as response:
+        with urllib.request.urlopen(url, timeout=HTTP_HANG_GUARD_SECONDS) as response:
             payload = json.loads(response.read())
         assert response.status == 200
         assert payload["snapshot"]["sections"]["plans"]["records"] == []

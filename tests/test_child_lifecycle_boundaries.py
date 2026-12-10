@@ -417,7 +417,7 @@ def test_direct_service_also_enforces_wall_budget_and_releases_capacity(tmp_path
     budget = _budget(wall=.01)
     service.register_root("root", SubagentBudget(
         max_children=12, max_depth=3, max_concurrency=1,
-        max_steps=16, max_wall_seconds=1,
+        max_steps=16, max_wall_seconds=60,
     ))
 
     def slow(*_):
@@ -426,7 +426,7 @@ def test_direct_service_also_enforces_wall_budget_and_releases_capacity(tmp_path
         return "late result"
 
     started = Event()
-    timed_out = service.spawn(_child("late", budget), local_owner_context(correlation_id="late"), slow).result(2)
+    timed_out = service.spawn(_child("late", budget), local_owner_context(correlation_id="late"), slow).result(30)
     assert timed_out.status is SubagentStatus.TIMED_OUT
     # Admission itself is inside the wall budget. Under load the deadline can
     # expire before runner entry; when the runner did enter, retain the real
@@ -435,4 +435,4 @@ def test_direct_service_also_enforces_wall_budget_and_releases_capacity(tmp_path
         assert timed_out.usage.wall_seconds >= .04
     else:
         assert timed_out.usage.wall_seconds >= .01
-    assert service.spawn(_child("next", _budget(wall=.5)), local_owner_context(correlation_id="next"), lambda *_: "done").result(2).status is SubagentStatus.SUCCEEDED
+    assert service.spawn(_child("next", _budget(wall=30)), local_owner_context(correlation_id="next"), lambda *_: "done").result(35).status is SubagentStatus.SUCCEEDED

@@ -17,6 +17,9 @@ from sonder_runtime.adapters.security.control_plane_paths import (
     live_control_plane_inventory,
 )
 
+# Hang guard only: no test here expects a client timeout, and loaded runners can stall a loopback reply.
+_HTTP_HANG_GUARD_S = 30
+
 
 def _reset_test_wire_admission():
     """Keep independent loopback-server fixtures out of one peer rate window."""
@@ -605,7 +608,7 @@ def http_control(control, monkeypatch):
 def request(port, method, path, body=None, headers=None):
     import http.client
 
-    conn = http.client.HTTPConnection("127.0.0.1", port, timeout=5)
+    conn = http.client.HTTPConnection("127.0.0.1", port, timeout=_HTTP_HANG_GUARD_S)
     encoded = json.dumps(body).encode() if body is not None else None
     conn.request(method, path, encoded, headers or {})
     response = conn.getresponse()
@@ -792,7 +795,7 @@ def test_duplicate_header_and_json_rejected_actual_wire(http_control):
         "Authorization",
         "Content-Length",
     ):
-        conn = http.client.HTTPConnection("127.0.0.1", port, timeout=5)
+        conn = http.client.HTTPConnection("127.0.0.1", port, timeout=_HTTP_HANG_GUARD_S)
         body = b"{}"
         conn.putrequest("POST", "/v1/app-control/enroll")
         fields = {
@@ -811,7 +814,7 @@ def test_duplicate_header_and_json_rejected_actual_wire(http_control):
         assert response.status == 400
         response.read()
         conn.close()
-    conn = http.client.HTTPConnection("127.0.0.1", port, timeout=5)
+    conn = http.client.HTTPConnection("127.0.0.1", port, timeout=_HTTP_HANG_GUARD_S)
     conn.request(
         "POST",
         "/v1/app-control/enroll",
@@ -1082,7 +1085,7 @@ def test_all_private_method_errors_are_noncacheable(http_control):
 
     port, token, _ = http_control
     for method in ("PUT", "DELETE", "PATCH"):
-        conn = http.client.HTTPConnection("127.0.0.1", port, timeout=5)
+        conn = http.client.HTTPConnection("127.0.0.1", port, timeout=_HTTP_HANG_GUARD_S)
         conn.request(
             method,
             "/v1/app-control/enroll",
