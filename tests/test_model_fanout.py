@@ -1164,10 +1164,13 @@ def test_fanout_redacts_partial_prompt_echoes_in_a_different_order():
     assert redacted.count("<redacted prompt>") == 2
 
 
-def test_fanout_redaction_has_a_bounded_repetitive_input_fallback():
+def test_fanout_redaction_handles_repetitive_input_exactly_without_fallback():
+    # The whole answer is one long echo of the prompt's run of "a"s, so the
+    # linear scan replaces it with a single marker instead of the old
+    # whole-answer budget fallback.
     redacted = server._fanout_redact_prompt_echo("a" * 64_000, ("a" * 15_999) + "b")
 
-    assert redacted == "<redacted fanout answer>"
+    assert redacted == "<redacted prompt>"
 
 
 def test_fanout_keeps_answers_without_verbatim_prompt_material():

@@ -99,9 +99,9 @@ def test_a_repeated_aligned_block_does_not_hide_a_separate_echoed_run():
 FALLBACK = "<redacted fanout answer>"
 
 
-# Reference implementation: the pre-pair-budget algorithm, kept verbatim so the
-# differential test can prove the bounded version agrees whenever it does not
-# fall back.
+# Reference implementation: 7b063c0ea's seed-and-extend scan (before the pair
+# budget and before the linear rewrite), kept verbatim so the differential
+# tests can prove the linear scan agrees with it whenever it finishes.
 def _reference_redact_prompt_echo(value: object, prompt: object) -> str:
     """Remove verbatim request material before a durable receipt is written.
 
@@ -221,41 +221,384 @@ def _reference_redact_prompt_echo(value: object, prompt: object) -> str:
     return "".join(parts)
 
 
-def test_adversarial_repetition_is_bounded_in_time():
-    for size, limit in ((24_000, 1.0), (96_000, 1.5)):
-        question = "ABCDEFGHIJKL" * (size // 12)
-        response = "ABCDEFGHIJKL#" * (size // 13)
-        started = time.perf_counter()
-        result = fanout_redaction.redact_prompt_echo(response, question)
-        elapsed = time.perf_counter() - started
-        assert result == FALLBACK
-        assert elapsed < limit, (size, elapsed)
+# ---------------------------------------------------------------------------
+# Generators shared by the differential, no-fallback and timing tests.
+
+_SMALL_ALPHABETS = ("ab", "abc", "abcd1", "abcdefgh", "ab1 \n", "a1_.-x \n", "aB9:", "tokenx1 ", "secretk9\n -")
+_SMALL_WORDS = (
+    "token", "Secret", "api_key", "apikey", "API-KEY", "password", "bearer", "authorization",
+    "secretoken", "x9K2mQ7z", "AKIAIOSFODNN7EXAMPLE", "\n", " ", "=", "123", "abcdefghijklmnop0",
+)
 
 
-def test_bounded_redaction_matches_reference_when_not_exhausted():
-    rng = random.Random(1207)
-    compared = 0
-    for _ in range(2000):
-        alphabet = rng.choice(["ab", "abc", "abcd1", "abcdefgh"])
-        question = "".join(rng.choice(alphabet) for _ in range(rng.randint(8, 140)))
-        pieces = []
-        for _ in range(rng.randint(1, 6)):
-            if rng.random() < 0.6:
-                start = rng.randrange(len(question))
-                pieces.append(question[start:start + rng.randint(4, 60)])
-            else:
-                pieces.append("".join(rng.choice(alphabet) for _ in range(rng.randint(1, 20))))
-        response = "".join(pieces)
-        new = fanout_redaction.redact_prompt_echo(response, question)
-        old = _reference_redact_prompt_echo(response, question)
-        if new != FALLBACK:
-            assert new == old, (question, response)
-            compared += 1
+def _small_case(rng):
+    if rng.random() < 0.6:
+        alphabet = rng.choice(_SMALL_ALPHABETS)
+        question = "".join(rng.choice(alphabet) for _ in range(rng.randint(8, 200)))
+    else:
+        words = _SMALL_WORDS + (rng.choice(_SMALL_ALPHABETS),)
+        question = "".join(rng.choice(words) for _ in range(rng.randint(2, 40)))
+    pieces = []
+    for _ in range(rng.randint(1, 7)):
+        if rng.random() < 0.6:
+            start = rng.randrange(len(question))
+            pieces.append(question[start:start + rng.randint(4, 60)])
+        elif rng.random() < 0.5:
+            pieces.append(rng.choice(_SMALL_WORDS))
         else:
-            assert old == FALLBACK or len(question) * len(response) > 5_000
-    assert compared > 1500
+            alphabet = rng.choice(_SMALL_ALPHABETS)
+            pieces.append("".join(rng.choice(alphabet) for _ in range(rng.randint(1, 20))))
+    return question, "".join(pieces)
 
 
-def test_credential_echo_still_redacted_after_pair_budget():
-    prompt = "token=abc12345 rotate it"
-    assert "abc12345" not in fanout_redaction.redact_prompt_echo("here: token=abc12345 ok", prompt)
+def _cpp_lines(rng, vocabulary, count, *, digits, comment=False):
+    """C++-like lines nested up to 20 spaces deep; identifiers come only from ``vocabulary``.
+
+    With ``comment`` every line ends in a ``// word`` comment, so no line end
+    (and so no newline-plus-indentation run) matches an uncommented line's.
+    """
+    lines, depth = [], 1
+    for _ in range(count):
+        indent = "    " * depth
+        name = "_".join(rng.choice(vocabulary) for _ in range(rng.randint(1, 3)))
+        call = f"{rng.choice(vocabulary)}({rng.choice(vocabulary)}, {rng.choice(vocabulary)})"
+        if digits:
+            call = call[:-1] + f", {rng.randint(0, 99999)})"
+        roll = rng.random()
+        if roll < 0.2 and depth < 5:
+            lines.append(f"{indent}if ({name}->{call}) {{")
+            depth += 1
+        elif roll < 0.35 and depth > 1:
+            depth -= 1
+            lines.append("    " * depth + f"}} // {name}")
+        else:
+            lines.append(f"{indent}{name} = {call};")
+        if comment:
+            lines[-1] += " // " + rng.choice(vocabulary)
+    return lines
+
+
+def _log_lines(rng, count):
+    return [
+        f"2026-12-09T10:{i // 60 % 60:02d}:{i % 60:02d}.{i % 1000:03d}Z INFO  [sonder.fanout.worker] "
+        f"run_id=r{i % 7} model=qwen-{i % 3} status=ok elapsed_ms={rng.randint(10, 9999)}"
+        for i in range(count)
+    ]
+
+
+def _json_lines(rng, count):
+    import json
+
+    items = [
+        {"id": i, "name": f"item-{i}", "enabled": bool(i % 2), "tags": ["alpha", "beta"],
+         "config": {"timeout_ms": 5000, "retries": rng.randint(1, 5), "endpoint": f"/api/v1/items/{i}"}}
+        for i in range(count)
+    ]
+    return json.dumps({"items": items}, indent=2).split("\n")
+
+
+def _quote_and_edit(rng, prompt_lines, target, *, fresh=()):
+    """An answer that quotes runs of prompt lines, edits some of them, and adds new text."""
+    out = ["I reviewed the code. Changes below.\n"]
+    while sum(map(len, out)) < target:
+        first = rng.randrange(len(prompt_lines))
+        chunk = list(prompt_lines[first:first + rng.randint(2, 12)])
+        for index, line in enumerate(chunk):
+            roll = rng.random()
+            if roll < 0.15:
+                chunk[index] = line.replace("=", "= ")
+            elif roll < 0.25 and fresh:
+                cut = rng.randrange(len(line) + 1)
+                chunk[index] = line[:cut] + rng.choice(fresh) + line[cut:]
+        out.append("```\n" + "\n".join(chunk) + "\n```\nThis block should be refactored.\n")
+    return "".join(out)
+
+
+def _realistic_cases(rng, prompt_chars, answer_chars):
+    vocabulary = ["alpha", "beta", "gamma", "delta", "items", "count", "value", "frame", "cache", "index"]
+    cpp = "\n".join(_cpp_lines(rng, vocabulary, prompt_chars // 20, digits=True))[:prompt_chars]
+    log = "\n".join(_log_lines(rng, prompt_chars // 80))[:prompt_chars]
+    data = "\n".join(_json_lines(rng, prompt_chars // 150))[:prompt_chars]
+    for name, prompt in (("cpp", cpp), ("log", log), ("json", data)):
+        lines = prompt.split("\n")
+        yield name + "/quote", prompt, _quote_and_edit(rng, lines, answer_chars, fresh=("tmp", "x7", "next"))
+        rewritten = "\n".join(line + "  // changed" if rng.random() < 0.1 else line for line in lines)
+        yield name + "/rewrite", prompt, "Here is the updated file:\n\n```\n" + rewritten[:answer_chars] + "\n```\n"
+
+
+def _shares_24_chars(prompt, answer):
+    """Independent check: any common substring of 24+ chars contains a common 24-gram."""
+    grams = {prompt[i:i + 24] for i in range(len(prompt) - 23)}
+    return any(answer[i:i + 24] in grams for i in range(len(answer) - 23))
+
+
+def _redact_24_grams(prompt, answer):
+    """Independent oracle for the 24+ char rule: cover every answer 24-gram found in the prompt."""
+    grams = {prompt[i:i + 24] for i in range(len(prompt) - 23)}
+    covered = [False] * len(answer)
+    for i in range(len(answer) - 23):
+        if answer[i:i + 24] in grams:
+            covered[i:i + 24] = [True] * 24
+    parts, index = [], 0
+    while index < len(answer):
+        if covered[index]:
+            while index < len(answer) and covered[index]:
+                index += 1
+            parts.append("<redacted prompt>")
+        else:
+            parts.append(answer[index])
+            index += 1
+    return "".join(parts)
+
+
+def _brute_force_redaction(rendered, question):
+    """Independent oracle: the redaction rule written out over every answer substring."""
+    if not question or not rendered:
+        return rendered
+    if question in rendered:
+        return rendered.replace(question, "<redacted prompt>")
+    if len(question) < 8 or len(rendered) < 8:
+        return rendered
+    seeds = {pos for positions in fanout_redaction._credential_seed_positions(question, 8).values() for pos in positions}
+    blocks = range(0, len(question) - 11, 12)
+    covered = [False] * len(rendered)
+    for start in range(len(rendered)):
+        for end in range(start + 8, len(rendered) + 1):
+            fragment, width = rendered[start:end], end - start
+            occurrence = question.find(fragment)
+            if occurrence < 0:
+                break
+            if width >= 24:
+                covered[start:end] = [True] * width
+                continue
+            if not (fanout_redaction._LABELED_SECRET.search(fragment) or fanout_redaction._has_compact_credential(fragment)):
+                continue
+            while occurrence >= 0:
+                if any(occurrence <= block <= occurrence + width - 12 for block in blocks) or any(
+                    occurrence <= seed <= occurrence + width - 8 for seed in seeds
+                ):
+                    covered[start:end] = [True] * width
+                    break
+                occurrence = question.find(fragment, occurrence + 1)
+    parts, index = [], 0
+    while index < len(rendered):
+        if covered[index]:
+            while index < len(rendered) and covered[index]:
+                index += 1
+            parts.append("<redacted prompt>")
+        else:
+            parts.append(rendered[index])
+            index += 1
+    return "".join(parts)
+
+
+# ---------------------------------------------------------------------------
+# 1. Differential: the linear scan equals 7b063c0ea's scan whenever that one
+#    finished. Every echo of 24+ chars contains a whole aligned 12-char prompt
+#    block, so the old scan reached all of them, and the 8-23 char rule is the
+#    same rule; no case may differ, so equality (not just "new redacts more")
+#    is asserted.
+
+
+def test_linear_redaction_equals_the_reference_on_random_small_cases():
+    rng = random.Random(1207)
+    compared = fallbacks = 0
+    for _ in range(2500):
+        question, response = _small_case(rng)
+        old = _reference_redact_prompt_echo(response, question)
+        new = fanout_redaction.redact_prompt_echo(response, question)
+        assert new != FALLBACK
+        if old == FALLBACK:
+            fallbacks += 1
+            continue
+        assert new == old, (question, response)
+        compared += 1
+    assert compared + fallbacks == 2500
+    assert compared >= 2400
+
+
+def test_linear_redaction_equals_the_reference_on_realistic_cases():
+    rng = random.Random(916)
+    compared = 0
+    for _ in range(4):
+        for name, question, response in _realistic_cases(rng, 2_000, 2_500):
+            old = _reference_redact_prompt_echo(response, question)
+            new = fanout_redaction.redact_prompt_echo(response, question)
+            assert old != FALLBACK, name
+            assert new == old, name
+            assert new != response, name
+            compared += 1
+    assert compared == 24
+
+
+def test_linear_redaction_matches_a_brute_force_oracle():
+    rng = random.Random(4242)
+    compared = 0
+    for _ in range(400):
+        question, response = _small_case(rng)
+        response = response[:120]
+        assert fanout_redaction.redact_prompt_echo(response, question) == _brute_force_redaction(response, question), (
+            question, response,
+        )
+        compared += 1
+    assert compared == 400
+
+
+def test_credential_starts_agree_with_the_credential_predicates():
+    # The scan decides "looks like a credential" for every fragment through
+    # _credential_starts; it must agree with the two predicates it replaces,
+    # including a Unicode digit (\d) and a case-folded label (Kelvin sign K).
+    rng = random.Random(77)
+    alphabet = "ab1_.:-+ \n=٣" + "tokenseclaplyw"
+    words = (
+        "token", "toKen", "SECRET", "api key", "api-key", "apikey", "paſſword", "bearer", "autho",
+        "rization", "abcdefgh",
+    )
+    checked = 0
+    for _ in range(250):
+        pieces = (rng.choice(alphabet) if rng.random() < 0.7 else rng.choice(words) for _ in range(rng.randint(1, 30)))
+        text = "".join(pieces)[:60]
+        starts = fanout_redaction._credential_starts(text)
+        for end in range(len(text) + 1):
+            for start in range(end + 1):
+                fragment = text[start:end]
+                expected = bool(
+                    fanout_redaction._LABELED_SECRET.search(fragment) or fanout_redaction._has_compact_credential(fragment)
+                )
+                assert (start <= starts[end]) == expected, (text, start, end)
+                checked += 1
+    assert checked > 50_000
+
+
+# ---------------------------------------------------------------------------
+# 2. No whole-answer fallback for ordinary answers.
+
+_PROMPT_WORDS = ["alpha", "beta", "gamma", "delta", "epsilon", "items", "frame", "cache", "index", "layer", "joint", "mesh"]
+_ANSWER_WORDS = ["north", "south", "orbit", "pulse", "quark", "rover", "sonar", "tundra", "umbra", "vortex", "wharf", "zenith"]
+
+
+def test_new_deeply_indented_code_is_returned_unredacted():
+    rng = random.Random(5)
+    question = "\n".join(_cpp_lines(rng, _PROMPT_WORDS, 1_200, digits=False))[:16_000]
+    response = "\n".join(_cpp_lines(rng, _ANSWER_WORDS, 1_200, digits=False, comment=True))[:27_000]
+    assert len(question) == 16_000 and len(response) == 27_000
+    # Preconditions, checked independently of the code under test: nothing of
+    # 24+ chars is shared, and there is no digit or secret label, so nothing
+    # in the answer can qualify for redaction.
+    assert not _shares_24_chars(question, response)
+    assert not any(ch.isdigit() for ch in response)
+    assert fanout_redaction._LABELED_SECRET.search(response) is None
+    # The old scan exhausted its budget on the shared indentation and wiped it.
+    assert _reference_redact_prompt_echo(response, question) == FALLBACK
+    assert fanout_redaction.redact_prompt_echo(response, question) == response
+
+
+def test_a_quoting_answer_redacts_exactly_the_long_echoes():
+    rng = random.Random(6)
+    question = "\n".join(_cpp_lines(rng, _PROMPT_WORDS, 1_200, digits=False))[:16_000]
+    response = _quote_and_edit(rng, question.split("\n"), 9_000, fresh=tuple(_ANSWER_WORDS))
+    assert len(question) == 16_000 and len(response) >= 9_000
+    # No digits and no labels, so the 8-23 char credential rule cannot fire and
+    # the expected text is exactly the 24-gram oracle's.
+    assert not any(ch.isdigit() for ch in question + response)
+    assert fanout_redaction._LABELED_SECRET.search(question + response) is None
+    expected = _redact_24_grams(question, response)
+    redacted = fanout_redaction.redact_prompt_echo(response, question)
+    assert redacted == expected
+    assert redacted.count("<redacted prompt>") > 20
+    assert "This block should be refactored." in redacted
+    assert redacted != FALLBACK
+
+
+# ---------------------------------------------------------------------------
+# 3. Linear time. One generous wall-clock limit; this box measures well under
+#    0.2 s for each case, and CI (about 1.6x slower) allows 5 s per test.
+
+TIME_LIMIT_SECONDS = 3.0
+
+
+def _timed(response, question):
+    started = time.perf_counter()
+    result = fanout_redaction.redact_prompt_echo(response, question)
+    return result, time.perf_counter() - started
+
+
+def test_adversarial_repetition_runs_in_linear_time_without_fallback():
+    question = "ABCDEFGHIJKL" * (16_000 // 12)
+    response = "ABCDEFGHIJKL#" * (96_000 // 13)
+    result, elapsed = _timed(response, question)
+    # Every echo is 12 chars and none looks like a credential: nothing to redact.
+    assert result == response
+    assert elapsed < TIME_LIMIT_SECONDS, elapsed
+
+
+def test_base64_like_repetition_runs_in_linear_time_without_fallback():
+    result, elapsed = _timed("A" * 96_000, "A" * 16_000)
+    assert result == "<redacted prompt>" * 6
+    assert elapsed < TIME_LIMIT_SECONDS, elapsed
+    # Not a whole-prompt echo, so the automaton does the work.
+    result, elapsed = _timed("A" * 96_000, "A" * 15_999 + "B")
+    assert result == "<redacted prompt>"
+    assert elapsed < TIME_LIMIT_SECONDS, elapsed
+
+
+def test_dense_short_credential_echoes_run_in_linear_time():
+    import base64
+
+    rng = random.Random(8)
+    blob = base64.b64encode(bytes(rng.randrange(256) for _ in range(12_000))).decode()
+    question = "\n".join(blob[i:i + 76] for i in range(0, len(blob), 76))[:16_000]
+    pieces = []
+    while sum(map(len, pieces)) < 96_000:
+        start = rng.randrange(len(question) - 23)
+        pieces.append(question[start:start + rng.randint(8, 23)] + "#")
+    response = "".join(pieces)
+    result, elapsed = _timed(response, question)
+    assert result != FALLBACK
+    assert "<redacted prompt>" in result
+    assert elapsed < TIME_LIMIT_SECONDS, elapsed
+
+
+def test_prompt_size_cap_is_a_documented_hard_limit():
+    question = "q" * 64_000 + "!"
+    assert fanout_redaction.redact_prompt_echo("an answer that echoes nothing at all", question) == FALLBACK
+    # Up to the cap the prompt is scanned normally.
+    tail = "-".join(f"w{i}" for i in range(12_000))[:64_000]
+    assert len(tail) == 64_000
+    assert fanout_redaction.redact_prompt_echo("nothing echoed here, fine", tail) == "nothing echoed here, fine"
+    assert fanout_redaction.redact_prompt_echo("x " + tail[100:140] + " y", tail) == "x <redacted prompt> y"
+
+
+# ---------------------------------------------------------------------------
+# 4. Short credential echoes (8-23 chars) are still redacted, now also inside
+#    long repetitive answers that used to take the whole-answer fallback.
+
+_CREDENTIAL_CASES = (
+    ("token=abc12345 rotate it", "token=abc12345", "abc12345"),
+    (" AKIAIOSFODNN7EXAMPLE check this", "AKIAIOSFODNN7EXAMPLE", "AKIAIOSFODNN7EXAMPLE"),
+    ("Use code Ab9xK2mQ7z now", "Ab9xK2mQ7z", "Ab9xK2mQ7z"),
+    (" x9K2mQ7z !", "x9K2mQ7z", "x9K2mQ7z"),
+    ("please rotate password=mysecretphrase tomorrow", "password=mysecretphrase", "mysecretphrase"),
+)
+
+
+def test_credential_echoes_are_redacted():
+    for prompt, echoed, secret in _CREDENTIAL_CASES:
+        assert 8 <= len(echoed) < 24
+        out = fanout_redaction.redact_prompt_echo(f"here: {echoed} ok", prompt)
+        assert secret not in out, prompt
+        assert "<redacted prompt>" in out, prompt
+        assert out == _reference_redact_prompt_echo(f"here: {echoed} ok", prompt), prompt
+
+
+def test_credential_echoes_are_redacted_inside_long_repetitive_answers():
+    filler = "        value = compute(value);\n" * 2_000
+    for prompt, echoed, secret in _CREDENTIAL_CASES:
+        question = filler[:12_000] + prompt
+        response = filler[:30_000] + "Found " + echoed + " in it.\n" + filler[:30_000]
+        out = fanout_redaction.redact_prompt_echo(response, question)
+        assert out != FALLBACK
+        assert secret not in out, prompt
+        # The shared filler is a 24+ char echo and is redacted too; the new
+        # words around the credential survive (a shared space may go with it).
+        assert "Found" in out and "in it." in out, prompt
