@@ -840,3 +840,301 @@ def test_m02_07_build_command_refuses_launcher_prefix(command, is_windows):
 
     plan = interpreter_argv.analyze_build_command(command, stdin_present=False, is_windows=is_windows)
     assert plan.inline_violation
+
+
+# Snapshot of the names and prefixes refused before the env gate was widened
+# (M02-07). A change that drops one of these would weaken an existing refusal.
+_OLD_DANGEROUS_ENV_EXACT = (
+    "NODE_OPTIONS", "NODE_PATH",
+    "BASH_ENV", "ENV", "ZDOTDIR", "FPATH", "PROMPT_COMMAND", "PS4",
+    "SHELLOPTS", "BASHOPTS", "IFS", "SHELL",
+    "__PYVENV_LAUNCHER__",
+    "DLN_LIBRARY_PATH",
+    "AWKPATH", "AWKLIBPATH",
+    "JAVA_TOOL_OPTIONS", "_JAVA_OPTIONS", "JDK_JAVA_OPTIONS", "IBM_JAVA_OPTIONS", "CLASSPATH",
+    "DOTNET_STARTUP_HOOKS", "CORECLR_PROFILER", "CORECLR_PROFILER_PATH",
+    "COR_PROFILER", "COR_PROFILER_PATH", "COMPLUS_STARTUP_HOOKS",
+    "DART_VM_OPTIONS", "RUSTC_WRAPPER", "RUSTC_WORKSPACE_WRAPPER", "GOFLAGS",
+    "CC", "CXX", "GCC_EXEC_PREFIX", "COMPILER_PATH",
+    "MAKEFLAGS", "MFLAGS", "GNUMAKEFLAGS", "MAKEFILES",
+    "CL", "_CL_", "LINK", "_LINK_",
+    "GCONV_PATH", "GETCONF_DIR", "HOSTALIASES", "LOCALDOMAIN", "RES_OPTIONS",
+    "LOCPATH", "NLSPATH",
+    "PATH", "PATHEXT", "COMSPEC", "SYSTEMROOT", "WINDIR",
+    "PSMODULEPATH", "PSEXECUTIONPOLICYPREFERENCE",
+)
+_OLD_DANGEROUS_ENV_PREFIXES = (
+    "PYTHON", "PERL", "RUBY", "PHP", "LUA_",
+    "LD_", "DYLD_", "GIT_", "SSH_", "BASH_FUNC_",
+    "SONDER_", "PIP_", "NPM_CONFIG_",
+)
+
+_NEW_REFUSED_ENV_ASSIGNMENTS = [
+    "OPENSSL_CONF=/tmp/x", "OPENSSL_MODULES=/tmp/x", "RUSTC_WRAPPER=/tmp/x",
+    "RUSTFLAGS=-Clink-arg=x", "RUSTDOCFLAGS=--runtool=/tmp/x",
+    "CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUNNER=/tmp/x",
+    "CFLAGS=-fplugin=x", "MAKEFLAGS=x", "GOFLAGS=-toolexec=x", "CC=/tmp/x", "CXX=/tmp/x",
+    "FC=/tmp/x", "F77=/tmp/x", "OBJC=/tmp/x", "M4=/tmp/x", "SED=/tmp/x", "AWK=/tmp/x",
+    "INSTALL=/tmp/x", "LIBTOOL=/tmp/x", "WINDRES=/tmp/x", "BISON=/tmp/x", "FLEX=/tmp/x",
+    "RC=/tmp/x", "CPP=/tmp/x", "AR=/tmp/x", "AS=/tmp/x", "LD=/tmp/x", "NM=/tmp/x",
+    "STRIP=/tmp/x", "OBJCOPY=/tmp/x", "RANLIB=/tmp/x", "MAKE=/tmp/x", "LEX=/tmp/x",
+    "YACC=/tmp/x",
+    "JAVA_OPTS=-javaagent:x", "JAVA_TOOL_OPTIONS=-javaagent:x", "MAVEN_OPTS=-javaagent:x",
+    "ASAN_OPTIONS=x", "SOMETOOL_RUNNER=/tmp/x", "SOMETOOL_WRAPPER=/tmp/x",
+    "SOMETOOL_LAUNCHER=/tmp/x", "SOMETOOL_LINKER=/tmp/x", "SOMETOOL_PRELOAD=/tmp/x",
+    "SOMETOOL_HOOKS=/tmp/x", "FEATURE_FLAGS=1",
+    "SUDO_ASKPASS=/tmp/x", "SUDO_EDITOR=/tmp/x", "RSYNC_RSH=/tmp/x", "CVS_RSH=/tmp/x",
+    "SVN_SSH=/tmp/x", "HGEDITOR=/tmp/x", "PSQL_PAGER=/tmp/x", "CCACHE_PREFIX=/tmp/x",
+    "GROFF_COMMAND_PREFIX=/tmp/x", "GIT_SSH_COMMAND=/tmp/x", "SOMETOOL_COMMAND=/tmp/x",
+    "ELECTRON_RUN_AS_NODE=1", "VIMINIT=x", "EXINIT=x", "CONFIG_SHELL=/tmp/x",
+    "EDITOR=/tmp/x", "VISUAL=/tmp/x", "PAGER=/tmp/x", "MANPAGER=/tmp/x", "BROWSER=/tmp/x",
+    "FCEDIT=/tmp/x", "LESSOPEN=x", "LESSCLOSE=x", "GLIBC_TUNABLES=glibc.malloc.check=1",
+    "MAKESHELL=/tmp/x", "BAZEL_SH=/tmp/x", "DIFF_PROGRAM=/tmp/x", "TERMINAL=/tmp/x",
+    "GOCACHEPROG=/tmp/x", "GCONV_PATH=/tmp/x", "NPM_CONFIG_SCRIPT_SHELL=/tmp/x",
+    "YARN_FOO=x", "PNPM_FOO=x", "CORECLR_PROFILER=x", "COR_X=x",
+    "COMPLUS_X=x", "RUBYOPT=-r/tmp/x", "NPM_CONFIG_SCRIPT_SHELL=/tmp/x",
+    "CCACHE_PREFIX_CPP=/tmp/x", "CCACHE_COMPILERCHECK=/tmp/x",
+    "KUBECTL_EXTERNAL_DIFF=/tmp/x", "HGMERGE=/tmp/x", "LESSEDIT=x",
+    "CARGO_BUILD_RUSTC=/tmp/x", "CARGO_BUILD_RUSTDOC=/tmp/x",
+    "CARGO_BUILD_RUSTC_WRAPPER=/tmp/x", "CCACHE_COMPILER=/tmp/x", "CXXCPP=/tmp/x",
+    "PKG_CONFIG=/tmp/x", "OBJDUMP=/tmp/x", "READELF=/tmp/x", "DLLTOOL=/tmp/x", "MT=/tmp/x",
+    "CCAS=/tmp/x", "CC_FOR_TARGET=/tmp/x", "GCCGO=/tmp/x", "R_BROWSER=/tmp/x",
+    "UV_PYTHON=/tmp/x", "PYTEST_ADDOPTS=-p evil", "MAVEN_ARGS=-x",
+    "DOTNET_ADDITIONAL_DEPS=/tmp/x", "DOTNET_SHARED_STORE=/tmp/x",
+    "DOTNET_STARTUP_HOOKS=/tmp/x", "CARGO_ALIAS_B=run", "cargo_alias_b=run",
+]
+_ALLOWED_ENV_ASSIGNMENTS = [
+    "NODE_ENV=production", "JAVA_HOME=/x", "CGO_ENABLED=0", "CMAKE_BUILD_TYPE=Release",
+    "HTTP_PROXY=http://x", "http_proxy=http://x", "TMPDIR=/x", "HOME=/x",
+    "XDG_CONFIG_HOME=/x", "GOPATH=/x", "GOOS=linux", "GOARCH=amd64",
+    "DOCKER_BUILDKIT=1", "CARGO_TARGET_DIR=/x", "UV_CACHE_DIR=/x", "APP_CONFIG=/x",
+    "TEST_DATA_PATH=/x", "MY_APP_HOME=/x", "LUAJIT=1", "LESSONS=1",
+    "KUBERNETES_SERVICE_HOST=x", "RUST_LOG=debug", "DATABASE_URL=x", "VITE_API_URL=x",
+    "FOO=1", "APP_ENV=dev", "APP_MODE=test", "PORT=3000", "DEBUG=1", "LANG=C", "TZ=UTC",
+    "CI=1", "DOTNET_CLI_TELEMETRY_OPTOUT=1", "DOTNET_ENVIRONMENT=Dev", "DOTNET_NOLOGO=1",
+    "DOTNET_ROOT=/x", "DOTNET_ROLL_FORWARD=Major", "CMAKE_INSTALL_PREFIX=/x",
+    "INSTALL_PREFIX=/x", "SKIP_INIT=1", "DB_INIT=1", "LOGIN_SHELL=zsh", "NPM_TOKEN=abc",
+    "LC_ALL=C", "TERM=xterm", "NO_COLOR=1", "COLUMNS=80", "LINES=24", "FORCE_COLOR=1",
+]
+
+
+def test_m02_07_widened_env_gate_keeps_every_old_refusal():
+    from sonder_runtime.domain.agents import interpreter_argv
+
+    for name in _OLD_DANGEROUS_ENV_EXACT:
+        for variant in (name, name.lower()):
+            assert interpreter_argv.dangerous_env_assignment_name(variant + "=x") == variant
+    for prefix in _OLD_DANGEROUS_ENV_PREFIXES:
+        for variant in (prefix + "X", (prefix + "x").lower()):
+            assert interpreter_argv.dangerous_env_assignment_name(variant + "=x") == variant
+
+
+@pytest.mark.parametrize("token", _NEW_REFUSED_ENV_ASSIGNMENTS)
+def test_m02_07_env_gate_refuses_code_loading_names(token):
+    from sonder_runtime.domain.agents import interpreter_argv
+
+    name = token.partition("=")[0]
+    assert interpreter_argv.dangerous_env_assignment_name(token) == name
+    assert interpreter_argv.dangerous_env_assignment_name(token.lower()) == name.lower()
+
+
+@pytest.mark.parametrize("token", _ALLOWED_ENV_ASSIGNMENTS)
+def test_m02_07_env_gate_still_allows_harmless_names(token):
+    from sonder_runtime.domain.agents import interpreter_argv
+
+    assert interpreter_argv.dangerous_env_assignment_name(token) == ""
+
+
+@pytest.mark.parametrize("launcher", ["/usr/bin/env", "/usr/bin/sudo"])
+@pytest.mark.parametrize(
+    "assignment",
+    [
+        "OPENSSL_CONF=/tmp/x", "RUSTC_WRAPPER=/tmp/x", "SUDO_ASKPASS=/tmp/x",
+        "RSYNC_RSH=/tmp/x", "VIMINIT=x", "ELECTRON_RUN_AS_NODE=1", "FC=/tmp/x",
+        "CCACHE_PREFIX=/tmp/x", "JAVA_OPTS=-javaagent:x", "CFLAGS=-fplugin=x",
+    ],
+)
+def test_m02_07_env_and_sudo_refuse_widened_env_assignments(launcher, assignment):
+    from sonder_runtime.domain.agents import interpreter_argv
+
+    program, args = launcher, [assignment, "python", "script.py"]
+
+    with pytest.raises(PermissionError, match="script_run"):
+        workbench._check_program_guards(program, args)
+    verdict, _detail = interpreter_argv.analyze_argv_command(program, args, stdin_present=False)
+    assert verdict == "inline"
+
+
+@pytest.mark.parametrize(
+    "command",
+    ["env OPENSSL_CONF=/tmp/x python script.py", "sudo RUSTC_WRAPPER=/tmp/x cargo build"],
+)
+@pytest.mark.parametrize("is_windows", [False, True])
+def test_m02_07_build_command_refuses_widened_env_prefix(command, is_windows):
+    from sonder_runtime.domain.agents import interpreter_argv
+
+    plan = interpreter_argv.analyze_build_command(command, stdin_present=False, is_windows=is_windows)
+    assert plan.inline_violation
+
+
+@pytest.mark.parametrize("launcher", ["/usr/bin/env", "/usr/bin/sudo"])
+@pytest.mark.parametrize("assignment", _ALLOWED_ENV_ASSIGNMENTS)
+def test_m02_07_env_and_sudo_allow_file_pointing_and_app_env_assignments(launcher, assignment):
+    from sonder_runtime.domain.agents import interpreter_argv
+
+    args = [assignment, "python", "script.py"]
+    workbench._check_program_guards(launcher, args)
+    verdict, _detail = interpreter_argv.analyze_argv_command(launcher, args, stdin_present=False)
+    assert verdict == ""
+
+
+@pytest.mark.parametrize("assignment", _ALLOWED_ENV_ASSIGNMENTS)
+@pytest.mark.parametrize("launcher", ["env", "sudo"])
+@pytest.mark.parametrize("is_windows", [False, True])
+def test_m02_07_build_command_allows_file_pointing_env_prefix(assignment, launcher, is_windows):
+    from sonder_runtime.domain.agents import interpreter_argv
+
+    plan = interpreter_argv.analyze_build_command(
+        f"{launcher} {assignment} python script.py", stdin_present=False, is_windows=is_windows
+    )
+    assert not plan.inline_violation
+
+
+# Quote and escape spellings of a dangerous name: the executor's shlex split
+# (POSIX) strips them, so the raw token must not be judged on its own spelling.
+_QUOTED_ENV_PREFIX_COMMANDS = [
+    "env 'GIT_SSH_COMMAND'=id git fetch",
+    "env 'BASH_ENV=x.sh' bash s.sh",
+    "env 'PATH=./bin' make",
+    "sudo 'LD_PRELOAD'=./x.so make",
+    "env \"BASH_ENV=x.sh\" bash s.sh",
+    "env \"GIT_SSH_COMMAND\"=id git fetch",
+    "env GIT_'SSH'_COMMAND=x git fetch",
+    "env GIT\\_SSH_COMMAND=x git fetch",
+    "'env' BASH_ENV=x.sh bash s.sh",
+    "sudo 'PYTHONPATH'=./x python a.py",
+]
+
+
+@pytest.mark.parametrize("command", _QUOTED_ENV_PREFIX_COMMANDS)
+@pytest.mark.parametrize("is_windows", [False, True])
+def test_m02_07_build_command_refuses_quoted_dangerous_env_names(command, is_windows):
+    from sonder_runtime.domain.agents import interpreter_argv
+
+    plan = interpreter_argv.analyze_build_command(command, stdin_present=False, is_windows=is_windows)
+    assert plan.inline_violation or plan.opaque_reason or plan.launcher
+
+
+@pytest.mark.parametrize(
+    "token",
+    ["'GIT_SSH_COMMAND'=id", "'BASH_ENV=x.sh'", "GIT_'SSH'_COMMAND=x", "GIT\\_SSH_COMMAND=x",
+     "\"BASH_ENV\"=x", "A-B=1", "A.B=1"],
+)
+def test_m02_07_env_gate_refuses_names_outside_identifier_characters(token):
+    from sonder_runtime.domain.agents import interpreter_argv
+
+    assert interpreter_argv.dangerous_env_assignment_name(token)
+
+
+@pytest.mark.parametrize("launcher", ["env", "sudo"])
+@pytest.mark.parametrize(
+    "assignment", ["'GIT_SSH_COMMAND'=id", "'BASH_ENV=x.sh'", "GIT_'SSH'_COMMAND=x", "GIT\\_SSH_COMMAND=x"],
+)
+def test_m02_07_argv_command_refuses_quoted_dangerous_env_names(launcher, assignment):
+    from sonder_runtime.domain.agents import interpreter_argv
+
+    verdict, _detail = interpreter_argv.analyze_argv_command(
+        launcher, [assignment, "make"], stdin_present=False,
+    )
+    assert verdict == "inline"
+
+
+@pytest.mark.parametrize("is_windows", [False, True])
+def test_m02_07_quoted_harmless_env_name_is_an_accepted_over_block(is_windows):
+    from sonder_runtime.domain.agents import interpreter_argv
+
+    plan = interpreter_argv.analyze_build_command(
+        "env 'FOO=1' make", stdin_present=False, is_windows=is_windows,
+    )
+    assert plan.inline_violation
+
+
+@pytest.mark.parametrize("name", ["CC", "CXX"])
+def test_m02_07_env_gate_still_refuses_cc_and_cxx(name):
+    from sonder_runtime.domain.agents import interpreter_argv
+
+    assert interpreter_argv.dangerous_env_assignment_name(name + "=/tmp/x") == name
+
+
+def test_m02_07_path_check_premise_with_a_project_root(tmp_path):
+    """Path-valued variables stay allowed because the path guard confines them
+    when a project root is set: ``HOME=.`` passes, ``HOME=/`` and ``HOME=..`` do not."""
+    import server
+
+    root = tmp_path / "proj"
+    root.mkdir()
+
+    def guard(command):
+        return server._agent_project_execution_argument_error(
+            "build_run", {"root": str(root), "command": command}, str(root),
+        )
+
+    assert guard("env HOME=. make") == ""
+    assert guard("env XDG_CONFIG_HOME=. make") == ""
+    for command in ("env HOME=/ make", "env HOME=.. make", "env XDG_CONFIG_HOME=../.. make"):
+        assert "outside the host-selected project root" in guard(command), command
+    assert "inline" in guard("env OPENSSL_CONF=. python script.py")
+
+
+# sudo's is_envar: any argument holding "=" that does not start with "/" or
+# "=" is an assignment, whatever its name; env treats every leading "="
+# argument as one (coreutils env.c: strchr(argv[optind], '=') -> putenv).
+_ODD_NAME_PREFIX_COMMANDS = [
+    "sudo FOO.BAR=1 GIT_SSH_COMMAND=id git fetch",
+    "sudo 1X=1 LD_PRELOAD=./x.so make",
+    "sudo X+=1 PYTHONPATH=./x python a.py",
+    "sudo FOO.BAR=1 -s",
+    "sudo PYTHONP\u0410TH=x NODE_OPTIONS=x python a.py",
+    "env FOO.BAR=1 GIT_SSH_COMMAND=id git fetch",
+    "env 1X=1 LD_PRELOAD=./x.so make",
+    "env X+=1 PYTHONPATH=./x python a.py",
+    "env =x GIT_SSH_COMMAND=id git fetch",
+    "env /a=b GIT_SSH_COMMAND=id git fetch",
+]
+
+
+@pytest.mark.parametrize("command", _ODD_NAME_PREFIX_COMMANDS)
+@pytest.mark.parametrize("is_windows", [False, True])
+def test_m02_07_build_command_refuses_odd_assignment_names_in_prefix(command, is_windows):
+    from sonder_runtime.domain.agents import interpreter_argv
+
+    plan = interpreter_argv.analyze_build_command(command, stdin_present=False, is_windows=is_windows)
+    assert plan.inline_violation
+
+
+@pytest.mark.parametrize("command", _ODD_NAME_PREFIX_COMMANDS)
+def test_m02_07_argv_command_refuses_odd_assignment_names_in_prefix(command):
+    from sonder_runtime.domain.agents import interpreter_argv
+
+    tokens = command.split()
+    verdict, _detail = interpreter_argv.analyze_argv_command(
+        tokens[0], tokens[1:], stdin_present=False,
+    )
+    assert verdict == "inline"
+
+
+@pytest.mark.parametrize(
+    ("text", "expected"),
+    [("FOO=1", True), ("FOO.BAR=1", True), ("1X=1", True), ("X+=1", True), ("a/b=c", True),
+     ("/a=b", False), ("=x", False), ("make", False), ("-s", False)],
+)
+def test_m02_07_sudo_assignment_like_follows_sudo_is_envar(text, expected):
+    from sonder_runtime.domain.agents import interpreter_argv
+
+    assert interpreter_argv.sudo_assignment_like(text) is expected
+
+
+def test_m02_07_workbench_sudo_scans_past_odd_assignment_names():
+    for args in (["FOO.BAR=1", "GIT_SSH_COMMAND=id", "git", "fetch"], ["1X=1", "LD_PRELOAD=x", "make"]):
+        with pytest.raises(PermissionError):
+            workbench._check_program_guards("/usr/bin/sudo", args)

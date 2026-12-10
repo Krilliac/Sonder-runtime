@@ -20,6 +20,7 @@ from __future__ import annotations
 
 import posixpath
 import re
+import shlex
 from collections.abc import Sequence
 from typing import NamedTuple
 
@@ -177,24 +178,105 @@ _DANGEROUS_ENV_EXACT = frozenset({
     "PATH", "PATHEXT", "COMSPEC", "SYSTEMROOT", "WINDIR",
     "PSMODULEPATH", "PSEXECUTIONPOLICYPREFERENCE",
 })
+# Threat model: build_run never uses a shell and path-like values are already
+# path-checked (when a project root is set; without one the path guard does not
+# run), so this gate only refuses variables whose VALUE is code or a
+# command line that a tool will run (wrappers, runners, editors, pagers, ssh
+# commands, option strings). Variables that merely point at a file or directory
+# (HOME, XDG_*, GOPATH, JAVA_HOME, TMPDIR, ...) add nothing the agent cannot
+# already do and keep passing. Argument-side injection (java
+# -XX:OnOutOfMemoryError=..., make CC='sh -c ...', gcc -wrapper) is NOT covered
+# by this name list.
+# Variables that only hold a path to native code or tools (DOTNET_ROOT,
+# DOTNET_HOST_PATH, MSBUILD_EXE_PATH, GOENV, CARGO_HOME) are deliberately
+# allowed: the path check confines them and build_run already runs project code.
+# Further exact names: editors/pagers/browsers that run a command line, make
+# toolchain tool names (the value is the program make runs), and a few
+# interpreter hooks.
+_DANGEROUS_ENV_EXACT_MORE = frozenset({
+    "EDITOR", "VISUAL", "PAGER", "MANPAGER", "BROWSER", "FCEDIT",
+    "LESSOPEN", "LESSCLOSE", "VIMINIT", "EXINIT",
+    "ELECTRON_RUN_AS_NODE",
+    # glibc tunables can enable loader/malloc hooks that load code.
+    "GLIBC_TUNABLES",
+    # Go runs the GOCACHEPROG value as a command line.
+    "GOCACHEPROG",
+    "MAKESHELL", "BAZEL_SH", "DIFF_PROGRAM", "TERMINAL", "CONFIG_SHELL",
+    "CPP", "AR", "AS", "LD", "NM", "STRIP", "OBJCOPY", "RANLIB",
+    "MAKE", "LEX", "YACC", "FC", "F77", "OBJC", "M4", "SED", "AWK",
+    "INSTALL", "LIBTOOL", "WINDRES", "BISON", "FLEX", "RC",
+    # Command strings run by the tool: ccache's compiler check, kubectl diff,
+    # hg merge tool, less's edit command, ccache/groff command prefixes.
+    "CCACHE_COMPILERCHECK", "KUBECTL_EXTERNAL_DIFF", "HGMERGE", "LESSEDIT",
+    "CCACHE_PREFIX", "CCACHE_PREFIX_CPP", "GROFF_COMMAND_PREFIX",
+    # Programs the build tool runs instead of the default one.
+    "CARGO_BUILD_RUSTC", "CARGO_BUILD_RUSTDOC", "CARGO_BUILD_RUSTC_WRAPPER",
+    "CCACHE_COMPILER", "CXXCPP", "PKG_CONFIG", "OBJDUMP", "READELF", "DLLTOOL",
+    "MT", "CCAS", "CC_FOR_TARGET", "GCCGO", "R_BROWSER", "UV_PYTHON",
+    # Option strings that carry code-loading options.
+    "PYTEST_ADDOPTS", "MAVEN_ARGS",
+    # .NET: extra deps.json / shared store make the host load other assemblies.
+    # (DOTNET_ROLL_FORWARD only picks a runtime version, so it is not listed.)
+    "DOTNET_ADDITIONAL_DEPS", "DOTNET_SHARED_STORE",
+})
+# Main's prefixes plus tools whose variables carry wrappers, profilers or
+# engine/module loaders (OPENSSL_CONF engines, RUSTC_WRAPPER, yarn/pnpm
+# script shells and lifecycle hooks, .NET profilers). NPM_CONFIG_ comes from
+# main and covers npm's script-shell and node-options; NPM_TOKEN stays allowed.
 _DANGEROUS_ENV_PREFIXES = (
     "PYTHON", "PERL", "RUBY", "PHP", "LUA_",
     "LD_", "DYLD_", "GIT_", "SSH_", "BASH_FUNC_",
     "SONDER_", "PIP_", "NPM_CONFIG_",
+    "OPENSSL_", "RUSTC", "RUSTDOC", "YARN_", "PNPM_", "GCONV_",
+    "CORECLR_", "COR_", "COMPLUS_",
+    # cargo aliases expand to arbitrary cargo arguments.
+    "CARGO_ALIAS_",
+)
+# Suffixes that name options, wrappers or command lines for some tool
+# (JAVA_OPTS, CARGO_TARGET_X_RUNNER, SUDO_ASKPASS, RSYNC_RSH, ...). FLAGS is
+# accepted over-blocking: CFLAGS can carry -fplugin/-wrapper, and FEATURE_FLAGS
+# is refused with it.
+_DANGEROUS_ENV_SUFFIXES = (
+    "_OPTS", "_OPTIONS", "FLAGS", "_WRAPPER", "_RUNNER", "_LAUNCHER", "_LINKER",
+    "_PRELOAD", "_HOOKS", "_COMMAND", "EDITOR", "_PAGER", "_ASKPASS", "_RSH",
+    "_SSH",
 )
 
 
+_ENV_NAME_RE = re.compile(r"[A-Za-z0-9_]+")
+
+
 def dangerous_env_assignment_name(token: str) -> str:
-    """Return the variable name if ``token`` assigns a dangerous env var, else ''."""
+    """Return the variable name if ``token`` assigns a dangerous env var, else ''.
+
+    The rule is code-in-value: a name is refused when its value is read as
+    code, a shell command line, a wrapper/runner program or an option string
+    that can carry any of these (exact names, prefixes and suffixes above).
+    Names that only locate a file or directory, and ordinary application
+    settings (``FOO=1``, ``APP_MODE=test``, ``HOME=...``, ``NODE_ENV``), keep
+    passing. Matching upper-cases the name on every platform: POSIX names are
+    case-sensitive, but folding only refuses more, which is the safe direction.
+    """
     text = str(token)
     if "=" not in text or text.startswith("-"):
         return ""
     name, _sep, _val = text.partition("=")
     key = name.strip()
     if not key:
-        return ""
+        # `=x`: env putenv()s it as an assignment with no name; refuse.
+        return "="
+    if not _ENV_NAME_RE.fullmatch(key):
+        # Fail closed: a quote, backslash or other character in the name means
+        # the executor's tokeniser may spell a different name than this raw
+        # token (`'BASH_ENV'=x`, `GIT_'SSH'_COMMAND=x`, `GIT\_SSH_COMMAND=x`).
+        return key
     upper = key.upper()
-    if upper in _DANGEROUS_ENV_EXACT or upper.startswith(_DANGEROUS_ENV_PREFIXES):
+    if (
+        upper in _DANGEROUS_ENV_EXACT
+        or upper in _DANGEROUS_ENV_EXACT_MORE
+        or upper.startswith(_DANGEROUS_ENV_PREFIXES)
+        or upper.endswith(_DANGEROUS_ENV_SUFFIXES)
+    ):
         return key
     return ""
 
@@ -238,8 +320,21 @@ SUDO_VALUE_OPTIONS = frozenset({
     "--role", "--type", "--command-timeout", "--other-user",
 })
 SUDO_SHELL_FLAGS = frozenset({"-s", "--shell", "-i", "--login"})
-# A NAME=VALUE token sudo reads as an environment assignment.
+# The plain NAME=VALUE shape; sudo itself accepts more (sudo_assignment_like).
 SUDO_ASSIGNMENT_RE = re.compile(r"[A-Za-z_][A-Za-z0-9_%-]*=")
+
+
+def sudo_assignment_like(text: str) -> bool:
+    """Whether sudo reads ``text`` as an environment assignment.
+
+    sudo's ``is_envar`` (src/parse_args.c) takes ANY argument that contains
+    ``=`` and does not start with ``/`` or ``=``; the name may hold any
+    character. Such a token is handed to ``dangerous_env_assignment_name``,
+    which refuses non-identifier names, and the scan goes on past it.
+    """
+    return "=" in text and text[:1] not in ("/", "=")
+
+
 _SUDO_SHORT_FLAGS = frozenset(f[1] for f in SUDO_FLAGS if len(f) == 2)
 _SUDO_SHORT_VALUE = frozenset(f[1] for f in SUDO_VALUE_OPTIONS if len(f) == 2)
 _SUDO_SHORT_SHELL = frozenset(f[1] for f in SUDO_SHELL_FLAGS if len(f) == 2)
@@ -375,13 +470,13 @@ def _sudo_prefix_runs_inline_code(tokens: Sequence[str]) -> bool:
             # Unknown option: skip it, as workbench does (uncertain).
             index += 1
             continue
-        if SUDO_ASSIGNMENT_RE.match(text):
+        if sudo_assignment_like(text):
             if dangerous_env_assignment_name(text):
                 return True
             index += 1
             continue
         break
-    while index < len(texts) and SUDO_ASSIGNMENT_RE.match(texts[index]):
+    while index < len(texts) and sudo_assignment_like(texts[index]):
         if dangerous_env_assignment_name(texts[index]):
             return True
         index += 1
@@ -1424,6 +1519,25 @@ def _collect_segment_invocations(
     return found
 
 
+def _executor_build_tokens(command_text: str, is_windows: bool) -> list[str]:
+    """Tokens ``runtime.harness_tools._parse_build_run_command`` will execute.
+
+    POSIX uses ``shlex.split(posix=True)``; Windows uses ``posix=False`` and
+    then strips one matching pair of outer quotes from a whole token. Returns
+    ``[]`` when the executor itself would refuse the syntax.
+    """
+    try:
+        parts = shlex.split(command_text.strip(), posix=not is_windows)
+    except ValueError:
+        return []
+    if is_windows:
+        parts = [
+            part[1:-1] if len(part) >= 2 and part[0] == part[-1] and part[0] in "\"'" else part
+            for part in parts
+        ]
+    return parts
+
+
 def analyze_build_command(
     command_text: str, *, stdin_present: bool, is_windows: bool,
 ) -> BuildGuardPlan:
@@ -1453,6 +1567,17 @@ def analyze_build_command(
                 program_tokens.append(seg_list[0])
             path_tokens.extend(seg_list[1:])
             invocations.extend(_collect_segment_invocations(seg_list, seg_stdin))
+
+    executor_argv = _executor_build_tokens(command_text, is_windows)
+    if executor_argv:
+        # The tokens build_run will really execute (quotes stripped by the
+        # executor's own shlex split), so a quoted launcher or assignment is
+        # read the way it runs.
+        program_tokens.append(executor_argv[0])
+        path_tokens.extend(executor_argv[1:])
+        if not launcher:
+            launcher = command_string_launcher(executor_argv)
+        invocations.extend(_collect_segment_invocations(executor_argv, stdin_present))
 
     if not is_windows and command_argv:
         # On POSIX harness_tools executes command.split() directly with no shell,
