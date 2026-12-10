@@ -342,31 +342,78 @@ def owned_by_current_user(path: str | os.PathLike[str]) -> bool:
 
 
 _ALLOW_ACE_TYPES = frozenset({"A", "OA", "XA", "ZA"})
-_ACE_PATTERN = re.compile(r"\(([^)]*)\)")
+# Deny ACEs only take access away, so they are skipped. Any other type (audit,
+# alarm, label, resource-attribute or one this code does not know) has no place
+# in a DACL and makes the whole DACL count as unsafe.
+_DENY_ACE_TYPES = frozenset({"D", "OD", "XD"})
+
+
+def _sddl_dacl_aces(sddl: str) -> list[str] | None:
+    """The top-level ACE bodies of *sddl*'s DACL, or None when it cannot be parsed.
+
+    Scans character by character so that a ``)`` or an ``S:`` inside a
+    conditional-ACE expression or a quoted string neither ends an ACE nor ends
+    the DACL early. The DACL runs from ``D:`` (outside any ACE) to the next
+    top-level section marker or the end of the string.
+    """
+    aces: list[str] = []
+    in_dacl = False
+    depth = 0
+    quoted = False
+    start = -1
+    i = 0
+    n = len(sddl)
+    while i < n:
+        ch = sddl[i]
+        if quoted:
+            if ch == '"':
+                quoted = False
+        elif depth > 0:
+            if ch == '"':
+                quoted = True
+            elif ch == "(":
+                depth += 1
+            elif ch == ")":
+                depth -= 1
+                if depth == 0:
+                    if in_dacl:
+                        aces.append(sddl[start:i])
+                    start = -1
+        elif ch == "(":
+            depth = 1
+            start = i + 1
+        elif ch == ")":
+            return None
+        elif i + 1 < n and sddl[i + 1] == ":" and ch in "OGDS":
+            if in_dacl:
+                break
+            in_dacl = ch == "D"
+            i += 1
+        i += 1
+    if depth != 0 or quoted:
+        return None
+    return aces if in_dacl else None
 
 
 def _sddl_dacl_only_trusted(sddl: str, trusted_sids: frozenset[str]) -> bool:
     """True when *sddl* has a DACL whose every allow ACE names a trusted SID.
 
-    A missing or empty DACL (no ACEs; a NULL DACL grants everyone) and any
-    ACE that cannot be parsed count as unsafe.
+    A missing or empty DACL (no ACEs; a NULL DACL grants everyone), any ACE
+    that cannot be parsed and any ACE type other than allow or deny count as
+    unsafe.
     """
-    marker = sddl.find("D:")
-    if marker < 0:
-        return False
-    section = sddl[marker + 2 :]
-    sacl = section.find("S:")
-    if sacl >= 0:
-        section = section[:sacl]
-    aces = _ACE_PATTERN.findall(section)
+    aces = _sddl_dacl_aces(sddl)
     if not aces:
         return False
     for ace in aces:
-        fields = ace.split(";")
+        fields = ace.split(";", 6)
         if len(fields) < 6:
             return False
-        if fields[0] not in _ALLOW_ACE_TYPES:
+        ace_type = fields[0].strip().upper()
+        if ace_type in _DENY_ACE_TYPES:
             continue
+        if ace_type not in _ALLOW_ACE_TYPES:
+            return False
         if fields[5].strip().upper() not in trusted_sids:
             return False
     return True

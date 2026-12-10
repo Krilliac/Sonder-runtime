@@ -459,8 +459,35 @@ def test_windows_load_path_owned_file_readable_by_others_is_refused(monkeypatch,
         ("D:", False),
         ("", False),
         ("D:P(A;;FA;;)", False),
+        # Owner/group prefix and a SACL after the DACL do not change the verdict.
+        ("O:BAG:SYD:P(A;;FA;;;OW)(A;;FA;;;SY)S:(ML;;NRNW;;;ME)", True),
+        ("O:BAG:SYD:P(A;;FA;;;OW)S:AI(AU;SA;FA;;;WD)", True),
+        ("D:NO_ACCESS_CONTROL", False),
+        # Conditional allow ACEs are judged by their trustee like plain ones.
+        ('D:P(A;;FA;;;OW)(XA;;FA;;;OW;(@User.dept == "x"))', True),
+        ('D:P(A;;FA;;;OW)(XA;;FR;;;WD;(@User.dept == "x"))', False),
+        ("D:P(A;;FA;;;OW)(ZA;;FR;;;WD;;(@User.dept == 1))", False),
+        # An "S:" or ")" inside a condition must not end the DACL or split an ACE.
+        ('D:(A;;FA;;;OW)(XA;;FA;;;OW;(@User.x == "S:"))(A;;FA;;;WD)', False),
+        ('D:(A;;FA;;;OW)(XA;;FA;;;OW;(@User.x == ")(A;;FA;;;OW)"))(A;;FR;;;BU)', False),
+        ('D:(A;;FA;;;OW)(XA;;FA;;;OW;(@User.x == "a)b"))', True),
+        # Non-allow, non-deny ACE types have no place in a DACL: unsafe.
+        ("D:P(A;;FA;;;OW)(AU;SA;FA;;;WD)", False),
+        ("D:P(A;;FA;;;OW)(ZZ;;FA;;;OW)", False),
+        ("D:P(A;;FA;;;OW)(XD;;FA;;;WD;(@User.x == 1))", True),
+        # Unbalanced parentheses or quotes are unparseable: unsafe.
+        ("D:P(A;;FA;;;OW)(A;;FA;;;OW", False),
+        ("D:P(A;;FA;;;OW))(A;;FA;;;OW)", False),
+        ('D:P(A;;FA;;;OW)(XA;;FA;;;OW;(@User.x == "open))', False),
     ],
-    ids=["explicit-sids", "owner-alias", "deny-ignored", "everyone", "users", "auth-users", "empty-dacl", "no-dacl", "malformed"],
+    ids=[
+        "explicit-sids", "owner-alias", "deny-ignored", "everyone", "users", "auth-users",
+        "empty-dacl", "no-dacl", "malformed", "owner-group-prefix-label-sacl", "audit-sacl-after",
+        "null-dacl", "conditional-trusted", "conditional-everyone", "resource-attr-everyone",
+        "s-marker-in-condition", "paren-in-condition-hides-users", "paren-in-condition-trusted",
+        "audit-ace-in-dacl", "unknown-ace-type", "conditional-deny-ignored",
+        "unclosed-ace", "stray-close-paren", "unclosed-quote",
+    ],
 )
 def test_sddl_dacl_trust_classifier(sddl, safe):
     trusted = frozenset({"S-1-5-21-1-2-3-1001", "S-1-5-18", "S-1-5-32-544", "OW", "SY", "BA"})
