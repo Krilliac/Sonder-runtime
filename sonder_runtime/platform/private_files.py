@@ -334,6 +334,13 @@ def _windows_owned_by_me(path: str) -> bool:
         return False
 
 
+def owned_by_current_user(path: str | os.PathLike[str]) -> bool:
+    """True when *path* is owned by the current Windows user (False elsewhere or on error)."""
+    if os.name != "nt":
+        return False
+    return _windows_owned_by_me(os.fspath(path))
+
+
 def _is_reparse_point(path: str) -> bool:
     try:
         info = os.lstat(path)
@@ -808,6 +815,7 @@ __all__ = [
     "label_new_tree_no_read_up",
     "low_integrity_readable",
     "low_integrity_readable_state_files",
+    "owned_by_current_user",
     "parse_local_root",
     "prepare_private_file",
     "protect_private_dir_windows",

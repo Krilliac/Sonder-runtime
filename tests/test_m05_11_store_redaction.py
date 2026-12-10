@@ -378,3 +378,58 @@ def test_store_clamp_without_shrink_redacts_only_the_first_window(monkeypatch, s
     huge = "y" * (3 * 1024 * 1024)
     assert store._clamp_text(huge, CLAMP_LIMIT) == "y" * CLAMP_LIMIT
     assert seen == [CLAMP_LIMIT + REDACT_MARGIN_CHARS]
+
+
+class _NtOs:
+    """Proxy for the ``os`` module that reports ``name == "nt"`` (portable to Linux CI)."""
+
+    name = "nt"
+
+    def __getattr__(self, attr):
+        return getattr(os, attr)
+
+
+def _windows_principal_env(monkeypatch, tmp_path, *, protect_ok, owned):
+    cred_path = tmp_path / "secrets" / "fleet-principal.json"
+    cred_path.parent.mkdir(parents=True)
+    cred_path.write_text(
+        json.dumps({"principal_id": "principal-legacy", "secret": "ab12cd34ef56ab12cd34ef56ab12cd34ef56ab12cd34ef56ab12cd34ef56ab12"}) + "\n",
+        encoding="utf-8",
+    )
+    monkeypatch.setenv("SONDER_FLEET_DB", str(tmp_path / "fleet.db"))
+    monkeypatch.setenv("SONDER_FLEET_PRINCIPAL_FILE", str(cred_path))
+    fleet_store.reset_schema_cache_for_tests()
+    monkeypatch.setattr(fleet_store, "os", _NtOs())
+    monkeypatch.setattr(private_files, "protect_private_dir_windows", lambda path: True)
+    monkeypatch.setattr(private_files, "_is_reparse_point", lambda path: False)
+    monkeypatch.setattr(private_files, "protect_private_file_windows", lambda path: protect_ok)
+    monkeypatch.setattr(private_files, "owned_by_current_user", lambda path: owned)
+    return cred_path
+
+
+def test_windows_load_path_owned_file_with_failed_protection_loads_with_warning(
+    monkeypatch, tmp_path, caplog
+):
+    _windows_principal_env(monkeypatch, tmp_path, protect_ok=False, owned=True)
+    with caplog.at_level("WARNING", logger=fleet_store.logger.name):
+        assert fleet_store.local_principal_credentials() == (
+            "principal-legacy",
+            "ab12cd34ef56ab12cd34ef56ab12cd34ef56ab12cd34ef56ab12cd34ef56ab12",
+        )
+    warnings = [r.getMessage() for r in caplog.records if r.levelname == "WARNING"]
+    assert any("owner-only protection" in w for w in warnings), warnings
+    assert not any("ab12cd34ef56ab12cd34ef56ab12cd34ef56ab12cd34ef56ab12cd34ef56ab12" in w for w in warnings)
+
+
+def test_windows_load_path_foreign_owner_is_refused(monkeypatch, tmp_path):
+    cred_path = _windows_principal_env(monkeypatch, tmp_path, protect_ok=False, owned=False)
+    with pytest.raises(RuntimeError, match="owned by another account") as excinfo:
+        fleet_store.local_principal_credentials()
+    assert str(cred_path.name) in str(excinfo.value)
+    assert "ab12cd34ef56ab12cd34ef56ab12cd34ef56ab12cd34ef56ab12cd34ef56ab12" not in str(excinfo.value)
+
+
+def test_windows_create_path_with_failed_protection_still_fails_closed(monkeypatch, tmp_path):
+    cred_path = _windows_principal_env(monkeypatch, tmp_path, protect_ok=False, owned=True)
+    with pytest.raises(RuntimeError, match="invalid fleet principal credential file"):
+        fleet_store._protect_principal_file(cred_path)

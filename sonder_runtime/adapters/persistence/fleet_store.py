@@ -267,11 +267,30 @@ def _authenticate_principal(
     return principal
 
 
-def _protect_principal_file(path: Path) -> None:
-    """Owner-only access for the principal credential; fail closed on Windows."""
+def _protect_principal_file(path: Path, *, existing: bool = False) -> None:
+    """Owner-only access for the principal credential.
+
+    A freshly minted file fails closed on Windows. An existing file that is
+    ours but cannot be tightened (FAT/exFAT/SMB, ACL write refused) still
+    loads with a warning so installs that predate this check are not locked
+    out; one owned by another account is refused as a possible planted
+    credential.
+    """
     if os.name == "nt":
-        if not _private_files.protect_private_file_windows(path):
+        if _private_files.protect_private_file_windows(path):
+            return
+        if not existing:
             raise RuntimeError("invalid fleet principal credential file")
+        if not _private_files.owned_by_current_user(path):
+            raise RuntimeError(
+                "fleet principal credential file %s is owned by another account; "
+                "refusing to load it (possible planted credential)" % path
+            )
+        logger.warning(
+            "could not apply owner-only protection to fleet principal credential file %s; "
+            "loading it unchanged",
+            path,
+        )
     else:
         _private_files.restrict_to_owner(path)
 
@@ -295,7 +314,7 @@ def local_principal_credentials() -> tuple[str, str]:
             secret = str(payload.get("secret") or "")
             # Existing installs predate the owner-only ACL / no-read-up label
             # and the parent label only reaches new children: tighten here too.
-            _protect_principal_file(path)
+            _protect_principal_file(path, existing=True)
             register_principal(principal, secret)
             return principal, secret
         except FileNotFoundError:
