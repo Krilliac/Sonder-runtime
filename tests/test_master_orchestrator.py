@@ -1153,7 +1153,7 @@ def test_start_delegated_returns_before_background_workers_finish(monkeypatch):
         started.set()
         # The gate, rather than elapsed time, proves the worker is unfinished.
         # This bound only prevents a broken test from holding a worker forever.
-        assert release.wait(30)
+        assert release.wait(HANDSHAKE_GUARD_SECONDS)
         worker_outputs.append("worker result")
         return "worker result"
 
@@ -1179,10 +1179,14 @@ def test_start_delegated_returns_before_background_workers_finish(monkeypatch):
     finally:
         # A startup or assertion failure must not leave a coordinator running
         # across reset_for_tests() or monkeypatch teardown into the next test.
+        # After release the coordinator still runs both lanes, the audit and
+        # the master finish: about a dozen durable ledger writes, each paying
+        # a commit flush and a WAL checkpoint on close. A loaded host measured
+        # up to 1.3 s per write, so the join is a hang guard, not a budget.
         release.set()
         for thread in coordinators:
             if thread.ident is not None:
-                thread.join(10)
+                thread.join(HANDSHAKE_GUARD_SECONDS)
         assert all(not thread.is_alive() for thread in coordinators)
 
     assert len(coordinators) == 1
@@ -1201,6 +1205,7 @@ def test_cancel_master_skips_queued_workers_and_discards_running_result(monkeypa
     monkeypatch.setattr(master_orchestrator, "parallel_worker_slots", lambda requested: 1)
     started = threading.Event()
     release = threading.Event()
+    run_finished = threading.Event()
     calls = []
     audited = []
     result_box = {}
@@ -1210,21 +1215,34 @@ def test_cancel_master_skips_queued_workers_and_discards_running_result(monkeypa
         started.set()
         # Stay blocked until cancellation and its queued-state assertions
         # have run. This timeout is only a guard against broken cleanup.
-        assert release.wait(30)
+        assert release.wait(HANDSHAKE_GUARD_SECONDS)
         return "late result"
 
     def run():
-        result_box["result"] = master_orchestrator.run_delegated(
-            "cancel fleet",
-            worker_fn=worker,
-            audit_fn=lambda prompt: audited.append(prompt) or "merged",
-            agents=4,
-        )
+        try:
+            result_box["result"] = master_orchestrator.run_delegated(
+                "cancel fleet",
+                worker_fn=worker,
+                audit_fn=lambda prompt: audited.append(prompt) or "merged",
+                agents=4,
+            )
+        except BaseException as exc:
+            result_box["error"] = repr(exc)
+            raise
+        finally:
+            run_finished.set()
 
     thread = Thread(target=run)
     thread.start()
     try:
-        assert started.wait(10)
+        # Before the first worker is entered the coordinator makes about 20
+        # durable ledger writes (principal, owner, master and child rows,
+        # their events, the start transitions), each on a new connection
+        # that pays a commit flush and a WAL checkpoint on close. A loaded
+        # host measured up to 1.3 s per write, so a fixed deadline here timed
+        # disk latency, not cancellation. Wait for the handshake instead; a
+        # coordinator that exits without entering a worker fails this at once.
+        assert _await_handshake(started, abort=run_finished), result_box
         snap = master_orchestrator.snapshot(include_finished=False, limit=20)
         master_id = next(row["id"] for row in snap["agents"] if row["role"] == "master")
 
@@ -1238,8 +1256,9 @@ def test_cancel_master_skips_queued_workers_and_discards_running_result(monkeypa
     finally:
         # Keep the worker/coordinator inside the test even if an assertion
         # fails, before fixture teardown or interpreter shutdown can race it.
+        # Closing the cancelled run is more ledger writes: hang guard only.
         release.set()
-        thread.join(10)
+        thread.join(HANDSHAKE_GUARD_SECONDS)
 
     assert not thread.is_alive()
     assert canceled["matched"] == 5
