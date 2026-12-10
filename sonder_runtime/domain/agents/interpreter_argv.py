@@ -177,54 +177,59 @@ _DANGEROUS_ENV_EXACT = frozenset({
     "PATH", "PATHEXT", "COMSPEC", "SYSTEMROOT", "WINDIR",
     "PSMODULEPATH", "PSEXECUTIONPOLICYPREFERENCE",
 })
-# Further exact names: toolchain binaries and flag/search-path variables that
-# make a build tool, linker or compiler load or run a chosen program or file,
-# plus home/temp/config roots that redirect dotfile and plugin lookup.
+# Threat model: build_run never uses a shell and path-like values are already
+# path-checked, so this gate only refuses variables whose VALUE is code or a
+# command line that a tool will run (wrappers, runners, editors, pagers, ssh
+# commands, option strings). Variables that merely point at a file or directory
+# (HOME, XDG_*, GOPATH, JAVA_HOME, TMPDIR, ...) add nothing the agent cannot
+# already do and keep passing. Argument-side injection (java
+# -XX:OnOutOfMemoryError=..., make CC='sh -c ...', gcc -wrapper) is NOT covered
+# by this name list.
+# Further exact names: editors/pagers/browsers that run a command line, make
+# toolchain tool names (the value is the program make runs), and a few
+# interpreter hooks.
 _DANGEROUS_ENV_EXACT_MORE = frozenset({
-    "HOME", "USERPROFILE", "HOMEDRIVE", "HOMEPATH", "APPDATA", "LOCALAPPDATA",
-    "PROGRAMDATA", "TMPDIR", "TMP", "TEMP",
-    "EDITOR", "VISUAL", "PAGER", "MANPAGER", "BROWSER", "LESSOPEN", "LESSCLOSE",
-    "CDPATH", "MANPATH", "INPUTRC", "HISTFILE", "MAIL", "TERMINFO", "TERMINFO_DIRS",
-    "TERMCAP", "KUBECONFIG", "VIRTUAL_ENV",
-    "GLIBC_TUNABLES", "LIBRARY_PATH", "CPATH", "C_INCLUDE_PATH",
-    "CPLUS_INCLUDE_PATH", "OBJC_INCLUDE_PATH", "INCLUDE", "LIB", "LIBPATH",
-    "TCLLIBPATH", "RUSTFLAGS", "RUSTDOCFLAGS", "CFLAGS", "CXXFLAGS", "CPPFLAGS",
-    "LDFLAGS", "CPP", "AR", "AS", "LD", "NM", "STRIP", "OBJCOPY", "RANLIB",
-    "MAKE", "LEX", "YACC", "RC", "GOENV", "GOROOT", "GOPATH", "GOTOOLCHAIN",
-    "GOPROXY", "GOCACHEPROG", "GOEXPERIMENT", "GOWORK", "GOTMPDIR",
-    "SSL_CERT_FILE", "SSL_CERT_DIR", "REQUESTS_CA_BUNDLE", "CURL_CA_BUNDLE",
+    "EDITOR", "VISUAL", "PAGER", "MANPAGER", "BROWSER", "FCEDIT",
+    "LESSOPEN", "LESSCLOSE", "VIMINIT", "EXINIT",
+    "ELECTRON_RUN_AS_NODE",
+    # glibc tunables can enable loader/malloc hooks that load code.
+    "GLIBC_TUNABLES",
+    # Go runs the GOCACHEPROG value as a command line.
+    "GOCACHEPROG",
+    "MAKESHELL", "BAZEL_SH", "DIFF_PROGRAM", "TERMINAL", "CONFIG_SHELL",
+    "CPP", "AR", "AS", "LD", "NM", "STRIP", "OBJCOPY", "RANLIB",
+    "MAKE", "LEX", "YACC", "FC", "F77", "OBJC", "M4", "SED", "AWK",
+    "INSTALL", "LIBTOOL", "WINDRES", "BISON", "FLEX", "RC",
 })
+# Main's prefixes plus tools whose variables carry wrappers, profilers or
+# engine/module loaders (OPENSSL_CONF engines, RUSTC_WRAPPER, npm/yarn/pnpm
+# script shells and lifecycle hooks, .NET profilers and startup hooks).
 _DANGEROUS_ENV_PREFIXES = (
     "PYTHON", "PERL", "RUBY", "PHP", "LUA_",
     "LD_", "DYLD_", "GIT_", "SSH_", "BASH_FUNC_",
     "SONDER_", "PIP_", "NPM_CONFIG_",
-    "OPENSSL_", "CARGO_", "RUSTC", "RUSTDOC", "RUSTUP_", "CGO_",
-    "XDG_", "GEM_", "BUNDLE", "GTK", "QT_", "R_", "TCL", "TK_", "JULIA_",
-    "LUAROCKS_", "LUA", "NODE_", "NPM_", "YARN_", "PNPM_", "BUN_", "DENO_",
-    "UV_", "POETRY_", "PIPENV_", "PYENV_", "CONDA_", "RBENV_", "NVM_",
-    "JAVA_", "JDK_", "MAVEN_", "GRADLE_", "DOTNET_", "CORECLR_", "COR_",
-    "COMPLUS_", "CMAKE_", "PKG_CONFIG_", "MALLOC_", "POWERSHELL_",
-    "DOCKER_", "KUBE", "CURL_", "SSL_", "NSS_", "GCONV_", "LESS",
+    "OPENSSL_", "RUSTC", "RUSTDOC", "NPM_", "YARN_", "PNPM_", "GCONV_",
+    "CORECLR_", "COR_", "COMPLUS_", "DOTNET_",
 )
-# Suffixes that name options, wrappers, search paths or startup files for some
-# tool (MAVEN_OPTS, ASAN_OPTIONS, CARGO_TARGET_X_RUNNER, FOO_WRAPPER, ...).
+# Suffixes that name options, wrappers or command lines for some tool
+# (JAVA_OPTS, CARGO_TARGET_X_RUNNER, SUDO_ASKPASS, RSYNC_RSH, CCACHE_PREFIX, ...).
 _DANGEROUS_ENV_SUFFIXES = (
-    "_OPTS", "_OPTIONS", "FLAGS", "_RUNNER", "_WRAPPER", "_LINKER", "_PRELOAD",
-    "_HOOKS", "_STARTUP", "_PATH", "_PATHS", "_HOME", "_CONF", "_CONFIG",
-    "_MODULES", "_PROFILE", "_INIT", "_RC", "_PROXY", "_SCRIPT", "_DIRS",
+    "_OPTS", "_OPTIONS", "FLAGS", "_WRAPPER", "_RUNNER", "_LAUNCHER", "_LINKER",
+    "_PRELOAD", "_HOOKS", "_COMMAND", "EDITOR", "_PAGER", "_ASKPASS", "_RSH",
+    "_SSH", "_SHELL", "_PREFIX", "_INIT",
 )
 
 
 def dangerous_env_assignment_name(token: str) -> str:
     """Return the variable name if ``token`` assigns a dangerous env var, else ''.
 
-    This is a denylist, not an allowlist: ordinary application settings
-    (``FOO=1``, ``APP_MODE=test``, ``DEBUG=1``) must keep
-    passing. Matching is case-insensitive on every platform: POSIX names are
-    case-sensitive, but folding refuses more (``path=`` is refused too), which
-    is the safe direction. Anything that loads code, redirects lookup of
-    config/plugins/modules, or wraps a tool is matched by exact name, prefix or
-    suffix above.
+    The rule is code-in-value: a name is refused when its value is read as
+    code, a shell command line, a wrapper/runner program or an option string
+    that can carry any of these (exact names, prefixes and suffixes above).
+    Names that only locate a file or directory, and ordinary application
+    settings (``FOO=1``, ``APP_MODE=test``, ``HOME=...``, ``NODE_ENV``), keep
+    passing. Matching upper-cases the name on every platform: POSIX names are
+    case-sensitive, but folding only refuses more, which is the safe direction.
     """
     text = str(token)
     if "=" not in text or text.startswith("-"):

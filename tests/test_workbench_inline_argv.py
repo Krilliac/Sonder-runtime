@@ -870,18 +870,39 @@ _OLD_DANGEROUS_ENV_PREFIXES = (
 )
 
 _NEW_REFUSED_ENV_ASSIGNMENTS = [
-    "OPENSSL_CONF=/tmp/x", "OPENSSL_MODULES=/tmp/x", "CARGO_HOME=/tmp/x",
-    "CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUNNER=/tmp/x", "RUSTFLAGS=-Clink-arg=x",
-    "RUSTDOCFLAGS=--runtool=/tmp/x", "RUSTC_WRAPPER=/tmp/x", "HOME=/tmp/x",
-    "XDG_CONFIG_HOME=/tmp/x", "XDG_DATA_DIRS=/tmp/x", "GEM_HOME=/tmp/x",
-    "GEM_PATH=/tmp/x", "BUNDLE_GEMFILE=/tmp/x", "BUNDLE_PATH=/tmp/x",
-    "RUBYOPT=-r/tmp/x", "GLIBC_TUNABLES=glibc.malloc.check=1", "GTK_MODULES=/tmp/x",
-    "QT_PLUGIN_PATH=/tmp/x", "R_PROFILE=/tmp/x", "R_PROFILE_USER=/tmp/x",
-    "TCLLIBPATH=/tmp/x", "JULIA_LOAD_PATH=/tmp/x", "JULIA_DEPOT_PATH=/tmp/x",
-    "LIBRARY_PATH=/tmp/x", "MAVEN_OPTS=-javaagent:x", "ASAN_OPTIONS=x",
-    "CFLAGS=-fplugin=x", "SOMETOOL_RUNNER=/tmp/x", "SOMETOOL_WRAPPER=/tmp/x",
-    "EDITOR=/tmp/x", "NODE_EXTRA_CA_CERTS=/tmp/x", "SSL_CERT_FILE=/tmp/x",
-    "HTTPS_PROXY=http://x", "USERPROFILE=C:/x", "APPDATA=C:/x",
+    "OPENSSL_CONF=/tmp/x", "OPENSSL_MODULES=/tmp/x", "RUSTC_WRAPPER=/tmp/x",
+    "RUSTFLAGS=-Clink-arg=x", "RUSTDOCFLAGS=--runtool=/tmp/x",
+    "CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUNNER=/tmp/x",
+    "CFLAGS=-fplugin=x", "MAKEFLAGS=x", "GOFLAGS=-toolexec=x", "CC=/tmp/x", "CXX=/tmp/x",
+    "FC=/tmp/x", "F77=/tmp/x", "OBJC=/tmp/x", "M4=/tmp/x", "SED=/tmp/x", "AWK=/tmp/x",
+    "INSTALL=/tmp/x", "LIBTOOL=/tmp/x", "WINDRES=/tmp/x", "BISON=/tmp/x", "FLEX=/tmp/x",
+    "RC=/tmp/x", "CPP=/tmp/x", "AR=/tmp/x", "AS=/tmp/x", "LD=/tmp/x", "NM=/tmp/x",
+    "STRIP=/tmp/x", "OBJCOPY=/tmp/x", "RANLIB=/tmp/x", "MAKE=/tmp/x", "LEX=/tmp/x",
+    "YACC=/tmp/x",
+    "JAVA_OPTS=-javaagent:x", "JAVA_TOOL_OPTIONS=-javaagent:x", "MAVEN_OPTS=-javaagent:x",
+    "ASAN_OPTIONS=x", "SOMETOOL_RUNNER=/tmp/x", "SOMETOOL_WRAPPER=/tmp/x",
+    "SOMETOOL_LAUNCHER=/tmp/x", "SOMETOOL_LINKER=/tmp/x", "SOMETOOL_PRELOAD=/tmp/x",
+    "SOMETOOL_HOOKS=/tmp/x", "SOMETOOL_INIT=x",
+    "SUDO_ASKPASS=/tmp/x", "SUDO_EDITOR=/tmp/x", "RSYNC_RSH=/tmp/x", "CVS_RSH=/tmp/x",
+    "SVN_SSH=/tmp/x", "HGEDITOR=/tmp/x", "PSQL_PAGER=/tmp/x", "CCACHE_PREFIX=/tmp/x",
+    "GROFF_COMMAND_PREFIX=/tmp/x", "GIT_SSH_COMMAND=/tmp/x", "SOMETOOL_COMMAND=/tmp/x",
+    "ELECTRON_RUN_AS_NODE=1", "VIMINIT=x", "EXINIT=x", "CONFIG_SHELL=/tmp/x",
+    "EDITOR=/tmp/x", "VISUAL=/tmp/x", "PAGER=/tmp/x", "MANPAGER=/tmp/x", "BROWSER=/tmp/x",
+    "FCEDIT=/tmp/x", "LESSOPEN=x", "LESSCLOSE=x", "GLIBC_TUNABLES=glibc.malloc.check=1",
+    "MAKESHELL=/tmp/x", "BAZEL_SH=/tmp/x", "DIFF_PROGRAM=/tmp/x", "TERMINAL=/tmp/x",
+    "GOCACHEPROG=/tmp/x", "GCONV_PATH=/tmp/x", "NPM_CONFIG_SCRIPT_SHELL=/tmp/x",
+    "NPM_FOO=x", "YARN_FOO=x", "PNPM_FOO=x", "CORECLR_PROFILER=x", "COR_X=x",
+    "COMPLUS_X=x", "DOTNET_X=x", "RUBYOPT=-r/tmp/x",
+]
+_ALLOWED_ENV_ASSIGNMENTS = [
+    "NODE_ENV=production", "JAVA_HOME=/x", "CGO_ENABLED=0", "CMAKE_BUILD_TYPE=Release",
+    "HTTP_PROXY=http://x", "http_proxy=http://x", "TMPDIR=/x", "HOME=/x",
+    "XDG_CONFIG_HOME=/x", "GOPATH=/x", "GOOS=linux", "GOARCH=amd64",
+    "DOCKER_BUILDKIT=1", "CARGO_TARGET_DIR=/x", "UV_CACHE_DIR=/x", "APP_CONFIG=/x",
+    "TEST_DATA_PATH=/x", "MY_APP_HOME=/x", "LUAJIT=1", "LESSONS=1",
+    "KUBERNETES_SERVICE_HOST=x", "RUST_LOG=debug", "DATABASE_URL=x", "VITE_API_URL=x",
+    "FOO=1", "APP_ENV=dev", "APP_MODE=test", "PORT=3000", "DEBUG=1", "LANG=C", "TZ=UTC",
+    "CI=1", "LC_ALL=C", "TERM=xterm", "NO_COLOR=1", "COLUMNS=80", "LINES=24", "FORCE_COLOR=1",
 ]
 
 
@@ -905,35 +926,26 @@ def test_m02_07_env_gate_refuses_code_loading_names(token):
     assert interpreter_argv.dangerous_env_assignment_name(token.lower()) == name.lower()
 
 
-@pytest.mark.parametrize(
-    "token",
-    ["FOO=1", "APP_MODE=test", "APP_ENV=dev", "LANG=C", "LC_ALL=C", "TZ=UTC", "TERM=xterm",
-     "NO_COLOR=1", "CI=1", "COLUMNS=80", "LINES=24", "FORCE_COLOR=1", "DEBUG=1", "PORT=3000"],
-)
+@pytest.mark.parametrize("token", _ALLOWED_ENV_ASSIGNMENTS)
 def test_m02_07_env_gate_still_allows_harmless_names(token):
     from sonder_runtime.domain.agents import interpreter_argv
 
     assert interpreter_argv.dangerous_env_assignment_name(token) == ""
 
 
+@pytest.mark.parametrize("launcher", ["/usr/bin/env", "/usr/bin/sudo"])
 @pytest.mark.parametrize(
-    ("program", "args"),
+    "assignment",
     [
-        ("/usr/bin/env", ["OPENSSL_CONF=/tmp/x", "python", "script.py"]),
-        ("/usr/bin/env", ["RUSTC_WRAPPER=/tmp/x", "cargo", "build"]),
-        ("/usr/bin/env", ["CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUNNER=/tmp/x", "cargo", "test"]),
-        ("/usr/bin/env", ["RUSTFLAGS=-Clinker=/tmp/x", "cargo", "build"]),
-        ("/usr/bin/env", ["HOME=/tmp/x", "git", "status"]),
-        ("/usr/bin/env", ["XDG_CONFIG_HOME=/tmp/x", "ls"]),
-        ("/usr/bin/env", ["GEM_HOME=/tmp/x", "ruby", "script.rb"]),
-        ("/usr/bin/env", ["GLIBC_TUNABLES=x", "ls"]),
-        ("/usr/bin/env", ["R_PROFILE_USER=/tmp/x", "Rscript", "a.R"]),
-        ("/usr/bin/sudo", ["OPENSSL_CONF=/tmp/x", "python", "script.py"]),
-        ("/usr/bin/sudo", ["RUSTC_WRAPPER=/tmp/x", "cargo", "build"]),
+        "OPENSSL_CONF=/tmp/x", "RUSTC_WRAPPER=/tmp/x", "SUDO_ASKPASS=/tmp/x",
+        "RSYNC_RSH=/tmp/x", "VIMINIT=x", "ELECTRON_RUN_AS_NODE=1", "FC=/tmp/x",
+        "CCACHE_PREFIX=/tmp/x", "JAVA_OPTS=-javaagent:x", "CFLAGS=-fplugin=x",
     ],
 )
-def test_m02_07_env_and_sudo_refuse_widened_env_assignments(program, args):
+def test_m02_07_env_and_sudo_refuse_widened_env_assignments(launcher, assignment):
     from sonder_runtime.domain.agents import interpreter_argv
+
+    program, args = launcher, [assignment, "python", "script.py"]
 
     with pytest.raises(PermissionError, match="script_run"):
         workbench._check_program_guards(program, args)
@@ -951,3 +963,26 @@ def test_m02_07_build_command_refuses_widened_env_prefix(command, is_windows):
 
     plan = interpreter_argv.analyze_build_command(command, stdin_present=False, is_windows=is_windows)
     assert plan.inline_violation
+
+
+@pytest.mark.parametrize("launcher", ["/usr/bin/env", "/usr/bin/sudo"])
+@pytest.mark.parametrize("assignment", _ALLOWED_ENV_ASSIGNMENTS)
+def test_m02_07_env_and_sudo_allow_file_pointing_and_app_env_assignments(launcher, assignment):
+    from sonder_runtime.domain.agents import interpreter_argv
+
+    args = [assignment, "python", "script.py"]
+    workbench._check_program_guards(launcher, args)
+    verdict, _detail = interpreter_argv.analyze_argv_command(launcher, args, stdin_present=False)
+    assert verdict == ""
+
+
+@pytest.mark.parametrize("assignment", _ALLOWED_ENV_ASSIGNMENTS)
+@pytest.mark.parametrize("launcher", ["env", "sudo"])
+@pytest.mark.parametrize("is_windows", [False, True])
+def test_m02_07_build_command_allows_file_pointing_env_prefix(assignment, launcher, is_windows):
+    from sonder_runtime.domain.agents import interpreter_argv
+
+    plan = interpreter_argv.analyze_build_command(
+        f"{launcher} {assignment} python script.py", stdin_present=False, is_windows=is_windows
+    )
+    assert not plan.inline_violation
