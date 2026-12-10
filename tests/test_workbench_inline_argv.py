@@ -1084,3 +1084,57 @@ def test_m02_07_path_check_premise_with_a_project_root(tmp_path):
     for command in ("env HOME=/ make", "env HOME=.. make", "env XDG_CONFIG_HOME=../.. make"):
         assert "outside the host-selected project root" in guard(command), command
     assert "inline" in guard("env OPENSSL_CONF=. python script.py")
+
+
+# sudo's is_envar: any argument holding "=" that does not start with "/" or
+# "=" is an assignment, whatever its name; env treats every leading "="
+# argument as one (coreutils env.c: strchr(argv[optind], '=') -> putenv).
+_ODD_NAME_PREFIX_COMMANDS = [
+    "sudo FOO.BAR=1 GIT_SSH_COMMAND=id git fetch",
+    "sudo 1X=1 LD_PRELOAD=./x.so make",
+    "sudo X+=1 PYTHONPATH=./x python a.py",
+    "sudo FOO.BAR=1 -s",
+    "sudo PYTHONP\u0410TH=x NODE_OPTIONS=x python a.py",
+    "env FOO.BAR=1 GIT_SSH_COMMAND=id git fetch",
+    "env 1X=1 LD_PRELOAD=./x.so make",
+    "env X+=1 PYTHONPATH=./x python a.py",
+    "env =x GIT_SSH_COMMAND=id git fetch",
+    "env /a=b GIT_SSH_COMMAND=id git fetch",
+]
+
+
+@pytest.mark.parametrize("command", _ODD_NAME_PREFIX_COMMANDS)
+@pytest.mark.parametrize("is_windows", [False, True])
+def test_m02_07_build_command_refuses_odd_assignment_names_in_prefix(command, is_windows):
+    from sonder_runtime.domain.agents import interpreter_argv
+
+    plan = interpreter_argv.analyze_build_command(command, stdin_present=False, is_windows=is_windows)
+    assert plan.inline_violation
+
+
+@pytest.mark.parametrize("command", _ODD_NAME_PREFIX_COMMANDS)
+def test_m02_07_argv_command_refuses_odd_assignment_names_in_prefix(command):
+    from sonder_runtime.domain.agents import interpreter_argv
+
+    tokens = command.split()
+    verdict, _detail = interpreter_argv.analyze_argv_command(
+        tokens[0], tokens[1:], stdin_present=False,
+    )
+    assert verdict == "inline"
+
+
+@pytest.mark.parametrize(
+    ("text", "expected"),
+    [("FOO=1", True), ("FOO.BAR=1", True), ("1X=1", True), ("X+=1", True), ("a/b=c", True),
+     ("/a=b", False), ("=x", False), ("make", False), ("-s", False)],
+)
+def test_m02_07_sudo_assignment_like_follows_sudo_is_envar(text, expected):
+    from sonder_runtime.domain.agents import interpreter_argv
+
+    assert interpreter_argv.sudo_assignment_like(text) is expected
+
+
+def test_m02_07_workbench_sudo_scans_past_odd_assignment_names():
+    for args in (["FOO.BAR=1", "GIT_SSH_COMMAND=id", "git", "fetch"], ["1X=1", "LD_PRELOAD=x", "make"]):
+        with pytest.raises(PermissionError):
+            workbench._check_program_guards("/usr/bin/sudo", args)

@@ -187,6 +187,9 @@ _DANGEROUS_ENV_EXACT = frozenset({
 # already do and keep passing. Argument-side injection (java
 # -XX:OnOutOfMemoryError=..., make CC='sh -c ...', gcc -wrapper) is NOT covered
 # by this name list.
+# Variables that only hold a path to native code or tools (DOTNET_ROOT,
+# DOTNET_HOST_PATH, MSBUILD_EXE_PATH, GOENV, CARGO_HOME) are deliberately
+# allowed: the path check confines them and build_run already runs project code.
 # Further exact names: editors/pagers/browsers that run a command line, make
 # toolchain tool names (the value is the program make runs), and a few
 # interpreter hooks.
@@ -260,7 +263,8 @@ def dangerous_env_assignment_name(token: str) -> str:
     name, _sep, _val = text.partition("=")
     key = name.strip()
     if not key:
-        return ""
+        # `=x`: env putenv()s it as an assignment with no name; refuse.
+        return "="
     if not _ENV_NAME_RE.fullmatch(key):
         # Fail closed: a quote, backslash or other character in the name means
         # the executor's tokeniser may spell a different name than this raw
@@ -316,17 +320,19 @@ SUDO_VALUE_OPTIONS = frozenset({
     "--role", "--type", "--command-timeout", "--other-user",
 })
 SUDO_SHELL_FLAGS = frozenset({"-s", "--shell", "-i", "--login"})
-# A NAME=VALUE token sudo reads as an environment assignment.
+# The plain NAME=VALUE shape; sudo itself accepts more (sudo_assignment_like).
 SUDO_ASSIGNMENT_RE = re.compile(r"[A-Za-z_][A-Za-z0-9_%-]*=")
 
 
-def _sudo_assignment_like(text: str) -> bool:
-    """A NAME=VALUE token sudo reads, or one whose quoted/escaped name the
-    executor's tokeniser would turn into one (`'LD_PRELOAD'=x`): fail closed."""
-    if SUDO_ASSIGNMENT_RE.match(text):
-        return True
-    name, sep, _value = text.partition("=")
-    return bool(sep) and not name.startswith("-") and any(ch in name for ch in "'\"\\")
+def sudo_assignment_like(text: str) -> bool:
+    """Whether sudo reads ``text`` as an environment assignment.
+
+    sudo's ``is_envar`` (src/parse_args.c) takes ANY argument that contains
+    ``=`` and does not start with ``/`` or ``=``; the name may hold any
+    character. Such a token is handed to ``dangerous_env_assignment_name``,
+    which refuses non-identifier names, and the scan goes on past it.
+    """
+    return "=" in text and text[:1] not in ("/", "=")
 
 
 _SUDO_SHORT_FLAGS = frozenset(f[1] for f in SUDO_FLAGS if len(f) == 2)
@@ -464,13 +470,13 @@ def _sudo_prefix_runs_inline_code(tokens: Sequence[str]) -> bool:
             # Unknown option: skip it, as workbench does (uncertain).
             index += 1
             continue
-        if _sudo_assignment_like(text):
+        if sudo_assignment_like(text):
             if dangerous_env_assignment_name(text):
                 return True
             index += 1
             continue
         break
-    while index < len(texts) and _sudo_assignment_like(texts[index]):
+    while index < len(texts) and sudo_assignment_like(texts[index]):
         if dangerous_env_assignment_name(texts[index]):
             return True
         index += 1

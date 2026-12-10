@@ -2599,13 +2599,13 @@ def _unwrap_launcher(key, args, stdin="", executable=""):
             skip_operands -= 1
             index += 1
             continue
-        if skip_env_assignments and re.match(r"^[A-Za-z_][A-Za-z0-9_%-]*=", arg):
+        if skip_env_assignments and _interpreter_argv.sudo_assignment_like(arg):
             _reject_dangerous_env_assignment(key, arg)
             index += 1
             continue
         break
     if skip_env_assignments:
-        while index < len(args) and re.match(r"^[A-Za-z_][A-Za-z0-9_%-]*=", args[index]):
+        while index < len(args) and _interpreter_argv.sudo_assignment_like(args[index]):
             _reject_dangerous_env_assignment(key, args[index])
             index += 1
     if index >= len(args):
