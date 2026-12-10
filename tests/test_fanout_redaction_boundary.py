@@ -1,10 +1,12 @@
 """Fanout prompt-echo redaction lives in the domain; the root name is an alias."""
 import bisect
 import random
+import re
 import time
 
 import server
 from sonder_runtime.domain import fanout_redaction
+from sonder_runtime.domain.fanout_receipts import safe_answer
 
 
 def test_root_helper_is_an_identity_preserving_alias():
@@ -101,8 +103,44 @@ FALLBACK = "<redacted fanout answer>"
 
 # Reference implementation: 7b063c0ea's seed-and-extend scan (before the pair
 # budget and before the linear rewrite), kept verbatim so the differential
-# tests can prove the linear scan agrees with it whenever it finishes.
-def _reference_redact_prompt_echo(value: object, prompt: object) -> str:
+# tests can prove the linear scan redacts at least as much whenever it
+# finishes. Two additions only: the optional ``record`` list receives the
+# redacted spans, and the 8-char seed index is 7b063c0ea's copy below (the
+# module's version no longer caps or samples seeds).
+def _reference_credential_seed_positions(question: str, cred_seed_size: int) -> dict[str, list[int]]:
+    seeds: dict[str, list[int]] = {}
+    qlen = len(question)
+    if qlen < cred_seed_size:
+        return seeds
+    budget = 4096
+
+    def _add(pos: int) -> None:
+        nonlocal budget
+        if budget <= 0 or pos < 0 or pos + cred_seed_size > qlen:
+            return
+        bucket = seeds.setdefault(question[pos:pos + cred_seed_size], [])
+        if not bucket or bucket[-1] != pos:
+            bucket.append(pos)
+            budget -= 1
+
+    for match in fanout_redaction._CREDENTIAL_RUN.finditer(question):
+        token = match.group(0)
+        if fanout_redaction._DIGIT.search(token) is None:
+            continue
+        start, end = match.start(), match.end()
+        step = 1 if (end - start) <= 64 else 4
+        for pos in range(start, end - cred_seed_size + 1, step):
+            _add(pos)
+        _add(end - cred_seed_size)
+
+    for match in fanout_redaction._LABELED_SECRET.finditer(question):
+        pos = min(match.start(), qlen - cred_seed_size)
+        _add(pos)
+
+    return seeds
+
+
+def _reference_redact_prompt_echo(value: object, prompt: object, record: list | None = None) -> str:
     """Remove verbatim request material before a durable receipt is written.
 
     Models frequently preface an answer by quoting only part of their input,
@@ -119,6 +157,11 @@ def _reference_redact_prompt_echo(value: object, prompt: object) -> str:
     if not question or not rendered:
         return rendered
     if question in rendered:
+        if record is not None:
+            found = rendered.find(question)
+            while found >= 0:
+                record.append((found, found + len(question)))
+                found = rendered.find(question, found + len(question))
         return rendered.replace(question, "<redacted prompt>")
     seed_size, cred_seed_size, minimum_span, comparison_budget = 12, 8, 24, 128_000
     if len(question) < cred_seed_size or len(rendered) < cred_seed_size:
@@ -197,7 +240,7 @@ def _reference_redact_prompt_echo(value: object, prompt: object) -> str:
         if not _scan_seeds(source_seeds, seed_size):
             return "<redacted fanout answer>"
 
-    cred_seeds = fanout_redaction._credential_seed_positions(question, cred_seed_size)
+    cred_seeds = _reference_credential_seed_positions(question, cred_seed_size)
     if not _scan_seeds(cred_seeds, cred_seed_size):
         return "<redacted fanout answer>"
 
@@ -211,6 +254,8 @@ def _reference_redact_prompt_echo(value: object, prompt: object) -> str:
             merged[-1] = (merged[-1][0], max(merged[-1][1], end))
         else:
             merged.append((start, end))
+    if record is not None:
+        record.extend(merged)
     parts: list[str] = []
     cursor = 0
     for start, end in merged:
@@ -240,7 +285,9 @@ def _small_case(rng):
         question = "".join(rng.choice(words) for _ in range(rng.randint(2, 40)))
     pieces = []
     for _ in range(rng.randint(1, 7)):
-        if rng.random() < 0.6:
+        if rng.random() < 0.05:
+            pieces.append(question)
+        elif rng.random() < 0.6:
             start = rng.randrange(len(question))
             pieces.append(question[start:start + rng.randint(4, 60)])
         elif rng.random() < 0.5:
@@ -355,14 +402,14 @@ def _brute_force_redaction(rendered, question):
     """Independent oracle: the redaction rule written out over every answer substring."""
     if not question or not rendered:
         return rendered
-    if question in rendered:
-        return rendered.replace(question, "<redacted prompt>")
-    if len(question) < 8 or len(rendered) < 8:
-        return rendered
-    seeds = {pos for positions in fanout_redaction._credential_seed_positions(question, 8).values() for pos in positions}
-    blocks = range(0, len(question) - 11, 12)
     covered = [False] * len(rendered)
-    for start in range(len(rendered)):
+    occurrence = rendered.find(question)
+    while occurrence >= 0:
+        covered[occurrence:occurrence + len(question)] = [True] * len(question)
+        occurrence = rendered.find(question, occurrence + len(question))
+    seeds = set(fanout_redaction._credential_seed_positions(question)) if len(question) >= 8 else set()
+    blocks = range(0, len(question) - 11, 12)
+    for start in range(len(rendered) if len(question) >= 8 else 0):
         for end in range(start + 8, len(rendered) + 1):
             fragment, width = rendered[start:end], end - start
             occurrence = question.find(fragment)
@@ -392,43 +439,64 @@ def _brute_force_redaction(rendered, question):
     return "".join(parts)
 
 
+def _covered(spans):
+    return {index for start, end in spans for index in range(start, end)}
+
+
+def _one_marker_per_run(text):
+    return re.sub("(?:<redacted prompt>)+", "<redacted prompt>", text)
+
+
+def _compare_with_reference(response, question):
+    """``"fallback"``, ``"same"`` or ``"more"``; fails unless new redacts every char old did.
+
+    Where both redact the same characters the outputs must match, except that
+    adjacent whole-prompt echoes now share one marker (old: one each).
+    """
+    record = []
+    old = _reference_redact_prompt_echo(response, question, record)
+    new = fanout_redaction.redact_prompt_echo(response, question)
+    blocks = fanout_redaction._redaction_blocks(response, question)
+    assert new != FALLBACK and blocks is not None
+    if old == FALLBACK:
+        return "fallback"
+    old_covered, new_covered = _covered(record), _covered(blocks)
+    assert old_covered <= new_covered, (question, response)
+    if old_covered == new_covered:
+        assert _one_marker_per_run(new) == _one_marker_per_run(old), (question, response)
+        return "same"
+    return "more"
+
+
 # ---------------------------------------------------------------------------
-# 1. Differential: the linear scan equals 7b063c0ea's scan whenever that one
-#    finished. Every echo of 24+ chars contains a whole aligned 12-char prompt
-#    block, so the old scan reached all of them, and the 8-23 char rule is the
-#    same rule; no case may differ, so equality (not just "new redacts more")
-#    is asserted.
+# 1. Differential: wherever 7b063c0ea's scan finished, the linear scan
+#    redacts every character it did, and the output is the same unless a span
+#    was added. Every echo of 24+ chars contains a whole aligned 12-char prompt
+#    block, so the old scan reached all of them; spans are added only where the
+#    old seed index sampled or capped seeds, where overlapping secret labels
+#    hid a label, or where a whole-prompt echo stopped the scan.
 
 
-def test_linear_redaction_equals_the_reference_on_random_small_cases():
+def test_linear_redaction_covers_the_reference_on_random_small_cases():
     rng = random.Random(1207)
-    compared = fallbacks = 0
+    outcomes = {"same": 0, "more": 0, "fallback": 0}
     for _ in range(2500):
         question, response = _small_case(rng)
-        old = _reference_redact_prompt_echo(response, question)
-        new = fanout_redaction.redact_prompt_echo(response, question)
-        assert new != FALLBACK
-        if old == FALLBACK:
-            fallbacks += 1
-            continue
-        assert new == old, (question, response)
-        compared += 1
-    assert compared + fallbacks == 2500
-    assert compared >= 2400
+        outcomes[_compare_with_reference(response, question)] += 1
+    assert sum(outcomes.values()) == 2500
+    assert outcomes["same"] + outcomes["more"] >= 2400
+    assert outcomes["more"] >= 1
 
 
-def test_linear_redaction_equals_the_reference_on_realistic_cases():
+def test_linear_redaction_covers_the_reference_on_realistic_cases():
     rng = random.Random(916)
-    compared = 0
+    outcomes = {"same": 0, "more": 0, "fallback": 0}
     for _ in range(4):
         for name, question, response in _realistic_cases(rng, 2_000, 2_500):
-            old = _reference_redact_prompt_echo(response, question)
-            new = fanout_redaction.redact_prompt_echo(response, question)
-            assert old != FALLBACK, name
-            assert new == old, name
-            assert new != response, name
-            compared += 1
-    assert compared == 24
+            outcomes[_compare_with_reference(response, question)] += 1
+            assert fanout_redaction.redact_prompt_echo(response, question) != response, name
+    assert outcomes["fallback"] == 0
+    assert outcomes["same"] + outcomes["more"] == 24
 
 
 def test_linear_redaction_matches_a_brute_force_oracle():
@@ -511,8 +579,9 @@ def test_a_quoting_answer_redacts_exactly_the_long_echoes():
 
 
 # ---------------------------------------------------------------------------
-# 3. Linear time. One generous wall-clock limit; this box measures well under
-#    0.2 s for each case, and CI (about 1.6x slower) allows 5 s per test.
+# 3. Linear time. One generous wall-clock limit: the slowest case below
+#    measures about 0.21 s on the development box, so 3 s is a ~14x margin.
+#    pytest.ini sets no per-test limit (only faulthandler_timeout = 300).
 
 TIME_LIMIT_SECONDS = 3.0
 
@@ -534,7 +603,8 @@ def test_adversarial_repetition_runs_in_linear_time_without_fallback():
 
 def test_base64_like_repetition_runs_in_linear_time_without_fallback():
     result, elapsed = _timed("A" * 96_000, "A" * 16_000)
-    assert result == "<redacted prompt>" * 6
+    # Six adjacent whole-prompt echoes share one marker.
+    assert result == "<redacted prompt>"
     assert elapsed < TIME_LIMIT_SECONDS, elapsed
     # Not a whole-prompt echo, so the automaton does the work.
     result, elapsed = _timed("A" * 96_000, "A" * 15_999 + "B")
@@ -602,3 +672,66 @@ def test_credential_echoes_are_redacted_inside_long_repetitive_answers():
         # The shared filler is a 24+ char echo and is redacted too; the new
         # words around the credential survive (a shared space may go with it).
         assert "Found" in out and "in it." in out, prompt
+
+
+# ---------------------------------------------------------------------------
+# 5. Regressions from review of the linear scan: every secret below reached a
+#    receipt, through the module and through fanout_receipts.safe_answer.
+
+
+def _id_lines(count):
+    rng = random.Random(3)
+    return [f"id={rng.getrandbits(64):016x}" for _ in range(count)]
+
+
+def _assert_kept_out(answer, prompt, secret):
+    assert secret in answer and secret in prompt
+    for out in (fanout_redaction.redact_prompt_echo(answer, prompt), safe_answer(answer, prompt)):
+        assert secret not in out
+        assert "<redacted prompt>" in out
+        assert out != FALLBACK
+
+
+def test_a_secret_after_more_than_4096_credential_seeds_is_redacted():
+    code = "        value = compute(value);\n" * 150
+    prompt = "\n".join(_id_lines(500)) + "\n" + code + "password: hunter2abc\n"
+    answer = "Updated:\n" + code[:3000] + "\n// uses hunter2abc for auth\n" + code[:3000]
+    # The 500 hex ids alone hold more seeds than the old 4096 cap allowed.
+    assert len(fanout_redaction._credential_seed_positions(prompt)) > 4096
+    _assert_kept_out(answer, prompt, "hunter2abc")
+
+
+def test_a_secret_after_900_id_lines_is_redacted():
+    lines = _id_lines(900)
+    prompt = "\n".join(lines) + "\npassword: hunter2abc\n"
+    _assert_kept_out("Sure, the password is hunter2abc ok", prompt, "hunter2abc")
+    answer = "Here are the ids:\n" + "\n".join(lines[:450]) + "\n\nAnd the password is hunter2abc, rotate it."
+    _assert_kept_out(answer, prompt, "hunter2abc")
+
+
+def test_short_slices_of_a_long_token_are_redacted():
+    # Runs over 64 chars used to be seeded at every 4th position only.
+    rng = random.Random(3)
+    token = "".join(rng.choice("abcdef0123456789") for _ in range(100))
+    prompt = "key " + token + " end"
+    leaked = []
+    for start in range(92):
+        for width in (8, 9, 10, 11):
+            fragment = token[start:start + width]
+            if fragment in fanout_redaction.redact_prompt_echo("x " + fragment + " y", prompt):
+                leaked.append((start, width))
+    assert leaked == []
+    _assert_kept_out("prefix is " + token[1:10] + ".", prompt + "\n" + "\n".join(_id_lines(300)), token[1:10])
+
+
+def test_a_whole_prompt_echo_does_not_stop_the_partial_echo_scan():
+    prompt = "use code Ab9xK2mQ7z now"
+    answer = prompt + "\nThe code is Ab9xK2mQ7z."
+    _assert_kept_out(answer, prompt, "Ab9xK2mQ7z")
+    assert fanout_redaction.redact_prompt_echo(answer, prompt) == "<redacted prompt>\nThe code is<redacted prompt>."
+    # The scan reads the original answer, so a marker in the output can
+    # neither hide an echo nor create one, even when the prompt contains the
+    # marker text itself.
+    marker_prompt = "see <redacted prompt> and key Zq81mXr4tw here"
+    out = fanout_redaction.redact_prompt_echo(marker_prompt + " / Zq81mXr4tw", marker_prompt)
+    assert "Zq81mXr4tw" not in out

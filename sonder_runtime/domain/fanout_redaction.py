@@ -58,44 +58,28 @@ def _has_compact_credential(fragment: str) -> bool:
     return False
 
 
-def _credential_seed_positions(question: str, cred_seed_size: int) -> dict[str, list[int]]:
-    """Index 8-char seeds inside credential-shaped runs and secret labels.
+def _credential_seed_positions(question: str) -> list[int]:
+    """Every start of an 8-char seed inside a digit-bearing credential run or at a secret label.
 
     A prompt occurrence of a short (8-23 char) echo counts only when it covers
-    one of these positions or a whole aligned 12-char block. The positions are
-    taken only from digit-bearing credential runs and secret-label prefixes, so
-    common identifiers and English n-grams are not treated as credentials.
+    one of these 8-char seeds or a whole aligned 12-char block. Seeds come
+    only from digit-bearing credential runs and secret labels (overlapping
+    ones included), so common identifiers and English n-grams are not treated
+    as credentials. Every position of such a run is a seed, with no sampling
+    and no cap: a gap would let an echoed secret reach a durable receipt.
+    At most ``len(question) + 1`` positions per source; O(len(question)).
     """
-    seeds: dict[str, list[int]] = {}
-    qlen = len(question)
-    if qlen < cred_seed_size:
-        return seeds
-    budget = 4096
-
-    def _add(pos: int) -> None:
-        nonlocal budget
-        if budget <= 0 or pos < 0 or pos + cred_seed_size > qlen:
-            return
-        bucket = seeds.setdefault(question[pos:pos + cred_seed_size], [])
-        if not bucket or bucket[-1] != pos:
-            bucket.append(pos)
-            budget -= 1
-
-    for match in _CREDENTIAL_RUN.finditer(question):
-        token = match.group(0)
-        if _DIGIT.search(token) is None:
-            continue
-        start, end = match.start(), match.end()
-        step = 1 if (end - start) <= 64 else 4
-        for pos in range(start, end - cred_seed_size + 1, step):
-            _add(pos)
-        _add(end - cred_seed_size)
-
-    for match in _LABELED_SECRET.finditer(question):
-        pos = min(match.start(), qlen - cred_seed_size)
-        _add(pos)
-
-    return seeds
+    size = len(question)
+    positions: list[int] = []
+    if size < _CREDENTIAL_SIZE:
+        return positions
+    for run in _CREDENTIAL_RUN.finditer(question):
+        run_start, run_end = run.span()
+        if _DIGIT.search(question, run_start, run_end) is not None:
+            positions.extend(range(run_start, run_end - _CREDENTIAL_SIZE + 1))
+    for label in _LABEL_AT.finditer(question):
+        positions.append(min(label.start(), size - _CREDENTIAL_SIZE))
+    return positions
 
 
 def _credential_starts(text: str) -> list[int]:
@@ -152,9 +136,8 @@ def _window_thresholds(question: str) -> list[int]:
     size = len(question)
     qualifying = _credential_starts(question)
     latest_seed = [-1] * size
-    for positions in _credential_seed_positions(question, _CREDENTIAL_SIZE).values():
-        for position in positions:
-            latest_seed[position] = position
+    for position in _credential_seed_positions(question):
+        latest_seed[position] = position
     latest_seed = list(itertools.accumulate(latest_seed, max))
     widths: list[int] = []
     for end in range(1, size + 1):
@@ -277,6 +260,35 @@ def _echo_blocks(rendered: str, question: str) -> list[tuple[int, int]]:
     return blocks
 
 
+def _redaction_blocks(rendered: str, question: str) -> list[tuple[int, int]] | None:
+    """Merged ``(start, end)`` answer spans to redact, or ``None`` past the prompt cap.
+
+    Whole-prompt occurrences (left to right, non-overlapping, as
+    ``str.replace`` finds them) are marked first, and the echo scan still runs
+    over the original answer, so a whole echo can neither hide a partial echo
+    elsewhere nor create one: the scan never sees a replacement marker. The
+    two span lists are merged by the same overlap-or-touch rule.
+    """
+    exact: list[tuple[int, int]] = []
+    found = rendered.find(question)
+    while found >= 0:
+        exact.append((found, found + len(question)))
+        found = rendered.find(question, found + len(question))
+    if len(question) < _CREDENTIAL_SIZE or len(rendered) < _CREDENTIAL_SIZE:
+        scanned: list[tuple[int, int]] = []
+    elif len(question) > _MAX_PROMPT_CHARS:
+        return None
+    else:
+        scanned = _echo_blocks(rendered, question)
+    blocks: list[tuple[int, int]] = []
+    for start, end in sorted(exact + scanned):
+        if blocks and start <= blocks[-1][1]:
+            blocks[-1] = (blocks[-1][0], max(blocks[-1][1], end))
+        else:
+            blocks.append((start, end))
+    return blocks
+
+
 def redact_prompt_echo(value: object, prompt: object) -> str:
     """Remove verbatim request material before a durable receipt is written.
 
@@ -287,27 +299,24 @@ def redact_prompt_echo(value: object, prompt: object) -> str:
     than using an order-dependent sequence alignment: models can quote prompt
     excerpts in a different order.
 
-    Every answer span of 24+ chars that occurs anywhere in the prompt is
-    redacted, and so is a credential-shaped 8-23 char span with a prompt
-    occurrence that covers a seed (see ``_window_thresholds``). That is exactly
-    what the earlier seed-and-extend scan redacted whenever it finished within
-    its comparison budget; this scan has no work budget and runs in
-    O(len(prompt) + len(answer)), so ordinary repetitive answers (code, logs,
-    JSON) are no longer replaced wholesale. The only whole-answer fallback is
-    the hard prompt-size cap ``_MAX_PROMPT_CHARS``.
+    Every whole-prompt echo is redacted, and so is every answer span of 24+
+    chars that occurs anywhere in the prompt and every credential-shaped 8-23
+    char span with a prompt occurrence that covers a seed (see
+    ``_window_thresholds``); a whole echo no longer stops the search for
+    partial ones. Spans that overlap or touch share one marker. This redacts
+    everything the earlier seed-and-extend scan redacted whenever it finished
+    within its budgets, and more: it has no seed cap or sampling and no work
+    budget, and runs in O(len(prompt) + len(answer)), so ordinary repetitive
+    answers (code, logs, JSON) are no longer replaced wholesale. The only
+    whole-answer fallback is the hard prompt-size cap ``_MAX_PROMPT_CHARS``.
     """
     rendered = str(value or "")
     question = str(prompt or "")
     if not question or not rendered:
         return rendered
-    if question in rendered:
-        return rendered.replace(question, REDACTED_PROMPT)
-    if len(question) < _CREDENTIAL_SIZE or len(rendered) < _CREDENTIAL_SIZE:
-        return rendered
-    if len(question) > _MAX_PROMPT_CHARS:
+    blocks = _redaction_blocks(rendered, question)
+    if blocks is None:
         return REDACTED_ANSWER
-
-    blocks = _echo_blocks(rendered, question)
     if not blocks:
         return rendered
     parts: list[str] = []
