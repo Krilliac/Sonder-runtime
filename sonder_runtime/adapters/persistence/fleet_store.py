@@ -293,9 +293,11 @@ def _protect_principal_file(path: Path, *, existing: bool = False) -> None:
         if not _private_files.owned_by_current_user(path):
             raise RuntimeError(
                 "fleet principal credential file %s is owned by %s, not the current "
-                "user %s; refusing to load it (possible planted credential)"
+                "user %s or its default owner %s; refusing to load it (possible "
+                "planted credential)"
                 % (path, _sid_or_unknown(_private_files._windows_owner_sid, os.fspath(path)),
-                   _sid_or_unknown(_private_files._windows_user_sid))
+                   _sid_or_unknown(_private_files._windows_user_sid),
+                   _sid_or_unknown(_private_files._windows_token_owner_sid))
             )
         if not _private_files.dacl_grants_only_owner_system_admins(path):
             raise RuntimeError(

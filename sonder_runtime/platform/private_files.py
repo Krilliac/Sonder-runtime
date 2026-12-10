@@ -350,6 +350,11 @@ def _windows_owned_by_me(path: str) -> bool:
     A file this process creates is owned by the token's default owner, which
     is the built-in Administrators group for an elevated administrator, so that owner
     counts as ours too. For a non-elevated token the two SIDs are the same.
+
+    This also gates _windows_restrict, so an elevated run now tightens (owner,
+    SYSTEM, Administrators only) a BUILTIN\Administrators-owned file or
+    directory it is asked to protect, where it used to refuse. That is
+    deliberate: an elevated administrator could take and rewrite it anyway.
     """
     try:
         # SDDL may abbreviate an owner; compare numeric SID identities.
@@ -460,27 +465,19 @@ def _sddl_dacl_only_trusted(sddl: str, trusted_sids: frozenset[str]) -> bool:
 
 
 _FIXED_ACCOUNT_ALIASES = {"S-1-5-18": "SY", "S-1-5-19": "LS", "S-1-5-20": "NS"}
-_LOCAL_RID_ALIASES = {"500": "LA", "501": "LG"}
 
 
 def _sddl_alias_for_user_sid(user_sid: str) -> str | None:
     """The SDDL alias Windows may print for *user_sid*, or None.
 
-    S-1-5-18/19/20 render as SY/LS/NS; a domain-or-machine account
-    ``S-1-5-21-<a>-<b>-<c>-500`` / ``-501`` renders as LA / LG. Any other SID
-    is always printed numerically.
+    Only the fixed well-known accounts S-1-5-18/19/20 (SY/LS/NS) are mapped.
+    LA / LG are deliberately not: Windows prints them only for RID 500/501 of
+    the local machine's own account domain, so mapping any ``S-1-5-21-...-500``
+    would make a domain Administrator/Guest trust the *local* one (a different
+    principal). Such accounts see their own file refused on the fallback path,
+    which fails closed.
     """
-    sid = user_sid.upper()
-    if sid in _FIXED_ACCOUNT_ALIASES:
-        return _FIXED_ACCOUNT_ALIASES[sid]
-    parts = sid.split("-")
-    if (
-        len(parts) == 8
-        and parts[:4] == ["S", "1", "5", "21"]
-        and all(part.isdigit() for part in parts[4:])
-    ):
-        return _LOCAL_RID_ALIASES.get(parts[7])
-    return None
+    return _FIXED_ACCOUNT_ALIASES.get(user_sid.upper())
 
 
 def dacl_grants_only_owner_system_admins(path: str | os.PathLike[str]) -> bool:

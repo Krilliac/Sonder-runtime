@@ -646,9 +646,9 @@ def test_load_swap_between_open_and_check_is_refused_without_deleting(monkeypatc
         ("S-1-5-18", "SY"),
         ("S-1-5-19", "LS"),
         ("S-1-5-20", "NS"),
-        ("S-1-5-21-1-2-3-500", "LA"),
-        ("S-1-5-21-1-2-3-501", "LG"),
-        ("s-1-5-21-1-2-3-500", "LA"),
+        ("S-1-5-21-1-2-3-500", None),  # LA only for the local machine domain: never mapped
+        ("S-1-5-21-1-2-3-501", None),
+        ("s-1-5-21-1-2-3-500", None),
         ("S-1-5-21-1-2-3-1001", None),
         ("S-1-5-21-1-2-3-5000", None),
         ("S-1-5-32-500", None),
