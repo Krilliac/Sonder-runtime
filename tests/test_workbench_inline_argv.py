@@ -986,3 +986,62 @@ def test_m02_07_build_command_allows_file_pointing_env_prefix(assignment, launch
         f"{launcher} {assignment} python script.py", stdin_present=False, is_windows=is_windows
     )
     assert not plan.inline_violation
+
+
+# Quote and escape spellings of a dangerous name: the executor's shlex split
+# (POSIX) strips them, so the raw token must not be judged on its own spelling.
+_QUOTED_ENV_PREFIX_COMMANDS = [
+    "env 'GIT_SSH_COMMAND'=id git fetch",
+    "env 'BASH_ENV=x.sh' bash s.sh",
+    "env 'PATH=./bin' make",
+    "sudo 'LD_PRELOAD'=./x.so make",
+    "env \"BASH_ENV=x.sh\" bash s.sh",
+    "env \"GIT_SSH_COMMAND\"=id git fetch",
+    "env GIT_'SSH'_COMMAND=x git fetch",
+    "env GIT\_SSH_COMMAND=x git fetch",
+    "'env' BASH_ENV=x.sh bash s.sh",
+    "sudo 'PYTHONPATH'=./x python a.py",
+]
+
+
+@pytest.mark.parametrize("command", _QUOTED_ENV_PREFIX_COMMANDS)
+@pytest.mark.parametrize("is_windows", [False, True])
+def test_m02_07_build_command_refuses_quoted_dangerous_env_names(command, is_windows):
+    from sonder_runtime.domain.agents import interpreter_argv
+
+    plan = interpreter_argv.analyze_build_command(command, stdin_present=False, is_windows=is_windows)
+    assert plan.inline_violation or plan.opaque_reason or plan.launcher
+
+
+@pytest.mark.parametrize(
+    "token",
+    ["'GIT_SSH_COMMAND'=id", "'BASH_ENV=x.sh'", "GIT_'SSH'_COMMAND=x", "GIT\_SSH_COMMAND=x",
+     "\"BASH_ENV\"=x", "A-B=1", "A.B=1"],
+)
+def test_m02_07_env_gate_refuses_names_outside_identifier_characters(token):
+    from sonder_runtime.domain.agents import interpreter_argv
+
+    assert interpreter_argv.dangerous_env_assignment_name(token)
+
+
+@pytest.mark.parametrize("launcher", ["env", "sudo"])
+@pytest.mark.parametrize(
+    "assignment", ["'GIT_SSH_COMMAND'=id", "'BASH_ENV=x.sh'", "GIT_'SSH'_COMMAND=x", "GIT\_SSH_COMMAND=x"],
+)
+def test_m02_07_argv_command_refuses_quoted_dangerous_env_names(launcher, assignment):
+    from sonder_runtime.domain.agents import interpreter_argv
+
+    verdict, _detail = interpreter_argv.analyze_argv_command(
+        launcher, [assignment, "make"], stdin_present=False,
+    )
+    assert verdict == "inline"
+
+
+@pytest.mark.parametrize("is_windows", [False, True])
+def test_m02_07_quoted_harmless_env_name_is_an_accepted_over_block(is_windows):
+    from sonder_runtime.domain.agents import interpreter_argv
+
+    plan = interpreter_argv.analyze_build_command(
+        "env 'FOO=1' make", stdin_present=False, is_windows=is_windows,
+    )
+    assert plan.inline_violation

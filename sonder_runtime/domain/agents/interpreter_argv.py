@@ -20,6 +20,7 @@ from __future__ import annotations
 
 import posixpath
 import re
+import shlex
 from collections.abc import Sequence
 from typing import NamedTuple
 
@@ -220,6 +221,9 @@ _DANGEROUS_ENV_SUFFIXES = (
 )
 
 
+_ENV_NAME_RE = re.compile(r"[A-Za-z0-9_]+")
+
+
 def dangerous_env_assignment_name(token: str) -> str:
     """Return the variable name if ``token`` assigns a dangerous env var, else ''.
 
@@ -238,6 +242,11 @@ def dangerous_env_assignment_name(token: str) -> str:
     key = name.strip()
     if not key:
         return ""
+    if not _ENV_NAME_RE.fullmatch(key):
+        # Fail closed: a quote, backslash or other character in the name means
+        # the executor's tokeniser may spell a different name than this raw
+        # token (`'BASH_ENV'=x`, `GIT_'SSH'_COMMAND=x`, `GIT\_SSH_COMMAND=x`).
+        return key
     upper = key.upper()
     if (
         upper in _DANGEROUS_ENV_EXACT
@@ -290,6 +299,17 @@ SUDO_VALUE_OPTIONS = frozenset({
 SUDO_SHELL_FLAGS = frozenset({"-s", "--shell", "-i", "--login"})
 # A NAME=VALUE token sudo reads as an environment assignment.
 SUDO_ASSIGNMENT_RE = re.compile(r"[A-Za-z_][A-Za-z0-9_%-]*=")
+
+
+def _sudo_assignment_like(text: str) -> bool:
+    """A NAME=VALUE token sudo reads, or one whose quoted/escaped name the
+    executor's tokeniser would turn into one (`'LD_PRELOAD'=x`): fail closed."""
+    if SUDO_ASSIGNMENT_RE.match(text):
+        return True
+    name, sep, _value = text.partition("=")
+    return bool(sep) and not name.startswith("-") and any(ch in name for ch in "'\"\\")
+
+
 _SUDO_SHORT_FLAGS = frozenset(f[1] for f in SUDO_FLAGS if len(f) == 2)
 _SUDO_SHORT_VALUE = frozenset(f[1] for f in SUDO_VALUE_OPTIONS if len(f) == 2)
 _SUDO_SHORT_SHELL = frozenset(f[1] for f in SUDO_SHELL_FLAGS if len(f) == 2)
@@ -425,13 +445,13 @@ def _sudo_prefix_runs_inline_code(tokens: Sequence[str]) -> bool:
             # Unknown option: skip it, as workbench does (uncertain).
             index += 1
             continue
-        if SUDO_ASSIGNMENT_RE.match(text):
+        if _sudo_assignment_like(text):
             if dangerous_env_assignment_name(text):
                 return True
             index += 1
             continue
         break
-    while index < len(texts) and SUDO_ASSIGNMENT_RE.match(texts[index]):
+    while index < len(texts) and _sudo_assignment_like(texts[index]):
         if dangerous_env_assignment_name(texts[index]):
             return True
         index += 1
@@ -1474,6 +1494,25 @@ def _collect_segment_invocations(
     return found
 
 
+def _executor_build_tokens(command_text: str, is_windows: bool) -> list[str]:
+    """Tokens ``runtime.harness_tools._parse_build_run_command`` will execute.
+
+    POSIX uses ``shlex.split(posix=True)``; Windows uses ``posix=False`` and
+    then strips one matching pair of outer quotes from a whole token. Returns
+    ``[]`` when the executor itself would refuse the syntax.
+    """
+    try:
+        parts = shlex.split(command_text.strip(), posix=not is_windows)
+    except ValueError:
+        return []
+    if is_windows:
+        parts = [
+            part[1:-1] if len(part) >= 2 and part[0] == part[-1] and part[0] in "\"'" else part
+            for part in parts
+        ]
+    return parts
+
+
 def analyze_build_command(
     command_text: str, *, stdin_present: bool, is_windows: bool,
 ) -> BuildGuardPlan:
@@ -1503,6 +1542,17 @@ def analyze_build_command(
                 program_tokens.append(seg_list[0])
             path_tokens.extend(seg_list[1:])
             invocations.extend(_collect_segment_invocations(seg_list, seg_stdin))
+
+    executor_argv = _executor_build_tokens(command_text, is_windows)
+    if executor_argv:
+        # The tokens build_run will really execute (quotes stripped by the
+        # executor's own shlex split), so a quoted launcher or assignment is
+        # read the way it runs.
+        program_tokens.append(executor_argv[0])
+        path_tokens.extend(executor_argv[1:])
+        if not launcher:
+            launcher = command_string_launcher(executor_argv)
+        invocations.extend(_collect_segment_invocations(executor_argv, stdin_present))
 
     if not is_windows and command_argv:
         # On POSIX harness_tools executes command.split() directly with no shell,
