@@ -34,6 +34,9 @@ from pathlib import Path
 from sonder_runtime.adapters.memory_store import (
     redact_text_for_storage as _redact_text_for_storage,
 )
+from sonder_runtime.adapters.persistence.bounded_redaction import (
+    clamp_redacted as _clamp_redacted,
+)
 from sonder_runtime.adapters.secrets import (
     RotationError as _SecretRotationError,
     _create_private_if_missing,
@@ -324,17 +327,8 @@ def _redact_text(value) -> str:
     return str(_redact_text_for_storage(text) or "")
 
 
-# Context kept past the storage limit before redacting, so a secret that
-# straddles the cut (for example a PEM block) is still matched whole. The
-# redaction cost stays O(limit) instead of O(len(value)).
-_REDACT_MARGIN_CHARS = 16_384
-
-
 def _clamp_text(value, limit: int) -> str:
-    text = str(value or "")
-    if not text:
-        return ""
-    return _redact_text(text[: limit + _REDACT_MARGIN_CHARS])[:limit]
+    return _clamp_redacted(value, limit, _redact_text)
 
 
 def _files_json(value) -> str:

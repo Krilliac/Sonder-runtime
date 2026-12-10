@@ -12,6 +12,7 @@ import memory_quality
 import sonder_runtime.adapters.memory_store as memory_store
 import sonder_runtime.adapters.persistence.autopilot_store as autopilot_store
 import sonder_runtime.adapters.persistence.fleet_store as fleet_store
+from sonder_runtime.adapters.persistence.bounded_redaction import REDACT_MARGIN_CHARS
 from sonder_runtime.platform import private_files
 from sonder_runtime.platform.config import Secrets, SonderConfig
 
@@ -245,7 +246,7 @@ def test_store_clamp_redacts_only_a_bounded_prefix(monkeypatch, store):
     limit = 2_000
     huge = "x" * (4 * 1024 * 1024)
     assert store._clamp_text(huge, limit) == "x" * limit
-    assert seen and max(seen) <= limit + store._REDACT_MARGIN_CHARS
+    assert seen and max(seen) <= limit + REDACT_MARGIN_CHARS
 
     # A secret straddling the storage limit is still matched whole, so no
     # unredacted prefix of it survives the cut.
@@ -307,3 +308,73 @@ def test_fleet_finish_agent_redacts_output_outside_the_write_transaction(monkeyp
     assert activity.startswith("failed: boom ")
     for value in (activity, summary, stored_output, error):
         assert SECRET_KEY not in value and SECRET_GH not in value
+
+
+CLAMP_LIMIT = 2_000
+CONFIGURED_SECRET = "Zq9wLm4Xv7Tn2Rb8Kc5Hd3Jf6Gs1Pa0e"  # 33 chars, matches no built-in pattern
+GHP_TOKEN = "ghp_" + "AbCdEfGhIjKlMnOpQrStUvWxYz0123456789"
+
+
+def _cut_secret_input(secret: str, kept: int) -> str:
+    """Long cookie line (redacted to a short marker) then the window cut `kept` chars into `secret`."""
+    window = CLAMP_LIMIT + REDACT_MARGIN_CHARS
+    head = "Set-Cookie: " + "x" * 17_000 + "\n"
+    filler = "f" * (window - kept - len(head) - 1)
+    return head + filler + " " + secret + " trailing"
+
+
+def _longest_shared_run(secret: str, stored: str, minimum: int = 8) -> str:
+    for size in range(len(secret), minimum - 1, -1):
+        for start in range(len(secret) - size + 1):
+            if secret[start : start + size] in stored:
+                return secret[start : start + size]
+    return ""
+
+
+@pytest.mark.parametrize("store", [fleet_store, autopilot_store], ids=["fleet", "autopilot"])
+@pytest.mark.parametrize(
+    ("secret", "kept", "configured"),
+    [(CONFIGURED_SECRET, 28, True), (GHP_TOKEN, 19, False)],
+    ids=["configured-secret", "ghp-token"],
+)
+def test_store_clamp_shrinking_redaction_does_not_persist_cut_secret_prefix(
+    store, secret, kept, configured
+):
+    memory_store.configure_storage_redactor(secret_values=(secret,) if configured else ())
+    try:
+        text = _cut_secret_input(secret, kept)
+        window = CLAMP_LIMIT + REDACT_MARGIN_CHARS
+        assert text[window - kept : window] == secret[:kept]
+        clamped = store._clamp_text(text, CLAMP_LIMIT)
+    finally:
+        memory_store.configure_storage_redactor()
+    assert len(clamped) <= CLAMP_LIMIT
+    leaked = _longest_shared_run(secret, clamped)
+    assert not leaked, leaked
+
+
+@pytest.mark.parametrize("store", [fleet_store, autopilot_store], ids=["fleet", "autopilot"])
+def test_store_clamp_short_input_matches_full_redaction(store):
+    memory_store.configure_storage_redactor(secret_values=(CONFIGURED_SECRET,))
+    try:
+        text = "note " + CONFIGURED_SECRET + " " + SECRET_KEY + " " + "z" * 5_000
+        expected = str(memory_store.redact_text_for_storage(text))[:CLAMP_LIMIT]
+        assert store._clamp_text(text, CLAMP_LIMIT) == expected
+        assert CONFIGURED_SECRET not in expected
+    finally:
+        memory_store.configure_storage_redactor()
+
+
+@pytest.mark.parametrize("store", [fleet_store, autopilot_store], ids=["fleet", "autopilot"])
+def test_store_clamp_without_shrink_redacts_only_the_first_window(monkeypatch, store):
+    seen: list[int] = []
+    real = store._redact_text_for_storage
+
+    def recording(text):
+        seen.append(len(text))
+        return real(text)
+
+    monkeypatch.setattr(store, "_redact_text_for_storage", recording)
+    huge = "y" * (3 * 1024 * 1024)
+    assert store._clamp_text(huge, CLAMP_LIMIT) == "y" * CLAMP_LIMIT
+    assert seen == [CLAMP_LIMIT + REDACT_MARGIN_CHARS]
