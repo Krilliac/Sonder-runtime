@@ -291,14 +291,22 @@ def _protect_principal_file(path: Path, *, existing: bool = False) -> None:
         if not existing:
             raise RuntimeError("invalid fleet principal credential file")
         if not _private_files.owned_by_current_user(path):
-            raise RuntimeError(
+            owner = _sid_or_unknown(_private_files._windows_owner_sid, os.fspath(path))
+            user = _sid_or_unknown(_private_files._windows_user_sid)
+            detail = (
                 "fleet principal credential file %s is owned by %s, not the current "
-                "user %s or its default owner %s; refusing to load it (possible "
-                "planted credential)"
-                % (path, _sid_or_unknown(_private_files._windows_owner_sid, os.fspath(path)),
-                   _sid_or_unknown(_private_files._windows_user_sid),
-                   _sid_or_unknown(_private_files._windows_token_owner_sid))
+                "user %s; refusing to load it (possible planted credential)"
+                % (path, owner, user)
             )
+            default_owner = _sid_or_unknown(_private_files._windows_token_owner_sid)
+            if owner != "unknown" and owner == default_owner and owner != user:
+                detail += (
+                    ". %s is this process's default owner (an elevated administrator "
+                    "token): files created by an elevated process without Sonder's "
+                    "private-file helper are owned by Administrators. Recreate the file "
+                    "through Sonder, or set its owner to the current user" % owner
+                )
+            raise RuntimeError(detail)
         if not _private_files.dacl_grants_only_owner_system_admins(path):
             raise RuntimeError(
                 "fleet principal credential file %s may be readable by other accounts "

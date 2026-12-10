@@ -345,32 +345,21 @@ def _windows_owner_sid(path: str) -> str:
 
 
 def _windows_owned_by_me(path: str) -> bool:
-    """Owner is the token user or the token's default owner (fail closed).
+    """Owner is the token user (fail closed).
 
-    A file this process creates is owned by the token's default owner, which
-    is the built-in Administrators group for an elevated administrator, so that owner
-    counts as ours too. For a non-elevated token the two SIDs are the same.
-
-    This also gates _windows_restrict, so an elevated run now tightens (owner,
-    SYSTEM, Administrators only) a BUILTIN\Administrators-owned file or
-    directory it is asked to protect, where it used to refuse. That is
-    deliberate: an elevated administrator could take and rewrite it anyway.
+    Files Sonder creates carry an explicit O:<user> owner, so only the token
+    user counts. A file owned by the token's default owner (the built-in
+    Administrators group for an elevated administrator) is NOT ours.
     """
     try:
         # SDDL may abbreviate an owner; compare numeric SID identities.
-        owner = _windows_owner_sid(path)
-        return owner == _windows_user_sid() or owner == _windows_token_owner_sid()
+        return _windows_owner_sid(path) == _windows_user_sid()
     except OSError:
         return False
 
 
 def owned_by_current_user(path: str | os.PathLike[str]) -> bool:
-    """True when *path* is owned by the current Windows user (False elsewhere or on error).
-
-    "Owned by the current user" also covers the token's default owner (the
-    owner of files this process creates), which is the built-in Administrators group in
-    an elevated administrator token.
-    """
+    """True when *path* is owned by the current Windows token user (False elsewhere or on error)."""
     if os.name != "nt":
         return False
     return _windows_owned_by_me(os.fspath(path))

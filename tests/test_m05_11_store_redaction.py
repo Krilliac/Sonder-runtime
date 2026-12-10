@@ -209,6 +209,18 @@ def test_autopilot_store_redacts_objective_steering_and_reports(monkeypatch, tmp
     assert SECRET_GH not in dump, dump
 
 
+def _write_private_credential(path, text):
+    """Create a credential the way production does (owner is the token user on Windows)."""
+    if os.name == "nt":
+        private_files.create_private_windows_file(path)
+        # Opening the existing file keeps its explicit owner and protected DACL.
+        with open(path, "w", encoding="utf-8") as handle:
+            handle.write(text)
+    else:
+        path.write_text(text, encoding="utf-8")
+        os.chmod(path, 0o600)
+
+
 def test_fleet_principal_file_from_older_install_is_tightened_on_load(monkeypatch, tmp_path):
     """A credential written before the hardening (default ACL / lax mode) is protected on read."""
     legacy_secret = "legacy0011" * 4
@@ -545,9 +557,9 @@ def _patch_owner_and_token(monkeypatch, *, owner, user, token_owner):
     monkeypatch.setattr(private_files, "_windows_token_owner_sid", token_owner_sid)
 
 
-def test_owned_by_me_accepts_token_default_owner(monkeypatch):
+def test_owned_by_me_refuses_token_default_owner(monkeypatch):
     _patch_owner_and_token(monkeypatch, owner=_BA, user=_USER, token_owner=_BA)
-    assert private_files._windows_owned_by_me("x") is True
+    assert private_files._windows_owned_by_me("x") is False
 
 
 def test_owned_by_me_accepts_token_user(monkeypatch):
@@ -562,22 +574,15 @@ def test_owned_by_me_refuses_a_third_account(monkeypatch):
     assert private_files._windows_owned_by_me("x") is False
 
 
-@pytest.mark.parametrize("failing", ["owner", "token_owner"])
-def test_owned_by_me_fails_closed_on_lookup_error(monkeypatch, failing):
-    error = OSError("denied")
-    _patch_owner_and_token(
-        monkeypatch,
-        owner=error if failing == "owner" else _BA,
-        user=_USER,
-        token_owner=error if failing == "token_owner" else _BA,
-    )
+def test_owned_by_me_fails_closed_on_lookup_error(monkeypatch):
+    _patch_owner_and_token(monkeypatch, owner=OSError("denied"), user=_USER, token_owner=_USER)
     assert private_files._windows_owned_by_me("x") is False
 
 
-def test_elevated_admin_owned_credential_loads_and_authenticates_strictly(
+def test_elevated_admin_owned_credential_is_refused(
     monkeypatch, tmp_path,
 ):
-    """Elevated token: files are BA-owned; the wrong-secret file must still end in PermissionError."""
+    """Elevated token: a BA-owned (not user-owned) credential is refused and left unchanged."""
     credential = tmp_path / "fleet-principal.json"
     monkeypatch.setenv("SONDER_FLEET_DB", str(tmp_path / "fleet.db"))
     monkeypatch.setenv("SONDER_FLEET_PRINCIPAL_FILE", str(credential))
@@ -600,8 +605,10 @@ def test_elevated_admin_owned_credential_loads_and_authenticates_strictly(
     monkeypatch.setattr(private_files, "_windows_restrict", lambda *a, **k: False)
     monkeypatch.setattr(private_files, "dacl_grants_only_owner_system_admins", lambda path: True)
 
-    with pytest.raises(PermissionError, match="authentication"):
+    with pytest.raises(RuntimeError, match="Administrators") as excinfo:
         fleet_store.local_principal_credentials()
+    message = str(excinfo.value)
+    assert _BA in message and _USER in message and "owned by" in message
     assert credential.read_text(encoding="utf-8") == original
 
 
