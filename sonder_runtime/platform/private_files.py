@@ -176,6 +176,7 @@ _LABEL_SECURITY_INFORMATION = 0x10
 _SDDL_REVISION_1 = 1
 _TOKEN_QUERY = 0x0008
 _TOKEN_USER = 1
+_TOKEN_OWNER = 4
 
 
 def _windows_api():
@@ -263,8 +264,12 @@ def _windows_set_sddl(path: str, information: int, sddl: str) -> None:
         kernel32.LocalFree(descriptor)
 
 
-def _windows_user_sid() -> str:
-    ctypes, wintypes, advapi32, kernel32 = _windows_api()
+def _windows_token_sid(information_class: int) -> str:
+    """String SID from the first field of a TOKEN_USER / TOKEN_OWNER query."""
+    api = _windows_api()
+    if api is None:
+        raise OSError("Windows token information is unavailable")
+    ctypes, wintypes, advapi32, kernel32 = api
     token = wintypes.HANDLE()
     if not advapi32.OpenProcessToken(
         kernel32.GetCurrentProcess(), _TOKEN_QUERY, ctypes.byref(token),
@@ -272,10 +277,10 @@ def _windows_user_sid() -> str:
         raise ctypes.WinError(ctypes.get_last_error())
     try:
         needed = wintypes.DWORD(0)
-        advapi32.GetTokenInformation(token, _TOKEN_USER, None, 0, ctypes.byref(needed))
+        advapi32.GetTokenInformation(token, information_class, None, 0, ctypes.byref(needed))
         buffer = ctypes.create_string_buffer(needed.value)
         if not advapi32.GetTokenInformation(
-            token, _TOKEN_USER, buffer, needed, ctypes.byref(needed),
+            token, information_class, buffer, needed, ctypes.byref(needed),
         ):
             raise ctypes.WinError(ctypes.get_last_error())
         sid = ctypes.cast(buffer, ctypes.POINTER(ctypes.c_void_p))[0]
@@ -288,6 +293,19 @@ def _windows_user_sid() -> str:
             kernel32.LocalFree(text)
     finally:
         kernel32.CloseHandle(token)
+
+
+def _windows_user_sid() -> str:
+    return _windows_token_sid(_TOKEN_USER)
+
+
+def _windows_token_owner_sid() -> str:
+    """The token's default owner for new objects (TokenOwner).
+
+    Equals the user SID for a normal token; an elevated administrator token
+    defaults to the built-in Administrators group (S-1-5-32-544).
+    """
+    return _windows_token_sid(_TOKEN_OWNER)
 
 
 def _windows_owner_sid(path: str) -> str:
@@ -327,15 +345,27 @@ def _windows_owner_sid(path: str) -> str:
 
 
 def _windows_owned_by_me(path: str) -> bool:
+    """Owner is the token user or the token's default owner (fail closed).
+
+    A file this process creates is owned by the token's default owner, which
+    is the built-in Administrators group for an elevated administrator, so that owner
+    counts as ours too. For a non-elevated token the two SIDs are the same.
+    """
     try:
         # SDDL may abbreviate an owner; compare numeric SID identities.
-        return _windows_owner_sid(path) == _windows_user_sid()
+        owner = _windows_owner_sid(path)
+        return owner == _windows_user_sid() or owner == _windows_token_owner_sid()
     except OSError:
         return False
 
 
 def owned_by_current_user(path: str | os.PathLike[str]) -> bool:
-    """True when *path* is owned by the current Windows user (False elsewhere or on error)."""
+    """True when *path* is owned by the current Windows user (False elsewhere or on error).
+
+    "Owned by the current user" also covers the token's default owner (the
+    owner of files this process creates), which is the built-in Administrators group in
+    an elevated administrator token.
+    """
     if os.name != "nt":
         return False
     return _windows_owned_by_me(os.fspath(path))
@@ -429,6 +459,30 @@ def _sddl_dacl_only_trusted(sddl: str, trusted_sids: frozenset[str]) -> bool:
     return True
 
 
+_FIXED_ACCOUNT_ALIASES = {"S-1-5-18": "SY", "S-1-5-19": "LS", "S-1-5-20": "NS"}
+_LOCAL_RID_ALIASES = {"500": "LA", "501": "LG"}
+
+
+def _sddl_alias_for_user_sid(user_sid: str) -> str | None:
+    """The SDDL alias Windows may print for *user_sid*, or None.
+
+    S-1-5-18/19/20 render as SY/LS/NS; a domain-or-machine account
+    ``S-1-5-21-<a>-<b>-<c>-500`` / ``-501`` renders as LA / LG. Any other SID
+    is always printed numerically.
+    """
+    sid = user_sid.upper()
+    if sid in _FIXED_ACCOUNT_ALIASES:
+        return _FIXED_ACCOUNT_ALIASES[sid]
+    parts = sid.split("-")
+    if (
+        len(parts) == 8
+        and parts[:4] == ["S", "1", "5", "21"]
+        and all(part.isdigit() for part in parts[4:])
+    ):
+        return _LOCAL_RID_ALIASES.get(parts[7])
+    return None
+
+
 def dacl_grants_only_owner_system_admins(path: str | os.PathLike[str]) -> bool:
     """True when *path*'s DACL allows only the current user, SYSTEM and Administrators.
 
@@ -441,10 +495,14 @@ def dacl_grants_only_owner_system_admins(path: str | os.PathLike[str]) -> bool:
         return False
     try:
         sddl = _windows_sddl(os.fspath(path), _DACL_SECURITY_INFORMATION)
-        trusted = frozenset({_windows_user_sid().upper(), "S-1-5-18", "S-1-5-32-544", "OW", "SY", "BA"})
+        user_sid = _windows_user_sid().upper()
     except OSError:
         return False
-    return _sddl_dacl_only_trusted(sddl, trusted)
+    trusted = {user_sid, "S-1-5-18", "S-1-5-32-544", "OW", "SY", "BA"}
+    alias = _sddl_alias_for_user_sid(user_sid)
+    if alias is not None:
+        trusted.add(alias)
+    return _sddl_dacl_only_trusted(sddl, frozenset(trusted))
 
 
 def _is_reparse_point(path: str) -> bool:
