@@ -90,7 +90,8 @@ def redact_prompt_echo(value: object, prompt: object) -> str:
     full-string replacement alone would turn that small presentation choice
     into persistent disclosure.  Find qualifying spans independently, rather
     than using an order-dependent sequence alignment: models can quote prompt
-    excerpts in a different order.  The scan has a fixed comparison budget;
+    excerpts in a different order.  The scan has fixed budgets on extension
+    comparisons and on candidate seed pairs (zero-extension pairs included);
     if a highly repetitive input exhausts it, redact the whole answer instead
     of risking disclosure or holding up a fanout worker.
     """
@@ -101,11 +102,15 @@ def redact_prompt_echo(value: object, prompt: object) -> str:
     if question in rendered:
         return rendered.replace(question, "<redacted prompt>")
     seed_size, cred_seed_size, minimum_span, comparison_budget = 12, 8, 24, 128_000
+    # Every candidate (source seed, response seed) pair costs one unit, even a
+    # pair that extends zero characters, so the scan is O(pair_budget).
+    pair_budget = 192_000
     if len(question) < cred_seed_size or len(rendered) < cred_seed_size:
         return rendered
 
     spans: list[tuple[int, int]] = []
     comparisons = 0
+    pairs = 0
     # Maximal matching runs already extended, per diagonal
     # (response - source): sorted left edges and left -> right edge. Runs on
     # one diagonal are maximal, so they are disjoint, and any seed whose
@@ -129,7 +134,7 @@ def redact_prompt_echo(value: object, prompt: object) -> str:
         rights[left] = right
 
     def _scan_seeds(source_seeds: dict[str, list[int]], width: int) -> bool:
-        nonlocal comparisons
+        nonlocal comparisons, pairs
         if not source_seeds or len(rendered) < width:
             return True
         response_seeds: dict[str, list[int]] = {}
@@ -140,6 +145,9 @@ def redact_prompt_echo(value: object, prompt: object) -> str:
         for seed, source_positions in source_seeds.items():
             for source_start in source_positions:
                 for response_start in response_seeds.get(seed, ()):
+                    pairs += 1
+                    if pairs > pair_budget:
+                        return False
                     diag = response_start - source_start
                     if _already_extended(diag, response_start):
                         continue
