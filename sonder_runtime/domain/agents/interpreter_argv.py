@@ -179,7 +179,8 @@ _DANGEROUS_ENV_EXACT = frozenset({
     "PSMODULEPATH", "PSEXECUTIONPOLICYPREFERENCE",
 })
 # Threat model: build_run never uses a shell and path-like values are already
-# path-checked, so this gate only refuses variables whose VALUE is code or a
+# path-checked (when a project root is set; without one the path guard does not
+# run), so this gate only refuses variables whose VALUE is code or a
 # command line that a tool will run (wrappers, runners, editors, pagers, ssh
 # commands, option strings). Variables that merely point at a file or directory
 # (HOME, XDG_*, GOPATH, JAVA_HOME, TMPDIR, ...) add nothing the agent cannot
@@ -201,23 +202,41 @@ _DANGEROUS_ENV_EXACT_MORE = frozenset({
     "CPP", "AR", "AS", "LD", "NM", "STRIP", "OBJCOPY", "RANLIB",
     "MAKE", "LEX", "YACC", "FC", "F77", "OBJC", "M4", "SED", "AWK",
     "INSTALL", "LIBTOOL", "WINDRES", "BISON", "FLEX", "RC",
+    # Command strings run by the tool: ccache's compiler check, kubectl diff,
+    # hg merge tool, less's edit command, ccache/groff command prefixes.
+    "CCACHE_COMPILERCHECK", "KUBECTL_EXTERNAL_DIFF", "HGMERGE", "LESSEDIT",
+    "CCACHE_PREFIX", "CCACHE_PREFIX_CPP", "GROFF_COMMAND_PREFIX",
+    # Programs the build tool runs instead of the default one.
+    "CARGO_BUILD_RUSTC", "CARGO_BUILD_RUSTDOC", "CARGO_BUILD_RUSTC_WRAPPER",
+    "CCACHE_COMPILER", "CXXCPP", "PKG_CONFIG", "OBJDUMP", "READELF", "DLLTOOL",
+    "MT", "CCAS", "CC_FOR_TARGET", "GCCGO", "R_BROWSER", "UV_PYTHON",
+    # Option strings that carry code-loading options.
+    "PYTEST_ADDOPTS", "MAVEN_ARGS",
+    # .NET: extra deps.json / shared store make the host load other assemblies.
+    # (DOTNET_ROLL_FORWARD only picks a runtime version, so it is not listed.)
+    "DOTNET_ADDITIONAL_DEPS", "DOTNET_SHARED_STORE",
 })
 # Main's prefixes plus tools whose variables carry wrappers, profilers or
-# engine/module loaders (OPENSSL_CONF engines, RUSTC_WRAPPER, npm/yarn/pnpm
-# script shells and lifecycle hooks, .NET profilers and startup hooks).
+# engine/module loaders (OPENSSL_CONF engines, RUSTC_WRAPPER, yarn/pnpm
+# script shells and lifecycle hooks, .NET profilers). NPM_CONFIG_ comes from
+# main and covers npm's script-shell and node-options; NPM_TOKEN stays allowed.
 _DANGEROUS_ENV_PREFIXES = (
     "PYTHON", "PERL", "RUBY", "PHP", "LUA_",
     "LD_", "DYLD_", "GIT_", "SSH_", "BASH_FUNC_",
     "SONDER_", "PIP_", "NPM_CONFIG_",
-    "OPENSSL_", "RUSTC", "RUSTDOC", "NPM_", "YARN_", "PNPM_", "GCONV_",
-    "CORECLR_", "COR_", "COMPLUS_", "DOTNET_",
+    "OPENSSL_", "RUSTC", "RUSTDOC", "YARN_", "PNPM_", "GCONV_",
+    "CORECLR_", "COR_", "COMPLUS_",
+    # cargo aliases expand to arbitrary cargo arguments.
+    "CARGO_ALIAS_",
 )
 # Suffixes that name options, wrappers or command lines for some tool
-# (JAVA_OPTS, CARGO_TARGET_X_RUNNER, SUDO_ASKPASS, RSYNC_RSH, CCACHE_PREFIX, ...).
+# (JAVA_OPTS, CARGO_TARGET_X_RUNNER, SUDO_ASKPASS, RSYNC_RSH, ...). FLAGS is
+# accepted over-blocking: CFLAGS can carry -fplugin/-wrapper, and FEATURE_FLAGS
+# is refused with it.
 _DANGEROUS_ENV_SUFFIXES = (
     "_OPTS", "_OPTIONS", "FLAGS", "_WRAPPER", "_RUNNER", "_LAUNCHER", "_LINKER",
     "_PRELOAD", "_HOOKS", "_COMMAND", "EDITOR", "_PAGER", "_ASKPASS", "_RSH",
-    "_SSH", "_SHELL", "_PREFIX", "_INIT",
+    "_SSH",
 )
 
 

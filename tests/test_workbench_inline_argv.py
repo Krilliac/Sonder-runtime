@@ -882,7 +882,7 @@ _NEW_REFUSED_ENV_ASSIGNMENTS = [
     "JAVA_OPTS=-javaagent:x", "JAVA_TOOL_OPTIONS=-javaagent:x", "MAVEN_OPTS=-javaagent:x",
     "ASAN_OPTIONS=x", "SOMETOOL_RUNNER=/tmp/x", "SOMETOOL_WRAPPER=/tmp/x",
     "SOMETOOL_LAUNCHER=/tmp/x", "SOMETOOL_LINKER=/tmp/x", "SOMETOOL_PRELOAD=/tmp/x",
-    "SOMETOOL_HOOKS=/tmp/x", "SOMETOOL_INIT=x",
+    "SOMETOOL_HOOKS=/tmp/x", "FEATURE_FLAGS=1",
     "SUDO_ASKPASS=/tmp/x", "SUDO_EDITOR=/tmp/x", "RSYNC_RSH=/tmp/x", "CVS_RSH=/tmp/x",
     "SVN_SSH=/tmp/x", "HGEDITOR=/tmp/x", "PSQL_PAGER=/tmp/x", "CCACHE_PREFIX=/tmp/x",
     "GROFF_COMMAND_PREFIX=/tmp/x", "GIT_SSH_COMMAND=/tmp/x", "SOMETOOL_COMMAND=/tmp/x",
@@ -891,8 +891,17 @@ _NEW_REFUSED_ENV_ASSIGNMENTS = [
     "FCEDIT=/tmp/x", "LESSOPEN=x", "LESSCLOSE=x", "GLIBC_TUNABLES=glibc.malloc.check=1",
     "MAKESHELL=/tmp/x", "BAZEL_SH=/tmp/x", "DIFF_PROGRAM=/tmp/x", "TERMINAL=/tmp/x",
     "GOCACHEPROG=/tmp/x", "GCONV_PATH=/tmp/x", "NPM_CONFIG_SCRIPT_SHELL=/tmp/x",
-    "NPM_FOO=x", "YARN_FOO=x", "PNPM_FOO=x", "CORECLR_PROFILER=x", "COR_X=x",
-    "COMPLUS_X=x", "DOTNET_X=x", "RUBYOPT=-r/tmp/x",
+    "YARN_FOO=x", "PNPM_FOO=x", "CORECLR_PROFILER=x", "COR_X=x",
+    "COMPLUS_X=x", "RUBYOPT=-r/tmp/x", "NPM_CONFIG_SCRIPT_SHELL=/tmp/x",
+    "CCACHE_PREFIX_CPP=/tmp/x", "CCACHE_COMPILERCHECK=/tmp/x",
+    "KUBECTL_EXTERNAL_DIFF=/tmp/x", "HGMERGE=/tmp/x", "LESSEDIT=x",
+    "CARGO_BUILD_RUSTC=/tmp/x", "CARGO_BUILD_RUSTDOC=/tmp/x",
+    "CARGO_BUILD_RUSTC_WRAPPER=/tmp/x", "CCACHE_COMPILER=/tmp/x", "CXXCPP=/tmp/x",
+    "PKG_CONFIG=/tmp/x", "OBJDUMP=/tmp/x", "READELF=/tmp/x", "DLLTOOL=/tmp/x", "MT=/tmp/x",
+    "CCAS=/tmp/x", "CC_FOR_TARGET=/tmp/x", "GCCGO=/tmp/x", "R_BROWSER=/tmp/x",
+    "UV_PYTHON=/tmp/x", "PYTEST_ADDOPTS=-p evil", "MAVEN_ARGS=-x",
+    "DOTNET_ADDITIONAL_DEPS=/tmp/x", "DOTNET_SHARED_STORE=/tmp/x",
+    "DOTNET_STARTUP_HOOKS=/tmp/x", "CARGO_ALIAS_B=run", "cargo_alias_b=run",
 ]
 _ALLOWED_ENV_ASSIGNMENTS = [
     "NODE_ENV=production", "JAVA_HOME=/x", "CGO_ENABLED=0", "CMAKE_BUILD_TYPE=Release",
@@ -902,7 +911,10 @@ _ALLOWED_ENV_ASSIGNMENTS = [
     "TEST_DATA_PATH=/x", "MY_APP_HOME=/x", "LUAJIT=1", "LESSONS=1",
     "KUBERNETES_SERVICE_HOST=x", "RUST_LOG=debug", "DATABASE_URL=x", "VITE_API_URL=x",
     "FOO=1", "APP_ENV=dev", "APP_MODE=test", "PORT=3000", "DEBUG=1", "LANG=C", "TZ=UTC",
-    "CI=1", "LC_ALL=C", "TERM=xterm", "NO_COLOR=1", "COLUMNS=80", "LINES=24", "FORCE_COLOR=1",
+    "CI=1", "DOTNET_CLI_TELEMETRY_OPTOUT=1", "DOTNET_ENVIRONMENT=Dev", "DOTNET_NOLOGO=1",
+    "DOTNET_ROOT=/x", "DOTNET_ROLL_FORWARD=Major", "CMAKE_INSTALL_PREFIX=/x",
+    "INSTALL_PREFIX=/x", "SKIP_INIT=1", "DB_INIT=1", "LOGIN_SHELL=zsh", "NPM_TOKEN=abc",
+    "LC_ALL=C", "TERM=xterm", "NO_COLOR=1", "COLUMNS=80", "LINES=24", "FORCE_COLOR=1",
 ]
 
 
@@ -998,7 +1010,7 @@ _QUOTED_ENV_PREFIX_COMMANDS = [
     "env \"BASH_ENV=x.sh\" bash s.sh",
     "env \"GIT_SSH_COMMAND\"=id git fetch",
     "env GIT_'SSH'_COMMAND=x git fetch",
-    "env GIT\_SSH_COMMAND=x git fetch",
+    "env GIT\\_SSH_COMMAND=x git fetch",
     "'env' BASH_ENV=x.sh bash s.sh",
     "sudo 'PYTHONPATH'=./x python a.py",
 ]
@@ -1015,7 +1027,7 @@ def test_m02_07_build_command_refuses_quoted_dangerous_env_names(command, is_win
 
 @pytest.mark.parametrize(
     "token",
-    ["'GIT_SSH_COMMAND'=id", "'BASH_ENV=x.sh'", "GIT_'SSH'_COMMAND=x", "GIT\_SSH_COMMAND=x",
+    ["'GIT_SSH_COMMAND'=id", "'BASH_ENV=x.sh'", "GIT_'SSH'_COMMAND=x", "GIT\\_SSH_COMMAND=x",
      "\"BASH_ENV\"=x", "A-B=1", "A.B=1"],
 )
 def test_m02_07_env_gate_refuses_names_outside_identifier_characters(token):
@@ -1026,7 +1038,7 @@ def test_m02_07_env_gate_refuses_names_outside_identifier_characters(token):
 
 @pytest.mark.parametrize("launcher", ["env", "sudo"])
 @pytest.mark.parametrize(
-    "assignment", ["'GIT_SSH_COMMAND'=id", "'BASH_ENV=x.sh'", "GIT_'SSH'_COMMAND=x", "GIT\_SSH_COMMAND=x"],
+    "assignment", ["'GIT_SSH_COMMAND'=id", "'BASH_ENV=x.sh'", "GIT_'SSH'_COMMAND=x", "GIT\\_SSH_COMMAND=x"],
 )
 def test_m02_07_argv_command_refuses_quoted_dangerous_env_names(launcher, assignment):
     from sonder_runtime.domain.agents import interpreter_argv
@@ -1045,3 +1057,30 @@ def test_m02_07_quoted_harmless_env_name_is_an_accepted_over_block(is_windows):
         "env 'FOO=1' make", stdin_present=False, is_windows=is_windows,
     )
     assert plan.inline_violation
+
+
+@pytest.mark.parametrize("name", ["CC", "CXX"])
+def test_m02_07_env_gate_still_refuses_cc_and_cxx(name):
+    from sonder_runtime.domain.agents import interpreter_argv
+
+    assert interpreter_argv.dangerous_env_assignment_name(name + "=/tmp/x") == name
+
+
+def test_m02_07_path_check_premise_with_a_project_root(tmp_path):
+    """Path-valued variables stay allowed because the path guard confines them
+    when a project root is set: ``HOME=.`` passes, ``HOME=/`` and ``HOME=..`` do not."""
+    import server
+
+    root = tmp_path / "proj"
+    root.mkdir()
+
+    def guard(command):
+        return server._agent_project_execution_argument_error(
+            "build_run", {"root": str(root), "command": command}, str(root),
+        )
+
+    assert guard("env HOME=. make") == ""
+    assert guard("env XDG_CONFIG_HOME=. make") == ""
+    for command in ("env HOME=/ make", "env HOME=.. make", "env XDG_CONFIG_HOME=../.. make"):
+        assert "outside the host-selected project root" in guard(command), command
+    assert "inline" in guard("env OPENSSL_CONF=. python script.py")
