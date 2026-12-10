@@ -341,6 +341,53 @@ def owned_by_current_user(path: str | os.PathLike[str]) -> bool:
     return _windows_owned_by_me(os.fspath(path))
 
 
+_ALLOW_ACE_TYPES = frozenset({"A", "OA", "XA", "ZA"})
+_ACE_PATTERN = re.compile(r"\(([^)]*)\)")
+
+
+def _sddl_dacl_only_trusted(sddl: str, trusted_sids: frozenset[str]) -> bool:
+    """True when *sddl* has a DACL whose every allow ACE names a trusted SID.
+
+    A missing or empty DACL (no ACEs; a NULL DACL grants everyone) and any
+    ACE that cannot be parsed count as unsafe.
+    """
+    marker = sddl.find("D:")
+    if marker < 0:
+        return False
+    section = sddl[marker + 2 :]
+    sacl = section.find("S:")
+    if sacl >= 0:
+        section = section[:sacl]
+    aces = _ACE_PATTERN.findall(section)
+    if not aces:
+        return False
+    for ace in aces:
+        fields = ace.split(";")
+        if len(fields) < 6:
+            return False
+        if fields[0] not in _ALLOW_ACE_TYPES:
+            continue
+        if fields[5].strip().upper() not in trusted_sids:
+            return False
+    return True
+
+
+def dacl_grants_only_owner_system_admins(path: str | os.PathLike[str]) -> bool:
+    """True when *path*'s DACL allows only the current user, SYSTEM and Administrators.
+
+    SDDL aliases (OW/SY/BA) are accepted. A NULL or unreadable DACL, a
+    non-Windows host or any other allowed trustee returns False.
+    """
+    if os.name != "nt" or _windows_api() is None:
+        return False
+    try:
+        sddl = _windows_sddl(os.fspath(path), _DACL_SECURITY_INFORMATION)
+        trusted = frozenset({_windows_user_sid().upper(), "S-1-5-18", "S-1-5-32-544", "OW", "SY", "BA"})
+    except OSError:
+        return False
+    return _sddl_dacl_only_trusted(sddl, trusted)
+
+
 def _is_reparse_point(path: str) -> bool:
     try:
         info = os.lstat(path)
@@ -814,6 +861,7 @@ __all__ = [
     "ensure_private_dir",
     "label_new_tree_no_read_up",
     "low_integrity_readable",
+    "dacl_grants_only_owner_system_admins",
     "low_integrity_readable_state_files",
     "owned_by_current_user",
     "parse_local_root",

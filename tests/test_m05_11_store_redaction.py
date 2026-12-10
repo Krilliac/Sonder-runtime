@@ -389,7 +389,7 @@ class _NtOs:
         return getattr(os, attr)
 
 
-def _windows_principal_env(monkeypatch, tmp_path, *, protect_ok, owned):
+def _windows_principal_env(monkeypatch, tmp_path, *, protect_ok, owned, dacl_safe=True):
     cred_path = tmp_path / "secrets" / "fleet-principal.json"
     cred_path.parent.mkdir(parents=True)
     cred_path.write_text(
@@ -404,6 +404,7 @@ def _windows_principal_env(monkeypatch, tmp_path, *, protect_ok, owned):
     monkeypatch.setattr(private_files, "_is_reparse_point", lambda path: False)
     monkeypatch.setattr(private_files, "protect_private_file_windows", lambda path: protect_ok)
     monkeypatch.setattr(private_files, "owned_by_current_user", lambda path: owned)
+    monkeypatch.setattr(private_files, "dacl_grants_only_owner_system_admins", lambda path: dacl_safe)
     return cred_path
 
 
@@ -417,7 +418,7 @@ def test_windows_load_path_owned_file_with_failed_protection_loads_with_warning(
             "ab12cd34ef56ab12cd34ef56ab12cd34ef56ab12cd34ef56ab12cd34ef56ab12",
         )
     warnings = [r.getMessage() for r in caplog.records if r.levelname == "WARNING"]
-    assert any("owner-only protection" in w for w in warnings), warnings
+    assert any("no-read-up label" in w for w in warnings), warnings
     assert not any("ab12cd34ef56ab12cd34ef56ab12cd34ef56ab12cd34ef56ab12cd34ef56ab12" in w for w in warnings)
 
 
@@ -433,3 +434,49 @@ def test_windows_create_path_with_failed_protection_still_fails_closed(monkeypat
     cred_path = _windows_principal_env(monkeypatch, tmp_path, protect_ok=False, owned=True)
     with pytest.raises(RuntimeError, match="invalid fleet principal credential file"):
         fleet_store._protect_principal_file(cred_path)
+
+
+def test_windows_load_path_owned_file_readable_by_others_is_refused(monkeypatch, tmp_path):
+    cred_path = _windows_principal_env(
+        monkeypatch, tmp_path, protect_ok=False, owned=True, dacl_safe=False
+    )
+    with pytest.raises(RuntimeError, match="readable by other accounts") as excinfo:
+        fleet_store.local_principal_credentials()
+    assert str(cred_path) in str(excinfo.value)
+    assert "NTFS" in str(excinfo.value)
+    assert cred_path.is_file()
+
+
+@pytest.mark.parametrize(
+    ("sddl", "safe"),
+    [
+        ("D:P(A;;FA;;;S-1-5-21-1-2-3-1001)(A;;FA;;;SY)(A;;FA;;;BA)", True),
+        ("D:PAI(A;;FA;;;OW)(A;;FA;;;SY)(A;;FA;;;BA)", True),
+        ("D:P(A;;FA;;;S-1-5-21-1-2-3-1001)(D;;FA;;;WD)", True),
+        ("D:P(A;;FA;;;S-1-5-21-1-2-3-1001)(A;;FR;;;WD)", False),
+        ("D:P(A;;FA;;;S-1-5-21-1-2-3-1001)(A;;FR;;;BU)", False),
+        ("D:P(A;;FA;;;S-1-5-21-1-2-3-1001)(A;;FR;;;AU)", False),
+        ("D:", False),
+        ("", False),
+        ("D:P(A;;FA;;)", False),
+    ],
+    ids=["explicit-sids", "owner-alias", "deny-ignored", "everyone", "users", "auth-users", "empty-dacl", "no-dacl", "malformed"],
+)
+def test_sddl_dacl_trust_classifier(sddl, safe):
+    trusted = frozenset({"S-1-5-21-1-2-3-1001", "S-1-5-18", "S-1-5-32-544", "OW", "SY", "BA"})
+    assert private_files._sddl_dacl_only_trusted(sddl, trusted) is safe
+
+
+def test_dacl_check_is_false_off_windows_and_when_unreadable(monkeypatch, tmp_path):
+    target = tmp_path / "f"
+    target.write_text("x", encoding="utf-8")
+    if os.name != "nt":
+        assert private_files.dacl_grants_only_owner_system_admins(target) is False
+    monkeypatch.setattr(private_files, "os", _NtOs())
+    monkeypatch.setattr(private_files, "_windows_api", lambda: object())
+
+    def unreadable(path, information):
+        raise OSError("denied")
+
+    monkeypatch.setattr(private_files, "_windows_sddl", unreadable)
+    assert private_files.dacl_grants_only_owner_system_admins(target) is False

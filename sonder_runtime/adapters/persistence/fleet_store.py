@@ -270,11 +270,12 @@ def _authenticate_principal(
 def _protect_principal_file(path: Path, *, existing: bool = False) -> None:
     """Owner-only access for the principal credential.
 
-    A freshly minted file fails closed on Windows. An existing file that is
-    ours but cannot be tightened (FAT/exFAT/SMB, ACL write refused) still
-    loads with a warning so installs that predate this check are not locked
-    out; one owned by another account is refused as a possible planted
-    credential.
+    A freshly minted file fails closed on Windows. An existing file whose
+    protection cannot be applied (FAT/exFAT/SMB, ACL write refused) still
+    loads only when it is ours and its current DACL already admits nobody but
+    the user, SYSTEM and Administrators; a foreign-owned or other-readable
+    file is refused. The file is never deleted or rotated, so rows tied to
+    its principal_id stay reachable.
     """
     if os.name == "nt":
         if _private_files.protect_private_file_windows(path):
@@ -286,9 +287,15 @@ def _protect_principal_file(path: Path, *, existing: bool = False) -> None:
                 "fleet principal credential file %s is owned by another account; "
                 "refusing to load it (possible planted credential)" % path
             )
+        if not _private_files.dacl_grants_only_owner_system_admins(path):
+            raise RuntimeError(
+                "fleet principal credential file %s may be readable by other accounts "
+                "and protection could not be applied; move the state directory to an "
+                "NTFS volume, or restrict the file's ACL to the current user, then retry" % path
+            )
         logger.warning(
-            "could not apply owner-only protection to fleet principal credential file %s; "
-            "loading it unchanged",
+            "could not apply the no-read-up label to fleet principal credential file %s; "
+            "its ACL already limits access to this user, SYSTEM and Administrators",
             path,
         )
     else:
