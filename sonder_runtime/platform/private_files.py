@@ -341,80 +341,90 @@ def owned_by_current_user(path: str | os.PathLike[str]) -> bool:
     return _windows_owned_by_me(os.fspath(path))
 
 
-_ALLOW_ACE_TYPES = frozenset({"A", "OA", "XA", "ZA"})
-# Deny ACEs only take access away, so they are skipped. Any other type (audit,
-# alarm, label, resource-attribute or one this code does not know) has no place
-# in a DACL and makes the whole DACL count as unsafe.
-_DENY_ACE_TYPES = frozenset({"D", "OD", "XD"})
+# Plain and object allow ACEs are judged by their trustee; plain and object deny
+# ACEs only take access away, so they are skipped. Every other type makes the
+# DACL unsafe: audit, alarm, label and resource-attribute ACEs do not belong in
+# a DACL, and callback (conditional) ACEs (XA, XD, ZA, ...) never appear on a
+# credential file this code wrote. Refusing callback ACEs also keeps their
+# expression text out of the parse: Windows renders a '"' inside a conditional
+# string literal unescaped, so quote tracking over SDDL text can be fooled into
+# hiding a following allow ACE (reproduced on Windows 11 with an Everyone:F ACE).
+_ALLOW_ACE_TYPES = frozenset({"A", "OA"})
+_DENY_ACE_TYPES = frozenset({"D", "OD"})
 
 
 def _sddl_dacl_aces(sddl: str) -> list[str] | None:
-    """The top-level ACE bodies of *sddl*'s DACL, or None when it cannot be parsed.
+    """The ACE bodies of *sddl*'s DACL, or None when the text is not canonical SDDL.
 
-    Scans character by character so that a ``)`` or an ``S:`` inside a
-    conditional-ACE expression or a quoted string neither ends an ACE nor ends
-    the DACL early. The DACL runs from ``D:`` (outside any ACE) to the next
-    top-level section marker or the end of the string.
+    Expects Windows' own rendering: optional ``O:`` and ``G:`` sections (no
+    ACEs), one ``D:`` section, then optionally ``S:``. Anything else returns
+    None, and so counts as unsafe: any ``"`` (a conditional string literal), an
+    ACE outside the DACL before ``D:``, a second ``D:``, an ``O:``/``G:`` after
+    the DACL, or unbalanced parentheses. Parentheses are tracked by depth so a
+    nested expression cannot end an ACE early; its ACE type is refused later.
     """
+    if '"' in sddl:
+        return None
     aces: list[str] = []
+    seen_dacl = False
     in_dacl = False
     depth = 0
-    quoted = False
     start = -1
     i = 0
     n = len(sddl)
     while i < n:
         ch = sddl[i]
-        if quoted:
-            if ch == '"':
-                quoted = False
-        elif depth > 0:
-            if ch == '"':
-                quoted = True
-            elif ch == "(":
+        if depth > 0:
+            if ch == "(":
                 depth += 1
             elif ch == ")":
                 depth -= 1
                 if depth == 0:
-                    if in_dacl:
-                        aces.append(sddl[start:i])
-                    start = -1
+                    aces.append(sddl[start:i])
         elif ch == "(":
+            if not in_dacl:
+                return None
             depth = 1
             start = i + 1
         elif ch == ")":
             return None
         elif i + 1 < n and sddl[i + 1] == ":" and ch in "OGDS":
-            if in_dacl:
+            if ch == "D":
+                if seen_dacl:
+                    return None
+                seen_dacl = in_dacl = True
+            elif in_dacl:
+                if ch != "S":
+                    return None
                 break
-            in_dacl = ch == "D"
             i += 1
         i += 1
-    if depth != 0 or quoted:
+    if depth != 0 or not seen_dacl:
         return None
-    return aces if in_dacl else None
+    return aces
 
 
 def _sddl_dacl_only_trusted(sddl: str, trusted_sids: frozenset[str]) -> bool:
     """True when *sddl* has a DACL whose every allow ACE names a trusted SID.
 
     A missing or empty DACL (no ACEs; a NULL DACL grants everyone), any ACE
-    that cannot be parsed and any ACE type other than allow or deny count as
-    unsafe.
+    that cannot be parsed and any ACE type other than plain/object allow or
+    deny count as unsafe. Types and trustees must match exactly (Windows emits
+    uppercase).
     """
     aces = _sddl_dacl_aces(sddl)
     if not aces:
         return False
     for ace in aces:
-        fields = ace.split(";", 6)
-        if len(fields) < 6:
+        fields = ace.split(";")
+        if len(fields) != 6:
             return False
-        ace_type = fields[0].strip().upper()
+        ace_type = fields[0]
         if ace_type in _DENY_ACE_TYPES:
             continue
         if ace_type not in _ALLOW_ACE_TYPES:
             return False
-        if fields[5].strip().upper() not in trusted_sids:
+        if fields[5] not in trusted_sids:
             return False
     return True
 
@@ -422,8 +432,10 @@ def _sddl_dacl_only_trusted(sddl: str, trusted_sids: frozenset[str]) -> bool:
 def dacl_grants_only_owner_system_admins(path: str | os.PathLike[str]) -> bool:
     """True when *path*'s DACL allows only the current user, SYSTEM and Administrators.
 
-    SDDL aliases (OW/SY/BA) are accepted. A NULL or unreadable DACL, a
-    non-Windows host or any other allowed trustee returns False.
+    SDDL aliases (OW/SY/BA) are accepted. OW (owner rights) is trusted here
+    without checking who the owner is: callers must check ownership first (see
+    owned_by_current_user). A NULL or unreadable DACL, a non-Windows host or
+    any other allowed trustee returns False.
     """
     if os.name != "nt" or _windows_api() is None:
         return False

@@ -463,30 +463,44 @@ def test_windows_load_path_owned_file_readable_by_others_is_refused(monkeypatch,
         ("O:BAG:SYD:P(A;;FA;;;OW)(A;;FA;;;SY)S:(ML;;NRNW;;;ME)", True),
         ("O:BAG:SYD:P(A;;FA;;;OW)S:AI(AU;SA;FA;;;WD)", True),
         ("D:NO_ACCESS_CONTROL", False),
-        # Conditional allow ACEs are judged by their trustee like plain ones.
-        ('D:P(A;;FA;;;OW)(XA;;FA;;;OW;(@User.dept == "x"))', True),
+        # Object allow/deny ACEs: judged by the trustee in field 5 / skipped.
+        ("D:P(OA;;FA;bf967aba-0de6-11d0-a285-00aa003049e2;;OW)(OD;;FA;;;WD)", True),
+        ("D:P(A;;FA;;;OW)(OA;;FR;bf967aba-0de6-11d0-a285-00aa003049e2;;WD)", False),
+        # Callback (conditional) ACEs never appear on our credential file: unsafe
+        # whatever their trustee, and any '"' makes the DACL unparseable.
+        ("D:P(A;;FA;;;OW)(XA;;FA;;;OW;(@User.dept == 1))", False),
+        ('D:P(A;;FA;;;OW)(XA;;FA;;;OW;(@User.dept == "x"))', False),
         ('D:P(A;;FA;;;OW)(XA;;FR;;;WD;(@User.dept == "x"))', False),
         ("D:P(A;;FA;;;OW)(ZA;;FR;;;WD;;(@User.dept == 1))", False),
+        ("D:P(A;;FA;;;OW)(XD;;FA;;;WD;(@User.x == 1))", False),
         # An "S:" or ")" inside a condition must not end the DACL or split an ACE.
         ('D:(A;;FA;;;OW)(XA;;FA;;;OW;(@User.x == "S:"))(A;;FA;;;WD)', False),
         ('D:(A;;FA;;;OW)(XA;;FA;;;OW;(@User.x == ")(A;;FA;;;OW)"))(A;;FR;;;BU)', False),
-        ('D:(A;;FA;;;OW)(XA;;FA;;;OW;(@User.x == "a)b"))', True),
+        # Windows renders a '"' inside a conditional literal unescaped; two such
+        # literals once hid this Everyone:F ACE from a quote-tracking scanner
+        # (round-3 review, reproduced on a real NTFS file).
+        ('D:P(XA;;FA;;;SY;(@USER.x == "p""))(A;;FA;;;WD)(XA;;FA;;;SY;(@USER.y == """))', False),
         # Non-allow, non-deny ACE types have no place in a DACL: unsafe.
         ("D:P(A;;FA;;;OW)(AU;SA;FA;;;WD)", False),
         ("D:P(A;;FA;;;OW)(ZZ;;FA;;;OW)", False),
-        ("D:P(A;;FA;;;OW)(XD;;FA;;;WD;(@User.x == 1))", True),
-        # Unbalanced parentheses or quotes are unparseable: unsafe.
+        # Non-canonical structure is unparseable: unsafe.
         ("D:P(A;;FA;;;OW)(A;;FA;;;OW", False),
         ("D:P(A;;FA;;;OW))(A;;FA;;;OW)", False),
-        ('D:P(A;;FA;;;OW)(XA;;FA;;;OW;(@User.x == "open))', False),
+        ("D:(A;;FA;;;SY)D:(A;;FA;;;WD)", False),
+        ("(A;;FA;;;WD)D:(A;;FA;;;SY)", False),
+        ("D:(A;;FA;;;SY)G:SY", False),
+        ("D:(a;;FA;;;sy)", False),
+        ("D:(A;;FA;;;SY;extra)", False),
     ],
     ids=[
         "explicit-sids", "owner-alias", "deny-ignored", "everyone", "users", "auth-users",
         "empty-dacl", "no-dacl", "malformed", "owner-group-prefix-label-sacl", "audit-sacl-after",
-        "null-dacl", "conditional-trusted", "conditional-everyone", "resource-attr-everyone",
-        "s-marker-in-condition", "paren-in-condition-hides-users", "paren-in-condition-trusted",
-        "audit-ace-in-dacl", "unknown-ace-type", "conditional-deny-ignored",
-        "unclosed-ace", "stray-close-paren", "unclosed-quote",
+        "null-dacl", "object-allow-trusted-object-deny", "object-allow-everyone",
+        "callback-trusted", "callback-quoted-trusted", "callback-everyone", "resource-callback-everyone",
+        "callback-deny", "s-marker-in-condition", "paren-in-condition-hides-users",
+        "unescaped-quote-hides-everyone", "audit-ace-in-dacl", "unknown-ace-type",
+        "unclosed-ace", "stray-close-paren", "second-dacl", "ace-before-dacl",
+        "group-after-dacl", "lowercase", "extra-field",
     ],
 )
 def test_sddl_dacl_trust_classifier(sddl, safe):
