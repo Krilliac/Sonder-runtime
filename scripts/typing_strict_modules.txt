@@ -953,3 +953,8 @@ sonder_runtime/platform/version.py
 sonder_runtime/sdk.py
 sonder_runtime/bootstrap/compute_tools.py
 sonder_runtime/adapters/inference/cplm_sidecar.py
+sonder_runtime/domain/reprompt_wakeup.py
+sonder_runtime/application/lifecycle_hooks/reprompt_service.py
+sonder_runtime/interfaces/repl/facades/reprompt_watch.py
+sonder_runtime/bootstrap/reprompt_watch_agent_tools.py
+sonder_runtime/adapters/ci_watch_runner.py

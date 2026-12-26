@@ -273,6 +273,7 @@
   "report": "safe",
   "report_progress": "safe",
   "repository_symbol_index": "safe",
+  "reprompt_watch": "ask",
   "resilience": "safe",
   "resume": "safe",
   "route": "safe",

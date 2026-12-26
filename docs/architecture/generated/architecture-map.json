@@ -38,7 +38,7 @@
   ],
   "layers": [
     {
-      "file_count": 561,
+      "file_count": 562,
       "name": "adapters",
       "python_files": [
         "sonder_runtime/adapters/__init__.py",
@@ -93,6 +93,7 @@
         "sonder_runtime/adapters/chat_tool_manifest.py",
         "sonder_runtime/adapters/chat_top_k.py",
         "sonder_runtime/adapters/cheat_trial_runner.py",
+        "sonder_runtime/adapters/ci_watch_runner.py",
         "sonder_runtime/adapters/claim_checker.py",
         "sonder_runtime/adapters/cli_options.py",
         "sonder_runtime/adapters/client_config.py",
@@ -605,7 +606,7 @@
       ]
     },
     {
-      "file_count": 470,
+      "file_count": 471,
       "name": "application",
       "python_files": [
         "sonder_runtime/application/__init__.py",
@@ -775,6 +776,7 @@
         "sonder_runtime/application/lifecycle.py",
         "sonder_runtime/application/lifecycle_hooks/__init__.py",
         "sonder_runtime/application/lifecycle_hooks/registry.py",
+        "sonder_runtime/application/lifecycle_hooks/reprompt_service.py",
         "sonder_runtime/application/live_context.py",
         "sonder_runtime/application/loop/__init__.py",
         "sonder_runtime/application/loop/durable_control.py",
@@ -1081,7 +1083,7 @@
       ]
     },
     {
-      "file_count": 102,
+      "file_count": 103,
       "name": "bootstrap",
       "python_files": [
         "sonder_runtime/bootstrap/__init__.py",
@@ -1174,6 +1176,7 @@
         "sonder_runtime/bootstrap/repl_host_selection.py",
         "sonder_runtime/bootstrap/repl_managed.py",
         "sonder_runtime/bootstrap/repo_ranked_map_agent_tools.py",
+        "sonder_runtime/bootstrap/reprompt_watch_agent_tools.py",
         "sonder_runtime/bootstrap/runtime_owner.py",
         "sonder_runtime/bootstrap/scratchpad.py",
         "sonder_runtime/bootstrap/security_eval_agent_tools.py",
@@ -1189,7 +1192,7 @@
       ]
     },
     {
-      "file_count": 355,
+      "file_count": 356,
       "name": "domain",
       "python_files": [
         "sonder_runtime/domain/__init__.py",
@@ -1461,6 +1464,7 @@
         "sonder_runtime/domain/reference_lookup/terms.py",
         "sonder_runtime/domain/replication_ack.py",
         "sonder_runtime/domain/repository_languages.py",
+        "sonder_runtime/domain/reprompt_wakeup.py",
         "sonder_runtime/domain/request_temperature.py",
         "sonder_runtime/domain/request_timeout.py",
         "sonder_runtime/domain/resilience.py",
@@ -1550,7 +1554,7 @@
       ]
     },
     {
-      "file_count": 103,
+      "file_count": 104,
       "name": "interfaces",
       "python_files": [
         "sonder_runtime/interfaces/__init__.py",
@@ -1646,6 +1650,7 @@
         "sonder_runtime/interfaces/repl/facades/debug_tools.py",
         "sonder_runtime/interfaces/repl/facades/developer_tools.py",
         "sonder_runtime/interfaces/repl/facades/next_prompt.py",
+        "sonder_runtime/interfaces/repl/facades/reprompt_watch.py",
         "sonder_runtime/interfaces/repl/facades/status_model.py",
         "sonder_runtime/interfaces/repl/handler.py",
         "sonder_runtime/interfaces/repl/repl.py",

@@ -1468,10 +1468,29 @@ def _set_bracketed_paste(stream, on: bool) -> None:
         pass
 
 
+def poll_idle_wakeup(
+    state: MenuState,
+    wakeup_poll,
+    *,
+    in_escape: bool = False,
+) -> str | None:
+    """Poll ``wakeup_poll`` strictly when the buffer is empty and not in escape."""
+    if wakeup_poll is None or in_escape or state.buffer != "":
+        return None
+    try:
+        candidate = wakeup_poll()
+    except Exception:
+        return None
+    if isinstance(candidate, str) and candidate.strip():
+        return candidate
+    return None
+
+
 def _read_line_raw(prompt: str, completer=None, history=None, frame: str = "",
                    frame_style: str = "", argument_completer=None,
                    mode_cycle=None, refresh_frame=None, styles=None,
-                   suggestions=()) -> str:
+                   suggestions=(), wakeup_poll=None,
+                   wakeup_poll_interval: float = 0.1) -> str:
     msvcrt = _msvcrt()
     stream = sys.stdout
     state = MenuState(
@@ -1486,8 +1505,42 @@ def _read_line_raw(prompt: str, completer=None, history=None, frame: str = "",
         _set_bracketed_paste(stream, True)
     pasted_cr = False
     try:
+        import math as _math
+        import time as _time
+        raw_interval = wakeup_poll_interval
+        if isinstance(raw_interval, bool) or not isinstance(raw_interval, (int, float)):
+            poll_interval = 0.10
+        else:
+            try:
+                parsed_interval = float(raw_interval)
+            except (TypeError, ValueError, OverflowError):
+                parsed_interval = 0.10
+            poll_interval = (
+                max(0.02, min(5.0, parsed_interval))
+                if (_math.isfinite(parsed_interval) and parsed_interval > 0.0)
+                else 0.10
+            )
         _paint(state, prompt, stream)
         while True:
+            if wakeup_poll is not None and state.buffer == "":
+                waited = 0.0
+                woke: str | None = None
+                while not _pending(kbhit):
+                    _time.sleep(0.01)
+                    waited += 0.01
+                    if waited >= poll_interval:
+                        waited = 0.0
+                        woke = poll_idle_wakeup(state, wakeup_poll, in_escape=False)
+                        if woke is not None:
+                            break
+                if woke is not None:
+                    state.buffer = woke
+                    state.cursor = len(woke)
+                    if paste_mode:
+                        _set_bracketed_paste(stream, False)
+                        paste_mode = False
+                    _finish(state, prompt, stream)
+                    return state.buffer
             kind, ch = read_key(msvcrt.getwch, kbhit)
             after_pasted_cr, pasted_cr = pasted_cr, False
             if after_pasted_cr and ch == "\n":
@@ -1586,7 +1639,8 @@ def _read_line_raw(prompt: str, completer=None, history=None, frame: str = "",
 def read_line(prompt: str = "", *, enabled: bool = True, history=None,
               frame: str = "", frame_style: str = "", argument_completer=None,
               fallback_prompt: str | None = None, mode_cycle=None,
-              refresh_frame=None, styles=None, suggestions=()) -> str:
+              refresh_frame=None, styles=None, suggestions=(),
+              wakeup_poll=None, wakeup_poll_interval: float = 0.1) -> str:
     """Read one line, showing a live command menu while it starts with ``/``.
 
     Falls back to builtin :func:`input` whenever the menu cannot or should not
@@ -1611,7 +1665,9 @@ def read_line(prompt: str = "", *, enabled: bool = True, history=None,
                               argument_completer=argument_completer,
                               mode_cycle=mode_cycle,
                               refresh_frame=refresh_frame, styles=styles,
-                              suggestions=suggestions)
+                              suggestions=suggestions,
+                              wakeup_poll=wakeup_poll,
+                              wakeup_poll_interval=wakeup_poll_interval)
     except KeyboardInterrupt:
         raise
     except EOFError:

@@ -1,0 +1,243 @@
+"""Bounded ``reprompt_watch`` MCP tool (auto-discovered ``*_agent_tools`` registrar).
+
+Allows agents inside Sonder to inspect status, arm/pause/resume autonomous
+RePrompt continuation, or register CI/task/file/timer wakeup watches cleanly.
+"""
+from __future__ import annotations
+
+import json
+import threading
+import time
+from collections.abc import Callable, Mapping
+from pathlib import Path
+from typing import Any, Protocol, TypeVar
+
+from ..adapters.ci_watch_runner import default_ci_runner
+from ..application.lifecycle_hooks import RePromptWakeupService
+from ..domain.reprompt_wakeup import sanitize_summary
+
+REPROMPT_WATCH_SCHEMA = "sonder.reprompt-watch.v1"
+VALID_ACTIONS = frozenset({"status", "arm_reprompt", "watch", "pause", "resume", "cancel"})
+
+_DEFAULT_LOCK = threading.Lock()
+_DEFAULT_SERVICE: RePromptWakeupService | None = None
+
+_F = TypeVar("_F", bound=Callable[..., object])
+
+
+class _McpServer(Protocol):
+    def tool(self) -> Callable[[_F], _F]: ...
+
+
+def _error(code: str, message: str) -> dict[str, Any]:
+    return {"ok": False, "error": {"code": code, "message": sanitize_summary(message, max_chars=240)}}
+
+
+def _get_default_service() -> RePromptWakeupService:
+    global _DEFAULT_SERVICE
+    with _DEFAULT_LOCK:
+        if _DEFAULT_SERVICE is None:
+            _DEFAULT_SERVICE = RePromptWakeupService(
+                workspace_root=Path.cwd(),
+                ci_runner=default_ci_runner,
+                auto_start_watcher=True,
+            )
+        return _DEFAULT_SERVICE
+
+
+def reset_default_service_for_tests() -> None:
+    global _DEFAULT_SERVICE
+    with _DEFAULT_LOCK:
+        if _DEFAULT_SERVICE is not None:
+            _DEFAULT_SERVICE.close()
+        _DEFAULT_SERVICE = None
+
+
+def run_reprompt_watch(
+    arguments: Mapping[str, Any],
+    *,
+    service: RePromptWakeupService | None = None,
+) -> dict[str, Any]:
+    """Execute one bounded ``reprompt_watch`` action with strict validation."""
+    if not isinstance(arguments, Mapping):
+        return _error("invalid_arguments", "arguments must be an object")
+    raw_action = arguments.get("action", "status")
+    if not isinstance(raw_action, str):
+        return _error("invalid_arguments", "action must be a string")
+    action = raw_action.strip().lower()
+    if action not in VALID_ACTIONS:
+        return _error("invalid_arguments", f"unsupported action: {action}")
+
+    svc = service if service is not None else _get_default_service()
+    try:
+        if action == "status":
+            return {
+                "ok": True,
+                "schema": REPROMPT_WATCH_SCHEMA,
+                "reprompt": svc.reprompt_status(),
+                "watches": list(svc.list_watches()),
+                "pending_wakeups": svc.pending_count(),
+            }
+        if action == "arm_reprompt":
+            objective = str(arguments.get("objective") or "")
+            raw_max = arguments.get("max_reprompts")
+            max_reprompts: int | None = None
+            if raw_max is not None:
+                if isinstance(raw_max, bool) or not isinstance(raw_max, int):
+                    return _error("invalid_arguments", "max_reprompts must be an integer")
+                max_reprompts = raw_max
+            status = svc.arm(objective, max_reprompts=max_reprompts)
+            return {"ok": True, "schema": REPROMPT_WATCH_SCHEMA, "reprompt": status}
+        if action == "pause":
+            return {
+                "ok": True,
+                "schema": REPROMPT_WATCH_SCHEMA,
+                "reprompt": svc.pause(str(arguments.get("reason") or "paused")),
+            }
+        if action == "resume":
+            return {
+                "ok": True,
+                "schema": REPROMPT_WATCH_SCHEMA,
+                "reprompt": svc.resume(),
+            }
+        if action == "cancel":
+            raw_wid = arguments.get("watch_id")
+            if isinstance(raw_wid, str) and raw_wid.strip():
+                removed = svc.cancel_watch(raw_wid.strip())
+                return {
+                    "ok": True,
+                    "schema": REPROMPT_WATCH_SCHEMA,
+                    "removed_watches": removed,
+                }
+            return {
+                "ok": True,
+                "schema": REPROMPT_WATCH_SCHEMA,
+                "reprompt": svc.cancel(),
+                "removed_watches": svc.cancel_watch("all"),
+            }
+
+        # action == "watch"
+        raw_kind = arguments.get("kind", "")
+        if not isinstance(raw_kind, str):
+            return _error("invalid_arguments", "kind must be a string")
+        kind = raw_kind.strip().lower()
+        resume_prompt = str(arguments.get("resume_prompt") or "")
+        timeout_raw = arguments.get("timeout_seconds", 1800.0)
+        if isinstance(timeout_raw, bool) or not isinstance(timeout_raw, (int, float)):
+            return _error("invalid_arguments", "timeout_seconds must be a number")
+        timeout_seconds = float(timeout_raw)
+
+        if kind == "ci":
+            spec = svc.add_ci_watch(
+                repo=str(arguments.get("repo") or ""),
+                branch=str(arguments.get("branch") or ""),
+                head_sha=str(arguments.get("head_sha") or ""),
+                timeout_seconds=timeout_seconds,
+                allow_empty=bool(arguments.get("allow_empty", False)),
+                resume_prompt=resume_prompt,
+            )
+        elif kind == "task":
+            spec = svc.add_task_watch(
+                str(arguments.get("task_id") or ""),
+                timeout_seconds=timeout_seconds,
+                resume_prompt=resume_prompt,
+            )
+        elif kind == "file":
+            spec = svc.add_file_watch(
+                str(arguments.get("relpath") or ""),
+                timeout_seconds=timeout_seconds,
+                resume_prompt=resume_prompt,
+            )
+        elif kind == "timer":
+            raw_delay = arguments.get("delay_seconds")
+            if isinstance(raw_delay, bool) or not isinstance(raw_delay, (int, float)):
+                return _error("invalid_arguments", "delay_seconds must be a number")
+            spec = svc.add_timer_watch(
+                float(raw_delay),
+                timeout_seconds=timeout_seconds,
+                resume_prompt=resume_prompt,
+            )
+        else:
+            return _error("invalid_arguments", f"unsupported watch kind: {kind}")
+
+        return {"ok": True, "schema": REPROMPT_WATCH_SCHEMA, "watch": spec.as_dict()}
+    except ValueError as exc:
+        return _error("invalid_arguments", str(exc))
+    except Exception as exc:  # noqa: BLE001
+        return _error("internal_error", f"{type(exc).__name__}: {exc}")
+
+
+def native_reprompt_watch(arguments: Mapping[str, Any]) -> dict[str, Any]:
+    """Native MCP transport wrapper for ``reprompt_watch``."""
+    result = run_reprompt_watch(arguments)
+    failed = not bool(result.get("ok"))
+    return {
+        "output": json.dumps(result, ensure_ascii=False),
+        "isError": failed,
+        "error": "tool_refused" if failed else None,
+        "evidence": {"tool": "reprompt_watch", "schema": REPROMPT_WATCH_SCHEMA},
+    }
+
+
+def register(mcp: _McpServer, record: Callable[..., Any] | None) -> None:
+    """Register the ``reprompt_watch`` MCP tool."""
+
+    @mcp.tool()
+    def reprompt_watch(
+        action: str = "status",
+        kind: str = "",
+        objective: str = "",
+        max_reprompts: int | None = None,
+        repo: str = "",
+        branch: str = "",
+        head_sha: str = "",
+        task_id: str = "",
+        relpath: str = "",
+        delay_seconds: float | None = None,
+        timeout_seconds: float = 1800.0,
+        allow_empty: bool = False,
+        resume_prompt: str = "",
+        watch_id: str = "",
+    ) -> str:
+        """Manage RePrompt continuation and async-wait wakeup watches (ci, task, file, timer)."""
+        started = time.time()
+        args: dict[str, Any] = {
+            "action": action,
+            "kind": kind,
+            "objective": objective,
+            "repo": repo,
+            "branch": branch,
+            "head_sha": head_sha,
+            "task_id": task_id,
+            "relpath": relpath,
+            "timeout_seconds": timeout_seconds,
+            "allow_empty": allow_empty,
+            "resume_prompt": resume_prompt,
+            "watch_id": watch_id,
+        }
+        if max_reprompts is not None:
+            args["max_reprompts"] = max_reprompts
+        if delay_seconds is not None:
+            args["delay_seconds"] = delay_seconds
+        payload = run_reprompt_watch(args)
+        output = json.dumps(payload, sort_keys=True, ensure_ascii=False)
+        if record is not None:
+            record(
+                "reprompt_watch",
+                {"action": action, "kind": kind},
+                ok=bool(payload.get("ok")),
+                started=started,
+                summary=str(action)[:200],
+                output=output,
+            )
+        return output
+
+
+__all__ = [
+    "REPROMPT_WATCH_SCHEMA",
+    "VALID_ACTIONS",
+    "native_reprompt_watch",
+    "register",
+    "reset_default_service_for_tests",
+    "run_reprompt_watch",
+]

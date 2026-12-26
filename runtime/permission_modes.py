@@ -605,6 +605,9 @@ NATIVE_MCP_WORK = {
     # next_prompt (bootstrap/next_prompt_agent_tools.py) predicts redacted
     # follow-up prompts read-only and never mutates stored transitions.
     "next_prompt": "safe",
+    # reprompt_watch (bootstrap/reprompt_watch_agent_tools.py) arms automated
+    # continuation and async-wait wakeup watches; ask before mutating state.
+    "reprompt_watch": "ask",
     "test_run_result": "safe",
     # C++ build tools (bootstrap/build_tools.py). The two readers of the
     # caller's own jobs and the model reader never write or launch;

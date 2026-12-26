@@ -6,10 +6,12 @@ from .registry import (
     HookRegistrationError,
     LifecycleHookRegistry,
 )
+from .reprompt_service import RePromptWakeupService
 
 __all__ = [
     "HookDispatchResult",
     "HookFailure",
     "HookRegistrationError",
     "LifecycleHookRegistry",
+    "RePromptWakeupService",
 ]

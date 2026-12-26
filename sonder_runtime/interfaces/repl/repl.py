@@ -91,6 +91,7 @@ from sonder_runtime.interfaces.repl.facades.developer_tools import (
     start_test_command as _start_test_command,
 )
 from sonder_runtime.interfaces.repl.facades import next_prompt as _next_prompt_facade
+from sonder_runtime.interfaces.repl.facades import reprompt_watch as _reprompt_watch_facade
 from sonder_runtime.application.context import local_owner_context as _local_owner_context
 from sonder_runtime.interfaces.repl.facades.debug_tools import (
     crash_command as _render_crash_command,
@@ -364,7 +365,7 @@ class _NdjsonCommandWriter(_JsonLinesWriter):
 
 
 def _read_input(prompt, *, history=None, composer=False, argument_completer=None,
-                refresh_frame=None, suggestions=()):
+                refresh_frame=None, suggestions=(), wakeup_poll=None):
     """Prompt for a line, optionally in the raw terminal composer frame."""
     if slash_menu is not None:
         try:
@@ -379,6 +380,8 @@ def _read_input(prompt, *, history=None, composer=False, argument_completer=None
                     extra = {"mode_cycle": _cycle_mode, "refresh_frame": refresh_frame}
                 if suggestions:
                     extra["suggestions"] = tuple(suggestions)
+                if wakeup_poll is not None:
+                    extra["wakeup_poll"] = wakeup_poll
                 return slash_menu.read_line(
                     "" if composer else prompt,
                     history=history, frame=prompt if composer else "",
@@ -2695,7 +2698,7 @@ def _make_repl_live_stream(indicator, *, expose_reasoning=False):
 def _print_chat_result(text, started_at, *, offer_feedback=False,
                        label="Sonder", error=False, indicator=None,
                        interaction_id=None, metrics=None, live_stream=None,
-                       next_prompts=None):
+                       next_prompts=None, wakeup=None):
     """Present one completed turn.
 
     Piped/scripted use keeps the historical plain output (answer, then a
@@ -2718,6 +2721,7 @@ def _print_chat_result(text, started_at, *, offer_feedback=False,
                 feedback_offered=offer_feedback, label=label,
                 hint=_error_hint(answer) if error else "",
                 next_prompts=next_prompts,
+                wakeup=wakeup,
             ))
             raw = getattr(sys.stdout, "raw_line", None)
             if callable(raw):
@@ -3981,6 +3985,51 @@ def main(*, machine_output=False):
     queued_next_prompt = ""
     last_turn_ctx = [None]
     last_consumed_activity_id = [None]
+    from sonder_runtime.application.lifecycle_hooks import (
+        LifecycleHookRegistry,
+        RePromptWakeupService,
+    )
+    from sonder_runtime.adapters.ci_watch_runner import default_ci_runner
+    from sonder_runtime.domain.reprompt_wakeup import ProgressSnapshot
+
+    def _reprompt_progress_snapshot():
+        ws = workspace_root
+        marker = ""
+        if ws:
+            try:
+                import subprocess as _sub
+                done = _sub.run(
+                    ["git", "-C", ws, "status", "--porcelain"],
+                    shell=False,
+                    stdin=_sub.DEVNULL,
+                    capture_output=True,
+                    text=True,
+                    timeout=2.0,
+                    check=False,
+                )
+                if done.returncode == 0:
+                    marker = done.stdout[:4000]
+            except (OSError, ValueError, _sub.SubprocessError):
+                marker = ""
+        return ProgressSnapshot(progress_marker=marker)
+
+    lifecycle_hooks = LifecycleHookRegistry()
+    reprompt_service = RePromptWakeupService(
+        hooks=lifecycle_hooks,
+        ci_runner=default_ci_runner,
+        progress_provider=_reprompt_progress_snapshot,
+        auto_start_watcher=True,
+    )
+    pending_idle_wakeup = [None]
+    active_wakeup_meta = [None]
+
+    def _poll_idle_wakeup_line():
+        msg = reprompt_service.peek_idle_wakeup()
+        if msg is None:
+            pending_idle_wakeup[0] = None
+            return None
+        pending_idle_wakeup[0] = msg
+        return msg.prompt
 
     def _sanitize_tool_tag(raw_tool):
         import unicodedata
@@ -4213,6 +4262,7 @@ def main(*, machine_output=False):
         if text.lower() in ("none", "clear", "off"):
             server._clear_managed_repl_conversation()
             workspace_root = ""
+            reprompt_service.set_workspace_root(None)
             default_workspace_declined = True
             print("workspace cleared; the next work request will ask for a directory")
             return
@@ -4222,6 +4272,7 @@ def main(*, machine_output=False):
             return
         server._clear_managed_repl_conversation()
         workspace_root = path
+        reprompt_service.set_workspace_root(workspace_root)
         print("workspace: %s" % workspace_root)
         _queue_pending_workspace_work()
 
@@ -4241,6 +4292,7 @@ def main(*, machine_output=False):
             return
         server._clear_managed_repl_conversation()
         workspace_root = path
+        reprompt_service.set_workspace_root(workspace_root)
         print("workspace: %s" % workspace_root)
         _queue_pending_workspace_work()
 
@@ -4296,6 +4348,7 @@ def main(*, machine_output=False):
             return False
         server._clear_managed_repl_conversation()
         workspace_root = str(created)
+        reprompt_service.set_workspace_root(workspace_root)
         # A task held by an earlier question is superseded by this request.
         pending_workspace_work = ""
         print(_DEFAULT_WORKSPACE_LINE % workspace_root)
@@ -4383,6 +4436,11 @@ def main(*, machine_output=False):
 
     def announce_interrupted_turn():
         nonlocal last_iid, last_response, last_run_source, last_turn_metrics
+        reprompt_service.pause("interrupted")
+        if pending_idle_wakeup[0] is not None:
+            reprompt_service.release_wakeup(pending_idle_wakeup[0].wakeup_id)
+            pending_idle_wakeup[0] = None
+        active_wakeup_meta[0] = None
         # Nothing from the cancelled turn may be rated, re-run, or reported as
         # the latest answer; clear the per-turn handles instead of leaving the
         # previous turn's attached to what the operator abandoned.
@@ -4819,6 +4877,7 @@ def main(*, machine_output=False):
                     composer=attended,
                     argument_completer=model_argument_completer,
                     suggestions=_composer_suggestions() if (attended and _composer_available()) else (),
+                    wakeup_poll=_poll_idle_wakeup_line if (attended and _composer_available()) else None,
                     # Bind this turn's session and project: the frame belongs to
                     # the prompt being read, even if a later turn rebinds them.
                     refresh_frame=(lambda session_id=session_id, project=project: _status_text(
@@ -4828,6 +4887,15 @@ def main(*, machine_output=False):
                         permission=_permission_mode_snapshot(), project=project,
                     )) if attended else None,
                 )
+                woke_msg = pending_idle_wakeup[0]
+                pending_idle_wakeup[0] = None
+                if woke_msg is not None and line == woke_msg.prompt:
+                    reprompt_service.ack_wakeup(woke_msg.wakeup_id)
+                    active_wakeup_meta[0] = woke_msg.as_dict()
+                else:
+                    if woke_msg is not None:
+                        reprompt_service.release_wakeup(woke_msg.wakeup_id)
+                    active_wakeup_meta[0] = None
             except EOFError:
                 # Only a terminal needs the newline after the prompt; on a pipe
                 # (plain or NDJSON) it would be a stray trailing empty line.
@@ -4837,6 +4905,11 @@ def main(*, machine_output=False):
             except KeyboardInterrupt:
                 # Ctrl-C at the idle prompt: the first press clears the line, a
                 # second one within 2 s quits (P2-4).  Ctrl-D quits at once.
+                reprompt_service.pause("interrupted")
+                if pending_idle_wakeup[0] is not None:
+                    reprompt_service.release_wakeup(pending_idle_wakeup[0].wakeup_id)
+                    pending_idle_wakeup[0] = None
+                active_wakeup_meta[0] = None
                 now = time.monotonic()
                 if not attended or now - last_interrupt[0] <= 2.0:
                     if not machine_output:
@@ -4860,7 +4933,8 @@ def main(*, machine_output=False):
                     if workspace_reply:
                         print(_paint("(interpreted as: %s)" % workspace_reply, "muted"))
                         line = workspace_reply
-                remember(line)
+                if active_wakeup_meta[0] is None:
+                    remember(line)
                 _maybe_live_reload()
 
                 # Natural-language command resolution: "show me your stats" -> /stats,
@@ -5244,6 +5318,73 @@ def main(*, machine_output=False):
                                 else:
                                     _emit(f"(running predicted prompt #{parsed_next.index}: {S.safe_text(chosen.prompt)})")
                                     queued_next_prompt = chosen.prompt
+                    elif cmd == "/reprompt":
+                        parsed_rp = _reprompt_watch_facade.parse_reprompt_command(arg)
+                        if parsed_rp.action == "usage":
+                            _emit(parsed_rp.error)
+                        elif parsed_rp.action == "status":
+                            _emit(_reprompt_watch_facade.render_reprompt_status(reprompt_service.reprompt_status()))
+                        elif parsed_rp.action == "json":
+                            _emit(_reprompt_watch_facade.render_reprompt_status(reprompt_service.reprompt_status(), as_json=True))
+                        elif parsed_rp.action == "arm":
+                            obj = parsed_rp.objective
+                            if not obj and last_turn_ctx[0] is not None:
+                                obj = str(getattr(last_turn_ctx[0], "last_prompt", "") or "")
+                            if not obj:
+                                _emit(_reprompt_watch_facade.REPROMPT_USAGE)
+                            else:
+                                st = reprompt_service.arm(obj, max_reprompts=parsed_rp.max_reprompts)
+                                _emit(_reprompt_watch_facade.render_reprompt_status(st))
+                        elif parsed_rp.action == "pause":
+                            _emit(_reprompt_watch_facade.render_reprompt_status(reprompt_service.pause("paused")))
+                        elif parsed_rp.action == "resume":
+                            _emit(_reprompt_watch_facade.render_reprompt_status(reprompt_service.resume()))
+                        elif parsed_rp.action == "cancel":
+                            _emit(_reprompt_watch_facade.render_reprompt_status(reprompt_service.cancel()))
+                    elif cmd == "/watch":
+                        parsed_w = _reprompt_watch_facade.parse_watch_command(arg)
+                        if parsed_w.action == "usage":
+                            _emit(parsed_w.error)
+                        elif parsed_w.action == "status":
+                            _emit(_reprompt_watch_facade.render_watch_status(reprompt_service.list_watches()))
+                        elif parsed_w.action == "json":
+                            _emit(_reprompt_watch_facade.render_watch_status(reprompt_service.list_watches(), as_json=True))
+                        elif parsed_w.action == "cancel":
+                            removed = reprompt_service.cancel_watch(parsed_w.watch_id)
+                            _emit(f"watches cancelled: {removed}")
+                        else:
+                            try:
+                                if parsed_w.action == "ci":
+                                    spec = reprompt_service.add_ci_watch(
+                                        repo=parsed_w.repo,
+                                        branch=parsed_w.branch,
+                                        head_sha=parsed_w.head_sha,
+                                        timeout_seconds=parsed_w.timeout_seconds,
+                                        resume_prompt=parsed_w.resume_prompt,
+                                    )
+                                elif parsed_w.action == "task":
+                                    spec = reprompt_service.add_task_watch(
+                                        parsed_w.task_id,
+                                        timeout_seconds=parsed_w.timeout_seconds,
+                                        resume_prompt=parsed_w.resume_prompt,
+                                    )
+                                elif parsed_w.action == "file":
+                                    if workspace_root:
+                                        reprompt_service.set_workspace_root(workspace_root)
+                                    spec = reprompt_service.add_file_watch(
+                                        parsed_w.relpath,
+                                        timeout_seconds=parsed_w.timeout_seconds,
+                                        resume_prompt=parsed_w.resume_prompt,
+                                    )
+                                else:
+                                    spec = reprompt_service.add_timer_watch(
+                                        parsed_w.delay_seconds,
+                                        timeout_seconds=parsed_w.timeout_seconds,
+                                        resume_prompt=parsed_w.resume_prompt,
+                                    )
+                                _emit(f"watch armed: [{spec.watch_id}] {spec.kind}")
+                            except ValueError as exc:
+                                _emit(f"watch refused: {exc}")
                     elif cmd == "/tools":
                         _emit(_tools_command(arg))
                     elif cmd == "/test":
@@ -5759,10 +5900,14 @@ def main(*, machine_output=False):
                         session_id, fallback_error=True,
                     )
                     _record_next_turn(line, turn_tool, "error")
+                    wakeup_meta = active_wakeup_meta[0]
+                    active_wakeup_meta[0] = None
+                    lifecycle_hooks.dispatch("turn.failed", {"outcome": "error"})
                     _print_chat_result(out, started_at, label="Sonder", error=True,
                                        indicator=indicator, metrics=last_turn_metrics,
                                        live_stream=repl_live,
-                                       next_prompts=_turn_next_prompts())
+                                       next_prompts=_turn_next_prompts(),
+                                       wakeup=wakeup_meta)
                     continue
 
                 last_iid = server.parse_interaction_id(out)
@@ -5773,10 +5918,20 @@ def main(*, machine_output=False):
                     session_id, fallback_error=False,
                 )
                 _record_next_turn(line, turn_tool, turn_outcome)
+                wakeup_meta = active_wakeup_meta[0]
+                active_wakeup_meta[0] = None
+                lifecycle_hooks.dispatch("turn.completed", {"outcome": turn_outcome})
                 _print_chat_result(cleaned, started_at, offer_feedback=bool(last_iid),
                                    indicator=indicator, interaction_id=last_iid,
                                    metrics=last_turn_metrics, live_stream=repl_live,
-                                   next_prompts=_turn_next_prompts())
+                                   next_prompts=_turn_next_prompts(),
+                                   wakeup=wakeup_meta)
+                if not queued_next_prompt:
+                    next_w = reprompt_service.peek_idle_wakeup()
+                    if next_w is not None:
+                        reprompt_service.ack_wakeup(next_w.wakeup_id)
+                        queued_next_prompt = next_w.prompt
+                        active_wakeup_meta[0] = next_w.as_dict()
         except KeyboardInterrupt:
             # Ctrl-C during a turn cancels that turn (its cancellation
             # scope was cancelled by the signal handler) and returns to
@@ -5784,6 +5939,7 @@ def main(*, machine_output=False):
             announce_interrupted_turn()
             continue
 
+    reprompt_service.close()
     if ndjson_writer is not None:
         ndjson_writer.close()
         sys.stdout = previous_stdout

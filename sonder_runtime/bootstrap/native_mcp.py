@@ -83,6 +83,25 @@ _AGENT_ASSIST_TOOLS = (
             "top_k": {"type": "integer", "minimum": 1, "maximum": 5, "default": 3},
         }, "additionalProperties": False},
     ),
+    ToolDescriptor(
+        "reprompt_watch", "Manage RePrompt continuation and async-wait wakeup watches",
+        {"type": "object", "properties": {
+            "action": {"type": "string", "enum": ["status", "arm_reprompt", "watch", "pause", "resume", "cancel"]},
+            "kind": {"type": "string", "enum": ["ci", "task", "file", "timer"]},
+            "objective": {"type": "string", "maxLength": 300},
+            "max_reprompts": {"type": "integer", "minimum": 1, "maximum": 64},
+            "repo": {"type": "string", "maxLength": 201},
+            "branch": {"type": "string", "maxLength": 200},
+            "head_sha": {"type": "string", "maxLength": 40},
+            "task_id": {"type": "string", "maxLength": 128},
+            "relpath": {"type": "string", "maxLength": 512},
+            "delay_seconds": {"type": "number", "minimum": 1.0, "maximum": 86400.0},
+            "timeout_seconds": {"type": "number", "minimum": 1.0, "maximum": 86400.0},
+            "allow_empty": {"type": "boolean"},
+            "resume_prompt": {"type": "string", "maxLength": 500},
+            "watch_id": {"type": "string", "maxLength": 128},
+        }, "additionalProperties": False},
+    ),
 )
 _ARCHIVE_ENTRIES = {"type": "integer", "minimum": 1, "maximum": 10_000}
 _ARCHIVE_FILE_BYTES = {"type": "integer", "minimum": 1, "maximum": 256_000_000}
@@ -1534,6 +1553,9 @@ def run_native_mcp(application, *, input_stream: TextIO | None = None,
         if canonical_name == "next_prompt":
             from .next_prompt_agent_tools import native_next_prompt
             return native_next_prompt(canonical_arguments)
+        if canonical_name == "reprompt_watch":
+            from .reprompt_watch_agent_tools import native_reprompt_watch
+            return native_reprompt_watch(canonical_arguments)
         if canonical_name in _INSPECTION_NAMES:
             logger.debug(f"routing to inspection service: {canonical_name!r}")
             result = application.inspections.inspect(

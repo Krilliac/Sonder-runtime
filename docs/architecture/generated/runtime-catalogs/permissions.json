@@ -423,6 +423,11 @@
     {
       "effects": [],
       "execution_class": "pure",
+      "name": "reprompt_watch"
+    },
+    {
+      "effects": [],
+      "execution_class": "pure",
       "name": "run_program"
     },
     {

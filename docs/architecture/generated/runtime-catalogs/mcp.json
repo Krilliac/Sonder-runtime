@@ -2422,6 +2422,86 @@
       "name": "regex_lab"
     },
     {
+      "description": "Manage RePrompt continuation and async-wait wakeup watches",
+      "inputSchema": {
+        "additionalProperties": false,
+        "properties": {
+          "action": {
+            "enum": [
+              "status",
+              "arm_reprompt",
+              "watch",
+              "pause",
+              "resume",
+              "cancel"
+            ],
+            "type": "string"
+          },
+          "allow_empty": {
+            "type": "boolean"
+          },
+          "branch": {
+            "maxLength": 200,
+            "type": "string"
+          },
+          "delay_seconds": {
+            "maximum": 86400.0,
+            "minimum": 1.0,
+            "type": "number"
+          },
+          "head_sha": {
+            "maxLength": 40,
+            "type": "string"
+          },
+          "kind": {
+            "enum": [
+              "ci",
+              "task",
+              "file",
+              "timer"
+            ],
+            "type": "string"
+          },
+          "max_reprompts": {
+            "maximum": 64,
+            "minimum": 1,
+            "type": "integer"
+          },
+          "objective": {
+            "maxLength": 300,
+            "type": "string"
+          },
+          "relpath": {
+            "maxLength": 512,
+            "type": "string"
+          },
+          "repo": {
+            "maxLength": 201,
+            "type": "string"
+          },
+          "resume_prompt": {
+            "maxLength": 500,
+            "type": "string"
+          },
+          "task_id": {
+            "maxLength": 128,
+            "type": "string"
+          },
+          "timeout_seconds": {
+            "maximum": 86400.0,
+            "minimum": 1.0,
+            "type": "number"
+          },
+          "watch_id": {
+            "maxLength": 128,
+            "type": "string"
+          }
+        },
+        "type": "object"
+      },
+      "name": "reprompt_watch"
+    },
+    {
       "description": "Run an argv-based program",
       "inputSchema": {
         "additionalProperties": false,

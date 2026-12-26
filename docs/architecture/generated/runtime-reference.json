@@ -1,6 +1,6 @@
 {
   "capabilities": {
-    "catalog_digest": "8318a82115d010c68af6ca12fe01c190e13e852b001977a327815f7a1d77293e",
+    "catalog_digest": "a479d179951d1e598ad60a79f7c64bb42071c0c784dd43340c2822980d4b9126",
     "operational": {
       "compute": {
         "configured_peer_count": "integer",
@@ -84,7 +84,7 @@
     "schema": "sonder-runtime-capability-reference-v1",
     "sdk": {
       "authorization": "runtime-evaluated",
-      "catalog_digest": "8318a82115d010c68af6ca12fe01c190e13e852b001977a327815f7a1d77293e",
+      "catalog_digest": "a479d179951d1e598ad60a79f7c64bb42071c0c784dd43340c2822980d4b9126",
       "mcp_versions": [
         "2025-11-25",
         "2025-06-18",
@@ -7572,6 +7572,102 @@
             "type": "object"
           },
           "name": "repository_symbol_index"
+        },
+        {
+          "description": "Manage RePrompt continuation and async-wait wakeup watches (ci, task, file, timer).",
+          "effects": [],
+          "execution_class": "pure",
+          "input_schema": {
+            "properties": {
+              "action": {
+                "default": "status",
+                "title": "Action",
+                "type": "string"
+              },
+              "allow_empty": {
+                "default": false,
+                "title": "Allow Empty",
+                "type": "boolean"
+              },
+              "branch": {
+                "default": "",
+                "title": "Branch",
+                "type": "string"
+              },
+              "delay_seconds": {
+                "anyOf": [
+                  {
+                    "type": "number"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ],
+                "default": null,
+                "title": "Delay Seconds"
+              },
+              "head_sha": {
+                "default": "",
+                "title": "Head Sha",
+                "type": "string"
+              },
+              "kind": {
+                "default": "",
+                "title": "Kind",
+                "type": "string"
+              },
+              "max_reprompts": {
+                "anyOf": [
+                  {
+                    "type": "integer"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ],
+                "default": null,
+                "title": "Max Reprompts"
+              },
+              "objective": {
+                "default": "",
+                "title": "Objective",
+                "type": "string"
+              },
+              "relpath": {
+                "default": "",
+                "title": "Relpath",
+                "type": "string"
+              },
+              "repo": {
+                "default": "",
+                "title": "Repo",
+                "type": "string"
+              },
+              "resume_prompt": {
+                "default": "",
+                "title": "Resume Prompt",
+                "type": "string"
+              },
+              "task_id": {
+                "default": "",
+                "title": "Task Id",
+                "type": "string"
+              },
+              "timeout_seconds": {
+                "default": 1800.0,
+                "title": "Timeout Seconds",
+                "type": "number"
+              },
+              "watch_id": {
+                "default": "",
+                "title": "Watch Id",
+                "type": "string"
+              }
+            },
+            "title": "reprompt_watchArguments",
+            "type": "object"
+          },
+          "name": "reprompt_watch"
         },
         {
           "description": "Suggest the tier best suited to a request, and say why.\n\nThe one durable model finding here: a local model is strong when the facts\nare in the prompt (transformation) and weak when it must remember one\n(recall -- an API signature, a lookup table). This classifies the request\non that axis and names the tier measured best for it, so the routing choice\nis legible rather than magic. It is a suggestion; the caller may override.",
@@ -18840,6 +18936,111 @@
       "tool": "repository_symbol_index"
     },
     {
+      "aliases": [],
+      "category": "diagnostics",
+      "name": "/reprompt",
+      "native": true,
+      "params": [],
+      "risk": "safe",
+      "summary": "",
+      "tool": ""
+    },
+    {
+      "aliases": [],
+      "category": "diagnostics",
+      "name": "/reprompt_watch",
+      "native": false,
+      "params": [
+        {
+          "default": "status",
+          "name": "action",
+          "required": false,
+          "type": "str"
+        },
+        {
+          "default": "",
+          "name": "kind",
+          "required": false,
+          "type": "str"
+        },
+        {
+          "default": "",
+          "name": "objective",
+          "required": false,
+          "type": "str"
+        },
+        {
+          "default": null,
+          "name": "max_reprompts",
+          "required": false,
+          "type": "str"
+        },
+        {
+          "default": "",
+          "name": "repo",
+          "required": false,
+          "type": "str"
+        },
+        {
+          "default": "",
+          "name": "branch",
+          "required": false,
+          "type": "str"
+        },
+        {
+          "default": "",
+          "name": "head_sha",
+          "required": false,
+          "type": "str"
+        },
+        {
+          "default": "",
+          "name": "task_id",
+          "required": false,
+          "type": "str"
+        },
+        {
+          "default": "",
+          "name": "relpath",
+          "required": false,
+          "type": "str"
+        },
+        {
+          "default": null,
+          "name": "delay_seconds",
+          "required": false,
+          "type": "str"
+        },
+        {
+          "default": 1800.0,
+          "name": "timeout_seconds",
+          "required": false,
+          "type": "num"
+        },
+        {
+          "default": false,
+          "name": "allow_empty",
+          "required": false,
+          "type": "bool"
+        },
+        {
+          "default": "",
+          "name": "resume_prompt",
+          "required": false,
+          "type": "str"
+        },
+        {
+          "default": "",
+          "name": "watch_id",
+          "required": false,
+          "type": "str"
+        }
+      ],
+      "risk": "ask",
+      "summary": "Manage RePrompt continuation and async-wait wakeup watches (ci, task, file, timer).",
+      "tool": "reprompt_watch"
+    },
+    {
       "aliases": [
         "/runtime_resilience_check"
       ],
@@ -21522,6 +21723,16 @@
       "tool": "vision_analyze"
     },
     {
+      "aliases": [],
+      "category": "diagnostics",
+      "name": "/watch",
+      "native": true,
+      "params": [],
+      "risk": "safe",
+      "summary": "",
+      "tool": ""
+    },
+    {
       "aliases": [
         "/forecast"
       ],
@@ -24166,15 +24377,15 @@
   ],
   "configuration_source": "sonder_runtime.platform.config._SECTION_TYPES plus sonder_runtime.platform.memory_replication_config",
   "counts": {
-    "capabilities": 277,
-    "commands": 402,
+    "capabilities": 278,
+    "commands": 405,
     "configuration": 338,
     "events": 43,
-    "native_tools": 96,
+    "native_tools": 97,
     "schemas": 4,
-    "tools": 277
+    "tools": 278
   },
-  "digest": "0e9d829fa94a0fe01d80d4d6a6667fdf465c85464ffcff04f9a277d65e178644",
+  "digest": "3d4b020f339f9bae0eb9501c803bc0b5ab2a40923a660c3bcecf0b98a1e20590",
   "events": [
     {
       "name": "session.started",
@@ -27066,6 +27277,86 @@
       }
     },
     {
+      "description": "Manage RePrompt continuation and async-wait wakeup watches",
+      "name": "reprompt_watch",
+      "parameters": {
+        "additionalProperties": false,
+        "properties": {
+          "action": {
+            "enum": [
+              "status",
+              "arm_reprompt",
+              "watch",
+              "pause",
+              "resume",
+              "cancel"
+            ],
+            "type": "string"
+          },
+          "allow_empty": {
+            "type": "boolean"
+          },
+          "branch": {
+            "maxLength": 200,
+            "type": "string"
+          },
+          "delay_seconds": {
+            "maximum": 86400.0,
+            "minimum": 1.0,
+            "type": "number"
+          },
+          "head_sha": {
+            "maxLength": 40,
+            "type": "string"
+          },
+          "kind": {
+            "enum": [
+              "ci",
+              "task",
+              "file",
+              "timer"
+            ],
+            "type": "string"
+          },
+          "max_reprompts": {
+            "maximum": 64,
+            "minimum": 1,
+            "type": "integer"
+          },
+          "objective": {
+            "maxLength": 300,
+            "type": "string"
+          },
+          "relpath": {
+            "maxLength": 512,
+            "type": "string"
+          },
+          "repo": {
+            "maxLength": 201,
+            "type": "string"
+          },
+          "resume_prompt": {
+            "maxLength": 500,
+            "type": "string"
+          },
+          "task_id": {
+            "maxLength": 128,
+            "type": "string"
+          },
+          "timeout_seconds": {
+            "maximum": 86400.0,
+            "minimum": 1.0,
+            "type": "number"
+          },
+          "watch_id": {
+            "maxLength": 128,
+            "type": "string"
+          }
+        },
+        "type": "object"
+      }
+    },
+    {
       "description": "Run an argv-based program",
       "name": "run_program",
       "parameters": {
@@ -27762,9 +28053,9 @@
   ],
   "schema": "sonder-runtime-document-reference-v1",
   "schemas": {
-    "catalog_digest": "8318a82115d010c68af6ca12fe01c190e13e852b001977a327815f7a1d77293e",
+    "catalog_digest": "a479d179951d1e598ad60a79f7c64bb42071c0c784dd43340c2822980d4b9126",
     "client": {
-      "digest": "8318a82115d010c68af6ca12fe01c190e13e852b001977a327815f7a1d77293e",
+      "digest": "a479d179951d1e598ad60a79f7c64bb42071c0c784dd43340c2822980d4b9126",
       "events": [
         {
           "name": "approval.denied",
@@ -29133,6 +29424,7 @@
           "repo_status",
           "report_progress",
           "repository_symbol_index",
+          "reprompt_watch",
           "route_request",
           "run_code",
           "run_project",
@@ -30225,6 +30517,11 @@
             "name": "repository_symbol_index",
             "schema_available": true,
             "summary": "Build a bounded read-only declaration index inside one guarded repository.\n\nUses Python AST and conservative stdlib-only extraction for JavaScript,\nTypeScript, C, C++, C#, Rust, and Go. It never executes repository content,\nfollows symlinks, shells out, or accesses the network."
+          },
+          {
+            "name": "reprompt_watch",
+            "schema_available": true,
+            "summary": "Manage RePrompt continuation and async-wait wakeup watches (ci, task, file, timer)."
           },
           {
             "name": "route_request",
@@ -38078,6 +38375,102 @@
             "type": "object"
           },
           "name": "repository_symbol_index"
+        },
+        {
+          "description": "Manage RePrompt continuation and async-wait wakeup watches (ci, task, file, timer).",
+          "effects": [],
+          "execution_class": "pure",
+          "input_schema": {
+            "properties": {
+              "action": {
+                "default": "status",
+                "title": "Action",
+                "type": "string"
+              },
+              "allow_empty": {
+                "default": false,
+                "title": "Allow Empty",
+                "type": "boolean"
+              },
+              "branch": {
+                "default": "",
+                "title": "Branch",
+                "type": "string"
+              },
+              "delay_seconds": {
+                "anyOf": [
+                  {
+                    "type": "number"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ],
+                "default": null,
+                "title": "Delay Seconds"
+              },
+              "head_sha": {
+                "default": "",
+                "title": "Head Sha",
+                "type": "string"
+              },
+              "kind": {
+                "default": "",
+                "title": "Kind",
+                "type": "string"
+              },
+              "max_reprompts": {
+                "anyOf": [
+                  {
+                    "type": "integer"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ],
+                "default": null,
+                "title": "Max Reprompts"
+              },
+              "objective": {
+                "default": "",
+                "title": "Objective",
+                "type": "string"
+              },
+              "relpath": {
+                "default": "",
+                "title": "Relpath",
+                "type": "string"
+              },
+              "repo": {
+                "default": "",
+                "title": "Repo",
+                "type": "string"
+              },
+              "resume_prompt": {
+                "default": "",
+                "title": "Resume Prompt",
+                "type": "string"
+              },
+              "task_id": {
+                "default": "",
+                "title": "Task Id",
+                "type": "string"
+              },
+              "timeout_seconds": {
+                "default": 1800.0,
+                "title": "Timeout Seconds",
+                "type": "number"
+              },
+              "watch_id": {
+                "default": "",
+                "title": "Watch Id",
+                "type": "string"
+              }
+            },
+            "title": "reprompt_watchArguments",
+            "type": "object"
+          },
+          "name": "reprompt_watch"
         },
         {
           "description": "Suggest the tier best suited to a request, and say why.\n\nThe one durable model finding here: a local model is strong when the facts\nare in the prompt (transformation) and weak when it must remember one\n(recall -- an API signature, a lookup table). This classifies the request\non that axis and names the tier measured best for it, so the routing choice\nis legible rather than magic. It is a suggestion; the caller may override.",
@@ -48839,6 +49232,100 @@
           "name": "repository_symbol_index"
         },
         {
+          "description": "Manage RePrompt continuation and async-wait wakeup watches (ci, task, file, timer).",
+          "inputSchema": {
+            "properties": {
+              "action": {
+                "default": "status",
+                "title": "Action",
+                "type": "string"
+              },
+              "allow_empty": {
+                "default": false,
+                "title": "Allow Empty",
+                "type": "boolean"
+              },
+              "branch": {
+                "default": "",
+                "title": "Branch",
+                "type": "string"
+              },
+              "delay_seconds": {
+                "anyOf": [
+                  {
+                    "type": "number"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ],
+                "default": null,
+                "title": "Delay Seconds"
+              },
+              "head_sha": {
+                "default": "",
+                "title": "Head Sha",
+                "type": "string"
+              },
+              "kind": {
+                "default": "",
+                "title": "Kind",
+                "type": "string"
+              },
+              "max_reprompts": {
+                "anyOf": [
+                  {
+                    "type": "integer"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ],
+                "default": null,
+                "title": "Max Reprompts"
+              },
+              "objective": {
+                "default": "",
+                "title": "Objective",
+                "type": "string"
+              },
+              "relpath": {
+                "default": "",
+                "title": "Relpath",
+                "type": "string"
+              },
+              "repo": {
+                "default": "",
+                "title": "Repo",
+                "type": "string"
+              },
+              "resume_prompt": {
+                "default": "",
+                "title": "Resume Prompt",
+                "type": "string"
+              },
+              "task_id": {
+                "default": "",
+                "title": "Task Id",
+                "type": "string"
+              },
+              "timeout_seconds": {
+                "default": 1800.0,
+                "title": "Timeout Seconds",
+                "type": "number"
+              },
+              "watch_id": {
+                "default": "",
+                "title": "Watch Id",
+                "type": "string"
+              }
+            },
+            "title": "reprompt_watchArguments",
+            "type": "object"
+          },
+          "name": "reprompt_watch"
+        },
+        {
           "description": "Suggest the tier best suited to a request, and say why.\n\nThe one durable model finding here: a local model is strong when the facts\nare in the prompt (transformation) and weak when it must remember one\n(recall -- an API signature, a lookup table). This classifies the request\non that axis and names the tier measured best for it, so the routing choice\nis legible rather than magic. It is a suggestion; the caller may override.",
           "inputSchema": {
             "properties": {
@@ -58886,6 +59373,103 @@
         },
         {
           "function": {
+            "description": "Manage RePrompt continuation and async-wait wakeup watches (ci, task, file, timer).",
+            "name": "reprompt_watch",
+            "parameters": {
+              "properties": {
+                "action": {
+                  "default": "status",
+                  "title": "Action",
+                  "type": "string"
+                },
+                "allow_empty": {
+                  "default": false,
+                  "title": "Allow Empty",
+                  "type": "boolean"
+                },
+                "branch": {
+                  "default": "",
+                  "title": "Branch",
+                  "type": "string"
+                },
+                "delay_seconds": {
+                  "anyOf": [
+                    {
+                      "type": "number"
+                    },
+                    {
+                      "type": "null"
+                    }
+                  ],
+                  "default": null,
+                  "title": "Delay Seconds"
+                },
+                "head_sha": {
+                  "default": "",
+                  "title": "Head Sha",
+                  "type": "string"
+                },
+                "kind": {
+                  "default": "",
+                  "title": "Kind",
+                  "type": "string"
+                },
+                "max_reprompts": {
+                  "anyOf": [
+                    {
+                      "type": "integer"
+                    },
+                    {
+                      "type": "null"
+                    }
+                  ],
+                  "default": null,
+                  "title": "Max Reprompts"
+                },
+                "objective": {
+                  "default": "",
+                  "title": "Objective",
+                  "type": "string"
+                },
+                "relpath": {
+                  "default": "",
+                  "title": "Relpath",
+                  "type": "string"
+                },
+                "repo": {
+                  "default": "",
+                  "title": "Repo",
+                  "type": "string"
+                },
+                "resume_prompt": {
+                  "default": "",
+                  "title": "Resume Prompt",
+                  "type": "string"
+                },
+                "task_id": {
+                  "default": "",
+                  "title": "Task Id",
+                  "type": "string"
+                },
+                "timeout_seconds": {
+                  "default": 1800.0,
+                  "title": "Timeout Seconds",
+                  "type": "number"
+                },
+                "watch_id": {
+                  "default": "",
+                  "title": "Watch Id",
+                  "type": "string"
+                }
+              },
+              "title": "reprompt_watchArguments",
+              "type": "object"
+            }
+          },
+          "type": "function"
+        },
+        {
+          "function": {
             "description": "Suggest the tier best suited to a request, and say why.\n\nThe one durable model finding here: a local model is strong when the facts\nare in the prompt (transformation) and weak when it must remember one\n(recall -- an API signature, a lookup table). This classifies the request\non that axis and names the tier measured best for it, so the routing choice\nis legible rather than magic. It is a suggestion; the caller may override.",
             "name": "route_request",
             "parameters": {
@@ -61503,8 +62087,8 @@
   "sources": {
     "runtime/command_catalog.py": "55f0c863b38e1801b0bc5c60b0c997f4c2d6df7251e56798667394652e68e914",
     "runtime/server.py": "fb986ae906c7a8755dc1365b3a57b077803191f944fcff3a49fad97b2320254b",
-    "sonder_runtime/application/tools/generated_catalogs.py": "c6c628154532fa13815b9eac8afe5d2594fb2ea3b4eff93ade4432719b142a3a",
-    "sonder_runtime/bootstrap/native_mcp.py": "ed909dbb4ed9f45c1de89e0f2b20cba8474b13e7a1578e3161ae358e4608ee18",
+    "sonder_runtime/application/tools/generated_catalogs.py": "1989c564e4154059c629ef13a5d3a8538536c55a3ab7e170782633b8e463c686",
+    "sonder_runtime/bootstrap/native_mcp.py": "3b6b1d92913dc86d6c3cb06f286978cb673d813bb8fe5161947e45de9b2ff6fb",
     "sonder_runtime/domain/common/events.py": "00cef1ef3a8f1add797633486103af8de9864f53a451447133a792422d52a208",
     "sonder_runtime/domain/operational_capabilities.py": "6f8f2083343ac1b0de076cd4d545b5f99602a9916c185bd15d965ffa0c405fe6",
     "sonder_runtime/interfaces/sdk/discovery.py": "db8aeca8dd84d06cbbf834495db30b211956393375676f23899a28685aea015b",
@@ -68559,6 +69143,100 @@
           }
         },
         "title": "repository_symbol_indexArguments",
+        "type": "object"
+      }
+    },
+    {
+      "description": "Manage RePrompt continuation and async-wait wakeup watches (ci, task, file, timer).",
+      "name": "reprompt_watch",
+      "parameters": {
+        "properties": {
+          "action": {
+            "default": "status",
+            "title": "Action",
+            "type": "string"
+          },
+          "allow_empty": {
+            "default": false,
+            "title": "Allow Empty",
+            "type": "boolean"
+          },
+          "branch": {
+            "default": "",
+            "title": "Branch",
+            "type": "string"
+          },
+          "delay_seconds": {
+            "anyOf": [
+              {
+                "type": "number"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Delay Seconds"
+          },
+          "head_sha": {
+            "default": "",
+            "title": "Head Sha",
+            "type": "string"
+          },
+          "kind": {
+            "default": "",
+            "title": "Kind",
+            "type": "string"
+          },
+          "max_reprompts": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Max Reprompts"
+          },
+          "objective": {
+            "default": "",
+            "title": "Objective",
+            "type": "string"
+          },
+          "relpath": {
+            "default": "",
+            "title": "Relpath",
+            "type": "string"
+          },
+          "repo": {
+            "default": "",
+            "title": "Repo",
+            "type": "string"
+          },
+          "resume_prompt": {
+            "default": "",
+            "title": "Resume Prompt",
+            "type": "string"
+          },
+          "task_id": {
+            "default": "",
+            "title": "Task Id",
+            "type": "string"
+          },
+          "timeout_seconds": {
+            "default": 1800.0,
+            "title": "Timeout Seconds",
+            "type": "number"
+          },
+          "watch_id": {
+            "default": "",
+            "title": "Watch Id",
+            "type": "string"
+          }
+        },
+        "title": "reprompt_watchArguments",
         "type": "object"
       }
     },

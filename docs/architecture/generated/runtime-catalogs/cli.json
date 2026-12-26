@@ -1723,6 +1723,18 @@
       "summary": "Build a bounded read-only declaration index inside one guarded repository."
     },
     {
+      "category": "diagnostics",
+      "name": "/reprompt",
+      "risk": "safe",
+      "summary": ""
+    },
+    {
+      "category": "diagnostics",
+      "name": "/reprompt_watch",
+      "risk": "ask",
+      "summary": "Manage RePrompt continuation and async-wait wakeup watches (ci, task, file, timer)."
+    },
+    {
       "category": "runtime",
       "name": "/resilience",
       "risk": "safe",
@@ -2305,6 +2317,12 @@
       "summary": "Analyze one guarded local PNG/JPEG/BMP with the configured local vision model."
     },
     {
+      "category": "diagnostics",
+      "name": "/watch",
+      "risk": "safe",
+      "summary": ""
+    },
+    {
       "category": "web",
       "name": "/weather",
       "risk": "ask",
@@ -2701,6 +2719,10 @@
     {
       "name": "regex_lab",
       "summary": "Pure bounded regex tester, match/group/span inspector, substitution previewer, and static ReDoS hazard analyzer"
+    },
+    {
+      "name": "reprompt_watch",
+      "summary": "Manage RePrompt continuation and async-wait wakeup watches"
     },
     {
       "name": "run_program",

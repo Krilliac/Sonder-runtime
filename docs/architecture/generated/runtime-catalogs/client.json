@@ -1,5 +1,5 @@
 {
-  "digest": "10013f9ccb31b77a2b5c028d26b7a53a58e5f373e6114308370ee1941d56952c",
+  "digest": "4f8df77dc20e12c4a8afd95f1a20ad617f7f2a5aea6c60bd22b759cbb06425e7",
   "events": [
     {
       "name": "approval.denied",
@@ -1238,6 +1238,7 @@
       "read_file",
       "reasoning_board",
       "regex_lab",
+      "reprompt_watch",
       "run_program",
       "run_script",
       "runtime_resilience_check",
@@ -1629,6 +1630,11 @@
         "name": "regex_lab",
         "schema_available": true,
         "summary": "Pure bounded regex tester, match/group/span inspector, substitution previewer, and static ReDoS hazard analyzer"
+      },
+      {
+        "name": "reprompt_watch",
+        "schema_available": true,
+        "summary": "Manage RePrompt continuation and async-wait wakeup watches"
       },
       {
         "name": "run_program",
@@ -4375,6 +4381,88 @@
         "type": "object"
       },
       "name": "regex_lab"
+    },
+    {
+      "description": "Manage RePrompt continuation and async-wait wakeup watches",
+      "effects": [],
+      "execution_class": "pure",
+      "input_schema": {
+        "additionalProperties": false,
+        "properties": {
+          "action": {
+            "enum": [
+              "status",
+              "arm_reprompt",
+              "watch",
+              "pause",
+              "resume",
+              "cancel"
+            ],
+            "type": "string"
+          },
+          "allow_empty": {
+            "type": "boolean"
+          },
+          "branch": {
+            "maxLength": 200,
+            "type": "string"
+          },
+          "delay_seconds": {
+            "maximum": 86400.0,
+            "minimum": 1.0,
+            "type": "number"
+          },
+          "head_sha": {
+            "maxLength": 40,
+            "type": "string"
+          },
+          "kind": {
+            "enum": [
+              "ci",
+              "task",
+              "file",
+              "timer"
+            ],
+            "type": "string"
+          },
+          "max_reprompts": {
+            "maximum": 64,
+            "minimum": 1,
+            "type": "integer"
+          },
+          "objective": {
+            "maxLength": 300,
+            "type": "string"
+          },
+          "relpath": {
+            "maxLength": 512,
+            "type": "string"
+          },
+          "repo": {
+            "maxLength": 201,
+            "type": "string"
+          },
+          "resume_prompt": {
+            "maxLength": 500,
+            "type": "string"
+          },
+          "task_id": {
+            "maxLength": 128,
+            "type": "string"
+          },
+          "timeout_seconds": {
+            "maximum": 86400.0,
+            "minimum": 1.0,
+            "type": "number"
+          },
+          "watch_id": {
+            "maxLength": 128,
+            "type": "string"
+          }
+        },
+        "type": "object"
+      },
+      "name": "reprompt_watch"
     },
     {
       "description": "Run an argv-based program",

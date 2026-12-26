@@ -1,0 +1,241 @@
+"""REPL argument parsers and renderers for ``/reprompt`` and ``/watch``."""
+from __future__ import annotations
+
+import json
+import math
+import shlex
+from collections.abc import Mapping, Sequence
+from dataclasses import dataclass
+
+REPROMPT_USAGE = (
+    "usage: /reprompt [status | arm [--max <1-64>] [<objective>] | pause | resume | cancel | --json]"
+)
+WATCH_USAGE = (
+    "usage: /watch [status | ci [--repo <owner/repo>] [--branch <branch>] [--sha <hex>] "
+    "[--timeout <sec>] [--prompt <text>] | task <id> [--prompt <text>] | "
+    "file <relpath> [--prompt <text>] | timer <sec> [--prompt <text>] | "
+    "cancel <id|all> | --json]"
+)
+
+
+@dataclass(frozen=True)
+class RepromptCommand:
+    action: str  # "status" | "arm" | "pause" | "resume" | "cancel" | "json" | "usage"
+    max_reprompts: int | None = None
+    objective: str = ""
+    error: str = ""
+
+
+@dataclass(frozen=True)
+class WatchCommand:
+    action: str  # "status" | "ci" | "task" | "file" | "timer" | "cancel" | "json" | "usage"
+    repo: str = ""
+    branch: str = ""
+    head_sha: str = ""
+    task_id: str = ""
+    relpath: str = ""
+    delay_seconds: float = 0.0
+    timeout_seconds: float = 1800.0
+    resume_prompt: str = ""
+    watch_id: str = ""
+    error: str = ""
+
+
+def _split_tokens(raw: str) -> list[str]:
+    text = str(raw or "").strip()
+    if not text:
+        return []
+    try:
+        parts = shlex.split(text, posix=False)
+    except ValueError:
+        parts = text.split()
+    cleaned: list[str] = []
+    for part in parts:
+        if len(part) >= 2 and part[0] == part[-1] and part[0] in ("'", '"'):
+            cleaned.append(part[1:-1])
+        else:
+            cleaned.append(part)
+    return cleaned
+
+
+def _parse_float(raw: str) -> float | None:
+    try:
+        val = float(raw)
+    except (TypeError, ValueError, OverflowError):
+        return None
+    if not math.isfinite(val):
+        return None
+    return val
+
+
+def parse_reprompt_command(arg: str) -> RepromptCommand:
+    """Parse ``/reprompt`` arguments deterministically."""
+    tokens = _split_tokens(arg)
+    if not tokens:
+        return RepromptCommand(action="status")
+    head = tokens[0].lower()
+    if len(tokens) == 1 and head in ("status", "pause", "resume", "cancel"):
+        return RepromptCommand(action=head)
+    if len(tokens) == 1 and head == "--json":
+        return RepromptCommand(action="json")
+    if head == "arm":
+        idx = 1
+        max_reprompts: int | None = None
+        rest: list[str] = []
+        while idx < len(tokens):
+            tok = tokens[idx]
+            if tok == "--max":
+                if idx + 1 >= len(tokens) or not tokens[idx + 1].isdigit():
+                    return RepromptCommand(action="usage", error=REPROMPT_USAGE)
+                parsed = int(tokens[idx + 1])
+                if not (1 <= parsed <= 64):
+                    return RepromptCommand(action="usage", error=REPROMPT_USAGE)
+                max_reprompts = parsed
+                idx += 2
+                continue
+            rest.append(tok)
+            idx += 1
+        return RepromptCommand(
+            action="arm",
+            max_reprompts=max_reprompts,
+            objective=" ".join(rest).strip(),
+        )
+    return RepromptCommand(action="usage", error=REPROMPT_USAGE)
+
+
+def _consume_prompt_tail(tokens: list[str], start: int) -> tuple[str, list[str]]:
+    """Extract ``--prompt <remaining tokens until next known flag>``."""
+    out_prompt: list[str] = []
+    remaining: list[str] = []
+    known_flags = {"--repo", "--branch", "--sha", "--timeout", "--prompt"}
+    idx = start
+    while idx < len(tokens):
+        if tokens[idx] == "--prompt":
+            idx += 1
+            while idx < len(tokens) and tokens[idx] not in known_flags:
+                out_prompt.append(tokens[idx])
+                idx += 1
+            continue
+        remaining.append(tokens[idx])
+        idx += 1
+    return " ".join(out_prompt).strip(), remaining
+
+
+def parse_watch_command(arg: str) -> WatchCommand:
+    """Parse ``/watch`` arguments deterministically."""
+    tokens = _split_tokens(arg)
+    if not tokens:
+        return WatchCommand(action="status")
+    head = tokens[0].lower()
+    if len(tokens) == 1 and head == "status":
+        return WatchCommand(action="status")
+    if len(tokens) == 1 and head == "--json":
+        return WatchCommand(action="json")
+    if head == "cancel" and len(tokens) == 2:
+        return WatchCommand(action="cancel", watch_id=tokens[1].strip())
+    if head == "ci":
+        resume_prompt, rest = _consume_prompt_tail(tokens, 1)
+        repo = ""
+        branch = ""
+        head_sha = ""
+        timeout_seconds = 1800.0
+        idx = 0
+        while idx < len(rest):
+            tok = rest[idx]
+            if tok == "--repo" and idx + 1 < len(rest):
+                repo = rest[idx + 1]
+                idx += 2
+            elif tok == "--branch" and idx + 1 < len(rest):
+                branch = rest[idx + 1]
+                idx += 2
+            elif tok == "--sha" and idx + 1 < len(rest):
+                head_sha = rest[idx + 1]
+                idx += 2
+            elif tok == "--timeout" and idx + 1 < len(rest):
+                parsed = _parse_float(rest[idx + 1])
+                if parsed is None or parsed <= 0.0:
+                    return WatchCommand(action="usage", error=WATCH_USAGE)
+                timeout_seconds = parsed
+                idx += 2
+            else:
+                return WatchCommand(action="usage", error=WATCH_USAGE)
+        return WatchCommand(
+            action="ci",
+            repo=repo,
+            branch=branch,
+            head_sha=head_sha,
+            timeout_seconds=timeout_seconds,
+            resume_prompt=resume_prompt,
+        )
+    if head == "task" and len(tokens) >= 2:
+        resume_prompt, rest = _consume_prompt_tail(tokens, 2)
+        if rest:
+            return WatchCommand(action="usage", error=WATCH_USAGE)
+        return WatchCommand(action="task", task_id=tokens[1], resume_prompt=resume_prompt)
+    if head == "file" and len(tokens) >= 2:
+        resume_prompt, rest = _consume_prompt_tail(tokens, 2)
+        if rest:
+            return WatchCommand(action="usage", error=WATCH_USAGE)
+        return WatchCommand(action="file", relpath=tokens[1], resume_prompt=resume_prompt)
+    if head == "timer" and len(tokens) >= 2:
+        delay = _parse_float(tokens[1])
+        if delay is None or delay <= 0.0:
+            return WatchCommand(action="usage", error=WATCH_USAGE)
+        resume_prompt, rest = _consume_prompt_tail(tokens, 2)
+        if rest:
+            return WatchCommand(action="usage", error=WATCH_USAGE)
+        return WatchCommand(action="timer", delay_seconds=delay, resume_prompt=resume_prompt)
+    return WatchCommand(action="usage", error=WATCH_USAGE)
+
+
+def render_reprompt_status(status: Mapping[str, object], *, as_json: bool = False) -> str:
+    if as_json:
+        return json.dumps(dict(status), indent=2, sort_keys=True, ensure_ascii=True)
+    state = "paused" if status.get("paused") else ("armed" if status.get("armed") else "disarmed")
+    line = (
+        f"reprompt: {state} (mode={status.get('mode')}, "
+        f"count={status.get('reprompt_count')}/{status.get('max_reprompts')}, "
+        f"elapsed={status.get('elapsed_seconds')}s/{status.get('max_wall_seconds')}s)"
+    )
+    parts = [line]
+    objective = str(status.get("objective") or "").strip()
+    if objective:
+        parts.append(f"  objective: {objective}")
+    halt = str(status.get("halt_reason") or "").strip()
+    if halt:
+        parts.append(f"  halt_reason: {halt}")
+    return "\n".join(parts)
+
+
+def render_watch_status(watches: Sequence[Mapping[str, object]], *, as_json: bool = False) -> str:
+    if as_json:
+        return json.dumps({"watches": [dict(w) for w in watches]}, indent=2, sort_keys=True, ensure_ascii=True)
+    if not watches:
+        return "watches: none active"
+    lines = [f"watches ({len(watches)} active):"]
+    for item in watches:
+        wid = str(item.get("watch_id") or "")
+        kind = str(item.get("kind") or "")
+        detail = ""
+        if kind == "ci":
+            detail = f"{item.get('repo')}@{item.get('branch')}"
+        elif kind == "task":
+            detail = str(item.get("task_id") or "")
+        elif kind == "file":
+            detail = str(item.get("relpath") or "")
+        elif kind == "timer":
+            detail = f"{item.get('delay_seconds')}s"
+        lines.append(f"  [{wid}] {kind}: {detail}")
+    return "\n".join(lines)
+
+
+__all__ = [
+    "REPROMPT_USAGE",
+    "WATCH_USAGE",
+    "RepromptCommand",
+    "WatchCommand",
+    "parse_reprompt_command",
+    "parse_watch_command",
+    "render_reprompt_status",
+    "render_watch_status",
+]

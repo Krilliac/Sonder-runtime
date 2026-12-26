@@ -39,6 +39,7 @@ if TYPE_CHECKING:
 
     class TurnPayload(_TurnPayloadRequired, total=False):
         next_prompts: list[dict[str, object]]
+        wakeup: dict[str, object]
 
 REPL_TURN_SCHEMA = "sonder.repl-turn.v1"
 ENV_FLAG = "SONDER_REPL_NDJSON"
@@ -63,6 +64,7 @@ def turn_payload(
     label: str | None = "Sonder",
     hint: str | None = "",
     next_prompts: Sequence[Mapping[str, object]] | None = None,
+    wakeup: Mapping[str, object] | None = None,
 ) -> TurnPayload:
     """Build the stable ``sonder.repl-turn.v1`` mapping for one turn.
 
@@ -89,6 +91,8 @@ def turn_payload(
     }
     if next_prompts is not None:
         payload["next_prompts"] = [dict(item) for item in next_prompts]
+    if wakeup is not None:
+        payload["wakeup"] = dict(wakeup)
     return payload
 
 

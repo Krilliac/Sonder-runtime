@@ -183,6 +183,7 @@ _CATEGORY_BY_TOOL = {
     "claim_check": "dev",
     "cloud_models_status": "system",
     "next_prompt": "system",
+    "reprompt_watch": "system",
     "code_infill": "dev",
     "file_check": "dev",
     "sonder": "chat",
