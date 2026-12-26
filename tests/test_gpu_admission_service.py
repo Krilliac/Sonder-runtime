@@ -20,7 +20,7 @@ from sonder_runtime.adapters.model_transport import ModelCallError
 from sonder_runtime.domain import gpu_admission as domain
 from sonder_runtime.platform.gpu_admission_config import GpuAdmissionConfig
 from tests.support.gpu_admission_harness import (
-    GIB, MODEL, FakeMetrics, FakeOllama, chat_body, make_service, wait_until, wire,
+    GIB, MODEL, FakeMetrics, FakeOllama, chat_body, make_service, wire,
 )
 
 ORIGIN = "http://127.0.0.1:11434"
@@ -229,28 +229,45 @@ def test_interactive_waiters_are_served_before_background_waiters(tmp_path):
     order = []
     release = threading.Event()
     held = threading.Event()
+    bg_queued = threading.Event()
+    ui_queued = threading.Event()
 
     def hold():
         with service.admit("/v1/chat/completions", chat_body(4096), origin=ORIGIN):
             held.set()
-            release.wait(5)
+            release.wait(30)
 
-    def waiter(name, caller):
-        with service.admit("/v1/chat/completions", chat_body(4096), origin=ORIGIN, caller=caller):
+    def waiter(name, caller, queued_event):
+        with service.admit(
+            "/v1/chat/completions",
+            chat_body(4096),
+            origin=ORIGIN,
+            caller=caller,
+            on_queue=queued_event.set,
+        ):
             order.append(name)
 
     holder = threading.Thread(target=hold)
+    background = threading.Thread(target=waiter, args=("bg", "background", bg_queued))
+    interactive = threading.Thread(target=waiter, args=("ui", "interactive", ui_queued))
+    started = []
     holder.start()
-    assert held.wait(5)
-    background = threading.Thread(target=waiter, args=("bg", "background"))
-    background.start()
-    assert wait_until(lambda: service.snapshot()["queued"] >= 1)
-    interactive = threading.Thread(target=waiter, args=("ui", "interactive"))
-    interactive.start()
-    assert wait_until(lambda: service.snapshot()["queued"] >= 2)
-    release.set()
-    for thread in (holder, background, interactive):
-        thread.join(10)
+    started.append(holder)
+    try:
+        assert held.wait(15)
+        background.start()
+        started.append(background)
+        assert bg_queued.wait(15)
+        interactive.start()
+        started.append(interactive)
+        assert ui_queued.wait(15)
+        assert service.snapshot()["queued"] >= 2
+        assert holder.is_alive(), "holder exited before waiters queued"
+    finally:
+        release.set()
+        for thread in started:
+            thread.join(15)
+    assert all(not thread.is_alive() for thread in started)
     assert order == ["ui", "bg"]
 
 

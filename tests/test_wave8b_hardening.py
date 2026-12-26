@@ -904,11 +904,13 @@ def test_round2_daybreak_5_and_budget_redaction():
     budget = fanout_redaction._WorkBudget(100)
     assert fanout_redaction._extract_labeled_credential_spans("plain prompt with no keys", budget) == []
 
-    # 1,500 secrets x 200 KB haystack charges real scan work and fails closed.
+    # 1,500 secrets x 200 KB haystack now runs single-pass O(|R| + sum|cred|)
+    # within the default work budget, while a tight budget still fails closed.
     big_prompt = "\n".join(f"token=secretval_{i:04d}" for i in range(1500))
     big_haystack = "x" * 200_000
+    assert fanout_redaction.redact_prompt_echo(big_haystack, big_prompt) == big_haystack
     assert (
-        fanout_redaction.redact_prompt_echo(big_haystack, big_prompt)
+        fanout_redaction.redact_prompt_echo(big_haystack, big_prompt, max_work=100_000)
         == fanout_redaction.REDACTED_ANSWER
     )
 

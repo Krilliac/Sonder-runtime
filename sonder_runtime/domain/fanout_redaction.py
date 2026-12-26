@@ -4,10 +4,14 @@ A fanout answer is written to a durable receipt, so any verbatim request
 material inside it is persistent disclosure. The policy is explicit-input
 and side-effect free: it takes the rendered text and the prompt and returns
 the text with echoed spans replaced in ``O(|prompt| + |answer|)`` time via a
-Suffix Automaton over ``prompt``.
+Suffix Automaton over ``prompt``, plus a budget-bounded single-pass
+``O(|answer| + sum|cred|)`` Aho-Corasick automaton over labeled credential
+values extracted from ``prompt`` (failing closed to ``REDACTED_ANSWER`` if
+the work budget or span cap is exceeded).
 """
 from __future__ import annotations
 
+from collections import deque
 import re
 
 REDACTED_PROMPT = "<redacted prompt>"
@@ -157,7 +161,11 @@ def _extract_labeled_credential_spans(
                 while scan < search_hi:
                     idx = question.find(qch, scan, search_hi)
                     if idx < 0:
+                        if budget is not None:
+                            budget.charge((search_hi - scan) + 1)
                         break
+                    if budget is not None:
+                        budget.charge((idx - scan) + 1)
                     # Count consecutive preceding backslashes to distinguish \\" from \".
                     bs = 0
                     while idx - 1 - bs >= vs and question[idx - 1 - bs] == "\\":
@@ -227,6 +235,159 @@ class _WorkBudget:
         self.used += units
         if self.used > self.limit:
             raise _BudgetExhausted
+
+
+def _collect_labeled_credential_patterns(
+    question: str,
+    labeled_spans: list[tuple[int, int]],
+    budget: _WorkBudget,
+) -> list[str]:
+    """Deduplicate labeled credential values (>= 6 chars) plus unescaped-quote variants.
+
+    Charges ``budget`` before slicing each span and before running the
+    unescape ``.replace(...)`` chain so overlapping label spans can never
+    exhaust memory or CPU before the work budget fails closed.
+    """
+    patterns: list[str] = []
+    seen_vals: set[str] = set()
+    for vs, ve in labeled_spans:
+        span_len = ve - vs
+        if span_len < _MINIMUM_LABELED_SECRET_SPAN:
+            continue
+        budget.charge(span_len)
+        cred_val = question[vs:ve]
+        if cred_val in seen_vals:
+            continue
+        seen_vals.add(cred_val)
+        patterns.append(cred_val)
+        if "\\" in cred_val:
+            budget.charge(len(cred_val))
+            unesc = (
+                cred_val.replace('\\"', '"')
+                .replace("\\'", "'")
+                .replace("\\`", "`")
+            )
+            if (
+                unesc != cred_val
+                and unesc not in seen_vals
+                and len(unesc) >= _MINIMUM_LABELED_SECRET_SPAN
+            ):
+                seen_vals.add(unesc)
+                patterns.append(unesc)
+    return patterns
+
+
+def _build_aho_corasick(
+    patterns: list[str],
+    budget: _WorkBudget,
+) -> tuple[list[dict[str, int]], list[int], list[int]]:
+    """Build a pure-stdlib Aho-Corasick automaton in ``O(sum|pat|)`` time and space."""
+    transitions: list[dict[str, int]] = [{}]
+    fail: list[int] = [0]
+    max_len: list[int] = [0]
+    for pat in patterns:
+        pat_len = len(pat)
+        if pat_len == 0:
+            continue
+        budget.charge(pat_len)
+        node = 0
+        for ch in pat:
+            nxt = transitions[node].get(ch)
+            if nxt is None:
+                nxt = len(transitions)
+                transitions[node][ch] = nxt
+                transitions.append({})
+                fail.append(0)
+                max_len.append(0)
+            node = nxt
+        if pat_len > max_len[node]:
+            max_len[node] = pat_len
+
+    budget.charge(len(transitions))
+    queue: deque[int] = deque(transitions[0].values())
+    while queue:
+        r = queue.popleft()
+        rf = fail[r]
+        for ch, s in transitions[r].items():
+            queue.append(s)
+            f = rf
+            while f and ch not in transitions[f]:
+                budget.charge(1)
+                f = fail[f]
+            fs = transitions[f].get(ch, 0)
+            fail[s] = fs
+            if max_len[fs] > max_len[s]:
+                max_len[s] = max_len[fs]
+    return transitions, fail, max_len
+
+
+def _scan_aho_corasick(
+    rendered: str,
+    patterns: list[str],
+    budget: _WorkBudget,
+    *,
+    max_spans: int,
+    existing_spans: int = 0,
+) -> list[tuple[int, int]] | None:
+    """Return all longest-ending exact matches in ``O(|R| + sum|pat|)`` time.
+
+    Returns ``None`` when ``existing_spans + len(found) > max_spans`` so the
+    caller fails closed to ``REDACTED_ANSWER``. Keeping only the longest pattern
+    ending at each index ``j`` produces the exact same merged redacted interval
+    union as emitting every shorter suffix match ending at ``j``, while keeping
+    emitted spans strictly ``O(|R|)`` even for nested suffix credentials.
+    """
+    r_len = len(rendered)
+    if not patterns or r_len == 0:
+        return []
+    if len(patterns) == 1:
+        pat = patterns[0]
+        pat_len = len(pat)
+        if pat_len == 0:
+            return []
+        budget.charge(r_len)
+        found: list[tuple[int, int]] = []
+        cpos = rendered.find(pat)
+        while cpos != -1:
+            found.append((cpos, cpos + pat_len))
+            if existing_spans + len(found) > max_spans:
+                return None
+            budget.charge(1)
+            cpos = rendered.find(pat, cpos + 1)
+        return found
+
+    transitions, fail, max_len = _build_aho_corasick(patterns, budget)
+    root = transitions[0]
+    if not root:
+        return []
+    budget.charge(r_len)
+
+    found = []
+    state = 0
+    root_get = root.get
+    for j, ch in enumerate(rendered):
+        if state == 0:
+            state = root_get(ch, 0)
+            if state == 0:
+                continue
+        else:
+            nxt = transitions[state].get(ch)
+            if nxt is not None:
+                state = nxt
+            else:
+                f = fail[state]
+                while f and ch not in transitions[f]:
+                    budget.charge(1)
+                    f = fail[f]
+                state = transitions[f].get(ch, 0)
+        ml = max_len[state]
+        if ml:
+            end = j + 1
+            found.append((end - ml, end))
+            if existing_spans + len(found) > max_spans:
+                return None
+            budget.charge(1)
+    return found
 
 
 def _build_trigger_starts(
@@ -415,37 +576,22 @@ def redact_prompt_echo(
             budget.charge(len(labeled_spans) + 1)
 
             # Explicitly scrub exact occurrences of any labeled credential value
-            # extracted from ``question`` independently of surrounding span matches.
-            seen_vals: set[str] = set()
-            for vs, ve in labeled_spans:
-                cred_val = question[vs:ve]
-                if cred_val in seen_vals:
-                    continue
-                seen_vals.add(cred_val)
-                budget.charge(r_len)
-                cpos = rendered.find(cred_val)
-                while cpos != -1:
-                    spans.append((cpos, cpos + len(cred_val)))
-                    if len(spans) > max_spans:
-                        return REDACTED_ANSWER
-                    budget.charge(1)
-                    cpos = rendered.find(cred_val, cpos + 1)
-                if "\\" in cred_val:
-                    unesc = (
-                        cred_val.replace('\\"', '"')
-                        .replace("\\'", "'")
-                        .replace("\\`", "`")
-                    )
-                    if unesc != cred_val and unesc not in seen_vals and len(unesc) >= _MINIMUM_LABELED_SECRET_SPAN:
-                        seen_vals.add(unesc)
-                        budget.charge(r_len)
-                        upos = rendered.find(unesc)
-                        while upos != -1:
-                            spans.append((upos, upos + len(unesc)))
-                            if len(spans) > max_spans:
-                                return REDACTED_ANSWER
-                            budget.charge(1)
-                            upos = rendered.find(unesc, upos + 1)
+            # extracted from ``question`` independently of surrounding span matches
+            # via a single-pass O(|R| + sum|cred|) Aho-Corasick automaton.
+            cred_patterns = _collect_labeled_credential_patterns(
+                question, labeled_spans, budget,
+            )
+            if cred_patterns:
+                ac_spans = _scan_aho_corasick(
+                    rendered,
+                    cred_patterns,
+                    budget,
+                    max_spans=max_spans,
+                    existing_spans=len(spans),
+                )
+                if ac_spans is None:
+                    return REDACTED_ANSWER
+                spans.extend(ac_spans)
 
         if q_len >= _MINIMUM_SECRET_SPAN and r_len >= _MINIMUM_SECRET_SPAN:
             best_start = _build_trigger_starts(question, labeled_spans, budget)

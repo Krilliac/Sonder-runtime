@@ -105,6 +105,68 @@ def _digest(path: Path) -> str:
     return h.hexdigest()
 
 
+_SYSTEM_MANDATORY_LABEL_ACE_TYPE = 0x11
+_INHERIT_ONLY_ACE = 0x8
+_MEDIUM_MANDATORY_RID = 0x2000
+
+
+def _require_protected_not_low_labeled(protected: Sequence[Path]) -> None:
+    """Refuse if any protected path or any existing ancestor permits low-MIC writes.
+
+    On Windows, a missing mandatory-label SACL defaults to Medium with
+    ``NO_WRITE_UP``. If a file, directory, or any existing ancestor (including
+    ``suite_root`` for nested or not-yet-created paths) was explicitly labeled
+    Low/Untrusted (or Medium+ without ``NO_WRITE_UP``), a low-integrity
+    candidate could modify or create it before the post-run hash check.
+    """
+    import win32security
+
+    seen: set[Path] = set()
+    targets: list[Path] = []
+    for item in protected:
+        for candidate in (item, *item.parents):
+            if candidate in seen:
+                break
+            seen.add(candidate)
+            if candidate.exists():
+                targets.append(candidate)
+    for target in targets:
+        sd = win32security.GetNamedSecurityInfo(
+            str(target),
+            win32security.SE_FILE_OBJECT,
+            win32security.LABEL_SECURITY_INFORMATION,
+        )
+        sacl = sd.GetSecurityDescriptorSacl()
+        if sacl is None:
+            continue
+        for idx in range(sacl.GetAceCount()):
+            ace_header, mask, sid = sacl.GetAce(idx)
+            ace_type, ace_flags = ace_header
+            if ace_type != _SYSTEM_MANDATORY_LABEL_ACE_TYPE or (ace_flags & _INHERIT_ONLY_ACE):
+                continue
+            sid_text = win32security.ConvertSidToStringSid(sid)
+            if not sid_text.startswith("S-1-16-"):
+                continue
+            label = target.name or str(target)
+            if sid_text.count("-") != 3:
+                raise RuntimeError(
+                    "low-integrity isolation refused: protected path %s has malformed "
+                    "mandatory label (%s, mask=0x%x)" % (label, sid_text, mask)
+                )
+            try:
+                rid = int(sid_text.rsplit("-", 1)[1])
+            except ValueError as exc:
+                raise RuntimeError(
+                    "low-integrity isolation refused: protected path %s has malformed "
+                    "mandatory label (%s, mask=0x%x)" % (label, sid_text, mask)
+                ) from exc
+            if rid < _MEDIUM_MANDATORY_RID or (mask & win32security.SYSTEM_MANDATORY_LABEL_NO_WRITE_UP) == 0:
+                raise RuntimeError(
+                    "low-integrity isolation refused: protected path %s has unsafe "
+                    "mandatory label (%s, mask=0x%x)" % (label, sid_text, mask)
+                )
+
+
 def _label(path: Path, sid_name: str, mask: int) -> None:
     import win32security
 
@@ -433,6 +495,7 @@ def _run_low_integrity(
 
     _require_state_secrets_not_low_readable()
     protected = [Path(item).resolve() for item in protected_paths]
+    _require_protected_not_low_labeled(protected)
     before = {str(path): _digest(path) for path in protected if path.is_file()}
     work = _short_work_dir()
     try:

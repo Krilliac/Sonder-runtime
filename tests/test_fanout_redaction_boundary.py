@@ -224,3 +224,138 @@ def test_equivalence_with_exhaustive_substring_oracle_on_diverse_corpus():
         assert fanout_redaction.redact_prompt_echo(rendered, prompt) == exhaustive_oracle(
             rendered, prompt
         ), f"mismatch on trial={trial} prompt={prompt!r} rendered={rendered!r}"
+
+
+def test_aho_corasick_matches_legacy_find_oracle_fuzz():
+    import random
+
+    def merge_spans(spans: list[tuple[int, int]]) -> list[tuple[int, int]]:
+        if not spans:
+            return []
+        merged: list[tuple[int, int]] = []
+        for s, e in sorted(spans):
+            if merged and s <= merged[-1][1]:
+                merged[-1] = (merged[-1][0], max(merged[-1][1], e))
+            else:
+                merged.append((s, e))
+        return merged
+
+    def legacy_find_merged(rendered: str, patterns: list[str]) -> list[tuple[int, int]]:
+        spans: list[tuple[int, int]] = []
+        seen: set[str] = set()
+        for pat in patterns:
+            if not pat or pat in seen:
+                continue
+            seen.add(pat)
+            cpos = rendered.find(pat)
+            while cpos != -1:
+                spans.append((cpos, cpos + len(pat)))
+                cpos = rendered.find(pat, cpos + 1)
+        return merge_spans(spans)
+
+    # Edge cases: empty, duplicates, overlapping self-matches, proper substrings,
+    # nested suffixes, chained patterns, Unicode, case-sensitivity, escaped quotes.
+    edge_cases = [
+        ("", ["abcdef"]),
+        ("abcdef", []),
+        ("abcdef", [""]),
+        ("abcdef", ["", "abcdef", "abcdef"]),
+        ("aaaaaaaaaa", ["aaaaaa"]),
+        ("aaaaaaaaaa", ["aaaaaa", "aaaaaaaa"]),
+        ("xabcdefghi", ["abcdef", "bcdefg", "xabcdef", "defghi"]),
+        ("AbCdEfGh", ["abcdefgh", "AbCdEf"]),
+        ("αβγδεζηθ鍵🔑secret", ["αβγδεζ", "βγδεζη", "鍵🔑secret"]),
+        ('say "a\\"b\\"c" done', ['a\\"b\\"c', 'a"b"c']),
+    ]
+    for rendered, patterns in edge_cases:
+        budget = fanout_redaction._WorkBudget(1_000_000)
+        got = fanout_redaction._scan_aho_corasick(
+            rendered, patterns, budget, max_spans=4096,
+        )
+        assert got is not None
+        assert merge_spans(got) == legacy_find_merged(rendered, patterns), (rendered, patterns)
+
+    # Randomized brute-force oracle fuzz over small alphabets to maximize overlaps.
+    rng = random.Random(20261226)
+    alphabets = ("ab", "abc", "aA0_é鍵")
+    for trial in range(400):
+        alpha = alphabets[trial % len(alphabets)]
+        r_len = rng.randint(0, 64)
+        rendered = "".join(rng.choices(alpha, k=r_len))
+        num_pats = rng.randint(0, 20)
+        patterns: list[str] = []
+        for _ in range(num_pats):
+            if rng.random() < 0.1:
+                patterns.append("")
+            elif patterns and rng.random() < 0.2:
+                # Duplicate or proper substring/prefix/suffix of an existing pattern.
+                base = rng.choice(patterns)
+                if len(base) >= 2:
+                    lo = rng.randint(0, len(base) - 1)
+                    hi = rng.randint(lo + 1, len(base))
+                    patterns.append(base[lo:hi])
+                else:
+                    patterns.append(base)
+            else:
+                plen = rng.randint(1, 10)
+                if r_len >= plen and rng.random() < 0.5:
+                    off = rng.randint(0, r_len - plen)
+                    patterns.append(rendered[off : off + plen])
+                else:
+                    patterns.append("".join(rng.choices(alpha, k=plen)))
+
+        budget = fanout_redaction._WorkBudget(1_000_000)
+        got = fanout_redaction._scan_aho_corasick(
+            rendered, patterns, budget, max_spans=4096,
+        )
+        assert got is not None
+        assert merge_spans(got) == legacy_find_merged(rendered, patterns), (
+            f"AC mismatch on trial={trial} rendered={rendered!r} patterns={patterns!r}"
+        )
+
+
+def test_aho_corasick_k1500_200kb_completes_within_default_budget():
+    creds = [f"secretval_{i:04d}" for i in range(1500)]
+    prompt = "\n".join(f"token={c}" for c in creds)
+    base = ("x" * 200_000)
+    assert fanout_redaction.redact_prompt_echo(base, prompt) == base
+
+    # Embedded credential in 200 KB haystack is still scrubbed accurately.
+    embedded = base[:100_000] + creds[1234] + base[100_000 + len(creds[1234]) :]
+    redacted = fanout_redaction.redact_prompt_echo(embedded, prompt)
+    assert creds[1234] not in redacted
+    assert redacted == base[:100_000] + "<redacted prompt>" + base[100_000 + len(creds[1234]) :]
+
+    # Tight budget still fails closed.
+    assert (
+        fanout_redaction.redact_prompt_echo(base, prompt, max_work=100_000)
+        == fanout_redaction.REDACTED_ANSWER
+    )
+
+
+def test_aho_corasick_nested_suffix_does_not_blow_span_cap_or_work_budget():
+    # K overlapping suffix credentials ending at the same offset stay O(|R|).
+    base = "A" * 40 + "SECRET"
+    creds = [base[i:] for i in range(30)]
+    rendered = f"echo [{base}]"
+    budget = fanout_redaction._WorkBudget(10_000)
+    got = fanout_redaction._scan_aho_corasick(rendered, creds, budget, max_spans=1)
+    assert got == [(6, 6 + len(base))]
+    # Two disjoint matches still trigger max_spans=1 fail-closed.
+    assert (
+        fanout_redaction._scan_aho_corasick(f"{base} {base}", creds, budget, max_spans=1)
+        is None
+    )
+
+
+def test_overlapping_label_and_escaped_quote_bombs_fail_closed_within_budget():
+    rendered = "benign answer text"
+    for bad_prompt in (
+        "pw:" * 1000 + "X" * 1000,
+        "token=" * 2000 + "A" * 2000,
+        'pw="' + 'pw=\\"' * 300 + 'A"',
+    ):
+        assert (
+            fanout_redaction.redact_prompt_echo(rendered, bad_prompt)
+            == fanout_redaction.REDACTED_ANSWER
+        ), f"expected fail-closed REDACTED_ANSWER for len={len(bad_prompt)}"
