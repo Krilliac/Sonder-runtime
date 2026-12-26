@@ -210,7 +210,7 @@ class LoopSessionLifecycleFacade:
             state.turn = state.turn.reconcile_step()
             return step
 
-    def stop_turn(self, turn_id: str) -> TurnContract:
+    def stop_turn(self, turn_id: str, *, implicit_wait_turn: object | None = None) -> TurnContract:
         logger.debug(f"LoopSessionLifecycleFacade.stop_turn: turn_id={turn_id!r}")
         state = self._state(turn_id)
         with self._lock:
@@ -221,10 +221,13 @@ class LoopSessionLifecycleFacade:
             state.turn = state.turn.transition(TurnState.STOPPING)
             turn = state.turn
             session_id = state.session_id
-        self._emit_hook("turn.stopped", {"turn_id": turn_id, "session_id": session_id})
+        payload: dict[str, Any] = {"turn_id": turn_id, "session_id": session_id}
+        if implicit_wait_turn is not None:
+            payload["implicit_wait_turn"] = implicit_wait_turn
+        self._emit_hook("turn.stopped", payload)
         return turn
 
-    def complete_turn(self, turn_id: str) -> TurnContract:
+    def complete_turn(self, turn_id: str, *, implicit_wait_turn: object | None = None) -> TurnContract:
         logger.debug(f"LoopSessionLifecycleFacade.complete_turn: turn_id={turn_id!r}")
         state = self._state(turn_id)
         with self._lock:
@@ -234,7 +237,10 @@ class LoopSessionLifecycleFacade:
             turn = state.turn
             session_id = state.session_id
             logger.info(f"turn completed: turn_id={turn_id!r}")
-        self._emit_hook("turn.completed", {"turn_id": turn_id, "session_id": session_id, "outcome": "ok"})
+        payload: dict[str, Any] = {"turn_id": turn_id, "session_id": session_id, "outcome": "ok"}
+        if implicit_wait_turn is not None:
+            payload["implicit_wait_turn"] = implicit_wait_turn
+        self._emit_hook("turn.completed", payload)
         return turn
 
     def fail_turn(self, turn_id: str) -> TurnContract:

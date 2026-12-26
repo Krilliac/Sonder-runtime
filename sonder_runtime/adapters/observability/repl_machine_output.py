@@ -21,10 +21,12 @@ timing, feedback offer, and the interaction id the footer previously carried).
 from __future__ import annotations
 
 import json
+import math
+from collections.abc import Mapping
 from typing import TYPE_CHECKING
 
 if TYPE_CHECKING:
-    from collections.abc import Mapping, Sequence
+    from collections.abc import Sequence
     from typing import TypedDict
 
     class _TurnPayloadRequired(TypedDict):
@@ -96,10 +98,21 @@ def turn_payload(
     return payload
 
 
+def _sanitize_json_value(value: object) -> object:
+    if isinstance(value, float):
+        return value if math.isfinite(value) else None
+    if isinstance(value, Mapping):
+        return {str(k): _sanitize_json_value(v) for k, v in value.items()}
+    if isinstance(value, (list, tuple)):
+        return [_sanitize_json_value(item) for item in value]
+    return value
+
+
 def ndjson_line(payload: Mapping[str, object]) -> str:
-    """Serialize one payload as a single sorted-key ASCII JSON line."""
+    """Serialize one payload as a single strict, sorted-key ASCII JSON line."""
+    sanitized = _sanitize_json_value(dict(payload))
     return json.dumps(
-        payload, sort_keys=True, separators=(",", ":"), ensure_ascii=True,
+        sanitized, sort_keys=True, separators=(",", ":"), ensure_ascii=True, allow_nan=False,
     )
 
 

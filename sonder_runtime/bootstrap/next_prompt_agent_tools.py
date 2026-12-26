@@ -298,7 +298,7 @@ def run_next_prompt(arguments: Mapping[str, Any]) -> dict[str, Any]:
             "last_tool": safe_tool,
             "count": len(safe_preds),
             "predictions": [item.as_dict() for item in safe_preds],
-            "planner_backend": str(action_forecast.get("planner_backend") or "p3_factored_ctw"),
+            "planner_backend": str(action_forecast.get("planner_backend") or "p4_conformal_ctw"),
             "action_forecast": action_forecast,
             "prefetch_hint": action_forecast.get("prefetch_hint"),
         }

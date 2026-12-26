@@ -415,7 +415,25 @@ def cmd_preflight(args) -> int:
     try:
         config = _load_config(args)
     except sonder_config.ConfigError as exc:
-        print(str(exc), file=sys.stderr)
+        if getattr(args, "json", False):
+            print(
+                json.dumps(
+                    {
+                        "ok": False,
+                        "error": {
+                            "code": "invalid_config",
+                            "message": "configuration error",
+                            "hint": "fix sonder.toml or --set overrides and retry",
+                        },
+                    },
+                    sort_keys=True,
+                    ensure_ascii=True,
+                    allow_nan=False,
+                ),
+                file=sys.stderr,
+            )
+        else:
+            print(str(exc), file=sys.stderr)
         return 2
     _configure_typed_inference_endpoint(config, bind_ca_bundle=False)
     report = _run_preflight(
@@ -470,7 +488,25 @@ def cmd_next_prompt(args) -> int:
     try:
         config = _load_config(args)
     except sonder_config.ConfigError as exc:
-        print(str(exc), file=sys.stderr)
+        if getattr(args, "json", False):
+            print(
+                json.dumps(
+                    {
+                        "ok": False,
+                        "error": {
+                            "code": "invalid_config",
+                            "message": "configuration error",
+                            "hint": "fix sonder.toml or --set overrides and retry",
+                        },
+                    },
+                    sort_keys=True,
+                    ensure_ascii=True,
+                    allow_nan=False,
+                ),
+                file=sys.stderr,
+            )
+        else:
+            print(str(exc), file=sys.stderr)
         return 2
     _configure_typed_home(config)
     redactor = _config_redactor(config)
@@ -503,12 +539,30 @@ def cmd_doctor(args) -> int:
     try:
         config = _load_config(args)
     except sonder_config.ConfigError as exc:
-        print(str(exc), file=sys.stderr)
-        print(
-            "hint: fix the configuration error(s) above in sonder.toml or "
-            "--set overrides, then re-run `python -m sonder_runtime doctor`.",
-            file=sys.stderr,
-        )
+        if getattr(args, "json", False):
+            print(
+                json.dumps(
+                    {
+                        "ok": False,
+                        "error": {
+                            "code": "invalid_config",
+                            "message": "configuration error",
+                            "hint": "fix sonder.toml or --set overrides and re-run `python -m sonder_runtime doctor`",
+                        },
+                    },
+                    sort_keys=True,
+                    ensure_ascii=True,
+                    allow_nan=False,
+                ),
+                file=sys.stderr,
+            )
+        else:
+            print(str(exc), file=sys.stderr)
+            print(
+                "hint: fix the configuration error(s) above in sonder.toml or "
+                "--set overrides, then re-run `python -m sonder_runtime doctor`.",
+                file=sys.stderr,
+            )
         return 2
     _configure_typed_inference_endpoint(config, bind_ca_bundle=False)
     checks = sonder_doctor.default_checks()
@@ -669,7 +723,25 @@ def cmd_config(args) -> int:
     try:
         config = _load_config(args)
     except sonder_config.ConfigError as exc:
-        print(str(exc), file=sys.stderr)
+        if getattr(args, "json", False):
+            print(
+                json.dumps(
+                    {
+                        "ok": False,
+                        "error": {
+                            "code": "invalid_config",
+                            "message": "configuration error",
+                            "hint": "fix sonder.toml or --set overrides and retry",
+                        },
+                    },
+                    sort_keys=True,
+                    ensure_ascii=True,
+                    allow_nan=False,
+                ),
+                file=sys.stderr,
+            )
+        else:
+            print(str(exc), file=sys.stderr)
         return 2
     _emit(config.as_redacted_dict(), as_json=args.json)
     return 0
@@ -1131,7 +1203,25 @@ def cmd_smoke(args) -> int:
     try:
         config = _load_config(args)
     except sonder_config.ConfigError as exc:
-        print(str(exc), file=sys.stderr)
+        if getattr(args, "json", False):
+            print(
+                json.dumps(
+                    {
+                        "ok": False,
+                        "error": {
+                            "code": "invalid_config",
+                            "message": "configuration error",
+                            "hint": "fix sonder.toml or --set overrides and retry",
+                        },
+                    },
+                    sort_keys=True,
+                    ensure_ascii=True,
+                    allow_nan=False,
+                ),
+                file=sys.stderr,
+            )
+        else:
+            print(str(exc), file=sys.stderr)
         return 2
     failures = []
     report = _run_preflight(config, check_ollama=not args.skip_ollama)
@@ -1410,7 +1500,25 @@ def cmd_serve(args) -> int:
     try:
         config = _load_config(args)
     except sonder_config.ConfigError as exc:
-        print(str(exc), file=sys.stderr)
+        if getattr(args, "json", False):
+            print(
+                json.dumps(
+                    {
+                        "ok": False,
+                        "error": {
+                            "code": "invalid_config",
+                            "message": "configuration error",
+                            "hint": "fix sonder.toml or --set overrides and retry",
+                        },
+                    },
+                    sort_keys=True,
+                    ensure_ascii=True,
+                    allow_nan=False,
+                ),
+                file=sys.stderr,
+            )
+        else:
+            print(str(exc), file=sys.stderr)
         return 2
     # Export worker config to env early so the pool sees it even if
     # server.py is imported before configure_typed_workers runs.
@@ -1796,7 +1904,25 @@ def cmd_drain(args) -> int:
     try:
         config = _load_config(args)
     except sonder_config.ConfigError as exc:
-        print(str(exc), file=sys.stderr)
+        if getattr(args, "json", False):
+            print(
+                json.dumps(
+                    {
+                        "ok": False,
+                        "error": {
+                            "code": "invalid_config",
+                            "message": "configuration error",
+                            "hint": "fix sonder.toml or --set overrides and retry",
+                        },
+                    },
+                    sort_keys=True,
+                    ensure_ascii=True,
+                    allow_nan=False,
+                ),
+                file=sys.stderr,
+            )
+        else:
+            print(str(exc), file=sys.stderr)
         return 2
     url = f"http://127.0.0.1:{config.server.port}/v1/admin/drain"
     request = urllib.request.Request(url, method="POST", data=b"")
@@ -1903,7 +2029,25 @@ def cmd_rotate_key(args) -> int:
     try:
         config = _load_config(args)
     except sonder_config.ConfigError as exc:
-        print(str(exc), file=sys.stderr)
+        if getattr(args, "json", False):
+            print(
+                json.dumps(
+                    {
+                        "ok": False,
+                        "error": {
+                            "code": "invalid_config",
+                            "message": "configuration error",
+                            "hint": "fix sonder.toml or --set overrides and retry",
+                        },
+                    },
+                    sort_keys=True,
+                    ensure_ascii=True,
+                    allow_nan=False,
+                ),
+                file=sys.stderr,
+            )
+        else:
+            print(str(exc), file=sys.stderr)
         return 2
     _configure_typed_home(config)
     try:

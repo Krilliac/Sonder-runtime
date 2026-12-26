@@ -32,11 +32,18 @@ from sonder_runtime.application.loop_steering import SteeringCommand
 from sonder_runtime.domain.ctw_next_prompt import state_id
 from sonder_runtime.domain.factored_ctw_planner import (
     FRONTIERS,
-    FactoredFrontierCtwPlanner,
+    P4ConformalCtwPlanner,
     Signal,
     forecast_summary,
     infer_frontier_kind,
     signal_for,
+)
+from sonder_runtime.domain.implicit_wait_detector import (
+    AutoWakeLedger,
+    Controls as ImplicitControls,
+    ImplicitInFlightWaitDetector,
+    Target as ImplicitTarget,
+    Turn as ImplicitTurn,
 )
 from sonder_runtime.domain.next_prompt import TurnContext
 from sonder_runtime.domain.reprompt_bayes_dag import (
@@ -174,7 +181,10 @@ class RePromptWakeupService:
         clock: Callable[[], float] | None = None,
         watcher_interval_seconds: float = 0.25,
         auto_start_watcher: bool = False,
-        planner: FactoredFrontierCtwPlanner | None = None,
+        planner: P4ConformalCtwPlanner | None = None,
+        auto_wake_ledger: AutoWakeLedger | None = None,
+        auto_watch_enabled: bool = False,
+        auto_watch_receipt_sink: Callable[[str], None] | None = None,
     ) -> None:
         self._watcher_interval = _require_finite_float(
             "watcher_interval_seconds",
@@ -207,10 +217,19 @@ class RePromptWakeupService:
         self._hook_prefix = f"reprompt_{uuid.uuid4().hex[:8]}"
         self._dag: SubgoalDag | None = None
         self._ci_history = CiBayesHistory()
-        self._planner = planner if planner is not None else FactoredFrontierCtwPlanner()
+        self._planner = planner if planner is not None else P4ConformalCtwPlanner()
         self._planner_context: tuple[Signal, ...] = ()
         self._last_ci_action: str | None = None
         self._last_retry_used: bool = False
+        self._repair_active: bool = False
+        self._last_flake_probability: float | None = None
+        self._auto_wake_ledger = (
+            auto_wake_ledger if auto_wake_ledger is not None else AutoWakeLedger()
+        )
+        self._auto_watch_detector = ImplicitInFlightWaitDetector(self._auto_wake_ledger)
+        self._auto_watch_enabled = bool(auto_watch_enabled)
+        self._auto_watch_receipt_sink = auto_watch_receipt_sink
+        self._auto_watch_ids: set[str] = set()
         self._register_hooks()
 
     @property
@@ -286,7 +305,66 @@ class RePromptWakeupService:
                 snapshot = self._progress_provider()
             else:
                 snapshot = ProgressSnapshot()
-        self.on_turn_end(snapshot, outcome=outcome)
+        decision = self.on_turn_end(snapshot, outcome=outcome)
+        implicit_turn = payload.get("implicit_wait_turn")
+        if (
+            self._auto_watch_enabled
+            and not decision.should_reprompt
+            and event in ("turn.completed", "turn.stopped")
+            and isinstance(implicit_turn, ImplicitTurn)
+        ):
+            self.evaluate_implicit_wait(implicit_turn)
+
+    def evaluate_implicit_wait(
+        self,
+        turn: ImplicitTurn,
+        *,
+        live_controls: Callable[[], ImplicitControls] | None = None,
+        emit: Callable[[str], None] | None = None,
+    ) -> ImplicitTarget | None:
+        """Evaluate an end-of-turn snapshot and arm at most one verified watch."""
+        def _live() -> ImplicitControls:
+            if live_controls is not None:
+                ctrl = live_controls()
+            else:
+                ctrl = turn.controls
+            with self._lock:
+                paused = bool(self._tracker.status_dict(now=self._now()).get("paused"))
+                has_explicit = any(wid not in self._auto_watch_ids for wid in self._watches)
+            return ImplicitControls(
+                human_input_required=ctrl.human_input_required,
+                typing=ctrl.typing,
+                repl_buffer=ctrl.repl_buffer,
+                paused=ctrl.paused or paused,
+                opt_out=ctrl.opt_out,
+                explicit_watch=ctrl.explicit_watch or has_explicit,
+            )
+
+        def _register(target: ImplicitTarget) -> bool:
+            try:
+                if target.kind == "task":
+                    spec = self.add_task_watch(target.handle, subgoal_id=target.subgoal_id)
+                elif target.kind == "file":
+                    with self._lock:
+                        ws_root = self._workspace_root
+                    if ws_root is None or turn.workspace_root is None:
+                        return False
+                    if os.path.normcase(os.path.realpath(str(ws_root))) != os.path.normcase(
+                        os.path.realpath(str(turn.workspace_root))
+                    ):
+                        return False
+                    spec = self.add_file_watch(target.handle, subgoal_id=target.subgoal_id)
+                else:
+                    # Exact PR/run watches require a branch+head resolver; fail closed without one.
+                    return False
+            except (ValueError, TypeError, OSError):
+                return False
+            with self._lock:
+                self._auto_watch_ids.add(spec.watch_id)
+            return True
+
+        sink = emit if emit is not None else (self._auto_watch_receipt_sink or (lambda _line: None))
+        return self._auto_watch_detector.try_arm(turn, _live, _register, sink)
 
     def bind_loop_facade(self, facade: Any | None, turn_id: str | None) -> None:
         with self._lock:
@@ -312,6 +390,8 @@ class RePromptWakeupService:
                 mode=mode,
                 now=ts,
             )
+            self._repair_active = False
+            self._last_flake_probability = None
             return self._tracker.status_dict(now=ts)
 
     def pause(self, reason: str = "paused") -> dict[str, object]:
@@ -328,9 +408,16 @@ class RePromptWakeupService:
     def cancel(self) -> dict[str, object]:
         with self._lock:
             self._tracker.cancel()
+            for wid in tuple(self._auto_watch_ids):
+                self._watches.pop(wid, None)
+                if self._dag is not None:
+                    self._dag.release(wid)
+            self._auto_watch_ids.clear()
             self._planner_context = ()
             self._last_ci_action = None
             self._last_retry_used = False
+            self._repair_active = False
+            self._last_flake_probability = None
             return self._status_with_planner_locked(now=self._now())
 
     def _planner_forecast_locked(
@@ -360,9 +447,16 @@ class RePromptWakeupService:
             self._last_ci_action,
             last_state,
             retry_used=self._last_retry_used,
+            repair_active=self._repair_active,
         )
         if sig is None:
-            sig = signal_for(frontier, None, last_state, retry_used=self._last_retry_used)
+            sig = signal_for(
+                frontier,
+                None,
+                last_state,
+                retry_used=self._last_retry_used,
+                repair_active=self._repair_active,
+            )
         assert sig is not None  # frontier validated in FRONTIERS
         if self._planner_context and sig.last_state is not None:
             ctx_seq: tuple[Signal, ...] = (*self._planner_context[-4:], sig)
@@ -376,6 +470,47 @@ class RePromptWakeupService:
         status["planner"] = self._planner_forecast_locked()
         return status
 
+    def reprompt_status_details(self, *, now: float | None = None) -> dict[str, object]:
+        """Compact read-only snapshot for ``/reprompt status --details`` (no prompts/paths)."""
+        ts = self._now(now)
+        with self._lock:
+            status = self._status_with_planner_locked(now=ts)
+            next_due: float | None = None
+            for ws in self._watches.values():
+                if ws.spec.kind == "timer":
+                    due = max(0.0, (ws.spec.armed_at + ws.spec.delay_seconds) - ts)
+                    next_due = due if next_due is None else min(next_due, due)
+            dag_info = self._dag.status_dict() if self._dag is not None else {
+                "ready": [],
+                "blocked": [],
+            }
+            raw_ready = dag_info.get("ready")
+            raw_blocked = dag_info.get("blocked")
+            ready_items = raw_ready if isinstance(raw_ready, list) else []
+            blocked_items = raw_blocked if isinstance(raw_blocked, list) else []
+            ready_list = ready_items[:8]
+            blocked_count = len(blocked_items)
+            status["details"] = {
+                "active_watches": len(self._watches),
+                "auto_watches": sum(1 for wid in self._auto_watch_ids if wid in self._watches),
+                "pending_wakeups": len(self._mailbox),
+                "next_timer_due_seconds": round(next_due, 1) if next_due is not None else None,
+                "last_flake_probability": (
+                    round(self._last_flake_probability, 4)
+                    if self._last_flake_probability is not None
+                    else None
+                ),
+                "dag_ready": ready_list,
+                "dag_ready_count": len(ready_items),
+                "dag_blocked_count": blocked_count,
+                "wait_reason": (
+                    "paused"
+                    if status.get("paused")
+                    else ("watches_active" if self._watches else ("armed" if status.get("armed") else "idle"))
+                ),
+            }
+            return status
+
     def planner_forecast(
         self,
         *,
@@ -384,7 +519,7 @@ class RePromptWakeupService:
         outcome: str = "ok",
         frontier_kind: str | None = None,
     ) -> dict[str, object]:
-        """Return read-only P3 Factored Frontier-Bayes CTW action forecast."""
+        """Return read-only P4 Conformal CTW action forecast."""
         with self._lock:
             return self._planner_forecast_locked(
                 last_prompt=last_prompt,
@@ -394,7 +529,7 @@ class RePromptWakeupService:
             )
 
     @property
-    def planner(self) -> FactoredFrontierCtwPlanner:
+    def planner(self) -> P4ConformalCtwPlanner:
         return self._planner
 
     def reprompt_status(self, *, now: float | None = None) -> dict[str, object]:
@@ -410,6 +545,8 @@ class RePromptWakeupService:
             self._planner_context = ()
             self._last_ci_action = None
             self._last_retry_used = False
+            self._repair_active = False
+            self._last_flake_probability = None
             return dag.status_dict()
 
     def clear_dag(self) -> None:
@@ -418,6 +555,8 @@ class RePromptWakeupService:
             self._planner_context = ()
             self._last_ci_action = None
             self._last_retry_used = False
+            self._repair_active = False
+            self._last_flake_probability = None
 
     def dag_status(self) -> dict[str, object]:
         with self._lock:
@@ -685,11 +824,13 @@ class RePromptWakeupService:
             if watch_id == "all":
                 removed_ids = list(self._watches)
                 self._watches.clear()
+                self._auto_watch_ids.clear()
                 if self._dag is not None:
                     for wid in removed_ids:
                         self._dag.release(wid)
                 return len(removed_ids)
             removed = self._watches.pop(watch_id, None) is not None
+            self._auto_watch_ids.discard(watch_id)
             if removed and self._dag is not None:
                 self._dag.release(watch_id)
             return 1 if removed else 0
@@ -752,6 +893,7 @@ class RePromptWakeupService:
                     )
                     if self._enqueue_locked(msg):
                         self._watches.pop(watch_id, None)
+                        self._auto_watch_ids.discard(watch_id)
                         if self._dag is not None and spec.subgoal_id:
                             self._dag.release(watch_id)
                         emitted.append(msg)
@@ -786,6 +928,7 @@ class RePromptWakeupService:
                                 )
                         if self._enqueue_locked(msg):
                             self._watches.pop(watch_id, None)
+                            self._auto_watch_ids.discard(watch_id)
                             emitted.append(msg)
                             if self._bound_facade is not None and self._bound_turn_id:
                                 to_steer.append((self._bound_facade, self._bound_turn_id, msg))
@@ -902,6 +1045,13 @@ class RePromptWakeupService:
                         prompt_text = f"{spec.resume_prompt} ({summary})"
                         summary_text = str(summary)
                         if triage_info is not None:
+                            flake_raw = triage_info.get("posterior_flake")
+                            if (
+                                isinstance(flake_raw, (int, float))
+                                and not isinstance(flake_raw, bool)
+                                and math.isfinite(flake_raw)
+                            ):
+                                self._last_flake_probability = float(flake_raw)
                             action_val = str(triage_info.get("recommended_action") or "")
                             if action_val in (
                                 "advise_targeted_rerun",
@@ -913,9 +1063,12 @@ class RePromptWakeupService:
                                     action_val == "advise_targeted_rerun"
                                     and bool(triage_info.get("retry_used", False))
                                 )
+                                if action_val == "wake_for_code_fix":
+                                    self._repair_active = True
                             elif dag_successful:
                                 self._last_ci_action = None
                                 self._last_retry_used = False
+                                self._repair_active = False
                             if action_val:
                                 summary_text = f"{summary_text}; triage={action_val}"
                             advice_val = str(triage_info.get("advice") or "")
@@ -925,6 +1078,7 @@ class RePromptWakeupService:
                         elif dag_successful:
                             self._last_ci_action = None
                             self._last_retry_used = False
+                            self._repair_active = False
                         pending_msg = WakeupMessage(
                             wakeup_id=f"sat:{spec.watch_id}",
                             kind="ci",
@@ -1006,6 +1160,7 @@ class RePromptWakeupService:
                             )
                     if self._enqueue_locked(candidate_msg):
                         self._watches.pop(watch_id, None)
+                        self._auto_watch_ids.discard(watch_id)
                         emitted.append(candidate_msg)
                         if self._bound_facade is not None and self._bound_turn_id:
                             to_steer.append((self._bound_facade, self._bound_turn_id, candidate_msg))

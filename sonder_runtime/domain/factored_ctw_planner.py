@@ -1,19 +1,23 @@
-"""Pure P3 Factored Frontier-Bayes Joint CTW next-action planner.
+"""Pure P4 Calibrated Regime-Memory Frontier-Bayes CTW + Mondrian Conformal Planner.
 
-Ported from Wave-14 ``lane05`` (``ctw_dag_joint_planner.py``). Zero I/O, zero
-``os.environ``, zero ambient clock, zero regexes. Single writer per scope.
+Upgrades Wave-14 ``P3`` (``FactoredFrontierCtwPlanner``, preserved for backward
+compatibility and ``sonder.factored-ctw.v1`` snapshot loading) with Wave-15
+``lane04`` ``P4`` (``P4ConformalCtwPlanner``, ``sonder.factored-ctw.v2``):
 
-Model summary:
-- First trie edge uses the product code ``(frontier_ready_kind f_t, ci_regime r_t, prev_state s_{t-1})``.
-- Depths 2..5 use canonical workflow state history ``s_{t-2..t-5}`` (padded with ``255``).
-- Shared hierarchical Dirichlet prior tables ``G_t -> F_t -> B_t -> q_v`` transfer
-  evidence across subtrees and give informative phase/incident anchors on cold starts.
-- Exact convex mixture normalization (no post-hoc vector renormalization).
-- Bottom-up Kahan-compensated log-evidence telescoping (``W'_v / W_v == R_v(y_t)``).
-- 2,048-node LRU leaf eviction pins active-path ancestors and never divides out
-  retired child lifetimes so telescoping holds identically across evictions.
-- Compact ASCII JSON snapshot ``sonder.factored-ctw.v1`` (SHA-256 integrity check,
-  max <= 216,297 bytes by omitting the root node's always-zero header triple).
+- Second edge carries compact regime/repair memory bits ``b_{t-1}`` (4 banks x 256)
+  so ``code_fix`` repair follow-ups stay distinguished without bloating the tree.
+- Empirical Beta+Dirichlet cell prior (effective size 32) with smooth cold-start
+  Platt/session-odds logit temperature (turns < 8) and preamble convention reserve.
+- Exact convex mixture normalization (no post-hoc renormalization).
+- Bottom-up Kahan-compensated log-evidence telescoping preserving residuals through
+  the final log-sum-exp (``0.0`` telescoping error across 30,000+ evictions).
+- Mondrian split-conformal prefetch gate (exact 39/40 order statistic, default
+  cutoff 1.0 disarms hints when uncalibrated, training-support veto).
+- Compact ASCII JSON snapshot ``sonder.factored-ctw.v2`` (zlib + SHA-256 of raw
+  binary payload, bounded decompression <= 220 KiB, non-finite/tamper fail-closed,
+  typically 40-80 KiB and strictly <= 190 KiB).
+
+Zero I/O, zero ``os.environ``, zero ambient clock, zero regexes.
 """
 from __future__ import annotations
 
@@ -22,13 +26,16 @@ import hashlib
 import json
 import math
 import struct
+import zlib
 from collections import OrderedDict
 from collections.abc import Sequence
 from dataclasses import dataclass, field
 from typing import Self, TypeAlias
 
-PLANNER_BACKEND = "p3_factored_ctw"
+PLANNER_BACKEND = "p4_conformal_ctw"
+P3_PLANNER_BACKEND = "p3_factored_ctw"
 FACTORED_CTW_SCHEMA = "sonder.factored-ctw.v1"
+P4_SCHEMA = "sonder.factored-ctw.v2"
 
 FRONTIERS = ("implement", "test", "ci_watch", "review", "doc_sync")
 REGIMES = ("green", "flake_rerun", "code_fix", "human_escalate")
@@ -44,6 +51,7 @@ ACTIONS = (
     "ask_human",
     "build",
 )
+EXTENDED_ACTIONS = (*ACTIONS, "lint")
 PROMPTS = (
     "Inspect the relevant code and its callers.",
     "Implement the next ready change and keep the diff focused.",
@@ -55,14 +63,23 @@ PROMPTS = (
     "Inspect the failing checks and isolate the cause before changing code.",
     "Pause downstream work and request human review.",
     "Check the build for the affected target.",
+    "Check the lint findings for the affected files.",
 )
-_READY: dict[str, tuple[str, ...]] = {
+_READY_STR: dict[str, tuple[str, ...]] = {
     "implement": ("inspect", "implement", "build", "diagnose"),
     "test": ("test", "build", "diagnose", "inspect"),
     "ci_watch": ("ci_watch", "inspect", "diagnose"),
     "review": ("review", "inspect"),
     "doc_sync": ("doc_sync", "inspect"),
 }
+_READY_P4: tuple[tuple[int, ...], ...] = (
+    (0, 1, 9, 7, 10),
+    (2, 9, 7, 0),
+    (3, 0, 7),
+    (4, 0),
+    (5, 0),
+)
+_HINT_P4: tuple[str | None, ...] = ("ctx_pack", "test_impact", None, "ctx_pack", None)
 _INCIDENT: dict[str, str] = {
     "flake_rerun": "rerun",
     "code_fix": "diagnose",
@@ -86,18 +103,30 @@ MIN_TRIALS = 64
 MAX_NODES = 2048
 MAX_BYTES = 256 * 1024
 MAX_SNAPSHOT_BYTES = 216_297
+P4_MAX_RAW_BYTES = 220 * 1024
+P4_MAX_SNAPSHOT_BYTES = 190 * 1024
+P4_ALPHA = 0.025
 DEPTH = 5
 _K = len(ACTIONS)
 _PAD = 255
+_PAD_PATH = (_PAD,) * DEPTH
 _LIMIT = 2**32 - 1
 _LOG2 = math.log(2.0)
 _JOINT = len(FRONTIERS) * len(REGIMES)
+_P4_CELLS = 4 * _JOINT
+_P4_MASS = 16.0
 _BINS = 20
+
+# P3 binary layouts (v1)
 _HEADER = struct.Struct("<BHQ")  # expanded, node_count, evictions
 _ROW = struct.Struct("<10I")
 _CELL = struct.Struct("<II")
-_ROOT_NODE = struct.Struct("<4d10I")  # root always has parent=edge=rank=0 (saves 6 bytes)
-_NODE = struct.Struct("<HHH4d10I")  # parent, edge, LRU rank, two compensated logs, counts
+_ROOT_NODE = struct.Struct("<4d10I")
+_NODE = struct.Struct("<HHH4d10I")
+
+# P4 binary header (v2)
+_P4_MAGIC = b"P4CTW02"
+_P4_HEADER = struct.Struct("<7sB??HQII4d")
 
 
 def _require(condition: bool) -> None:
@@ -117,25 +146,30 @@ class Signal:
     regime: str
     last_state: int | None = None
     retry_used: bool = False  # safety override only, never a predictive feature
+    repair_active: bool = False  # carried through repair verification and CI
+    phase: int = field(init=False)
+    incident: int = field(init=False)
+    state: int = field(init=False)
+    pair: int = field(init=False)
+    product: int = field(init=False)
+    bits: int = field(init=False)
 
     def __post_init__(self) -> None:
         _require(type(self.frontier) is str and self.frontier in FRONTIERS)
         _require(type(self.regime) is str and self.regime in REGIMES)
-        _require(type(self.retry_used) is bool)
+        _require(type(self.retry_used) is bool and type(self.repair_active) is bool)
         s = self.last_state
-        _require(s is None or (type(s) is int and 0 <= s <= 254))
-
-    @property
-    def pair(self) -> int:
-        return FRONTIERS.index(self.frontier) * len(REGIMES) + REGIMES.index(self.regime)
-
-    @property
-    def state(self) -> int:
-        return _PAD if self.last_state is None else self.last_state
-
-    @property
-    def product(self) -> int:
-        return (self.pair + 1) * 256 + self.state
+        _require(s is None or (type(s) is int and 0 <= s < _PAD))
+        phase = FRONTIERS.index(self.frontier)
+        incident = REGIMES.index(self.regime)
+        state = _PAD if s is None else s
+        pair = phase * len(REGIMES) + incident
+        object.__setattr__(self, "phase", phase)
+        object.__setattr__(self, "incident", incident)
+        object.__setattr__(self, "state", state)
+        object.__setattr__(self, "pair", pair)
+        object.__setattr__(self, "product", (pair + 1) * 256 + state)
+        object.__setattr__(self, "bits", int(incident != 0) * 2 + int(self.repair_active or incident == 2))
 
 
 def signal_for(
@@ -144,11 +178,18 @@ def signal_for(
     last_state: int | None,
     *,
     retry_used: bool = False,
+    repair_active: bool = False,
 ) -> Signal | None:
     """Map known ``Triage.action`` constants. Suppress pending or unknown events."""
     if frontier not in FRONTIERS or ci_action not in _CI_ACTIONS:
         return None
-    return Signal(frontier, _CI_ACTIONS[ci_action], last_state, retry_used)
+    return Signal(
+        frontier,
+        _CI_ACTIONS[ci_action],
+        last_state,
+        retry_used=retry_used,
+        repair_active=repair_active,
+    )
 
 
 _FRONTIER_TOKENS: tuple[tuple[str, tuple[str, ...]], ...] = (
@@ -191,6 +232,8 @@ def infer_frontier_kind(
 
 
 Context: TypeAlias = tuple[Signal, ...]
+Vector: TypeAlias = tuple[float, ...]
+CountRow: TypeAlias = tuple[int, ...]
 
 
 def context_edges(history: Context, *, expanded: bool = False) -> tuple[int, ...]:
@@ -201,6 +244,80 @@ def context_edges(history: Context, *, expanded: bool = False) -> tuple[int, ...
     return (history[-1].product,) + older + (_PAD,) * (DEPTH - len(history))
 
 
+def context_edges_p4(history: Context, *, memory: bool = True) -> CountRow:
+    """P4 edge encoding: e1=(f,r,s_{t-1}), e2=(b_{t-1},s_{t-2}), e3..5=s_{t-3..5}."""
+    n = len(history)
+    if not 1 <= n <= DEPTH or any(h.last_state is None for h in history[1:]):
+        raise ValueError("need 1..5 signals with a start marker only at the beginning")
+    now = history[-1].product
+    if n == 1:
+        return (now, _PAD, _PAD, _PAD, _PAD)
+    prev = history[-2]
+    second = prev.state + (prev.bits << 8 if memory else 0)
+    if n == 5:
+        return (now, second, history[2].state, history[1].state, history[0].state)
+    return (now, second, *(h.state for h in reversed(history[:-2])), *_PAD_PATH[n:])
+
+
+def p4_cell(signal: Signal, flags: int) -> int:
+    return (4 * signal.phase + signal.incident) * 4 + flags
+
+
+def conformal_quantile(scores: list[float]) -> float:
+    """Exact 39/40 split-conformal order statistic (alpha=0.025) with conservative sentinel."""
+    k = (39 * (len(scores) + 1) + 39) // 40
+    return 1.0 if k > len(scores) else sorted(scores)[k - 1]
+
+
+@dataclass(frozen=True, slots=True)
+class Frozen:
+    """Proper-fit sufficient statistics plus Mondrian split-conformal cutoffs.
+
+    Strength is indexed by green phase and previous state. A cutoff of ``1.0``
+    disarms the corresponding regime (including uncalibrated deployment).
+    """
+
+    rows: tuple[CountRow, ...]
+    strength: Vector
+    cutoffs: Vector = (1.0,) * 4
+    memory: bool = True
+    supported: bytes = bytes(1280)
+
+    def __post_init__(self) -> None:
+        _require(len(self.rows) == _P4_CELLS and len(self.rows[0]) in (10, 11))
+        _require(
+            all(
+                len(row) == len(self.rows[0])
+                and sum(row) <= _LIMIT
+                and all(type(x) is int and x >= 0 for x in row)
+                for row in self.rows
+            )
+        )
+        _require(len(self.strength) == 5 * 256 and len(self.cutoffs) == 4)
+        _require(len(self.supported) == 1280 and max(self.supported) <= 1)
+        _require(all(math.isfinite(x) and 0.0 <= x <= 1.0 for x in self.strength + self.cutoffs))
+
+    @classmethod
+    def empty(cls, k: int = 10) -> Self:
+        _require(k in (10, 11))
+        return cls(((0,) * k,) * _P4_CELLS, (0.0,) * (5 * 256))
+
+    def score(self, signal: Signal, label: int) -> float:
+        """Nonconformity score for one candidate label (independent of mutable CTW)."""
+        if signal.incident or _HINT_P4[signal.phase] is None or label == signal.phase + 1:
+            return 0.0
+        return self.strength[signal.phase * 256 + signal.state]
+
+    def hint(self, signal: Signal, top: int, confidence: float) -> str | None:
+        """Emit read-only hint iff singleton matches, supported, and strictly > cutoff."""
+        if signal.incident or top != signal.phase + 1 or confidence < TAU_PREFETCH:
+            return None
+        key = signal.phase * 256 + signal.state
+        if self.supported[key] and self.strength[key] > self.cutoffs[signal.incident]:
+            return _HINT_P4[signal.phase]
+        return None
+
+
 @dataclass(frozen=True, slots=True)
 class Plan:
     probabilities: tuple[float, ...]
@@ -208,9 +325,9 @@ class Plan:
     action: str  # constrained next-step advice
     prompt: str
     prefetch: str | None
-    trials: int
-    calibrated_precision: float | None
-    lower_bound: float | None
+    trials: int = 0
+    calibrated_precision: float | None = None
+    lower_bound: float | None = None
 
 
 def forecast_summary(
@@ -218,21 +335,23 @@ def forecast_summary(
     *,
     signal: Signal | None = None,
     cold: bool = True,
+    backend: str = PLANNER_BACKEND,
 ) -> dict[str, object]:
     """Compact read-only JSON-safe forecast summary for REPL and MCP surfaces."""
+    catalogue = EXTENDED_ACTIONS if len(plan.probabilities) == len(EXTENDED_ACTIONS) else ACTIONS
     return {
-        "planner_backend": PLANNER_BACKEND,
+        "planner_backend": backend,
         "action": plan.action,
         "prompt": plan.prompt,
         "prefetch_hint": None if cold else plan.prefetch,
         "frontier": signal.frontier if signal is not None else None,
         "regime": signal.regime if signal is not None else None,
         "top_actions": [
-            {"action": ACTIONS[idx], "probability": round(plan.probabilities[idx], 6)}
+            {"action": catalogue[idx], "probability": round(plan.probabilities[idx], 6)}
             for idx in plan.top
         ],
         "probabilities": {
-            ACTIONS[idx]: round(prob, 6) for idx, prob in enumerate(plan.probabilities)
+            catalogue[idx]: round(prob, 6) for idx, prob in enumerate(plan.probabilities)
         },
         "trials": plan.trials,
         "calibrated_precision": (
@@ -259,14 +378,14 @@ def _candidate(signal: Signal, top: int, p: float) -> int | None:
 
 
 class HintPolicy:
-    """Online reliability of eligible top-1 calls, including withheld hints."""
+    """Online reliability policy for legacy P3 (``FactoredFrontierCtwPlanner``)."""
 
     def __init__(self) -> None:
         self.cells: list[tuple[int, int]] = [(0, 0)] * (_K * _BINS)
 
     def plan(self, signal: Signal, probabilities: tuple[float, ...]) -> Plan:
         order = sorted(range(_K), key=probabilities.__getitem__, reverse=True)
-        allowed = _READY[signal.frontier]
+        allowed = _READY_STR[signal.frontier]
         if signal.regime == "human_escalate":
             allowed = ("ask_human",)
         elif signal.regime == "code_fix":
@@ -333,7 +452,6 @@ class _Node:
         return (u if diff > 0 else 1.0) / (1.0 + u)
 
     def add_logs(self, q: float, child: float) -> None:
-        # Kahan summation. Retain the corrections across snapshot boundaries.
         dx = math.log(q) - self.local_err
         updated = self.local + dx
         self.local_err = (updated - self.local) - dx
@@ -346,7 +464,7 @@ class _Node:
 
 
 class FactoredFrontierCtwPlanner:
-    """P3 by default. ``expanded=True`` selects the naive product-alphabet P2."""
+    """Wave-14 P3 planner (kept for backward compatibility and v1 snapshot loads)."""
 
     def __init__(self, *, expanded: bool = False) -> None:
         _require(type(expanded) is bool)
@@ -373,7 +491,6 @@ class FactoredFrontierCtwPlanner:
         return max(e, s) + math.log1p(math.exp(-abs(e - s))) - _LOG2
 
     def base(self, signal: Signal) -> tuple[float, ...]:
-        """Global -> phase -> phase/regime smoothing, all before the observation."""
         if self.expanded:
             return (1 / _K,) * _K
         pair = signal.pair
@@ -402,7 +519,6 @@ class FactoredFrontierCtwPlanner:
         return path
 
     def _reserve(self, path: list[_Node], edges: tuple[int, ...]) -> None:
-        # Only the last existing path node can be a leaf. Pin it for the update.
         parent = path[-1]
         self._leaves.pop(parent, None)
         missing = DEPTH - parent.depth
@@ -412,7 +528,6 @@ class FactoredFrontierCtwPlanner:
             if ancestor is None:
                 raise RuntimeError("cannot evict the root")
             del ancestor.children[victim.edge]
-            # Its contribution is frozen in ancestor.split, even upon re-entry.
             if not ancestor.children and ancestor is not parent and ancestor is not self._root:
                 self._leaves[ancestor] = None
             self.node_count -= 1
@@ -426,7 +541,6 @@ class FactoredFrontierCtwPlanner:
         self._leaves[parent] = None
 
     def _coeff(self, node: _Node) -> tuple[float, float, float]:
-        # q_i = a n_i + b 1[n_i>0] + c B_i. P2 retains M3's seen-type bonus.
         if self.expanded:
             inv = 1.0 / (node.total + 1)
             if node.distinct:
@@ -436,7 +550,6 @@ class FactoredFrontierCtwPlanner:
         return inv, 0.0, 4 * inv
 
     def _forecast(self, path: list[_Node], signal: Signal, base: tuple[float, ...]) -> Plan:
-        # Accumulate stop weights once; a missing subtree predicts exactly B.
         p = [0.0] * _K
         remain, prior = 1.0, 0.0
         for node in path:
@@ -457,7 +570,6 @@ class FactoredFrontierCtwPlanner:
         return self._forecast(self._path(edges), history[-1], self.base(history[-1]))
 
     def observe(self, history: Context, actual: str) -> float:
-        """Score and learn one observed action. Return its pre-update probability."""
         edges = context_edges(history, expanded=self.expanded)
         y = ACTIONS.index(actual)
         if self.turns >= _LIMIT:
@@ -486,7 +598,6 @@ class FactoredFrontierCtwPlanner:
         return ratio
 
     def dumps(self) -> str:
-        """Canonical compact JSON (<= 216,297 bytes). Caller owns bounded session history."""
         data = bytearray(_HEADER.pack(self.expanded, self.node_count, self.evictions))
         for row in self._joint:
             data.extend(_ROW.pack(*row))
@@ -525,7 +636,6 @@ class FactoredFrontierCtwPlanner:
 
     @classmethod
     def loads(cls, raw: str) -> Self:
-        """Restore a trusted local snapshot, rejecting corruption or bad graph structure."""
         _require(type(raw) is str and len(raw) <= MAX_SNAPSHOT_BYTES and raw.isascii())
         try:
             obj = json.loads(raw, parse_constant=_reject_nonfinite)
@@ -614,11 +724,450 @@ class FactoredFrontierCtwPlanner:
         _require(self.node_count + self.evictions <= 1 + DEPTH * self.turns)
 
 
+@dataclass(eq=False, slots=True)
+class _P4Node:
+    parent: _P4Node | None
+    edge: int
+    depth: int
+    children: dict[int, _P4Node] = field(default_factory=lambda: dict[int, _P4Node]())
+    counts: dict[int, int] = field(default_factory=lambda: dict[int, int]())
+    total: int = 0
+    local: float = 0.0
+    split: float = 0.0
+    lc: float = 0.0
+    sc: float = 0.0
+
+    def stop(self) -> float:
+        if self.depth == DEPTH:
+            return 1.0
+        diff = self.split - self.local
+        u = math.exp(-abs(diff))
+        return (u if diff > 0 else 1.0) / (1.0 + u)
+
+    def update(self, y: int, local: float, child: float) -> None:
+        dx = math.log(local) - self.lc
+        v = self.local + dx
+        self.lc = (v - self.local) - dx
+        self.local = v
+        if self.depth != DEPTH:
+            dx = math.log(child) - self.sc
+            v = self.split + dx
+            self.sc = (v - self.split) - dx
+            self.split = v
+        self.counts[y] = self.counts.get(y, 0) + 1
+        self.total += 1
+
+
+@dataclass(slots=True)
+class _Tracker:
+    anchor: int
+    prior: Vector
+    hits: float
+    misses: float
+    counts: list[int]
+    n: int = 0
+
+
+def _make_tracker(key: int, row: CountRow) -> _Tracker:
+    """Empirical Beta hyperparameters and a Dirichlet law given a miss."""
+    f, r = divmod(key // 4, 4)
+    anchor = (f + 1, 6, 7, 8)[r]
+    total = sum(row)
+    if total and key & 2 and r:
+        anchor = max(range(len(row)), key=row.__getitem__)
+    scale = 32.0 / (total + 3.0)
+    hits = (row[anchor] + 2.0) * scale
+    misses = (total - row[anchor] + 1.0) * scale
+    other = 1.0 / (len(row) - 1)
+    prior = tuple(0.0 if i == anchor else (x + other) * scale for i, x in enumerate(row))
+    return _Tracker(anchor, prior, hits, misses, [0] * len(row))
+
+
+class P4ConformalCtwPlanner:
+    """Wave-15 P4 Calibrated Regime-Memory Frontier-Bayes CTW + Mondrian gate."""
+
+    def __init__(self, frozen: Frozen | None = None, *, adaptive: bool = True) -> None:
+        _require(type(adaptive) is bool)
+        self.frozen = frozen if frozen is not None else Frozen.empty()
+        self.adaptive = adaptive
+        self.k = len(self.frozen.rows[0])
+        self._root = _P4Node(None, 0, 0)
+        self._leaves: OrderedDict[_P4Node, None] = OrderedDict()
+        self._rows: dict[int, _Tracker] = {}
+        self._session_n = 0
+        self._session_hits = 0
+        self.node_count = 1
+        self.evictions = 0
+
+    @property
+    def turns(self) -> int:
+        return self._root.total
+
+    @property
+    def is_cold(self) -> bool:
+        return self.turns < 8
+
+    @property
+    def log_w(self) -> float:
+        a, b = self._root.local, self._root.split
+        ac, bc = self._root.lc, self._root.sc
+        gap = math.fsum((a, -ac, -b, bc))
+        return math.fsum(
+            (a if gap >= 0 else b, -ac if gap >= 0 else -bc, math.log1p(math.exp(-abs(gap))), -_LOG2)
+        )
+
+    def _base(self, key: int, start: bool) -> tuple[Vector, float, _Tracker]:
+        row = self._rows.get(key)
+        if row is None:
+            row = _make_tracker(key, self.frozen.rows[key])
+        a = row.anchor
+        h = row.counts[a] if self.adaptive else 0
+        m = row.misses + (row.n - h if self.adaptive else 0)
+        kappa = (row.hits + h) / m
+        cold = self.adaptive and self._root.total < 8
+        w = 0.0
+        if cold:
+            n, hits = (0, 0) if start else (self._session_n, self._session_hits)
+            w = (1.0 - self._root.total / 8.0) ** 2
+            relative = (6.0 + hits) / (3.0 * (2.0 + n - hits))
+            kappa = math.exp((math.log(kappa) + w * math.log(relative)) / (1.0 + 0.25 * w))
+        inv = 1.0 / (1.0 + kappa)
+        scale = inv / m
+        if self.adaptive and row.n:
+            counts = row.counts
+            p = [(x + counts[i]) * scale for i, x in enumerate(row.prior)]
+        else:
+            p = [x * scale for x in row.prior]
+        if cold and key < 4:
+            mix = 0.25 * w
+            p = [x * (1.0 - mix) for x in p]
+            share = inv * mix / (self.k - 8)
+            p[0] += share
+            p[9] += share
+            if self.k == 11:
+                p[10] += share
+        p[a] = kappa * inv
+        return tuple(p), kappa, row
+
+    def prior(self, history: Context) -> tuple[Vector, float]:
+        edges = context_edges_p4(history, memory=self.frozen.memory)
+        base, kappa, _ = self._base(p4_cell(history[-1], edges[1] >> 8), edges[0] % 256 == _PAD)
+        return base, kappa
+
+    def predict(self, history: Context) -> Plan:
+        if not history:
+            raise ValueError("empty history")
+        sig = history[-1]
+        edges = context_edges_p4(history, memory=self.frozen.memory)
+        key = p4_cell(sig, edges[1] >> 8)
+        base, _, _ = self._base(key, sig.last_state is None)
+        p = [0.0] * self.k
+        remain, prior = 1.0, 0.0
+        node = self._root
+        while True:
+            weight = remain * node.stop()
+            remain -= weight
+            scale = weight / (node.total + _P4_MASS)
+            prior += scale * _P4_MASS
+            for i, count in node.counts.items():
+                p[i] += scale * count
+            if node.depth == DEPTH:
+                break
+            child = node.children.get(edges[node.depth])
+            if child is None:
+                prior += remain
+                break
+            node = child
+        for i, value in enumerate(base):
+            p[i] += prior * value
+        order = sorted(range(self.k), key=p.__getitem__, reverse=True)
+        top = order[0]
+        allowed: CountRow = _READY_P4[sig.phase]
+        if sig.incident == 3:
+            allowed = (8,)
+        elif sig.incident == 2:
+            allowed = (7, 1) if sig.phase == 0 else (7,)
+        elif sig.incident == 1:
+            allowed = (3,) if sig.retry_used else (6, 7)
+        chosen = top if top in allowed else next(j for j in order if j in allowed)
+        tracker = self._rows.get(key)
+        trials = tracker.n if tracker is not None else 0
+        return Plan(
+            tuple(p),
+            tuple(order[:3]),
+            EXTENDED_ACTIONS[chosen],
+            PROMPTS[chosen],
+            self.frozen.hint(sig, top, p[top]),
+            trials,
+        )
+
+    def _reserve(self, edges: CountRow) -> list[_P4Node]:
+        node = self._root
+        path = [node]
+        for edge in edges:
+            child = node.children.get(edge)
+            if child is None:
+                break
+            path.append(child)
+            node = child
+        self._leaves.pop(node, None)
+        while self.node_count + DEPTH - node.depth > MAX_NODES:
+            victim, _ = self._leaves.popitem(last=False)
+            parent = victim.parent
+            if parent is None:
+                raise RuntimeError("cannot evict root")
+            del parent.children[victim.edge]
+            if not parent.children and parent is not node and parent is not self._root:
+                self._leaves[parent] = None
+            self.node_count -= 1
+            self.evictions += 1
+        for edge in edges[node.depth :]:
+            child = _P4Node(node, edge, node.depth + 1)
+            node.children[edge] = child
+            path.append(child)
+            node = child
+            self.node_count += 1
+        self._leaves[node] = None
+        return path
+
+    def observe(self, history: Context, actual: str) -> float:
+        y = EXTENDED_ACTIONS.index(actual, 0, self.k)
+        if self.turns >= _LIMIT:
+            raise OverflowError("start a new epoch")
+        edges = context_edges_p4(history, memory=self.frozen.memory)
+        sig = history[-1]
+        key = p4_cell(sig, edges[1] >> 8)
+        base, _, row = self._base(key, sig.last_state is None)
+        ratio = base[y]
+        pseudo = _P4_MASS * ratio
+        for node in reversed(self._reserve(edges)):
+            q = (node.counts.get(y, 0) + pseudo) / (node.total + _P4_MASS)
+            stop = node.stop()
+            node.update(y, q, ratio)
+            ratio = stop * q + (1.0 - stop) * ratio
+        self._rows[key] = row
+        row.counts[y] += 1
+        row.n += 1
+        if sig.last_state is None:
+            self._session_n = 0
+            self._session_hits = 0
+        self._session_n += 1
+        self._session_hits += int(y == row.anchor)
+        return ratio
+
+    def dumps_bytes(self) -> bytes:
+        """Canonical little-endian binary snapshot (<= 190 KiB)."""
+        fit = self.frozen
+        data = bytearray(
+            _P4_HEADER.pack(
+                _P4_MAGIC,
+                self.k,
+                fit.memory,
+                self.adaptive,
+                self.node_count,
+                self.evictions,
+                self._session_n,
+                self._session_hits,
+                *fit.cutoffs,
+            )
+        )
+        data.extend(struct.pack("<1280d", *fit.strength))
+        data.extend(fit.supported)
+        rows = struct.Struct(f"<{self.k}I")
+        for key, counts in enumerate(fit.rows):
+            data.extend(rows.pack(*counts))
+            tracked = self._rows.get(key)
+            data.extend(rows.pack(*(tracked.counts if tracked else (0,) * self.k)))
+        layout = struct.Struct(f"<HHH4d{self.k}I")
+        rank = {leaf: i for i, leaf in enumerate(self._leaves, 1)}
+        queue: list[tuple[int, _P4Node]] = [(0, self._root)]
+        for index, (parent, node) in enumerate(queue):
+            data.extend(
+                layout.pack(
+                    parent,
+                    node.edge,
+                    rank.get(node, 0),
+                    node.local,
+                    node.lc,
+                    node.split,
+                    node.sc,
+                    *(node.counts.get(i, 0) for i in range(self.k)),
+                )
+            )
+            queue.extend((index, node.children[e]) for e in sorted(node.children))
+        data.extend(hashlib.sha256(data).digest())
+        _require(len(data) <= P4_MAX_SNAPSHOT_BYTES)
+        return bytes(data)
+
+    @classmethod
+    def loads_bytes(cls, raw: bytes) -> Self:
+        """Restore canonical P4 binary snapshot, rejecting corruption or bad structure."""
+        _require(
+            type(raw) is bytes
+            and _P4_HEADER.size + 32 <= len(raw) <= P4_MAX_RAW_BYTES
+            and hashlib.sha256(raw[:-32]).digest() == raw[-32:]
+        )
+        magic, k, memory, adaptive, size, evictions, n, hits, *cuts = _P4_HEADER.unpack_from(raw)
+        _require(magic == _P4_MAGIC and k in (10, 11) and 1 <= size <= MAX_NODES and hits <= n)
+        rows = struct.Struct(f"<{k}I")
+        layout = struct.Struct(f"<HHH4d{k}I")
+        pos = _P4_HEADER.size + 1280 * 9
+        _require(len(raw) == pos + _P4_CELLS * 2 * rows.size + size * layout.size + 32)
+        strength = struct.unpack_from("<1280d", raw, _P4_HEADER.size)
+        fit: list[CountRow] = []
+        counts: list[CountRow] = []
+        for _ in range(_P4_CELLS):
+            fit.append(rows.unpack_from(raw, pos))
+            counts.append(rows.unpack_from(raw, pos + rows.size))
+            pos += rows.size * 2
+        model = cls(
+            Frozen(
+                tuple(fit),
+                strength,
+                tuple(cuts),
+                memory,
+                raw[_P4_HEADER.size + 1280 * 8 : _P4_HEADER.size + 1280 * 9],
+            ),
+            adaptive=adaptive,
+        )
+        model._session_n, model._session_hits = n, hits
+        model.node_count, model.evictions = size, evictions
+        for key, row in enumerate(counts):
+            if sum(row):
+                tracker = _make_tracker(key, fit[key])
+                tracker.counts, tracker.n = list(row), sum(row)
+                model._rows[key] = tracker
+        nodes: list[_P4Node] = []
+        ranks: dict[int, _P4Node] = {}
+        for i in range(size):
+            parent, edge, rank, e, ec, s, sc, *values = layout.unpack_from(raw, pos)
+            pos += layout.size
+            if i == 0:
+                _require(parent == edge == rank == 0)
+                node = model._root
+            else:
+                _require(parent < i)
+                p = nodes[parent]
+                _require(p.depth < DEPTH and edge not in p.children)
+                if p.depth == 0:
+                    _require(1 <= edge // 256 <= 20)
+                elif p.edge % 256 == _PAD:
+                    _require(edge == _PAD)
+                else:
+                    _require(edge < (1024 if p.depth == 1 and memory else 256))
+                node = _P4Node(p, edge, p.depth + 1)
+                p.children[edge] = node
+            _require(
+                all(math.isfinite(x) for x in (e, ec, s, sc))
+                and e <= 0
+                and s <= 0
+                and abs(ec) <= math.ulp(e)
+                and abs(sc) <= math.ulp(s)
+                and (node.depth != DEPTH or s == sc == 0)
+            )
+            node.local, node.lc, node.split, node.sc = e, ec, s, sc
+            node.counts = {j: x for j, x in enumerate(values) if x}
+            node.total = sum(values)
+            _require(node.total <= _LIMIT and (not i or node.total > 0))
+            nodes.append(node)
+            if rank:
+                _require(rank not in ranks)
+                ranks[rank] = node
+        _require(set(ranks) == set(range(1, len(ranks) + 1)))
+        _require(set(ranks.values()) == {v for v in nodes[1:] if not v.children})
+        model._leaves = OrderedDict((ranks[j], None) for j in sorted(ranks))
+        for node in nodes:
+            if node.children:
+                for j in range(k):
+                    _require(
+                        sum(c.counts.get(j, 0) for c in node.children.values())
+                        <= node.counts.get(j, 0)
+                    )
+        for j in range(k):
+            _require(sum(r[j] for r in counts) == model._root.counts.get(j, 0))
+        _require(n <= model.turns and size + evictions <= 1 + DEPTH * model.turns)
+        _require(model.dumps_bytes() == raw)
+        return model
+
+    def dumps(self) -> str:
+        """Compact ASCII JSON envelope ``sonder.factored-ctw.v2`` (<= 190 KiB)."""
+        raw = self.dumps_bytes()
+        compressed = zlib.compress(raw, level=6)
+        body = base64.b64encode(compressed).decode("ascii")
+        encoded = json.dumps(
+            [P4_SCHEMA, hashlib.sha256(raw).hexdigest(), body],
+            separators=(",", ":"),
+        )
+        _require(len(encoded) <= P4_MAX_SNAPSHOT_BYTES)
+        return encoded
+
+    @classmethod
+    def loads(cls, raw: str) -> Self:
+        """Restore a ``sonder.factored-ctw.v2`` ASCII JSON snapshot fail-closed."""
+        _require(type(raw) is str and len(raw) <= P4_MAX_SNAPSHOT_BYTES and raw.isascii())
+        try:
+            obj = json.loads(raw, parse_constant=_reject_nonfinite)
+            _require(
+                isinstance(obj, list)
+                and len(obj) == 3
+                and obj[0] == P4_SCHEMA
+                and type(obj[1]) is str
+                and type(obj[2]) is str
+            )
+            compressed = base64.b64decode(obj[2], validate=True)
+            decompressor = zlib.decompressobj()
+            data = decompressor.decompress(compressed, P4_MAX_RAW_BYTES + 1)
+            _require(
+                len(data) <= P4_MAX_RAW_BYTES
+                and not decompressor.unconsumed_tail
+                and decompressor.eof
+                and not decompressor.unused_data
+            )
+            _require(hashlib.sha256(data).hexdigest() == obj[1])
+            model = cls.loads_bytes(data)
+            _require(model.dumps() == raw)
+            return model
+        except (TypeError, struct.error, RecursionError, OverflowError, ValueError, zlib.error) as exc:
+            raise ValueError("invalid P4 factored CTW snapshot") from exc
+
+
+def load_factored_ctw_snapshot(raw: str) -> P4ConformalCtwPlanner | FactoredFrontierCtwPlanner:
+    """Load either ``sonder.factored-ctw.v2`` (P4) or legacy ``v1`` (P3) fail-closed."""
+    _require(type(raw) is str and len(raw) <= MAX_SNAPSHOT_BYTES and raw.isascii())
+    try:
+        obj = json.loads(raw, parse_constant=_reject_nonfinite)
+    except (TypeError, ValueError, RecursionError) as exc:
+        raise ValueError("invalid factored CTW snapshot") from exc
+    if isinstance(obj, list) and len(obj) == 3:
+        if obj[0] == P4_SCHEMA:
+            _require(len(raw) <= P4_MAX_SNAPSHOT_BYTES and type(obj[1]) is str and type(obj[2]) is str)
+            try:
+                compressed = base64.b64decode(obj[2], validate=True)
+                decompressor = zlib.decompressobj()
+                data = decompressor.decompress(compressed, P4_MAX_RAW_BYTES + 1)
+                _require(
+                    len(data) <= P4_MAX_RAW_BYTES
+                    and not decompressor.unconsumed_tail
+                    and decompressor.eof
+                    and not decompressor.unused_data
+                )
+                _require(hashlib.sha256(data).hexdigest() == obj[1])
+                model_p4 = P4ConformalCtwPlanner.loads_bytes(data)
+                _require(model_p4.dumps() == raw)
+                return model_p4
+            except (TypeError, struct.error, RecursionError, OverflowError, ValueError, zlib.error) as exc:
+                raise ValueError("invalid P4 factored CTW snapshot") from exc
+        if obj[0] == FACTORED_CTW_SCHEMA:
+            return FactoredFrontierCtwPlanner.loads(raw)
+    raise ValueError("unsupported factored CTW snapshot schema")
+
+
 JointPlanner = FactoredFrontierCtwPlanner
 
 __all__ = [
     "ACTIONS",
     "DEPTH",
+    "EXTENDED_ACTIONS",
     "FACTORED_CTW_SCHEMA",
     "FRONTIERS",
     "MAX_BYTES",
@@ -626,18 +1175,29 @@ __all__ = [
     "MAX_SNAPSHOT_BYTES",
     "MIN_PRECISION",
     "MIN_TRIALS",
+    "P3_PLANNER_BACKEND",
+    "P4_ALPHA",
+    "P4_MAX_RAW_BYTES",
+    "P4_MAX_SNAPSHOT_BYTES",
+    "P4_SCHEMA",
     "PLANNER_BACKEND",
     "PROMPTS",
     "REGIMES",
     "TAU_PREFETCH",
     "Context",
     "FactoredFrontierCtwPlanner",
+    "Frozen",
     "HintPolicy",
     "JointPlanner",
+    "P4ConformalCtwPlanner",
     "Plan",
     "Signal",
+    "conformal_quantile",
     "context_edges",
+    "context_edges_p4",
     "forecast_summary",
     "infer_frontier_kind",
+    "load_factored_ctw_snapshot",
+    "p4_cell",
     "signal_for",
 ]

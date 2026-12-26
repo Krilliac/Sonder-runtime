@@ -89,8 +89,8 @@ def _write_safetensors(
 def _valid_cplm_header(
     *,
     dim: str = "256",
-    use_induction: str = "true",
-    use_novel_lex: str = "true",
+    use_induction: str = "1",
+    use_novel_lex: str = "1",
     lex_format: str = "csr_v1",
     use_dirichlet: bool | None = None,
     gate_shape: list[int] | None = None,
@@ -102,12 +102,12 @@ def _valid_cplm_header(
         "orrery_cplm_lex_format": lex_format,
     }
     if use_dirichlet is not None:
-        meta["orrery_cplm_use_dirichlet_backoff"] = "true" if use_dirichlet else "false"
+        meta["orrery_cplm_use_dirichlet_backoff"] = "1" if use_dirichlet else "0"
     if gate_shape is None:
         gate_shape = [1, 16] if use_dirichlet else [1, 14]
     return {
         "__metadata__": meta,
-        "novel_lex_gate_proj.weight": {
+        "cplm_head.novel_lex_gate_proj.weight": {
             "dtype": "F32",
             "shape": gate_shape,
             "data_offsets": [0, 4 * gate_shape[0] * gate_shape[1]],
@@ -446,11 +446,11 @@ def test_cplm_sidecar_check_valid_dirichlet_and_legacy_shapes(
     assert str(tmp_path) not in res["detail"]
     assert elapsed_ms < 25.0
 
-    # Valid non-Dirichlet (1, 14) sidecar.
-    _write_safetensors(sidecar, _valid_cplm_header(use_dirichlet=False, gate_shape=[1, 14], lex_format="csr_u32"))
+    # Valid non-Dirichlet (1, 14) sidecar (dense_v1).
+    _write_safetensors(sidecar, _valid_cplm_header(use_dirichlet=False, gate_shape=[1, 14], lex_format="dense_v1"))
     res_legacy = sonder_doctor.check_cplm_sidecar(env={"SONDER_ORRERY_MODEL_PATH": str(model_path)})
     assert res_legacy["status"] == "ok"
-    assert "csr_u32" in res_legacy["detail"]
+    assert "dense_v1" in res_legacy["detail"]
 
     # Dirichlet shape mismatch (1, 14) when true -> fail + hint.
     _write_safetensors(sidecar, _valid_cplm_header(use_dirichlet=True, gate_shape=[1, 14]))

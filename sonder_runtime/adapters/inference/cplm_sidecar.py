@@ -26,18 +26,16 @@ MAX_HEADER_BYTES = 4 * 1024 * 1024  # 4 MiB cap
 MAX_RANS_BLOB_BYTES = 16 * 1024 * 1024  # 16 MiB cap
 RANS_V1_MAGIC = b"OCSR14\x00\x01"
 RANS_V1_TENSOR_NAME = "cplm_head.lex_rans_v1_blob"
-VALID_LEX_FORMATS = frozenset({"csr_v1", "csr_u32", "dense_v1", "rans_v1"})
+VALID_LEX_FORMATS = frozenset({"csr_v1", "dense_v1", "rans_v1"})
 REQUIRED_METADATA_KEYS = (
     "orrery_cplm_dim",
     "orrery_cplm_use_induction",
     "orrery_cplm_use_novel_lexical_mem",
-    "orrery_cplm_lex_format",
 )
 ENV_MODEL_PATH = "SONDER_ORRERY_MODEL_PATH"
 ENV_CPLM_SIDECAR = "SONDER_CPLM_SIDECAR_PATH"
 SIDECAR_SUFFIX = ".cplm.safetensors"
 _GATE_TENSOR_NAME = "cplm_head.novel_lex_gate_proj.weight"
-_LEGACY_GATE_TENSOR_NAME = "novel_lex_gate_proj.weight"
 _FORBIDDEN_RANS_MORPH_TENSORS = frozenset({
     "cplm_head.morph_stem_of_tok",
     "cplm_head.morph_indptr",
@@ -53,8 +51,8 @@ _OPTIONAL_RANS_SHA256_KEYS = (
     "orrery_cplm_lex_content_sha256",
 )
 _REPARSE_ATTR = 0x400
-_BOOL_TRUE = frozenset({"true", "1"})
-_BOOL_FALSE = frozenset({"false", "0"})
+_BOOL_TRUE = frozenset({"1"})
+_BOOL_FALSE = frozenset({"0"})
 _HEX_LOWER = frozenset("0123456789abcdef")
 
 
@@ -118,22 +116,16 @@ def _basename(path: Path) -> str:
 
 
 def _parse_bool_meta(value: object) -> bool | None:
-    if isinstance(value, bool):
-        return value
     if isinstance(value, str):
-        lowered = value.strip().lower()
-        if lowered in _BOOL_TRUE:
+        stripped = value.strip()
+        if stripped in _BOOL_TRUE:
             return True
-        if lowered in _BOOL_FALSE:
+        if stripped in _BOOL_FALSE:
             return False
     return None
 
 
 def _parse_positive_int_meta(value: object) -> int | None:
-    if isinstance(value, bool):
-        return None
-    if isinstance(value, int):
-        return value if value > 0 else None
     if isinstance(value, str):
         stripped = value.strip()
         if 1 <= len(stripped) <= 32 and stripped.isascii() and stripped.isdigit():
@@ -417,27 +409,42 @@ def validate_cplm_header(
     if not isinstance(meta_raw, Mapping):
         return ["missing __metadata__ object in CPLM header"], {}
 
+    non_str_keys = sorted(
+        str(k) for k, v in meta_raw.items() if not isinstance(k, str) or not isinstance(v, str)
+    )
+    if non_str_keys:
+        errors.append(
+            f"__metadata__ values must be strings (invalid key(s): {', '.join(non_str_keys[:4])})"
+        )
+
     missing = [key for key in REQUIRED_METADATA_KEYS if key not in meta_raw]
     if missing:
         errors.append(f"missing required metadata key(s): {', '.join(missing)}")
 
     dim = _parse_positive_int_meta(meta_raw.get("orrery_cplm_dim"))
-    if "orrery_cplm_dim" in meta_raw and dim is None:
-        errors.append("invalid orrery_cplm_dim (expected positive integer)")
+    if "orrery_cplm_dim" in meta_raw and (dim is None or dim < 2 or dim > 512 or (dim % 2) != 0):
+        errors.append("invalid orrery_cplm_dim (expected even integer in 2..512)")
 
     use_induction = _parse_bool_meta(meta_raw.get("orrery_cplm_use_induction"))
     if "orrery_cplm_use_induction" in meta_raw and use_induction is None:
-        errors.append("invalid orrery_cplm_use_induction (expected true/false)")
+        errors.append("invalid orrery_cplm_use_induction (expected '0' or '1')")
 
     use_novel_lex = _parse_bool_meta(meta_raw.get("orrery_cplm_use_novel_lexical_mem"))
     if "orrery_cplm_use_novel_lexical_mem" in meta_raw and use_novel_lex is None:
-        errors.append("invalid orrery_cplm_use_novel_lexical_mem (expected true/false)")
+        errors.append("invalid orrery_cplm_use_novel_lexical_mem (expected '0' or '1')")
 
     lex_raw = meta_raw.get("orrery_cplm_lex_format")
     lex_format = lex_raw.strip() if isinstance(lex_raw, str) else ""
-    if "orrery_cplm_lex_format" in meta_raw and lex_format not in VALID_LEX_FORMATS:
+    if use_novel_lex is True:
+        if "orrery_cplm_lex_format" not in meta_raw:
+            errors.append("missing required metadata key(s): orrery_cplm_lex_format")
+        elif lex_format not in VALID_LEX_FORMATS:
+            errors.append(
+                "invalid orrery_cplm_lex_format (expected one of csr_v1, dense_v1, rans_v1)"
+            )
+    elif "orrery_cplm_lex_format" in meta_raw and lex_format not in VALID_LEX_FORMATS:
         errors.append(
-            "invalid orrery_cplm_lex_format (expected one of csr_v1, csr_u32, dense_v1, rans_v1)"
+            "invalid orrery_cplm_lex_format (expected one of csr_v1, dense_v1, rans_v1)"
         )
 
     def _read_opt_bool(key: str) -> tuple[bool, bool]:
@@ -445,7 +452,7 @@ def validate_cplm_header(
             return False, True
         parsed_flag = _parse_bool_meta(meta_raw.get(key))
         if parsed_flag is None:
-            errors.append(f"invalid {key} (expected true/false)")
+            errors.append(f"invalid {key} (expected '0' or '1')")
             return False, False
         return parsed_flag, True
 
@@ -454,19 +461,55 @@ def validate_cplm_header(
     use_mkn, mkn_ok = _read_opt_bool("orrery_cplm_use_mkn_backoff")
     use_skip_bigram, skip_ok = _read_opt_bool("orrery_cplm_use_skip_bigram")
     use_rich_lex_gate, rich_ok = _read_opt_bool("orrery_cplm_use_rich_lex_gate")
-    gate_flags_valid = uncertainty_ok and dirichlet_valid and mkn_ok and skip_ok and rich_ok
+    use_subword_morph, morph_ok = _read_opt_bool("orrery_cplm_use_subword_morphology")
+    gate_flags_valid = uncertainty_ok and dirichlet_valid and mkn_ok and skip_ok and rich_ok and morph_ok
     if use_dirichlet and use_mkn:
         gate_flags_valid = False
         errors.append(
             "conflicting metadata: orrery_cplm_use_dirichlet_backoff and orrery_cplm_use_mkn_backoff are mutually exclusive"
         )
 
-    gate_tensor_name = _GATE_TENSOR_NAME
+    if use_novel_lex is True and lex_format == "dense_v1":
+        if use_mkn or use_skip_bigram or use_subword_morph:
+            errors.append(
+                "dense_v1 is incompatible with mkn_backoff, skip_bigram, or subword_morphology (use csr_v1 or rans_v1)"
+            )
+
+    score_enc_raw = meta_raw.get("orrery_cplm_lex_score_encoding")
+    score_enc = score_enc_raw.strip() if isinstance(score_enc_raw, str) else ""
+    if use_novel_lex is True and (use_mkn or score_enc == "mkn_u16_v1"):
+        for tname, tentry in header.items():
+            if not isinstance(tname, str) or not isinstance(tentry, Mapping):
+                continue
+            if (
+                (tname.startswith("cplm_head.lex_") or tname.startswith("lex_"))
+                and (tname.endswith("_cnts") or tname.endswith("_vals"))
+                and tentry.get("dtype") == "U32"
+            ):
+                errors.append(f"{tname} dtype U32 is incompatible with MKN U16 encoding")
+
+    if use_novel_lex is False:
+        stray_lex = sorted(
+            k
+            for k in header
+            if isinstance(k, str)
+            and (
+                k.startswith("lex_")
+                or k.startswith("cplm_head.lex_")
+                or k in (_GATE_TENSOR_NAME, "novel_lex_gate_proj.weight")
+            )
+        )
+        if stray_lex:
+            errors.append(
+                f"unexpected lexical tensor(s) when orrery_cplm_use_novel_lexical_mem=0: {', '.join(stray_lex[:4])}"
+            )
+    elif "novel_lex_gate_proj.weight" in header:
+        errors.append(
+            f"unprefixed novel_lex_gate_proj.weight is not accepted (use canonical {_GATE_TENSOR_NAME})"
+        )
+
     gate_entry = header.get(_GATE_TENSOR_NAME)
-    if gate_entry is None and _LEGACY_GATE_TENSOR_NAME in header:
-        gate_tensor_name = _LEGACY_GATE_TENSOR_NAME
-        gate_entry = header.get(_LEGACY_GATE_TENSOR_NAME)
-    if gate_flags_valid and (use_novel_lex is True or gate_entry is not None):
+    if gate_flags_valid and use_novel_lex is True:
         expected_width = _expected_novel_lex_gate_width(
             use_dirichlet_backoff=use_dirichlet,
             use_mkn_backoff=use_mkn,
@@ -475,13 +518,12 @@ def validate_cplm_header(
         )
         expected_shape = (1, expected_width)
         if not isinstance(gate_entry, Mapping):
-            if use_novel_lex is True:
-                errors.append(f"missing {_GATE_TENSOR_NAME} tensor header")
+            errors.append(f"missing {_GATE_TENSOR_NAME} tensor header")
         else:
             shape = _parse_shape(gate_entry.get("shape"))
             if shape != expected_shape:
                 errors.append(
-                    f"{gate_tensor_name} shape mismatch: expected {expected_shape} "
+                    f"{_GATE_TENSOR_NAME} shape mismatch: expected {expected_shape} "
                     f"(dirichlet={use_dirichlet}, mkn={use_mkn}, skip={use_skip_bigram}, "
                     f"rich={use_rich_lex_gate}), got {_format_shape(shape)}"
                 )
@@ -496,8 +538,9 @@ def validate_cplm_header(
         "use_mkn_backoff": use_mkn,
         "use_skip_bigram": use_skip_bigram,
         "use_rich_lex_gate": use_rich_lex_gate,
+        "use_subword_morphology": use_subword_morph,
     }
-    if lex_format == "rans_v1":
+    if use_novel_lex is True and lex_format == "rans_v1":
         rans_errors, rans_summary = _validate_rans_v1(
             header,
             meta_raw,

@@ -11,9 +11,9 @@ from typing import Protocol
 
 from sonder_runtime.domain.ctw_next_prompt import state_id
 from sonder_runtime.domain.factored_ctw_planner import (
-    ACTIONS,
+    EXTENDED_ACTIONS,
     FRONTIERS,
-    FactoredFrontierCtwPlanner,
+    P4ConformalCtwPlanner,
     Signal,
     forecast_summary,
     infer_frontier_kind,
@@ -59,7 +59,7 @@ class NextPromptService:
         project_boost: float = DEFAULT_PROJECT_BOOST,
         ctw_project_boost: float | None = None,
         clock: Callable[[], float] | None = None,
-        factored_planner: FactoredFrontierCtwPlanner | None = None,
+        factored_planner: P4ConformalCtwPlanner | None = None,
     ) -> None:
         self._store = store
         self._redactor = redactor
@@ -72,13 +72,13 @@ class NextPromptService:
         )
         self._clock = clock
         self._factored_planner = (
-            factored_planner if factored_planner is not None else FactoredFrontierCtwPlanner()
+            factored_planner if factored_planner is not None else P4ConformalCtwPlanner()
         )
         self._planner_context: tuple[Signal, ...] = ()
         self._planner_lock = threading.RLock()
 
     @property
-    def factored_planner(self) -> FactoredFrontierCtwPlanner:
+    def factored_planner(self) -> P4ConformalCtwPlanner:
         return self._factored_planner
 
     def forecast_action(
@@ -297,7 +297,7 @@ class NextPromptService:
         )
         if recorded:
             self._store.save(model)
-            if isinstance(observed_action, str) and observed_action in ACTIONS:
+            if isinstance(observed_action, str) and observed_action in EXTENDED_ACTIONS:
                 frontier = (
                     frontier_kind
                     if isinstance(frontier_kind, str) and frontier_kind in FRONTIERS

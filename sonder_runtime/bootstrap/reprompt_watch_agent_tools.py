@@ -15,7 +15,13 @@ from typing import Any, Protocol, TypeVar
 from ..adapters.ci_watch_runner import default_ci_runner
 from ..adapters.task_watch_lookup import default_task_status_lookup
 from ..application.lifecycle_hooks import RePromptWakeupService
-from ..domain.reprompt_wakeup import sanitize_summary
+from ..domain.reprompt_wakeup import (
+    MAX_OBJECTIVE_CHARS,
+    MAX_PROMPT_CHARS,
+    MAX_REPROMPTS_CAP,
+    MIN_REPROMPTS_CAP,
+    sanitize_summary,
+)
 
 REPROMPT_WATCH_SCHEMA = "sonder.reprompt-watch.v1"
 VALID_ACTIONS = frozenset({
@@ -90,7 +96,7 @@ def run_reprompt_watch(
                 "watches": list(svc.list_watches()),
                 "pending_wakeups": svc.pending_count(),
                 "dag": svc.dag_status(),
-                "planner_backend": str(planner_info.get("planner_backend") or "p3_factored_ctw"),
+                "planner_backend": str(planner_info.get("planner_backend") or "p4_conformal_ctw"),
                 "planner": planner_info,
                 "prefetch_hint": planner_info.get("prefetch_hint"),
             }
@@ -111,20 +117,40 @@ def run_reprompt_watch(
                 "dag": status,
             }
         if action == "arm_reprompt":
-            objective = str(arguments.get("objective") or "")
+            raw_obj = arguments.get("objective", "")
+            if raw_obj is None:
+                raw_obj = ""
+            if not isinstance(raw_obj, str):
+                return _error("invalid_arguments", "objective must be a string")
+            if len(raw_obj) > MAX_OBJECTIVE_CHARS:
+                return _error(
+                    "invalid_arguments",
+                    f"objective exceeds {MAX_OBJECTIVE_CHARS} chars",
+                )
+            objective = raw_obj
             raw_max = arguments.get("max_reprompts")
             max_reprompts: int | None = None
             if raw_max is not None:
                 if isinstance(raw_max, bool) or not isinstance(raw_max, int):
                     return _error("invalid_arguments", "max_reprompts must be an integer")
+                if not (MIN_REPROMPTS_CAP <= raw_max <= MAX_REPROMPTS_CAP):
+                    return _error(
+                        "invalid_arguments",
+                        f"max_reprompts must be between {MIN_REPROMPTS_CAP} and {MAX_REPROMPTS_CAP}",
+                    )
                 max_reprompts = raw_max
             status = svc.arm(objective, max_reprompts=max_reprompts)
             return {"ok": True, "schema": REPROMPT_WATCH_SCHEMA, "reprompt": status}
         if action == "pause":
+            raw_reason = arguments.get("reason", "paused")
+            if raw_reason is None:
+                raw_reason = "paused"
+            if not isinstance(raw_reason, str) or len(raw_reason) > 240:
+                return _error("invalid_arguments", "reason must be a string of at most 240 chars")
             return {
                 "ok": True,
                 "schema": REPROMPT_WATCH_SCHEMA,
-                "reprompt": svc.pause(str(arguments.get("reason") or "paused")),
+                "reprompt": svc.pause(raw_reason or "paused"),
             }
         if action == "resume":
             return {
@@ -134,6 +160,10 @@ def run_reprompt_watch(
             }
         if action == "cancel":
             raw_wid = arguments.get("watch_id")
+            if raw_wid is not None and not isinstance(raw_wid, str):
+                return _error("invalid_arguments", "watch_id must be a string")
+            if isinstance(raw_wid, str) and len(raw_wid) > 64:
+                return _error("invalid_arguments", "watch_id exceeds 64 chars")
             if isinstance(raw_wid, str) and raw_wid.strip():
                 removed = svc.cancel_watch(raw_wid.strip())
                 return {
@@ -153,7 +183,15 @@ def run_reprompt_watch(
         if not isinstance(raw_kind, str):
             return _error("invalid_arguments", "kind must be a string")
         kind = raw_kind.strip().lower()
-        resume_prompt = str(arguments.get("resume_prompt") or "")
+        raw_resume = arguments.get("resume_prompt", "")
+        if raw_resume is None:
+            raw_resume = ""
+        if not isinstance(raw_resume, str) or len(raw_resume) > MAX_PROMPT_CHARS:
+            return _error(
+                "invalid_arguments",
+                f"resume_prompt must be a string of at most {MAX_PROMPT_CHARS} chars",
+            )
+        resume_prompt = raw_resume
         timeout_raw = arguments.get("timeout_seconds", 1800.0)
         if isinstance(timeout_raw, bool) or not isinstance(timeout_raw, (int, float)):
             return _error("invalid_arguments", "timeout_seconds must be a number")

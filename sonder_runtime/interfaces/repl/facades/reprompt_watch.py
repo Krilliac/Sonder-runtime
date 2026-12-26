@@ -8,8 +8,11 @@ from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 
 REPROMPT_USAGE = (
-    "usage: /reprompt [status | arm [--max <1-64>] [<objective>] | "
+    "usage: /reprompt [status [--details] | arm [--max <1-64>] [<objective>] | "
     "pause | resume | cancel | dag | set-dag <json> | --json]"
+)
+WATCH_CI_REMEDIATION_HINT = (
+    "hint: /watch ci --repo <owner/repo> --branch <branch> [--sha <hex>] [--timeout <sec>]"
 )
 WATCH_USAGE = (
     "usage: /watch [status | ci [--repo <owner/repo>] [--branch <branch>] [--sha <hex>] "
@@ -25,6 +28,7 @@ class RepromptCommand:
     max_reprompts: int | None = None
     objective: str = ""
     dependencies: dict[str, list[str]] | None = None
+    details: bool = False
     error: str = ""
 
 
@@ -78,6 +82,8 @@ def parse_reprompt_command(arg: str) -> RepromptCommand:
     head = tokens[0].lower()
     if len(tokens) == 1 and head in ("status", "pause", "resume", "cancel", "dag"):
         return RepromptCommand(action=head)
+    if len(tokens) == 2 and head == "status" and tokens[1].lower() == "--details":
+        return RepromptCommand(action="status", details=True)
     if head == "set-dag":
         raw_text = str(arg or "").strip()
         payload_text = raw_text[len(tokens[0]) :].strip()
@@ -220,7 +226,7 @@ def render_reprompt_status(status: Mapping[str, object], *, as_json: bool = Fals
         parts.append(f"  halt_reason: {halt}")
     planner = status.get("planner")
     if isinstance(planner, Mapping):
-        backend = str(planner.get("planner_backend") or "p3_factored_ctw")
+        backend = str(planner.get("planner_backend") or "p4_conformal_ctw")
         action = str(planner.get("action") or "none")
         frontier = str(planner.get("frontier") or "none")
         regime = str(planner.get("regime") or "green")
@@ -230,7 +236,64 @@ def render_reprompt_status(status: Mapping[str, object], *, as_json: bool = Fals
             f"  planner: {backend} action={action} frontier={frontier} "
             f"regime={regime} prefetch={hint_label}"
         )
+    details = status.get("details")
+    if isinstance(details, Mapping):
+        flake_prob = details.get("last_flake_probability")
+        flake_str = f"{float(flake_prob):.3f}" if isinstance(flake_prob, (int, float)) and not isinstance(flake_prob, bool) else "n/a"
+        next_due = details.get("next_timer_due_seconds")
+        due_str = f"{next_due}s" if isinstance(next_due, (int, float)) and not isinstance(next_due, bool) else "none"
+        ready_nodes = details.get("dag_ready")
+        ready_label = (
+            ",".join(str(x) for x in ready_nodes[:6])
+            if isinstance(ready_nodes, Sequence) and not isinstance(ready_nodes, (str, bytes)) and ready_nodes
+            else "none"
+        )
+        parts.append(
+            f"  details: reason={details.get('wait_reason', 'idle')} "
+            f"watches={details.get('active_watches', 0)} "
+            f"(auto={details.get('auto_watches', 0)}) "
+            f"wakeups={details.get('pending_wakeups', 0)} "
+            f"next_timer={due_str} flake_p={flake_str}"
+        )
+        parts.append(
+            f"  dag: ready={details.get('dag_ready_count', 0)} [{ready_label}] "
+            f"blocked={details.get('dag_blocked_count', 0)}"
+        )
     return "\n".join(parts)
+
+
+def parse_github_repo_from_remote(remote_url: str) -> str:
+    """Extract allowlisted ``owner/repo`` from SSH or HTTPS GitHub URL without userinfo."""
+    raw = str(remote_url or "").strip()
+    if not raw or len(raw) > 512:
+        return ""
+    path_part = ""
+    if raw.startswith("git@github.com:"):
+        path_part = raw[len("git@github.com:") :]
+    elif raw.startswith("https://github.com/"):
+        path_part = raw[len("https://github.com/") :]
+    elif raw.startswith("ssh://git@github.com/"):
+        path_part = raw[len("ssh://git@github.com/") :]
+    else:
+        return ""
+    path_part = path_part.split("?", 1)[0].split("#", 1)[0].strip().strip("/")
+    if path_part.endswith(".git"):
+        path_part = path_part[:-4]
+    parts = path_part.split("/")
+    if len(parts) != 2:
+        return ""
+    owner, repo = parts
+    allowed = "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789._-"
+    if (
+        not owner
+        or not repo
+        or owner.strip(allowed)
+        or repo.strip(allowed)
+        or ".." in owner
+        or ".." in repo
+    ):
+        return ""
+    return f"{owner}/{repo}"
 
 
 def render_watch_status(watches: Sequence[Mapping[str, object]], *, as_json: bool = False) -> str:
@@ -257,9 +320,11 @@ def render_watch_status(watches: Sequence[Mapping[str, object]], *, as_json: boo
 
 __all__ = [
     "REPROMPT_USAGE",
+    "WATCH_CI_REMEDIATION_HINT",
     "WATCH_USAGE",
     "RepromptCommand",
     "WatchCommand",
+    "parse_github_repo_from_remote",
     "parse_reprompt_command",
     "parse_watch_command",
     "render_reprompt_status",

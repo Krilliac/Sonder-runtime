@@ -2101,7 +2101,9 @@ def near_misses(text: str, limit: int = 5) -> list:
     if limit <= 0:
         return []
     wanted = str(text or "").strip().lower().lstrip("/")
-    if len(wanted) < _NEAR_MISS_MIN_LEN:
+    if not wanted or len(wanted) < _NEAR_MISS_MIN_LEN or len(wanted) > 48:
+        return []
+    if not wanted.isascii():
         return []
     try:
         commands = catalog()
@@ -2118,9 +2120,26 @@ def near_misses(text: str, limit: int = 5) -> list:
     for key in groups:
         canonical.setdefault(key.lower(), key)
 
+    if wanted in canonical:
+        return [canonical[wanted]][:limit]
+
+    # Bound candidate set before difflib scoring (<= 96 stems, deterministic order).
+    first_char = wanted[0]
+    pool = sorted(
+        stem for stem in canonical
+        if abs(len(stem) - len(wanted)) <= 4
+        and (
+            stem.startswith(first_char)
+            or wanted[:2] in stem
+            or (len(wanted) >= 3 and wanted[1:] in stem)
+        )
+    )[:96]
+    if not pool:
+        pool = sorted(canonical)[:96]
+
     ordered: list[str] = []
     for stem in difflib.get_close_matches(
-        wanted, list(canonical), n=limit * 3, cutoff=_NEAR_MISS_CUTOFF,
+        wanted, pool, n=limit * 3, cutoff=_NEAR_MISS_CUTOFF,
     ):
         suggestion = canonical[stem]
         if suggestion not in ordered:

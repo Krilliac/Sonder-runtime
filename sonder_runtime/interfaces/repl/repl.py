@@ -5332,7 +5332,12 @@ def main(*, machine_output=False):
                         if parsed_rp.action == "usage":
                             _emit(parsed_rp.error)
                         elif parsed_rp.action == "status":
-                            _emit(_reprompt_watch_facade.render_reprompt_status(reprompt_service.reprompt_status()))
+                            rp_state = (
+                                reprompt_service.reprompt_status_details()
+                                if parsed_rp.details
+                                else reprompt_service.reprompt_status()
+                            )
+                            _emit(_reprompt_watch_facade.render_reprompt_status(rp_state))
                         elif parsed_rp.action == "json":
                             _emit(_reprompt_watch_facade.render_reprompt_status(reprompt_service.reprompt_status(), as_json=True))
                         elif parsed_rp.action == "arm":
@@ -5364,10 +5369,27 @@ def main(*, machine_output=False):
                         else:
                             try:
                                 if parsed_w.action == "ci":
+                                    ci_repo = parsed_w.repo
+                                    ci_branch = parsed_w.branch
+                                    ci_sha = parsed_w.head_sha
+                                    if not ci_repo or not ci_branch:
+                                        from sonder_runtime.adapters.ci_watch_runner import resolve_git_ci_context
+
+                                        det_repo, det_branch, det_sha = resolve_git_ci_context(workspace_root)
+                                        ci_repo = ci_repo or det_repo
+                                        ci_branch = ci_branch or det_branch
+                                        ci_sha = ci_sha or (
+                                            det_sha
+                                            if (not parsed_w.repo and (not parsed_w.branch or ci_branch == det_branch))
+                                            else ""
+                                        )
+                                    if not ci_repo or not ci_branch:
+                                        _emit(_reprompt_watch_facade.WATCH_CI_REMEDIATION_HINT)
+                                        continue
                                     spec = reprompt_service.add_ci_watch(
-                                        repo=parsed_w.repo,
-                                        branch=parsed_w.branch,
-                                        head_sha=parsed_w.head_sha,
+                                        repo=ci_repo,
+                                        branch=ci_branch,
+                                        head_sha=ci_sha,
                                         timeout_seconds=parsed_w.timeout_seconds,
                                         resume_prompt=parsed_w.resume_prompt,
                                     )

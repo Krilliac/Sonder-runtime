@@ -50,7 +50,7 @@ def render_predictions(
     if as_json:
         payload: dict[str, object] = {"predictions": [item.as_dict() for item in predictions]}
         if forecast is not None:
-            payload["planner_backend"] = str(forecast.get("planner_backend") or "p3_factored_ctw")
+            payload["planner_backend"] = str(forecast.get("planner_backend") or "p4_conformal_ctw")
             payload["action_forecast"] = dict(forecast)
             payload["prefetch_hint"] = forecast.get("prefetch_hint")
         return json.dumps(
@@ -65,7 +65,7 @@ def render_predictions(
         pct = round(item.confidence * 100)
         lines.append(f"  [{idx}] {item.prompt}  ({pct}%, {item.reason})")
     if forecast is not None:
-        backend = str(forecast.get("planner_backend") or "p3_factored_ctw")
+        backend = str(forecast.get("planner_backend") or "p4_conformal_ctw")
         action = str(forecast.get("action") or "")
         hint = forecast.get("prefetch_hint")
         top_actions = forecast.get("top_actions")

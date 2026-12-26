@@ -196,7 +196,7 @@ def test_p3_paired_accuracy_win_over_p1_and_latency_budget() -> None:
     rng = random.Random(42)
     p3 = FactoredFrontierCtwPlanner()
     p1 = WorkflowPredictor(
-        PROMPTS,
+        PROMPTS[: len(ACTIONS)],
         alphabet_size=len(ACTIONS),
         depth=5,
         mode="ctw",
@@ -327,10 +327,10 @@ def _write_rans_sidecar(
         payload_sha = hashlib.sha256(body_blob).hexdigest()
     meta: dict[str, object] = {
         "orrery_cplm_dim": "256",
-        "orrery_cplm_use_induction": "true",
-        "orrery_cplm_use_novel_lexical_mem": "true",
+        "orrery_cplm_use_induction": "1",
+        "orrery_cplm_use_novel_lexical_mem": "1",
         "orrery_cplm_lex_format": "rans_v1",
-        "orrery_cplm_use_dirichlet_backoff": "true",
+        "orrery_cplm_use_dirichlet_backoff": "1",
         "orrery_cplm_lex_rans_raw_bytes": str(raw_bytes),
         "orrery_cplm_lex_rans_payload_sha256": payload_sha,
     }
@@ -340,7 +340,7 @@ def _write_rans_sidecar(
     gate_bytes = b"\x00" * (4 * 16)
     header: dict[str, object] = {
         "__metadata__": meta,
-        "novel_lex_gate_proj.weight": {
+        "cplm_head.novel_lex_gate_proj.weight": {
             "dtype": "F32",
             "shape": [1, 16],
             "data_offsets": [0, len(gate_bytes)],
