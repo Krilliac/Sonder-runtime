@@ -290,6 +290,7 @@ def schema_epoch_check(config=None):
                 "status": STATUS_FAIL,
                 "detail": "future schema epoch in %s; this build cannot run it"
                 % ", ".join(future),
+                "hint": "upgrade sonder-runtime to match the database schema epoch",
             }
         missing = sorted(name for name, epoch in epochs.items() if epoch != EPOCH)
         if missing:
@@ -300,6 +301,7 @@ def schema_epoch_check(config=None):
                     "start -- run `python -m sonder_runtime migrate "
                     "--adopt-epoch2`" % (EPOCH, ", ".join(missing))
                 ),
+                "hint": "python -m sonder_runtime migrate --adopt-epoch2",
             }
         return {
             "status": STATUS_OK,
@@ -325,6 +327,7 @@ def _check_runtime_policy() -> dict:
             "status": STATUS_WARN,
             "detail": "policy error, safe defaults active: %s"
             % policy["error"],
+            "hint": "inspect runtime_policy.json syntax and schema",
         }
     return {
         "status": STATUS_OK,
@@ -439,7 +442,11 @@ def backup_check(config=None, *, max_age_hours: float = 48.0):
             detail = "latest backup %s: %s" % (backup_id, run_status)
             if error_code:
                 detail += " (%s)" % error_code
-            return {"status": STATUS_FAIL, "detail": detail}
+            return {
+                "status": STATUS_FAIL,
+                "detail": detail,
+                "hint": "python -m sonder_runtime backup list",
+            }
         try:
             import calendar
             import time
@@ -510,7 +517,11 @@ def _check_ollama(*, timeout: float = 5.0, config=None) -> dict:
     host = urlsplit(url).hostname or ""
     bundle_error = _bind_ollama_ca_bundle(config, ollama_endpoint)
     if bundle_error is not None and urlsplit(url).scheme == "https":
-        return {"status": STATUS_FAIL, "detail": "%s: %s" % (host, bundle_error)}
+        return {
+            "status": STATUS_FAIL,
+            "detail": "%s: %s" % (host, bundle_error),
+            "hint": "verify [inference].ca_bundle points to a readable PEM file",
+        }
     health_url = url.rstrip("/") + "/v1/sonder/health"
     try:
         from sonder_runtime.adapters.inference.sonder_inference_gateway import (
@@ -533,18 +544,24 @@ def _check_ollama(*, timeout: float = 5.0, config=None) -> dict:
                 return {
                     "status": STATUS_FAIL,
                     "detail": "%s: HTTP %s state=%s" % (host, response.status, state or "unknown"),
+                    "hint": "inspect sonder-infer health and auth configuration",
                 }
             if not models:
                 return {
                     "status": STATUS_WARN,
                     "detail": "%s: Sonder Inference ready, no models registered" % host,
+                    "hint": "load or register a model in sonder-infer before sending requests",
                 }
             return {
                 "status": STATUS_OK,
                 "detail": "%s: Sonder Inference ready (%d models)" % (host, models),
             }
     except (urllib.error.URLError, OSError, ValueError) as exc:
-        return {"status": STATUS_FAIL, "detail": "%s: %s" % (host, exc)}
+        return {
+            "status": STATUS_FAIL,
+            "detail": "%s: %s" % (host, exc),
+            "hint": "start `sonder-infer serve` or check [inference].url",
+        }
 
 
 def _check_ollama_workers(*, timeout: float = 5.0, config=None) -> dict:
@@ -596,7 +613,13 @@ def _check_ollama_workers(*, timeout: float = 5.0, config=None) -> dict:
                     up.append("%s: %d models" % (host, models))
             except (urllib.error.URLError, OSError, ValueError) as exc:
                 down.append("%s (%s)" % (host, exc))
-        return _summarize_worker_probe(up, down, len(static_workers))
+        res = _summarize_worker_probe(up, down, len(static_workers))
+        if res.get("status") in (STATUS_FAIL, STATUS_WARN) and "hint" not in res:
+            res = {
+                **res,
+                "hint": "check unreachable worker endpoint(s) and start unavailable sonder-infer workers",
+            }
+        return res
     try:
         from sonder_runtime.adapters.inference.sonder_inference_gateway import (
             SonderInferenceGateway,
@@ -615,7 +638,13 @@ def _check_ollama_workers(*, timeout: float = 5.0, config=None) -> dict:
         "%s (%s)" % (w.get("base_url") or "?", w.get("state") or "unavailable")
         for w in workers if isinstance(w, dict) and w.get("state") != "ready"
     ]
-    return _summarize_worker_probe(up, down, len(workers))
+    res = _summarize_worker_probe(up, down, len(workers))
+    if res.get("status") in (STATUS_FAIL, STATUS_WARN) and "hint" not in res:
+        res = {
+            **res,
+            "hint": "check unreachable worker endpoint(s) and start unavailable sonder-infer workers",
+        }
+    return res
 
 
 def _check_ollama_residency(*, timeout: float = 5.0, config=None) -> dict:
@@ -722,7 +751,11 @@ def _check_embeddings(*, timeout: float = 5.0, config=None) -> dict:
     try:
         route = embeddings.embedding_route(primary)
     except ValueError as exc:
-        return {"status": STATUS_FAIL, "detail": "embedding endpoint invalid: %s" % exc}
+        return {
+            "status": STATUS_FAIL,
+            "detail": "embedding endpoint invalid: %s" % exc,
+            "hint": "fix SONDER_EMBED_BASE_URL or [inference].url",
+        }
     model = route["model"]
 
     def installed(origin: str) -> tuple[bool | None, str]:
@@ -748,6 +781,7 @@ def _check_embeddings(*, timeout: float = 5.0, config=None) -> dict:
         return {
             "status": STATUS_WARN,
             "detail": "embeddings (%s): %s; memory recall degrades to lexical" % (where, detail),
+            "hint": "load %s on the %s embedding endpoint or set SONDER_EMBED_MODEL" % (model, where),
         }
     return {
         "status": STATUS_OK,
@@ -765,6 +799,7 @@ def _inference_binding(env=None):
         return None, {
             "status": STATUS_FAIL,
             "detail": "invalid provider bindings: %s" % exc,
+            "hint": "fix SONDER_MODEL_BACKEND, SONDER_EMBEDDING_PROVIDER, SONDER_<TIER>_PROVIDER, or SONDER_INFERENCE_FALLBACK and re-run `python -m sonder_runtime doctor`",
         }
 
 
@@ -1130,6 +1165,7 @@ def _check_sonder_inference(*, env=None, gateway=None) -> dict:
                 "status": STATUS_WARN,
                 "detail": detail + " -- MOCK backend: synthetic output, not a "
                 "quality or performance signal",
+                "hint": "configure a real backend in sonder-infer for non-mock output",
             }
         return {"status": STATUS_OK, "detail": detail}
     if readiness.kind == "overloaded":
@@ -1137,6 +1173,7 @@ def _check_sonder_inference(*, env=None, gateway=None) -> dict:
             "status": STATUS_WARN,
             "detail": detail + " -- requests are refused as over capacity "
             "until load drops",
+            "hint": "wait for active requests to drain or inspect sonder-infer load",
         }
     if readiness.kind == "unreachable":
         if fallback is not None:
@@ -1144,15 +1181,18 @@ def _check_sonder_inference(*, env=None, gateway=None) -> dict:
                 "status": STATUS_WARN,
                 "detail": detail + " -- requests it never receives fall back to %s"
                 % fallback,
+                "hint": "sonder-infer serve",
             }
         return {
             "status": STATUS_FAIL,
             "detail": detail + " -- start `sonder-infer serve`",
+            "hint": "sonder-infer serve",
         }
     return {
         "status": STATUS_FAIL,
         "detail": detail + " -- every request fails until this is fixed; "
         "the fallback does not apply",
+        "hint": "python -m sonder_runtime config",
     }
 
 
@@ -1209,7 +1249,11 @@ def _check_sonder_inference_gpu(*, env=None) -> dict:
         return _skip("no tier is bound to sonder_inference")
     report = gpu_residency.gpu_sharing_report(source, bindings, inference_local=local)
     if report["findings"]:
-        return {"status": STATUS_WARN, "detail": "; ".join(report["findings"])}
+        return {
+            "status": STATUS_WARN,
+            "detail": "; ".join(report["findings"]),
+            "hint": "set OLLAMA_LLM_LIBRARY=cpu or move embeddings to SONDER_EMBED_BASE_URL",
+        }
     if report["note"]:
         return {"status": STATUS_OK, "detail": report["note"]}
     return {"status": STATUS_OK, "detail": "no other local model is configured to share the GPU"}
@@ -1312,13 +1356,16 @@ def storage_checks(
             if mismatch or any(r["warnings"] for r in records)
             else STATUS_OK
         )
-        return {
+        result = {
             "status": status,
             "detail": "%s [%s]" % (
                 " | ".join(sonder_storage.summarize(r) for r in records),
                 "; ".join(notes),
             ),
         }
+        if mismatch:
+            result["hint"] = "align OLLAMA_MODELS with the daemon model root"
+        return result
 
     return [("storage_state", state_check), ("storage_models", models_check)]
 

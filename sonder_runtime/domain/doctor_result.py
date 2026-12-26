@@ -24,11 +24,17 @@ def normalize_result(name: str, raw: Any) -> dict[str, str]:
     detail = ""
     hint = ""
     if isinstance(raw, Mapping):
-        result_name = str(raw.get("name") or name)
+        raw_name = raw.get("name")
+        result_name = (
+            name
+            if raw_name is None or (isinstance(raw_name, str) and not raw_name.strip())
+            else str(raw_name)
+        )
         status = coerce_status(raw.get("status"))
         detail = "" if raw.get("detail") is None else str(raw.get("detail"))
-        if raw.get("hint") is not None:
-            hint = str(raw.get("hint")).strip()
+        raw_hint = raw.get("hint")
+        if raw_hint is not None:
+            hint = str(raw_hint).strip()
     elif isinstance(raw, tuple) and len(raw) == 2:
         status = coerce_status(raw[0])
         detail = "" if raw[1] is None else str(raw[1])

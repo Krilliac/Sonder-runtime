@@ -1387,7 +1387,7 @@ def run_native_mcp(application, *, input_stream: TextIO | None = None,
                 if len(name) <= 128 and len(candidates) <= 256
                 else []
             )
-            hint = f" (did you mean {', '.join(matches)}?)" if matches else ""
+            hint = f" (did you mean: {', '.join(matches)}?)" if matches else ""
             return {
                 "output": f"unknown native MCP tool: {safe_name}{hint}; {recovery}",
                 "isError": True,

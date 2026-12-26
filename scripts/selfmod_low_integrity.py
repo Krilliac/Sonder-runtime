@@ -15,6 +15,7 @@ import hashlib
 import json
 import os
 from pathlib import Path
+import re
 import shutil
 import subprocess
 import sys
@@ -177,11 +178,10 @@ def _require_protected_not_low_labeled(protected: Sequence[Path]) -> None:
                     label_desc = f"{rid_name} without NO_WRITE_UP"
                 else:
                     label_desc = rid_name
-                unsafe_chars = ('"', "%", "!", "$", "`", "&", "^", ";", "\r", "\n")
                 hint_target = (
-                    "<path>"
-                    if label.endswith("\\") or any(ch in label for ch in unsafe_chars)
-                    else label
+                    label
+                    if re.fullmatch(r"[A-Za-z0-9._-]+", label)
+                    else "<path>"
                 )
                 if is_file:
                     hint = 'icacls "%s" /setintegritylevel M' % hint_target
@@ -190,7 +190,7 @@ def _require_protected_not_low_labeled(protected: Sequence[Path]) -> None:
                 raise RuntimeError(
                     "low-integrity isolation refused: protected %s %s has unsafe "
                     "mandatory label (%s, %s, mask=0x%x); hint: %s"
-                    % (role, label, label_desc, sid_text, mask, hint)
+                    % (role, hint_target, label_desc, sid_text, mask, hint)
                 )
 
 

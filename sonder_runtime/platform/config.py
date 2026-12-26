@@ -1177,7 +1177,7 @@ def _suggest_name(name: str, candidates) -> str:
     matches = difflib.get_close_matches(name, pool, n=3, cutoff=0.6)
     if not matches:
         return ""
-    return f" (did you mean {', '.join(matches)}?)"
+    return f" (did you mean: {', '.join(matches)}?)"
 
 
 def _apply_section(current, section_name: str, raw: dict, errors: list[str]):
@@ -1438,7 +1438,9 @@ def _apply_compute_section(
             where = f"[compute].jobs[{index}]"
             for key in item:
                 if key not in job_keys:
-                    errors.append(f"unknown key {where}.{key}")
+                    errors.append(
+                        f"unknown key {where}.{key}{_suggest_name(key, job_keys)}"
+                    )
             scalar: dict[str, str] = {}
             for key, default in (
                 ("id", ""),
@@ -3145,7 +3147,7 @@ def _apply_overrides(
                 else []
             )
             hint = (
-                f" (did you mean {', '.join(f'{section_name}.{m}' for m in matches)}?)"
+                f" (did you mean: {', '.join(f'{section_name}.{m}' for m in matches)}?)"
                 if matches else ""
             )
             errors.append(f"invalid override key {dotted!r}{hint}")

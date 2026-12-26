@@ -169,10 +169,23 @@ def test_config_unknown_keys_and_overrides_include_actionable_hints(tmp_path):
     with pytest.raises(sonder_config.ConfigError) as exc_toml:
         sonder_config.load_config(toml_path=cfg_file, env={})
     text = str(exc_toml.value)
-    assert "unknown top-level key 'servr' (did you mean server?)" in text
-    assert "unknown key [server].prot (did you mean port?)" in text
-    assert "unknown key [memory_replication].enabeld (did you mean enabled?)" in text
-    assert "unknown key [compute].allow_remot (did you mean allow_remote?)" in text
+    assert "unknown top-level key 'servr' (did you mean: server?)" in text
+    assert "unknown key [server].prot (did you mean: port?)" in text
+    assert "unknown key [memory_replication].enabeld (did you mean: enabled?)" in text
+    assert "unknown key [compute].allow_remot (did you mean: allow_remote?)" in text
+
+    jobs_file = tmp_path / "jobs.toml"
+    jobs_file.write_text(
+        '[[compute.jobs]]\n'
+        'id = "build"\n'
+        'worklod = "cpu"\n',
+        encoding="utf-8",
+    )
+    with pytest.raises(sonder_config.ConfigError) as exc_jobs:
+        sonder_config.load_config(toml_path=jobs_file, env={})
+    assert "unknown key [compute].jobs[0].worklod (did you mean: workload?)" in str(
+        exc_jobs.value
+    )
 
     with pytest.raises(sonder_config.ConfigError) as exc_ovr:
         sonder_config.load_config(
@@ -186,8 +199,8 @@ def test_config_unknown_keys_and_overrides_include_actionable_hints(tmp_path):
             },
         )
     otext = str(exc_ovr.value)
-    assert "invalid override section 'servr' (did you mean server?)" in otext
-    assert "invalid override key 'server.prot' (did you mean server.port?)" in otext
+    assert "invalid override section 'servr' (did you mean: server?)" in otext
+    assert "invalid override key 'server.prot' (did you mean: server.port?)" in otext
     assert "override 'server.port' has invalid value 'abc' (expected int)" in otext
     assert "expected bool (true/false/1/0/yes/no/on/off)" in otext
     assert "expected finite float" in otext
@@ -271,7 +284,7 @@ def test_native_mcp_discovery_hints_recover_without_leaking_hidden_tools(tmp_pat
     legacy_replies = [json.loads(line) for line in legacy_out.getvalue().splitlines()]
     unk_leg = legacy_replies[2]["result"]
     assert unk_leg.get("error") == "unknown_tool", legacy_replies[2]
-    assert "did you mean process_list" in unk_leg["output"]
+    assert "did you mean: process_list" in unk_leg["output"]
     assert "tool_help" in unk_leg["output"]
     unk_long = legacy_replies[3]["result"]
     assert unk_long["error"] == "unknown_tool"
@@ -410,3 +423,278 @@ def test_validated_config_check_and_cli_drain_and_update_status_hints(monkeypatc
     assert cli.cmd_update(SimpleNamespace(update_command="status", json=True)) == 0
     parsed = json.loads(capsys.readouterr().out)
     assert parsed["active_release"] == "r1"
+
+
+# ---------------------------------------------------------------------------
+# 7. Wave-9B R2 minor NITs + Wave-10 doctor --fix-hints & preflight hints
+# ---------------------------------------------------------------------------
+
+def test_tool_registry_pwd_token_redacts_without_cwd_false_positive():
+    with pytest.raises(InvalidInput) as exc_pwd:
+        validate_tool_arguments(
+            {"type": "object", "properties": {"db_pwd": {"const": "hunter2-pwd"}}},
+            {"db_pwd": "wrong"},
+        )
+    assert "hunter2-pwd" not in str(exc_pwd.value)
+    assert "<redacted>" in str(exc_pwd.value)
+
+    with pytest.raises(InvalidInput) as exc_cwd:
+        validate_tool_arguments(
+            {"type": "object", "properties": {"cwd": {"enum": ["/tmp/a", "/tmp/b"]}}},
+            {"cwd": "/tmp/c"},
+        )
+    assert "/tmp/a" in str(exc_cwd.value)
+    assert "<redacted>" not in str(exc_cwd.value)
+
+
+def test_validated_config_check_redacts_url_userinfo():
+    cfg = SimpleNamespace(
+        ollama=SimpleNamespace(url="http://alice:super-secret@127.0.0.1:11434"),
+        inference=SimpleNamespace(url="https://bob:top-secret@127.0.0.1:11437"),
+    )
+    res = validated_config_check(cfg)()
+    assert res["status"] == "ok"
+    assert "super-secret" not in res["detail"]
+    assert "top-secret" not in res["detail"]
+    assert "alice:" not in res["detail"]
+    assert "bob:" not in res["detail"]
+    assert "http://***@127.0.0.1:11434" in res["detail"]
+    assert "https://***@127.0.0.1:11437" in res["detail"]
+
+
+@pytest.mark.parametrize(
+    "falsy_value, expected",
+    [
+        (0, "0"),
+        (False, "False"),
+        ([], "[]"),
+        ({}, "{}"),
+    ],
+)
+def test_doctor_result_and_formatting_preserve_falsy_non_strings(falsy_value, expected):
+    norm = normalize_result(
+        "fallback",
+        {"name": falsy_value, "status": "warn", "detail": falsy_value, "hint": falsy_value},
+    )
+    assert norm == {
+        "name": expected,
+        "status": "warn",
+        "detail": expected,
+        "hint": expected,
+    }
+    rendered = doctor_formatting.render_report({"overall": "warn", "checks": [norm]})
+    assert f"[warn] {expected}  {expected}" in rendered
+    assert f"    hint: {expected}" in rendered
+
+
+@pytest.mark.parametrize("empty_value", [None, "", "   "])
+def test_doctor_result_omits_none_and_blank_hints(empty_value):
+    norm = normalize_result(
+        "fallback",
+        {"name": empty_value, "status": "ok", "detail": None, "hint": empty_value},
+    )
+    assert norm == {"name": "fallback", "status": "ok", "detail": ""}
+
+
+def test_doctor_fix_hints_prioritized_redacted_and_schema_parity(monkeypatch, capsys):
+    secret_tok = "sk-live-secret-token-98765"
+    auth_sec = "auth-super-secret-value-54321"
+    report = {
+        "overall": "fail",
+        "checks": [
+            {"name": "ok_check", "status": "ok", "detail": f"url=http://u:{secret_tok}@127.0.0.1:11437 key={secret_tok} auth={auth_sec}", "hint": "ignore me"},
+            {"name": "skip_check", "status": "skipped", "detail": "skip", "hint": "   "},
+            {
+                "name": "backup",
+                "status": "warn",
+                "detail": "none yet",
+                "hint": "python -m sonder_runtime backup create",
+            },
+            {
+                "name": "schema_epoch",
+                "status": "fail",
+                "detail": f"not adopted ({auth_sec})",
+                "hint": f"connect http://u:{secret_tok}@127.0.0.1:11437 token={secret_tok} Bearer {auth_sec}",
+            },
+            {
+                "name": "embeddings",
+                "status": "warn",
+                "detail": "missing",
+                "hint": "load embed model",
+            },
+            {"name": "no_hint_fail", "status": "fail", "detail": "mystery"},
+        ],
+    }
+
+    fake_cfg = SimpleNamespace(
+        state=SimpleNamespace(home="."),
+        secrets=sonder_config.Secrets(api_key=secret_tok, auth_secret=auth_sec),
+    )
+    monkeypatch.setattr(cli, "_load_config", lambda _args: fake_cfg)
+    monkeypatch.setattr(cli, "_configure_typed_inference_endpoint", lambda *a, **k: None)
+    monkeypatch.setattr(sonder_doctor, "default_checks", list)
+    monkeypatch.setattr(sonder_doctor, "storage_checks", lambda *a, **k: [])
+    monkeypatch.setattr(sonder_doctor, "ollama_checks", lambda *a, **k: [])
+    monkeypatch.setattr(sonder_doctor, "sonder_inference_checks", lambda *a, **k: [])
+    monkeypatch.setattr(sonder_doctor, "schema_check", lambda *a, **k: None)
+    monkeypatch.setattr(sonder_doctor, "schema_epoch_check", lambda *a, **k: None)
+    monkeypatch.setattr(sonder_doctor, "memory_checks", lambda *a, **k: [])
+    monkeypatch.setattr(sonder_doctor, "backup_check", lambda *a, **k: None)
+    monkeypatch.setattr(sonder_doctor, "run_doctor", lambda checks=None: dict(report))
+
+    def _base_args(**overrides):
+        ns = SimpleNamespace(
+            config=None, secrets=None, set=None,
+            skip_ollama=True, skip_inference=True,
+            storage_probe=False, json=False, alert=False, fix_hints=False,
+        )
+        for k, v in overrides.items():
+            setattr(ns, k, v)
+        return ns
+
+    # Omitting --fix-hints leaves JSON contract strictly unchanged.
+    assert cli.cmd_doctor(_base_args(json=True, fix_hints=False)) == 1
+    plain_json = json.loads(capsys.readouterr().out)
+    assert "fix_hints" not in plain_json
+
+    # --json --fix-hints emits prioritized redacted fix_hints and redacts checks[*].detail & hint.
+    assert cli.cmd_doctor(_base_args(json=True, fix_hints=True)) == 1
+    hints_raw = capsys.readouterr().out
+    assert secret_tok not in hints_raw
+    assert auth_sec not in hints_raw
+    hints_json = json.loads(hints_raw)
+    assert [row["name"] for row in hints_json["fix_hints"]] == [
+        "schema_epoch", "backup", "embeddings",
+    ]
+    assert [row["severity"] for row in hints_json["fix_hints"]] == [
+        "fail", "warn", "warn",
+    ]
+    assert "[REDACTED]" in hints_json["fix_hints"][0]["hint"]
+    assert "[REDACTED]" in hints_json["checks"][0]["detail"]
+    assert "hint" not in hints_json["checks"][1], "whitespace-only hint must be dropped"
+
+    # Plain-text --fix-hints renders compact read-only table after the report with zero leaks.
+    assert cli.cmd_doctor(_base_args(json=False, fix_hints=True)) == 1
+    text_out = capsys.readouterr().out
+    assert secret_tok not in text_out
+    assert auth_sec not in text_out
+    assert "Actionable fix hints (read-only; 1 fail, 2 warn):" in text_out
+    idx_fail = text_out.index("Actionable fix hints")
+    assert text_out.index("[FAIL] schema_epoch", idx_fail) < text_out.index("[warn] backup", idx_fail)
+
+    # Empty config.secrets must STILL run pattern-based redaction (no `if secrets:` gate).
+    empty_cfg = SimpleNamespace(
+        state=SimpleNamespace(home="."),
+        secrets=sonder_config.Secrets(api_key="", auth_secret="   "),
+    )
+    monkeypatch.setattr(cli, "_load_config", lambda _args: empty_cfg)
+    pat_report = {
+        "overall": "fail",
+        "checks": [
+            {
+                "name": "p",
+                "status": "fail",
+                "detail": "http://u:pw-pat-999@127.0.0.1:11437 Bearer abcdef123456",
+                "hint": "token=tok-pat-999",
+            },
+        ],
+    }
+    monkeypatch.setattr(sonder_doctor, "run_doctor", lambda checks=None: dict(pat_report))
+    assert cli.cmd_doctor(_base_args(json=True, fix_hints=True)) == 1
+    pat_json_raw = capsys.readouterr().out
+    assert "pw-pat-999" not in pat_json_raw
+    assert "abcdef123456" not in pat_json_raw
+    assert "tok-pat-999" not in pat_json_raw
+
+    # SimpleNamespace secrets double (non-dataclass) must also be scrubbed.
+    ns_cfg = SimpleNamespace(
+        state=SimpleNamespace(home="."),
+        secrets=SimpleNamespace(api_key="", auth_secret=auth_sec, replication_key="rep-sec-123"),
+    )
+    monkeypatch.setattr(cli, "_load_config", lambda _args: ns_cfg)
+    monkeypatch.setattr(
+        sonder_doctor,
+        "run_doctor",
+        lambda checks=None: {"overall": "fail", "checks": [{"name": "n", "status": "fail", "detail": f"{auth_sec} rep-sec-123", "hint": "rep-sec-123"}]},
+    )
+    assert cli.cmd_doctor(_base_args(json=False, fix_hints=True)) == 1
+    ns_text = capsys.readouterr().out
+    assert auth_sec not in ns_text
+    assert "rep-sec-123" not in ns_text
+
+    # Empty fix hints renders cleanly.
+    assert (
+        doctor_formatting.render_fix_hints({"overall": "ok", "checks": [{"name": "a", "status": "ok", "detail": ""}]})
+        == "Actionable fix hints (read-only): none"
+    )
+
+    # ConfigError on doctor prints concise stderr recovery hint.
+    def _raise_cfg(_args):
+        raise sonder_config.ConfigError(["bad config"])
+
+    monkeypatch.setattr(cli, "_load_config", _raise_cfg)
+    assert cli.cmd_doctor(_base_args()) == 2
+    cfg_err = capsys.readouterr().err
+    assert "bad config" in cfg_err
+    assert "hint: fix the configuration error(s) above" in cfg_err
+
+
+def test_doctor_new_hint_emitters_and_preflight_hints(tmp_path, monkeypatch):
+    import sonder_runtime.adapters.persistence.sqlite.bridge_migration as bridge
+    from sonder_runtime.adapters import preflight as preflight_adapter
+
+    # schema_epoch_check: missing and future
+    monkeypatch.setattr(bridge, "check_epoch", lambda _p: None)
+    cfg = SimpleNamespace(state=SimpleNamespace(home=str(tmp_path)), backup=SimpleNamespace(enabled=True))
+    res_missing = sonder_doctor.schema_epoch_check(cfg)()
+    assert res_missing["status"] == "fail"
+    assert res_missing["hint"] == "python -m sonder_runtime migrate --adopt-epoch2"
+
+    monkeypatch.setattr(bridge, "check_epoch", lambda _p: bridge.EPOCH + 1)
+    res_future = sonder_doctor.schema_epoch_check(cfg)()
+    assert res_future["status"] == "fail"
+    assert "upgrade sonder-runtime" in res_future["hint"]
+
+    # _inference_binding invalid provider error must cite real env vars (never fabricated SONDER_PROVIDER).
+    monkeypatch.undo()
+    monkeypatch.setenv("SONDER_MODEL_BACKEND", "not-a-real-backend")
+    _bindings, bind_fail = sonder_doctor._inference_binding()
+    assert _bindings is None and bind_fail is not None and bind_fail["status"] == "fail"
+    assert "SONDER_PROVIDER" not in bind_fail["hint"]
+    assert "SONDER_MODEL_BACKEND" in bind_fail["hint"]
+    assert "SONDER_INFERENCE_FALLBACK" in bind_fail["hint"]
+
+    # _check_sonder_inference: unreachable without fallback -> hint
+    fake_bindings = SimpleNamespace(bound_providers={"sonder_inference"}, fallbacks={})
+    monkeypatch.setattr(sonder_doctor, "_inference_binding", lambda env=None: (fake_bindings, None))
+    fake_gw = SimpleNamespace(readiness=lambda: SimpleNamespace(kind="unreachable", detail="down", synthetic=False))
+    res_si = sonder_doctor._check_sonder_inference(gateway=fake_gw)
+    assert res_si["status"] == "fail"
+    assert res_si["hint"] == "sonder-infer serve"
+
+    # preflight workspace root and inference auth/offline hints
+    bad_root = tmp_path / "missing-ws"
+    ws_cfg = SimpleNamespace(state=SimpleNamespace(home=str(tmp_path), workspace_roots=(str(bad_root),)))
+    ws_results = preflight_adapter._check_state_directories(ws_cfg)
+    ws_check = next(c for c in ws_results if c.name.startswith("workspace_root:"))
+    assert not ws_check.ok and "[state].workspace_roots" in ws_check.detail
+
+    def _raise_401(*_a, **_k):
+        raise urllib.error.HTTPError("http://127.0.0.1:11437/v1/sonder/health", 401, "Unauthorized", {}, None)
+
+    from sonder_runtime.adapters.inference import ollama_endpoint
+
+    monkeypatch.setattr(ollama_endpoint, "open_url", _raise_401)
+    res_401 = preflight_adapter._check_inference_origin(
+        "http://127.0.0.1:11437", name="inference", required=True, timeout=0.5
+    )
+    assert not res_401.ok and "check inference auth token/headers" in res_401.detail
+
+    def _raise_refused(*_a, **_k):
+        raise OSError("connection refused")
+
+    monkeypatch.setattr(ollama_endpoint, "open_url", _raise_refused)
+    res_down = preflight_adapter._check_inference_origin(
+        "http://127.0.0.1:11437", name="inference", required=True, timeout=0.5
+    )
+    assert not res_down.ok and "--skip-ollama" in res_down.detail

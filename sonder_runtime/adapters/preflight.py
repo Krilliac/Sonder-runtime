@@ -38,7 +38,9 @@ def _check_state_directories(config: SonderConfig) -> list[CheckResult]:
                 f"workspace_root:{root}",
                 ok,
                 True,
-                str(path) if ok else f"{path} is not a writable directory",
+                str(path)
+                if ok
+                else f"{path} is not a writable directory; create it or update [state].workspace_roots",
             )
         )
     return results
@@ -75,7 +77,10 @@ def _check_schema_versions(config: SonderConfig) -> list[CheckResult]:
             )
             ok = False
         elif status.pending:
-            detail = f"pending migrations: {list(status.pending)}"
+            detail = (
+                f"pending migrations: {list(status.pending)}; "
+                "run `python -m sonder_runtime migrate`"
+            )
             ok = False
             required = False
         else:
@@ -132,13 +137,30 @@ def _check_inference_origin(
             state = str(payload.get("status") or payload.get("state") or "").strip().lower()
             models = len(payload.get("models") or [])
             if response.status != 200 or state != "ready":
+                hint = (
+                    "; check inference auth token/headers"
+                    if response.status in (401, 403)
+                    else "; inspect sonder-infer health and auth configuration"
+                )
                 return CheckResult(
                     name, False, required,
-                    f"{host}: HTTP {response.status} state={state or 'unknown'}",
+                    f"{host}: HTTP {response.status} state={state or 'unknown'}{hint}",
                 )
             return CheckResult(name, True, required, f"{host}: ready ({models} models)")
+    except urllib.error.HTTPError as exc:
+        hint = (
+            "; check inference auth token/headers"
+            if exc.code in (401, 403)
+            else "; inspect sonder-infer health and auth configuration"
+        )
+        return CheckResult(name, False, required, f"{host}: {exc}{hint}")
     except (urllib.error.URLError, OSError, ValueError) as exc:
-        return CheckResult(name, False, required, f"{host}: {exc}")
+        return CheckResult(
+            name,
+            False,
+            required,
+            f"{host}: {exc}; start `sonder-infer serve` or pass --skip-ollama for offline checks",
+        )
 
 
 def _check_inference(config: SonderConfig, *, timeout: float = 5.0) -> CheckResult:

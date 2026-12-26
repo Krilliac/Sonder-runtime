@@ -514,6 +514,78 @@ def test_supervisor_refuses_low_labeled_protected_path_or_suite_root(tmp_path):
         run_isolated([sys.executable, "-c", "pass"], cwd=tmp_path, timeout=10, protected_paths=[missing])
 
 
+def test_supervisor_low_mic_hint_redacts_shell_metacharacters(tmp_path, monkeypatch):
+    """Unsafe metacharacters in protected path names must be replaced with <path> in icacls hints."""
+    from scripts import selfmod_low_integrity as sli
+    import win32security
+
+    # Real NTFS-creatable filename containing cmd/PowerShell metacharacters.
+    meta_name = "truth&echo^%PATH%!$`hi;.txt"
+    meta_file = tmp_path / meta_name
+    meta_file.write_text("trusted", encoding="utf-8")
+    sli._label(meta_file, "WinLowLabelSid", 0)
+    with pytest.raises(RuntimeError, match="unsafe mandatory label") as exc_real:
+        sli.run_isolated(
+            [sys.executable, "-c", "pass"],
+            cwd=tmp_path,
+            timeout=10,
+            protected_paths=[meta_file],
+        )
+    msg_real = str(exc_real.value)
+    assert 'icacls "<path>" /setintegritylevel M' in msg_real
+    assert f'icacls "{meta_name}"' not in msg_real
+
+    # Also verify non-NTFS characters ('"', '\\r', '\\n', trailing '\\') via mocked metadata.
+    class _FakeSacl:
+        def GetAceCount(self):
+            return 1
+
+        def GetAce(self, _idx):
+            return ((sli._SYSTEM_MANDATORY_LABEL_ACE_TYPE, 0), 0, "LOW")
+
+    class _FakeSd:
+        def GetSecurityDescriptorSacl(self):
+            return _FakeSacl()
+
+    class _FakePath:
+        def __init__(self, name: str, *, is_file: bool = True):
+            self.name = name
+            self.parents = ()
+            self._is_file = is_file
+
+        def exists(self) -> bool:
+            return True
+
+        def is_file(self) -> bool:
+            return self._is_file
+
+        def __str__(self) -> str:
+            return self.name
+
+    monkeypatch.setattr(win32security, "GetNamedSecurityInfo", lambda *_a, **_k: _FakeSd())
+    monkeypatch.setattr(win32security, "ConvertSidToStringSid", lambda _sid: "S-1-16-4096")
+    for unsafe_name in (
+        'bad"name.txt',
+        "bad\nname.txt",
+        "bad\rname.txt",
+        "dir\\",
+        "\u201csmart\u201d.txt",
+        "\u201esmart.txt",
+        "\x1b[31mred\x1b[0m",
+        "\u202eexe.txt",
+    ):
+        fake = _FakePath(unsafe_name, is_file=unsafe_name != "dir\\")
+        with pytest.raises(RuntimeError, match="unsafe mandatory label") as exc_mock:
+            sli._require_protected_not_low_labeled([fake])
+        msg_mock = str(exc_mock.value)
+        assert unsafe_name not in msg_mock
+        hint_part = msg_mock.split("hint: ", 1)[1]
+        if fake.is_file():
+            assert hint_part == 'icacls "<path>" /setintegritylevel M'
+        else:
+            assert hint_part == 'icacls "<path>" /setintegritylevel "(OI)(CI)M"'
+
+
 def test_work_root_is_short_enough_for_nested_test_paths(tmp_path, monkeypatch):
     from scripts import selfmod_low_integrity as sli
 

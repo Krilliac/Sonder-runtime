@@ -395,7 +395,7 @@ def _format_enum_hint(
 
 
 _SENSITIVE_FIELD_TOKENS = (
-    "password", "passwd", "secret", "token", "api_key", "credential",
+    "password", "passwd", "pwd", "secret", "token", "api_key", "credential",
 )
 
 

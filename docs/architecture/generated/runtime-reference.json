@@ -24097,7 +24097,7 @@
     "schemas": 4,
     "tools": 276
   },
-  "digest": "b83365f3c4a988bfa155027fa703b89447f8bdffebfaf0ed44643d00addd2315",
+  "digest": "e1de39c54ba4d210fe397d7738c410d62b35099eb70f40efcfa626af7cadfc01",
   "events": [
     {
       "name": "session.started",
@@ -61292,11 +61292,11 @@
     "runtime/command_catalog.py": "55f0c863b38e1801b0bc5c60b0c997f4c2d6df7251e56798667394652e68e914",
     "runtime/server.py": "fb986ae906c7a8755dc1365b3a57b077803191f944fcff3a49fad97b2320254b",
     "sonder_runtime/application/tools/generated_catalogs.py": "c6c628154532fa13815b9eac8afe5d2594fb2ea3b4eff93ade4432719b142a3a",
-    "sonder_runtime/bootstrap/native_mcp.py": "602c17f6bf9995e5075bcabe701a2ac50e3cce9d5bd7969c94d6f9d0fd9fb23d",
+    "sonder_runtime/bootstrap/native_mcp.py": "18440717f79643f86257cfb7b797d007b4cbd2239729a963f155ebba4469af28",
     "sonder_runtime/domain/common/events.py": "00cef1ef3a8f1add797633486103af8de9864f53a451447133a792422d52a208",
     "sonder_runtime/domain/operational_capabilities.py": "6f8f2083343ac1b0de076cd4d545b5f99602a9916c185bd15d965ffa0c405fe6",
     "sonder_runtime/interfaces/sdk/discovery.py": "db8aeca8dd84d06cbbf834495db30b211956393375676f23899a28685aea015b",
-    "sonder_runtime/platform/config.py": "bab0faeb5a0867002f7b3ca1479e74ee02c4abcaf424c76720d011d3f0227810",
+    "sonder_runtime/platform/config.py": "d4f39e0ddbb17d47e871b2e5df9bb61e4fbd6905558e9da76ebaecee5793ec58",
     "sonder_runtime/platform/memory_replication_config.py": "f9fc0a642812bdc456ac082f0f8c52f051822f0160e16882b634895feb0cea61"
   },
   "tool_source": "server.mcp._tool_manager.list_tools",

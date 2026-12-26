@@ -429,6 +429,9 @@ def cmd_doctor(args) -> int:
     import sonder_doctor
     from sonder_runtime.bootstrap.doctor_formatting import (
         STATUS_FAIL,
+        collect_fix_hints,
+        redact_report,
+        render_fix_hints,
         render_report,
     )
 
@@ -436,6 +439,11 @@ def cmd_doctor(args) -> int:
         config = _load_config(args)
     except sonder_config.ConfigError as exc:
         print(str(exc), file=sys.stderr)
+        print(
+            "hint: fix the configuration error(s) above in sonder.toml or "
+            "--set overrides, then re-run `python -m sonder_runtime doctor`.",
+            file=sys.stderr,
+        )
         return 2
     _configure_typed_inference_endpoint(config, bind_ca_bundle=False)
     checks = sonder_doctor.default_checks()
@@ -472,14 +480,55 @@ def cmd_doctor(args) -> int:
             (name, check) for name, check in checks if name not in skipped_names
         ]
     report = sonder_doctor.run_doctor(checks)
+    show_fix_hints = bool(getattr(args, "fix_hints", False))
+    redact_fn = None
+    if show_fix_hints:
+        import dataclasses
+
+        base_redactor = _redactor_for_config(config)
+        extra_secrets: set[str] = set()
+        secrets_obj = getattr(config, "secrets", None)
+        if secrets_obj is not None:
+            if dataclasses.is_dataclass(secrets_obj) and not isinstance(secrets_obj, type):
+                for item in dataclasses.fields(secrets_obj):
+                    val = getattr(secrets_obj, item.name, "")
+                    if isinstance(val, str) and val.strip():
+                        extra_secrets.add(val)
+            elif isinstance(getattr(secrets_obj, "__dict__", None), dict):
+                for val in vars(secrets_obj).values():
+                    if isinstance(val, str) and val.strip():
+                        extra_secrets.add(val)
+        ordered_extra = tuple(sorted(extra_secrets, key=len, reverse=True))
+
+        def _doctor_redact(text: str) -> str:
+            out = text
+            for val in ordered_extra:
+                if val in out:
+                    out = out.replace(val, "[REDACTED]")
+            return base_redactor.redact(out)
+
+        redact_fn = _doctor_redact
+        report = redact_report(report, redact=redact_fn)
     if args.json:
         if not (args.skip_inference or args.skip_ollama):
             node_report = sonder_doctor.inference_node_payload()
             if node_report is not None:
                 report = {**report, "inference_node": node_report}
+        if show_fix_hints:
+            report = {
+                **report,
+                "fix_hints": collect_fix_hints(report, redact=redact_fn),
+            }
         _emit(report, as_json=True)
     else:
-        print(render_report(report))
+        print(
+            render_report(report, redact=redact_fn)
+            if show_fix_hints
+            else render_report(report)
+        )
+        if show_fix_hints:
+            print()
+            print(render_fix_hints(report, redact=redact_fn))
     if args.alert:
         from sonder_runtime.bootstrap.health_alerts import run_health_alerts
 
@@ -2055,6 +2104,11 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument(
         "--storage-probe", action="store_true",
         help="explicitly run an 8 MiB/5 second state-storage throughput probe",
+    )
+    p.add_argument(
+        "--fix-hints", action="store_true",
+        help="print a prioritized read-only summary table of actionable fix "
+             "hints grouped by severity (adds fix_hints under --json); never mutates state",
     )
     p.add_argument(
         "--alert", action="store_true",
