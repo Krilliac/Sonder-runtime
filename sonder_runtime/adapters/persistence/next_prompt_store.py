@@ -92,6 +92,8 @@ class JsonNextPromptStore:
                     prompt=validated,
                     count=entry.count,
                     last_turn=entry.last_turn,
+                    updated_at=entry.updated_at,
+                    scope_id=entry.scope_id,
                 )
             )
         return safe_entries

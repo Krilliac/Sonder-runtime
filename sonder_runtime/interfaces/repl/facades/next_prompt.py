@@ -61,6 +61,15 @@ def render_predictions(
     return "\n".join(lines)
 
 
+def render_prediction_preview(prediction: PromptPrediction) -> str:
+    """Render one prediction with an optional concise 2-step chain preview."""
+    base = str(prediction.prompt)
+    follow = getattr(prediction, "next_step_preview", None)
+    if isinstance(follow, str) and follow.strip():
+        return f"{base}\nthen: {follow.strip()}"
+    return base
+
+
 def select_prediction(
     predictions: Sequence[PromptPrediction],
     index: int,
@@ -100,6 +109,7 @@ __all__ = [
     "NextCommand",
     "composer_suggestion_texts",
     "parse_next_command",
+    "render_prediction_preview",
     "render_predictions",
     "select_prediction",
 ]

@@ -54,6 +54,7 @@ KEY_MODE_CYCLE = "<mode-cycle>"
 KEY_ALT_1 = "<alt-1>"
 KEY_ALT_2 = "<alt-2>"
 KEY_ALT_3 = "<alt-3>"
+KEY_ALT_N = "<alt-n>"
 MAX_SUGGESTIONS = 3
 
 # handle_key's return values.
@@ -102,6 +103,9 @@ _SS3_KEYS = {
 }
 _ALT_DIGIT_KEYS = {
     "1": KEY_ALT_1, "2": KEY_ALT_2, "3": KEY_ALT_3,
+}
+_ALT_KEYS = {
+    **_ALT_DIGIT_KEYS, "n": KEY_ALT_N, "N": KEY_ALT_N,
 }
 _ALT_INDEX_MAP = {
     KEY_ALT_1: 0, KEY_ALT_2: 1, KEY_ALT_3: 2,
@@ -228,6 +232,15 @@ def _default_argument_hint(buffer: str) -> str:
         return ""
 
 
+def _find_template_slots(text: str) -> tuple[tuple[int, int, str], ...]:
+    """Lazily reuse the pure O(N) ``<slot>`` scanner from ``domain.next_prompt``."""
+    try:
+        mod = importlib.import_module("sonder_runtime.domain.next_prompt")
+        return mod.find_template_slots(text)
+    except Exception:
+        return ()
+
+
 class MenuState:
     """Buffer + highlight for one input line.  No terminal, no I/O.
 
@@ -269,6 +282,7 @@ class MenuState:
         self.suggestions = _sanitize_suggestions(suggestions)
         self.buffer = str(buffer or "")
         self.cursor = len(self.buffer)
+        self.active_slot_span: tuple[int, int] | None = None
         self.selected = 0
         self.dismissed = False
         self.suggestions_dismissed = False
@@ -387,33 +401,89 @@ class MenuState:
         self.selected = 0
         self._visible_row_limit = self.limit
 
+    def _accept_suggestion(self, index: int) -> None:
+        """Populate the buffer from a quick-pick suggestion without submitting.
+
+        When the accepted prompt contains ``<slot>`` placeholders, place the
+        cursor at the start of the first placeholder and mark
+        ``active_slot_span`` so the next typed character or Backspace replaces
+        or clears that placeholder cleanly. Otherwise keep cursor at end.
+        """
+        self.buffer = self.suggestions[index]
+        slots = _find_template_slots(self.buffer)
+        if slots:
+            start, end, _name = slots[0]
+            self.cursor = start
+            self.active_slot_span = (start, end)
+        else:
+            self.cursor = len(self.buffer)
+            self.active_slot_span = None
+        self._reset_selection()
+
+    def _cycle_next_slot(self) -> None:
+        """Jump cursor and ``active_slot_span`` to the next ``<slot>`` (wraps)."""
+        slots = _find_template_slots(self.buffer)
+        if not slots:
+            self.active_slot_span = None
+            return
+        cur = self.cursor
+        chosen = slots[0]
+        for slot in slots:
+            if slot[0] > cur:
+                chosen = slot
+                break
+        self.cursor = chosen[0]
+        self.active_slot_span = (chosen[0], chosen[1])
+
+    def _replace_active_slot(self, text: str) -> bool:
+        """Replace ``active_slot_span`` if intact; returns ``True`` when handled."""
+        span = self.active_slot_span
+        if span is None:
+            return False
+        start, end = span
+        self.active_slot_span = None
+        if 0 <= start < end <= len(self.buffer):
+            self.buffer = self.buffer[:start] + text + self.buffer[end:]
+            self.cursor = start + len(text)
+            return True
+        return False
+
     def handle_key(self, ch: str) -> str:
         if ch == KEY_LEFT:
+            self.active_slot_span = None
             self.cursor = max(0, self.cursor - 1)
             return CONTINUE
         if ch in _ALT_INDEX_MAP:
             if self.suggestions_active:
                 index = _ALT_INDEX_MAP[ch]
                 if index < len(self.suggestions):
-                    self.buffer = self.suggestions[index]
-                    self.cursor = len(self.buffer)
-                    self._reset_selection()
+                    self._accept_suggestion(index)
+            return CONTINUE
+        if ch == KEY_ALT_N:
+            self._cycle_next_slot()
             return CONTINUE
         if ch == KEY_RIGHT:
             if self.suggestions_active and self.cursor == 0:
-                self.buffer = self.suggestions[0]
-                self.cursor = len(self.buffer)
-                self._reset_selection()
+                self._accept_suggestion(0)
                 return CONTINUE
+            self.active_slot_span = None
             self.cursor = min(len(self.buffer), self.cursor + 1)
             return CONTINUE
         if ch == KEY_HOME:
+            self.active_slot_span = None
             self.cursor = 0
             return CONTINUE
         if ch == KEY_END:
+            self.active_slot_span = None
             self.cursor = len(self.buffer)
             return CONTINUE
         if ch == KEY_DELETE:
+            if self._replace_active_slot(""):
+                if not self.buffer:
+                    self.dismissed = False
+                    self.suggestions_dismissed = False
+                self._reset_selection()
+                return CONTINUE
             self.buffer = self.buffer[:self.cursor] + self.buffer[self.cursor + 1:]
             if not self.buffer:
                 self.dismissed = False
@@ -437,6 +507,7 @@ class MenuState:
         if ch == _CTRL_L:
             return CLEAR
         if ch == _CTRL_U:
+            self.active_slot_span = None
             self.buffer = ""
             self.cursor = 0
             self.dismissed = False
@@ -447,6 +518,7 @@ class MenuState:
             # Match common shell/readline behavior: erase whitespace first,
             # then the preceding word, while keeping everything after the
             # cursor untouched for mid-line editing.
+            self.active_slot_span = None
             start = self.cursor
             while start and self.buffer[start - 1].isspace():
                 start -= 1
@@ -462,6 +534,7 @@ class MenuState:
         if ch == _CTRL_K:
             # Delete only the editable suffix; this is especially useful for
             # a recalled long prompt where the cursor was moved to a clause.
+            self.active_slot_span = None
             self.buffer = self.buffer[:self.cursor]
             if not self.buffer:
                 self.dismissed = False
@@ -475,6 +548,7 @@ class MenuState:
             # not "throw away what I typed". On an empty buffer, never set
             # ``self.dismissed`` so repeated Esc presses still allow "/" to
             # open the slash command palette cleanly.
+            self.active_slot_span = None
             if self.buffer == "":
                 self.suggestions_dismissed = True
             else:
@@ -482,6 +556,7 @@ class MenuState:
             self._reset_selection()
             return CONTINUE
         if ch == _TAB:
+            self.active_slot_span = None
             if self.menu_active:
                 entry = self.selection()
                 if entry is not None:
@@ -498,6 +573,12 @@ class MenuState:
                     self._reset_selection()
             return CONTINUE
         if ch in _BACKSPACE:
+            if self._replace_active_slot(""):
+                if not self.buffer:
+                    self.dismissed = False
+                    self.suggestions_dismissed = False
+                self._reset_selection()
+                return CONTINUE
             if self.cursor:
                 self.buffer = self.buffer[:self.cursor - 1] + self.buffer[self.cursor:]
                 self.cursor -= 1
@@ -509,8 +590,9 @@ class MenuState:
             self._reset_selection()
             return CONTINUE
         if len(ch) == 1 and _insertable(ch):
-            self.buffer = self.buffer[:self.cursor] + ch + self.buffer[self.cursor:]
-            self.cursor += 1
+            if not self._replace_active_slot(ch):
+                self.buffer = self.buffer[:self.cursor] + ch + self.buffer[self.cursor:]
+                self.cursor += 1
             self._reset_selection()
             return CONTINUE
         # Unknown control key: ignore it rather than inserting a glyph.
@@ -538,8 +620,9 @@ class MenuState:
         )
         if not clean:
             return
-        self.buffer = self.buffer[:self.cursor] + clean + self.buffer[self.cursor:]
-        self.cursor += len(clean)
+        if not self._replace_active_slot(clean):
+            self.buffer = self.buffer[:self.cursor] + clean + self.buffer[self.cursor:]
+            self.cursor += len(clean)
         self.dismissed = False
         self.suggestions_dismissed = False
         self._reset_selection()
@@ -1057,8 +1140,8 @@ def read_key(getwch, kbhit) -> tuple[str, str]:
     if not _pending(kbhit):
         return KIND_KEY, _ESC
     first = getwch()
-    if first in _ALT_DIGIT_KEYS:
-        return KIND_KEY, _ALT_DIGIT_KEYS[first]
+    if first in _ALT_KEYS:
+        return KIND_KEY, _ALT_KEYS[first]
     if first == "O" and _pending(kbhit):
         # SS3 cursor keys (application cursor mode): ESC O A..D/H/F.
         key = _SS3_KEYS.get(getwch())
@@ -1186,6 +1269,8 @@ def _composer_footer(state: MenuState, stream) -> str:
     if state.suggestions_active:
         count = len(state.suggestions)
         return " Alt+1-%d / Right fill %s Esc hide %s Enter send " % (count, dot, dot)
+    if state.active_slot_span is not None:
+        return " Type to replace slot %s Alt+N next slot %s Enter send " % (dot, dot)
     if state.argument_context:
         return " Enter run %s Up/Down history %s Ctrl+L clear " % (dot, dot)
     return " Enter send %s Ctrl+R search %s Ctrl+L clear " % (dot, dot)

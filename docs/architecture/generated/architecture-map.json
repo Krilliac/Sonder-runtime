@@ -38,7 +38,7 @@
   ],
   "layers": [
     {
-      "file_count": 560,
+      "file_count": 561,
       "name": "adapters",
       "python_files": [
         "sonder_runtime/adapters/__init__.py",
@@ -235,6 +235,7 @@
         "sonder_runtime/adapters/inference/capability_refresh.py",
         "sonder_runtime/adapters/inference/code_infill_gateway.py",
         "sonder_runtime/adapters/inference/context_fit_route.py",
+        "sonder_runtime/adapters/inference/cplm_sidecar.py",
         "sonder_runtime/adapters/inference/exchange_transport.py",
         "sonder_runtime/adapters/inference/external_membership.py",
         "sonder_runtime/adapters/inference/gpu_admission.py",

@@ -6,8 +6,10 @@ the REPL, CLI, and unit tests with sub-millisecond latency.
 """
 from __future__ import annotations
 
+import hashlib
 import math
 import re
+import time
 import unicodedata
 from collections.abc import Iterable, Mapping, Sequence
 from dataclasses import dataclass
@@ -24,6 +26,18 @@ MAX_PROMPT_CHARS = 240
 MAX_REASON_CHARS = 120
 MAX_TOP_K = 5
 DEFAULT_TOP_K = 3
+DEFAULT_HALF_LIFE_DAYS = 14.0
+DEFAULT_PROJECT_BOOST = 1.6
+DEFAULT_CROSS_PROJECT_WEIGHT = 0.55
+DEFAULT_UNSCOPED_PROJECT_WEIGHT = 0.85
+CHAIN_MIN_CONFIDENCE = 0.55
+SCOPE_ID_LEN = 16
+MAX_SLOT_NAME_LEN = 32
+_SECONDS_PER_DAY = 86_400.0
+_SCOPE_HASH_PREFIX = b"sonder-next-prompt-scope-v1:"
+_SLOT_START_CHARS = frozenset("abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ")
+_SLOT_NAME_CHARS = frozenset("abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_-")
+_HEX_LOWER_CHARS = frozenset("0123456789abcdef")
 STORE_SCHEMA = "sonder.next-prompt-transitions.v1"
 OUTCOMES = frozenset({"ok", "error"})
 _JACCARD_DEDUPE_THRESHOLD = 0.75
@@ -100,6 +114,139 @@ _TOOL_FAMILY_MAP: tuple[tuple[str, tuple[str, ...]], ...] = (
 _SOURCE_PRIORITY = {"learned": 0, "rule": 1, "starter": 2}
 
 
+def find_template_slots(text: str) -> tuple[tuple[int, int, str], ...]:
+    """Scan ``<slot_name>`` placeholders in strict single-pass O(N) time (zero regex).
+
+    Recognizes ``<`` followed by an ASCII letter and 0..31 ASCII ``[a-zA-Z0-9_-]``
+    characters and ``>``. Ignores operators such as ``<=``, ``<<``, ``<->``,
+    HTML/XML closing tags ``</...>``, empty ``<>``, digit-only ``<1>``, and
+    double-bracketed ``<<slot>>``.
+    """
+    if not isinstance(text, str) or "<" not in text or ">" not in text:
+        return ()
+    slots: list[tuple[int, int, str]] = []
+    n = len(text)
+    i = 0
+    while i < n:
+        if text[i] != "<":
+            i += 1
+            continue
+        if i > 0 and text[i - 1] == "<":
+            i += 1
+            continue
+        name_start = i + 1
+        if name_start >= n or text[name_start] not in _SLOT_START_CHARS:
+            i += 1
+            continue
+        j = name_start + 1
+        while j < n and text[j] in _SLOT_NAME_CHARS:
+            j += 1
+        name_len = j - name_start
+        if (
+            1 <= name_len <= MAX_SLOT_NAME_LEN
+            and j < n
+            and text[j] == ">"
+            and not (j + 1 < n and text[j + 1] == ">")
+        ):
+            slots.append((i, j + 1, text[name_start:j]))
+            i = j + 1
+            continue
+        i = j
+    return tuple(slots)
+
+
+def _safe_finite_float(value: object) -> float | None:
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        return None
+    try:
+        as_float = float(value)
+    except (TypeError, ValueError, OverflowError):
+        return None
+    return as_float if math.isfinite(as_float) else None
+
+
+def normalize_half_life_days(value: object) -> float:
+    """Return a validated positive finite half-life or ``DEFAULT_HALF_LIFE_DAYS``."""
+    parsed = _safe_finite_float(value)
+    if parsed is None or parsed <= 0.0:
+        return DEFAULT_HALF_LIFE_DAYS
+    return parsed
+
+
+def normalize_project_boost(value: object) -> float:
+    """Return a validated finite project boost >= 1.0 or ``DEFAULT_PROJECT_BOOST``."""
+    parsed = _safe_finite_float(value)
+    if parsed is None or parsed < 0.0:
+        return DEFAULT_PROJECT_BOOST
+    return max(1.0, parsed)
+
+
+def _is_valid_timestamp(value: object) -> bool:
+    as_float = _safe_finite_float(value)
+    return as_float is not None and as_float >= 0.0
+
+
+def compute_recency_decay(
+    updated_at: float | None,
+    *,
+    now_ts: float | None = None,
+    half_life_days: float = DEFAULT_HALF_LIFE_DAYS,
+) -> float:
+    """Compute exponential recency decay ``2^(-max(0, dt) / H)`` fail-closed.
+
+    Negative ``dt`` (clock skew / future timestamp) clamps to ``0.0`` so the
+    weight never exceeds ``1.0``. Non-finite, boolean, overflowing, or negative
+    timestamps and non-finite/non-positive half-lives fail closed to ``0.0``.
+    """
+    hl = _safe_finite_float(half_life_days)
+    if hl is None or hl <= 0.0:
+        return 0.0
+    if updated_at is None:
+        return 1.0
+    ts_val = _safe_finite_float(updated_at)
+    if ts_val is None or ts_val < 0.0:
+        return 0.0
+    current = time.time() if now_ts is None else now_ts
+    now_val = _safe_finite_float(current)
+    if now_val is None:
+        return 0.0
+    delta_seconds = max(0.0, now_val - ts_val)
+    delta_days = delta_seconds / _SECONDS_PER_DAY
+    exponent = -delta_days / hl
+    if exponent < -1022.0:
+        return 0.0
+    try:
+        decay = math.pow(2.0, exponent)
+    except (ValueError, OverflowError):
+        return 0.0
+    if not math.isfinite(decay):
+        return 0.0
+    return max(0.0, min(1.0, decay))
+
+
+def _clean_scope_id(value: object) -> str:
+    if not isinstance(value, str) or len(value) != SCOPE_ID_LEN:
+        return ""
+    if all(ch in _HEX_LOWER_CHARS for ch in value):
+        return value
+    return ""
+
+
+def derive_scope_id(workspace_root: object) -> str:
+    """Derive a privacy-safe 16-hex SHA-256 scope digest from a workspace root.
+
+    Normalizes slashes and trailing separators before hashing with a domain
+    separator so raw filesystem paths and repository names are never stored.
+    """
+    if not isinstance(workspace_root, str):
+        return ""
+    cleaned = workspace_root.strip().replace("\\", "/").rstrip("/").lower()
+    if not cleaned:
+        return ""
+    digest = hashlib.sha256(_SCOPE_HASH_PREFIX + cleaned.encode("utf-8")).hexdigest()
+    return digest[:SCOPE_ID_LEN]
+
+
 @dataclass(frozen=True)
 class PromptPrediction:
     """One ranked, redacted next-prompt prediction."""
@@ -109,6 +256,16 @@ class PromptPrediction:
     confidence: float
     source: str
     intent: str
+    slots: tuple[str, ...] = ()
+    first_slot_span: tuple[int, int] | None = None
+    next_step_preview: str | None = None
+
+    def __post_init__(self) -> None:
+        if not self.slots and self.first_slot_span is None and self.prompt:
+            parsed = find_template_slots(self.prompt)
+            if parsed:
+                object.__setattr__(self, "slots", tuple(item[2] for item in parsed))
+                object.__setattr__(self, "first_slot_span", (parsed[0][0], parsed[0][1]))
 
     def as_dict(self) -> dict[str, object]:
         return {
@@ -117,6 +274,13 @@ class PromptPrediction:
             "confidence": round(float(self.confidence), 3),
             "source": self.source,
             "intent": self.intent,
+            "slots": list(self.slots),
+            "first_slot_span": (
+                [self.first_slot_span[0], self.first_slot_span[1]]
+                if self.first_slot_span is not None
+                else None
+            ),
+            "next_step_preview": self.next_step_preview,
         }
 
 
@@ -128,15 +292,22 @@ class TurnContext:
     last_tool: str = ""
     outcome: str = "ok"
     workspace_hint: str = ""
+    scope_id: str = ""
 
     def normalized_outcome(self) -> str:
         val = str(self.outcome or "ok").strip().lower()
         return val if val in OUTCOMES else "ok"
 
+    def resolved_scope_id(self) -> str:
+        explicit = _clean_scope_id(self.scope_id)
+        if explicit:
+            return explicit
+        return derive_scope_id(self.workspace_hint)
+
 
 @dataclass(frozen=True)
 class TransitionEntry:
-    """One learned ``(prev_intent, outcome, tool_family) -> prompt`` transition."""
+    """One learned ``(prev_intent, outcome, tool_family, scope_id) -> prompt`` transition."""
 
     prev_intent: str
     outcome: str
@@ -145,9 +316,11 @@ class TransitionEntry:
     prompt: str
     count: int = 1
     last_turn: int = 0
+    updated_at: float | None = None
+    scope_id: str = ""
 
     def as_dict(self) -> dict[str, object]:
-        return {
+        payload: dict[str, object] = {
             "prev_intent": self.prev_intent,
             "outcome": self.outcome,
             "tool_family": self.tool_family,
@@ -156,6 +329,12 @@ class TransitionEntry:
             "count": int(self.count),
             "last_turn": int(self.last_turn),
         }
+        if self.updated_at is not None and _is_valid_timestamp(self.updated_at):
+            payload["updated_at"] = round(float(self.updated_at), 3)
+        safe_scope = _clean_scope_id(self.scope_id)
+        if safe_scope:
+            payload["scope_id"] = safe_scope
+        return payload
 
     @classmethod
     def from_dict(
@@ -181,6 +360,13 @@ class TransitionEntry:
             return None
         if count < 1 or count > 1_000_000 or last_turn < 0 or last_turn > 1_000_000_000:
             return None
+        updated_at: float | None = None
+        if "updated_at" in raw and raw.get("updated_at") is not None:
+            raw_ts = raw.get("updated_at")
+            if not _is_valid_timestamp(raw_ts):
+                return None
+            updated_at = float(raw_ts)  # type: ignore[arg-type]
+        scope_id = _clean_scope_id(raw.get("scope_id"))
         return cls(
             prev_intent=prev_intent,
             outcome=outcome,
@@ -189,10 +375,14 @@ class TransitionEntry:
             prompt=prompt,
             count=count,
             last_turn=last_turn,
+            updated_at=updated_at,
+            scope_id=scope_id,
         )
 
 
 def _strip_invisible(text: str, *, replace_with: str = " ") -> str:
+    if text.isascii() and text.isprintable():
+        return text
     return "".join(
         replace_with
         if (ch == "\u034f" or unicodedata.category(ch) in _INVISIBLE_CATS)
@@ -532,15 +722,74 @@ class MarkovTransitionModel:
     ) -> None:
         self.max_transitions = max(1, min(MAX_TRANSITIONS, int(max_transitions)))
         self.turn_counter = max(0, int(turn_counter))
-        self._entries: dict[tuple[str, str, str, str], TransitionEntry] = {}
+        self._entries: dict[tuple[str, str, str, str, str], TransitionEntry] = {}
+        self._by_bucket: dict[tuple[str, str, str], list[TransitionEntry]] = {}
         for entry in entries:
-            key = self._key(entry.prev_intent, entry.outcome, entry.tool_family, entry.prompt)
-            self._entries[key] = entry
+            safe_scope = _clean_scope_id(entry.scope_id)
+            normalized = (
+                entry
+                if safe_scope == entry.scope_id
+                else TransitionEntry(
+                    prev_intent=entry.prev_intent,
+                    outcome=entry.outcome,
+                    tool_family=entry.tool_family,
+                    next_intent=entry.next_intent,
+                    prompt=entry.prompt,
+                    count=entry.count,
+                    last_turn=entry.last_turn,
+                    updated_at=entry.updated_at,
+                    scope_id=safe_scope,
+                )
+            )
+            key = self._key(
+                normalized.prev_intent,
+                normalized.outcome,
+                normalized.tool_family,
+                normalized.scope_id,
+                normalized.prompt,
+            )
+            self._entries[key] = normalized
         self._evict_if_needed()
+        self._rebuild_index()
 
     @staticmethod
-    def _key(prev_intent: str, outcome: str, tool_family: str, prompt: str) -> tuple[str, str, str, str]:
-        return (prev_intent, outcome, tool_family, prompt.casefold())
+    def _key(
+        prev_intent: str,
+        outcome: str,
+        tool_family: str,
+        scope_id: str,
+        prompt: str,
+    ) -> tuple[str, str, str, str, str]:
+        return (prev_intent, outcome, tool_family, scope_id, prompt.casefold())
+
+    def _rebuild_index(self) -> None:
+        index: dict[tuple[str, str, str], list[TransitionEntry]] = {}
+        for entry in self._entries.values():
+            bucket = (entry.outcome, entry.prev_intent, entry.tool_family)
+            index.setdefault(bucket, []).append(entry)
+        self._by_bucket = index
+
+    def _candidate_entries(
+        self,
+        prev_intent: str,
+        outcome: str,
+        tool_family: str,
+    ) -> list[tuple[TransitionEntry, float, str]]:
+        out: list[tuple[TransitionEntry, float, str]] = []
+        exact = self._by_bucket.get((outcome, prev_intent, tool_family), ())
+        exact_label = f"learned: {prev_intent or 'start'}+{outcome}"
+        for entry in exact:
+            out.append((entry, 1.0, exact_label))
+        if prev_intent and tool_family:
+            intent_only = self._by_bucket.get((outcome, prev_intent, ""), ())
+            intent_label = f"learned: {prev_intent}+{outcome}"
+            for entry in intent_only:
+                out.append((entry, 0.6, intent_label))
+            tool_only = self._by_bucket.get((outcome, "", tool_family), ())
+            tool_label = f"learned: tool={tool_family}+{outcome}"
+            for entry in tool_only:
+                out.append((entry, 0.5, tool_label))
+        return out
 
     def __len__(self) -> int:
         return len(self._entries)
@@ -570,6 +819,8 @@ class MarkovTransitionModel:
         next_prompt: str,
         *,
         secret_values: Iterable[str] = (),
+        now_ts: float | None = None,
+        scope_id: str | None = None,
     ) -> bool:
         """Record one sanitized transition; returns ``False`` if refused."""
         safe_prompt = sanitize_transition_prompt(next_prompt, secret_values=secret_values)
@@ -579,11 +830,23 @@ class MarkovTransitionModel:
         outcome = prev_ctx.normalized_outcome()
         tool_family = classify_tool_family(prev_ctx.last_tool)
         next_intent = classify_intent(safe_prompt)
+        resolved_scope = (
+            _clean_scope_id(scope_id)
+            if scope_id is not None
+            else prev_ctx.resolved_scope_id()
+        )
+        safe_ts: float | None
+        if now_ts is None:
+            safe_ts = round(time.time(), 3)
+        elif _is_valid_timestamp(now_ts):
+            safe_ts = round(float(now_ts), 3)
+        else:
+            safe_ts = None
         self.turn_counter += 1
-        key = self._key(prev_intent, outcome, tool_family, safe_prompt)
+        key = self._key(prev_intent, outcome, tool_family, resolved_scope, safe_prompt)
         existing = self._entries.get(key)
         if existing is None:
-            self._entries[key] = TransitionEntry(
+            new_entry = TransitionEntry(
                 prev_intent=prev_intent,
                 outcome=outcome,
                 tool_family=tool_family,
@@ -591,9 +854,11 @@ class MarkovTransitionModel:
                 prompt=safe_prompt,
                 count=1,
                 last_turn=self.turn_counter,
+                updated_at=safe_ts,
+                scope_id=resolved_scope,
             )
         else:
-            self._entries[key] = TransitionEntry(
+            new_entry = TransitionEntry(
                 prev_intent=existing.prev_intent,
                 outcome=existing.outcome,
                 tool_family=existing.tool_family,
@@ -601,8 +866,26 @@ class MarkovTransitionModel:
                 prompt=existing.prompt,
                 count=min(1_000_000, existing.count + 1),
                 last_turn=self.turn_counter,
+                updated_at=safe_ts if safe_ts is not None else existing.updated_at,
+                scope_id=resolved_scope,
             )
-        self._evict_if_needed()
+        prev_len = len(self._entries)
+        self._entries[key] = new_entry
+        if len(self._entries) > self.max_transitions:
+            self._evict_if_needed()
+            self._rebuild_index()
+        elif existing is not None or len(self._entries) != prev_len:
+            bucket = (outcome, prev_intent, tool_family)
+            if existing is None:
+                self._by_bucket.setdefault(bucket, []).append(new_entry)
+            else:
+                rows = self._by_bucket.get(bucket, [])
+                for idx, row in enumerate(rows):
+                    if row is existing:
+                        rows[idx] = new_entry
+                        break
+                else:
+                    self._rebuild_index()
         return True
 
     def score_candidates(
@@ -611,35 +894,76 @@ class MarkovTransitionModel:
         *,
         limit: int = MAX_TOP_K,
         secret_values: Iterable[str] = (),
+        now_ts: float | None = None,
+        half_life_days: float = DEFAULT_HALF_LIFE_DAYS,
+        scope_id: str | None = None,
+        project_boost: float = DEFAULT_PROJECT_BOOST,
     ) -> tuple[PromptPrediction, ...]:
-        """Score learned follow-ups using recency-weighted exact and backoff matches."""
+        """Score learned follow-ups using half-life decay and scope blending."""
         if not self._entries:
             return ()
         prev_intent = classify_intent(ctx.last_prompt)
         outcome = ctx.normalized_outcome()
         tool_family = classify_tool_family(ctx.last_tool)
-        now = max(self.turn_counter, 1)
+        now_turn = max(self.turn_counter, 1)
+        active_scope = (
+            _clean_scope_id(scope_id)
+            if scope_id is not None
+            else ctx.resolved_scope_id()
+        )
+        boost = normalize_project_boost(project_boost)
 
         scores: dict[str, tuple[float, int, str, str, int]] = {}
         total_weight = 0.0
-        for entry in self._entries.values():
-            if entry.outcome != outcome:
-                continue
-            if entry.prev_intent == prev_intent and entry.tool_family == tool_family:
-                match_weight = 1.0
-                label = f"learned: {prev_intent or 'start'}+{outcome}"
-            elif prev_intent and entry.prev_intent == prev_intent and not entry.tool_family:
-                match_weight = 0.6
-                label = f"learned: {prev_intent}+{outcome}"
-            elif tool_family and entry.tool_family == tool_family and not entry.prev_intent:
-                match_weight = 0.5
-                label = f"learned: tool={tool_family}+{outcome}"
+        hl_val = _safe_finite_float(half_life_days)
+        hl_ok = hl_val is not None and hl_val > 0.0
+        inv_hl_sec = (-1.0 / (_SECONDS_PER_DAY * hl_val)) if (hl_ok and hl_val is not None) else 0.0
+        raw_now = time.time() if now_ts is None else now_ts
+        now_parsed = _safe_finite_float(raw_now) if hl_ok else None
+        now_ok = hl_ok and now_parsed is not None
+        now_val = now_parsed if now_parsed is not None else 0.0
+        for entry, match_weight, base_label in self._candidate_entries(prev_intent, outcome, tool_family):
+            updated_at = entry.updated_at
+            if updated_at is not None:
+                if not now_ok:
+                    continue
+                ts_val = _safe_finite_float(updated_at)
+                if ts_val is None or ts_val < 0.0:
+                    continue
+                delta_s = now_val - ts_val
+                if delta_s <= 0.0:
+                    recency = 1.0
+                else:
+                    exponent = delta_s * inv_hl_sec
+                    if exponent < -1022.0:
+                        continue
+                    try:
+                        recency = math.pow(2.0, exponent)
+                    except (ValueError, OverflowError):
+                        continue
+                    if recency <= 0.0 or not math.isfinite(recency):
+                        continue
             else:
+                age = max(0, now_turn - entry.last_turn)
+                recency = math.exp(-age / 250.0)
+            if recency <= 0.0:
                 continue
-            age = max(0, now - entry.last_turn)
-            recency = math.exp(-age / 250.0)
+            if active_scope:
+                if entry.scope_id == active_scope:
+                    scope_weight = boost
+                    label = f"{base_label} [project]"
+                elif not entry.scope_id:
+                    scope_weight = 1.0
+                    label = base_label
+                else:
+                    scope_weight = DEFAULT_CROSS_PROJECT_WEIGHT
+                    label = f"{base_label} [global]"
+            else:
+                scope_weight = 1.0 if not entry.scope_id else DEFAULT_UNSCOPED_PROJECT_WEIGHT
+                label = base_label
+
             freq = 1.0 + math.log1p(entry.count)
-            weight = match_weight * freq * recency
+            weight = match_weight * scope_weight * freq * recency
             total_weight += weight
             key = entry.prompt.casefold()
             cur = scores.get(key)
@@ -716,6 +1040,56 @@ class MarkovTransitionModel:
         )
 
 
+def predict_chain_next(
+    candidate: PromptPrediction,
+    model: MarkovTransitionModel | None = None,
+    *,
+    min_confidence: float = CHAIN_MIN_CONFIDENCE,
+    secret_values: Iterable[str] = (),
+    now_ts: float | None = None,
+    half_life_days: float = DEFAULT_HALF_LIFE_DAYS,
+    scope_id: str | None = None,
+    project_boost: float = DEFAULT_PROJECT_BOOST,
+) -> str | None:
+    """Pure read-only one-hop follow-up lookup for a top prediction candidate."""
+    if not candidate.prompt:
+        return None
+    mc = _safe_finite_float(min_confidence)
+    if mc is None:
+        return None
+    base_tokens = _token_set(candidate.prompt)
+    hop_ctx = TurnContext(
+        last_prompt=candidate.prompt,
+        last_tool="",
+        outcome="ok",
+        scope_id=_clean_scope_id(scope_id) if scope_id is not None else "",
+    )
+    pool: list[PromptPrediction] = []
+    if model is not None:
+        pool.extend(
+            model.score_candidates(
+                hop_ctx,
+                limit=3,
+                secret_values=secret_values,
+                now_ts=now_ts,
+                half_life_days=half_life_days,
+                scope_id=scope_id,
+                project_boost=project_boost,
+            )
+        )
+    pool.extend(predict_deterministic(hop_ctx, secret_values=secret_values))
+    for follow in pool:
+        if float(follow.confidence) < mc:
+            continue
+        safe = sanitize_prompt_candidate(follow.prompt, secret_values=secret_values)
+        if not safe:
+            continue
+        if _jaccard(base_tokens, _token_set(safe)) >= _JACCARD_DEDUPE_THRESHOLD:
+            continue
+        return safe
+    return None
+
+
 def merge_and_dedupe(
     deterministic: Sequence[PromptPrediction],
     learned: Sequence[PromptPrediction],
@@ -745,6 +1119,9 @@ def merge_and_dedupe(
                 confidence=pred.confidence,
                 source=pred.source,
                 intent=pred.intent,
+                slots=pred.slots,
+                first_slot_span=pred.first_slot_span,
+                next_step_preview=pred.next_step_preview,
             )
         )
         chosen_tokens.append(tokens)
@@ -754,11 +1131,16 @@ def merge_and_dedupe(
 
 
 __all__ = [
+    "CHAIN_MIN_CONFIDENCE",
+    "DEFAULT_HALF_LIFE_DAYS",
+    "DEFAULT_PROJECT_BOOST",
     "DEFAULT_TOP_K",
     "MAX_PROMPT_CHARS",
+    "MAX_SLOT_NAME_LEN",
     "MAX_TOP_K",
     "MAX_TRANSITIONS",
     "OUTCOMES",
+    "SCOPE_ID_LEN",
     "STORE_SCHEMA",
     "MarkovTransitionModel",
     "PromptPrediction",
@@ -766,9 +1148,15 @@ __all__ = [
     "TurnContext",
     "classify_intent",
     "classify_tool_family",
+    "compute_recency_decay",
+    "derive_scope_id",
     "extract_safe_target",
+    "find_template_slots",
     "has_credential_assignment",
     "merge_and_dedupe",
+    "normalize_half_life_days",
+    "normalize_project_boost",
+    "predict_chain_next",
     "predict_deterministic",
     "sanitize_prompt_candidate",
     "sanitize_transition_prompt",

@@ -4056,9 +4056,11 @@ def main(*, machine_output=False):
     def _record_next_turn(prompt_text, tool_name="", outcome="ok"):
         try:
             from sonder_runtime.application.prediction import TurnContext
+            from sonder_runtime.domain.next_prompt import derive_scope_id
 
             prev = last_turn_ctx[0]
             svc = _next_prompt_service(for_write=True)
+            scope_id = derive_scope_id(workspace_root)
             if prev is not None and prompt_text and not prompt_text.startswith("/"):
                 svc.observe_turn(prev, prompt_text)
             if prompt_text and not prompt_text.startswith("/"):
@@ -4066,6 +4068,7 @@ def main(*, machine_output=False):
                     last_prompt=prompt_text,
                     last_tool=tool_name,
                     outcome=outcome,
+                    scope_id=scope_id,
                 )
         except Exception:  # noqa: BLE001 - next-prompt learning never breaks a turn
             pass
@@ -4073,8 +4076,9 @@ def main(*, machine_output=False):
     def _composer_suggestions():
         try:
             from sonder_runtime.application.prediction import TurnContext
+            from sonder_runtime.domain.next_prompt import derive_scope_id
 
-            ctx_next = last_turn_ctx[0] or TurnContext()
+            ctx_next = last_turn_ctx[0] or TurnContext(scope_id=derive_scope_id(workspace_root))
             preds = _next_prompt_service(for_write=False).predict(ctx_next, top_k=3)
             return _next_prompt_facade.composer_suggestion_texts(preds, min_confidence=0.55, limit=3)
         except Exception:  # noqa: BLE001 - prediction never blocks input
@@ -4085,8 +4089,9 @@ def main(*, machine_output=False):
             return None
         try:
             from sonder_runtime.application.prediction import TurnContext
+            from sonder_runtime.domain.next_prompt import derive_scope_id
 
-            ctx_next = last_turn_ctx[0] or TurnContext()
+            ctx_next = last_turn_ctx[0] or TurnContext(scope_id=derive_scope_id(workspace_root))
             preds = _next_prompt_service(for_write=False).predict(ctx_next, top_k=3)
             return [item.as_dict() for item in preds]
         except Exception:  # noqa: BLE001 - prediction never breaks turn output
@@ -5199,12 +5204,15 @@ def main(*, machine_output=False):
                         _emit(server.control_command(line, session=session_id, project=project))
                     elif cmd == "/next":
                         from sonder_runtime.application.prediction import TurnContext
+                        from sonder_runtime.domain.next_prompt import derive_scope_id
 
                         parsed_next = _next_prompt_facade.parse_next_command(arg)
                         if parsed_next.action == "usage":
                             _emit(parsed_next.error)
                         else:
-                            ctx_next = last_turn_ctx[0] or TurnContext()
+                            ctx_next = last_turn_ctx[0] or TurnContext(
+                                scope_id=derive_scope_id(workspace_root)
+                            )
                             want_k = 5 if parsed_next.action in ("exec", "preview") else 3
                             preds = _next_prompt_service().predict(ctx_next, top_k=want_k)
                             if parsed_next.action == "list":
@@ -5216,7 +5224,7 @@ def main(*, machine_output=False):
                                 if chosen is None:
                                     _emit(f"no prediction at index {parsed_next.index} ({len(preds)} available)")
                                 else:
-                                    _emit(chosen.prompt)
+                                    _emit(_next_prompt_facade.render_prediction_preview(chosen))
                             elif parsed_next.action == "exec":
                                 import unicodedata
 

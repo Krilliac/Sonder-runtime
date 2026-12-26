@@ -1,0 +1,368 @@
+"""Fast, read-only, header-only Orrery/CPLM sidecar readiness check.
+
+Reads strictly the 8-byte safetensors header length plus the bounded JSON
+header (<= 4 MiB). Never reads tensor body bytes and never calls ``mmap``.
+Refuses symlinks or reparse points pointing outside the sidecar's parent
+directory and scrubs all emitted details and hints.
+"""
+from __future__ import annotations
+
+import json
+import os
+import stat
+import struct
+from collections.abc import Callable, Mapping
+from pathlib import Path
+
+from sonder_runtime.domain.doctor_status import (
+    STATUS_FAIL,
+    STATUS_OK,
+    STATUS_SKIPPED,
+    STATUS_WARN,
+)
+from sonder_runtime.domain.security.redaction import redact_text
+
+MAX_HEADER_BYTES = 4 * 1024 * 1024  # 4 MiB cap
+VALID_LEX_FORMATS = frozenset({"csr_v1", "csr_u32", "dense_v1"})
+REQUIRED_METADATA_KEYS = (
+    "orrery_cplm_dim",
+    "orrery_cplm_use_induction",
+    "orrery_cplm_use_novel_lexical_mem",
+    "orrery_cplm_lex_format",
+)
+ENV_MODEL_PATH = "SONDER_ORRERY_MODEL_PATH"
+ENV_CPLM_SIDECAR = "SONDER_CPLM_SIDECAR_PATH"
+SIDECAR_SUFFIX = ".cplm.safetensors"
+_GATE_TENSOR_NAME = "novel_lex_gate_proj.weight"
+_REPARSE_ATTR = 0x400
+_BOOL_TRUE = frozenset({"true", "1"})
+_BOOL_FALSE = frozenset({"false", "0"})
+
+
+def _reject_nonfinite_constant(token: str) -> None:
+    raise ValueError(f"non-finite JSON constant not allowed: {token}")
+
+
+def _scrub(text: str, redactor: Callable[[str], str] | None) -> str:
+    out = redact_text(text)
+    if redactor is not None:
+        out = redactor(out)
+    return redact_text(out)
+
+
+def _basename(path: Path) -> str:
+    return path.name or "sidecar.cplm.safetensors"
+
+
+def _parse_bool_meta(value: object) -> bool | None:
+    if isinstance(value, bool):
+        return value
+    if isinstance(value, str):
+        lowered = value.strip().lower()
+        if lowered in _BOOL_TRUE:
+            return True
+        if lowered in _BOOL_FALSE:
+            return False
+    return None
+
+
+def _parse_positive_int_meta(value: object) -> int | None:
+    if isinstance(value, bool):
+        return None
+    if isinstance(value, int):
+        return value if value > 0 else None
+    if isinstance(value, str):
+        stripped = value.strip()
+        if stripped.isascii() and stripped.isdigit():
+            parsed = int(stripped)
+            return parsed if parsed > 0 else None
+    return None
+
+
+def _parse_shape(value: object) -> tuple[int, ...] | None:
+    if not isinstance(value, list):
+        return None
+    dims: list[int] = []
+    for item in value:
+        if isinstance(item, bool) or not isinstance(item, int) or item < 0:
+            return None
+        dims.append(item)
+    return tuple(dims)
+
+
+def _resolve_target(
+    config: object | None = None,
+    env: Mapping[str, str] | None = None,
+) -> tuple[Path | None, str]:
+    """Return ``(sidecar_path, source_kind)`` where source_kind is explicit|model|none."""
+    source = os.environ if env is None else env
+    explicit = str(source.get(ENV_CPLM_SIDECAR, "") or "").strip()
+    if explicit:
+        return Path(explicit).expanduser(), "explicit"
+    model_raw = str(source.get(ENV_MODEL_PATH, "") or "").strip()
+    if not model_raw and config is not None:
+        cfg_model = str(getattr(getattr(config, "inference", None), "model", "") or "").strip()
+        if cfg_model.lower().endswith(".gguf") or cfg_model.lower().endswith(SIDECAR_SUFFIX):
+            model_raw = cfg_model
+    if not model_raw:
+        return None, "none"
+    if model_raw.lower().endswith(SIDECAR_SUFFIX):
+        return Path(model_raw).expanduser(), "explicit"
+    return Path(f"{model_raw}{SIDECAR_SUFFIX}").expanduser(), "model"
+
+
+def _format_shape(shape: tuple[int, ...] | None) -> str:
+    if shape is None:
+        return "None"
+    if len(shape) > 8:
+        return f"rank-{len(shape)} shape"
+    return str(shape)
+
+
+def _open_safe_header_fd(path: Path) -> tuple[int | None, int, str]:
+    """Validate path safety (in-parent confinement, no escaping link) and open read-only."""
+    if not path.name.lower().endswith(".safetensors"):
+        return None, 0, "sidecar path must end with .safetensors"
+    try:
+        info = path.lstat()
+    except FileNotFoundError:
+        return None, 0, "missing"
+    except OSError as exc:
+        return None, 0, f"unreadable sidecar ({exc.__class__.__name__})"
+
+    is_junction = hasattr(os.path, "isjunction") and os.path.isjunction(str(path))
+    is_link = (
+        path.is_symlink()
+        or is_junction
+        or stat.S_ISLNK(info.st_mode)
+        or bool(getattr(info, "st_file_attributes", 0) & _REPARSE_ATTR)
+    )
+    try:
+        parent_real = os.path.normcase(os.path.realpath(str(path.parent)))
+        target_real = os.path.normcase(os.path.realpath(str(path)))
+    except OSError as exc:
+        return None, 0, f"cannot resolve sidecar path ({exc.__class__.__name__})"
+    parent_prefix = parent_real.rstrip(os.sep) + os.sep
+    if not target_real.startswith(parent_prefix):
+        if is_link:
+            return None, 0, "symlink or reparse point points outside parent directory"
+        return None, 0, "sidecar resolves outside parent directory"
+
+    flags = (
+        os.O_RDONLY
+        | getattr(os, "O_BINARY", 0)
+        | getattr(os, "O_NOFOLLOW", 0)
+        | getattr(os, "O_NONBLOCK", 0)
+    )
+    try:
+        fd = os.open(target_real, flags)
+    except OSError as exc:
+        return None, 0, f"cannot open sidecar ({exc.__class__.__name__})"
+
+    try:
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode):
+            os.close(fd)
+            return None, 0, "sidecar is not a regular file"
+        return fd, int(st.st_size), ""
+    except OSError as exc:
+        os.close(fd)
+        return None, 0, f"cannot stat sidecar ({exc.__class__.__name__})"
+
+
+def _read_exact(fd: int, count: int) -> bytes:
+    chunks: list[bytes] = []
+    remaining = count
+    while remaining > 0:
+        chunk = os.read(fd, min(65536, remaining))
+        if not chunk:
+            break
+        chunks.append(chunk)
+        remaining -= len(chunk)
+    return b"".join(chunks)
+
+
+def read_safetensors_header_only(path: Path) -> tuple[dict[str, object] | None, str]:
+    """Read and parse only the bounded JSON header of a ``.safetensors`` file."""
+    fd, file_size, error = _open_safe_header_fd(path)
+    if fd is None:
+        return None, error
+    try:
+        if file_size < 8:
+            return None, "truncated safetensors header length"
+        len_bytes = _read_exact(fd, 8)
+        if len(len_bytes) != 8:
+            return None, "truncated safetensors header length"
+        (header_len,) = struct.unpack("<Q", len_bytes)
+        if header_len == 0:
+            return None, "empty safetensors header"
+        if header_len > MAX_HEADER_BYTES:
+            return None, "safetensors header exceeds 4 MiB cap"
+        if 8 + header_len > file_size:
+            return None, "truncated safetensors header body"
+        raw_header = _read_exact(fd, header_len)
+        if len(raw_header) != header_len:
+            return None, "truncated safetensors header body"
+    finally:
+        os.close(fd)
+
+    try:
+        parsed = json.loads(
+            raw_header.decode("utf-8"),
+            parse_constant=_reject_nonfinite_constant,
+        )
+    except (UnicodeDecodeError, json.JSONDecodeError, ValueError, RecursionError) as exc:
+        return None, f"corrupt safetensors header JSON ({exc.__class__.__name__})"
+    if not isinstance(parsed, dict):
+        return None, "safetensors header root must be a JSON object"
+    return parsed, ""
+
+
+def validate_cplm_header(
+    header: Mapping[str, object],
+) -> tuple[list[str], dict[str, object]]:
+    """Validate required CPLM metadata keys and Dirichlet gate projection shape."""
+    errors: list[str] = []
+    meta_raw = header.get("__metadata__")
+    if not isinstance(meta_raw, Mapping):
+        return ["missing __metadata__ object in CPLM header"], {}
+
+    missing = [key for key in REQUIRED_METADATA_KEYS if key not in meta_raw]
+    if missing:
+        errors.append(f"missing required metadata key(s): {', '.join(missing)}")
+
+    dim = _parse_positive_int_meta(meta_raw.get("orrery_cplm_dim"))
+    if "orrery_cplm_dim" in meta_raw and dim is None:
+        errors.append("invalid orrery_cplm_dim (expected positive integer)")
+
+    use_induction = _parse_bool_meta(meta_raw.get("orrery_cplm_use_induction"))
+    if "orrery_cplm_use_induction" in meta_raw and use_induction is None:
+        errors.append("invalid orrery_cplm_use_induction (expected true/false)")
+
+    use_novel_lex = _parse_bool_meta(meta_raw.get("orrery_cplm_use_novel_lexical_mem"))
+    if "orrery_cplm_use_novel_lexical_mem" in meta_raw and use_novel_lex is None:
+        errors.append("invalid orrery_cplm_use_novel_lexical_mem (expected true/false)")
+
+    lex_raw = meta_raw.get("orrery_cplm_lex_format")
+    lex_format = lex_raw.strip() if isinstance(lex_raw, str) else ""
+    if "orrery_cplm_lex_format" in meta_raw and lex_format not in VALID_LEX_FORMATS:
+        errors.append(
+            "invalid orrery_cplm_lex_format (expected one of csr_v1, csr_u32, dense_v1)"
+        )
+
+    use_dirichlet = False
+    dirichlet_valid = True
+    if "orrery_cplm_use_dirichlet_backoff" in meta_raw:
+        parsed_dir = _parse_bool_meta(meta_raw.get("orrery_cplm_use_dirichlet_backoff"))
+        if parsed_dir is None:
+            dirichlet_valid = False
+            errors.append("invalid orrery_cplm_use_dirichlet_backoff (expected true/false)")
+        else:
+            use_dirichlet = parsed_dir
+
+    gate_entry = header.get(_GATE_TENSOR_NAME)
+    if dirichlet_valid and (use_novel_lex is True or gate_entry is not None):
+        expected_shape = (1, 16) if use_dirichlet else (1, 14)
+        if not isinstance(gate_entry, Mapping):
+            if use_novel_lex is True:
+                errors.append(f"missing {_GATE_TENSOR_NAME} tensor header")
+        else:
+            shape = _parse_shape(gate_entry.get("shape"))
+            if shape != expected_shape:
+                flag = "true" if use_dirichlet else "false"
+                errors.append(
+                    f"{_GATE_TENSOR_NAME} shape mismatch: expected {expected_shape} "
+                    f"for orrery_cplm_use_dirichlet_backoff={flag}, got {_format_shape(shape)}"
+                )
+
+    summary: dict[str, object] = {
+        "dim": dim,
+        "lex_format": lex_format,
+        "use_induction": use_induction,
+        "use_novel_lexical_mem": use_novel_lex,
+        "use_dirichlet_backoff": use_dirichlet,
+    }
+    return errors, summary
+
+
+def check_cplm_sidecar(
+    *,
+    config: object | None = None,
+    env: Mapping[str, str] | None = None,
+    redactor: Callable[[str], str] | None = None,
+) -> dict[str, str]:
+    """Inspect configured Orrery/CPLM sidecar header read-only without GPU or mmap."""
+    target, source_kind = _resolve_target(config=config, env=env)
+    if target is None:
+        return {
+            "status": STATUS_SKIPPED,
+            "detail": "no local Orrery GGUF or CPLM sidecar configured",
+        }
+
+    name = _scrub(_basename(target), redactor)
+    header, error = read_safetensors_header_only(target)
+    if error == "missing":
+        if source_kind == "explicit":
+            return {
+                "status": STATUS_WARN,
+                "detail": _scrub(f"configured CPLM sidecar not found: {name}", redactor),
+                "hint": _scrub(
+                    f"verify {ENV_CPLM_SIDECAR} points to an existing .cplm.safetensors sidecar",
+                    redactor,
+                ),
+            }
+        return {
+            "status": STATUS_WARN,
+            "detail": _scrub(f"optional CPLM sidecar not found: {name}", redactor),
+            "hint": _scrub(
+                f"export the .cplm.safetensors sidecar alongside the GGUF model or unset {ENV_MODEL_PATH}",
+                redactor,
+            ),
+        }
+    if header is None:
+        return {
+            "status": STATUS_FAIL,
+            "detail": _scrub(f"CPLM sidecar invalid ({name}): {error}", redactor),
+            "hint": _scrub(
+                "re-export the .cplm.safetensors sidecar as a regular file within the model directory",
+                redactor,
+            ),
+        }
+
+    errors, summary = validate_cplm_header(header)
+    if errors:
+        return {
+            "status": STATUS_FAIL,
+            "detail": _scrub(
+                f"CPLM sidecar schema error ({name}): {'; '.join(errors)}",
+                redactor,
+            ),
+            "hint": _scrub(
+                "re-export the CPLM sidecar with matching orrery_cplm_* metadata and gate projection shape",
+                redactor,
+            ),
+        }
+
+    return {
+        "status": STATUS_OK,
+        "detail": _scrub(
+            f"CPLM sidecar ready ({name}): dim={summary['dim']} "
+            f"lex={summary['lex_format']} induction={summary['use_induction']} "
+            f"novel_lex={summary['use_novel_lexical_mem']} "
+            f"dirichlet={summary['use_dirichlet_backoff']}",
+            redactor,
+        ),
+    }
+
+
+__all__ = [
+    "ENV_CPLM_SIDECAR",
+    "ENV_MODEL_PATH",
+    "MAX_HEADER_BYTES",
+    "REQUIRED_METADATA_KEYS",
+    "SIDECAR_SUFFIX",
+    "VALID_LEX_FORMATS",
+    "check_cplm_sidecar",
+    "read_safetensors_header_only",
+    "validate_cplm_header",
+]

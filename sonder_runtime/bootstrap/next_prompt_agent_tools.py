@@ -259,6 +259,17 @@ def run_next_prompt(arguments: Mapping[str, Any]) -> dict[str, Any]:
                 secret_values=secret_values,
             ):
                 continue
+            safe_preview: str | None = None
+            raw_preview = pred.next_step_preview
+            if isinstance(raw_preview, str) and raw_preview.strip():
+                clean_preview = sanitize_prompt_candidate(raw_preview, secret_values=secret_values)
+                if clean_preview and _passes_output_guards(
+                    clean_preview,
+                    raw_prompt=raw_prompt,
+                    redact_fn=redact_fn,
+                    secret_values=secret_values,
+                ):
+                    safe_preview = clean_preview
             safe_preds.append(
                 PromptPrediction(
                     prompt=candidate,
@@ -266,6 +277,9 @@ def run_next_prompt(arguments: Mapping[str, Any]) -> dict[str, Any]:
                     confidence=pred.confidence,
                     source=pred.source,
                     intent=pred.intent,
+                    slots=pred.slots,
+                    first_slot_span=pred.first_slot_span,
+                    next_step_preview=safe_preview,
                 )
             )
         return {

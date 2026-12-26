@@ -1385,6 +1385,20 @@ def ollama_checks(config) -> list[tuple[str, CheckCallable]]:
     ]
 
 
+def check_cplm_sidecar(*, config=None, env=None, redactor=None) -> dict[str, str]:
+    """Read-only header-only Orrery/CPLM sidecar readiness check."""
+    from sonder_runtime.adapters.inference.cplm_sidecar import (
+        check_cplm_sidecar as _check_cplm_sidecar_impl,
+    )
+
+    return _check_cplm_sidecar_impl(config=config, env=env, redactor=redactor)
+
+
+def cplm_sidecar_check(config=None, *, env=None, redactor=None):
+    """Bind the read-only CPLM sidecar check to one config/env/redactor."""
+    return lambda: check_cplm_sidecar(config=config, env=env, redactor=redactor)
+
+
 def default_checks() -> list[tuple[str, CheckCallable]]:
     """The ordered, read-only checks used when no registry is injected.
 
@@ -1405,6 +1419,7 @@ def default_checks() -> list[tuple[str, CheckCallable]]:
         ("ollama_workers", _check_ollama_workers),
         ("ollama_residency", _check_ollama_residency),
         ("embeddings", _check_embeddings),
+        ("cplm_sidecar", cplm_sidecar_check()),
         ("sonder_inference", _check_sonder_inference),
         ("sonder_inference_scope", _check_sonder_inference_scope),
         ("sonder_inference_gpu", _check_sonder_inference_gpu),

@@ -522,6 +522,11 @@ def cmd_doctor(args) -> int:
     replacements["schema_epoch"] = sonder_doctor.schema_epoch_check(config)
     replacements.update(sonder_doctor.memory_checks(config))
     replacements["backup"] = sonder_doctor.backup_check(config)
+    show_fix_hints = bool(getattr(args, "fix_hints", False))
+    doctor_redactor = _config_redactor(config).redact
+    replacements["cplm_sidecar"] = sonder_doctor.cplm_sidecar_check(
+        config=config, redactor=doctor_redactor,
+    )
     checks = [
         (
             name,
@@ -545,10 +550,9 @@ def cmd_doctor(args) -> int:
             (name, check) for name, check in checks if name not in skipped_names
         ]
     report = sonder_doctor.run_doctor(checks)
-    show_fix_hints = bool(getattr(args, "fix_hints", False))
     redact_fn = None
     if show_fix_hints:
-        redact_fn = _config_redactor(config).redact
+        redact_fn = doctor_redactor
         report = redact_report(report, redact=redact_fn)
     if args.json:
         if not (args.skip_inference or args.skip_ollama):
