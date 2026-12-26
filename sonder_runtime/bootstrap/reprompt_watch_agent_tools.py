@@ -82,6 +82,7 @@ def run_reprompt_watch(
     svc = service if service is not None else _get_default_service()
     try:
         if action == "status":
+            planner_info = svc.planner_forecast()
             return {
                 "ok": True,
                 "schema": REPROMPT_WATCH_SCHEMA,
@@ -89,6 +90,9 @@ def run_reprompt_watch(
                 "watches": list(svc.list_watches()),
                 "pending_wakeups": svc.pending_count(),
                 "dag": svc.dag_status(),
+                "planner_backend": str(planner_info.get("planner_backend") or "p3_factored_ctw"),
+                "planner": planner_info,
+                "prefetch_hint": planner_info.get("prefetch_hint"),
             }
         if action == "dag_status":
             return {

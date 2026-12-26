@@ -174,5 +174,5 @@ def test_server_live_reload_updates_adapter(monkeypatch):
 
 def test_server_uses_application_recall_without_root_import():
     source = inspect.getsource(server._answer)
-    assert "_application().recall.retrieve(" in source
+    assert "_application().recall.retrieve_page(" in source
     assert "recall.recall(" not in source

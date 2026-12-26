@@ -240,6 +240,15 @@ def run_next_prompt(arguments: Mapping[str, Any]) -> dict[str, Any]:
         service = NextPromptService(store=store, redactor=redact_fn)
         ctx = TurnContext(last_prompt=safe_prompt, last_tool=safe_tool, outcome=outcome)
         preds = service.predict(ctx, top_k=top_k, secret_values=secret_values)
+        raw_frontier = arguments.get("frontier_kind")
+        frontier_arg = raw_frontier if isinstance(raw_frontier, str) else None
+        raw_ci = arguments.get("ci_action")
+        ci_arg = raw_ci if isinstance(raw_ci, str) else None
+        action_forecast = service.forecast_action(
+            ctx,
+            frontier_kind=frontier_arg,
+            ci_action=ci_arg,
+        )
         safe_preds: list[PromptPrediction] = []
         for pred in preds:
             candidate = sanitize_prompt_candidate(pred.prompt, secret_values=secret_values)
@@ -289,6 +298,9 @@ def run_next_prompt(arguments: Mapping[str, Any]) -> dict[str, Any]:
             "last_tool": safe_tool,
             "count": len(safe_preds),
             "predictions": [item.as_dict() for item in safe_preds],
+            "planner_backend": str(action_forecast.get("planner_backend") or "p3_factored_ctw"),
+            "action_forecast": action_forecast,
+            "prefetch_hint": action_forecast.get("prefetch_hint"),
         }
     except Exception as exc:  # noqa: BLE001 - a tool reports failures, never crashes MCP
         msg = redact_fn(f"{type(exc).__name__}: {exc}")

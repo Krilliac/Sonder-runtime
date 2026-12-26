@@ -5,9 +5,20 @@ repository layer boundary (zero filesystem, env, or sqlite imports).
 """
 from __future__ import annotations
 
-from collections.abc import Callable, Iterable
+import threading
+from collections.abc import Callable, Iterable, Sequence
 from typing import Protocol
 
+from sonder_runtime.domain.ctw_next_prompt import state_id
+from sonder_runtime.domain.factored_ctw_planner import (
+    ACTIONS,
+    FRONTIERS,
+    FactoredFrontierCtwPlanner,
+    Signal,
+    forecast_summary,
+    infer_frontier_kind,
+    signal_for,
+)
 from sonder_runtime.domain.next_prompt import (
     DEFAULT_HALF_LIFE_DAYS,
     DEFAULT_PROJECT_BOOST,
@@ -48,6 +59,7 @@ class NextPromptService:
         project_boost: float = DEFAULT_PROJECT_BOOST,
         ctw_project_boost: float | None = None,
         clock: Callable[[], float] | None = None,
+        factored_planner: FactoredFrontierCtwPlanner | None = None,
     ) -> None:
         self._store = store
         self._redactor = redactor
@@ -59,6 +71,65 @@ class NextPromptService:
             else None
         )
         self._clock = clock
+        self._factored_planner = (
+            factored_planner if factored_planner is not None else FactoredFrontierCtwPlanner()
+        )
+        self._planner_context: tuple[Signal, ...] = ()
+        self._planner_lock = threading.RLock()
+
+    @property
+    def factored_planner(self) -> FactoredFrontierCtwPlanner:
+        return self._factored_planner
+
+    def forecast_action(
+        self,
+        ctx: TurnContext,
+        *,
+        frontier_kind: str | None = None,
+        ready_nodes: Sequence[str] = (),
+        ci_action: str | None = None,
+        retry_used: bool = False,
+        history: Sequence[Signal] = (),
+    ) -> dict[str, object]:
+        """Return read-only P3 Factored Frontier-Bayes CTW action forecast."""
+        scope_id = ctx.resolved_scope_id()
+        safe_ctx = TurnContext(
+            last_prompt=ctx.last_prompt if self._passes_redactor(ctx.last_prompt) else "",
+            last_tool=ctx.last_tool,
+            outcome=ctx.normalized_outcome(),
+            workspace_hint="",
+            scope_id=scope_id,
+        )
+        frontier = (
+            frontier_kind
+            if isinstance(frontier_kind, str) and frontier_kind in FRONTIERS
+            else infer_frontier_kind(ready_nodes, safe_ctx.last_prompt, safe_ctx.last_tool)
+        )
+        last_state: int | None = (
+            state_id(safe_ctx)
+            if (safe_ctx.last_prompt or safe_ctx.last_tool)
+            else None
+        )
+        sig = signal_for(frontier, ci_action, last_state, retry_used=retry_used)
+        if sig is None:
+            sig = signal_for(frontier, None, last_state, retry_used=retry_used)
+        assert sig is not None  # frontier is guaranteed in FRONTIERS and ci_action=None maps to green
+        with self._planner_lock:
+            if history:
+                bounded_hist = tuple(history[-4:])
+                if sig.last_state is None:
+                    context: tuple[Signal, ...] = (sig,)
+                elif any(item.last_state is None for item in bounded_hist[1:]):
+                    context = (sig,)
+                else:
+                    context = (*bounded_hist, sig)
+            elif self._planner_context and sig.last_state is not None:
+                context = (*self._planner_context[-4:], sig)
+            else:
+                context = (sig,)
+            plan = self._factored_planner.predict(context)
+            cold = self._factored_planner.is_cold
+        return forecast_summary(plan, signal=sig, cold=cold)
 
     def _now(self) -> float | None:
         return self._clock() if self._clock is not None else None
@@ -195,6 +266,11 @@ class NextPromptService:
         next_prompt: str,
         *,
         secret_values: Iterable[str] = (),
+        frontier_kind: str | None = None,
+        ready_nodes: Sequence[str] = (),
+        ci_action: str | None = None,
+        retry_used: bool = False,
+        observed_action: str | None = None,
     ) -> bool:
         """Record a sanitized follow-up transition; refuses secret-bearing prompts."""
         if self._store is None:
@@ -221,6 +297,26 @@ class NextPromptService:
         )
         if recorded:
             self._store.save(model)
+            if isinstance(observed_action, str) and observed_action in ACTIONS:
+                frontier = (
+                    frontier_kind
+                    if isinstance(frontier_kind, str) and frontier_kind in FRONTIERS
+                    else infer_frontier_kind(ready_nodes, safe_prev.last_prompt, safe_prev.last_tool)
+                )
+                prev_state: int | None = (
+                    state_id(safe_prev)
+                    if (safe_prev.last_prompt or safe_prev.last_tool)
+                    else None
+                )
+                sig = signal_for(frontier, ci_action, prev_state, retry_used=retry_used)
+                if sig is not None:
+                    with self._planner_lock:
+                        if not self._planner_context or sig.last_state is None:
+                            ctx_seq: tuple[Signal, ...] = (sig,)
+                        else:
+                            ctx_seq = (*self._planner_context[-4:], sig)
+                        self._factored_planner.observe(ctx_seq, observed_action)
+                        self._planner_context = ctx_seq
         return recorded
 
 

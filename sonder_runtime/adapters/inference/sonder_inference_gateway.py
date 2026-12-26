@@ -329,10 +329,11 @@ TELEMETRY_PATHS = MappingProxyType({
 CAPABILITIES = frozenset({GATEWAY_CAPABILITY_CHAT, GATEWAY_CAPABILITY_FIXED_ENDPOINT})
 STATUS_KEYS = (
     "provider", "state", "healthy", "checked_at", "detail", "capabilities",
-    "base_url", "version", "api_version", "models", "synthetic", "identity",
+    "base_url", "base_url_source", "version", "api_version", "models", "synthetic", "identity",
     "telemetry", "fallback", "fallback_count", "tier_models",
     "busy", "workers", "tier_context", "node_health", "prefix_locality",
 )
+_ALLOWED_BASE_URL_SOURCES = frozenset({"env", "ready_file", "default", "private_worker"})
 
 _BIND_ADDRESS_REWRITES = {"0.0.0.0": "127.0.0.1", "::": "::1"}
 _MODEL_ID = re.compile(r"[^\s]{1,128}\Z")
@@ -3563,6 +3564,12 @@ class SonderInferenceGateway(OpenAICompatibleGateway):
         try:
             settings = self.settings()
             entry["base_url"] = settings.display_base_url
+            raw_source = getattr(settings, "base_url_source", None)
+            entry["base_url_source"] = (
+                raw_source
+                if isinstance(raw_source, str) and raw_source in _ALLOWED_BASE_URL_SOURCES
+                else "unknown"
+            )
             entry["tier_models"] = self._tier_models(settings)
             if settings.workers:
                 entry["workers"] = self._workers_status(settings)

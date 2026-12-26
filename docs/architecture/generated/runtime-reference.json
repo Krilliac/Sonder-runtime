@@ -24420,7 +24420,7 @@
     "schemas": 4,
     "tools": 278
   },
-  "digest": "16b3a0c183fbc24d9267b03738af70e67e00e4f6b1cdbfaae98cc3add32a1274",
+  "digest": "8ca8d2436f37c4d4a7f4290eb5e920fcf9d8909d27c4e5e0e6d18cc7e002162b",
   "events": [
     {
       "name": "session.started",
@@ -62206,7 +62206,7 @@
   },
   "sources": {
     "runtime/command_catalog.py": "55f0c863b38e1801b0bc5c60b0c997f4c2d6df7251e56798667394652e68e914",
-    "runtime/server.py": "392874e8806bbf2acea29ec61eed2f38860302f0bbf36abdacf1627aade7c2db",
+    "runtime/server.py": "bed20bcd8b8f8af71cd77253a8eb1d767d64686421a3c8b9ef5e2fdf02346981",
     "sonder_runtime/application/tools/generated_catalogs.py": "1989c564e4154059c629ef13a5d3a8538536c55a3ab7e170782633b8e463c686",
     "sonder_runtime/bootstrap/native_mcp.py": "000eefd3d60ac413c210b69bfac94541cfa05c02346d3f096b4fcc3d59ab0646",
     "sonder_runtime/domain/common/events.py": "00cef1ef3a8f1add797633486103af8de9864f53a451447133a792422d52a208",

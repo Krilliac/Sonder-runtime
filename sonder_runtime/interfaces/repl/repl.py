@@ -5290,11 +5290,18 @@ def main(*, machine_output=False):
                                 scope_id=derive_scope_id(workspace_root)
                             )
                             want_k = 5 if parsed_next.action in ("exec", "preview") else 3
-                            preds = _next_prompt_service().predict(ctx_next, top_k=want_k)
-                            if parsed_next.action == "list":
-                                _emit(_next_prompt_facade.render_predictions(preds))
-                            elif parsed_next.action == "json":
-                                _emit(_next_prompt_facade.render_predictions(preds, as_json=True))
+                            next_svc = _next_prompt_service()
+                            preds = next_svc.predict(ctx_next, top_k=want_k)
+                            if parsed_next.action in ("list", "json"):
+                                dag_ready = tuple(reprompt_service.dag_status().get("ready") or ())
+                                forecast = next_svc.forecast_action(ctx_next, ready_nodes=dag_ready)
+                                _emit(
+                                    _next_prompt_facade.render_predictions(
+                                        preds,
+                                        as_json=(parsed_next.action == "json"),
+                                        forecast=forecast,
+                                    )
+                                )
                             elif parsed_next.action == "preview":
                                 chosen = _next_prompt_facade.select_prediction(preds, parsed_next.index or 0)
                                 if chosen is None:

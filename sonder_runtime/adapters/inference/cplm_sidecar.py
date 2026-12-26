@@ -23,7 +23,10 @@ from sonder_runtime.domain.doctor_status import (
 from sonder_runtime.domain.security.redaction import redact_text
 
 MAX_HEADER_BYTES = 4 * 1024 * 1024  # 4 MiB cap
-VALID_LEX_FORMATS = frozenset({"csr_v1", "csr_u32", "dense_v1"})
+MAX_RANS_BLOB_BYTES = 16 * 1024 * 1024  # 16 MiB cap
+RANS_V1_MAGIC = b"OCSR14\x00\x01"
+RANS_V1_TENSOR_NAME = "cplm_head.lex_rans_v1_blob"
+VALID_LEX_FORMATS = frozenset({"csr_v1", "csr_u32", "dense_v1", "rans_v1"})
 REQUIRED_METADATA_KEYS = (
     "orrery_cplm_dim",
     "orrery_cplm_use_induction",
@@ -33,10 +36,70 @@ REQUIRED_METADATA_KEYS = (
 ENV_MODEL_PATH = "SONDER_ORRERY_MODEL_PATH"
 ENV_CPLM_SIDECAR = "SONDER_CPLM_SIDECAR_PATH"
 SIDECAR_SUFFIX = ".cplm.safetensors"
-_GATE_TENSOR_NAME = "novel_lex_gate_proj.weight"
+_GATE_TENSOR_NAME = "cplm_head.novel_lex_gate_proj.weight"
+_LEGACY_GATE_TENSOR_NAME = "novel_lex_gate_proj.weight"
+_FORBIDDEN_RANS_MORPH_TENSORS = frozenset({
+    "cplm_head.morph_stem_of_tok",
+    "cplm_head.morph_indptr",
+    "cplm_head.morph_members",
+    "morph_stem_of_tok",
+    "morph_indptr",
+    "morph_members",
+})
+_OPTIONAL_RANS_SHA256_KEYS = (
+    "orrery_cplm_lex_receipt_sha256",
+    "orrery_cplm_lex_rans_blob_sha256",
+    "orrery_cplm_lex_rans_tokenizer_sha256",
+    "orrery_cplm_lex_content_sha256",
+)
 _REPARSE_ATTR = 0x400
 _BOOL_TRUE = frozenset({"true", "1"})
 _BOOL_FALSE = frozenset({"false", "0"})
+_HEX_LOWER = frozenset("0123456789abcdef")
+
+
+def _is_sha256_hex(value: object) -> bool:
+    return (
+        isinstance(value, str)
+        and value.isascii()
+        and len(value) == 64
+        and _HEX_LOWER.issuperset(value.lower())
+    )
+
+
+def _expected_novel_lex_gate_width(
+    *,
+    use_dirichlet_backoff: bool = False,
+    use_mkn_backoff: bool = False,
+    use_skip_bigram: bool = False,
+    use_rich_lex_gate: bool = False,
+) -> int:
+    """Exact ``CPLMPointerHead.novel_lex_gate_proj`` input width (base 12 + mode extras)."""
+    del use_mkn_backoff  # cardinality-only M1/M3 and raw B3 share 2/3 extras; rich adds 6/9
+    if use_dirichlet_backoff:
+        extra = 6 if use_skip_bigram else 4
+        if use_rich_lex_gate:
+            extra += 3 if use_skip_bigram else 2
+        return 12 + extra
+    if use_rich_lex_gate:
+        return 12 + (9 if use_skip_bigram else 6)
+    return 12 + (3 if use_skip_bigram else 2)
+
+
+def _parse_data_offsets(value: object) -> tuple[int, int] | None:
+    if not isinstance(value, list) or len(value) != 2:
+        return None
+    start, end = value[0], value[1]
+    if (
+        isinstance(start, bool)
+        or isinstance(end, bool)
+        or not isinstance(start, int)
+        or not isinstance(end, int)
+        or start < 0
+        or end <= start
+    ):
+        return None
+    return start, end
 
 
 def _reject_nonfinite_constant(token: str) -> None:
@@ -73,8 +136,11 @@ def _parse_positive_int_meta(value: object) -> int | None:
         return value if value > 0 else None
     if isinstance(value, str):
         stripped = value.strip()
-        if stripped.isascii() and stripped.isdigit():
-            parsed = int(stripped)
+        if 1 <= len(stripped) <= 32 and stripped.isascii() and stripped.isdigit():
+            try:
+                parsed = int(stripped)
+            except ValueError:
+                return None
             return parsed if parsed > 0 else None
     return None
 
@@ -182,46 +248,170 @@ def _read_exact(fd: int, count: int) -> bytes:
     return b"".join(chunks)
 
 
-def read_safetensors_header_only(path: Path) -> tuple[dict[str, object] | None, str]:
-    """Read and parse only the bounded JSON header of a ``.safetensors`` file."""
+def _read_header_and_rans_prefix(
+    path: Path,
+) -> tuple[dict[str, object] | None, bytes | None, int, int, str]:
+    """Read header and (for ``rans_v1``) peek only 8 magic bytes on the same fd."""
     fd, file_size, error = _open_safe_header_fd(path)
     if fd is None:
-        return None, error
+        return None, None, 0, 0, error
+    rans_prefix: bytes | None = None
+    header_len = 0
     try:
         if file_size < 8:
-            return None, "truncated safetensors header length"
+            return None, None, 0, file_size, "truncated safetensors header length"
         len_bytes = _read_exact(fd, 8)
         if len(len_bytes) != 8:
-            return None, "truncated safetensors header length"
+            return None, None, 0, file_size, "truncated safetensors header length"
         (header_len,) = struct.unpack("<Q", len_bytes)
         if header_len == 0:
-            return None, "empty safetensors header"
+            return None, None, 0, file_size, "empty safetensors header"
         if header_len > MAX_HEADER_BYTES:
-            return None, "safetensors header exceeds 4 MiB cap"
+            return None, None, 0, file_size, "safetensors header exceeds 4 MiB cap"
         if 8 + header_len > file_size:
-            return None, "truncated safetensors header body"
+            return None, None, 0, file_size, "truncated safetensors header body"
         raw_header = _read_exact(fd, header_len)
         if len(raw_header) != header_len:
-            return None, "truncated safetensors header body"
+            return None, None, 0, file_size, "truncated safetensors header body"
+        try:
+            parsed = json.loads(
+                raw_header.decode("utf-8"),
+                parse_constant=_reject_nonfinite_constant,
+            )
+        except (UnicodeDecodeError, json.JSONDecodeError, ValueError, RecursionError) as exc:
+            return None, None, 0, file_size, f"corrupt safetensors header JSON ({exc.__class__.__name__})"
+        if not isinstance(parsed, dict):
+            return None, None, 0, file_size, "safetensors header root must be a JSON object"
+        meta_raw = parsed.get("__metadata__")
+        lex_raw = meta_raw.get("orrery_cplm_lex_format") if isinstance(meta_raw, Mapping) else None
+        if isinstance(lex_raw, str) and lex_raw.strip() == "rans_v1":
+            blob_entry = parsed.get(RANS_V1_TENSOR_NAME)
+            offsets = (
+                _parse_data_offsets(blob_entry.get("data_offsets"))
+                if isinstance(blob_entry, Mapping)
+                else None
+            )
+            if offsets is not None:
+                start, end = offsets
+                span = end - start
+                if 8 <= span <= MAX_RANS_BLOB_BYTES and 8 + header_len + end <= file_size:
+                    os.lseek(fd, 8 + header_len + start, os.SEEK_SET)
+                    rans_prefix = _read_exact(fd, len(RANS_V1_MAGIC))
+        return parsed, rans_prefix, header_len, file_size, ""
     finally:
         os.close(fd)
 
-    try:
-        parsed = json.loads(
-            raw_header.decode("utf-8"),
-            parse_constant=_reject_nonfinite_constant,
+
+def read_safetensors_header_only(path: Path) -> tuple[dict[str, object] | None, str]:
+    """Read and parse only the bounded JSON header of a ``.safetensors`` file."""
+    parsed, _prefix, _hlen, _fsize, error = _read_header_and_rans_prefix(path)
+    return parsed, error
+
+
+def _validate_rans_v1(
+    header: Mapping[str, object],
+    meta_raw: Mapping[object, object],
+    *,
+    rans_prefix: bytes | None = None,
+    header_len: int | None = None,
+    file_size: int | None = None,
+) -> tuple[list[str], dict[str, object]]:
+    errors: list[str] = []
+    blob_entry = header.get(RANS_V1_TENSOR_NAME)
+    blob_bytes: int | None = None
+    if not isinstance(blob_entry, Mapping):
+        errors.append(f"missing {RANS_V1_TENSOR_NAME} tensor header for rans_v1")
+    else:
+        if blob_entry.get("dtype") != "U8":
+            errors.append(f"{RANS_V1_TENSOR_NAME} dtype must be U8 for rans_v1")
+        shape = _parse_shape(blob_entry.get("shape"))
+        if shape is None or len(shape) != 1 or shape[0] < 1 or shape[0] > MAX_RANS_BLOB_BYTES:
+            errors.append(
+                f"{RANS_V1_TENSOR_NAME} shape must be 1D [1..{MAX_RANS_BLOB_BYTES}] for rans_v1"
+            )
+        else:
+            blob_bytes = shape[0]
+        offsets = _parse_data_offsets(blob_entry.get("data_offsets"))
+        if offsets is None:
+            errors.append(f"{RANS_V1_TENSOR_NAME} has invalid data_offsets for rans_v1")
+        else:
+            start, end = offsets
+            span = end - start
+            if blob_bytes is not None and span != blob_bytes:
+                errors.append(
+                    f"{RANS_V1_TENSOR_NAME} data_offsets span ({span}) != shape ({blob_bytes})"
+                )
+            if span > MAX_RANS_BLOB_BYTES:
+                errors.append(
+                    f"{RANS_V1_TENSOR_NAME} exceeds {MAX_RANS_BLOB_BYTES} byte cap"
+                )
+            if header_len is not None and file_size is not None and 8 + header_len + end > file_size:
+                errors.append(f"{RANS_V1_TENSOR_NAME} data_offsets exceed file size")
+
+    raw_bytes = _parse_positive_int_meta(meta_raw.get("orrery_cplm_lex_rans_raw_bytes"))
+    if raw_bytes is None or raw_bytes > MAX_RANS_BLOB_BYTES:
+        errors.append(
+            f"invalid orrery_cplm_lex_rans_raw_bytes (expected integer 1..{MAX_RANS_BLOB_BYTES})"
         )
-    except (UnicodeDecodeError, json.JSONDecodeError, ValueError, RecursionError) as exc:
-        return None, f"corrupt safetensors header JSON ({exc.__class__.__name__})"
-    if not isinstance(parsed, dict):
-        return None, "safetensors header root must be a JSON object"
-    return parsed, ""
+
+    payload_sha = meta_raw.get("orrery_cplm_lex_rans_payload_sha256")
+    if not _is_sha256_hex(payload_sha):
+        errors.append(
+            "invalid orrery_cplm_lex_rans_payload_sha256 (expected 64-char hex SHA-256)"
+        )
+
+    receipt_valid = False
+    for sha_key in _OPTIONAL_RANS_SHA256_KEYS:
+        if sha_key in meta_raw:
+            sha_val = meta_raw.get(sha_key)
+            if not _is_sha256_hex(sha_val):
+                errors.append(
+                    f"invalid {sha_key} (expected 64-char hex SHA-256)"
+                )
+            elif sha_key == "orrery_cplm_lex_receipt_sha256":
+                receipt_valid = True
+
+    unexpected_lex = sorted(
+        key
+        for key in header
+        if isinstance(key, str)
+        and key != RANS_V1_TENSOR_NAME
+        and (
+            key.startswith("lex_")
+            or key.startswith("cplm_head.lex_")
+            or key in _FORBIDDEN_RANS_MORPH_TENSORS
+        )
+    )
+    if unexpected_lex:
+        errors.append(
+            f"unexpected lexical/packed-stem tensor(s) in rans_v1 sidecar: {', '.join(unexpected_lex[:4])}"
+        )
+
+    rans_magic_ok: bool | None = None
+    if rans_prefix is not None:
+        rans_magic_ok = rans_prefix == RANS_V1_MAGIC
+        if not rans_magic_ok:
+            errors.append(f"{RANS_V1_TENSOR_NAME} magic mismatch (expected OCSR14 v1 header)")
+    elif file_size is not None and not errors:
+        rans_magic_ok = False
+        errors.append(f"{RANS_V1_TENSOR_NAME} magic header unreadable or truncated")
+
+    return errors, {
+        "rans_blob_bytes": blob_bytes,
+        "rans_raw_bytes": raw_bytes,
+        "rans_magic_ok": rans_magic_ok,
+        "has_receipt_sha256": receipt_valid,
+    }
 
 
 def validate_cplm_header(
     header: Mapping[str, object],
+    *,
+    rans_prefix: bytes | None = None,
+    header_len: int | None = None,
+    file_size: int | None = None,
 ) -> tuple[list[str], dict[str, object]]:
-    """Validate required CPLM metadata keys and Dirichlet gate projection shape."""
+    """Validate required CPLM metadata keys, Dirichlet gate shape, and optional ``rans_v1``."""
     errors: list[str] = []
     meta_raw = header.get("__metadata__")
     if not isinstance(meta_raw, Mapping):
@@ -247,41 +437,76 @@ def validate_cplm_header(
     lex_format = lex_raw.strip() if isinstance(lex_raw, str) else ""
     if "orrery_cplm_lex_format" in meta_raw and lex_format not in VALID_LEX_FORMATS:
         errors.append(
-            "invalid orrery_cplm_lex_format (expected one of csr_v1, csr_u32, dense_v1)"
+            "invalid orrery_cplm_lex_format (expected one of csr_v1, csr_u32, dense_v1, rans_v1)"
         )
 
-    use_dirichlet = False
-    dirichlet_valid = True
-    if "orrery_cplm_use_dirichlet_backoff" in meta_raw:
-        parsed_dir = _parse_bool_meta(meta_raw.get("orrery_cplm_use_dirichlet_backoff"))
-        if parsed_dir is None:
-            dirichlet_valid = False
-            errors.append("invalid orrery_cplm_use_dirichlet_backoff (expected true/false)")
-        else:
-            use_dirichlet = parsed_dir
+    def _read_opt_bool(key: str) -> tuple[bool, bool]:
+        if key not in meta_raw:
+            return False, True
+        parsed_flag = _parse_bool_meta(meta_raw.get(key))
+        if parsed_flag is None:
+            errors.append(f"invalid {key} (expected true/false)")
+            return False, False
+        return parsed_flag, True
 
+    use_uncertainty, uncertainty_ok = _read_opt_bool("orrery_cplm_use_uncertainty_gate")
+    use_dirichlet, dirichlet_valid = _read_opt_bool("orrery_cplm_use_dirichlet_backoff")
+    use_mkn, mkn_ok = _read_opt_bool("orrery_cplm_use_mkn_backoff")
+    use_skip_bigram, skip_ok = _read_opt_bool("orrery_cplm_use_skip_bigram")
+    use_rich_lex_gate, rich_ok = _read_opt_bool("orrery_cplm_use_rich_lex_gate")
+    gate_flags_valid = uncertainty_ok and dirichlet_valid and mkn_ok and skip_ok and rich_ok
+    if use_dirichlet and use_mkn:
+        gate_flags_valid = False
+        errors.append(
+            "conflicting metadata: orrery_cplm_use_dirichlet_backoff and orrery_cplm_use_mkn_backoff are mutually exclusive"
+        )
+
+    gate_tensor_name = _GATE_TENSOR_NAME
     gate_entry = header.get(_GATE_TENSOR_NAME)
-    if dirichlet_valid and (use_novel_lex is True or gate_entry is not None):
-        expected_shape = (1, 16) if use_dirichlet else (1, 14)
+    if gate_entry is None and _LEGACY_GATE_TENSOR_NAME in header:
+        gate_tensor_name = _LEGACY_GATE_TENSOR_NAME
+        gate_entry = header.get(_LEGACY_GATE_TENSOR_NAME)
+    if gate_flags_valid and (use_novel_lex is True or gate_entry is not None):
+        expected_width = _expected_novel_lex_gate_width(
+            use_dirichlet_backoff=use_dirichlet,
+            use_mkn_backoff=use_mkn,
+            use_skip_bigram=use_skip_bigram,
+            use_rich_lex_gate=use_rich_lex_gate,
+        )
+        expected_shape = (1, expected_width)
         if not isinstance(gate_entry, Mapping):
             if use_novel_lex is True:
                 errors.append(f"missing {_GATE_TENSOR_NAME} tensor header")
         else:
             shape = _parse_shape(gate_entry.get("shape"))
             if shape != expected_shape:
-                flag = "true" if use_dirichlet else "false"
                 errors.append(
-                    f"{_GATE_TENSOR_NAME} shape mismatch: expected {expected_shape} "
-                    f"for orrery_cplm_use_dirichlet_backoff={flag}, got {_format_shape(shape)}"
+                    f"{gate_tensor_name} shape mismatch: expected {expected_shape} "
+                    f"(dirichlet={use_dirichlet}, mkn={use_mkn}, skip={use_skip_bigram}, "
+                    f"rich={use_rich_lex_gate}), got {_format_shape(shape)}"
                 )
 
     summary: dict[str, object] = {
         "dim": dim,
         "lex_format": lex_format,
         "use_induction": use_induction,
+        "use_uncertainty_gate": use_uncertainty,
         "use_novel_lexical_mem": use_novel_lex,
         "use_dirichlet_backoff": use_dirichlet,
+        "use_mkn_backoff": use_mkn,
+        "use_skip_bigram": use_skip_bigram,
+        "use_rich_lex_gate": use_rich_lex_gate,
     }
+    if lex_format == "rans_v1":
+        rans_errors, rans_summary = _validate_rans_v1(
+            header,
+            meta_raw,
+            rans_prefix=rans_prefix,
+            header_len=header_len,
+            file_size=file_size,
+        )
+        errors.extend(rans_errors)
+        summary.update(rans_summary)
     return errors, summary
 
 
@@ -300,7 +525,7 @@ def check_cplm_sidecar(
         }
 
     name = _scrub(_basename(target), redactor)
-    header, error = read_safetensors_header_only(target)
+    header, rans_prefix, header_len, file_size, error = _read_header_and_rans_prefix(target)
     if error == "missing":
         if source_kind == "explicit":
             return {
@@ -329,7 +554,12 @@ def check_cplm_sidecar(
             ),
         }
 
-    errors, summary = validate_cplm_header(header)
+    errors, summary = validate_cplm_header(
+        header,
+        rans_prefix=rans_prefix,
+        header_len=header_len,
+        file_size=file_size,
+    )
     if errors:
         return {
             "status": STATUS_FAIL,
@@ -343,15 +573,21 @@ def check_cplm_sidecar(
             ),
         }
 
+    detail = (
+        f"CPLM sidecar ready ({name}): dim={summary['dim']} "
+        f"lex={summary['lex_format']} induction={summary['use_induction']} "
+        f"novel_lex={summary['use_novel_lexical_mem']} "
+        f"dirichlet={summary['use_dirichlet_backoff']}"
+    )
+    if summary.get("lex_format") == "rans_v1":
+        detail += (
+            f" rans_raw_bytes={summary.get('rans_raw_bytes')}"
+            f" rans_magic_ok={summary.get('rans_magic_ok')}"
+            f" receipt={summary.get('has_receipt_sha256')}"
+        )
     return {
         "status": STATUS_OK,
-        "detail": _scrub(
-            f"CPLM sidecar ready ({name}): dim={summary['dim']} "
-            f"lex={summary['lex_format']} induction={summary['use_induction']} "
-            f"novel_lex={summary['use_novel_lexical_mem']} "
-            f"dirichlet={summary['use_dirichlet_backoff']}",
-            redactor,
-        ),
+        "detail": _scrub(detail, redactor),
     }
 
 
@@ -359,6 +595,9 @@ __all__ = [
     "ENV_CPLM_SIDECAR",
     "ENV_MODEL_PATH",
     "MAX_HEADER_BYTES",
+    "MAX_RANS_BLOB_BYTES",
+    "RANS_V1_MAGIC",
+    "RANS_V1_TENSOR_NAME",
     "REQUIRED_METADATA_KEYS",
     "SIDECAR_SUFFIX",
     "VALID_LEX_FORMATS",

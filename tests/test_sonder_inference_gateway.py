@@ -650,6 +650,7 @@ def test_provider_status_keys_and_types_when_ready():
         "detail": "ready: 2 model(s), synthetic mock backend",
         "capabilities": ["chat", "fixed-endpoint"],
         "base_url": DEFAULT_BASE_URL,
+        "base_url_source": "default",
         "version": "0.1.0",
         "api_version": 1,
         "models": ["mock", "other"],

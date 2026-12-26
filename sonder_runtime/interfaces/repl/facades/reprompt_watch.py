@@ -218,6 +218,18 @@ def render_reprompt_status(status: Mapping[str, object], *, as_json: bool = Fals
     halt = str(status.get("halt_reason") or "").strip()
     if halt:
         parts.append(f"  halt_reason: {halt}")
+    planner = status.get("planner")
+    if isinstance(planner, Mapping):
+        backend = str(planner.get("planner_backend") or "p3_factored_ctw")
+        action = str(planner.get("action") or "none")
+        frontier = str(planner.get("frontier") or "none")
+        regime = str(planner.get("regime") or "green")
+        hint = planner.get("prefetch_hint")
+        hint_label = hint if isinstance(hint, str) and hint else "none"
+        parts.append(
+            f"  planner: {backend} action={action} frontier={frontier} "
+            f"regime={regime} prefetch={hint_label}"
+        )
     return "\n".join(parts)
 
 

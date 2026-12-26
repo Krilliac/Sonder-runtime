@@ -29,6 +29,16 @@ from pathlib import Path
 from typing import Any
 
 from sonder_runtime.application.loop_steering import SteeringCommand
+from sonder_runtime.domain.ctw_next_prompt import state_id
+from sonder_runtime.domain.factored_ctw_planner import (
+    FRONTIERS,
+    FactoredFrontierCtwPlanner,
+    Signal,
+    forecast_summary,
+    infer_frontier_kind,
+    signal_for,
+)
+from sonder_runtime.domain.next_prompt import TurnContext
 from sonder_runtime.domain.reprompt_bayes_dag import (
     History as CiBayesHistory,
 )
@@ -164,6 +174,7 @@ class RePromptWakeupService:
         clock: Callable[[], float] | None = None,
         watcher_interval_seconds: float = 0.25,
         auto_start_watcher: bool = False,
+        planner: FactoredFrontierCtwPlanner | None = None,
     ) -> None:
         self._watcher_interval = _require_finite_float(
             "watcher_interval_seconds",
@@ -196,6 +207,10 @@ class RePromptWakeupService:
         self._hook_prefix = f"reprompt_{uuid.uuid4().hex[:8]}"
         self._dag: SubgoalDag | None = None
         self._ci_history = CiBayesHistory()
+        self._planner = planner if planner is not None else FactoredFrontierCtwPlanner()
+        self._planner_context: tuple[Signal, ...] = ()
+        self._last_ci_action: str | None = None
+        self._last_retry_used: bool = False
         self._register_hooks()
 
     @property
@@ -313,23 +328,96 @@ class RePromptWakeupService:
     def cancel(self) -> dict[str, object]:
         with self._lock:
             self._tracker.cancel()
-            return self._tracker.status_dict(now=self._now())
+            self._planner_context = ()
+            self._last_ci_action = None
+            self._last_retry_used = False
+            return self._status_with_planner_locked(now=self._now())
+
+    def _planner_forecast_locked(
+        self,
+        *,
+        last_prompt: str = "",
+        last_tool: str = "",
+        outcome: str = "ok",
+        frontier_kind: str | None = None,
+    ) -> dict[str, object]:
+        ready_nodes = self._dag.ready if self._dag is not None else ()
+        frontier = (
+            frontier_kind
+            if isinstance(frontier_kind, str) and frontier_kind in FRONTIERS
+            else infer_frontier_kind(ready_nodes, last_prompt, last_tool)
+        )
+        safe_prompt = self._redactor(last_prompt) if last_prompt else ""
+        if safe_prompt != last_prompt:
+            safe_prompt = ""
+        last_state: int | None = None
+        if safe_prompt or last_tool:
+            last_state = state_id(
+                TurnContext(last_prompt=safe_prompt, last_tool=last_tool, outcome=outcome)
+            )
+        sig = signal_for(
+            frontier,
+            self._last_ci_action,
+            last_state,
+            retry_used=self._last_retry_used,
+        )
+        if sig is None:
+            sig = signal_for(frontier, None, last_state, retry_used=self._last_retry_used)
+        assert sig is not None  # frontier validated in FRONTIERS
+        if self._planner_context and sig.last_state is not None:
+            ctx_seq: tuple[Signal, ...] = (*self._planner_context[-4:], sig)
+        else:
+            ctx_seq = (sig,)
+        plan = self._planner.predict(ctx_seq)
+        return forecast_summary(plan, signal=sig, cold=self._planner.is_cold)
+
+    def _status_with_planner_locked(self, *, now: float) -> dict[str, object]:
+        status = self._tracker.status_dict(now=now)
+        status["planner"] = self._planner_forecast_locked()
+        return status
+
+    def planner_forecast(
+        self,
+        *,
+        last_prompt: str = "",
+        last_tool: str = "",
+        outcome: str = "ok",
+        frontier_kind: str | None = None,
+    ) -> dict[str, object]:
+        """Return read-only P3 Factored Frontier-Bayes CTW action forecast."""
+        with self._lock:
+            return self._planner_forecast_locked(
+                last_prompt=last_prompt,
+                last_tool=last_tool,
+                outcome=outcome,
+                frontier_kind=frontier_kind,
+            )
+
+    @property
+    def planner(self) -> FactoredFrontierCtwPlanner:
+        return self._planner
 
     def reprompt_status(self, *, now: float | None = None) -> dict[str, object]:
         ts = self._now(now)
         with self._lock:
-            return self._tracker.status_dict(now=ts)
+            return self._status_with_planner_locked(now=ts)
 
     def set_dag(self, dependencies: Mapping[str, Sequence[str]]) -> dict[str, object]:
         """Install a validated bounded ``SubgoalDag`` (rejects cycles via Kahn)."""
         dag = SubgoalDag(dependencies)
         with self._lock:
             self._dag = dag
+            self._planner_context = ()
+            self._last_ci_action = None
+            self._last_retry_used = False
             return dag.status_dict()
 
     def clear_dag(self) -> None:
         with self._lock:
             self._dag = None
+            self._planner_context = ()
+            self._last_ci_action = None
+            self._last_retry_used = False
 
     def dag_status(self) -> dict[str, object]:
         with self._lock:
@@ -815,12 +903,28 @@ class RePromptWakeupService:
                         summary_text = str(summary)
                         if triage_info is not None:
                             action_val = str(triage_info.get("recommended_action") or "")
+                            if action_val in (
+                                "advise_targeted_rerun",
+                                "wake_for_code_fix",
+                                "escalate_human",
+                            ):
+                                self._last_ci_action = action_val
+                                self._last_retry_used = (
+                                    action_val == "advise_targeted_rerun"
+                                    and bool(triage_info.get("retry_used", False))
+                                )
+                            elif dag_successful:
+                                self._last_ci_action = None
+                                self._last_retry_used = False
                             if action_val:
                                 summary_text = f"{summary_text}; triage={action_val}"
                             advice_val = str(triage_info.get("advice") or "")
                             if advice_val:
                                 prompt_text = f"{prompt_text} {advice_val}"
                                 dag_failure_advice = advice_val
+                        elif dag_successful:
+                            self._last_ci_action = None
+                            self._last_retry_used = False
                         pending_msg = WakeupMessage(
                             wakeup_id=f"sat:{spec.watch_id}",
                             kind="ci",

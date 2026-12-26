@@ -1277,6 +1277,9 @@ from sonder_runtime.adapters.observability.trace_buffer import (
     _TURN_TRACES,
     _capture_turn,
     _format_trace,
+    extract_embed_result,
+    recall_summary_from_page,
+    turn_inspect_extra_lines,
 )
 from sonder_runtime.adapters.command_parsing import (
     _parse_game_campaign_command,
@@ -3945,9 +3948,9 @@ def _answer(conn, prompt, model, effective_system, temperature, num_predict,
         _make_generate, prompt, model, effective_system, temperature, num_predict, num_ctx,
         cloud=cloud, allow_cloud_fallback=allow_cloud_fallback, text_only=True, top_k=top_k,
     ))  # samples only the generate call, not embedding/retrieval/DB
-    qv = embeddings.embed(prompt)
+    qv, embed_fallback_reason = extract_embed_result(embeddings.embed_result(prompt))
     if not embeddings.valid_vector(qv):
-        qv = None
+        qv, embed_fallback_reason = None, ""
     augment = augment and not _provider_bridge.hosted_rung_active()  # no local memory to hosted rungs
     if qv is None and augment and _provider_bridge.active_rung() is not None:
         # Recall ranks by the Ollama embedder even when generation runs on
@@ -3958,16 +3961,18 @@ def _answer(conn, prompt, model, effective_system, temperature, num_predict,
         )
     blob = embeddings.to_blob(qv) if qv else None
     embedding_provenance = embeddings.provenance(qv) if qv else {}
+    recall_diag = None
     if augment:
-        recalls = (
-            _application().recall.retrieve(
+        if project is not None:
+            recall_page = _application().recall.retrieve_page(
                 conn, prompt, qv=qv, exclude_session=session_id,
                 project=project,
                 embedding_model=embedding_provenance.get("model"),
                 embedding_revision=embedding_provenance.get("revision"),
             )
-            if project is not None else []
-        )
+            recalls, recall_diag = list(recall_page.results), recall_summary_from_page(recall_page)
+        else:
+            recalls = []
         facts = _preference_facts(conn, prompt, project=project)
         # Kept SEPARATE from the preferences rather than appended to them. The
         # facts block is bounded, and a single list spent in order let twelve
@@ -4007,6 +4012,11 @@ def _answer(conn, prompt, model, effective_system, temperature, num_predict,
         _prefix_cache.observe_chat_turn(effective_system, model=model, cloud=cloud, bridged=_provider_bridge.active_rung, response_meta=getattr(gen, "last_response_meta", None))
         if augment or str(project or "").startswith("http-project-"):
             _capture_preferences(conn, prompt, source_interaction=iid, scope="project:%s" % project if project else "global")
+        if isinstance(tctx, dict):
+            if recall_diag is not None:
+                tctx["recall"] = recall_diag
+            if embed_fallback_reason:
+                tctx["embed_fallback_reason"] = embed_fallback_reason
         return resp, iid, tctx
     resp, iid = orchestrator.run_with_learning(
         conn, prompt, tier, gen, retrieve_fn=retrieve_fn, history=history,
@@ -10338,6 +10348,7 @@ def turn_inspect(index: int = 0, full_prompt: bool = False, token: str = "") -> 
     ]
     lines += ["    " + line for line in (turn["prompt"] or "(none)").splitlines()[:20]]
     lines += ["", "  lessons retrieved: %d" % len(turn["lessons"])]
+    lines.extend(turn_inspect_extra_lines(turn))
     lines += ["  prompts: " + (", ".join("%s=%s" % i for i in turn.get("prompts", {}).items()) or "(none recorded)")]
     lines += ["    - " + text for text in turn["lessons"]]
     lines += ["", "  exact prompt sent to the model:"]
@@ -21132,10 +21143,14 @@ def self_heal_repair(apply: bool = False) -> str:
 
 
 def _diagnostics_ollama_model_lines() -> list[str]:
-    return _ollama_reporting.model_inventory_lines(
-        OLLAMA_POOL, get_tags=lambda: _get("/v1/models"), member_tags=_pool_member_tags,
-        require_endpoint=_require_ollama_endpoint,
-        names=lambda payload: _inventory_model_names(_inventory_rows_policy(payload, "/v1/models")))
+    from sonder_runtime.adapters.inference.pool_model_catalog import cached_model_capability_lines
+    return [
+        *_ollama_reporting.model_inventory_lines(
+            OLLAMA_POOL, get_tags=lambda: _get("/v1/models"), member_tags=_pool_member_tags,
+            require_endpoint=_require_ollama_endpoint,
+            names=lambda payload: _inventory_model_names(_inventory_rows_policy(payload, "/v1/models"))),
+        *cached_model_capability_lines(OLLAMA_POOL),
+    ]
 
 
 @mcp.tool()
