@@ -7,9 +7,10 @@ import stat
 import uuid
 from pathlib import Path
 
+from sonder_runtime.domain.ctw_next_prompt import CTW_SCHEMA, WorkflowPredictor
 from sonder_runtime.domain.next_prompt import (
     MAX_TRANSITIONS,
-    STORE_SCHEMA,
+    STORE_SCHEMA_V2,
     MarkovTransitionModel,
     TransitionEntry,
     sanitize_transition_prompt,
@@ -23,7 +24,8 @@ from sonder_runtime.platform.private_files import (
 )
 
 DEFAULT_FILENAME = "next_prompt_transitions.json"
-MAX_STORE_BYTES = 1_048_576  # 1 MiB read bound
+MAX_STORE_BYTES = 1_048_576  # 1 MiB legacy v1 read bound
+MAX_COMPACT_STORE_BYTES = 262_144  # 256 KiB compact v2/CTW envelope bound
 def _reject_nonfinite_constant(token: str) -> None:
     raise ValueError(f"non-finite JSON constant not allowed: {token}")
 
@@ -98,13 +100,39 @@ class JsonNextPromptStore:
             )
         return safe_entries
 
+    def _safe_ctw_for_save(self, model: MarkovTransitionModel, redactor: Redactor) -> WorkflowPredictor:
+        ctw = getattr(model, "ctw", None)
+        if not isinstance(ctw, WorkflowPredictor):
+            return WorkflowPredictor(redactor=redactor.redact)
+        for name in ctw.templates:
+            try:
+                scrubbed = redactor.redact(name)
+            except Exception:  # noqa: BLE001 - fail closed on redactor errors
+                return WorkflowPredictor(redactor=redactor.redact)
+            if scrubbed != name or REDACTED in scrubbed or not sanitize_transition_prompt(scrubbed):
+                return WorkflowPredictor(redactor=redactor.redact)
+        return ctw
+
     def load(self) -> MarkovTransitionModel:
-        """Load transitions fail-open; refuses links, reparse points, and oversized files."""
+        """Load transitions fail-open; verifies SHA-256 on v2/CTW and refuses links/oversize."""
         target = self.path
+        dup_keys_found = False
+
+        def _track_unique_pairs(pairs: list[tuple[str, object]]) -> dict[str, object]:
+            nonlocal dup_keys_found
+            out = dict(pairs)
+            if len(out) != len(pairs):
+                dup_keys_found = True
+            return out
+
         try:
             if not _is_safe_regular_target(target):
                 return MarkovTransitionModel(max_transitions=self._max_transitions)
-            flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0)
+            flags = (
+                os.O_RDONLY
+                | getattr(os, "O_NOFOLLOW", 0)
+                | getattr(os, "O_BINARY", 0)
+            )
             fd = os.open(str(target), flags)
             try:
                 st = os.fstat(fd)
@@ -125,6 +153,7 @@ class JsonNextPromptStore:
                 os.close(fd)
             raw = json.loads(
                 raw_bytes.decode("utf-8"),
+                object_pairs_hook=_track_unique_pairs,
                 parse_constant=_reject_nonfinite_constant,
             )
         except (
@@ -136,30 +165,67 @@ class JsonNextPromptStore:
             RecursionError,
         ):
             return MarkovTransitionModel(max_transitions=self._max_transitions)
-        loaded = MarkovTransitionModel.from_dict(raw, max_transitions=self._max_transitions)
+        if (
+            isinstance(raw, dict)
+            and raw.get("schema") in (STORE_SCHEMA_V2, CTW_SCHEMA)
+            and (dup_keys_found or len(raw_bytes) > MAX_COMPACT_STORE_BYTES)
+        ):
+            return MarkovTransitionModel(max_transitions=self._max_transitions)
         redactor = self._effective_redactor()
+        loaded = MarkovTransitionModel.from_dict(
+            raw,
+            max_transitions=self._max_transitions,
+            redactor=redactor.redact,
+        )
         return MarkovTransitionModel(
             max_transitions=self._max_transitions,
             turn_counter=loaded.turn_counter,
             entries=self._filter_entries(loaded, redactor),
+            ctw=loaded.ctw,
         )
 
+    def _encode_compact_payload(
+        self,
+        model: MarkovTransitionModel,
+        safe_entries: list[TransitionEntry],
+        safe_ctw: WorkflowPredictor,
+    ) -> bytes | None:
+        temp_model = MarkovTransitionModel(
+            max_transitions=self._max_transitions,
+            turn_counter=model.turn_counter,
+            entries=safe_entries,
+            ctw=safe_ctw,
+        )
+        entries_slice = list(safe_entries)
+        while True:
+            payload = json.dumps(
+                temp_model.to_v2_dict(entries=entries_slice),
+                sort_keys=True,
+                separators=(",", ":"),
+                ensure_ascii=False,
+                allow_nan=False,
+            ).encode("utf-8")
+            if len(payload) <= MAX_COMPACT_STORE_BYTES:
+                return payload
+            if not entries_slice:
+                return None
+            # Drop oldest half of legacy entries to stay strictly within 256 KiB.
+            entries_slice = entries_slice[: len(entries_slice) // 2]
+
     def save(self, model: MarkovTransitionModel) -> None:
-        """Atomically persist redacted transitions via unique ``O_CREAT|O_EXCL`` temp file."""
+        """Atomically persist compact checksummed v2 + CTW state via ``O_CREAT|O_EXCL``."""
         target = self.path
         redactor = self._effective_redactor()
-        safe_entries = [entry.as_dict() for entry in self._filter_entries(model, redactor)]
-        payload = json.dumps(
-            {
-                "schema": STORE_SCHEMA,
-                "turn_counter": int(model.turn_counter),
-                "entries": safe_entries,
-            },
-            indent=2,
-            sort_keys=True,
-            ensure_ascii=True,
-        ).encode("utf-8")
-        if len(payload) > MAX_STORE_BYTES:
+        safe_entries = self._filter_entries(model, redactor)
+        safe_ctw = self._safe_ctw_for_save(model, redactor)
+        payload = self._encode_compact_payload(model, safe_entries, safe_ctw)
+        if payload is None:
+            payload = self._encode_compact_payload(
+                model,
+                safe_entries,
+                WorkflowPredictor(redactor=redactor.redact),
+            )
+        if payload is None or len(payload) > MAX_COMPACT_STORE_BYTES:
             return
         if not _is_safe_regular_target(target):
             raise OSError("refusing to overwrite linked or reparse-point next-prompt store")
@@ -203,4 +269,9 @@ class JsonNextPromptStore:
             raise
 
 
-__all__ = ["DEFAULT_FILENAME", "MAX_STORE_BYTES", "JsonNextPromptStore"]
+__all__ = [
+    "DEFAULT_FILENAME",
+    "MAX_COMPACT_STORE_BYTES",
+    "MAX_STORE_BYTES",
+    "JsonNextPromptStore",
+]

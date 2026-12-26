@@ -3990,6 +3990,7 @@ def main(*, machine_output=False):
         RePromptWakeupService,
     )
     from sonder_runtime.adapters.ci_watch_runner import default_ci_runner
+    from sonder_runtime.adapters.task_watch_lookup import default_task_status_lookup
     from sonder_runtime.domain.reprompt_wakeup import ProgressSnapshot
 
     def _reprompt_progress_snapshot():
@@ -4017,6 +4018,7 @@ def main(*, machine_output=False):
     reprompt_service = RePromptWakeupService(
         hooks=lifecycle_hooks,
         ci_runner=default_ci_runner,
+        task_status_lookup=default_task_status_lookup,
         progress_provider=_reprompt_progress_snapshot,
         auto_start_watcher=True,
     )

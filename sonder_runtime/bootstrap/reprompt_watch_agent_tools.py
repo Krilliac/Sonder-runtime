@@ -13,6 +13,7 @@ from pathlib import Path
 from typing import Any, Protocol, TypeVar
 
 from ..adapters.ci_watch_runner import default_ci_runner
+from ..adapters.task_watch_lookup import default_task_status_lookup
 from ..application.lifecycle_hooks import RePromptWakeupService
 from ..domain.reprompt_wakeup import sanitize_summary
 
@@ -40,6 +41,7 @@ def _get_default_service() -> RePromptWakeupService:
             _DEFAULT_SERVICE = RePromptWakeupService(
                 workspace_root=Path.cwd(),
                 ci_runner=default_ci_runner,
+                task_status_lookup=default_task_status_lookup,
                 auto_start_watcher=True,
             )
         return _DEFAULT_SERVICE

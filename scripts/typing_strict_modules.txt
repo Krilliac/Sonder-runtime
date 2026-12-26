@@ -958,3 +958,5 @@ sonder_runtime/application/lifecycle_hooks/reprompt_service.py
 sonder_runtime/interfaces/repl/facades/reprompt_watch.py
 sonder_runtime/bootstrap/reprompt_watch_agent_tools.py
 sonder_runtime/adapters/ci_watch_runner.py
+sonder_runtime/adapters/task_watch_lookup.py
+sonder_runtime/domain/ctw_next_prompt.py

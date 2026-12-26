@@ -7,19 +7,36 @@ the REPL, CLI, and unit tests with sub-millisecond latency.
 from __future__ import annotations
 
 import hashlib
+import json
+import logging
 import math
 import re
 import time
 import unicodedata
-from collections.abc import Iterable, Mapping, Sequence
+from collections.abc import Callable, Iterable, Mapping, Sequence
 from dataclasses import dataclass
 from typing import Any
 
+from sonder_runtime.domain.ctw_next_prompt import (
+    CTW_SCHEMA,
+    WorkflowPredictor,
+)
+from sonder_runtime.domain.ctw_next_prompt import (
+    DEFAULT_PROJECT_BOOST as DEFAULT_CTW_PROJECT_BOOST,
+)
+from sonder_runtime.domain.ctw_next_prompt import (
+    MAX_DEPTH as CTW_MAX_DEPTH,
+)
+from sonder_runtime.domain.ctw_next_prompt import (
+    MAX_NODES as CTW_MAX_NODES,
+)
 from sonder_runtime.domain.security.redaction import (
     REDACTED,
     WORKSPACE_LABEL,
     redact_text,
 )
+
+logger = logging.getLogger(__name__)
 
 MAX_TRANSITIONS = 2048
 MAX_PROMPT_CHARS = 240
@@ -39,6 +56,7 @@ _SLOT_START_CHARS = frozenset("abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVW
 _SLOT_NAME_CHARS = frozenset("abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_-")
 _HEX_LOWER_CHARS = frozenset("0123456789abcdef")
 STORE_SCHEMA = "sonder.next-prompt-transitions.v1"
+STORE_SCHEMA_V2 = "sonder.next-prompt-transitions.v2"
 OUTCOMES = frozenset({"ok", "error"})
 _JACCARD_DEDUPE_THRESHOLD = 0.75
 
@@ -711,7 +729,7 @@ def predict_deterministic(
 
 
 class MarkovTransitionModel:
-    """Bounded history-indexed Markov scorer over sanitized operator follow-ups."""
+    """Bounded history-indexed Markov + Sparse-Dirichlet CTW scorer."""
 
     def __init__(
         self,
@@ -719,11 +737,24 @@ class MarkovTransitionModel:
         max_transitions: int = MAX_TRANSITIONS,
         turn_counter: int = 0,
         entries: Sequence[TransitionEntry] = (),
+        ctw: WorkflowPredictor | None = None,
     ) -> None:
         self.max_transitions = max(1, min(MAX_TRANSITIONS, int(max_transitions)))
         self.turn_counter = max(0, int(turn_counter))
         self._entries: dict[tuple[str, str, str, str, str], TransitionEntry] = {}
         self._by_bucket: dict[tuple[str, str, str], list[TransitionEntry]] = {}
+        self.ctw: WorkflowPredictor = (
+            ctw
+            if ctw is not None
+            else WorkflowPredictor(
+                depth=CTW_MAX_DEPTH,
+                mode="ctw",
+                sparse=True,
+                half_life_days=DEFAULT_HALF_LIFE_DAYS,
+                project_boost=DEFAULT_CTW_PROJECT_BOOST,
+                max_nodes=CTW_MAX_NODES,
+            )
+        )
         for entry in entries:
             safe_scope = _clean_scope_id(entry.scope_id)
             normalized = (
@@ -871,6 +902,16 @@ class MarkovTransitionModel:
             )
         prev_len = len(self._entries)
         self._entries[key] = new_entry
+        ctw_now: float | None = (
+            float(safe_ts) if (safe_ts is not None and safe_ts >= 0.0) else None
+        )
+        self.ctw.observe(
+            prev_ctx,
+            safe_prompt,
+            secret_values=secret_values,
+            now_ts=ctw_now,
+            scope_id=resolved_scope,
+        )
         if len(self._entries) > self.max_transitions:
             self._evict_if_needed()
             self._rebuild_index()
@@ -1003,12 +1044,95 @@ class MarkovTransitionModel:
                 break
         return tuple(out)
 
+    def score_ctw_candidates(
+        self,
+        ctx: TurnContext,
+        *,
+        limit: int = MAX_TOP_K,
+        secret_values: Iterable[str] = (),
+        now_ts: float | None = None,
+        half_life_days: float = DEFAULT_HALF_LIFE_DAYS,
+        scope_id: str | None = None,
+        project_boost: float = DEFAULT_CTW_PROJECT_BOOST,
+        redactor: Callable[[str], str] | None = None,
+    ) -> tuple[PromptPrediction, ...]:
+        """Score candidates from the embedded Sparse-Dirichlet CTW model."""
+        if not self.ctw.turn_counter:
+            return ()
+        hl_val = _safe_finite_float(half_life_days)
+        hl_arg: float | None = hl_val if (hl_val is not None and hl_val > 0.0) else None
+        now_parsed = _safe_finite_float(now_ts) if now_ts is not None else None
+        now_arg: float | None = now_parsed if (now_parsed is not None and now_parsed >= 0.0) else None
+        boost_parsed = _safe_finite_float(project_boost)
+        boost_arg = max(1.0, boost_parsed) if (boost_parsed is not None and boost_parsed >= 0.0) else DEFAULT_CTW_PROJECT_BOOST
+        active_scope = (
+            _clean_scope_id(scope_id)
+            if scope_id is not None
+            else ctx.resolved_scope_id()
+        )
+        if not self.ctw.has_effective_state_match(
+            ctx,
+            now_ts=now_arg,
+            half_life_days=hl_arg,
+            scope_id=active_scope,
+        ):
+            return ()
+        cap = max(1, min(MAX_TOP_K, int(limit)))
+        raw_preds = self.ctw.score_candidates(
+            ctx,
+            limit=cap,
+            secret_values=secret_values,
+            now_ts=now_arg,
+            half_life_days=hl_arg,
+            scope_id=active_scope,
+            project_boost=boost_arg,
+        )
+        out: list[PromptPrediction] = []
+        for item in raw_preds:
+            if redactor is not None:
+                try:
+                    if redactor(item.prompt) != item.prompt or REDACTED in item.prompt:
+                        continue
+                except Exception as exc:  # noqa: BLE001 - fail closed on redactor errors
+                    logger.debug("ctw redactor check failed: %s", type(exc).__name__)
+                    continue
+            pred = _make_pred(
+                item.prompt,
+                item.reason,
+                item.confidence,
+                item.source,
+                item.intent,
+                secret_values=secret_values,
+            )
+            if pred is not None:
+                out.append(pred)
+        return tuple(out)
+
     def to_dict(self) -> dict[str, object]:
         return {
             "schema": STORE_SCHEMA,
             "turn_counter": self.turn_counter,
             "entries": [entry.as_dict() for entry in self.entries()],
         }
+
+    def to_v2_dict(self, *, entries: Sequence[TransitionEntry] | None = None) -> dict[str, object]:
+        """Serialize compact v2 envelope containing Markov entries + CTW state + SHA-256."""
+        selected = self.entries() if entries is None else entries
+        payload: dict[str, object] = {
+            "schema": STORE_SCHEMA_V2,
+            "turn_counter": int(self.turn_counter),
+            "entries": [entry.as_dict() for entry in selected],
+            "ctw": self.ctw.to_dict(),
+        }
+        canonical = json.dumps(
+            payload,
+            ensure_ascii=False,
+            separators=(",", ":"),
+            allow_nan=False,
+            sort_keys=True,
+        ).encode("utf-8")
+        payload["check"] = hashlib.sha256(canonical).hexdigest()
+        return payload
 
     @classmethod
     def from_dict(
@@ -1017,8 +1141,81 @@ class MarkovTransitionModel:
         *,
         max_transitions: int = MAX_TRANSITIONS,
         secret_values: Iterable[str] = (),
+        redactor: Callable[[str], str] | None = None,
     ) -> MarkovTransitionModel:
-        if not isinstance(raw, Mapping) or raw.get("schema") != STORE_SCHEMA:
+        if not isinstance(raw, Mapping):
+            return cls(max_transitions=max_transitions)
+        schema = raw.get("schema")
+        if schema == CTW_SCHEMA:
+            ctw = WorkflowPredictor.from_dict(
+                dict(raw),
+                secret_values=secret_values,
+                redactor=redactor,
+            )
+            return cls(
+                max_transitions=max_transitions,
+                turn_counter=ctw.turn_counter,
+                entries=(),
+                ctw=ctw,
+            )
+        if schema == STORE_SCHEMA_V2:
+            if set(raw.keys()) != {"schema", "turn_counter", "entries", "ctw", "check"}:
+                return cls(max_transitions=max_transitions)
+            checksum = raw.get("check")
+            if not isinstance(checksum, str) or len(checksum) != 64:
+                return cls(max_transitions=max_transitions)
+            body = {
+                "schema": raw["schema"],
+                "turn_counter": raw["turn_counter"],
+                "entries": raw["entries"],
+                "ctw": raw["ctw"],
+            }
+            try:
+                canonical_utf8 = json.dumps(
+                    body,
+                    ensure_ascii=False,
+                    separators=(",", ":"),
+                    allow_nan=False,
+                    sort_keys=True,
+                ).encode("utf-8")
+                digest_utf8 = hashlib.sha256(canonical_utf8).hexdigest()
+                if digest_utf8 != checksum:
+                    canonical_ascii = json.dumps(
+                        body,
+                        ensure_ascii=True,
+                        separators=(",", ":"),
+                        allow_nan=False,
+                        sort_keys=True,
+                    ).encode("utf-8")
+                    if hashlib.sha256(canonical_ascii).hexdigest() != checksum:
+                        return cls(max_transitions=max_transitions)
+            except (TypeError, ValueError, OverflowError):
+                return cls(max_transitions=max_transitions)
+            turn_counter = _strict_int(raw.get("turn_counter", 0))
+            if turn_counter is None:
+                return cls(max_transitions=max_transitions)
+            raw_entries = raw.get("entries")
+            if not isinstance(raw_entries, list):
+                return cls(max_transitions=max_transitions)
+            parsed: list[TransitionEntry] = []
+            for item in raw_entries[: max_transitions * 2]:
+                if not isinstance(item, Mapping):
+                    continue
+                entry = TransitionEntry.from_dict(item, secret_values=secret_values)
+                if entry is not None:
+                    parsed.append(entry)
+            ctw = WorkflowPredictor.from_dict(
+                raw.get("ctw"),
+                secret_values=secret_values,
+                redactor=redactor,
+            )
+            return cls(
+                max_transitions=max_transitions,
+                turn_counter=max(0, turn_counter),
+                entries=parsed,
+                ctw=ctw,
+            )
+        if schema != STORE_SCHEMA:
             return cls(max_transitions=max_transitions)
         turn_counter = _strict_int(raw.get("turn_counter", 0))
         if turn_counter is None:
@@ -1026,17 +1223,17 @@ class MarkovTransitionModel:
         raw_entries = raw.get("entries")
         if not isinstance(raw_entries, list):
             return cls(max_transitions=max_transitions, turn_counter=max(0, turn_counter))
-        parsed: list[TransitionEntry] = []
+        parsed_v1: list[TransitionEntry] = []
         for item in raw_entries[: max_transitions * 2]:
             if not isinstance(item, Mapping):
                 continue
             entry = TransitionEntry.from_dict(item, secret_values=secret_values)
             if entry is not None:
-                parsed.append(entry)
+                parsed_v1.append(entry)
         return cls(
             max_transitions=max_transitions,
             turn_counter=max(0, turn_counter),
-            entries=parsed,
+            entries=parsed_v1,
         )
 
 
@@ -1132,6 +1329,7 @@ def merge_and_dedupe(
 
 __all__ = [
     "CHAIN_MIN_CONFIDENCE",
+    "DEFAULT_CTW_PROJECT_BOOST",
     "DEFAULT_HALF_LIFE_DAYS",
     "DEFAULT_PROJECT_BOOST",
     "DEFAULT_TOP_K",
@@ -1142,6 +1340,7 @@ __all__ = [
     "OUTCOMES",
     "SCOPE_ID_LEN",
     "STORE_SCHEMA",
+    "STORE_SCHEMA_V2",
     "MarkovTransitionModel",
     "PromptPrediction",
     "TransitionEntry",

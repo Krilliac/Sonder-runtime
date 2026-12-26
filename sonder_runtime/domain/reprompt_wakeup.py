@@ -44,6 +44,9 @@ TERMINAL_TASK_STATES = frozenset({
     "cancelled",
     "canceled",
     "error",
+    "interrupted",
+    "retried",
+    "task_drift",
 })
 
 _INVISIBLE_CATS = frozenset({"Cc", "Cf", "Zl", "Zp"})

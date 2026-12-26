@@ -46,12 +46,18 @@ class NextPromptService:
         redactor: Callable[[str], str] | None = None,
         half_life_days: float = DEFAULT_HALF_LIFE_DAYS,
         project_boost: float = DEFAULT_PROJECT_BOOST,
+        ctw_project_boost: float | None = None,
         clock: Callable[[], float] | None = None,
     ) -> None:
         self._store = store
         self._redactor = redactor
         self._half_life_days = normalize_half_life_days(half_life_days)
         self._project_boost = normalize_project_boost(project_boost)
+        self._ctw_project_boost: float | None = (
+            normalize_project_boost(ctw_project_boost)
+            if ctw_project_boost is not None
+            else None
+        )
         self._clock = clock
 
     def _now(self) -> float | None:
@@ -86,17 +92,35 @@ class NextPromptService:
         )
         deterministic = predict_deterministic(safe_ctx, secret_values=secrets)
         model: MarkovTransitionModel | None = None
-        learned: tuple[PromptPrediction, ...] = ()
+        learned: list[PromptPrediction] = []
         if self._store is not None:
             model = self._store.load()
-            learned = model.score_candidates(
-                safe_ctx,
-                limit=cap,
-                secret_values=secrets,
-                now_ts=now_ts,
-                half_life_days=self._half_life_days,
-                scope_id=scope_id,
-                project_boost=self._project_boost,
+            learned.extend(
+                model.score_candidates(
+                    safe_ctx,
+                    limit=cap,
+                    secret_values=secrets,
+                    now_ts=now_ts,
+                    half_life_days=self._half_life_days,
+                    scope_id=scope_id,
+                    project_boost=self._project_boost,
+                )
+            )
+            learned.extend(
+                model.score_ctw_candidates(
+                    safe_ctx,
+                    limit=cap,
+                    secret_values=secrets,
+                    now_ts=now_ts,
+                    half_life_days=self._half_life_days,
+                    scope_id=scope_id,
+                    project_boost=(
+                        self._ctw_project_boost
+                        if self._ctw_project_boost is not None
+                        else model.ctw.boost
+                    ),
+                    redactor=self._redactor,
+                )
             )
         merged = merge_and_dedupe(deterministic, learned, top_k=MAX_TOP_K, secret_values=secrets)
         filtered = [
@@ -133,6 +157,37 @@ class NextPromptService:
                     next_step_preview=preview,
                 )
         return tuple(filtered)
+
+    def composer_suggestions(
+        self,
+        ctx: TurnContext,
+        *,
+        secret_values: Iterable[str] = (),
+    ) -> tuple[str, ...]:
+        """Return optional calibrated CTW footer suggestions (bypasses rule merge)."""
+        if self._store is None:
+            return ()
+        secrets = tuple(v for v in secret_values if isinstance(v, str) and v.strip())
+        scope_id = ctx.resolved_scope_id()
+        safe_ctx = TurnContext(
+            last_prompt=ctx.last_prompt if self._passes_redactor(ctx.last_prompt) else "",
+            last_tool=ctx.last_tool,
+            outcome=ctx.normalized_outcome(),
+            workspace_hint="",
+            scope_id=scope_id,
+        )
+        model = self._store.load()
+        raw = model.ctw.composer_suggestions(
+            safe_ctx,
+            secret_values=secrets,
+            now_ts=self._now(),
+        )
+        return tuple(
+            text
+            for text in raw
+            if sanitize_prompt_candidate(text, secret_values=secrets)
+            and self._passes_redactor(text)
+        )
 
     def observe_turn(
         self,

@@ -38,7 +38,7 @@
   ],
   "layers": [
     {
-      "file_count": 562,
+      "file_count": 563,
       "name": "adapters",
       "python_files": [
         "sonder_runtime/adapters/__init__.py",
@@ -561,6 +561,7 @@
         "sonder_runtime/adapters/task_formatting.py",
         "sonder_runtime/adapters/task_repository.py",
         "sonder_runtime/adapters/task_store.py",
+        "sonder_runtime/adapters/task_watch_lookup.py",
         "sonder_runtime/adapters/testing/__init__.py",
         "sonder_runtime/adapters/testing/artifacts.py",
         "sonder_runtime/adapters/testing/detection.py",
@@ -1192,7 +1193,7 @@
       ]
     },
     {
-      "file_count": 356,
+      "file_count": 357,
       "name": "domain",
       "python_files": [
         "sonder_runtime/domain/__init__.py",
@@ -1311,6 +1312,7 @@
         "sonder_runtime/domain/crash/render.py",
         "sonder_runtime/domain/crash/sanitizer.py",
         "sonder_runtime/domain/crash/valgrind_xml.py",
+        "sonder_runtime/domain/ctw_next_prompt.py",
         "sonder_runtime/domain/data_transform.py",
         "sonder_runtime/domain/debugging/__init__.py",
         "sonder_runtime/domain/debugging/plan_digest.py",
