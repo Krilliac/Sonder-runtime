@@ -80,18 +80,21 @@ def render_predictions(
             resolved_targets = [
                 dict(row) for row in raw_targets if isinstance(row, Mapping)
             ]
+    ranker_backend = (
+        str(forecast.get("target_ranker_backend") or "p5_2_workspace")
+        if forecast is not None
+        else "p5_2_workspace"
+    )
     if as_json:
         payload: dict[str, object] = {"predictions": [item.as_dict() for item in predictions]}
         if forecast is not None:
             payload["planner_backend"] = str(forecast.get("planner_backend") or "p4_conformal_ctw")
             payload["action_forecast"] = dict(forecast)
             payload["prefetch_hint"] = forecast.get("prefetch_hint")
-            payload["target_ranker_backend"] = str(
-                forecast.get("target_ranker_backend") or "p5_sticky_dirichlet"
-            )
+            payload["target_ranker_backend"] = ranker_backend
             payload["target_slot_candidates"] = resolved_targets
         elif resolved_targets:
-            payload["target_ranker_backend"] = "p5_sticky_dirichlet"
+            payload["target_ranker_backend"] = ranker_backend
             payload["target_slot_candidates"] = resolved_targets
         return json.dumps(
             payload,
@@ -128,7 +131,7 @@ def render_predictions(
             else:
                 formatted_targets.append(t_name)
         if formatted_targets:
-            lines.append(f"  targets [p5_sticky_dirichlet]: {', '.join(formatted_targets)}")
+            lines.append(f"  targets [{ranker_backend}]: {', '.join(formatted_targets)}")
     return "\n".join(lines)
 
 

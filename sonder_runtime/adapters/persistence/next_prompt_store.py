@@ -25,6 +25,9 @@ from sonder_runtime.platform.private_files import (
 )
 
 DEFAULT_FILENAME = "next_prompt_transitions.json"
+P5_SNAPSHOT_DIRNAME = "p5_snapshots"
+MAX_P5_SNAPSHOT_BYTES = 48 * 1024  # covers P5S3 (<= 38,884 B) and legacy P5S2 (<= 46,959 B)
+_SCOPE_HEX = frozenset("0123456789abcdef")
 MAX_STORE_BYTES = 1_048_576  # 1 MiB legacy v1 read bound
 MAX_COMPACT_STORE_BYTES = 262_144  # 256 KiB compact v2/CTW envelope bound
 def _reject_nonfinite_constant(token: str) -> None:
@@ -278,10 +281,200 @@ class JsonNextPromptStore:
                 pass
             raise
 
+    def _p5_snapshot_dirs(self, scope_id: str) -> tuple[str, str] | None:
+        if (
+            not isinstance(scope_id, str)
+            or len(scope_id) != 16
+            or not _SCOPE_HEX.issuperset(scope_id)
+        ):
+            return None
+        home_abs = os.path.normcase(os.path.abspath(str(self.path.parent)))
+        snap_abs = os.path.normcase(os.path.abspath(os.path.join(home_abs, P5_SNAPSHOT_DIRNAME)))
+        home_abs_pfx = home_abs.rstrip(os.sep) + os.sep
+        if not snap_abs.startswith(home_abs_pfx):
+            return None
+        return home_abs, snap_abs
+
+    @staticmethod
+    def _lstat_is_safe_file(abs_path: str) -> bool:
+        try:
+            info = os.lstat(abs_path)
+        except FileNotFoundError:
+            return True
+        except OSError:
+            return False
+        if stat.S_ISLNK(info.st_mode) or (getattr(info, "st_file_attributes", 0) & _REPARSE_ATTR):
+            return False
+        if stat.S_ISREG(info.st_mode) and info.st_nlink > 1:
+            return False
+        return stat.S_ISREG(info.st_mode)
+
+    @staticmethod
+    def _lstat_is_safe_dir(abs_path: str) -> bool:
+        try:
+            info = os.lstat(abs_path)
+        except FileNotFoundError:
+            return True
+        except OSError:
+            return False
+        if stat.S_ISLNK(info.st_mode) or (getattr(info, "st_file_attributes", 0) & _REPARSE_ATTR):
+            return False
+        return stat.S_ISDIR(info.st_mode)
+
+    def load_p5_snapshot(self, scope_id: str) -> bytes | None:
+        """Load one bounded per-scope P5 binary snapshot, failing closed to ``None``."""
+        dirs = self._p5_snapshot_dirs(scope_id)
+        if dirs is None:
+            return None
+        home_abs, snap_abs = dirs
+        try:
+            home_abs_pfx = home_abs.rstrip(os.sep) + os.sep
+            if not snap_abs.startswith(home_abs_pfx):
+                raise ValueError("p5 snapshot dir escapes home")
+            if not self._lstat_is_safe_dir(snap_abs):
+                return None
+            home_real = os.path.normcase(os.path.realpath(home_abs))
+            home_pfx = home_real.rstrip(os.sep) + os.sep
+            root_real = os.path.normcase(os.path.realpath(snap_abs))
+            if not root_real.startswith(home_pfx):
+                raise ValueError("p5 snapshot dir escapes home root")
+            root_pfx = root_real.rstrip(os.sep) + os.sep
+            target_abs = os.path.normcase(os.path.abspath(os.path.join(root_real, f"{scope_id}.p5s")))
+            if not target_abs.startswith(root_pfx):
+                raise ValueError("p5 snapshot path escapes snapshot root")
+            if not self._lstat_is_safe_file(target_abs):
+                return None
+            real_p = os.path.normcase(os.path.realpath(target_abs))
+            if not real_p.startswith(root_pfx):
+                raise ValueError("p5 snapshot path escapes snapshot root")
+            flags = (
+                os.O_RDONLY
+                | getattr(os, "O_NOFOLLOW", 0)
+                | getattr(os, "O_BINARY", 0)
+            )
+            fd = os.open(real_p, flags)
+            try:
+                st = os.fstat(fd)
+                if (
+                    not stat.S_ISREG(st.st_mode)
+                    or st.st_nlink > 1
+                    or st.st_size <= 0
+                    or st.st_size > MAX_P5_SNAPSHOT_BYTES
+                ):
+                    return None
+                chunks: list[bytes] = []
+                remaining = MAX_P5_SNAPSHOT_BYTES + 1
+                while remaining > 0:
+                    chunk = os.read(fd, min(65536, remaining))
+                    if not chunk:
+                        break
+                    chunks.append(chunk)
+                    remaining -= len(chunk)
+                raw = b"".join(chunks)
+                if not raw or len(raw) > MAX_P5_SNAPSHOT_BYTES:
+                    return None
+                return raw
+            finally:
+                os.close(fd)
+        except (OSError, ValueError):
+            return None
+
+    def save_p5_snapshot(self, scope_id: str, raw: bytes) -> bool:
+        """Atomically persist one bounded per-scope P5 binary snapshot."""
+        if (
+            not isinstance(raw, bytes)
+            or not raw
+            or len(raw) > MAX_P5_SNAPSHOT_BYTES
+        ):
+            return False
+        dirs = self._p5_snapshot_dirs(scope_id)
+        if dirs is None:
+            return False
+        home_abs, snap_abs = dirs
+        home_abs_pfx = home_abs.rstrip(os.sep) + os.sep
+        if not snap_abs.startswith(home_abs_pfx):
+            raise ValueError("p5 snapshot dir escapes home")
+        if not self._lstat_is_safe_dir(snap_abs):
+            return False
+        home_real = os.path.normcase(os.path.realpath(home_abs))
+        home_pfx = home_real.rstrip(os.sep) + os.sep
+        root_real = os.path.normcase(os.path.realpath(snap_abs))
+        if not root_real.startswith(home_pfx):
+            raise ValueError("p5 snapshot dir escapes home root")
+        ensure_private_dir(root_real)
+        root_pfx = root_real.rstrip(os.sep) + os.sep
+        target_abs = os.path.normcase(os.path.abspath(os.path.join(root_real, f"{scope_id}.p5s")))
+        if not target_abs.startswith(root_pfx):
+            raise ValueError("p5 snapshot path escapes snapshot root")
+        if not self._lstat_is_safe_file(target_abs):
+            return False
+        real_p = os.path.normcase(os.path.realpath(target_abs))
+        if not real_p.startswith(root_pfx):
+            raise ValueError("p5 snapshot path escapes snapshot root")
+        tmp_abs = os.path.normcase(
+            os.path.abspath(
+                os.path.join(root_real, f".{scope_id}.p5s.{os.getpid()}.{uuid.uuid4().hex}.tmp")
+            )
+        )
+        if not tmp_abs.startswith(root_pfx):
+            raise ValueError("p5 snapshot temp path escapes snapshot root")
+        real_tmp = os.path.normcase(os.path.realpath(tmp_abs))
+        if not real_tmp.startswith(root_pfx):
+            raise ValueError("p5 snapshot temp path escapes snapshot root")
+        flags = (
+            os.O_WRONLY
+            | os.O_CREAT
+            | os.O_EXCL
+            | getattr(os, "O_NOFOLLOW", 0)
+            | getattr(os, "O_BINARY", 0)
+        )
+        fd: int | None = None
+        try:
+            fd = os.open(real_tmp, flags, 0o600)
+            view = memoryview(raw)
+            written = 0
+            while written < len(view):
+                n = os.write(fd, view[written:])
+                if n <= 0:
+                    raise OSError("short write to p5 snapshot temp file")
+                written += n
+            os.fsync(fd)
+            os.close(fd)
+            fd = None
+            real_tmp = os.path.normcase(os.path.realpath(tmp_abs))
+            if not real_tmp.startswith(root_pfx):
+                raise ValueError("p5 snapshot temp path escapes snapshot root")
+            prepare_private_file(real_tmp, create=False)
+            if not target_abs.startswith(root_pfx):
+                raise ValueError("p5 snapshot path escapes snapshot root")
+            if not self._lstat_is_safe_file(target_abs):
+                raise OSError("refusing to overwrite linked or reparse-point p5 snapshot")
+            real_p = os.path.normcase(os.path.realpath(target_abs))
+            if not real_p.startswith(root_pfx):
+                raise ValueError("p5 snapshot path escapes snapshot root")
+            os.replace(real_tmp, real_p)
+            prepare_private_file(real_p, create=False)
+            return True
+        except BaseException:
+            if fd is not None:
+                try:
+                    os.close(fd)
+                except OSError:
+                    pass
+            try:
+                chk_tmp = os.path.normcase(os.path.realpath(tmp_abs))
+                if chk_tmp.startswith(root_pfx):
+                    os.unlink(chk_tmp)
+            except OSError:
+                pass
+            raise
+
 
 __all__ = [
     "DEFAULT_FILENAME",
     "MAX_COMPACT_STORE_BYTES",
+    "MAX_P5_SNAPSHOT_BYTES",
     "MAX_STORE_BYTES",
+    "P5_SNAPSHOT_DIRNAME",
     "JsonNextPromptStore",
 ]

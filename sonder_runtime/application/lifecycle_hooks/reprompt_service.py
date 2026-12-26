@@ -25,7 +25,7 @@ import threading
 import time
 import uuid
 from collections import OrderedDict, deque
-from collections.abc import Callable, Mapping, Sequence
+from collections.abc import Callable, Mapping, Sequence, Set as AbstractSet
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, cast
@@ -219,6 +219,7 @@ class _WatchState:
     last_file_sig: tuple[int, int] | None = None
     stable_polls: int = 0
     last_poll_at: float = 0.0
+    last_poll_mono: float = 0.0
     poll_count: int = 0
 
 
@@ -513,6 +514,10 @@ class RePromptWakeupService:
         if self._journal is not None:
             self._init_or_recover_journal_locked()
         self._register_hooks()
+        with self._lock:
+            has_watches = bool(self._watches)
+        if has_watches:
+            self._maybe_start_watcher()
 
     def _mono_now(self) -> float:
         raw = self._monotonic()
@@ -540,6 +545,7 @@ class RePromptWakeupService:
         mailbox_seq: Mapping[str, int] | None = None,
         outbox_seq: int | None = None,
         auto_claims: tuple[str, ...] | None = None,
+        auto_watch_ids: AbstractSet[str] | None = None,
         anchor_digest: str | None = None,
     ) -> dict[str, object]:
         eff_re = self._root_epoch if root_epoch is None else root_epoch
@@ -554,6 +560,7 @@ class RePromptWakeupService:
         eff_mseq = self._mailbox_seq if mailbox_seq is None else mailbox_seq
         eff_seq = self._outbox_seq if outbox_seq is None else outbox_seq
         eff_claims = self._auto_claims if auto_claims is None else auto_claims
+        eff_auto = self._auto_watch_ids if auto_watch_ids is None else auto_watch_ids
         eff_anchor = _root_anchor_digest(self._workspace_anchor) if anchor_digest is None else anchor_digest
 
         mono_now = self._mono_now()
@@ -579,7 +586,7 @@ class RePromptWakeupService:
                     "relpath": sp.relpath,
                     "delay_seconds": float(sp.delay_seconds),
                     "poll_interval_seconds": float(sp.poll_interval_seconds),
-                    "automatic": wid in self._auto_watch_ids,
+                    "automatic": wid in eff_auto,
                     "min_bytes": int(sp.min_bytes),
                     "settle_polls": int(sp.settle_polls),
                     "allow_empty": bool(sp.allow_empty),
@@ -917,6 +924,7 @@ class RePromptWakeupService:
             mailbox_seq=mailbox_seq,
             outbox_seq=seq,
             auto_claims=claims,
+            auto_watch_ids=auto_ids,
         )
         self._commit_journal_locked(payload)
         self._root_epoch = new_root_ep
@@ -1764,6 +1772,11 @@ class RePromptWakeupService:
             if timeout_seconds is not None
             else max(delay + 10.0, DEFAULT_WATCH_TIMEOUT_SECONDS)
         )
+        if effective_timeout > MAX_TIMER_DELAY_SECONDS or not (delay < effective_timeout):
+            raise ValueError(
+                f"timer delay_seconds ({delay}) must be strictly less than "
+                f"timeout_seconds ({effective_timeout}) and at most {MAX_TIMER_DELAY_SECONDS}"
+            )
         ts = self._now(now)
         prompt = self._scrub_prompt(
             resume_prompt or "Scheduled timer fired; resume pending verification."
@@ -2084,9 +2097,16 @@ class RePromptWakeupService:
                                 to_steer.append((self._bound_facade, self._bound_turn_id, msg))
                     continue
 
-                # Respect poll_interval_seconds for external probes.
-                if state.poll_count > 0 and (ts - state.last_poll_at) < spec.poll_interval_seconds:
-                    continue
+                # Respect poll_interval_seconds for external probes (monotonic for journal watches).
+                if state.poll_count > 0:
+                    use_mono_poll = self._journal is not None and watch_id in self._watch_mono
+                    poll_elapsed = (
+                        (mono_now - state.last_poll_mono)
+                        if use_mono_poll
+                        else (ts - state.last_poll_at)
+                    )
+                    if poll_elapsed < spec.poll_interval_seconds:
+                        continue
 
                 self._polling_watch_ids.add(watch_id)
                 due_probes.append(
@@ -2194,6 +2214,7 @@ class RePromptWakeupService:
 
         # Re-acquire lock to commit probe outcomes atomically.
         with self._lock:
+            commit_mono = self._mono_now() if probe_results else 0.0
             for watch_id, kind, result, p_root_ep, p_dag_ep, p_cancel_ep in probe_results:
                 self._polling_watch_ids.discard(watch_id)
                 state = self._watches.get(watch_id)
@@ -2207,6 +2228,7 @@ class RePromptWakeupService:
                 if p_cancel_ep != self._cancel_epoch:
                     continue  # cancel epoch advanced while probing
                 state.last_poll_at = ts
+                state.last_poll_mono = commit_mono
                 state.poll_count += 1
                 pending_msg: WakeupMessage | None = None
                 dag_successful: bool | None = None

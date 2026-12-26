@@ -37,7 +37,6 @@ from sonder_runtime.domain.p5_target_predictor import (
     MAX_SNAPSHOT_BYTES,
     P5_MAX_NODES,
     SNAPSHOT_BOUND,
-    TARGET_RANKER_BACKEND,
     P5TargetPredictor,
     infer_target_role_and_stem,
     is_safe_slot_target,
@@ -658,7 +657,7 @@ def test_p5_real_project_paths_learn_sibling_project_and_round_trip() -> None:
     svc._p5_context_by_scope[scope_other] = (_mk_sig("review", "green", 5),)
     assert svc.restore_p5_snapshot(scope_other, snap) is True
     assert scope_other not in svc._p5_context_by_scope
-    assert len(svc.rank_target_slots(TurnContext(scope_id=scope_other))) >= 1
+    assert len(svc.rank_target_slots(TurnContext(last_prompt="Edit auth", last_tool="edit_file", scope_id=scope_other))) >= 1
 
 
 def test_p5_sibling_artifact_projection_and_latency() -> None:
@@ -816,12 +815,13 @@ def test_next_prompt_service_p5_scope_isolation_and_p4_proactive_gate() -> None:
 
     # Restore enforces passive boundary.
     assert svc.restore_p5_snapshot(scope_c, snap_a) is True
-    assert svc._p5_by_scope[scope_c]._allow_proactive_suggestion is False
+    assert svc._p5_by_scope[scope_c].predict((sig0,)).suggestion is None
+    assert svc._p5_by_scope[scope_c].predict((sig0,)).prefetch is None
 
-    # forecast_action keeps P4 as planner_backend & prefetch_hint source while exposing passive P5 targets.
+    # forecast_action keeps P4 as planner_backend & prefetch_hint source while exposing passive P5.2 targets.
     forecast = svc.forecast_action(ctx_a, frontier_kind="implement")
     assert forecast["planner_backend"] == PLANNER_BACKEND
-    assert forecast["target_ranker_backend"] == TARGET_RANKER_BACKEND
+    assert forecast["target_ranker_backend"] == "p5_2_workspace"
     assert isinstance(forecast["target_slot_candidates"], list)
     assert len(forecast["target_slot_candidates"]) >= 1
     assert forecast["target_slot_candidates"][0]["target"] == "src/cache.py"
@@ -829,13 +829,15 @@ def test_next_prompt_service_p5_scope_isolation_and_p4_proactive_gate() -> None:
     # REPL facade /next renders passive target slots in text, --json, and --preview.
     preds = svc.predict(ctx_a, top_k=2)
     text_out = next_facade.render_predictions(preds, forecast=forecast)
-    assert "targets [p5_sticky_dirichlet]: src/cache.py" in text_out
+    assert "targets [p5_2_workspace]: src/cache.py" in text_out
     json_out = json.loads(next_facade.render_predictions(preds, as_json=True, forecast=forecast))
     assert json_out["planner_backend"] == PLANNER_BACKEND
-    assert json_out["target_ranker_backend"] == TARGET_RANKER_BACKEND
+    assert json_out["target_ranker_backend"] == "p5_2_workspace"
     assert json_out["prefetch_hint"] == forecast["prefetch_hint"]
     assert json_out["target_slot_candidates"][0]["target"] == "src/cache.py"
 
     preview_out = next_facade.render_prediction_preview(preds[0], target_candidates=cands_a)
     assert "slots (Alt+N): src/cache.py" in preview_out
-    assert next_facade.rank_slot_fill_candidates(preds[0], cands_a) == ("src/cache.py",)
+    slot_fills = next_facade.rank_slot_fill_candidates(preds[0], cands_a)
+    assert slot_fills[0] == "src/cache.py"
+    assert "tests/test_cache.py" in slot_fills

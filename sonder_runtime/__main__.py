@@ -647,7 +647,7 @@ def _resolve_gateway_coalescing_snapshot(
             return "unavailable", None
         raw = resp.read(262_144)
         payload = json.loads(raw.decode("utf-8"))
-    except (OSError, ValueError, http.client.HTTPException):
+    except (OSError, ValueError, RecursionError, http.client.HTTPException):
         return "unavailable", None
     finally:
         if conn is not None:

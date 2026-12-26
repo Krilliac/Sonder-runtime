@@ -615,8 +615,17 @@ def test_wave13b_r2_dag_lifecycle_supersession_file_timer_and_nested_json(
         assert svc.cancel_watch(w_c1.watch_id) == 1
         assert "ci" in svc.dag_status()["ready"]
 
-        # Watch expiration releases DAG binding.
-        svc.add_timer_watch(50.0, timeout_seconds=5.0, subgoal_id="ci", now=110.0)
+        # Watch expiration releases DAG binding (RT-02 rejects timer delay >= timeout).
+        with pytest.raises(ValueError):
+            svc.add_timer_watch(50.0, timeout_seconds=5.0, subgoal_id="ci", now=110.0)
+        svc.add_file_watch(
+            "never-created.txt",
+            min_bytes=4,
+            settle_polls=1,
+            timeout_seconds=5.0,
+            subgoal_id="ci",
+            now=110.0,
+        )
         expired = svc.tick(now=120.0)
         assert len(expired) == 1 and expired[0].event == "wait.expired"
         assert "ci" in svc.dag_status()["ready"]

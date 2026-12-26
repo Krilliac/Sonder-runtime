@@ -25,6 +25,10 @@ from sonder_runtime.domain.security.redaction import redact_text
 MAX_HEADER_BYTES = 4 * 1024 * 1024  # 4 MiB cap
 MAX_RANS_BLOB_BYTES = 16 * 1024 * 1024  # 16 MiB cap
 RANS_V1_MAGIC = b"OCSR14\x00\x01"
+RANS_V1_HEADER_BYTES = 108
+RANS_V1_VOCAB_SIZE = 32768
+RANS_V1_MODE_ANS = 5
+_OCSR14_HEADER_STRUCT = struct.Struct("<8s9I32s32s")
 RANS_V1_TENSOR_NAME = "cplm_head.lex_rans_v1_blob"
 VALID_LEX_FORMATS = frozenset({"csr_v1", "dense_v1", "rans_v1"})
 REQUIRED_METADATA_KEYS = (
@@ -209,22 +213,30 @@ def _open_safe_header_fd(path: Path) -> tuple[int | None, int, str]:
     if not path.name.lower().endswith(".safetensors"):
         return None, 0, "sidecar path must end with .safetensors"
     try:
-        info = path.lstat()
+        parent_abs = os.path.normcase(os.path.abspath(str(path.parent)))
+        abs_p = os.path.normcase(os.path.abspath(str(path)))
+    except OSError as exc:
+        return None, 0, f"cannot resolve sidecar path ({exc.__class__.__name__})"
+    parent_abs_pfx = parent_abs.rstrip(os.sep) + os.sep
+    if not abs_p.startswith(parent_abs_pfx):
+        return None, 0, "sidecar resolves outside parent directory"
+    try:
+        info = os.lstat(abs_p)
     except FileNotFoundError:
         return None, 0, "missing"
     except OSError as exc:
         return None, 0, f"unreadable sidecar ({exc.__class__.__name__})"
 
-    is_junction = hasattr(os.path, "isjunction") and os.path.isjunction(str(path))
+    is_junction = hasattr(os.path, "isjunction") and os.path.isjunction(abs_p)
     is_link = (
-        path.is_symlink()
+        os.path.islink(abs_p)
         or is_junction
         or stat.S_ISLNK(info.st_mode)
         or bool(getattr(info, "st_file_attributes", 0) & _REPARSE_ATTR)
     )
     try:
-        parent_real = os.path.normcase(os.path.realpath(str(path.parent)))
-        target_real = os.path.normcase(os.path.realpath(str(path)))
+        parent_real = os.path.normcase(os.path.realpath(parent_abs))
+        target_real = os.path.normcase(os.path.realpath(abs_p))
     except OSError as exc:
         return None, 0, f"cannot resolve sidecar path ({exc.__class__.__name__})"
     parent_prefix = parent_real.rstrip(os.sep) + os.sep
@@ -315,7 +327,7 @@ def _read_header_and_rans_prefix(
                 span = end - start
                 if 8 <= span <= MAX_RANS_BLOB_BYTES and 8 + header_len + end <= file_size:
                     os.lseek(fd, 8 + header_len + start, os.SEEK_SET)
-                    rans_prefix = _read_exact(fd, len(RANS_V1_MAGIC))
+                    rans_prefix = _read_exact(fd, min(span, RANS_V1_HEADER_BYTES))
         return parsed, rans_prefix, header_len, file_size, ""
     finally:
         os.close(fd)
@@ -408,9 +420,60 @@ def _validate_rans_v1(
 
     rans_magic_ok: bool | None = None
     if rans_prefix is not None:
-        rans_magic_ok = rans_prefix == RANS_V1_MAGIC
+        rans_magic_ok = len(rans_prefix) >= len(RANS_V1_MAGIC) and rans_prefix[: len(RANS_V1_MAGIC)] == RANS_V1_MAGIC
         if not rans_magic_ok:
             errors.append(f"{RANS_V1_TENSOR_NAME} magic mismatch (expected OCSR14 v1 header)")
+        elif len(rans_prefix) < RANS_V1_HEADER_BYTES:
+            rans_magic_ok = False
+            errors.append(
+                f"{RANS_V1_TENSOR_NAME} header truncated "
+                f"(expected {RANS_V1_HEADER_BYTES} byte OCSR14 header, got {len(rans_prefix)})"
+            )
+        else:
+            (
+                _magic,
+                raw_flags,
+                bi_rows,
+                bi_nnz,
+                skip_rows,
+                skip_nnz,
+                uni_rows,
+                uni_nnz,
+                stems,
+                members,
+                tok_sha_bytes,
+                pay_sha_bytes,
+            ) = _OCSR14_HEADER_STRUCT.unpack_from(rans_prefix)
+            mode = raw_flags & 0xFF
+            upper_flags = raw_flags >> 8
+            if mode != RANS_V1_MODE_ANS or upper_flags != 0:
+                errors.append(
+                    f"{RANS_V1_TENSOR_NAME} unsupported OCSR14 mode/flags (expected mode={RANS_V1_MODE_ANS}, flags=0)"
+                )
+            else:
+                header_raw_bytes = (
+                    2 * (stems + 1 + members + RANS_V1_VOCAB_SIZE)
+                    + 8 * (RANS_V1_VOCAB_SIZE + 1)
+                    + (6 * bi_rows + 4 * bi_nnz + 4)
+                    + (6 * skip_rows + 4 * skip_nnz + 4)
+                    + (6 * uni_rows + 4 * uni_nnz + 4)
+                )
+                if raw_bytes is not None and header_raw_bytes != raw_bytes:
+                    errors.append(
+                        f"orrery_cplm_lex_rans_raw_bytes ({raw_bytes}) mismatches "
+                        f"OCSR14 header raw size ({header_raw_bytes})"
+                    )
+                if _is_sha256_hex(payload_sha) and isinstance(payload_sha, str):
+                    if pay_sha_bytes.hex() != payload_sha.lower():
+                        errors.append(
+                            "orrery_cplm_lex_rans_payload_sha256 mismatches OCSR14 header digest"
+                        )
+                tok_sha_meta = meta_raw.get("orrery_cplm_lex_rans_tokenizer_sha256")
+                if _is_sha256_hex(tok_sha_meta) and isinstance(tok_sha_meta, str):
+                    if tok_sha_bytes.hex() != tok_sha_meta.lower():
+                        errors.append(
+                            "orrery_cplm_lex_rans_tokenizer_sha256 mismatches OCSR14 header digest"
+                        )
     elif file_size is not None and not errors:
         rans_magic_ok = False
         errors.append(f"{RANS_V1_TENSOR_NAME} magic header unreadable or truncated")
@@ -580,7 +643,7 @@ def validate_cplm_header(
             errors.append(f"{safe_name} has invalid dtype")
         raw_shape = tentry.get("shape")
         t_shape: tuple[int, ...] | None = None
-        if isinstance(raw_shape, list) and raw_shape and all(
+        if isinstance(raw_shape, list) and all(
             isinstance(d, int) and not isinstance(d, bool) and d >= 0 for d in raw_shape
         ):
             t_shape = tuple(raw_shape)
@@ -741,8 +804,11 @@ __all__ = [
     "ENV_MODEL_PATH",
     "MAX_HEADER_BYTES",
     "MAX_RANS_BLOB_BYTES",
+    "RANS_V1_HEADER_BYTES",
     "RANS_V1_MAGIC",
+    "RANS_V1_MODE_ANS",
     "RANS_V1_TENSOR_NAME",
+    "RANS_V1_VOCAB_SIZE",
     "REQUIRED_METADATA_KEYS",
     "SIDECAR_SUFFIX",
     "VALID_LEX_FORMATS",

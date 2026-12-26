@@ -309,12 +309,61 @@ def test_p3_wired_into_services_facades_and_mcp_tools(monkeypatch: pytest.Monkey
 # ---------------------------------------------------------------------------
 
 
+def _ocsr14_raw_bytes(
+    *,
+    bi_rows: int = 1,
+    bi_nnz: int = 1,
+    skip_rows: int = 1,
+    skip_nnz: int = 1,
+    uni_rows: int = 1,
+    uni_nnz: int = 1,
+    stems: int = 1,
+    members: int = 1,
+) -> int:
+    vocab = cplm_sidecar.RANS_V1_VOCAB_SIZE
+    return (
+        2 * (stems + 1 + members + vocab)
+        + 8 * (vocab + 1)
+        + (6 * bi_rows + 4 * bi_nnz + 4)
+        + (6 * skip_rows + 4 * skip_nnz + 4)
+        + (6 * uni_rows + 4 * uni_nnz + 4)
+    )
+
+
+def _ocsr14_header_blob(
+    *,
+    magic: bytes = cplm_sidecar.RANS_V1_MAGIC,
+    raw_flags: int = cplm_sidecar.RANS_V1_MODE_ANS,
+    tokenizer_sha: bytes = b"\xdd" * 32,
+    payload_sha: bytes = b"\xaa" * 32,
+    extra: bytes = b"\x00" * 16,
+) -> bytes:
+    return (
+        struct.pack(
+            "<8s9I32s32s",
+            magic,
+            raw_flags,
+            1,
+            1,
+            1,
+            1,
+            1,
+            1,
+            1,
+            1,
+            tokenizer_sha,
+            payload_sha,
+        )
+        + extra
+    )
+
+
 def _write_rans_sidecar(
     path: Path,
     *,
     magic: bytes = cplm_sidecar.RANS_V1_MAGIC,
     blob_payload: bytes | None = None,
-    raw_bytes: str | int = "128",
+    raw_bytes: str | int | None = None,
     payload_sha: str | None = None,
     receipt_sha: str | None = "b" * 64,
     dtype: str = "U8",
@@ -322,9 +371,12 @@ def _write_rans_sidecar(
     omit_blob: bool = False,
     data_offsets_override: list[int] | None = None,
 ) -> Path:
-    body_blob = (magic + b"\x00" * 24) if blob_payload is None else blob_payload
+    hdr_payload_sha = bytes.fromhex(payload_sha) if (payload_sha is not None and len(payload_sha) == 64 and all(ch in "0123456789abcdefABCDEF" for ch in payload_sha)) else b"\xaa" * 32
+    body_blob = _ocsr14_header_blob(magic=magic, payload_sha=hdr_payload_sha) if blob_payload is None else blob_payload
+    if raw_bytes is None:
+        raw_bytes = _ocsr14_raw_bytes()
     if payload_sha is None:
-        payload_sha = hashlib.sha256(body_blob).hexdigest()
+        payload_sha = hdr_payload_sha.hex()
     meta: dict[str, object] = {
         "orrery_cplm_dim": "256",
         "orrery_cplm_use_induction": "1",
@@ -437,14 +489,14 @@ def test_cplm_doctor_gate_widths_prefixed_and_stray_rans_tensors(tmp_path: Path)
         ),
     )
     for label, extra_meta, width in width_cases:
-        body_blob = cplm_sidecar.RANS_V1_MAGIC + b"\x00" * 24
+        body_blob = _ocsr14_header_blob(tokenizer_sha=b"\xdd" * 32, payload_sha=b"\xaa" * 32)
         gate_bytes = b"\x00" * (4 * width)
         meta: dict[str, str] = {
             "orrery_cplm_dim": "32",
             "orrery_cplm_use_induction": "1",
             "orrery_cplm_use_novel_lexical_mem": "1",
             "orrery_cplm_lex_format": "rans_v1",
-            "orrery_cplm_lex_rans_raw_bytes": "128",
+            "orrery_cplm_lex_rans_raw_bytes": str(_ocsr14_raw_bytes()),
             "orrery_cplm_lex_rans_payload_sha256": "a" * 64,
             "orrery_cplm_lex_rans_blob_sha256": "c" * 64,
             "orrery_cplm_lex_rans_tokenizer_sha256": "d" * 64,

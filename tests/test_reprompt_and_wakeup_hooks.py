@@ -294,8 +294,13 @@ def test_service_watches_ci_task_file_timer_and_two_phase_mailbox(tmp_path: Path
             resume_prompt="Check delayed status",
             now=now,
         )
-        expired_watch = svc.add_timer_watch(
-            50.0,
+        # RT-02: invalid delay >= timeout must be rejected before registration.
+        with pytest.raises(ValueError):
+            svc.add_timer_watch(50.0, timeout_seconds=5.0, resume_prompt="Invalid", now=now)
+        expired_watch = svc.add_file_watch(
+            "out/never-created.json",
+            min_bytes=4,
+            settle_polls=2,
             timeout_seconds=5.0,
             resume_prompt="Never fires normally",
             now=now,

@@ -38,7 +38,7 @@
   ],
   "layers": [
     {
-      "file_count": 563,
+      "file_count": 564,
       "name": "adapters",
       "python_files": [
         "sonder_runtime/adapters/__init__.py",
@@ -603,6 +603,7 @@
         "sonder_runtime/adapters/web_search.py",
         "sonder_runtime/adapters/workflow_loop_runner.py",
         "sonder_runtime/adapters/workflow_repository.py",
+        "sonder_runtime/adapters/workspace_git_signal.py",
         "sonder_runtime/adapters/workspace_reality.py"
       ]
     },
@@ -1196,7 +1197,7 @@
       ]
     },
     {
-      "file_count": 361,
+      "file_count": 362,
       "name": "domain",
       "python_files": [
         "sonder_runtime/domain/__init__.py",
@@ -1423,6 +1424,7 @@
         "sonder_runtime/domain/openai_spend_policy.py",
         "sonder_runtime/domain/openrouter_policy.py",
         "sonder_runtime/domain/operational_capabilities.py",
+        "sonder_runtime/domain/p5_2_workspace_predictor.py",
         "sonder_runtime/domain/p5_target_predictor.py",
         "sonder_runtime/domain/permission_context.py",
         "sonder_runtime/domain/profiling/__init__.py",

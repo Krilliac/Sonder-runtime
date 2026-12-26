@@ -22,9 +22,12 @@ from sonder_runtime.domain.factored_ctw_planner import (
     infer_frontier_kind,
     signal_for,
 )
-from sonder_runtime.domain.p5_target_predictor import (
+from sonder_runtime.domain.p5_2_workspace_predictor import (
+    CAPACITY,
+    EMPTY,
     TARGET_RANKER_BACKEND,
     P5TargetPredictor,
+    WorkspaceSignal,
     is_safe_slot_target,
 )
 from sonder_runtime.domain.next_prompt import (
@@ -94,7 +97,50 @@ class NextPromptService:
         # Strictly isolate P5 target rings per project scope (F06).
         self._p5_by_scope: OrderedDict[str, P5TargetPredictor] = OrderedDict()
         self._p5_context_by_scope: dict[str, tuple[Signal, ...]] = {}
+        self._p5_rev_by_scope: OrderedDict[str, int] = OrderedDict()
+        self._p5_saved_rev_by_scope: OrderedDict[str, int] = OrderedDict()
+        self._max_p5_rev_entries = max(64, self._max_p5_scopes * 4)
+        self._p5_save_lock = threading.Lock()
         self._planner_lock = threading.RLock()
+
+    def _load_p5_snapshot_bytes(self, scope_id: str) -> bytes | None:
+        if self._store is None or not scope_id:
+            return None
+        loader = getattr(self._store, "load_p5_snapshot", None)
+        if not callable(loader):
+            return None
+        try:
+            raw = loader(scope_id)
+        except Exception:  # noqa: BLE001 - fail closed on persistence read errors
+            return None
+        return raw if isinstance(raw, bytes) and raw else None
+
+    def _save_p5_snapshot_bytes(self, scope_id: str, rev: int, raw: bytes) -> None:
+        if self._store is None or not scope_id or not raw:
+            return
+        saver = getattr(self._store, "save_p5_snapshot", None)
+        if not callable(saver):
+            return
+        with self._p5_save_lock:
+            if rev <= self._p5_saved_rev_by_scope.get(scope_id, 0):
+                return
+            try:
+                saved = bool(saver(scope_id, raw))
+            except (OSError, ValueError):
+                return
+            if saved:
+                self._p5_saved_rev_by_scope[scope_id] = rev
+                self._p5_saved_rev_by_scope.move_to_end(scope_id)
+                while len(self._p5_saved_rev_by_scope) > self._max_p5_rev_entries:
+                    self._p5_saved_rev_by_scope.popitem(last=False)
+
+    def _ensure_p5_restored_locked(self, scope_id: str) -> None:
+        if not scope_id or scope_id in self._p5_by_scope:
+            return
+        raw = self._load_p5_snapshot_bytes(scope_id)
+        if raw is None:
+            return
+        self.restore_p5_snapshot(scope_id, raw)
 
     def _get_p5_locked(self, scope_id: str) -> P5TargetPredictor:
         predictor = self._p5_by_scope.get(scope_id)
@@ -161,6 +207,48 @@ class NextPromptService:
     def factored_planner(self) -> P4ConformalCtwPlanner:
         return self._factored_planner
 
+    def _rank_scoped_locked(
+        self,
+        scope_id: str,
+        sig: Signal,
+        history: Sequence[Signal],
+        workspace: WorkspaceSignal,
+        action: str | None,
+        limit: int,
+    ) -> tuple[tuple[dict[str, object], ...], tuple[str, str] | None]:
+        self._ensure_p5_restored_locked(scope_id)
+        inputs = (*workspace.dirty, workspace.failure, workspace.branch)
+        if not scope_id or any(x and not self._validate_target_slot(x) for x in inputs):
+            workspace = EMPTY
+        predictor = self._p5_by_scope.get(scope_id)
+        if predictor is None:
+            if not (workspace.dirty or workspace.failure):
+                return (), None
+            predictor = P5TargetPredictor(self._p5_frozen, self._p5_cutoffs)
+        else:
+            self._p5_by_scope.move_to_end(scope_id)
+        ctx = self._compose_context(sig, history, self._p5_context_by_scope.get(scope_id, ()))
+        try:
+            predictor.refresh(workspace)
+            if action is None and sig.incident == 3:
+                decision = predictor.predict(ctx)
+                cap = max(1, min(CAPACITY, int(limit)))
+                rows = tuple(
+                    {"rank": i, "action": P4_ACTIONS[a], "target": name, "probability": round(w, 6)}
+                    for i, (w, a, name) in enumerate(decision.top[:cap], 1)
+                )
+                notice = decision.notice
+            else:
+                rows = predictor.rank_targets(ctx, action=action, limit=limit)
+                notice = None
+            if any(not self._validate_target_slot(str(row["target"])) for row in rows):
+                return (), None
+            if notice and not self._validate_target_slot(notice[1]):
+                return (), None
+            return rows, notice
+        finally:
+            predictor.refresh()
+
     def rank_target_slots(
         self,
         ctx: TurnContext,
@@ -172,6 +260,7 @@ class NextPromptService:
         ci_action: str | None = None,
         retry_used: bool = False,
         history: Sequence[Signal] = (),
+        workspace: WorkspaceSignal = EMPTY,
     ) -> tuple[dict[str, object], ...]:
         """Return passive P5 ranked target-slot candidates strictly for ``ctx``'s scope."""
         scope_id = ctx.resolved_scope_id()
@@ -190,16 +279,7 @@ class NextPromptService:
             retry_used=retry_used,
         )
         with self._planner_lock:
-            predictor = self._p5_by_scope.get(scope_id)
-            if predictor is None or predictor.turns == 0:
-                return ()
-            self._p5_by_scope.move_to_end(scope_id)
-            context = self._compose_context(
-                sig,
-                history,
-                self._p5_context_by_scope.get(scope_id, ()),
-            )
-            return predictor.rank_targets(context, action=action, limit=limit)
+            return self._rank_scoped_locked(scope_id, sig, history, workspace, action, limit)[0]
 
     def observe_target(
         self,
@@ -232,7 +312,10 @@ class NextPromptService:
             ci_action=ci_action,
             retry_used=retry_used,
         )
+        snapshot_to_save: bytes | None = None
+        snapshot_rev = 0
         with self._planner_lock:
+            self._ensure_p5_restored_locked(scope_id)
             predictor = self._get_p5_locked(scope_id)
             stored = self._p5_context_by_scope.get(scope_id, ())
             context = self._compose_context(sig, (), stored)
@@ -241,10 +324,19 @@ class NextPromptService:
             except ValueError:
                 return False
             self._p5_context_by_scope[scope_id] = context
+            if self._store is not None and scope_id:
+                snapshot_rev = self._p5_rev_by_scope.get(scope_id, 0) + 1
+                self._p5_rev_by_scope[scope_id] = snapshot_rev
+                self._p5_rev_by_scope.move_to_end(scope_id)
+                while len(self._p5_rev_by_scope) > self._max_p5_rev_entries:
+                    self._p5_rev_by_scope.popitem(last=False)
+                snapshot_to_save = predictor.dumps()
+        if snapshot_to_save is not None:
+            self._save_p5_snapshot_bytes(scope_id, snapshot_rev, snapshot_to_save)
         return True
 
     def p5_snapshot(self, scope_id: str) -> bytes | None:
-        """Export bounded SHA-256-checked P5 binary snapshot (<= 46,959 B) for one scope."""
+        """Export bounded SHA-256-checked P5 binary snapshot (P5S3 <= 38,884 B; legacy P5S2 <= 46,959 B)."""
         with self._planner_lock:
             predictor = self._p5_by_scope.get(scope_id)
             if predictor is None:
@@ -262,8 +354,6 @@ class NextPromptService:
             predictor = P5TargetPredictor.loads(raw)
         except ValueError:
             return False
-        # Always enforce passive policy boundary after deserialization.
-        predictor._allow_proactive_suggestion = False
         with self._planner_lock:
             while len(self._p5_by_scope) >= self._max_p5_scopes and eff_scope not in self._p5_by_scope:
                 evicted_scope, _ = self._p5_by_scope.popitem(last=False)
@@ -282,6 +372,7 @@ class NextPromptService:
         ci_action: str | None = None,
         retry_used: bool = False,
         history: Sequence[Signal] = (),
+        workspace: WorkspaceSignal = EMPTY,
     ) -> dict[str, object]:
         """Return read-only P4 Conformal CTW forecast plus passive P5 target-slot candidates."""
         scope_id = ctx.resolved_scope_id()
@@ -303,20 +394,12 @@ class NextPromptService:
             context = self._compose_context(sig, history, self._planner_context)
             plan = self._factored_planner.predict(context)
             cold = self._factored_planner.is_cold
-            p5_candidates: tuple[dict[str, object], ...] = ()
-            predictor = self._p5_by_scope.get(scope_id)
-            if predictor is not None and predictor.turns > 0:
-                self._p5_by_scope.move_to_end(scope_id)
-                p5_context = self._compose_context(
-                    sig,
-                    history,
-                    self._p5_context_by_scope.get(scope_id, ()),
-                )
-                p5_candidates = predictor.rank_targets(p5_context, limit=5)
+            p5_candidates, notice = self._rank_scoped_locked(scope_id, sig, history, workspace, None, 5)
         summary = forecast_summary(plan, signal=sig, cold=cold)
         # POLICY BOUNDARY: prefetch_hint stays strictly from P4ConformalCtwPlanner.
         summary["target_ranker_backend"] = TARGET_RANKER_BACKEND
         summary["target_slot_candidates"] = list(p5_candidates)
+        summary["display_notice"] = notice
         return summary
 
     def _now(self) -> float | None:

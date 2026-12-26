@@ -20,6 +20,7 @@ sonder_runtime/adapters/chat_run_backend.py
 sonder_runtime/adapters/chat_temperature.py
 sonder_runtime/adapters/chat_tool_manifest.py
 sonder_runtime/adapters/chat_top_k.py
+sonder_runtime/adapters/ci_watch_runner.py
 sonder_runtime/adapters/claim_checker.py
 sonder_runtime/adapters/cli_options.py
 sonder_runtime/adapters/client_config.py
@@ -94,6 +95,7 @@ sonder_runtime/adapters/inference/anthropic_spend.py
 sonder_runtime/adapters/inference/capability_refresh.py
 sonder_runtime/adapters/inference/code_infill_gateway.py
 sonder_runtime/adapters/inference/context_fit_route.py
+sonder_runtime/adapters/inference/cplm_sidecar.py
 sonder_runtime/adapters/inference/exchange_transport.py
 sonder_runtime/adapters/inference/gpu_admission.py
 sonder_runtime/adapters/inference/gpu_admission_store.py
@@ -270,6 +272,7 @@ sonder_runtime/adapters/system_clock.py
 sonder_runtime/adapters/task_events.py
 sonder_runtime/adapters/task_formatting.py
 sonder_runtime/adapters/task_store.py
+sonder_runtime/adapters/task_watch_lookup.py
 sonder_runtime/adapters/testing/__init__.py
 sonder_runtime/adapters/tier_escalation.py
 sonder_runtime/adapters/tls_contexts.py
@@ -290,6 +293,7 @@ sonder_runtime/adapters/web/deferred_tls.py
 sonder_runtime/adapters/web/listener_probe.py
 sonder_runtime/adapters/web/login_throttle_http.py
 sonder_runtime/adapters/web_intents.py
+sonder_runtime/adapters/workspace_git_signal.py
 sonder_runtime/application/__init__.py
 sonder_runtime/application/agent_registry/fleet_autopilot.py
 sonder_runtime/application/agent_registry/unified.py
@@ -408,6 +412,9 @@ sonder_runtime/application/jobs/durable_registry.py
 sonder_runtime/application/jobs/session_lifecycle.py
 sonder_runtime/application/lifecycle_hooks/__init__.py
 sonder_runtime/application/lifecycle_hooks/registry.py
+sonder_runtime/application/lifecycle_hooks/reprompt_file_guard.py
+sonder_runtime/application/lifecycle_hooks/reprompt_journal.py
+sonder_runtime/application/lifecycle_hooks/reprompt_service.py
 sonder_runtime/application/loop/__init__.py
 sonder_runtime/application/loop/durable_control.py
 sonder_runtime/application/loop/process_cleanup.py
@@ -617,6 +624,7 @@ sonder_runtime/bootstrap/claim_check_agent_tools.py
 sonder_runtime/bootstrap/cloud_models_agent_tools.py
 sonder_runtime/bootstrap/cloud_models_cli.py
 sonder_runtime/bootstrap/code_infill_agent_tools.py
+sonder_runtime/bootstrap/compute_tools.py
 sonder_runtime/bootstrap/config_loading.py
 sonder_runtime/bootstrap/container.py
 sonder_runtime/bootstrap/control_state_rehearsal.py
@@ -640,6 +648,7 @@ sonder_runtime/bootstrap/operator_ux.py
 sonder_runtime/bootstrap/pool_wiring.py
 sonder_runtime/bootstrap/provider_bindings.py
 sonder_runtime/bootstrap/repo_ranked_map_agent_tools.py
+sonder_runtime/bootstrap/reprompt_watch_agent_tools.py
 sonder_runtime/bootstrap/scratchpad.py
 sonder_runtime/bootstrap/security_eval_agent_tools.py
 sonder_runtime/bootstrap/thinking_ensemble.py
@@ -722,6 +731,7 @@ sonder_runtime/domain/crash/bucket.py
 sonder_runtime/domain/crash/exceptions.py
 sonder_runtime/domain/crash/hints.py
 sonder_runtime/domain/crash/valgrind_xml.py
+sonder_runtime/domain/ctw_next_prompt.py
 sonder_runtime/domain/data_transform.py
 sonder_runtime/domain/debugging/__init__.py
 sonder_runtime/domain/diagnostics/__init__.py
@@ -782,6 +792,8 @@ sonder_runtime/domain/model_usage_formatting.py
 sonder_runtime/domain/network_path_spelling.py
 sonder_runtime/domain/next_prompt.py
 sonder_runtime/domain/openai_spend_policy.py
+sonder_runtime/domain/p5_2_workspace_predictor.py
+sonder_runtime/domain/p5_target_predictor.py
 sonder_runtime/domain/profiling/__init__.py
 sonder_runtime/domain/profiling/frames.py
 sonder_runtime/domain/profiling/model.py
@@ -815,6 +827,8 @@ sonder_runtime/domain/reference_lookup/sanitize.py
 sonder_runtime/domain/reference_lookup/selection.py
 sonder_runtime/domain/reference_lookup/terms.py
 sonder_runtime/domain/repository_languages.py
+sonder_runtime/domain/reprompt_bayes_dag.py
+sonder_runtime/domain/reprompt_wakeup.py
 sonder_runtime/domain/request_temperature.py
 sonder_runtime/domain/request_timeout.py
 sonder_runtime/domain/resilience.py
@@ -918,6 +932,7 @@ sonder_runtime/interfaces/repl/__init__.py
 sonder_runtime/interfaces/repl/facades/__init__.py
 sonder_runtime/interfaces/repl/facades/developer_tools.py
 sonder_runtime/interfaces/repl/facades/next_prompt.py
+sonder_runtime/interfaces/repl/facades/reprompt_watch.py
 sonder_runtime/interfaces/repl/facades/status_model.py
 sonder_runtime/interfaces/sdk/__init__.py
 sonder_runtime/interfaces/sdk/client.py
@@ -954,16 +969,3 @@ sonder_runtime/platform/symbol_consent.py
 sonder_runtime/platform/tier_model_options.py
 sonder_runtime/platform/version.py
 sonder_runtime/sdk.py
-sonder_runtime/bootstrap/compute_tools.py
-sonder_runtime/adapters/inference/cplm_sidecar.py
-sonder_runtime/domain/reprompt_wakeup.py
-sonder_runtime/application/lifecycle_hooks/reprompt_service.py
-sonder_runtime/interfaces/repl/facades/reprompt_watch.py
-sonder_runtime/bootstrap/reprompt_watch_agent_tools.py
-sonder_runtime/adapters/ci_watch_runner.py
-sonder_runtime/adapters/task_watch_lookup.py
-sonder_runtime/domain/ctw_next_prompt.py
-sonder_runtime/domain/p5_target_predictor.py
-sonder_runtime/domain/reprompt_bayes_dag.py
-sonder_runtime/application/lifecycle_hooks/reprompt_file_guard.py
-sonder_runtime/application/lifecycle_hooks/reprompt_journal.py
