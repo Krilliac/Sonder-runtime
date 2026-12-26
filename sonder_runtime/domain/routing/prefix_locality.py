@@ -11,7 +11,9 @@ import json
 import math
 import threading
 from collections import OrderedDict
+from collections.abc import Sequence
 from dataclasses import dataclass
+from typing import Any, TypeVar, cast
 
 DEFAULT_MAX_LOCALITY_ENTRIES = 512
 DEFAULT_LOCALITY_TTL_SECONDS = 900.0
@@ -413,14 +415,378 @@ def score_endpoint_completion(
     )
 
 
+MIN_SHARED_PREFIX_TOKENS = 64
+CHARS_PER_TOKEN_ESTIMATE = 4
+MIN_SHARED_PREFIX_CHARS = MIN_SHARED_PREFIX_TOKENS * CHARS_PER_TOKEN_ESTIMATE
+DEFAULT_GROUP_MIN_PREFIX_CHARS = 128
+
+_ResultT = TypeVar("_ResultT")
+_UNSET: Any = object()
+
+
+@dataclass(frozen=True)
+class PrefixCoalescingItem:
+    """One generation request descriptor for deterministic shared-prefix batch planning."""
+
+    index: int
+    model: str = ""
+    system: str = ""
+    prompt: str = ""
+    history_prefix: str = ""
+    no_cache_retain: bool = False
+    explicit_cache_key: str = ""
+
+
+@dataclass(frozen=True)
+class PrefixCoalescingGroup:
+    """Contiguous scheduled slice of requests sharing a common prefix."""
+
+    group_id: int
+    model: str
+    indices: tuple[int, ...]
+    common_prefix_chars: int
+    shared_prefix_chars: int
+    cache_key: str | None
+    no_cache_retain: bool
+
+
+@dataclass(frozen=True)
+class PrefixCoalescingPlan:
+    """Deterministic prefix-contiguous execution plan + diagnostic metrics."""
+
+    scheduled_indices: tuple[int, ...]
+    groups: tuple[PrefixCoalescingGroup, ...]
+    prefix_group_count: int
+    coalesced_group_count: int
+    shared_prefix_chars: int
+    item_cache_keys: tuple[str | None, ...]
+
+    def restore_input_order(self, scheduled_results: Sequence[_ResultT]) -> list[_ResultT]:
+        """Map results collected in ``scheduled_indices`` order back to caller input order."""
+        if len(scheduled_results) != len(self.scheduled_indices):
+            raise ValueError(
+                "scheduled_results length (%d) does not match plan length (%d)"
+                % (len(scheduled_results), len(self.scheduled_indices))
+            )
+        restored: list[Any] = [_UNSET] * len(self.scheduled_indices)
+        for pos, original_index in enumerate(self.scheduled_indices):
+            restored[original_index] = scheduled_results[pos]
+        if any(item is _UNSET for item in restored):
+            raise ValueError("scheduled_indices must be a permutation of 0..N-1")
+        return cast("list[_ResultT]", restored)
+
+    def diagnostics(self) -> dict[str, object]:
+        """Content-free summary metrics for routing metadata and observability."""
+        return {
+            "prefix_group_count": self.prefix_group_count,
+            "coalesced_group_count": self.coalesced_group_count,
+            "shared_prefix_chars": self.shared_prefix_chars,
+            "scheduled_indices": self.scheduled_indices,
+        }
+
+
+def _common_str_prefix_len(left: str, right: str) -> int:
+    limit = min(len(left), len(right))
+    if limit == 0 or left[0] != right[0]:
+        return 0
+    if left[:limit] == right[:limit]:
+        return limit
+    lo = 0
+    hi = limit
+    while lo < hi:
+        mid = (lo + hi + 1) // 2
+        if left[:mid] == right[:mid]:
+            lo = mid
+        else:
+            hi = mid - 1
+    return lo
+
+
+def shared_request_prefix_chars(
+    system_a: str,
+    prompt_a: str,
+    system_b: str,
+    prompt_b: str,
+    *,
+    history_a: str = "",
+    history_b: str = "",
+) -> int:
+    """Exact shared character prefix length in chat-template order (system -> history -> prompt)."""
+    if system_a != system_b:
+        return _common_str_prefix_len(system_a, system_b)
+    base = len(system_a)
+    if history_a != history_b:
+        return base + _common_str_prefix_len(history_a, history_b)
+    base += len(history_a)
+    return base + _common_str_prefix_len(prompt_a, prompt_b)
+
+
+def _canonical_prefix_slice(item: PrefixCoalescingItem, chars: int) -> tuple[str, str, str]:
+    if chars <= 0:
+        return ("", "", "")
+    sys_text = item.system
+    if chars <= len(sys_text):
+        return (sys_text[:chars], "", "")
+    rem = chars - len(sys_text)
+    hist_text = item.history_prefix
+    if rem <= len(hist_text):
+        return (sys_text, hist_text[:rem], "")
+    rem -= len(hist_text)
+    return (sys_text, hist_text, item.prompt[:rem])
+
+
+def plan_prefix_coalesced_batch(
+    items: Sequence[PrefixCoalescingItem],
+    *,
+    min_group_prefix_chars: int = DEFAULT_GROUP_MIN_PREFIX_CHARS,
+    min_cache_key_chars: int = DEFAULT_GROUP_MIN_PREFIX_CHARS,
+    scope: str = "",
+) -> PrefixCoalescingPlan:
+    """Group and order concurrent requests by longest common ``(system, history, prompt)`` prefix.
+
+    Guarantees:
+    - Requests with ``no_cache_retain=True`` are strictly isolated: they never
+      coalesce with any sibling, never receive a ``cache_key``, and contribute
+      ``0`` to ``shared_prefix_chars``.
+    - Same-model cache-eligible requests sharing at least ``min_group_prefix_chars``
+      leading characters (or an identical ``explicit_cache_key``) are scheduled
+      contiguously so ``Sonder-Inference``'s ``PrefixCoalescer`` maximizes
+      physical KV ``seq_cp`` reuse instead of thrashing across interleaved prefixes.
+    - Groups are emitted in deterministic first-seen ``min(index)`` order, and
+      ``item_cache_keys`` / ``restore_input_order`` preserve exact caller index mapping.
+    """
+    n = len(items)
+    if n == 0:
+        return PrefixCoalescingPlan(
+            scheduled_indices=(),
+            groups=(),
+            prefix_group_count=0,
+            coalesced_group_count=0,
+            shared_prefix_chars=0,
+            item_cache_keys=(),
+        )
+    threshold = max(1, int(min_group_prefix_chars))
+    key_threshold = max(1, int(min_cache_key_chars))
+    normalized: list[PrefixCoalescingItem] = [
+        PrefixCoalescingItem(
+            index=idx,
+            model=str(raw.model or "").strip(),
+            system=str(raw.system or ""),
+            prompt=str(raw.prompt or ""),
+            history_prefix=str(raw.history_prefix or ""),
+            no_cache_retain=bool(raw.no_cache_retain),
+            explicit_cache_key="" if raw.no_cache_retain else str(raw.explicit_cache_key or "").strip(),
+        )
+        for idx, raw in enumerate(items)
+    ]
+
+    raw_clusters: list[tuple[int, bool, list[PrefixCoalescingItem]]] = []
+    by_model: dict[str, list[PrefixCoalescingItem]] = {}
+    for item in normalized:
+        if item.no_cache_retain:
+            raw_clusters.append((item.index, True, [item]))
+        else:
+            by_model.setdefault(item.model, []).append(item)
+
+    for _model, bucket in by_model.items():
+        explicit_by_key: OrderedDict[str, list[PrefixCoalescingItem]] = OrderedDict()
+        unkeyed: list[PrefixCoalescingItem] = []
+        for item in bucket:
+            if item.explicit_cache_key:
+                explicit_by_key.setdefault(item.explicit_cache_key, []).append(item)
+            else:
+                unkeyed.append(item)
+
+        for key_members in explicit_by_key.values():
+            key_members.sort(
+                key=lambda it: (it.system, it.history_prefix, it.prompt, it.index),
+            )
+
+        if unkeyed:
+            # Lexicographical order over (system, history, prompt, index) maximizes
+            # adjacent LCP so shared prefixes naturally form contiguous runs.
+            sorted_unkeyed = sorted(
+                unkeyed,
+                key=lambda it: (it.system, it.history_prefix, it.prompt, it.index),
+            )
+            unkeyed_clusters: list[list[PrefixCoalescingItem]] = []
+            current: list[PrefixCoalescingItem] = [sorted_unkeyed[0]]
+            for nxt in sorted_unkeyed[1:]:
+                prev = current[-1]
+                lcp = shared_request_prefix_chars(
+                    prev.system,
+                    prev.prompt,
+                    nxt.system,
+                    nxt.prompt,
+                    history_a=prev.history_prefix,
+                    history_b=nxt.history_prefix,
+                )
+                if lcp >= threshold:
+                    current.append(nxt)
+                else:
+                    unkeyed_clusters.append(current)
+                    current = [nxt]
+            unkeyed_clusters.append(current)
+
+            for cluster in unkeyed_clusters:
+                # Attach an unkeyed cluster to an explicit-key group when it shares
+                # >= threshold leading characters with a member of that group;
+                # otherwise emit it as its own cluster.
+                attached_key: str | None = None
+                best_lcp = threshold - 1
+                probe = cluster[0]
+                for exp_key, exp_members in explicit_by_key.items():
+                    for exp_item in exp_members:
+                        cand_lcp = shared_request_prefix_chars(
+                            probe.system,
+                            probe.prompt,
+                            exp_item.system,
+                            exp_item.prompt,
+                            history_a=probe.history_prefix,
+                            history_b=exp_item.history_prefix,
+                        )
+                        if cand_lcp > best_lcp:
+                            best_lcp = cand_lcp
+                            attached_key = exp_key
+                if attached_key is not None:
+                    merged_group = explicit_by_key[attached_key]
+                    merged_group.extend(cluster)
+                    merged_group.sort(
+                        key=lambda it: (it.system, it.history_prefix, it.prompt, it.index),
+                    )
+                else:
+                    raw_clusters.append((min(x.index for x in cluster), False, cluster))
+
+        for exp_members in explicit_by_key.values():
+            raw_clusters.append((min(x.index for x in exp_members), False, exp_members))
+
+    # Emit groups in deterministic first-appearance order in the caller's batch.
+    raw_clusters.sort(key=lambda entry: entry[0])
+
+    groups: list[PrefixCoalescingGroup] = []
+    scheduled: list[int] = []
+    item_cache_keys: list[str | None] = [None] * n
+    total_shared_chars = 0
+    coalesced_groups = 0
+
+    for group_id, (_first_idx, no_retain, members) in enumerate(raw_clusters):
+        # If all members share the exact same prefix or explicit key, preserve original caller order;
+        # otherwise keep the LCP-contiguous order with original index as tie-breaker.
+        indices = tuple(m.index for m in members)
+        scheduled.extend(indices)
+        if no_retain:
+            groups.append(
+                PrefixCoalescingGroup(
+                    group_id=group_id,
+                    model=members[0].model,
+                    indices=indices,
+                    common_prefix_chars=0,
+                    shared_prefix_chars=0,
+                    cache_key=None,
+                    no_cache_retain=True,
+                )
+            )
+            continue
+
+        if len(members) == 1:
+            only = members[0]
+            single_key = only.explicit_cache_key or None
+            item_cache_keys[only.index] = single_key
+            groups.append(
+                PrefixCoalescingGroup(
+                    group_id=group_id,
+                    model=only.model,
+                    indices=indices,
+                    common_prefix_chars=0,
+                    shared_prefix_chars=0,
+                    cache_key=single_key,
+                    no_cache_retain=False,
+                )
+            )
+            continue
+
+        # In lexicographical order, the common prefix of the whole range [0..k]
+        # equals the common prefix of its endpoints members[0] and members[-1].
+        group_common = shared_request_prefix_chars(
+            members[0].system,
+            members[0].prompt,
+            members[-1].system,
+            members[-1].prompt,
+            history_a=members[0].history_prefix,
+            history_b=members[-1].history_prefix,
+        )
+        group_shared_sum = 0
+        for pos in range(1, len(members)):
+            group_shared_sum += shared_request_prefix_chars(
+                members[pos - 1].system,
+                members[pos - 1].prompt,
+                members[pos].system,
+                members[pos].prompt,
+                history_a=members[pos - 1].history_prefix,
+                history_b=members[pos].history_prefix,
+            )
+
+        explicit_keys = {m.explicit_cache_key for m in members if m.explicit_cache_key}
+        derived_group_key: str | None = None
+        if len(explicit_keys) == 1:
+            derived_group_key = next(iter(explicit_keys))
+        elif group_common >= key_threshold:
+            sys_part, hist_part, prompt_part = _canonical_prefix_slice(members[0], group_common)
+            derived_group_key = digest_key_parts(
+                "pfx",
+                {
+                    "scope": scope,
+                    "model": members[0].model,
+                    "system": sys_part,
+                    "history": hist_part,
+                    "prompt": prompt_part,
+                },
+            )
+
+        for member in members:
+            item_cache_keys[member.index] = member.explicit_cache_key or derived_group_key
+
+        coalesced_groups += 1
+        total_shared_chars += group_shared_sum
+        groups.append(
+            PrefixCoalescingGroup(
+                group_id=group_id,
+                model=members[0].model,
+                indices=indices,
+                common_prefix_chars=group_common,
+                shared_prefix_chars=group_shared_sum,
+                cache_key=derived_group_key,
+                no_cache_retain=False,
+            )
+        )
+
+    return PrefixCoalescingPlan(
+        scheduled_indices=tuple(scheduled),
+        groups=tuple(groups),
+        prefix_group_count=len(groups),
+        coalesced_group_count=coalesced_groups,
+        shared_prefix_chars=total_shared_chars,
+        item_cache_keys=tuple(item_cache_keys),
+    )
+
+
 __all__ = [
+    "CHARS_PER_TOKEN_ESTIMATE",
+    "DEFAULT_GROUP_MIN_PREFIX_CHARS",
     "DEFAULT_LOCALITY_HALF_LIFE_SECONDS",
     "DEFAULT_LOCALITY_TTL_SECONDS",
     "DEFAULT_MAX_LOCALITY_ENTRIES",
+    "MIN_SHARED_PREFIX_CHARS",
+    "MIN_SHARED_PREFIX_TOKENS",
     "CandidateCompletionEstimate",
     "LocalityMatch",
+    "PrefixCoalescingGroup",
+    "PrefixCoalescingItem",
+    "PrefixCoalescingPlan",
     "PrefixLocalityKey",
     "PrefixLocalityTable",
     "digest_key_parts",
+    "plan_prefix_coalesced_batch",
     "score_endpoint_completion",
+    "shared_request_prefix_chars",
 ]

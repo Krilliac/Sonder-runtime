@@ -743,3 +743,48 @@ def test_held_out_terminate_tree_reaps_descendants_when_taskkill_times_out():
         if grandchild_pid is not None:
             _win32_force_kill_pid(grandchild_pid)
 
+
+def test_windows_job_create_for_closes_handle_on_ctypes_argument_error():
+    import ast as ast_mod
+    import ctypes
+
+    runner_src = nightly_selfmod._HELD_OUT_RUNNER
+    helper_prefix = runner_src.split("\ntry:\n    process = ", 1)[0]
+    tree = ast_mod.parse(helper_prefix)
+    kept_nodes = [
+        node for node in tree.body
+        if isinstance(node, (ast_mod.Import, ast_mod.ImportFrom, ast_mod.FunctionDef, ast_mod.ClassDef))
+    ]
+    mod_ast = ast_mod.Module(body=kept_nodes, type_ignores=[])
+    ns: dict[str, object] = {}
+    exec(compile(mod_ast, "<_HELD_OUT_RUNNER_windows_job>", "exec"), ns)
+    windows_job_cls = ns["_WindowsJob"]
+
+    # Case 1: AssignProcessToJobObject raises ctypes.ArgumentError after CreateJobObjectW succeeds.
+    closed_handles: list[int] = []
+    ns["_win_kernel32"] = lambda: SimpleNamespace(
+        CreateJobObjectW=lambda _sec, _name: 4242,
+        SetInformationJobObject=lambda _job, _cls, _ptr, _sz: 1,
+        AssignProcessToJobObject=lambda _job, _proc: (_ for _ in ()).throw(
+            ctypes.ArgumentError("argument 2: non-CPython handle wrapper rejected")
+        ),
+        CloseHandle=lambda handle: closed_handles.append(int(handle)) or 1,
+    )
+    assert windows_job_cls.create_for(SimpleNamespace(_handle=999)) is None
+    assert closed_handles == [4242]
+
+    # Case 2: Non-CPython handle wrapper raises ctypes.ArgumentError during int(process_handle).
+    class _BadHandleWrapper:
+        def __int__(self) -> int:
+            raise ctypes.ArgumentError("handle wrapper cannot coerce to int")
+
+    closed_handles.clear()
+    ns["_win_kernel32"] = lambda: SimpleNamespace(
+        CreateJobObjectW=lambda _sec, _name: 7373,
+        SetInformationJobObject=lambda _job, _cls, _ptr, _sz: 1,
+        AssignProcessToJobObject=lambda _job, _proc: 1,
+        CloseHandle=lambda handle: closed_handles.append(int(handle)) or 1,
+    )
+    assert windows_job_cls.create_for(SimpleNamespace(_handle=_BadHandleWrapper())) is None
+    assert closed_handles == [7373]
+

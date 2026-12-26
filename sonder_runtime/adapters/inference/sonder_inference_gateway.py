@@ -56,11 +56,13 @@ import threading
 import time
 import urllib.error
 import urllib.request
-from collections.abc import Callable, Collection, Mapping
+from collections.abc import Callable, Collection, Iterator, Mapping
 from contextlib import contextmanager
+from contextvars import ContextVar
 from dataclasses import dataclass, field, replace
 from datetime import datetime, timezone
 from email.utils import parsedate_to_datetime
+from itertools import islice
 from pathlib import Path
 from types import MappingProxyType
 from typing import Any, Sequence, TypeVar
@@ -83,8 +85,16 @@ from ...application.ports.code_infill import (
     CodeInfillResponse,
     normalize_infill_extra,
 )
+from ...application.model_batching import (
+    MAX_BATCH_REQUESTS,
+    MAX_BATCH_WORKERS,
+    generate_batch_with_plan,
+    plan_model_request_batch,
+    request_disables_cache_retention,
+)
 from ...application.ports.model_gateway import (
     Embedding,
+    ModelBatchOutcome,
     ModelRequest,
     ModelResponse,
     RerankScore,
@@ -94,7 +104,7 @@ from ...application.ports.model_gateway import (
 from ...application.ports.model_gateway_contract import Capability, CapabilityHealth
 from ...application.session.provider_attempts import report_provider_retry
 from .log_safe import redact_url, urlsplit_or_none
-from .si_text_capture import ENV_ALLOW_TEXT_CAPTURE, no_capture_headers
+from .si_text_capture import ENV_ALLOW_TEXT_CAPTURE, NO_CAPTURE_HEADER, no_capture_headers
 from ...domain.common.errors import (
     Cancelled,
     CapacityExceeded,
@@ -1721,6 +1731,21 @@ def _deadline_header_ms(context: OperationContext) -> int | None:
     return min(max(1, math.ceil(remaining * 1000.0)), _MAX_DEADLINE_MS)
 
 
+_FORCE_NO_CAPTURE: ContextVar[bool] = ContextVar("si_force_no_capture", default=False)
+
+
+@contextmanager
+def _force_no_capture_scope(active: bool) -> Iterator[None]:
+    if not active:
+        yield
+        return
+    token = _FORCE_NO_CAPTURE.set(True)
+    try:
+        yield
+    finally:
+        _FORCE_NO_CAPTURE.reset(token)
+
+
 def correlation_headers(
     context: OperationContext, env: Mapping[str, str] | None = None,
 ) -> dict[str, str]:
@@ -1729,8 +1754,13 @@ def correlation_headers(
     ``X-Sonder-No-Capture: 1`` is sent on every call unless the operator set
     ``SONDER_INFERENCE_ALLOW_TEXT_CAPTURE`` to an on value: Inference's
     telemetry text capture is an opt-in the runtime never granted by default.
+    Per-request ``no_cache_retain`` forces ``X-Sonder-No-Capture: 1`` regardless
+    of ambient environment settings and suppresses session agent linkage.
     """
+    forced_private = _FORCE_NO_CAPTURE.get()
     headers: dict[str, str] = dict(no_capture_headers(env))
+    if forced_private:
+        headers[NO_CAPTURE_HEADER] = "1"
     task = context.task_id
     if isinstance(task, str) and CORRELATION_VALUE.fullmatch(task):
         headers["X-Sonder-Task-Id"] = task
@@ -1747,7 +1777,7 @@ def correlation_headers(
     operation = _conversation_context(context)
     priority = {"http": "interactive", "repl": "interactive", "mcp": "interactive",
                 "worker": "subagent", "system": "background"}.get(operation.source)
-    session = _conversation_key(context)
+    session = None if forced_private else _conversation_key(context)
     if session and (operation.source == "worker" or session.startswith(("standalone-", "repl-work-"))):
         headers["X-Sonder-Agent-Id"] = session
         priority = "subagent"
@@ -1970,6 +2000,7 @@ class SonderInferenceGateway(OpenAICompatibleGateway):
         self._request_ewma_ms: dict[str, float] = {}
         self._locality_table = PrefixLocalityTable(max_entries=locality_max_entries)
         self._last_routing_decision: dict[str, object] | None = None
+        self._last_batch_coalescing: dict[str, object] | None = None
         self._observed_health_snaps: dict[str, HealthSnapshot] = {}
         if node_health_gate is not None:
             self._node_health_gate = node_health_gate
@@ -1991,6 +2022,13 @@ class SonderInferenceGateway(OpenAICompatibleGateway):
     @property
     def node_health_gate(self) -> NodeHealthGate:
         return self._node_health_gate
+
+    @property
+    def last_batch_coalescing(self) -> dict[str, object] | None:
+        local_diag = getattr(self._call, "batch_coalescing", None)
+        if isinstance(local_diag, dict):
+            return dict(local_diag)
+        return dict(self._last_batch_coalescing) if isinstance(self._last_batch_coalescing, dict) else None
 
     def node_health_status(self) -> dict[str, dict[str, object]]:
         """Content-free per-endpoint health gate status (NAT-08 + pp/tg baselines)."""
@@ -4135,36 +4173,70 @@ class SonderInferenceGateway(OpenAICompatibleGateway):
             )
 
     @staticmethod
+    def _validate_cache_retention_options(
+        options: Mapping[str, object],
+        routing_metadata: Mapping[str, object] | None = None,
+    ) -> tuple[bool, bool | None, str | None]:
+        raw_no_retain = options.get("no_cache_retain")
+        if raw_no_retain is not None and not isinstance(raw_no_retain, bool):
+            raise InvalidInput("option 'no_cache_retain' must be a boolean")
+        raw_cache_prompt = options.get("cache_prompt")
+        if raw_cache_prompt is not None and not isinstance(raw_cache_prompt, bool):
+            raise InvalidInput("option 'cache_prompt' must be a boolean")
+        raw_cache_key = options.get("prompt_cache_key")
+        clean_cache_key: str | None = None
+        if raw_cache_key is not None:
+            if not isinstance(raw_cache_key, str):
+                raise InvalidInput("option 'prompt_cache_key' must be a string of 1 to 256 UTF-8 bytes")
+            trimmed = raw_cache_key.strip()
+            encoded_len = len(trimmed.encode("utf-8"))
+            if not 1 <= encoded_len <= 256:
+                raise InvalidInput("option 'prompt_cache_key' must be a string of 1 to 256 UTF-8 bytes")
+            clean_cache_key = trimmed
+        meta_no_retain = (
+            isinstance(routing_metadata, Mapping) and routing_metadata.get("no_cache_retain") is True
+        )
+        no_retain = bool(raw_no_retain is True or raw_cache_prompt is False or meta_no_retain)
+        return (
+            no_retain,
+            raw_cache_prompt if isinstance(raw_cache_prompt, bool) else None,
+            None if no_retain else clean_cache_key,
+        )
+
+    @staticmethod
     def _extract_routing_hints(
         request: ModelRequest,
         context: OperationContext,
         model: str,
     ) -> _RoutingHints:
         options = request.options or {}
-        manifest = getattr(request, "prefix_manifest", None)
-        manifest_key = (
-            manifest.get("cache_key")
-            if isinstance(manifest, Mapping)
-            else getattr(manifest, "cache_key", None)
-        )
-        raw_cache_key = options.get("prompt_cache_key")
-        conv_key = _conversation_key(context)
-        if isinstance(manifest_key, str) and manifest_key.strip():
-            prefix_key = "pfx:" + manifest_key.strip()
-        elif isinstance(raw_cache_key, str) and raw_cache_key.strip():
-            prefix_key = "key:" + raw_cache_key.strip()
-        elif conv_key:
-            prefix_key = "conv:" + conv_key
-        elif (request.system or "").strip() or request.history:
-            prefix_key = digest_key_parts(
-                "hist",
-                {
-                    "system": request.system or "",
-                    "history": list(request.history or ()),
-                },
-            )
-        else:
+        if request_disables_cache_retention(request):
             prefix_key = ""
+        else:
+            manifest = getattr(request, "prefix_manifest", None)
+            manifest_key = (
+                manifest.get("cache_key")
+                if isinstance(manifest, Mapping)
+                else getattr(manifest, "cache_key", None)
+            )
+            raw_cache_key = options.get("prompt_cache_key")
+            conv_key = _conversation_key(context)
+            if isinstance(manifest_key, str) and manifest_key.strip():
+                prefix_key = "pfx:" + manifest_key.strip()
+            elif isinstance(raw_cache_key, str) and raw_cache_key.strip():
+                prefix_key = "key:" + raw_cache_key.strip()
+            elif conv_key:
+                prefix_key = "conv:" + conv_key
+            elif (request.system or "").strip() or request.history:
+                prefix_key = digest_key_parts(
+                    "hist",
+                    {
+                        "system": request.system or "",
+                        "history": list(request.history or ()),
+                    },
+                )
+            else:
+                prefix_key = ""
 
         raw_rf = options.get("response_format")
         rf_type = str(raw_rf.get("type") or "") if isinstance(raw_rf, Mapping) else ""
@@ -4536,6 +4608,12 @@ class SonderInferenceGateway(OpenAICompatibleGateway):
         reasoning_effort = _check_effort(raw_effort) if raw_effort is not None else None
         options.pop("cancel_token", None)  # folded into ``context`` above, never sent
         options.pop("cancel_event", None)
+        no_retain, _raw_cache_prompt, explicit_cache_key = self._validate_cache_retention_options(
+            options, request.routing_metadata,
+        )
+        options.pop("no_cache_retain", None)
+        options.pop("cache_prompt", None)
+        options.pop("prompt_cache_key", None)
         tools = _normalize_tools(raw_tools)
         tool_choice = _normalize_tool_choice(raw_tool_choice, tools)
         response_format = _normalize_response_format(raw_response_format)
@@ -4570,7 +4648,28 @@ class SonderInferenceGateway(OpenAICompatibleGateway):
             payload["top_logprobs"] = top_logprobs
         if live is not None:
             payload["stream_options"] = {"include_usage": True}
-        cache_key = _conversation_key(context)
+        cache_key: str | None = None
+        if not no_retain:
+            if explicit_cache_key is not None:
+                cache_key = explicit_cache_key
+            else:
+                cache_key = _conversation_key(context)
+                if cache_key is None:
+                    manifest = getattr(request, "prefix_manifest", None)
+                    manifest_key = (
+                        manifest.get("cache_key")
+                        if isinstance(manifest, Mapping)
+                        else getattr(manifest, "cache_key", None)
+                    )
+                    if isinstance(manifest_key, str) and manifest_key.strip():
+                        cache_key = digest_key_parts(
+                            "pfx",
+                            {
+                                "principal": context.principal_id,
+                                "model": model,
+                                "manifest": manifest_key.strip(),
+                            },
+                        )
         if cache_key is not None:
             payload["prompt_cache_key"] = cache_key
         self._call.settings = settings
@@ -4613,7 +4712,8 @@ class SonderInferenceGateway(OpenAICompatibleGateway):
                 merged["reasoning_effort"] = reasoning_effort
                 payload["chat_template_kwargs"] = merged
         started = time.monotonic()
-        data = self._post_with_transient_retry(payload, cfg, settings, context, live)
+        with _force_no_capture_scope(no_retain):
+            data = self._post_with_transient_retry(payload, cfg, settings, context, live)
         self._check_liveness(context, phase="during model call")
 
         def served_model(result: dict) -> str:
@@ -4762,6 +4862,223 @@ class SonderInferenceGateway(OpenAICompatibleGateway):
         )
         default_registry().observe_inference(PROVIDER_ID, telemetry)
         return response
+
+    def _validate_batch_request(
+        self,
+        request: ModelRequest,
+        settings: SonderInferenceConfig,
+    ) -> None:
+        """Non-dispatching pre-admission validation for one batch item."""
+        if (
+            not isinstance(request, ModelRequest)
+            or not isinstance(request.prompt, str)
+            or request.stream
+        ):
+            raise InvalidInput("model batch requires nonempty non-streaming ModelRequests")
+        if request.options is not None and not isinstance(request.options, Mapping):
+            raise InvalidInput("model batch request options must be a mapping")
+        if request.history is not None and (
+            not isinstance(request.history, Sequence)
+            or isinstance(request.history, (str, bytes))
+        ):
+            raise InvalidInput("model batch request history must be a sequence")
+        options = dict(request.options or {})
+        self._validate_cache_retention_options(options, request.routing_metadata)
+        model = self.select_model(request, settings)
+        from ...domain.reasoning_effort import check_effort as _check_effort
+
+        raw_think = options.get("think")
+        if raw_think is not None and not isinstance(raw_think, bool):
+            raise InvalidInput("option 'think' must be a boolean")
+        raw_effort = options.get("reasoning_effort")
+        if raw_effort is not None:
+            _check_effort(raw_effort)
+
+        if self._request_uses_fim_options(request):
+            if (
+                (request.system or "").strip()
+                or request.history
+                or any(
+                    options.get(key) not in (None, False, "", [], {})
+                    for key in (
+                        "images",
+                        "tools",
+                        "tool_choice",
+                        "response_format",
+                        "logprobs",
+                        "top_logprobs",
+                    )
+                )
+            ):
+                raise InvalidInput(
+                    "FIM options ('input_prefix'/'input_suffix'/'input_extra') cannot be combined "
+                    "with system prompts, chat history, tools, images, response_format, or logprobs"
+                )
+            raw_prefix = options.pop("input_prefix", "")
+            raw_suffix = options.pop("input_suffix", "")
+            raw_extra = options.pop("input_extra", ())
+            prompt_tail = request.prompt
+            if (
+                not isinstance(raw_prefix, str)
+                or not isinstance(raw_suffix, str)
+                or not isinstance(prompt_tail, str)
+            ):
+                raise InvalidInput("FIM input_prefix, input_suffix, and prompt must be strings")
+            if "\x00" in raw_prefix or "\x00" in raw_suffix or "\x00" in prompt_tail:
+                raise InvalidInput("FIM text must not contain NUL bytes")
+            if (
+                len(raw_prefix) > MAX_INFILL_AFFIX_CHARS
+                or len(raw_suffix) > MAX_INFILL_AFFIX_CHARS
+                or len(prompt_tail) > MAX_INFILL_AFFIX_CHARS
+            ):
+                raise InvalidInput(
+                    "FIM prefix and suffix are each limited to %d characters"
+                    % MAX_INFILL_AFFIX_CHARS
+                )
+            if not (raw_prefix + prompt_tail).strip() and not raw_suffix.strip():
+                raise InvalidInput(
+                    "FIM request needs a non-empty input_prefix, prompt, or input_suffix"
+                )
+            try:
+                extra = normalize_infill_extra(raw_extra)
+            except ValueError as exc:
+                raise InvalidInput(str(exc)) from None
+            for transient_key in (
+                "cancel_token",
+                "cancel_event",
+                "think",
+                "reasoning_effort",
+                "model",
+                "prompt_cache_key",
+                "no_cache_retain",
+                "cache_prompt",
+                "approx_tokens",
+                "adapter",
+                "lora",
+                "images",
+                "tools",
+                "tool_choice",
+                "response_format",
+                "logprobs",
+                "top_logprobs",
+            ):
+                options.pop(transient_key, None)
+            forwarded = self._payload_options(options)
+            preview: dict[str, object] = {
+                "model": model,
+                "input_prefix": raw_prefix,
+                "input_suffix": raw_suffix,
+                "extra": [dict(item) for item in extra],
+                **forwarded,
+            }
+        else:
+            if (
+                not request.prompt.strip()
+                and not self._history_ends_with_tool(request)
+                and not options.get("images")
+            ):
+                raise InvalidInput("model batch requires nonempty non-streaming ModelRequests")
+            try:
+                messages = self._build_messages(request)
+            except TypeError as exc:
+                raise InvalidInput("model batch request history is invalid") from exc
+            options.pop("images", None)
+            options.pop("think", None)
+            options.pop("reasoning_effort", None)
+            raw_tools = options.pop("tools", None)
+            raw_tool_choice = options.pop("tool_choice", None)
+            raw_response_format = options.pop("response_format", None)
+            raw_logprobs = options.pop("logprobs", None)
+            raw_top_logprobs = options.pop("top_logprobs", None)
+            options.pop("cancel_token", None)
+            options.pop("cancel_event", None)
+            options.pop("no_cache_retain", None)
+            options.pop("cache_prompt", None)
+            options.pop("prompt_cache_key", None)
+            tools = _normalize_tools(raw_tools)
+            tool_choice = _normalize_tool_choice(raw_tool_choice, tools)
+            response_format = _normalize_response_format(raw_response_format)
+            logprobs, top_logprobs = _normalize_logprobs_options(raw_logprobs, raw_top_logprobs)
+            forwarded = self._payload_options(options)
+            preview = {
+                "model": model,
+                "messages": messages,
+                "tools": tools,
+                "tool_choice": tool_choice,
+                "response_format": response_format,
+                "logprobs": logprobs,
+                "top_logprobs": top_logprobs,
+                **forwarded,
+            }
+
+        try:
+            json.dumps(preview, allow_nan=False).encode("utf-8")
+        except (TypeError, ValueError, OverflowError, RecursionError) as exc:
+            raise InvalidInput("invalid sonder-inference batch request configuration") from exc
+
+    def generate_batch(
+        self,
+        requests: Sequence[ModelRequest],
+        context: OperationContext,
+        *,
+        max_workers: int = 2,
+    ) -> tuple[ModelBatchOutcome, ...]:
+        """Coalesce same-model shared-prefix requests contiguously while preserving caller index order."""
+        if type(max_workers) is not int or not 1 <= max_workers <= MAX_BATCH_WORKERS:
+            raise InvalidInput("model batch max_workers must be an integer from 1 to 8")
+        if (
+            not isinstance(requests, Sequence)
+            or isinstance(requests, (str, bytes))
+            or len(requests) > MAX_BATCH_REQUESTS
+        ):
+            raise InvalidInput("model batch requires a finite sequence of at most 64 requests")
+        items = tuple(islice(iter(requests), MAX_BATCH_REQUESTS + 1))
+        if len(items) > MAX_BATCH_REQUESTS:
+            raise InvalidInput("model batch exceeds 64 requests")
+        if not items:
+            empty_plan = plan_model_request_batch((), scope=context.principal_id)
+            diag = empty_plan.diagnostics()
+            self._last_batch_coalescing = diag
+            self._call.batch_coalescing = diag
+            return ()
+
+        settings = self.settings()
+        for item in items:
+            self._validate_batch_request(item, settings)
+
+        plan = plan_model_request_batch(
+            items,
+            select_model=lambda req: self.select_model(req, settings),
+            scope=context.principal_id,
+        )
+        conv_key = _conversation_key(context)
+        prepared: list[ModelRequest] = []
+        for idx, req in enumerate(items):
+            derived_key = plan.item_cache_keys[idx]
+            raw_opts = req.options if isinstance(req.options, Mapping) else {}
+            if (
+                derived_key is not None
+                and not request_disables_cache_retention(req)
+                and raw_opts.get("prompt_cache_key") is None
+                and conv_key is None
+            ):
+                merged_opts = dict(raw_opts)
+                merged_opts["prompt_cache_key"] = derived_key
+                prepared.append(replace(req, options=merged_opts))
+            else:
+                prepared.append(req)
+
+        outcomes, effective_plan = generate_batch_with_plan(
+            self,
+            tuple(prepared),
+            context,
+            max_workers=max_workers,
+            plan=plan,
+        )
+        diag = effective_plan.diagnostics()
+        self._last_batch_coalescing = diag
+        self._call.batch_coalescing = diag
+        return outcomes
 
     # -- embed & rerank ----------------------------------------------------
 
@@ -5247,6 +5564,9 @@ class SonderInferenceGateway(OpenAICompatibleGateway):
         except ValueError as exc:
             raise InvalidInput(str(exc)) from None
 
+        no_retain, raw_cache_prompt, _explicit_cache_key = self._validate_cache_retention_options(
+            options, request.routing_metadata,
+        )
         for transient_key in (
             "cancel_token",
             "cancel_event",
@@ -5254,6 +5574,8 @@ class SonderInferenceGateway(OpenAICompatibleGateway):
             "reasoning_effort",
             "model",
             "prompt_cache_key",
+            "no_cache_retain",
+            "cache_prompt",
             "approx_tokens",
             "adapter",
             "lora",
@@ -5294,6 +5616,10 @@ class SonderInferenceGateway(OpenAICompatibleGateway):
             ]
         if "max_tokens" in payload and "n_predict" not in payload:
             payload["n_predict"] = payload["max_tokens"]
+        if no_retain:
+            payload["cache_prompt"] = False
+        elif raw_cache_prompt is not None:
+            payload["cache_prompt"] = raw_cache_prompt
 
         self._call.settings = settings
         snap = self._require_operation_snapshot(
@@ -5316,7 +5642,7 @@ class SonderInferenceGateway(OpenAICompatibleGateway):
         tune_request(payload, None, snap.document, self._env)
         payload.pop("chat_template_kwargs", None)
         started = time.monotonic()
-        with trust_scope(settings.ca_bundle):
+        with trust_scope(settings.ca_bundle), _force_no_capture_scope(no_retain):
             data, used_path = self._post_infill_v1_with_legacy_fallback(
                 payload, cfg, timeout, context=context,
             )

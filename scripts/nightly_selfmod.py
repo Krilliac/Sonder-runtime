@@ -689,18 +689,26 @@ class _WindowsJob:
             job = k32.CreateJobObjectW(None, None)
             if not job:
                 return None
-            info = ExtendedLimit()
-            info.BasicLimitInformation.LimitFlags = cls._JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE
-            if not k32.SetInformationJobObject(
-                job, cls._EXTENDED_LIMIT_CLASS, ctypes.byref(info), ctypes.sizeof(info),
-            ):
-                k32.CloseHandle(job)
-                return None
-            if not k32.AssignProcessToJobObject(job, int(process_handle)):
-                k32.CloseHandle(job)
-                return None
-            return cls(int(job))
-        except (AttributeError, OSError, TypeError, ValueError):
+            adopted = False
+            try:
+                info = ExtendedLimit()
+                info.BasicLimitInformation.LimitFlags = cls._JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE
+                if not k32.SetInformationJobObject(
+                    job, cls._EXTENDED_LIMIT_CLASS, ctypes.byref(info), ctypes.sizeof(info),
+                ):
+                    return None
+                if not k32.AssignProcessToJobObject(job, int(process_handle)):
+                    return None
+                wrapped = cls(int(job))
+                adopted = True
+                return wrapped
+            finally:
+                if not adopted:
+                    try:
+                        k32.CloseHandle(job)
+                    except Exception:
+                        pass
+        except Exception:
             return None
 
     def terminate(self):
@@ -709,7 +717,7 @@ class _WindowsJob:
                 return True
             try:
                 return bool(_win_kernel32().TerminateJobObject(self._handle, 1))
-            except (AttributeError, OSError, TypeError, ValueError):
+            except Exception:
                 return False
 
     def close(self):
@@ -719,7 +727,7 @@ class _WindowsJob:
             return
         try:
             _win_kernel32().CloseHandle(handle)
-        except (AttributeError, OSError, TypeError, ValueError):
+        except Exception:
             pass
 
 def _resume_windows_process(proc):

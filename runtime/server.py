@@ -7565,10 +7565,10 @@ def parallel_generate_run(
     )
     requested_workers, (max_workers, pool_capacity) = max_workers, _ollama_reporting.clamp_workers(
         max_workers, pool=OLLAMA_POOL, model=model, cloud=cloud, bridged=lambda: _bridge_provider_for_tier(tier))
-    gen = _make_tier_generate(tier, model, system, temperature, num_predict, num_ctx, cloud=cloud)
-    started = time.time()
-    generation_results = [None] * variants
-    fanin = CandidateFanIn(prompt, check)
+    coalescing_plan = _campaign_helpers_core.plan_parallel_candidates(prompt, variants, system=system, model=model, no_cache_retain=cloud)
+    gen = _make_tier_generate(tier, model, system, temperature, num_predict, num_ctx, cloud=cloud,
+                              prompt_cache_key=coalescing_plan.groups[0].cache_key if (not cloud and coalescing_plan.groups) else None)
+    started, generation_results, fanin = time.time(), [None] * variants, CandidateFanIn(prompt, check)
     fanin.bind_generator(gen)
 
     def one(i):
@@ -7581,34 +7581,15 @@ def parallel_generate_run(
             fanin.require_complete_generation(gen)
             code = grounding.extract_code_block(response)
             if not code:
-                return {
-                    "index": i,
-                    "name": "candidate-%d" % (i + 1),
-                    "ok": False,
-                    "output": "no Python code block returned",
-                    "seconds": 0,
-                    "response": response[:1200],
-                }
+                return {"index": i, "name": "candidate-%d" % (i + 1), "ok": False,
+                        "output": "no Python code block returned", "seconds": 0, "response": response[:1200]}
             ok, out = grounding.run_code(code, check, timeout=timeout, compile_first=True)
-            return {
-                "index": i,
-                "name": "candidate-%d" % (i + 1),
-                "ok": bool(ok),
-                "output": out,
-                "seconds": 0,
-                "code": code,
-            }
+            return {"index": i, "name": "candidate-%d" % (i + 1), "ok": bool(ok), "output": out, "seconds": 0, "code": code}
         except Exception as e:
-            return {
-                "index": i,
-                "name": "candidate-%d" % (i + 1),
-                "ok": False,
-                "output": "ERROR: %s" % e,
-                "seconds": 0,
-            }
+            return {"index": i, "name": "candidate-%d" % (i + 1), "ok": False, "output": "ERROR: %s" % e, "seconds": 0}
 
     with owned_runtime_pool(max_workers=max_workers) as pool:
-        futures = {pool.submit(fanin.produce, one, i): i for i in range(variants)}
+        futures = {pool.submit(fanin.produce, one, i): i for i in coalescing_plan.scheduled_indices}
         for future in as_completed(futures):
             result = fanin.consume(future.result(), futures[future])
             generation_results[result["index"]] = result
@@ -7662,9 +7643,8 @@ def parallel_generate_run_languages(
     cloud = _is_cloud_tier(tier, model)
     requested_workers, (max_workers, pool_capacity) = max_workers, _ollama_reporting.clamp_workers(
         max_workers, pool=OLLAMA_POOL, model=model, cloud=cloud, bridged=lambda: _bridge_provider_for_tier(tier))
-    started = time.time()
-    results = [None] * len(jobs)
-    fanin = CandidateFanIn(prompt, check)
+    started, results, fanin = time.time(), [None] * len(jobs), CandidateFanIn(prompt, check)
+    coalescing_plan = _campaign_helpers_core.plan_parallel_language_candidates(prompt, jobs, model=model, no_cache_retain=cloud)
 
     def one(index, lang, variant):
         fence = lang
@@ -7673,7 +7653,8 @@ def parallel_generate_run_languages(
             "No prose outside the code block. Avoid interactive input and unbounded loops."
             % (lang, fence)
         )
-        gen = _make_tier_generate(tier, model, system, temperature, num_predict, num_ctx, cloud=cloud)
+        gen = _make_tier_generate(tier, model, system, temperature, num_predict, num_ctx, cloud=cloud,
+                                  prompt_cache_key=coalescing_plan.item_cache_keys[index] if not cloud else None)
         fanin.bind_generator(gen)
         candidate_prompt = (
             "%s\n\nGenerate %s candidate %d. It must compile and terminate quickly."
@@ -7684,45 +7665,18 @@ def parallel_generate_run_languages(
             fanin.require_complete_generation(gen)
             code = grounding.extract_code_block(response, lang)
             if not code:
-                return {
-                    "index": index,
-                    "name": "%s-%d" % (lang, variant),
-                    "language": lang,
-                    "ok": False,
-                    "output": "no %s code block returned" % lang,
-                    "seconds": 0,
-                }
+                return {"index": index, "name": "%s-%d" % (lang, variant), "language": lang,
+                        "ok": False, "output": "no %s code block returned" % lang, "seconds": 0}
             ok, out = _powershell_gate.run_generated_code(
-                grounding.run_language_code, code,
-                language=lang,
-                extra=check,
-                timeout=timeout,
-                execute=True,
-            )
-            return {
-                "index": index,
-                "name": "%s-%d" % (lang, variant),
-                "language": lang,
-                "ok": bool(ok),
-                "output": out,
-                "seconds": 0,
-                "code": code,
-            }
+                grounding.run_language_code, code, language=lang, extra=check, timeout=timeout, execute=True)
+            return {"index": index, "name": "%s-%d" % (lang, variant), "language": lang,
+                    "ok": bool(ok), "output": out, "seconds": 0, "code": code}
         except Exception as e:
-            return {
-                "index": index,
-                "name": "%s-%d" % (lang, variant),
-                "language": lang,
-                "ok": False,
-                "output": "ERROR: %s" % e,
-                "seconds": 0,
-            }
+            return {"index": index, "name": "%s-%d" % (lang, variant), "language": lang,
+                    "ok": False, "output": "ERROR: %s" % e, "seconds": 0}
 
     with owned_runtime_pool(max_workers=max_workers) as pool:
-        futures = {
-            pool.submit(fanin.produce, one, index, lang, variant): index
-            for index, (lang, variant) in enumerate(jobs)
-        }
+        futures = {pool.submit(fanin.produce, one, idx, jobs[idx][0], jobs[idx][1]): idx for idx in coalescing_plan.scheduled_indices}
         for future in as_completed(futures):
             result = fanin.consume(future.result(), futures[future])
             results[result["index"]] = result

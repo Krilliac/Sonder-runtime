@@ -158,6 +158,8 @@ def make_generate(factory, tier, args, options, *, graph, consent):
     queue = options.pop("queue", True)
     local = options.pop("local_only", False)
     kind = options.pop("generation_kind", None)
+    prompt_cache_key = options.pop("prompt_cache_key", None)
+    no_cache_retain = options.pop("no_cache_retain", None)
     tuning = {}
     if kind in ("decision", "json") and provider in provider_bridge.THINKING_PROVIDERS:
         env = dict(os.environ)
@@ -172,6 +174,11 @@ def make_generate(factory, tier, args, options, *, graph, consent):
                 apply_sampling_defaults(
                     tuning, str(args[0]), thinking=tuning.get("think", True), env=env, profile="decision",
                 )
+    if provider == "sonder_inference":
+        if no_cache_retain is True:
+            tuning["no_cache_retain"] = True
+        elif isinstance(prompt_cache_key, str) and prompt_cache_key.strip():
+            tuning["prompt_cache_key"] = prompt_cache_key.strip()
     if is_cloud_tier:
         options["cloud"] = True
     elif provider is not None:
