@@ -1,0 +1,679 @@
+"""Pure hybrid next-prompt prediction (deterministic rules + bounded Markov scorer).
+
+Zero I/O, zero ``os.environ``, zero database access: imports only stdlib and
+other ``sonder_runtime.domain`` modules so it can run deterministically inside
+the REPL, CLI, and unit tests with sub-millisecond latency.
+"""
+from __future__ import annotations
+
+import math
+import re
+import unicodedata
+from collections.abc import Iterable, Mapping, Sequence
+from dataclasses import dataclass
+from typing import Any
+
+from sonder_runtime.domain.security.redaction import (
+    REDACTED,
+    WORKSPACE_LABEL,
+    redact_text,
+)
+
+MAX_TRANSITIONS = 2048
+MAX_PROMPT_CHARS = 240
+MAX_REASON_CHARS = 120
+MAX_TOP_K = 5
+DEFAULT_TOP_K = 3
+STORE_SCHEMA = "sonder.next-prompt-transitions.v1"
+OUTCOMES = frozenset({"ok", "error"})
+_JACCARD_DEDUPE_THRESHOLD = 0.75
+
+_SPACE_RE = re.compile(r"\s+")
+_INVISIBLE_CATS = frozenset({"Cc", "Cf", "Zl", "Zp"})
+_WIN_PATH_RE = re.compile(r"[A-Za-z]:[\\/]")
+_UNC_PATH_RE = re.compile(r"\\\\[A-Za-z0-9._-]+\\")
+_POSIX_HOME_RE = re.compile(r"""(?:^|[\s"'=(\[,:])/(?:home|Users|root)/""")
+_SCHEME_USERINFO_RE = re.compile(r"://[^/\s]*@")
+_SAFE_TARGET_RE = re.compile(r"(?<![/\\A-Za-z0-9_.-])([A-Za-z0-9][A-Za-z0-9._-]{0,58}\.(?:py|ts|tsx|js|jsx|cpp|hpp|c|h|rs|go|toml|json|md|ps1|sh))(?![A-Za-z0-9_.-])")
+_TOKEN_RE = re.compile(r"[a-z0-9]+")
+
+_INTENT_KEYWORDS: tuple[tuple[str, frozenset[str]], ...] = (
+    ("debug", frozenset({
+        "error", "fail", "failed", "failure", "crash", "traceback", "exception",
+        "bug", "fix", "broken", "panic", "timeout", "flake", "regression", "leak",
+    })),
+    ("test", frozenset({
+        "test", "tests", "pytest", "ctest", "vitest", "unittest", "spec",
+        "coverage", "assert", "repro", "red", "green", "smoke",
+    })),
+    ("build", frozenset({
+        "build", "compile", "cmake", "ninja", "cargo", "tsc", "vite", "bundle",
+        "link", "linker", "msbuild", "msvc", "ubt", "uht",
+    })),
+    ("review", frozenset({
+        "review", "diff", "audit", "security", "codeql", "lint", "ruff", "mypy",
+        "gate", "gates", "eslint", "check", "verify",
+    })),
+    ("ops", frozenset({
+        "doctor", "preflight", "status", "health", "config", "backup", "restore",
+        "migrate", "deploy", "drain", "update", "diagnostics",
+    })),
+    ("edit", frozenset({
+        "edit", "patch", "implement", "refactor", "write", "add", "update",
+        "change", "wire", "rename", "create", "port", "upgrade", "close",
+    })),
+    ("research", frozenset({
+        "search", "find", "read", "inspect", "explain", "trace", "map",
+        "analyze", "analyse", "list", "show", "where", "why", "how", "locate",
+    })),
+)
+
+_TOOL_FAMILY_MAP: tuple[tuple[str, tuple[str, ...]], ...] = (
+    ("test", ("test", "pytest", "ctest", "vitest", "unittest")),
+    ("build", ("build", "compile", "cmake", "ninja", "cargo")),
+    ("edit", ("edit", "write", "patch", "append", "mkdir", "delete", "rename")),
+    ("git", ("git", "commit", "branch", "rebase", "merge", "stash", "log")),
+    ("review", ("review", "audit", "lint", "mypy", "ruff", "diff", "check", "gate")),
+    ("ops", ("doctor", "preflight", "status", "config", "backup", "restore", "migrate", "drain")),
+    ("read", ("read", "list", "search", "grep", "find", "inspect", "digest", "tools", "env")),
+    ("shell", ("run", "exec", "shell", "cmd", "powershell", "bash")),
+)
+
+_SOURCE_PRIORITY = {"learned": 0, "rule": 1, "starter": 2}
+
+
+@dataclass(frozen=True)
+class PromptPrediction:
+    """One ranked, redacted next-prompt prediction."""
+
+    prompt: str
+    reason: str
+    confidence: float
+    source: str
+    intent: str
+
+    def as_dict(self) -> dict[str, object]:
+        return {
+            "prompt": self.prompt,
+            "reason": self.reason,
+            "confidence": round(float(self.confidence), 3),
+            "source": self.source,
+            "intent": self.intent,
+        }
+
+
+@dataclass(frozen=True)
+class TurnContext:
+    """Minimal sanitized context captured after a turn or supplied by CLI."""
+
+    last_prompt: str = ""
+    last_tool: str = ""
+    outcome: str = "ok"
+    workspace_hint: str = ""
+
+    def normalized_outcome(self) -> str:
+        val = str(self.outcome or "ok").strip().lower()
+        return val if val in OUTCOMES else "ok"
+
+
+@dataclass(frozen=True)
+class TransitionEntry:
+    """One learned ``(prev_intent, outcome, tool_family) -> prompt`` transition."""
+
+    prev_intent: str
+    outcome: str
+    tool_family: str
+    next_intent: str
+    prompt: str
+    count: int = 1
+    last_turn: int = 0
+
+    def as_dict(self) -> dict[str, object]:
+        return {
+            "prev_intent": self.prev_intent,
+            "outcome": self.outcome,
+            "tool_family": self.tool_family,
+            "next_intent": self.next_intent,
+            "prompt": self.prompt,
+            "count": int(self.count),
+            "last_turn": int(self.last_turn),
+        }
+
+    @classmethod
+    def from_dict(
+        cls,
+        raw: Mapping[str, Any],
+        *,
+        secret_values: Iterable[str] = (),
+    ) -> TransitionEntry | None:
+        prompt_raw = raw.get("prompt")
+        if not isinstance(prompt_raw, str):
+            return None
+        prompt = sanitize_transition_prompt(prompt_raw, secret_values=secret_values)
+        if not prompt:
+            return None
+        prev_intent = _clean_tag(raw.get("prev_intent"))
+        next_intent = _clean_tag(raw.get("next_intent")) or classify_intent(prompt)
+        outcome_raw = str(raw.get("outcome") or "ok").strip().lower()
+        outcome = outcome_raw if outcome_raw in OUTCOMES else "ok"
+        tool_family = _clean_tag(raw.get("tool_family"))
+        count = _strict_int(raw.get("count", 1))
+        last_turn = _strict_int(raw.get("last_turn", 0))
+        if count is None or last_turn is None:
+            return None
+        if count < 1 or count > 1_000_000 or last_turn < 0 or last_turn > 1_000_000_000:
+            return None
+        return cls(
+            prev_intent=prev_intent,
+            outcome=outcome,
+            tool_family=tool_family,
+            next_intent=next_intent,
+            prompt=prompt,
+            count=count,
+            last_turn=last_turn,
+        )
+
+
+def _strip_invisible(text: str, *, replace_with: str = " ") -> str:
+    return "".join(
+        replace_with
+        if (ch == "\u034f" or unicodedata.category(ch) in _INVISIBLE_CATS)
+        else ch
+        for ch in text
+    )
+
+
+def _strict_int(value: object) -> int | None:
+    if isinstance(value, bool) or not isinstance(value, int):
+        return None
+    return value
+def _clean_tag(value: object) -> str:
+    if not isinstance(value, str):
+        return ""
+    cleaned = _strip_invisible(value, replace_with="").strip().lower()
+    if len(cleaned) > 32 or not re.fullmatch(r"[a-z0-9_-]*", cleaned):
+        return ""
+    return cleaned
+
+
+def _normalize_text(text: str) -> str:
+    return _SPACE_RE.sub(" ", _strip_invisible(text, replace_with=" ")).strip()
+
+
+def _has_private_path_or_redaction(text: str) -> bool:
+    if REDACTED in text or WORKSPACE_LABEL in text:
+        return True
+    if _SCHEME_USERINFO_RE.search(text):
+        return True
+    if _WIN_PATH_RE.search(text) or _UNC_PATH_RE.search(text):
+        return True
+    return bool(_POSIX_HOME_RE.search(text))
+
+
+def sanitize_prompt_candidate(
+    text: str,
+    *,
+    secret_values: Iterable[str] = (),
+) -> str:
+    """Scrub secrets/paths and refuse candidates containing redacted markers."""
+    if not isinstance(text, str):
+        return ""
+    raw = _normalize_text(text)
+    if not raw or len(raw) > MAX_PROMPT_CHARS:
+        return ""
+    if _has_private_path_or_redaction(raw):
+        return ""
+    secrets = tuple(v for v in secret_values if isinstance(v, str) and v.strip())
+    scrubbed = _normalize_text(redact_text(raw, secret_values=secrets))
+    if not scrubbed or scrubbed != raw or _has_private_path_or_redaction(scrubbed):
+        return ""
+    return scrubbed
+
+
+def sanitize_transition_prompt(
+    text: str,
+    *,
+    secret_values: Iterable[str] = (),
+) -> str:
+    """Strictly validate a prompt before storing or learning from it."""
+    cleaned = sanitize_prompt_candidate(text, secret_values=secret_values)
+    if not cleaned or cleaned.lstrip().startswith("/"):
+        return ""
+    return cleaned
+
+
+def classify_intent(text: str) -> str:
+    """Classify a sanitized prompt into one bounded intent label."""
+    if not isinstance(text, str) or not text.strip():
+        return ""
+    scrubbed = redact_text(text)
+    if not scrubbed.strip():
+        return ""
+    tokens = set(_TOKEN_RE.findall(scrubbed.lower()))
+    if not tokens:
+        return ""
+    best_intent = "general"
+    best_score = 0
+    for intent, keywords in _INTENT_KEYWORDS:
+        score = len(tokens & keywords)
+        if score > best_score:
+            best_score = score
+            best_intent = intent
+    return best_intent
+
+
+def classify_tool_family(tool_name: str) -> str:
+    """Map a tool or command name into one bounded family label."""
+    if not isinstance(tool_name, str) or not tool_name.strip():
+        return ""
+    lowered = _strip_invisible(tool_name, replace_with="").strip().lower().lstrip("/")
+    if not lowered:
+        return ""
+    for family, needles in _TOOL_FAMILY_MAP:
+        if any(needle in lowered for needle in needles):
+            return family
+    return ""
+
+
+def extract_safe_target(text: str) -> str:
+    """Extract at most one safe basename (never a full path or credential)."""
+    if not isinstance(text, str) or not text.strip():
+        return ""
+    scrubbed = redact_text(text)
+    if REDACTED in scrubbed:
+        return ""
+    match = _SAFE_TARGET_RE.search(scrubbed)
+    if not match:
+        return ""
+    candidate = match.group(1)
+    if REDACTED in candidate or len(candidate) > 64:
+        return ""
+    return candidate
+
+
+def _token_set(text: str) -> frozenset[str]:
+    return frozenset(_TOKEN_RE.findall(text.lower()))
+
+
+def _jaccard(left: frozenset[str], right: frozenset[str]) -> float:
+    if not left or not right:
+        return 0.0
+    inter = len(left & right)
+    union = len(left | right)
+    return inter / union if union else 0.0
+
+
+def _make_pred(
+    prompt: str,
+    reason: str,
+    confidence: float,
+    source: str,
+    intent: str,
+    *,
+    secret_values: Iterable[str] = (),
+) -> PromptPrediction | None:
+    safe_prompt = sanitize_prompt_candidate(prompt, secret_values=secret_values)
+    if not safe_prompt:
+        return None
+    safe_reason = _normalize_text(reason)[:MAX_REASON_CHARS]
+    clamped = max(0.05, min(0.99, float(confidence)))
+    return PromptPrediction(
+        prompt=safe_prompt,
+        reason=safe_reason,
+        confidence=clamped,
+        source=source,
+        intent=intent,
+    )
+
+
+def predict_deterministic(
+    ctx: TurnContext,
+    *,
+    secret_values: Iterable[str] = (),
+) -> tuple[PromptPrediction, ...]:
+    """Produce stage- and outcome-aware deterministic next-prompt candidates."""
+    intent = classify_intent(ctx.last_prompt)
+    tool_family = classify_tool_family(ctx.last_tool)
+    outcome = ctx.normalized_outcome()
+    target = extract_safe_target(ctx.last_prompt)
+    for_target = f" for {target}" if target else ""
+    covering_target = f" covering {target}" if target else ""
+
+    raw: list[tuple[str, str, float, str, str]] = []
+    if not intent and not tool_family:
+        raw = [
+            ("Run `python -m sonder_runtime doctor --fix-hints` to check runtime health", "cold start: verify health", 0.72, "starter", "ops"),
+            ("Inspect git status and recent commits to orient in the repository", "cold start: repo state", 0.68, "starter", "research"),
+            ("Map the main modules and test entry points for this project", "cold start: architecture map", 0.62, "starter", "research"),
+        ]
+    elif outcome == "error":
+        stage = tool_family or intent
+        if stage == "test":
+            raw = [
+                (f"Diagnose the failing test{for_target}, fix the root cause, and re-run it", "test failed: diagnose & fix", 0.90, "rule", "debug"),
+                (f"Inspect the failure traceback{for_target} and isolate a minimal reproducer", "test failed: isolate repro", 0.80, "rule", "debug"),
+                ("Check the current git diff for regressions introduced by recent edits", "test failed: check diff", 0.72, "rule", "review"),
+            ]
+        elif stage == "build":
+            raw = [
+                (f"Diagnose the build error{for_target}, apply the minimal fix, and rebuild", "build failed: fix & rebuild", 0.90, "rule", "debug"),
+                ("Inspect the last build log tail for missing symbols, headers, or flags", "build failed: inspect log", 0.79, "rule", "research"),
+                ("Verify build configuration and dependencies without changing source code", "build failed: check config", 0.69, "rule", "ops"),
+            ]
+        elif stage == "ops":
+            raw = [
+                ("Run `python -m sonder_runtime doctor --fix-hints` to list prioritized recovery steps", "ops error: doctor hints", 0.90, "rule", "ops"),
+                ("Run `python -m sonder_runtime config` to inspect the redacted effective configuration", "ops error: inspect config", 0.78, "rule", "ops"),
+                ("Run `python -m sonder_runtime status` to verify build, profile, and schema state", "ops error: check status", 0.70, "rule", "ops"),
+            ]
+        else:
+            raw = [
+                (f"Diagnose the error{for_target}, explain the root cause, and apply a minimal fix", "error: diagnose & fix", 0.88, "rule", "debug"),
+                ("Run `python -m sonder_runtime doctor --fix-hints` to check for environment issues", "error: verify environment", 0.74, "rule", "ops"),
+                (f"Re-run the failing step{for_target} after isolating the exact error message", "error: isolate & retry", 0.66, "rule", "test"),
+            ]
+    else:
+        stage = tool_family if tool_family in ("edit", "test", "build", "review", "ops", "read") else intent
+        if stage == "edit":
+            raw = [
+                (f"Run targeted tests{covering_target} and report exact pass/fail counts", "edit ok: verify with tests", 0.86, "rule", "test"),
+                (f"Review the diff{for_target} for edge cases, security, and secret redaction", "edit ok: review diff", 0.78, "rule", "review"),
+                ("Run lint, typing, and architecture gates to check repository compliance", "edit ok: run CI gates", 0.70, "rule", "review"),
+            ]
+        elif stage == "test":
+            raw = [
+                (f"Review the diff{for_target} for edge cases, regressions, and untested paths", "tests passed: audit diff", 0.82, "rule", "review"),
+                ("Run lint, typing, and architecture gates before requesting review", "tests passed: run CI gates", 0.76, "rule", "review"),
+                ("Summarize the changes, verification counts, and remaining risks", "tests passed: summarize", 0.68, "rule", "review"),
+            ]
+        elif stage == "build":
+            raw = [
+                (f"Run targeted tests{covering_target} against the fresh build", "build ok: run tests", 0.85, "rule", "test"),
+                ("Review the current diff and confirm zero stray warnings or artifacts", "build ok: review diff", 0.74, "rule", "review"),
+                ("Check build output size and performance compared to the baseline", "build ok: check delta", 0.64, "rule", "research"),
+            ]
+        elif stage in ("read", "research"):
+            raw = [
+                (f"Implement the first minimal slice{for_target} with focused unit tests", "research ok: implement step 1", 0.81, "rule", "edit"),
+                (f"List open risks, assumptions, and trade-offs{for_target}", "research ok: surface risks", 0.72, "rule", "review"),
+                ("Propose a minimal verification plan before editing any files", "research ok: plan tests", 0.66, "rule", "test"),
+            ]
+        elif stage == "review":
+            raw = [
+                (f"Fix the highest-severity review findings{for_target} and re-verify", "review ok: fix findings", 0.84, "rule", "edit"),
+                (f"Run targeted tests{covering_target} to confirm the reviewed area passes", "review ok: run tests", 0.74, "rule", "test"),
+                ("Summarize the verdict, resolved items, and any deferred follow-ups", "review ok: summarize", 0.66, "rule", "review"),
+            ]
+        elif stage == "ops":
+            raw = [
+                ("Run `python -m sonder_runtime doctor --fix-hints` for prioritized health checks", "ops ok: check doctor", 0.82, "rule", "ops"),
+                ("Run `python -m sonder_runtime preflight --skip-ollama` to verify local prerequisites", "ops ok: run preflight", 0.74, "rule", "ops"),
+                ("Run `python -m sonder_runtime status` to inspect build and migration status", "ops ok: inspect status", 0.66, "rule", "ops"),
+            ]
+        else:
+            raw = [
+                (f"Run targeted tests{covering_target} to verify the current behavior", "follow-up: verify behavior", 0.72, "rule", "test"),
+                ("Review the current diff for edge cases and missing tests", "follow-up: review diff", 0.65, "rule", "review"),
+                ("Summarize next steps, open risks, and recommended verification", "follow-up: summarize plan", 0.58, "rule", "research"),
+            ]
+
+    out: list[PromptPrediction] = []
+    for prompt, reason, conf, src, pred_intent in raw:
+        pred = _make_pred(prompt, reason, conf, src, pred_intent, secret_values=secret_values)
+        if pred is not None:
+            out.append(pred)
+    return tuple(out)
+
+
+class MarkovTransitionModel:
+    """Bounded history-indexed Markov scorer over sanitized operator follow-ups."""
+
+    def __init__(
+        self,
+        *,
+        max_transitions: int = MAX_TRANSITIONS,
+        turn_counter: int = 0,
+        entries: Sequence[TransitionEntry] = (),
+    ) -> None:
+        self.max_transitions = max(1, min(MAX_TRANSITIONS, int(max_transitions)))
+        self.turn_counter = max(0, int(turn_counter))
+        self._entries: dict[tuple[str, str, str, str], TransitionEntry] = {}
+        for entry in entries:
+            key = self._key(entry.prev_intent, entry.outcome, entry.tool_family, entry.prompt)
+            self._entries[key] = entry
+        self._evict_if_needed()
+
+    @staticmethod
+    def _key(prev_intent: str, outcome: str, tool_family: str, prompt: str) -> tuple[str, str, str, str]:
+        return (prev_intent, outcome, tool_family, prompt.casefold())
+
+    def __len__(self) -> int:
+        return len(self._entries)
+
+    def entries(self) -> tuple[TransitionEntry, ...]:
+        return tuple(
+            sorted(
+                self._entries.values(),
+                key=lambda e: (-e.last_turn, -e.count, e.prompt),
+            )
+        )
+
+    def _evict_if_needed(self) -> None:
+        if len(self._entries) <= self.max_transitions:
+            return
+        ranked = sorted(
+            self._entries.items(),
+            key=lambda kv: (kv[1].last_turn, kv[1].count, kv[1].prompt),
+        )
+        drop_count = len(self._entries) - self.max_transitions
+        for key, _entry in ranked[:drop_count]:
+            self._entries.pop(key, None)
+
+    def observe(
+        self,
+        prev_ctx: TurnContext,
+        next_prompt: str,
+        *,
+        secret_values: Iterable[str] = (),
+    ) -> bool:
+        """Record one sanitized transition; returns ``False`` if refused."""
+        safe_prompt = sanitize_transition_prompt(next_prompt, secret_values=secret_values)
+        if not safe_prompt:
+            return False
+        prev_intent = classify_intent(prev_ctx.last_prompt)
+        outcome = prev_ctx.normalized_outcome()
+        tool_family = classify_tool_family(prev_ctx.last_tool)
+        next_intent = classify_intent(safe_prompt)
+        self.turn_counter += 1
+        key = self._key(prev_intent, outcome, tool_family, safe_prompt)
+        existing = self._entries.get(key)
+        if existing is None:
+            self._entries[key] = TransitionEntry(
+                prev_intent=prev_intent,
+                outcome=outcome,
+                tool_family=tool_family,
+                next_intent=next_intent,
+                prompt=safe_prompt,
+                count=1,
+                last_turn=self.turn_counter,
+            )
+        else:
+            self._entries[key] = TransitionEntry(
+                prev_intent=existing.prev_intent,
+                outcome=existing.outcome,
+                tool_family=existing.tool_family,
+                next_intent=next_intent or existing.next_intent,
+                prompt=existing.prompt,
+                count=min(1_000_000, existing.count + 1),
+                last_turn=self.turn_counter,
+            )
+        self._evict_if_needed()
+        return True
+
+    def score_candidates(
+        self,
+        ctx: TurnContext,
+        *,
+        limit: int = MAX_TOP_K,
+        secret_values: Iterable[str] = (),
+    ) -> tuple[PromptPrediction, ...]:
+        """Score learned follow-ups using recency-weighted exact and backoff matches."""
+        if not self._entries:
+            return ()
+        prev_intent = classify_intent(ctx.last_prompt)
+        outcome = ctx.normalized_outcome()
+        tool_family = classify_tool_family(ctx.last_tool)
+        now = max(self.turn_counter, 1)
+
+        scores: dict[str, tuple[float, int, str, str, int]] = {}
+        total_weight = 0.0
+        for entry in self._entries.values():
+            if entry.outcome != outcome:
+                continue
+            if entry.prev_intent == prev_intent and entry.tool_family == tool_family:
+                match_weight = 1.0
+                label = f"learned: {prev_intent or 'start'}+{outcome}"
+            elif prev_intent and entry.prev_intent == prev_intent and not entry.tool_family:
+                match_weight = 0.6
+                label = f"learned: {prev_intent}+{outcome}"
+            elif tool_family and entry.tool_family == tool_family and not entry.prev_intent:
+                match_weight = 0.5
+                label = f"learned: tool={tool_family}+{outcome}"
+            else:
+                continue
+            age = max(0, now - entry.last_turn)
+            recency = math.exp(-age / 250.0)
+            freq = 1.0 + math.log1p(entry.count)
+            weight = match_weight * freq * recency
+            total_weight += weight
+            key = entry.prompt.casefold()
+            cur = scores.get(key)
+            if cur is None:
+                scores[key] = (weight, entry.last_turn, entry.prompt, label, entry.count)
+            else:
+                scores[key] = (
+                    cur[0] + weight,
+                    max(cur[1], entry.last_turn),
+                    cur[2],
+                    cur[3] if weight <= cur[0] else label,
+                    cur[4] + entry.count,
+                )
+
+        if not scores or total_weight <= 0.0:
+            return ()
+
+        ranked = sorted(
+            scores.values(),
+            key=lambda row: (-row[0], -row[1], row[2]),
+        )
+        out: list[PromptPrediction] = []
+        for weight, _last_turn, prompt, label, count in ranked:
+            share = weight / total_weight
+            conf = min(0.96, max(0.35, 0.45 + 0.50 * share + min(0.12, 0.04 * count)))
+            pred = _make_pred(
+                prompt,
+                f"{label} (x{count})",
+                conf,
+                "learned",
+                classify_intent(prompt),
+                secret_values=secret_values,
+            )
+            if pred is not None:
+                out.append(pred)
+            if len(out) >= max(1, min(MAX_TOP_K, limit)):
+                break
+        return tuple(out)
+
+    def to_dict(self) -> dict[str, object]:
+        return {
+            "schema": STORE_SCHEMA,
+            "turn_counter": self.turn_counter,
+            "entries": [entry.as_dict() for entry in self.entries()],
+        }
+
+    @classmethod
+    def from_dict(
+        cls,
+        raw: object,
+        *,
+        max_transitions: int = MAX_TRANSITIONS,
+        secret_values: Iterable[str] = (),
+    ) -> MarkovTransitionModel:
+        if not isinstance(raw, Mapping) or raw.get("schema") != STORE_SCHEMA:
+            return cls(max_transitions=max_transitions)
+        turn_counter = _strict_int(raw.get("turn_counter", 0))
+        if turn_counter is None:
+            turn_counter = 0
+        raw_entries = raw.get("entries")
+        if not isinstance(raw_entries, list):
+            return cls(max_transitions=max_transitions, turn_counter=max(0, turn_counter))
+        parsed: list[TransitionEntry] = []
+        for item in raw_entries[: max_transitions * 2]:
+            if not isinstance(item, Mapping):
+                continue
+            entry = TransitionEntry.from_dict(item, secret_values=secret_values)
+            if entry is not None:
+                parsed.append(entry)
+        return cls(
+            max_transitions=max_transitions,
+            turn_counter=max(0, turn_counter),
+            entries=parsed,
+        )
+
+
+def merge_and_dedupe(
+    deterministic: Sequence[PromptPrediction],
+    learned: Sequence[PromptPrediction],
+    *,
+    top_k: int = DEFAULT_TOP_K,
+    secret_values: Iterable[str] = (),
+) -> tuple[PromptPrediction, ...]:
+    """Merge deterministic and learned predictions with Jaccard deduplication."""
+    cap = max(1, min(MAX_TOP_K, int(top_k)))
+    candidates = sorted(
+        (*learned, *deterministic),
+        key=lambda p: (-float(p.confidence), _SOURCE_PRIORITY.get(p.source, 9), p.prompt),
+    )
+    chosen: list[PromptPrediction] = []
+    chosen_tokens: list[frozenset[str]] = []
+    for pred in candidates:
+        safe = sanitize_prompt_candidate(pred.prompt, secret_values=secret_values)
+        if not safe:
+            continue
+        tokens = _token_set(safe)
+        if any(_jaccard(tokens, seen) >= _JACCARD_DEDUPE_THRESHOLD for seen in chosen_tokens):
+            continue
+        chosen.append(
+            PromptPrediction(
+                prompt=safe,
+                reason=pred.reason,
+                confidence=pred.confidence,
+                source=pred.source,
+                intent=pred.intent,
+            )
+        )
+        chosen_tokens.append(tokens)
+        if len(chosen) >= cap:
+            break
+    return tuple(chosen)
+
+
+__all__ = [
+    "DEFAULT_TOP_K",
+    "MAX_PROMPT_CHARS",
+    "MAX_TOP_K",
+    "MAX_TRANSITIONS",
+    "OUTCOMES",
+    "STORE_SCHEMA",
+    "MarkovTransitionModel",
+    "PromptPrediction",
+    "TransitionEntry",
+    "TurnContext",
+    "classify_intent",
+    "classify_tool_family",
+    "extract_safe_target",
+    "merge_and_dedupe",
+    "predict_deterministic",
+    "sanitize_prompt_candidate",
+    "sanitize_transition_prompt",
+]

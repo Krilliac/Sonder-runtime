@@ -1,0 +1,80 @@
+"""REPL presentation and parsing facade for ``/next`` next-prompt predictions."""
+from __future__ import annotations
+
+import json
+from collections.abc import Sequence
+from dataclasses import dataclass
+
+from sonder_runtime.application.prediction import MAX_TOP_K, PromptPrediction
+
+NEXT_USAGE = "usage: /next [<1-5> | --preview <1-5> | --json]"
+
+
+@dataclass(frozen=True)
+class NextCommand:
+    """Parsed ``/next`` slash command."""
+
+    action: str  # "list" | "exec" | "preview" | "json" | "usage"
+    index: int | None = None
+    error: str = ""
+
+
+def parse_next_command(arg: str) -> NextCommand:
+    """Parse arguments to ``/next`` deterministically."""
+    tokens = str(arg or "").strip().split()
+    if not tokens:
+        return NextCommand(action="list")
+    if len(tokens) == 1:
+        tok = tokens[0]
+        if tok == "--json":
+            return NextCommand(action="json")
+        if tok.isdigit():
+            idx = int(tok)
+            if 1 <= idx <= MAX_TOP_K:
+                return NextCommand(action="exec", index=idx)
+        return NextCommand(action="usage", error=NEXT_USAGE)
+    if len(tokens) == 2 and tokens[0] == "--preview" and tokens[1].isdigit():
+        idx = int(tokens[1])
+        if 1 <= idx <= MAX_TOP_K:
+            return NextCommand(action="preview", index=idx)
+    return NextCommand(action="usage", error=NEXT_USAGE)
+
+
+def render_predictions(
+    predictions: Sequence[PromptPrediction],
+    *,
+    as_json: bool = False,
+) -> str:
+    """Render ranked next-prompt predictions as numbered text or JSON."""
+    if as_json:
+        return json.dumps(
+            {"predictions": [item.as_dict() for item in predictions]},
+            indent=2,
+            ensure_ascii=True,
+        )
+    if not predictions:
+        return "Next-prompt predictions: none available"
+    lines = ["Next-prompt predictions (read-only; run `/next <n>` to execute):"]
+    for idx, item in enumerate(predictions, start=1):
+        pct = round(item.confidence * 100)
+        lines.append(f"  [{idx}] {item.prompt}  ({pct}%, {item.reason})")
+    return "\n".join(lines)
+
+
+def select_prediction(
+    predictions: Sequence[PromptPrediction],
+    index: int,
+) -> PromptPrediction | None:
+    """Return the 1-indexed prediction or ``None`` if out of range."""
+    if 1 <= index <= len(predictions):
+        return predictions[index - 1]
+    return None
+
+
+__all__ = [
+    "NEXT_USAGE",
+    "NextCommand",
+    "parse_next_command",
+    "render_predictions",
+    "select_prediction",
+]

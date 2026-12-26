@@ -1,6 +1,6 @@
 {
   "capabilities": {
-    "catalog_digest": "f3e2f6e159f8d756c2a5cfc5ca5fd80d6e7b21d45ed1281fd0e55f389b66036d",
+    "catalog_digest": "af8dcd9b206e377b23287bab7a060079440cd554f9c6b8378e1d2d872b928563",
     "operational": {
       "compute": {
         "configured_peer_count": "integer",
@@ -84,7 +84,7 @@
     "schema": "sonder-runtime-capability-reference-v1",
     "sdk": {
       "authorization": "runtime-evaluated",
-      "catalog_digest": "f3e2f6e159f8d756c2a5cfc5ca5fd80d6e7b21d45ed1281fd0e55f389b66036d",
+      "catalog_digest": "af8dcd9b206e377b23287bab7a060079440cd554f9c6b8378e1d2d872b928563",
       "mcp_versions": [
         "2025-11-25",
         "2025-06-18",
@@ -17029,6 +17029,16 @@
     },
     {
       "aliases": [],
+      "category": "diagnostics",
+      "name": "/next",
+      "native": true,
+      "params": [],
+      "risk": "safe",
+      "summary": "list, preview, or run predicted next prompts",
+      "tool": ""
+    },
+    {
+      "aliases": [],
       "category": "runtime",
       "name": "/npu_status",
       "native": false,
@@ -24090,14 +24100,14 @@
   "configuration_source": "sonder_runtime.platform.config._SECTION_TYPES plus sonder_runtime.platform.memory_replication_config",
   "counts": {
     "capabilities": 276,
-    "commands": 400,
+    "commands": 401,
     "configuration": 338,
     "events": 43,
     "native_tools": 95,
     "schemas": 4,
     "tools": 276
   },
-  "digest": "e1de39c54ba4d210fe397d7738c410d62b35099eb70f40efcfa626af7cadfc01",
+  "digest": "960524c270230480c1657a19be97bc4c3d683b2a22fb56a12c7a1dba518130cc",
   "events": [
     {
       "name": "session.started",
@@ -27651,9 +27661,9 @@
   ],
   "schema": "sonder-runtime-document-reference-v1",
   "schemas": {
-    "catalog_digest": "f3e2f6e159f8d756c2a5cfc5ca5fd80d6e7b21d45ed1281fd0e55f389b66036d",
+    "catalog_digest": "af8dcd9b206e377b23287bab7a060079440cd554f9c6b8378e1d2d872b928563",
     "client": {
-      "digest": "f3e2f6e159f8d756c2a5cfc5ca5fd80d6e7b21d45ed1281fd0e55f389b66036d",
+      "digest": "af8dcd9b206e377b23287bab7a060079440cd554f9c6b8378e1d2d872b928563",
       "events": [
         {
           "name": "approval.denied",

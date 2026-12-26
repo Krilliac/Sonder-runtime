@@ -8,6 +8,7 @@ Commands:
     preflight     run startup checks and report without binding
     doctor        consolidated read-only runtime health report
     status        local runtime/build/schema status
+    next-prompt   predict ranked read-only follow-up prompts
     diagnostics   privacy-safe diagnostic bundle (redacted)
     config        show the effective redacted configuration
     migrate       apply pending schema migrations
@@ -424,6 +425,70 @@ def cmd_preflight(args) -> int:
     return 0 if report.ok else 1
 
 
+def _config_redactor(config):
+    """Build a redactor covering ``Redactor`` plus all non-blank ``config.secrets`` fields."""
+    import dataclasses
+
+    base_redactor = _redactor_for_config(config)
+    extra_secrets: set[str] = set()
+    secrets_obj = getattr(config, "secrets", None)
+    if secrets_obj is not None:
+        if dataclasses.is_dataclass(secrets_obj) and not isinstance(secrets_obj, type):
+            for item in dataclasses.fields(secrets_obj):
+                val = getattr(secrets_obj, item.name, "")
+                if isinstance(val, str) and val.strip():
+                    extra_secrets.add(val)
+        elif isinstance(getattr(secrets_obj, "__dict__", None), dict):
+            for val in vars(secrets_obj).values():
+                if isinstance(val, str) and val.strip():
+                    extra_secrets.add(val)
+    ordered_extra = tuple(sorted(extra_secrets, key=len, reverse=True))
+
+    class _CompositeRedactor:
+        def redact(self, text: str) -> str:
+            out = text
+            for val in ordered_extra:
+                if val in out:
+                    out = out.replace(val, "[REDACTED]")
+            return base_redactor.redact(out)
+
+    return _CompositeRedactor()
+
+
+def cmd_next_prompt(args) -> int:
+    """Predict ranked, redacted next-prompt candidates (strictly read-only)."""
+    from sonder_runtime.adapters.persistence.next_prompt_store import JsonNextPromptStore
+    from sonder_runtime.application.prediction.next_prompt_service import NextPromptService
+    from sonder_runtime.domain.next_prompt import MAX_TOP_K, TurnContext
+    from sonder_runtime.interfaces.repl.facades.next_prompt import render_predictions
+
+    raw_top_k = getattr(args, "top_k", None)
+    top_k = 3 if raw_top_k is None else int(raw_top_k)
+    if top_k < 1 or top_k > MAX_TOP_K:
+        print(f"error: --top-k must be between 1 and {MAX_TOP_K}", file=sys.stderr)
+        return 2
+    try:
+        config = _load_config(args)
+    except sonder_config.ConfigError as exc:
+        print(str(exc), file=sys.stderr)
+        return 2
+    _configure_typed_home(config)
+    redactor = _config_redactor(config)
+    store = JsonNextPromptStore(redactor=redactor)
+    service = NextPromptService(store=store, redactor=redactor.redact)
+    ctx = TurnContext(
+        last_prompt=str(getattr(args, "prompt", "") or ""),
+        last_tool=str(getattr(args, "last_tool", "") or ""),
+        outcome=str(getattr(args, "outcome", "ok") or "ok"),
+    )
+    preds = service.predict(ctx, top_k=top_k)
+    if getattr(args, "json", False):
+        _emit({"predictions": [item.as_dict() for item in preds]}, as_json=True)
+    else:
+        print(render_predictions(preds))
+    return 0
+
+
 def cmd_doctor(args) -> int:
     """Run the consolidated read-only health report."""
     import sonder_doctor
@@ -483,31 +548,7 @@ def cmd_doctor(args) -> int:
     show_fix_hints = bool(getattr(args, "fix_hints", False))
     redact_fn = None
     if show_fix_hints:
-        import dataclasses
-
-        base_redactor = _redactor_for_config(config)
-        extra_secrets: set[str] = set()
-        secrets_obj = getattr(config, "secrets", None)
-        if secrets_obj is not None:
-            if dataclasses.is_dataclass(secrets_obj) and not isinstance(secrets_obj, type):
-                for item in dataclasses.fields(secrets_obj):
-                    val = getattr(secrets_obj, item.name, "")
-                    if isinstance(val, str) and val.strip():
-                        extra_secrets.add(val)
-            elif isinstance(getattr(secrets_obj, "__dict__", None), dict):
-                for val in vars(secrets_obj).values():
-                    if isinstance(val, str) and val.strip():
-                        extra_secrets.add(val)
-        ordered_extra = tuple(sorted(extra_secrets, key=len, reverse=True))
-
-        def _doctor_redact(text: str) -> str:
-            out = text
-            for val in ordered_extra:
-                if val in out:
-                    out = out.replace(val, "[REDACTED]")
-            return base_redactor.redact(out)
-
-        redact_fn = _doctor_redact
+        redact_fn = _config_redactor(config).redact
         report = redact_report(report, redact=redact_fn)
     if args.json:
         if not (args.skip_inference or args.skip_ollama):
@@ -2120,6 +2161,23 @@ def build_parser() -> argparse.ArgumentParser:
     p = sub.add_parser("status", help="local build/config/schema status")
     common(p)
     p.set_defaults(func=cmd_status)
+
+    p = sub.add_parser(
+        "next-prompt",
+        help="predict ranked read-only follow-up prompts (never executes or mutates)",
+    )
+    common(p)
+    p.add_argument("--prompt", default="", help="last user prompt text (redacted before scoring)")
+    p.add_argument("--last-tool", default="", help="last tool or command name")
+    p.add_argument(
+        "--outcome", choices=("ok", "error"), default="ok",
+        help="outcome of the previous turn (default: ok)",
+    )
+    p.add_argument(
+        "--top-k", type=int, default=3,
+        help="number of predictions to return (1..5, default: 3)",
+    )
+    p.set_defaults(func=cmd_next_prompt)
 
     p = sub.add_parser("diagnostics", help="redacted diagnostic bundle")
     common(p, ollama_flag=True)

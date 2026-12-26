@@ -8,11 +8,11 @@ Authority: `docs/architecture/SONDER-MASTER-IMPLEMENTATION-SPEC.md`
 
 | Layer | Python files |
 |---|---:|
-| `adapters` | 559 |
-| `application` | 468 |
+| `adapters` | 560 |
+| `application` | 470 |
 | `bootstrap` | 101 |
-| `domain` | 354 |
-| `interfaces` | 102 |
+| `domain` | 355 |
+| `interfaces` | 103 |
 | `platform` | 63 |
 
 ## Composition roots

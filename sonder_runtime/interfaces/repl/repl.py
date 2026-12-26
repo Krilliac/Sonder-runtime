@@ -90,6 +90,7 @@ from sonder_runtime.interfaces.repl.facades.developer_tools import (
     render_tools_command as _render_tools_command,
     start_test_command as _start_test_command,
 )
+from sonder_runtime.interfaces.repl.facades import next_prompt as _next_prompt_facade
 from sonder_runtime.application.context import local_owner_context as _local_owner_context
 from sonder_runtime.interfaces.repl.facades.debug_tools import (
     crash_command as _render_crash_command,
@@ -1862,6 +1863,7 @@ HELP = """commands (slash forms are optional -- plain language works too, e.g.
   /compact           preview context compaction/rollover recommendations
   /commands [filter] list available commands by category, name, or risk
   /why [text]        explain how the previous plain-language turn (or [text]) routed
+  /next [1-5|--preview N|--json]  list, preview, or run predicted next prompts
   /version           show the runtime version and release stamp
   /activity [watch]  show once, or poll projected new events until Ctrl+C
   /work <task>       execute a guarded tool-using workflow with checklist/report
@@ -2219,6 +2221,10 @@ def _branch_usage_error(cmd, arg):
     elif command in ("/train", "/learn"):
         if text and not _is_int(text):
             return "usage: /train [N]  (N must be an integer, default %d)" % TRAIN_DEFAULT_N
+    elif command == "/next":
+        parsed_next = _next_prompt_facade.parse_next_command(text)
+        if parsed_next.action == "usage":
+            return parsed_next.error
     elif command == "/fact":
         if not text:
             return "usage: /fact <text> | /fact forget <id> confirm"
@@ -3968,6 +3974,44 @@ def main(*, machine_output=False):
     workspace_root = ""
     pending_workspace_work = ""
     queued_workspace_work = ""
+    queued_next_prompt = ""
+    last_turn_ctx = [None]
+
+    def _next_prompt_service(*, for_write: bool = False):
+        from sonder_runtime.adapters.persistence.next_prompt_store import JsonNextPromptStore
+        from sonder_runtime.application.prediction.next_prompt_service import NextPromptService
+        from sonder_runtime.platform import config as sonder_config
+        from sonder_runtime.platform.config_files import resolve_config_file
+        from sonder_runtime.platform.logging import Redactor, redactor_for_config
+
+        try:
+            home = server_paths.default_home()
+            toml_path = resolve_config_file(None, "SONDER_CONFIG", "sonder.toml", home)
+            secrets_path = resolve_config_file(None, "SONDER_SECRETS", "sonder.env", home)
+            cfg = sonder_config.load_config(toml_path, secrets_path=secrets_path)
+            redactor = redactor_for_config(cfg, env=os.environ)
+        except Exception:  # noqa: BLE001 - fail closed on disk writes without config redactor
+            redactor = Redactor()
+            if for_write:
+                return NextPromptService(store=None, redactor=redactor.redact)
+        return NextPromptService(store=JsonNextPromptStore(redactor=redactor), redactor=redactor.redact)
+
+    def _record_next_turn(prompt_text, tool_name="", outcome="ok"):
+        try:
+            from sonder_runtime.application.prediction import TurnContext
+
+            prev = last_turn_ctx[0]
+            svc = _next_prompt_service(for_write=True)
+            if prev is not None and prompt_text and not prompt_text.startswith("/"):
+                svc.observe_turn(prev, prompt_text)
+            if prompt_text and not prompt_text.startswith("/"):
+                last_turn_ctx[0] = TurnContext(
+                    last_prompt=prompt_text,
+                    last_tool=tool_name,
+                    outcome=outcome,
+                )
+        except Exception:  # noqa: BLE001 - next-prompt learning never breaks a turn
+            pass
     # ``/workspace clear`` means the operator picks folders from now on: the
     # next work request asks rather than making a default folder again.
     default_workspace_declined = False
@@ -4640,73 +4684,77 @@ def main(*, machine_output=False):
             except KeyboardInterrupt:
                 announce_interrupted_turn()
             continue
-        attended = (not machine_output and _stdout_is_interactive()
-                    and _console_has_operator())
-        try:
-            prompt = ""
-            if attended:
-                _drain_notices()
-                status_kwargs = dict(
-                    context=_composer_context(session_id, project),
-                    model_override=active_model,
-                    permission=_permission_mode_snapshot(),
-                    project=project,
-                )
-                if _composer_available():
-                    # The raw composer draws the status line as its frame; one
-                    # empty line keeps the frame clear of what was printed last.
-                    print()
-                    prompt = _status_text(active_tier, width=_composer_frame_width(),
-                                          **status_kwargs)
-                else:
-                    status = _status_text(active_tier, **status_kwargs)
-                    # Plain mode prints the status line only when it changes.
-                    if not S.caps().plain or status != last_status:
+        if queued_next_prompt:
+            line = queued_next_prompt
+            queued_next_prompt = ""
+        else:
+            attended = (not machine_output and _stdout_is_interactive()
+                        and _console_has_operator())
+            try:
+                prompt = ""
+                if attended:
+                    _drain_notices()
+                    status_kwargs = dict(
+                        context=_composer_context(session_id, project),
+                        model_override=active_model,
+                        permission=_permission_mode_snapshot(),
+                        project=project,
+                    )
+                    if _composer_available():
+                        # The raw composer draws the status line as its frame; one
+                        # empty line keeps the frame clear of what was printed last.
                         print()
-                        print(status)
-                    last_status = status
-                    prompt = _readline_prompt(_prompt_glyph())
-            if reopen_quit_window[0]:
-                # The 2 s window is for the person at the keyboard. Redrawing
-                # the status line above may be slow (it reads runtime state),
-                # so the window restarts once the prompt is actually ready
-                # instead of being spent before it is shown. A Ctrl-C that
-                # lands during the redraw still counts from the first press.
-                reopen_quit_window[0] = False
-                last_interrupt[0] = time.monotonic()
-            line = _read_input(
-                prompt,
-                history=input_history,
-                composer=attended,
-                argument_completer=model_argument_completer,
-                # Bind this turn's session and project: the frame belongs to
-                # the prompt being read, even if a later turn rebinds them.
-                refresh_frame=(lambda session_id=session_id, project=project: _status_text(
-                    active_tier, width=_composer_frame_width(),
-                    context=_composer_context(session_id, project),
-                    model_override=active_model,
-                    permission=_permission_mode_snapshot(), project=project,
-                )) if attended else None,
-            )
-        except EOFError:
-            # Only a terminal needs the newline after the prompt; on a pipe
-            # (plain or NDJSON) it would be a stray trailing empty line.
-            if attended:
-                print()
-            break
-        except KeyboardInterrupt:
-            # Ctrl-C at the idle prompt: the first press clears the line, a
-            # second one within 2 s quits (P2-4).  Ctrl-D quits at once.
-            now = time.monotonic()
-            if not attended or now - last_interrupt[0] <= 2.0:
-                if not machine_output:
+                        prompt = _status_text(active_tier, width=_composer_frame_width(),
+                                              **status_kwargs)
+                    else:
+                        status = _status_text(active_tier, **status_kwargs)
+                        # Plain mode prints the status line only when it changes.
+                        if not S.caps().plain or status != last_status:
+                            print()
+                            print(status)
+                        last_status = status
+                        prompt = _readline_prompt(_prompt_glyph())
+                if reopen_quit_window[0]:
+                    # The 2 s window is for the person at the keyboard. Redrawing
+                    # the status line above may be slow (it reads runtime state),
+                    # so the window restarts once the prompt is actually ready
+                    # instead of being spent before it is shown. A Ctrl-C that
+                    # lands during the redraw still counts from the first press.
+                    reopen_quit_window[0] = False
+                    last_interrupt[0] = time.monotonic()
+                line = _read_input(
+                    prompt,
+                    history=input_history,
+                    composer=attended,
+                    argument_completer=model_argument_completer,
+                    # Bind this turn's session and project: the frame belongs to
+                    # the prompt being read, even if a later turn rebinds them.
+                    refresh_frame=(lambda session_id=session_id, project=project: _status_text(
+                        active_tier, width=_composer_frame_width(),
+                        context=_composer_context(session_id, project),
+                        model_override=active_model,
+                        permission=_permission_mode_snapshot(), project=project,
+                    )) if attended else None,
+                )
+            except EOFError:
+                # Only a terminal needs the newline after the prompt; on a pipe
+                # (plain or NDJSON) it would be a stray trailing empty line.
+                if attended:
                     print()
                 break
-            last_interrupt[0] = now
-            reopen_quit_window[0] = True
-            print()
-            print(_paint("(Ctrl-C again or /exit to quit)", "muted"))
-            continue
+            except KeyboardInterrupt:
+                # Ctrl-C at the idle prompt: the first press clears the line, a
+                # second one within 2 s quits (P2-4).  Ctrl-D quits at once.
+                now = time.monotonic()
+                if not attended or now - last_interrupt[0] <= 2.0:
+                    if not machine_output:
+                        print()
+                    break
+                last_interrupt[0] = now
+                reopen_quit_window[0] = True
+                print()
+                print(_paint("(Ctrl-C again or /exit to quit)", "muted"))
+                continue
 
         # PowerShell 5.1 may prefix the first piped UTF-8 line with a BOM. Treat
         # it as transport framing so slash commands remain commands.
@@ -5062,6 +5110,45 @@ def main(*, machine_output=False):
                         _emit(server.control_command(line, session=session_id, project=project))
                     elif cmd in ("/agentretry", "/retryagent"):
                         _emit(server.control_command(line, session=session_id, project=project))
+                    elif cmd == "/next":
+                        from sonder_runtime.application.prediction import TurnContext
+
+                        parsed_next = _next_prompt_facade.parse_next_command(arg)
+                        if parsed_next.action == "usage":
+                            _emit(parsed_next.error)
+                        else:
+                            ctx_next = last_turn_ctx[0] or TurnContext()
+                            want_k = 5 if parsed_next.action in ("exec", "preview") else 3
+                            preds = _next_prompt_service().predict(ctx_next, top_k=want_k)
+                            if parsed_next.action == "list":
+                                _emit(_next_prompt_facade.render_predictions(preds))
+                            elif parsed_next.action == "json":
+                                _emit(_next_prompt_facade.render_predictions(preds, as_json=True))
+                            elif parsed_next.action == "preview":
+                                chosen = _next_prompt_facade.select_prediction(preds, parsed_next.index or 0)
+                                if chosen is None:
+                                    _emit(f"no prediction at index {parsed_next.index} ({len(preds)} available)")
+                                else:
+                                    _emit(chosen.prompt)
+                            elif parsed_next.action == "exec":
+                                import unicodedata
+
+                                chosen = _next_prompt_facade.select_prediction(preds, parsed_next.index or 0)
+                                visible_prompt = (
+                                    "".join(
+                                        ch for ch in chosen.prompt
+                                        if ch != "\u034f" and unicodedata.category(ch) not in {"Cc", "Cf", "Zl", "Zp"}
+                                    ).lstrip()
+                                    if chosen is not None
+                                    else ""
+                                )
+                                if chosen is None:
+                                    _emit(f"no prediction at index {parsed_next.index} ({len(preds)} available)")
+                                elif _looks_like_slash_command(visible_prompt) or visible_prompt.startswith("/"):
+                                    _emit("refused predicted prompt: slash commands cannot be auto-queued")
+                                else:
+                                    _emit(f"(running predicted prompt #{parsed_next.index}: {S.safe_text(chosen.prompt)})")
+                                    queued_next_prompt = chosen.prompt
                     elif cmd == "/tools":
                         _emit(_tools_command(arg))
                     elif cmd == "/test":
@@ -5568,6 +5655,7 @@ def main(*, machine_output=False):
                 if _is_repl_error(out):
                     # One label; the error header and footer say it failed
                     # (P1-4: never "Sonder error · error").
+                    _record_next_turn(line, "", "error")
                     _print_chat_result(out, started_at, label="Sonder", error=True,
                                        indicator=indicator, metrics=last_turn_metrics,
                                        live_stream=repl_live)
@@ -5577,6 +5665,7 @@ def main(*, machine_output=False):
                 last_response = out
                 last_run_source = _answer_only(out)
                 cleaned = _strip_footer(out)
+                _record_next_turn(line, "", "ok")
                 _print_chat_result(cleaned, started_at, offer_feedback=bool(last_iid),
                                    indicator=indicator, interaction_id=last_iid,
                                    metrics=last_turn_metrics, live_stream=repl_live)

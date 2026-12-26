@@ -201,6 +201,7 @@ sonder_runtime/adapters/persistence/batch_store.py
 sonder_runtime/adapters/persistence/checkpoint_store.py
 sonder_runtime/adapters/persistence/epoch_adoption.py
 sonder_runtime/adapters/persistence/interactive_root_reconciliation.py
+sonder_runtime/adapters/persistence/next_prompt_store.py
 sonder_runtime/adapters/persistence/repair_journal.py
 sonder_runtime/adapters/persistence/scratchpad_store.py
 sonder_runtime/adapters/persistence/session_checkpoint_privacy.py
@@ -495,6 +496,8 @@ sonder_runtime/application/ports/vision_gateway.py
 sonder_runtime/application/ports/web.py
 sonder_runtime/application/ports/worker_registry.py
 sonder_runtime/application/ports/workspace_reality.py
+sonder_runtime/application/prediction/__init__.py
+sonder_runtime/application/prediction/next_prompt_service.py
 sonder_runtime/application/preferences/__init__.py
 sonder_runtime/application/preflight/__init__.py
 sonder_runtime/application/preflight/use_cases.py
@@ -773,6 +776,7 @@ sonder_runtime/domain/model_tool_grants.py
 sonder_runtime/domain/model_usage.py
 sonder_runtime/domain/model_usage_formatting.py
 sonder_runtime/domain/network_path_spelling.py
+sonder_runtime/domain/next_prompt.py
 sonder_runtime/domain/openai_spend_policy.py
 sonder_runtime/domain/profiling/__init__.py
 sonder_runtime/domain/profiling/frames.py
@@ -909,6 +913,7 @@ sonder_runtime/interfaces/mcp/__init__.py
 sonder_runtime/interfaces/repl/__init__.py
 sonder_runtime/interfaces/repl/facades/__init__.py
 sonder_runtime/interfaces/repl/facades/developer_tools.py
+sonder_runtime/interfaces/repl/facades/next_prompt.py
 sonder_runtime/interfaces/repl/facades/status_model.py
 sonder_runtime/interfaces/sdk/__init__.py
 sonder_runtime/interfaces/sdk/client.py
