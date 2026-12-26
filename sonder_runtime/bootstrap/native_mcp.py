@@ -74,6 +74,15 @@ _AGENT_ASSIST_TOOLS = (
         }, "required": ["root"], "additionalProperties": False},
         effects=frozenset({ToolEffect.READ_FILES}),
     ),
+    ToolDescriptor(
+        "next_prompt", "Predict ranked, redacted next follow-up prompts (read-only)",
+        {"type": "object", "properties": {
+            "last_prompt": {"type": "string", "maxLength": 4000, "default": ""},
+            "last_tool": {"type": "string", "maxLength": 128, "default": ""},
+            "outcome": {"type": "string", "enum": ["ok", "error"], "default": "ok"},
+            "top_k": {"type": "integer", "minimum": 1, "maximum": 5, "default": 3},
+        }, "additionalProperties": False},
+    ),
 )
 _ARCHIVE_ENTRIES = {"type": "integer", "minimum": 1, "maximum": 10_000}
 _ARCHIVE_FILE_BYTES = {"type": "integer", "minimum": 1, "maximum": 256_000_000}
@@ -1522,6 +1531,9 @@ def run_native_mcp(application, *, input_stream: TextIO | None = None,
         if canonical_name == "claim_check":
             from .claim_check_agent_tools import native_claim_check
             return native_claim_check(canonical_arguments, context.workspace_roots)
+        if canonical_name == "next_prompt":
+            from .next_prompt_agent_tools import native_next_prompt
+            return native_next_prompt(canonical_arguments)
         if canonical_name in _INSPECTION_NAMES:
             logger.debug(f"routing to inspection service: {canonical_name!r}")
             result = application.inspections.inspect(

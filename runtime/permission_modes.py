@@ -602,6 +602,9 @@ NATIVE_MCP_WORK = {
     # claim_check (bootstrap/claim_check_agent_tools.py) only reads files the
     # repository read guard allows and writes nothing.
     "claim_check": "safe",
+    # next_prompt (bootstrap/next_prompt_agent_tools.py) predicts redacted
+    # follow-up prompts read-only and never mutates stored transitions.
+    "next_prompt": "safe",
     "test_run_result": "safe",
     # C++ build tools (bootstrap/build_tools.py). The two readers of the
     # caller's own jobs and the model reader never write or launch;

@@ -1,6 +1,6 @@
 {
   "capabilities": {
-    "catalog_digest": "af8dcd9b206e377b23287bab7a060079440cd554f9c6b8378e1d2d872b928563",
+    "catalog_digest": "8318a82115d010c68af6ca12fe01c190e13e852b001977a327815f7a1d77293e",
     "operational": {
       "compute": {
         "configured_peer_count": "integer",
@@ -84,7 +84,7 @@
     "schema": "sonder-runtime-capability-reference-v1",
     "sdk": {
       "authorization": "runtime-evaluated",
-      "catalog_digest": "af8dcd9b206e377b23287bab7a060079440cd554f9c6b8378e1d2d872b928563",
+      "catalog_digest": "8318a82115d010c68af6ca12fe01c190e13e852b001977a327815f7a1d77293e",
       "mcp_versions": [
         "2025-11-25",
         "2025-06-18",
@@ -6020,6 +6020,38 @@
             "type": "object"
           },
           "name": "model_fanout_synthesize"
+        },
+        {
+          "description": "Predict ranked, redacted next follow-up prompts from recent turn context. Read-only: never mutates stored transition history.",
+          "effects": [],
+          "execution_class": "pure",
+          "input_schema": {
+            "properties": {
+              "last_prompt": {
+                "default": "",
+                "title": "Last Prompt",
+                "type": "string"
+              },
+              "last_tool": {
+                "default": "",
+                "title": "Last Tool",
+                "type": "string"
+              },
+              "outcome": {
+                "default": "ok",
+                "title": "Outcome",
+                "type": "string"
+              },
+              "top_k": {
+                "default": 3,
+                "title": "Top K",
+                "type": "integer"
+              }
+            },
+            "title": "next_promptArguments",
+            "type": "object"
+          },
+          "name": "next_prompt"
         },
         {
           "description": "Show the NPU utility accelerator: detected vs runtime-ready vs enabled\nvs healthy, provider capability, model bundle hashes, latency, fallback\ncounters, and circuit state.\n\nThe accelerator sits below every local model tier and is never\na model tier itself. probe=True additionally triggers a non-blocking worker\nwarmup when the runtime policy enables the accelerator.",
@@ -17039,6 +17071,41 @@
     },
     {
       "aliases": [],
+      "category": "diagnostics",
+      "name": "/next_prompt",
+      "native": false,
+      "params": [
+        {
+          "default": "",
+          "name": "last_prompt",
+          "required": false,
+          "type": "str"
+        },
+        {
+          "default": "",
+          "name": "last_tool",
+          "required": false,
+          "type": "str"
+        },
+        {
+          "default": "ok",
+          "name": "outcome",
+          "required": false,
+          "type": "str"
+        },
+        {
+          "default": 3,
+          "name": "top_k",
+          "required": false,
+          "type": "int"
+        }
+      ],
+      "risk": "safe",
+      "summary": "Predict ranked, redacted next follow-up prompts from recent turn context.",
+      "tool": "next_prompt"
+    },
+    {
+      "aliases": [],
       "category": "runtime",
       "name": "/npu_status",
       "native": false,
@@ -24099,15 +24166,15 @@
   ],
   "configuration_source": "sonder_runtime.platform.config._SECTION_TYPES plus sonder_runtime.platform.memory_replication_config",
   "counts": {
-    "capabilities": 276,
-    "commands": 401,
+    "capabilities": 277,
+    "commands": 402,
     "configuration": 338,
     "events": 43,
-    "native_tools": 95,
+    "native_tools": 96,
     "schemas": 4,
-    "tools": 276
+    "tools": 277
   },
-  "digest": "960524c270230480c1657a19be97bc4c3d683b2a22fb56a12c7a1dba518130cc",
+  "digest": "0e9d829fa94a0fe01d80d4d6a6667fdf465c85464ffcff04f9a277d65e178644",
   "events": [
     {
       "name": "session.started",
@@ -26561,6 +26628,40 @@
       }
     },
     {
+      "description": "Predict ranked, redacted next follow-up prompts (read-only)",
+      "name": "next_prompt",
+      "parameters": {
+        "additionalProperties": false,
+        "properties": {
+          "last_prompt": {
+            "default": "",
+            "maxLength": 4000,
+            "type": "string"
+          },
+          "last_tool": {
+            "default": "",
+            "maxLength": 128,
+            "type": "string"
+          },
+          "outcome": {
+            "default": "ok",
+            "enum": [
+              "ok",
+              "error"
+            ],
+            "type": "string"
+          },
+          "top_k": {
+            "default": 3,
+            "maximum": 5,
+            "minimum": 1,
+            "type": "integer"
+          }
+        },
+        "type": "object"
+      }
+    },
+    {
       "description": "Summarize a test-run job's output or a guarded log file: final summary line, counts, FAILED/ERROR lines, first unique errors (file:line), grouped diagnostics and the tail. Give exactly one of job_id or path.",
       "name": "output_digest",
       "parameters": {
@@ -27661,9 +27762,9 @@
   ],
   "schema": "sonder-runtime-document-reference-v1",
   "schemas": {
-    "catalog_digest": "af8dcd9b206e377b23287bab7a060079440cd554f9c6b8378e1d2d872b928563",
+    "catalog_digest": "8318a82115d010c68af6ca12fe01c190e13e852b001977a327815f7a1d77293e",
     "client": {
-      "digest": "af8dcd9b206e377b23287bab7a060079440cd554f9c6b8378e1d2d872b928563",
+      "digest": "8318a82115d010c68af6ca12fe01c190e13e852b001977a327815f7a1d77293e",
       "events": [
         {
           "name": "approval.denied",
@@ -28991,6 +29092,7 @@
           "model_fanout_resume",
           "model_fanout_status",
           "model_fanout_synthesize",
+          "next_prompt",
           "npu_status",
           "offload",
           "ollama_pool_admin_status",
@@ -29918,6 +30020,11 @@
             "name": "model_fanout_synthesize",
             "schema_available": true,
             "summary": "Locally synthesize one completed fanout's exact, complete answer previews.\n\nThis is a read-only, owner-scoped operation. It requires at least two\nanswered results whose stored-preview truncation truth is known and false.\nThe default is the configured local code model; an explicit synth_model\nmust be a currently discovered local model that declares chat/completion\ncapability. The synthesis and provider reasoning are never persisted."
+          },
+          {
+            "name": "next_prompt",
+            "schema_available": true,
+            "summary": "Predict ranked, redacted next follow-up prompts from recent turn context. Read-only: never mutates stored transition history."
           },
           {
             "name": "npu_status",
@@ -36419,6 +36526,38 @@
             "type": "object"
           },
           "name": "model_fanout_synthesize"
+        },
+        {
+          "description": "Predict ranked, redacted next follow-up prompts from recent turn context. Read-only: never mutates stored transition history.",
+          "effects": [],
+          "execution_class": "pure",
+          "input_schema": {
+            "properties": {
+              "last_prompt": {
+                "default": "",
+                "title": "Last Prompt",
+                "type": "string"
+              },
+              "last_tool": {
+                "default": "",
+                "title": "Last Tool",
+                "type": "string"
+              },
+              "outcome": {
+                "default": "ok",
+                "title": "Outcome",
+                "type": "string"
+              },
+              "top_k": {
+                "default": 3,
+                "title": "Top K",
+                "type": "integer"
+              }
+            },
+            "title": "next_promptArguments",
+            "type": "object"
+          },
+          "name": "next_prompt"
         },
         {
           "description": "Show the NPU utility accelerator: detected vs runtime-ready vs enabled\nvs healthy, provider capability, model bundle hashes, latency, fallback\ncounters, and circuit state.\n\nThe accelerator sits below every local model tier and is never\na model tier itself. probe=True additionally triggers a non-blocking worker\nwarmup when the runtime policy enables the accelerator.",
@@ -47230,6 +47369,36 @@
           "name": "model_fanout_synthesize"
         },
         {
+          "description": "Predict ranked, redacted next follow-up prompts from recent turn context. Read-only: never mutates stored transition history.",
+          "inputSchema": {
+            "properties": {
+              "last_prompt": {
+                "default": "",
+                "title": "Last Prompt",
+                "type": "string"
+              },
+              "last_tool": {
+                "default": "",
+                "title": "Last Tool",
+                "type": "string"
+              },
+              "outcome": {
+                "default": "ok",
+                "title": "Outcome",
+                "type": "string"
+              },
+              "top_k": {
+                "default": 3,
+                "title": "Top K",
+                "type": "integer"
+              }
+            },
+            "title": "next_promptArguments",
+            "type": "object"
+          },
+          "name": "next_prompt"
+        },
+        {
           "description": "Show the NPU utility accelerator: detected vs runtime-ready vs enabled\nvs healthy, provider capability, model bundle hashes, latency, fallback\ncounters, and circuit state.\n\nThe accelerator sits below every local model tier and is never\na model tier itself. probe=True additionally triggers a non-blocking worker\nwarmup when the runtime policy enables the accelerator.",
           "inputSchema": {
             "properties": {
@@ -57124,6 +57293,39 @@
         },
         {
           "function": {
+            "description": "Predict ranked, redacted next follow-up prompts from recent turn context. Read-only: never mutates stored transition history.",
+            "name": "next_prompt",
+            "parameters": {
+              "properties": {
+                "last_prompt": {
+                  "default": "",
+                  "title": "Last Prompt",
+                  "type": "string"
+                },
+                "last_tool": {
+                  "default": "",
+                  "title": "Last Tool",
+                  "type": "string"
+                },
+                "outcome": {
+                  "default": "ok",
+                  "title": "Outcome",
+                  "type": "string"
+                },
+                "top_k": {
+                  "default": 3,
+                  "title": "Top K",
+                  "type": "integer"
+                }
+              },
+              "title": "next_promptArguments",
+              "type": "object"
+            }
+          },
+          "type": "function"
+        },
+        {
+          "function": {
             "description": "Show the NPU utility accelerator: detected vs runtime-ready vs enabled\nvs healthy, provider capability, model bundle hashes, latency, fallback\ncounters, and circuit state.\n\nThe accelerator sits below every local model tier and is never\na model tier itself. probe=True additionally triggers a non-blocking worker\nwarmup when the runtime policy enables the accelerator.",
             "name": "npu_status",
             "parameters": {
@@ -61302,7 +61504,7 @@
     "runtime/command_catalog.py": "55f0c863b38e1801b0bc5c60b0c997f4c2d6df7251e56798667394652e68e914",
     "runtime/server.py": "fb986ae906c7a8755dc1365b3a57b077803191f944fcff3a49fad97b2320254b",
     "sonder_runtime/application/tools/generated_catalogs.py": "c6c628154532fa13815b9eac8afe5d2594fb2ea3b4eff93ade4432719b142a3a",
-    "sonder_runtime/bootstrap/native_mcp.py": "18440717f79643f86257cfb7b797d007b4cbd2239729a963f155ebba4469af28",
+    "sonder_runtime/bootstrap/native_mcp.py": "ed909dbb4ed9f45c1de89e0f2b20cba8474b13e7a1578e3161ae358e4608ee18",
     "sonder_runtime/domain/common/events.py": "00cef1ef3a8f1add797633486103af8de9864f53a451447133a792422d52a208",
     "sonder_runtime/domain/operational_capabilities.py": "6f8f2083343ac1b0de076cd4d545b5f99602a9916c185bd15d965ffa0c405fe6",
     "sonder_runtime/interfaces/sdk/discovery.py": "db8aeca8dd84d06cbbf834495db30b211956393375676f23899a28685aea015b",
@@ -66887,6 +67089,36 @@
           "run_id"
         ],
         "title": "model_fanout_synthesizeArguments",
+        "type": "object"
+      }
+    },
+    {
+      "description": "Predict ranked, redacted next follow-up prompts from recent turn context. Read-only: never mutates stored transition history.",
+      "name": "next_prompt",
+      "parameters": {
+        "properties": {
+          "last_prompt": {
+            "default": "",
+            "title": "Last Prompt",
+            "type": "string"
+          },
+          "last_tool": {
+            "default": "",
+            "title": "Last Tool",
+            "type": "string"
+          },
+          "outcome": {
+            "default": "ok",
+            "title": "Outcome",
+            "type": "string"
+          },
+          "top_k": {
+            "default": 3,
+            "title": "Top K",
+            "type": "integer"
+          }
+        },
+        "title": "next_promptArguments",
         "type": "object"
       }
     },

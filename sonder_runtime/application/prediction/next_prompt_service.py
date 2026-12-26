@@ -14,6 +14,7 @@ from sonder_runtime.domain.next_prompt import (
     MarkovTransitionModel,
     PromptPrediction,
     TurnContext,
+    has_credential_assignment,
     merge_and_dedupe,
     predict_deterministic,
     sanitize_prompt_candidate,
@@ -43,7 +44,7 @@ class NextPromptService:
         self._redactor = redactor
 
     def _passes_redactor(self, text: str) -> bool:
-        if not text or REDACTED in text:
+        if not text or REDACTED in text or has_credential_assignment(text):
             return False
         if self._redactor is None:
             return True

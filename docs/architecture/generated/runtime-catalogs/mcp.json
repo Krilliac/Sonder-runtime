@@ -1984,6 +1984,40 @@
       "name": "media_inspect"
     },
     {
+      "description": "Predict ranked, redacted next follow-up prompts (read-only)",
+      "inputSchema": {
+        "additionalProperties": false,
+        "properties": {
+          "last_prompt": {
+            "default": "",
+            "maxLength": 4000,
+            "type": "string"
+          },
+          "last_tool": {
+            "default": "",
+            "maxLength": 128,
+            "type": "string"
+          },
+          "outcome": {
+            "default": "ok",
+            "enum": [
+              "ok",
+              "error"
+            ],
+            "type": "string"
+          },
+          "top_k": {
+            "default": 3,
+            "maximum": 5,
+            "minimum": 1,
+            "type": "integer"
+          }
+        },
+        "type": "object"
+      },
+      "name": "next_prompt"
+    },
+    {
       "description": "Summarize a test-run job's output or a guarded log file: final summary line, counts, FAILED/ERROR lines, first unique errors (file:line), grouped diagnostics and the tail. Give exactly one of job_id or path.",
       "inputSchema": {
         "additionalProperties": false,

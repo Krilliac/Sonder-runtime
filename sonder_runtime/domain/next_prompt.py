@@ -33,7 +33,25 @@ _INVISIBLE_CATS = frozenset({"Cc", "Cf", "Zl", "Zp"})
 _WIN_PATH_RE = re.compile(r"[A-Za-z]:[\\/]")
 _UNC_PATH_RE = re.compile(r"\\\\[A-Za-z0-9._-]+\\")
 _POSIX_HOME_RE = re.compile(r"""(?:^|[\s"'=(\[,:])/(?:home|Users|root)/""")
-_SCHEME_USERINFO_RE = re.compile(r"://[^/\s]*@")
+_CRED_SPLIT_RE = re.compile(r"[_-]+")
+_BEARER_RE = re.compile(r"(?i)(?<![a-z0-9_])bearer\s+\S")
+_ASCII_IDENT_CHARS = frozenset("abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_-")
+_SKIP_BEFORE_SEP = frozenset(" \t\r\n\v\f'\"`\\")
+_CRED_KEY_NAMES = frozenset({
+    "pw", "pwd", "pass", "passwd", "password", "passphrase", "token", "secret",
+    "credential", "credentials",
+    "apikey", "authkey", "secretkey", "accesskey", "privatekey", "clientsecret",
+    "authsecret", "webhooksecret", "signingkey", "encryptionkey", "masterkey",
+    "sessionkey",
+})
+_CRED_KEY_SEGMENTS = frozenset({
+    "pw", "pwd", "pass", "passwd", "password", "passphrase", "token", "secret",
+    "credential", "credentials",
+})
+_CRED_KEY_PREFIXES = frozenset({
+    "api", "auth", "secret", "access", "private", "client",
+    "signing", "encryption", "master", "session",
+})
 _SAFE_TARGET_RE = re.compile(r"(?<![/\\A-Za-z0-9_.-])([A-Za-z0-9][A-Za-z0-9._-]{0,58}\.(?:py|ts|tsx|js|jsx|cpp|hpp|c|h|rs|go|toml|json|md|ps1|sh))(?![A-Za-z0-9_.-])")
 _TOKEN_RE = re.compile(r"[a-z0-9]+")
 
@@ -203,11 +221,79 @@ def _normalize_text(text: str) -> str:
 def _has_private_path_or_redaction(text: str) -> bool:
     if REDACTED in text or WORKSPACE_LABEL in text:
         return True
-    if _SCHEME_USERINFO_RE.search(text):
+    if _has_scheme_userinfo(text):
         return True
     if _WIN_PATH_RE.search(text) or _UNC_PATH_RE.search(text):
         return True
     return bool(_POSIX_HOME_RE.search(text))
+
+
+def _has_scheme_userinfo(text: str) -> bool:
+    if "://" not in text or "@" not in text:
+        return False
+    pos = text.find("://")
+    n = len(text)
+    while pos != -1:
+        idx = pos + 3
+        while idx < n:
+            ch = text[idx]
+            if ch == "@":
+                return True
+            if ch == "/" or ch.isspace():
+                break
+            idx += 1
+        pos = text.find("://", idx - 1 if idx > pos + 3 else pos + 3)
+    return False
+
+
+def _is_credential_key(raw_token: str) -> bool:
+    if not raw_token:
+        return False
+    token = raw_token.lower()
+    normalized = token.replace("_", "").replace("-", "")
+    if normalized in _CRED_KEY_NAMES:
+        return True
+    parts = [part for part in _CRED_SPLIT_RE.split(token) if part]
+    if any(part in _CRED_KEY_SEGMENTS for part in parts):
+        return True
+    return len(parts) >= 2 and parts[-1] == "key" and parts[-2] in _CRED_KEY_PREFIXES
+
+
+def _has_ident_assignment(sample: str) -> bool:
+    if ":" not in sample and "=" not in sample:
+        return False
+    floor = 0
+    for pos, ch in enumerate(sample):
+        if ch != ":" and ch != "=":
+            continue
+        j = pos - 1
+        while j >= floor and sample[j] in _SKIP_BEFORE_SEP:
+            j -= 1
+        end = j + 1
+        while j >= floor and sample[j] in _ASCII_IDENT_CHARS:
+            j -= 1
+        floor = pos + 1
+        if end > j + 1 and _is_credential_key(sample[j + 1 : end]):
+            return True
+    return False
+
+
+def has_credential_assignment(text: str) -> bool:
+    """Detect credential-assignment shapes in strict O(N) time with zero backtracking."""
+    if not isinstance(text, str) or not text:
+        return False
+    samples: tuple[str, ...] = (text,)
+    stripped = _strip_invisible(text, replace_with="")
+    if stripped != text:
+        samples = (text, stripped)
+    for sample in samples:
+        if _has_scheme_userinfo(sample):
+            return True
+        if "bearer" in sample.lower() and _BEARER_RE.search(sample):
+            return True
+        if _has_ident_assignment(sample):
+            return True
+    return False
 
 
 def sanitize_prompt_candidate(
@@ -218,14 +304,21 @@ def sanitize_prompt_candidate(
     """Scrub secrets/paths and refuse candidates containing redacted markers."""
     if not isinstance(text, str):
         return ""
+    if has_credential_assignment(text):
+        return ""
     raw = _normalize_text(text)
     if not raw or len(raw) > MAX_PROMPT_CHARS:
         return ""
-    if _has_private_path_or_redaction(raw):
+    if _has_private_path_or_redaction(raw) or has_credential_assignment(raw):
         return ""
     secrets = tuple(v for v in secret_values if isinstance(v, str) and v.strip())
     scrubbed = _normalize_text(redact_text(raw, secret_values=secrets))
-    if not scrubbed or scrubbed != raw or _has_private_path_or_redaction(scrubbed):
+    if (
+        not scrubbed
+        or scrubbed != raw
+        or _has_private_path_or_redaction(scrubbed)
+        or has_credential_assignment(scrubbed)
+    ):
         return ""
     return scrubbed
 
@@ -236,6 +329,8 @@ def sanitize_transition_prompt(
     secret_values: Iterable[str] = (),
 ) -> str:
     """Strictly validate a prompt before storing or learning from it."""
+    if not isinstance(text, str) or has_credential_assignment(text):
+        return ""
     cleaned = sanitize_prompt_candidate(text, secret_values=secret_values)
     if not cleaned or cleaned.lstrip().startswith("/"):
         return ""
@@ -672,6 +767,7 @@ __all__ = [
     "classify_intent",
     "classify_tool_family",
     "extract_safe_target",
+    "has_credential_assignment",
     "merge_and_dedupe",
     "predict_deterministic",
     "sanitize_prompt_candidate",

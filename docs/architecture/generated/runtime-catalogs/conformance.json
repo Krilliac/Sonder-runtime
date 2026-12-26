@@ -3444,6 +3444,45 @@
       "input_schema": {
         "additionalProperties": false,
         "properties": {
+          "last_prompt": {
+            "default": "",
+            "maxLength": 4000,
+            "type": "string"
+          },
+          "last_tool": {
+            "default": "",
+            "maxLength": 128,
+            "type": "string"
+          },
+          "outcome": {
+            "default": "ok",
+            "enum": [
+              "ok",
+              "error"
+            ],
+            "type": "string"
+          },
+          "top_k": {
+            "default": 3,
+            "maximum": 5,
+            "minimum": 1,
+            "type": "integer"
+          }
+        },
+        "type": "object"
+      },
+      "name": "next_prompt",
+      "surfaces": {
+        "cli": "next_prompt",
+        "client": "next_prompt",
+        "mcp": "next_prompt",
+        "openai": "next_prompt"
+      }
+    },
+    {
+      "input_schema": {
+        "additionalProperties": false,
+        "properties": {
           "job_id": {
             "maxLength": 80,
             "type": "string"

@@ -364,7 +364,7 @@ class _NdjsonCommandWriter(_JsonLinesWriter):
 
 
 def _read_input(prompt, *, history=None, composer=False, argument_completer=None,
-                refresh_frame=None):
+                refresh_frame=None, suggestions=()):
     """Prompt for a line, optionally in the raw terminal composer frame."""
     if slash_menu is not None:
         try:
@@ -377,6 +377,8 @@ def _read_input(prompt, *, history=None, composer=False, argument_completer=None
                     # Shift+Tab goes through the same audited tool /mode
                     # uses, then the frame redraws with the new mode.
                     extra = {"mode_cycle": _cycle_mode, "refresh_frame": refresh_frame}
+                if suggestions:
+                    extra["suggestions"] = tuple(suggestions)
                 return slash_menu.read_line(
                     "" if composer else prompt,
                     history=history, frame=prompt if composer else "",
@@ -2692,7 +2694,8 @@ def _make_repl_live_stream(indicator, *, expose_reasoning=False):
 
 def _print_chat_result(text, started_at, *, offer_feedback=False,
                        label="Sonder", error=False, indicator=None,
-                       interaction_id=None, metrics=None, live_stream=None):
+                       interaction_id=None, metrics=None, live_stream=None,
+                       next_prompts=None):
     """Present one completed turn.
 
     Piped/scripted use keeps the historical plain output (answer, then a
@@ -2714,6 +2717,7 @@ def _print_chat_result(text, started_at, *, offer_feedback=False,
                 interaction_id=interaction_id,
                 feedback_offered=offer_feedback, label=label,
                 hint=_error_hint(answer) if error else "",
+                next_prompts=next_prompts,
             ))
             raw = getattr(sys.stdout, "raw_line", None)
             if callable(raw):
@@ -3976,6 +3980,60 @@ def main(*, machine_output=False):
     queued_workspace_work = ""
     queued_next_prompt = ""
     last_turn_ctx = [None]
+    last_consumed_activity_id = [None]
+
+    def _sanitize_tool_tag(raw_tool):
+        import unicodedata
+
+        from sonder_runtime.domain.next_prompt import has_credential_assignment
+
+        raw_text = str(raw_tool or "")
+        if has_credential_assignment(raw_text) or "://" in raw_text.lower():
+            return ""
+        text = "".join(
+            ch for ch in raw_text
+            if ch != "\u034f" and unicodedata.category(ch) not in ("Cc", "Cf", "Zl", "Zp")
+        ).strip().lower()
+        cleaned = re.sub(r"[^a-z0-9_.-]+", "", text)[:64].strip("._-")
+        return cleaned
+
+    def _extract_last_turn_tool_and_outcome(
+        turn_session_id="",
+        *,
+        surfaces=("terminal/mcp",),
+        fallback_error=False,
+    ):
+        outcome = "error" if fallback_error else "ok"
+        try:
+            response = activity_tracker.latest()
+        except Exception:  # noqa: BLE001 - activity read never breaks a turn
+            return "", outcome
+        if not isinstance(response, dict):
+            return "", outcome
+        if response.get("surface") not in set(surfaces):
+            return "", outcome
+        if turn_session_id and response.get("session") != turn_session_id:
+            return "", outcome
+        resp_id = response.get("id")
+        if resp_id is not None and resp_id == last_consumed_activity_id[0]:
+            return "", outcome
+        if resp_id is not None:
+            last_consumed_activity_id[0] = resp_id
+        status = str(response.get("status") or "").strip().lower()
+        if status in ("error", "failed", "incomplete"):
+            outcome = "error"
+        last_tool = ""
+        last_tool_ok = None
+        for event in (response.get("events") or ()):
+            if not isinstance(event, dict) or event.get("kind") != "tool_call":
+                continue
+            tool_name = _sanitize_tool_tag(event.get("tool"))
+            if tool_name:
+                last_tool = tool_name
+                last_tool_ok = event.get("ok")
+        if last_tool_ok is False:
+            outcome = "error"
+        return last_tool, outcome
 
     def _next_prompt_service(*, for_write: bool = False):
         from sonder_runtime.adapters.persistence.next_prompt_store import JsonNextPromptStore
@@ -3990,10 +4048,9 @@ def main(*, machine_output=False):
             secrets_path = resolve_config_file(None, "SONDER_SECRETS", "sonder.env", home)
             cfg = sonder_config.load_config(toml_path, secrets_path=secrets_path)
             redactor = redactor_for_config(cfg, env=os.environ)
-        except Exception:  # noqa: BLE001 - fail closed on disk writes without config redactor
+        except Exception:  # noqa: BLE001 - fail closed without config redactor for reads and writes
             redactor = Redactor()
-            if for_write:
-                return NextPromptService(store=None, redactor=redactor.redact)
+            return NextPromptService(store=None, redactor=redactor.redact)
         return NextPromptService(store=JsonNextPromptStore(redactor=redactor), redactor=redactor.redact)
 
     def _record_next_turn(prompt_text, tool_name="", outcome="ok"):
@@ -4012,6 +4069,28 @@ def main(*, machine_output=False):
                 )
         except Exception:  # noqa: BLE001 - next-prompt learning never breaks a turn
             pass
+
+    def _composer_suggestions():
+        try:
+            from sonder_runtime.application.prediction import TurnContext
+
+            ctx_next = last_turn_ctx[0] or TurnContext()
+            preds = _next_prompt_service(for_write=False).predict(ctx_next, top_k=3)
+            return _next_prompt_facade.composer_suggestion_texts(preds, min_confidence=0.55, limit=3)
+        except Exception:  # noqa: BLE001 - prediction never blocks input
+            return ()
+
+    def _turn_next_prompts():
+        if not (_machine_output.enabled(os.environ) or hasattr(sys.stdout, "raw_line")):
+            return None
+        try:
+            from sonder_runtime.application.prediction import TurnContext
+
+            ctx_next = last_turn_ctx[0] or TurnContext()
+            preds = _next_prompt_service(for_write=False).predict(ctx_next, top_k=3)
+            return [item.as_dict() for item in preds]
+        except Exception:  # noqa: BLE001 - prediction never breaks turn output
+            return None
     # ``/workspace clear`` means the operator picks folders from now on: the
     # next work request asks rather than making a default folder again.
     default_workspace_declined = False
@@ -4270,8 +4349,15 @@ def main(*, machine_output=False):
         last_response = out
         last_run_source = _answer_only(out)
         last_turn_metrics = _latest_repl_turn_metrics(surfaces=("agent",))
+        work_error = _is_repl_error(out)
+        work_tool, work_outcome = _extract_last_turn_tool_and_outcome(
+            surfaces=("agent",),
+            fallback_error=work_error,
+        )
+        _record_next_turn(task, work_tool, work_outcome)
         _print_chat_result(out, started_at, label="Sonder work", indicator=indicator,
-                           metrics=last_turn_metrics)
+                           metrics=last_turn_metrics,
+                           next_prompts=_turn_next_prompts())
 
     def current_model():
         try:
@@ -4727,6 +4813,7 @@ def main(*, machine_output=False):
                     history=input_history,
                     composer=attended,
                     argument_completer=model_argument_completer,
+                    suggestions=_composer_suggestions() if (attended and _composer_available()) else (),
                     # Bind this turn's session and project: the frame belongs to
                     # the prompt being read, even if a later turn rebinds them.
                     refresh_frame=(lambda session_id=session_id, project=project: _status_text(
@@ -5644,31 +5731,44 @@ def main(*, machine_output=False):
                                             session=session_id, project=project,
                                             tier=active_tier or "", model_override=active_model or "",
                                             location_consent=location_consent)
-                except BaseException:
+                except BaseException as exc:
                     if indicator is not None:
                         indicator.stop()
                     # A cancelled (Ctrl-C) or failed turn still shows the
                     # word its live stream was holding back.
                     _live_release(repl_live)
+                    if isinstance(exc, Exception):
+                        err_tool, _err_outcome = _extract_last_turn_tool_and_outcome(
+                            session_id, fallback_error=True,
+                        )
+                        _record_next_turn(line, err_tool, "error")
                     raise
                 last_turn_metrics = _latest_repl_turn_metrics(session_id)
                 if _is_repl_error(out):
                     # One label; the error header and footer say it failed
                     # (P1-4: never "Sonder error · error").
-                    _record_next_turn(line, "", "error")
+                    turn_tool, _turn_outcome = _extract_last_turn_tool_and_outcome(
+                        session_id, fallback_error=True,
+                    )
+                    _record_next_turn(line, turn_tool, "error")
                     _print_chat_result(out, started_at, label="Sonder", error=True,
                                        indicator=indicator, metrics=last_turn_metrics,
-                                       live_stream=repl_live)
+                                       live_stream=repl_live,
+                                       next_prompts=_turn_next_prompts())
                     continue
 
                 last_iid = server.parse_interaction_id(out)
                 last_response = out
                 last_run_source = _answer_only(out)
                 cleaned = _strip_footer(out)
-                _record_next_turn(line, "", "ok")
+                turn_tool, turn_outcome = _extract_last_turn_tool_and_outcome(
+                    session_id, fallback_error=False,
+                )
+                _record_next_turn(line, turn_tool, turn_outcome)
                 _print_chat_result(cleaned, started_at, offer_feedback=bool(last_iid),
                                    indicator=indicator, interaction_id=last_iid,
-                                   metrics=last_turn_metrics, live_stream=repl_live)
+                                   metrics=last_turn_metrics, live_stream=repl_live,
+                                   next_prompts=_turn_next_prompts())
         except KeyboardInterrupt:
             # Ctrl-C during a turn cancels that turn (its cancellation
             # scope was cancelled by the signal handler) and returns to

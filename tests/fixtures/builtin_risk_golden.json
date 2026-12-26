@@ -219,6 +219,7 @@
   "model_fanout_status": "ask",
   "model_fanout_synthesize": "ask",
   "new": "safe",
+  "next_prompt": "safe",
   "npu_status": "ask",
   "offload": "ask",
   "ollama_pool_admin_status": "ask",

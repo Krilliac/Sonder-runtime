@@ -1,5 +1,5 @@
 {
-  "digest": "9f9285015dc602ef635ffbeed71d0915f29abbdb9b037b9fc07aa027fc2145f7",
+  "digest": "10013f9ccb31b77a2b5c028d26b7a53a58e5f373e6114308370ee1941d56952c",
   "events": [
     {
       "name": "approval.denied",
@@ -1225,6 +1225,7 @@
       "make_directory",
       "math_eval",
       "media_inspect",
+      "next_prompt",
       "output_digest",
       "plan_fallback",
       "process_list",
@@ -1563,6 +1564,11 @@
         "name": "media_inspect",
         "schema_available": true,
         "summary": "Inspect bounded metadata, loudness, geometry, and hash for guarded WAV, MIDI, AVI, GLB/glTF, OBJ, or STL assets"
+      },
+      {
+        "name": "next_prompt",
+        "schema_available": true,
+        "summary": "Predict ranked, redacted next follow-up prompts (read-only)"
       },
       {
         "name": "output_digest",
@@ -3899,6 +3905,42 @@
         "type": "object"
       },
       "name": "media_inspect"
+    },
+    {
+      "description": "Predict ranked, redacted next follow-up prompts (read-only)",
+      "effects": [],
+      "execution_class": "pure",
+      "input_schema": {
+        "additionalProperties": false,
+        "properties": {
+          "last_prompt": {
+            "default": "",
+            "maxLength": 4000,
+            "type": "string"
+          },
+          "last_tool": {
+            "default": "",
+            "maxLength": 128,
+            "type": "string"
+          },
+          "outcome": {
+            "default": "ok",
+            "enum": [
+              "ok",
+              "error"
+            ],
+            "type": "string"
+          },
+          "top_k": {
+            "default": 3,
+            "maximum": 5,
+            "minimum": 1,
+            "type": "integer"
+          }
+        },
+        "type": "object"
+      },
+      "name": "next_prompt"
     },
     {
       "description": "Summarize a test-run job's output or a guarded log file: final summary line, counts, FAILED/ERROR lines, first unique errors (file:line), grouped diagnostics and the tail. Give exactly one of job_id or path.",

@@ -71,9 +71,34 @@ def select_prediction(
     return None
 
 
+def composer_suggestion_texts(
+    predictions: Sequence[PromptPrediction],
+    *,
+    min_confidence: float = 0.55,
+    limit: int = 3,
+) -> tuple[str, ...]:
+    """Extract up to ``limit`` high-confidence prompts for the empty composer."""
+    cap = max(0, int(limit))
+    if cap == 0:
+        return ()
+    threshold = float(min_confidence)
+    selected: list[str] = []
+    for item in predictions:
+        if float(item.confidence) < threshold:
+            continue
+        prompt = str(item.prompt or "").strip()
+        if not prompt:
+            continue
+        selected.append(prompt)
+        if len(selected) >= cap:
+            break
+    return tuple(selected)
+
+
 __all__ = [
     "NEXT_USAGE",
     "NextCommand",
+    "composer_suggestion_texts",
     "parse_next_command",
     "render_predictions",
     "select_prediction",

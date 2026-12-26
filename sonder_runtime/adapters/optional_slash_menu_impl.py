@@ -49,6 +49,12 @@ KEY_DELETE = "<delete>"
 # byte (``\x00`` or ``\xe0``) followed by scan code 0x0F; VT input mode
 # delivers ``ESC [ Z``. Both become this token.
 KEY_MODE_CYCLE = "<mode-cycle>"
+# Empty-buffer next-prompt quick-pick keys. VT / console input delivers
+# ``ESC 1``, ``ESC 2``, ``ESC 3`` when Alt+digit is pressed.
+KEY_ALT_1 = "<alt-1>"
+KEY_ALT_2 = "<alt-2>"
+KEY_ALT_3 = "<alt-3>"
+MAX_SUGGESTIONS = 3
 
 # handle_key's return values.
 CONTINUE = "continue"   # keep reading; the caller should repaint
@@ -94,6 +100,13 @@ _SS3_KEYS = {
     "A": KEY_UP, "B": KEY_DOWN, "C": KEY_RIGHT, "D": KEY_LEFT,
     "H": KEY_HOME, "F": KEY_END,
 }
+_ALT_DIGIT_KEYS = {
+    "1": KEY_ALT_1, "2": KEY_ALT_2, "3": KEY_ALT_3,
+}
+_ALT_INDEX_MAP = {
+    KEY_ALT_1: 0, KEY_ALT_2: 1, KEY_ALT_3: 2,
+}
+_SUGGESTION_SPACE_RE = re.compile(r"\s+")
 # Zero-width (non-)joiners are format characters that real text needs
 # (emoji sequences, Persian and Indic scripts); every other format character
 # (bidi overrides and isolates, zero-width space, BOM) is never inserted.
@@ -113,6 +126,60 @@ def _insertable(ch: str) -> bool:
     if category == "Cf":
         return ch in _TEXT_FORMAT_CHARS
     return True
+
+
+def _sanitize_suggestions(suggestions) -> tuple[str, ...]:
+    """Keep at most ``MAX_SUGGESTIONS`` safe, single-line quick-pick prompts."""
+    if not suggestions:
+        return ()
+    cleaned: list[str] = []
+    for item in suggestions:
+        if item is None:
+            continue
+        raw = str(item)
+        if not raw or any(ch == _ESC or 0x80 <= ord(ch) <= 0x9F for ch in raw):
+            continue
+        flat = "".join(
+            " " if ch in ("\r", "\n", "\t") else (ch if ch != "\u034f" and _insertable(ch) else "")
+            for ch in raw
+        )
+        normalized = _SUGGESTION_SPACE_RE.sub(" ", flat).strip()
+        if not normalized:
+            continue
+        cleaned.append(normalized)
+        if len(cleaned) >= MAX_SUGGESTIONS:
+            break
+    return tuple(cleaned)
+
+
+def _format_suggestion_row(suggestions: tuple[str, ...], width: int) -> str:
+    """Format a compact, width-bounded empty-buffer suggestion hint row."""
+    if not suggestions:
+        return ""
+    limit = max(1, int(width) - 1)
+    prefix = "  Next: "
+    labels = [f"[Alt+{idx}] " for idx in range(1, len(suggestions) + 1)]
+    sep = "  "
+    full = prefix + sep.join(label + text for label, text in zip(labels, suggestions, strict=True))
+    if _display_width(full) <= limit:
+        return full
+    overhead = (
+        _display_width(prefix)
+        + sum(_display_width(label) for label in labels)
+        + _display_width(sep) * max(0, len(suggestions) - 1)
+    )
+    avail = max(0, limit - overhead)
+    per_item = max(8, avail // max(1, len(suggestions))) if avail else 0
+    if per_item:
+        parts: list[str] = []
+        for label, text in zip(labels, suggestions, strict=True):
+            if _display_width(text) > per_item:
+                snippet = _clip_cells(text, max(1, per_item - 1)) + "…"
+            else:
+                snippet = text
+            parts.append(label + snippet)
+        return _truncate(prefix + sep.join(parts), width)
+    return _truncate(full, width)
 
 
 # --- the pure state machine ----------------------------------------------
@@ -174,7 +241,7 @@ class MenuState:
 
     def __init__(self, completer=None, limit: int = MAX_ROWS, buffer: str = "",
                  hint_provider=None, argument_completer=None, frame: str = "",
-                 frame_style: str = "", styles=None):
+                 frame_style: str = "", styles=None, suggestions=()):
         self.completer = completer or _default_completer
         self.hint_provider = hint_provider or _default_argument_hint
         # Argument candidates are deliberately opt-in. Most commands accept
@@ -199,10 +266,12 @@ class MenuState:
             str(name): str(value or "") for name, value in dict(styles or {}).items()
         }
         self.limit = max(1, int(limit))
+        self.suggestions = _sanitize_suggestions(suggestions)
         self.buffer = str(buffer or "")
         self.cursor = len(self.buffer)
         self.selected = 0
         self.dismissed = False
+        self.suggestions_dismissed = False
         self._cache_key = None
         self._cache: list = []
         self._argument_cache_key = None
@@ -223,6 +292,11 @@ class MenuState:
     def menu_active(self) -> bool:
         """True when a menu should be on screen for the current buffer."""
         return self.buffer.startswith("/") and not self.dismissed
+
+    @property
+    def suggestions_active(self) -> bool:
+        """True when empty-buffer quick-pick suggestions should be shown."""
+        return self.buffer == "" and not self.suggestions_dismissed and bool(self.suggestions)
 
     def matches(self) -> list:
         """Catalog entries for the current buffer, memoised per buffer.
@@ -317,7 +391,20 @@ class MenuState:
         if ch == KEY_LEFT:
             self.cursor = max(0, self.cursor - 1)
             return CONTINUE
+        if ch in _ALT_INDEX_MAP:
+            if self.suggestions_active:
+                index = _ALT_INDEX_MAP[ch]
+                if index < len(self.suggestions):
+                    self.buffer = self.suggestions[index]
+                    self.cursor = len(self.buffer)
+                    self._reset_selection()
+            return CONTINUE
         if ch == KEY_RIGHT:
+            if self.suggestions_active and self.cursor == 0:
+                self.buffer = self.suggestions[0]
+                self.cursor = len(self.buffer)
+                self._reset_selection()
+                return CONTINUE
             self.cursor = min(len(self.buffer), self.cursor + 1)
             return CONTINUE
         if ch == KEY_HOME:
@@ -328,6 +415,9 @@ class MenuState:
             return CONTINUE
         if ch == KEY_DELETE:
             self.buffer = self.buffer[:self.cursor] + self.buffer[self.cursor + 1:]
+            if not self.buffer:
+                self.dismissed = False
+                self.suggestions_dismissed = False
             self._reset_selection()
             return CONTINUE
         if ch == KEY_UP:
@@ -350,6 +440,7 @@ class MenuState:
             self.buffer = ""
             self.cursor = 0
             self.dismissed = False
+            self.suggestions_dismissed = False
             self._reset_selection()
             return CONTINUE
         if ch == _CTRL_W:
@@ -363,20 +454,31 @@ class MenuState:
                 start -= 1
             self.buffer = self.buffer[:start] + self.buffer[self.cursor:]
             self.cursor = start
+            if not self.buffer:
+                self.dismissed = False
+                self.suggestions_dismissed = False
             self._reset_selection()
             return CONTINUE
         if ch == _CTRL_K:
             # Delete only the editable suffix; this is especially useful for
             # a recalled long prompt where the cursor was moved to a clause.
             self.buffer = self.buffer[:self.cursor]
+            if not self.buffer:
+                self.dismissed = False
+                self.suggestions_dismissed = False
             self._reset_selection()
             return CONTINUE
         if ch in _ENTER:
             return ACCEPT
         if ch == _ESC:
             # Dismiss, but keep the line: Esc means "stop showing me that",
-            # not "throw away what I typed".
-            self.dismissed = True
+            # not "throw away what I typed". On an empty buffer, never set
+            # ``self.dismissed`` so repeated Esc presses still allow "/" to
+            # open the slash command palette cleanly.
+            if self.buffer == "":
+                self.suggestions_dismissed = True
+            else:
+                self.dismissed = True
             self._reset_selection()
             return CONTINUE
         if ch == _TAB:
@@ -403,6 +505,7 @@ class MenuState:
                 # An empty line is a fresh start, so a later "/" re-opens the
                 # menu even after Esc.
                 self.dismissed = False
+                self.suggestions_dismissed = False
             self._reset_selection()
             return CONTINUE
         if len(ch) == 1 and _insertable(ch):
@@ -438,6 +541,7 @@ class MenuState:
         self.buffer = self.buffer[:self.cursor] + clean + self.buffer[self.cursor:]
         self.cursor += len(clean)
         self.dismissed = False
+        self.suggestions_dismissed = False
         self._reset_selection()
 
     # -- rendering --------------------------------------------------------
@@ -454,11 +558,22 @@ class MenuState:
                 self.completer, self.limit, buffer=str(prefix),
                 hint_provider=self.hint_provider,
                 argument_completer=self.argument_completer, frame=self.frame,
+                suggestions=self.suggestions,
             )
             probe.selected = self.selected
+            probe.suggestions_dismissed = self.suggestions_dismissed
             return probe.render_rows(width=width, height=height)
         if not self.menu_active:
-            return []
+            if not self.suggestions_active:
+                return []
+            cols, lines = _terminal_size()
+            width = int(width) if width else cols
+            height = int(height) if height else lines
+            min_height = 4 if self.frame else 3
+            if height < min_height:
+                return []
+            row = _format_suggestion_row(self.suggestions, width)
+            return [row] if row else []
         if self.argument_context:
             entries = self.argument_matches()
             if entries:
@@ -942,6 +1057,8 @@ def read_key(getwch, kbhit) -> tuple[str, str]:
     if not _pending(kbhit):
         return KIND_KEY, _ESC
     first = getwch()
+    if first in _ALT_DIGIT_KEYS:
+        return KIND_KEY, _ALT_DIGIT_KEYS[first]
     if first == "O" and _pending(kbhit):
         # SS3 cursor keys (application cursor mode): ESC O A..D/H/F.
         key = _SS3_KEYS.get(getwch())
@@ -1066,6 +1183,9 @@ def _composer_footer(state: MenuState, stream) -> str:
     dot = _frame_chars(stream)["dot"]
     if state.menu_active and state.has_palette_matches():
         return " Tab complete %s Up/Down select %s Esc dismiss " % (dot, dot)
+    if state.suggestions_active:
+        count = len(state.suggestions)
+        return " Alt+1-%d / Right fill %s Esc hide %s Enter send " % (count, dot, dot)
     if state.argument_context:
         return " Enter run %s Up/Down history %s Ctrl+L clear " % (dot, dot)
     return " Enter send %s Ctrl+R search %s Ctrl+L clear " % (dot, dot)
@@ -1204,15 +1324,18 @@ def _paint(state: MenuState, prompt: str, stream) -> None:
     # Command choices belong immediately above the composer, like a chat
     # autocomplete panel. Keeping them below the box made the footer read as
     # a separator instead of the bottom edge of the active input surface.
+    # Empty-buffer next-prompt suggestions are a subtle hint row underneath.
     drawn_rows = _styled_menu_rows(rows, state)
-    prefix = ("\n".join(drawn_rows) + "\n") if framed and rows else ""
+    below_mode = (not framed) or (state.suggestions_active and not state.menu_active)
+    prefix = ("\n".join(drawn_rows) + "\n") if rows and not below_mode else ""
     parts = [_cursor_to_input_start(state), CSI + "0J", prefix, body]
     state._drawn_input_rows = input_rows
-    state._drawn_cursor_row = cursor_from_start + (len(rows) if framed else 0)
-    if rows and not framed:
+    state._drawn_cursor_row = cursor_from_start + (len(rows) if rows and not below_mode else 0)
+    if rows and below_mode:
         parts.append("\n" + "\n".join(drawn_rows))
-    up = (input_rows - 1 - cursor_from_start) if framed else (
-        len(rows) + input_rows - 1 - cursor_from_start)
+    up = (len(rows) + input_rows - 1 - cursor_from_start) if (rows and below_mode) else (
+        input_rows - 1 - cursor_from_start
+    )
     if up:
         parts.append(CSI + "%dA" % up)
     parts.append("\r")
@@ -1262,12 +1385,14 @@ def _set_bracketed_paste(stream, on: bool) -> None:
 
 def _read_line_raw(prompt: str, completer=None, history=None, frame: str = "",
                    frame_style: str = "", argument_completer=None,
-                   mode_cycle=None, refresh_frame=None, styles=None) -> str:
+                   mode_cycle=None, refresh_frame=None, styles=None,
+                   suggestions=()) -> str:
     msvcrt = _msvcrt()
     stream = sys.stdout
     state = MenuState(
         completer=completer, frame=frame, frame_style=frame_style,
         argument_completer=argument_completer, styles=styles,
+        suggestions=suggestions,
     )
     recalled = HistoryCursor(history)
     kbhit = getattr(msvcrt, "kbhit", None) or (lambda: False)
@@ -1376,7 +1501,7 @@ def _read_line_raw(prompt: str, completer=None, history=None, frame: str = "",
 def read_line(prompt: str = "", *, enabled: bool = True, history=None,
               frame: str = "", frame_style: str = "", argument_completer=None,
               fallback_prompt: str | None = None, mode_cycle=None,
-              refresh_frame=None, styles=None) -> str:
+              refresh_frame=None, styles=None, suggestions=()) -> str:
     """Read one line, showing a live command menu while it starts with ``/``.
 
     Falls back to builtin :func:`input` whenever the menu cannot or should not
@@ -1400,7 +1525,8 @@ def read_line(prompt: str = "", *, enabled: bool = True, history=None,
                               frame_style=frame_style,
                               argument_completer=argument_completer,
                               mode_cycle=mode_cycle,
-                              refresh_frame=refresh_frame, styles=styles)
+                              refresh_frame=refresh_frame, styles=styles,
+                              suggestions=suggestions)
     except KeyboardInterrupt:
         raise
     except EOFError:

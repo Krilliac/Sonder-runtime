@@ -352,6 +352,11 @@
     {
       "effects": [],
       "execution_class": "pure",
+      "name": "next_prompt"
+    },
+    {
+      "effects": [],
+      "execution_class": "pure",
       "name": "output_digest"
     },
     {

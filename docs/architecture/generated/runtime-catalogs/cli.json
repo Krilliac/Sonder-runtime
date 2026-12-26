@@ -1375,6 +1375,12 @@
       "summary": "list, preview, or run predicted next prompts"
     },
     {
+      "category": "diagnostics",
+      "name": "/next_prompt",
+      "risk": "safe",
+      "summary": "Predict ranked, redacted next follow-up prompts from recent turn context."
+    },
+    {
       "category": "runtime",
       "name": "/npu_status",
       "risk": "ask",
@@ -2643,6 +2649,10 @@
     {
       "name": "media_inspect",
       "summary": "Inspect bounded metadata, loudness, geometry, and hash for guarded WAV, MIDI, AVI, GLB/glTF, OBJ, or STL assets"
+    },
+    {
+      "name": "next_prompt",
+      "summary": "Predict ranked, redacted next follow-up prompts (read-only)"
     },
     {
       "name": "output_digest",
