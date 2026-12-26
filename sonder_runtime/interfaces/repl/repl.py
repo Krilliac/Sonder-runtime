@@ -5307,7 +5307,18 @@ def main(*, machine_output=False):
                                 if chosen is None:
                                     _emit(f"no prediction at index {parsed_next.index} ({len(preds)} available)")
                                 else:
-                                    _emit(_next_prompt_facade.render_prediction_preview(chosen))
+                                    dag_ready = tuple(reprompt_service.dag_status().get("ready") or ())
+                                    slot_targets = next_svc.rank_target_slots(
+                                        ctx_next,
+                                        limit=5,
+                                        ready_nodes=dag_ready,
+                                    )
+                                    _emit(
+                                        _next_prompt_facade.render_prediction_preview(
+                                            chosen,
+                                            target_candidates=slot_targets,
+                                        )
+                                    )
                             elif parsed_next.action == "exec":
                                 import unicodedata
 

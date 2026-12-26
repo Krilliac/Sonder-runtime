@@ -801,10 +801,18 @@ def _make_tracker(key: int, row: CountRow) -> _Tracker:
 class P4ConformalCtwPlanner:
     """Wave-15 P4 Calibrated Regime-Memory Frontier-Bayes CTW + Mondrian gate."""
 
-    def __init__(self, frozen: Frozen | None = None, *, adaptive: bool = True) -> None:
+    def __init__(
+        self,
+        frozen: Frozen | None = None,
+        *,
+        adaptive: bool = True,
+        max_nodes: int = MAX_NODES,
+    ) -> None:
         _require(type(adaptive) is bool)
+        _require(type(max_nodes) is int and 1 <= max_nodes <= MAX_NODES)
         self.frozen = frozen if frozen is not None else Frozen.empty()
         self.adaptive = adaptive
+        self._max_nodes = max_nodes
         self.k = len(self.frozen.rows[0])
         self._root = _P4Node(None, 0, 0)
         self._leaves: OrderedDict[_P4Node, None] = OrderedDict()
@@ -926,7 +934,7 @@ class P4ConformalCtwPlanner:
             path.append(child)
             node = child
         self._leaves.pop(node, None)
-        while self.node_count + DEPTH - node.depth > MAX_NODES:
+        while self.node_count + DEPTH - node.depth > self._max_nodes:
             victim, _ = self._leaves.popitem(last=False)
             parent = victim.parent
             if parent is None:
@@ -1015,15 +1023,16 @@ class P4ConformalCtwPlanner:
         return bytes(data)
 
     @classmethod
-    def loads_bytes(cls, raw: bytes) -> Self:
+    def loads_bytes(cls, raw: bytes, *, max_nodes: int = MAX_NODES) -> Self:
         """Restore canonical P4 binary snapshot, rejecting corruption or bad structure."""
+        _require(type(max_nodes) is int and 1 <= max_nodes <= MAX_NODES)
         _require(
             type(raw) is bytes
             and _P4_HEADER.size + 32 <= len(raw) <= P4_MAX_RAW_BYTES
             and hashlib.sha256(raw[:-32]).digest() == raw[-32:]
         )
         magic, k, memory, adaptive, size, evictions, n, hits, *cuts = _P4_HEADER.unpack_from(raw)
-        _require(magic == _P4_MAGIC and k in (10, 11) and 1 <= size <= MAX_NODES and hits <= n)
+        _require(magic == _P4_MAGIC and k in (10, 11) and 1 <= size <= max_nodes and hits <= n)
         rows = struct.Struct(f"<{k}I")
         layout = struct.Struct(f"<HHH4d{k}I")
         pos = _P4_HEADER.size + 1280 * 9
@@ -1044,6 +1053,7 @@ class P4ConformalCtwPlanner:
                 raw[_P4_HEADER.size + 1280 * 8 : _P4_HEADER.size + 1280 * 9],
             ),
             adaptive=adaptive,
+            max_nodes=max_nodes,
         )
         model._session_n, model._session_hits = n, hits
         model.node_count, model.evictions = size, evictions

@@ -15,6 +15,8 @@ Delivers wakeups via a two-phase peek/commit mailbox:
 """
 from __future__ import annotations
 
+import hashlib
+import json
 import logging
 import math
 import os
@@ -26,7 +28,7 @@ from collections import OrderedDict, deque
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any
+from typing import Any, cast
 
 from sonder_runtime.application.loop_steering import SteeringCommand
 from sonder_runtime.domain.ctw_next_prompt import state_id
@@ -80,11 +82,134 @@ from sonder_runtime.domain.reprompt_wakeup import (
 )
 
 from .registry import LifecycleHookRegistry
+from .reprompt_file_guard import (
+    WorkspaceRoot,
+    probe_confined_file_detail,
+    validate_relative_path,
+    verify_workspace_root,
+)
+from .reprompt_journal import JournalError, JournalWriteError, RePromptJournal
 
 _MAX_MAILBOX = 64
 _MAX_SEEN_WAKEUPS = 1024
+_MAX_AUTO_CLAIMS = 3
+_MAX_COUNTER = (1 << 63) - 1
+_ID_CHARS = frozenset("abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_.-")
+_HEX_LOWER = frozenset("0123456789abcdef")
+_JOURNAL_WATCH_KINDS = frozenset({"ci", "task", "file", "timer"})
+_JOURNAL_EVENTS = frozenset({"wait.satisfied", "wait.expired", "reprompt.armed"})
 _SUCCESS_TASK_STATES = frozenset({"completed", "done", "succeeded"})
 logger = logging.getLogger(__name__)
+
+
+def _check_id(value: object, limit: int) -> str:
+    if type(value) is not str or not 1 <= len(value) <= limit or not _ID_CHARS.issuperset(value):
+        raise JournalError("invalid journal identifier")
+    return value
+
+
+def _check_fields(value: object, names: set[str]) -> dict[str, object]:
+    if type(value) is not dict or value.keys() != names:
+        raise JournalError("invalid journal record fields")
+    return cast(dict[str, object], value)
+
+
+def _check_int(value: object, low: int = 0, high: int = _MAX_COUNTER) -> int:
+    if type(value) is not int or not low <= value <= high:
+        raise JournalError("invalid journal integer")
+    return value
+
+
+def _check_num(value: object, low: float, high: float) -> float:
+    if type(value) not in (int, float):
+        raise JournalError("invalid journal number")
+    as_f = float(cast(int | float, value))
+    if not math.isfinite(as_f) or not low <= as_f <= high:
+        raise JournalError("invalid journal number")
+    return as_f
+
+
+def _root_anchor_digest(root: WorkspaceRoot | None) -> str:
+    if root is None:
+        return ""
+    return hashlib.sha256(f"{root.final_path}\0{root.identity!r}".encode("utf-8")).hexdigest()
+
+
+def _auto_claim_digest(spec: WaitWatchSpec) -> str:
+    target = (
+        spec.kind,
+        spec.repo.lower(),
+        spec.branch,
+        spec.head_sha.lower(),
+        spec.task_id,
+        spec.relpath.replace("\\", "/").lower(),
+        float(spec.delay_seconds),
+    )
+    return hashlib.sha256(json.dumps(target, separators=(",", ":")).encode("ascii")).hexdigest()
+
+
+def _capture_root_safely(path: Path | None) -> WorkspaceRoot | None:
+    if path is None:
+        return None
+    try:
+        return WorkspaceRoot.capture(path)
+    except OSError:
+        return None
+
+
+def _safe_dag_copy(dag: SubgoalDag | None) -> SubgoalDag | None:
+    if dag is None:
+        return None
+    return SubgoalDag.restore(dag.checkpoint())
+
+
+def _safe_dag_for_journal(
+    dag: SubgoalDag | None,
+    watches: Mapping[str, _WatchState],
+) -> dict[str, object] | None:
+    if dag is None:
+        return None
+    raw_obj = cast(dict[str, object], json.loads(dag.checkpoint()))
+    raw_obj["node_advice"] = {}
+    sanitized_bindings: list[object] = []
+    raw_bindings = cast(list[object], raw_obj.get("bindings", []))
+    for entry in raw_bindings:
+        item = list(cast(list[object], entry))
+        wid = str(item[0])
+        ws = watches.get(wid)
+        if ws is None:
+            continue
+        spec = ws.spec
+        # Strip advice strings and wall deadlines; bind strictly to relative timeout.
+        sanitized_bindings.append([
+            wid,
+            item[1],
+            spec.kind,
+            0,
+            float(spec.timeout_seconds),
+            spec.head_sha.lower(),
+            "",
+            0,
+            0,
+        ])
+    raw_obj["bindings"] = sanitized_bindings
+    return raw_obj
+
+
+def _recovered_prompt_for(watch_id: str, event: str) -> str:
+    if event == "reprompt.armed":
+        return "Recovered armed continuation; verify pending work."
+    if event == "wait.expired":
+        return f"Recovered expired watch {watch_id}."
+    return f"Recovered satisfied watch {watch_id}."
+
+
+def _recovered_summary_for(watch_id: str, event: str) -> str:
+    if event == "reprompt.armed":
+        return "recovered armed continuation"
+    if event == "wait.expired":
+        return f"recovered watch {watch_id} expired"
+    return f"recovered watch {watch_id} satisfied"
 
 
 @dataclass
@@ -236,8 +361,11 @@ def _probe_confined_file(
             _normalize_win_final_path(os.path.realpath(str(workspace_root)))
         )
         ws_prefix = ws_real if ws_real.endswith(os.sep) else ws_real + os.sep
+        raw_join = os.path.join(ws_real, relpath)
+        if hasattr(os.path, "isjunction") and os.path.isjunction(raw_join):
+            return False, None, "junction refused"
         target_real = os.path.normcase(
-            _normalize_win_final_path(os.path.realpath(os.path.join(ws_real, relpath)))
+            _normalize_win_final_path(os.path.realpath(raw_join))
         )
     except OSError:
         return False, None, "unresolvable"
@@ -271,7 +399,19 @@ def _probe_confined_file(
             )
             if not resolved_handle.startswith(ws_prefix):
                 return False, None, "opened handle escapes workspace"
-        return True, (int(st.st_size), int(st.st_mtime_ns)), ""
+        # Upgrade with dual-handle volume-serial & 64-bit file-index reopen check.
+        try:
+            root_anchor = WorkspaceRoot.capture(ws_real)
+        except OSError:
+            return False, None, "root_capture_failed"
+        obs, guard_err = probe_confined_file_detail(root_anchor, relpath)
+        if obs is None:
+            return False, None, guard_err or "handle_verification_failed"
+        if st.st_ino and int(st.st_ino) != obs.identity.file_index:
+            return False, None, "file_index_mismatch"
+        if obs.size != int(st.st_size):
+            return False, None, "file_size_changed_during_probe"
+        return True, (int(obs.size), int(obs.mtime_ns)), ""
     except OSError:
         return False, None, "stat_failed"
     finally:
@@ -295,12 +435,17 @@ class RePromptWakeupService:
         progress_provider: Callable[[], ProgressSnapshot] | None = None,
         redactor: Callable[[str], str] | None = None,
         clock: Callable[[], float] | None = None,
+        monotonic_clock: Callable[[], float] | None = None,
         watcher_interval_seconds: float = 0.25,
         auto_start_watcher: bool = False,
         planner: P4ConformalCtwPlanner | None = None,
         auto_wake_ledger: AutoWakeLedger | None = None,
         auto_watch_enabled: bool = False,
         auto_watch_receipt_sink: Callable[[str], None] | None = None,
+        journal: RePromptJournal | None = None,
+        journal_path: Path | str | None = None,
+        journal_scope: str = "default",
+        journal_secrets: tuple[str, ...] = (),
     ) -> None:
         self._watcher_interval = _require_finite_float(
             "watcher_interval_seconds",
@@ -311,23 +456,37 @@ class RePromptWakeupService:
         self._hooks = hooks if hooks is not None else LifecycleHookRegistry()
         self._tracker = RePromptTracker(policy=policy)
         self._workspace_root = Path(workspace_root) if workspace_root is not None else None
+        self._workspace_anchor: WorkspaceRoot | None = _capture_root_safely(self._workspace_root)
         self._ci_runner = ci_runner
         self._task_status_lookup = task_status_lookup
         self._progress_provider = progress_provider
         self._redactor = redactor if redactor is not None else _default_redactor
         self._clock = clock if clock is not None else time.time
+        self._monotonic = monotonic_clock if monotonic_clock is not None else time.monotonic
         self._auto_start_watcher = bool(auto_start_watcher)
+
+        if journal is not None:
+            self._journal: RePromptJournal | None = journal
+        elif journal_path is not None:
+            self._journal = RePromptJournal(Path(journal_path), secret_values=journal_secrets)
+        else:
+            self._journal = None
+        self._journal_scope = _check_id(journal_scope, 96) if self._journal is not None else journal_scope
+        self._journal_poisoned = False
 
         self._lock = threading.RLock()
         self._watches: dict[str, _WatchState] = {}
+        self._watch_mono: dict[str, tuple[float, float]] = {}
         self._polling_watch_ids: set[str] = set()
         self._mailbox: deque[WakeupMessage] = deque()
         self._mailbox_meta: dict[str, tuple[int, int, int, str, bool, bool]] = {}
+        self._mailbox_seq: dict[str, int] = {}
         self._seen_wakeup_ids: OrderedDict[str, None] = OrderedDict()
         self._inflight_wakeup_id: str | None = None
         self._root_epoch = 0
         self._dag_epoch = 0
         self._cancel_epoch = 0
+        self._outbox_seq = 0
         self._steer_seq = 0
         self._bound_facade: Any | None = None
         self._bound_turn_id: str | None = None
@@ -350,7 +509,446 @@ class RePromptWakeupService:
         self._auto_watch_enabled = bool(auto_watch_enabled)
         self._auto_watch_receipt_sink = auto_watch_receipt_sink
         self._auto_watch_ids: set[str] = set()
+        self._auto_claims: tuple[str, ...] = ()
+        if self._journal is not None:
+            self._init_or_recover_journal_locked()
         self._register_hooks()
+
+    def _mono_now(self) -> float:
+        raw = self._monotonic()
+        if isinstance(raw, bool) or not isinstance(raw, (int, float)) or not math.isfinite(float(raw)):
+            raise ValueError("monotonic clock must return a finite number")
+        return float(raw)
+
+    def _assert_journal_live_locked(self) -> None:
+        if self._journal_poisoned:
+            raise RuntimeError("journal committed with an I/O error; reopen the service")
+
+    def _build_journal_payload_locked(
+        self,
+        *,
+        root_epoch: int | None = None,
+        dag_epoch: int | None = None,
+        cancel_epoch: int | None = None,
+        armed: bool | None = None,
+        dag: SubgoalDag | None = None,
+        use_dag_override: bool = False,
+        watches: Mapping[str, _WatchState] | None = None,
+        watch_mono: Mapping[str, tuple[float, float]] | None = None,
+        mailbox: Sequence[WakeupMessage] | None = None,
+        mailbox_meta: Mapping[str, tuple[int, int, int, str, bool, bool]] | None = None,
+        mailbox_seq: Mapping[str, int] | None = None,
+        outbox_seq: int | None = None,
+        auto_claims: tuple[str, ...] | None = None,
+        anchor_digest: str | None = None,
+    ) -> dict[str, object]:
+        eff_re = self._root_epoch if root_epoch is None else root_epoch
+        eff_de = self._dag_epoch if dag_epoch is None else dag_epoch
+        eff_ce = self._cancel_epoch if cancel_epoch is None else cancel_epoch
+        eff_armed = bool(self._tracker.status_dict().get("armed")) if armed is None else bool(armed)
+        eff_dag = dag if use_dag_override else self._dag
+        eff_watches = self._watches if watches is None else watches
+        eff_mono = self._watch_mono if watch_mono is None else watch_mono
+        eff_mailbox = list(self._mailbox) if mailbox is None else list(mailbox)
+        eff_meta = self._mailbox_meta if mailbox_meta is None else mailbox_meta
+        eff_mseq = self._mailbox_seq if mailbox_seq is None else mailbox_seq
+        eff_seq = self._outbox_seq if outbox_seq is None else outbox_seq
+        eff_claims = self._auto_claims if auto_claims is None else auto_claims
+        eff_anchor = _root_anchor_digest(self._workspace_anchor) if anchor_digest is None else anchor_digest
+
+        mono_now = self._mono_now()
+        encoded_watches: list[dict[str, object]] = []
+        for wid, ws in eff_watches.items():
+            sp = ws.spec
+            exp_m, timer_m = eff_mono.get(
+                wid,
+                (mono_now + sp.timeout_seconds, mono_now + sp.delay_seconds),
+            )
+            remaining = min(float(sp.timeout_seconds), max(0.0, exp_m - mono_now))
+            timer_rem = min(float(sp.delay_seconds), max(0.0, timer_m - mono_now))
+            encoded_watches.append({
+                "spec": {
+                    "watch_id": sp.watch_id,
+                    "kind": sp.kind,
+                    "timeout_seconds": float(sp.timeout_seconds),
+                    "subgoal_id": sp.subgoal_id,
+                    "repo": sp.repo,
+                    "branch": sp.branch,
+                    "head_sha": sp.head_sha,
+                    "task_id": sp.task_id,
+                    "relpath": sp.relpath,
+                    "delay_seconds": float(sp.delay_seconds),
+                    "poll_interval_seconds": float(sp.poll_interval_seconds),
+                    "automatic": wid in self._auto_watch_ids,
+                    "min_bytes": int(sp.min_bytes),
+                    "settle_polls": int(sp.settle_polls),
+                    "allow_empty": bool(sp.allow_empty),
+                    "empty_grace_polls": int(sp.empty_grace_polls),
+                },
+                "remaining": remaining,
+                "timer_remaining": timer_rem,
+            })
+
+        encoded_outbox: list[dict[str, object]] = []
+        for msg in eff_mailbox:
+            meta = eff_meta.get(
+                msg.wakeup_id,
+                (eff_re, eff_de, eff_ce, "", False, msg.kind == "file"),
+            )
+            seq_val = eff_mseq.get(msg.wakeup_id, 0)
+            if seq_val <= 0:
+                continue
+            encoded_outbox.append({
+                "sequence": seq_val,
+                "epochs": {
+                    "root_epoch": meta[0],
+                    "dag_epoch": meta[1],
+                    "cancel_epoch": meta[2],
+                },
+                "watch_id": msg.watch_id,
+                "kind": msg.kind,
+                "event": msg.event,
+            })
+
+        return {
+            "scope": self._journal_scope,
+            "root": eff_anchor,
+            "epochs": {
+                "root_epoch": eff_re,
+                "dag_epoch": eff_de,
+                "cancel_epoch": eff_ce,
+            },
+            "armed": eff_armed,
+            "dag": _safe_dag_for_journal(eff_dag, eff_watches),
+            "watches": encoded_watches,
+            "outbox": encoded_outbox,
+            "sequence": eff_seq,
+            "auto_claims": list(eff_claims),
+        }
+
+    def _commit_journal_locked(self, payload: dict[str, object]) -> None:
+        if self._journal is None:
+            return
+        self._assert_journal_live_locked()
+        try:
+            self._journal.save(payload)
+        except JournalWriteError as exc:
+            if exc.committed:
+                self._journal_poisoned = True
+            raise
+
+    def _decode_journal_payload_locked(
+        self,
+        payload: dict[str, object],
+        mono_now: float,
+        wall_now: float,
+    ) -> tuple[
+        int,
+        int,
+        int,
+        bool,
+        SubgoalDag | None,
+        dict[str, _WatchState],
+        dict[str, tuple[float, float]],
+        set[str],
+        list[WakeupMessage],
+        dict[str, tuple[int, int, int, str, bool, bool]],
+        dict[str, int],
+        int,
+        tuple[str, ...],
+    ]:
+        data = _check_fields(
+            payload,
+            {"scope", "root", "epochs", "armed", "dag", "watches", "outbox", "sequence", "auto_claims"},
+        )
+        expected_anchor = _root_anchor_digest(self._workspace_anchor)
+        if data["scope"] != self._journal_scope or data["root"] != expected_anchor:
+            raise JournalError("journal scope or workspace anchor mismatch")
+        ep_row = _check_fields(data["epochs"], {"root_epoch", "dag_epoch", "cancel_epoch"})
+        root_ep = _check_int(ep_row["root_epoch"])
+        dag_ep = _check_int(ep_row["dag_epoch"])
+        cancel_ep = _check_int(ep_row["cancel_epoch"])
+        if type(data["armed"]) is not bool:
+            raise JournalError("invalid armed flag")
+        armed = bool(data["armed"])
+        seq = _check_int(data["sequence"])
+        raw_claims = data["auto_claims"]
+        if type(raw_claims) is not list or len(raw_claims) > _MAX_AUTO_CLAIMS:
+            raise JournalError("invalid auto_claims")
+        claims_list: list[str] = []
+        for item in raw_claims:
+            if type(item) is not str or len(item) != 64 or not _HEX_LOWER.issuperset(item):
+                raise JournalError("invalid auto_claim digest")
+            claims_list.append(item)
+        if len(set(claims_list)) != len(claims_list):
+            raise JournalError("duplicate auto_claims")
+        claims = tuple(claims_list)
+
+        raw_watches = data["watches"]
+        if type(raw_watches) is not list or len(raw_watches) > MAX_ACTIVE_WATCHES:
+            raise JournalError("invalid watches list")
+        watches: dict[str, _WatchState] = {}
+        watch_mono: dict[str, tuple[float, float]] = {}
+        auto_ids: set[str] = set()
+        expected_spec_keys = {
+            "watch_id", "kind", "timeout_seconds", "subgoal_id", "repo", "branch",
+            "head_sha", "task_id", "relpath", "delay_seconds", "poll_interval_seconds",
+            "automatic", "min_bytes", "settle_polls", "allow_empty", "empty_grace_polls",
+        }
+        for raw_w in raw_watches:
+            w_row = _check_fields(raw_w, {"spec", "remaining", "timer_remaining"})
+            s_row = _check_fields(w_row["spec"], expected_spec_keys)
+            wid = _check_id(s_row["watch_id"], 48)
+            kind = s_row["kind"]
+            if type(kind) is not str or kind not in _JOURNAL_WATCH_KINDS:
+                raise JournalError("invalid watch kind")
+            timeout = _check_num(s_row["timeout_seconds"], 1.0, 86_400.0)
+            poll_interval = _check_num(s_row["poll_interval_seconds"], 0.01, 86_400.0)
+            delay = _check_num(s_row["delay_seconds"], 0.0, timeout)
+            subgoal = cast(str, s_row["subgoal_id"])
+            if subgoal != "":
+                _check_id(subgoal, 24)
+            repo = cast(str, s_row["repo"])
+            branch = cast(str, s_row["branch"])
+            head_sha = cast(str, s_row["head_sha"])
+            task_id = cast(str, s_row["task_id"])
+            relpath = cast(str, s_row["relpath"])
+            if type(s_row["automatic"]) is not bool or type(s_row["allow_empty"]) is not bool:
+                raise JournalError("invalid watch boolean")
+            automatic = bool(s_row["automatic"])
+            allow_empty = bool(s_row["allow_empty"])
+            min_bytes = _check_int(s_row["min_bytes"], 0, 10_000_000_000)
+            settle_polls = _check_int(s_row["settle_polls"], 1, 100)
+            empty_grace = _check_int(s_row["empty_grace_polls"], 1, 100)
+            if kind == "ci":
+                if not (is_valid_gh_repo(repo) and is_valid_git_branch(branch) and is_valid_hex_sha(head_sha)):
+                    raise JournalError("invalid CI watch selector")
+            elif kind == "task":
+                if not is_valid_task_id(task_id):
+                    raise JournalError("invalid task watch selector")
+            elif kind == "file":
+                if not expected_anchor:
+                    raise JournalError("file watch requires workspace root anchor")
+                try:
+                    validate_relative_path(relpath)
+                except ValueError as exc:
+                    raise JournalError("invalid file watch selector") from exc
+            elif kind == "timer":
+                if not 1.0 <= delay < timeout:
+                    raise JournalError("invalid timer delay")
+            rem = _check_num(w_row["remaining"], 0.0, timeout)
+            timer_rem = _check_num(w_row["timer_remaining"], 0.0, delay)
+            if wid in watches or timer_rem > rem:
+                raise JournalError("inconsistent watch timing or duplicate id")
+            elapsed = timeout - rem
+            spec = WaitWatchSpec(
+                watch_id=wid,
+                kind=kind,
+                resume_prompt=_recovered_prompt_for(wid, "wait.satisfied"),
+                armed_at=wall_now - elapsed,
+                poll_interval_seconds=poll_interval,
+                timeout_seconds=timeout,
+                repo=repo,
+                branch=branch,
+                head_sha=head_sha.lower(),
+                allow_empty=allow_empty,
+                empty_grace_polls=empty_grace,
+                task_id=task_id,
+                relpath=relpath,
+                min_bytes=min_bytes,
+                settle_polls=settle_polls,
+                delay_seconds=delay,
+                subgoal_id=subgoal,
+            )
+            if automatic:
+                if _auto_claim_digest(spec) not in claims:
+                    raise JournalError("automatic watch missing ledger claim")
+                auto_ids.add(wid)
+            watches[wid] = _WatchState(spec=spec)
+            watch_mono[wid] = (mono_now + rem, mono_now + timer_rem)
+
+        dag: SubgoalDag | None = None
+        if data["dag"] is not None:
+            raw_dag = _check_fields(
+                data["dag"],
+                {"version", "nodes", "deps", "done", "used", "bindings", "node_advice"},
+            )
+            if raw_dag["node_advice"] != {}:
+                raise JournalError("recovered DAG must not contain advice text")
+            expected_bound = {wid: ws.spec for wid, ws in watches.items() if ws.spec.subgoal_id}
+            raw_bindings = raw_dag["bindings"]
+            if type(raw_bindings) is not list or len(raw_bindings) != len(expected_bound):
+                raise JournalError("recovered DAG binding count mismatch")
+            try:
+                dag = SubgoalDag.restore(json.dumps(raw_dag, ensure_ascii=True, allow_nan=False))
+            except (ValueError, TypeError) as exc:
+                raise JournalError("invalid recovered DAG checkpoint") from exc
+            for entry in raw_bindings:
+                if type(entry) is not list or len(entry) != 9:
+                    raise JournalError("invalid recovered DAG binding entry")
+                b_wid, n_idx, b_kind, b_origin, b_deadline, b_head, b_advice, b_run, b_rev = entry
+                if type(b_wid) is not str:
+                    raise JournalError("invalid binding watch id")
+                sp_opt = expected_bound.pop(b_wid, None)
+                if (
+                    sp_opt is None
+                    or type(n_idx) is not int
+                    or not 0 <= n_idx < len(dag.nodes)
+                    or dag.nodes[n_idx] != sp_opt.subgoal_id
+                    or b_kind != sp_opt.kind
+                    or b_origin != 0
+                    or float(b_deadline) != float(sp_opt.timeout_seconds)
+                    or b_head != sp_opt.head_sha.lower()
+                    or b_advice != ""
+                    or b_run != 0
+                    or b_rev != 0
+                ):
+                    raise JournalError("recovered DAG binding disagrees with watch spec")
+        elif any(ws.spec.subgoal_id for ws in watches.values()):
+            raise JournalError("recovered subgoal watch lacks DAG")
+
+        raw_outbox = data["outbox"]
+        if type(raw_outbox) is not list or len(raw_outbox) > _MAX_MAILBOX:
+            raise JournalError("invalid outbox list")
+        mailbox: list[WakeupMessage] = []
+        mailbox_meta: dict[str, tuple[int, int, int, str, bool, bool]] = {}
+        mailbox_seq: dict[str, int] = {}
+        prev_seq = 0
+        for row in raw_outbox:
+            o_row = _check_fields(row, {"sequence", "epochs", "watch_id", "kind", "event"})
+            item_seq = _check_int(o_row["sequence"], 1)
+            if item_seq <= prev_seq or item_seq > seq:
+                raise JournalError("outbox sequence out of order")
+            prev_seq = item_seq
+            oe_row = _check_fields(o_row["epochs"], {"root_epoch", "dag_epoch", "cancel_epoch"})
+            if (
+                _check_int(oe_row["root_epoch"]) != root_ep
+                or _check_int(oe_row["dag_epoch"]) != dag_ep
+                or _check_int(oe_row["cancel_epoch"]) != cancel_ep
+            ):
+                raise JournalError("outbox envelope epoch mismatch")
+            o_wid = cast(str, o_row["watch_id"])
+            o_kind = cast(str, o_row["kind"])
+            o_event = cast(str, o_row["event"])
+            if o_event not in _JOURNAL_EVENTS:
+                raise JournalError("invalid outbox event")
+            if o_event in ("wait.satisfied", "wait.expired"):
+                _check_id(o_wid, 48)
+                if o_kind not in _JOURNAL_WATCH_KINDS:
+                    raise JournalError("invalid outbox watch kind")
+            elif o_wid != "" or o_kind != "reprompt":
+                raise JournalError("invalid reprompt outbox record")
+            prefix = "rp" if o_event == "reprompt.armed" else ("sat" if o_event == "wait.satisfied" else "expired")
+            msg_id = f"{prefix}-recovered-{item_seq}"
+            msg = WakeupMessage(
+                wakeup_id=msg_id,
+                kind=o_kind,
+                watch_id=o_wid,
+                event=o_event,
+                prompt=_recovered_prompt_for(o_wid, o_event),
+                summary=_recovered_summary_for(o_wid, o_event),
+                created_at=wall_now,
+            )
+            mailbox.append(msg)
+            mailbox_meta[msg_id] = (root_ep, dag_ep, cancel_ep, "", False, o_kind == "file")
+            mailbox_seq[msg_id] = item_seq
+        if not armed and any(item.event == "reprompt.armed" for item in mailbox):
+            raise JournalError("disarmed journal cannot retain reprompt.armed outbox entries")
+        return (
+            root_ep,
+            dag_ep,
+            cancel_ep,
+            armed,
+            dag,
+            watches,
+            watch_mono,
+            auto_ids,
+            mailbox,
+            mailbox_meta,
+            mailbox_seq,
+            seq,
+            claims,
+        )
+
+    def _init_or_recover_journal_locked(self) -> None:
+        assert self._journal is not None
+        persisted = self._journal.load()
+        if persisted is None:
+            payload = self._build_journal_payload_locked()
+            self._commit_journal_locked(payload)
+            return
+        mono_now = self._mono_now()
+        wall_now = self._now()
+        (
+            root_ep,
+            dag_ep,
+            cancel_ep,
+            armed,
+            dag,
+            watches,
+            watch_mono,
+            auto_ids,
+            mailbox,
+            mailbox_meta,
+            mailbox_seq,
+            seq,
+            claims,
+        ) = self._decode_journal_payload_locked(persisted, mono_now, wall_now)
+        # Advance all three epochs on recovery so stale pre-crash tickets/previews cannot match.
+        new_root_ep = _check_int(root_ep + 1)
+        new_dag_ep = _check_int(dag_ep + 1)
+        new_cancel_ep = _check_int(cancel_ep + 1)
+        restamped_meta: dict[str, tuple[int, int, int, str, bool, bool]] = {
+            mid: (new_root_ep, new_dag_ep, new_cancel_ep, meta[3], meta[4], meta[5])
+            for mid, meta in mailbox_meta.items()
+        }
+        # Persist the epoch-advanced recovered snapshot before exposing state to callers.
+        payload = self._build_journal_payload_locked(
+            root_epoch=new_root_ep,
+            dag_epoch=new_dag_ep,
+            cancel_epoch=new_cancel_ep,
+            armed=armed,
+            dag=dag,
+            use_dag_override=True,
+            watches=watches,
+            watch_mono=watch_mono,
+            mailbox=mailbox,
+            mailbox_meta=restamped_meta,
+            mailbox_seq=mailbox_seq,
+            outbox_seq=seq,
+            auto_claims=claims,
+        )
+        self._commit_journal_locked(payload)
+        self._root_epoch = new_root_ep
+        self._dag_epoch = new_dag_ep
+        self._cancel_epoch = new_cancel_ep
+        self._dag = dag
+        self._watches = watches
+        self._watch_mono = watch_mono
+        self._auto_watch_ids = auto_ids
+        self._mailbox = deque(mailbox)
+        self._mailbox_meta = restamped_meta
+        self._mailbox_seq = mailbox_seq
+        for m in mailbox:
+            self._seen_wakeup_ids[m.wakeup_id] = None
+        self._outbox_seq = seq
+        self._auto_claims = claims
+        if armed:
+            self._tracker.arm(now=wall_now)
+
+    @property
+    def epochs(self) -> tuple[int, int, int]:
+        with self._lock:
+            return (self._root_epoch, self._dag_epoch, self._cancel_epoch)
+
+    @property
+    def journal_enabled(self) -> bool:
+        return self._journal is not None
+
+    @property
+    def outbox_sequence(self) -> int:
+        with self._lock:
+            return self._outbox_seq
 
     @property
     def hooks(self) -> LifecycleHookRegistry:
@@ -370,6 +968,7 @@ class RePromptWakeupService:
             if predicate(msg, meta):
                 removed += 1
                 self._mailbox_meta.pop(msg.wakeup_id, None)
+                self._mailbox_seq.pop(msg.wakeup_id, None)
                 if self._inflight_wakeup_id == msg.wakeup_id:
                     self._inflight_wakeup_id = None
             else:
@@ -378,18 +977,55 @@ class RePromptWakeupService:
         return removed
 
     def set_workspace_root(self, path: Path | str | None) -> None:
+        new_root = Path(path) if path else None
+        new_anchor = _capture_root_safely(new_root)
         with self._lock:
-            self._workspace_root = Path(path) if path else None
-            self._root_epoch += 1
+            new_root_ep = self._root_epoch + 1
             stale_ids = [
                 wid for wid, state in self._watches.items() if state.spec.kind == "file"
             ]
+            stale_set = set(stale_ids)
+            if self._journal is not None:
+                kept_watches = {wid: ws for wid, ws in self._watches.items() if wid not in stale_set}
+                kept_mono = {wid: tm for wid, tm in self._watch_mono.items() if wid not in stale_set}
+                dag_copy = _safe_dag_copy(self._dag)
+                if dag_copy is not None:
+                    for wid in stale_ids:
+                        dag_copy.release(wid)
+                payload = self._build_journal_payload_locked(
+                    root_epoch=new_root_ep,
+                    dag=dag_copy,
+                    use_dag_override=True,
+                    watches=kept_watches,
+                    watch_mono=kept_mono,
+                    mailbox=(),
+                    mailbox_meta={},
+                    mailbox_seq={},
+                    anchor_digest=_root_anchor_digest(new_anchor),
+                )
+                self._commit_journal_locked(payload)
+                self._workspace_root = new_root
+                self._workspace_anchor = new_anchor
+                self._root_epoch = new_root_ep
+                self._dag = dag_copy
+                self._watches = kept_watches
+                self._watch_mono = kept_mono
+                for wid in stale_ids:
+                    self._auto_watch_ids.discard(wid)
+                self._mailbox.clear()
+                self._mailbox_meta.clear()
+                self._mailbox_seq.clear()
+                self._inflight_wakeup_id = None
+                return
+            self._workspace_root = new_root
+            self._workspace_anchor = new_anchor
+            self._root_epoch = new_root_ep
             for wid in stale_ids:
                 self._watches.pop(wid, None)
+                self._watch_mono.pop(wid, None)
                 self._auto_watch_ids.discard(wid)
                 if self._dag is not None:
                     self._dag.release(wid)
-            stale_set = set(stale_ids)
             self._purge_mailbox_locked(
                 lambda msg, meta: meta[5]
                 or msg.kind == "file"
@@ -499,7 +1135,7 @@ class RePromptWakeupService:
         def _register(target: ImplicitTarget) -> bool:
             try:
                 if target.kind == "task":
-                    spec = self.add_task_watch(target.handle, subgoal_id=target.subgoal_id)
+                    self.add_task_watch(target.handle, subgoal_id=target.subgoal_id, _automatic=True)
                 elif target.kind == "file":
                     with self._lock:
                         ws_root = self._workspace_root
@@ -509,14 +1145,12 @@ class RePromptWakeupService:
                         os.path.realpath(str(turn.workspace_root))
                     ):
                         return False
-                    spec = self.add_file_watch(target.handle, subgoal_id=target.subgoal_id)
+                    self.add_file_watch(target.handle, subgoal_id=target.subgoal_id, _automatic=True)
                 else:
                     # Exact PR/run watches require a branch+head resolver; fail closed without one.
                     return False
             except (ValueError, TypeError, OSError):
                 return False
-            with self._lock:
-                self._auto_watch_ids.add(spec.watch_id)
             return True
 
         sink = emit if emit is not None else (self._auto_watch_receipt_sink or (lambda _line: None))
@@ -540,10 +1174,23 @@ class RePromptWakeupService:
         ts = self._now(now)
         safe_objective = self._scrub_prompt(objective) if objective else ""
         with self._lock:
+            self._assert_journal_live_locked()
+            cur = self._tracker.policy
+            validated_policy = RePromptPolicy(
+                max_reprompts=cur.max_reprompts if max_reprompts is None else max_reprompts,
+                max_wall_seconds=cur.max_wall_seconds,
+                cooldown_seconds=cur.cooldown_seconds,
+                max_consecutive_no_progress=cur.max_consecutive_no_progress,
+                max_consecutive_failures=cur.max_consecutive_failures,
+                mode=cur.mode if mode is None else mode,
+            ).normalized()
+            if self._journal is not None:
+                payload = self._build_journal_payload_locked(armed=(validated_policy.mode != "off"))
+                self._commit_journal_locked(payload)
             self._tracker.arm(
                 safe_objective,
-                max_reprompts=max_reprompts,
-                mode=mode,
+                max_reprompts=validated_policy.max_reprompts,
+                mode=validated_policy.mode,
                 now=ts,
             )
             self._repair_active = False
@@ -552,22 +1199,60 @@ class RePromptWakeupService:
 
     def pause(self, reason: str = "paused") -> dict[str, object]:
         with self._lock:
+            self._assert_journal_live_locked()
             self._tracker.pause(self._scrub(reason))
             return self._tracker.status_dict(now=self._now())
 
     def resume(self, *, now: float | None = None) -> dict[str, object]:
         ts = self._now(now)
         with self._lock:
+            self._assert_journal_live_locked()
             self._tracker.resume(now=ts)
             return self._tracker.status_dict(now=ts)
 
     def cancel(self) -> dict[str, object]:
         with self._lock:
+            new_cancel_ep = self._cancel_epoch + 1
+            if self._journal is not None:
+                dag_copy = _safe_dag_copy(self._dag)
+                if dag_copy is not None:
+                    for wid in tuple(self._watches):
+                        dag_copy.release(wid)
+                payload = self._build_journal_payload_locked(
+                    cancel_epoch=new_cancel_ep,
+                    armed=False,
+                    dag=dag_copy,
+                    use_dag_override=True,
+                    watches={},
+                    watch_mono={},
+                    mailbox=(),
+                    mailbox_meta={},
+                    mailbox_seq={},
+                )
+                self._commit_journal_locked(payload)
+                self._tracker.cancel()
+                self._cancel_epoch = new_cancel_ep
+                self._dag = dag_copy
+                self._watches.clear()
+                self._watch_mono.clear()
+                self._auto_watch_ids.clear()
+                self._mailbox.clear()
+                self._mailbox_meta.clear()
+                self._mailbox_seq.clear()
+                self._inflight_wakeup_id = None
+                self._polling_watch_ids.clear()
+                self._planner_context = ()
+                self._last_ci_action = None
+                self._last_retry_used = False
+                self._repair_active = False
+                self._last_flake_probability = None
+                return self._status_with_planner_locked(now=self._now())
             self._tracker.cancel()
-            self._cancel_epoch += 1
+            self._cancel_epoch = new_cancel_ep
             removed_auto_ids = set(self._auto_watch_ids)
             for wid in tuple(self._auto_watch_ids):
                 self._watches.pop(wid, None)
+                self._watch_mono.pop(wid, None)
                 if self._dag is not None:
                     self._dag.release(wid)
             self._auto_watch_ids.clear()
@@ -704,12 +1389,44 @@ class RePromptWakeupService:
         """Install a validated bounded ``SubgoalDag`` (rejects cycles via Kahn)."""
         dag = SubgoalDag(dependencies)
         with self._lock:
-            self._dag_epoch += 1
+            new_dag_ep = self._dag_epoch + 1
             old_dag_ids = {
                 wid for wid, state in self._watches.items() if state.spec.subgoal_id
             }
+            if self._journal is not None:
+                kept_watches = {wid: ws for wid, ws in self._watches.items() if wid not in old_dag_ids}
+                kept_mono = {wid: tm for wid, tm in self._watch_mono.items() if wid not in old_dag_ids}
+                payload = self._build_journal_payload_locked(
+                    dag_epoch=new_dag_ep,
+                    dag=dag,
+                    use_dag_override=True,
+                    watches=kept_watches,
+                    watch_mono=kept_mono,
+                    mailbox=(),
+                    mailbox_meta={},
+                    mailbox_seq={},
+                )
+                self._commit_journal_locked(payload)
+                self._dag_epoch = new_dag_ep
+                self._watches = kept_watches
+                self._watch_mono = kept_mono
+                for wid in old_dag_ids:
+                    self._auto_watch_ids.discard(wid)
+                self._mailbox.clear()
+                self._mailbox_meta.clear()
+                self._mailbox_seq.clear()
+                self._inflight_wakeup_id = None
+                self._dag = dag
+                self._planner_context = ()
+                self._last_ci_action = None
+                self._last_retry_used = False
+                self._repair_active = False
+                self._last_flake_probability = None
+                return dag.status_dict()
+            self._dag_epoch = new_dag_ep
             for wid in old_dag_ids:
                 self._watches.pop(wid, None)
+                self._watch_mono.pop(wid, None)
                 self._auto_watch_ids.discard(wid)
             self._purge_mailbox_locked(
                 lambda msg, meta: bool(meta[3])
@@ -725,12 +1442,44 @@ class RePromptWakeupService:
 
     def clear_dag(self) -> None:
         with self._lock:
-            self._dag_epoch += 1
+            new_dag_ep = self._dag_epoch + 1
             old_dag_ids = {
                 wid for wid, state in self._watches.items() if state.spec.subgoal_id
             }
+            if self._journal is not None:
+                kept_watches = {wid: ws for wid, ws in self._watches.items() if wid not in old_dag_ids}
+                kept_mono = {wid: tm for wid, tm in self._watch_mono.items() if wid not in old_dag_ids}
+                payload = self._build_journal_payload_locked(
+                    dag_epoch=new_dag_ep,
+                    dag=None,
+                    use_dag_override=True,
+                    watches=kept_watches,
+                    watch_mono=kept_mono,
+                    mailbox=(),
+                    mailbox_meta={},
+                    mailbox_seq={},
+                )
+                self._commit_journal_locked(payload)
+                self._dag_epoch = new_dag_ep
+                self._watches = kept_watches
+                self._watch_mono = kept_mono
+                for wid in old_dag_ids:
+                    self._auto_watch_ids.discard(wid)
+                self._mailbox.clear()
+                self._mailbox_meta.clear()
+                self._mailbox_seq.clear()
+                self._inflight_wakeup_id = None
+                self._dag = None
+                self._planner_context = ()
+                self._last_ci_action = None
+                self._last_retry_used = False
+                self._repair_active = False
+                self._last_flake_probability = None
+                return
+            self._dag_epoch = new_dag_ep
             for wid in old_dag_ids:
                 self._watches.pop(wid, None)
+                self._watch_mono.pop(wid, None)
                 self._auto_watch_ids.discard(wid)
             self._purge_mailbox_locked(
                 lambda msg, meta: bool(meta[3])
@@ -805,6 +1554,57 @@ class RePromptWakeupService:
         if self._auto_start_watcher:
             self.start_watcher()
 
+    def _register_watch_locked(self, spec: WaitWatchSpec, *, automatic: bool = False) -> None:
+        self._ensure_capacity_locked()
+        mono_now = self._mono_now()
+        watch_mono = (mono_now + spec.timeout_seconds, mono_now + spec.delay_seconds)
+        new_claims = self._auto_claims
+        if automatic:
+            digest = _auto_claim_digest(spec)
+            if digest in new_claims or len(new_claims) >= _MAX_AUTO_CLAIMS:
+                raise ValueError("automatic watch budget or deduplication limit")
+            new_claims = (*new_claims, digest)
+        if self._journal is not None:
+            dag_copy = _safe_dag_copy(self._dag) if spec.subgoal_id else self._dag
+            if spec.subgoal_id:
+                if dag_copy is None:
+                    raise ValueError("subgoal_id requires an active DAG (call set_dag first)")
+                dag_copy.bind(spec.subgoal_id, spec)
+            prospective_watches = dict(self._watches)
+            prospective_watches[spec.watch_id] = _WatchState(spec=spec)
+            prospective_mono = dict(self._watch_mono)
+            prospective_mono[spec.watch_id] = watch_mono
+            prev_auto = spec.watch_id in self._auto_watch_ids
+            if automatic:
+                self._auto_watch_ids.add(spec.watch_id)
+            try:
+                payload = self._build_journal_payload_locked(
+                    dag=dag_copy,
+                    use_dag_override=True,
+                    watches=prospective_watches,
+                    watch_mono=prospective_mono,
+                    auto_claims=new_claims,
+                )
+                self._commit_journal_locked(payload)
+            except BaseException:
+                if automatic and not prev_auto:
+                    self._auto_watch_ids.discard(spec.watch_id)
+                raise
+            self._dag = dag_copy
+            self._watches = prospective_watches
+            self._watch_mono = prospective_mono
+            self._auto_claims = new_claims
+            return
+        if spec.subgoal_id:
+            if self._dag is None:
+                raise ValueError("subgoal_id requires an active DAG (call set_dag first)")
+            self._dag.bind(spec.subgoal_id, spec)
+        self._watches[spec.watch_id] = _WatchState(spec=spec)
+        self._watch_mono[spec.watch_id] = watch_mono
+        if automatic:
+            self._auto_watch_ids.add(spec.watch_id)
+            self._auto_claims = new_claims
+
     def add_ci_watch(
         self,
         *,
@@ -850,12 +1650,7 @@ class RePromptWakeupService:
             subgoal_id=clean_subgoal,
         )
         with self._lock:
-            self._ensure_capacity_locked()
-            if clean_subgoal:
-                if self._dag is None:
-                    raise ValueError("subgoal_id requires an active DAG (call set_dag first)")
-                self._dag.bind(clean_subgoal, spec)
-            self._watches[spec.watch_id] = _WatchState(spec=spec)
+            self._register_watch_locked(spec)
         self._maybe_start_watcher()
         return spec
 
@@ -868,6 +1663,7 @@ class RePromptWakeupService:
         resume_prompt: str = "",
         subgoal_id: str = "",
         now: float | None = None,
+        _automatic: bool = False,
     ) -> WaitWatchSpec:
         if not is_valid_task_id(task_id):
             raise ValueError("invalid task_id")
@@ -891,12 +1687,7 @@ class RePromptWakeupService:
             subgoal_id=clean_subgoal,
         )
         with self._lock:
-            self._ensure_capacity_locked()
-            if clean_subgoal:
-                if self._dag is None:
-                    raise ValueError("subgoal_id requires an active DAG (call set_dag first)")
-                self._dag.bind(clean_subgoal, spec)
-            self._watches[spec.watch_id] = _WatchState(spec=spec)
+            self._register_watch_locked(spec, automatic=_automatic)
         self._maybe_start_watcher()
         return spec
 
@@ -911,6 +1702,7 @@ class RePromptWakeupService:
         resume_prompt: str = "",
         subgoal_id: str = "",
         now: float | None = None,
+        _automatic: bool = False,
     ) -> WaitWatchSpec:
         with self._lock:
             if self._workspace_root is None:
@@ -946,12 +1738,7 @@ class RePromptWakeupService:
             subgoal_id=clean_subgoal,
         )
         with self._lock:
-            self._ensure_capacity_locked()
-            if clean_subgoal:
-                if self._dag is None:
-                    raise ValueError("subgoal_id requires an active DAG (call set_dag first)")
-                self._dag.bind(clean_subgoal, spec)
-            self._watches[spec.watch_id] = _WatchState(spec=spec)
+            self._register_watch_locked(spec, automatic=_automatic)
         self._maybe_start_watcher()
         return spec
 
@@ -995,21 +1782,81 @@ class RePromptWakeupService:
             subgoal_id=clean_subgoal,
         )
         with self._lock:
-            self._ensure_capacity_locked()
-            if clean_subgoal:
-                if self._dag is None:
-                    raise ValueError("subgoal_id requires an active DAG (call set_dag first)")
-                self._dag.bind(clean_subgoal, spec)
-            self._watches[spec.watch_id] = _WatchState(spec=spec)
+            self._register_watch_locked(spec)
         self._maybe_start_watcher()
         return spec
 
     def cancel_watch(self, watch_id: str) -> int:
         with self._lock:
-            self._cancel_epoch += 1
+            new_cancel_ep = self._cancel_epoch + 1
+            if self._journal is not None:
+                if watch_id == "all":
+                    removed_ids = list(self._watches)
+                    dag_copy = _safe_dag_copy(self._dag)
+                    if dag_copy is not None:
+                        for wid in removed_ids:
+                            dag_copy.release(wid)
+                    kept_mb = [m for m in self._mailbox if not m.watch_id]
+                    kept_meta = {m.wakeup_id: self._mailbox_meta[m.wakeup_id] for m in kept_mb if m.wakeup_id in self._mailbox_meta}
+                    kept_seq = {m.wakeup_id: self._mailbox_seq[m.wakeup_id] for m in kept_mb if m.wakeup_id in self._mailbox_seq}
+                    payload = self._build_journal_payload_locked(
+                        cancel_epoch=new_cancel_ep,
+                        dag=dag_copy,
+                        use_dag_override=True,
+                        watches={},
+                        watch_mono={},
+                        mailbox=kept_mb,
+                        mailbox_meta=kept_meta,
+                        mailbox_seq=kept_seq,
+                    )
+                    self._commit_journal_locked(payload)
+                    self._cancel_epoch = new_cancel_ep
+                    self._dag = dag_copy
+                    self._watches.clear()
+                    self._watch_mono.clear()
+                    self._auto_watch_ids.clear()
+                    self._mailbox = deque(kept_mb)
+                    self._mailbox_meta = kept_meta
+                    self._mailbox_seq = kept_seq
+                    if self._inflight_wakeup_id not in kept_meta:
+                        self._inflight_wakeup_id = None
+                    return len(removed_ids)
+                existed = watch_id in self._watches
+                prospective_watches = {wid: ws for wid, ws in self._watches.items() if wid != watch_id}
+                prospective_mono = {wid: tm for wid, tm in self._watch_mono.items() if wid != watch_id}
+                dag_copy = _safe_dag_copy(self._dag)
+                if existed and dag_copy is not None:
+                    dag_copy.release(watch_id)
+                kept_mb = [m for m in self._mailbox if m.watch_id != watch_id]
+                kept_meta = {m.wakeup_id: self._mailbox_meta[m.wakeup_id] for m in kept_mb if m.wakeup_id in self._mailbox_meta}
+                kept_seq = {m.wakeup_id: self._mailbox_seq[m.wakeup_id] for m in kept_mb if m.wakeup_id in self._mailbox_seq}
+                payload = self._build_journal_payload_locked(
+                    cancel_epoch=new_cancel_ep,
+                    dag=dag_copy,
+                    use_dag_override=True,
+                    watches=prospective_watches,
+                    watch_mono=prospective_mono,
+                    mailbox=kept_mb,
+                    mailbox_meta=kept_meta,
+                    mailbox_seq=kept_seq,
+                )
+                self._commit_journal_locked(payload)
+                self._cancel_epoch = new_cancel_ep
+                self._dag = dag_copy
+                self._watches = prospective_watches
+                self._watch_mono = prospective_mono
+                self._auto_watch_ids.discard(watch_id)
+                self._mailbox = deque(kept_mb)
+                self._mailbox_meta = kept_meta
+                self._mailbox_seq = kept_seq
+                if self._inflight_wakeup_id not in kept_meta:
+                    self._inflight_wakeup_id = None
+                return 1 if existed else 0
+            self._cancel_epoch = new_cancel_ep
             if watch_id == "all":
                 removed_ids = list(self._watches)
                 self._watches.clear()
+                self._watch_mono.clear()
                 self._auto_watch_ids.clear()
                 if self._dag is not None:
                     for wid in removed_ids:
@@ -1017,6 +1864,7 @@ class RePromptWakeupService:
                 self._purge_mailbox_locked(lambda msg, _meta: bool(msg.watch_id))
                 return len(removed_ids)
             removed = self._watches.pop(watch_id, None) is not None
+            self._watch_mono.pop(watch_id, None)
             self._auto_watch_ids.discard(watch_id)
             if removed and self._dag is not None:
                 self._dag.release(watch_id)
@@ -1036,16 +1884,14 @@ class RePromptWakeupService:
         subgoal_id: str = "",
         is_auto: bool = False,
         is_file: bool | None = None,
+        persist: bool = True,
     ) -> bool:
         if msg.wakeup_id in self._seen_wakeup_ids:
             return False
         if len(self._mailbox) >= _MAX_MAILBOX:
             return False
-        self._seen_wakeup_ids[msg.wakeup_id] = None
-        while len(self._seen_wakeup_ids) > _MAX_SEEN_WAKEUPS:
-            self._seen_wakeup_ids.popitem(last=False)
-        self._mailbox.append(msg)
-        self._mailbox_meta[msg.wakeup_id] = (
+        next_seq = self._outbox_seq + 1
+        meta = (
             self._root_epoch,
             self._dag_epoch,
             self._cancel_epoch,
@@ -1053,6 +1899,81 @@ class RePromptWakeupService:
             bool(is_auto),
             (msg.kind == "file") if is_file is None else bool(is_file),
         )
+        if self._journal is not None and persist:
+            prospective_mb = [*self._mailbox, msg]
+            prospective_meta = dict(self._mailbox_meta)
+            prospective_meta[msg.wakeup_id] = meta
+            prospective_seq = dict(self._mailbox_seq)
+            prospective_seq[msg.wakeup_id] = next_seq
+            payload = self._build_journal_payload_locked(
+                mailbox=prospective_mb,
+                mailbox_meta=prospective_meta,
+                mailbox_seq=prospective_seq,
+                outbox_seq=next_seq,
+            )
+            self._commit_journal_locked(payload)
+        self._seen_wakeup_ids[msg.wakeup_id] = None
+        while len(self._seen_wakeup_ids) > _MAX_SEEN_WAKEUPS:
+            self._seen_wakeup_ids.popitem(last=False)
+        self._outbox_seq = next_seq
+        self._mailbox.append(msg)
+        self._mailbox_meta[msg.wakeup_id] = meta
+        self._mailbox_seq[msg.wakeup_id] = next_seq
+        return True
+
+    def _commit_transition_locked(
+        self,
+        *,
+        watch_id: str,
+        msg: WakeupMessage,
+        subgoal_id: str,
+        is_file: bool,
+        dag_copy: SubgoalDag | None,
+        use_dag_override: bool,
+    ) -> bool:
+        if msg.wakeup_id in self._seen_wakeup_ids or len(self._mailbox) >= _MAX_MAILBOX:
+            return False
+        next_seq = self._outbox_seq + 1
+        is_auto = watch_id in self._auto_watch_ids
+        meta = (
+            self._root_epoch,
+            self._dag_epoch,
+            self._cancel_epoch,
+            subgoal_id,
+            is_auto,
+            is_file,
+        )
+        prospective_watches = {wid: ws for wid, ws in self._watches.items() if wid != watch_id}
+        prospective_mono = {wid: tm for wid, tm in self._watch_mono.items() if wid != watch_id}
+        if self._journal is not None:
+            prospective_mb = [*self._mailbox, msg]
+            prospective_meta = dict(self._mailbox_meta)
+            prospective_meta[msg.wakeup_id] = meta
+            prospective_seq = dict(self._mailbox_seq)
+            prospective_seq[msg.wakeup_id] = next_seq
+            payload = self._build_journal_payload_locked(
+                dag=dag_copy,
+                use_dag_override=use_dag_override,
+                watches=prospective_watches,
+                watch_mono=prospective_mono,
+                mailbox=prospective_mb,
+                mailbox_meta=prospective_meta,
+                mailbox_seq=prospective_seq,
+                outbox_seq=next_seq,
+            )
+            self._commit_journal_locked(payload)
+        self._seen_wakeup_ids[msg.wakeup_id] = None
+        while len(self._seen_wakeup_ids) > _MAX_SEEN_WAKEUPS:
+            self._seen_wakeup_ids.popitem(last=False)
+        self._outbox_seq = next_seq
+        self._mailbox.append(msg)
+        self._mailbox_meta[msg.wakeup_id] = meta
+        self._mailbox_seq[msg.wakeup_id] = next_seq
+        if use_dag_override:
+            self._dag = dag_copy
+        self._watches = prospective_watches
+        self._watch_mono = prospective_mono
+        self._auto_watch_ids.discard(watch_id)
         return True
 
     def _project_steering(self, facade: Any, turn_id: str, msg: WakeupMessage) -> None:
@@ -1070,12 +1991,15 @@ class RePromptWakeupService:
         ts = self._now(now)
         emitted: list[WakeupMessage] = []
         to_steer: list[tuple[Any, str, WakeupMessage]] = []
-        due_probes: list[tuple[str, WaitWatchSpec, int, Path | None, int, int, int]] = []
+        due_probes: list[tuple[str, WaitWatchSpec, int, Path | None, WorkspaceRoot | None, int, int, int]] = []
 
         with self._lock:
+            self._assert_journal_live_locked()
+            mono_now = self._mono_now()
             ci_runner = self._ci_runner
             task_lookup = self._task_status_lookup
             ws_root = self._workspace_root
+            ws_anchor = self._workspace_anchor
             snap_root_epoch = self._root_epoch
             snap_dag_epoch = self._dag_epoch
             snap_cancel_epoch = self._cancel_epoch
@@ -1084,8 +2008,14 @@ class RePromptWakeupService:
                 if state is None or watch_id in self._polling_watch_ids:
                     continue
                 spec = state.spec
-                deadline = spec.armed_at + spec.timeout_seconds
-                if ts >= deadline:
+                if self._journal is not None and watch_id in self._watch_mono:
+                    mono_exp, mono_timer = self._watch_mono[watch_id]
+                    is_expired = mono_now >= mono_exp
+                    is_timer_due = mono_now >= mono_timer
+                else:
+                    is_expired = ts >= (spec.armed_at + spec.timeout_seconds)
+                    is_timer_due = ts >= (spec.armed_at + spec.delay_seconds)
+                if is_expired:
                     msg = WakeupMessage(
                         wakeup_id=f"expired:{spec.watch_id}",
                         kind=spec.kind,
@@ -1097,23 +2027,25 @@ class RePromptWakeupService:
                         summary=self._scrub(f"{spec.kind} watch {spec.watch_id} expired"),
                         created_at=ts,
                     )
-                    if self._enqueue_locked(
-                        msg,
+                    dag_copy = _safe_dag_copy(self._dag) if (self._dag is not None and spec.subgoal_id) else self._dag
+                    use_dag = self._dag is not None and bool(spec.subgoal_id)
+                    if use_dag and dag_copy is not None:
+                        dag_copy.release(watch_id)
+                    if self._commit_transition_locked(
+                        watch_id=watch_id,
+                        msg=msg,
                         subgoal_id=spec.subgoal_id,
-                        is_auto=(watch_id in self._auto_watch_ids),
                         is_file=(spec.kind == "file"),
+                        dag_copy=dag_copy,
+                        use_dag_override=use_dag,
                     ):
-                        self._watches.pop(watch_id, None)
-                        self._auto_watch_ids.discard(watch_id)
-                        if self._dag is not None and spec.subgoal_id:
-                            self._dag.release(watch_id)
                         emitted.append(msg)
                         if self._bound_facade is not None and self._bound_turn_id:
                             to_steer.append((self._bound_facade, self._bound_turn_id, msg))
                     continue
 
                 if spec.kind == "timer":
-                    if ts >= spec.armed_at + spec.delay_seconds:
+                    if is_timer_due:
                         msg = WakeupMessage(
                             wakeup_id=f"sat:{spec.watch_id}",
                             kind="timer",
@@ -1125,8 +2057,10 @@ class RePromptWakeupService:
                         )
                         if msg.wakeup_id in self._seen_wakeup_ids or len(self._mailbox) >= _MAX_MAILBOX:
                             continue
-                        if self._dag is not None and spec.subgoal_id:
-                            dag_upd = self._dag.on_wakeup(msg, successful=True)
+                        use_dag = self._dag is not None and bool(spec.subgoal_id)
+                        dag_copy = _safe_dag_copy(self._dag) if use_dag else self._dag
+                        if use_dag and dag_copy is not None:
+                            dag_upd = dag_copy.on_wakeup(msg, successful=True)
                             if dag_upd.message is not None and isinstance(dag_upd.message, WakeupMessage):
                                 msg = WakeupMessage(
                                     wakeup_id=dag_upd.message.wakeup_id,
@@ -1137,14 +2071,14 @@ class RePromptWakeupService:
                                     summary=self._scrub(dag_upd.message.summary),
                                     created_at=dag_upd.message.created_at,
                                 )
-                        if self._enqueue_locked(
-                            msg,
+                        if self._commit_transition_locked(
+                            watch_id=watch_id,
+                            msg=msg,
                             subgoal_id=spec.subgoal_id,
-                            is_auto=(watch_id in self._auto_watch_ids),
                             is_file=False,
+                            dag_copy=dag_copy,
+                            use_dag_override=use_dag,
                         ):
-                            self._watches.pop(watch_id, None)
-                            self._auto_watch_ids.discard(watch_id)
                             emitted.append(msg)
                             if self._bound_facade is not None and self._bound_turn_id:
                                 to_steer.append((self._bound_facade, self._bound_turn_id, msg))
@@ -1161,6 +2095,7 @@ class RePromptWakeupService:
                         spec,
                         state.empty_seen_polls,
                         ws_root,
+                        ws_anchor,
                         snap_root_epoch,
                         snap_dag_epoch,
                         snap_cancel_epoch,
@@ -1169,7 +2104,7 @@ class RePromptWakeupService:
 
         # Run external probes strictly OUTSIDE self._lock.
         probe_results: list[tuple[str, str, object, int, int, int]] = []
-        for watch_id, spec, empty_seen, probe_ws, p_root_ep, p_dag_ep, p_cancel_ep in due_probes:
+        for watch_id, spec, empty_seen, probe_ws, probe_anchor, p_root_ep, p_dag_ep, p_cancel_ep in due_probes:
             try:
                 if spec.kind == "ci":
                     if ci_runner is None:
@@ -1242,8 +2177,16 @@ class RePromptWakeupService:
                     if probe_ws is None:
                         probe_results.append((watch_id, "skip", None, p_root_ep, p_dag_ep, p_cancel_ep))
                         continue
+                    if probe_anchor is not None and not verify_workspace_root(probe_anchor):
+                        probe_results.append(
+                            (watch_id, "file", (False, None, "workspace root identity changed"), p_root_ep, p_dag_ep, p_cancel_ep)
+                        )
+                        continue
+                    probe_res = _probe_confined_file(probe_ws, spec.relpath)
+                    if probe_anchor is not None and not verify_workspace_root(probe_anchor):
+                        probe_res = (False, None, "workspace root identity changed")
                     probe_results.append(
-                        (watch_id, "file", _probe_confined_file(probe_ws, spec.relpath), p_root_ep, p_dag_ep, p_cancel_ep)
+                        (watch_id, "file", probe_res, p_root_ep, p_dag_ep, p_cancel_ep)
                     )
             except Exception as exc:  # noqa: BLE001
                 logger.debug("watch probe error: %s", type(exc).__name__)
@@ -1374,9 +2317,11 @@ class RePromptWakeupService:
                     if pending_msg.wakeup_id in self._seen_wakeup_ids or len(self._mailbox) >= _MAX_MAILBOX:
                         continue
                     candidate_msg = pending_msg
-                    if self._dag is not None and dag_successful is not None and spec.subgoal_id:
+                    use_dag = self._dag is not None and dag_successful is not None and bool(spec.subgoal_id)
+                    dag_copy = _safe_dag_copy(self._dag) if use_dag else self._dag
+                    if use_dag and dag_copy is not None and dag_successful is not None:
                         if dag_successful:
-                            dag_update = self._dag.on_wakeup(candidate_msg, successful=True)
+                            dag_update = dag_copy.on_wakeup(candidate_msg, successful=True)
                             if dag_update.message is not None and isinstance(dag_update.message, WakeupMessage):
                                 candidate_msg = WakeupMessage(
                                     wakeup_id=dag_update.message.wakeup_id,
@@ -1389,19 +2334,19 @@ class RePromptWakeupService:
                                     triage=dag_update.message.triage,
                                 )
                         else:
-                            self._dag.record_failure_advice(
+                            dag_copy.record_failure_advice(
                                 spec.watch_id,
                                 dag_failure_advice or "watch completed without verified success",
                                 release=True,
                             )
-                    if self._enqueue_locked(
-                        candidate_msg,
+                    if self._commit_transition_locked(
+                        watch_id=watch_id,
+                        msg=candidate_msg,
                         subgoal_id=spec.subgoal_id,
-                        is_auto=(watch_id in self._auto_watch_ids),
                         is_file=(spec.kind == "file"),
+                        dag_copy=dag_copy,
+                        use_dag_override=use_dag,
                     ):
-                        self._watches.pop(watch_id, None)
-                        self._auto_watch_ids.discard(watch_id)
                         emitted.append(candidate_msg)
                         if self._bound_facade is not None and self._bound_turn_id:
                             to_steer.append((self._bound_facade, self._bound_turn_id, candidate_msg))
@@ -1419,20 +2364,59 @@ class RePromptWakeupService:
 
     def peek_idle_wakeup(self) -> WakeupMessage | None:
         with self._lock:
+            self._assert_journal_live_locked()
             if not self._mailbox:
                 return None
             head = self._mailbox[0]
             self._inflight_wakeup_id = head.wakeup_id
             return head
 
-    def ack_wakeup(self, wakeup_id: str) -> bool:
+    def peek_idle_envelope(self) -> tuple[WakeupMessage, int, tuple[int, int, int]] | None:
+        """Return head wakeup alongside its durable sequence and current owner epochs."""
+        with self._lock:
+            self._assert_journal_live_locked()
+            if not self._mailbox:
+                return None
+            head = self._mailbox[0]
+            seq = self._mailbox_seq.get(head.wakeup_id, 0)
+            epochs = (self._root_epoch, self._dag_epoch, self._cancel_epoch)
+            self._inflight_wakeup_id = head.wakeup_id
+            return head, seq, epochs
+
+    def ack_wakeup(
+        self,
+        wakeup_id: str,
+        *,
+        epochs: tuple[int, int, int] | None = None,
+        sequence: int | None = None,
+    ) -> bool:
         with self._lock:
             if not self._mailbox:
                 return False
-            if self._mailbox[0].wakeup_id != wakeup_id:
+            current_epochs = (self._root_epoch, self._dag_epoch, self._cancel_epoch)
+            if epochs is not None and epochs != current_epochs:
                 return False
+            head = self._mailbox[0]
+            if head.wakeup_id != wakeup_id:
+                return False
+            meta = self._mailbox_meta.get(wakeup_id)
+            if meta is not None and meta[:3] != current_epochs and self._journal is not None:
+                return False
+            if sequence is not None and self._mailbox_seq.get(wakeup_id) != sequence:
+                return False
+            if self._journal is not None:
+                kept_mb = list(self._mailbox)[1:]
+                kept_meta = {k: v for k, v in self._mailbox_meta.items() if k != wakeup_id}
+                kept_seq = {k: v for k, v in self._mailbox_seq.items() if k != wakeup_id}
+                payload = self._build_journal_payload_locked(
+                    mailbox=kept_mb,
+                    mailbox_meta=kept_meta,
+                    mailbox_seq=kept_seq,
+                )
+                self._commit_journal_locked(payload)
             self._mailbox.popleft()
             self._mailbox_meta.pop(wakeup_id, None)
+            self._mailbox_seq.pop(wakeup_id, None)
             if self._inflight_wakeup_id == wakeup_id:
                 self._inflight_wakeup_id = None
             return True

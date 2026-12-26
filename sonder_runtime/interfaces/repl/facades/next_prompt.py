@@ -40,19 +40,59 @@ def parse_next_command(arg: str) -> NextCommand:
     return NextCommand(action="usage", error=NEXT_USAGE)
 
 
+def rank_slot_fill_candidates(
+    prediction: PromptPrediction,
+    target_candidates: Sequence[Mapping[str, object]],
+    *,
+    limit: int = 5,
+) -> tuple[str, ...]:
+    """Return passive ordered ``Alt+N`` / composer ``<slot>`` target candidates."""
+    cap = max(0, int(limit))
+    if cap == 0 or not target_candidates:
+        return ()
+    seen: set[str] = set()
+    ordered: list[str] = []
+    for row in target_candidates:
+        raw_target = row.get("target")
+        if not isinstance(raw_target, str) or not raw_target or raw_target in seen:
+            continue
+        seen.add(raw_target)
+        ordered.append(raw_target)
+        if len(ordered) >= cap:
+            break
+    return tuple(ordered)
+
+
 def render_predictions(
     predictions: Sequence[PromptPrediction],
     *,
     as_json: bool = False,
     forecast: Mapping[str, object] | None = None,
+    target_candidates: Sequence[Mapping[str, object]] | None = None,
 ) -> str:
     """Render ranked next-prompt predictions as numbered text or JSON."""
+    resolved_targets: list[dict[str, object]] = []
+    if target_candidates is not None:
+        resolved_targets = [dict(row) for row in target_candidates]
+    elif forecast is not None:
+        raw_targets = forecast.get("target_slot_candidates")
+        if isinstance(raw_targets, list):
+            resolved_targets = [
+                dict(row) for row in raw_targets if isinstance(row, Mapping)
+            ]
     if as_json:
         payload: dict[str, object] = {"predictions": [item.as_dict() for item in predictions]}
         if forecast is not None:
             payload["planner_backend"] = str(forecast.get("planner_backend") or "p4_conformal_ctw")
             payload["action_forecast"] = dict(forecast)
             payload["prefetch_hint"] = forecast.get("prefetch_hint")
+            payload["target_ranker_backend"] = str(
+                forecast.get("target_ranker_backend") or "p5_sticky_dirichlet"
+            )
+            payload["target_slot_candidates"] = resolved_targets
+        elif resolved_targets:
+            payload["target_ranker_backend"] = "p5_sticky_dirichlet"
+            payload["target_slot_candidates"] = resolved_targets
         return json.dumps(
             payload,
             indent=2,
@@ -76,16 +116,36 @@ def render_predictions(
                 top_pct = f" ({round(float(raw_prob) * 100)}%)"
         hint_part = f" prefetch={hint}" if isinstance(hint, str) and hint else ""
         lines.append(f"  planner [{backend}]: action={action}{top_pct}{hint_part}")
+    if resolved_targets:
+        formatted_targets: list[str] = []
+        for row in resolved_targets[:3]:
+            t_name = str(row.get("target") or "")
+            raw_p = row.get("probability")
+            if not t_name:
+                continue
+            if isinstance(raw_p, (int, float)) and not isinstance(raw_p, bool):
+                formatted_targets.append(f"{t_name} ({round(float(raw_p) * 100)}%)")
+            else:
+                formatted_targets.append(t_name)
+        if formatted_targets:
+            lines.append(f"  targets [p5_sticky_dirichlet]: {', '.join(formatted_targets)}")
     return "\n".join(lines)
 
 
-def render_prediction_preview(prediction: PromptPrediction) -> str:
-    """Render one prediction with an optional concise 2-step chain preview."""
-    base = str(prediction.prompt)
+def render_prediction_preview(
+    prediction: PromptPrediction,
+    *,
+    target_candidates: Sequence[Mapping[str, object]] = (),
+) -> str:
+    """Render one prediction with optional 2-step chain and passive ``<slot>`` targets."""
+    parts = [str(prediction.prompt)]
     follow = getattr(prediction, "next_step_preview", None)
     if isinstance(follow, str) and follow.strip():
-        return f"{base}\nthen: {follow.strip()}"
-    return base
+        parts.append(f"then: {follow.strip()}")
+    slot_fills = rank_slot_fill_candidates(prediction, target_candidates, limit=5)
+    if slot_fills:
+        parts.append(f"slots (Alt+N): {', '.join(slot_fills)}")
+    return "\n".join(parts)
 
 
 def select_prediction(
@@ -127,6 +187,7 @@ __all__ = [
     "NextCommand",
     "composer_suggestion_texts",
     "parse_next_command",
+    "rank_slot_fill_candidates",
     "render_prediction_preview",
     "render_predictions",
     "select_prediction",

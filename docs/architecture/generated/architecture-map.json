@@ -607,7 +607,7 @@
       ]
     },
     {
-      "file_count": 471,
+      "file_count": 473,
       "name": "application",
       "python_files": [
         "sonder_runtime/application/__init__.py",
@@ -777,6 +777,8 @@
         "sonder_runtime/application/lifecycle.py",
         "sonder_runtime/application/lifecycle_hooks/__init__.py",
         "sonder_runtime/application/lifecycle_hooks/registry.py",
+        "sonder_runtime/application/lifecycle_hooks/reprompt_file_guard.py",
+        "sonder_runtime/application/lifecycle_hooks/reprompt_journal.py",
         "sonder_runtime/application/lifecycle_hooks/reprompt_service.py",
         "sonder_runtime/application/live_context.py",
         "sonder_runtime/application/loop/__init__.py",
@@ -1193,7 +1195,7 @@
       ]
     },
     {
-      "file_count": 360,
+      "file_count": 361,
       "name": "domain",
       "python_files": [
         "sonder_runtime/domain/__init__.py",
@@ -1420,6 +1422,7 @@
         "sonder_runtime/domain/openai_spend_policy.py",
         "sonder_runtime/domain/openrouter_policy.py",
         "sonder_runtime/domain/operational_capabilities.py",
+        "sonder_runtime/domain/p5_target_predictor.py",
         "sonder_runtime/domain/permission_context.py",
         "sonder_runtime/domain/profiling/__init__.py",
         "sonder_runtime/domain/profiling/callgrind.py",
