@@ -60,7 +60,11 @@ from ..compaction.model_summary import (
     summary_range_of,
 )
 from ..compaction.session_service import _json_value
-from ..ports.compaction import CompactionRequest, CompactionSummary, CompactionValidationError
+from ..ports.compaction import (
+    CompactionRequest,
+    CompactionSummary,
+    CompactionValidationError,
+)
 from ..ports.session_repository import SessionEvent
 from .history_text import history_json, single_line
 
@@ -167,6 +171,7 @@ def context_tool_schemas() -> tuple[dict[str, Any], ...]:
                     "start_sequence": {"type": "integer", "minimum": 1},
                     "end_sequence": {"type": "integer", "minimum": 1},
                     "query": {"type": "string", "minLength": 1, "maxLength": MAX_QUERY_CHARS},
+                    "critical_compaction_event_id": {"type": "string", "minLength": 1, "maxLength": 128},
                     "limit": {"type": "integer", "minimum": 1, "maximum": MAX_RECALL_LIMIT},
                 },
             },
@@ -597,15 +602,27 @@ def recall(
     arguments: Mapping[str, Any],
 ) -> dict[str, Any]:
     """Run ``context_recall``; returns the bounded result or raises ContextToolError."""
-    _check_keys(arguments, frozenset({"start_sequence", "end_sequence", "query", "limit"}))
+    _check_keys(
+        arguments,
+        frozenset({
+            "start_sequence",
+            "end_sequence",
+            "query",
+            "critical_compaction_event_id",
+            "limit",
+        }),
+    )
     boundary = in_flight_boundary(events)
     limit = arguments.get("limit", DEFAULT_RECALL_LIMIT)
     if isinstance(limit, bool) or not isinstance(limit, int) or not 1 <= limit <= MAX_RECALL_LIMIT:
         raise ContextToolError(f"limit must be an integer from 1 to {MAX_RECALL_LIMIT}")
     has_range = "start_sequence" in arguments or "end_sequence" in arguments
     has_query = "query" in arguments
-    if has_range == has_query:
-        raise ContextToolError("give either start_sequence and end_sequence, or query")
+    has_critical = "critical_compaction_event_id" in arguments
+    if int(has_range) + int(has_query) + int(has_critical) != 1:
+        raise ContextToolError(
+            "give exactly one of: start_sequence/end_sequence, query, or critical_compaction_event_id"
+        )
     ranges = _summary_ranges(events)
     truncated_items: list[int] = []
     if has_range:
@@ -621,6 +638,39 @@ def recall(
         result: dict[str, Any] = {
             "mode": "range", "start_sequence": start, "end_sequence": end,
             "matched": len(selected),
+        }
+    elif has_critical:
+        critical_id = arguments.get("critical_compaction_event_id")
+        if not isinstance(critical_id, str) or not critical_id.strip() or len(critical_id) > 128:
+            raise ContextToolError("critical_compaction_event_id must be 1-128 characters of text")
+        critical_id = critical_id.strip()
+        summary_entry = next(
+            (row for row in ranges if row[3] == critical_id and row[0] < boundary),
+            None,
+        )
+        if summary_entry is None:
+            raise ContextToolError(
+                "critical_compaction_event_id must name a compaction summary in this lane before the current turn"
+            )
+        eligible_by_seq = {event.sequence: event for event in events if event.sequence < boundary}
+        try:
+            recovered = compaction.recall_critical(session_id, critical_id)
+        except SessionCompactionError as exc:
+            raise ContextToolError(str(exc)) from exc
+        matched_events = [
+            eligible_by_seq[item.sequence]
+            for item in recovered
+            if item.sequence in eligible_by_seq and eligible_by_seq[item.sequence].event_id == item.event_id
+        ]
+        items = [
+            _item(event, _covering(ranges, event.sequence, critical_id))
+            for event in matched_events[:limit]
+        ]
+        truncated_items = [event.sequence for event in matched_events[limit:]]
+        result = {
+            "mode": "critical",
+            "critical_compaction_event_id": critical_id,
+            "matched": len(matched_events),
         }
     else:
         query = arguments.get("query")

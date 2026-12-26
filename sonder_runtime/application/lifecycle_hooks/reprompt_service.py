@@ -23,12 +23,20 @@ import threading
 import time
 import uuid
 from collections import OrderedDict, deque
-from collections.abc import Callable, Mapping
+from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
 from sonder_runtime.application.loop_steering import SteeringCommand
+from sonder_runtime.domain.reprompt_bayes_dag import (
+    History as CiBayesHistory,
+)
+from sonder_runtime.domain.reprompt_bayes_dag import (
+    SubgoalDag,
+    classify,
+    parse_matrix,
+)
 from sonder_runtime.domain.reprompt_wakeup import (
     DEFAULT_EMPTY_GRACE_POLLS,
     DEFAULT_FILE_SETTLE_POLLS,
@@ -58,6 +66,7 @@ from .registry import LifecycleHookRegistry
 
 _MAX_MAILBOX = 64
 _MAX_SEEN_WAKEUPS = 1024
+_SUCCESS_TASK_STATES = frozenset({"completed", "done", "succeeded"})
 logger = logging.getLogger(__name__)
 
 
@@ -185,6 +194,8 @@ class RePromptWakeupService:
         self._stop_event = threading.Event()
         self._watcher_thread: threading.Thread | None = None
         self._hook_prefix = f"reprompt_{uuid.uuid4().hex[:8]}"
+        self._dag: SubgoalDag | None = None
+        self._ci_history = CiBayesHistory()
         self._register_hooks()
 
     @property
@@ -309,6 +320,29 @@ class RePromptWakeupService:
         with self._lock:
             return self._tracker.status_dict(now=ts)
 
+    def set_dag(self, dependencies: Mapping[str, Sequence[str]]) -> dict[str, object]:
+        """Install a validated bounded ``SubgoalDag`` (rejects cycles via Kahn)."""
+        dag = SubgoalDag(dependencies)
+        with self._lock:
+            self._dag = dag
+            return dag.status_dict()
+
+    def clear_dag(self) -> None:
+        with self._lock:
+            self._dag = None
+
+    def dag_status(self) -> dict[str, object]:
+        with self._lock:
+            if self._dag is None:
+                return {"configured": False, "nodes": [], "done": [], "ready": [], "blocked": [], "bindings": {}}
+            status = self._dag.status_dict()
+            status["configured"] = True
+            return status
+
+    @property
+    def ci_triage_history(self) -> CiBayesHistory:
+        return self._ci_history
+
     def on_turn_end(
         self,
         snapshot: ProgressSnapshot,
@@ -320,8 +354,9 @@ class RePromptWakeupService:
         ts = self._now(now)
         projected: tuple[Any, str, WakeupMessage] | None = None
         with self._lock:
+            effective_snapshot = self._dag.snapshot(snapshot) if self._dag is not None else snapshot
             decision = self._tracker.evaluate_turn_end(
-                snapshot,
+                effective_snapshot,
                 outcome=outcome,
                 now=ts,
                 next_prompt=next_prompt,
@@ -369,6 +404,7 @@ class RePromptWakeupService:
         allow_empty: bool = False,
         empty_grace_polls: int = DEFAULT_EMPTY_GRACE_POLLS,
         resume_prompt: str = "",
+        subgoal_id: str = "",
         now: float | None = None,
     ) -> WaitWatchSpec:
         if not is_valid_gh_repo(repo):
@@ -386,6 +422,7 @@ class RePromptWakeupService:
         )
         if not prompt:
             raise ValueError("resume_prompt cannot be empty or a slash command")
+        clean_subgoal = subgoal_id.strip()
         spec = WaitWatchSpec(
             watch_id=self._new_watch_id("ci"),
             kind="ci",
@@ -398,9 +435,14 @@ class RePromptWakeupService:
             head_sha=head_sha.lower(),
             allow_empty=bool(allow_empty),
             empty_grace_polls=grace,
+            subgoal_id=clean_subgoal,
         )
         with self._lock:
             self._ensure_capacity_locked()
+            if clean_subgoal:
+                if self._dag is None:
+                    raise ValueError("subgoal_id requires an active DAG (call set_dag first)")
+                self._dag.bind(clean_subgoal, spec)
             self._watches[spec.watch_id] = _WatchState(spec=spec)
         self._maybe_start_watcher()
         return spec
@@ -412,6 +454,7 @@ class RePromptWakeupService:
         poll_interval_seconds: float = DEFAULT_POLL_INTERVAL_SECONDS,
         timeout_seconds: float = DEFAULT_WATCH_TIMEOUT_SECONDS,
         resume_prompt: str = "",
+        subgoal_id: str = "",
         now: float | None = None,
     ) -> WaitWatchSpec:
         if not is_valid_task_id(task_id):
@@ -424,6 +467,7 @@ class RePromptWakeupService:
         )
         if not prompt:
             raise ValueError("resume_prompt cannot be empty or a slash command")
+        clean_subgoal = subgoal_id.strip()
         spec = WaitWatchSpec(
             watch_id=self._new_watch_id("task"),
             kind="task",
@@ -432,9 +476,14 @@ class RePromptWakeupService:
             poll_interval_seconds=interval,
             timeout_seconds=timeout,
             task_id=task_id,
+            subgoal_id=clean_subgoal,
         )
         with self._lock:
             self._ensure_capacity_locked()
+            if clean_subgoal:
+                if self._dag is None:
+                    raise ValueError("subgoal_id requires an active DAG (call set_dag first)")
+                self._dag.bind(clean_subgoal, spec)
             self._watches[spec.watch_id] = _WatchState(spec=spec)
         self._maybe_start_watcher()
         return spec
@@ -448,6 +497,7 @@ class RePromptWakeupService:
         poll_interval_seconds: float = DEFAULT_POLL_INTERVAL_SECONDS,
         timeout_seconds: float = DEFAULT_WATCH_TIMEOUT_SECONDS,
         resume_prompt: str = "",
+        subgoal_id: str = "",
         now: float | None = None,
     ) -> WaitWatchSpec:
         with self._lock:
@@ -457,8 +507,12 @@ class RePromptWakeupService:
             raise ValueError("invalid workspace-relative file path")
         min_b = _require_int_range("min_bytes", min_bytes, low=0, high=10_000_000_000)
         settle = _require_int_range("settle_polls", settle_polls, low=1, high=10)
-        interval = _require_finite_float("poll_interval_seconds", poll_interval_seconds, low=0.5, high=300.0)
-        timeout = _require_finite_float("timeout_seconds", timeout_seconds, low=1.0, high=86_400.0)
+        interval = _require_finite_float(
+            "poll_interval_seconds", poll_interval_seconds, low=0.5, high=300.0,
+        )
+        timeout = _require_finite_float(
+            "timeout_seconds", timeout_seconds, low=1.0, high=86_400.0,
+        )
         ts = self._now(now)
         clean_rel = relpath.strip().replace("\\", "/")
         prompt = self._scrub_prompt(
@@ -466,6 +520,7 @@ class RePromptWakeupService:
         )
         if not prompt:
             raise ValueError("resume_prompt cannot be empty or a slash command")
+        clean_subgoal = subgoal_id.strip()
         spec = WaitWatchSpec(
             watch_id=self._new_watch_id("file"),
             kind="file",
@@ -476,9 +531,14 @@ class RePromptWakeupService:
             relpath=clean_rel,
             min_bytes=min_b,
             settle_polls=settle,
+            subgoal_id=clean_subgoal,
         )
         with self._lock:
             self._ensure_capacity_locked()
+            if clean_subgoal:
+                if self._dag is None:
+                    raise ValueError("subgoal_id requires an active DAG (call set_dag first)")
+                self._dag.bind(clean_subgoal, spec)
             self._watches[spec.watch_id] = _WatchState(spec=spec)
         self._maybe_start_watcher()
         return spec
@@ -489,6 +549,7 @@ class RePromptWakeupService:
         *,
         timeout_seconds: float | None = None,
         resume_prompt: str = "",
+        subgoal_id: str = "",
         now: float | None = None,
     ) -> WaitWatchSpec:
         delay = _require_finite_float(
@@ -498,7 +559,9 @@ class RePromptWakeupService:
             high=MAX_TIMER_DELAY_SECONDS,
         )
         effective_timeout = (
-            _require_finite_float("timeout_seconds", timeout_seconds, low=1.0, high=MAX_TIMER_DELAY_SECONDS)
+            _require_finite_float(
+                "timeout_seconds", timeout_seconds, low=1.0, high=MAX_TIMER_DELAY_SECONDS,
+            )
             if timeout_seconds is not None
             else max(delay + 10.0, DEFAULT_WATCH_TIMEOUT_SECONDS)
         )
@@ -508,6 +571,7 @@ class RePromptWakeupService:
         )
         if not prompt:
             raise ValueError("resume_prompt cannot be empty or a slash command")
+        clean_subgoal = subgoal_id.strip()
         spec = WaitWatchSpec(
             watch_id=self._new_watch_id("timer"),
             kind="timer",
@@ -516,9 +580,14 @@ class RePromptWakeupService:
             poll_interval_seconds=1.0,
             timeout_seconds=effective_timeout,
             delay_seconds=delay,
+            subgoal_id=clean_subgoal,
         )
         with self._lock:
             self._ensure_capacity_locked()
+            if clean_subgoal:
+                if self._dag is None:
+                    raise ValueError("subgoal_id requires an active DAG (call set_dag first)")
+                self._dag.bind(clean_subgoal, spec)
             self._watches[spec.watch_id] = _WatchState(spec=spec)
         self._maybe_start_watcher()
         return spec
@@ -526,10 +595,16 @@ class RePromptWakeupService:
     def cancel_watch(self, watch_id: str) -> int:
         with self._lock:
             if watch_id == "all":
-                count = len(self._watches)
+                removed_ids = list(self._watches)
                 self._watches.clear()
-                return count
-            return 1 if self._watches.pop(watch_id, None) is not None else 0
+                if self._dag is not None:
+                    for wid in removed_ids:
+                        self._dag.release(wid)
+                return len(removed_ids)
+            removed = self._watches.pop(watch_id, None) is not None
+            if removed and self._dag is not None:
+                self._dag.release(watch_id)
+            return 1 if removed else 0
 
     def list_watches(self) -> tuple[dict[str, object], ...]:
         with self._lock:
@@ -576,7 +651,6 @@ class RePromptWakeupService:
                 spec = state.spec
                 deadline = spec.armed_at + spec.timeout_seconds
                 if ts >= deadline:
-                    self._watches.pop(watch_id, None)
                     msg = WakeupMessage(
                         wakeup_id=f"expired:{spec.watch_id}",
                         kind=spec.kind,
@@ -589,6 +663,9 @@ class RePromptWakeupService:
                         created_at=ts,
                     )
                     if self._enqueue_locked(msg):
+                        self._watches.pop(watch_id, None)
+                        if self._dag is not None and spec.subgoal_id:
+                            self._dag.release(watch_id)
                         emitted.append(msg)
                         if self._bound_facade is not None and self._bound_turn_id:
                             to_steer.append((self._bound_facade, self._bound_turn_id, msg))
@@ -596,7 +673,6 @@ class RePromptWakeupService:
 
                 if spec.kind == "timer":
                     if ts >= spec.armed_at + spec.delay_seconds:
-                        self._watches.pop(watch_id, None)
                         msg = WakeupMessage(
                             wakeup_id=f"sat:{spec.watch_id}",
                             kind="timer",
@@ -606,7 +682,22 @@ class RePromptWakeupService:
                             summary=self._scrub(f"timer fired after {spec.delay_seconds:.1f}s"),
                             created_at=ts,
                         )
+                        if msg.wakeup_id in self._seen_wakeup_ids or len(self._mailbox) >= _MAX_MAILBOX:
+                            continue
+                        if self._dag is not None and spec.subgoal_id:
+                            dag_upd = self._dag.on_wakeup(msg, successful=True)
+                            if dag_upd.message is not None and isinstance(dag_upd.message, WakeupMessage):
+                                msg = WakeupMessage(
+                                    wakeup_id=dag_upd.message.wakeup_id,
+                                    kind=dag_upd.message.kind,
+                                    watch_id=dag_upd.message.watch_id,
+                                    event=dag_upd.message.event,
+                                    prompt=self._scrub_prompt(dag_upd.message.prompt),
+                                    summary=self._scrub(dag_upd.message.summary),
+                                    created_at=dag_upd.message.created_at,
+                                )
                         if self._enqueue_locked(msg):
+                            self._watches.pop(watch_id, None)
                             emitted.append(msg)
                             if self._bound_facade is not None and self._bound_turn_id:
                                 to_steer.append((self._bound_facade, self._bound_turn_id, msg))
@@ -640,7 +731,43 @@ class RePromptWakeupService:
                         allow_empty=spec.allow_empty,
                         empty_grace_polls=spec.empty_grace_polls,
                     )
-                    probe_results.append((watch_id, "ci", (verdict, summary, counts)))
+                    triage_info: dict[str, object] | None = None
+                    if verdict == "satisfied":
+                        try:
+                            matrix = parse_matrix(
+                                raw_json,
+                                target_head_sha=spec.head_sha,
+                            )
+                            if matrix.status == "passed":
+                                counts = {
+                                    "total": matrix.total,
+                                    "running": 0,
+                                    "successful": matrix.total,
+                                    "failing": 0,
+                                }
+                                summary = (
+                                    f"CI completed: total={matrix.total} "
+                                    f"ok={matrix.total} fail=0 "
+                                    f"sha={matrix.head[:7] or spec.head_sha[:7] or '-'}"
+                                )
+                            elif matrix.status == "failed":
+                                failed_n = len(matrix.failures)
+                                counts = {
+                                    "total": matrix.total,
+                                    "running": 0,
+                                    "successful": matrix.total - failed_n,
+                                    "failing": failed_n,
+                                }
+                                with self._lock:
+                                    triage = classify(matrix, history=self._ci_history)
+                                triage_info = triage.as_dict()
+                            elif matrix.status == "cancelled":
+                                with self._lock:
+                                    triage = classify(matrix, history=self._ci_history)
+                                triage_info = triage.as_dict()
+                        except (ValueError, TypeError, OverflowError):
+                            triage_info = None
+                    probe_results.append((watch_id, "ci", (verdict, summary, counts, triage_info)))
                 elif spec.kind == "task":
                     if task_lookup is None:
                         probe_results.append((watch_id, "skip", None))
@@ -672,24 +799,43 @@ class RePromptWakeupService:
                 state.poll_count += 1
                 spec = state.spec
                 pending_msg: WakeupMessage | None = None
+                dag_successful: bool | None = None
+                dag_failure_advice = ""
 
                 if kind == "ci" and isinstance(result, tuple):
-                    verdict, summary, counts = result
+                    verdict, summary, counts = result[0], result[1], result[2]
+                    triage_info = result[3] if len(result) > 3 and isinstance(result[3], dict) else None
                     if isinstance(counts, Mapping) and counts.get("total", 0) == 0:
                         state.empty_seen_polls += 1
                     if verdict == "satisfied":
+                        failing_count = int(counts.get("failing", 0)) if isinstance(counts, Mapping) else 0
+                        total_count = int(counts.get("total", 0)) if isinstance(counts, Mapping) else 0
+                        dag_successful = (failing_count == 0 and total_count > 0)
+                        prompt_text = f"{spec.resume_prompt} ({summary})"
+                        summary_text = str(summary)
+                        if triage_info is not None:
+                            action_val = str(triage_info.get("recommended_action") or "")
+                            if action_val:
+                                summary_text = f"{summary_text}; triage={action_val}"
+                            advice_val = str(triage_info.get("advice") or "")
+                            if advice_val:
+                                prompt_text = f"{prompt_text} {advice_val}"
+                                dag_failure_advice = advice_val
                         pending_msg = WakeupMessage(
                             wakeup_id=f"sat:{spec.watch_id}",
                             kind="ci",
                             watch_id=spec.watch_id,
                             event="wait.satisfied",
-                            prompt=self._scrub_prompt(f"{spec.resume_prompt} ({summary})"),
-                            summary=self._scrub(str(summary)),
+                            prompt=self._scrub_prompt(prompt_text),
+                            summary=self._scrub(summary_text),
                             created_at=ts,
+                            triage=triage_info,
                         )
                 elif kind == "task":
                     norm = str(result or "").strip().lower()
                     if norm in TERMINAL_TASK_STATES:
+                        dag_successful = norm in _SUCCESS_TASK_STATES
+                        dag_failure_advice = "" if dag_successful else f"task reached {norm}"
                         summary = f"task {spec.task_id} reached {norm}"
                         pending_msg = WakeupMessage(
                             wakeup_id=f"sat:{spec.watch_id}",
@@ -717,6 +863,7 @@ class RePromptWakeupService:
                                 state.last_file_sig = (size, mtime_ns)
                                 state.stable_polls = 1
                             if state.stable_polls >= spec.settle_polls:
+                                dag_successful = True
                                 summary = f"file settled: {spec.relpath} ({size} bytes)"
                                 pending_msg = WakeupMessage(
                                     wakeup_id=f"sat:{spec.watch_id}",
@@ -729,11 +876,35 @@ class RePromptWakeupService:
                                 )
 
                 if pending_msg is not None:
-                    self._watches.pop(watch_id, None)
-                    if self._enqueue_locked(pending_msg):
-                        emitted.append(pending_msg)
+                    # Commit watch retirement and DAG advancement atomically with mailbox enqueue.
+                    if pending_msg.wakeup_id in self._seen_wakeup_ids or len(self._mailbox) >= _MAX_MAILBOX:
+                        continue
+                    candidate_msg = pending_msg
+                    if self._dag is not None and dag_successful is not None and spec.subgoal_id:
+                        if dag_successful:
+                            dag_update = self._dag.on_wakeup(candidate_msg, successful=True)
+                            if dag_update.message is not None and isinstance(dag_update.message, WakeupMessage):
+                                candidate_msg = WakeupMessage(
+                                    wakeup_id=dag_update.message.wakeup_id,
+                                    kind=dag_update.message.kind,
+                                    watch_id=dag_update.message.watch_id,
+                                    event=dag_update.message.event,
+                                    prompt=self._scrub_prompt(dag_update.message.prompt),
+                                    summary=self._scrub(dag_update.message.summary),
+                                    created_at=dag_update.message.created_at,
+                                    triage=dag_update.message.triage,
+                                )
+                        else:
+                            self._dag.record_failure_advice(
+                                spec.watch_id,
+                                dag_failure_advice or "watch completed without verified success",
+                                release=True,
+                            )
+                    if self._enqueue_locked(candidate_msg):
+                        self._watches.pop(watch_id, None)
+                        emitted.append(candidate_msg)
                         if self._bound_facade is not None and self._bound_turn_id:
-                            to_steer.append((self._bound_facade, self._bound_turn_id, pending_msg))
+                            to_steer.append((self._bound_facade, self._bound_turn_id, candidate_msg))
 
         # Project steering and dispatch lifecycle hooks strictly OUTSIDE self._lock.
         for facade, turn_id, msg in to_steer:

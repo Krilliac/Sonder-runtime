@@ -3954,7 +3954,9 @@
               "watch",
               "pause",
               "resume",
-              "cancel"
+              "cancel",
+              "set_dag",
+              "dag_status"
             ],
             "type": "string"
           },
@@ -3969,6 +3971,16 @@
             "maximum": 86400.0,
             "minimum": 1.0,
             "type": "number"
+          },
+          "dependencies": {
+            "additionalProperties": {
+              "items": {
+                "maxLength": 24,
+                "type": "string"
+              },
+              "type": "array"
+            },
+            "type": "object"
           },
           "head_sha": {
             "maxLength": 40,
@@ -4002,6 +4014,10 @@
           },
           "resume_prompt": {
             "maxLength": 500,
+            "type": "string"
+          },
+          "subgoal_id": {
+            "maxLength": 24,
             "type": "string"
           },
           "task_id": {

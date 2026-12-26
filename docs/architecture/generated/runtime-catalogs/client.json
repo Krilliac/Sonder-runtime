@@ -1,5 +1,5 @@
 {
-  "digest": "4f8df77dc20e12c4a8afd95f1a20ad617f7f2a5aea6c60bd22b759cbb06425e7",
+  "digest": "08a30646c62f3f0b34b84eba8031daad7e8113b87a991a07d1b5ede534a0381d",
   "events": [
     {
       "name": "approval.denied",
@@ -4396,7 +4396,9 @@
               "watch",
               "pause",
               "resume",
-              "cancel"
+              "cancel",
+              "set_dag",
+              "dag_status"
             ],
             "type": "string"
           },
@@ -4411,6 +4413,16 @@
             "maximum": 86400.0,
             "minimum": 1.0,
             "type": "number"
+          },
+          "dependencies": {
+            "additionalProperties": {
+              "items": {
+                "maxLength": 24,
+                "type": "string"
+              },
+              "type": "array"
+            },
+            "type": "object"
           },
           "head_sha": {
             "maxLength": 40,
@@ -4444,6 +4456,10 @@
           },
           "resume_prompt": {
             "maxLength": 500,
+            "type": "string"
+          },
+          "subgoal_id": {
+            "maxLength": 24,
             "type": "string"
           },
           "task_id": {

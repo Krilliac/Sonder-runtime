@@ -768,6 +768,9 @@ def unsubscribe_fleet_snapshots(callback) -> None:
             pass
 
 
+_PRESSURE_CLOCK = time.monotonic
+
+
 def _notify_snapshot_subscribers(agent_id: str, event: str) -> None:
     with _LOCK:
         subscribers = list(_SNAPSHOT_SUBSCRIBERS)
@@ -778,14 +781,9 @@ def _notify_snapshot_subscribers(agent_id: str, event: str) -> None:
     except Exception as exc:
         _remember_store_error(exc)
         return
-    _PRESSURE_TRACKER.update(
-        snap.get("active_model_calls") or 0,
-        snap.get("worker_slots_total") or max(1, snap.get("running_agents", 1)),
-    )
-    snap["pressure"] = {
-        "ewma": _PRESSURE_TRACKER.ewma,
-        "band": _PRESSURE_TRACKER.band,
-    }
+    slots_total = snap.get("worker_slots_total") or max(1, snap.get("running_agents", 1))
+    with _LOCK:
+        snap["pressure"] = _PRESSURE_TRACKER.sample_throttled(snap.get("active_model_calls") or 0, slots_total, ts=_PRESSURE_CLOCK())
     for cb in subscribers:
         try:
             cb(snap, agent_id, event)
@@ -1277,26 +1275,24 @@ def start_delegated(
 
 
 def snapshot(include_finished: bool = True, limit: int = 20) -> dict:
+    store_failed = False
     try:
-        data = fleet_store.snapshot(
-            include_finished=include_finished, limit=limit,
-        )
+        data = fleet_store.snapshot(include_finished=include_finished, limit=limit)
     except Exception as exc:
+        store_failed = True
         _remember_store_error(exc)
         with _LOCK:
             data = _capacity_mod.build_fallback_snapshot(
-                _AGENTS,
-                _EVENTS,
-                include_finished=include_finished,
-                limit=limit,
+                _AGENTS, _EVENTS, include_finished=include_finished, limit=limit,
                 max_events=_MAX_EVENTS,
-                progress_deadline_seconds=float(
-                    getattr(fleet_store, "progress_deadline_seconds", lambda: 120.0)()
-                ),
+                progress_deadline_seconds=float(getattr(fleet_store, "progress_deadline_seconds", lambda: 120.0)()),
             )
     from sonder_runtime.application.agents.delegation_runtime import merge_ephemeral_snapshot
     merge_ephemeral_snapshot(data, include_finished=include_finished, limit=limit)
-    data["capacity"] = capacity()
+    data["capacity"] = cap_info = capacity()
+    slots_total = data.get("worker_slots_total") or cap_info.get("worker_slots")
+    with _LOCK:
+        data["pressure"] = _PRESSURE_TRACKER.sample_throttled(data.get("active_model_calls") or 0, slots_total, store_failed=store_failed, ts=_PRESSURE_CLOCK())
     data["store_error"] = _STORE_ERROR
     return data
 
@@ -1415,12 +1411,13 @@ def format_snapshot(data: dict) -> str:
 
 
 def reset_for_tests() -> None:
-    global _OWNER_REGISTERED, _STORE_ERROR, _RESERVED_SLOTS
+    global _OWNER_REGISTERED, _STORE_ERROR, _RESERVED_SLOTS, _PRESSURE_TRACKER
     with _LOCK:
         _AGENTS.clear()
         _EVENTS.clear()
         _RESERVED_AGENT_IDS.clear()
         _RESERVED_SLOTS = 0
+        _PRESSURE_TRACKER = fleet_pressure.PressureTracker()
     fleet_store.clear_all()
     from sonder_runtime.application.agents.delegation_runtime import clear_ephemeral_state
     clear_ephemeral_state()

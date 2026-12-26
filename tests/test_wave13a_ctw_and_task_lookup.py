@@ -291,7 +291,9 @@ def test_ctw_project_boost_parity_between_predict_and_composer_suggestions(
 
     loaded = store.load()
     assert loaded.ctw.boost == DEFAULT_PROJECT_BOOST
-    assert svc.composer_suggestions(ctx) == () or isinstance(svc.composer_suggestions(ctx), tuple)
+    fc = loaded.ctw.forecast_for_context(ctx, now_ts=t0)
+    assert fc is not None
+    assert bool(svc.composer_suggestions(ctx)) is fc.footer_eligible
 
 
 # ---------------------------------------------------------------------------

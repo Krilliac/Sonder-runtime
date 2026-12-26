@@ -8128,7 +8128,7 @@ def context_health_data(session: str = "", project: str = "") -> dict:
         tokens_from_chars = staticmethod(_rough_token_count_from_chars)
         bar = staticmethod(_health_bar)
 
-    return ContextHealthService(
+    snapshot = ContextHealthService(
         identity=_Identity(),
         repository=_Repository(),
         policy=context_policy,
@@ -8140,6 +8140,30 @@ def context_health_data(session: str = "", project: str = "") -> dict:
             state_home=str(sonder_paths.default_home()),
         ),
     ).snapshot(session=session, project=project)
+    try:
+        from sonder_runtime.bootstrap.app import built_default_app as _built_app
+
+        _app = _built_app()
+        _planner = getattr(_app, "context_planning", None) if _app is not None else None
+        _tel = getattr(_planner, "prefix_cache_telemetry", None) if _planner is not None else None
+        if _tel is not None:
+            _allowed_reasons = ("hit", "cold_start", "identity_changed", "version_changed", "prefix_changed")
+            _raw_reasons = getattr(_tel, "reasons", {}) or {}
+            _last_reason = getattr(_tel, "last_reason", None)
+            snapshot["prefix_cache"] = {
+                "hits": int(getattr(_tel, "hits", 0)),
+                "misses": int(getattr(_tel, "misses", 0)),
+                "writes": int(getattr(_tel, "writes", 0)),
+                "last_reason": _last_reason if _last_reason in _allowed_reasons else None,
+                "reasons": {
+                    key: int(_raw_reasons[key])
+                    for key in _allowed_reasons
+                    if key in _raw_reasons
+                },
+            }
+    except Exception:
+        pass
+    return snapshot
 
 
 @mcp.tool()

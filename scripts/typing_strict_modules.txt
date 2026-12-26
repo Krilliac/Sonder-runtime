@@ -960,3 +960,4 @@ sonder_runtime/bootstrap/reprompt_watch_agent_tools.py
 sonder_runtime/adapters/ci_watch_runner.py
 sonder_runtime/adapters/task_watch_lookup.py
 sonder_runtime/domain/ctw_next_prompt.py
+sonder_runtime/domain/reprompt_bayes_dag.py

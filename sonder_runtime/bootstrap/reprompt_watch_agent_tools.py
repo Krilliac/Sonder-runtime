@@ -18,7 +18,16 @@ from ..application.lifecycle_hooks import RePromptWakeupService
 from ..domain.reprompt_wakeup import sanitize_summary
 
 REPROMPT_WATCH_SCHEMA = "sonder.reprompt-watch.v1"
-VALID_ACTIONS = frozenset({"status", "arm_reprompt", "watch", "pause", "resume", "cancel"})
+VALID_ACTIONS = frozenset({
+    "status",
+    "arm_reprompt",
+    "watch",
+    "pause",
+    "resume",
+    "cancel",
+    "set_dag",
+    "dag_status",
+})
 
 _DEFAULT_LOCK = threading.Lock()
 _DEFAULT_SERVICE: RePromptWakeupService | None = None
@@ -79,6 +88,23 @@ def run_reprompt_watch(
                 "reprompt": svc.reprompt_status(),
                 "watches": list(svc.list_watches()),
                 "pending_wakeups": svc.pending_count(),
+                "dag": svc.dag_status(),
+            }
+        if action == "dag_status":
+            return {
+                "ok": True,
+                "schema": REPROMPT_WATCH_SCHEMA,
+                "dag": svc.dag_status(),
+            }
+        if action == "set_dag":
+            raw_deps = arguments.get("dependencies")
+            if not isinstance(raw_deps, Mapping):
+                return _error("invalid_arguments", "dependencies must be an object mapping node ids to lists")
+            status = svc.set_dag(raw_deps)
+            return {
+                "ok": True,
+                "schema": REPROMPT_WATCH_SCHEMA,
+                "dag": status,
             }
         if action == "arm_reprompt":
             objective = str(arguments.get("objective") or "")
@@ -137,18 +163,21 @@ def run_reprompt_watch(
                 timeout_seconds=timeout_seconds,
                 allow_empty=bool(arguments.get("allow_empty", False)),
                 resume_prompt=resume_prompt,
+                subgoal_id=str(arguments.get("subgoal_id") or ""),
             )
         elif kind == "task":
             spec = svc.add_task_watch(
                 str(arguments.get("task_id") or ""),
                 timeout_seconds=timeout_seconds,
                 resume_prompt=resume_prompt,
+                subgoal_id=str(arguments.get("subgoal_id") or ""),
             )
         elif kind == "file":
             spec = svc.add_file_watch(
                 str(arguments.get("relpath") or ""),
                 timeout_seconds=timeout_seconds,
                 resume_prompt=resume_prompt,
+                subgoal_id=str(arguments.get("subgoal_id") or ""),
             )
         elif kind == "timer":
             raw_delay = arguments.get("delay_seconds")
@@ -158,6 +187,7 @@ def run_reprompt_watch(
                 float(raw_delay),
                 timeout_seconds=timeout_seconds,
                 resume_prompt=resume_prompt,
+                subgoal_id=str(arguments.get("subgoal_id") or ""),
             )
         else:
             return _error("invalid_arguments", f"unsupported watch kind: {kind}")
@@ -200,6 +230,8 @@ def register(mcp: _McpServer, record: Callable[..., Any] | None) -> None:
         allow_empty: bool = False,
         resume_prompt: str = "",
         watch_id: str = "",
+        subgoal_id: str = "",
+        dependencies: dict[str, list[str]] | None = None,
     ) -> str:
         """Manage RePrompt continuation and async-wait wakeup watches (ci, task, file, timer)."""
         started = time.time()
@@ -216,7 +248,10 @@ def register(mcp: _McpServer, record: Callable[..., Any] | None) -> None:
             "allow_empty": allow_empty,
             "resume_prompt": resume_prompt,
             "watch_id": watch_id,
+            "subgoal_id": subgoal_id,
         }
+        if dependencies is not None:
+            args["dependencies"] = dependencies
         if max_reprompts is not None:
             args["max_reprompts"] = max_reprompts
         if delay_seconds is not None:

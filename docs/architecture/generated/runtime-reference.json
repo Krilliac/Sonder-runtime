@@ -1,6 +1,6 @@
 {
   "capabilities": {
-    "catalog_digest": "a479d179951d1e598ad60a79f7c64bb42071c0c784dd43340c2822980d4b9126",
+    "catalog_digest": "974faf6aaf1fd3610bc6985f8bdd879948a2d48564f0e370598f0534bb81cc9e",
     "operational": {
       "compute": {
         "configured_peer_count": "integer",
@@ -84,7 +84,7 @@
     "schema": "sonder-runtime-capability-reference-v1",
     "sdk": {
       "authorization": "runtime-evaluated",
-      "catalog_digest": "a479d179951d1e598ad60a79f7c64bb42071c0c784dd43340c2822980d4b9126",
+      "catalog_digest": "974faf6aaf1fd3610bc6985f8bdd879948a2d48564f0e370598f0534bb81cc9e",
       "mcp_versions": [
         "2025-11-25",
         "2025-06-18",
@@ -7606,6 +7606,24 @@
                 "default": null,
                 "title": "Delay Seconds"
               },
+              "dependencies": {
+                "anyOf": [
+                  {
+                    "additionalProperties": {
+                      "items": {
+                        "type": "string"
+                      },
+                      "type": "array"
+                    },
+                    "type": "object"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ],
+                "default": null,
+                "title": "Dependencies"
+              },
               "head_sha": {
                 "default": "",
                 "title": "Head Sha",
@@ -7646,6 +7664,11 @@
               "resume_prompt": {
                 "default": "",
                 "title": "Resume Prompt",
+                "type": "string"
+              },
+              "subgoal_id": {
+                "default": "",
+                "title": "Subgoal Id",
                 "type": "string"
               },
               "task_id": {
@@ -19034,6 +19057,18 @@
           "name": "watch_id",
           "required": false,
           "type": "str"
+        },
+        {
+          "default": "",
+          "name": "subgoal_id",
+          "required": false,
+          "type": "str"
+        },
+        {
+          "default": null,
+          "name": "dependencies",
+          "required": false,
+          "type": "str"
         }
       ],
       "risk": "ask",
@@ -24385,7 +24420,7 @@
     "schemas": 4,
     "tools": 278
   },
-  "digest": "3d4b020f339f9bae0eb9501c803bc0b5ab2a40923a660c3bcecf0b98a1e20590",
+  "digest": "16b3a0c183fbc24d9267b03738af70e67e00e4f6b1cdbfaae98cc3add32a1274",
   "events": [
     {
       "name": "session.started",
@@ -27289,7 +27324,9 @@
               "watch",
               "pause",
               "resume",
-              "cancel"
+              "cancel",
+              "set_dag",
+              "dag_status"
             ],
             "type": "string"
           },
@@ -27304,6 +27341,16 @@
             "maximum": 86400.0,
             "minimum": 1.0,
             "type": "number"
+          },
+          "dependencies": {
+            "additionalProperties": {
+              "items": {
+                "maxLength": 24,
+                "type": "string"
+              },
+              "type": "array"
+            },
+            "type": "object"
           },
           "head_sha": {
             "maxLength": 40,
@@ -27337,6 +27384,10 @@
           },
           "resume_prompt": {
             "maxLength": 500,
+            "type": "string"
+          },
+          "subgoal_id": {
+            "maxLength": 24,
             "type": "string"
           },
           "task_id": {
@@ -28053,9 +28104,9 @@
   ],
   "schema": "sonder-runtime-document-reference-v1",
   "schemas": {
-    "catalog_digest": "a479d179951d1e598ad60a79f7c64bb42071c0c784dd43340c2822980d4b9126",
+    "catalog_digest": "974faf6aaf1fd3610bc6985f8bdd879948a2d48564f0e370598f0534bb81cc9e",
     "client": {
-      "digest": "a479d179951d1e598ad60a79f7c64bb42071c0c784dd43340c2822980d4b9126",
+      "digest": "974faf6aaf1fd3610bc6985f8bdd879948a2d48564f0e370598f0534bb81cc9e",
       "events": [
         {
           "name": "approval.denied",
@@ -38409,6 +38460,24 @@
                 "default": null,
                 "title": "Delay Seconds"
               },
+              "dependencies": {
+                "anyOf": [
+                  {
+                    "additionalProperties": {
+                      "items": {
+                        "type": "string"
+                      },
+                      "type": "array"
+                    },
+                    "type": "object"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ],
+                "default": null,
+                "title": "Dependencies"
+              },
               "head_sha": {
                 "default": "",
                 "title": "Head Sha",
@@ -38449,6 +38518,11 @@
               "resume_prompt": {
                 "default": "",
                 "title": "Resume Prompt",
+                "type": "string"
+              },
+              "subgoal_id": {
+                "default": "",
+                "title": "Subgoal Id",
                 "type": "string"
               },
               "task_id": {
@@ -49262,6 +49336,24 @@
                 "default": null,
                 "title": "Delay Seconds"
               },
+              "dependencies": {
+                "anyOf": [
+                  {
+                    "additionalProperties": {
+                      "items": {
+                        "type": "string"
+                      },
+                      "type": "array"
+                    },
+                    "type": "object"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ],
+                "default": null,
+                "title": "Dependencies"
+              },
               "head_sha": {
                 "default": "",
                 "title": "Head Sha",
@@ -49302,6 +49394,11 @@
               "resume_prompt": {
                 "default": "",
                 "title": "Resume Prompt",
+                "type": "string"
+              },
+              "subgoal_id": {
+                "default": "",
+                "title": "Subgoal Id",
                 "type": "string"
               },
               "task_id": {
@@ -59404,6 +59501,24 @@
                   "default": null,
                   "title": "Delay Seconds"
                 },
+                "dependencies": {
+                  "anyOf": [
+                    {
+                      "additionalProperties": {
+                        "items": {
+                          "type": "string"
+                        },
+                        "type": "array"
+                      },
+                      "type": "object"
+                    },
+                    {
+                      "type": "null"
+                    }
+                  ],
+                  "default": null,
+                  "title": "Dependencies"
+                },
                 "head_sha": {
                   "default": "",
                   "title": "Head Sha",
@@ -59444,6 +59559,11 @@
                 "resume_prompt": {
                   "default": "",
                   "title": "Resume Prompt",
+                  "type": "string"
+                },
+                "subgoal_id": {
+                  "default": "",
+                  "title": "Subgoal Id",
                   "type": "string"
                 },
                 "task_id": {
@@ -62086,9 +62206,9 @@
   },
   "sources": {
     "runtime/command_catalog.py": "55f0c863b38e1801b0bc5c60b0c997f4c2d6df7251e56798667394652e68e914",
-    "runtime/server.py": "fb986ae906c7a8755dc1365b3a57b077803191f944fcff3a49fad97b2320254b",
+    "runtime/server.py": "392874e8806bbf2acea29ec61eed2f38860302f0bbf36abdacf1627aade7c2db",
     "sonder_runtime/application/tools/generated_catalogs.py": "1989c564e4154059c629ef13a5d3a8538536c55a3ab7e170782633b8e463c686",
-    "sonder_runtime/bootstrap/native_mcp.py": "3b6b1d92913dc86d6c3cb06f286978cb673d813bb8fe5161947e45de9b2ff6fb",
+    "sonder_runtime/bootstrap/native_mcp.py": "000eefd3d60ac413c210b69bfac94541cfa05c02346d3f096b4fcc3d59ab0646",
     "sonder_runtime/domain/common/events.py": "00cef1ef3a8f1add797633486103af8de9864f53a451447133a792422d52a208",
     "sonder_runtime/domain/operational_capabilities.py": "6f8f2083343ac1b0de076cd4d545b5f99602a9916c185bd15d965ffa0c405fe6",
     "sonder_runtime/interfaces/sdk/discovery.py": "db8aeca8dd84d06cbbf834495db30b211956393375676f23899a28685aea015b",
@@ -69178,6 +69298,24 @@
             "default": null,
             "title": "Delay Seconds"
           },
+          "dependencies": {
+            "anyOf": [
+              {
+                "additionalProperties": {
+                  "items": {
+                    "type": "string"
+                  },
+                  "type": "array"
+                },
+                "type": "object"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Dependencies"
+          },
           "head_sha": {
             "default": "",
             "title": "Head Sha",
@@ -69218,6 +69356,11 @@
           "resume_prompt": {
             "default": "",
             "title": "Resume Prompt",
+            "type": "string"
+          },
+          "subgoal_id": {
+            "default": "",
+            "title": "Subgoal Id",
             "type": "string"
           },
           "task_id": {

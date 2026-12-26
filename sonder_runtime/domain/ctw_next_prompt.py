@@ -63,27 +63,54 @@ _TOKEN_STRIP_CHARS = " \t\r\n'\"`()[]{}<>,.;:!?"
 
 
 def _has_credential_token(text: str) -> bool:
-    """Linear-time token-boundary check for key prefixes (zero regex, zero mid-word hits)."""
+    """Strict O(N) token and sub-token boundary check (zero regex, zero slicing)."""
     for raw_tok in text.split():
         tok = raw_tok.strip(_TOKEN_STRIP_CHARS).casefold()
-        if not tok:
+        n = len(tok)
+        if not n:
             continue
-        if tok.startswith("sk-"):
-            rest = tok[3:]
-            if len(rest) >= 16 and _KEY_TOKEN_CHARS.issuperset(rest):
+        last_invalid = -1
+        for i, ch in enumerate(tok):
+            if ch not in _KEY_TOKEN_CHARS:
+                last_invalid = i
+        start = 0
+        while start < n:
+            if (
+                (
+                    tok.startswith("sk-", start)
+                    or tok.startswith("hf_", start)
+                    or tok.startswith("npm_", start)
+                )
+                and (n - (start + 3)) >= 16
+                and last_invalid < start + 3
+            ):
                 return True
-        elif tok.startswith(("asia", "akia")) and len(tok) == 20:
-            rest = tok[4:]
-            if _AWS_KEY_CHARS.issuperset(rest) and any(ch.isdigit() for ch in rest):
+            sep = n
+            for idx in range(start, n):
+                if tok[idx] in "-_":
+                    sep = idx
+                    break
+            seg_len = sep - start
+            if seg_len == 20 and (
+                tok.startswith("asia", start) or tok.startswith("akia", start)
+            ):
+                all_aws = True
+                has_digit = False
+                for idx in range(start + 4, sep):
+                    ch = tok[idx]
+                    if ch not in _AWS_KEY_CHARS:
+                        all_aws = False
+                        break
+                    if ch.isdigit():
+                        has_digit = True
+                if all_aws and has_digit:
+                    return True
+            elif seg_len >= 24 and tok.startswith("aiza", start) and (
+                last_invalid < start + 4
+                or all(tok[idx] in _KEY_TOKEN_CHARS for idx in range(start + 4, sep))
+            ):
                 return True
-        elif tok.startswith("aiza"):
-            rest = tok[4:]
-            if len(rest) >= 20 and _KEY_TOKEN_CHARS.issuperset(rest):
-                return True
-        elif tok.startswith(("hf_", "npm_")):
-            rest = tok[3:]
-            if len(rest) >= 16 and _KEY_TOKEN_CHARS.issuperset(rest):
-                return True
+            start = sep + 1
     return False
 
 Redactor: TypeAlias = Callable[[str], str]

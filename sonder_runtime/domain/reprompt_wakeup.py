@@ -597,6 +597,7 @@ class WaitWatchSpec:
     min_bytes: int = 1
     settle_polls: int = DEFAULT_FILE_SETTLE_POLLS
     delay_seconds: float = 0.0
+    subgoal_id: str = ""
 
     def as_dict(self) -> dict[str, object]:
         payload: dict[str, object] = {
@@ -620,6 +621,8 @@ class WaitWatchSpec:
             payload["settle_polls"] = int(self.settle_polls)
         elif self.kind == "timer":
             payload["delay_seconds"] = round(float(self.delay_seconds), 3)
+        if self.subgoal_id:
+            payload["subgoal_id"] = self.subgoal_id
         return payload
 
 
@@ -634,9 +637,10 @@ class WakeupMessage:
     prompt: str
     summary: str
     created_at: float
+    triage: Mapping[str, object] | None = None
 
     def as_dict(self) -> dict[str, object]:
-        return {
+        payload: dict[str, object] = {
             "wakeup_id": self.wakeup_id,
             "kind": self.kind,
             "watch_id": self.watch_id,
@@ -645,6 +649,9 @@ class WakeupMessage:
             "summary": self.summary,
             "created_at": round(float(self.created_at), 3),
         }
+        if self.triage is not None:
+            payload["triage"] = dict(self.triage)
+        return payload
 
 
 __all__ = [

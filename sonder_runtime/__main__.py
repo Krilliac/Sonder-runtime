@@ -1993,6 +1993,200 @@ def cmd_artifact_mobility(args) -> int:
         return 2
 
 
+_MAX_RETRIEVAL_EVAL_BYTES = 8 * 1024 * 1024
+
+
+def _retrieval_eval_unique_pairs(pairs: list[tuple[str, object]]) -> dict[str, object]:
+    out = dict(pairs)
+    if len(out) != len(pairs):
+        raise ValueError("duplicate JSON key in retrieval evaluation input")
+    return out
+
+
+def _retrieval_eval_reject_nonfinite(constant: str) -> None:
+    raise ValueError(f"non-finite JSON constant not allowed: {constant}")
+
+
+def _retrieval_eval_str_set(raw: object, field_name: str) -> frozenset[str]:
+    if raw is None:
+        return frozenset()
+    if not isinstance(raw, list) or not all(isinstance(item, str) and item for item in raw):
+        raise ValueError(f"{field_name} must be a list of non-empty strings")
+    return frozenset(raw)
+
+
+def _load_retrieval_eval_cases(json_path: str) -> dict[str, object]:
+    import math
+    import stat
+    from pathlib import Path
+
+    from sonder_runtime.application.memory.retrieval_evaluation import (
+        MAX_EVALUATION_CASES,
+        MAX_RESULTS_PER_CASE,
+        RetrievalLabel,
+        RetrievedMemory,
+    )
+
+    reparse_attr = getattr(stat, "FILE_ATTRIBUTE_REPARSE_POINT", 0x400)
+    raw_path = Path(json_path)
+    for candidate in (raw_path, *raw_path.parents):
+        try:
+            cst = os.lstat(candidate)
+        except FileNotFoundError:
+            continue
+        except OSError as exc:
+            raise ValueError(f"cannot inspect retrieval evaluation path ({type(exc).__name__})") from exc
+        if stat.S_ISLNK(cst.st_mode) or bool(getattr(cst, "st_file_attributes", 0) & reparse_attr):
+            raise ValueError("retrieval evaluation path must not contain symlinks or reparse points")
+    try:
+        lst = os.lstat(raw_path)
+    except OSError as exc:
+        raise ValueError(f"cannot open retrieval evaluation file ({type(exc).__name__})") from exc
+    if not stat.S_ISREG(lst.st_mode):
+        raise ValueError("retrieval evaluation path must be a regular file")
+    if not (0 <= lst.st_size <= _MAX_RETRIEVAL_EVAL_BYTES):
+        raise ValueError("retrieval evaluation file exceeds 8 MiB limit")
+    flags = (
+        os.O_RDONLY
+        | getattr(os, "O_NOFOLLOW", 0)
+        | getattr(os, "O_NONBLOCK", 0)
+        | getattr(os, "O_BINARY", 0)
+    )
+    try:
+        fd = os.open(str(raw_path), flags)
+    except OSError as exc:
+        raise ValueError(f"cannot open retrieval evaluation file ({type(exc).__name__})") from exc
+    try:
+        fst = os.fstat(fd)
+        if not stat.S_ISREG(fst.st_mode):
+            raise ValueError("retrieval evaluation path must be a regular file")
+        if not (0 <= fst.st_size <= _MAX_RETRIEVAL_EVAL_BYTES):
+            raise ValueError("retrieval evaluation file exceeds 8 MiB limit")
+        if lst.st_ino != 0 and (lst.st_dev, lst.st_ino) != (fst.st_dev, fst.st_ino):
+            raise ValueError("retrieval evaluation file changed while opening")
+        chunks: list[bytes] = []
+        remaining = _MAX_RETRIEVAL_EVAL_BYTES + 1
+        while remaining > 0:
+            chunk = os.read(fd, min(65536, remaining))
+            if not chunk:
+                break
+            chunks.append(chunk)
+            remaining -= len(chunk)
+        raw_bytes = b"".join(chunks)
+        if len(raw_bytes) > _MAX_RETRIEVAL_EVAL_BYTES:
+            raise ValueError("retrieval evaluation file exceeds 8 MiB limit")
+    finally:
+        os.close(fd)
+    data = json.loads(
+        raw_bytes.decode("utf-8"),
+        object_pairs_hook=_retrieval_eval_unique_pairs,
+        parse_constant=_retrieval_eval_reject_nonfinite,
+    )
+    raw_items: list[tuple[str, object]]
+    if isinstance(data, dict) and "cases" in data:
+        inner = data["cases"]
+        if isinstance(inner, dict):
+            raw_items = [(str(k), v) for k, v in inner.items()]
+        elif isinstance(inner, list):
+            raw_items = [("", v) for v in inner]
+        else:
+            raise ValueError("cases must be an object or array")
+    elif isinstance(data, dict):
+        raw_items = [(str(k), v) for k, v in data.items()]
+    elif isinstance(data, list):
+        raw_items = [("", v) for v in data]
+    else:
+        raise ValueError("retrieval evaluation JSON must be an object or array")
+    if len(raw_items) > MAX_EVALUATION_CASES:
+        raise ValueError("too many retrieval evaluation cases")
+
+    cases: dict[str, object] = {}
+    for key_hint, entry in raw_items:
+        if not isinstance(entry, dict):
+            raise ValueError("each retrieval evaluation case must be an object")
+        qid_raw = entry.get("query_id", key_hint)
+        if not isinstance(qid_raw, str) or not qid_raw.strip():
+            raise ValueError("query_id must be a non-empty string")
+        qid = qid_raw.strip()
+        if qid in cases:
+            raise ValueError(f"duplicate query_id: {qid}")
+        raw_ret = entry.get("retrieved", [])
+        if not isinstance(raw_ret, list) or len(raw_ret) > MAX_RESULTS_PER_CASE:
+            raise ValueError("retrieved must be a bounded list")
+        retrieved_items: list[RetrievedMemory] = []
+        for item in raw_ret:
+            if isinstance(item, str):
+                if not item:
+                    raise ValueError("retrieved memory_id must be non-empty")
+                retrieved_items.append(RetrievedMemory(memory_id=item))
+                continue
+            if not isinstance(item, dict):
+                raise ValueError("each retrieved entry must be an object or string")
+            mem_id = item.get("memory_id")
+            if not isinstance(mem_id, str) or not mem_id:
+                raise ValueError("retrieved memory_id must be a non-empty string")
+            is_contra = item.get("is_contradictory", False)
+            is_stale = item.get("is_stale", False)
+            ctx_tok = item.get("context_tokens", 0)
+            if type(is_contra) is not bool or type(is_stale) is not bool:
+                raise ValueError("is_contradictory and is_stale must be booleans")
+            if type(ctx_tok) is not int or ctx_tok < 0:
+                raise ValueError("context_tokens must be a non-negative integer")
+            retrieved_items.append(
+                RetrievedMemory(
+                    memory_id=mem_id,
+                    is_contradictory=is_contra,
+                    is_stale=is_stale,
+                    context_tokens=ctx_tok,
+                )
+            )
+        lat_raw = entry.get("latency_ms", 0.0)
+        if isinstance(lat_raw, bool) or not isinstance(lat_raw, (int, float)):
+            raise ValueError("latency_ms must be a finite non-negative number")
+        lat_val = float(lat_raw)
+        if not math.isfinite(lat_val) or lat_val < 0.0:
+            raise ValueError("latency_ms must be a finite non-negative number")
+        cases[qid] = RetrievalLabel(
+            query_id=qid,
+            relevant_ids=_retrieval_eval_str_set(entry.get("relevant_ids"), "relevant_ids"),
+            contradictory_ids=_retrieval_eval_str_set(entry.get("contradictory_ids"), "contradictory_ids"),
+            stale_ids=_retrieval_eval_str_set(entry.get("stale_ids"), "stale_ids"),
+            retrieved=tuple(retrieved_items),
+            latency_ms=lat_val,
+        )
+    return cases
+
+
+def cmd_retrieval_eval(args) -> int:
+    """Offline read-only labeled retrieval evaluation (never writes eval-history)."""
+    from sonder_runtime.application.memory.retrieval_evaluation import (
+        MAX_RESULTS_PER_CASE,
+        evaluate_labeled_mapping,
+    )
+
+    k = getattr(args, "k", None)
+    if k is not None and (isinstance(k, bool) or not isinstance(k, int) or not 1 <= k <= MAX_RESULTS_PER_CASE):
+        print(f"error: --k must be between 1 and {MAX_RESULTS_PER_CASE}", file=sys.stderr)
+        return 2
+    try:
+        cases = _load_retrieval_eval_cases(args.json_path)
+        metrics = evaluate_labeled_mapping(cases, k=k)  # type: ignore[arg-type]
+    except (OSError, ValueError, TypeError, json.JSONDecodeError, UnicodeDecodeError, RecursionError) as exc:
+        print(f"error: {exc}", file=sys.stderr)
+        return 2
+    payload = metrics.as_dict()
+    if getattr(args, "json", False):
+        print(json.dumps(payload, indent=2, sort_keys=True))
+    else:
+        print(
+            f"retrieval-eval: cases={payload['cases']} evaluated={payload['evaluated_results']} "
+            f"precision={payload['relevant_precision']:.4f} recall={payload['relevant_recall']:.4f} "
+            f"contradiction={payload['contradiction_rate']:.4f} stale_recall={payload['stale_recall']:.4f} "
+            f"p95_ms={payload['latency_p95_ms']:.2f}"
+        )
+    return 0
+
+
 class _MobilityArgumentParser(argparse.ArgumentParser):
     def error(self, message):
         # argparse's normal error echoes rejected arguments, including URLs.
@@ -2390,6 +2584,15 @@ def build_parser() -> argparse.ArgumentParser:
     hp.add_argument("--source", default="manual")
     hp.add_argument("--json", action="store_true")
     hp.set_defaults(func=cmd_eval_history)
+
+    p = sub.add_parser(
+        "retrieval-eval",
+        help="score a local labeled memory retrieval JSON dataset offline (read-only)",
+    )
+    p.add_argument("json_path", help="path to labeled retrieval evaluation JSON (<= 8 MiB)")
+    p.add_argument("--k", type=int, default=None, help="optional top-k cutoff (1..1000)")
+    p.add_argument("--json", action="store_true", help="emit JSON metrics")
+    p.set_defaults(func=cmd_retrieval_eval)
 
     p = sub.add_parser("artifact-mobility", help="explicit local fixed-peer artifact copy")
     p.error = lambda message: parser.exit(2, "artifact-mobility: INVALID_REQUEST\n")

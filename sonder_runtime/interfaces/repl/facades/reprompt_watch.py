@@ -8,7 +8,8 @@ from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 
 REPROMPT_USAGE = (
-    "usage: /reprompt [status | arm [--max <1-64>] [<objective>] | pause | resume | cancel | --json]"
+    "usage: /reprompt [status | arm [--max <1-64>] [<objective>] | "
+    "pause | resume | cancel | dag | set-dag <json> | --json]"
 )
 WATCH_USAGE = (
     "usage: /watch [status | ci [--repo <owner/repo>] [--branch <branch>] [--sha <hex>] "
@@ -20,9 +21,10 @@ WATCH_USAGE = (
 
 @dataclass(frozen=True)
 class RepromptCommand:
-    action: str  # "status" | "arm" | "pause" | "resume" | "cancel" | "json" | "usage"
+    action: str  # "status" | "arm" | "pause" | "resume" | "cancel" | "dag" | "set_dag" | "json" | "usage"
     max_reprompts: int | None = None
     objective: str = ""
+    dependencies: dict[str, list[str]] | None = None
     error: str = ""
 
 
@@ -74,8 +76,20 @@ def parse_reprompt_command(arg: str) -> RepromptCommand:
     if not tokens:
         return RepromptCommand(action="status")
     head = tokens[0].lower()
-    if len(tokens) == 1 and head in ("status", "pause", "resume", "cancel"):
+    if len(tokens) == 1 and head in ("status", "pause", "resume", "cancel", "dag"):
         return RepromptCommand(action=head)
+    if head == "set-dag":
+        raw_text = str(arg or "").strip()
+        payload_text = raw_text[len(tokens[0]) :].strip()
+        if len(payload_text) > 64_000:
+            return RepromptCommand(action="usage", error=REPROMPT_USAGE)
+        try:
+            parsed_deps = json.loads(payload_text)
+        except (ValueError, RecursionError):
+            return RepromptCommand(action="usage", error=REPROMPT_USAGE)
+        if not isinstance(parsed_deps, dict):
+            return RepromptCommand(action="usage", error=REPROMPT_USAGE)
+        return RepromptCommand(action="set_dag", dependencies=parsed_deps)
     if len(tokens) == 1 and head == "--json":
         return RepromptCommand(action="json")
     if head == "arm":

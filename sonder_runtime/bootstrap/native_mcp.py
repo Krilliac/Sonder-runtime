@@ -86,7 +86,7 @@ _AGENT_ASSIST_TOOLS = (
     ToolDescriptor(
         "reprompt_watch", "Manage RePrompt continuation and async-wait wakeup watches",
         {"type": "object", "properties": {
-            "action": {"type": "string", "enum": ["status", "arm_reprompt", "watch", "pause", "resume", "cancel"]},
+            "action": {"type": "string", "enum": ["status", "arm_reprompt", "watch", "pause", "resume", "cancel", "set_dag", "dag_status"]},
             "kind": {"type": "string", "enum": ["ci", "task", "file", "timer"]},
             "objective": {"type": "string", "maxLength": 300},
             "max_reprompts": {"type": "integer", "minimum": 1, "maximum": 64},
@@ -100,6 +100,8 @@ _AGENT_ASSIST_TOOLS = (
             "allow_empty": {"type": "boolean"},
             "resume_prompt": {"type": "string", "maxLength": 500},
             "watch_id": {"type": "string", "maxLength": 128},
+            "subgoal_id": {"type": "string", "maxLength": 24},
+            "dependencies": {"type": "object", "additionalProperties": {"type": "array", "items": {"type": "string", "maxLength": 24}}},
         }, "additionalProperties": False},
     ),
 )
