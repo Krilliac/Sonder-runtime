@@ -110,6 +110,15 @@ _INHERIT_ONLY_ACE = 0x8
 _MEDIUM_MANDATORY_RID = 0x2000
 
 
+_MANDATORY_RID_NAMES = {
+    0x0000: "Untrusted",
+    0x1000: "Low",
+    0x2000: "Medium",
+    0x3000: "High",
+    0x4000: "System",
+}
+
+
 def _require_protected_not_low_labeled(protected: Sequence[Path]) -> None:
     """Refuse if any protected path or any existing ancestor permits low-MIC writes.
 
@@ -161,9 +170,27 @@ def _require_protected_not_low_labeled(protected: Sequence[Path]) -> None:
                     "mandatory label (%s, mask=0x%x)" % (label, sid_text, mask)
                 ) from exc
             if rid < _MEDIUM_MANDATORY_RID or (mask & win32security.SYSTEM_MANDATORY_LABEL_NO_WRITE_UP) == 0:
+                is_file = target.is_file()
+                role = "file" if is_file else "parent directory"
+                rid_name = _MANDATORY_RID_NAMES.get(rid, f"RID=0x{rid:x}")
+                if (mask & win32security.SYSTEM_MANDATORY_LABEL_NO_WRITE_UP) == 0 and rid >= _MEDIUM_MANDATORY_RID:
+                    label_desc = f"{rid_name} without NO_WRITE_UP"
+                else:
+                    label_desc = rid_name
+                unsafe_chars = ('"', "%", "!", "$", "`", "&", "^", ";", "\r", "\n")
+                hint_target = (
+                    "<path>"
+                    if label.endswith("\\") or any(ch in label for ch in unsafe_chars)
+                    else label
+                )
+                if is_file:
+                    hint = 'icacls "%s" /setintegritylevel M' % hint_target
+                else:
+                    hint = 'icacls "%s" /setintegritylevel "(OI)(CI)M"' % hint_target
                 raise RuntimeError(
-                    "low-integrity isolation refused: protected path %s has unsafe "
-                    "mandatory label (%s, mask=0x%x)" % (label, sid_text, mask)
+                    "low-integrity isolation refused: protected %s %s has unsafe "
+                    "mandatory label (%s, %s, mask=0x%x); hint: %s"
+                    % (role, label, label_desc, sid_text, mask, hint)
                 )
 
 
@@ -202,7 +229,9 @@ def _require_state_secrets_not_low_readable() -> None:
     if remaining:
         raise RuntimeError(
             "low-integrity isolation refused: %d Sonder state secret file(s) "
-            "remain readable at low integrity (for example %s)"
+            "remain readable at low integrity (for example %s); hint: check "
+            "file ownership and ACLs so the supervisor can apply Medium NR|NW "
+            "mandatory labels"
             % (len(remaining), Path(remaining[0]).name)
         )
 

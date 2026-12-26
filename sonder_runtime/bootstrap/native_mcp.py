@@ -1358,13 +1358,38 @@ def run_native_mcp(application, *, input_stream: TextIO | None = None,
                     selection_generation += 1
                 return result
             if not (selected if selected is not None else visible).allows(name):
-                return {"output": "load the tool schema before calling this tool", "isError": True,
-                        "error": "tool_not_visible", "evidence": {
-                            "selection": (selected if selected is not None else visible).marker()}}
+                active = selected if selected is not None else visible
+                safe_name = name[:120]
+                return {
+                    "output": (
+                        f"load the tool schema before calling {safe_name!r} "
+                        f"(call tool_search then tool_schema(names=[{safe_name!r}], "
+                        "inventory_digest=<digest>))"
+                    ),
+                    "isError": True,
+                    "error": "tool_not_visible",
+                    "evidence": {"selection": active.marker()},
+                }
         descriptor = registry.get(name)
         if descriptor is None:
+            import difflib
+
+            safe_name = name[:120]
+            if discovery is not None:
+                active = selected if selected is not None else visible
+                candidates = sorted(active.visible_names | {"tool_search", "tool_schema"})
+                recovery = "use tool_search to discover available tools"
+            else:
+                candidates = sorted(item.name for item in registry.list_all())
+                recovery = "use tool_help to list available tools"
+            matches = (
+                difflib.get_close_matches(name, candidates, n=3, cutoff=0.6)
+                if len(name) <= 128 and len(candidates) <= 256
+                else []
+            )
+            hint = f" (did you mean {', '.join(matches)}?)" if matches else ""
             return {
-                "output": "unknown native MCP tool: %s" % name,
+                "output": f"unknown native MCP tool: {safe_name}{hint}; {recovery}",
                 "isError": True,
                 "error": "unknown_tool",
                 "evidence": {},

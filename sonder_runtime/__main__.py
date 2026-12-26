@@ -1713,11 +1713,15 @@ def cmd_drain(args) -> int:
         with urllib.request.urlopen(request, timeout=10) as response:
             payload = json.loads(response.read().decode("utf-8"))
     except urllib.error.HTTPError as exc:
-        print(f"drain request rejected: HTTP {exc.code}", file=sys.stderr)
+        hint = " (check SONDER_API_KEY / --secrets)" if exc.code in (401, 403) else ""
+        print(f"drain request rejected: HTTP {exc.code}{hint}", file=sys.stderr)
         return 1
     except (urllib.error.URLError, OSError) as exc:
-        print(f"cannot reach the runtime on port {config.server.port}: {exc}",
-              file=sys.stderr)
+        print(
+            f"cannot reach the runtime on port {config.server.port}: {exc}"
+            " (check: python -m sonder_runtime status)",
+            file=sys.stderr,
+        )
         return 1
     _emit(payload, as_json=args.json)
     return 0
@@ -1730,7 +1734,7 @@ def cmd_update(args) -> int:
     manager = sonder_update_engine.UpdateManager()
     try:
         if args.update_command == "status":
-            _emit(manager.status(), as_json=True)
+            _emit(manager.status(), as_json=args.json)
             return 0
         if args.update_command == "build":
             result = sonder_updates.build_bundle(

@@ -6,6 +6,7 @@ application services validate calls before they cross the policy boundary.
 """
 from __future__ import annotations
 
+import difflib
 import json
 import math
 import re
@@ -365,6 +366,66 @@ def _passes(value: Any, schema: dict[str, Any], path: str) -> bool:
     return True
 
 
+def _truncate_repr(value: Any, *, max_chars: int = 80) -> str:
+    try:
+        rendered = json.dumps(value, ensure_ascii=True, default=str)
+    except (TypeError, ValueError):
+        rendered = repr(value)
+    if len(rendered) > max_chars:
+        return rendered[: max_chars - 3] + "..."
+    return rendered
+
+
+def _format_enum_hint(
+    values: Iterable[Any], *, max_items: int = 8, max_chars: int = 160,
+) -> str:
+    items = list(values)
+    shown: list[str] = []
+    used = 0
+    for item in items[:max_items]:
+        token = _truncate_repr(item, max_chars=40)
+        extra = len(token) + (2 if shown else 0)
+        if shown and used + extra > max_chars:
+            break
+        shown.append(token)
+        used += extra
+    remaining = len(items) - len(shown)
+    joined = ", ".join(shown)
+    return f"{joined}, +{remaining} more" if remaining > 0 else joined
+
+
+_SENSITIVE_FIELD_TOKENS = (
+    "password", "passwd", "secret", "token", "api_key", "credential",
+)
+
+
+def _is_sensitive_path(path: str) -> bool:
+    lowered = path.lower()
+    return any(tok in lowered for tok in _SENSITIVE_FIELD_TOKENS)
+
+
+def _did_you_mean(names: Iterable[str], candidates: Iterable[str]) -> str:
+    pool = sorted(set(candidates))
+    if not pool or len(pool) > 256:
+        return ""
+    suggestions: list[str] = []
+    for idx, name in enumerate(names):
+        if idx >= 16:
+            break
+        if len(name) > 128:
+            continue
+        for match in difflib.get_close_matches(name, pool, n=3, cutoff=0.6):
+            if match not in suggestions:
+                suggestions.append(match)
+            if len(suggestions) >= 3:
+                break
+        if len(suggestions) >= 3:
+            break
+    if not suggestions:
+        return ""
+    return f" (did you mean: {', '.join(suggestions)}?)"
+
+
 def _validate(value: Any, schema: dict[str, Any], path: str) -> None:
     expected = schema.get("type")
     if expected is not None:
@@ -373,9 +434,15 @@ def _validate(value: Any, schema: dict[str, Any], path: str) -> None:
         if not any(name in _TYPE_CHECKS and _TYPE_CHECKS[name](value) for name in names):
             raise InvalidInput(f"{path} must be {' or '.join(str(name) for name in names)}")
     if "enum" in schema and value not in schema["enum"]:
-        raise InvalidInput(f"{path} is not an allowed value")
+        if _is_sensitive_path(path):
+            raise InvalidInput(f"{path} is not an allowed value (expected one of <redacted>)")
+        hint = _format_enum_hint(schema["enum"])
+        raise InvalidInput(f"{path} is not an allowed value (expected one of {hint})")
     if "const" in schema and value != schema["const"]:
-        raise InvalidInput(f"{path} must equal the declared constant")
+        if _is_sensitive_path(path):
+            raise InvalidInput(f"{path} must equal the declared constant (expected <redacted>)")
+        hint = _truncate_repr(schema["const"])
+        raise InvalidInput(f"{path} must equal the declared constant (expected {hint})")
     for index, branch in enumerate(schema.get("allOf", ())):
         _validate(value, branch, f"{path}<allOf {index}>")
     if "anyOf" in schema and not any(_passes(value, branch, path) for branch in schema["anyOf"]):
@@ -392,15 +459,22 @@ def _validate(value: Any, schema: dict[str, Any], path: str) -> None:
         if missing:
             raise InvalidInput(f"{path} is missing required field(s): {', '.join(missing)}")
         if len(value) < schema.get("minProperties", 0):
-            raise InvalidInput(f"{path} has fewer fields than minProperties")
+            raise InvalidInput(
+                f"{path} has fewer fields than minProperties (min={schema['minProperties']})"
+            )
         if "maxProperties" in schema and len(value) > schema["maxProperties"]:
-            raise InvalidInput(f"{path} has more fields than maxProperties")
+            raise InvalidInput(
+                f"{path} has more fields than maxProperties (max={schema['maxProperties']})"
+            )
         properties = schema.get("properties", {})
         additional = schema.get("additionalProperties", True)
         if additional is False:
             unexpected = sorted(str(key) for key in set(value) - set(properties))
             if unexpected:
-                raise InvalidInput(f"{path} contains unknown field(s): {', '.join(unexpected)}")
+                suggestion = _did_you_mean(unexpected, properties.keys())
+                raise InvalidInput(
+                    f"{path} contains unknown field(s): {', '.join(unexpected)}{suggestion}"
+                )
         elif additional is not True:
             for key, item in value.items():
                 if key not in properties:
@@ -410,17 +484,25 @@ def _validate(value: Any, schema: dict[str, Any], path: str) -> None:
                 _validate(value[key], child_schema, f"{path}.{key}")
     if isinstance(value, list):
         if len(value) < schema.get("minItems", 0):
-            raise InvalidInput(f"{path} has fewer items than minItems")
+            raise InvalidInput(
+                f"{path} has fewer items than minItems (min={schema['minItems']})"
+            )
         if "maxItems" in schema and len(value) > schema["maxItems"]:
-            raise InvalidInput(f"{path} has more items than maxItems")
+            raise InvalidInput(
+                f"{path} has more items than maxItems (max={schema['maxItems']})"
+            )
         if "items" in schema:
             for index, item in enumerate(value):
                 _validate(item, schema["items"], f"{path}[{index}]")
     if isinstance(value, str):
         if len(value) < schema.get("minLength", 0):
-            raise InvalidInput(f"{path} is shorter than minLength")
+            raise InvalidInput(
+                f"{path} is shorter than minLength (minLength={schema['minLength']})"
+            )
         if "maxLength" in schema and len(value) > schema["maxLength"]:
-            raise InvalidInput(f"{path} is longer than maxLength")
+            raise InvalidInput(
+                f"{path} is longer than maxLength (maxLength={schema['maxLength']})"
+            )
         if "pattern" in schema and _compiled_pattern(schema["pattern"]).fullmatch(value) is None:
             raise InvalidInput(f"{path} does not match the required pattern")
     if _is_number(value):
@@ -428,13 +510,17 @@ def _validate(value: Any, schema: dict[str, Any], path: str) -> None:
             raise InvalidInput(f"{path} must be a finite number")
         # Written as negated comparisons so an unordered value fails closed.
         if "minimum" in schema and not value >= schema["minimum"]:
-            raise InvalidInput(f"{path} is below minimum")
+            raise InvalidInput(f"{path} is below minimum (min={schema['minimum']})")
         if "maximum" in schema and not value <= schema["maximum"]:
-            raise InvalidInput(f"{path} is above maximum")
+            raise InvalidInput(f"{path} is above maximum (max={schema['maximum']})")
         if "exclusiveMinimum" in schema and not value > schema["exclusiveMinimum"]:
-            raise InvalidInput(f"{path} is not above exclusiveMinimum")
+            raise InvalidInput(
+                f"{path} is not above exclusiveMinimum (min>{schema['exclusiveMinimum']})"
+            )
         if "exclusiveMaximum" in schema and not value < schema["exclusiveMaximum"]:
-            raise InvalidInput(f"{path} is not below exclusiveMaximum")
+            raise InvalidInput(
+                f"{path} is not below exclusiveMaximum (max<{schema['exclusiveMaximum']})"
+            )
 
 
 def validate_tool_arguments(schema: dict[str, Any], arguments: Any) -> None:

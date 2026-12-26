@@ -10,6 +10,11 @@ def validated_config_check(config: object) -> Callable[[], dict[str, str]]:
         detail = "ollama=%s" % getattr(
             getattr(config, "ollama", None), "url", "?"
         )
+        inference_url = str(
+            getattr(getattr(config, "inference", None), "url", "") or ""
+        ).strip()
+        if inference_url:
+            detail = "%s inference=%s" % (detail, inference_url)
         return {"status": "ok", "detail": detail}
 
     return check

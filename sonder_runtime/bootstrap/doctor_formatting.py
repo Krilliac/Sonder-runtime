@@ -50,6 +50,9 @@ def render_report(report: Mapping[str, Any]) -> str:
         if detail:
             line = "%s  %s" % (line, detail)
         lines.append(line.rstrip())
+        hint = str(check.get("hint", "") or "").strip()
+        if hint:
+            lines.append("    hint: %s" % hint)
     return "\n".join(lines)
 
 

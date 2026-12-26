@@ -57,6 +57,11 @@ def summarize_self_heal(
     status = "warn" if repairable == len(issues) else "fail"
     if repairable > 0:
         logger.warning(f"self-heal found {len(issues)} issue(s), {repairable} repairable -- consider running repair")
+        return {
+            "status": status,
+            "detail": "%d issue(s), %d repairable" % (len(issues), repairable),
+            "hint": "self_heal_repair",
+        }
     return {
         "status": status,
         "detail": "%d issue(s), %d repairable" % (len(issues), repairable),
@@ -151,12 +156,14 @@ def summarize_memory_quality(
         return {
             "status": "fail",
             "detail": "%d lessons, %d severe issue(s)" % (total, severe),
+            "hint": "memory_privacy_review",
         }
     if hygiene:
         logger.warning(f"memory quality audit found {hygiene} hygiene issue(s) in {total} lessons -- consider running quality repair")
         return {
             "status": "warn",
             "detail": "%d lessons, %d hygiene issue(s)" % (total, hygiene),
+            "hint": "memory_quality_repair",
         }
     return {"status": "ok", "detail": "%d lessons clean" % total}
 

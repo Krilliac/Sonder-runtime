@@ -392,7 +392,23 @@ def test_git_bash_cannot_start_at_low_integrity(tmp_path):
         "        ('dwFlags', wintypes.DWORD), ('szExeFile', wintypes.WCHAR * 260),\n"
         "    ]\n"
         "k32 = ctypes.WinDLL('kernel32', use_last_error=True)\n"
+        "INVALID_HANDLE_VALUE = ctypes.c_void_p(-1).value\n"
+        "k32.CreateToolhelp32Snapshot.argtypes = [wintypes.DWORD, wintypes.DWORD]\n"
+        "k32.CreateToolhelp32Snapshot.restype = wintypes.HANDLE\n"
+        "k32.Process32FirstW.argtypes = [wintypes.HANDLE, ctypes.POINTER(PROCESSENTRY32W)]\n"
+        "k32.Process32FirstW.restype = wintypes.BOOL\n"
+        "k32.Process32NextW.argtypes = [wintypes.HANDLE, ctypes.POINTER(PROCESSENTRY32W)]\n"
+        "k32.Process32NextW.restype = wintypes.BOOL\n"
+        "k32.OpenProcess.argtypes = [wintypes.DWORD, wintypes.BOOL, wintypes.DWORD]\n"
+        "k32.OpenProcess.restype = wintypes.HANDLE\n"
+        "k32.QueryFullProcessImageNameW.argtypes = [\n"
+        "    wintypes.HANDLE, wintypes.DWORD, wintypes.LPWSTR, ctypes.POINTER(wintypes.DWORD),\n"
+        "]\n"
+        "k32.QueryFullProcessImageNameW.restype = wintypes.BOOL\n"
+        "k32.CloseHandle.argtypes = [wintypes.HANDLE]\n"
+        "k32.CloseHandle.restype = wintypes.BOOL\n"
         "snap = k32.CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0)\n"
+        "assert snap and snap != INVALID_HANDLE_VALUE, 'CreateToolhelp32Snapshot failed'\n"
         "parents = {}\n"
         "pe = PROCESSENTRY32W(); pe.dwSize = ctypes.sizeof(pe)\n"
         "try:\n"
@@ -404,7 +420,7 @@ def test_git_bash_cannot_start_at_low_integrity(tmp_path):
         "    k32.CloseHandle(snap)\n"
         "def img_path(pid):\n"
         "    hp = k32.OpenProcess(win32con.PROCESS_QUERY_LIMITED_INFORMATION, False, pid)\n"
-        "    if not hp: return ''\n"
+        "    if not hp or hp == INVALID_HANDLE_VALUE: return ''\n"
         "    try:\n"
         "        buf = ctypes.create_unicode_buffer(1024); sz = wintypes.DWORD(len(buf))\n"
         "        return buf.value if k32.QueryFullProcessImageNameW(hp, 0, buf, ctypes.byref(sz)) else ''\n"
@@ -474,19 +490,25 @@ def test_supervisor_refuses_low_labeled_protected_path_or_suite_root(tmp_path):
     target = sub / "truth.txt"
     target.write_text("trusted", encoding="utf-8")
     _label(target, "WinLowLabelSid", 0)
-    with pytest.raises(RuntimeError, match="unsafe mandatory label"):
+    with pytest.raises(RuntimeError, match="unsafe mandatory label") as exc_file:
         run_isolated([sys.executable, "-c", "pass"], cwd=tmp_path, timeout=10, protected_paths=[target])
+    assert "file truth.txt" in str(exc_file.value)
+    assert "Low" in str(exc_file.value)
+    assert "icacls" in str(exc_file.value) and "/setintegritylevel M" in str(exc_file.value)
 
     # Medium file lacking NO_WRITE_UP is also refused.
     _label(target, "WinMediumLabelSid", 0)
-    with pytest.raises(RuntimeError, match="unsafe mandatory label"):
+    with pytest.raises(RuntimeError, match="unsafe mandatory label") as exc_nw:
         run_isolated([sys.executable, "-c", "pass"], cwd=tmp_path, timeout=10, protected_paths=[target])
+    assert "Medium without NO_WRITE_UP" in str(exc_nw.value)
 
     # Restore safe file label, then mark ancestor suite_root Low (catches nested & non-existent paths).
     _label(target, "WinMediumLabelSid", win32security.SYSTEM_MANDATORY_LABEL_NO_WRITE_UP)
     _label(suite_root, "WinLowLabelSid", 0)
-    with pytest.raises(RuntimeError, match="unsafe mandatory label"):
+    with pytest.raises(RuntimeError, match="unsafe mandatory label") as exc_dir:
         run_isolated([sys.executable, "-c", "pass"], cwd=tmp_path, timeout=10, protected_paths=[target])
+    assert "parent directory suite_root" in str(exc_dir.value)
+    assert "(OI)(CI)M" in str(exc_dir.value)
     missing = sub / "not-yet-created.txt"
     with pytest.raises(RuntimeError, match="unsafe mandatory label"):
         run_isolated([sys.executable, "-c", "pass"], cwd=tmp_path, timeout=10, protected_paths=[missing])

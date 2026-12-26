@@ -370,6 +370,7 @@ def schema_check(config=None):
                 "detail": "%d store(s); pending migrations=%d" % (
                     len(records), pending
                 ),
+                "hint": "python -m sonder_runtime migrate",
             }
         return {
             "status": STATUS_OK,
@@ -423,7 +424,11 @@ def backup_check(config=None, *, max_age_hours: float = 48.0):
             return _skip("backup history unavailable (%s)" % exc.__class__.__name__)
 
         if row is None:
-            return {"status": STATUS_WARN, "detail": "no backups have been created yet"}
+            return {
+                "status": STATUS_WARN,
+                "detail": "no backups have been created yet",
+                "hint": "python -m sonder_runtime backup create",
+            }
         backup_id, completed_at_utc, run_status, error_code = row
         if run_status == "running":
             return {
@@ -453,6 +458,7 @@ def backup_check(config=None, *, max_age_hours: float = 48.0):
                 "status": STATUS_WARN,
                 "detail": "latest verified backup is %.1fh old (limit %.0fh)"
                 % (age_hours, max_age_hours),
+                "hint": "python -m sonder_runtime backup create",
             }
         return {
             "status": STATUS_OK,

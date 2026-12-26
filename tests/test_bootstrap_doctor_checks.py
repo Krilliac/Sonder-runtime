@@ -30,6 +30,7 @@ def test_summarize_self_heal_warns_when_all_findings_are_repairable():
     assert summarize_self_heal(lambda _path: issues, "state.sqlite") == {
         "status": "warn",
         "detail": "2 issue(s), 2 repairable",
+        "hint": "self_heal_repair",
     }
 
 
@@ -39,6 +40,7 @@ def test_summarize_self_heal_fails_when_any_finding_is_not_repairable():
     assert summarize_self_heal(lambda _path: issues, "state.sqlite") == {
         "status": "fail",
         "detail": "2 issue(s), 1 repairable",
+        "hint": "self_heal_repair",
     }
 
 
@@ -76,7 +78,11 @@ def test_summarize_memory_quality_closes_connection_and_reports_severity():
         "memory.sqlite",
     )
 
-    assert result == {"status": "fail", "detail": "8 lessons, 1 severe issue(s)"}
+    assert result == {
+        "status": "fail",
+        "detail": "8 lessons, 1 severe issue(s)",
+        "hint": "memory_privacy_review",
+    }
     assert seen == ["memory.sqlite"]
     assert connection.closed
 
