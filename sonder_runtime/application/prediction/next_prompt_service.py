@@ -8,7 +8,11 @@ from __future__ import annotations
 import threading
 from collections import OrderedDict
 from collections.abc import Callable, Iterable, Sequence
-from typing import Protocol
+from contextlib import nullcontext
+from dataclasses import dataclass
+from typing import Any, ContextManager, Protocol, TypeVar, cast, overload
+
+_T = TypeVar("_T")
 
 from sonder_runtime.domain.ctw_next_prompt import state_id
 from sonder_runtime.domain.factored_ctw_planner import (
@@ -47,7 +51,30 @@ from sonder_runtime.domain.next_prompt import (
     sanitize_prompt_candidate,
     sanitize_transition_prompt,
 )
+from sonder_runtime.domain.p6_predictor import (
+    Inventory as P6Inventory,
+    Outcome as P6Outcome,
+    P6Predictor,
+    P6_MAGIC,
+    Stamp as P6Stamp,
+    TaskHint as P6TaskHint,
+)
 from sonder_runtime.domain.security.redaction import REDACTED
+
+
+@dataclass
+class _ScopeState:
+    """Unified per-scope P5 predictor and revision state (RT-15I-03).
+
+    Keeping ``current_rev``, ``saved_rev``, and ``in_flight_saves`` together
+    prevents independent LRU eviction from leaving a saved-only entry behind.
+    """
+
+    predictor: P5TargetPredictor
+    context: tuple[Signal, ...] = ()
+    current_rev: int = 0
+    saved_rev: int = 0
+    in_flight_saves: int = 0
 
 
 class NextPromptStore(Protocol):
@@ -75,6 +102,7 @@ class NextPromptService:
         p5_cutoffs: tuple[float, float, float, float] = (1.0, 1.0, 1.0, 1.0),
         max_p5_scopes: int = 32,
         allow_cross_project_prompts: bool = False,
+        enable_p6: bool = False,
     ) -> None:
         self._store = store
         self._redactor = redactor
@@ -87,6 +115,7 @@ class NextPromptService:
         )
         self._clock = clock
         self._allow_cross_project_prompts = bool(allow_cross_project_prompts)
+        self._enable_p6 = bool(enable_p6)
         self._factored_planner = (
             factored_planner if factored_planner is not None else P4ConformalCtwPlanner()
         )
@@ -94,14 +123,89 @@ class NextPromptService:
         self._p5_frozen = p5_frozen
         self._p5_cutoffs = tuple(p5_cutoffs)
         self._max_p5_scopes = max(1, min(64, int(max_p5_scopes)))
-        # Strictly isolate P5 target rings per project scope (F06).
-        self._p5_by_scope: OrderedDict[str, P5TargetPredictor] = OrderedDict()
-        self._p5_context_by_scope: dict[str, tuple[Signal, ...]] = {}
-        self._p5_rev_by_scope: OrderedDict[str, int] = OrderedDict()
-        self._p5_saved_rev_by_scope: OrderedDict[str, int] = OrderedDict()
-        self._max_p5_rev_entries = max(64, self._max_p5_scopes * 4)
+        # Strictly isolate P5 target rings and unified revision state per scope (F06, RT-15I-03).
+        self._p5_states: OrderedDict[str, _ScopeState] = OrderedDict()
         self._p5_save_lock = threading.Lock()
         self._planner_lock = threading.RLock()
+
+    @property
+    def _p5_by_scope(self) -> dict[str, P5TargetPredictor]:
+        """Compatibility view exposing predictors inside the unified state table."""
+        return {k: st.predictor for k, st in self._p5_states.items()}
+
+    @property
+    def _p5_context_by_scope(self) -> dict[str, tuple[Signal, ...]]:
+        """Compatibility mapping backed directly by ``_p5_states`` (no split state)."""
+        states = self._p5_states
+
+        class _ContextView(dict[str, tuple[Signal, ...]]):
+            def __getitem__(self, key: str) -> tuple[Signal, ...]:
+                return states[key].context
+
+            def __setitem__(self, key: str, value: tuple[Signal, ...]) -> None:
+                if key in states:
+                    states[key].context = value
+                else:
+                    states[key] = _ScopeState(
+                        predictor=P5TargetPredictor(allow_proactive_suggestion=False),
+                        context=value,
+                    )
+
+            @overload
+            def get(self, key: str, default: None = None, /) -> tuple[Signal, ...] | None: ...
+
+            @overload
+            def get(self, key: str, default: tuple[Signal, ...], /) -> tuple[Signal, ...]: ...
+
+            @overload
+            def get(self, key: str, default: _T, /) -> tuple[Signal, ...] | _T: ...
+
+            def get(self, key: str, default: Any = None, /) -> Any:
+                st = states.get(key)
+                return st.context if st is not None else default
+
+            @overload
+            def pop(self, key: str, /) -> tuple[Signal, ...]: ...
+
+            @overload
+            def pop(self, key: str, default: tuple[Signal, ...], /) -> tuple[Signal, ...]: ...
+
+            @overload
+            def pop(self, key: str, default: _T, /) -> tuple[Signal, ...] | _T: ...
+
+            def pop(self, key: str, *args: Any) -> Any:
+                st = states.get(key)
+                if st is not None:
+                    old = st.context
+                    st.context = ()
+                    return old
+                if args:
+                    return args[0]
+                raise KeyError(key)
+
+        return _ContextView({k: st.context for k, st in states.items() if st.context})
+
+    def _scope_lock_cm(self, scope_id: str) -> ContextManager[object]:
+        if self._store is None or not scope_id:
+            return nullcontext()
+        locker = getattr(self._store, "scope_lock", None)
+        if callable(locker):
+            return cast(ContextManager[object], locker(scope_id))
+        return nullcontext()
+
+    def _evict_if_needed_locked(self, *, protect: str = "") -> None:
+        """Evict the oldest idle scope; never evict one with an in-flight save."""
+        if len(self._p5_states) < self._max_p5_scopes:
+            return
+        for candidate in list(self._p5_states):
+            if len(self._p5_states) < self._max_p5_scopes:
+                break
+            if candidate == protect:
+                continue
+            state = self._p5_states[candidate]
+            if state.in_flight_saves > 0:
+                continue
+            del self._p5_states[candidate]
 
     def _load_p5_snapshot_bytes(self, scope_id: str) -> bytes | None:
         if self._store is None or not scope_id:
@@ -115,6 +219,29 @@ class NextPromptService:
             return None
         return raw if isinstance(raw, bytes) and raw else None
 
+    def _load_p6_snapshot_bytes(self, scope_id: str) -> bytes | None:
+        if self._store is None or not scope_id:
+            return None
+        loader = getattr(self._store, "load_p6_snapshot", None)
+        if not callable(loader):
+            return None
+        try:
+            raw = loader(scope_id)
+        except Exception:  # noqa: BLE001 - fail closed on persistence read errors
+            return None
+        return raw if isinstance(raw, bytes) and raw else None
+
+    def _save_p6_snapshot_bytes(self, scope_id: str, raw: bytes) -> bool:
+        if self._store is None or not scope_id or not raw:
+            return False
+        saver = getattr(self._store, "save_p6_snapshot", None)
+        if not callable(saver):
+            return False
+        try:
+            return bool(saver(scope_id, raw))
+        except (OSError, ValueError):
+            return False
+
     def _save_p5_snapshot_bytes(self, scope_id: str, rev: int, raw: bytes) -> bool:
         if self._store is None or not scope_id or not raw:
             return False
@@ -122,21 +249,25 @@ class NextPromptService:
         if not callable(saver):
             return False
         with self._p5_save_lock:
-            if rev <= self._p5_saved_rev_by_scope.get(scope_id, 0):
-                return True
+            with self._planner_lock:
+                state = self._p5_states.get(scope_id)
+                if state is not None and rev <= state.saved_rev:
+                    return True
             try:
                 saved = bool(saver(scope_id, raw))
             except (OSError, ValueError):
                 return False
             if saved:
-                self._p5_saved_rev_by_scope[scope_id] = rev
-                self._p5_saved_rev_by_scope.move_to_end(scope_id)
-                while len(self._p5_saved_rev_by_scope) > self._max_p5_rev_entries:
-                    self._p5_saved_rev_by_scope.popitem(last=False)
+                with self._planner_lock:
+                    # Only update unified state if the scope is still tracked; never
+                    # recreate a saved-only entry after eviction (RT-15I-03).
+                    current_state = self._p5_states.get(scope_id)
+                    if current_state is not None and rev > current_state.saved_rev:
+                        current_state.saved_rev = rev
             return saved
 
     def _ensure_p5_restored_locked(self, scope_id: str) -> None:
-        if not scope_id or scope_id in self._p5_by_scope:
+        if not scope_id or scope_id in self._p5_states:
             return
         raw = self._load_p5_snapshot_bytes(scope_id)
         if raw is None:
@@ -144,13 +275,11 @@ class NextPromptService:
         self.restore_p5_snapshot(scope_id, raw)
 
     def _get_p5_locked(self, scope_id: str) -> P5TargetPredictor:
-        predictor = self._p5_by_scope.get(scope_id)
-        if predictor is not None:
-            self._p5_by_scope.move_to_end(scope_id)
-            return predictor
-        while len(self._p5_by_scope) >= self._max_p5_scopes:
-            evicted_scope, _ = self._p5_by_scope.popitem(last=False)
-            self._p5_context_by_scope.pop(evicted_scope, None)
+        state = self._p5_states.get(scope_id)
+        if state is not None:
+            self._p5_states.move_to_end(scope_id)
+            return state.predictor
+        self._evict_if_needed_locked(protect=scope_id)
         # POLICY BOUNDARY: allow_proactive_suggestion stays False permanently.
         # P4ConformalCtwPlanner remains the strict proactive prefetch gate.
         predictor = P5TargetPredictor(
@@ -158,8 +287,75 @@ class NextPromptService:
             self._p5_cutoffs,
             allow_proactive_suggestion=False,
         )
-        self._p5_by_scope[scope_id] = predictor
+        self._p5_states[scope_id] = _ScopeState(predictor=predictor)
         return predictor
+
+    def load_p6_predictor(self, scope_id: str, inventory: P6Inventory) -> P6Predictor:
+        """Load scoped ``P6S1`` predictor or migrate verified same-scope ``P5S3`` without mutating it."""
+        if inventory.scope != scope_id:
+            raise ValueError("inventory scope mismatch")
+        raw_p6 = self._load_p6_snapshot_bytes(scope_id)
+        if raw_p6 is not None:
+            # Corrupt P6S1 MUST fail closed instead of silently falling back to older P5S3.
+            if raw_p6[:4] != P6_MAGIC:
+                raise ValueError("corrupt P6 snapshot header")
+            return P6Predictor.loads(raw_p6, inventory)
+        raw_p5 = self._load_p5_snapshot_bytes(scope_id)
+        if raw_p5 is not None and raw_p5[:4] == b"P5S3":
+            return P6Predictor.loads(raw_p5, inventory, legacy_scope=scope_id)
+        return P6Predictor(inventory, fit=self._p5_frozen)
+
+    def save_p6_predictor(self, predictor: P6Predictor) -> bool:
+        """Persist scoped ``P6S1`` snapshot under the separate ``p6_snapshots`` namespace."""
+        if not self._enable_p6:
+            return False
+        raw = predictor.dumps()
+        return self._save_p6_snapshot_bytes(predictor.inventory.scope, raw)
+
+    def forecast_p6_passive(
+        self,
+        predictor: P6Predictor,
+        ctx: TurnContext,
+        *,
+        stamp: P6Stamp,
+        workspace: WorkspaceSignal = EMPTY,
+        outcome: P6Outcome | None = None,
+        task_hint: P6TaskHint | None = None,
+        frontier_kind: str | None = None,
+        ready_nodes: Sequence[str] = (),
+        ci_action: str | None = None,
+        retry_used: bool = False,
+        history: Sequence[Signal] = (),
+    ) -> dict[str, object]:
+        """Passive P6 overlay ranking — ``prefetch`` and ``suggestion`` are always ``None``."""
+        if not self._enable_p6:
+            return {"enabled": False, "top": [], "basis": "disabled", "prefetch": None, "suggestion": None}
+        sig = self._build_signal(
+            ctx,
+            frontier_kind=frontier_kind,
+            ready_nodes=ready_nodes,
+            ci_action=ci_action,
+            retry_used=retry_used,
+        )
+        full_ctx = self._compose_context(sig, history, ())
+        try:
+            predictor.refresh(stamp.scope, workspace)
+            result = predictor.predict(full_ctx, stamp, outcome=outcome, task=task_hint)
+            commands = predictor.commands(result)
+        finally:
+            predictor.refresh(stamp.scope)
+        return {
+            "enabled": True,
+            "basis": result.basis,
+            "commands": [{"action": a, "slot": s} for a, s in commands],
+            "top": [
+                {"score": round(w, 6), "action": P4_ACTIONS[a], "target": name}
+                for w, a, name in result.top
+            ],
+            "shadow": result.shadow,
+            "prefetch": None,
+            "suggestion": None,
+        }
 
     def _build_signal(
         self,
@@ -221,14 +417,17 @@ class NextPromptService:
         inputs = (*workspace.dirty, workspace.failure, workspace.branch)
         if not scope_id or any(x and not self._validate_target_slot(x) for x in inputs):
             workspace = EMPTY
-        predictor = self._p5_by_scope.get(scope_id)
-        if predictor is None:
+        state = self._p5_states.get(scope_id)
+        if state is None:
             if not (workspace.dirty or workspace.failure):
                 return (), None
             predictor = P5TargetPredictor(self._p5_frozen, self._p5_cutoffs)
+            stored_ctx: tuple[Signal, ...] = ()
         else:
-            self._p5_by_scope.move_to_end(scope_id)
-        ctx = self._compose_context(sig, history, self._p5_context_by_scope.get(scope_id, ()))
+            self._p5_states.move_to_end(scope_id)
+            predictor = state.predictor
+            stored_ctx = state.context
+        ctx = self._compose_context(sig, history, stored_ctx)
         try:
             predictor.refresh(workspace)
             if action is None and sig.incident == 3:
@@ -322,25 +521,49 @@ class NextPromptService:
         )
         snapshot_to_save: bytes | None = None
         snapshot_rev = 0
-        with self._planner_lock:
-            self._ensure_p5_restored_locked(scope_id)
-            predictor = self._get_p5_locked(scope_id)
-            stored = self._p5_context_by_scope.get(scope_id, ())
-            context = self._compose_context(sig, (), stored)
-            try:
-                predictor.observe(context, action, target)
-            except ValueError:
-                return False
-            self._p5_context_by_scope[scope_id] = context
-            if self._store is not None and scope_id:
-                snapshot_rev = self._p5_rev_by_scope.get(scope_id, 0) + 1
-                self._p5_rev_by_scope[scope_id] = snapshot_rev
-                self._p5_rev_by_scope.move_to_end(scope_id)
-                while len(self._p5_rev_by_scope) > self._max_p5_rev_entries:
-                    self._p5_rev_by_scope.popitem(last=False)
-                snapshot_to_save = predictor.dumps()
+        pinned_state: _ScopeState | None = None
+        has_cross_lock = self._store is not None and bool(scope_id) and callable(getattr(self._store, "scope_lock", None))
+        with self._scope_lock_cm(scope_id) if has_cross_lock else nullcontext():
+            with self._planner_lock:
+                if has_cross_lock:
+                    # Reload latest durable snapshot under the cross-instance lock (RT-15I-02),
+                    # preserving existing in-memory context.
+                    latest_raw = self._load_p5_snapshot_bytes(scope_id)
+                    if latest_raw is not None:
+                        self.restore_p5_snapshot(scope_id, latest_raw, preserve_context=True)
+                else:
+                    self._ensure_p5_restored_locked(scope_id)
+                predictor = self._get_p5_locked(scope_id)
+                state = self._p5_states[scope_id]
+                context = self._compose_context(sig, (), state.context)
+                try:
+                    predictor.observe(context, action, target)
+                except ValueError:
+                    return False
+                state.context = context
+                if self._store is not None and scope_id:
+                    state.current_rev += 1
+                    snapshot_rev = state.current_rev
+                    state.in_flight_saves += 1
+                    pinned_state = state
+                    snapshot_to_save = predictor.dumps()
+            if has_cross_lock and snapshot_to_save is not None:
+                try:
+                    saved = self._save_p5_snapshot_bytes(scope_id, snapshot_rev, snapshot_to_save)
+                finally:
+                    with self._planner_lock:
+                        if pinned_state is not None and pinned_state.in_flight_saves > 0:
+                            pinned_state.in_flight_saves -= 1
+                if require_persistence and not saved:
+                    return False
+                return True
         if snapshot_to_save is not None:
-            saved = self._save_p5_snapshot_bytes(scope_id, snapshot_rev, snapshot_to_save)
+            try:
+                saved = self._save_p5_snapshot_bytes(scope_id, snapshot_rev, snapshot_to_save)
+            finally:
+                with self._planner_lock:
+                    if pinned_state is not None and pinned_state.in_flight_saves > 0:
+                        pinned_state.in_flight_saves -= 1
             if require_persistence and not saved:
                 return False
         elif require_persistence:
@@ -350,12 +573,14 @@ class NextPromptService:
     def p5_snapshot(self, scope_id: str) -> bytes | None:
         """Export bounded SHA-256-checked P5 binary snapshot (P5S3 <= 38,884 B; legacy P5S2 <= 46,959 B)."""
         with self._planner_lock:
-            predictor = self._p5_by_scope.get(scope_id)
-            if predictor is None:
+            state = self._p5_states.get(scope_id)
+            if state is None:
                 return None
-            return predictor.dumps()
+            return state.predictor.dumps()
 
-    def restore_p5_snapshot(self, scope_id: str, raw: bytes) -> bool:
+    def restore_p5_snapshot(
+        self, scope_id: str, raw: bytes, *, preserve_context: bool = False
+    ) -> bool:
         """Restore a validated P5 binary snapshot into one isolated project scope."""
         if not isinstance(scope_id, str):
             return False
@@ -367,12 +592,16 @@ class NextPromptService:
         except ValueError:
             return False
         with self._planner_lock:
-            while len(self._p5_by_scope) >= self._max_p5_scopes and eff_scope not in self._p5_by_scope:
-                evicted_scope, _ = self._p5_by_scope.popitem(last=False)
-                self._p5_context_by_scope.pop(evicted_scope, None)
-            self._p5_by_scope[eff_scope] = predictor
-            self._p5_by_scope.move_to_end(eff_scope)
-            self._p5_context_by_scope.pop(eff_scope, None)
+            existing = self._p5_states.get(eff_scope)
+            if existing is not None:
+                existing.predictor = predictor
+                if not preserve_context:
+                    existing.context = ()
+                self._p5_states.move_to_end(eff_scope)
+            else:
+                self._evict_if_needed_locked(protect=eff_scope)
+                self._p5_states[eff_scope] = _ScopeState(predictor=predictor)
+                self._p5_states.move_to_end(eff_scope)
         return True
 
     def forecast_action(

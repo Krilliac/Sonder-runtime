@@ -877,6 +877,60 @@ class P4ConformalCtwPlanner:
         base, kappa, _ = self._base(p4_cell(history[-1], edges[1] >> 8), edges[0] % 256 == _PAD)
         return base, kappa
 
+    def read_only_base_row(self, key: int) -> Vector:
+        """Return the read-only non-cold prior vector for one P4 cell key (0..79)."""
+        _require(type(key) is int and 0 <= key < len(self.frozen.rows))
+        return self._base(key, False)[0]
+
+    def read_only_root_terms(self) -> tuple[tuple[float, ...], float, float]:
+        """Return immutable ``(partial_probs, remainder, prior_mass)`` for the CTW root."""
+        root = self._root
+        weight = root.stop()
+        scale = weight / (root.total + _P4_MASS)
+        remainder = 1.0 - weight
+        prior_mass = scale * _P4_MASS
+        partial = [0.0] * self.k
+        for i, count in root.counts.items():
+            partial[i] = scale * count
+        return tuple(partial), remainder, prior_mass
+
+    def read_only_probabilities(
+        self,
+        history: Context,
+        *,
+        base_rows: tuple[Vector, ...] | list[Vector],
+        root_partial: tuple[float, ...],
+        root_remainder: float,
+        root_prior: float,
+    ) -> Vector:
+        """Evaluate depth-5 CTW action probabilities using a caller-held read cache.
+
+        Read-only: never mutates tree nodes, LRU leaves, or session counters.
+        """
+        if not history:
+            raise ValueError("empty history")
+        edges = context_edges_p4(history, memory=self.frozen.memory)
+        base = base_rows[p4_cell(history[-1], edges[1] >> 8)]
+        p = list(root_partial)
+        remain = root_remainder
+        prior = root_prior
+        node = self._root
+        for edge in edges:
+            child = node.children.get(edge)
+            if child is None:
+                prior += remain
+                break
+            node = child
+            weight = remain * node.stop()
+            remain -= weight
+            scale = weight / (node.total + _P4_MASS)
+            prior += scale * _P4_MASS
+            for i, count in node.counts.items():
+                p[i] += scale * count
+        for i, probability in enumerate(base):
+            p[i] += prior * probability
+        return tuple(p)
+
     def predict(self, history: Context) -> Plan:
         if not history:
             raise ValueError("empty history")

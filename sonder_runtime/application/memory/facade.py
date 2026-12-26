@@ -45,6 +45,7 @@ class MemoryLearningFacade:
         self._recall = recall_service
         self.policy = policy or MemoryPolicy()
         self._procedural_learning = procedural_learning or ProceduralLearningService()
+        self.last_promotion_preview_overflow: bool = False
 
     def recall(self, task: str, **options) -> list[str]:
         """Recall through the injected application service and bounded store."""
@@ -110,28 +111,55 @@ class MemoryLearningFacade:
         *,
         project: str,
         owner_id: str | None = None,
+        allow_all_owners: bool = False,
         now: datetime | None = None,
     ) -> list[PromotionCandidate]:
-        """Read-only query of real ``verifier_observations`` receipts evaluated for promotion."""
+        """Read-only query of real ``verifier_observations`` receipts evaluated for promotion.
+
+        Ordinary previews require a non-empty authenticated ``owner_id`` principal.
+        Cross-owner administrative previews must pass ``allow_all_owners=True`` and
+        still partition evidence by ``(principal_id, subject, content)`` so one
+        principal's failures can never suppress another principal's candidate.
+        """
         if not project:
             return []
+        eff_owner = owner_id.strip() if isinstance(owner_id, str) else ""
+        if not eff_owner and not allow_all_owners:
+            return []
+        query_owner: str | None = eff_owner if eff_owner else None
+        self.last_promotion_preview_overflow = False
         with self._unit_of_work() as scope:
             repo = getattr(scope, "verifier_observations", None)
             if repo is None:
                 return []
-            scoped_list = getattr(repo, "list_for_project", None)
-            if callable(scoped_list):
-                pairs = scoped_list(project, principal_id=owner_id)
+            paged_list = getattr(repo, "list_for_project_with_overflow", None)
+            if callable(paged_list):
+                pairs, overflow = paged_list(project, principal_id=query_owner)
+                self.last_promotion_preview_overflow = bool(overflow)
+                if overflow:
+                    import logging
+
+                    logging.getLogger(__name__).warning(
+                        "promotion preview truncated for project=%s (row limit hit)", project
+                    )
             else:
-                list_pairs = getattr(repo, "list_pairs", None)
-                if not callable(list_pairs):
-                    return []
-                pairs = list_pairs()
-        groups: dict[tuple[str, str], tuple[str, list[Evidence], list[Contradiction], datetime, datetime]] = {}
+                scoped_list = getattr(repo, "list_for_project", None)
+                if callable(scoped_list):
+                    pairs = scoped_list(project, principal_id=query_owner)
+                    self.last_promotion_preview_overflow = bool(getattr(repo, "last_overflow", False))
+                else:
+                    list_pairs = getattr(repo, "list_pairs", None)
+                    if not callable(list_pairs):
+                        return []
+                    pairs = list_pairs()
+        groups: dict[tuple[str, str, str], tuple[str, list[Evidence], list[Contradiction], datetime, datetime]] = {}
         for receipt, observation in pairs:
             if getattr(receipt, "project_scope", None) != project:
                 continue
-            if owner_id is not None and getattr(receipt, "principal_id", None) != owner_id:
+            principal = str(getattr(receipt, "principal_id", "") or "")
+            if query_owner is not None and principal != query_owner:
+                continue
+            if not principal and not allow_all_owners:
                 continue
             outcome = getattr(receipt, "verifier_outcome", "")
             subject = getattr(receipt, "subject_digest", "")
@@ -141,7 +169,7 @@ class MemoryLearningFacade:
             receipt_id = getattr(receipt, "receipt_id", "")
             if not subject or not content or not obs_id or not isinstance(obs_ts, datetime) or not receipt_id:
                 continue
-            key = (subject, content)
+            key = (principal, subject, content)
             entry = groups.get(key)
             if entry is None:
                 evs: list[Evidence] = []
@@ -184,7 +212,7 @@ class MemoryLearningFacade:
                 created_at=min_ts,
                 last_validated_at=max_ts,
             )
-            for (_subject, content), (first_id, evs, contras, min_ts, max_ts) in groups.items()
+            for (_principal, _subject, content), (first_id, evs, contras, min_ts, max_ts) in groups.items()
             if evs or contras
         )
         return self.promotion_candidates(typed, now=now)

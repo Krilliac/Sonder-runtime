@@ -112,15 +112,33 @@ class PressureGateway:
         self.admit(context)
         return self._inner.embed(texts, context, **kwargs)
 
+    def stream(self, request: ModelRequest, context: OperationContext, **kwargs: Any) -> Any:
+        inner_stream = getattr(self._inner, "stream", None)
+        if not callable(inner_stream):
+            raise AttributeError("stream")
+
+        def _guarded_stream() -> Any:
+            # Perform exactly one admission check immediately before transport execution.
+            self.admit(context)
+            source = inner_stream(request, context, **kwargs)
+            yield from source
+
+        return _guarded_stream()
+
+    _GUARDED_OPTIONAL_METHODS = frozenset(
+        {"generate_batch", "generate_strict_alias", "infill", "score", "rerank"}
+    )
+
     def __getattr__(self, name: str) -> Any:
         # Keep optional capabilities optional. Pool attachment walks _inner directly.
         if name.startswith("_") or name == "attach_ollama_pool":
             raise AttributeError(name)
         method = getattr(self._inner, name)
-        if name not in {"generate_batch", "generate_strict_alias", "infill", "score", "rerank"}:
-            return method
         if not callable(method):
             return method
+        if name not in self._GUARDED_OPTIONAL_METHODS:
+            # Fail closed: never forward unknown callable methods without admission.
+            raise AttributeError(name)
 
         def guarded(*args: Any, **kwargs: Any) -> object:
             index = 2 if name == "rerank" else 1

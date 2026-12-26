@@ -1033,6 +1033,44 @@ def cmd_status(args) -> int:
             history_view((), unavailable=True),
             scrub,
         )
+    if getattr(args, "next", False):
+        from sonder_runtime.application.lifecycle_hooks.reprompt_service import (
+            RePromptWakeupService,
+        )
+        from sonder_runtime.application.lifecycle_hooks.task_reprompt_hooks import (
+            ActionableNextView,
+            format_actionable_next_panel,
+        )
+
+        # Strictly read-only: never opens a second journal writer, peeks, acks, or advances epochs.
+        published = RePromptWakeupService.read_published_actionable_next(
+            status_home / "reprompt_journal.json"
+        )
+        if published is not None:
+            payload["actionable_next"] = {
+                "available": True,
+                "reason": str(published.get("reason") or "published_journal"),
+                "view": published["view"],
+                "panel": scrub(str(published["panel"])),
+            }
+        else:
+            empty_view = ActionableNextView(
+                active_ids=(),
+                ready_ids=(),
+                blocked_summary=(),
+                blocked_count=0,
+                dispatch_wave=(),
+                p6_commands=(),
+                watch_ids=(),
+                watch_count=0,
+                epochs=(0, 0, 0),
+            )
+            payload["actionable_next"] = {
+                "available": False,
+                "reason": "no_published_snapshot",
+                "view": empty_view.to_redacted_dict(),
+                "panel": scrub(format_actionable_next_panel(empty_view)),
+            }
     _emit(payload, as_json=args.json)
     return 0
 
@@ -3037,6 +3075,11 @@ def build_parser() -> argparse.ArgumentParser:
 
     p = sub.add_parser("status", help="local build/config/schema status")
     common(p)
+    p.add_argument(
+        "--next",
+        action="store_true",
+        help="include read-only redacted actionable-next summary (never mutates epochs or mailbox)",
+    )
     p.set_defaults(func=cmd_status)
 
     p = sub.add_parser(

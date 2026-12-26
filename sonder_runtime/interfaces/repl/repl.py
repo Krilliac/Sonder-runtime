@@ -900,6 +900,54 @@ def _repl_console_owner():
     return "rc-" + hashlib.sha256(material.encode("utf-8")).hexdigest()
 
 
+def _repl_is_promotions_admin() -> bool:
+    """Explicit opt-in admin authorization for cross-owner ``/promotions --all``."""
+    return False
+
+
+def _repl_promotions_command(
+    arg: str,
+    *,
+    project: str,
+    preview_fn: object,
+    authenticated_owner: str,
+    is_admin: bool = False,
+) -> str:
+    """Handle ``/promotions`` strictly bound to the authenticated owner (RT-15I-01)."""
+    if not callable(preview_fn):
+        return "promotion candidates: unavailable"
+    raw_arg = arg.strip()
+    eff_project = project or ""
+    if raw_arg == "--all":
+        if not is_admin:
+            return "refused: cross-owner /promotions --all requires explicit admin authorization"
+        candidates = preview_fn(
+            project=eff_project,
+            owner_id=None,
+            allow_all_owners=True,
+        )
+    elif raw_arg:
+        return "usage: /promotions [--all] (ordinary previews are bound to the authenticated console owner)"
+    else:
+        if not authenticated_owner:
+            return "promotion candidates: unavailable (no authenticated owner)"
+        candidates = preview_fn(
+            project=eff_project,
+            owner_id=authenticated_owner,
+        )
+    if not candidates:
+        return f"promotion candidates ({eff_project or 'default'}): none"
+    lines = [f"promotion candidates ({eff_project or 'default'}):"]
+    for cand in candidates[:20]:
+        lines.append(
+            f"  - {cand.memory_id} [{cand.label.value}] "
+            f"score={cand.evidence_score:.2f} "
+            f"support={cand.support_count} "
+            f"contradictions={cand.contradiction_count}"
+        )
+    return "\n".join(lines)
+
+
 def _repl_autopilot_owner(cmd, arg):
     """The owner to pass for one ``/autopilot`` or ``/mission`` line, or None."""
     words = str(arg or "").split(None, 1)
@@ -4103,7 +4151,11 @@ def main(*, machine_output=False):
         except Exception:  # noqa: BLE001 - fail closed without config redactor for reads and writes
             redactor = Redactor()
             return NextPromptService(store=None, redactor=redactor.redact)
-        return NextPromptService(store=JsonNextPromptStore(redactor=redactor), redactor=redactor.redact)
+        return NextPromptService(
+            store=JsonNextPromptStore(redactor=redactor),
+            redactor=redactor.redact,
+            enable_p6=(os.environ.get("SONDER_ENABLE_P6") == "1"),
+        )
 
     def _record_next_turn(prompt_text, tool_name="", outcome="ok"):
         try:
@@ -5209,7 +5261,13 @@ def main(*, machine_output=False):
                         _emit(_mode_command(arg.strip()))
                     elif cmd in ("/todo", "/task", "/tasks"):
                         text = arg.strip()
-                        if not text or text.lower() in ("list", "ls"):
+                        if text.lower() in ("--next", "next"):
+                            from sonder_runtime.domain.security.redaction import redact_text
+
+                            snap = reprompt_service.actionable_next_snapshot()
+                            panel = str(snap.get("panel") or "Sonder actionable next\nStatus unavailable")
+                            _emit(redact_text(panel))
+                        elif not text or text.lower() in ("list", "ls"):
                             _emit(server.task_list(project=project))
                         else:
                             action, _, rest = text.partition(" ")
@@ -5277,25 +5335,15 @@ def main(*, machine_output=False):
                         app_graph = built_default_app()
                         mem_facade = getattr(app_graph, "memory", None)
                         preview_fn = getattr(mem_facade, "preview_stored_promotion_candidates", None)
-                        if not callable(preview_fn):
-                            _emit("promotion candidates: unavailable")
-                        else:
-                            # Read-only owner/project-scoped query; leaves durable memory unchanged.
-                            eff_project = project or ""
-                            eff_owner = arg.strip() or None
-                            candidates = preview_fn(project=eff_project, owner_id=eff_owner)
-                            if not candidates:
-                                _emit(f"promotion candidates ({eff_project or 'default'}): none")
-                            else:
-                                lines = [f"promotion candidates ({eff_project or 'default'}):"]
-                                for cand in candidates[:20]:
-                                    lines.append(
-                                        f"  - {cand.memory_id} [{cand.label.value}] "
-                                        f"score={cand.evidence_score:.2f} "
-                                        f"support={cand.support_count} "
-                                        f"contradictions={cand.contradiction_count}"
-                                    )
-                                _emit("\n".join(lines))
+                        _emit(
+                            _repl_promotions_command(
+                                arg,
+                                project=project or "",
+                                preview_fn=preview_fn,
+                                authenticated_owner=_repl_console_owner(),
+                                is_admin=_repl_is_promotions_admin(),
+                            )
+                        )
                     elif cmd in ("/privacy", "/privacyreview", "/privacyfix", "/embeddings", "/embedfix"):
                         _emit(server.control_command(line, session=session_id, project=project))
                     elif cmd in ("/emotion", "/emotions", "/vectors", "/mood"):

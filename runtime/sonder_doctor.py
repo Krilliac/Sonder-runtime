@@ -1528,12 +1528,13 @@ def _format_gpu_entry(device: Mapping[str, object]) -> str:
 
 
 def gpu_inventory_payload(*, discover_fn=None) -> dict[str, object]:
-    """Return a zero-VRAM, F09-scrubbed discrete + UMA iGPU inventory payload."""
+    """Return passive GPU inventory. Worker admission is broker-owned."""
     if discover_fn is None:
         from sonder_runtime.adapters.accelerators.gpu_probe import discover_gpus
 
-        discover_fn = discover_gpus
-    raw_devices = tuple(discover_fn() or ())
+        raw_devices = tuple(discover_gpus(enrich_nvidia=False) or ())
+    else:
+        raw_devices = tuple(discover_fn() or ())
     devices: list[dict[str, object]] = []
     for raw in raw_devices:
         mapping = raw.to_dict() if hasattr(raw, "to_dict") else dict(raw)
@@ -1562,11 +1563,29 @@ def gpu_inventory_payload(*, discover_fn=None) -> dict[str, object]:
         )
     else:
         summary = "no discrete or integrated GPUs detected (CPU-only host)"
+    import os
+
+    igpu_activation: dict[str, object] = {"admitted": False, "reason": "inventory_only"}
+    if os.name == "posix" and os.path.isdir("/sys/class/drm") and os.path.isdir("/proc"):
+        try:
+            from sonder_runtime.adapters.accelerators.igpu_isolation_guard import (
+                detect_kfd_shared_render_locks,
+            )
+
+            lock_scan = detect_kfd_shared_render_locks("/proc", "/sys/class/drm")
+            igpu_activation = {
+                "admitted": False,
+                "kfd_training_lock_active": bool(lock_scan.get("blocked")),
+                "reason": "kfd_or_render_lock_active" if lock_scan.get("blocked") else "inventory_only",
+            }
+        except Exception:  # noqa: BLE001 - doctor remains passive on unexpected scan error
+            igpu_activation = {"admitted": False, "reason": "scan_unavailable"}
     return {
         "schema": "sonder.gpu-inventory.v1",
         "count": len(devices),
         "discrete_count": discrete_count,
         "uma_igpu_count": uma_count,
+        "igpu_activation": igpu_activation,
         "devices": devices,
         "summary": _scrub_control_chars(summary),
     }

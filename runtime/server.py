@@ -8269,11 +8269,14 @@ from sonder_runtime.application.tasks.account_scope import (
 
 
 def _task_service(conn):
+    from sonder_runtime.bootstrap.training import current_task_revision_port
+
     return task_use_cases.TaskService(
         task_state_adapter.LegacyTaskRepository(
             conn, default_account_scope=active_task_account_scope(),
         ),
         task_state_adapter.LegacyChecklistEventSink(activity_tracker.set_checklist),
+        revision_port=current_task_revision_port(),
     )
 
 

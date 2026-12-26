@@ -15,6 +15,11 @@ Delivers wakeups via a two-phase peek/commit mailbox:
 """
 from __future__ import annotations
 
+from typing import TYPE_CHECKING
+
+if TYPE_CHECKING:
+    from .task_reprompt_hooks import LedgerLike
+
 import hashlib
 import json
 import logging
@@ -511,6 +516,8 @@ class RePromptWakeupService:
         self._auto_watch_receipt_sink = auto_watch_receipt_sink
         self._auto_watch_ids: set[str] = set()
         self._auto_claims: tuple[str, ...] = ()
+        self._task_hooks: object | None = None
+        self._decoded_task_hooks_pending: object | None = None
         if self._journal is not None:
             self._init_or_recover_journal_locked()
         self._register_hooks()
@@ -547,6 +554,8 @@ class RePromptWakeupService:
         auto_claims: tuple[str, ...] | None = None,
         auto_watch_ids: AbstractSet[str] | None = None,
         anchor_digest: str | None = None,
+        task_hooks_override: object | None = None,
+        use_task_hooks_override: bool = False,
     ) -> dict[str, object]:
         eff_re = self._root_epoch if root_epoch is None else root_epoch
         eff_de = self._dag_epoch if dag_epoch is None else dag_epoch
@@ -617,7 +626,7 @@ class RePromptWakeupService:
                 "event": msg.event,
             })
 
-        return {
+        payload_out: dict[str, object] = {
             "scope": self._journal_scope,
             "root": eff_anchor,
             "epochs": {
@@ -632,6 +641,12 @@ class RePromptWakeupService:
             "sequence": eff_seq,
             "auto_claims": list(eff_claims),
         }
+        eff_hooks = task_hooks_override if use_task_hooks_override else self._task_hooks
+        if eff_hooks is not None:
+            to_payload = getattr(eff_hooks, "to_payload", None)
+            if callable(to_payload):
+                payload_out["task_hooks"] = to_payload()
+        return payload_out
 
     def _commit_journal_locked(self, payload: dict[str, object]) -> None:
         if self._journal is None:
@@ -664,10 +679,19 @@ class RePromptWakeupService:
         int,
         tuple[str, ...],
     ]:
-        data = _check_fields(
-            payload,
-            {"scope", "root", "epochs", "armed", "dag", "watches", "outbox", "sequence", "auto_claims"},
-        )
+        base_keys = {"scope", "root", "epochs", "armed", "dag", "watches", "outbox", "sequence", "auto_claims"}
+        self._decoded_task_hooks_pending = None
+        decoded_hooks: object | None = None
+        if "task_hooks" in payload:
+            data = _check_fields(payload, base_keys | {"task_hooks"})
+            from .task_reprompt_hooks import TaskRePromptHookBridge
+
+            try:
+                decoded_hooks = TaskRePromptHookBridge.from_payload(data["task_hooks"])
+            except ValueError as exc:
+                raise JournalError(f"invalid task_hooks section: {exc}") from exc
+        else:
+            data = _check_fields(payload, base_keys)
         expected_anchor = _root_anchor_digest(self._workspace_anchor)
         if data["scope"] != self._journal_scope or data["root"] != expected_anchor:
             raise JournalError("journal scope or workspace anchor mismatch")
@@ -861,6 +885,8 @@ class RePromptWakeupService:
             mailbox_seq[msg_id] = item_seq
         if not armed and any(item.event == "reprompt.armed" for item in mailbox):
             raise JournalError("disarmed journal cannot retain reprompt.armed outbox entries")
+        # Assign only after scope, root, epochs, watches, and outbox ALL validate cleanly.
+        self._decoded_task_hooks_pending = decoded_hooks
         return (
             root_ep,
             dag_ep,
@@ -905,6 +931,11 @@ class RePromptWakeupService:
         new_root_ep = _check_int(root_ep + 1)
         new_dag_ep = _check_int(dag_ep + 1)
         new_cancel_ep = _check_int(cancel_ep + 1)
+        recovered_hooks = self._decoded_task_hooks_pending
+        if recovered_hooks is not None:
+            sync_ep = getattr(recovered_hooks, "sync_recovery_epochs", None)
+            if callable(sync_ep):
+                sync_ep(new_root_ep, new_dag_ep, new_cancel_ep)
         restamped_meta: dict[str, tuple[int, int, int, str, bool, bool]] = {
             mid: (new_root_ep, new_dag_ep, new_cancel_ep, meta[3], meta[4], meta[5])
             for mid, meta in mailbox_meta.items()
@@ -925,8 +956,12 @@ class RePromptWakeupService:
             outbox_seq=seq,
             auto_claims=claims,
             auto_watch_ids=auto_ids,
+            task_hooks_override=recovered_hooks,
+            use_task_hooks_override=True,
         )
         self._commit_journal_locked(payload)
+        self._task_hooks = recovered_hooks
+        self._decoded_task_hooks_pending = None
         self._root_epoch = new_root_ep
         self._dag_epoch = new_dag_ep
         self._cancel_epoch = new_cancel_ep
@@ -957,6 +992,145 @@ class RePromptWakeupService:
     def outbox_sequence(self) -> int:
         with self._lock:
             return self._outbox_seq
+
+    def attach_task_hooks(self, project_id: str) -> object:
+        """Attach or return the single owner-locked ``TaskRePromptHookBridge``."""
+        from .task_reprompt_hooks import TaskRePromptHookBridge
+
+        with self._lock:
+            if self._task_hooks is None:
+                bridge = TaskRePromptHookBridge(project_id)
+                bridge.root_epoch = self._root_epoch
+                bridge.dag_epoch = self._dag_epoch
+                bridge.cancel_epoch = self._cancel_epoch
+                if self._journal is not None:
+                    payload = self._build_journal_payload_locked(
+                        task_hooks_override=bridge,
+                        use_task_hooks_override=True,
+                    )
+                    self._commit_journal_locked(payload)
+                self._task_hooks = bridge
+            return self._task_hooks
+
+    def actionable_next_snapshot(
+        self,
+        ledger: LedgerLike | None = None,
+        *,
+        p6_commands: Sequence[tuple[str, int]] = (),
+    ) -> dict[str, object]:
+        """Strictly read-only snapshot for ``/tasks --next`` and ``status --next``.
+
+        Never calls ``peek_idle_envelope``, ``ack_wakeup``, or mutates epochs.
+        """
+        from .task_reprompt_hooks import (
+            COMMANDS,
+            ActionableNextView,
+            TaskRePromptHookBridge,
+            _opaque,
+            format_actionable_next_panel,
+        )
+
+        with self._lock:
+            epochs = (self._root_epoch, self._dag_epoch, self._cancel_epoch)
+            hooks = self._task_hooks
+            if isinstance(hooks, TaskRePromptHookBridge):
+                view = hooks.snapshot_view(ledger, p6_commands=p6_commands)
+            else:
+                safe_cmds = tuple(
+                    (a, s)
+                    for a, s in p6_commands[:3]
+                    if a in COMMANDS and type(s) is int and 0 <= s <= 2047
+                )
+                view = ActionableNextView(
+                    active_ids=(),
+                    ready_ids=(),
+                    blocked_summary=(),
+                    blocked_count=0,
+                    dispatch_wave=(),
+                    p6_commands=safe_cmds,
+                    watch_ids=tuple(_opaque(wid)[:8] for wid in sorted(self._watches)[:4]),
+                    watch_count=len(self._watches),
+                    epochs=epochs,
+                )
+        return {
+            "view": view.to_redacted_dict(),
+            "panel": format_actionable_next_panel(view),
+            "epochs": epochs,
+        }
+
+    @staticmethod
+    def read_published_actionable_next(
+        journal_path: Path | str,
+        *,
+        ledger: LedgerLike | None = None,
+        p6_commands: Sequence[tuple[str, int]] = (),
+    ) -> dict[str, object] | None:
+        """Strictly read-only inspection of a persisted journal without opening a writer."""
+        from .task_reprompt_hooks import (
+            COMMANDS,
+            ActionableNextView,
+            TaskRePromptHookBridge,
+            _opaque,
+            format_actionable_next_panel,
+        )
+
+        target = Path(journal_path)
+        if not target.exists():
+            return None
+        try:
+            persisted = RePromptJournal(target).load()
+        except (JournalError, OSError, ValueError):
+            return None
+        if not isinstance(persisted, Mapping):
+            return None
+        raw_epochs = persisted.get("epochs")
+        if isinstance(raw_epochs, Mapping):
+            ep = (
+                int(raw_epochs.get("root_epoch", 0)) if type(raw_epochs.get("root_epoch", 0)) is int else 0,
+                int(raw_epochs.get("dag_epoch", 0)) if type(raw_epochs.get("dag_epoch", 0)) is int else 0,
+                int(raw_epochs.get("cancel_epoch", 0)) if type(raw_epochs.get("cancel_epoch", 0)) is int else 0,
+            )
+        else:
+            ep = (0, 0, 0)
+        safe_cmds = tuple(
+            (a, s)
+            for a, s in p6_commands[:3]
+            if a in COMMANDS and type(s) is int and 0 <= s <= 2047
+        )
+        raw_hooks = persisted.get("task_hooks")
+        if raw_hooks is not None:
+            try:
+                bridge = TaskRePromptHookBridge.from_payload(raw_hooks)
+            except ValueError:
+                return None
+            view = bridge.snapshot_view(ledger, p6_commands=safe_cmds)
+        else:
+            raw_watches = persisted.get("watches")
+            watch_ids: list[str] = []
+            if isinstance(raw_watches, list):
+                for entry in raw_watches:
+                    spec = entry.get("spec") if isinstance(entry, Mapping) else None
+                    wid = spec.get("watch_id") if isinstance(spec, Mapping) else None
+                    if isinstance(wid, str) and wid:
+                        watch_ids.append(_opaque(wid)[:8])
+            view = ActionableNextView(
+                active_ids=(),
+                ready_ids=(),
+                blocked_summary=(),
+                blocked_count=0,
+                dispatch_wave=(),
+                p6_commands=safe_cmds,
+                watch_ids=tuple(sorted(watch_ids)[:4]),
+                watch_count=len(watch_ids),
+                epochs=ep,
+            )
+        return {
+            "available": True,
+            "reason": "published_journal",
+            "view": view.to_redacted_dict(),
+            "panel": format_actionable_next_panel(view),
+            "epochs": ep,
+        }
 
     @property
     def hooks(self) -> LifecycleHookRegistry:
@@ -1218,6 +1392,17 @@ class RePromptWakeupService:
             self._tracker.resume(now=ts)
             return self._tracker.status_dict(now=ts)
 
+    def _clone_and_mutate_hooks_locked(self, action: str) -> object | None:
+        hooks = self._task_hooks
+        if hooks is None:
+            return None
+        clone_fn = getattr(hooks, "clone", None)
+        target = clone_fn() if callable(clone_fn) else hooks
+        mut_fn = getattr(target, action, None)
+        if callable(mut_fn):
+            mut_fn()
+        return target
+
     def cancel(self) -> dict[str, object]:
         with self._lock:
             new_cancel_ep = self._cancel_epoch + 1
@@ -1226,6 +1411,7 @@ class RePromptWakeupService:
                 if dag_copy is not None:
                     for wid in tuple(self._watches):
                         dag_copy.release(wid)
+                next_hooks = self._clone_and_mutate_hooks_locked("cancel")
                 payload = self._build_journal_payload_locked(
                     cancel_epoch=new_cancel_ep,
                     armed=False,
@@ -1236,8 +1422,11 @@ class RePromptWakeupService:
                     mailbox=(),
                     mailbox_meta={},
                     mailbox_seq={},
+                    task_hooks_override=next_hooks,
+                    use_task_hooks_override=True,
                 )
                 self._commit_journal_locked(payload)
+                self._task_hooks = next_hooks
                 self._tracker.cancel()
                 self._cancel_epoch = new_cancel_ep
                 self._dag = dag_copy
@@ -1257,6 +1446,10 @@ class RePromptWakeupService:
                 return self._status_with_planner_locked(now=self._now())
             self._tracker.cancel()
             self._cancel_epoch = new_cancel_ep
+            if self._task_hooks is not None:
+                cancel_fn = getattr(self._task_hooks, "cancel", None)
+                if callable(cancel_fn):
+                    cancel_fn()
             removed_auto_ids = set(self._auto_watch_ids)
             for wid in tuple(self._auto_watch_ids):
                 self._watches.pop(wid, None)
@@ -1404,6 +1597,7 @@ class RePromptWakeupService:
             if self._journal is not None:
                 kept_watches = {wid: ws for wid, ws in self._watches.items() if wid not in old_dag_ids}
                 kept_mono = {wid: tm for wid, tm in self._watch_mono.items() if wid not in old_dag_ids}
+                next_hooks = self._clone_and_mutate_hooks_locked("bump_dag")
                 payload = self._build_journal_payload_locked(
                     dag_epoch=new_dag_ep,
                     dag=dag,
@@ -1413,8 +1607,11 @@ class RePromptWakeupService:
                     mailbox=(),
                     mailbox_meta={},
                     mailbox_seq={},
+                    task_hooks_override=next_hooks,
+                    use_task_hooks_override=True,
                 )
                 self._commit_journal_locked(payload)
+                self._task_hooks = next_hooks
                 self._dag_epoch = new_dag_ep
                 self._watches = kept_watches
                 self._watch_mono = kept_mono
@@ -1432,6 +1629,10 @@ class RePromptWakeupService:
                 self._last_flake_probability = None
                 return dag.status_dict()
             self._dag_epoch = new_dag_ep
+            if self._task_hooks is not None:
+                bump_fn = getattr(self._task_hooks, "bump_dag", None)
+                if callable(bump_fn):
+                    bump_fn()
             for wid in old_dag_ids:
                 self._watches.pop(wid, None)
                 self._watch_mono.pop(wid, None)
@@ -1457,6 +1658,7 @@ class RePromptWakeupService:
             if self._journal is not None:
                 kept_watches = {wid: ws for wid, ws in self._watches.items() if wid not in old_dag_ids}
                 kept_mono = {wid: tm for wid, tm in self._watch_mono.items() if wid not in old_dag_ids}
+                next_hooks = self._clone_and_mutate_hooks_locked("bump_dag")
                 payload = self._build_journal_payload_locked(
                     dag_epoch=new_dag_ep,
                     dag=None,
@@ -1466,8 +1668,11 @@ class RePromptWakeupService:
                     mailbox=(),
                     mailbox_meta={},
                     mailbox_seq={},
+                    task_hooks_override=next_hooks,
+                    use_task_hooks_override=True,
                 )
                 self._commit_journal_locked(payload)
+                self._task_hooks = next_hooks
                 self._dag_epoch = new_dag_ep
                 self._watches = kept_watches
                 self._watch_mono = kept_mono
@@ -1485,6 +1690,10 @@ class RePromptWakeupService:
                 self._last_flake_probability = None
                 return
             self._dag_epoch = new_dag_ep
+            if self._task_hooks is not None:
+                bump_fn = getattr(self._task_hooks, "bump_dag", None)
+                if callable(bump_fn):
+                    bump_fn()
             for wid in old_dag_ids:
                 self._watches.pop(wid, None)
                 self._watch_mono.pop(wid, None)

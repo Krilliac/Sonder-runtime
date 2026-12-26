@@ -237,7 +237,8 @@ def run_next_prompt(arguments: Mapping[str, Any]) -> dict[str, Any]:
             else ""
         )
         store = JsonNextPromptStore(redactor=base_redactor)
-        service = NextPromptService(store=store, redactor=redact_fn)
+        enable_p6 = os.environ.get("SONDER_ENABLE_P6") == "1"
+        service = NextPromptService(store=store, redactor=redact_fn, enable_p6=enable_p6)
         ctx = TurnContext(last_prompt=safe_prompt, last_tool=safe_tool, outcome=outcome)
         preds = service.predict(ctx, top_k=top_k, secret_values=secret_values)
         raw_frontier = arguments.get("frontier_kind")

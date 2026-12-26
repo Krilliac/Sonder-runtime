@@ -397,19 +397,35 @@ def lesson_policy(application):
     return getattr(getattr(application, "memory", None), "policy", None)
 
 
-def _admit_lesson(text, interaction_id, policy=None):
+def _admit_lesson(
+    text,
+    interaction_id,
+    policy=None,
+    *,
+    quality_check=None,
+    existing_memories=(),
+):
     """Ask the memory policy to admit a lesson distilled from one interaction.
 
     A lesson is episodic memory: its provenance is the source interaction and
     its evidence is the outcome that triggered distillation.  No estimate of
     confidence exists on this path, so the class floor is declared.
     """
+    import os
+
+    eff_quality = (
+        bool(quality_check)
+        if quality_check is not None
+        else os.environ.get("SONDER_MEMORY_QUALITY_CHECK") == "1"
+    )
     return admit_memory_write(
         "episodic",
         content=text,
         provenance=(str(interaction_id or ""),),
         evidence_count=1,
         policy=policy,
+        quality_check=eff_quality,
+        existing_memories=existing_memories,
     )
 
 

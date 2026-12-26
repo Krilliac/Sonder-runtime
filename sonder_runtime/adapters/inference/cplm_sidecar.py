@@ -487,6 +487,174 @@ def _validate_rans_v1(
     }
 
 
+_FP32_MAX = 3.4028234e38
+_FP32_MIN_STD = 1e-12
+_CANONICAL_RICHGATE_6F_FEATURES = (
+    "intercept",
+    "base_novel_entropy",
+    "log1p_lex_max_prob",
+    "has_bigram_hit",
+    "has_skip_hit",
+    "pointer_seen_mass",
+)
+_CANONICAL_RICHGATE_10F_FEATURES = (
+    "intercept",
+    "base_novel_entropy",
+    "log1p_lex_max_prob",
+    "has_bigram_hit",
+    "has_skip_hit",
+    "pointer_seen_mass",
+    "log1p_bigram_mass",
+    "log1p_skip_mass",
+    "bigram_skip_agreement",
+    "base_top1_prob",
+)
+_MAX_RICHGATE_JSON_BYTES = 16 * 1024
+
+
+def _is_valid_fp32_value(val: object, *, min_value: float | None = None) -> bool:
+    if isinstance(val, bool) or not isinstance(val, (int, float)):
+        return False
+    fval = float(val)
+    if not math.isfinite(fval) or abs(fval) > _FP32_MAX:
+        return False
+    try:
+        f32 = struct.unpack("<f", struct.pack("<f", fval))[0]
+    except (OverflowError, struct.error):
+        return False
+    if not math.isfinite(f32):
+        return False
+    if min_value is not None and f32 <= min_value:
+        return False
+    return True
+
+
+def _is_valid_sha256_hex(digest: object) -> bool:
+    return (
+        isinstance(digest, str)
+        and len(digest) == 64
+        and all(ch in "0123456789abcdefABCDEF" for ch in digest)
+    )
+
+
+def _validate_richgate_receipt_json(raw_json: object) -> tuple[str, list[str]]:
+    """Validate optional ``orrery_cplm_lex_receipt_json`` metadata entry.
+
+    Returns ``(status, errors)`` where ``status`` is one of
+    ``"inactive"``, ``"valid"``, or ``"invalid"``.
+    """
+    if raw_json is None:
+        return "inactive", []
+    if not isinstance(raw_json, str) or not raw_json.strip():
+        return "invalid", ["orrery_cplm_lex_receipt_json must be a non-empty JSON string"]
+    if len(raw_json.encode("utf-8")) > _MAX_RICHGATE_JSON_BYTES:
+        return "invalid", ["orrery_cplm_lex_receipt_json exceeds 16 KiB bound"]
+    dup_found = False
+
+    def _unique_pairs(pairs: list[tuple[str, object]]) -> dict[str, object]:
+        nonlocal dup_found
+        out = dict(pairs)
+        if len(out) != len(pairs):
+            dup_found = True
+        return out
+
+    def _reject_const(token: str) -> None:
+        raise ValueError(f"non-finite JSON constant: {token}")
+
+    try:
+        parsed = json.loads(
+            raw_json,
+            object_pairs_hook=_unique_pairs,
+            parse_constant=_reject_const,
+        )
+    except (ValueError, RecursionError):
+        return "invalid", ["orrery_cplm_lex_receipt_json is not valid strict JSON"]
+    if dup_found:
+        return "invalid", ["orrery_cplm_lex_receipt_json must not contain duplicate keys"]
+    # Treat literal JSON "null" identically to absent/None (SI legacy compatible).
+    if parsed is None:
+        return "inactive", []
+    if not isinstance(parsed, Mapping):
+        return "invalid", ["orrery_cplm_lex_receipt_json must be a JSON object or null"]
+
+    has_top_digest = "richgate_sha256" in parsed and parsed["richgate_sha256"] is not None
+    if has_top_digest and not _is_valid_sha256_hex(parsed["richgate_sha256"]):
+        return "invalid", ["richgate_sha256 must be a 64-hex SHA-256 string"]
+
+    gate_obj: object
+    if "contextual_richgate_6f" in parsed:
+        gate_obj = parsed["contextual_richgate_6f"]
+    elif "contextual_richgate_10f_noc3" in parsed:
+        gate_obj = parsed["contextual_richgate_10f_noc3"]
+    elif "schema_version" in parsed:
+        gate_obj = parsed
+    else:
+        if has_top_digest:
+            return "invalid", ["orphan richgate_sha256 present while richgate is inactive"]
+        return "inactive", []
+
+    if gate_obj is None:
+        if has_top_digest:
+            return "invalid", ["orphan richgate_sha256 present while richgate is null/inactive"]
+        return "inactive", []
+    if not isinstance(gate_obj, Mapping):
+        return "invalid", ["richgate gate entry must be a JSON object or null"]
+
+    if "richgate_sha256" in gate_obj and gate_obj["richgate_sha256"] is not None:
+        if not _is_valid_sha256_hex(gate_obj["richgate_sha256"]):
+            return "invalid", ["nested richgate_sha256 must be a 64-hex SHA-256 string"]
+
+    schema = gate_obj.get("schema_version")
+    if schema == "contextual_richgate_6f_v1":
+        n_weights, n_feats = 6, 5
+    elif schema == "contextual_richgate_10f_noc3_v1":
+        n_weights, n_feats = 10, 9
+    else:
+        return "invalid", [
+            "unsupported richgate schema_version (expected contextual_richgate_6f_v1 or contextual_richgate_10f_noc3_v1)"
+        ]
+
+    errs: list[str] = []
+    if "param_bytes" in gate_obj:
+        pb = gate_obj["param_bytes"]
+        if type(pb) is not int or pb <= 0:
+            errs.append("richgate param_bytes must be a positive integer (not float or bool)")
+
+    weights = gate_obj.get("weights")
+    if not isinstance(weights, list) or len(weights) != n_weights or not all(
+        _is_valid_fp32_value(v) for v in weights
+    ):
+        errs.append(f"richgate weights must contain {n_weights} finite float32 values")
+
+    fmean = gate_obj.get("feature_mean")
+    if not isinstance(fmean, list) or len(fmean) != n_feats or not all(
+        _is_valid_fp32_value(v) for v in fmean
+    ):
+        errs.append(f"richgate feature_mean must contain {n_feats} finite float32 values")
+
+    fstd = gate_obj.get("feature_std")
+    if not isinstance(fstd, list) or len(fstd) != n_feats or not all(
+        _is_valid_fp32_value(v, min_value=_FP32_MIN_STD) for v in fstd
+    ):
+        errs.append(f"richgate feature_std must contain {n_feats} finite float32 values > 1e-12")
+
+    if "feature_names" in gate_obj:
+        fnames = gate_obj["feature_names"]
+        if schema == "contextual_richgate_6f_v1":
+            if fnames != list(_CANONICAL_RICHGATE_6F_FEATURES):
+                errs.append("richgate feature_names do not match canonical 6f order")
+        else:
+            canonical_10 = list(_CANONICAL_RICHGATE_10F_FEATURES)
+            alias_10 = list(_CANONICAL_RICHGATE_10F_FEATURES)
+            alias_10[2] = "log1p_lex_max_item"
+            if fnames != canonical_10 and fnames != alias_10:
+                errs.append("richgate feature_names do not match canonical 10f_noc3 order")
+
+    if errs:
+        return "invalid", errs
+    return "valid", []
+
+
 def validate_cplm_header(
     header: Mapping[str, object],
     *,
@@ -716,6 +884,12 @@ def validate_cplm_header(
         )
         errors.extend(rans_errors)
         summary.update(rans_summary)
+    if "orrery_cplm_lex_receipt_json" in meta_raw:
+        rg_status, rg_errors = _validate_richgate_receipt_json(meta_raw.get("orrery_cplm_lex_receipt_json"))
+        summary["richgate_status"] = rg_status
+        errors.extend(rg_errors)
+    else:
+        summary["richgate_status"] = "inactive"
     return errors, summary
 
 
@@ -871,7 +1045,8 @@ def check_cplm_sidecar(
         f"CPLM sidecar ready ({name}): dim={summary['dim']} "
         f"lex={summary['lex_format']} induction={summary['use_induction']} "
         f"novel_lex={summary['use_novel_lexical_mem']} "
-        f"dirichlet={summary['use_dirichlet_backoff']}"
+        f"dirichlet={summary['use_dirichlet_backoff']} "
+        f"richgate_status={summary.get('richgate_status', 'inactive')}"
     )
     if summary.get("lex_format") == "rans_v1":
         detail += (

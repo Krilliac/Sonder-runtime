@@ -9,7 +9,9 @@ a separate schema/transaction migration, not a side effect of extraction.
 from __future__ import annotations
 
 import json
+import threading
 from dataclasses import dataclass
+from typing import Protocol
 
 from ...domain.common.errors import InvalidInput, NotFound
 from ...domain.task_ledger import TaskLedger, build_task_ledger
@@ -98,12 +100,50 @@ class ChecklistView:
         }
 
 
+class LedgerRevisionPort(Protocol):
+    """Monotone committed revision notification port for task ledger mutations."""
+
+    def on_ledger_revision(
+        self,
+        *,
+        account_scope: str | None,
+        goal_id: str,
+        revision: int,
+        ledger: TaskLedger,
+    ) -> None: ...
+
+
 class TaskService:
     def __init__(
-        self, repository: TaskRepository, checklist_events: ChecklistEventPort
+        self,
+        repository: TaskRepository,
+        checklist_events: ChecklistEventPort,
+        *,
+        revision_port: LedgerRevisionPort | None = None,
     ) -> None:
         self._repository = repository
         self._checklist_events = checklist_events
+        self._revision_port = revision_port
+        self._rev_lock = threading.Lock()
+        self._revisions: dict[tuple[str, str], int] = {}
+
+    def _emit_revision(self, *, account_scope: str | None, goal_id: str) -> None:
+        if self._revision_port is None or not goal_id:
+            return
+        key = (account_scope or "", goal_id)
+        with self._rev_lock:
+            rev = self._revisions.get(key, 0) + 1
+            self._revisions[key] = rev
+        try:
+            ledger = self.task_ledger(goal_id, account_scope=account_scope)
+        except (NotFound, InvalidInput):
+            return
+        self._revision_port.on_ledger_revision(
+            account_scope=account_scope,
+            goal_id=goal_id,
+            revision=rev,
+            ledger=ledger,
+        )
 
     @staticmethod
     def _scope_kwargs(account_scope: str | None) -> dict:
@@ -111,9 +151,12 @@ class TaskService:
         return {"account_scope": account_scope} if account_scope is not None else {}
 
     def create_task(self, *, account_scope: str | None = None, **fields) -> TaskView:
-        return TaskView.from_raw(
+        view = TaskView.from_raw(
             self._repository.create(**fields, **self._scope_kwargs(account_scope))
         )
+        if view.parent_id:
+            self._emit_revision(account_scope=account_scope, goal_id=view.parent_id)
+        return view
 
     def list_tasks(self, *, account_scope: str | None = None, **filters) -> tuple[TaskView, ...]:
         return tuple(TaskView.from_raw(row) for row in self._repository.list(
@@ -129,9 +172,12 @@ class TaskService:
     def update_task(
         self, task_id: str, *, account_scope: str | None = None, **changes
     ) -> TaskView:
-        return TaskView.from_raw(self._repository.update(
+        view = TaskView.from_raw(self._repository.update(
             task_id, **changes, **self._scope_kwargs(account_scope)
         ))
+        if view.parent_id:
+            self._emit_revision(account_scope=account_scope, goal_id=view.parent_id)
+        return view
 
     def show_task(
         self, task_id: str, *, include_events: bool = True,
@@ -176,6 +222,7 @@ class TaskService:
                 priority=priority, project=project, owner=owner,
                 parent_id=parent["id"], **scope,
             )
+        self._emit_revision(account_scope=account_scope, goal_id=parent["id"])
         return self.checklist(parent["id"], **scope)
 
     def update_checklist(
@@ -206,24 +253,39 @@ class TaskService:
         self._repository.update(
             data.id, status=parent_status, note="checklist %s" % data.summary, **scope
         )
+        self._emit_revision(account_scope=account_scope, goal_id=data.id)
         return self.checklist(checklist_id, **scope)
 
     def delete_task(self, task_id: str, *, account_scope: str | None = None) -> dict:
-        return self._repository.delete(task_id, **self._scope_kwargs(account_scope))
+        scope = self._scope_kwargs(account_scope)
+        existing = self._repository.get(task_id, **scope)
+        parent_id = str(existing.get("parent_id", "")) if isinstance(existing, dict) else ""
+        result = self._repository.delete(task_id, **scope)
+        if parent_id:
+            self._emit_revision(account_scope=account_scope, goal_id=parent_id)
+        return result
 
     def add_dependency(
         self, task_id: str, depends_on: str, *, account_scope: str | None = None
     ) -> dict:
-        return self._repository.add_dependency(
+        result = self._repository.add_dependency(
             task_id, depends_on, **self._scope_kwargs(account_scope)
         )
+        raw = self._repository.get(task_id, **self._scope_kwargs(account_scope))
+        if isinstance(raw, dict) and raw.get("parent_id"):
+            self._emit_revision(account_scope=account_scope, goal_id=str(raw["parent_id"]))
+        return result
 
     def remove_dependency(
         self, task_id: str, depends_on: str, *, account_scope: str | None = None
     ) -> dict:
-        return self._repository.remove_dependency(
+        result = self._repository.remove_dependency(
             task_id, depends_on, **self._scope_kwargs(account_scope)
         )
+        raw = self._repository.get(task_id, **self._scope_kwargs(account_scope))
+        if isinstance(raw, dict) and raw.get("parent_id"):
+            self._emit_revision(account_scope=account_scope, goal_id=str(raw["parent_id"]))
+        return result
 
     def task_dependencies(
         self, task_id: str, *, account_scope: str | None = None
@@ -281,6 +343,7 @@ class TaskService:
             "blocked_dependencies": schedule["blocked_dependencies"],
             "dependency_batches": schedule["dependency_batches"],
             "max_fanout": schedule["max_fanout"],
+            "schedule_summary": ledger.schedule_summary_v1(max_fanout=max_fanout),
         }
 
     def plan_tasks(

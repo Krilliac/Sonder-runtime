@@ -2,10 +2,83 @@
 from __future__ import annotations
 
 import json
+import math
 import os
 import stat
+import threading
+import time
 import uuid
+from collections.abc import Iterator
+from contextlib import contextmanager
 from pathlib import Path
+
+_THREAD_SCOPE_LOCKS_GUARD = threading.Lock()
+_THREAD_SCOPE_LOCKS: dict[str, threading.Lock] = {}
+
+
+def _get_thread_scope_lock(lock_key: str) -> threading.Lock:
+    with _THREAD_SCOPE_LOCKS_GUARD:
+        lock = _THREAD_SCOPE_LOCKS.get(lock_key)
+        if lock is None:
+            lock = threading.Lock()
+            _THREAD_SCOPE_LOCKS[lock_key] = lock
+        return lock
+
+
+def _advisory_lock_fd(fd: int, *, blocking: bool = False) -> bool:
+    """Acquire an OS advisory lock on byte 0 without unlinking the lock file."""
+    if os.name == "nt":
+        import msvcrt
+
+        lock_mode = getattr(msvcrt, "LK_LOCK" if blocking else "LK_NBLCK", 0)
+        locking_fn = getattr(msvcrt, "locking", None)
+        if not callable(locking_fn):
+            return True
+        os.lseek(fd, 0, os.SEEK_SET)
+        try:
+            locking_fn(fd, lock_mode, 1)
+            return True
+        except OSError:
+            return False
+    import fcntl
+
+    lock_ex = getattr(fcntl, "LOCK_EX", 0)
+    lock_nb = getattr(fcntl, "LOCK_NB", 0)
+    flock_fn = getattr(fcntl, "flock", None)
+    if not callable(flock_fn):
+        return True
+    flags = lock_ex | (0 if blocking else lock_nb)
+    try:
+        flock_fn(fd, flags)
+        return True
+    except BlockingIOError:
+        return False
+
+
+def _advisory_unlock_fd(fd: int) -> None:
+    if os.name == "nt":
+        import msvcrt
+
+        lk_unlck = getattr(msvcrt, "LK_UNLCK", 0)
+        locking_fn = getattr(msvcrt, "locking", None)
+        if not callable(locking_fn):
+            return
+        os.lseek(fd, 0, os.SEEK_SET)
+        try:
+            locking_fn(fd, lk_unlck, 1)
+        except OSError:
+            pass
+        return
+    import fcntl
+
+    lock_un = getattr(fcntl, "LOCK_UN", 0)
+    flock_fn = getattr(fcntl, "flock", None)
+    if not callable(flock_fn):
+        return
+    try:
+        flock_fn(fd, lock_un)
+    except OSError:
+        pass
 
 from sonder_runtime.domain.ctw_next_prompt import CTW_SCHEMA, WorkflowPredictor
 from sonder_runtime.domain.next_prompt import (
@@ -26,7 +99,9 @@ from sonder_runtime.platform.private_files import (
 
 DEFAULT_FILENAME = "next_prompt_transitions.json"
 P5_SNAPSHOT_DIRNAME = "p5_snapshots"
+P6_SNAPSHOT_DIRNAME = "p6_snapshots"
 MAX_P5_SNAPSHOT_BYTES = 48 * 1024  # covers P5S3 (<= 38,884 B) and legacy P5S2 (<= 46,959 B)
+MAX_P6_SNAPSHOT_BYTES = 48 * 1024  # covers P6S1 (<= 38,936 B)
 _SCOPE_HEX = frozenset("0123456789abcdef")
 MAX_STORE_BYTES = 1_048_576  # 1 MiB legacy v1 read bound
 MAX_COMPACT_STORE_BYTES = 262_144  # 256 KiB compact v2/CTW envelope bound
@@ -282,6 +357,12 @@ class JsonNextPromptStore:
             raise
 
     def _p5_snapshot_dirs(self, scope_id: str) -> tuple[str, str] | None:
+        return self._scoped_snapshot_dirs(scope_id, P5_SNAPSHOT_DIRNAME)
+
+    def _p6_snapshot_dirs(self, scope_id: str) -> tuple[str, str] | None:
+        return self._scoped_snapshot_dirs(scope_id, P6_SNAPSHOT_DIRNAME)
+
+    def _scoped_snapshot_dirs(self, scope_id: str, dirname: str) -> tuple[str, str] | None:
         if (
             not isinstance(scope_id, str)
             or len(scope_id) != 16
@@ -289,11 +370,95 @@ class JsonNextPromptStore:
         ):
             return None
         home_abs = os.path.normcase(os.path.abspath(str(self.path.parent)))
-        snap_abs = os.path.normcase(os.path.abspath(os.path.join(home_abs, P5_SNAPSHOT_DIRNAME)))
+        snap_abs = os.path.normcase(os.path.abspath(os.path.join(home_abs, dirname)))
         home_abs_pfx = home_abs.rstrip(os.sep) + os.sep
         if not snap_abs.startswith(home_abs_pfx):
             return None
         return home_abs, snap_abs
+
+    @contextmanager
+    def scope_lock(
+        self,
+        scope_id: str,
+        *,
+        timeout_seconds: float = 5.0,
+        stale_seconds: float = 30.0,
+    ) -> Iterator[None]:
+        """Acquire an OS advisory lock on a persistent confined per-scope lock file.
+
+        Uses ``msvcrt.locking`` (Windows) / ``fcntl.flock`` (POSIX) paired with
+        an in-process per-scope mutex.  Never unlinks the lock file on release,
+        eliminating stale-unlink TOCTOU and swapped-owner unlink races.
+        """
+        if not isinstance(timeout_seconds, (int, float)) or isinstance(timeout_seconds, bool) or not math.isfinite(timeout_seconds) or timeout_seconds <= 0:
+            raise ValueError("timeout_seconds must be a finite positive number")
+        if not isinstance(stale_seconds, (int, float)) or isinstance(stale_seconds, bool) or not math.isfinite(stale_seconds) or stale_seconds <= 0:
+            raise ValueError("stale_seconds must be a finite positive number")
+        dirs = self._p5_snapshot_dirs(scope_id)
+        if dirs is None:
+            raise ValueError("invalid scope_id for lock")
+        home_abs, snap_abs = dirs
+        home_abs_pfx = home_abs.rstrip(os.sep) + os.sep
+        if not snap_abs.startswith(home_abs_pfx):
+            raise ValueError("p5 snapshot dir escapes home")
+        if not self._lstat_is_safe_dir(snap_abs):
+            raise OSError("refusing to lock inside unsafe snapshot directory")
+        home_real = os.path.normcase(os.path.realpath(home_abs))
+        home_pfx = home_real.rstrip(os.sep) + os.sep
+        root_real = os.path.normcase(os.path.realpath(snap_abs))
+        if not root_real.startswith(home_pfx):
+            raise ValueError("p5 snapshot dir escapes home root")
+        ensure_private_dir(root_real)
+        root_pfx = root_real.rstrip(os.sep) + os.sep
+        lock_abs = os.path.normcase(os.path.abspath(os.path.join(root_real, f".{scope_id}.lock")))
+        if not lock_abs.startswith(root_pfx):
+            raise ValueError("scope lock path escapes snapshot root")
+        if not self._lstat_is_safe_file(lock_abs):
+            raise OSError("refusing unsafe scope lock file")
+        lock_real = os.path.normcase(os.path.realpath(lock_abs))
+        if not lock_real.startswith(root_pfx):
+            raise ValueError("scope lock realpath escapes snapshot root")
+
+        thread_lock = _get_thread_scope_lock(lock_real)
+        deadline = time.monotonic() + float(timeout_seconds)
+        remaining = deadline - time.monotonic()
+        if not thread_lock.acquire(timeout=max(0.001, remaining)):
+            raise TimeoutError(f"timed out acquiring in-process scope lock for {scope_id}") from None
+        fd: int | None = None
+        locked = False
+        try:
+            flags = (
+                os.O_RDWR
+                | os.O_CREAT
+                | getattr(os, "O_NOFOLLOW", 0)
+                | getattr(os, "O_BINARY", 0)
+            )
+            if not lock_real.startswith(root_pfx):
+                raise ValueError("scope lock realpath escapes snapshot root")
+            fd = os.open(lock_real, flags, 0o600)
+            st = os.fstat(fd)
+            if not stat.S_ISREG(st.st_mode) or st.st_nlink > 1:
+                raise OSError("refusing unsafe scope lock descriptor")
+            if st.st_size == 0:
+                os.write(fd, b"\0")
+            prepare_private_file(lock_real, create=False)
+            while not locked:
+                if _advisory_lock_fd(fd, blocking=False):
+                    locked = True
+                    break
+                if time.monotonic() >= deadline:
+                    raise TimeoutError(f"timed out acquiring OS scope lock for {scope_id}") from None
+                time.sleep(0.005)
+            yield
+        finally:
+            if fd is not None:
+                if locked:
+                    _advisory_unlock_fd(fd)
+                try:
+                    os.close(fd)
+                except OSError:
+                    pass
+            thread_lock.release()
 
     @staticmethod
     def _lstat_is_safe_file(abs_path: str) -> bool:
@@ -321,32 +486,39 @@ class JsonNextPromptStore:
             return False
         return stat.S_ISDIR(info.st_mode)
 
-    def load_p5_snapshot(self, scope_id: str) -> bytes | None:
-        """Load one bounded per-scope P5 binary snapshot, failing closed to ``None``."""
-        dirs = self._p5_snapshot_dirs(scope_id)
+    def _load_scoped_snapshot(
+        self,
+        scope_id: str,
+        *,
+        dirname: str,
+        suffix: str,
+        max_bytes: int,
+    ) -> bytes | None:
+        """Load one bounded per-scope binary snapshot, failing closed to ``None``."""
+        dirs = self._scoped_snapshot_dirs(scope_id, dirname)
         if dirs is None:
             return None
         home_abs, snap_abs = dirs
         try:
             home_abs_pfx = home_abs.rstrip(os.sep) + os.sep
             if not snap_abs.startswith(home_abs_pfx):
-                raise ValueError("p5 snapshot dir escapes home")
+                raise ValueError("snapshot dir escapes home")
             if not self._lstat_is_safe_dir(snap_abs):
                 return None
             home_real = os.path.normcase(os.path.realpath(home_abs))
             home_pfx = home_real.rstrip(os.sep) + os.sep
             root_real = os.path.normcase(os.path.realpath(snap_abs))
             if not root_real.startswith(home_pfx):
-                raise ValueError("p5 snapshot dir escapes home root")
+                raise ValueError("snapshot dir escapes home root")
             root_pfx = root_real.rstrip(os.sep) + os.sep
-            target_abs = os.path.normcase(os.path.abspath(os.path.join(root_real, f"{scope_id}.p5s")))
+            target_abs = os.path.normcase(os.path.abspath(os.path.join(root_real, f"{scope_id}{suffix}")))
             if not target_abs.startswith(root_pfx):
-                raise ValueError("p5 snapshot path escapes snapshot root")
+                raise ValueError("snapshot path escapes snapshot root")
             if not self._lstat_is_safe_file(target_abs):
                 return None
             real_p = os.path.normcase(os.path.realpath(target_abs))
             if not real_p.startswith(root_pfx):
-                raise ValueError("p5 snapshot path escapes snapshot root")
+                raise ValueError("snapshot path escapes snapshot root")
             flags = (
                 os.O_RDONLY
                 | getattr(os, "O_NOFOLLOW", 0)
@@ -359,11 +531,11 @@ class JsonNextPromptStore:
                     not stat.S_ISREG(st.st_mode)
                     or st.st_nlink > 1
                     or st.st_size <= 0
-                    or st.st_size > MAX_P5_SNAPSHOT_BYTES
+                    or st.st_size > max_bytes
                 ):
                     return None
                 chunks: list[bytes] = []
-                remaining = MAX_P5_SNAPSHOT_BYTES + 1
+                remaining = max_bytes + 1
                 while remaining > 0:
                     chunk = os.read(fd, min(65536, remaining))
                     if not chunk:
@@ -371,7 +543,7 @@ class JsonNextPromptStore:
                     chunks.append(chunk)
                     remaining -= len(chunk)
                 raw = b"".join(chunks)
-                if not raw or len(raw) > MAX_P5_SNAPSHOT_BYTES:
+                if not raw or len(raw) > max_bytes:
                     return None
                 return raw
             finally:
@@ -379,48 +551,74 @@ class JsonNextPromptStore:
         except (OSError, ValueError):
             return None
 
-    def save_p5_snapshot(self, scope_id: str, raw: bytes) -> bool:
-        """Atomically persist one bounded per-scope P5 binary snapshot."""
+    def load_p5_snapshot(self, scope_id: str) -> bytes | None:
+        """Load one bounded per-scope P5 binary snapshot, failing closed to ``None``."""
+        return self._load_scoped_snapshot(
+            scope_id,
+            dirname=P5_SNAPSHOT_DIRNAME,
+            suffix=".p5s",
+            max_bytes=MAX_P5_SNAPSHOT_BYTES,
+        )
+
+    def load_p6_snapshot(self, scope_id: str) -> bytes | None:
+        """Load one bounded per-scope P6S1 binary snapshot, failing closed to ``None``."""
+        return self._load_scoped_snapshot(
+            scope_id,
+            dirname=P6_SNAPSHOT_DIRNAME,
+            suffix=".p6s",
+            max_bytes=MAX_P6_SNAPSHOT_BYTES,
+        )
+
+    def _save_scoped_snapshot(
+        self,
+        scope_id: str,
+        raw: bytes,
+        *,
+        dirname: str,
+        suffix: str,
+        max_bytes: int,
+    ) -> bool:
+        """Atomically persist one bounded per-scope binary snapshot."""
         if (
             not isinstance(raw, bytes)
             or not raw
-            or len(raw) > MAX_P5_SNAPSHOT_BYTES
+            or len(raw) > max_bytes
         ):
             return False
-        dirs = self._p5_snapshot_dirs(scope_id)
+        dirs = self._scoped_snapshot_dirs(scope_id, dirname)
         if dirs is None:
             return False
         home_abs, snap_abs = dirs
         home_abs_pfx = home_abs.rstrip(os.sep) + os.sep
         if not snap_abs.startswith(home_abs_pfx):
-            raise ValueError("p5 snapshot dir escapes home")
+            raise ValueError("snapshot dir escapes home")
         if not self._lstat_is_safe_dir(snap_abs):
             return False
         home_real = os.path.normcase(os.path.realpath(home_abs))
         home_pfx = home_real.rstrip(os.sep) + os.sep
         root_real = os.path.normcase(os.path.realpath(snap_abs))
         if not root_real.startswith(home_pfx):
-            raise ValueError("p5 snapshot dir escapes home root")
+            raise ValueError("snapshot dir escapes home root")
         ensure_private_dir(root_real)
         root_pfx = root_real.rstrip(os.sep) + os.sep
-        target_abs = os.path.normcase(os.path.abspath(os.path.join(root_real, f"{scope_id}.p5s")))
+        target_abs = os.path.normcase(os.path.abspath(os.path.join(root_real, f"{scope_id}{suffix}")))
         if not target_abs.startswith(root_pfx):
-            raise ValueError("p5 snapshot path escapes snapshot root")
+            raise ValueError("snapshot path escapes snapshot root")
         if not self._lstat_is_safe_file(target_abs):
             return False
         real_p = os.path.normcase(os.path.realpath(target_abs))
         if not real_p.startswith(root_pfx):
-            raise ValueError("p5 snapshot path escapes snapshot root")
+            raise ValueError("snapshot path escapes snapshot root")
         tmp_abs = os.path.normcase(
             os.path.abspath(
-                os.path.join(root_real, f".{scope_id}.p5s.{os.getpid()}.{uuid.uuid4().hex}.tmp")
+                os.path.join(root_real, f".{scope_id}{suffix}.{os.getpid()}.{uuid.uuid4().hex}.tmp")
             )
         )
         if not tmp_abs.startswith(root_pfx):
-            raise ValueError("p5 snapshot temp path escapes snapshot root")
+            raise ValueError("snapshot temp path escapes snapshot root")
         real_tmp = os.path.normcase(os.path.realpath(tmp_abs))
         if not real_tmp.startswith(root_pfx):
-            raise ValueError("p5 snapshot temp path escapes snapshot root")
+            raise ValueError("snapshot temp path escapes snapshot root")
         flags = (
             os.O_WRONLY
             | os.O_CREAT
@@ -436,22 +634,22 @@ class JsonNextPromptStore:
             while written < len(view):
                 n = os.write(fd, view[written:])
                 if n <= 0:
-                    raise OSError("short write to p5 snapshot temp file")
+                    raise OSError("short write to snapshot temp file")
                 written += n
             os.fsync(fd)
             os.close(fd)
             fd = None
             real_tmp = os.path.normcase(os.path.realpath(tmp_abs))
             if not real_tmp.startswith(root_pfx):
-                raise ValueError("p5 snapshot temp path escapes snapshot root")
+                raise ValueError("snapshot temp path escapes snapshot root")
             prepare_private_file(real_tmp, create=False)
             if not target_abs.startswith(root_pfx):
-                raise ValueError("p5 snapshot path escapes snapshot root")
+                raise ValueError("snapshot path escapes snapshot root")
             if not self._lstat_is_safe_file(target_abs):
-                raise OSError("refusing to overwrite linked or reparse-point p5 snapshot")
+                raise OSError("refusing to overwrite linked or reparse-point snapshot")
             real_p = os.path.normcase(os.path.realpath(target_abs))
             if not real_p.startswith(root_pfx):
-                raise ValueError("p5 snapshot path escapes snapshot root")
+                raise ValueError("snapshot path escapes snapshot root")
             os.replace(real_tmp, real_p)
             prepare_private_file(real_p, create=False)
             return True
@@ -469,12 +667,34 @@ class JsonNextPromptStore:
                 pass
             raise
 
+    def save_p5_snapshot(self, scope_id: str, raw: bytes) -> bool:
+        """Atomically persist one bounded per-scope P5 binary snapshot."""
+        return self._save_scoped_snapshot(
+            scope_id,
+            raw,
+            dirname=P5_SNAPSHOT_DIRNAME,
+            suffix=".p5s",
+            max_bytes=MAX_P5_SNAPSHOT_BYTES,
+        )
+
+    def save_p6_snapshot(self, scope_id: str, raw: bytes) -> bool:
+        """Atomically persist one bounded per-scope P6S1 binary snapshot."""
+        return self._save_scoped_snapshot(
+            scope_id,
+            raw,
+            dirname=P6_SNAPSHOT_DIRNAME,
+            suffix=".p6s",
+            max_bytes=MAX_P6_SNAPSHOT_BYTES,
+        )
+
 
 __all__ = [
     "DEFAULT_FILENAME",
     "MAX_COMPACT_STORE_BYTES",
     "MAX_P5_SNAPSHOT_BYTES",
+    "MAX_P6_SNAPSHOT_BYTES",
     "MAX_STORE_BYTES",
     "P5_SNAPSHOT_DIRNAME",
+    "P6_SNAPSHOT_DIRNAME",
     "JsonNextPromptStore",
 ]
