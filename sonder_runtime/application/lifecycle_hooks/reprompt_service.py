@@ -2146,10 +2146,26 @@ class RePromptWakeupService:
                     triage_info: dict[str, object] | None = None
                     if verdict == "satisfied":
                         try:
-                            matrix = parse_matrix(
-                                raw_json,
-                                target_head_sha=spec.head_sha,
+                            from sonder_runtime.domain.reprompt_bayes_dag import (
+                                evaluate_ci_runs_bayes,
                             )
+
+                            if spec.subgoal_id:
+                                matrix = parse_matrix(
+                                    raw_json,
+                                    target_head_sha=spec.head_sha,
+                                )
+                                with self._lock:
+                                    triage = classify(matrix, history=self._ci_history)
+                            else:
+                                with self._lock:
+                                    triage = evaluate_ci_runs_bayes(
+                                        raw_json,
+                                        target_head_sha=spec.head_sha,
+                                        history=self._ci_history,
+                                        retry_used=empty_seen > 0,
+                                    )
+                                matrix = triage.matrix
                             if matrix.status == "passed":
                                 counts = {
                                     "total": matrix.total,
@@ -2170,17 +2186,13 @@ class RePromptWakeupService:
                                     "successful": matrix.total - failed_n,
                                     "failing": failed_n,
                                 }
-                                with self._lock:
-                                    triage = classify(matrix, history=self._ci_history)
                                 triage_info = triage.as_dict()
                             elif matrix.status == "cancelled":
-                                with self._lock:
-                                    triage = classify(matrix, history=self._ci_history)
                                 triage_info = triage.as_dict()
                         except (ValueError, TypeError, OverflowError):
                             triage_info = None
                     probe_results.append(
-                        (watch_id, "ci", (verdict, summary, counts, triage_info), p_root_ep, p_dag_ep, p_cancel_ep)
+                        (watch_id, "ci", (verdict, summary, counts, triage_info, raw_json), p_root_ep, p_dag_ep, p_cancel_ep)
                     )
                 elif spec.kind == "task":
                     if task_lookup is None:
@@ -2233,10 +2245,16 @@ class RePromptWakeupService:
                 pending_msg: WakeupMessage | None = None
                 dag_successful: bool | None = None
                 dag_failure_advice = ""
+                dag_ci_raw_json: str | None = None
 
                 if kind == "ci" and isinstance(result, tuple):
                     verdict, summary, counts = result[0], result[1], result[2]
                     triage_info = result[3] if len(result) > 3 and isinstance(result[3], dict) else None
+                    dag_ci_raw_json = (
+                        result[4]
+                        if len(result) > 4 and isinstance(result[4], str) and spec.subgoal_id
+                        else None
+                    )
                     if isinstance(counts, Mapping) and counts.get("total", 0) == 0:
                         state.empty_seen_polls += 1
                     if verdict == "satisfied":
@@ -2342,25 +2360,55 @@ class RePromptWakeupService:
                     use_dag = self._dag is not None and dag_successful is not None and bool(spec.subgoal_id)
                     dag_copy = _safe_dag_copy(self._dag) if use_dag else self._dag
                     if use_dag and dag_copy is not None and dag_successful is not None:
-                        if dag_successful:
-                            dag_update = dag_copy.on_wakeup(candidate_msg, successful=True)
-                            if dag_update.message is not None and isinstance(dag_update.message, WakeupMessage):
-                                candidate_msg = WakeupMessage(
-                                    wakeup_id=dag_update.message.wakeup_id,
-                                    kind=dag_update.message.kind,
-                                    watch_id=dag_update.message.watch_id,
-                                    event=dag_update.message.event,
-                                    prompt=self._scrub_prompt(dag_update.message.prompt),
-                                    summary=self._scrub(dag_update.message.summary),
-                                    created_at=dag_update.message.created_at,
-                                    triage=dag_update.message.triage,
+                        dag_poll_used = False
+                        if kind == "ci" and dag_ci_raw_json is not None:
+                            try:
+                                dag_update = dag_copy.ci_poll(
+                                    spec.watch_id,
+                                    dag_ci_raw_json,
+                                    now=ts,
+                                    history=self._ci_history,
                                 )
-                        else:
-                            dag_copy.record_failure_advice(
-                                spec.watch_id,
-                                dag_failure_advice or "watch completed without verified success",
-                                release=True,
-                            )
+                                dag_poll_used = True
+                                if dag_update.message is not None and isinstance(dag_update.message, WakeupMessage):
+                                    candidate_msg = WakeupMessage(
+                                        wakeup_id=dag_update.message.wakeup_id,
+                                        kind=dag_update.message.kind,
+                                        watch_id=dag_update.message.watch_id,
+                                        event=dag_update.message.event,
+                                        prompt=self._scrub_prompt(dag_update.message.prompt),
+                                        summary=self._scrub(dag_update.message.summary),
+                                        created_at=dag_update.message.created_at,
+                                        triage=dag_update.message.triage,
+                                    )
+                            except (ValueError, TypeError, OverflowError):
+                                dag_poll_used = False
+                            if dag_poll_used and not dag_successful:
+                                dag_copy.record_failure_advice(
+                                    spec.watch_id,
+                                    dag_failure_advice or "watch completed without verified success",
+                                    release=True,
+                                )
+                        if not dag_poll_used:
+                            if dag_successful:
+                                dag_update = dag_copy.on_wakeup(candidate_msg, successful=True)
+                                if dag_update.message is not None and isinstance(dag_update.message, WakeupMessage):
+                                    candidate_msg = WakeupMessage(
+                                        wakeup_id=dag_update.message.wakeup_id,
+                                        kind=dag_update.message.kind,
+                                        watch_id=dag_update.message.watch_id,
+                                        event=dag_update.message.event,
+                                        prompt=self._scrub_prompt(dag_update.message.prompt),
+                                        summary=self._scrub(dag_update.message.summary),
+                                        created_at=dag_update.message.created_at,
+                                        triage=dag_update.message.triage,
+                                    )
+                            else:
+                                dag_copy.record_failure_advice(
+                                    spec.watch_id,
+                                    dag_failure_advice or "watch completed without verified success",
+                                    release=True,
+                                )
                     if self._commit_transition_locked(
                         watch_id=watch_id,
                         msg=candidate_msg,

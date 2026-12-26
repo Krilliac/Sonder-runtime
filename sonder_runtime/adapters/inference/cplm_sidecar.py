@@ -8,6 +8,7 @@ directory and scrubs all emitted details and hints.
 from __future__ import annotations
 
 import json
+import math
 import os
 import stat
 import struct
@@ -718,6 +719,91 @@ def validate_cplm_header(
     return errors, summary
 
 
+_MAX_COMPANION_CONFIG_BYTES = 256 * 1024
+
+
+def _inspect_companion_config(sidecar_path: Path) -> dict[str, object] | None:
+    """Safely inspect a companion ``config.json`` beside ``sidecar_path`` (read-only, bounded)."""
+    try:
+        parent_abs = os.path.normcase(os.path.abspath(str(sidecar_path.parent)))
+        parent_abs_pfx = parent_abs.rstrip(os.sep) + os.sep
+        cfg_abs = os.path.normcase(os.path.abspath(os.path.join(parent_abs, "config.json")))
+        if not cfg_abs.startswith(parent_abs_pfx):
+            return None
+        linfo = os.lstat(cfg_abs)
+        is_junction = hasattr(os.path, "isjunction") and os.path.isjunction(cfg_abs)
+        if (
+            os.path.islink(cfg_abs)
+            or is_junction
+            or stat.S_ISLNK(linfo.st_mode)
+            or bool(getattr(linfo, "st_file_attributes", 0) & _REPARSE_ATTR)
+        ):
+            return None
+        parent_real = os.path.normcase(os.path.realpath(parent_abs))
+        root_prefix = parent_real.rstrip(os.sep) + os.sep
+        cfg_real = os.path.normcase(os.path.realpath(cfg_abs))
+        if not cfg_real.startswith(root_prefix):
+            return None
+        flags = (
+            os.O_RDONLY
+            | getattr(os, "O_BINARY", 0)
+            | getattr(os, "O_NOFOLLOW", 0)
+            | getattr(os, "O_NONBLOCK", 0)
+        )
+        fd = os.open(cfg_real, flags)
+    except OSError:
+        return None
+    try:
+        info = os.fstat(fd)
+        if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1 or info.st_size > _MAX_COMPANION_CONFIG_BYTES:
+            return None
+        raw = _read_exact(fd, int(info.st_size))
+    except OSError:
+        return None
+    finally:
+        os.close(fd)
+    if raw is None or len(raw) > _MAX_COMPANION_CONFIG_BYTES:
+        return None
+    try:
+        parsed = json.loads(raw.decode("utf-8"))
+    except (UnicodeDecodeError, ValueError, RecursionError):
+        return None
+    if not isinstance(parsed, Mapping):
+        return None
+
+    warm_mode_raw = parsed.get("warm_append_mode")
+    warm_mode = warm_mode_raw.strip().upper() if isinstance(warm_mode_raw, str) else None
+    warm_progress_raw = parsed.get("warm_append_progress")
+    incomplete_warm = False
+    warm_progress_val: float | None = None
+    if warm_mode in ("A1", "A2"):
+        if (
+            isinstance(warm_progress_raw, bool)
+            or not isinstance(warm_progress_raw, (int, float))
+            or not math.isfinite(float(warm_progress_raw))
+        ):
+            incomplete_warm = True
+        else:
+            warm_progress_val = float(warm_progress_raw)
+            if warm_progress_val != 1.0:
+                incomplete_warm = True
+
+    dpp = parsed.get("domain_posterior_proj")
+    c3_active = bool(
+        parsed.get("router_c3_solo_safe") is True
+        or parsed.get("c3_solo_safe") is True
+        or parsed.get("use_c3_solo_safe") is True
+        or parsed.get("c3_mode") in (True, "solo_safe", "active")
+        or (isinstance(dpp, Mapping) and dpp.get("enabled") is True)
+    )
+    return {
+        "warm_append_mode": warm_mode,
+        "warm_append_progress": warm_progress_val,
+        "incomplete_warm_append": incomplete_warm,
+        "c3_active": c3_active,
+    }
+
+
 def check_cplm_sidecar(
     *,
     config: object | None = None,
@@ -793,6 +879,29 @@ def check_cplm_sidecar(
             f" rans_magic_ok={summary.get('rans_magic_ok')}"
             f" receipt={summary.get('has_receipt_sha256')}"
         )
+    companion = _inspect_companion_config(target)
+    if companion is not None:
+        if companion["c3_active"]:
+            detail += " c3_solo_safe=True"
+        warm_mode = companion["warm_append_mode"]
+        if companion["incomplete_warm_append"]:
+            prog = companion["warm_append_progress"]
+            prog_label = f"{prog}" if prog is not None else "invalid"
+            return {
+                "status": STATUS_WARN,
+                "detail": _scrub(
+                    f"CPLM sidecar valid but companion config has incomplete warm_append "
+                    f"({name}): mode={warm_mode} progress={prog_label}"
+                    + (" c3_solo_safe=True" if companion["c3_active"] else ""),
+                    redactor,
+                ),
+                "hint": _scrub(
+                    "finish the warm-append ramp to warm_append_progress=1.0 before exporting or serving",
+                    redactor,
+                ),
+            }
+        if warm_mode in ("A1", "A2"):
+            detail += f" warm_append={warm_mode}@1.0"
     return {
         "status": STATUS_OK,
         "detail": _scrub(detail, redactor),

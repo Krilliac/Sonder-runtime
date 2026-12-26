@@ -4026,11 +4026,12 @@ def main(*, machine_output=False):
     active_wakeup_meta = [None]
 
     def _poll_idle_wakeup_line():
-        msg = reprompt_service.peek_idle_wakeup()
-        if msg is None:
+        envelope = reprompt_service.peek_idle_envelope()
+        if envelope is None:
             pending_idle_wakeup[0] = None
             return None
-        pending_idle_wakeup[0] = msg
+        msg, _seq, _epochs = envelope
+        pending_idle_wakeup[0] = envelope
         return msg.prompt
 
     def _sanitize_tool_tag(raw_tool):
@@ -4445,7 +4446,8 @@ def main(*, machine_output=False):
         nonlocal last_iid, last_response, last_run_source, last_turn_metrics
         reprompt_service.pause("interrupted")
         if pending_idle_wakeup[0] is not None:
-            reprompt_service.release_wakeup(pending_idle_wakeup[0].wakeup_id)
+            woke_msg, _woke_seq, _woke_epochs = pending_idle_wakeup[0]
+            reprompt_service.release_wakeup(woke_msg.wakeup_id)
             pending_idle_wakeup[0] = None
         active_wakeup_meta[0] = None
         # Nothing from the cancelled turn may be rated, re-run, or reported as
@@ -4894,14 +4896,25 @@ def main(*, machine_output=False):
                         permission=_permission_mode_snapshot(), project=project,
                     )) if attended else None,
                 )
-                woke_msg = pending_idle_wakeup[0]
+                woke_env = pending_idle_wakeup[0]
                 pending_idle_wakeup[0] = None
-                if woke_msg is not None and line == woke_msg.prompt:
-                    reprompt_service.ack_wakeup(woke_msg.wakeup_id)
-                    active_wakeup_meta[0] = woke_msg.as_dict()
-                else:
-                    if woke_msg is not None:
+                if woke_env is not None:
+                    woke_msg, woke_seq, woke_epochs = woke_env
+                    if line == woke_msg.prompt:
+                        if reprompt_service.ack_wakeup(
+                            woke_msg.wakeup_id,
+                            epochs=woke_epochs,
+                            sequence=woke_seq,
+                        ):
+                            active_wakeup_meta[0] = woke_msg.as_dict()
+                        else:
+                            # Stale wakeup after an epoch bump: drop cleanly.
+                            line = ""
+                            active_wakeup_meta[0] = None
+                    else:
                         reprompt_service.release_wakeup(woke_msg.wakeup_id)
+                        active_wakeup_meta[0] = None
+                else:
                     active_wakeup_meta[0] = None
             except EOFError:
                 # Only a terminal needs the newline after the prompt; on a pipe
@@ -4914,7 +4927,8 @@ def main(*, machine_output=False):
                 # second one within 2 s quits (P2-4).  Ctrl-D quits at once.
                 reprompt_service.pause("interrupted")
                 if pending_idle_wakeup[0] is not None:
-                    reprompt_service.release_wakeup(pending_idle_wakeup[0].wakeup_id)
+                    woke_msg, _woke_seq, _woke_epochs = pending_idle_wakeup[0]
+                    reprompt_service.release_wakeup(woke_msg.wakeup_id)
                     pending_idle_wakeup[0] = None
                 active_wakeup_meta[0] = None
                 now = time.monotonic()
@@ -5257,6 +5271,31 @@ def main(*, machine_output=False):
                         _emit(server.memory_quality_report())
                     elif cmd == "/qualityfix":
                         _emit(server.memory_quality_repair(apply=(arg.strip().lower() == "apply")))
+                    elif cmd in ("/memorycandidates", "/promotions"):
+                        from sonder_runtime.bootstrap.app import built_default_app
+
+                        app_graph = built_default_app()
+                        mem_facade = getattr(app_graph, "memory", None)
+                        preview_fn = getattr(mem_facade, "preview_stored_promotion_candidates", None)
+                        if not callable(preview_fn):
+                            _emit("promotion candidates: unavailable")
+                        else:
+                            # Read-only owner/project-scoped query; leaves durable memory unchanged.
+                            eff_project = project or ""
+                            eff_owner = arg.strip() or None
+                            candidates = preview_fn(project=eff_project, owner_id=eff_owner)
+                            if not candidates:
+                                _emit(f"promotion candidates ({eff_project or 'default'}): none")
+                            else:
+                                lines = [f"promotion candidates ({eff_project or 'default'}):"]
+                                for cand in candidates[:20]:
+                                    lines.append(
+                                        f"  - {cand.memory_id} [{cand.label.value}] "
+                                        f"score={cand.evidence_score:.2f} "
+                                        f"support={cand.support_count} "
+                                        f"contradictions={cand.contradiction_count}"
+                                    )
+                                _emit("\n".join(lines))
                     elif cmd in ("/privacy", "/privacyreview", "/privacyfix", "/embeddings", "/embedfix"):
                         _emit(server.control_command(line, session=session_id, project=project))
                     elif cmd in ("/emotion", "/emotions", "/vectors", "/mood"):
@@ -5309,14 +5348,39 @@ def main(*, machine_output=False):
                             want_k = 5 if parsed_next.action in ("exec", "preview") else 3
                             next_svc = _next_prompt_service()
                             preds = next_svc.predict(ctx_next, top_k=want_k)
+                            if parsed_next.action in ("list", "json", "preview"):
+                                from sonder_runtime.adapters.workspace_git_signal import (
+                                    collect_workspace_signal,
+                                )
+                                from sonder_runtime.domain.p5_2_workspace_predictor import (
+                                    EMPTY as _EMPTY_WS_SIGNAL,
+                                )
+
+                                try:
+                                    ws_sig = collect_workspace_signal(
+                                        workspace_root,
+                                        allowed_root=workspace_root,
+                                        redactor=getattr(next_svc, "_redactor", None),
+                                    )
+                                except Exception:  # noqa: BLE001 - degrade cleanly to EMPTY
+                                    ws_sig = _EMPTY_WS_SIGNAL
                             if parsed_next.action in ("list", "json"):
                                 dag_ready = tuple(reprompt_service.dag_status().get("ready") or ())
-                                forecast = next_svc.forecast_action(ctx_next, ready_nodes=dag_ready)
+                                forecast = next_svc.forecast_action(
+                                    ctx_next,
+                                    ready_nodes=dag_ready,
+                                    workspace=ws_sig,
+                                )
                                 _emit(
                                     _next_prompt_facade.render_predictions(
                                         preds,
                                         as_json=(parsed_next.action == "json"),
                                         forecast=forecast,
+                                        p5_snapshot_present=(
+                                            bool(next_svc.p5_snapshot(scope_next))
+                                            if parsed_next.action == "json"
+                                            else None
+                                        ),
                                     )
                                 )
                             elif parsed_next.action == "preview":
@@ -5329,6 +5393,7 @@ def main(*, machine_output=False):
                                         ctx_next,
                                         limit=5,
                                         ready_nodes=dag_ready,
+                                        workspace=ws_sig,
                                     )
                                     _emit(
                                         _next_prompt_facade.render_prediction_preview(
@@ -5383,6 +5448,9 @@ def main(*, machine_output=False):
                             _emit(_reprompt_watch_facade.render_reprompt_status(reprompt_service.resume()))
                         elif parsed_rp.action == "cancel":
                             _emit(_reprompt_watch_facade.render_reprompt_status(reprompt_service.cancel()))
+                        elif parsed_rp.action == "clear_dag":
+                            reprompt_service.clear_dag()
+                            _emit("Subgoal DAG cleared.")
                     elif cmd == "/watch":
                         parsed_w = _reprompt_watch_facade.parse_watch_command(arg)
                         if parsed_w.action == "usage":
@@ -5986,11 +6054,16 @@ def main(*, machine_output=False):
                                    next_prompts=_turn_next_prompts(),
                                    wakeup=wakeup_meta)
                 if not queued_next_prompt:
-                    next_w = reprompt_service.peek_idle_wakeup()
-                    if next_w is not None:
-                        reprompt_service.ack_wakeup(next_w.wakeup_id)
-                        queued_next_prompt = next_w.prompt
-                        active_wakeup_meta[0] = next_w.as_dict()
+                    envelope = reprompt_service.peek_idle_envelope()
+                    if envelope is not None:
+                        next_w, seq, epochs = envelope
+                        if reprompt_service.ack_wakeup(
+                            next_w.wakeup_id,
+                            epochs=epochs,
+                            sequence=seq,
+                        ):
+                            queued_next_prompt = next_w.prompt
+                            active_wakeup_meta[0] = next_w.as_dict()
         except KeyboardInterrupt:
             # Ctrl-C during a turn cancels that turn (its cancellation
             # scope was cancelled by the signal handler) and returns to

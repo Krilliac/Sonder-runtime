@@ -618,6 +618,19 @@ def compose_build_tools(*, config, inventory, digest, process_job_provider: Call
     state_dir = str(Path(run_root).parent)
     profiles = load_build_profiles(settings.profiles_file)
     environment = ScrubbedEnvironmentProvider(passthrough=settings.env_passthrough)
+    import os as _os
+
+    if _os.name == "nt":
+        from ..adapters.build.environment import VcvarsCapture
+
+        environment.use_vcvars(
+            VcvarsCapture(
+                state_dir,
+                lookup=inventory,
+                base_environment=environment.base,
+                system_root=lambda: _os.environ.get("SystemRoot", ""),
+            )
+        )
     network = network_wrapper(mode=settings.network, lookup=inventory)
     reader = GuardedBuildTreeReader(user_presets=settings.user_presets)
     planner = ProjectBuildPlanner(

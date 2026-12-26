@@ -1,6 +1,6 @@
 {
   "capabilities": {
-    "catalog_digest": "94bdf1832cd8200fd64a27d2f5518d265987fffb3a07be56ca3596d898c40abf",
+    "catalog_digest": "5c02183ef8f8f7272463b6bb3b1505c2a6a05acf3f2e35991bb60385f8cb2d72",
     "operational": {
       "compute": {
         "configured_peer_count": "integer",
@@ -84,7 +84,7 @@
     "schema": "sonder-runtime-capability-reference-v1",
     "sdk": {
       "authorization": "runtime-evaluated",
-      "catalog_digest": "94bdf1832cd8200fd64a27d2f5518d265987fffb3a07be56ca3596d898c40abf",
+      "catalog_digest": "5c02183ef8f8f7272463b6bb3b1505c2a6a05acf3f2e35991bb60385f8cb2d72",
       "mcp_versions": [
         "2025-11-25",
         "2025-06-18",
@@ -16783,6 +16783,18 @@
       "tool": "memory_search"
     },
     {
+      "aliases": [
+        "/promotions"
+      ],
+      "category": "diagnostics",
+      "name": "/memorycandidates",
+      "native": true,
+      "params": [],
+      "risk": "safe",
+      "summary": "",
+      "tool": ""
+    },
+    {
       "aliases": [],
       "category": "execution",
       "name": "/mesh_generate",
@@ -24435,14 +24447,14 @@
   "configuration_source": "sonder_runtime.platform.config._SECTION_TYPES plus sonder_runtime.platform.memory_replication_config",
   "counts": {
     "capabilities": 278,
-    "commands": 405,
+    "commands": 406,
     "configuration": 338,
     "events": 43,
     "native_tools": 97,
     "schemas": 4,
     "tools": 278
   },
-  "digest": "598d73aeb9c1fe46969f206c2223172da3cd75394a3465b38cdb1f7a4561c40b",
+  "digest": "cae47bfbbd827190d543b58243c11232a68ca639094bbe477349024b53d8e2b3",
   "events": [
     {
       "name": "session.started",
@@ -28126,9 +28138,9 @@
   ],
   "schema": "sonder-runtime-document-reference-v1",
   "schemas": {
-    "catalog_digest": "94bdf1832cd8200fd64a27d2f5518d265987fffb3a07be56ca3596d898c40abf",
+    "catalog_digest": "5c02183ef8f8f7272463b6bb3b1505c2a6a05acf3f2e35991bb60385f8cb2d72",
     "client": {
-      "digest": "94bdf1832cd8200fd64a27d2f5518d265987fffb3a07be56ca3596d898c40abf",
+      "digest": "5c02183ef8f8f7272463b6bb3b1505c2a6a05acf3f2e35991bb60385f8cb2d72",
       "events": [
         {
           "name": "approval.denied",

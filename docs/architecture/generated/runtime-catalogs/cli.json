@@ -1285,6 +1285,12 @@
       "summary": "Search local lessons, facts, sessions, and recent interactions."
     },
     {
+      "category": "diagnostics",
+      "name": "/memorycandidates",
+      "risk": "safe",
+      "summary": ""
+    },
+    {
       "category": "execution",
       "name": "/mesh_generate",
       "risk": "execution",

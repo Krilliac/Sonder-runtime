@@ -33,6 +33,7 @@ VALID_ACTIONS = frozenset({
     "resume",
     "cancel",
     "set_dag",
+    "clear_dag",
     "dag_status",
 })
 
@@ -281,6 +282,13 @@ def run_reprompt_watch(
                 "schema": REPROMPT_WATCH_SCHEMA,
                 "reprompt": svc.cancel(),
                 "removed_watches": svc.cancel_watch("all"),
+            }
+        if action == "clear_dag":
+            svc.clear_dag()
+            return {
+                "ok": True,
+                "schema": REPROMPT_WATCH_SCHEMA,
+                "dag": svc.dag_status(),
             }
 
         # action == "watch"

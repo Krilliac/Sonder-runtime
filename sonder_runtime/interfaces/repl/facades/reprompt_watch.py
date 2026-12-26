@@ -9,7 +9,7 @@ from dataclasses import dataclass
 
 REPROMPT_USAGE = (
     "usage: /reprompt [status [--details] | arm [--max <1-64>] [<objective>] | "
-    "pause | resume | cancel | dag | set-dag <json> | --json]"
+    "pause | resume | cancel | dag | set-dag <json> | clear-dag | --json]"
 )
 WATCH_CI_REMEDIATION_HINT = (
     "hint: /watch ci --repo <owner/repo> --branch <branch> [--sha <hex>] [--timeout <sec>]"
@@ -24,7 +24,7 @@ WATCH_USAGE = (
 
 @dataclass(frozen=True)
 class RepromptCommand:
-    action: str  # "status" | "arm" | "pause" | "resume" | "cancel" | "dag" | "set_dag" | "json" | "usage"
+    action: str  # "status" | "arm" | "pause" | "resume" | "cancel" | "dag" | "set_dag" | "clear_dag" | "json" | "usage"
     max_reprompts: int | None = None
     objective: str = ""
     dependencies: dict[str, list[str]] | None = None
@@ -82,6 +82,8 @@ def parse_reprompt_command(arg: str) -> RepromptCommand:
     head = tokens[0].lower()
     if len(tokens) == 1 and head in ("status", "pause", "resume", "cancel", "dag"):
         return RepromptCommand(action=head)
+    if len(tokens) == 1 and head == "clear-dag":
+        return RepromptCommand(action="clear_dag")
     if len(tokens) == 2 and head == "status" and tokens[1].lower() == "--details":
         return RepromptCommand(action="status", details=True)
     if head == "set-dag":

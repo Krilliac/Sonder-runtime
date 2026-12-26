@@ -80,6 +80,7 @@ def render_predictions(
     as_json: bool = False,
     forecast: Mapping[str, object] | None = None,
     target_candidates: Sequence[Mapping[str, object]] | None = None,
+    p5_snapshot_present: bool | None = None,
 ) -> str:
     """Render ranked next-prompt predictions as numbered text or JSON."""
     resolved_targets: list[dict[str, object]] = []
@@ -107,6 +108,14 @@ def render_predictions(
         elif resolved_targets:
             payload["target_ranker_backend"] = ranker_backend
             payload["target_slot_candidates"] = resolved_targets
+        if resolved_targets:
+            top = resolved_targets[0]
+            top_action = top.get("action")
+            top_target = top.get("target")
+            if isinstance(top_action, str) and top_action and isinstance(top_target, str) and top_target:
+                payload["tab_fill"] = {"action": top_action, "target": top_target}
+        if p5_snapshot_present is not None:
+            payload["p5_snapshot_present"] = bool(p5_snapshot_present)
         return json.dumps(
             payload,
             indent=2,

@@ -9,7 +9,13 @@ from __future__ import annotations
 from datetime import datetime
 from typing import Callable
 
-from ...domain.memory.wp6_typed import TypedMemory
+from ...domain.memory.wp6_typed import (
+    Contradiction,
+    Evidence,
+    EvidenceKind,
+    MemoryLabel,
+    TypedMemory,
+)
 from .memory_policy import (
     MemoryClass,
     MemoryPolicy,
@@ -89,6 +95,99 @@ class MemoryLearningFacade:
         self, memories: list[TypedMemory] | tuple[TypedMemory, ...], *, now: datetime | None = None,
     ) -> list[PromotionCandidate]:
         return self._procedural_learning.candidates(memories, now=now)
+
+    def preview_promotion_candidates(
+        self,
+        memories: list[TypedMemory] | tuple[TypedMemory, ...],
+        *,
+        now: datetime | None = None,
+    ) -> list[PromotionCandidate]:
+        """Read-only preview of procedural promotion candidates."""
+        return self.promotion_candidates(memories, now=now)
+
+    def preview_stored_promotion_candidates(
+        self,
+        *,
+        project: str,
+        owner_id: str | None = None,
+        now: datetime | None = None,
+    ) -> list[PromotionCandidate]:
+        """Read-only query of real ``verifier_observations`` receipts evaluated for promotion."""
+        if not project:
+            return []
+        with self._unit_of_work() as scope:
+            repo = getattr(scope, "verifier_observations", None)
+            if repo is None:
+                return []
+            scoped_list = getattr(repo, "list_for_project", None)
+            if callable(scoped_list):
+                pairs = scoped_list(project, principal_id=owner_id)
+            else:
+                list_pairs = getattr(repo, "list_pairs", None)
+                if not callable(list_pairs):
+                    return []
+                pairs = list_pairs()
+        groups: dict[tuple[str, str], tuple[str, list[Evidence], list[Contradiction], datetime, datetime]] = {}
+        for receipt, observation in pairs:
+            if getattr(receipt, "project_scope", None) != project:
+                continue
+            if owner_id is not None and getattr(receipt, "principal_id", None) != owner_id:
+                continue
+            outcome = getattr(receipt, "verifier_outcome", "")
+            subject = getattr(receipt, "subject_digest", "")
+            content = getattr(observation, "content", "")
+            obs_id = getattr(observation, "observation_id", "")
+            obs_ts = getattr(observation, "observed_at", None)
+            receipt_id = getattr(receipt, "receipt_id", "")
+            if not subject or not content or not obs_id or not isinstance(obs_ts, datetime) or not receipt_id:
+                continue
+            key = (subject, content)
+            entry = groups.get(key)
+            if entry is None:
+                evs: list[Evidence] = []
+                contras: list[Contradiction] = []
+                first_id = obs_id
+                min_ts = obs_ts
+                max_ts = obs_ts
+            else:
+                first_id, evs, contras, min_ts, max_ts = entry
+                if obs_ts < min_ts:
+                    min_ts = obs_ts
+                if obs_ts > max_ts:
+                    max_ts = obs_ts
+            if outcome == "passed":
+                evs.append(
+                    Evidence(
+                        kind=EvidenceKind.TEST_PASS,
+                        source=f"receipt:{receipt_id}",
+                        observed_at=obs_ts,
+                        weight=float(getattr(observation, "confidence", 0.0)),
+                    )
+                )
+            elif outcome == "failed":
+                contras.append(
+                    Contradiction(
+                        source=f"receipt:{receipt_id}",
+                        reason="verifier_failed",
+                        observed_at=obs_ts,
+                        severity=1.0,
+                    )
+                )
+            groups[key] = (first_id, evs, contras, min_ts, max_ts)
+        typed = tuple(
+            TypedMemory(
+                memory_id=first_id,
+                content=content,
+                label=MemoryLabel.PROCEDURAL,
+                evidence=tuple(evs),
+                contradictions=tuple(contras),
+                created_at=min_ts,
+                last_validated_at=max_ts,
+            )
+            for (_subject, content), (first_id, evs, contras, min_ts, max_ts) in groups.items()
+            if evs or contras
+        )
+        return self.promotion_candidates(typed, now=now)
 
     def promote_verified_subject(
         self, project: str, fact_id: str, observation_ids: tuple[str, ...],

@@ -215,6 +215,33 @@ class SQLiteVerifierObservationRepository:
         ).fetchall()
         return tuple(_decode_pair(row[0], row[1]) for row in rows)
 
+    def list_for_project(
+        self,
+        project: str,
+        *,
+        principal_id: str | None = None,
+        limit: int = 10_001,
+    ) -> tuple[tuple[VerifierReceipt, LearningObservation], ...]:
+        """Read-only project- and optional principal-scoped snapshot of persisted pairs."""
+        if type(limit) is not int or not 1 <= limit <= 10_001:
+            raise ValueError("limit must be between 1 and 10001")
+        if not isinstance(project, str) or not project.strip():
+            return ()
+        rows = self._connection.execute(
+            "SELECT receipt_json, observation_json "
+            "FROM verifier_learning_observations ORDER BY rowid LIMIT ?",
+            (limit,),
+        ).fetchall()
+        matched: list[tuple[VerifierReceipt, LearningObservation]] = []
+        for receipt_raw, obs_raw in rows:
+            receipt, obs = _decode_pair(receipt_raw, obs_raw)
+            if receipt.project_scope != project:
+                continue
+            if principal_id is not None and receipt.principal_id != principal_id:
+                continue
+            matched.append((receipt, obs))
+        return tuple(matched)
+
     def list(self, *, limit: int = 256) -> tuple[LearningObservation, ...]:
         if type(limit) is not int or not 1 <= limit <= 10_000:
             raise ValueError("limit must be between 1 and 10000")
