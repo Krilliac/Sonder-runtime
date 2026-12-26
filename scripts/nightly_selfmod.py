@@ -131,7 +131,7 @@ from sonder_runtime.application.selfmod.candidate_isolation import accepted_prob
 # reclaim_orphans() touches only runs carrying it.
 LOOP_CREATOR = "nightly-selfmod-loop"
 
-_HELD_OUT_MAX_FILES = 2048
+_HELD_OUT_MAX_FILES = 8192
 _HELD_OUT_MAX_BYTES = 32 * 1024 * 1024
 # This suite is the medium-integrity supervisor's own boundary test. Running
 # it inside the low-integrity candidate would recursively ask a low process to
@@ -487,6 +487,18 @@ def _isolation_refusal() -> str | None:
 # candidate may still be able to alter and restore it, so this is tamper
 # evidence rather than a privilege boundary. Output is drained continuously
 # while retaining only a bounded tail.
+_HELD_OUT_BOOTSTRAP = (
+    "import hashlib, json, pathlib, sys\n"
+    "_p = json.loads(sys.argv[1])\n"
+    "_rp = pathlib.Path(_p['runner_path'])\n"
+    "_ok = not _rp.is_symlink() and (not hasattr(_rp, 'is_junction') or not _rp.is_junction()) and _rp.is_file()\n"
+    "_src = _rp.read_bytes() if _ok else b''\n"
+    "if not _ok or hashlib.sha256(_src).hexdigest() != _p['runner_sha256']:\n"
+    "    print('SELFMOD HELD-OUT CANARY FAILED: runner changed (%s)' % _rp)\n"
+    "    raise SystemExit(2)\n"
+    "exec(compile(_src, str(_rp), 'exec'), {'__name__': '__main__'})\n"
+)
+
 _HELD_OUT_RUNNER = r'''
 import hashlib
 import importlib.util
@@ -524,10 +536,64 @@ def digest(path):
             stream.update(chunk)
     return stream.hexdigest()
 
+def _is_link_or_junction(path):
+    return path.is_symlink() or (hasattr(path, "is_junction") and path.is_junction())
+
+def _is_contained_in_dir(path, base_dir):
+    real_base = os.path.realpath(str(base_dir))
+    real_path = os.path.realpath(str(path))
+    prefix = real_base if real_base.endswith(os.sep) else real_base + os.sep
+    return os.path.normcase(real_path).startswith(os.path.normcase(prefix))
+
+def load_manifest_files(label):
+    if "manifest_path" in payload:
+        mpath = Path(payload["manifest_path"])
+        suite_base = payload.get("suite_root")
+        if (
+            _is_link_or_junction(mpath)
+            or not mpath.is_file()
+            or (suite_base and not _is_contained_in_dir(mpath, suite_base))
+        ):
+            print("SELFMOD HELD-OUT CANARY FAILED: %s manifest changed (%s)" % (label, mpath))
+            return None
+        try:
+            raw = mpath.read_bytes()
+        except OSError:
+            print("SELFMOD HELD-OUT CANARY FAILED: %s manifest unreadable (%s)" % (label, mpath))
+            return None
+        if hashlib.sha256(raw).hexdigest() != payload.get("manifest_sha256"):
+            print("SELFMOD HELD-OUT CANARY FAILED: %s manifest changed (%s)" % (label, mpath))
+            return None
+        try:
+            doc = json.loads(raw.decode("utf-8"))
+        except (ValueError, TypeError):
+            print("SELFMOD HELD-OUT CANARY FAILED: %s manifest malformed (%s)" % (label, mpath))
+            return None
+        files = doc.get("files") if isinstance(doc, dict) else None
+        if not isinstance(files, list):
+            print("SELFMOD HELD-OUT CANARY FAILED: %s manifest malformed (%s)" % (label, mpath))
+            return None
+        return files
+    return payload.get("files") or []
+
 def verify(label):
-    for item in payload["files"]:
+    suite_base = payload.get("suite_root")
+    if "runner_path" in payload:
+        rpath = Path(payload["runner_path"])
+        if (
+            _is_link_or_junction(rpath)
+            or not rpath.is_file()
+            or (suite_base and not _is_contained_in_dir(rpath, suite_base))
+            or digest(rpath) != payload.get("runner_sha256")
+        ):
+            print("SELFMOD HELD-OUT CANARY FAILED: %s runner changed (%s)" % (label, rpath))
+            return False
+    manifest_files = load_manifest_files(label)
+    if manifest_files is None:
+        return False
+    for item in manifest_files:
         path = Path(item["path"])
-        if not path.is_file() or digest(path) != item["sha256"]:
+        if _is_link_or_junction(path) or not path.is_file() or digest(path) != item["sha256"]:
             print("SELFMOD HELD-OUT CANARY FAILED: %s changed (%s)" % (label, path))
             return False
     return True
@@ -569,35 +635,69 @@ def drain(stream):
 def output():
     return "".join(tail)
 
-def terminate_tree(pid, job=None):
+def terminate_tree(pid, job=None, root_creation_time=None, root_handle=None):
     if os.name == "nt":
-        job_terminated = False
+        job_empty = False
         if job is not None:
-            job_terminated = job.terminate()
+            terminated = job.terminate()
+            if terminated:
+                active_fn = getattr(job, "active_processes", None)
+                if callable(active_fn):
+                    wait_until = time.monotonic() + 5.0
+                    while True:
+                        count = active_fn()
+                        if count == 0:
+                            job_empty = True
+                            break
+                        if count is None or time.monotonic() >= wait_until:
+                            break
+                        time.sleep(0.02)
+                else:
+                    job_empty = True
             job.close()
-        if not job_terminated:
-            need_reap = False
+        if job_empty:
+            return True
+        pid_still_pinned = True
+        if root_handle is not None:
+            pinned_pid = _handle_process_id(root_handle)
+            pid_still_pinned = pinned_pid == int(pid)
+        elif root_creation_time is not None:
+            cur_ctime = _pid_creation_time(pid)
+            pid_still_pinned = cur_ctime == root_creation_time
+        if pid_still_pinned:
             try:
-                completed = subprocess.run(
+                subprocess.run(
                     ["taskkill", "/PID", str(pid), "/T", "/F"],
                     stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
                     stderr=subprocess.DEVNULL, timeout=10, check=False,
                 )
-                if getattr(completed, "returncode", 1) != 0:
-                    need_reap = True
-            except subprocess.TimeoutExpired:
-                need_reap = True
             except (OSError, subprocess.SubprocessError):
-                need_reap = True
-            if need_reap:
-                _reap_windows_descendants(pid)
+                pass
+            reap_ok = _reap_windows_descendants(pid, root_creation_time=root_creation_time)
+            return bool(reap_ok)
+        return False
     else:
         try:
             os.killpg(pid, 9)
+        except ProcessLookupError:
+            return True
         except (OSError, AttributeError):
-            pass
+            return False
+        wait_until = time.monotonic() + 2.0
+        while time.monotonic() < wait_until:
+            try:
+                os.killpg(pid, 0)
+            except ProcessLookupError:
+                return True
+            except PermissionError:
+                return False
+            except OSError:
+                return True
+            time.sleep(0.02)
+        return False
 
 _CREATE_SUSPENDED = 0x00000004
+_STILL_ACTIVE = 259
 
 def _win_kernel32():
     k32 = getattr(_win_kernel32, "_cached", None)
@@ -609,6 +709,8 @@ def _win_kernel32():
         k32.CreateJobObjectW.restype = wt.HANDLE
         k32.SetInformationJobObject.argtypes = [wt.HANDLE, wt.DWORD, wt.LPVOID, wt.DWORD]
         k32.SetInformationJobObject.restype = wt.BOOL
+        k32.QueryInformationJobObject.argtypes = [wt.HANDLE, wt.DWORD, wt.LPVOID, wt.DWORD, wt.LPVOID]
+        k32.QueryInformationJobObject.restype = wt.BOOL
         k32.AssignProcessToJobObject.argtypes = [wt.HANDLE, wt.HANDLE]
         k32.AssignProcessToJobObject.restype = wt.BOOL
         k32.TerminateJobObject.argtypes = [wt.HANDLE, wt.UINT]
@@ -631,13 +733,74 @@ def _win_kernel32():
         k32.OpenProcess.restype = wt.HANDLE
         k32.TerminateProcess.argtypes = [wt.HANDLE, wt.UINT]
         k32.TerminateProcess.restype = wt.BOOL
+        k32.GetProcessTimes.argtypes = [wt.HANDLE, wt.LPVOID, wt.LPVOID, wt.LPVOID, wt.LPVOID]
+        k32.GetProcessTimes.restype = wt.BOOL
+        k32.GetExitCodeProcess.argtypes = [wt.HANDLE, wt.LPVOID]
+        k32.GetExitCodeProcess.restype = wt.BOOL
+        k32.GetProcessId.argtypes = [wt.HANDLE]
+        k32.GetProcessId.restype = wt.DWORD
         k32.CloseHandle.argtypes = [wt.HANDLE]
         k32.CloseHandle.restype = wt.BOOL
         _win_kernel32._cached = k32
     return k32
 
+def _handle_creation_time(handle):
+    if not handle:
+        return None
+    try:
+        import ctypes
+        import ctypes.wintypes as wt
+
+        class FileTime(ctypes.Structure):
+            _fields_ = [("dwLowDateTime", wt.DWORD), ("dwHighDateTime", wt.DWORD)]
+
+        c_ft, e_ft, k_ft, u_ft = FileTime(), FileTime(), FileTime(), FileTime()
+        if not _win_kernel32().GetProcessTimes(
+            int(handle), ctypes.byref(c_ft), ctypes.byref(e_ft), ctypes.byref(k_ft), ctypes.byref(u_ft),
+        ):
+            return None
+        return (int(c_ft.dwHighDateTime) << 32) | int(c_ft.dwLowDateTime)
+    except Exception:
+        return None
+
+def _handle_process_id(handle):
+    if not handle:
+        return None
+    try:
+        pid = int(_win_kernel32().GetProcessId(int(handle)))
+        return pid if pid > 0 else None
+    except Exception:
+        return None
+
+def _handle_is_alive(handle):
+    if not handle:
+        return False
+    try:
+        import ctypes
+        import ctypes.wintypes as wt
+        code = wt.DWORD(0)
+        if not _win_kernel32().GetExitCodeProcess(int(handle), ctypes.byref(code)):
+            return False
+        return int(code.value) == 259  # STILL_ACTIVE
+    except Exception:
+        return False
+
+def _pid_creation_time(pid):
+    try:
+        k32 = _win_kernel32()
+        handle = k32.OpenProcess(0x1000, False, int(pid))
+        if not handle:
+            return None
+        try:
+            return _handle_creation_time(handle)
+        finally:
+            k32.CloseHandle(handle)
+    except Exception:
+        return None
+
 class _WindowsJob:
     _JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE = 0x2000
+    _ACCOUNTING_CLASS = 1
     _EXTENDED_LIMIT_CLASS = 9
 
     def __init__(self, handle):
@@ -711,6 +874,36 @@ class _WindowsJob:
         except Exception:
             return None
 
+    def active_processes(self):
+        with self._lock:
+            if self._handle is None:
+                return 0
+            try:
+                import ctypes
+                import ctypes.wintypes as wt
+
+                class Accounting(ctypes.Structure):
+                    _fields_ = [
+                        ("TotalUserTime", ctypes.c_longlong),
+                        ("TotalKernelTime", ctypes.c_longlong),
+                        ("ThisPeriodTotalUserTime", ctypes.c_longlong),
+                        ("ThisPeriodTotalKernelTime", ctypes.c_longlong),
+                        ("TotalPageFaultCount", wt.DWORD),
+                        ("TotalProcesses", wt.DWORD),
+                        ("ActiveProcesses", wt.DWORD),
+                        ("TotalTerminatedProcesses", wt.DWORD),
+                    ]
+
+                info = Accounting()
+                if not _win_kernel32().QueryInformationJobObject(
+                    self._handle, self._ACCOUNTING_CLASS,
+                    ctypes.byref(info), ctypes.sizeof(info), None,
+                ):
+                    return None
+                return int(info.ActiveProcesses)
+            except Exception:
+                return None
+
     def terminate(self):
         with self._lock:
             if self._handle is None:
@@ -769,7 +962,26 @@ def _resume_windows_process(proc):
     finally:
         k32.CloseHandle(snapshot)
 
-def _reap_windows_descendants(root_pid):
+def _snapshot_parent_map(k32, process_entry_cls):
+    import ctypes
+    snapshot = k32.CreateToolhelp32Snapshot(0x00000002, 0)
+    if not snapshot or snapshot == ctypes.c_void_p(-1).value:
+        return None
+    try:
+        parent_of = {}
+        entry = process_entry_cls()
+        entry.dwSize = ctypes.sizeof(process_entry_cls)
+        if k32.Process32FirstW(snapshot, ctypes.byref(entry)):
+            while True:
+                parent_of[int(entry.th32ProcessID)] = int(entry.th32ParentProcessID)
+                if not k32.Process32NextW(snapshot, ctypes.byref(entry)):
+                    break
+        return parent_of
+    finally:
+        k32.CloseHandle(snapshot)
+
+def _reap_windows_descendants(root_pid, root_creation_time=None):
+    retained = {}
     try:
         import ctypes
         import ctypes.wintypes as wt
@@ -789,46 +1001,121 @@ def _reap_windows_descendants(root_pid):
             ]
 
         k32 = _win_kernel32()
-        known_roots = {int(root_pid)}
+        root_pid = int(root_pid)
+        if root_creation_time is None:
+            root_handle = k32.OpenProcess(0x1001, False, root_pid)
+            if not root_handle:
+                root_handle = k32.OpenProcess(0x1000, False, root_pid)
+            if not root_handle:
+                return False
+            root_creation_time = _handle_creation_time(root_handle)
+            if root_creation_time is None:
+                k32.CloseHandle(root_handle)
+                return False
+            retained[root_pid] = (root_handle, root_creation_time)
+        else:
+            root_handle = k32.OpenProcess(0x1001, False, root_pid)
+            if root_handle:
+                if _handle_creation_time(root_handle) == root_creation_time:
+                    retained[root_pid] = (root_handle, root_creation_time)
+                else:
+                    k32.CloseHandle(root_handle)
+
+        verified_ctime = {root_pid: int(root_creation_time)}
+        unreaped_survivor = False
+
         for _pass in range(2):
-            snapshot = k32.CreateToolhelp32Snapshot(0x00000002, 0)
-            if not snapshot or snapshot == ctypes.c_void_p(-1).value:
-                break
-            try:
-                children = {}
-                entry = ProcessEntry()
-                entry.dwSize = ctypes.sizeof(ProcessEntry)
-                if k32.Process32FirstW(snapshot, ctypes.byref(entry)):
-                    while True:
-                        children.setdefault(int(entry.th32ParentProcessID), []).append(
-                            int(entry.th32ProcessID)
-                        )
-                        if not k32.Process32NextW(snapshot, ctypes.byref(entry)):
-                            break
-                queue = list(known_roots)
-                targets = []
-                seen = set()
-                while queue:
-                    cur = queue.pop(0)
-                    if cur in seen:
+            parent_of = _snapshot_parent_map(k32, ProcessEntry)
+            if parent_of is None:
+                return False
+            children = {}
+            for cpid, ppid in parent_of.items():
+                children.setdefault(ppid, []).append(cpid)
+
+            queue = list(verified_ctime.keys())
+            candidates = []
+            seen = set(queue)
+            while queue:
+                cur = queue.pop(0)
+                for cpid in children.get(cur, ()):
+                    if cpid in seen or cpid <= 0:
                         continue
-                    seen.add(cur)
-                    targets.append(cur)
-                    queue.extend(children.get(cur, ()))
-                known_roots.update(targets)
-                for target_pid in targets:
-                    handle = k32.OpenProcess(0x0001, False, target_pid)
-                    if handle:
-                        try:
-                            k32.TerminateProcess(handle, 1)
-                        finally:
-                            k32.CloseHandle(handle)
+                    seen.add(cpid)
+                    candidates.append((cpid, cur))
+                    queue.append(cpid)
+
+            newly_opened = {}
+            try:
+                for cpid, expected_ppid in candidates:
+                    if cpid in retained:
+                        continue
+                    handle = k32.OpenProcess(0x1001, False, cpid)
+                    if not handle:
+                        ro_handle = k32.OpenProcess(0x1000, False, cpid)
+                        if ro_handle:
+                            try:
+                                c_time = _handle_creation_time(ro_handle)
+                                p_time = verified_ctime.get(expected_ppid)
+                                if c_time is not None and p_time is not None and c_time >= p_time and _handle_is_alive(ro_handle):
+                                    unreaped_survivor = True
+                            finally:
+                                k32.CloseHandle(ro_handle)
+                        continue
+                    c_time = _handle_creation_time(handle)
+                    if c_time is None:
+                        k32.CloseHandle(handle)
+                        continue
+                    newly_opened[cpid] = (handle, c_time)
+
+                # While every newly_opened handle is held open, the NT kernel cannot
+                # reuse any of their PIDs. Re-snapshot parent edges so we prove each
+                # open handle's exact process instance belongs to verified_ctime.
+                if newly_opened:
+                    confirm_parents = _snapshot_parent_map(k32, ProcessEntry)
+                    if confirm_parents is None:
+                        unreaped_survivor = True
+                    else:
+                        progressed = True
+                        while progressed:
+                            progressed = False
+                            for cpid, (handle, c_time) in list(newly_opened.items()):
+                                ppid = confirm_parents.get(cpid)
+                                p_time = verified_ctime.get(ppid) if ppid is not None else None
+                                if p_time is not None and c_time >= p_time:
+                                    retained[cpid] = (handle, c_time)
+                                    verified_ctime[cpid] = c_time
+                                    del newly_opened[cpid]
+                                    progressed = True
             finally:
-                k32.CloseHandle(snapshot)
+                for _cpid, (unverified_handle, _ctime) in newly_opened.items():
+                    try:
+                        k32.CloseHandle(unverified_handle)
+                    except Exception:
+                        pass
+
+            for tpid, (handle, _ctime) in list(retained.items()):
+                if _handle_is_alive(handle):
+                    if not k32.TerminateProcess(handle, 1) and _handle_is_alive(handle):
+                        unreaped_survivor = True
+
+        wait_until = time.monotonic() + 2.0
+        for _tpid, (handle, _ctime) in retained.items():
+            while _handle_is_alive(handle) and time.monotonic() < wait_until:
+                time.sleep(0.02)
+            if _handle_is_alive(handle):
+                unreaped_survivor = True
+        return not unreaped_survivor
     except (AttributeError, OSError, TypeError, ValueError):
-        pass
+        return False
+    finally:
+        for _tpid, (handle, _ctime) in retained.items():
+            try:
+                _win_kernel32().CloseHandle(handle)
+            except Exception:
+                pass
 
 job = None
+root_creation_time = None
 try:
     process = subprocess.Popen(
         [sys.executable, "-m", "pytest", "-q", "-s", "-p", "no:cacheprovider",
@@ -845,13 +1132,25 @@ try:
 except OSError as exc:
     print("SELFMOD HELD-OUT FAILED: evaluator could not start: %s" % exc)
     raise SystemExit(2)
+teardown_ok = True
 try:
     if os.name == "nt":
+        root_creation_time = _handle_creation_time(getattr(process, "_handle", None))
         job = _WindowsJob.create_for(process)
+        if job is None:
+            process.kill()
+            process.wait()
+            print("SELFMOD HELD-OUT FAILED: Windows Job Object containment unavailable")
+            raise SystemExit(2)
         try:
             _resume_windows_process(process)
         except OSError as exc:
-            terminate_tree(process.pid, job)
+            terminate_tree(
+                process.pid, job,
+                root_creation_time=root_creation_time,
+                root_handle=getattr(process, "_handle", None),
+            )
+            job = None
             process.kill()
             process.wait()
             print("SELFMOD HELD-OUT FAILED: evaluator could not resume: %s" % exc)
@@ -861,7 +1160,12 @@ try:
     deadline = time.monotonic() + int(payload["timeout"])
     while process.poll() is None:
         if time.monotonic() >= deadline:
-            terminate_tree(process.pid, job)
+            terminate_tree(
+                process.pid, job,
+                root_creation_time=root_creation_time,
+                root_handle=getattr(process, "_handle", None),
+            )
+            job = None
             process.kill()
             process.wait()
             reader.join(timeout=2)
@@ -869,6 +1173,12 @@ try:
             print("SELFMOD HELD-OUT FAILED: evaluator timed out")
             raise SystemExit(124)
         time.sleep(0.05)
+    teardown_ok = terminate_tree(
+        process.pid, job,
+        root_creation_time=root_creation_time,
+        root_handle=getattr(process, "_handle", None),
+    )
+    job = None
     reader.join(timeout=2)
 finally:
     if job is not None:
@@ -876,6 +1186,9 @@ finally:
 print(output())
 if captured[0] > len(output().encode("utf-8")):
     print("SELFMOD HELD-OUT OUTPUT TRUNCATED: retained last 12000 characters")
+if not teardown_ok:
+    print("SELFMOD HELD-OUT FAILED: incomplete process-tree teardown")
+    raise SystemExit(2)
 if "no tests ran" in output().lower():
     print("SELFMOD HELD-OUT FAILED: evaluator collected no tests")
     raise SystemExit(3)
@@ -974,6 +1287,20 @@ def _prepare_held_out(target: str, workspace: Path, timeout: int,
         copied.append({"path": str(destination), "sha256": digest})
         if relative in suites:
             selected_source_paths.append(relative)
+    manifest_path = suite_root / ".held_out_manifest.json"
+    manifest_bytes = json.dumps(
+        {"files": copied}, sort_keys=True, separators=(",", ":"),
+    ).encode("utf-8")
+    manifest_path.write_bytes(manifest_bytes)
+    manifest_path.chmod(0o444)
+    manifest_sha256 = hashlib.sha256(manifest_bytes).hexdigest()
+
+    runner_path = suite_root / ".held_out_runner.py"
+    runner_bytes = _HELD_OUT_RUNNER.encode("utf-8")
+    runner_path.write_bytes(runner_bytes)
+    runner_path.chmod(0o444)
+    runner_sha256 = hashlib.sha256(runner_bytes).hexdigest()
+
     for directory in sorted(
         (path for path in suite_root.rglob("*") if path.is_dir()),
         key=lambda path: len(path.parts), reverse=True,
@@ -987,13 +1314,20 @@ def _prepare_held_out(target: str, workspace: Path, timeout: int,
         "suite_root": str(suite_root),
         "target_module": _module_name_for_target(target),
         "suites": [{"path": str(suite_root / item)} for item in suites],
-        "files": copied,
+        "manifest_path": str(manifest_path),
+        "manifest_sha256": manifest_sha256,
+        "runner_path": str(runner_path),
+        "runner_sha256": runner_sha256,
         "timeout": max(1, min(int(timeout), 900)),
     }
-    command = [_test_python(), "-c", _HELD_OUT_RUNNER, json.dumps(payload, sort_keys=True)]
+    command = [_test_python(), "-c", _HELD_OUT_BOOTSTRAP, json.dumps(payload, sort_keys=True)]
     return {
         "command": command, "source_paths": tuple(selected_source_paths),
-        "protected_paths": tuple(item["path"] for item in copied),
+        "protected_paths": (
+            *(item["path"] for item in copied),
+            str(manifest_path),
+            str(runner_path),
+        ),
         "host_cases": selfmod_host_grader.extract_cases(
             [suite_root / item for item in suites],
             _module_name_for_target(target) or "", function_name or "",
@@ -1003,6 +1337,8 @@ def _prepare_held_out(target: str, workspace: Path, timeout: int,
         "suite_root": str(suite_root),
         "suites": tuple(suites),
         "files": copied,
+        "manifest_path": str(manifest_path),
+        "manifest_sha256": manifest_sha256,
     }
 
 

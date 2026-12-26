@@ -518,6 +518,12 @@ def check_project_execution_arguments(
                 "agent project execution rejected: interpreter code via "
                 "stdin is outside the project path guard"
             )
+        if verdict == "command_hook":
+            return (
+                "agent project execution rejected: command-bearing tool option "
+                "or variable override (%s) is outside the project path guard; "
+                "use script_run" % detail
+            )
     try:
         base_value = reject_network_path(str(base_value))
     except PermissionError:

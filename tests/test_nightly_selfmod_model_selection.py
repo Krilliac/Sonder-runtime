@@ -708,7 +708,8 @@ def test_held_out_snapshot_keeps_resources_without_ignoring_them(tmp_path, monke
     prepared = nightly_selfmod._prepare_held_out("reflection.py", candidate, 60)
     assert prepared["source_paths"] == ("tests/test_reflection.py",)
     payload = json.loads(prepared["command"][-1])
-    assert any(path["path"].endswith("fixture.txt") for path in payload["files"])
+    manifest = json.loads(Path(payload["manifest_path"]).read_text(encoding="utf-8"))
+    assert any(path["path"].endswith("fixture.txt") for path in manifest["files"])
     try:
         result = subprocess.run(
             prepared["command"], cwd=candidate, text=True,
@@ -763,7 +764,9 @@ def test_held_out_snapshot_rejects_candidate_mutation(tmp_path, monkeypatch):
     candidate = tmp_path / "candidate"
     candidate.mkdir()
     prepared = nightly_selfmod._prepare_held_out("reflection.py", candidate, 60)
-    snapshot_test = json.loads(prepared["command"][-1])["files"][0]["path"]
+    payload = json.loads(prepared["command"][-1])
+    manifest = json.loads(Path(payload["manifest_path"]).read_text(encoding="utf-8"))
+    snapshot_test = manifest["files"][0]["path"]
     (candidate / "reflection.py").write_text(
         "from pathlib import Path\n"
         "def answer():\n"

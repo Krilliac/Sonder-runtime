@@ -15,9 +15,13 @@ REDACTED_ANSWER = "<redacted fanout answer>"
 
 _MINIMUM_SPAN = 24
 _MINIMUM_SECRET_SPAN = 8
+_MINIMUM_LABELED_SECRET_SPAN = 6
 _MAX_QUALIFYING_SPANS = 4096
+_MAX_REDACTION_WORK = 1_000_000
 
 _CREDENTIAL_RUN = re.compile(r"[A-Za-z0-9_./:+-]{8,}")
+_LABELED_CREDENTIAL_RUN = re.compile(r"[A-Za-z0-9_./:+-]{6,}")
+_NONSPACE_VALUE_RUN = re.compile(r"[^\s\"'`]{6,}")
 _DIGIT = re.compile(r"\d")
 _SECRET_LABEL_RE = re.compile(
     r"(?:api[ _-]?key|token|secret|password|bearer|authorization)",
@@ -28,30 +32,48 @@ _SECRET_LABEL_RE = re.compile(
 # are discovered at every start offset in strict O(|prompt|) time.
 _LABEL_PREFIX_RE = re.compile(
     r"""(?ix)
+    (?<![\w-])
     (?:
-        api[ _-]?key
-        |access[ _-]?key
-        |secret[ _-]?key
-        |private[ _-]?key
-        |auth[ _-]?secret
-        |client[ _-]?secret
-        |access[ _-]?token
-        |refresh[ _-]?token
-        |passwd
-        |password
-        |(?<![A-Za-z0-9])pwd
-        |token
-        |secret
-        |authorization
-        |credentials?
+        (?:--)?
+        (?:
+            [\w-]{1,48}[_-](?:api[_-]?key|token|secret|password|passwd|pwd|passphrase|pass|pw|key)
+            |api[ _-]?key
+            |access[ _-]?key
+            |secret[ _-]?key
+            |private[ _-]?key
+            |signing[ _-]?key
+            |encryption[ _-]?key
+            |master[ _-]?key
+            |session[ _-]?key
+            |auth[ _-]?secret
+            |client[ _-]?secret
+            |webhook[ _-]?secret
+            |access[ _-]?token
+            |refresh[ _-]?token
+            |auth[ _-]?token
+            |api[ _-]?token
+            |db[ _-]?pass(?:word)?
+            |passphrase
+            |passwd
+            |password
+            |pass
+            |pwd
+            |pw
+            |token
+            |secret
+            |authorization
+            |credentials?
+        )
+        (?:
+            (?:\\?["'`])?[ \t]{0,16}[:=][ \t]{0,16}\r?\n?[ \t]{0,16}(?:\\?["'`])?(?:(?:bearer|basic)[ \t]{1,16})?
+            |[ \t]{1,16}is[ \t]{1,16}(?:\\?["'`])?
+        )
+        |--(?:api[_-]?key|token|secret|password|passwd|pwd|passphrase|pass|pw|key)[ \t]{1,16}(?:\\?["'`])?
+        |bearer(?:[ \t]{0,16}[:=][ \t]{0,16}\r?\n?[ \t]{0,16}|[ \t]{1,16})(?:\\?["'`])?
     )
-    (?:
-        (?:\\?["'])?[ \t]{0,16}[:=][ \t]{0,16}(?:\\?["'])?(?:(?:bearer|basic)[ \t]{1,16})?
-        |[ \t]{1,16}is[ \t]{1,16}(?:\\?["'])?
-    )
-    |(?<![A-Za-z0-9])bearer[ \t]{1,16}(?:\\?["'])?
     """
 )
+_TRAILING_VALUE_PUNCT = ",;)]}.!?"
 
 
 def _has_compact_credential(fragment: str) -> bool:
@@ -73,50 +95,152 @@ def _has_compact_credential(fragment: str) -> bool:
     return False
 
 
-def _extract_labeled_credential_spans(question: str) -> list[tuple[int, int]]:
-    """Return ``(start, end)`` spans of 8+ char credential values following any secret label.
+def _extract_labeled_credential_spans(
+    question: str,
+    budget: _WorkBudget | None = None,
+) -> list[tuple[int, int]]:
+    """Return ``(start, end)`` spans of 6+ char credential values following any secret label.
 
-    Steps ``_LABEL_PREFIX_RE.search`` by ``match.start() + 1`` so chained or
-    overlapping labels (e.g. ``token=prefix/password: PureAlphaShort``) never
-    swallow a later label inside an earlier ``[A-Za-z0-9_./:+-]+`` run, while
-    precomputing maximal run ends keeps worst-case runtime strictly ``O(|question|)``.
+    Short-circuits immediately when no secret label is present so ordinary prompts
+    allocate nothing. Steps ``_LABEL_PREFIX_RE.search`` by ``match.start() + 1``
+    so chained or overlapping labels never swallow a later label inside an earlier
+    run, while also capturing special-char, Base64-padded, and quoted/backticked
+    values (handling escaped quotes) in ``O(|question|)`` time.
     """
-    if len(question) < _MINIMUM_SECRET_SPAN:
+    n = len(question)
+    if n < _MINIMUM_LABELED_SECRET_SPAN:
         return []
+    if budget is not None:
+        budget.charge(n)
+    first_match = _LABEL_PREFIX_RE.search(question, 0)
+    if first_match is None:
+        return []
+
     run_end: dict[int, int] = {}
-    for run in _CREDENTIAL_RUN.finditer(question):
+    for run in _LABELED_CREDENTIAL_RUN.finditer(question):
         rs, re_ = run.start(), run.end()
-        for pos_in_run in range(rs, re_ - _MINIMUM_SECRET_SPAN + 1):
+        if budget is not None:
+            budget.charge(re_ - rs)
+        for pos_in_run in range(rs, re_ - _MINIMUM_LABELED_SECRET_SPAN + 1):
             run_end[pos_in_run] = re_
-    if not run_end:
-        return []
+
+    nonspace_end: dict[int, int] = {}
+    for nrun in _NONSPACE_VALUE_RUN.finditer(question):
+        rs, re_ = nrun.start(), nrun.end()
+        if budget is not None:
+            budget.charge(re_ - rs)
+        for pos_in_run in range(rs, re_ - _MINIMUM_LABELED_SECRET_SPAN + 1):
+            nonspace_end[pos_in_run] = re_
 
     raw_spans: list[tuple[int, int]] = []
-    pos = 0
-    n = len(question)
-    while pos < n:
-        match = _LABEL_PREFIX_RE.search(question, pos)
-        if match is None:
-            break
+    seen_spans: set[tuple[int, int]] = set()
+
+    def _add_span(s: int, e: int) -> None:
+        if e - s >= _MINIMUM_LABELED_SECRET_SPAN and (s, e) not in seen_spans:
+            seen_spans.add((s, e))
+            raw_spans.append((s, e))
+
+    match: re.Match[str] | None = first_match
+    while match is not None:
+        if budget is not None:
+            budget.charge(1)
         vs = match.end()
-        ve = run_end.get(vs, -1)
-        if ve > 0:
-            raw_spans.append((vs, ve))
+        if vs < n:
+            # If the label separator consumed an opening quote/backtick, scan to
+            # the matching unescaped closing delimiter on the same line.
+            if vs > match.start() and question[vs - 1] in ("\"", "'", "`"):
+                qch = question[vs - 1]
+                line_end = question.find("\n", vs)
+                search_hi = n if line_end < 0 else line_end
+                scan = vs
+                close_idx = -1
+                while scan < search_hi:
+                    idx = question.find(qch, scan, search_hi)
+                    if idx < 0:
+                        break
+                    # Count consecutive preceding backslashes to distinguish \\" from \".
+                    bs = 0
+                    while idx - 1 - bs >= vs and question[idx - 1 - bs] == "\\":
+                        bs += 1
+                    if bs % 2 == 1:
+                        scan = idx + 1
+                        continue
+                    close_idx = idx
+                    break
+                if close_idx > vs:
+                    raw_quoted = question[vs:close_idx]
+                    _add_span(vs, close_idx)
+                    # Also handle escaped-quote interior when caller didn't match raw.
+                    if "\\" in raw_quoted:
+                        unesc_end = close_idx
+                        while unesc_end > vs and question[unesc_end - 1] in _TRAILING_VALUE_PUNCT:
+                            unesc_end -= 1
+                        _add_span(vs, unesc_end)
+            ve_alnum = run_end.get(vs, -1)
+            if ve_alnum > 0:
+                _add_span(vs, ve_alnum)
+            ve_ns = nonspace_end.get(vs, -1)
+            if ve_ns > 0:
+                _add_span(vs, ve_ns)
+                trimmed_end = ve_ns
+                while trimmed_end > vs and question[trimmed_end - 1] in _TRAILING_VALUE_PUNCT:
+                    trimmed_end -= 1
+                _add_span(vs, trimmed_end)
         pos = match.start() + 1
+        if pos >= n:
+            break
+        match = _LABEL_PREFIX_RE.search(question, pos)
     if not raw_spans:
         return []
     raw_spans.sort(key=lambda item: (item[0], -item[1]))
     return raw_spans
 
 
-def _build_trigger_starts(question: str) -> list[int]:
+def _extract_labeled_credential_values(
+    question: str,
+    budget: _WorkBudget | None = None,
+) -> tuple[str, ...]:
+    """Return deduplicated labeled credential strings (>= 6 chars), longest first."""
+    seen: set[str] = set()
+    values: list[str] = []
+    for vs, ve in _extract_labeled_credential_spans(question, budget):
+        val = question[vs:ve]
+        if len(val) >= _MINIMUM_LABELED_SECRET_SPAN and val not in seen:
+            seen.add(val)
+            values.append(val)
+    values.sort(key=lambda s: (-len(s), s))
+    return tuple(values)
+
+
+class _BudgetExhausted(Exception):
+    """Raised internally when candidate inspections exceed the redaction work budget."""
+
+
+class _WorkBudget:
+    __slots__ = ("limit", "used")
+
+    def __init__(self, limit: int) -> None:
+        self.limit = max(1, int(limit))
+        self.used = 0
+
+    def charge(self, units: int = 1) -> None:
+        self.used += units
+        if self.used > self.limit:
+            raise _BudgetExhausted
+
+
+def _build_trigger_starts(
+    question: str,
+    labeled_spans: list[tuple[int, int]],
+    budget: _WorkBudget,
+) -> list[int]:
     """Precompute for every end offset ``e`` in ``question`` the rightmost start ``s``.
 
     ``best_start[e]`` (``1 <= e <= len(question)``) is the largest index ``s``
     (``0 <= s <= e - 8``) such that ``question[s:e]`` has length at least 8 and
     contains a secret label, a single-line compact credential, or an 8-char slice
     of any label-following credential value in ``question``; ``-1`` if none.
-    Runs in ``O(|question|)`` time and memory.
+    Runs in ``O(|question|)`` time and memory while charging ``budget``.
     """
     n = len(question)
     newest: list[int] = [-1] * (n + 1)
@@ -124,15 +248,14 @@ def _build_trigger_starts(question: str) -> list[int]:
         return newest
 
     cred_windows: set[str] = set()
-    covered_until = 0
-    for vs, ve in _extract_labeled_credential_spans(question):
-        if ve <= covered_until:
-            continue
-        lo_idx = max(vs, covered_until - _MINIMUM_SECRET_SPAN + 1)
-        for idx in range(lo_idx, ve - _MINIMUM_SECRET_SPAN + 1):
-            cred_windows.add(question[idx : idx + _MINIMUM_SECRET_SPAN])
-        covered_until = ve
+    for vs, ve in labeled_spans:
+        window_count = max(0, ve - vs - _MINIMUM_SECRET_SPAN + 1)
+        if window_count:
+            budget.charge(window_count)
+            for idx in range(vs, ve - _MINIMUM_SECRET_SPAN + 1):
+                cred_windows.add(question[idx : idx + _MINIMUM_SECRET_SPAN])
     if cred_windows:
+        budget.charge(n - _MINIMUM_SECRET_SPAN + 1)
         for end in range(_MINIMUM_SECRET_SPAN, n + 1):
             if question[end - _MINIMUM_SECRET_SPAN : end] in cred_windows:
                 start = end - _MINIMUM_SECRET_SPAN
@@ -149,6 +272,7 @@ def _build_trigger_starts(question: str) -> list[int]:
         ls, le = match.start(), match.end()
         lo = max(le, _MINIMUM_SECRET_SPAN)
         hi = min(n, max(le, ls + _MINIMUM_SECRET_SPAN))
+        budget.charge(max(1, hi - lo + 1))
         for end in range(lo, hi + 1):
             cand = min(ls, end - _MINIMUM_SECRET_SPAN)
             if cand > newest[end]:
@@ -166,8 +290,10 @@ def _build_trigger_starts(question: str) -> list[int]:
                 for run in _CREDENTIAL_RUN.finditer(line):
                     rs, re_ = run.start(), run.end()
                     for pos_in_run in range(rs, re_ - _MINIMUM_SECRET_SPAN + 1):
+                        budget.charge(1)
                         while d_ptr < num_digits and digits[d_ptr] < pos_in_run:
                             d_ptr += 1
+                            budget.charge(1)
                         if d_ptr >= num_digits:
                             break
                         end_in_line = max(pos_in_run + _MINIMUM_SECRET_SPAN, digits[d_ptr] + 1)
@@ -177,6 +303,7 @@ def _build_trigger_starts(question: str) -> list[int]:
                             newest[abs_end] = abs_start
         line_offset += line_len + 1
 
+    budget.charge(n)
     cur = -1
     for end in range(1, n + 1):
         if newest[end] > cur:
@@ -188,6 +315,7 @@ def _build_trigger_starts(question: str) -> list[int]:
 def _build_prompt_automaton(
     question: str,
     best_start: list[int],
+    budget: _WorkBudget,
 ) -> tuple[list[dict[str, int]], list[int], list[int], list[int]]:
     """Build a linear-size Suffix Automaton over ``question`` with per-state thresholds."""
     transitions: list[dict[str, int]] = [{}]
@@ -197,6 +325,7 @@ def _build_prompt_automaton(
     last = 0
 
     for idx, ch in enumerate(question, 1):
+        budget.charge(1)
         cur = len(length)
         transitions.append({})
         length.append(length[last] + 1)
@@ -204,6 +333,7 @@ def _build_prompt_automaton(
         end_pos.append(idx)
         p = last
         while p != -1 and ch not in transitions[p]:
+            budget.charge(1)
             transitions[p][ch] = cur
             p = link[p]
         if p == -1:
@@ -219,6 +349,7 @@ def _build_prompt_automaton(
                 link.append(link[q])
                 end_pos.append(end_pos[q])
                 while p != -1 and transitions[p].get(ch) == q:
+                    budget.charge(1)
                     transitions[p][ch] = clone
                     p = link[p]
                 link[q] = clone
@@ -227,6 +358,7 @@ def _build_prompt_automaton(
 
     sentinel = len(question) + 1
     req_len: list[int] = [sentinel] * len(length)
+    budget.charge(len(length))
     for state in range(1, len(length)):
         ep = end_pos[state]
         bs = best_start[ep]
@@ -239,60 +371,118 @@ def _build_prompt_automaton(
     return transitions, link, length, req_len
 
 
-def redact_prompt_echo(value: object, prompt: object) -> str:
-    """Remove verbatim request material before a durable receipt is written.
+def redact_prompt_echo(
+    value: object,
+    prompt: object,
+    *,
+    max_work: int = _MAX_REDACTION_WORK,
+    max_spans: int = _MAX_QUALIFYING_SPANS,
+) -> str:
+    """Remove verbatim request material and labeled credential echoes before persistence.
 
-    Models frequently preface an answer by quoting part or all of their input,
-    and may also echo a shorter credential token separately later in the same
-    reply. Scan all full-prompt and partial qualifying spans in linear
-    ``O(|prompt| + |answer|)`` time using a Suffix Automaton over ``prompt``.
-    If a highly repetitive input produces an excessive number of overlapping
-    qualifying spans, redact the whole answer rather than risking disclosure.
+    Scans all full-prompt echoes, exact labeled credential values extracted from
+    ``prompt`` (even when echoed without their label or surrounding 12-char context),
+    and qualifying partial spans via a Suffix Automaton while charging every
+    candidate inspection and state transition against ``max_work`` and capping
+    retained spans at ``max_spans``. Exhausting either budget fails closed to
+    ``REDACTED_ANSWER``.
     """
     rendered = str(value or "")
     question = str(prompt or "")
     if not question or not rendered:
         return rendered
+    if max_work < 1 or max_spans < 1:
+        return REDACTED_ANSWER
 
+    budget = _WorkBudget(max_work)
     spans: list[tuple[int, int]] = []
     q_len = len(question)
-    pos = rendered.find(question)
-    while pos != -1:
-        spans.append((pos, pos + q_len))
-        if len(spans) > _MAX_QUALIFYING_SPANS:
-            return REDACTED_ANSWER
-        pos = rendered.find(question, pos + q_len)
+    r_len = len(rendered)
 
-    if q_len >= _MINIMUM_SECRET_SPAN and len(rendered) >= _MINIMUM_SECRET_SPAN:
-        best_start = _build_trigger_starts(question)
-        transitions, link, length, req_len = _build_prompt_automaton(question, best_start)
-        state = 0
-        cur_len = 0
-        sam_spans: list[tuple[int, int]] = []
-        for j, ch in enumerate(rendered):
-            nxt = transitions[state].get(ch)
-            if nxt is not None:
-                state = nxt
-                cur_len += 1
-            else:
-                while state != -1 and ch not in transitions[state]:
-                    state = link[state]
-                if state == -1:
-                    state = 0
-                    cur_len = 0
+    try:
+        pos = rendered.find(question)
+        budget.charge(1)
+        while pos != -1:
+            spans.append((pos, pos + q_len))
+            if len(spans) > max_spans:
+                return REDACTED_ANSWER
+            budget.charge(1)
+            pos = rendered.find(question, pos + q_len)
+
+        labeled_spans: list[tuple[int, int]] = []
+        if q_len >= _MINIMUM_LABELED_SECRET_SPAN and r_len >= _MINIMUM_LABELED_SECRET_SPAN:
+            labeled_spans = _extract_labeled_credential_spans(question, budget)
+            budget.charge(len(labeled_spans) + 1)
+
+            # Explicitly scrub exact occurrences of any labeled credential value
+            # extracted from ``question`` independently of surrounding span matches.
+            seen_vals: set[str] = set()
+            for vs, ve in labeled_spans:
+                cred_val = question[vs:ve]
+                if cred_val in seen_vals:
                     continue
-                cur_len = length[state] + 1
-                state = transitions[state][ch]
-            if cur_len >= req_len[state]:
-                start = j + 1 - cur_len
-                end = j + 1
-                if sam_spans and sam_spans[-1][0] == start:
-                    sam_spans[-1] = (start, end)
-                else:
-                    sam_spans.append((start, end))
-                    if len(spans) + len(sam_spans) > _MAX_QUALIFYING_SPANS:
+                seen_vals.add(cred_val)
+                budget.charge(r_len)
+                cpos = rendered.find(cred_val)
+                while cpos != -1:
+                    spans.append((cpos, cpos + len(cred_val)))
+                    if len(spans) > max_spans:
                         return REDACTED_ANSWER
-        spans.extend(sam_spans)
+                    budget.charge(1)
+                    cpos = rendered.find(cred_val, cpos + 1)
+                if "\\" in cred_val:
+                    unesc = (
+                        cred_val.replace('\\"', '"')
+                        .replace("\\'", "'")
+                        .replace("\\`", "`")
+                    )
+                    if unesc != cred_val and unesc not in seen_vals and len(unesc) >= _MINIMUM_LABELED_SECRET_SPAN:
+                        seen_vals.add(unesc)
+                        budget.charge(r_len)
+                        upos = rendered.find(unesc)
+                        while upos != -1:
+                            spans.append((upos, upos + len(unesc)))
+                            if len(spans) > max_spans:
+                                return REDACTED_ANSWER
+                            budget.charge(1)
+                            upos = rendered.find(unesc, upos + 1)
+
+        if q_len >= _MINIMUM_SECRET_SPAN and r_len >= _MINIMUM_SECRET_SPAN:
+            best_start = _build_trigger_starts(question, labeled_spans, budget)
+            transitions, link, length, req_len = _build_prompt_automaton(
+                question, best_start, budget,
+            )
+            state = 0
+            cur_len = 0
+            sam_spans: list[tuple[int, int]] = []
+            for j, ch in enumerate(rendered):
+                budget.charge(1)
+                nxt = transitions[state].get(ch)
+                if nxt is not None:
+                    state = nxt
+                    cur_len += 1
+                else:
+                    while state != -1 and ch not in transitions[state]:
+                        budget.charge(1)
+                        state = link[state]
+                    if state == -1:
+                        state = 0
+                        cur_len = 0
+                        continue
+                    cur_len = length[state] + 1
+                    state = transitions[state][ch]
+                if cur_len >= req_len[state]:
+                    start = j + 1 - cur_len
+                    end = j + 1
+                    if sam_spans and sam_spans[-1][0] == start:
+                        sam_spans[-1] = (start, end)
+                    else:
+                        sam_spans.append((start, end))
+                        if len(spans) + len(sam_spans) > max_spans:
+                            return REDACTED_ANSWER
+            spans.extend(sam_spans)
+    except _BudgetExhausted:
+        return REDACTED_ANSWER
 
     if not spans:
         return rendered

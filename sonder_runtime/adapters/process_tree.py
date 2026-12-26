@@ -202,6 +202,32 @@ class _WindowsJob:
         kernel32.AssignProcessToJobObject.restype = wt.BOOL
         kernel32.TerminateJobObject.argtypes = [wt.HANDLE, wt.UINT]
         kernel32.TerminateJobObject.restype = wt.BOOL
+        kernel32.CreateToolhelp32Snapshot.argtypes = [wt.DWORD, wt.DWORD]
+        kernel32.CreateToolhelp32Snapshot.restype = wt.HANDLE
+        kernel32.Process32FirstW.argtypes = [wt.HANDLE, wt.LPVOID]
+        kernel32.Process32FirstW.restype = wt.BOOL
+        kernel32.Process32NextW.argtypes = [wt.HANDLE, wt.LPVOID]
+        kernel32.Process32NextW.restype = wt.BOOL
+        kernel32.Thread32First.argtypes = [wt.HANDLE, wt.LPVOID]
+        kernel32.Thread32First.restype = wt.BOOL
+        kernel32.Thread32Next.argtypes = [wt.HANDLE, wt.LPVOID]
+        kernel32.Thread32Next.restype = wt.BOOL
+        kernel32.OpenThread.argtypes = [wt.DWORD, wt.BOOL, wt.DWORD]
+        kernel32.OpenThread.restype = wt.HANDLE
+        kernel32.ResumeThread.argtypes = [wt.HANDLE]
+        kernel32.ResumeThread.restype = wt.DWORD
+        kernel32.OpenProcess.argtypes = [wt.DWORD, wt.BOOL, wt.DWORD]
+        kernel32.OpenProcess.restype = wt.HANDLE
+        kernel32.TerminateProcess.argtypes = [wt.HANDLE, wt.UINT]
+        kernel32.TerminateProcess.restype = wt.BOOL
+        kernel32.GetProcessTimes.argtypes = [
+            wt.HANDLE, wt.LPVOID, wt.LPVOID, wt.LPVOID, wt.LPVOID,
+        ]
+        kernel32.GetProcessTimes.restype = wt.BOOL
+        kernel32.GetExitCodeProcess.argtypes = [wt.HANDLE, wt.LPVOID]
+        kernel32.GetExitCodeProcess.restype = wt.BOOL
+        kernel32.GetProcessId.argtypes = [wt.HANDLE]
+        kernel32.GetProcessId.restype = wt.DWORD
         kernel32.CloseHandle.argtypes = [wt.HANDLE]
         kernel32.CloseHandle.restype = wt.BOOL
         return kernel32
@@ -252,6 +278,9 @@ class _WindowsJob:
         process_handle = getattr(proc, "_handle", None)
         if process_handle is None:
             return None
+        kernel32: Any = None
+        job = None
+        adopted = False
         try:
             import ctypes
 
@@ -267,14 +296,19 @@ class _WindowsJob:
             if not kernel32.SetInformationJobObject(
                 job, cls._EXTENDED_LIMIT_CLASS, ctypes.byref(info), ctypes.sizeof(info),
             ):
-                kernel32.CloseHandle(job)
                 return None
             if not kernel32.AssignProcessToJobObject(job, int(process_handle)):
-                kernel32.CloseHandle(job)
                 return None
+            adopted = True
             return cls(int(job))
         except (AttributeError, OSError, TypeError, ValueError):
             return None
+        finally:
+            if job and not adopted and kernel32 is not None:
+                try:
+                    kernel32.CloseHandle(job)
+                except (AttributeError, OSError, TypeError, ValueError):
+                    pass
 
     def active_processes(self) -> int | None:
         """Processes currently in the job, or ``None`` when it cannot be read."""
@@ -346,6 +380,243 @@ class _WindowsJob:
             pass
 
 
+def _win_handle_creation_time(handle: object) -> int | None:
+    if os.name != "nt" or handle is None or getattr(handle, "closed", False):
+        return None
+    try:
+        import ctypes
+        import ctypes.wintypes as wt
+
+        raw = int(handle)  # type: ignore[call-overload]
+        if raw in (0, -1):
+            return None
+
+        class FileTime(ctypes.Structure):
+            _fields_ = [("dwLowDateTime", wt.DWORD), ("dwHighDateTime", wt.DWORD)]
+
+        c_ft, e_ft, k_ft, u_ft = FileTime(), FileTime(), FileTime(), FileTime()
+        if not _WindowsJob._kernel32().GetProcessTimes(
+            raw, ctypes.byref(c_ft), ctypes.byref(e_ft), ctypes.byref(k_ft), ctypes.byref(u_ft),
+        ):
+            return None
+        return (int(c_ft.dwHighDateTime) << 32) | int(c_ft.dwLowDateTime)
+    except (AttributeError, OSError, TypeError, ValueError):
+        return None
+
+
+def _win_handle_matches_pid(handle: object, pid: int) -> bool:
+    if os.name != "nt" or handle is None or getattr(handle, "closed", False):
+        return False
+    try:
+        raw = int(handle)  # type: ignore[call-overload]
+        if raw in (0, -1):
+            return False
+        return int(_WindowsJob._kernel32().GetProcessId(raw)) == int(pid)
+    except (AttributeError, OSError, TypeError, ValueError):
+        return False
+
+
+def _win_handle_is_alive(raw_handle: int) -> bool:
+    if not raw_handle:
+        return False
+    try:
+        import ctypes
+        import ctypes.wintypes as wt
+
+        code = wt.DWORD(0)
+        if not _WindowsJob._kernel32().GetExitCodeProcess(raw_handle, ctypes.byref(code)):
+            return False
+        return int(code.value) == 259  # STILL_ACTIVE
+    except (AttributeError, OSError, TypeError, ValueError):
+        return False
+
+
+def _win_reap_verified_descendants(
+    root_pid: int, root_creation_time: int | None, kill_wait_seconds: float,
+) -> bool:
+    """Best-effort handle-pinned descendant reaper when no Job Object is attached."""
+    if os.name != "nt" or root_creation_time is None:
+        return False
+    retained: dict[int, tuple[int, int]] = {}
+    try:
+        import ctypes
+        import ctypes.wintypes as wt
+
+        class ProcessEntry(ctypes.Structure):
+            _fields_ = [
+                ("dwSize", wt.DWORD),
+                ("cntUsage", wt.DWORD),
+                ("th32ProcessID", wt.DWORD),
+                ("th32DefaultHeapID", ctypes.c_size_t),
+                ("th32ModuleID", wt.DWORD),
+                ("cntThreads", wt.DWORD),
+                ("th32ParentProcessID", wt.DWORD),
+                ("pcPriClassBase", wt.LONG),
+                ("dwFlags", wt.DWORD),
+                ("szExeFile", wt.WCHAR * 260),
+            ]
+
+        k32 = _WindowsJob._kernel32()
+        invalid_handle = ctypes.c_void_p(-1).value
+
+        def snapshot_parents() -> dict[int, int] | None:
+            snap = k32.CreateToolhelp32Snapshot(0x00000002, 0)
+            if not snap or snap == invalid_handle:
+                return None
+            try:
+                parents: dict[int, int] = {}
+                entry = ProcessEntry()
+                entry.dwSize = ctypes.sizeof(ProcessEntry)
+                if k32.Process32FirstW(snap, ctypes.byref(entry)):
+                    while True:
+                        parents[int(entry.th32ProcessID)] = int(entry.th32ParentProcessID)
+                        if not k32.Process32NextW(snap, ctypes.byref(entry)):
+                            break
+                return parents
+            finally:
+                k32.CloseHandle(snap)
+
+        verified_ctime: dict[int, int] = {int(root_pid): int(root_creation_time)}
+        unreaped = False
+
+        for _pass in range(2):
+            parent_of = snapshot_parents()
+            if parent_of is None:
+                return False
+            children: dict[int, list[int]] = {}
+            for cpid, ppid in parent_of.items():
+                children.setdefault(ppid, []).append(cpid)
+
+            queue = list(verified_ctime.keys())
+            seen = set(queue)
+            candidates: list[tuple[int, int]] = []
+            while queue:
+                cur = queue.pop(0)
+                for cpid in children.get(cur, ()):
+                    if cpid in seen or cpid <= 0:
+                        continue
+                    seen.add(cpid)
+                    candidates.append((cpid, cur))
+                    queue.append(cpid)
+
+            newly_opened: dict[int, tuple[int, int]] = {}
+            try:
+                for cpid, expected_ppid in candidates:
+                    if cpid in retained:
+                        continue
+                    handle = k32.OpenProcess(0x1001, False, cpid)
+                    if not handle:
+                        ro_handle = k32.OpenProcess(0x1000, False, cpid)
+                        if ro_handle:
+                            try:
+                                c_time = _win_handle_creation_time(int(ro_handle))
+                                p_time = verified_ctime.get(expected_ppid)
+                                if (
+                                    c_time is not None
+                                    and p_time is not None
+                                    and c_time >= p_time
+                                    and _win_handle_is_alive(int(ro_handle))
+                                ):
+                                    unreaped = True
+                            finally:
+                                k32.CloseHandle(ro_handle)
+                        continue
+                    c_time = _win_handle_creation_time(int(handle))
+                    if c_time is None:
+                        k32.CloseHandle(handle)
+                        continue
+                    newly_opened[cpid] = (int(handle), c_time)
+
+                if newly_opened:
+                    confirm_parents = snapshot_parents()
+                    if confirm_parents is None:
+                        unreaped = True
+                    else:
+                        progressed = True
+                        while progressed:
+                            progressed = False
+                            for cpid, (raw_h, c_time) in list(newly_opened.items()):
+                                confirmed_ppid = confirm_parents.get(cpid)
+                                p_time = verified_ctime.get(confirmed_ppid) if confirmed_ppid is not None else None
+                                if p_time is not None and c_time >= p_time:
+                                    retained[cpid] = (raw_h, c_time)
+                                    verified_ctime[cpid] = c_time
+                                    del newly_opened[cpid]
+                                    progressed = True
+            finally:
+                for _cpid, (unverified_h, _ctime) in newly_opened.items():
+                    try:
+                        k32.CloseHandle(unverified_h)
+                    except (AttributeError, OSError, TypeError, ValueError):
+                        pass
+
+            for _tpid, (raw_h, _ctime) in list(retained.items()):
+                if _win_handle_is_alive(raw_h):
+                    if not k32.TerminateProcess(raw_h, 1) and _win_handle_is_alive(raw_h):
+                        unreaped = True
+
+        deadline = time.monotonic() + max(kill_wait_seconds, _POLL_SECONDS)
+        for _tpid, (raw_h, _ctime) in retained.items():
+            while _win_handle_is_alive(raw_h) and time.monotonic() < deadline:
+                time.sleep(_POLL_SECONDS)
+            if _win_handle_is_alive(raw_h):
+                unreaped = True
+        return not unreaped
+    except (AttributeError, OSError, TypeError, ValueError):
+        return False
+    finally:
+        for _tpid, (raw_h, _ctime) in retained.items():
+            try:
+                _WindowsJob._kernel32().CloseHandle(raw_h)
+            except (AttributeError, OSError, TypeError, ValueError):
+                pass
+
+
+_CREATE_SUSPENDED = 0x00000004
+
+
+def _win_resume_process(proc: subprocess.Popen[Any]) -> None:
+    """Resume the primary thread of a process started with ``CREATE_SUSPENDED``."""
+    import ctypes
+    import ctypes.wintypes as wt
+
+    class ThreadEntry(ctypes.Structure):
+        _fields_ = [
+            ("dwSize", wt.DWORD),
+            ("cntUsage", wt.DWORD),
+            ("th32ThreadID", wt.DWORD),
+            ("th32OwnerProcessID", wt.DWORD),
+            ("tpBasePri", wt.LONG),
+            ("tpDeltaPri", wt.LONG),
+            ("dwFlags", wt.DWORD),
+        ]
+
+    k32 = _WindowsJob._kernel32()
+    invalid_handle = ctypes.c_void_p(-1).value
+    snapshot = k32.CreateToolhelp32Snapshot(0x00000004, 0)
+    if not snapshot or snapshot == invalid_handle:
+        raise OSError("could not snapshot suspended process threads")
+    try:
+        entry = ThreadEntry()
+        entry.dwSize = ctypes.sizeof(ThreadEntry)
+        found = k32.Thread32First(snapshot, ctypes.byref(entry))
+        while found:
+            if int(entry.th32OwnerProcessID) == int(proc.pid):
+                thread = k32.OpenThread(0x0002, False, entry.th32ThreadID)
+                if not thread:
+                    break
+                try:
+                    if k32.ResumeThread(thread) == 0xFFFFFFFF:
+                        raise OSError("could not resume suspended process thread")
+                    return
+                finally:
+                    k32.CloseHandle(thread)
+            found = k32.Thread32Next(snapshot, ctypes.byref(entry))
+        raise OSError("could not locate suspended process thread")
+    finally:
+        k32.CloseHandle(snapshot)
+
+
 # --- The tree ---------------------------------------------------------------
 
 class ProcessTree:
@@ -361,6 +632,11 @@ class ProcessTree:
         self._proc = proc
         self._group_id = group_id
         self._job = job
+        self._root_creation_time = (
+            _win_handle_creation_time(getattr(proc, "_handle", None))
+            if os.name == "nt"
+            else None
+        )
         self._lock = threading.RLock()
 
     # construction
@@ -380,8 +656,31 @@ class ProcessTree:
         if not argv:
             raise ValueError("argv must be non-empty")
         kwargs: dict[str, Any] = dict(popen_kwargs)
-        kwargs.update(group_popen_kwargs(int(kwargs.pop("creationflags", 0) or 0)))
-        return cls.owning(_REAL_POPEN(list(argv), **kwargs))
+        creationflags = int(kwargs.pop("creationflags", 0) or 0)
+        if os.name == "nt":
+            creationflags |= _CREATE_SUSPENDED
+        kwargs.update(group_popen_kwargs(creationflags))
+        proc = _REAL_POPEN(list(argv), **kwargs)
+        if os.name != "nt":
+            return cls.owning(proc)
+        try:
+            tree = cls.owning(proc)
+        except BaseException:
+            try:
+                proc.kill()
+                proc.wait(timeout=5)
+            except (OSError, subprocess.SubprocessError):
+                pass
+            raise
+        try:
+            _win_resume_process(proc)
+        except BaseException:
+            try:
+                tree.terminate()
+            finally:
+                tree.close()
+            raise
+        return tree
 
     @classmethod
     def owning(cls, proc: subprocess.Popen[Any]) -> ProcessTree:
@@ -478,7 +777,12 @@ class ProcessTree:
             return TreeResult(
                 state, result.returncode, result.escalated, False, result.complete,
             )
-        if not sweep_on_exit or not self.has_survivors():
+        if not sweep_on_exit:
+            return TreeResult(
+                TreeState.EXITED, self._proc.returncode, False, False,
+                self._tree_empty(),
+            )
+        if not (os.name == "nt" and self._job is None) and not self.has_survivors():
             return TreeResult(
                 TreeState.EXITED, self._proc.returncode, False, False,
                 self._tree_empty(),
@@ -665,8 +969,15 @@ class ProcessTree:
                 if count is None or time.monotonic() >= deadline:
                     return True, False
                 time.sleep(_POLL_SECONDS)
-        # No job (not created, or terminate failed): best effort only.
-        if self._proc.poll() is None:
+        # No job (not created, or terminate failed): run taskkill and handle-pinned
+        # descendant reaping whenever the root Popen handle still pins this PID (even
+        # after the root has exited, because NT does not reuse a PID while an open
+        # process handle to it remains), closing the post-exit no-job skip.
+        root_handle = getattr(self._proc, "_handle", None)
+        pid_pinned = self._proc.poll() is None or _win_handle_matches_pid(
+            root_handle, self._proc.pid,
+        )
+        if pid_pinned:
             try:
                 run_kwargs: dict[str, Any] = {
                     "stdin": subprocess.DEVNULL,
@@ -690,6 +1001,10 @@ class ProcessTree:
                     self._proc.kill()
                 except OSError:
                     pass
+            reap_ok = _win_reap_verified_descendants(
+                self._proc.pid, self._root_creation_time, kill_wait_seconds,
+            )
+            return True, bool(reap_ok)
         return True, False
 
 

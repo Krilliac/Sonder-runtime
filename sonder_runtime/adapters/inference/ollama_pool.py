@@ -24,7 +24,7 @@ from contextlib import contextmanager, nullcontext
 import contextvars
 import hashlib
 import hmac
-from concurrent.futures import ThreadPoolExecutor
+from concurrent.futures import ThreadPoolExecutor, wait as _futures_wait
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta
 import http.client
@@ -2471,6 +2471,7 @@ class OllamaWorkerPool:
         self, *, force: bool = False, _membership: bool = False,
         _lock_owned: bool = False,
         _targets: frozenset[int] | None = None, _renew_within: float = 0.0,
+        _deadline: float | None = None,
     ) -> None:
         """Update cached capabilities using the configured bounded probe batch.
 
@@ -2523,7 +2524,11 @@ class OllamaWorkerPool:
                         continue
                     candidates.append(state)
                     last_selected_index = index
-                    if len(candidates) >= self._probe_batch_size:
+                    if len(candidates) >= (
+                        min(self._probe_batch_size, self._probe_parallelism)
+                        if _deadline is not None
+                        else self._probe_batch_size
+                    ):
                         break
                 if last_selected_index is not None and state_count:
                     self._probe_cursor = (last_selected_index + 1) % state_count
@@ -2536,6 +2541,17 @@ class OllamaWorkerPool:
                     with self._condition:
                         state.capability_probe_inflight = False
                         self._condition.notify_all()
+
+                # Check caller's absolute admission deadline before acquiring a
+                # probe permit so request-triggered refresh never overruns budget.
+                if _deadline is not None:
+                    remaining = _deadline - time.monotonic()
+                    if remaining <= 0.0:
+                        clear_inflight()
+                        return None, 0.0, CapabilityProbeDeferred("capability probe deadline exhausted")
+                    probe_budget = min(self._probe_timeout, remaining)
+                else:
+                    probe_budget = self._probe_timeout
 
                 # Admission first, outside the bounded timer; the slot is held
                 # until the probe thread really finishes (even past a timeout).
@@ -2553,11 +2569,18 @@ class OllamaWorkerPool:
                     finally:
                         clear_inflight()
 
+                if _deadline is not None:
+                    remaining = _deadline - time.monotonic()
+                    if remaining <= 0.0:
+                        complete()
+                        return None, 0.0, CapabilityProbeDeferred("capability probe deadline exhausted")
+                    probe_budget = min(self._probe_timeout, remaining)
+
                 started = self._clock()
                 payload, error = _bounded_capability_probe(
                     self._capability_prober,
                     state.endpoint.origin,
-                    self._probe_timeout,
+                    probe_budget,
                     complete,
                 )
                 elapsed_ms = max(0.0, (self._clock() - started) * 1000.0)
@@ -2588,12 +2611,43 @@ class OllamaWorkerPool:
             workers = min(self._probe_parallelism, len(candidates))
             submitted = []
             try:
-                with owned_runtime_pool(max_workers=workers) as executor:
+                if _deadline is None:
+                    with owned_runtime_pool(max_workers=workers) as executor:
+                        futures = []
+                        for state in candidates:
+                            futures.append(executor.submit(run, state))
+                            submitted.append(state)
+                        outcomes = [future.result() for future in futures]
+                else:
+                    executor = owned_runtime_pool(max_workers=workers)
                     futures = []
-                    for state in candidates:
-                        futures.append(executor.submit(run, state))
-                        submitted.append(state)
-                    outcomes = [future.result() for future in futures]
+                    try:
+                        for state in candidates:
+                            futures.append(executor.submit(run, state))
+                            submitted.append(state)
+                        wait_budget = max(0.0, _deadline - time.monotonic())
+                        done, _pending = _futures_wait(futures, timeout=wait_budget)
+                        outcomes = [
+                            future.result()
+                            if future in done
+                            else (None, 0.0, CapabilityProbeDeferred("capability probe deadline exhausted"))
+                            for future in futures
+                        ]
+                    finally:
+                        # Late running probe completions keep ownership of their own
+                        # inflight marker and release callback; futures cancelled while
+                        # still queued never entered run(), so clear their markers now.
+                        executor.shutdown(wait=False, cancel_futures=True)
+                        cancelled_states = [
+                            state
+                            for state, future in zip(submitted, futures, strict=True)
+                            if future.cancelled()
+                        ]
+                        if cancelled_states:
+                            with self._condition:
+                                for state in cancelled_states:
+                                    state.capability_probe_inflight = False
+                                self._condition.notify_all()
             except BaseException:
                 # A pool construction or submission failure happens before a
                 # probe callback can clear the marker.  Clear only states that
@@ -2705,7 +2759,9 @@ class OllamaWorkerPool:
             if not _lock_owned:
                 self._probe_lock.release()
 
-    def _refresh_for_model(self, model: str, *, admission_timeout: float) -> None:
+    def _refresh_for_model(
+        self, model: str, *, admission_timeout: float, deadline: float | None = None,
+    ) -> None:
         """Probe one fair wave of static unknown/stale workers, joining existing work.
 
         Probing a single worker per request failed any request whose model was
@@ -2755,11 +2811,16 @@ class OllamaWorkerPool:
                         raise WorkerPoolBackpressure("Ollama worker queue is full")
                     self._waiters += 1
         if not candidates:
-            self._refresh_after_model_miss(model, miss, admission_timeout=admission_timeout)
+            self._refresh_after_model_miss(
+                model, miss, admission_timeout=admission_timeout, deadline=deadline,
+            )
             return
         if not acquired:
+            remaining = (
+                admission_timeout if deadline is None else max(0.0, deadline - time.monotonic())
+            )
             try:
-                acquired = self._probe_lock.acquire(timeout=max(0.0, admission_timeout))
+                acquired = self._probe_lock.acquire(timeout=max(0.0, remaining))
             finally:
                 with self._condition:
                     self._waiters -= 1
@@ -2770,6 +2831,8 @@ class OllamaWorkerPool:
                 raise WorkerPoolBackpressure("timed out waiting for Ollama worker capability")
         started = False
         try:
+            if deadline is not None and time.monotonic() >= deadline:
+                return
             with self._condition:
                 now = self._clock()
                 # The batch this caller waited behind may already have found
@@ -2791,7 +2854,10 @@ class OllamaWorkerPool:
                     return
                 self._request_wave_inflight = started = True
             self._refresh_capabilities(
-                _targets=frozenset(id(state) for state in wave), _lock_owned=True)
+                _targets=frozenset(id(state) for state in wave),
+                _lock_owned=True,
+                _deadline=deadline,
+            )
         finally:
             if started:
                 with self._condition:
@@ -2848,20 +2914,35 @@ class OllamaWorkerPool:
                 break
         return selected
 
-    def _refresh_after_model_miss(self, model: str, targets, *, admission_timeout: float) -> None:
-        wait = max(0.0, min(admission_timeout, self._probe_timeout))
+    def _refresh_after_model_miss(
+        self, model: str, targets, *, admission_timeout: float, deadline: float | None = None,
+    ) -> None:
+        remaining = (
+            admission_timeout if deadline is None else max(0.0, deadline - time.monotonic())
+        )
+        if remaining <= 0.0:
+            return
+        wait = max(0.0, min(remaining, self._probe_timeout))
         if not self._probe_lock.acquire(timeout=wait):
             # Another bounded probe owns the lock; never queue a second one.
             return
         try:
+            if deadline is not None and time.monotonic() >= deadline:
+                return
+            wave = list(targets)[:min(self._probe_batch_size, self._probe_parallelism)]
+            if not wave:
+                return
             logger.info(
                 "model %r is not advertised by any eligible worker; refreshing "
-                "capabilities on %d worker(s) once", model[:128], len(targets),
+                "capabilities on %d worker(s) once", model[:128], len(wave),
             )
             with self._condition:
                 self._metrics["model_miss_refreshes"] += 1
             self._refresh_capabilities(
-                force=True, _targets=frozenset(id(state) for state in targets), _lock_owned=True,
+                force=True,
+                _targets=frozenset(id(state) for state in wave),
+                _lock_owned=True,
+                _deadline=deadline,
             )
         finally:
             self._probe_lock.release()
@@ -3803,7 +3884,9 @@ class OllamaWorkerPool:
             admission_timeout = min(admission_timeout, _MAX_ADMISSION_TIMEOUT_SECONDS)
         admission_deadline = time.monotonic() + admission_timeout
         if model:
-            self._refresh_for_model(model, admission_timeout=admission_timeout)
+            self._refresh_for_model(
+                model, admission_timeout=admission_timeout, deadline=admission_deadline,
+            )
         evidence_allowed = None
         evidence_reason = ""
         required = frozenset(required_capabilities or ())

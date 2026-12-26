@@ -10,6 +10,7 @@ from __future__ import annotations
 from sonder_runtime.adapters.persistence.owned_sqlite import connect as owned_sqlite_connect
 
 import contextlib
+import contextvars
 import logging
 import os
 import re
@@ -312,18 +313,31 @@ def _ensure_schema(path: str) -> None:
 
 logger = logging.getLogger(__name__)
 
+# Writers wait up to five seconds for the SQLite write lock. Read-triggered
+# housekeeping (``reconcile_for_read``) is opportunistic: a status read must
+# never queue behind an active writer, so it uses a zero busy budget and the
+# next read retries.
+_DEFAULT_BUSY_TIMEOUT_MS = 5000
+_READ_HOUSEKEEPING_BUSY_TIMEOUT_MS = 0
+_READ_HOUSEKEEPING = contextvars.ContextVar("sonder_fanout_read_housekeeping", default=False)
 
-def _connect() -> sqlite3.Connection:
+
+def _housekeeping_busy_timeout_ms() -> int:
+    return _READ_HOUSEKEEPING_BUSY_TIMEOUT_MS if _READ_HOUSEKEEPING.get() else _DEFAULT_BUSY_TIMEOUT_MS
+
+
+def _connect(busy_timeout_ms: int = _DEFAULT_BUSY_TIMEOUT_MS) -> sqlite3.Connection:
     path = database_path(); _ensure_schema(path)
-    conn = owned_sqlite_connect(path, timeout=5, check_same_thread=False)
+    budget_ms = max(0, int(busy_timeout_ms))
+    conn = owned_sqlite_connect(path, timeout=budget_ms / 1000.0, check_same_thread=False)
     conn.row_factory = sqlite3.Row
-    conn.execute("PRAGMA busy_timeout=5000"); conn.execute("PRAGMA foreign_keys=ON")
+    conn.execute("PRAGMA busy_timeout=%d" % budget_ms); conn.execute("PRAGMA foreign_keys=ON")
     return conn
 
 
 @contextlib.contextmanager
-def _write_transaction():
-    conn = _connect()
+def _write_transaction(busy_timeout_ms: int = _DEFAULT_BUSY_TIMEOUT_MS):
+    conn = _connect(busy_timeout_ms)
     try:
         conn.execute("BEGIN IMMEDIATE")
         yield conn
@@ -732,6 +746,16 @@ def _token_count(value) -> int | None:
     return None if parsed < 0 else min(parsed, MAX_TOKEN_COUNT)
 
 
+# Provider finish reasons that all mean "the output budget cut the answer".
+# They are canonicalized to ``length`` before persistence so a truncated preview
+# can never pass the complete-artifact readiness check as ``other``.
+_LENGTH_DONE_REASONS = frozenset((
+    "length", "max_tokens", "max_output_tokens", "max_completion_tokens",
+    "max_new_tokens", "max_length", "model_length", "token_limit", "limit",
+    "num_predict", "n_predict",
+))
+
+
 def _done_reason(value) -> str:
     """Keep the durable receipt vocabulary small and non-content-bearing."""
     if not isinstance(value, str):
@@ -739,7 +763,11 @@ def _done_reason(value) -> str:
     value = value.strip().casefold()
     if not value:
         return ""
-    return value if value in ("stop", "length") else "other"
+    if value == "stop":
+        return "stop"
+    if value in _LENGTH_DONE_REASONS:
+        return "length"
+    return "other"
 
 
 def normalize_failure_class(value) -> str | None:
@@ -801,7 +829,7 @@ def record_result(run_id: str, model: str, owner_id: str, status: str, *, answer
     # output is deliberately not sealed as a completed artifact.
     readiness_json = ""
     if (status == "answered" and not answer_truncated and not sealed
-            and persisted_done_reason not in ("length", "max_tokens", "max_output_tokens")):
+            and persisted_done_reason != "length"):
         readiness_json = encode_readiness(ArtifactReadiness.from_content(
             str(model), str(run_id), safe_answer,
         ))
@@ -937,37 +965,79 @@ def heartbeat(run_id: str, owner_id: str, lease_seconds: int = DEFAULT_LEASE_SEC
 
 
 def reconcile_stale_runs(now: float | None = None) -> int:
+    """Interrupt runs and batch jobs whose worker lease ended or whose owner died.
+
+    Candidates are read in a plain WAL read (never waiting on a writer), the
+    owner-process liveness checks run outside any transaction, and only then
+    is the write lock requested.  Each conditional ``UPDATE`` re-validates the
+    exact status, owner and lease that made the row stale, so a heartbeat,
+    claim or completion that lands in between always wins.
+    """
     current = time.time() if now is None else float(now); host = socket.gethostname(); changed = 0
-    with _write_transaction() as conn:
-        runs = conn.execute("SELECT * FROM fanout_runs WHERE status IN ('queued','running','cancelling')").fetchall()
-        for run in runs:
-            queued_without_worker = (
-                run["status"] == "queued"
-                and not run["owner_id"]
-                and current - float(run["updated_ts"] or run["created_ts"]) >= QUEUED_DISPATCH_GRACE_SECONDS
-            )
-            stale = queued_without_worker or (
-                run["status"] != "queued"
-                and (run["lease_until"] is None or run["lease_until"] < current or (run["owner_host"] == host and not _process_pid_alive(run["owner_pid"])))
-            )
-            if not stale: continue
-            if queued_without_worker:
-                conn.execute("UPDATE fanout_results SET status='skipped',error='worker did not begin; safe explicit resume required',finished_ts=?,updated_ts=?,owner_id='',owner_pid=0,owner_host='',lease_until=NULL WHERE run_id=? AND status='pending'", (current, current, run["id"]))
-                message = "worker did not begin; safe explicit resume is required"
-            else:
-                conn.execute("UPDATE fanout_results SET status='unknown',error='worker lease ended; request was not replayed',failure_class='execution_uncertain',retry_after_ts=NULL,finished_ts=?,updated_ts=?,owner_id='',owner_pid=0,owner_host='',lease_until=NULL WHERE run_id=? AND status='running'", (current, current, run["id"]))
-                message = "worker lease ended; explicit resume is required"
-            conn.execute("UPDATE fanout_runs SET status='interrupted',owner_id='',owner_pid=0,owner_host='',lease_until=NULL,finished_ts=?,updated_ts=? WHERE id=?", (current, current, run["id"]))
-            _event(conn, run["id"], "interrupted", message, current); changed += 1
-        # A batch job is leased like a run.  Its in-flight child run is retired
-        # above (``unknown``); the job itself waits for an explicit resume.  A
-        # queued job is only stale when this host's enqueuing process is gone.
-        for job in conn.execute("SELECT id,status,owner_pid,owner_host,lease_until FROM batch_jobs WHERE status IN ('queued','running')").fetchall():
-            gone = job["owner_host"] == host and not _process_pid_alive(job["owner_pid"])
-            expired = job["status"] == "running" and (job["lease_until"] is None or job["lease_until"] < current)
-            if gone or expired:
-                conn.execute("UPDATE batch_jobs SET status='interrupted',owner_id='',owner_pid=0,owner_host='',lease_until=NULL,finished_ts=?,updated_ts=? WHERE id=?", (current, current, job["id"]))
-                changed += 1
+    busy_ms = _housekeeping_busy_timeout_ms()
+    conn = _connect(busy_ms)
+    try:
+        runs = [dict(row) for row in conn.execute(
+            "SELECT id,status,owner_id,owner_pid,owner_host,lease_until,updated_ts,created_ts "
+            "FROM fanout_runs WHERE status IN ('queued','running','cancelling')")]
+        jobs = [dict(row) for row in conn.execute(
+            "SELECT id,status,owner_id,owner_pid,owner_host,lease_until FROM batch_jobs "
+            "WHERE status IN ('queued','running')")]
+    finally:
+        conn.close()
+    stale_runs: list[tuple[dict, bool]] = []
+    for run in runs:
+        queued_without_worker = (
+            run["status"] == "queued"
+            and not run["owner_id"]
+            and current - float(run["updated_ts"] or run["created_ts"]) >= QUEUED_DISPATCH_GRACE_SECONDS
+        )
+        stale = queued_without_worker or (
+            run["status"] != "queued"
+            and (run["lease_until"] is None or run["lease_until"] < current or (run["owner_host"] == host and not _process_pid_alive(run["owner_pid"])))
+        )
+        if stale:
+            stale_runs.append((run, queued_without_worker))
+    # A batch job is leased like a run.  Its in-flight child run is retired
+    # below (``unknown``); the job itself waits for an explicit resume.  A
+    # queued job is only stale when this host's enqueuing process is gone.
+    stale_jobs = []
+    for job in jobs:
+        gone = job["owner_host"] == host and not _process_pid_alive(job["owner_pid"])
+        expired = job["status"] == "running" and (job["lease_until"] is None or job["lease_until"] < current)
+        if gone or expired:
+            stale_jobs.append(job)
+    if stale_runs or stale_jobs:
+        with _write_transaction(busy_ms) as conn:
+            for run, queued_without_worker in stale_runs:
+                if queued_without_worker:
+                    claimed = conn.execute(
+                        "UPDATE fanout_runs SET status='interrupted',owner_id='',owner_pid=0,owner_host='',lease_until=NULL,finished_ts=?,updated_ts=? "
+                        "WHERE id=? AND status='queued' AND owner_id='' AND updated_ts IS ? AND created_ts IS ?",
+                        (current, current, run["id"], run["updated_ts"], run["created_ts"]),
+                    ).rowcount
+                else:
+                    claimed = conn.execute(
+                        "UPDATE fanout_runs SET status='interrupted',owner_id='',owner_pid=0,owner_host='',lease_until=NULL,finished_ts=?,updated_ts=? "
+                        "WHERE id=? AND status=? AND owner_id=? AND owner_pid=? AND owner_host=? AND lease_until IS ?",
+                        (current, current, run["id"], run["status"], run["owner_id"], run["owner_pid"],
+                         run["owner_host"], run["lease_until"]),
+                    ).rowcount
+                if not claimed:
+                    continue  # renewed, claimed or finished since the snapshot
+                if queued_without_worker:
+                    conn.execute("UPDATE fanout_results SET status='skipped',error='worker did not begin; safe explicit resume required',finished_ts=?,updated_ts=?,owner_id='',owner_pid=0,owner_host='',lease_until=NULL WHERE run_id=? AND status='pending'", (current, current, run["id"]))
+                    message = "worker did not begin; safe explicit resume is required"
+                else:
+                    conn.execute("UPDATE fanout_results SET status='unknown',error='worker lease ended; request was not replayed',failure_class='execution_uncertain',retry_after_ts=NULL,finished_ts=?,updated_ts=?,owner_id='',owner_pid=0,owner_host='',lease_until=NULL WHERE run_id=? AND status='running'", (current, current, run["id"]))
+                    message = "worker lease ended; explicit resume is required"
+                _event(conn, run["id"], "interrupted", message, current); changed += 1
+            for job in stale_jobs:
+                changed += conn.execute(
+                    "UPDATE batch_jobs SET status='interrupted',owner_id='',owner_pid=0,owner_host='',lease_until=NULL,finished_ts=?,updated_ts=? "
+                    "WHERE id=? AND status=? AND owner_id=? AND owner_pid=? AND owner_host=? AND lease_until IS ?",
+                    (current, current, job["id"], job["status"], job["owner_id"], job["owner_pid"], job["owner_host"], job["lease_until"]),
+                ).rowcount
     # Reconciliation runs on every status/list read, which makes it the one
     # hook a long-lived read-mostly host reliably reaches.  It must run after
     # the transaction above: a just-interrupted run gets a fresh updated_ts
@@ -980,11 +1050,13 @@ def reconcile_for_read() -> None:
     """Reconcile stale runs ahead of a read, without letting contention fail it.
 
     Reconciliation is housekeeping that takes the write lock.  A reader that
-    cannot get it within the busy timeout still has valid rows to return (the
-    next read retries), so a busy writer must not turn a status read, or the
-    receipt of a job that was just created, into an error.  Only lock
-    contention is tolerated; every other fault propagates.
+    cannot get it immediately still has valid rows to return (the next read
+    retries), so a busy writer must not turn a status read, or the receipt of
+    a job that was just created, into an error or a five-second stall: read
+    housekeeping uses a zero lock-wait budget.  Only lock contention is
+    tolerated; every other fault propagates.
     """
+    token = _READ_HOUSEKEEPING.set(True)
     try:
         reconcile_stale_runs()
     except sqlite3.OperationalError as exc:
@@ -992,6 +1064,8 @@ def reconcile_for_read() -> None:
         if "locked" not in text and "busy" not in text:
             raise
         logger.warning("stale-run reconciliation skipped: database busy")
+    finally:
+        _READ_HOUSEKEEPING.reset(token)
 
 
 def record_model_health(model: str, *, model_class: str = "", success: bool = False,
@@ -1025,7 +1099,7 @@ def get_model_health(model: str) -> dict | None:
 
 def prune(*, ttl_seconds: int = 7 * 86_400, event_ttl_seconds: int | None = None, now: float | None = None) -> dict:
     current = time.time() if now is None else float(now); cutoff = current - max(60, int(ttl_seconds)); event_cutoff = current - max(60, int(event_ttl_seconds or ttl_seconds))
-    with _write_transaction() as conn:
+    with _write_transaction(_housekeeping_busy_timeout_ms()) as conn:
         # An active run's activity trail is operational state, not history: a
         # long-queued or long-running fanout keeps its events on status alone.
         # Events whose parent run is gone are orphans and still expire.

@@ -485,6 +485,242 @@ def _sudo_prefix_runs_inline_code(tokens: Sequence[str]) -> bool:
 
 _WIN_EXT = r"(?:\.(?:exe|cmd|bat|com))?"
 _VERSION = r"(?:\d+(?:\.\d+)*)?%s" % _WIN_EXT
+_DASHED_VERSION = r"(?:-?\d+(?:\.\d+)*)?%s" % _WIN_EXT
+
+_MAKE_TOOL_RE = re.compile(
+    r"(?:[gbnd]?make|mingw32-make|ninja(?:-build)?)%s" % _DASHED_VERSION
+)
+_CC_TOOL_RE = re.compile(
+    r"(?:[a-z0-9_]+-)*(?:g\+\+|c\+\+|gcc|cc|clang(?:\+\+|-cl|-cpp)?)(?:-(?:posix|win32))?%s"
+    % _DASHED_VERSION
+)
+_JAVA_TOOL_RE = re.compile(r"javaw?s?%s" % _DASHED_VERSION)
+_JDK_WRAPPER_TOOL_RE = re.compile(
+    r"(?:javac|javadoc|jar|jarsigner|javap|jdeps|jcmd|jps|jstat|jinfo|jmap|jlink|keytool"
+    r"|jstack|jmod|jpackage|jdb|jhsdb|javah|wsgen|wsimport|schemagen|xjc|rmic|rmiregistry|serialver)%s"
+    % _DASHED_VERSION
+)
+_JDK_SCRIPT_TOOL_RE = re.compile(r"(?:jrunscript|jshell)%s" % _DASHED_VERSION)
+_FIND_TOOL_RE = re.compile(r"find%s" % _WIN_EXT)
+# GNU make short options whose value consumes the remainder of the short bundle.
+_MAKE_SHORT_VALUE_STOP = frozenset("fCIoWjlO")
+_MAKE_EXTRA_DANGEROUS_VARS = frozenset({"RM", "MAKEINFO"})
+_FIND_EXEC_FLAGS = frozenset({"-exec", "-execdir", "-ok", "-okdir"})
+
+
+def tool_hook_family(name: str) -> str:
+    """Build/compiler/JVM/find tool family that accepts command-bearing argv hooks, or ''."""
+    if _MAKE_TOOL_RE.fullmatch(name):
+        return "make"
+    if _CC_TOOL_RE.fullmatch(name):
+        return "cc"
+    if _JAVA_TOOL_RE.fullmatch(name):
+        return "java"
+    if _JDK_SCRIPT_TOOL_RE.fullmatch(name):
+        return "jdk_script"
+    if _JDK_WRAPPER_TOOL_RE.fullmatch(name):
+        return "jdk_tool"
+    if _FIND_TOOL_RE.fullmatch(name):
+        return "find"
+    return ""
+
+
+def _java_hook_option_violation(raw_opt: str) -> str:
+    stripped = raw_opt.strip()
+    lowered = stripped.casefold()
+    if stripped.startswith("@") and len(stripped) > 1:
+        return "java @argfile option-file hook"
+    if lowered.startswith("-xx:onoutofmemoryerror=") or lowered == "-xx:onoutofmemoryerror":
+        return "java -XX:OnOutOfMemoryError command hook"
+    if lowered.startswith("-xx:onerror=") or lowered == "-xx:onerror":
+        return "java -XX:OnError command hook"
+    if lowered.startswith("-xx:flags=") or lowered == "-xx:flags":
+        return "java -XX:Flags option-file hook"
+    if lowered.startswith("-xx:startflightrecording=") or lowered == "-xx:startflightrecording":
+        return "java -XX:StartFlightRecording hook"
+    if lowered.startswith("-javaagent:") or lowered == "-javaagent":
+        return "java -javaagent execution hook"
+    if lowered.startswith("-agentlib:") or lowered == "-agentlib":
+        return "java -agentlib execution hook"
+    if lowered.startswith("-agentpath:") or lowered == "-agentpath":
+        return "java -agentpath execution hook"
+    if lowered.startswith("-xrun"):
+        return "java -Xrun native agent hook"
+    return ""
+
+
+def _strip_clang_cl_prefix(arg: str) -> str:
+    token = arg.strip()
+    if token.casefold().startswith("/clang:"):
+        return token[7:].strip()
+    return token
+
+
+def _is_xclang_plugin_arg(val: str) -> bool:
+    nxt = _strip_clang_cl_prefix(val).casefold()
+    return nxt in {"-load", "-add-plugin", "-fplugin", "-plugin"} or nxt.startswith(
+        ("-fplugin=", "-plugin-arg-", "-fpass-plugin=")
+    )
+
+
+def _cc_hook_option_violation(raw_arg: str, next_arg: str) -> str:
+    token = _strip_clang_cl_prefix(raw_arg)
+    lowered = token.casefold()
+    if token.startswith("@") and len(token) > 1:
+        return "compiler @argfile response-file hook"
+    if lowered in {"-wrapper", "--wrapper"} or lowered.startswith(("-wrapper=", "--wrapper=")):
+        return "compiler -wrapper command hook"
+    if lowered in {"-specs", "--specs"} or lowered.startswith(("-specs=", "--specs=")):
+        return "compiler -specs command hook"
+    if (
+        lowered in {"-fplugin", "-fpass-plugin", "-plugin", "--plugin"}
+        or lowered.startswith((
+            "-fplugin=", "-fplugin-arg-", "-fpass-plugin=", "-plugin=", "--plugin=",
+        ))
+    ):
+        return "compiler plugin execution hook"
+    if lowered == "-b" or lowered.startswith("-b"):
+        if token.startswith("-B"):
+            return "compiler -B toolchain-prefix hook"
+    if lowered in {"-fuse-ld", "--ld-path"} or lowered.startswith(("-fuse-ld=", "--ld-path=")):
+        return "compiler linker-override hook"
+    if lowered.startswith("-wl,"):
+        for part in lowered[4:].split(","):
+            if part in {"--plugin", "-plugin"} or part.startswith(
+                ("--plugin=", "--plugin-opt", "-plugin=")
+            ):
+                return "compiler linker plugin hook"
+    if lowered == "-xclang" and _is_xclang_plugin_arg(next_arg):
+        return "compiler -Xclang plugin execution hook"
+    if lowered.startswith("-xclang=") and _is_xclang_plugin_arg(token.partition("=")[2]):
+        return "compiler -Xclang plugin execution hook"
+    return ""
+
+
+def _make_hook_violation(tokens: Sequence[str], *, is_nmake: bool) -> str:
+    expect_file = False
+    for tok in tokens:
+        text = str(tok).strip()
+        if not text:
+            continue
+        if expect_file:
+            expect_file = False
+            if text == "-":
+                return "make -f - stdin makefile hook"
+            continue
+        lowered = text.casefold()
+        if not is_nmake:
+            opt_name, _has_eq, opt_val = lowered.partition("=")
+            if opt_name.startswith("--ev") and "--eval".startswith(opt_name):
+                return "make --eval inline code hook"
+            if (
+                (opt_name.startswith("--fi") and "--file".startswith(opt_name))
+                or (opt_name.startswith("--makef") and "--makefile".startswith(opt_name))
+            ):
+                if _has_eq:
+                    if opt_val.strip() == "-":
+                        return "make --file=- stdin makefile hook"
+                else:
+                    expect_file = True
+                continue
+            if text.startswith("-") and not text.startswith("--"):
+                bundle = text[1:]
+                for idx, ch in enumerate(bundle):
+                    if ch == "E":
+                        return "make -E/--eval inline code hook"
+                    if ch == "f":
+                        rest = bundle[idx + 1:]
+                        if rest == "-":
+                            return "make -f- stdin makefile hook"
+                        if not rest:
+                            expect_file = True
+                        break
+                    if ch in _MAKE_SHORT_VALUE_STOP:
+                        break
+        if text.startswith("-") or (is_nmake and text.startswith("/")):
+            continue
+        if "=" in text:
+            lhs, _sep, _rhs = text.partition("=")
+            if lhs.endswith("!"):
+                return "make '!=' shell-execution assignment"
+            var_name = lhs.strip().rstrip(":+?").strip()
+            if var_name.upper() in _MAKE_EXTRA_DANGEROUS_VARS:
+                return f"make command-bearing variable override {var_name.upper()!r}"
+            bad = dangerous_env_assignment_name(f"{var_name}=x")
+            if bad:
+                return f"make command-bearing variable override {bad!r}"
+    return ""
+
+
+def command_hook_violation_for_family(
+    family: str, program_basename: str, tokens: Sequence[str],
+) -> str:
+    """Return a non-empty violation reason when ``tokens`` carries a command-bearing hook."""
+    texts = [str(t) for t in tokens]
+    if family == "jdk_script":
+        return f"JVM scripting tool {program_basename!r}"
+    if family == "find":
+        for tok in texts:
+            if tok == "--":
+                break
+            if tok.strip().casefold() in _FIND_EXEC_FLAGS:
+                return f"find {tok.strip()} command execution hook"
+        return ""
+    if family == "make":
+        return _make_hook_violation(texts, is_nmake=program_basename.startswith("nmake"))
+    if family == "cc":
+        for idx, tok in enumerate(texts):
+            if tok == "--":
+                break
+            nxt = texts[idx + 1] if idx + 1 < len(texts) else ""
+            bad = _cc_hook_option_violation(tok, nxt)
+            if bad:
+                return bad
+        return ""
+    if family == "java":
+        for tok in texts:
+            if tok == "--":
+                break
+            bad = _java_hook_option_violation(tok)
+            if bad:
+                return bad
+        return ""
+    if family == "jdk_tool":
+        for tok in texts:
+            if tok == "--":
+                break
+            stripped = tok.strip()
+            if stripped.startswith("@") and len(stripped) > 1:
+                return "jdk tool @argfile option-file hook"
+            if stripped.startswith("-J") and len(stripped) > 2:
+                bad = _java_hook_option_violation(stripped[2:])
+                if bad:
+                    return bad
+        return ""
+    return ""
+
+
+def _jvm_j_flag_hook_violation(tokens: Sequence[str]) -> str:
+    """Catch ``-J-javaagent:...`` / ``-J-XX:OnError=...`` passed via any JDK wrapper tool."""
+    for tok in tokens:
+        if tok == "--":
+            break
+        stripped = tok.strip()
+        if stripped.startswith("-J") and len(stripped) > 2:
+            bad = _java_hook_option_violation(stripped[2:])
+            if bad:
+                return bad
+    return ""
+
+
+def command_hook_violation(program: object, tokens: Sequence[object]) -> str:
+    """Check direct ``program`` and its ``tokens`` for command-bearing tool/compiler/JVM hooks."""
+    name = program_name(program)
+    family = tool_hook_family(name)
+    texts = [str(t) for t in tokens]
+    if not family:
+        return _jvm_j_flag_hook_violation(texts)
+    return command_hook_violation_for_family(family, name, texts)
 
 
 def program_name(token: object) -> str:
@@ -1519,6 +1755,19 @@ def _collect_segment_invocations(
     return found
 
 
+def _collect_segment_hook_violation(seg_list: Sequence[str]) -> str:
+    """Return the first command-bearing tool/compiler/JVM hook in ``seg_list``, or ''."""
+    for index, token in enumerate(seg_list):
+        trailing = list(seg_list[index + 1:])
+        for name in program_name_candidates(token):
+            hook_fam = tool_hook_family(name)
+            if hook_fam:
+                bad = command_hook_violation_for_family(hook_fam, name, trailing)
+                if bad:
+                    return bad
+    return ""
+
+
 def _executor_build_tokens(command_text: str, is_windows: bool) -> list[str]:
     """Tokens ``runtime.harness_tools._parse_build_run_command`` will execute.
 
@@ -1556,6 +1805,7 @@ def analyze_build_command(
     program_tokens: list[str] = list(command_argv[:1])
     invocations: list[tuple[str, list[str], bool]] = []
     launcher = ""
+    hook_violation = False
 
     for parsed in readings:
         for seg_tokens, seg_receives_stdin in parsed.segments:
@@ -1567,6 +1817,8 @@ def analyze_build_command(
                 program_tokens.append(seg_list[0])
             path_tokens.extend(seg_list[1:])
             invocations.extend(_collect_segment_invocations(seg_list, seg_stdin))
+            if not hook_violation and _collect_segment_hook_violation(seg_list):
+                hook_violation = True
 
     executor_argv = _executor_build_tokens(command_text, is_windows)
     if executor_argv:
@@ -1578,6 +1830,8 @@ def analyze_build_command(
         if not launcher:
             launcher = command_string_launcher(executor_argv)
         invocations.extend(_collect_segment_invocations(executor_argv, stdin_present))
+        if not hook_violation and _collect_segment_hook_violation(executor_argv):
+            hook_violation = True
 
     if not is_windows and command_argv:
         # On POSIX harness_tools executes command.split() directly with no shell,
@@ -1585,8 +1839,10 @@ def analyze_build_command(
         if not launcher:
             launcher = command_string_launcher(command_argv)
         invocations.extend(_collect_segment_invocations(command_argv, stdin_present))
+        if not hook_violation and _collect_segment_hook_violation(command_argv):
+            hook_violation = True
 
-    inline_violation = any(
+    inline_violation = hook_violation or any(
         runs_inline_code(family, tokens) for family, tokens, _ in invocations
     )
     stdin_violation = any(
@@ -1609,7 +1865,7 @@ def analyze_argv_command(
     """Evaluate an argv-style command (``workspace_run`` / ``run_program``).
 
     Returns ``("launcher", name)``, ``("inline", family)``,
-    ``("stdin", family)``, or ``("", "")`` when allowed.
+    ``("stdin", family)``, ``("command_hook", detail)``, or ``("", "")`` when allowed.
     """
     argv_list = [str(item) for item in argv]
     launcher_tokens = [program, *argv_list]
@@ -1631,6 +1887,18 @@ def analyze_argv_command(
         for family, tokens in invocations:
             if stdin_runs_as_code(family, tokens):
                 return "stdin", family
+    direct_hook = command_hook_violation(program, argv_list)
+    if direct_hook:
+        return "command_hook", direct_hook
+    for index, token in enumerate(argv_list):
+        hook_name = program_name(token)
+        hook_fam = tool_hook_family(hook_name)
+        if hook_fam:
+            inner_hook = command_hook_violation_for_family(
+                hook_fam, hook_name, argv_list[index + 1:],
+            )
+            if inner_hook:
+                return "command_hook", inner_hook
     return "", ""
 
 

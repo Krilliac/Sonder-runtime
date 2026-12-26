@@ -2409,7 +2409,13 @@ class OpenAICompatibleGateway:
         """
         model = payload.get("model")
         if path not in (
-            "/v1/chat/completions", "/v1/responses", "/v1/embeddings", "/v1/rerank",
+            "/v1/chat/completions",
+            "/v1/responses",
+            "/v1/embeddings",
+            "/v1/rerank",
+            "/v1/completions",
+            "/v1/infill",
+            "/infill",
         ) or not isinstance(model, str) or not model:
             return contextlib.nullcontext()
         try:

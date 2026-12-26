@@ -133,6 +133,7 @@ from ...domain.routing.node_health_gate import (
     NodeHealthGate,
 )
 from ...domain.routing.prefix_locality import (
+    DEFAULT_GROUP_MIN_PREFIX_CHARS,
     DEFAULT_MAX_LOCALITY_ENTRIES,
     LocalityMatch,
     PrefixLocalityTable,
@@ -221,6 +222,8 @@ HEALTH_PROBE_TIMEOUT_SECONDS = 5.0
 # platform GPU inventory on the first call after startup, which can exceed the
 # health probe budget while TCP connection establishment remains tightly bounded.
 IDENTITY_COLD_TIMEOUT_SECONDS = 30.0
+# Status/display reads should not stall on a cold SHA-256 identity probe.
+IDENTITY_DISPLAY_TIMEOUT_SECONDS = 2.0
 # ``/v1/models`` launch-profile metadata is optional display and routing
 # data; a slow endpoint must not hold a status read or a chat turn long.
 MODELS_PROBE_TIMEOUT_SECONDS = 2.0
@@ -417,13 +420,26 @@ _FORWARDED_OPTIONS = {
     "repeat_last_n": "repeat_last_n",
     "num_ctx": "num_ctx",
     "num_predict": "max_tokens",
+    "max_tokens": "max_tokens",
 }
-_INTEGER_OPTIONS = frozenset({"top_k", "seed", "repeat_last_n", "num_ctx", "num_predict"})
+_INTEGER_OPTIONS = frozenset({"top_k", "seed", "repeat_last_n", "num_ctx", "num_predict", "max_tokens"})
 # Requests this gateway always refuses locally (legacy functions and Ollama schema
 # format).  OpenAI ``tools``, ``tool_choice``, ``response_format``, ``logprobs``
 # and ``embeddings`` are validated locally and gated on advertised server capability.
 _UNSUPPORTED_OPTIONS = ("format", "functions")
 from .si_chat_codec import _encode_image_content_parts
+
+
+class _IdentityFlight:
+    """Single-flight coordination state for one ``(base_url, model)`` identity probe."""
+
+    __slots__ = ("event", "display_only", "observation", "error")
+
+    def __init__(self, *, display_only: bool) -> None:
+        self.event = threading.Event()
+        self.display_only = display_only
+        self.observation: IdentityObservation | None = None
+        self.error: BaseException | None = None
 
 
 class SonderInferenceUnreachable(DependencyUnavailable):
@@ -1972,6 +1988,7 @@ class SonderInferenceGateway(OpenAICompatibleGateway):
         self._health_cache: HealthSnapshot | None = None
         self._health_probe_monotonic = float("-inf")
         self._identity_cache: dict[tuple[str, str], tuple[float, IdentityObservation]] = {}
+        self._identity_flights: dict[tuple[str, str], _IdentityFlight] = {}
         # ``/v1/models`` launch-profile metadata, shared process-wide by
         # default so every gateway instance (status, doctor, the chat loop's
         # context-fit check) costs one GET per endpoint per TTL.
@@ -2758,50 +2775,53 @@ class SonderInferenceGateway(OpenAICompatibleGateway):
 
     # -- identity ----------------------------------------------------------
 
-    def observe_identity(self, model: str | None = None) -> IdentityObservation:
-        """Read ``/v1/sonder/identity``; never fabricates a missing value."""
-        settings = self.settings()
-        check_endpoint_policy(settings)
+    def _fetch_identity_observation(
+        self,
+        settings: SonderInferenceConfig,
+        model: str | None,
+        *,
+        probe_timeout: float,
+        deadline: float,
+        display_only: bool,
+    ) -> IdentityObservation:
         key = (settings.base_url, model or "")
-        now = self._monotonic()
-        with self._lock:
-            cached = self._identity_cache.get(key)
-        if cached is not None and now - cached[0] < settings.health_ttl_seconds:
-            return cached[1]
         path = "/v1/sonder/identity"
         if model:
             path += "?model=" + quote(model, safe="")
         self._call.settings = settings
         cfg = OpenAICompatibleConfig(base_url=settings.base_url, api_key=settings.api_key)
-        probe_timeout = max(
-            0.001,
-            min(float(settings.health_timeout_seconds), float(HEALTH_PROBE_TIMEOUT_SECONDS)),
-        )
-        cold_budget = max(
-            probe_timeout * 2.0,
-            min(float(settings.timeout_seconds), float(IDENTITY_COLD_TIMEOUT_SECONDS)),
-        )
         snap = self._peek_health(settings)
         had_ready_health = snap is not None and snap.state == "ready"
-        first_timeout = cold_budget if had_ready_health else probe_timeout
-        started = self._monotonic()
+        now = self._monotonic()
+        remaining = deadline - now
+        if remaining <= 0.0:
+            raise DeadlineExceeded("sonder-inference identity probe deadline expired")
+        first_timeout = (
+            max(0.001, remaining)
+            if (had_ready_health or display_only)
+            else max(0.001, min(probe_timeout, remaining))
+        )
         try:
-            with trust_scope(settings.ca_bundle), connect_timeout_scope(probe_timeout):
+            with trust_scope(settings.ca_bundle), connect_timeout_scope(min(probe_timeout, first_timeout)):
                 status, document = self.get_json(path, timeout=first_timeout, cfg=cfg)
         except DeadlineExceeded:
-            elapsed = max(0.0, self._monotonic() - started)
-            if had_ready_health and elapsed >= cold_budget:
+            if display_only:
+                raise
+            remaining = deadline - self._monotonic()
+            if remaining <= 0.001:
                 raise
             if not had_ready_health:
                 health_snap = self.health(
-                    settings=settings, timeout=min(1.0, probe_timeout),
+                    settings=settings, timeout=max(0.001, min(1.0, probe_timeout, remaining)),
                 )
                 if health_snap.state != "ready":
                     raise
-                elapsed = max(0.0, self._monotonic() - started)
-            retry_timeout = max(probe_timeout, cold_budget - elapsed)
+                remaining = deadline - self._monotonic()
+                if remaining <= 0.001:
+                    raise
+            retry_timeout = max(0.001, remaining)
             self._call.settings = settings
-            with trust_scope(settings.ca_bundle), connect_timeout_scope(probe_timeout):
+            with trust_scope(settings.ca_bundle), connect_timeout_scope(min(probe_timeout, retry_timeout)):
                 status, document = self.get_json(path, timeout=retry_timeout, cfg=cfg)
         if status == 404:
             raise InvalidInput("sonder-inference does not serve model %r" % (model or ""))
@@ -2836,13 +2856,125 @@ class SonderInferenceGateway(OpenAICompatibleGateway):
             self._identity_cache[key] = (self._monotonic(), observation)
         return observation
 
-    def backend_identity(self, model: str | None = None) -> BackendIdentity | None:
-        """The measured identity for display; synthetic ones included."""
-        return self.observe_identity(model).identity
+    def observe_identity(
+        self,
+        model: str | None = None,
+        *,
+        refresh: bool = False,
+        display_only: bool = False,
+    ) -> IdentityObservation:
+        """Read ``/v1/sonder/identity`` with keyed single-flight coalescing.
 
-    def routing_identity(self, model: str | None = None) -> BackendIdentity | None:
+        ``display_only=True`` caps the wait to ``IDENTITY_DISPLAY_TIMEOUT_SECONDS``
+        so status endpoints never stall on cold identity hashing, while
+        ``refresh=True`` bypasses both the cache and any pre-existing flight so
+        explicit attestation probes always perform a fresh fetch.
+        """
+        settings = self.settings()
+        check_endpoint_policy(settings)
+        key = (settings.base_url, model or "")
+        probe_timeout = max(
+            0.001,
+            min(float(settings.health_timeout_seconds), float(HEALTH_PROBE_TIMEOUT_SECONDS)),
+        )
+        request_cap = max(
+            0.001,
+            min(float(settings.timeout_seconds), float(IDENTITY_COLD_TIMEOUT_SECONDS)),
+        )
+        budget = (
+            min(request_cap, probe_timeout, float(IDENTITY_DISPLAY_TIMEOUT_SECONDS))
+            if display_only
+            else request_cap
+        )
+        caller_deadline = self._monotonic() + budget
+
+        if refresh:
+            return self._fetch_identity_observation(
+                settings,
+                model,
+                probe_timeout=probe_timeout,
+                deadline=caller_deadline,
+                display_only=display_only,
+            )
+
+        for _attempt in range(2):
+            now = self._monotonic()
+            flight: _IdentityFlight | None = None
+            is_leader = False
+            with self._lock:
+                cached = self._identity_cache.get(key)
+                if cached is not None and now - cached[0] < settings.health_ttl_seconds:
+                    return cached[1]
+                existing = self._identity_flights.get(key)
+                if existing is None:
+                    flight = _IdentityFlight(display_only=display_only)
+                    self._identity_flights[key] = flight
+                    is_leader = True
+                else:
+                    flight = existing
+
+            if not is_leader:
+                wait_timeout = caller_deadline - self._monotonic()
+                if wait_timeout <= 0.0 or not flight.event.wait(timeout=wait_timeout):
+                    raise DeadlineExceeded(
+                        "sonder-inference identity probe timed out after %.2fs" % budget
+                    )
+                if flight.observation is not None:
+                    return flight.observation
+                err = flight.error
+                if (
+                    flight.display_only
+                    and not display_only
+                    and isinstance(err, DeadlineExceeded)
+                    and self._monotonic() < caller_deadline
+                ):
+                    continue
+                if err is not None:
+                    raise err
+                raise DependencyUnavailable("sonder-inference identity probe failed")
+
+            try:
+                observation = self._fetch_identity_observation(
+                    settings,
+                    model,
+                    probe_timeout=probe_timeout,
+                    deadline=caller_deadline,
+                    display_only=display_only,
+                )
+            except BaseException as exc:
+                with self._lock:
+                    flight.error = exc
+                    if self._identity_flights.get(key) is flight:
+                        self._identity_flights.pop(key, None)
+                    flight.event.set()
+                raise
+            with self._lock:
+                flight.observation = observation
+                if self._identity_flights.get(key) is flight:
+                    self._identity_flights.pop(key, None)
+                flight.event.set()
+            return observation
+
+        raise DeadlineExceeded("sonder-inference identity probe deadline expired")
+
+    def backend_identity(
+        self,
+        model: str | None = None,
+        *,
+        refresh: bool = False,
+        display_only: bool = False,
+    ) -> BackendIdentity | None:
+        """The measured identity for display; synthetic ones included."""
+        return self.observe_identity(model, refresh=refresh, display_only=display_only).identity
+
+    def routing_identity(
+        self,
+        model: str | None = None,
+        *,
+        refresh: bool = False,
+    ) -> BackendIdentity | None:
         """The identity usable as routing evidence: never a synthetic one."""
-        observation = self.observe_identity(model)
+        observation = self.observe_identity(model, refresh=refresh, display_only=False)
         return None if observation.synthetic else observation.identity
 
     # -- status ------------------------------------------------------------
@@ -3464,7 +3596,7 @@ class SonderInferenceGateway(OpenAICompatibleGateway):
             entry["telemetry"] = {key: base + path for key, path in TELEMETRY_PATHS.items()}
         if snap.state == "ready" and not snap.busy:
             try:
-                identity = self.backend_identity()
+                identity = self.backend_identity(display_only=True)
             except Exception as exc:  # noqa: BLE001 - identity is optional display data
                 logger.info("sonder-inference identity unavailable: %s", _bounded(
                     exc if isinstance(exc, SonderError) else type(exc).__name__,
@@ -3609,22 +3741,48 @@ class SonderInferenceGateway(OpenAICompatibleGateway):
     # -- generate ----------------------------------------------------------
 
     @staticmethod
+    def _normalize_output_budget(options: Mapping[str, object]) -> int | None:
+        """Normalize ``num_predict`` and ``max_tokens`` once; reject contradictions."""
+        parsed: dict[str, int] = {}
+        for name in ("num_predict", "max_tokens"):
+            if name not in options or options[name] is None:
+                continue
+            raw = options[name]
+            if type(raw) is bool or not isinstance(raw, (int, float)):
+                raise InvalidInput("option %r must be a number" % name)
+            if not math.isfinite(float(raw)) or float(raw) != int(raw):
+                raise InvalidInput("option %r must be an integer" % name)
+            parsed[name] = int(raw)
+        if "num_predict" in parsed and "max_tokens" in parsed:
+            if parsed["num_predict"] != parsed["max_tokens"]:
+                raise InvalidInput(
+                    "options 'num_predict' (%d) and 'max_tokens' (%d) conflict"
+                    % (parsed["num_predict"], parsed["max_tokens"])
+                )
+        return parsed.get("max_tokens", parsed.get("num_predict"))
+
+    @staticmethod
     def _payload_options(options: Mapping[str, object]) -> dict[str, object]:
         for name in _UNSUPPORTED_OPTIONS:
             if options.get(name) not in (None, False, "", [], {}):
                 raise InvalidInput("sonder-inference v1 does not support the %r option" % name)
+        output_budget = SonderInferenceGateway._normalize_output_budget(options)
         payload: dict[str, object] = {}
         for option, wire in _FORWARDED_OPTIONS.items():
+            if option in ("num_predict", "max_tokens"):
+                continue
             if option not in options or options[option] is None:
                 continue
             value = options[option]
             if type(value) is bool or not isinstance(value, (int, float)):
                 raise InvalidInput("option %r must be a number" % option)
             if option in _INTEGER_OPTIONS:
-                if float(value) != int(value):
+                if not math.isfinite(float(value)) or float(value) != int(value):
                     raise InvalidInput("option %r must be an integer" % option)
                 value = int(value)
             payload[wire] = value
+        if output_budget is not None:
+            payload["max_tokens"] = output_budget
         stop = options.get("stop")
         if stop is not None:
             if isinstance(stop, str):
@@ -4236,7 +4394,24 @@ class SonderInferenceGateway(OpenAICompatibleGateway):
                     },
                 )
             else:
-                prefix_key = ""
+                # Deterministic shared-prefix affinity key for prompt-only sibling
+                # fanout/FIM requests that share at least DEFAULT_GROUP_MIN_PREFIX_CHARS
+                # leading characters (isolated per principal).
+                raw_fim_prefix = options.get("input_prefix")
+                prompt_prefix_source = (
+                    (raw_fim_prefix if isinstance(raw_fim_prefix, str) else "")
+                    + (request.prompt or "")
+                )
+                if len(prompt_prefix_source) >= DEFAULT_GROUP_MIN_PREFIX_CHARS:
+                    prefix_key = digest_key_parts(
+                        "prompt-pfx",
+                        {
+                            "principal": context.principal_id,
+                            "prefix": prompt_prefix_source[:DEFAULT_GROUP_MIN_PREFIX_CHARS],
+                        },
+                    )
+                else:
+                    prefix_key = ""
 
         raw_rf = options.get("response_format")
         rf_type = str(raw_rf.get("type") or "") if isinstance(raw_rf, Mapping) else ""
@@ -4267,6 +4442,22 @@ class SonderInferenceGateway(OpenAICompatibleGateway):
             est_prompt = approx
         else:
             total_chars = len(request.system or "") + len(request.prompt or "")
+            raw_fim_prefix = options.get("input_prefix")
+            if isinstance(raw_fim_prefix, str):
+                total_chars += len(raw_fim_prefix)
+            raw_fim_suffix = options.get("input_suffix")
+            if isinstance(raw_fim_suffix, str):
+                total_chars += len(raw_fim_suffix)
+            raw_fim_extra = options.get("input_extra")
+            if isinstance(raw_fim_extra, (list, tuple)):
+                for extra_item in raw_fim_extra:
+                    if isinstance(extra_item, Mapping):
+                        fn = extra_item.get("filename")
+                        tx = extra_item.get("text")
+                        if isinstance(fn, str):
+                            total_chars += len(fn)
+                        if isinstance(tx, str):
+                            total_chars += len(tx)
             for entry in request.history or ():
                 if isinstance(entry, Mapping):
                     content = entry.get("content")
@@ -4278,7 +4469,7 @@ class SonderInferenceGateway(OpenAICompatibleGateway):
                     total_chars += len(str(entry[1] or ""))
             est_prompt = max(1, total_chars // _CHAR_PER_TOKEN_ESTIMATE) if total_chars > 0 else 0
 
-        raw_predict = options.get("num_predict", options.get("max_tokens"))
+        raw_predict = SonderInferenceGateway._normalize_output_budget(options)
         if type(raw_predict) is int and raw_predict > 0:
             expected_decode = min(raw_predict, _MAX_EXPECTED_DECODE_TOKENS)
         else:
