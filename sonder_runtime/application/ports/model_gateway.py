@@ -17,6 +17,70 @@ from ..security.prompt_provenance import (
 )
 
 
+SPEC_METHODS: frozenset[str] = frozenset({
+    "none",
+    "ngram",
+    "draft",
+    "mtp",
+    "cplm-tree2",
+    "cplm",
+    "lookup",
+    "eagle",
+    "medusa",
+})
+_MAX_SPEC_METHOD_LEN = 32
+_SHA256_HEX_CHARS = frozenset("0123456789abcdef")
+
+
+def sanitize_spec_method(value: object) -> str | None:
+    """Return a canonical speculative decoding method name from the closed allowlist."""
+    if not isinstance(value, str):
+        return None
+    normalized = value.strip().lower()
+    if not normalized or len(normalized) > _MAX_SPEC_METHOD_LEN or normalized not in SPEC_METHODS:
+        return None
+    return normalized
+
+
+def sanitize_lex_receipt_sha256(value: object) -> str | None:
+    """Return a canonical lowercase 64-hex SHA-256 digest (accepting optional ``sha256:`` prefix)."""
+    if not isinstance(value, str):
+        return None
+    normalized = value.strip().lower()
+    if normalized.startswith("sha256:"):
+        normalized = normalized[7:]
+    if len(normalized) != 64 or any(ch not in _SHA256_HEX_CHARS for ch in normalized):
+        return None
+    return normalized
+
+
+def sanitize_draft_token_pair(
+    proposed_raw: object,
+    accepted_raw: object,
+    *,
+    fallback_proposed_raw: object = None,
+    fallback_accepted_raw: object = None,
+    maximum: int = 1_000_000_000,
+) -> tuple[int | None, int | None]:
+    """Return ``(proposed, accepted)`` only when both are non-bool ints with ``0 <= accepted <= proposed``.
+
+    Falls back to the legacy pair only when both native inputs are ``None`` (absent/null).
+    """
+
+    def _valid_int(val: object) -> int | None:
+        return val if type(val) is int and 0 <= val <= maximum else None
+
+    if proposed_raw is not None or accepted_raw is not None:
+        proposed = _valid_int(proposed_raw)
+        accepted = _valid_int(accepted_raw)
+    else:
+        proposed = _valid_int(fallback_proposed_raw)
+        accepted = _valid_int(fallback_accepted_raw)
+    if proposed is None or accepted is None or accepted > proposed:
+        return None, None
+    return proposed, accepted
+
+
 def _evidence_field(value: object, name: str) -> object:
     return value.get(name) if isinstance(value, Mapping) else getattr(value, name, None)
 
@@ -104,6 +168,12 @@ class InferenceTelemetry:
     ttft_ms: float | None = None
     draft_tokens: int | None = None
     draft_accepted_tokens: int | None = None
+    # Native speculative / TREE2 and CPLM diagnostic fields (bounded, sanitized).
+    effective_spec_method: str | None = None
+    proposed_draft_tokens: int | None = None
+    accepted_draft_tokens: int | None = None
+    touched_vocab: int | None = None
+    lex_receipt_sha256: str | None = None
 
 
 @dataclass(frozen=True)

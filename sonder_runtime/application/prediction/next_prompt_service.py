@@ -115,24 +115,25 @@ class NextPromptService:
             return None
         return raw if isinstance(raw, bytes) and raw else None
 
-    def _save_p5_snapshot_bytes(self, scope_id: str, rev: int, raw: bytes) -> None:
+    def _save_p5_snapshot_bytes(self, scope_id: str, rev: int, raw: bytes) -> bool:
         if self._store is None or not scope_id or not raw:
-            return
+            return False
         saver = getattr(self._store, "save_p5_snapshot", None)
         if not callable(saver):
-            return
+            return False
         with self._p5_save_lock:
             if rev <= self._p5_saved_rev_by_scope.get(scope_id, 0):
-                return
+                return True
             try:
                 saved = bool(saver(scope_id, raw))
             except (OSError, ValueError):
-                return
+                return False
             if saved:
                 self._p5_saved_rev_by_scope[scope_id] = rev
                 self._p5_saved_rev_by_scope.move_to_end(scope_id)
                 while len(self._p5_saved_rev_by_scope) > self._max_p5_rev_entries:
                     self._p5_saved_rev_by_scope.popitem(last=False)
+            return saved
 
     def _ensure_p5_restored_locked(self, scope_id: str) -> None:
         if not scope_id or scope_id in self._p5_by_scope:
@@ -287,17 +288,24 @@ class NextPromptService:
         action: str,
         target: str,
         *,
+        require_persistence: bool = False,
         frontier_kind: str | None = None,
         ready_nodes: Sequence[str] = (),
         ci_action: str | None = None,
         retry_used: bool = False,
     ) -> bool:
         """Record a validated ``(action, target_slot)`` observation isolated per scope."""
+        if require_persistence and (
+            self._store is None or not callable(getattr(self._store, "save_p5_snapshot", None))
+        ):
+            return False
         if type(action) is not str or action not in P4_ACTIONS:
             return False
         if not self._validate_target_slot(target):
             return False
         scope_id = ctx.resolved_scope_id()
+        if require_persistence and not scope_id:
+            return False
         safe_ctx = TurnContext(
             last_prompt=ctx.last_prompt if self._passes_redactor(ctx.last_prompt) else "",
             last_tool=ctx.last_tool,
@@ -332,7 +340,11 @@ class NextPromptService:
                     self._p5_rev_by_scope.popitem(last=False)
                 snapshot_to_save = predictor.dumps()
         if snapshot_to_save is not None:
-            self._save_p5_snapshot_bytes(scope_id, snapshot_rev, snapshot_to_save)
+            saved = self._save_p5_snapshot_bytes(scope_id, snapshot_rev, snapshot_to_save)
+            if require_persistence and not saved:
+                return False
+        elif require_persistence:
+            return False
         return True
 
     def p5_snapshot(self, scope_id: str) -> bytes | None:

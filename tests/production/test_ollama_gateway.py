@@ -528,12 +528,14 @@ def test_embed_honours_expired_context(monkeypatch):
 
 
 def test_bootstrap_uses_the_gateway():
+    from sonder_runtime.adapters.fleet_admission import PressureGateway
     from sonder_runtime.adapters.inference.sonder_inference_gateway import SonderInferenceGateway
     from sonder_runtime.bootstrap import app as bootstrap_app
 
     bootstrap_app.reset_for_tests()
     try:
         application = bootstrap_app.build_application()
-        assert isinstance(application.model_gateway, SonderInferenceGateway)
+        assert isinstance(application.model_gateway, PressureGateway)
+        assert isinstance(application.model_gateway._inner, SonderInferenceGateway)
     finally:
         bootstrap_app.reset_for_tests()

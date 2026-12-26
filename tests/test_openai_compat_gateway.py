@@ -263,15 +263,18 @@ def test_graph_selects_backend_by_env(tmp_path, monkeypatch):
     # Default: Sonder Inference.
     monkeypatch.delenv("SONDER_MODEL_BACKEND", raising=False)
     bootstrap_app.reset_for_tests()
+    from sonder_runtime.adapters.fleet_admission import PressureGateway
     from sonder_runtime.adapters.inference.sonder_inference_gateway import SonderInferenceGateway
 
-    assert isinstance(bootstrap_app.build_application().model_gateway, SonderInferenceGateway)
+    gateway = bootstrap_app.build_application().model_gateway
+    assert isinstance(gateway, PressureGateway)
+    assert isinstance(gateway._inner, SonderInferenceGateway)
     # Opt-in: OpenAI-compatible.
     monkeypatch.setenv("SONDER_MODEL_BACKEND", "openai")
     bootstrap_app.reset_for_tests()
-    assert isinstance(
-        bootstrap_app.build_application().model_gateway, OpenAICompatibleGateway
-    )
+    gateway = bootstrap_app.build_application().model_gateway
+    assert isinstance(gateway, PressureGateway)
+    assert isinstance(gateway._inner, OpenAICompatibleGateway)
     bootstrap_app.reset_for_tests()
 
 

@@ -1038,7 +1038,7 @@ def _find_sonder_inference_gateway(server: Any) -> Any:
             providers = getattr(cand, map_attr, None)
             if isinstance(providers, Mapping):
                 queue.extend(providers.values())
-        for attr in ("primary", "_primary", "fallback", "_fallback", "_gateway", "gateway"):
+        for attr in ("inner", "primary", "_primary", "fallback", "_fallback", "_gateway", "gateway"):
             nested = getattr(cand, attr, None)
             if nested is not None:
                 queue.append(nested)

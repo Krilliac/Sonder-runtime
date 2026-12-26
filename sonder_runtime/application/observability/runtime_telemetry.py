@@ -27,6 +27,11 @@ from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from typing import Callable, Iterator, Mapping
 
+from ..ports.model_gateway import (
+    sanitize_draft_token_pair,
+    sanitize_lex_receipt_sha256,
+    sanitize_spec_method,
+)
 from ..ports.telemetry_sink import TelemetryEvent, TelemetrySink
 
 RUNTIME_EVENT_VOCABULARY = "sonder.runtime.events"
@@ -432,6 +437,25 @@ def _sanitize_timings(
             maximum=_MAX_RATE,
         )
 
+    effective_spec_method = sanitize_spec_method(raw.get("effective_spec_method"))
+
+    fallback_proposed = raw.get("draft_tokens")
+    if fallback_proposed is None:
+        fallback_proposed = raw.get("draft_n")
+    fallback_accepted = raw.get("draft_accepted_tokens")
+    if fallback_accepted is None:
+        fallback_accepted = raw.get("draft_n_accepted")
+    proposed_draft, accepted_draft = sanitize_draft_token_pair(
+        raw.get("proposed_draft_tokens"),
+        raw.get("accepted_draft_tokens"),
+        fallback_proposed_raw=fallback_proposed,
+        fallback_accepted_raw=fallback_accepted,
+        maximum=_MAX_TOKEN_COUNT,
+    )
+
+    touched_vocab = _non_negative_int(raw.get("touched_vocab"))
+    lex_receipt_sha256 = sanitize_lex_receipt_sha256(raw.get("lex_receipt_sha256"))
+
     out: dict[str, object] = {}
     for key, value in (
         ("ttft_ms", ttft_ms),
@@ -444,6 +468,11 @@ def _sanitize_timings(
         ("backend_total_ms", backend_total_ms),
         ("prompt_eval_tps", prompt_eval_tps),
         ("decode_tps", decode_tps),
+        ("effective_spec_method", effective_spec_method),
+        ("proposed_draft_tokens", proposed_draft),
+        ("accepted_draft_tokens", accepted_draft),
+        ("touched_vocab", touched_vocab),
+        ("lex_receipt_sha256", lex_receipt_sha256),
     ):
         if value is not None:
             out[key] = value

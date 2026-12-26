@@ -4112,7 +4112,12 @@ def main(*, machine_output=False):
             prev = last_turn_ctx[0]
             svc = _next_prompt_service(for_write=True)
             scope_id = derive_scope_id(workspace_root)
-            if prev is not None and prompt_text and not prompt_text.startswith("/"):
+            if (
+                prev is not None
+                and prev.resolved_scope_id() == scope_id
+                and prompt_text
+                and not prompt_text.startswith("/")
+            ):
                 svc.observe_turn(prev, prompt_text)
             if prompt_text and not prompt_text.startswith("/"):
                 last_turn_ctx[0] = TurnContext(
@@ -5285,10 +5290,22 @@ def main(*, machine_output=False):
                         parsed_next = _next_prompt_facade.parse_next_command(arg)
                         if parsed_next.action == "usage":
                             _emit(parsed_next.error)
-                        else:
-                            ctx_next = last_turn_ctx[0] or TurnContext(
-                                scope_id=derive_scope_id(workspace_root)
+                        elif parsed_next.action == "observe":
+                            scope_next = derive_scope_id(workspace_root)
+                            ctx_observe = last_turn_ctx[0]
+                            if ctx_observe is None or ctx_observe.resolved_scope_id() != scope_next:
+                                ctx_observe = TurnContext(scope_id=scope_next)
+                            recorded = _next_prompt_facade.record_choice(
+                                parsed_next,
+                                _next_prompt_service(for_write=True),
+                                ctx_observe,
                             )
+                            _emit("Target choice recorded." if recorded else "Target choice was not recorded.")
+                        else:
+                            scope_next = derive_scope_id(workspace_root)
+                            ctx_next = last_turn_ctx[0] or TurnContext(scope_id=scope_next)
+                            if ctx_next.resolved_scope_id() != scope_next:
+                                ctx_next = TurnContext(scope_id=scope_next)
                             want_k = 5 if parsed_next.action in ("exec", "preview") else 3
                             next_svc = _next_prompt_service()
                             preds = next_svc.predict(ctx_next, top_k=want_k)

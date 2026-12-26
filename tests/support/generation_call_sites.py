@@ -1224,6 +1224,8 @@ _ENTRIES = [
      "ServedTierGateway text wrapper, and residency is refused before any request"),
     ("sonder_runtime/adapters/provider_dispatch/fallback.py", "PreSendFallbackGateway.generate",
      GATEWAY_GENERATE, 2, CHOKE, "packaged gateway plumbing"),
+    ("sonder_runtime/adapters/fleet_admission.py", "PressureGateway.generate",
+     GATEWAY_GENERATE, 1, CHOKE, "shared transport admission before provider dispatch and fallback"),
     ("sonder_runtime/adapters/provider_dispatch/gateway.py", "ProviderDispatchGateway.generate",
      GATEWAY_GENERATE, 1, CHOKE, "packaged gateway plumbing"),
     ("sonder_runtime/adapters/provider_dispatch/gateway.py", "ProviderDispatchGateway.generate_strict_alias",

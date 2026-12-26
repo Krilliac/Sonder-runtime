@@ -726,14 +726,24 @@ def build_application(
         raise InvalidInput(str(exc)) from exc
     logger.info(f"provider bindings resolved, provider={provider_bindings.default_generation_provider!r}")
     logger.debug("building model gateway")
+    from ..adapters.fleet_admission import FleetPressureSource
+
     raw_gateway = build_model_gateway(
         provider_bindings,
         target_resolver=target_resolver,
         generate_factory=generate_factory,
         embedding_provider=embedding_adapter,
         fallback_observer=_report_provider_fallback,
+        pressure_source=FleetPressureSource(),
     )
     logger.info("model gateway built")
+    # Best-effort, nonblocking local NPU warmup once provider configuration is committed.
+    try:
+        from ..adapters.accelerators.npu import service as npu_service
+
+        npu_service.warm_if_enabled(once_per_config=True)
+    except Exception:
+        logger.debug("optional NPU startup warmup skipped", exc_info=True)
     # ``gateway`` is the checked handle every consumer gets by default: it
     # refuses a tool-lane-denied model before the request reaches the shared
     # gateway.  Only the named text consumers below (Application.model_gateway,
@@ -1601,6 +1611,9 @@ def build_application(
                     ),
                     workspace_reality=GitWorkspaceReality(),
                 )
+                from .continuation_recovery import ContinuationRecoveryGate
+
+                continuation_recovery = ContinuationRecoveryGate(continuation_service)
                 from ..application.worker_registry.continuation import (
                     ContinuationWorkerRegistry,
                 )
@@ -1609,7 +1622,7 @@ def build_application(
                     owner_nonce=continuation_service.owner_nonce,
                     owner_pid=continuation_service.owner_pid,
                     owner_host=continuation_service.owner_host,
-                    mutation_lock=continuation_service.mutation_lock,
+                    mutation_lock=continuation_recovery,
                 )
                 from ..adapters.conversational_subagents import (
                     conversational_runner_factory,
@@ -1631,6 +1644,7 @@ def build_application(
                         lambda: continuation_repository
                     ),
                     provenance_journal=provenance_journal,
+                    continuation_admission=continuation_recovery.require_ready,
                 )
                 from ..application.ports.subagents import SubagentBudget
 

@@ -1880,10 +1880,24 @@ def _error_fields(body: bytes) -> tuple[str, str]:
     return _error_document_fields(document, bound_message=False)
 
 
-def _response_timings(timings: dict, usage: dict) -> dict[str, int | float] | None:
+def _response_timings(timings: dict, usage: dict) -> dict[str, int | float | str] | None:
     """Only bounded backend measurements belong in the response/activity feed."""
-    result: dict[str, int | float] = {}
-    for key in ("cache_n", "prompt_n", "predicted_n", "queue_ms", "draft_n", "draft_n_accepted"):
+    from ...application.ports.model_gateway import (
+        sanitize_draft_token_pair,
+        sanitize_lex_receipt_sha256,
+        sanitize_spec_method,
+    )
+
+    result: dict[str, int | float | str] = {}
+    for key in (
+        "cache_n",
+        "prompt_n",
+        "predicted_n",
+        "queue_ms",
+        "draft_n",
+        "draft_n_accepted",
+        "touched_vocab",
+    ):
         value = timings.get(key)
         if key == "queue_ms":
             valid = type(value) in (int, float) and 0 <= value <= 86_400_000
@@ -1891,6 +1905,19 @@ def _response_timings(timings: dict, usage: dict) -> dict[str, int | float] | No
             valid = type(value) is int and 0 <= value <= 1_000_000_000
         if valid:
             result[key] = value
+    proposed, accepted = sanitize_draft_token_pair(
+        timings.get("proposed_draft_tokens"),
+        timings.get("accepted_draft_tokens"),
+    )
+    if proposed is not None and accepted is not None:
+        result["proposed_draft_tokens"] = proposed
+        result["accepted_draft_tokens"] = accepted
+    spec_method = sanitize_spec_method(timings.get("effective_spec_method"))
+    if spec_method is not None:
+        result["effective_spec_method"] = spec_method
+    receipt = sanitize_lex_receipt_sha256(timings.get("lex_receipt_sha256"))
+    if receipt is not None:
+        result["lex_receipt_sha256"] = receipt
     if "cache_n" not in result:
         details = usage.get("prompt_tokens_details")
         cached = details.get("cached_tokens") if isinstance(details, dict) else None

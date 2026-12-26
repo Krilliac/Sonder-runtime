@@ -5,18 +5,19 @@ import json
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 
-from sonder_runtime.application.prediction import MAX_TOP_K, PromptPrediction
+from sonder_runtime.application.prediction import MAX_TOP_K, NextPromptService, PromptPrediction, TurnContext
 
-NEXT_USAGE = "usage: /next [<1-5> | --preview <1-5> | --json]"
+NEXT_USAGE = "usage: /next [<1-5> | --preview <1-5> | --json | --observe <action> <target>]"
 
 
 @dataclass(frozen=True)
 class NextCommand:
     """Parsed ``/next`` slash command."""
 
-    action: str  # "list" | "exec" | "preview" | "json" | "usage"
+    action: str  # "list" | "exec" | "preview" | "json" | "observe" | "usage"
     index: int | None = None
     error: str = ""
+    choice: tuple[str, str] | None = None
 
 
 def parse_next_command(arg: str) -> NextCommand:
@@ -24,6 +25,8 @@ def parse_next_command(arg: str) -> NextCommand:
     tokens = str(arg or "").strip().split()
     if not tokens:
         return NextCommand(action="list")
+    if len(tokens) == 3 and tokens[0] == "--observe":
+        return NextCommand(action="observe", choice=(tokens[1], tokens[2]))
     if len(tokens) == 1:
         tok = tokens[0]
         if tok == "--json":
@@ -38,6 +41,14 @@ def parse_next_command(arg: str) -> NextCommand:
         if 1 <= idx <= MAX_TOP_K:
             return NextCommand(action="preview", index=idx)
     return NextCommand(action="usage", error=NEXT_USAGE)
+
+
+def record_choice(command: NextCommand, service: NextPromptService, ctx: TurnContext) -> bool:
+    """Record only an explicit user choice. Never infer observations from suggestions."""
+    if command.action != "observe" or command.choice is None:
+        return False
+    action, target = command.choice
+    return service.observe_target(ctx, action, target, require_persistence=True)
 
 
 def rank_slot_fill_candidates(
@@ -190,6 +201,7 @@ __all__ = [
     "NextCommand",
     "composer_suggestion_texts",
     "parse_next_command",
+    "record_choice",
     "rank_slot_fill_candidates",
     "render_prediction_preview",
     "render_predictions",

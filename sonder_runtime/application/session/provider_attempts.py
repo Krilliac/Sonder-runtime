@@ -391,6 +391,50 @@ def _response_timings(
         )
     )
 
+    sonder_meta = usage.get("sonder") if isinstance(usage.get("sonder"), dict) else {}
+    raw_diag = sonder_meta.get("diagnostics")
+    if not isinstance(raw_diag, dict):
+        raw_diag = result.get("diagnostics")
+    cplm_diag = (
+        raw_diag.get("cplm")
+        if isinstance(raw_diag, dict) and isinstance(raw_diag.get("cplm"), dict)
+        else {}
+    )
+
+    from ..ports.model_gateway import (
+        sanitize_draft_token_pair,
+        sanitize_lex_receipt_sha256,
+        sanitize_spec_method,
+    )
+
+    method_raw = timings.get("effective_spec_method")
+    if method_raw is None:
+        method_raw = sonder_meta.get("effective_spec_method")
+    if method_raw is None:
+        method_raw = result.get("effective_spec_method")
+    effective_spec_method = sanitize_spec_method(method_raw)
+
+    proposed_draft, accepted_draft = sanitize_draft_token_pair(
+        timings.get("proposed_draft_tokens"),
+        timings.get("accepted_draft_tokens"),
+        fallback_proposed_raw=timings.get("draft_n"),
+        fallback_accepted_raw=timings.get("draft_n_accepted"),
+    )
+
+    touched_raw = timings.get("touched_vocab")
+    if touched_raw is None:
+        touched_raw = cplm_diag.get("touched_vocab")
+    if touched_raw is None:
+        touched_raw = sonder_meta.get("touched_vocab")
+    touched_vocab = _count(touched_raw)
+
+    receipt_raw = timings.get("lex_receipt_sha256")
+    if receipt_raw is None:
+        receipt_raw = cplm_diag.get("lex_receipt_sha256")
+    if receipt_raw is None:
+        receipt_raw = sonder_meta.get("lex_receipt_sha256")
+    lex_receipt_sha256 = sanitize_lex_receipt_sha256(receipt_raw)
+
     out: dict[str, object] = {}
     for key, value in (
         ("ttft_ms", ttft_ms),
@@ -403,6 +447,11 @@ def _response_timings(
         ("backend_total_ms", backend_total_ms),
         ("prompt_eval_tps", prompt_eval_tps),
         ("decode_tps", decode_tps),
+        ("effective_spec_method", effective_spec_method),
+        ("proposed_draft_tokens", proposed_draft),
+        ("accepted_draft_tokens", accepted_draft),
+        ("touched_vocab", touched_vocab),
+        ("lex_receipt_sha256", lex_receipt_sha256),
     ):
         if value is not None:
             out[key] = value

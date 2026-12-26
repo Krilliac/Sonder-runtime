@@ -3,7 +3,12 @@ from __future__ import annotations
 
 import math
 
-from ...application.ports.model_gateway import InferenceTelemetry
+from ...application.ports.model_gateway import (
+    InferenceTelemetry,
+    sanitize_draft_token_pair,
+    sanitize_lex_receipt_sha256,
+    sanitize_spec_method,
+)
 
 _MAX_DURATION_MS = 86_400_000.0
 _MAX_RATE = 1_000_000.0
@@ -170,6 +175,52 @@ def _draft_counts(timings: dict) -> tuple[int | None, int | None]:
     return drafted, accepted
 
 
+def _tree2_spec_fields(
+    payload: dict,
+    timings: dict,
+    usage: dict,
+    *,
+    legacy_drafted: int | None,
+    legacy_accepted: int | None,
+) -> tuple[str | None, int | None, int | None, int | None, str | None]:
+    """Extract bounded speculative/TREE2 and CPLM diagnostic fields."""
+    sonder_meta = usage.get("sonder") if isinstance(usage.get("sonder"), dict) else {}
+    raw_diag = sonder_meta.get("diagnostics")
+    if not isinstance(raw_diag, dict):
+        raw_diag = payload.get("diagnostics")
+    cplm_diag = raw_diag.get("cplm") if isinstance(raw_diag, dict) and isinstance(raw_diag.get("cplm"), dict) else {}
+
+    method_raw = timings.get("effective_spec_method")
+    if method_raw is None:
+        method_raw = sonder_meta.get("effective_spec_method")
+    if method_raw is None:
+        method_raw = payload.get("effective_spec_method")
+    effective_spec_method = sanitize_spec_method(method_raw)
+
+    proposed, accepted = sanitize_draft_token_pair(
+        timings.get("proposed_draft_tokens"),
+        timings.get("accepted_draft_tokens"),
+        fallback_proposed_raw=legacy_drafted,
+        fallback_accepted_raw=legacy_accepted,
+    )
+
+    touched_raw = timings.get("touched_vocab")
+    if touched_raw is None:
+        touched_raw = cplm_diag.get("touched_vocab")
+    if touched_raw is None:
+        touched_raw = sonder_meta.get("touched_vocab")
+    touched_vocab = _count(touched_raw)
+
+    receipt_raw = timings.get("lex_receipt_sha256")
+    if receipt_raw is None:
+        receipt_raw = cplm_diag.get("lex_receipt_sha256")
+    if receipt_raw is None:
+        receipt_raw = sonder_meta.get("lex_receipt_sha256")
+    lex_receipt_sha256 = sanitize_lex_receipt_sha256(receipt_raw)
+
+    return effective_spec_method, proposed, accepted, touched_vocab, lex_receipt_sha256
+
+
 def from_openai_compatible(payload: dict, *, with_usage: bool = False) -> InferenceTelemetry | None:
     """Normalize the bounded ``timings`` extension used by llama.cpp peers.
 
@@ -194,6 +245,13 @@ def from_openai_compatible(payload: dict, *, with_usage: bool = False) -> Infere
     eval_ms = _milliseconds(timings.get("predicted_ms"))
     prompt_tokens, cached_tokens, uncached_tokens = _prompt_cache_counts(usage, timings)
     drafted, accepted = _draft_counts(timings)
+    spec_method, proposed_draft, accepted_draft, touched_vocab, lex_receipt = _tree2_spec_fields(
+        payload,
+        timings,
+        usage,
+        legacy_drafted=drafted,
+        legacy_accepted=accepted,
+    )
     output_tokens = _count(usage.get("completion_tokens"))
     if output_tokens is None and with_usage:
         output_tokens = _count(timings.get("predicted_n"))
@@ -205,6 +263,11 @@ def from_openai_compatible(payload: dict, *, with_usage: bool = False) -> Infere
         ttft_ms=_milliseconds(timings.get("ttft_ms")),
         draft_tokens=drafted,
         draft_accepted_tokens=accepted,
+        effective_spec_method=spec_method,
+        proposed_draft_tokens=proposed_draft,
+        accepted_draft_tokens=accepted_draft,
+        touched_vocab=touched_vocab,
+        lex_receipt_sha256=lex_receipt,
         backend_total_ms=_milliseconds(timings.get("total_ms")),
         load_ms=_milliseconds(timings.get("load_ms")),
         prompt_eval_ms=prompt_ms,

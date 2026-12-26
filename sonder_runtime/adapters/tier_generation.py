@@ -132,15 +132,23 @@ def _thinking_advertised(graph, provider):
     The dispatcher has no public gateway accessor. Keep the narrow lookup here
     until it does; never aggregate provider_status (which probes unrelated tiers).
     """
+    from .fleet_admission import PressureGateway
     from .inference.request_tuning import advertised_features, THINKING_MARKERS
     from .provider_dispatch.gateway import ProviderDispatchGateway
     from .provider_dispatch.fallback import PreSendFallbackGateway
 
     gateway = getattr(graph, "model_gateway", None)
-    if isinstance(gateway, ProviderDispatchGateway):
-        gateway = gateway._providers.get(provider)
-    if isinstance(gateway, PreSendFallbackGateway):
-        gateway = gateway.primary
+    seen: set[int] = set()
+    while gateway is not None and id(gateway) not in seen:
+        seen.add(id(gateway))
+        if isinstance(gateway, PressureGateway):
+            gateway = gateway.inner
+        elif isinstance(gateway, ProviderDispatchGateway):
+            gateway = gateway._providers.get(provider)
+        elif isinstance(gateway, PreSendFallbackGateway):
+            gateway = gateway.primary
+        else:
+            break
     health = getattr(gateway, "health", None)
     if not callable(health):
         return False

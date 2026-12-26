@@ -122,13 +122,15 @@ def test_summarizer_survives_gateway_failure(monkeypatch):
 
 def test_bootstrap_graph_exposes_chat_over_gateway():
     from sonder_runtime.bootstrap import app as bootstrap_app
+    from sonder_runtime.adapters.fleet_admission import PressureGateway
     from sonder_runtime.adapters.inference.sonder_inference_gateway import SonderInferenceGateway
 
     bootstrap_app.reset_for_tests()
     try:
         application = bootstrap_app.build_application()
         assert application.chat is not None
-        assert isinstance(application.model_gateway, SonderInferenceGateway)
+        assert isinstance(application.model_gateway, PressureGateway)
+        assert isinstance(application.model_gateway._inner, SonderInferenceGateway)
     finally:
         bootstrap_app.reset_for_tests()
 
