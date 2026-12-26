@@ -559,9 +559,15 @@ def validate_cplm_header(
     # non-overlap for EVERY tensor entry (including legacy csr_v1/dense_v1).
     spans: list[tuple[int, int, str]] = []
     for tname, tentry in header.items():
-        if tname == "__metadata__" or not isinstance(tname, str) or not isinstance(tentry, Mapping):
+        if tname == "__metadata__":
+            continue
+        if not isinstance(tname, str):
+            errors.append("header contains non-string tensor name")
             continue
         safe_name = _safe_tname(tname)
+        if not isinstance(tentry, Mapping):
+            errors.append(f"{safe_name} descriptor must be a mapping")
+            continue
         if use_novel_lex is True and lex_format == "rans_v1" and tname == RANS_V1_TENSOR_NAME:
             # Detailed rANS checks run in _validate_rans_v1 below; still track valid span.
             r_offsets = _parse_data_offsets(tentry.get("data_offsets"))

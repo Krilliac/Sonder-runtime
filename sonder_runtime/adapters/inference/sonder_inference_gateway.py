@@ -332,8 +332,31 @@ STATUS_KEYS = (
     "base_url", "base_url_source", "version", "api_version", "models", "synthetic", "identity",
     "telemetry", "fallback", "fallback_count", "tier_models",
     "busy", "workers", "tier_context", "node_health", "prefix_locality",
+    "batch_coalescing",
 )
 _ALLOWED_BASE_URL_SOURCES = frozenset({"env", "ready_file", "default", "private_worker"})
+_PROCESS_COALESCING_LOCK = threading.Lock()
+_PROCESS_GATEWAY_OBSERVED = False
+_PROCESS_LAST_BATCH_COALESCING: dict[str, object] | None = None
+
+
+def get_process_gateway_coalescing() -> tuple[bool, dict[str, object] | None]:
+    """Return ``(has_gateway, last_batch_coalescing)`` for this process."""
+    with _PROCESS_COALESCING_LOCK:
+        snap = (
+            dict(_PROCESS_LAST_BATCH_COALESCING)
+            if isinstance(_PROCESS_LAST_BATCH_COALESCING, dict)
+            else None
+        )
+        return _PROCESS_GATEWAY_OBSERVED, snap
+
+
+def reset_process_gateway_coalescing_for_tests() -> None:
+    """Reset process-level gateway coalescing tracking (tests only)."""
+    global _PROCESS_GATEWAY_OBSERVED, _PROCESS_LAST_BATCH_COALESCING
+    with _PROCESS_COALESCING_LOCK:
+        _PROCESS_GATEWAY_OBSERVED = False
+        _PROCESS_LAST_BATCH_COALESCING = None
 
 _BIND_ADDRESS_REWRITES = {"0.0.0.0": "127.0.0.1", "::": "::1"}
 _MODEL_ID = re.compile(r"[^\s]{1,128}\Z")
@@ -2019,6 +2042,9 @@ class SonderInferenceGateway(OpenAICompatibleGateway):
         self._locality_table = PrefixLocalityTable(max_entries=locality_max_entries)
         self._last_routing_decision: dict[str, object] | None = None
         self._last_batch_coalescing: dict[str, object] | None = None
+        global _PROCESS_GATEWAY_OBSERVED
+        with _PROCESS_COALESCING_LOCK:
+            _PROCESS_GATEWAY_OBSERVED = True
         self._observed_health_snaps: dict[str, HealthSnapshot] = {}
         if node_health_gate is not None:
             self._node_health_gate = node_health_gate
@@ -2046,7 +2072,16 @@ class SonderInferenceGateway(OpenAICompatibleGateway):
         local_diag = getattr(self._call, "batch_coalescing", None)
         if isinstance(local_diag, dict):
             return dict(local_diag)
-        return dict(self._last_batch_coalescing) if isinstance(self._last_batch_coalescing, dict) else None
+        return self.last_process_batch_coalescing()
+
+    def last_process_batch_coalescing(self) -> dict[str, object] | None:
+        """Return the process-most-recent completed batch coalescing snapshot."""
+        with self._lock:
+            return (
+                dict(self._last_batch_coalescing)
+                if isinstance(self._last_batch_coalescing, dict)
+                else None
+            )
 
     def node_health_status(self) -> dict[str, dict[str, object]]:
         """Content-free per-endpoint health gate status (NAT-08 + pp/tg baselines)."""
@@ -3560,6 +3595,7 @@ class SonderInferenceGateway(OpenAICompatibleGateway):
             provider=PROVIDER_ID, state="unavailable", healthy=False,
             capabilities=sorted(CAPABILITIES), models=[], fallback=None,
             fallback_count=0, busy=False,
+            batch_coalescing=self.last_process_batch_coalescing(),
         )
         try:
             settings = self.settings()
@@ -5236,8 +5272,13 @@ class SonderInferenceGateway(OpenAICompatibleGateway):
         if not items:
             empty_plan = plan_model_request_batch((), scope=context.principal_id)
             diag = empty_plan.diagnostics()
-            self._last_batch_coalescing = diag
-            self._call.batch_coalescing = diag
+            with self._lock:
+                self._last_batch_coalescing = dict(diag)
+            global _PROCESS_GATEWAY_OBSERVED, _PROCESS_LAST_BATCH_COALESCING
+            with _PROCESS_COALESCING_LOCK:
+                _PROCESS_GATEWAY_OBSERVED = True
+                _PROCESS_LAST_BATCH_COALESCING = dict(diag)
+            self._call.batch_coalescing = dict(diag)
             return ()
 
         settings = self.settings()
@@ -5274,8 +5315,12 @@ class SonderInferenceGateway(OpenAICompatibleGateway):
             plan=plan,
         )
         diag = effective_plan.diagnostics()
-        self._last_batch_coalescing = diag
-        self._call.batch_coalescing = diag
+        with self._lock:
+            self._last_batch_coalescing = dict(diag)
+        with _PROCESS_COALESCING_LOCK:
+            _PROCESS_GATEWAY_OBSERVED = True
+            _PROCESS_LAST_BATCH_COALESCING = dict(diag)
+        self._call.batch_coalescing = dict(diag)
         return outcomes
 
     # -- embed & rerank ----------------------------------------------------
@@ -6143,7 +6188,9 @@ __all__ = [
     "direct_post_transport",
     "embeddings_supported",
     "fim_supported",
+    "get_process_gateway_coalescing",
     "is_loopback_url",
+    "reset_process_gateway_coalescing_for_tests",
     "logprobs_supported",
     "native_tools_supported",
     "normalize_base_url",

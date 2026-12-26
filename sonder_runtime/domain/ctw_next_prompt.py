@@ -432,8 +432,9 @@ class WorkflowPredictor:
             _check(name.casefold() not in self._ids and self._register(name))
         self._root = _Node(None, 0, "", 0)
         self._projects: dict[str, _Node] = {}
-        self._scope_templates: dict[str, set[int]] = {}
+        self._scope_templates: OrderedDict[str, set[int]] = OrderedDict()
         self._unscoped_templates: set[int] = set()
+        self._scoped_only_templates: set[int] = set()
         self._leaves: OrderedDict[_Node, None] = OrderedDict()
         self.node_count = 1
         self._cost = _NODE.size
@@ -634,6 +635,8 @@ class WorkflowPredictor:
             return False
         if idx in self._unscoped_templates:
             return False
+        if idx in self._scoped_only_templates:
+            return True
         return any(idx in tmpl_set for proj_scope, tmpl_set in self._scope_templates.items() if proj_scope != scope)
 
     def _forecast(
@@ -732,9 +735,19 @@ class WorkflowPredictor:
             return False
         y = self._ids[key]
         if scope:
-            self._scope_templates.setdefault(scope, set()).add(y)
+            if y not in self._unscoped_templates:
+                self._scoped_only_templates.add(y)
+            bucket = self._scope_templates.get(scope)
+            if bucket is None:
+                bucket = set()
+                self._scope_templates[scope] = bucket
+            bucket.add(y)
+            self._scope_templates.move_to_end(scope)
+            while len(self._scope_templates) > self.max_nodes:
+                self._scope_templates.popitem(last=False)
         else:
             self._unscoped_templates.add(y)
+            self._scoped_only_templates.discard(y)
         paths = [self._path(edges, "")]
         if scope:
             paths.append(self._path(edges, scope))
@@ -987,6 +1000,12 @@ class WorkflowPredictor:
             "scope": self._active_scope,
             "trials": self.calibration.trials.copy(),
             "hits": self.calibration.hits.copy(),
+            "unscoped": sorted(idx for idx in self._unscoped_templates if 0 <= idx < len(self._names)),
+            "scoped_only": sorted(
+                idx
+                for idx in self._scoped_only_templates
+                if 0 <= idx < len(self._names) and idx not in self._unscoped_templates
+            ),
         }
         obj["check"] = hashlib.sha256(_canonical_json(obj).encode("utf-8")).hexdigest()
         return obj
@@ -996,7 +1015,13 @@ class WorkflowPredictor:
         _check(len(data.encode("utf-8")) < MAX_BYTES)
         return data
 
-    def _unpack(self, body: bytes) -> None:
+    def _unpack(
+        self,
+        body: bytes,
+        *,
+        unscoped: Iterable[int] | None = None,
+        scoped_only: Iterable[int] | None = None,
+    ) -> None:
         _check(_NODE.size <= len(body) <= _BODY_LIMIT)
         offset = 0
         nodes: list[_Node] = []
@@ -1049,21 +1074,26 @@ class WorkflowPredictor:
             live = math.fsum(c.log_w(self.depth) for c in n.children.values())
             _check(n.log_split <= live + 1e-8 * (1.0 + abs(live)))
         self._leaves = OrderedDict((leaves[i + 1], None) for i in range(len(leaves)))
-        self._scope_templates = {
-            proj_scope: set(proj_node.counts.keys())
+        self._scope_templates = OrderedDict(
+            (proj_scope, set(proj_node.counts.keys()))
             for proj_scope, proj_node in self._projects.items()
-        }
-        self._unscoped_templates = set()
-        for idx, root_cnt in self._root.counts.items():
-            other_eff = 0.0
+        )
+        while len(self._scope_templates) > self.max_nodes:
+            self._scope_templates.popitem(last=False)
+        if unscoped is not None and scoped_only is not None:
+            self._unscoped_templates = set(unscoped)
+            self._scoped_only_templates = set(scoped_only) - self._unscoped_templates
             for proj_node in self._projects.values():
-                if idx in proj_node.counts:
-                    other_eff += proj_node.counts[idx] * self._scale(
-                        proj_node, self._time, self.half_life_days
-                    )
-            root_eff = root_cnt * self._scale(self._root, self._time, self.half_life_days)
-            if other_eff < root_eff * (1.0 - 1e-6):
-                self._unscoped_templates.add(idx)
+                for idx in proj_node.counts:
+                    if idx not in self._unscoped_templates:
+                        self._scoped_only_templates.add(idx)
+        else:
+            # Legacy v1 payloads lack explicit scoping provenance: fail closed
+            # so templates from evicted foreign scopes never leak cross-scope.
+            self._unscoped_templates = set()
+            self._scoped_only_templates = set(self._root.counts.keys())
+            for proj_node in self._projects.values():
+                self._scoped_only_templates.update(proj_node.counts.keys())
         self._cost = len(body)
         self.node_count = len(nodes)
 
@@ -1081,7 +1111,8 @@ class WorkflowPredictor:
             if not isinstance(raw, dict):
                 raise TypeError("invalid workflow state")
             obj = cast(dict[str, object], raw).copy()
-            _check(len(obj) == 21)
+            _check(len(obj) in (21, 23))
+            has_provenance = len(obj) == 23
             checksum = obj.pop("check")
             payload = _canonical_json(obj).encode("utf-8")
             _check(len(payload) < MAX_BYTES and hashlib.sha256(payload).hexdigest() == checksum)
@@ -1139,7 +1170,32 @@ class WorkflowPredictor:
             model.calibration.hits = [
                 _nat(h, t) for h, t in zip(hit_values, model.calibration.trials, strict=True)
             ]
-            model._unpack(base64.b64decode(body, validate=True))
+            unscoped_arg: list[int] | None = None
+            scoped_only_arg: list[int] | None = None
+            if has_provenance:
+                raw_unscoped = obj["unscoped"]
+                raw_scoped_only = obj["scoped_only"]
+                if not isinstance(raw_unscoped, list) or not isinstance(raw_scoped_only, list):
+                    raise TypeError("invalid workflow state")
+                max_tid = len(model._names) - 1
+                unscoped_arg = (
+                    [_nat(x, max_tid) for x in cast(list[object], raw_unscoped)]
+                    if raw_unscoped
+                    else []
+                )
+                scoped_only_arg = (
+                    [_nat(x, max_tid) for x in cast(list[object], raw_scoped_only)]
+                    if raw_scoped_only
+                    else []
+                )
+                _check(len(unscoped_arg) == len(set(unscoped_arg)))
+                _check(len(scoped_only_arg) == len(set(scoped_only_arg)))
+                _check(set(unscoped_arg).isdisjoint(scoped_only_arg))
+            model._unpack(
+                base64.b64decode(body, validate=True),
+                unscoped=unscoped_arg,
+                scoped_only=scoped_only_arg,
+            )
             return model
         except (ValueError, TypeError, KeyError, OverflowError, RecursionError, struct.error):
             return cls(max_nodes=max_nodes, redactor=redactor)

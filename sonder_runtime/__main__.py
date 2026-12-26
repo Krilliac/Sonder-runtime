@@ -33,6 +33,7 @@ import json
 import os
 import re
 import sys
+from pathlib import Path
 
 from sonder_runtime.adapters.persistence.migrations import STORE_NAMES
 from sonder_runtime.domain.artifact_mobility_label import is_public_mobility_label
@@ -543,6 +544,167 @@ def cmd_next_prompt(args) -> int:
     return 0
 
 
+def _operator_home(config) -> Path:
+    state_cfg = getattr(config, "state", None)
+    raw_home = getattr(state_cfg, "home", None)
+    if raw_home:
+        return Path(raw_home)
+    return runtime_paths.default_home()
+
+
+_LOOPBACK_SERVER_HOSTS = {
+    "127.0.0.1": "127.0.0.1",
+    "0.0.0.0": "127.0.0.1",
+    "::1": "::1",
+    "::": "::1",
+    "[::1]": "::1",
+    "localhost": "localhost",
+}
+_LOOPBACK_URL_HOSTS = {
+    "127.0.0.1": "127.0.0.1",
+    "::1": "::1",
+    "localhost": "localhost",
+}
+
+
+def _resolve_loopback_target(config=None) -> tuple[str, str, int] | None:
+    """Resolve strictly literal loopback ``(scheme, host, port)`` or ``None``."""
+    from urllib.parse import urlsplit
+
+    srv_cfg = getattr(config, "server", None)
+    raw_host = getattr(srv_cfg, "host", None)
+    raw_port = getattr(srv_cfg, "port", None)
+    if (
+        isinstance(raw_host, str)
+        and raw_host.strip()
+        and type(raw_port) is int
+        and 1 <= raw_port <= 65535
+    ):
+        literal_host = _LOOPBACK_SERVER_HOSTS.get(raw_host.strip().lower())
+        if literal_host is not None:
+            return "http", literal_host, raw_port
+        return None
+    env_url = os.environ.get("SONDER_RUNTIME_URL", "").strip()
+    if not env_url:
+        return None
+    try:
+        parts = urlsplit(env_url)
+        port = parts.port
+    except ValueError:
+        return None
+    if (
+        parts.scheme not in ("http", "https")
+        or parts.username is not None
+        or parts.password is not None
+        or parts.query
+        or parts.fragment
+        or parts.path not in ("", "/")
+        or parts.hostname is None
+        or port is None
+        or not 1 <= port <= 65535
+    ):
+        return None
+    literal_host = _LOOPBACK_URL_HOSTS.get(parts.hostname.lower())
+    if literal_host is None:
+        return None
+    return parts.scheme, literal_host, port
+
+
+def _resolve_gateway_coalescing_snapshot(
+    config=None,
+) -> tuple[str, dict[str, object] | None]:
+    """Return ``(state, snapshot)`` from in-process gateway or literal loopback diagnostics."""
+    import http.client
+
+    from sonder_runtime.adapters.inference.sonder_inference_gateway import (
+        get_process_gateway_coalescing,
+    )
+
+    has_gateway, snap = get_process_gateway_coalescing()
+    if has_gateway:
+        if snap is None:
+            return "not_observed", None
+        return "ready", snap
+
+    target = _resolve_loopback_target(config)
+    if target is None:
+        return "unavailable", None
+    scheme, literal_host, port = target
+    conn: http.client.HTTPConnection | None = None
+    try:
+        conn = (
+            http.client.HTTPSConnection(literal_host, port, timeout=0.35)
+            if scheme == "https"
+            else http.client.HTTPConnection(literal_host, port, timeout=0.35)
+        )
+        conn.request(
+            "GET",
+            "/v1/sonder/ecosystem",
+            headers={"Accept": "application/json"},
+        )
+        resp = conn.getresponse()
+        if resp.status != 200:
+            return "unavailable", None
+        raw = resp.read(262_144)
+        payload = json.loads(raw.decode("utf-8"))
+    except (OSError, ValueError, http.client.HTTPException):
+        return "unavailable", None
+    finally:
+        if conn is not None:
+            conn.close()
+    if not isinstance(payload, dict):
+        return "unavailable", None
+    providers = payload.get("providers")
+    status_map = providers.get("status") if isinstance(providers, dict) else None
+    si_entry = status_map.get("sonder_inference") if isinstance(status_map, dict) else None
+    if not isinstance(si_entry, dict):
+        return "unavailable", None
+    diag = si_entry.get("batch_coalescing")
+    if diag is None:
+        return "not_observed", None
+    if isinstance(diag, dict):
+        return "ready", diag
+    return "unavailable", None
+
+
+def cmd_providers(args) -> int:
+    """Emit sanitized provider batch coalescing status."""
+    from sonder_runtime.bootstrap.operator_ux import (
+        config_scrubber,
+        format_operator_view,
+        gateway_coalescing_view,
+    )
+
+    try:
+        config = _load_config(args)
+    except sonder_config.ConfigError:
+        config = None
+    scrub = config_scrubber(config)
+    state, snap = _resolve_gateway_coalescing_snapshot(config)
+    view = gateway_coalescing_view(snap, unavailable=(state == "unavailable"))
+    print(format_operator_view(view, scrub, as_json=bool(getattr(args, "json", False))))
+    return 0
+
+
+def cmd_gateway(args) -> int:
+    """Emit sanitized gateway batch coalescing diagnostics (exit 1 if unavailable)."""
+    from sonder_runtime.bootstrap.operator_ux import (
+        config_scrubber,
+        format_operator_view,
+        gateway_coalescing_view,
+    )
+
+    try:
+        config = _load_config(args)
+    except sonder_config.ConfigError:
+        config = None
+    scrub = config_scrubber(config)
+    state, snap = _resolve_gateway_coalescing_snapshot(config)
+    view = gateway_coalescing_view(snap, unavailable=(state == "unavailable"))
+    print(format_operator_view(view, scrub, as_json=bool(getattr(args, "json", False))))
+    return 1 if view.state == "unavailable" else 0
+
+
 def cmd_doctor(args) -> int:
     """Run the consolidated read-only health report."""
     import sonder_doctor
@@ -553,11 +715,36 @@ def cmd_doctor(args) -> int:
         render_fix_hints,
         render_report,
     )
+    from sonder_runtime.bootstrap.operator_ux import (
+        OperatorError,
+        apply_local_job_repair,
+        config_scrubber,
+        format_operator_error,
+        format_operator_view,
+        read_quiescent_recovery_observations,
+        recovery_view,
+        repair_execution_view,
+    )
+
+    as_json = bool(getattr(args, "json", False))
+    want_recovery = bool(getattr(args, "recovery", False))
+    apply_repair_id = getattr(args, "apply_repair", None)
+    if want_recovery and apply_repair_id is not None:
+        print(
+            format_operator_error(
+                "invalid_arguments",
+                "--recovery and --apply-repair are mutually exclusive",
+                config_scrubber(None),
+                as_json=as_json,
+            ),
+            file=sys.stderr if not as_json else sys.stdout,
+        )
+        return 2
 
     try:
         config = _load_config(args)
     except sonder_config.ConfigError as exc:
-        if getattr(args, "json", False):
+        if as_json:
             print(
                 json.dumps(
                     {
@@ -582,6 +769,30 @@ def cmd_doctor(args) -> int:
                 file=sys.stderr,
             )
         return 2
+    if want_recovery or apply_repair_id is not None:
+        home = _operator_home(config)
+        scrub = config_scrubber(config, extra_paths=(str(home),))
+        try:
+            if want_recovery:
+                decisions, truncated = read_quiescent_recovery_observations(home)
+                view = recovery_view(decisions, truncated=truncated)
+            else:
+                receipt = apply_local_job_repair(home, str(apply_repair_id))
+                view = repair_execution_view(receipt)
+        except OperatorError as exc:
+            fixed_msg = {
+                "invalid_arguments": "invalid repair arguments",
+                "repair_conflict": "repair decision conflict",
+                "recovery_required": "repair requires manual reconciliation",
+                "operation_failed": "repair operation failed",
+            }.get(exc.code, "repair operation failed")
+            print(
+                format_operator_error(exc.code, fixed_msg, scrub, as_json=as_json),
+                file=sys.stdout if as_json else sys.stderr,
+            )
+            return 2 if exc.code == "invalid_arguments" else 1
+        print(format_operator_view(view, scrub, as_json=as_json))
+        return 0
     _configure_typed_inference_endpoint(config, bind_ca_bundle=False)
     checks = sonder_doctor.default_checks()
     replacements = dict(sonder_doctor.storage_checks(
@@ -594,6 +805,7 @@ def cmd_doctor(args) -> int:
     replacements["schema_epoch"] = sonder_doctor.schema_epoch_check(config)
     replacements.update(sonder_doctor.memory_checks(config))
     replacements["backup"] = sonder_doctor.backup_check(config)
+    replacements["durable_repair"] = sonder_doctor.durable_repair_check(config)
     show_fix_hints = bool(getattr(args, "fix_hints", False))
     doctor_redactor = _config_redactor(config).redact
     replacements["cplm_sidecar"] = sonder_doctor.cplm_sidecar_check(
@@ -622,6 +834,9 @@ def cmd_doctor(args) -> int:
             (name, check) for name, check in checks if name not in skipped_names
         ]
     report = sonder_doctor.run_doctor(checks)
+    checks_map = report.get("checks")
+    if isinstance(checks_map, dict) and "durable_repair" in checks_map:
+        report = {**report, "durable_repair": checks_map["durable_repair"]}
     redact_fn = None
     if show_fix_hints:
         redact_fn = doctor_redactor
@@ -672,9 +887,18 @@ def _warn_config_errors_reported(args) -> None:
 
 def cmd_status(args) -> int:
     import sonder_runtime.adapters.persistence.migrations as sonder_migrations
+    from sonder_runtime.bootstrap.operator_ux import (
+        DEFAULT_HISTORY_LIMIT,
+        OperatorError,
+        config_scrubber,
+        history_view,
+        operator_view_envelope,
+        read_quiescent_backup_history,
+    )
 
     build = sonder_version.build_info()
     payload: dict = {"build": build.as_dict()}
+    config = None
     try:
         config = _load_config(args)
         payload["profile"] = config.profile
@@ -702,6 +926,19 @@ def cmd_status(args) -> int:
         }
     except Exception as exc:
         payload["schemas_error"] = str(exc)
+    status_home = _operator_home(config)
+    scrub = config_scrubber(config, extra_paths=(str(status_home),))
+    try:
+        history_runs = read_quiescent_backup_history(
+            status_home / "operations.db",
+            DEFAULT_HISTORY_LIMIT,
+        )
+        payload["backup_history"] = operator_view_envelope(history_view(history_runs), scrub)
+    except OperatorError:
+        payload["backup_history"] = operator_view_envelope(
+            history_view((), unavailable=True),
+            scrub,
+        )
     _emit(payload, as_json=args.json)
     return 0
 
@@ -778,8 +1015,88 @@ def _read_epoch2_receipt(home) -> dict:
 
 def cmd_migrate(args) -> int:
     import sonder_runtime.adapters.persistence.migrations as sonder_migrations
+    from sonder_runtime.bootstrap.operator_ux import (
+        OperatorError,
+        config_scrubber,
+        format_operator_error,
+        format_operator_view,
+        rehearsal_view,
+        validate_rehearsal_source,
+    )
 
-    if getattr(args, "adopt_epoch2", False) and args.store:
+    as_json = bool(getattr(args, "json", False))
+    want_rehearse = bool(getattr(args, "rehearse", False))
+    want_adopt = bool(getattr(args, "adopt_epoch2", False))
+    if want_rehearse and want_adopt:
+        print(
+            format_operator_error(
+                "invalid_arguments",
+                "--rehearse cannot be combined with --adopt-epoch2",
+                config_scrubber(None),
+                as_json=as_json,
+            ),
+            file=sys.stdout if as_json else sys.stderr,
+        )
+        return 2
+    if want_rehearse and args.store:
+        print(
+            format_operator_error(
+                "invalid_arguments",
+                "--store cannot be combined with --rehearse",
+                config_scrubber(None),
+                as_json=as_json,
+            ),
+            file=sys.stdout if as_json else sys.stderr,
+        )
+        return 2
+    if want_rehearse:
+        config = None
+        explicit_home = getattr(args, "home", None)
+        if getattr(args, "config", None) or explicit_home is None:
+            try:
+                config = _load_config(args)
+            except sonder_config.ConfigError:
+                if explicit_home is None:
+                    raise
+                config = None
+        source_home = _operator_home(config) if explicit_home is None else Path(explicit_home)
+        scrub = config_scrubber(config, extra_paths=(str(source_home),))
+        from sonder_runtime.adapters.persistence.migration_rehearsal import (
+            RehearsalError,
+            rehearse_bridge_migration,
+        )
+        import sqlite3
+
+        try:
+            validated_source = validate_rehearsal_source(source_home)
+            report = rehearse_bridge_migration(validated_source)
+        except OperatorError as exc:
+            print(
+                format_operator_error(
+                    exc.code,
+                    "rehearsal snapshot unavailable",
+                    scrub,
+                    as_json=as_json,
+                ),
+                file=sys.stdout if as_json else sys.stderr,
+            )
+            return 2 if exc.code == "invalid_arguments" else 1
+        except (RehearsalError, OSError, sqlite3.Error):
+            print(
+                format_operator_error(
+                    "rehearsal_unavailable",
+                    "migration rehearsal failed",
+                    scrub,
+                    as_json=as_json,
+                ),
+                file=sys.stdout if as_json else sys.stderr,
+            )
+            return 1
+        view = rehearsal_view(report)
+        print(format_operator_view(view, scrub, as_json=as_json))
+        return 0 if view.state == "verified" else 1
+
+    if want_adopt and args.store:
         # --store used to be accepted and silently ignored here, so an
         # operator scoping the command to one store still adopted every one.
         if getattr(args, "json", False):
@@ -990,6 +1307,65 @@ def cmd_backup(args) -> int:
 
 def _cmd_backup(args) -> int:
     from .bootstrap.app import default_app
+    from .bootstrap.operator_ux import (
+        DEFAULT_HISTORY_LIMIT,
+        MAX_HISTORY,
+        OperatorError,
+        config_scrubber,
+        format_operator_error,
+        format_operator_view,
+        history_view,
+        read_quiescent_backup_history,
+    )
+
+    if args.backup_command == "list" and getattr(args, "history", False):
+        as_json = bool(getattr(args, "json", False))
+        scrub = config_scrubber(None)
+        if getattr(args, "target", None):
+            print(
+                format_operator_error(
+                    "invalid_arguments",
+                    "--target cannot be combined with --history",
+                    scrub,
+                    as_json=as_json,
+                ),
+                file=sys.stdout if as_json else sys.stderr,
+            )
+            return 2
+        raw_limit = getattr(args, "limit", None)
+        limit = DEFAULT_HISTORY_LIMIT if raw_limit is None else raw_limit
+        if type(limit) is not int or not 1 <= limit <= MAX_HISTORY:
+            print(
+                format_operator_error(
+                    "invalid_arguments",
+                    f"--limit must be an integer between 1 and {MAX_HISTORY}",
+                    scrub,
+                    as_json=as_json,
+                ),
+                file=sys.stdout if as_json else sys.stderr,
+            )
+            return 2
+        config = _load_config(args)
+        ops_home = _operator_home(config)
+        scrub = config_scrubber(config, extra_paths=(str(ops_home),))
+        try:
+            runs = read_quiescent_backup_history(
+                ops_home / "operations.db",
+                limit,
+            )
+        except OperatorError as exc:
+            print(
+                format_operator_error(
+                    exc.code,
+                    "backup history unavailable",
+                    scrub,
+                    as_json=as_json,
+                ),
+                file=sys.stdout if as_json else sys.stderr,
+            )
+            return 2 if exc.code == "invalid_arguments" else 1
+        print(format_operator_view(history_view(runs), scrub, as_json=as_json))
+        return 0
 
     config = None
     if args.backup_command != "verify":
@@ -2534,6 +2910,15 @@ def build_parser() -> argparse.ArgumentParser:
         help="notify on failed checks and watched scheduled jobs that missed "
              "their window ([health_alerts]); writes the rate-limit state file",
     )
+    repair_group = p.add_mutually_exclusive_group()
+    repair_group.add_argument(
+        "--recovery", action="store_true",
+        help="show a read-only preview of durable records awaiting recovery",
+    )
+    repair_group.add_argument(
+        "--apply-repair", metavar="REPAIR_ID", default=None,
+        help="apply one allowlisted owner-bound local durable repair",
+    )
     p.set_defaults(func=cmd_doctor)
 
     p = sub.add_parser("status", help="local build/config/schema status")
@@ -2570,9 +2955,18 @@ def build_parser() -> argparse.ArgumentParser:
     p = sub.add_parser("migrate", help="apply pending schema migrations")
     common(p)
     p.add_argument("--store", choices=STORE_NAMES)
-    p.add_argument(
+    migrate_mode = p.add_mutually_exclusive_group()
+    migrate_mode.add_argument(
         "--adopt-epoch2", action="store_true",
         help="run the explicit crash-safe SPEC-5 epoch-2 bridge adoption",
+    )
+    migrate_mode.add_argument(
+        "--rehearse", action="store_true",
+        help="rehearse epoch-2 bridge migration on disposable copies without modifying source",
+    )
+    p.add_argument(
+        "--home", default=None,
+        help="quiescent snapshot directory for --rehearse (defaults to configured state home)",
     )
     p.set_defaults(func=cmd_migrate)
 
@@ -2589,6 +2983,15 @@ def build_parser() -> argparse.ArgumentParser:
         )
         common(bp)
         bp.add_argument("--target", help="backup repository directory")
+        if name == "list":
+            bp.add_argument(
+                "--history", action="store_true",
+                help="show read-only backup run history from operations.db",
+            )
+            bp.add_argument(
+                "--limit", type=int, default=5,
+                help="maximum history rows to return (1..50, default: 5)",
+            )
         if name == "prune":
             bp.add_argument(
                 "--keep", type=int, default=None,
@@ -2777,6 +3180,18 @@ def build_parser() -> argparse.ArgumentParser:
     p = sub.add_parser("artifact-mobility", help="explicit local fixed-peer artifact copy")
     p.error = lambda message: parser.exit(2, "artifact-mobility: INVALID_REQUEST\n")
     _add_mobility_arguments(p)
+
+    providers_p = sub.add_parser("providers", help="provider diagnostics")
+    providers_sub = providers_p.add_subparsers(dest="providers_command", required=True)
+    ps = providers_sub.add_parser("status", help="show sanitized batch coalescing status")
+    common(ps)
+    ps.set_defaults(func=cmd_providers)
+
+    gateway_p = sub.add_parser("gateway", help="gateway diagnostics")
+    gateway_sub = gateway_p.add_subparsers(dest="gateway_command", required=True)
+    gd = gateway_sub.add_parser("diagnostics", help="show sanitized batch coalescing diagnostics")
+    common(gd)
+    gd.set_defaults(func=cmd_gateway)
 
     from sonder_runtime.bootstrap.openrouter_cli import add_parser as add_openrouter_parser
 

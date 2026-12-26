@@ -3,10 +3,19 @@ from __future__ import annotations
 
 import json
 import os
+import stat
 import tempfile
 import threading
 from pathlib import Path
 from typing import Any
+
+_REPARSE_ATTR = getattr(stat, "FILE_ATTRIBUTE_REPARSE_POINT", 0x0400)
+
+
+def _is_indirect(metadata: os.stat_result) -> bool:
+    return stat.S_ISLNK(metadata.st_mode) or bool(
+        getattr(metadata, "st_file_attributes", 0) & _REPARSE_ATTR
+    )
 
 
 class RepairJournal:
@@ -18,12 +27,36 @@ class RepairJournal:
     never retries a pending record after a crash without explicit recovery.
     """
 
-    def __init__(self, path: str | os.PathLike[str], *, max_bytes: int = 1_048_576) -> None:
+    def __init__(
+        self,
+        path: str | os.PathLike[str],
+        *,
+        max_bytes: int = 1_048_576,
+        allowed_root: str | os.PathLike[str] | None = None,
+    ) -> None:
         self._path = Path(path)
         self._max_bytes = max_bytes
+        self._allowed_root = Path(allowed_root) if allowed_root is not None else self._path.parent
         self._lock = threading.Lock()
         if max_bytes <= 0:
             raise ValueError("max_bytes must be positive")
+
+    def _confined_path(self) -> tuple[str, str]:
+        for target in (self._allowed_root, self._path):
+            abs_target = target.absolute()
+            for item in (abs_target, *abs_target.parents):
+                try:
+                    anc = os.lstat(str(item))
+                except FileNotFoundError:
+                    continue
+                if _is_indirect(anc):
+                    raise ValueError("repair journal path contains an indirect entry")
+        root_real = os.path.realpath(str(self._allowed_root))
+        root_prefix = root_real if root_real.endswith(os.sep) else root_real + os.sep
+        target_real = os.path.realpath(str(self._path))
+        if not target_real.startswith(root_prefix):
+            raise ValueError("repair journal path escapes allowed root")
+        return target_real, root_prefix
 
     def get(self, repair_id: str) -> dict[str, Any] | None:
         with self._lock:
@@ -48,9 +81,18 @@ class RepairJournal:
             self._write(data)
 
     def _read(self) -> dict[str, Any]:
-        if not self._path.exists():
+        target_real, root_prefix = self._confined_path()
+        if not target_real.startswith(root_prefix):
+            raise ValueError("repair journal path escapes allowed root")
+        try:
+            meta = os.lstat(target_real)
+        except FileNotFoundError:
             return {}
-        raw = self._path.read_bytes()
+        if _is_indirect(meta) or not stat.S_ISREG(meta.st_mode):
+            raise ValueError("repair journal must be a regular file")
+        if not target_real.startswith(root_prefix):
+            raise ValueError("repair journal path escapes allowed root")
+        raw = Path(target_real).read_bytes()
         if len(raw) > self._max_bytes:
             raise ValueError("repair journal exceeds configured bound")
         try:
@@ -65,14 +107,23 @@ class RepairJournal:
         payload = json.dumps(value, ensure_ascii=False, sort_keys=True, separators=(",", ":")).encode("utf-8")
         if len(payload) > self._max_bytes:
             raise ValueError("repair journal exceeds configured bound")
-        self._path.parent.mkdir(parents=True, exist_ok=True)
-        fd, name = tempfile.mkstemp(prefix=".repair-", dir=self._path.parent)
+        target_real, root_prefix = self._confined_path()
+        parent_real = os.path.realpath(os.path.dirname(target_real))
+        if not target_real.startswith(root_prefix) or (
+            parent_real != root_prefix.rstrip(os.sep) and not parent_real.startswith(root_prefix)
+        ):
+            raise ValueError("repair journal path escapes allowed root")
+        os.makedirs(parent_real, exist_ok=True)
+        fd, name = tempfile.mkstemp(prefix=".repair-", dir=parent_real)
         try:
             with os.fdopen(fd, "wb") as handle:
                 handle.write(payload)
                 handle.flush()
                 os.fsync(handle.fileno())
-            os.replace(name, self._path)
+            tmp_real = os.path.realpath(name)
+            if not tmp_real.startswith(root_prefix) or not target_real.startswith(root_prefix):
+                raise ValueError("repair journal replacement escapes allowed root")
+            os.replace(tmp_real, target_real)
         finally:
             if os.path.exists(name):
                 os.unlink(name)

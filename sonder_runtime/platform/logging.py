@@ -361,17 +361,14 @@ def _is_ext_cred_key(raw: str) -> bool:
 
 def _ext_cred_key_match(
     norm_text: str,
-    idx_map: list[int],
-    orig_text: str,
     sep_pos: int,
     floor: int,
 ) -> bool:
-    """Strict O(N) backward scan for spaced multi-word or obfuscated credential keys."""
+    """Strict O(N) backward scan for single-token, spaced, or obfuscated credential keys."""
     j = sep_pos - 1
     while j >= floor and norm_text[j] in _EXT_SKIP_BEFORE_SEP:
         j -= 1
     tokens: list[str] = []
-    spans: list[tuple[int, int]] = []
     for _ in range(3):
         end = j + 1
         while j >= floor and norm_text[j] in _EXT_IDENT_CHARS:
@@ -379,15 +376,10 @@ def _ext_cred_key_match(
         if end == j + 1:
             break
         tokens.append(norm_text[j + 1 : end])
-        spans.append((j + 1, end))
         is_spaced_multi = len(tokens) >= 2
         if len(tokens) == 1:
             if _is_ext_cred_key(tokens[0]):
-                orig_start = idx_map[spans[0][0]]
-                orig_end = idx_map[sep_pos] + 1
-                orig_seg = orig_text[orig_start:orig_end]
-                if not orig_seg.isascii():
-                    return True
+                return True
         elif len(tokens) == 2 and is_spaced_multi and _is_ext_cred_key(tokens[1] + tokens[0]):
             return True
         elif len(tokens) == 3 and is_spaced_multi and _is_ext_cred_key(tokens[2] + tokens[1] + tokens[0]):
@@ -407,7 +399,7 @@ def _scan_value_end(text: str, start: int) -> tuple[int, int]:
         return start, 0
     if text.startswith(REDACTED, start):
         after = start + len(REDACTED)
-        if after == n or text[after] in " \t\r\n,;})]'\"":
+        if after == n or text[after] in " \t\r\n,;})]'\"&":
             return after, 0
     if text.startswith('\\"', start) or text.startswith("\\'", start):
         quote = text[start : start + 2]
@@ -415,28 +407,28 @@ def _scan_value_end(text: str, start: int) -> tuple[int, int]:
         while i < n and text[i] not in ("\r", "\n"):
             if text.startswith(quote, i):
                 inner = text[start + 2 : i].strip()
-                return i + 2, len(inner)
+                return i + 2, 0 if inner == REDACTED else len(inner)
             if text[i] == "\\" and i + 1 < n and text[i + 1] not in ("\r", "\n"):
                 i += 2
                 continue
             i += 1
         inner = text[start + 2 : i].strip()
-        return i, len(inner)
+        return i, 0 if inner == REDACTED else len(inner)
     if text[start] in ('"', "'"):
         quote = text[start]
         i = start + 1
         while i < n and text[i] not in ("\r", "\n"):
             if text[i] == quote:
                 inner = text[start + 1 : i].strip()
-                return i + 1, len(inner)
+                return i + 1, 0 if inner == REDACTED else len(inner)
             if text[i] == "\\" and i + 1 < n and text[i + 1] not in ("\r", "\n"):
                 i += 2
                 continue
             i += 1
         inner = text[start + 1 : i].strip()
-        return i, len(inner)
+        return i, 0 if inner == REDACTED else len(inner)
     i = start
-    while i < n and text[i] not in " \t\r\n,;]}":
+    while i < n and text[i] not in " \t\r\n,;]}&)":
         i += 1
     return i, len(text[start:i].strip())
 
@@ -459,7 +451,7 @@ def _sub_extended_credential_assignments(text: str) -> str:
         if ch != ":" and ch != "=":
             pos += 1
             continue
-        if _ext_cred_key_match(norm_text, idx_map, text, pos, floor):
+        if _ext_cred_key_match(norm_text, pos, floor):
             orig_sep = idx_map[pos]
             val_start = orig_sep + 1
             while val_start < n_orig and text[val_start] in (" ", "\t"):

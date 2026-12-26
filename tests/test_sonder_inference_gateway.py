@@ -674,6 +674,7 @@ def test_provider_status_keys_and_types_when_ready():
                              "capabilities": None, "source": "unknown"}
                       for tier in ("fast", "general", "code", "reasoning", "vision", "security", "creative", "draft")},
         },
+        "batch_coalescing": None,
     }
 
 

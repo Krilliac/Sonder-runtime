@@ -237,6 +237,7 @@ def test_default_checks_registry_is_read_only_pairs_and_stable():
         "schemas",
         "schema_epoch",
         "backup",
+        "durable_repair",
         "self_heal",
         "memory_quality",
         "runtime_policy",

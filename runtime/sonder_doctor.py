@@ -1399,6 +1399,49 @@ def cplm_sidecar_check(config=None, *, env=None, redactor=None):
     return lambda: check_cplm_sidecar(config=config, env=env, redactor=redactor)
 
 
+def check_durable_repair(*, config=None) -> dict[str, object]:
+    """Read-only projection of unsettled durable jobs awaiting operator review."""
+    from pathlib import Path
+
+    from sonder_runtime.bootstrap.operator_ux import (
+        OperatorError,
+        read_quiescent_recovery_observations,
+    )
+    from sonder_runtime.platform import paths as runtime_paths
+
+    home = Path(config.state.home) if config is not None and getattr(getattr(config, "state", None), "home", None) else runtime_paths.default_home()
+    try:
+        decisions, truncated = read_quiescent_recovery_observations(home)
+    except OperatorError as exc:
+        return {
+            "status": STATUS_WARN,
+            "summary": f"durable repair preview unavailable ({exc.code})",
+            "pending_count": 0,
+            "truncated": False,
+        }
+    actionable = [
+        item for item in decisions
+        if item.action.value not in {"keep", "skip"}
+    ]
+    status = STATUS_WARN if actionable else STATUS_OK
+    summary = (
+        f"{len(actionable)} record(s) awaiting recovery review"
+        if actionable
+        else "no durable repairs pending"
+    )
+    return {
+        "status": status,
+        "summary": summary,
+        "pending_count": len(actionable),
+        "truncated": truncated,
+    }
+
+
+def durable_repair_check(config=None) -> CheckCallable:
+    """Bind the read-only durable repair preview check to one config."""
+    return lambda: check_durable_repair(config=config)
+
+
 def default_checks() -> list[tuple[str, CheckCallable]]:
     """The ordered, read-only checks used when no registry is injected.
 
@@ -1412,6 +1455,7 @@ def default_checks() -> list[tuple[str, CheckCallable]]:
         ("schemas", schema_check()),
         ("schema_epoch", schema_epoch_check()),
         ("backup", backup_check()),
+        ("durable_repair", durable_repair_check()),
         ("self_heal", _check_self_heal),
         ("memory_quality", _check_memory_quality),
         ("runtime_policy", _check_runtime_policy),
