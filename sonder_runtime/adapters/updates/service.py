@@ -537,28 +537,68 @@ def _default_opener(u, h):
     """Open an update download URL after public-address validation/pinning.
 
     Reuses web_tools' resolve-once-then-pin approach so the update fetch is
-    not a blind-SSRF primitive against internal hosts; falls back to a
-    validated plain urlopen when pinning is unavailable.
+    not a blind-SSRF primitive against internal hosts. When pinning is
+    unavailable (``addresses is None``), fails closed unless the operator
+    explicitly enabled ``SONDER_UPDATE_ALLOW_INSECURE_SOURCE=1``, in which
+    case redirects are still disabled.
     """
     import urllib.request
 
     addresses = _assert_public_update_source(u)
     req = urllib.request.Request(u, headers=h)
     if addresses:
-        # Once we hold pinned addresses the pinned open is the ONLY open.  A
-        # blanket `except Exception: pass` here used to fall through to the
-        # plain urlopen below, which re-resolves DNS and follows redirects
-        # unchecked: an origin that answered validation from a public address
-        # and then refused the pinned connection got the guard dropped and a
-        # second, unvalidated resolution — the exact SSRF primitive the
-        # resolve-once-then-pin path exists to deny.  Only a missing web_tools
-        # (validation never pinned anything, addresses is None) may use the
-        # plain path.
+        # Once we hold pinned addresses the pinned open is the ONLY open.
         import web_tools
 
         req._sonder_addresses = addresses
         return web_tools._urlopen(req, timeout=120)
-    return urllib.request.urlopen(req, timeout=120)
+    if not _env_flag("SONDER_UPDATE_ALLOW_INSECURE_SOURCE"):
+        raise TrustError("refusing unpinned update download without public address pinning")
+
+    class _NoRedirectHandler(urllib.request.HTTPRedirectHandler):
+        def redirect_request(self, req, fp, code, msg, headers, newurl):
+            raise TrustError("refusing redirect on unpinned update download")
+
+    opener = urllib.request.build_opener(_NoRedirectHandler())
+    return opener.open(req, timeout=120)
+
+
+def _redact_url(url: str) -> str:
+    """Drop URL credentials, query strings, and fragments before error reporting."""
+    import urllib.parse
+
+    try:
+        parsed = urllib.parse.urlsplit(str(url))
+        host = parsed.hostname or ""
+        port = parsed.port
+        scheme = parsed.scheme
+        path = parsed.path
+        has_userinfo = parsed.username is not None or parsed.password is not None
+    except ValueError:
+        return "<invalid-url>"
+    host_display = f"[{host}]" if ":" in host else host
+    netloc = f"{host_display}:{port}" if port is not None else host_display
+    if has_userinfo:
+        netloc = f"***@{netloc}"
+    return urllib.parse.urlunsplit((scheme, netloc, path, "", ""))
+
+
+def _extract_response_validators(response) -> dict[str, str]:
+    """Extract normalized ETag / Last-Modified validators from an HTTP response."""
+    headers = getattr(response, "headers", None)
+    if headers is None:
+        return {}
+    getter = getattr(headers, "get", None)
+    if not callable(getter):
+        return {}
+    extracted: dict[str, str] = {}
+    for header_name, key in (("ETag", "etag"), ("Last-Modified", "last_modified")):
+        value = getter(header_name)
+        if value is None:
+            value = getter(header_name.lower())
+        if isinstance(value, str) and value.strip():
+            extracted[key] = value.strip()
+    return extracted
 
 
 def resumable_download(
@@ -572,6 +612,7 @@ def resumable_download(
     max_bytes: int = 4 * (1 << 30),
     max_seconds: float = 300.0,
     opener=None,
+    destination_root: str | os.PathLike | None = None,
 ) -> dict:
     """Download ``url`` to ``destination`` resuming a prior ``.partial`` file.
 
@@ -596,22 +637,58 @@ def resumable_download(
             not math.isfinite(max_seconds) or max_seconds <= 0):
         raise ValueError("download chunk size and deadline must be positive")
     deadline = time.monotonic() + max_seconds
-    dest = Path(destination)
-    dest.parent.mkdir(parents=True, exist_ok=True)
-    partial = dest.with_name(dest.name + ".partial")
-    sidecar = dest.with_name(dest.name + ".partial.validators.json")
+
+    dest_norm = os.path.normpath(os.path.abspath(os.fspath(destination)))
+    root_pfx: str | None = None
+    if destination_root is not None:
+        root_real = os.path.realpath(os.fspath(destination_root))
+        root_pfx = root_real.rstrip(os.sep) + os.sep
+        if not dest_norm.startswith(root_pfx):
+            raise UpdateError("download destination escapes allowed directory")
+    if os.path.islink(dest_norm):
+        raise UpdateError(f"refusing symlink download destination: {os.path.basename(dest_norm)}")
+    if root_pfx is not None:
+        dest_real = os.path.realpath(dest_norm)
+        if not dest_real.startswith(root_pfx):
+            raise UpdateError("download destination escapes allowed directory")
+    else:
+        dest_real = dest_norm
+
+    dest_parent = os.path.dirname(dest_real)
+    if root_pfx is not None and dest_parent != root_real and not dest_parent.startswith(root_pfx):
+        raise UpdateError("download parent directory escapes allowed directory")
+    os.makedirs(dest_parent, exist_ok=True)
+
+    partial_norm = dest_real + ".partial"
+    sidecar_norm = dest_real + ".partial.validators.json"
+    if root_pfx is not None and (
+        not partial_norm.startswith(root_pfx) or not sidecar_norm.startswith(root_pfx)
+    ):
+        raise UpdateError("download staging path escapes allowed directory")
+    if os.path.islink(partial_norm) or os.path.islink(sidecar_norm):
+        raise UpdateError("refusing symlink partial or validator sidecar")
+    if root_pfx is not None:
+        partial_real = os.path.realpath(partial_norm)
+        sidecar_real = os.path.realpath(sidecar_norm)
+        if not partial_real.startswith(root_pfx) or not sidecar_real.startswith(root_pfx):
+            raise UpdateError("download staging path escapes allowed directory")
+    else:
+        partial_real = partial_norm
+        sidecar_real = sidecar_norm
 
     prior_validators = {}
-    if sidecar.exists():
+    if os.path.exists(sidecar_real):
         try:
-            prior_validators = json.loads(sidecar.read_text(encoding="utf-8"))
+            with open(sidecar_real, "r", encoding="utf-8") as vf:
+                prior_validators = json.loads(vf.read())
         except (OSError, ValueError):
             prior_validators = {}
 
-    have = partial.stat().st_size if partial.exists() else 0
+    have = os.stat(partial_real).st_size if os.path.exists(partial_real) else 0
     if have > expected_length:
-        partial.unlink()
-        sidecar.unlink(missing_ok=True)
+        os.unlink(partial_real)
+        if os.path.exists(sidecar_real):
+            os.unlink(sidecar_real)
         raise UpdateError("partial download exceeds signed length")
     resume = False
     if have and validators and prior_validators:
@@ -620,8 +697,10 @@ def resumable_download(
             prior_validators.get(k) == v for k, v in validators.items()
         ) and prior_validators == dict(validators)
     if not resume and have:
-        # Upstream changed (or no validators): discard the stale partial.
-        partial.unlink()
+        # Upstream changed (or no validators): discard stale partial and sidecar.
+        os.unlink(partial_real)
+        if os.path.exists(sidecar_real):
+            os.unlink(sidecar_real)
         have = 0
 
     headers = {}
@@ -630,7 +709,16 @@ def resumable_download(
 
     open_fn = opener or _default_opener
     resumed = False
-    with open_fn(url, headers) as response:
+    safe_url = _redact_url(url)
+    try:
+        response_ctx = open_fn(url, headers)
+    except (TrustError, UpdateError):
+        raise
+    except Exception as exc:
+        raise UpdateError(
+            f"download failed for {safe_url}: {exc.__class__.__name__}"
+        ) from None
+    with response_ctx as response:
         status = getattr(response, "status", 200)
         if resume and have and status == 206:
             resumed = True
@@ -639,11 +727,13 @@ def resumable_download(
             # 200 (server ignored Range or fresh start): overwrite.
             mode = "wb"
             have = 0
-        if validators:
-            sidecar.write_text(json.dumps(dict(validators)), encoding="utf-8")
+        persisted_validators = dict(validators) if validators else _extract_response_validators(response)
+        if persisted_validators:
+            with open(sidecar_real, "w", encoding="utf-8") as vf:
+                vf.write(json.dumps(persisted_validators))
         written = have
         try:
-            with open(partial, mode) as sink:
+            with open(partial_real, mode) as sink:
                 while True:
                     if time.monotonic() >= deadline:
                         raise UpdateError("download exceeded total deadline")
@@ -657,32 +747,98 @@ def resumable_download(
                     sink.write(chunk)
                     written += len(chunk)
         except UpdateError:
-            partial.unlink(missing_ok=True)
-            sidecar.unlink(missing_ok=True)
+            if os.path.exists(partial_real):
+                os.unlink(partial_real)
+            if os.path.exists(sidecar_real):
+                os.unlink(sidecar_real)
             raise
 
-    total = partial.stat().st_size
+    total = os.stat(partial_real).st_size
     if expected_length is not None and total != expected_length:
-        partial.unlink(missing_ok=True)
-        sidecar.unlink(missing_ok=True)
+        if os.path.exists(partial_real):
+            os.unlink(partial_real)
+        if os.path.exists(sidecar_real):
+            os.unlink(sidecar_real)
         raise UpdateError(
             "downloaded length %d != expected %d" % (total, expected_length)
         )
     if expected_sha256 is not None:
-        actual = _sha256_file(partial)
+        actual = _sha256_file(Path(partial_real))
         if actual != expected_sha256:
-            partial.unlink(missing_ok=True)
-            sidecar.unlink(missing_ok=True)
-            raise TrustError("downloaded hash mismatch for %s" % dest.name)
-    os.replace(partial, dest)
-    if sidecar.exists():
-        sidecar.unlink()
+            if os.path.exists(partial_real):
+                os.unlink(partial_real)
+            if os.path.exists(sidecar_real):
+                os.unlink(sidecar_real)
+            raise TrustError("downloaded hash mismatch for %s" % os.path.basename(dest_real))
+    os.replace(partial_real, dest_real)
+    if os.path.exists(sidecar_real):
+        os.unlink(sidecar_real)
     return {
-        "path": str(dest),
+        "path": dest_real,
         "bytes": total,
         "resumed": resumed,
         "resumed_from": have if resumed else 0,
     }
+
+
+def _validate_archive_filename(archive_name: str) -> str:
+    """Accept only a single portable archive filename without path segments."""
+    if (
+        not isinstance(archive_name, str)
+        or not archive_name
+        or "/" in archive_name
+        or "\\" in archive_name
+        or ":" in archive_name
+        or "\x00" in archive_name
+        or archive_name.startswith(".")
+    ):
+        raise UpdateError("archive name must be a single portable filename")
+    return archive_name
+
+
+def stage_remote_archive(
+    url: str,
+    destination_dir: str | os.PathLike,
+    *,
+    archive_name: str,
+    expected_length: int,
+    expected_sha256: str,
+    validators: dict | None = None,
+    chunk_size: int = 1 << 20,
+    max_bytes: int = 4 * (1 << 30),
+    max_seconds: float = 300.0,
+    opener=None,
+) -> dict:
+    """Fetch and verify a remote update archive into ``destination_dir``.
+
+    Routes every production remote download through :func:`resumable_download`
+    so SSRF pinning (V2), signed length/SHA-256 verification, validator-gated
+    ``.partial`` resume, and destination confinement always apply.
+    """
+    name = _validate_archive_filename(archive_name)
+    root_real = os.path.realpath(os.fspath(destination_dir))
+    os.makedirs(root_real, exist_ok=True)
+    root_pfx = root_real.rstrip(os.sep) + os.sep
+    cand_norm = os.path.normpath(os.path.join(root_real, name))
+    if not cand_norm.startswith(root_pfx):
+        raise UpdateError("staged archive path escapes destination directory")
+    if os.path.islink(cand_norm):
+        raise UpdateError(f"refusing symlink staged archive target: {name}")
+    dest_real = os.path.realpath(cand_norm)
+    if not dest_real.startswith(root_pfx):
+        raise UpdateError("staged archive path escapes destination directory")
+    return resumable_download(
+        url,
+        cand_norm,
+        expected_length=expected_length,
+        expected_sha256=expected_sha256,
+        validators=validators,
+        chunk_size=chunk_size,
+        max_bytes=max_bytes,
+        max_seconds=max_seconds,
+        opener=opener,
+        destination_root=root_real,
+    )
 
 
 def switch_active_pointer(

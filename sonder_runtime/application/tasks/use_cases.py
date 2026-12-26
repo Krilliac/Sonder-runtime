@@ -263,6 +263,26 @@ class TaskService:
             replan_count=replan_count, last_replan_reason=last_replan_reason,
         )
 
+    def task_ledger_snapshot(
+        self, goal_id: str, *, max_fanout: int = 8,
+        account_scope: str | None = None,
+        replan_count: int = 0, last_replan_reason: str | None = None,
+    ) -> dict[str, object]:
+        """Return a digest-bound ledger payload with dependency schedule details."""
+        ledger = self.task_ledger(
+            goal_id, account_scope=account_scope,
+            replan_count=replan_count, last_replan_reason=last_replan_reason,
+        )
+        schedule = ledger.schedule_projection(max_fanout=max_fanout)
+        return {
+            "ledger": ledger.to_dict(),
+            "digest": ledger.digest(),
+            "ready_items": schedule["ready_items"],
+            "blocked_dependencies": schedule["blocked_dependencies"],
+            "dependency_batches": schedule["dependency_batches"],
+            "max_fanout": schedule["max_fanout"],
+        }
+
     def plan_tasks(
         self,
         title: str,

@@ -11,6 +11,7 @@ from pathlib import Path
 from typing import Any, Callable, Iterable, Mapping, Sequence
 
 from sonder_runtime.application.server_core.web_code_gate import run_web_code_gate
+from sonder_runtime.domain.common.errors import InvalidInput
 
 
 @dataclass(frozen=True)
@@ -340,17 +341,21 @@ def dispatch_scoped_task_tool(
         )
     if tool_name == "task_ledger":
         goal_id = values.pop("goal_id")
-        ledger = service.task_ledger(
+        raw_fanout = values.pop("max_fanout", None)
+        if raw_fanout is None:
+            max_fanout = 8
+        elif isinstance(raw_fanout, bool) or not isinstance(raw_fanout, int) or raw_fanout < 1:
+            raise InvalidInput("max_fanout must be a positive integer")
+        else:
+            max_fanout = raw_fanout
+        snapshot = service.task_ledger_snapshot(
             goal_id,
+            max_fanout=max_fanout,
             account_scope=account_scope,
             replan_count=values.pop("replan_count", 0),
             last_replan_reason=values.pop("last_replan_reason", "") or None,
         )
-        return json.dumps(
-            {"ledger": ledger.to_dict(), "digest": ledger.digest()},
-            indent=2,
-            sort_keys=True,
-        )
+        return json.dumps(snapshot, indent=2, sort_keys=True)
     if tool_name == "task_depend":
         task_id = values.pop("task_id")
         depends_on = values.pop("depends_on")

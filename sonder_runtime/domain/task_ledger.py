@@ -170,6 +170,33 @@ class TaskLedger:
             }
         return tuple(batches)
 
+    def schedule_projection(
+        self,
+        *,
+        max_fanout: int = 8,
+        runnable_statuses: frozenset[str] = RUNNABLE_TASK_STATUSES,
+        completed_statuses: frozenset[str] = COMPLETED_TASK_STATUSES,
+    ) -> dict[str, object]:
+        """Return a deterministic, bounded dispatch-readiness projection."""
+        ready = self.ready_items(
+            max_fanout=max_fanout,
+            runnable_statuses=runnable_statuses,
+            completed_statuses=completed_statuses,
+        )
+        blocked = self.blocked_dependencies(
+            runnable_statuses=runnable_statuses,
+            completed_statuses=completed_statuses,
+        )
+        batches = self.dependency_batches(max_fanout=max_fanout)
+        return {
+            "max_fanout": max_fanout,
+            "ready_items": [item.task_id for item in ready],
+            "blocked_dependencies": {
+                task_id: list(deps) for task_id, deps in sorted(blocked.items())
+            },
+            "dependency_batches": [list(batch) for batch in batches],
+        }
+
 
 def build_task_ledger(
     goal_id: str,

@@ -8482,14 +8482,11 @@ def task_ledger(
     _maybe_live_reload()
     conn = _open_db()
     try:
-        ledger = _task_service(conn).task_ledger(
+        snapshot = _task_service(conn).task_ledger_snapshot(
             goal_id, replan_count=replan_count,
             last_replan_reason=last_replan_reason or None,
         )
-        return json.dumps(
-            {"ledger": ledger.to_dict(), "digest": ledger.digest()},
-            indent=2, sort_keys=True,
-        )
+        return json.dumps(snapshot, indent=2, sort_keys=True)
     except Exception as e:
         return json.dumps({"error": str(e)}, sort_keys=True)
     finally:

@@ -1482,6 +1482,127 @@ def external_mcp_check(config=None, *, opt_in: bool = False, raw_servers=None) -
     return lambda: _check_external_mcp(config=config, opt_in=opt_in, raw_servers=raw_servers)
 
 
+def _scrub_control_chars(value: object) -> str:
+    """Remove control, format, and Unicode line/paragraph separator chars (F09)."""
+    import unicodedata
+
+    text = str(value if value is not None else "")
+    if text.isascii() and text.isprintable():
+        return text
+    return "".join(
+        ch
+        for ch in text
+        if ch != "\u034f" and unicodedata.category(ch) not in ("Cc", "Cf", "Zl", "Zp")
+    )
+
+
+def _format_gpu_entry(device: Mapping[str, object]) -> str:
+    """Format one discovered discrete or UMA iGPU entry for human output."""
+    role = "UMA iGPU" if device.get("is_uma") or device.get("is_integrated") else "dGPU"
+    name = _scrub_control_chars(device.get("name") or "GPU")
+    tags: list[str] = []
+    pci_id = _scrub_control_chars(device.get("pci_id") or "")
+    if pci_id:
+        tags.append(pci_id)
+    gfx_target = _scrub_control_chars(device.get("gfx_target") or "")
+    if gfx_target:
+        tags.append(gfx_target)
+    cu_count = device.get("cu_count")
+    if isinstance(cu_count, int) and not isinstance(cu_count, bool) and cu_count > 0:
+        tags.append(f"{cu_count} CU")
+    vram_gb = device.get("vram_gb")
+    gtt_gb = device.get("gtt_gb")
+    has_vram = isinstance(vram_gb, (int, float)) and not isinstance(vram_gb, bool)
+    has_gtt = isinstance(gtt_gb, (int, float)) and not isinstance(gtt_gb, bool)
+    if device.get("is_uma") or device.get("is_integrated"):
+        if has_vram and has_gtt:
+            tags.append(f"{vram_gb:.1f} GiB carveout / {gtt_gb:.1f} GiB GTT")
+        elif has_vram:
+            tags.append(f"{vram_gb:.1f} GiB carveout")
+        elif has_gtt:
+            tags.append(f"{gtt_gb:.1f} GiB GTT")
+    elif has_vram:
+        tags.append(f"{vram_gb:.1f} GiB VRAM")
+    suffix = f" [{', '.join(tags)}]" if tags else ""
+    return f"{role} {name}{suffix}"
+
+
+def gpu_inventory_payload(*, discover_fn=None) -> dict[str, object]:
+    """Return a zero-VRAM, F09-scrubbed discrete + UMA iGPU inventory payload."""
+    if discover_fn is None:
+        from sonder_runtime.adapters.accelerators.gpu_probe import discover_gpus
+
+        discover_fn = discover_gpus
+    raw_devices = tuple(discover_fn() or ())
+    devices: list[dict[str, object]] = []
+    for raw in raw_devices:
+        mapping = raw.to_dict() if hasattr(raw, "to_dict") else dict(raw)
+        devices.append({
+            "vendor": _scrub_control_chars(mapping.get("vendor") or "other"),
+            "name": _scrub_control_chars(mapping.get("name") or "GPU"),
+            "pci_id": _scrub_control_chars(mapping.get("pci_id") or ""),
+            "driver": _scrub_control_chars(mapping.get("driver") or ""),
+            "gfx_target": _scrub_control_chars(mapping.get("gfx_target") or ""),
+            "is_integrated": bool(mapping.get("is_integrated")),
+            "is_uma": bool(mapping.get("is_uma")),
+            "vram_bytes": mapping.get("vram_bytes"),
+            "vram_gb": mapping.get("vram_gb"),
+            "gtt_bytes": mapping.get("gtt_bytes"),
+            "gtt_gb": mapping.get("gtt_gb"),
+            "cu_count": mapping.get("cu_count"),
+            "drm_card": _scrub_control_chars(mapping.get("drm_card") or ""),
+            "render_node": _scrub_control_chars(mapping.get("render_node") or ""),
+            "probe": _scrub_control_chars(mapping.get("probe") or ""),
+        })
+    discrete_count = sum(1 for d in devices if not d["is_integrated"])
+    uma_count = sum(1 for d in devices if d["is_integrated"] or d["is_uma"])
+    if devices:
+        summary = f"{len(devices)} GPU(s): " + "; ".join(
+            _format_gpu_entry(d) for d in devices
+        )
+    else:
+        summary = "no discrete or integrated GPUs detected (CPU-only host)"
+    return {
+        "schema": "sonder.gpu-inventory.v1",
+        "count": len(devices),
+        "discrete_count": discrete_count,
+        "uma_igpu_count": uma_count,
+        "devices": devices,
+        "summary": _scrub_control_chars(summary),
+    }
+
+
+def format_gpu_inventory(payload: Mapping[str, object]) -> str:
+    """Render a zero-VRAM GPU inventory payload as plain scrubbed lines."""
+    summary = _scrub_control_chars(payload.get("summary") or "no GPU data")
+    lines = [f"gpu inventory: {summary}"]
+    devices = payload.get("devices")
+    if isinstance(devices, list):
+        for device in devices:
+            if isinstance(device, Mapping):
+                lines.append("  - " + _format_gpu_entry(device))
+    return "\n".join(lines)
+
+
+def check_gpu_inventory(*, discover_fn=None) -> dict[str, object]:
+    """Read-only zero-VRAM check surfacing discrete and UMA iGPU capacity."""
+    try:
+        payload = gpu_inventory_payload(discover_fn=discover_fn)
+    except Exception as exc:  # noqa: BLE001 - optional diagnostics never break doctor
+        return _skip(f"gpu inventory unavailable ({exc.__class__.__name__})")
+    status = STATUS_OK if int(payload["count"]) > 0 else STATUS_SKIPPED
+    return {
+        "status": status,
+        "detail": str(payload["summary"]),
+        "gpu_inventory": payload,
+    }
+
+
+def gpu_inventory_check(*, discover_fn=None) -> CheckCallable:
+    """Bind the read-only zero-VRAM GPU inventory check."""
+    return lambda: check_gpu_inventory(discover_fn=discover_fn)
+
+
 def ollama_pool_operator_summary(
     pool,
     *,
@@ -1549,11 +1670,33 @@ def default_checks() -> list[tuple[str, CheckCallable]]:
     ]
 
 
+def main(argv: Sequence[str] | None = None) -> int:
+    """Thin read-only CLI entry point for ``python runtime/sonder_doctor.py``."""
+    import argparse
+    import json
+
+    parser = argparse.ArgumentParser(description="Read-only Sonder runtime health report")
+    parser.add_argument("--json", action="store_true", help="Emit structured JSON report")
+    args = parser.parse_args(argv)
+    report = run_doctor()
+    try:
+        gpu_inv = gpu_inventory_payload()
+    except Exception:  # noqa: BLE001 - optional diagnostics never break doctor
+        gpu_inv = None
+    if gpu_inv is not None:
+        report = {**report, "gpu_inventory": gpu_inv}
+    if args.json:
+        print(json.dumps(report, indent=2, sort_keys=True, ensure_ascii=True))
+    else:
+        print(render_report(report))
+        if gpu_inv is not None:
+            print(format_gpu_inventory(gpu_inv))
+    # Exit non-zero when the consolidated health is failing so scripts and
+    # CI can gate on it; a warn state is informational and still exits 0.
+    return 1 if report.get("overall") == STATUS_FAIL else 0
+
+
 if __name__ == "__main__":  # pragma: no cover - thin CLI wrapper
     import sys
 
-    _report = run_doctor()
-    print(render_report(_report))
-    # Exit non-zero when the consolidated health is failing so scripts and
-    # CI can gate on it; a warn state is informational and still exits 0.
-    sys.exit(1 if _report.get("overall") == STATUS_FAIL else 0)
+    sys.exit(main())

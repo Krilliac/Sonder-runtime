@@ -35,6 +35,7 @@ from .service import (
     current_architecture,
     current_platform,
     safe_extract,
+    stage_remote_archive,
     verify_bundle_trust,
     _sha256_file,
 )
@@ -332,6 +333,40 @@ class UpdateManager:
             raise UpdateError("active release pointer and records disagree; recovery required")
 
     # -- import / check ----------------------------------------------------
+
+    def stage_remote_bundle_archive(
+        self,
+        url: str,
+        *,
+        archive_name: str,
+        expected_length: int,
+        expected_sha256: str,
+        validators: dict | None = None,
+        chunk_size: int = 1 << 20,
+        max_bytes: int = 4 * (1 << 30),
+        max_seconds: float = 300.0,
+        opener=None,
+    ) -> dict:
+        """Stage a remote update archive under ``releases_dir/.downloads``.
+
+        Delegates to :func:`stage_remote_archive` (backed by
+        :func:`resumable_download`) so SSRF pinning, signed length/SHA-256
+        verification, validator-gated ``.partial`` resume, and destination
+        confinement are enforced in the live ``UpdateManager`` surface.
+        """
+        downloads_dir = self.releases_dir / ".downloads"
+        return stage_remote_archive(
+            url,
+            downloads_dir,
+            archive_name=archive_name,
+            expected_length=expected_length,
+            expected_sha256=expected_sha256,
+            validators=validators,
+            chunk_size=chunk_size,
+            max_bytes=max_bytes,
+            max_seconds=max_seconds,
+            opener=opener,
+        )
 
     def import_offline(
         self,
