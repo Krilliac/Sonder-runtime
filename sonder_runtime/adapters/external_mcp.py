@@ -1089,3 +1089,198 @@ def _json_size(value: Any, error_code: str) -> int:
     except Exception as exc:
         raise ExternalMcpError(error_code, "external MCP data must be finite JSON") from exc
     return len(encoded)
+
+
+_DISALLOWED_SUBPROCESS_KEYS = frozenset({"command", "args", "env", "cwd", "shell"})
+
+
+class _NoopDiscoveryTransport:
+    """Fail-closed transport used only for offline ``safe_manifest()`` discovery."""
+
+    async def invoke(self, request: McpCallRequest) -> Any:
+        del request
+        raise ExternalMcpError(
+            "DISCOVERY_ONLY", "external MCP discovery transport cannot invoke tools"
+        )
+
+
+class _NullEventSink:
+    """No-op event sink for read-only opt-in manifest discovery."""
+
+    def emit(
+        self,
+        event_code: str,
+        *,
+        summary: str,
+        detail: dict[Any, Any] | None = None,
+        severity: str = "INFO",
+        correlation_id: str | None = None,
+        operation_id: str | None = None,
+    ) -> None:
+        del event_code, summary, detail, severity, correlation_id, operation_id
+
+
+def _has_forbidden_subprocess_keys(value: Any) -> bool:
+    if isinstance(value, Mapping):
+        for key, child in value.items():
+            if str(key).strip().lower() in _DISALLOWED_SUBPROCESS_KEYS:
+                return True
+            if _has_forbidden_subprocess_keys(child):
+                return True
+    elif isinstance(value, (list, tuple)):
+        for child in value:
+            if _has_forbidden_subprocess_keys(child):
+                return True
+    return False
+
+
+def _parse_opt_in_server_policy(raw: Mapping[str, Any]) -> ExternalMcpServerPolicy | None:
+    """Parse one approved, enabled, non-subprocess external MCP policy."""
+    if raw.get("enabled", False) is not True or raw.get("approved", False) is not True:
+        return None
+    _reject_secret_keys(raw)
+    if _has_forbidden_subprocess_keys(raw):
+        raise ExternalMcpError(
+            "FORBIDDEN_CONFIG_KEY",
+            "external MCP config contains forbidden subprocess keys",
+        )
+    allow_remote = raw.get("allow_remote", False)
+    if type(allow_remote) is not bool:
+        raise ExternalMcpError("INVALID_CONFIG", "allow_remote must be a Boolean")
+    trust_annotations = raw.get("trust_annotations", False)
+    if type(trust_annotations) is not bool:
+        raise ExternalMcpError("INVALID_CONFIG", "trust_annotations must be a Boolean")
+    timeout_raw = raw.get("timeout_seconds", 15.0)
+    if isinstance(timeout_raw, bool) or not isinstance(timeout_raw, (int, float)):
+        raise ExternalMcpError("INVALID_CONFIG", "timeout_seconds must be numeric")
+    max_bytes_raw = raw.get("max_result_bytes", 131_072)
+    if isinstance(max_bytes_raw, bool) or type(max_bytes_raw) is not int:
+        raise ExternalMcpError("INVALID_CONFIG", "max_result_bytes must be an integer")
+    raw_tools = raw.get("tools")
+    if not isinstance(raw_tools, (list, tuple)) or not raw_tools or len(raw_tools) > 64:
+        return None
+    tools: list[ExternalMcpToolPolicy] = []
+    for entry in raw_tools:
+        if isinstance(entry, str):
+            tools.append(ExternalMcpToolPolicy(name=entry, read_only=True, capabilities=("read",)))
+        elif isinstance(entry, Mapping):
+            _reject_secret_keys(entry)
+            if _has_forbidden_subprocess_keys(entry):
+                raise ExternalMcpError(
+                    "FORBIDDEN_CONFIG_KEY",
+                    "external MCP tool config contains forbidden subprocess keys",
+                )
+            read_only = entry.get("read_only", True)
+            if type(read_only) is not bool:
+                raise ExternalMcpError("INVALID_CONFIG", "read_only must be a Boolean")
+            raw_caps = entry.get("capabilities", ("read",) if read_only else ("read", "mutate"))
+            if not isinstance(raw_caps, (list, tuple)):
+                return None
+            caps = tuple(str(item) for item in raw_caps)
+            tools.append(
+                ExternalMcpToolPolicy(
+                    name=str(entry.get("name", "")),
+                    read_only=read_only,
+                    capabilities=caps,
+                )
+            )
+        else:
+            return None
+    return ExternalMcpServerPolicy(
+        name=str(raw.get("name", "")),
+        endpoint=str(raw.get("endpoint", "")),
+        tools=tuple(tools),
+        credential_env=str(raw["credential_env"]) if raw.get("credential_env") is not None else None,
+        allow_remote=allow_remote,
+        timeout_seconds=float(timeout_raw),
+        max_result_bytes=max_bytes_raw,
+        transport=str(raw.get("transport", "streamable_http")),
+        trust_annotations=trust_annotations,
+    )
+
+
+def load_opt_in_external_mcp_bridge(
+    raw_servers: Any,
+    *,
+    enabled: bool = False,
+    enabled_capabilities: frozenset[str] = frozenset({"read"}),
+    events: EventSink | None = None,
+    secret_resolver: SecretResolver | None = None,
+    transport: ExternalMcpTransport | None = None,
+) -> tuple[ExternalMcpBridge | None, int]:
+    """Construct an ``ExternalMcpBridge`` only when explicitly opted in.
+
+    Returns ``(bridge_or_none, rejected_count)``. Unapproved, disabled,
+    subprocess-bearing, secret-bearing, overflow, or invalid server entries are
+    rejected without spawning processes or resolving secrets.
+    """
+    if enabled is not True:
+        return None, 0
+    if not isinstance(raw_servers, (list, tuple)):
+        return None, 0
+    policies: list[ExternalMcpServerPolicy] = []
+    rejected = max(0, len(raw_servers) - 64)
+    for entry in raw_servers[:64]:
+        if not isinstance(entry, Mapping):
+            rejected += 1
+            continue
+        try:
+            policy = _parse_opt_in_server_policy(entry)
+        except (ExternalMcpError, ValueError, TypeError):
+            rejected += 1
+            continue
+        if policy is None:
+            rejected += 1
+            continue
+        policies.append(policy)
+    if not policies:
+        return None, rejected
+    try:
+        bridge = ExternalMcpBridge(
+            tuple(policies),
+            transport=transport if transport is not None else _NoopDiscoveryTransport(),
+            events=events if events is not None else _NullEventSink(),
+            secret_resolver=secret_resolver if secret_resolver is not None else (lambda _name: None),
+            enabled_capabilities=enabled_capabilities,
+        )
+    except ValueError:
+        return None, rejected + len(policies)
+    return bridge, rejected
+
+
+def inspect_external_mcp_manifests(
+    raw_servers: Any = None,
+    *,
+    opt_in: bool = False,
+    enabled_capabilities: frozenset[str] = frozenset({"read"}),
+) -> dict[str, Any]:
+    """Return scrubbed ``safe_manifest()`` metadata for opt-in external MCP discovery."""
+    if opt_in is not True:
+        return {
+            "enabled": False,
+            "status": "disabled",
+            "enabled_capabilities": [],
+            "servers": [],
+            "rejected_count": 0,
+        }
+    bridge, rejected = load_opt_in_external_mcp_bridge(
+        raw_servers,
+        enabled=True,
+        enabled_capabilities=enabled_capabilities,
+    )
+    if bridge is None:
+        return {
+            "enabled": True,
+            "status": "warn" if rejected else "empty",
+            "enabled_capabilities": sorted(enabled_capabilities),
+            "servers": [],
+            "rejected_count": rejected,
+        }
+    manifest = bridge.safe_manifest()
+    return {
+        "enabled": True,
+        "status": "warn" if rejected else "ok",
+        "enabled_capabilities": list(manifest["enabled_capabilities"]),
+        "servers": list(manifest["servers"]),
+        "rejected_count": rejected,
+    }

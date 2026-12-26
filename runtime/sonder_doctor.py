@@ -1442,6 +1442,84 @@ def durable_repair_check(config=None) -> CheckCallable:
     return lambda: check_durable_repair(config=config)
 
 
+def _check_external_mcp(*, config=None, opt_in: bool = False, raw_servers=None) -> dict:
+    """Opt-in external MCP manifest inspection exposing only ``safe_manifest()``."""
+    cfg = config if config is not None else _load_config_or_none()
+    effective_opt_in = bool(opt_in)
+    servers = raw_servers
+    if cfg is not None:
+        mcp_cfg = getattr(cfg, "external_mcp", None)
+        if mcp_cfg is not None:
+            if not effective_opt_in and getattr(mcp_cfg, "enabled", False) is True:
+                effective_opt_in = True
+            if servers is None:
+                servers = getattr(mcp_cfg, "servers", None)
+    if not effective_opt_in:
+        return _skip("external MCP discovery disabled (opt-in required)")
+    try:
+        from sonder_runtime.adapters.external_mcp import inspect_external_mcp_manifests
+        report = inspect_external_mcp_manifests(servers, opt_in=True)
+    except Exception as exc:
+        return _skip("external MCP discovery unavailable (%s)" % type(exc).__name__)
+    server_count = len(report.get("servers") or ())
+    tool_count = sum(len(s.get("tools") or ()) for s in (report.get("servers") or ()))
+    rejected = int(report.get("rejected_count") or 0)
+    if rejected:
+        return {
+            "status": STATUS_WARN,
+            "detail": (
+                "%d approved server(s) (%d tool(s)); %d unapproved/invalid entry(s) rejected"
+                % (server_count, tool_count, rejected)
+            ),
+        }
+    return {
+        "status": STATUS_OK,
+        "detail": "%d approved server(s), %d tool(s) (safe_manifest only)" % (server_count, tool_count),
+    }
+
+
+def external_mcp_check(config=None, *, opt_in: bool = False, raw_servers=None) -> CheckCallable:
+    return lambda: _check_external_mcp(config=config, opt_in=opt_in, raw_servers=raw_servers)
+
+
+def ollama_pool_operator_summary(
+    pool,
+    *,
+    config=None,
+    refresh_inventory: bool = False,
+    timeout: float = 3.0,
+) -> dict:
+    """Render ``OllamaWorkerPool.operator_status_lines()`` with opt-in inventory refresh."""
+    cfg = config if config is not None else _load_config_or_none()
+    from sonder_runtime.bootstrap.operator_surfaces import default_scrubber, scrub_refresh_results
+    scrub = default_scrubber(config=cfg)
+    refresh_results: dict | None = None
+    refresh_error = ""
+    if refresh_inventory:
+        try:
+            import json
+            from sonder_runtime.adapters.inference import ollama_pool
+            bounded_timeout = max(0.5, min(float(timeout or 3.0), 10.0))
+
+            def _fetch_tags(origin: str):
+                with ollama_pool.admitted_get(
+                    pool, origin, "/v1/models", timeout=bounded_timeout,
+                ) as resp:
+                    return json.loads(resp.read(1_048_576).decode("utf-8"))
+
+            refresh_results = scrub_refresh_results(
+                pool.refresh_inventory(_fetch_tags), config=cfg,
+            )
+        except Exception as exc:
+            refresh_error = scrub(type(exc).__name__)
+    lines = tuple(scrub(line) for line in pool.operator_status_lines())
+    return {
+        "lines": lines,
+        "refresh_results": refresh_results,
+        "refresh_error": refresh_error,
+    }
+
+
 def default_checks() -> list[tuple[str, CheckCallable]]:
     """The ordered, read-only checks used when no registry is injected.
 
@@ -1464,6 +1542,7 @@ def default_checks() -> list[tuple[str, CheckCallable]]:
         ("ollama_residency", _check_ollama_residency),
         ("embeddings", _check_embeddings),
         ("cplm_sidecar", cplm_sidecar_check()),
+        ("external_mcp", external_mcp_check()),
         ("sonder_inference", _check_sonder_inference),
         ("sonder_inference_scope", _check_sonder_inference_scope),
         ("sonder_inference_gpu", _check_sonder_inference_gpu),

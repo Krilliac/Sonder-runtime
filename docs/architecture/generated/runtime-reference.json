@@ -1,6 +1,6 @@
 {
   "capabilities": {
-    "catalog_digest": "5c02183ef8f8f7272463b6bb3b1505c2a6a05acf3f2e35991bb60385f8cb2d72",
+    "catalog_digest": "38263b7c17561b980c15ff5ebacba7bc86ff11f0e4a226149043ec467cd67292",
     "operational": {
       "compute": {
         "configured_peer_count": "integer",
@@ -84,7 +84,7 @@
     "schema": "sonder-runtime-capability-reference-v1",
     "sdk": {
       "authorization": "runtime-evaluated",
-      "catalog_digest": "5c02183ef8f8f7272463b6bb3b1505c2a6a05acf3f2e35991bb60385f8cb2d72",
+      "catalog_digest": "38263b7c17561b980c15ff5ebacba7bc86ff11f0e4a226149043ec467cd67292",
       "mcp_versions": [
         "2025-11-25",
         "2025-06-18",
@@ -10664,14 +10664,12 @@
       "tool": ""
     },
     {
-      "aliases": [
-        "/masterstatus"
-      ],
+      "aliases": [],
       "category": "agents",
       "name": "/agents",
       "native": true,
       "params": [],
-      "risk": "safe",
+      "risk": "execution",
       "summary": "Inspect live and recent agent activity.",
       "tool": ""
     },
@@ -16558,6 +16556,16 @@
       "tool": "master_status"
     },
     {
+      "aliases": [],
+      "category": "runtime",
+      "name": "/masterstatus",
+      "native": true,
+      "params": [],
+      "risk": "safe",
+      "summary": "",
+      "tool": ""
+    },
+    {
       "aliases": [
         "/convergence"
       ],
@@ -18138,6 +18146,16 @@
       "params": [],
       "risk": "safe",
       "summary": "List, show, or locate the editable system/agent prompt files; reload re-reads them.",
+      "tool": ""
+    },
+    {
+      "aliases": [],
+      "category": "diagnostics",
+      "name": "/providers",
+      "native": true,
+      "params": [],
+      "risk": "safe",
+      "summary": "",
       "tool": ""
     },
     {
@@ -24447,14 +24465,14 @@
   "configuration_source": "sonder_runtime.platform.config._SECTION_TYPES plus sonder_runtime.platform.memory_replication_config",
   "counts": {
     "capabilities": 278,
-    "commands": 406,
+    "commands": 408,
     "configuration": 338,
     "events": 43,
     "native_tools": 97,
     "schemas": 4,
     "tools": 278
   },
-  "digest": "cae47bfbbd827190d543b58243c11232a68ca639094bbe477349024b53d8e2b3",
+  "digest": "e3f2a44cff68730a007dfe19d1fc310a75800e7c0ab7b587a1f275588ba72262",
   "events": [
     {
       "name": "session.started",
@@ -28138,9 +28156,9 @@
   ],
   "schema": "sonder-runtime-document-reference-v1",
   "schemas": {
-    "catalog_digest": "5c02183ef8f8f7272463b6bb3b1505c2a6a05acf3f2e35991bb60385f8cb2d72",
+    "catalog_digest": "38263b7c17561b980c15ff5ebacba7bc86ff11f0e4a226149043ec467cd67292",
     "client": {
-      "digest": "5c02183ef8f8f7272463b6bb3b1505c2a6a05acf3f2e35991bb60385f8cb2d72",
+      "digest": "38263b7c17561b980c15ff5ebacba7bc86ff11f0e4a226149043ec467cd67292",
       "events": [
         {
           "name": "approval.denied",
@@ -62270,7 +62288,7 @@
   },
   "sources": {
     "runtime/command_catalog.py": "55f0c863b38e1801b0bc5c60b0c997f4c2d6df7251e56798667394652e68e914",
-    "runtime/server.py": "bed20bcd8b8f8af71cd77253a8eb1d767d64686421a3c8b9ef5e2fdf02346981",
+    "runtime/server.py": "872ccfd120c92ffb051bf3f6b8ddef673f8a8579c80dab88be24f2d81f8281c9",
     "sonder_runtime/application/tools/generated_catalogs.py": "1989c564e4154059c629ef13a5d3a8538536c55a3ab7e170782633b8e463c686",
     "sonder_runtime/bootstrap/native_mcp.py": "000eefd3d60ac413c210b69bfac94541cfa05c02346d3f096b4fcc3d59ab0646",
     "sonder_runtime/domain/common/events.py": "00cef1ef3a8f1add797633486103af8de9864f53a451447133a792422d52a208",

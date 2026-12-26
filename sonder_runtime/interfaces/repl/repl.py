@@ -2191,7 +2191,7 @@ _TODO_KNOWN_ACTIONS = frozenset(_TODO_ID_USAGE) | {
     "list", "ls", "add", "create", "new", "plan", "progress", "status",
     "depend", "dep", "blockedby",
 }
-_MCP_ACTIONS = frozenset({"status", "show", "audit", "list", "refresh", "help", "?"})
+_MCP_ACTIONS = frozenset({"status", "show", "audit", "list", "refresh", "external", "help", "?"})
 
 
 def _is_int(text):
@@ -2262,7 +2262,7 @@ def _branch_usage_error(cmd, arg):
     elif command in ("/mcp", "/convergence"):
         action = text.lower()
         if action and action not in _MCP_ACTIONS:
-            return "usage: /mcp [status|refresh|help]  (unknown MCP action '%s')" % action
+            return "usage: /mcp [status|refresh|external|help]  (unknown MCP action '%s')" % action
     elif command in ("/write", "/append"):
         if len(raw.split(None, 1)) != 2:
             return "usage: %s <path> <text>" % command
@@ -5312,7 +5312,13 @@ def main(*, machine_output=False):
                         _emit(_recovery_command(session_id, workspace_root, arg))
                     elif cmd == "/recovery":
                         _emit(_recovery_posture_command())
-                    elif cmd in ("/agents", "/masterstatus"):
+                    elif cmd == "/agents":
+                        _emit(
+                            server.agents_command(arg, project=project)
+                            if arg.strip()
+                            else server.master_status()
+                        )
+                    elif cmd == "/masterstatus":
                         _emit(server.master_status())
                     elif cmd == "/fanouts":
                         _emit(_fanout_recent_command(arg))
@@ -5538,6 +5544,7 @@ def main(*, machine_output=False):
                         ))
                     elif cmd in (
                         "/runtime", "/models", "/mcp", "/convergence",
+                        "/providers",
                         "/update", "/updatecheck", "/updatesource",
                         "/stash", "/runtime-stash",
                         "/hardware", "/training", "/weighttraining",

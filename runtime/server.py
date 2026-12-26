@@ -2853,6 +2853,9 @@ def _mcp_command(arg: str) -> str:
     action = str(arg or "status").strip().lower() or "status"
     if action in {"status", "show", "audit", "list"}:
         return format_mcp_runtime()
+    if action in {"external", "external-manifest", "external-manifests"}:
+        from sonder_runtime.bootstrap.operator_surfaces import inspect_external_mcp_from_config
+        return inspect_external_mcp_from_config(getattr(_APP_GRAPH, "config", None))
     if action == "refresh":
         refreshed = mcp.refresh_if_changed()
         prefix = (
@@ -3686,8 +3689,12 @@ def control_command(prompt: str, history=None, session="", project="",
         if not uses_tool_arguments(arg):
             return execute_master_command(arg, orchestrate=master_orchestrate,
                                           capacity=master_orchestrator.capacity, project=project)
-    if cmd in ("/agents", "/masterstatus"):
+    if cmd == "/agents":
+        return agents_command(arg, project=project) if arg.strip() else master_status()
+    if cmd == "/masterstatus":
         return master_status()
+    if cmd == "/providers":
+        return providers_command(arg)
     if cmd in ("/capacity", "/agentcapacity"):
         requested, usage = _control_commands_core.parse_capacity_arg(arg)
         return usage or master_capacity(requested)
@@ -9343,6 +9350,10 @@ def master_status(include_finished: bool = True, limit: int = 20) -> str:
     return master_orchestrator.format_snapshot(
         master_orchestrator.snapshot(include_finished=include_finished, limit=limit)
     )
+
+
+from sonder_runtime.bootstrap.operator_surfaces import make_server_operator_surfaces as _make_ops
+retained_agents_discover, retained_agent_send, retained_agent_receive, agents_command, providers_command = _make_ops(sys.modules[__name__])
 
 
 def execution_status_data(

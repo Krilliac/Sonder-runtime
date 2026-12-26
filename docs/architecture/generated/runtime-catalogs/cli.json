@@ -117,7 +117,7 @@
     {
       "category": "agents",
       "name": "/agents",
-      "risk": "safe",
+      "risk": "execution",
       "summary": "Inspect live and recent agent activity."
     },
     {
@@ -1219,6 +1219,12 @@
       "summary": "Show live master/subagent activity, token estimates, and recent actions."
     },
     {
+      "category": "runtime",
+      "name": "/masterstatus",
+      "risk": "safe",
+      "summary": ""
+    },
+    {
       "category": "updates",
       "name": "/mcp",
       "risk": "dangerous",
@@ -1589,6 +1595,12 @@
       "name": "/prompts",
       "risk": "safe",
       "summary": "List, show, or locate the editable system/agent prompt files; reload re-reads them."
+    },
+    {
+      "category": "diagnostics",
+      "name": "/providers",
+      "risk": "safe",
+      "summary": ""
     },
     {
       "category": "memory",

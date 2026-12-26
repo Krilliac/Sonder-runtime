@@ -5207,6 +5207,14 @@ class OllamaWorkerPool:
         return tuple(lines)
 
 
+def configured_pool() -> OllamaWorkerPool | None:
+    """Return the thread-safe typed application pool, or ``None`` if unbound."""
+    with _configuration_lock:
+        if isinstance(_configured_pool, tuple) and len(_configured_pool) == 2:
+            return _configured_pool[1]
+        return None
+
+
 def configure_typed_pool(pool: OllamaWorkerPool) -> None:
     """Bind compatibility lookup to the pool owned by the typed application."""
     import sonder_runtime.adapters.inference.ollama_endpoint as ollama_endpoint

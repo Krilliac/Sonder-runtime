@@ -1329,22 +1329,18 @@ def discover_retained_agents(
     limit: int = 50,
 ) -> list[dict]:
     """Discover agents owned by this runtime inside one explicit scope."""
+    from sonder_runtime.bootstrap.operator_surfaces import MAX_RETAINED_LIST_LIMIT
     _ensure_owner()
     if not _retained_messaging_available():
-        raise RuntimeError(
-            "retained agent messaging requires a runtime restart after this update"
-        )
+        raise RuntimeError("retained agent messaging requires a runtime restart after this update")
     scoped_project = canonical_project_root(project) if project else ""
     if project and not scoped_project:
         raise ValueError("project must name an existing directory or source file")
+    bounded = max(1, min(int(limit or 50), MAX_RETAINED_LIST_LIMIT))
     return fleet_store.list_agents_scoped(
-        _OWNER_ID,
-        project=scoped_project,
-        parent_id=parent_id,
-        include_finished=include_finished,
-        limit=limit,
-        principal_id=_PRINCIPAL_ID,
-        principal_secret=_PRINCIPAL_SECRET,
+        _OWNER_ID, project=scoped_project, parent_id=parent_id,
+        include_finished=include_finished, limit=bounded,
+        principal_id=_PRINCIPAL_ID, principal_secret=_PRINCIPAL_SECRET,
     )
 
 
@@ -1353,52 +1349,43 @@ def send_retained_agent_message(
     project: str = "",
 ) -> dict:
     """Queue a same-principal, same-project, same-tree follow-up or steer."""
+    from sonder_runtime.bootstrap import operator_surfaces as _osurf
     _ensure_owner()
     if not _retained_messaging_available():
-        raise RuntimeError(
-            "retained agent messaging requires a runtime restart after this update"
-        )
+        raise RuntimeError("retained agent messaging requires a runtime restart after this update")
+    body = _osurf.validate_retained_message_body(
+        message, max_chars=int(getattr(fleet_store, "MAX_MESSAGE_CHARS", _osurf.MAX_RETAINED_MESSAGE_CHARS)),
+    )
     scoped_project = canonical_project_root(project) if project else ""
     if project and not scoped_project:
         raise ValueError("project must name an existing directory or source file")
     receipt = fleet_store.queue_agent_message(
-        sender_id,
-        recipient_id,
-        _OWNER_ID,
-        project=scoped_project,
-        mode=mode,
-        body=message,
-        principal_id=_PRINCIPAL_ID,
-        principal_secret=_PRINCIPAL_SECRET,
+        sender_id, recipient_id, _OWNER_ID, project=scoped_project, mode=mode, body=body,
+        principal_id=_PRINCIPAL_ID, principal_secret=_PRINCIPAL_SECRET,
     )
     _event(recipient_id, "%s message queued [%s]" % (receipt["mode"], receipt["message_id"]))
-    return receipt
+    return _osurf.annotate_retained_receipt(receipt)
 
 
 def receive_retained_agent_messages(
     recipient_id: str, *, project: str = "", limit: int = 8,
 ) -> list[dict]:
     """Claim messages at a trusted cooperative worker checkpoint."""
+    from sonder_runtime.bootstrap import operator_surfaces as _osurf
     _ensure_owner()
     if not _retained_messaging_available():
-        raise RuntimeError(
-            "retained agent messaging requires a runtime restart after this update"
-        )
+        raise RuntimeError("retained agent messaging requires a runtime restart after this update")
     scoped_project = canonical_project_root(project) if project else ""
     if project and not scoped_project:
         raise ValueError("project must name an existing directory or source file")
+    bounded = max(1, min(int(limit or 8), _osurf.MAX_RETAINED_RECEIVE_LIMIT))
     receipts = fleet_store.claim_agent_messages(
-        recipient_id, _OWNER_ID, project=scoped_project, limit=limit,
+        recipient_id, _OWNER_ID, project=scoped_project, limit=bounded,
         principal_id=_PRINCIPAL_ID, principal_secret=_PRINCIPAL_SECRET,
     )
     for receipt in receipts:
-        _event(
-            recipient_id,
-            "%s message delivered [%s]" % (
-                receipt["mode"], receipt["message_id"],
-            ),
-        )
-    return receipts
+        _event(recipient_id, "%s message delivered [%s]" % (receipt["mode"], receipt["message_id"]))
+    return [_osurf.annotate_retained_receipt(r) for r in receipts]
 
 
 def format_capacity(data: dict | None = None) -> str:

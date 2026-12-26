@@ -246,6 +246,7 @@ def test_default_checks_registry_is_read_only_pairs_and_stable():
         "ollama_residency",
         "embeddings",
         "cplm_sidecar",
+        "external_mcp",
         "sonder_inference",
         "sonder_inference_scope",
         "sonder_inference_gpu",

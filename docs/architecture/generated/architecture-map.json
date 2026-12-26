@@ -1088,7 +1088,7 @@
       ]
     },
     {
-      "file_count": 105,
+      "file_count": 106,
       "name": "bootstrap",
       "python_files": [
         "sonder_runtime/bootstrap/__init__.py",
@@ -1172,6 +1172,7 @@
         "sonder_runtime/bootstrap/next_prompt_agent_tools.py",
         "sonder_runtime/bootstrap/openrouter_cli.py",
         "sonder_runtime/bootstrap/openrouter_tools.py",
+        "sonder_runtime/bootstrap/operator_surfaces.py",
         "sonder_runtime/bootstrap/operator_ux.py",
         "sonder_runtime/bootstrap/owned_http_runtime.py",
         "sonder_runtime/bootstrap/playbook_context.py",

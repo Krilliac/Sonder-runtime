@@ -585,6 +585,13 @@ _UNREGISTERED_BRANCH_WORK = {
     "/selfmodify": "selfmod",
     "/mcp": "mcp",
     "/convergence": "mcp",
+    "/providers": "providers",
+    "/agents": "agent_lane",
+    "/memorycandidates": "memory_candidates_preview",
+    "/promotions": "promotions_preview",
+    "/next": "next_prompt_mutate",
+    "/reprompt": "reprompt_mutate",
+    "/watch": "watch_mutate",
     "/goal": "goal",
     "/goals": "goal",
     # The persistent autonomy command is native (its lifecycle calls are not
@@ -1212,7 +1219,11 @@ def _with_unregistered_work(mapped: dict) -> dict:
 # work that fronts no registered tool is graded in
 # ``permission_modes.READ_BRANCH_WORK`` and pinned by a drift test.
 
-READ_STAND_INS = frozenset({"selfmod_status", "goal_status", "training_status"})
+READ_STAND_INS = frozenset({
+    "selfmod_status", "goal_status", "training_status",
+    "memory_candidates_preview", "promotions_preview",
+    "next_prompt_status", "reprompt_status", "watch_status",
+})
 
 _STATUS_FORMS = ("", "status", "list", "show")
 # ``server._selfmod_command`` treats the bare form as ``status`` and these
@@ -1225,7 +1236,7 @@ _SELFMOD_READ_ACTIONS = frozenset({
 # ``server._mcp_command`` treats the bare form as ``status``, reads for these
 # and reloads for ``refresh``; the registered ``mcp_runtime_status`` tool
 # renders the same report.
-_MCP_READ_ACTIONS = frozenset({"", "status", "show", "audit", "list", "help", "?"})
+_MCP_READ_ACTIONS = frozenset({"", "status", "show", "audit", "list", "external", "help", "?"})
 # ``server._goal_command`` treats the bare form as ``show``; ``set``/``note``/
 # ``done``/``abandon``/``refresh``/``adopt``/``decline`` mutate, and these
 # only read (``help``/``?`` fall through to its static usage text).
@@ -1302,6 +1313,18 @@ def narrow_branch_tools(cmd, argument, tools):
         return union
     if command in ("/mcp", "/convergence") and action in _MCP_READ_ACTIONS:
         return ("mcp_runtime_status",)
+    if command == "/agents" and action in ("", "status", "list", "discover", "help", "?"):
+        return ("master_status",)
+    if command == "/memorycandidates":
+        return ("memory_candidates_preview",)
+    if command == "/promotions":
+        return ("promotions_preview",)
+    if command == "/next" and action in ("", "list", "json", "preview", "help", "?"):
+        return ("next_prompt_status",)
+    if command == "/reprompt" and action in ("", "status", "json", "help", "?"):
+        return ("reprompt_status",)
+    if command == "/watch" and action in ("", "status", "json", "help", "?"):
+        return ("watch_status",)
     if command in ("/goal", "/goals") and action in _GOAL_READ_ACTIONS:
         return ("goal_status",)
     if command in ("/training", "/weighttraining") and action in _TRAINING_READ_ACTIONS:

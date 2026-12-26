@@ -819,6 +819,11 @@ READ_BRANCH_WORK = {
     "selfmod_status": "safe",   # /selfmod [status|show|list|history|inspect|diff|tests|backups]
     "goal_status": "safe",      # /goal [show|status|history|proposals]
     "training_status": "safe",  # /training [plan|status|hardware|help]
+    "memory_candidates_preview": "safe",  # /memorycandidates
+    "promotions_preview": "safe",         # /promotions
+    "next_prompt_status": "safe",         # /next [list|json|preview|help|?]
+    "reprompt_status": "safe",            # /reprompt [status|json|help|?]
+    "watch_status": "safe",               # /watch [status|json|help|?]
 }
 
 # Work an HTTP route performs without fronting a registered tool, graded

@@ -1288,6 +1288,12 @@ class RuntimeLifecycle:
         }
         payload["telemetry"] = self.telemetry_snapshot()
         try:
+            from ..accelerators.npu.service import cached_warmup_status
+
+            payload["npu"] = {"warmup": cached_warmup_status()}
+        except Exception:
+            pass
+        try:
             import sonder_runtime.adapters.persistence.migrations as sonder_migrations
 
             payload["schemas"] = {

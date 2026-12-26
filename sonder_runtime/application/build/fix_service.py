@@ -44,6 +44,7 @@ from __future__ import annotations
 
 import json
 import logging
+import os
 import posixpath
 import re
 import secrets
@@ -846,6 +847,8 @@ class BuildFixService:
             except Exception as exc:  # noqa: BLE001 - navigation is optional
                 state.notes.append("navigator unavailable: %s" % _clip(exc, 120))
         try:
+            if navigator is not None:
+                self._prefetch_post_build_stage(run, state, navigator, state.initial_report)
             self._attempts(run, state, navigator)
         finally:
             if navigator is not None:
@@ -917,6 +920,8 @@ class BuildFixService:
                             "propose only: the first valid candidate is reported, not applied")
             state.pending = set(new_texts)
             intents = self._write(run, state, new_texts)
+            for written_rel in new_texts:
+                state.prefetched_edit_gen[written_rel] = state.prefetched_edit_gen.get(written_rel, 0) + 1
             state.lines_used += _changed_lines(state, new_texts)
             state.files_used |= set(new_texts)
             report, progress, verifier_calls, scope_used = self._verify(run, state, focus, frozenset(new_texts))
@@ -1030,6 +1035,88 @@ class BuildFixService:
         state.best_texts.setdefault(rel, text)
         return text, sha
 
+    def _confined_prefetch_rel(self, run: _Run, rel: str) -> str | None:
+        clean = safe_rel(str(rel or "").replace("\\", "/"))
+        if not clean:
+            return None
+        root = str(getattr(run.plan, "project_root", "") or "")
+        if not root or not os.path.isdir(root):
+            return None
+        root_real = os.path.realpath(root)
+        root_pfx = root_real if root_real.endswith(os.sep) else root_real + os.sep
+        cand_real = os.path.realpath(os.path.join(root_real, clean))
+        cand_n = os.path.normcase(cand_real)
+        pfx_n = os.path.normcase(root_pfx)
+        if not cand_n.startswith(pfx_n):
+            return None
+        return clean
+
+    def _prefetch_file_diagnostics(
+        self, run: _Run, state: "_LoopState", navigator: Any, rel: str,
+        *, emit_note: bool = True,
+    ) -> tuple[Any, ...]:
+        prefetch = getattr(navigator, "prefetch_diagnostics", None)
+        if not callable(prefetch):
+            return ()
+        clean = self._confined_prefetch_rel(run, rel)
+        if clean is None:
+            state.note_once("clangd prefetch skipped out-of-scope path")
+            return ()
+        key = (clean, state.prefetched_edit_gen.get(clean, 0))
+        if key in state.prefetched_keys:
+            return ()
+        state.prefetched_keys.add(key)
+        try:
+            raw = prefetch(clean, run.ctx)
+            rows = tuple(raw) if raw is not None else ()
+        except Exception as exc:  # noqa: BLE001 - diagnostic prefetch is optional
+            state.note_once("clangd prefetch unavailable: %s" % type(exc).__name__)
+            return ()
+        if clean not in state.prefetched_files:
+            state.prefetched_files.append(clean)
+        state.prefetched_diagnostics_count += len(rows)
+        if emit_note:
+            state.note_once(
+                "clangd prefetched %d diagnostic(s) across %d file(s)"
+                % (state.prefetched_diagnostics_count, len(state.prefetched_files))
+            )
+        return rows
+
+    def _prefetch_post_build_stage(
+        self, run: _Run, state: "_LoopState", navigator: Any, report: Any,
+    ) -> None:
+        if not callable(getattr(navigator, "prefetch_diagnostics", None)):
+            return
+        candidates: list[str] = []
+        focus_req = str(getattr(run.plan.request, "focus_file", "") or "")
+        if focus_req:
+            clean_focus = self._confined_prefetch_rel(run, focus_req)
+            if clean_focus is not None:
+                candidates.append(clean_focus)
+            else:
+                state.note_once("clangd prefetch skipped out-of-scope path")
+        diags = report_diagnostics(report)
+        for diag in (*[d for d in diags if is_error(d)], *[d for d in diags if not is_error(d)]):
+            rel = source_rel(getattr(diag, "file", ""))
+            if not rel:
+                continue
+            clean = self._confined_prefetch_rel(run, rel)
+            if clean is None:
+                state.note_once("clangd prefetch skipped out-of-scope path")
+                continue
+            if clean not in candidates:
+                candidates.append(clean)
+            if len(candidates) >= 4:
+                break
+        before_files = len(state.prefetched_files)
+        for rel in candidates[:4]:
+            self._prefetch_file_diagnostics(run, state, navigator, rel, emit_note=False)
+        if len(state.prefetched_files) > before_files:
+            state.note_once(
+                "clangd prefetched %d diagnostic(s) across %d file(s)"
+                % (state.prefetched_diagnostics_count, len(state.prefetched_files))
+            )
+
     def _evidence(self, run: _Run, state: "_LoopState", focus: str, text: str, diags: tuple,
                   navigator: Any, inspect: bool, critic: bool) -> RepairEvidence:
         lines = [getattr(diag, "line", None) for diag in diags if is_error(diag)]
@@ -1037,9 +1124,13 @@ class BuildFixService:
         window = _source_window(text, line)
         include_context: tuple[str, ...] = ()
         if navigator is not None:
+            nav_diags = diags
+            if not diags:
+                prefetched = self._prefetch_file_diagnostics(run, state, navigator, focus)
+                nav_diags = prefetched[:_MAX_FOCUS_DIAGNOSTICS]
             try:
                 include_context = tuple(_clip(_context_text(item), 600) for item in
-                                        navigator.context_for(focus, diags, run.ctx,
+                                        navigator.context_for(focus, nav_diags, run.ctx,
                                                               max_items=8)[:8])
             except Exception as exc:  # noqa: BLE001 - navigation is optional
                 state.notes.append("navigator failed: %s" % _clip(exc, 100))
@@ -1468,6 +1559,10 @@ class _LoopState:
         self.uncertain_files: set[str] = set()
         self.verification_scope = "target"
         self.dependents_failed = False
+        self.prefetched_files: list[str] = []
+        self.prefetched_keys: set[tuple[str, int]] = set()
+        self.prefetched_edit_gen: dict[str, int] = {}
+        self.prefetched_diagnostics_count = 0
         self._noted: set[str] = set()
 
     @property

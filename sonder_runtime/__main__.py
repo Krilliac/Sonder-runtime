@@ -667,12 +667,42 @@ def _resolve_gateway_coalescing_snapshot(
     return "unavailable", None
 
 
+def _resolve_ollama_pool_operator_status(
+    config, *, refresh_inventory: bool = False, timeout: float = 3.0,
+) -> dict | None:
+    """Return ``OllamaWorkerPool.operator_status_lines()`` without blocking offline."""
+    if config is None:
+        return None
+    try:
+        from sonder_runtime.adapters.inference import ollama_pool
+        import sonder_doctor
+
+        pool = ollama_pool.configured_pool()
+        if pool is None and refresh_inventory:
+            primary = getattr(getattr(config, "inference", None), "url", "")
+            if primary:
+                pool = ollama_pool.from_environment(primary)
+        if pool is None:
+            return None
+        return sonder_doctor.ollama_pool_operator_summary(
+            pool, config=config, refresh_inventory=refresh_inventory, timeout=timeout,
+        )
+    except Exception as exc:
+        return {
+            "lines": (),
+            "refresh_results": None,
+            "refresh_error": type(exc).__name__,
+        }
+
+
 def cmd_providers(args) -> int:
-    """Emit sanitized provider batch coalescing status."""
+    """Emit sanitized provider batch coalescing status and optional Ollama pool summary."""
+    from sonder_runtime.bootstrap.operator_surfaces import scrub_refresh_results
     from sonder_runtime.bootstrap.operator_ux import (
         config_scrubber,
         format_operator_view,
         gateway_coalescing_view,
+        operator_view_envelope,
     )
 
     try:
@@ -682,7 +712,36 @@ def cmd_providers(args) -> int:
     scrub = config_scrubber(config)
     state, snap = _resolve_gateway_coalescing_snapshot(config)
     view = gateway_coalescing_view(snap, unavailable=(state == "unavailable"))
-    print(format_operator_view(view, scrub, as_json=bool(getattr(args, "json", False))))
+    refresh_inventory = bool(getattr(args, "refresh_inventory", False))
+    pool_summary = _resolve_ollama_pool_operator_status(
+        config, refresh_inventory=refresh_inventory,
+    )
+    if bool(getattr(args, "json", False)):
+        envelope = operator_view_envelope(view, scrub)
+        if pool_summary is not None:
+            envelope["ollama_pool"] = {
+                "lines": [scrub(line) for line in pool_summary.get("lines", ())],
+                "refresh_results": scrub_refresh_results(
+                    pool_summary.get("refresh_results"), config=config, redact=scrub,
+                ),
+                "refresh_error": scrub(str(pool_summary.get("refresh_error") or "")),
+            }
+        print(json.dumps(envelope, ensure_ascii=True, allow_nan=False, separators=(",", ":")))
+    else:
+        print(format_operator_view(view, scrub, as_json=False))
+        if pool_summary is not None:
+            refreshed = scrub_refresh_results(
+                pool_summary.get("refresh_results"), config=config, redact=scrub,
+            )
+            if refreshed is not None:
+                print(
+                    "Ollama pool inventory refresh: "
+                    + ", ".join(f"{k}={v}" for k, v in sorted(refreshed.items()))
+                )
+            for line in pool_summary.get("lines", ()):
+                print(scrub(line))
+            if pool_summary.get("refresh_error"):
+                print("Ollama pool inventory refresh error: %s" % scrub(str(pool_summary["refresh_error"])))
     return 0
 
 
@@ -811,6 +870,9 @@ def cmd_doctor(args) -> int:
     replacements["cplm_sidecar"] = sonder_doctor.cplm_sidecar_check(
         config=config, redactor=doctor_redactor,
     )
+    replacements["external_mcp"] = sonder_doctor.external_mcp_check(
+        config=config, opt_in=bool(getattr(args, "inspect_external_mcp", False)),
+    )
     checks = [
         (
             name,
@@ -841,11 +903,29 @@ def cmd_doctor(args) -> int:
     if show_fix_hints:
         redact_fn = doctor_redactor
         report = redact_report(report, redact=redact_fn)
+    refresh_inventory = bool(getattr(args, "refresh_inventory", False))
+    pool_summary = (
+        _resolve_ollama_pool_operator_status(config, refresh_inventory=refresh_inventory)
+        if not args.skip_ollama
+        else None
+    )
     if args.json:
+        from sonder_runtime.bootstrap.operator_surfaces import scrub_refresh_results
         if not (args.skip_inference or args.skip_ollama):
             node_report = sonder_doctor.inference_node_payload()
             if node_report is not None:
                 report = {**report, "inference_node": node_report}
+        if pool_summary is not None:
+            report = {
+                **report,
+                "ollama_pool": {
+                    "lines": [doctor_redactor(line) for line in pool_summary.get("lines", ())],
+                    "refresh_results": scrub_refresh_results(
+                        pool_summary.get("refresh_results"), config=config, redact=doctor_redactor,
+                    ),
+                    "refresh_error": doctor_redactor(str(pool_summary.get("refresh_error") or "")),
+                },
+            }
         if show_fix_hints:
             report = {
                 **report,
@@ -853,11 +933,25 @@ def cmd_doctor(args) -> int:
             }
         _emit(report, as_json=True)
     else:
+        from sonder_runtime.bootstrap.operator_surfaces import scrub_refresh_results
         print(
             render_report(report, redact=redact_fn)
             if show_fix_hints
             else render_report(report)
         )
+        if pool_summary is not None:
+            refreshed = scrub_refresh_results(
+                pool_summary.get("refresh_results"), config=config, redact=doctor_redactor,
+            )
+            if refreshed is not None:
+                print(
+                    "Ollama pool inventory refresh: "
+                    + ", ".join(f"{k}={v}" for k, v in sorted(refreshed.items()))
+                )
+            for line in pool_summary.get("lines", ()):
+                print(doctor_redactor(line))
+            if pool_summary.get("refresh_error"):
+                print("Ollama pool inventory refresh error: %s" % doctor_redactor(str(pool_summary["refresh_error"])))
         if show_fix_hints:
             print()
             print(render_fix_hints(report, redact=redact_fn))
@@ -2189,6 +2283,18 @@ def cmd_repl(args) -> int:
 
 
 def cmd_mcp(args) -> int:
+    if getattr(args, "inspect_external", False):
+        try:
+            config = _load_config(args)
+        except sonder_config.ConfigError:
+            config = None
+        from sonder_runtime.adapters.external_mcp import inspect_external_mcp_manifests
+
+        mcp_cfg = getattr(config, "external_mcp", None) if config is not None else None
+        raw_servers = getattr(mcp_cfg, "servers", None) if mcp_cfg is not None else None
+        report = inspect_external_mcp_manifests(raw_servers, opt_in=True)
+        print(json.dumps(report, ensure_ascii=True, allow_nan=False, indent=2, sort_keys=True))
+        return 0
     if getattr(args, "progressive_tools", False) and not getattr(args, "native", False):
         print("--progressive-tools requires --native", file=sys.stderr)
         return 2
@@ -2897,6 +3003,14 @@ def build_parser() -> argparse.ArgumentParser:
         help="do not probe the Sonder Inference endpoint",
     )
     p.add_argument(
+        "--refresh-inventory", action="store_true",
+        help="opt in to refreshing Ollama worker pool model inventory over admitted HTTP",
+    )
+    p.add_argument(
+        "--inspect-external-mcp", action="store_true",
+        help="opt in to inspecting approved external MCP servers via safe_manifest() only",
+    )
+    p.add_argument(
         "--storage-probe", action="store_true",
         help="explicitly run an 8 MiB/5 second state-storage throughput probe",
     )
@@ -3086,6 +3200,10 @@ def build_parser() -> argparse.ArgumentParser:
         "--progressive-tools", action="store_true",
         help="with --native, expose tool search and load selected schemas on demand",
     )
+    p.add_argument(
+        "--inspect-external", action="store_true",
+        help="opt-in read-only inspection of approved external MCP safe_manifest() entries",
+    )
     p.set_defaults(func=cmd_mcp)
 
     p = sub.add_parser("drain", help="request graceful drain")
@@ -3184,6 +3302,10 @@ def build_parser() -> argparse.ArgumentParser:
     providers_p = sub.add_parser("providers", help="provider diagnostics")
     providers_sub = providers_p.add_subparsers(dest="providers_command", required=True)
     ps = providers_sub.add_parser("status", help="show sanitized batch coalescing status")
+    ps.add_argument(
+        "--refresh-inventory", action="store_true",
+        help="opt in to refreshing Ollama worker pool model inventory over admitted HTTP",
+    )
     common(ps)
     ps.set_defaults(func=cmd_providers)
 

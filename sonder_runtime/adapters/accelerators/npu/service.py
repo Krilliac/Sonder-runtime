@@ -1148,6 +1148,17 @@ def status(probe=False) -> dict:
     }
 
 
+def cached_warmup_status() -> dict:
+    """Return cached startup warmup state without probing hardware or spawning workers."""
+    with _STATE_LOCK:
+        return {
+            "attempted": bool(_STARTUP_WARMUP.get("attempted")),
+            "state": str(_STARTUP_WARMUP.get("state") or "not_attempted"),
+            "error_category": str(_STARTUP_WARMUP.get("error_category") or ""),
+            "targets": int(_STARTUP_WARMUP.get("targets") or 0),
+        }
+
+
 def fallback_projection(state=None) -> dict:
     """Public enum-only fallback/capability state for status consumers."""
     state = status() if state is None else state
