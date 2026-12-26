@@ -569,21 +569,258 @@ def drain(stream):
 def output():
     return "".join(tail)
 
-def terminate_tree(pid):
+def terminate_tree(pid, job=None):
     if os.name == "nt":
-        try:
-            subprocess.run(
-                ["taskkill", "/PID", str(pid), "/T", "/F"],
-                stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
-                stderr=subprocess.DEVNULL, timeout=10, check=False,
-            )
-        except (OSError, subprocess.SubprocessError):
-            pass
+        job_terminated = False
+        if job is not None:
+            job_terminated = job.terminate()
+            job.close()
+        if not job_terminated:
+            need_reap = False
+            try:
+                completed = subprocess.run(
+                    ["taskkill", "/PID", str(pid), "/T", "/F"],
+                    stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+                    stderr=subprocess.DEVNULL, timeout=10, check=False,
+                )
+                if getattr(completed, "returncode", 1) != 0:
+                    need_reap = True
+            except subprocess.TimeoutExpired:
+                need_reap = True
+            except (OSError, subprocess.SubprocessError):
+                need_reap = True
+            if need_reap:
+                _reap_windows_descendants(pid)
     else:
         try:
             os.killpg(pid, 9)
         except (OSError, AttributeError):
             pass
+
+_CREATE_SUSPENDED = 0x00000004
+
+def _win_kernel32():
+    k32 = getattr(_win_kernel32, "_cached", None)
+    if k32 is None:
+        import ctypes
+        import ctypes.wintypes as wt
+        k32 = ctypes.WinDLL("kernel32", use_last_error=True)
+        k32.CreateJobObjectW.argtypes = [wt.LPVOID, wt.LPCWSTR]
+        k32.CreateJobObjectW.restype = wt.HANDLE
+        k32.SetInformationJobObject.argtypes = [wt.HANDLE, wt.DWORD, wt.LPVOID, wt.DWORD]
+        k32.SetInformationJobObject.restype = wt.BOOL
+        k32.AssignProcessToJobObject.argtypes = [wt.HANDLE, wt.HANDLE]
+        k32.AssignProcessToJobObject.restype = wt.BOOL
+        k32.TerminateJobObject.argtypes = [wt.HANDLE, wt.UINT]
+        k32.TerminateJobObject.restype = wt.BOOL
+        k32.CreateToolhelp32Snapshot.argtypes = [wt.DWORD, wt.DWORD]
+        k32.CreateToolhelp32Snapshot.restype = wt.HANDLE
+        k32.Process32FirstW.argtypes = [wt.HANDLE, wt.LPVOID]
+        k32.Process32FirstW.restype = wt.BOOL
+        k32.Process32NextW.argtypes = [wt.HANDLE, wt.LPVOID]
+        k32.Process32NextW.restype = wt.BOOL
+        k32.Thread32First.argtypes = [wt.HANDLE, wt.LPVOID]
+        k32.Thread32First.restype = wt.BOOL
+        k32.Thread32Next.argtypes = [wt.HANDLE, wt.LPVOID]
+        k32.Thread32Next.restype = wt.BOOL
+        k32.OpenThread.argtypes = [wt.DWORD, wt.BOOL, wt.DWORD]
+        k32.OpenThread.restype = wt.HANDLE
+        k32.ResumeThread.argtypes = [wt.HANDLE]
+        k32.ResumeThread.restype = wt.DWORD
+        k32.OpenProcess.argtypes = [wt.DWORD, wt.BOOL, wt.DWORD]
+        k32.OpenProcess.restype = wt.HANDLE
+        k32.TerminateProcess.argtypes = [wt.HANDLE, wt.UINT]
+        k32.TerminateProcess.restype = wt.BOOL
+        k32.CloseHandle.argtypes = [wt.HANDLE]
+        k32.CloseHandle.restype = wt.BOOL
+        _win_kernel32._cached = k32
+    return k32
+
+class _WindowsJob:
+    _JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE = 0x2000
+    _EXTENDED_LIMIT_CLASS = 9
+
+    def __init__(self, handle):
+        self._handle = handle
+        self._lock = threading.Lock()
+
+    @classmethod
+    def create_for(cls, proc):
+        if os.name != "nt":
+            return None
+        process_handle = getattr(proc, "_handle", None)
+        if process_handle is None:
+            return None
+        try:
+            import ctypes
+            import ctypes.wintypes as wt
+
+            class BasicLimit(ctypes.Structure):
+                _fields_ = [
+                    ("PerProcessUserTimeLimit", ctypes.c_longlong),
+                    ("PerJobUserTimeLimit", ctypes.c_longlong),
+                    ("LimitFlags", wt.DWORD),
+                    ("MinimumWorkingSetSize", ctypes.c_size_t),
+                    ("MaximumWorkingSetSize", ctypes.c_size_t),
+                    ("ActiveProcessLimit", wt.DWORD),
+                    ("Affinity", ctypes.c_size_t),
+                    ("PriorityClass", wt.DWORD),
+                    ("SchedulingClass", wt.DWORD),
+                ]
+
+            class IoCounters(ctypes.Structure):
+                _fields_ = [(name, ctypes.c_ulonglong) for name in (
+                    "ReadOperationCount", "WriteOperationCount",
+                    "OtherOperationCount", "ReadTransferCount",
+                    "WriteTransferCount", "OtherTransferCount",
+                )]
+
+            class ExtendedLimit(ctypes.Structure):
+                _fields_ = [
+                    ("BasicLimitInformation", BasicLimit),
+                    ("IoInfo", IoCounters),
+                    ("ProcessMemoryLimit", ctypes.c_size_t),
+                    ("JobMemoryLimit", ctypes.c_size_t),
+                    ("PeakProcessMemoryUsed", ctypes.c_size_t),
+                    ("PeakJobMemoryUsed", ctypes.c_size_t),
+                ]
+
+            k32 = _win_kernel32()
+            job = k32.CreateJobObjectW(None, None)
+            if not job:
+                return None
+            info = ExtendedLimit()
+            info.BasicLimitInformation.LimitFlags = cls._JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE
+            if not k32.SetInformationJobObject(
+                job, cls._EXTENDED_LIMIT_CLASS, ctypes.byref(info), ctypes.sizeof(info),
+            ):
+                k32.CloseHandle(job)
+                return None
+            if not k32.AssignProcessToJobObject(job, int(process_handle)):
+                k32.CloseHandle(job)
+                return None
+            return cls(int(job))
+        except (AttributeError, OSError, TypeError, ValueError):
+            return None
+
+    def terminate(self):
+        with self._lock:
+            if self._handle is None:
+                return True
+            try:
+                return bool(_win_kernel32().TerminateJobObject(self._handle, 1))
+            except (AttributeError, OSError, TypeError, ValueError):
+                return False
+
+    def close(self):
+        with self._lock:
+            handle, self._handle = self._handle, None
+        if handle is None:
+            return
+        try:
+            _win_kernel32().CloseHandle(handle)
+        except (AttributeError, OSError, TypeError, ValueError):
+            pass
+
+def _resume_windows_process(proc):
+    import ctypes
+    import ctypes.wintypes as wt
+
+    class ThreadEntry(ctypes.Structure):
+        _fields_ = [
+            ("dwSize", wt.DWORD),
+            ("cntUsage", wt.DWORD),
+            ("th32ThreadID", wt.DWORD),
+            ("th32OwnerProcessID", wt.DWORD),
+            ("tpBasePri", wt.LONG),
+            ("tpDeltaPri", wt.LONG),
+            ("dwFlags", wt.DWORD),
+        ]
+
+    k32 = _win_kernel32()
+    snapshot = k32.CreateToolhelp32Snapshot(0x00000004, 0)
+    if not snapshot or snapshot == ctypes.c_void_p(-1).value:
+        raise OSError("could not snapshot suspended process threads")
+    try:
+        entry = ThreadEntry()
+        entry.dwSize = ctypes.sizeof(ThreadEntry)
+        found = k32.Thread32First(snapshot, ctypes.byref(entry))
+        while found:
+            if int(entry.th32OwnerProcessID) == int(proc.pid):
+                thread = k32.OpenThread(0x0002, False, entry.th32ThreadID)
+                if not thread:
+                    break
+                try:
+                    if k32.ResumeThread(thread) == 0xFFFFFFFF:
+                        raise OSError("could not resume suspended process thread")
+                    return
+                finally:
+                    k32.CloseHandle(thread)
+            found = k32.Thread32Next(snapshot, ctypes.byref(entry))
+        raise OSError("could not locate suspended process thread")
+    finally:
+        k32.CloseHandle(snapshot)
+
+def _reap_windows_descendants(root_pid):
+    try:
+        import ctypes
+        import ctypes.wintypes as wt
+
+        class ProcessEntry(ctypes.Structure):
+            _fields_ = [
+                ("dwSize", wt.DWORD),
+                ("cntUsage", wt.DWORD),
+                ("th32ProcessID", wt.DWORD),
+                ("th32DefaultHeapID", ctypes.c_size_t),
+                ("th32ModuleID", wt.DWORD),
+                ("cntThreads", wt.DWORD),
+                ("th32ParentProcessID", wt.DWORD),
+                ("pcPriClassBase", wt.LONG),
+                ("dwFlags", wt.DWORD),
+                ("szExeFile", wt.WCHAR * 260),
+            ]
+
+        k32 = _win_kernel32()
+        known_roots = {int(root_pid)}
+        for _pass in range(2):
+            snapshot = k32.CreateToolhelp32Snapshot(0x00000002, 0)
+            if not snapshot or snapshot == ctypes.c_void_p(-1).value:
+                break
+            try:
+                children = {}
+                entry = ProcessEntry()
+                entry.dwSize = ctypes.sizeof(ProcessEntry)
+                if k32.Process32FirstW(snapshot, ctypes.byref(entry)):
+                    while True:
+                        children.setdefault(int(entry.th32ParentProcessID), []).append(
+                            int(entry.th32ProcessID)
+                        )
+                        if not k32.Process32NextW(snapshot, ctypes.byref(entry)):
+                            break
+                queue = list(known_roots)
+                targets = []
+                seen = set()
+                while queue:
+                    cur = queue.pop(0)
+                    if cur in seen:
+                        continue
+                    seen.add(cur)
+                    targets.append(cur)
+                    queue.extend(children.get(cur, ()))
+                known_roots.update(targets)
+                for target_pid in targets:
+                    handle = k32.OpenProcess(0x0001, False, target_pid)
+                    if handle:
+                        try:
+                            k32.TerminateProcess(handle, 1)
+                        finally:
+                            k32.CloseHandle(handle)
+            finally:
+                k32.CloseHandle(snapshot)
+    except (AttributeError, OSError, TypeError, ValueError):
+        pass
+
+job = None
 try:
     process = subprocess.Popen(
         [sys.executable, "-m", "pytest", "-q", "-s", "-p", "no:cacheprovider",
@@ -591,26 +828,43 @@ try:
          *[item["path"] for item in payload["suites"]]],
         cwd=candidate, env=environment, stdout=subprocess.PIPE,
         stderr=subprocess.STDOUT, stdin=subprocess.DEVNULL,
-        creationflags=getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0),
+        creationflags=(
+            getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0)
+            | (_CREATE_SUSPENDED if os.name == "nt" else 0)
+        ),
         start_new_session=(os.name != "nt"),
     )
 except OSError as exc:
     print("SELFMOD HELD-OUT FAILED: evaluator could not start: %s" % exc)
     raise SystemExit(2)
-reader = threading.Thread(target=drain, args=(process.stdout,), daemon=True)
-reader.start()
-deadline = time.monotonic() + int(payload["timeout"])
-while process.poll() is None:
-    if time.monotonic() >= deadline:
-        terminate_tree(process.pid)
-        process.kill()
-        process.wait()
-        reader.join(timeout=2)
-        print(output())
-        print("SELFMOD HELD-OUT FAILED: evaluator timed out")
-        raise SystemExit(124)
-    time.sleep(0.05)
-reader.join(timeout=2)
+try:
+    if os.name == "nt":
+        job = _WindowsJob.create_for(process)
+        try:
+            _resume_windows_process(process)
+        except OSError as exc:
+            terminate_tree(process.pid, job)
+            process.kill()
+            process.wait()
+            print("SELFMOD HELD-OUT FAILED: evaluator could not resume: %s" % exc)
+            raise SystemExit(2)
+    reader = threading.Thread(target=drain, args=(process.stdout,), daemon=True)
+    reader.start()
+    deadline = time.monotonic() + int(payload["timeout"])
+    while process.poll() is None:
+        if time.monotonic() >= deadline:
+            terminate_tree(process.pid, job)
+            process.kill()
+            process.wait()
+            reader.join(timeout=2)
+            print(output())
+            print("SELFMOD HELD-OUT FAILED: evaluator timed out")
+            raise SystemExit(124)
+        time.sleep(0.05)
+    reader.join(timeout=2)
+finally:
+    if job is not None:
+        job.close()
 print(output())
 if captured[0] > len(output().encode("utf-8")):
     print("SELFMOD HELD-OUT OUTPUT TRUNCATED: retained last 12000 characters")

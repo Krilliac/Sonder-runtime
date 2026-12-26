@@ -279,7 +279,21 @@ class _BudgetedHTTPConnection(http.client.HTTPConnection):
         self._budget = budget
 
     def connect(self) -> None:
-        super().connect()
+        full_timeout = self.timeout
+        cap = getattr(_CONNECT_TIMEOUT, "seconds", None)
+        if (
+            isinstance(cap, (int, float))
+            and cap > 0
+            and isinstance(full_timeout, (int, float))
+            and cap < full_timeout
+        ):
+            self.timeout = float(cap)
+        try:
+            super().connect()
+        finally:
+            self.timeout = full_timeout
+        if self.sock is not None and isinstance(full_timeout, (int, float)):
+            self.sock.settimeout(float(full_timeout))
         self._budget.attach(self.sock)
 
 
@@ -289,7 +303,21 @@ class _BudgetedHTTPSConnection(http.client.HTTPSConnection):
         self._budget = budget
 
     def connect(self) -> None:
-        super().connect()
+        full_timeout = self.timeout
+        cap = getattr(_CONNECT_TIMEOUT, "seconds", None)
+        if (
+            isinstance(cap, (int, float))
+            and cap > 0
+            and isinstance(full_timeout, (int, float))
+            and cap < full_timeout
+        ):
+            self.timeout = float(cap)
+        try:
+            super().connect()
+        finally:
+            self.timeout = full_timeout
+        if self.sock is not None and isinstance(full_timeout, (int, float)):
+            self.sock.settimeout(float(full_timeout))
         self._budget.attach(self.sock)
 
 
@@ -305,6 +333,18 @@ class _BudgetedHTTPHandler(urllib.request.HTTPHandler):
 
 
 _TRUST = threading.local()
+_CONNECT_TIMEOUT = threading.local()
+
+
+@contextmanager
+def connect_timeout_scope(seconds: float | None) -> Iterator[None]:
+    """Cap TCP/TLS connection establishment on this thread without shrinking read budget."""
+    previous = getattr(_CONNECT_TIMEOUT, "seconds", None)
+    _CONNECT_TIMEOUT.seconds = float(seconds) if seconds is not None and seconds > 0 else None
+    try:
+        yield
+    finally:
+        _CONNECT_TIMEOUT.seconds = previous
 
 
 @contextmanager

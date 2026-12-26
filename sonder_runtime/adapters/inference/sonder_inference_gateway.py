@@ -75,7 +75,14 @@ from ...application.context import (
     local_owner_context,
 )
 from ...application.observability.trace_context import child_context, format_traceparent
-from ...application.ports.code_infill import CodeInfillRequest, CodeInfillResponse
+from ...application.ports.code_infill import (
+    DEFAULT_INFILL_MAX_TOKENS,
+    DEFAULT_INFILL_TIER,
+    MAX_INFILL_AFFIX_CHARS,
+    CodeInfillRequest,
+    CodeInfillResponse,
+    normalize_infill_extra,
+)
 from ...application.ports.model_gateway import (
     Embedding,
     ModelRequest,
@@ -147,6 +154,7 @@ from .exchange_transport import (
     _is_cancelled,  # noqa: F401  (re-exported)
     _read_bounded,
     _tls_context,  # noqa: F401  (re-exported)
+    connect_timeout_scope,
     trust_scope,
 )
 from .openai_compat_gateway import (
@@ -161,6 +169,7 @@ from .si_infill import (
     COMPLETIONS_PATH,
     FIM_MARKERS,
     INFILL_PATH,
+    V1_INFILL_PATH,
     build_completions_payload,
     build_infill_payload,
     parse_completions_response,
@@ -198,6 +207,10 @@ DEFAULT_STREAM_FIRST_CONTENT_SECONDS = 0.0
 MAX_STREAM_STALL_SECONDS = 86_400.0
 DEFAULT_HEALTH_TTL_SECONDS = 5.0
 HEALTH_PROBE_TIMEOUT_SECONDS = 5.0
+# Cold ``/v1/sonder/identity`` streams a SHA-256 over the GGUF file and primes
+# platform GPU inventory on the first call after startup, which can exceed the
+# health probe budget while TCP connection establishment remains tightly bounded.
+IDENTITY_COLD_TIMEOUT_SECONDS = 30.0
 # ``/v1/models`` launch-profile metadata is optional display and routing
 # data; a slow endpoint must not hold a status read or a chat turn long.
 MODELS_PROBE_TIMEOUT_SECONDS = 2.0
@@ -2722,8 +2735,36 @@ class SonderInferenceGateway(OpenAICompatibleGateway):
             path += "?model=" + quote(model, safe="")
         self._call.settings = settings
         cfg = OpenAICompatibleConfig(base_url=settings.base_url, api_key=settings.api_key)
-        with trust_scope(settings.ca_bundle):
-            status, document = self.get_json(path, timeout=HEALTH_PROBE_TIMEOUT_SECONDS, cfg=cfg)
+        probe_timeout = max(
+            0.001,
+            min(float(settings.health_timeout_seconds), float(HEALTH_PROBE_TIMEOUT_SECONDS)),
+        )
+        cold_budget = max(
+            probe_timeout * 2.0,
+            min(float(settings.timeout_seconds), float(IDENTITY_COLD_TIMEOUT_SECONDS)),
+        )
+        snap = self._peek_health(settings)
+        had_ready_health = snap is not None and snap.state == "ready"
+        first_timeout = cold_budget if had_ready_health else probe_timeout
+        started = self._monotonic()
+        try:
+            with trust_scope(settings.ca_bundle), connect_timeout_scope(probe_timeout):
+                status, document = self.get_json(path, timeout=first_timeout, cfg=cfg)
+        except DeadlineExceeded:
+            elapsed = max(0.0, self._monotonic() - started)
+            if had_ready_health and elapsed >= cold_budget:
+                raise
+            if not had_ready_health:
+                health_snap = self.health(
+                    settings=settings, timeout=min(1.0, probe_timeout),
+                )
+                if health_snap.state != "ready":
+                    raise
+                elapsed = max(0.0, self._monotonic() - started)
+            retry_timeout = max(probe_timeout, cold_budget - elapsed)
+            self._call.settings = settings
+            with trust_scope(settings.ca_bundle), connect_timeout_scope(probe_timeout):
+                status, document = self.get_json(path, timeout=retry_timeout, cfg=cfg)
         if status == 404:
             raise InvalidInput("sonder-inference does not serve model %r" % (model or ""))
         if status in (401, 403):
@@ -3942,10 +3983,18 @@ class SonderInferenceGateway(OpenAICompatibleGateway):
             usable.append((key, gateway, endpoint))
         return usable
 
+    @staticmethod
+    def _request_uses_fim_options(request: ModelRequest) -> bool:
+        opts = request.options
+        return isinstance(opts, Mapping) and any(
+            key in opts for key in ("input_prefix", "input_suffix", "input_extra")
+        )
+
     def _placement_candidates(self, request: ModelRequest, settings: SonderInferenceConfig,
                               context: OperationContext):
         """``[(key, gateway, settings)]`` for the primary and each usable worker."""
         model = self.select_model(request, settings)
+        needs_fim = self._request_uses_fim_options(request)
         needs_tools = self._request_uses_native_tools(request)
         opts = request.options or {}
         needs_structured_output = _normalize_response_format(opts.get("response_format")) is not None
@@ -3953,6 +4002,8 @@ class SonderInferenceGateway(OpenAICompatibleGateway):
         needs_logprobs = parsed_logprobs is True
 
         def _supports_all(doc: Mapping[str, object] | None) -> bool:
+            if needs_fim and not fim_supported(doc, model=model):
+                return False
             if needs_tools and not native_tools_supported(doc, model=model, env=self._env):
                 return False
             if needs_structured_output and not structured_output_supported(doc, model=model):
@@ -4458,6 +4509,8 @@ class SonderInferenceGateway(OpenAICompatibleGateway):
     def _generate_here(self, request: ModelRequest, context: OperationContext) -> ModelResponse:
         context = self._with_request_cancel_token(request, context)
         self._call.response_meta = {}
+        if self._request_uses_fim_options(request):
+            return self._generate_fim_here(request, context)
         if (
             not (request.prompt or "").strip()
             and not self._history_ends_with_tool(request)
@@ -5125,6 +5178,226 @@ class SonderInferenceGateway(OpenAICompatibleGateway):
             ),
         )
 
+    def _post_infill_v1_with_legacy_fallback(
+        self,
+        body: dict[str, object],
+        cfg: OpenAICompatibleConfig,
+        timeout: float,
+        *,
+        context: OperationContext,
+    ) -> tuple[dict[str, object], str]:
+        """POST ``/v1/infill``, falling back to ``/infill`` only on 404/405/501."""
+        try:
+            data = self._post(V1_INFILL_PATH, body, cfg, timeout, context=context)
+            return data, V1_INFILL_PATH
+        except InvalidInput as exc:
+            http_code = getattr(exc.__cause__, "code", None)
+            if http_code not in (404, 405, 501):
+                raise
+        self._check_liveness(context, phase="before /infill fallback")
+        data = self._post(INFILL_PATH, body, cfg, timeout, context=context)
+        return data, INFILL_PATH
+
+    def _generate_fim_here(self, request: ModelRequest, context: OperationContext) -> ModelResponse:
+        """Route ``ModelRequest`` carrying ``input_prefix``/``input_suffix`` to ``/v1/infill``."""
+        options = dict(request.options or {})
+        if (
+            (request.system or "").strip()
+            or request.history
+            or any(
+                options.get(key) not in (None, False, "", [], {})
+                for key in (
+                    "images",
+                    "tools",
+                    "tool_choice",
+                    "response_format",
+                    "logprobs",
+                    "top_logprobs",
+                )
+            )
+        ):
+            raise InvalidInput(
+                "FIM options ('input_prefix'/'input_suffix'/'input_extra') cannot be combined "
+                "with system prompts, chat history, tools, images, response_format, or logprobs"
+            )
+        raw_prefix = options.pop("input_prefix", "")
+        raw_suffix = options.pop("input_suffix", "")
+        raw_extra = options.pop("input_extra", ())
+        prompt_tail = "" if request.prompt is None else request.prompt
+        if (
+            not isinstance(raw_prefix, str)
+            or not isinstance(raw_suffix, str)
+            or not isinstance(prompt_tail, str)
+        ):
+            raise InvalidInput("FIM input_prefix, input_suffix, and prompt must be strings")
+        if "\x00" in raw_prefix or "\x00" in raw_suffix or "\x00" in prompt_tail:
+            raise InvalidInput("FIM text must not contain NUL bytes")
+        if (
+            len(raw_prefix) > MAX_INFILL_AFFIX_CHARS
+            or len(raw_suffix) > MAX_INFILL_AFFIX_CHARS
+            or len(prompt_tail) > MAX_INFILL_AFFIX_CHARS
+        ):
+            raise InvalidInput(
+                "FIM prefix and suffix are each limited to %d characters" % MAX_INFILL_AFFIX_CHARS
+            )
+        if not (raw_prefix + prompt_tail).strip() and not raw_suffix.strip():
+            raise InvalidInput("FIM request needs a non-empty input_prefix, prompt, or input_suffix")
+        try:
+            extra = normalize_infill_extra(raw_extra)
+        except ValueError as exc:
+            raise InvalidInput(str(exc)) from None
+
+        for transient_key in (
+            "cancel_token",
+            "cancel_event",
+            "think",
+            "reasoning_effort",
+            "model",
+            "prompt_cache_key",
+            "approx_tokens",
+            "adapter",
+            "lora",
+            "images",
+            "tools",
+            "tool_choice",
+            "response_format",
+            "logprobs",
+            "top_logprobs",
+        ):
+            options.pop(transient_key, None)
+
+        settings = self.settings()
+        cfg = OpenAICompatibleConfig(
+            base_url=settings.base_url, api_key=settings.api_key, model=settings.model,
+        )
+        self._enforce_consent(cfg, context)
+        timeout = self._call_timeout(settings, context)
+        model = self.select_model(request, settings)
+        explicit_raw = (request.options or {}).get("model")
+        explicit_model = (
+            None if explicit_raw is None or is_stable_alias(explicit_raw) else model
+        )
+        forwarded = self._payload_options(options)
+        payload: dict[str, object] = {
+            "model": model,
+            "input_prefix": raw_prefix,
+            "input_suffix": raw_suffix,
+            "stream": False,
+            **forwarded,
+        }
+        if prompt_tail:
+            payload["prompt"] = prompt_tail
+        if extra:
+            payload["input_extra"] = [
+                {"filename": str(item["filename"]), "text": str(item["text"])}
+                for item in extra
+            ]
+        if "max_tokens" in payload and "n_predict" not in payload:
+            payload["n_predict"] = payload["max_tokens"]
+
+        self._call.settings = settings
+        snap = self._require_operation_snapshot(
+            settings, timeout, context, model=model, explicit_model=explicit_model,
+        )
+        self._check_liveness(context, phase="before infill call")
+        self._enforce_remote_model_consent(snap.document, model, context)
+        if not fim_supported(snap.document, model=model):
+            raise UnsupportedProviderFeature(
+                "code infill is not supported by sonder-inference at %s "
+                "(endpoint does not advertise the 'fim' capability for %r); bind a "
+                "FIM-capable model to the %r tier"
+                % (settings.display_base_url, model, request.tier or "code")
+            )
+        if explicit_model is not None and model != DEFAULT_MODEL and not self._serves(snap, model):
+            raise DependencyUnavailable(
+                "sonder-inference at %s does not serve requested infill model %r"
+                % (settings.display_base_url, model)
+            )
+        tune_request(payload, None, snap.document, self._env)
+        payload.pop("chat_template_kwargs", None)
+        started = time.monotonic()
+        with trust_scope(settings.ca_bundle):
+            data, used_path = self._post_infill_v1_with_legacy_fallback(
+                payload, cfg, timeout, context=context,
+            )
+        self._check_liveness(context, phase="during infill call")
+        served = self._check_served_model(
+            data, explicit_model=explicit_model, operation="infill",
+        )
+        parsed = parse_infill_response(data, served=served, endpoint=used_path)
+        si_meta = parse_si_meta(data)
+        self._si_warnings.report(si_meta)
+        timings = data.get("timings") if isinstance(data.get("timings"), dict) else {}
+        usage = data.get("usage") if isinstance(data.get("usage"), dict) else {}
+        measured = _response_timings(timings, usage)
+        prompt_count = data.get("tokens_evaluated")
+        if prompt_count is None:
+            prompt_count = usage.get("prompt_tokens", timings.get("prompt_n"))
+        output_count = data.get("tokens_predicted")
+        if output_count is None:
+            output_count = usage.get("completion_tokens", timings.get("predicted_n"))
+        synthetic_usage = dict(usage)
+        if isinstance(prompt_count, int) and "prompt_tokens" not in synthetic_usage:
+            synthetic_usage["prompt_tokens"] = prompt_count
+        if isinstance(output_count, int) and "completion_tokens" not in synthetic_usage:
+            synthetic_usage["completion_tokens"] = output_count
+        telemetry = from_openai_compatible(
+            {**data, "timings": timings, "usage": synthetic_usage},
+            with_usage=bool(synthetic_usage),
+        )
+        finish: str | None = None
+        if parsed.finish_reason == "limit":
+            finish = "length"
+        elif parsed.finish_reason in ("eos", "stop"):
+            finish = "stop"
+        elif parsed.finish_reason in ("length", "content_filter"):
+            finish = parsed.finish_reason
+        self._call.response_meta = {
+            key: value
+            for key, value in (
+                ("endpoint", used_path),
+                ("finish_reason", finish),
+                ("done_reason", finish),
+                ("timings", measured),
+            )
+            if value is not None
+        }
+        activity_tracker.record_event(
+            "infill_outcome",
+            provider=PROVIDER_ID,
+            summary=json.dumps(
+                {
+                    "model": served,
+                    "endpoint": used_path,
+                    "chars": len(parsed.text),
+                    "finish_reason": parsed.finish_reason,
+                },
+                sort_keys=True,
+            ),
+            model=served,
+            endpoint=used_path,
+            chars=len(parsed.text),
+        )
+        if si_meta is not None:
+            if si_meta.request_id is not None:
+                self._call.response_meta["upstream_request_id"] = si_meta.request_id
+            if si_meta.counts_from_backend is not None:
+                self._call.response_meta["token_counts_from_backend"] = si_meta.counts_from_backend
+        response = SonderInferenceResponse(
+            text=parsed.text,
+            model=served,
+            tier=request.tier or PROVIDER_ID,
+            duration_ms=int((time.monotonic() - started) * 1000),
+            tokens_in=optional_token_count(prompt_count, "prompt token count"),
+            tokens_out=optional_token_count(output_count, "completion token count"),
+            telemetry=telemetry,
+            timings=measured,
+            finish_reason=finish,
+            upstream_request_id=si_meta.request_id if si_meta is not None else None,
+        )
+        default_registry().observe_inference(PROVIDER_ID, telemetry)
+        return response
+
     def _infill_here(
         self,
         request: CodeInfillRequest,
@@ -5144,6 +5417,7 @@ class SonderInferenceGateway(OpenAICompatibleGateway):
             settings, timeout, context, model=model, explicit_model=explicit_model,
         )
         self._check_liveness(context, phase="before infill call")
+        self._enforce_remote_model_consent(snap.document, model, context)
         if not fim_supported(snap.document, model=model):
             raise UnsupportedProviderFeature(
                 "code infill is not supported by sonder-inference at %s "
@@ -5156,37 +5430,61 @@ class SonderInferenceGateway(OpenAICompatibleGateway):
                 "sonder-inference at %s does not serve requested infill model %r"
                 % (settings.display_base_url, model)
             )
-        body = build_completions_payload(
-            model, request.prefix, request.suffix, max_tokens=request.max_tokens,
-            temperature=request.temperature, stop=request.stop,
-        )
-        tune_request(body, None, snap.document, self._env)
-        with trust_scope(settings.ca_bundle):
-            try:
-                data = self._post(COMPLETIONS_PATH, body, cfg, timeout, context=context)
-            except InvalidInput as exc:
-                # Only a refusal that names the suffix field means "no FIM on
-                # /v1/completions"; any other 400 is the caller's own error.
-                if isinstance(exc, UnsupportedProviderFeature) or not suffix_unsupported(str(exc)):
-                    raise
-                self._check_liveness(context, phase="before infill fallback")
-                fallback = build_infill_payload(
-                    model, request.prefix, request.suffix, max_tokens=request.max_tokens,
-                    temperature=request.temperature, stop=request.stop,
+        if request.prefer_infill_endpoint or bool(request.extra):
+            infill_body = build_infill_payload(
+                model,
+                request.prefix,
+                request.suffix,
+                max_tokens=request.max_tokens,
+                temperature=request.temperature,
+                stop=request.stop,
+                extra=request.extra,
+            )
+            tune_request(infill_body, None, snap.document, self._env)
+            infill_body.pop("chat_template_kwargs", None)
+            with trust_scope(settings.ca_bundle):
+                infill_data, used_path = self._post_infill_v1_with_legacy_fallback(
+                    infill_body, cfg, timeout, context=context,
                 )
-                tune_request(fallback, None, snap.document, self._env)
-                fallback_data = self._post(INFILL_PATH, fallback, cfg, timeout, context=context)
-                self._check_liveness(context, phase="during infill call")
-                fallback_served = self._check_served_model(
-                    fallback_data, explicit_model=explicit_model, operation="infill",
-                )
-                result = parse_infill_response(fallback_data, served=fallback_served)
-            else:
-                self._check_liveness(context, phase="during infill call")
-                served = self._check_served_model(
-                    data, explicit_model=explicit_model, operation="infill",
-                )
-                result = parse_completions_response(data, served=served)
+            self._check_liveness(context, phase="during infill call")
+            infill_served = self._check_served_model(
+                infill_data, explicit_model=explicit_model, operation="infill",
+            )
+            result = parse_infill_response(
+                infill_data, served=infill_served, endpoint=used_path,
+            )
+        else:
+            body = build_completions_payload(
+                model, request.prefix, request.suffix, max_tokens=request.max_tokens,
+                temperature=request.temperature, stop=request.stop,
+            )
+            tune_request(body, None, snap.document, self._env)
+            with trust_scope(settings.ca_bundle):
+                try:
+                    data = self._post(COMPLETIONS_PATH, body, cfg, timeout, context=context)
+                except InvalidInput as exc:
+                    # Only a refusal that names the suffix field means "no FIM on
+                    # /v1/completions"; any other 400 is the caller's own error.
+                    if isinstance(exc, UnsupportedProviderFeature) or not suffix_unsupported(str(exc)):
+                        raise
+                    self._check_liveness(context, phase="before infill fallback")
+                    fallback = build_infill_payload(
+                        model, request.prefix, request.suffix, max_tokens=request.max_tokens,
+                        temperature=request.temperature, stop=request.stop,
+                    )
+                    tune_request(fallback, None, snap.document, self._env)
+                    fallback_data = self._post(INFILL_PATH, fallback, cfg, timeout, context=context)
+                    self._check_liveness(context, phase="during infill call")
+                    fallback_served = self._check_served_model(
+                        fallback_data, explicit_model=explicit_model, operation="infill",
+                    )
+                    result = parse_infill_response(fallback_data, served=fallback_served)
+                else:
+                    self._check_liveness(context, phase="during infill call")
+                    served = self._check_served_model(
+                        data, explicit_model=explicit_model, operation="infill",
+                    )
+                    result = parse_completions_response(data, served=served)
         activity_tracker.record_event(
             "infill_outcome",
             provider=PROVIDER_ID,
@@ -5203,19 +5501,49 @@ class SonderInferenceGateway(OpenAICompatibleGateway):
 
     def infill(
         self,
-        request: CodeInfillRequest,
+        request: CodeInfillRequest | None = None,
         context: OperationContext | None = None,
+        *,
+        input_prefix: str | None = None,
+        input_suffix: str | None = None,
+        input_extra: Sequence[Mapping[str, str]] = (),
+        max_tokens: int = DEFAULT_INFILL_MAX_TOKENS,
+        temperature: float | None = None,
+        stop: Sequence[str] = (),
+        model: str | None = None,
+        tier: str = DEFAULT_INFILL_TIER,
+        prefer_infill_endpoint: bool = False,
     ) -> CodeInfillResponse:
-        """Fill the middle between ``request.prefix`` and ``request.suffix``.
+        """Fill the middle between ``prefix`` and ``suffix``.
 
-        Capability-gated: the bound model (explicit ``request.model``, else the
-        ``request.tier`` model) must be served by an endpoint that advertises
-        ``fim``.  Posts ``/v1/completions`` with ``suffix``; when the server
-        refuses that field it retries once on ``/infill``.  Never falls back to
-        another model.
+        Accepts either a :class:`CodeInfillRequest` or direct keyword arguments
+        (``input_prefix`` / ``input_suffix`` / ``input_extra``), which route
+        first-class to ``POST /v1/infill`` (falling back to ``/infill`` on
+        404/405/501) so multi-file ``input_extra`` and FIM boundary tokens are
+        assembled natively by ``sonder-infer`` rather than BPE-split under
+        ``/v1/completions`` ``parse_special=false``.
         """
-        if not isinstance(request, CodeInfillRequest):
+        if request is None and (input_prefix is not None or input_suffix is not None):
+            if isinstance(stop, (str, bytes)) or not isinstance(stop, Sequence):
+                raise InvalidInput("sonder-inference infill stop must be a sequence of strings")
+            try:
+                request = CodeInfillRequest(
+                    prefix="" if input_prefix is None else input_prefix,
+                    suffix="" if input_suffix is None else input_suffix,
+                    max_tokens=max_tokens,
+                    temperature=temperature,
+                    stop=tuple(stop),
+                    model=model,
+                    tier=tier,
+                    extra=tuple(input_extra) if isinstance(input_extra, Sequence) and not isinstance(input_extra, (str, bytes, bytearray)) else input_extra,  # type: ignore[arg-type]
+                    prefer_infill_endpoint=True,
+                )
+            except ValueError as exc:
+                raise InvalidInput(str(exc)) from None
+        elif not isinstance(request, CodeInfillRequest):
             raise InvalidInput("sonder-inference infill requires a CodeInfillRequest")
+        elif prefer_infill_endpoint and not request.prefer_infill_endpoint:
+            request = replace(request, prefer_infill_endpoint=True)
         resolved_context = (
             context
             if context is not None

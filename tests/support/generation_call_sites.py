@@ -1198,7 +1198,7 @@ _ENTRIES = [
      "/v1/chat/completions", 1, CHOKE, _LABEL),
     ("sonder_runtime/adapters/inference/residency_feedback.py", "record_dispatched_context",
      "/v1/completions", 1, CHOKE, _LABEL),
-    ("sonder_runtime/adapters/inference/si_infill.py", "<module>", "/infill", 1, CHOKE,
+    ("sonder_runtime/adapters/inference/si_infill.py", "<module>", "/infill", 2, CHOKE,
      _INFILL_PATH),
     ("sonder_runtime/adapters/inference/si_infill.py", "<module>", "/v1/completions", 1, CHOKE,
      _INFILL_PATH),
