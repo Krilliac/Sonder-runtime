@@ -72,9 +72,11 @@ _SKIP_BEFORE_SEP = frozenset(" \t\r\n\v\f'\"`\\")
 _CRED_KEY_NAMES = frozenset({
     "pw", "pwd", "pass", "passwd", "password", "passphrase", "token", "secret",
     "credential", "credentials",
-    "apikey", "authkey", "secretkey", "accesskey", "privatekey", "clientsecret",
-    "authsecret", "webhooksecret", "signingkey", "encryptionkey", "masterkey",
-    "sessionkey",
+    "apikey", "apisecret", "authkey", "authtoken", "secretkey", "accesskey",
+    "accesstoken", "privatekey", "clientsecret", "authsecret", "webhooksecret",
+    "signingkey", "encryptionkey", "masterkey", "sessionkey", "sessiontoken",
+    "refreshtoken", "idtoken", "bearertoken", "secretaccesskey",
+    "awssecretaccesskey",
 })
 _CRED_KEY_SEGMENTS = frozenset({
     "pw", "pwd", "pass", "passwd", "password", "passphrase", "token", "secret",
@@ -82,8 +84,20 @@ _CRED_KEY_SEGMENTS = frozenset({
 })
 _CRED_KEY_PREFIXES = frozenset({
     "api", "auth", "secret", "access", "private", "client",
-    "signing", "encryption", "master", "session",
+    "signing", "encryption", "master", "session", "refresh", "bearer", "id",
+    "webhook",
 })
+_CRED_KEY_SUFFIXES = frozenset({"key", "token", "secret"})
+_SPLIT_TOKEN_PREFIXES: tuple[str, ...] = (
+    "github_pat_", "ghp_", "gho_", "ghu_", "ghs_", "ghr_",
+    "glpat-", "gocspx-", "xoxb-", "xoxa-", "xoxp-", "xoxr-", "xoxs-",
+    "sk_live_", "rk_live_", "sk_test_", "rk_test_",
+    "sk-", "hf_", "npm_", "pypi-", "ya29.",
+)
+_SPLIT_TOKEN_BODY_CHARS = frozenset(
+    "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_-"
+)
+_MAX_SPLIT_TOKEN_CHECKS = 16
 _SAFE_TARGET_RE = re.compile(r"(?<![/\\A-Za-z0-9_.-])([A-Za-z0-9][A-Za-z0-9._-]{0,58}\.(?:py|ts|tsx|js|jsx|cpp|hpp|c|h|rs|go|toml|json|md|ps1|sh))(?![A-Za-z0-9_.-])")
 _TOKEN_RE = re.compile(r"[a-z0-9]+")
 
@@ -464,7 +478,16 @@ def _is_credential_key(raw_token: str) -> bool:
     parts = [part for part in _CRED_SPLIT_RE.split(token) if part]
     if any(part in _CRED_KEY_SEGMENTS for part in parts):
         return True
-    return len(parts) >= 2 and parts[-1] == "key" and parts[-2] in _CRED_KEY_PREFIXES
+    return len(parts) >= 2 and parts[-1] in _CRED_KEY_SUFFIXES and parts[-2] in _CRED_KEY_PREFIXES
+
+
+def _strip_combining_marks(text: str) -> str:
+    """NFKD-normalize and drop Unicode combining marks (strict O(N))."""
+    if text.isascii():
+        return text
+    return "".join(
+        ch for ch in unicodedata.normalize("NFKD", text) if not unicodedata.category(ch).startswith("M")
+    )
 
 
 def _has_ident_assignment(sample: str) -> bool:
@@ -477,12 +500,83 @@ def _has_ident_assignment(sample: str) -> bool:
         j = pos - 1
         while j >= floor and sample[j] in _SKIP_BEFORE_SEP:
             j -= 1
-        end = j + 1
-        while j >= floor and sample[j] in _ASCII_IDENT_CHARS:
-            j -= 1
+        tokens: list[str] = []
+        matched = False
+        for _ in range(3):
+            end = j + 1
+            while j >= floor and sample[j] in _ASCII_IDENT_CHARS:
+                j -= 1
+            if end == j + 1:
+                break
+            tokens.append(sample[j + 1 : end])
+            if len(tokens) == 1 and _is_credential_key(tokens[0]):
+                matched = True
+                break
+            if len(tokens) == 2 and _is_credential_key(f"{tokens[1]}_{tokens[0]}"):
+                matched = True
+                break
+            if len(tokens) == 3 and _is_credential_key(f"{tokens[2]}_{tokens[1]}_{tokens[0]}"):
+                matched = True
+                break
+            ws_start = j
+            while j >= floor and sample[j] in (" ", "\t"):
+                j -= 1
+            if j == ws_start:
+                break
         floor = pos + 1
-        if end > j + 1 and _is_credential_key(sample[j + 1 : end]):
+        if matched:
             return True
+    return False
+
+
+def _has_split_credential_token(sample: str) -> bool:
+    """Detect provider secret prefixes split across whitespace in strict O(N)."""
+    lowered = sample.lower()
+    if not any(prefix in lowered for prefix in _SPLIT_TOKEN_PREFIXES):
+        return False
+    n = len(sample)
+    redactor_calls = 0
+    for prefix in _SPLIT_TOKEN_PREFIXES:
+        plen = len(prefix)
+        pos = lowered.find(prefix, 0)
+        while pos >= 0:
+            if pos > 0 and sample[pos - 1].isalnum():
+                pos = lowered.find(prefix, pos + 1)
+                continue
+            i = pos + plen
+            body_limit = min(n, i + 128)
+            first_end = i
+            while first_end < body_limit and sample[first_end] in _SPLIT_TOKEN_BODY_CHARS:
+                first_end += 1
+            if first_end - i >= 6:
+                collapsed = [sample[pos:first_end]]
+                cursor = first_end
+                chunks = 1
+                total_body = first_end - i
+                while cursor < n and chunks < 8 and total_body < 128:
+                    ws = cursor
+                    while ws < n and sample[ws] in (" ", "\t"):
+                        ws += 1
+                    if ws == cursor or ws >= n or sample[ws] not in _SPLIT_TOKEN_BODY_CHARS:
+                        break
+                    cend = ws
+                    chunk_limit = min(n, ws + 128 - total_body)
+                    while cend < chunk_limit and sample[cend] in _SPLIT_TOKEN_BODY_CHARS:
+                        cend += 1
+                    chunk = sample[ws:cend]
+                    if len(chunk) < 4:
+                        break
+                    collapsed.append(chunk)
+                    total_body += len(chunk)
+                    cursor = cend
+                    chunks += 1
+                if total_body >= 16 and redactor_calls < _MAX_SPLIT_TOKEN_CHECKS:
+                    redactor_calls += 1
+                    if REDACTED in redact_text("".join(collapsed)):
+                        return True
+                pos = lowered.find(prefix, max(cursor, pos + plen))
+            else:
+                pos = lowered.find(prefix, max(first_end, pos + plen))
     return False
 
 
@@ -490,16 +584,21 @@ def has_credential_assignment(text: str) -> bool:
     """Detect credential-assignment shapes in strict O(N) time with zero backtracking."""
     if not isinstance(text, str) or not text:
         return False
-    samples: tuple[str, ...] = (text,)
+    variants: list[str] = [text]
     stripped = _strip_invisible(text, replace_with="")
     if stripped != text:
-        samples = (text, stripped)
-    for sample in samples:
+        variants.append(stripped)
+    decomposed = _strip_combining_marks(stripped)
+    if decomposed not in variants:
+        variants.append(decomposed)
+    for sample in variants:
         if _has_scheme_userinfo(sample):
             return True
         if "bearer" in sample.lower() and _BEARER_RE.search(sample):
             return True
         if _has_ident_assignment(sample):
+            return True
+        if _has_split_credential_token(sample):
             return True
     return False
 
@@ -510,7 +609,7 @@ def sanitize_prompt_candidate(
     secret_values: Iterable[str] = (),
 ) -> str:
     """Scrub secrets/paths and refuse candidates containing redacted markers."""
-    if not isinstance(text, str):
+    if not isinstance(text, str) or len(text) > MAX_PROMPT_CHARS * 4:
         return ""
     if has_credential_assignment(text):
         return ""
@@ -939,6 +1038,7 @@ class MarkovTransitionModel:
         half_life_days: float = DEFAULT_HALF_LIFE_DAYS,
         scope_id: str | None = None,
         project_boost: float = DEFAULT_PROJECT_BOOST,
+        allow_cross_project_prompts: bool = False,
     ) -> tuple[PromptPrediction, ...]:
         """Score learned follow-ups using half-life decay and scope blending."""
         if not self._entries:
@@ -997,6 +1097,8 @@ class MarkovTransitionModel:
                     scope_weight = 1.0
                     label = base_label
                 else:
+                    if not allow_cross_project_prompts:
+                        continue
                     scope_weight = DEFAULT_CROSS_PROJECT_WEIGHT
                     label = f"{base_label} [global]"
             else:
@@ -1055,6 +1157,7 @@ class MarkovTransitionModel:
         scope_id: str | None = None,
         project_boost: float = DEFAULT_CTW_PROJECT_BOOST,
         redactor: Callable[[str], str] | None = None,
+        allow_cross_project_prompts: bool = False,
     ) -> tuple[PromptPrediction, ...]:
         """Score candidates from the embedded Sparse-Dirichlet CTW model."""
         if not self.ctw.turn_counter:
@@ -1086,6 +1189,7 @@ class MarkovTransitionModel:
             half_life_days=hl_arg,
             scope_id=active_scope,
             project_boost=boost_arg,
+            allow_cross_project_prompts=allow_cross_project_prompts,
         )
         out: list[PromptPrediction] = []
         for item in raw_preds:
@@ -1247,6 +1351,7 @@ def predict_chain_next(
     half_life_days: float = DEFAULT_HALF_LIFE_DAYS,
     scope_id: str | None = None,
     project_boost: float = DEFAULT_PROJECT_BOOST,
+    allow_cross_project_prompts: bool = False,
 ) -> str | None:
     """Pure read-only one-hop follow-up lookup for a top prediction candidate."""
     if not candidate.prompt:
@@ -1272,6 +1377,7 @@ def predict_chain_next(
                 half_life_days=half_life_days,
                 scope_id=scope_id,
                 project_boost=project_boost,
+                allow_cross_project_prompts=allow_cross_project_prompts,
             )
         )
     pool.extend(predict_deterministic(hop_ctx, secret_values=secret_values))

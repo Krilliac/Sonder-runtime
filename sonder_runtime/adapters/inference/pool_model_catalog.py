@@ -257,7 +257,9 @@ def cached_model_capability_lines(pool: Any, *, limit: int = 12) -> list[str]:
     out = ["  cached model capabilities (healthy snapshots only):"]
     for model_name in shown:
         safe_name = "".join(
-            ch for ch in str(model_name) if unicodedata.category(ch) not in ("Cc", "Cf")
+            " " if unicodedata.category(ch) in ("Zl", "Zp") else ch
+            for ch in str(model_name)
+            if unicodedata.category(ch) not in ("Cc", "Cf")
         )
         entry = caps[model_name]
         origins_count = len(entry.get("origins") or ())

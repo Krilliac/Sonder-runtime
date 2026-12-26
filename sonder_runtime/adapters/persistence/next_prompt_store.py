@@ -13,6 +13,7 @@ from sonder_runtime.domain.next_prompt import (
     STORE_SCHEMA_V2,
     MarkovTransitionModel,
     TransitionEntry,
+    has_credential_assignment,
     sanitize_transition_prompt,
 )
 from sonder_runtime.domain.security.redaction import REDACTED
@@ -79,8 +80,10 @@ class JsonNextPromptStore:
     ) -> list[TransitionEntry]:
         safe_entries: list[TransitionEntry] = []
         for entry in model.entries()[: self._max_transitions]:
+            if has_credential_assignment(entry.prompt):
+                continue
             scrubbed = redactor.redact(entry.prompt)
-            if scrubbed != entry.prompt or REDACTED in scrubbed:
+            if scrubbed != entry.prompt or REDACTED in scrubbed or has_credential_assignment(scrubbed):
                 continue
             validated = sanitize_transition_prompt(scrubbed)
             if not validated:
@@ -105,11 +108,18 @@ class JsonNextPromptStore:
         if not isinstance(ctw, WorkflowPredictor):
             return WorkflowPredictor(redactor=redactor.redact)
         for name in ctw.templates:
+            if has_credential_assignment(name):
+                return WorkflowPredictor(redactor=redactor.redact)
             try:
                 scrubbed = redactor.redact(name)
             except Exception:  # noqa: BLE001 - fail closed on redactor errors
                 return WorkflowPredictor(redactor=redactor.redact)
-            if scrubbed != name or REDACTED in scrubbed or not sanitize_transition_prompt(scrubbed):
+            if (
+                scrubbed != name
+                or REDACTED in scrubbed
+                or has_credential_assignment(scrubbed)
+                or not sanitize_transition_prompt(scrubbed)
+            ):
                 return WorkflowPredictor(redactor=redactor.redact)
         return ctw
 

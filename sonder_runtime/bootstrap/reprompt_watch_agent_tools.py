@@ -8,6 +8,7 @@ from __future__ import annotations
 import json
 import threading
 import time
+from collections import OrderedDict
 from collections.abc import Callable, Mapping
 from pathlib import Path
 from typing import Any, Protocol, TypeVar
@@ -37,6 +38,9 @@ VALID_ACTIONS = frozenset({
 
 _DEFAULT_LOCK = threading.Lock()
 _DEFAULT_SERVICE: RePromptWakeupService | None = None
+_SCOPED_SERVICES: OrderedDict[str, RePromptWakeupService] = OrderedDict()
+_MAX_SCOPED_SERVICES = 64
+_MAX_SCOPE_KEY_CHARS = 128
 
 _F = TypeVar("_F", bound=Callable[..., object])
 
@@ -62,18 +66,100 @@ def _get_default_service() -> RePromptWakeupService:
         return _DEFAULT_SERVICE
 
 
+def _validate_scope_part(name: str, value: object) -> str:
+    if value is None:
+        return ""
+    if not isinstance(value, str):
+        raise ValueError(f"{name} must be a string")
+    cleaned = value.strip()
+    if len(cleaned) > _MAX_SCOPE_KEY_CHARS:
+        raise ValueError(f"{name} exceeds {_MAX_SCOPE_KEY_CHARS} chars")
+    if any(ord(ch) < 32 or ord(ch) == 127 for ch in cleaned):
+        raise ValueError(f"{name} contains invalid control characters")
+    return cleaned
+
+
+def _is_service_idle(svc: RePromptWakeupService) -> bool:
+    if svc.list_watches():
+        return False
+    if svc.pending_count() > 0:
+        return False
+    return not bool(svc.reprompt_status().get("armed"))
+
+
+def _get_service_for_scope(session_id: str = "", scope_id: str = "") -> RePromptWakeupService:
+    clean_session = _validate_scope_part("session_id", session_id)
+    clean_scope = _validate_scope_part("scope_id", scope_id)
+    if not clean_session and not clean_scope:
+        return _get_default_service()
+    key = f"{len(clean_session)}:{clean_session}|{len(clean_scope)}:{clean_scope}"
+    with _DEFAULT_LOCK:
+        existing = _SCOPED_SERVICES.get(key)
+        if existing is not None:
+            _SCOPED_SERVICES.move_to_end(key)
+            return existing
+    # Construct outside _DEFAULT_LOCK so watcher thread startup never blocks peers.
+    candidate = RePromptWakeupService(
+        workspace_root=Path.cwd(),
+        ci_runner=default_ci_runner,
+        task_status_lookup=default_task_status_lookup,
+        auto_start_watcher=False,
+    )
+    evicted: RePromptWakeupService | None = None
+    chosen: RePromptWakeupService
+    created = False
+    limit_hit = False
+    with _DEFAULT_LOCK:
+        existing = _SCOPED_SERVICES.get(key)
+        if existing is not None:
+            _SCOPED_SERVICES.move_to_end(key)
+            chosen = existing
+        else:
+            if len(_SCOPED_SERVICES) >= _MAX_SCOPED_SERVICES:
+                evict_key: str | None = None
+                for k, svc in _SCOPED_SERVICES.items():
+                    if _is_service_idle(svc):
+                        evict_key = k
+                        break
+                if evict_key is None:
+                    limit_hit = True
+                    chosen = candidate
+                else:
+                    evicted = _SCOPED_SERVICES.pop(evict_key)
+            if not limit_hit:
+                _SCOPED_SERVICES[key] = candidate
+                chosen = candidate
+                created = True
+    if evicted is not None:
+        evicted.close()
+    if limit_hit:
+        candidate.close()
+        raise RuntimeError("active scoped watch session limit reached")
+    if created:
+        chosen.start_watcher()
+    else:
+        candidate.close()
+    return chosen
+
+
 def reset_default_service_for_tests() -> None:
     global _DEFAULT_SERVICE
     with _DEFAULT_LOCK:
         if _DEFAULT_SERVICE is not None:
             _DEFAULT_SERVICE.close()
         _DEFAULT_SERVICE = None
+        scoped = list(_SCOPED_SERVICES.values())
+        _SCOPED_SERVICES.clear()
+    for svc in scoped:
+        svc.close()
 
 
 def run_reprompt_watch(
     arguments: Mapping[str, Any],
     *,
     service: RePromptWakeupService | None = None,
+    session_id: str | None = None,
+    scope_id: str | None = None,
 ) -> dict[str, Any]:
     """Execute one bounded ``reprompt_watch`` action with strict validation."""
     if not isinstance(arguments, Mapping):
@@ -85,7 +171,26 @@ def run_reprompt_watch(
     if action not in VALID_ACTIONS:
         return _error("invalid_arguments", f"unsupported action: {action}")
 
-    svc = service if service is not None else _get_default_service()
+    if service is not None:
+        svc = service
+    else:
+        try:
+            eff_session = (
+                _validate_scope_part("session_id", session_id)
+                if session_id is not None
+                else _validate_scope_part("session_id", arguments.get("session_id"))
+            )
+            eff_scope = (
+                _validate_scope_part("scope_id", scope_id)
+                if scope_id is not None
+                else _validate_scope_part("scope_id", arguments.get("scope_id"))
+            )
+        except ValueError as exc:
+            return _error("invalid_arguments", str(exc))
+        try:
+            svc = _get_service_for_scope(eff_session, eff_scope)
+        except RuntimeError:
+            return _error("limit_exceeded", "active scoped watch session limit reached")
     try:
         if action == "status":
             planner_info = svc.planner_forecast()
@@ -238,12 +343,17 @@ def run_reprompt_watch(
     except ValueError as exc:
         return _error("invalid_arguments", str(exc))
     except Exception as exc:  # noqa: BLE001
-        return _error("internal_error", f"{type(exc).__name__}: {exc}")
+        return _error("internal_error", f"internal error ({type(exc).__name__})")
 
 
-def native_reprompt_watch(arguments: Mapping[str, Any]) -> dict[str, Any]:
+def native_reprompt_watch(
+    arguments: Mapping[str, Any],
+    *,
+    session_id: str | None = None,
+    scope_id: str | None = None,
+) -> dict[str, Any]:
     """Native MCP transport wrapper for ``reprompt_watch``."""
-    result = run_reprompt_watch(arguments)
+    result = run_reprompt_watch(arguments, session_id=session_id, scope_id=scope_id)
     failed = not bool(result.get("ok"))
     return {
         "output": json.dumps(result, ensure_ascii=False),
@@ -273,6 +383,8 @@ def register(mcp: _McpServer, record: Callable[..., Any] | None) -> None:
         resume_prompt: str = "",
         watch_id: str = "",
         subgoal_id: str = "",
+        session_id: str = "",
+        scope_id: str = "",
         dependencies: dict[str, list[str]] | None = None,
     ) -> str:
         """Manage RePrompt continuation and async-wait wakeup watches (ci, task, file, timer)."""
@@ -291,6 +403,8 @@ def register(mcp: _McpServer, record: Callable[..., Any] | None) -> None:
             "resume_prompt": resume_prompt,
             "watch_id": watch_id,
             "subgoal_id": subgoal_id,
+            "session_id": session_id,
+            "scope_id": scope_id,
         }
         if dependencies is not None:
             args["dependencies"] = dependencies

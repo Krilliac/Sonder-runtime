@@ -69,25 +69,24 @@ def _has_credential_token(text: str) -> bool:
         n = len(tok)
         if not n:
             continue
-        last_invalid = -1
-        for i, ch in enumerate(tok):
-            if ch not in _KEY_TOKEN_CHARS:
-                last_invalid = i
         start = 0
         while start < n:
+            if tok[start] not in _KEY_TOKEN_CHARS:
+                start += 1
+                continue
             if (
-                (
-                    tok.startswith("sk-", start)
-                    or tok.startswith("hf_", start)
-                    or tok.startswith("npm_", start)
-                )
-                and (n - (start + 3)) >= 16
-                and last_invalid < start + 3
+                tok.startswith("sk-", start)
+                or tok.startswith("hf_", start)
+                or tok.startswith("npm_", start)
             ):
-                return True
+                end = start + 3
+                while end < n and tok[end] in _KEY_TOKEN_CHARS:
+                    end += 1
+                if end - (start + 3) >= 16:
+                    return True
             sep = n
             for idx in range(start, n):
-                if tok[idx] in "-_":
+                if tok[idx] in "-_." or tok[idx] not in _KEY_TOKEN_CHARS:
                     sep = idx
                     break
             seg_len = sep - start
@@ -105,11 +104,9 @@ def _has_credential_token(text: str) -> bool:
                         has_digit = True
                 if all_aws and has_digit:
                     return True
-            elif seg_len >= 24 and tok.startswith("aiza", start) and (
-                last_invalid < start + 4
-                or all(tok[idx] in _KEY_TOKEN_CHARS for idx in range(start + 4, sep))
-            ):
-                return True
+            elif seg_len >= 24 and tok.startswith("aiza", start):
+                if all(tok[idx] in _KEY_TOKEN_CHARS for idx in range(start + 4, sep)):
+                    return True
             start = sep + 1
     return False
 
@@ -435,6 +432,8 @@ class WorkflowPredictor:
             _check(name.casefold() not in self._ids and self._register(name))
         self._root = _Node(None, 0, "", 0)
         self._projects: dict[str, _Node] = {}
+        self._scope_templates: dict[str, set[int]] = {}
+        self._unscoped_templates: set[int] = set()
         self._leaves: OrderedDict[_Node, None] = OrderedDict()
         self.node_count = 1
         self._cost = _NODE.size
@@ -621,6 +620,22 @@ class WorkflowPredictor:
             node.total += increment
         return ratio
 
+    def _is_foreign_only(
+        self,
+        idx: int,
+        scope: str,
+        now: float,
+        half: float | None,
+    ) -> bool:
+        del now, half  # membership is exact and invariant to query half_life_days
+        if not scope:
+            return False
+        if idx in self._scope_templates.get(scope, ()):
+            return False
+        if idx in self._unscoped_templates:
+            return False
+        return any(idx in tmpl_set for proj_scope, tmpl_set in self._scope_templates.items() if proj_scope != scope)
+
     def _forecast(
         self,
         edges: tuple[int, ...],
@@ -629,6 +644,8 @@ class WorkflowPredictor:
         half: float | None,
         boost: float,
         forbidden: tuple[str, ...],
+        *,
+        allow_cross_project_prompts: bool = False,
     ) -> Forecast:
         global_path = self._path(edges, "")
         p = self._vector(global_path, now, None, half, boost)
@@ -637,9 +654,12 @@ class WorkflowPredictor:
             active_path = self._path(edges, scope)
             p = self._vector(active_path, now, p, half, boost)
         ids = range(len(self._names))
-        if forbidden or self.redactor is not None:
+        isolate_scopes = bool(scope and not allow_cross_project_prompts)
+        if forbidden or self.redactor is not None or isolate_scopes:
             chosen: list[int] = []
             for i in sorted(ids, key=p.__getitem__, reverse=True):
+                if isolate_scopes and self._is_foreign_only(i, scope, now, half):
+                    continue
                 if not _blocked(self._names[i], forbidden, self.redactor):
                     chosen.append(i)
                     if len(chosen) == 3:
@@ -711,6 +731,10 @@ class WorkflowPredictor:
         if key not in self._ids and not self._register(text):
             return False
         y = self._ids[key]
+        if scope:
+            self._scope_templates.setdefault(scope, set()).add(y)
+        else:
+            self._unscoped_templates.add(y)
         paths = [self._path(edges, "")]
         if scope:
             paths.append(self._path(edges, scope))
@@ -828,6 +852,7 @@ class WorkflowPredictor:
         scope_id: str | None = None,
         project_boost: float | None = None,
         footer: bool = False,
+        allow_cross_project_prompts: bool = False,
     ) -> tuple[CTWPromptCandidate, ...]:
         """Score top-k CTW candidates; ``footer=True`` enforces ``footer_eligible``."""
         if not self.turn_counter:
@@ -847,19 +872,22 @@ class WorkflowPredictor:
                 half,
                 boost,
                 forbidden,
+                allow_cross_project_prompts=allow_cross_project_prompts,
             )
         except (TypeError, ValueError, OverflowError):
             return ()
         if footer and (not forecast.footer_eligible or limit < len(forecast.top)):
             return ()
         order: Sequence[int] = forecast.top[:limit]
+        isolate_scopes = bool(scope and not allow_cross_project_prompts)
         if limit > 3 and not footer:
             order = nlargest(
                 min(5, limit),
                 (
                     i
                     for i, name in enumerate(self._names)
-                    if not _blocked(name, forbidden, self.redactor)
+                    if not (isolate_scopes and self._is_foreign_only(i, scope, now, half))
+                    and not _blocked(name, forbidden, self.redactor)
                 ),
                 key=forecast.probabilities.__getitem__,
             )
@@ -890,6 +918,7 @@ class WorkflowPredictor:
         *,
         secret_values: Iterable[str] = (),
         now_ts: float | None = None,
+        allow_cross_project_prompts: bool = False,
     ) -> tuple[str, ...]:
         """Return calibrated footer picks directly (bypasses heuristic merging)."""
         return tuple(
@@ -900,6 +929,7 @@ class WorkflowPredictor:
                 secret_values=secret_values,
                 now_ts=now_ts,
                 footer=True,
+                allow_cross_project_prompts=allow_cross_project_prompts,
             )
         )
 
@@ -933,6 +963,8 @@ class WorkflowPredictor:
         return bytes(body)
 
     def to_dict(self) -> dict[str, object]:
+        for name in self._names:
+            _check(bool(sanitize_ctw_prompt(name, redactor=self.redactor)))
         body = base64.b64encode(self._pack()).decode("ascii")
         obj: dict[str, object] = {
             "schema": CTW_SCHEMA,
@@ -1017,6 +1049,21 @@ class WorkflowPredictor:
             live = math.fsum(c.log_w(self.depth) for c in n.children.values())
             _check(n.log_split <= live + 1e-8 * (1.0 + abs(live)))
         self._leaves = OrderedDict((leaves[i + 1], None) for i in range(len(leaves)))
+        self._scope_templates = {
+            proj_scope: set(proj_node.counts.keys())
+            for proj_scope, proj_node in self._projects.items()
+        }
+        self._unscoped_templates = set()
+        for idx, root_cnt in self._root.counts.items():
+            other_eff = 0.0
+            for proj_node in self._projects.values():
+                if idx in proj_node.counts:
+                    other_eff += proj_node.counts[idx] * self._scale(
+                        proj_node, self._time, self.half_life_days
+                    )
+            root_eff = root_cnt * self._scale(self._root, self._time, self.half_life_days)
+            if other_eff < root_eff * (1.0 - 1e-6):
+                self._unscoped_templates.add(idx)
         self._cost = len(body)
         self.node_count = len(nodes)
 

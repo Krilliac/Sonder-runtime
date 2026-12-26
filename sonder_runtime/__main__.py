@@ -483,7 +483,25 @@ def cmd_next_prompt(args) -> int:
     raw_top_k = getattr(args, "top_k", None)
     top_k = 3 if raw_top_k is None else int(raw_top_k)
     if top_k < 1 or top_k > MAX_TOP_K:
-        print(f"error: --top-k must be between 1 and {MAX_TOP_K}", file=sys.stderr)
+        if getattr(args, "json", False):
+            print(
+                json.dumps(
+                    {
+                        "ok": False,
+                        "error": {
+                            "code": "invalid_arguments",
+                            "message": f"--top-k must be between 1 and {MAX_TOP_K}",
+                            "hint": f"pass --top-k with an integer from 1 to {MAX_TOP_K}",
+                        },
+                    },
+                    sort_keys=True,
+                    ensure_ascii=True,
+                    allow_nan=False,
+                ),
+                file=sys.stderr,
+            )
+        else:
+            print(f"error: --top-k must be between 1 and {MAX_TOP_K}", file=sys.stderr)
         return 2
     try:
         config = _load_config(args)
@@ -764,11 +782,29 @@ def cmd_migrate(args) -> int:
     if getattr(args, "adopt_epoch2", False) and args.store:
         # --store used to be accepted and silently ignored here, so an
         # operator scoping the command to one store still adopted every one.
-        print(
-            "--store cannot be combined with --adopt-epoch2: epoch adoption "
-            "always covers every domain database",
-            file=sys.stderr,
-        )
+        if getattr(args, "json", False):
+            print(
+                json.dumps(
+                    {
+                        "ok": False,
+                        "error": {
+                            "code": "invalid_arguments",
+                            "message": "--store cannot be combined with --adopt-epoch2",
+                            "hint": "omit --store when running with --adopt-epoch2",
+                        },
+                    },
+                    sort_keys=True,
+                    ensure_ascii=True,
+                    allow_nan=False,
+                ),
+                file=sys.stderr,
+            )
+        else:
+            print(
+                "--store cannot be combined with --adopt-epoch2: epoch adoption "
+                "always covers every domain database",
+                file=sys.stderr,
+            )
         return 2
     try:
         config = _load_config(args)

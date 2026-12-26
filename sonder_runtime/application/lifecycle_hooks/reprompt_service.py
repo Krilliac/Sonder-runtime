@@ -121,6 +121,109 @@ def _require_int_range(name: str, value: object, *, low: int, high: int) -> int:
     return value
 
 
+def _normalize_win_final_path(path_str: str) -> str:
+    """Strip Windows extended-length prefixes (``\\\\?\\`` / ``\\\\?\\UNC\\``)."""
+    if path_str[:8].upper() == "\\\\?\\UNC\\":
+        return "\\\\" + path_str[8:]
+    if path_str.startswith("\\\\?\\"):
+        return path_str[4:]
+    return path_str
+
+
+def _opened_fd_final_path(fd: int) -> tuple[str | None, bool, str]:
+    """Verify the opened descriptor itself is a non-reparse regular file and return its final path."""
+    if os.name == "nt":
+        try:
+            import ctypes
+            import ctypes.wintypes
+            import msvcrt
+
+            get_osfhandle = getattr(msvcrt, "get_osfhandle", None)
+            win_dll = getattr(ctypes, "WinDLL", None)
+            if not callable(get_osfhandle) or not callable(win_dll):
+                return None, False, "win32_api_unavailable"
+            handle = int(get_osfhandle(fd))
+            if handle in (-1, 0):
+                return None, False, "invalid_handle"
+
+            class _FileTime(ctypes.Structure):
+                _fields_ = [
+                    ("dwLowDateTime", ctypes.wintypes.DWORD),
+                    ("dwHighDateTime", ctypes.wintypes.DWORD),
+                ]
+
+            class _ByHandleFileInfo(ctypes.Structure):
+                _fields_ = [
+                    ("dwFileAttributes", ctypes.wintypes.DWORD),
+                    ("ftCreationTime", _FileTime),
+                    ("ftLastAccessTime", _FileTime),
+                    ("ftLastWriteTime", _FileTime),
+                    ("dwVolumeSerialNumber", ctypes.wintypes.DWORD),
+                    ("nFileSizeHigh", ctypes.wintypes.DWORD),
+                    ("nFileSizeLow", ctypes.wintypes.DWORD),
+                    ("nNumberOfLinks", ctypes.wintypes.DWORD),
+                    ("nFileIndexHigh", ctypes.wintypes.DWORD),
+                    ("nFileIndexLow", ctypes.wintypes.DWORD),
+                ]
+
+            kernel32 = win_dll("kernel32", use_last_error=True)
+            kernel32.GetFileInformationByHandle.argtypes = [
+                ctypes.wintypes.HANDLE,
+                ctypes.POINTER(_ByHandleFileInfo),
+            ]
+            kernel32.GetFileInformationByHandle.restype = ctypes.wintypes.BOOL
+            info = _ByHandleFileInfo()
+            if not kernel32.GetFileInformationByHandle(
+                ctypes.wintypes.HANDLE(handle), ctypes.byref(info)
+            ):
+                return None, False, "handle_info_failed"
+            reparse_attr = 0x400
+            dir_attr = 0x10
+            if info.dwFileAttributes & reparse_attr:
+                return None, False, "reparse_handle_refused"
+            if info.dwFileAttributes & dir_attr:
+                return None, False, "directory_handle_refused"
+
+            kernel32.GetFinalPathNameByHandleW.argtypes = [
+                ctypes.wintypes.HANDLE,
+                ctypes.wintypes.LPWSTR,
+                ctypes.wintypes.DWORD,
+                ctypes.wintypes.DWORD,
+            ]
+            kernel32.GetFinalPathNameByHandleW.restype = ctypes.wintypes.DWORD
+            cap = 1024
+            buf = ctypes.create_unicode_buffer(cap)
+            needed = int(
+                kernel32.GetFinalPathNameByHandleW(
+                    ctypes.wintypes.HANDLE(handle), buf, cap, 0
+                )
+            )
+            if needed == 0:
+                return None, False, "final_path_failed"
+            if needed >= cap:
+                if needed > 32768:
+                    return None, False, "final_path_too_long"
+                cap = needed + 1
+                buf = ctypes.create_unicode_buffer(cap)
+                needed = int(
+                    kernel32.GetFinalPathNameByHandleW(
+                        ctypes.wintypes.HANDLE(handle), buf, cap, 0
+                    )
+                )
+                if needed == 0 or needed >= cap:
+                    return None, False, "final_path_failed"
+            return _normalize_win_final_path(buf.value), True, ""
+        except (OSError, ValueError, ImportError):
+            return None, False, "handle_check_error"
+    proc_fd = f"/proc/self/fd/{fd}"
+    if os.path.exists(proc_fd):
+        try:
+            return os.path.realpath(proc_fd), True, ""
+        except OSError:
+            return None, False, "proc_fd_failed"
+    return None, True, ""
+
+
 def _probe_confined_file(
     workspace_root: Path,
     relpath: str,
@@ -129,9 +232,13 @@ def _probe_confined_file(
     if not is_valid_relpath(relpath):
         return False, None, "invalid relative path"
     try:
-        ws_real = os.path.normcase(os.path.realpath(str(workspace_root)))
+        ws_real = os.path.normcase(
+            _normalize_win_final_path(os.path.realpath(str(workspace_root)))
+        )
         ws_prefix = ws_real if ws_real.endswith(os.sep) else ws_real + os.sep
-        target_real = os.path.normcase(os.path.realpath(os.path.join(ws_real, relpath)))
+        target_real = os.path.normcase(
+            _normalize_win_final_path(os.path.realpath(os.path.join(ws_real, relpath)))
+        )
     except OSError:
         return False, None, "unresolvable"
     if not target_real.startswith(ws_prefix):
@@ -155,6 +262,15 @@ def _probe_confined_file(
         st = os.fstat(fd)
         if not stat.S_ISREG(st.st_mode):
             return False, None, "not_regular_file"
+        final_path, ok, err_reason = _opened_fd_final_path(fd)
+        if not ok:
+            return False, None, err_reason
+        if final_path is not None:
+            resolved_handle = os.path.normcase(
+                _normalize_win_final_path(os.path.realpath(final_path))
+            )
+            if not resolved_handle.startswith(ws_prefix):
+                return False, None, "opened handle escapes workspace"
         return True, (int(st.st_size), int(st.st_mtime_ns)), ""
     except OSError:
         return False, None, "stat_failed"
@@ -206,8 +322,12 @@ class RePromptWakeupService:
         self._watches: dict[str, _WatchState] = {}
         self._polling_watch_ids: set[str] = set()
         self._mailbox: deque[WakeupMessage] = deque()
+        self._mailbox_meta: dict[str, tuple[int, int, int, str, bool, bool]] = {}
         self._seen_wakeup_ids: OrderedDict[str, None] = OrderedDict()
         self._inflight_wakeup_id: str | None = None
+        self._root_epoch = 0
+        self._dag_epoch = 0
+        self._cancel_epoch = 0
         self._steer_seq = 0
         self._bound_facade: Any | None = None
         self._bound_turn_id: str | None = None
@@ -236,9 +356,45 @@ class RePromptWakeupService:
     def hooks(self) -> LifecycleHookRegistry:
         return self._hooks
 
+    def _purge_mailbox_locked(
+        self,
+        predicate: Callable[[WakeupMessage, tuple[int, int, int, str, bool, bool]], bool],
+    ) -> int:
+        kept: deque[WakeupMessage] = deque()
+        removed = 0
+        for msg in self._mailbox:
+            meta = self._mailbox_meta.get(
+                msg.wakeup_id,
+                (self._root_epoch, self._dag_epoch, self._cancel_epoch, "", False, msg.kind == "file"),
+            )
+            if predicate(msg, meta):
+                removed += 1
+                self._mailbox_meta.pop(msg.wakeup_id, None)
+                if self._inflight_wakeup_id == msg.wakeup_id:
+                    self._inflight_wakeup_id = None
+            else:
+                kept.append(msg)
+        self._mailbox = kept
+        return removed
+
     def set_workspace_root(self, path: Path | str | None) -> None:
         with self._lock:
             self._workspace_root = Path(path) if path else None
+            self._root_epoch += 1
+            stale_ids = [
+                wid for wid, state in self._watches.items() if state.spec.kind == "file"
+            ]
+            for wid in stale_ids:
+                self._watches.pop(wid, None)
+                self._auto_watch_ids.discard(wid)
+                if self._dag is not None:
+                    self._dag.release(wid)
+            stale_set = set(stale_ids)
+            self._purge_mailbox_locked(
+                lambda msg, meta: meta[5]
+                or msg.kind == "file"
+                or (bool(msg.watch_id) and msg.watch_id in stale_set)
+            )
 
     def get_workspace_root(self) -> Path | None:
         with self._lock:
@@ -408,11 +564,18 @@ class RePromptWakeupService:
     def cancel(self) -> dict[str, object]:
         with self._lock:
             self._tracker.cancel()
+            self._cancel_epoch += 1
+            removed_auto_ids = set(self._auto_watch_ids)
             for wid in tuple(self._auto_watch_ids):
                 self._watches.pop(wid, None)
                 if self._dag is not None:
                     self._dag.release(wid)
             self._auto_watch_ids.clear()
+            self._purge_mailbox_locked(
+                lambda msg, meta: msg.kind == "reprompt"
+                or meta[4]
+                or (bool(msg.watch_id) and msg.watch_id in removed_auto_ids)
+            )
             self._planner_context = ()
             self._last_ci_action = None
             self._last_retry_used = False
@@ -541,6 +704,17 @@ class RePromptWakeupService:
         """Install a validated bounded ``SubgoalDag`` (rejects cycles via Kahn)."""
         dag = SubgoalDag(dependencies)
         with self._lock:
+            self._dag_epoch += 1
+            old_dag_ids = {
+                wid for wid, state in self._watches.items() if state.spec.subgoal_id
+            }
+            for wid in old_dag_ids:
+                self._watches.pop(wid, None)
+                self._auto_watch_ids.discard(wid)
+            self._purge_mailbox_locked(
+                lambda msg, meta: bool(meta[3])
+                or (bool(msg.watch_id) and msg.watch_id in old_dag_ids)
+            )
             self._dag = dag
             self._planner_context = ()
             self._last_ci_action = None
@@ -551,6 +725,17 @@ class RePromptWakeupService:
 
     def clear_dag(self) -> None:
         with self._lock:
+            self._dag_epoch += 1
+            old_dag_ids = {
+                wid for wid, state in self._watches.items() if state.spec.subgoal_id
+            }
+            for wid in old_dag_ids:
+                self._watches.pop(wid, None)
+                self._auto_watch_ids.discard(wid)
+            self._purge_mailbox_locked(
+                lambda msg, meta: bool(meta[3])
+                or (bool(msg.watch_id) and msg.watch_id in old_dag_ids)
+            )
             self._dag = None
             self._planner_context = ()
             self._last_ci_action = None
@@ -821,6 +1006,7 @@ class RePromptWakeupService:
 
     def cancel_watch(self, watch_id: str) -> int:
         with self._lock:
+            self._cancel_epoch += 1
             if watch_id == "all":
                 removed_ids = list(self._watches)
                 self._watches.clear()
@@ -828,11 +1014,13 @@ class RePromptWakeupService:
                 if self._dag is not None:
                     for wid in removed_ids:
                         self._dag.release(wid)
+                self._purge_mailbox_locked(lambda msg, _meta: bool(msg.watch_id))
                 return len(removed_ids)
             removed = self._watches.pop(watch_id, None) is not None
             self._auto_watch_ids.discard(watch_id)
             if removed and self._dag is not None:
                 self._dag.release(watch_id)
+            self._purge_mailbox_locked(lambda msg, _meta: msg.watch_id == watch_id)
             return 1 if removed else 0
 
     def list_watches(self) -> tuple[dict[str, object], ...]:
@@ -841,7 +1029,14 @@ class RePromptWakeupService:
 
     # -- Evaluation & Two-Phase Mailbox --------------------------------------
 
-    def _enqueue_locked(self, msg: WakeupMessage) -> bool:
+    def _enqueue_locked(
+        self,
+        msg: WakeupMessage,
+        *,
+        subgoal_id: str = "",
+        is_auto: bool = False,
+        is_file: bool | None = None,
+    ) -> bool:
         if msg.wakeup_id in self._seen_wakeup_ids:
             return False
         if len(self._mailbox) >= _MAX_MAILBOX:
@@ -850,6 +1045,14 @@ class RePromptWakeupService:
         while len(self._seen_wakeup_ids) > _MAX_SEEN_WAKEUPS:
             self._seen_wakeup_ids.popitem(last=False)
         self._mailbox.append(msg)
+        self._mailbox_meta[msg.wakeup_id] = (
+            self._root_epoch,
+            self._dag_epoch,
+            self._cancel_epoch,
+            subgoal_id,
+            bool(is_auto),
+            (msg.kind == "file") if is_file is None else bool(is_file),
+        )
         return True
 
     def _project_steering(self, facade: Any, turn_id: str, msg: WakeupMessage) -> None:
@@ -867,12 +1070,15 @@ class RePromptWakeupService:
         ts = self._now(now)
         emitted: list[WakeupMessage] = []
         to_steer: list[tuple[Any, str, WakeupMessage]] = []
-        due_probes: list[tuple[str, WaitWatchSpec, int, Path | None]] = []
+        due_probes: list[tuple[str, WaitWatchSpec, int, Path | None, int, int, int]] = []
 
         with self._lock:
             ci_runner = self._ci_runner
             task_lookup = self._task_status_lookup
             ws_root = self._workspace_root
+            snap_root_epoch = self._root_epoch
+            snap_dag_epoch = self._dag_epoch
+            snap_cancel_epoch = self._cancel_epoch
             for watch_id in list(self._watches):
                 state = self._watches.get(watch_id)
                 if state is None or watch_id in self._polling_watch_ids:
@@ -891,7 +1097,12 @@ class RePromptWakeupService:
                         summary=self._scrub(f"{spec.kind} watch {spec.watch_id} expired"),
                         created_at=ts,
                     )
-                    if self._enqueue_locked(msg):
+                    if self._enqueue_locked(
+                        msg,
+                        subgoal_id=spec.subgoal_id,
+                        is_auto=(watch_id in self._auto_watch_ids),
+                        is_file=(spec.kind == "file"),
+                    ):
                         self._watches.pop(watch_id, None)
                         self._auto_watch_ids.discard(watch_id)
                         if self._dag is not None and spec.subgoal_id:
@@ -926,7 +1137,12 @@ class RePromptWakeupService:
                                     summary=self._scrub(dag_upd.message.summary),
                                     created_at=dag_upd.message.created_at,
                                 )
-                        if self._enqueue_locked(msg):
+                        if self._enqueue_locked(
+                            msg,
+                            subgoal_id=spec.subgoal_id,
+                            is_auto=(watch_id in self._auto_watch_ids),
+                            is_file=False,
+                        ):
                             self._watches.pop(watch_id, None)
                             self._auto_watch_ids.discard(watch_id)
                             emitted.append(msg)
@@ -939,21 +1155,31 @@ class RePromptWakeupService:
                     continue
 
                 self._polling_watch_ids.add(watch_id)
-                due_probes.append((watch_id, spec, state.empty_seen_polls, ws_root))
+                due_probes.append(
+                    (
+                        watch_id,
+                        spec,
+                        state.empty_seen_polls,
+                        ws_root,
+                        snap_root_epoch,
+                        snap_dag_epoch,
+                        snap_cancel_epoch,
+                    )
+                )
 
         # Run external probes strictly OUTSIDE self._lock.
-        probe_results: list[tuple[str, str, object]] = []
-        for watch_id, spec, empty_seen, probe_ws in due_probes:
+        probe_results: list[tuple[str, str, object, int, int, int]] = []
+        for watch_id, spec, empty_seen, probe_ws, p_root_ep, p_dag_ep, p_cancel_ep in due_probes:
             try:
                 if spec.kind == "ci":
                     if ci_runner is None:
-                        probe_results.append((watch_id, "skip", None))
+                        probe_results.append((watch_id, "skip", None, p_root_ep, p_dag_ep, p_cancel_ep))
                         continue
                     try:
                         raw_json = ci_runner(spec.repo, spec.branch, 10)
                     except Exception as exc:  # noqa: BLE001
                         logger.debug("ci watch poll failed: %s", type(exc).__name__)
-                        probe_results.append((watch_id, "error", None))
+                        probe_results.append((watch_id, "error", None, p_root_ep, p_dag_ep, p_cancel_ep))
                         continue
                     verdict, summary, counts = evaluate_ci_runs_json(
                         raw_json,
@@ -998,37 +1224,47 @@ class RePromptWakeupService:
                                 triage_info = triage.as_dict()
                         except (ValueError, TypeError, OverflowError):
                             triage_info = None
-                    probe_results.append((watch_id, "ci", (verdict, summary, counts, triage_info)))
+                    probe_results.append(
+                        (watch_id, "ci", (verdict, summary, counts, triage_info), p_root_ep, p_dag_ep, p_cancel_ep)
+                    )
                 elif spec.kind == "task":
                     if task_lookup is None:
-                        probe_results.append((watch_id, "skip", None))
+                        probe_results.append((watch_id, "skip", None, p_root_ep, p_dag_ep, p_cancel_ep))
                         continue
                     try:
                         status = task_lookup(spec.task_id)
                     except Exception as exc:  # noqa: BLE001
                         logger.debug("task watch poll failed: %s", type(exc).__name__)
-                        probe_results.append((watch_id, "error", None))
+                        probe_results.append((watch_id, "error", None, p_root_ep, p_dag_ep, p_cancel_ep))
                         continue
-                    probe_results.append((watch_id, "task", status))
+                    probe_results.append((watch_id, "task", status, p_root_ep, p_dag_ep, p_cancel_ep))
                 elif spec.kind == "file":
                     if probe_ws is None:
-                        probe_results.append((watch_id, "skip", None))
+                        probe_results.append((watch_id, "skip", None, p_root_ep, p_dag_ep, p_cancel_ep))
                         continue
-                    probe_results.append((watch_id, "file", _probe_confined_file(probe_ws, spec.relpath)))
+                    probe_results.append(
+                        (watch_id, "file", _probe_confined_file(probe_ws, spec.relpath), p_root_ep, p_dag_ep, p_cancel_ep)
+                    )
             except Exception as exc:  # noqa: BLE001
                 logger.debug("watch probe error: %s", type(exc).__name__)
-                probe_results.append((watch_id, "error", None))
+                probe_results.append((watch_id, "error", None, p_root_ep, p_dag_ep, p_cancel_ep))
 
         # Re-acquire lock to commit probe outcomes atomically.
         with self._lock:
-            for watch_id, kind, result in probe_results:
+            for watch_id, kind, result, p_root_ep, p_dag_ep, p_cancel_ep in probe_results:
                 self._polling_watch_ids.discard(watch_id)
                 state = self._watches.get(watch_id)
                 if state is None:
                     continue  # cancelled while probing
+                spec = state.spec
+                if kind == "file" and p_root_ep != self._root_epoch:
+                    continue  # workspace root changed while probing
+                if spec.subgoal_id and p_dag_ep != self._dag_epoch:
+                    continue  # DAG replaced while probing
+                if p_cancel_ep != self._cancel_epoch:
+                    continue  # cancel epoch advanced while probing
                 state.last_poll_at = ts
                 state.poll_count += 1
-                spec = state.spec
                 pending_msg: WakeupMessage | None = None
                 dag_successful: bool | None = None
                 dag_failure_advice = ""
@@ -1158,7 +1394,12 @@ class RePromptWakeupService:
                                 dag_failure_advice or "watch completed without verified success",
                                 release=True,
                             )
-                    if self._enqueue_locked(candidate_msg):
+                    if self._enqueue_locked(
+                        candidate_msg,
+                        subgoal_id=spec.subgoal_id,
+                        is_auto=(watch_id in self._auto_watch_ids),
+                        is_file=(spec.kind == "file"),
+                    ):
                         self._watches.pop(watch_id, None)
                         self._auto_watch_ids.discard(watch_id)
                         emitted.append(candidate_msg)
@@ -1191,6 +1432,7 @@ class RePromptWakeupService:
             if self._mailbox[0].wakeup_id != wakeup_id:
                 return False
             self._mailbox.popleft()
+            self._mailbox_meta.pop(wakeup_id, None)
             if self._inflight_wakeup_id == wakeup_id:
                 self._inflight_wakeup_id = None
             return True

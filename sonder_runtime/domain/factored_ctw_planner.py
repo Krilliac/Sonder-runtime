@@ -711,6 +711,21 @@ class FactoredFrontierCtwPlanner:
             node.counts, node.total = counts, sum(counts)
             node.distinct = sum(bool(v) for v in counts)
             _require(node.total <= _LIMIT and (k == 0 or node.total > 0))
+            if node.total == 0:
+                _require(e == 0.0 and ec == 0.0 and s == 0.0 and sc == 0.0)
+            else:
+                if self.expanded:
+                    min_p = 0.75 / ((node.total + 1) * _K)
+                else:
+                    turns_est = max(node.total, 1)
+                    # Note: self.turns is _root.total (populated at k == 0).
+                    g_root = self._root.total if k > 0 else node.total
+                    min_base = (1.0 / _K) * (2.0 / (g_root + 1)) * (4.0 / (g_root + 6)) * (1.0 / (g_root + 8))
+                    min_p = (4.0 / (turns_est + 4)) * min_base
+                lower_bound = node.total * math.log(min_p)
+                slack = 1e-6 * (1.0 + abs(lower_bound))
+                _require(e >= lower_bound - slack)
+                _require(node.depth == DEPTH or s >= lower_bound - slack)
             nodes.append(node)
         _require(set(ranked) == set(range(1, len(ranked) + 1)))
         _require(set(ranked.values()) == {n for n in nodes[1:] if not n.children})

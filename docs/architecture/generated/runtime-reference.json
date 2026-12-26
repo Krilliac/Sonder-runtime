@@ -1,6 +1,6 @@
 {
   "capabilities": {
-    "catalog_digest": "974faf6aaf1fd3610bc6985f8bdd879948a2d48564f0e370598f0534bb81cc9e",
+    "catalog_digest": "94bdf1832cd8200fd64a27d2f5518d265987fffb3a07be56ca3596d898c40abf",
     "operational": {
       "compute": {
         "configured_peer_count": "integer",
@@ -84,7 +84,7 @@
     "schema": "sonder-runtime-capability-reference-v1",
     "sdk": {
       "authorization": "runtime-evaluated",
-      "catalog_digest": "974faf6aaf1fd3610bc6985f8bdd879948a2d48564f0e370598f0534bb81cc9e",
+      "catalog_digest": "94bdf1832cd8200fd64a27d2f5518d265987fffb3a07be56ca3596d898c40abf",
       "mcp_versions": [
         "2025-11-25",
         "2025-06-18",
@@ -7664,6 +7664,16 @@
               "resume_prompt": {
                 "default": "",
                 "title": "Resume Prompt",
+                "type": "string"
+              },
+              "scope_id": {
+                "default": "",
+                "title": "Scope Id",
+                "type": "string"
+              },
+              "session_id": {
+                "default": "",
+                "title": "Session Id",
                 "type": "string"
               },
               "subgoal_id": {
@@ -19065,6 +19075,18 @@
           "type": "str"
         },
         {
+          "default": "",
+          "name": "session_id",
+          "required": false,
+          "type": "str"
+        },
+        {
+          "default": "",
+          "name": "scope_id",
+          "required": false,
+          "type": "str"
+        },
+        {
           "default": null,
           "name": "dependencies",
           "required": false,
@@ -24420,7 +24442,7 @@
     "schemas": 4,
     "tools": 278
   },
-  "digest": "8ca8d2436f37c4d4a7f4290eb5e920fcf9d8909d27c4e5e0e6d18cc7e002162b",
+  "digest": "598d73aeb9c1fe46969f206c2223172da3cd75394a3465b38cdb1f7a4561c40b",
   "events": [
     {
       "name": "session.started",
@@ -28104,9 +28126,9 @@
   ],
   "schema": "sonder-runtime-document-reference-v1",
   "schemas": {
-    "catalog_digest": "974faf6aaf1fd3610bc6985f8bdd879948a2d48564f0e370598f0534bb81cc9e",
+    "catalog_digest": "94bdf1832cd8200fd64a27d2f5518d265987fffb3a07be56ca3596d898c40abf",
     "client": {
-      "digest": "974faf6aaf1fd3610bc6985f8bdd879948a2d48564f0e370598f0534bb81cc9e",
+      "digest": "94bdf1832cd8200fd64a27d2f5518d265987fffb3a07be56ca3596d898c40abf",
       "events": [
         {
           "name": "approval.denied",
@@ -38518,6 +38540,16 @@
               "resume_prompt": {
                 "default": "",
                 "title": "Resume Prompt",
+                "type": "string"
+              },
+              "scope_id": {
+                "default": "",
+                "title": "Scope Id",
+                "type": "string"
+              },
+              "session_id": {
+                "default": "",
+                "title": "Session Id",
                 "type": "string"
               },
               "subgoal_id": {
@@ -49396,6 +49428,16 @@
                 "title": "Resume Prompt",
                 "type": "string"
               },
+              "scope_id": {
+                "default": "",
+                "title": "Scope Id",
+                "type": "string"
+              },
+              "session_id": {
+                "default": "",
+                "title": "Session Id",
+                "type": "string"
+              },
               "subgoal_id": {
                 "default": "",
                 "title": "Subgoal Id",
@@ -59561,6 +59603,16 @@
                   "title": "Resume Prompt",
                   "type": "string"
                 },
+                "scope_id": {
+                  "default": "",
+                  "title": "Scope Id",
+                  "type": "string"
+                },
+                "session_id": {
+                  "default": "",
+                  "title": "Session Id",
+                  "type": "string"
+                },
                 "subgoal_id": {
                   "default": "",
                   "title": "Subgoal Id",
@@ -69356,6 +69408,16 @@
           "resume_prompt": {
             "default": "",
             "title": "Resume Prompt",
+            "type": "string"
+          },
+          "scope_id": {
+            "default": "",
+            "title": "Scope Id",
+            "type": "string"
+          },
+          "session_id": {
+            "default": "",
+            "title": "Session Id",
             "type": "string"
           },
           "subgoal_id": {

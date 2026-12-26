@@ -60,6 +60,7 @@ class NextPromptService:
         ctw_project_boost: float | None = None,
         clock: Callable[[], float] | None = None,
         factored_planner: P4ConformalCtwPlanner | None = None,
+        allow_cross_project_prompts: bool = False,
     ) -> None:
         self._store = store
         self._redactor = redactor
@@ -71,6 +72,7 @@ class NextPromptService:
             else None
         )
         self._clock = clock
+        self._allow_cross_project_prompts = bool(allow_cross_project_prompts)
         self._factored_planner = (
             factored_planner if factored_planner is not None else P4ConformalCtwPlanner()
         )
@@ -175,6 +177,7 @@ class NextPromptService:
                     half_life_days=self._half_life_days,
                     scope_id=scope_id,
                     project_boost=self._project_boost,
+                    allow_cross_project_prompts=self._allow_cross_project_prompts,
                 )
             )
             learned.extend(
@@ -191,6 +194,7 @@ class NextPromptService:
                         else model.ctw.boost
                     ),
                     redactor=self._redactor,
+                    allow_cross_project_prompts=self._allow_cross_project_prompts,
                 )
             )
         merged = merge_and_dedupe(deterministic, learned, top_k=MAX_TOP_K, secret_values=secrets)
@@ -210,6 +214,7 @@ class NextPromptService:
                 half_life_days=self._half_life_days,
                 scope_id=scope_id,
                 project_boost=self._project_boost,
+                allow_cross_project_prompts=self._allow_cross_project_prompts,
             )
             if preview and (
                 not sanitize_prompt_candidate(preview, secret_values=secrets)
@@ -252,6 +257,7 @@ class NextPromptService:
             safe_ctx,
             secret_values=secrets,
             now_ts=self._now(),
+            allow_cross_project_prompts=self._allow_cross_project_prompts,
         )
         return tuple(
             text
@@ -276,6 +282,8 @@ class NextPromptService:
         if self._store is None:
             return False
         secrets = tuple(v for v in secret_values if isinstance(v, str) and v.strip())
+        if not self._passes_redactor(next_prompt):
+            return False
         safe_prompt = sanitize_transition_prompt(next_prompt, secret_values=secrets)
         if not safe_prompt or not self._passes_redactor(safe_prompt):
             return False

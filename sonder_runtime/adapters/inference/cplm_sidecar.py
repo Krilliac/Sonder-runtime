@@ -54,6 +54,22 @@ _REPARSE_ATTR = 0x400
 _BOOL_TRUE = frozenset({"1"})
 _BOOL_FALSE = frozenset({"0"})
 _HEX_LOWER = frozenset("0123456789abcdef")
+_DTYPE_ITEMSIZE: dict[str, int] = {
+    "BOOL": 1,
+    "U8": 1,
+    "I8": 1,
+    "U16": 2,
+    "I16": 2,
+    "F16": 2,
+    "BF16": 2,
+    "U32": 4,
+    "I32": 4,
+    "F32": 4,
+    "U64": 8,
+    "I64": 8,
+    "F64": 8,
+}
+_MAX_TENSOR_BYTES = 16 * 1024 * 1024 * 1024  # 16 GiB sanity cap per tensor
 
 
 def _is_sha256_hex(value: object) -> bool:
@@ -84,7 +100,18 @@ def _expected_novel_lex_gate_width(
     return 12 + (3 if use_skip_bigram else 2)
 
 
-def _parse_data_offsets(value: object) -> tuple[int, int] | None:
+def _safe_tname(name: str) -> str:
+    import unicodedata
+
+    cleaned = "".join(
+        " " if unicodedata.category(ch) in ("Zl", "Zp") else ch
+        for ch in name
+        if unicodedata.category(ch) not in ("Cc", "Cf")
+    )
+    return cleaned[:128]
+
+
+def _parse_data_offsets(value: object, *, allow_empty: bool = False) -> tuple[int, int] | None:
     if not isinstance(value, list) or len(value) != 2:
         return None
     start, end = value[0], value[1]
@@ -94,7 +121,7 @@ def _parse_data_offsets(value: object) -> tuple[int, int] | None:
         or not isinstance(start, int)
         or not isinstance(end, int)
         or start < 0
-        or end <= start
+        or (end < start if allow_empty else end <= start)
     ):
         return None
     return start, end
@@ -527,6 +554,75 @@ def validate_cplm_header(
                     f"(dirichlet={use_dirichlet}, mkn={use_mkn}, skip={use_skip_bigram}, "
                     f"rich={use_rich_lex_gate}), got {_format_shape(shape)}"
                 )
+
+    # Validate dtype, shape, data_offsets, exact byte span, file extent, and
+    # non-overlap for EVERY tensor entry (including legacy csr_v1/dense_v1).
+    spans: list[tuple[int, int, str]] = []
+    for tname, tentry in header.items():
+        if tname == "__metadata__" or not isinstance(tname, str) or not isinstance(tentry, Mapping):
+            continue
+        safe_name = _safe_tname(tname)
+        if use_novel_lex is True and lex_format == "rans_v1" and tname == RANS_V1_TENSOR_NAME:
+            # Detailed rANS checks run in _validate_rans_v1 below; still track valid span.
+            r_offsets = _parse_data_offsets(tentry.get("data_offsets"))
+            if r_offsets is not None:
+                spans.append((r_offsets[0], r_offsets[1], safe_name))
+            continue
+        dtype_raw = tentry.get("dtype")
+        itemsize = _DTYPE_ITEMSIZE.get(dtype_raw) if isinstance(dtype_raw, str) else None
+        if itemsize is None:
+            errors.append(f"{safe_name} has invalid dtype")
+        raw_shape = tentry.get("shape")
+        t_shape: tuple[int, ...] | None = None
+        if isinstance(raw_shape, list) and raw_shape and all(
+            isinstance(d, int) and not isinstance(d, bool) and d >= 0 for d in raw_shape
+        ):
+            t_shape = tuple(raw_shape)
+        numel: int | None = None
+        if t_shape is None:
+            errors.append(f"{safe_name} has invalid shape")
+        else:
+            prod = 1
+            for dim_val in t_shape:
+                if dim_val == 0:
+                    prod = 0
+                    break
+                prod *= dim_val
+                if prod > _MAX_TENSOR_BYTES:
+                    prod = -1
+                    break
+            if prod < 0:
+                errors.append(f"{safe_name} shape product exceeds byte sanity cap")
+            else:
+                numel = prod
+        allow_empty = numel == 0
+        offsets = _parse_data_offsets(tentry.get("data_offsets"), allow_empty=allow_empty)
+        if offsets is None:
+            errors.append(f"{safe_name} has invalid data_offsets")
+        else:
+            start, end = offsets
+            span = end - start
+            if itemsize is not None and numel is not None:
+                expected_bytes = numel * itemsize
+                if span != expected_bytes:
+                    errors.append(
+                        f"{safe_name} data_offsets span ({span}) != shape*dtype ({expected_bytes})"
+                    )
+            if span > _MAX_TENSOR_BYTES:
+                errors.append(f"{safe_name} exceeds byte sanity cap")
+            if header_len is not None and file_size is not None and 8 + header_len + end > file_size:
+                errors.append(f"{safe_name} data_offsets exceed file size")
+            if end > start:
+                spans.append((start, end, safe_name))
+    spans.sort()
+    for prev_idx in range(len(spans) - 1):
+        p_start, p_end, p_name = spans[prev_idx]
+        c_start, _c_end, c_name = spans[prev_idx + 1]
+        if p_end > c_start:
+            errors.append(
+                f"overlapping tensor data_offsets between {p_name} [{p_start}, {p_end}) "
+                f"and {c_name} [{c_start}, ...)"
+            )
 
     summary: dict[str, object] = {
         "dim": dim,
