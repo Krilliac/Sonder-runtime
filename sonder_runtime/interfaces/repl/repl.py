@@ -251,6 +251,14 @@ def _active_doctor_owner() -> object | None:
     return server
 
 
+def _try_server_attr(srv, name: str, default=None):
+    """Safely probe an optional attribute across ``_LegacyRuntimeProxy``."""
+    try:
+        return getattr(srv, name)
+    except (AttributeError, DependencyUnavailable):
+        return default
+
+
 def _try_active_task_ledger(srv, *, project=""):
     """Safely probe ``active_task_ledger`` across ``_LegacyRuntimeProxy``."""
     try:
@@ -1179,7 +1187,7 @@ def _run_catalogued(line, cmd):
         return "refused %s: %s" % (cmd, exc)
     if parsed:
         tool, kwargs = parsed
-        handler = getattr(server, tool, None)
+        handler = _try_server_attr(server, tool, None)
         if callable(handler):
             # A successful /login is the REPL's authenticated session. Thread
             # it through catalogue-dispatched tools that explicitly accept a
@@ -1440,7 +1448,7 @@ def _unselectable_tier_reason(name):
         available = _selectable_tiers()
         if not name or name not in server.TIERS or name in available:
             return ""
-        if name in getattr(server, "CLOUD_TIERS", ()):
+        if name in _try_server_attr(server, "CLOUD_TIERS", ()):
             # One copy of the wording: the console explains a refusal exactly
             # the way the chat turn it prevents would have.
             message = server._cloud_disabled_message()
@@ -1448,7 +1456,7 @@ def _unselectable_tier_reason(name):
             message = ""
         return ModelSelectionFacade.withheld_reason(
             name, configured=server.TIERS, available=available,
-            cloud_tiers=getattr(server, "CLOUD_TIERS", ()),
+            cloud_tiers=_try_server_attr(server, "CLOUD_TIERS", ()),
             cloud_disabled_message=message,
         )
     except Exception:
@@ -3834,7 +3842,7 @@ def _model_listing(tier, active_model, tiers, installed, width):
     reasons = {}
     for name in sorted(set(server.TIERS).difference(tiers)):
         reason = _unselectable_tier_reason(name) or "unavailable"
-        if name in getattr(server, "CLOUD_TIERS", ()) and "SONDER_ALLOW_CLOUD" in reason:
+        if name in _try_server_attr(server, "CLOUD_TIERS", ()) and "SONDER_ALLOW_CLOUD" in reason:
             # The listing is a footnote, not the refusal: the full sentence
             # is what ``/model cloud-code`` (and the turn) still answers.
             reason = "cloud off %s SONDER_ALLOW_CLOUD=1 to opt in (prompts then leave this machine)" % S.g("sep")
@@ -4217,7 +4225,7 @@ def main(*, machine_output=False):
             )
 
             _kv_opt_in = os.environ.get("SONDER_KV_PREFIX_PREWARM_OPT_IN", "").strip() == "1"
-            _kv_model_id = str(getattr(server, "active_model_id", "") or os.environ.get("SONDER_MODEL", ""))
+            _kv_model_id = str(_try_server_attr(server, "active_model_id", "") or os.environ.get("SONDER_MODEL", ""))
             _kv_sink = _GatewayKvPrefixSink(
                 enabled=_kv_opt_in,
                 scope_id=_kv_scope_sha256(_kv_scope),
@@ -6407,7 +6415,7 @@ def main(*, machine_output=False):
                 indicator = _begin_chat_turn()
                 from sonder_runtime.application.chat import stream_sink as _repl_stream_sink
                 expose_repl_reasoning = bool(
-                    getattr(server, "reasoning_exposure_enabled", lambda: False)()
+                    _try_server_attr(server, "reasoning_exposure_enabled", lambda: False)()
                 )
                 repl_live = _make_repl_live_stream(
                     indicator, expose_reasoning=expose_repl_reasoning,
