@@ -234,6 +234,10 @@ class NextPromptService:
         kv_revoked = False
         active_hook = kv_hook if kv_hook is not None else self._kv_prefix_hook
         active_scope = scope if scope is not None else self._kv_prefix_scope
+        if active_hook is not None and active_scope is None:
+            raise PermissionError(
+                "PackScope is required to reset session when a KV prefix hook is active"
+            )
         if active_hook is not None and active_scope is not None:
             active_hook.revoke_now(active_scope)
             kv_revoked = True

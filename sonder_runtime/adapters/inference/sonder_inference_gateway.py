@@ -76,6 +76,7 @@ from ...application.context import (
     current_task_id,
     local_owner_context,
 )
+from ...application.observability.prediction_reprompt_status import scrub_doctor_text
 from ...application.observability.trace_context import child_context, format_traceparent
 from ...application.ports.code_infill import (
     DEFAULT_INFILL_MAX_TOKENS,
@@ -2251,6 +2252,36 @@ class TreeDraftVerifyProjection:
         }
 
 
+@dataclass(frozen=True, slots=True)
+class PrefixCoalescerProjection:
+    """Closed typed projection of SI ``prefix_coalescer`` diagnostics (Wave-15T)."""
+
+    coalesced_groups: int
+    coalesced_followers: int
+    coalesced_tokens_saved: int
+    coalesce_fallbacks_timeout: int
+    coalesce_fallbacks_producer_failed: int
+    coalescer_active_groups: int
+    active_slots: int = 0
+    producer_slots: int = 0
+    held_follower_slots: int = 0
+    has_role_breakdown: bool = False
+
+    def to_dict(self) -> dict[str, object]:
+        return {
+            "coalesced_groups": self.coalesced_groups,
+            "coalesced_followers": self.coalesced_followers,
+            "coalesced_tokens_saved": self.coalesced_tokens_saved,
+            "coalesce_fallbacks_timeout": self.coalesce_fallbacks_timeout,
+            "coalesce_fallbacks_producer_failed": self.coalesce_fallbacks_producer_failed,
+            "coalescer_active_groups": self.coalescer_active_groups,
+            "active_slots": self.active_slots,
+            "producer_slots": self.producer_slots,
+            "held_follower_slots": self.held_follower_slots,
+            "has_role_breakdown": self.has_role_breakdown,
+        }
+
+
 def _as_nonneg_int(val: object) -> int | None:
     if type(val) is int and val >= 0:
         return val
@@ -2388,7 +2419,9 @@ def parse_batch_planner_preemption(
     last_used_spill = last_used_spill_raw if type(last_used_spill_raw) is bool else None
     last_action_raw = raw.get("last_preemption_victim_action", raw.get("last_victim_action"))
     last_victim_action = (
-        last_action_raw[:64] if isinstance(last_action_raw, str) and last_action_raw else None
+        scrub_doctor_text(last_action_raw)[:64]
+        if isinstance(last_action_raw, str) and last_action_raw
+        else None
     )
     return BatchPlannerPreemptionProjection(
         active_preemptions=active,
@@ -2420,7 +2453,7 @@ def parse_moe_routing_truncation(
     if raw is None:
         return None
     schema_raw = raw.get("schema", raw.get("schema_version", ""))
-    schema = schema_raw[:128] if isinstance(schema_raw, str) else ""
+    schema = scrub_doctor_text(schema_raw)[:128] if isinstance(schema_raw, str) else ""
     truncated_raw = raw.get("truncated", False)
     if type(truncated_raw) is not bool:
         return None
@@ -2500,7 +2533,7 @@ def parse_model_footprints(
         if not isinstance(fp, Mapping):
             continue
         raw_id = item.get("id", item.get("model", item.get("name", "")))
-        model_id = raw_id[:256] if isinstance(raw_id, str) else ""
+        model_id = scrub_doctor_text(raw_id)[:256] if isinstance(raw_id, str) else ""
         ram = _as_nonneg_int(fp.get("ram")) if fp.get("ram") is not None else None
         vram = _as_nonneg_int(fp.get("vram")) if fp.get("vram") is not None else None
         out.append(ModelFootprintProjection(model_id=model_id, ram_bytes=ram, vram_bytes=vram))
@@ -2672,14 +2705,133 @@ def parse_tree_draft_verify(
     )
 
 
+_PREFIX_COALESCER_BASE_KEYS: tuple[str, ...] = (
+    "coalesced_groups",
+    "coalesced_followers",
+    "coalesced_tokens_saved",
+    "coalesce_fallbacks_timeout",
+    "coalesce_fallbacks_producer_failed",
+    "coalescer_active_groups",
+)
+_PREFIX_COALESCER_ROLE_KEYS: tuple[str, ...] = (
+    "active_slots",
+    "producer_slots",
+    "held_follower_slots",
+)
+
+
+def _as_nonneg_safe_int(val: object) -> int | None:
+    if type(val) is int and 0 <= val <= _JS_SAFE_INT_MAX:
+        return val
+    return None
+
+
+def _scrub_bounded_model_id(raw_id: str, *, limit: int = 128) -> str:
+    cleaned = scrub_doctor_text(raw_id)
+    ascii_only = "".join(ch for ch in cleaned if 32 <= ord(ch) <= 126)
+    return ascii_only.strip()[:limit]
+
+
+def parse_prefix_coalescer(
+    document: Mapping[str, object] | None,
+) -> PrefixCoalescerProjection | None:
+    """Parse optional SI ``prefix_coalescer`` diagnostics counters (Wave-15T).
+
+    Supports both Wave-15T 9-key payloads (with ``active_slots``,
+    ``producer_slots``, ``held_follower_slots``) and legacy 6-key/7-key
+    payloads without role breakdown. Tolerates relaxed-atomic in-flight reads
+    (no cross-counter equality enforced).
+    """
+    raw = _select_decode_diagnostics_field(document, "prefix_coalescer")
+    if raw is None:
+        return None
+    present_any = any(k in raw for k in _PREFIX_COALESCER_BASE_KEYS) or any(
+        k in raw for k in _PREFIX_COALESCER_ROLE_KEYS
+    )
+    if not present_any:
+        return None
+    base_vals: dict[str, int] = {}
+    for key in _PREFIX_COALESCER_BASE_KEYS:
+        val_raw = raw.get(key)
+        if val_raw is None:
+            if key in raw:
+                return None
+            base_vals[key] = 0
+        else:
+            parsed = _as_nonneg_safe_int(val_raw)
+            if parsed is None:
+                return None
+            base_vals[key] = parsed
+    role_parsed: dict[str, int | None] = {}
+    for key in _PREFIX_COALESCER_ROLE_KEYS:
+        val_raw = raw.get(key)
+        if val_raw is None:
+            if key in raw:
+                return None
+            role_parsed[key] = None
+        else:
+            parsed = _as_nonneg_safe_int(val_raw)
+            if parsed is None:
+                return None
+            role_parsed[key] = parsed
+    has_role = all(role_parsed[key] is not None for key in _PREFIX_COALESCER_ROLE_KEYS)
+    return PrefixCoalescerProjection(
+        coalesced_groups=base_vals["coalesced_groups"],
+        coalesced_followers=base_vals["coalesced_followers"],
+        coalesced_tokens_saved=base_vals["coalesced_tokens_saved"],
+        coalesce_fallbacks_timeout=base_vals["coalesce_fallbacks_timeout"],
+        coalesce_fallbacks_producer_failed=base_vals["coalesce_fallbacks_producer_failed"],
+        coalescer_active_groups=base_vals["coalescer_active_groups"],
+        active_slots=(role_parsed["active_slots"] or 0) if has_role else 0,
+        producer_slots=(role_parsed["producer_slots"] or 0) if has_role else 0,
+        held_follower_slots=(role_parsed["held_follower_slots"] or 0) if has_role else 0,
+        has_role_breakdown=has_role,
+    )
+
+
+def parse_cplm_q8_projection_bytes(
+    document: Mapping[str, object] | None,
+) -> int | None:
+    """Parse validated non-negative safe int ``cplm.q8_projection_bytes`` when present."""
+    raw = _select_decode_diagnostics_field(document, "cplm")
+    if raw is None or "q8_projection_bytes" not in raw:
+        return None
+    return _as_nonneg_safe_int(raw.get("q8_projection_bytes"))
+
+
 def summarize_decode_telemetry(
     document: Mapping[str, object] | None,
     *,
     source: str = "unavailable",
+    snapshot: HealthSnapshot | None = None,
 ) -> dict[str, Any]:
-    """Normalize SI ``fused_q8_lm_head`` & ``tree_draft_verify`` counters without probing."""
-    q8 = parse_fused_q8_lm_head(document)
-    tree = parse_tree_draft_verify(document)
+    """Normalize SI decode, coalescer, CPLM, and HealthSnapshot telemetry without probing."""
+    eff_snap: HealthSnapshot | None = snapshot
+    eff_doc: Mapping[str, object] | None = document
+    if eff_snap is None and eff_doc is not None:
+        eff_snap = HealthSnapshot(
+            base_url="",
+            state="ready",
+            detail="",
+            checked_at=datetime.now(timezone.utc),
+            checked_monotonic=0.0,
+            document=eff_doc,
+        )
+    elif eff_snap is not None and eff_doc is None:
+        eff_doc = eff_snap.document
+
+    q8 = parse_fused_q8_lm_head(eff_doc)
+    tree = parse_tree_draft_verify(eff_doc)
+    coalescer = parse_prefix_coalescer(eff_doc)
+    cplm_q8_bytes = parse_cplm_q8_projection_bytes(eff_doc)
+
+    bp_proj = eff_snap.batch_planner_preemption if eff_snap is not None else None
+    prefix_checkpoint_malformed = (
+        bool(eff_snap.prefix_checkpoint_malformed) if eff_snap is not None else False
+    )
+    moe_proj = eff_snap.moe_routing_truncation if eff_snap is not None else None
+    raw_footprints = eff_snap.model_footprints if eff_snap is not None else ()
+
     q8_payload: dict[str, Any] | None = None
     if q8 is not None:
         q8_payload = {
@@ -2696,11 +2848,51 @@ def summarize_decode_telemetry(
         }
         if q8.enabled is not None:
             q8_payload["enabled"] = q8.enabled
+
+    bp_payload: dict[str, object] | None = None
+    if bp_proj is not None:
+        bp_payload = bp_proj.to_dict()
+        victim = bp_payload.get("last_victim_action")
+        if isinstance(victim, str):
+            bp_payload["last_victim_action"] = scrub_doctor_text(victim)[:64]
+
+    moe_payload: dict[str, object] | None = None
+    if moe_proj is not None:
+        moe_payload = moe_proj.to_dict()
+        schema_val = moe_payload.get("schema")
+        if isinstance(schema_val, str):
+            moe_payload["schema"] = scrub_doctor_text(schema_val)[:128]
+
+    footprints_payload: list[dict[str, object]] = [
+        {
+            "model_id": _scrub_bounded_model_id(fp.model_id),
+            "ram_bytes": fp.ram_bytes,
+            "vram_bytes": fp.vram_bytes,
+        }
+        for fp in raw_footprints[:_MAX_MODEL_FOOTPRINTS]
+    ]
+
+    available = bool(
+        q8_payload is not None
+        or tree is not None
+        or coalescer is not None
+        or cplm_q8_bytes is not None
+        or bp_payload is not None
+        or prefix_checkpoint_malformed
+        or moe_payload is not None
+        or footprints_payload
+    )
     return {
-        "available": bool(q8_payload is not None or tree is not None),
+        "available": available,
         "source": source,
         "fused_q8_lm_head": q8_payload,
         "tree_draft_verify": tree.to_dict() if tree is not None else None,
+        "prefix_coalescer": coalescer.to_dict() if coalescer is not None else None,
+        "cplm_q8_projection_bytes": cplm_q8_bytes,
+        "batch_planner_preemption": bp_payload,
+        "prefix_checkpoint_malformed": prefix_checkpoint_malformed,
+        "moe_routing_truncation": moe_payload,
+        "model_footprints": footprints_payload,
     }
 
 
@@ -3835,7 +4027,7 @@ class SonderInferenceGateway(OpenAICompatibleGateway):
             return summarize_decode_telemetry(health_payload, source="supplied")
         snap = self.cached_health()
         if snap is not None and isinstance(snap.document, Mapping):
-            return summarize_decode_telemetry(snap.document, source="cached")
+            return summarize_decode_telemetry(snap.document, source="cached", snapshot=snap)
         return summarize_decode_telemetry(None, source="unavailable")
 
     def probe_active_capabilities(
@@ -8044,12 +8236,15 @@ __all__ = [
     "native_tools_supported",
     "normalize_base_url",
     "parse_batch_planner_preemption",
+    "parse_cplm_q8_projection_bytes",
     "parse_fused_q8_lm_head",
     "parse_model_footprints",
     "parse_moe_routing_truncation",
     "parse_node_health_baselines",
+    "parse_prefix_coalescer",
     "parse_private_workers",
     "parse_tree_draft_verify",
+    "PrefixCoalescerProjection",
     "project_moe_routing_event",
     "read_ready_file",
     "rerank_supported",

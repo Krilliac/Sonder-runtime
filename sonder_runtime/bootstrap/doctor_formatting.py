@@ -332,6 +332,26 @@ def format_reprompt_prediction_doctor_summary(
                     tree_raw.get("total_attempts", 0),
                 )
             )
+        coalescer_raw = si_decode_raw.get("prefix_coalescer")
+        if isinstance(coalescer_raw, Mapping):
+            if coalescer_raw.get("has_role_breakdown") is True:
+                decode_parts.append(
+                    "coalescer=%s/%s/%s(groups=%s)"
+                    % (
+                        coalescer_raw.get("active_slots", 0),
+                        coalescer_raw.get("producer_slots", 0),
+                        coalescer_raw.get("held_follower_slots", 0),
+                        coalescer_raw.get("coalescer_active_groups", 0),
+                    )
+                )
+            else:
+                decode_parts.append(
+                    "coalescer_groups=%s"
+                    % (coalescer_raw.get("coalescer_active_groups", 0),)
+                )
+        cplm_q8_bytes = si_decode_raw.get("cplm_q8_projection_bytes")
+        if type(cplm_q8_bytes) is int and cplm_q8_bytes >= 0:
+            decode_parts.append("cplm_q8_bytes=%s" % (cplm_q8_bytes,))
         if decode_parts:
             lines.append("  SI Decode: " + " ".join(decode_parts))
     return "\n".join(_scrub_doctor_text(line) for line in lines)

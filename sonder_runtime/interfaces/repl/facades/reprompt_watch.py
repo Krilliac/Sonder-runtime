@@ -267,7 +267,7 @@ def render_reprompt_status(status: Mapping[str, object], *, as_json: bool = Fals
             f"  dag: ready={details.get('dag_ready_count', 0)} [{ready_label}] "
             f"blocked={details.get('dag_blocked_count', 0)}"
         )
-    return "\n".join(parts)
+    return "\n".join(scrub_doctor_text(line) for line in parts)
 
 
 def parse_github_repo_from_remote(remote_url: str) -> str:
@@ -312,19 +312,20 @@ def render_watch_status(watches: Sequence[Mapping[str, object]], *, as_json: boo
         return "watches: none active"
     lines = [f"watches ({len(watches)} active):"]
     for item in watches:
-        wid = str(item.get("watch_id") or "")
-        kind = str(item.get("kind") or "")
+        wid = scrub_doctor_text(str(item.get("watch_id") or ""))
+        raw_kind = str(item.get("kind") or "")
+        kind = scrub_doctor_text(raw_kind)
         detail = ""
-        if kind == "ci":
+        if raw_kind == "ci":
             detail = f"{item.get('repo')}@{item.get('branch')}"
-        elif kind == "task":
+        elif raw_kind == "task":
             detail = str(item.get("task_id") or "")
-        elif kind == "file":
+        elif raw_kind == "file":
             detail = str(item.get("relpath") or "")
-        elif kind == "timer":
+        elif raw_kind == "timer":
             detail = f"{item.get('delay_seconds')}s"
-        lines.append(f"  [{wid}] {kind}: {detail}")
-    return "\n".join(lines)
+        lines.append(f"  [{wid}] {kind}: {scrub_doctor_text(detail)}")
+    return "\n".join(scrub_doctor_text(line) for line in lines)
 
 
 __all__ = [

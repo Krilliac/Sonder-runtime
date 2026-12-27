@@ -12,7 +12,12 @@ import unicodedata
 from collections.abc import Mapping
 from typing import Any
 
-from sonder_runtime.domain.security.redaction import redact_text
+from sonder_runtime.domain.security.redaction import (
+    MAX_WALK_DEPTH,
+    MAX_WALK_ITEMS,
+    SENSITIVE_KEY,
+    redact_text,
+)
 
 PREDICTION_REPROMPT_STATUS_SCHEMA = "sonder.runtime.prediction_reprompt_status/1"
 W2_BUNDLE_LINK_SCHEMA = "orrery_w2_repack_bundle_link_v1"
@@ -128,17 +133,122 @@ def scrub_doctor_text(text: str) -> str:
     return cleaned
 
 
-def scrub_doctor_payload(value: Any) -> Any:
-    """Recursively scrub all string leaves in a JSON-like diagnostic payload."""
+MAX_SCRUB_DEPTH = MAX_WALK_DEPTH
+MAX_SCRUB_ITEMS = MAX_WALK_ITEMS
+_REDACTED_PLACEHOLDERS = frozenset({
+    "[redacted-secret]",
+    "[redacted]",
+    "[redacted-token]",
+    "[redacted-key]",
+})
+
+
+_EXTRA_SENSITIVE_KEY_RE = re.compile(
+    r"(?i)^(?:.*[_-]|.*(?-i:[a-z0-9](?=[A-Z])|[A-Z](?=[A-Z][a-z])))?"
+    r"(?:secret[_-]?access[_-]?key|passphrase|signing[_-]?key|"
+    r"encryption[_-]?key|master[_-]?key|access[_-]?key|auth[_-]?key)$"
+)
+
+
+def _is_sensitive_secret_key(key: str) -> bool:
+    """Return True when a mapping key names a secret-bearing field (canonical SENSITIVE_KEY + extras)."""
+    norm = key.strip()
+    if not norm:
+        return False
+    return (
+        SENSITIVE_KEY.match(norm) is not None
+        or _EXTRA_SENSITIVE_KEY_RE.match(norm) is not None
+    )
+
+
+def _redact_doctor_secret_leaf(value: Any) -> Any:
+    """Redact a non-container value under a sensitive key (matches ``redaction._redact_secret_leaf``)."""
+    if value is None or isinstance(value, bool):
+        return value
+    if isinstance(value, str):
+        stripped = value.strip()
+        if not stripped or stripped.lower() in _REDACTED_PLACEHOLDERS:
+            return value
+        return "[redacted-secret]"
+    if isinstance(value, (bytes, bytearray)) and not value:
+        return value
+    return "[redacted-secret]"
+
+
+def _scrub_doctor_payload_inner(
+    value: Any,
+    *,
+    redact_strings: bool,
+    depth: int,
+    budget: list[int],
+) -> Any:
+    budget[0] -= 1
+    if depth > MAX_SCRUB_DEPTH or budget[0] < 0:
+        return "[redacted-secret]"
+    if redact_strings and not isinstance(value, (Mapping, list, tuple)):
+        return _redact_doctor_secret_leaf(value)
     if isinstance(value, str):
         return scrub_doctor_text(value)
     if isinstance(value, Mapping):
-        return {str(k): scrub_doctor_payload(v) for k, v in value.items()}
+        out: dict[str, Any] = {}
+        for k, v in value.items():
+            if budget[0] < 0:
+                return "[redacted-secret]"
+            raw_key = str(k)
+            safe_key = scrub_doctor_text(raw_key)
+            child_redact = redact_strings or _is_sensitive_secret_key(raw_key)
+            if child_redact and not isinstance(v, (Mapping, list, tuple)):
+                budget[0] -= 1
+                if budget[0] < 0:
+                    return "[redacted-secret]"
+                out[safe_key] = _redact_doctor_secret_leaf(v)
+            else:
+                out[safe_key] = _scrub_doctor_payload_inner(
+                    v,
+                    redact_strings=child_redact,
+                    depth=depth + 1,
+                    budget=budget,
+                )
+        return out
     if isinstance(value, list):
-        return [scrub_doctor_payload(item) for item in value]
+        items: list[Any] = []
+        for item in value:
+            if budget[0] < 0:
+                return "[redacted-secret]"
+            items.append(
+                _scrub_doctor_payload_inner(
+                    item,
+                    redact_strings=redact_strings,
+                    depth=depth + 1,
+                    budget=budget,
+                )
+            )
+        return items
     if isinstance(value, tuple):
-        return [scrub_doctor_payload(item) for item in value]
+        t_items: list[Any] = []
+        for item in value:
+            if budget[0] < 0:
+                return "[redacted-secret]"
+            t_items.append(
+                _scrub_doctor_payload_inner(
+                    item,
+                    redact_strings=redact_strings,
+                    depth=depth + 1,
+                    budget=budget,
+                )
+            )
+        return t_items
     return value
+
+
+def scrub_doctor_payload(value: Any) -> Any:
+    """Recursively scrub mapping keys, secret-keyed values, and string leaves in a diagnostic payload."""
+    return _scrub_doctor_payload_inner(
+        value,
+        redact_strings=False,
+        depth=0,
+        budget=[MAX_SCRUB_ITEMS],
+    )
 
 
 def _safe_nonneg_int(
