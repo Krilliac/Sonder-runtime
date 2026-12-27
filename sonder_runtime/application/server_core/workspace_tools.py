@@ -348,15 +348,33 @@ def dispatch_scoped_task_tool(
             raise InvalidInput("max_fanout must be a positive integer")
         else:
             max_fanout = raw_fanout
+        raw_replan_count = values.pop("replan_count", None)
+        if raw_replan_count is None:
+            replan_count = 0
+        elif (
+            isinstance(raw_replan_count, bool)
+            or not isinstance(raw_replan_count, int)
+            or raw_replan_count < 0
+        ):
+            raise InvalidInput("replan_count must be a non-negative integer")
+        else:
+            replan_count = raw_replan_count
+        raw_revision = values.pop("revision", None)
+        if raw_revision is None:
+            revision = 0
+        elif isinstance(raw_revision, bool) or not isinstance(raw_revision, int) or raw_revision < 0:
+            raise InvalidInput("revision must be a non-negative integer")
+        else:
+            revision = raw_revision
         snapshot = service.task_ledger_snapshot(
             goal_id,
             max_fanout=max_fanout,
             account_scope=account_scope,
-            replan_count=values.pop("replan_count", 0),
+            replan_count=replan_count,
             last_replan_reason=values.pop("last_replan_reason", "") or None,
             include_critical_path=bool(values.pop("include_critical_path", False)),
             project=str(values.pop("project", "") or "default"),
-            revision=int(values.pop("revision", 0) or 0),
+            revision=revision,
         )
         return json.dumps(snapshot, indent=2, sort_keys=True)
     if tool_name == "task_depend":

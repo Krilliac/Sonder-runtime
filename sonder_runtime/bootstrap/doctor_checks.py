@@ -213,6 +213,35 @@ def _int_or_zero(value: object) -> int:
     return value if type(value) is int and value >= 0 else 0
 
 
+def _extract_tool_calling_posture(
+    document: Mapping[str, object] | None,
+) -> dict[str, object] | None:
+    """Extract scrubbed ``mode``/``structured_grammar`` tool posture from SI payloads."""
+    if not isinstance(document, Mapping):
+        return None
+    from sonder_runtime.domain.model_catalog import normalize_tool_calling_posture
+
+    candidates: list[object] = [document.get("tool_calling_posture")]
+    for parent_key in ("sonder", "runtime"):
+        parent = document.get(parent_key)
+        if isinstance(parent, Mapping):
+            candidates.append(parent.get("tool_calling_posture"))
+    models_raw = document.get("models")
+    if isinstance(models_raw, list):
+        for item in models_raw:
+            if not isinstance(item, Mapping):
+                continue
+            candidates.append(item.get("tool_calling_posture"))
+            sonder_ext = item.get("sonder")
+            if isinstance(sonder_ext, Mapping):
+                candidates.append(sonder_ext.get("tool_calling_posture"))
+    for raw in candidates:
+        normalized = normalize_tool_calling_posture(raw)
+        if normalized is not None:
+            return _scrub_doctor_dict(normalized)
+    return None
+
+
 def reprompt_prediction_doctor_summary(
     *,
     reprompt_service: object | None = None,
@@ -388,10 +417,23 @@ def reprompt_prediction_doctor_summary(
     active_gw = gateway if gateway is not None else resolve_active_sonder_inference_gateway(owner)
     if isinstance(active_gw, SonderInferenceGateway):
         si_decode_telemetry: dict[str, object] = active_gw.decode_telemetry_summary(health_payload)
+        cached_snap = active_gw.cached_health() if health_payload is None else None
+        posture_doc: Mapping[str, object] | None = (
+            health_payload
+            if health_payload is not None
+            else (
+                cached_snap.document
+                if cached_snap is not None and isinstance(cached_snap.document, Mapping)
+                else None
+            )
+        )
     elif health_payload is not None:
         si_decode_telemetry = summarize_decode_telemetry(health_payload, source="supplied")
+        posture_doc = health_payload
     else:
         si_decode_telemetry = summarize_decode_telemetry(None, source="unavailable")
+        posture_doc = None
+    si_tool_calling_posture = _extract_tool_calling_posture(posture_doc)
 
     summary: dict[str, object] = {
         "schema": REPROMPT_PREDICTION_DOCTOR_SCHEMA,
@@ -427,6 +469,8 @@ def reprompt_prediction_doctor_summary(
         "ci_triage_observations": ci_triage_observations,
         "prediction_reprompt_status": report,
     }
+    if si_tool_calling_posture is not None:
+        summary["si_tool_calling_posture"] = si_tool_calling_posture
     if kv_prefix_prewarm is not None:
         summary["kv_prefix_prewarm"] = kv_prefix_prewarm
     raw_kv_insp = report.get("kv_hint_inspect")

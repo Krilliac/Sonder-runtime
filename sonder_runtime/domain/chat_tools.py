@@ -213,6 +213,20 @@ CORE_CHAT_TOOL_DEFINITIONS: tuple[ChatToolDefinition, ...] = (
         backend=TOOL_BACKEND_WORKSPACE,
     ),
     ChatToolDefinition(
+        name="file_read_range",
+        description="Read a bounded 1-based line range from a text file inside an authorized project directory.",
+        parameters={
+            "type": "object",
+            "properties": {
+                "path": {"type": "string"},
+                "start_line": {"type": "integer", "minimum": 1, "default": 1},
+                "end_line": {"type": "integer", "minimum": 1, "default": 200},
+            },
+            "required": ["path"],
+        },
+        backend=TOOL_BACKEND_WORKSPACE,
+    ),
+    ChatToolDefinition(
         name="directory_tree",
         description="List files and directories under a project path.",
         parameters={
@@ -233,6 +247,7 @@ CORE_CHAT_TOOL_DEFINITIONS: tuple[ChatToolDefinition, ...] = (
                 "query": {"type": "string"},
                 "root": {"type": "string", "default": "."},
                 "glob": {"type": "string", "default": ""},
+                "max_results": {"type": "integer", "minimum": 1, "maximum": 500, "default": 50},
             },
             "required": ["query"],
         },
@@ -1277,7 +1292,7 @@ def _bounded_positive_int(raw: object, *, maximum: int = 500) -> int | None:
     if isinstance(raw, int):
         return max(1, min(maximum, raw)) if raw > 0 else None
     if isinstance(raw, float):
-        if not math.isfinite(raw) or raw <= 0:
+        if not math.isfinite(raw) or raw < 1.0:
             return None
         try:
             return max(1, min(maximum, int(raw)))
@@ -1320,6 +1335,28 @@ def _normalize_limit_alias(out: dict[str, Any], target: str = "max_results", *, 
             out[target] = bounded
 
 
+_MAX_FILE_READ_LINE = 1_000_000
+
+
+def _normalize_int_alias(
+    out: dict[str, Any],
+    target: str,
+    aliases: tuple[str, ...],
+    *,
+    maximum: int = _MAX_FILE_READ_LINE,
+) -> None:
+    need_target = target not in out
+    for key in aliases:
+        if key not in out:
+            continue
+        raw_val = out.pop(key)
+        if need_target:
+            bounded = _bounded_positive_int(raw_val, maximum=maximum)
+            if bounded is not None:
+                out[target] = bounded
+                need_target = False
+
+
 def normalize_orrery_tool_arguments(
     raw_tool_name: str,
     resolved_tool_name: str,
@@ -1335,6 +1372,37 @@ def normalize_orrery_tool_arguments(
         and raw_tool_name.strip().lower() == "write_file"
     ):
         out["mode"] = "overwrite"
+        return out
+    if resolved_tool_name == "file_read_range":
+        _normalize_str_alias(out, "path", ("file", "filepath", "file_path"))
+        _normalize_int_alias(out, "start_line", ("start", "from_line"))
+        _normalize_int_alias(out, "end_line", ("end", "to_line"))
+        has_offset = "offset" in out
+        raw_offset = out.pop("offset", None)
+        has_limit = "limit" in out
+        raw_limit = out.pop("limit", None)
+        if has_offset and "start_line" not in out:
+            bounded_offset = _bounded_positive_int(raw_offset, maximum=_MAX_FILE_READ_LINE)
+            if bounded_offset is not None:
+                out["start_line"] = bounded_offset
+        if has_limit and "end_line" not in out:
+            bounded_limit = _bounded_positive_int(raw_limit, maximum=_MAX_FILE_READ_LINE)
+            if bounded_limit is not None:
+                if "start_line" not in out:
+                    base_start: int | None = 1
+                else:
+                    base_start = _bounded_positive_int(
+                        out.get("start_line"), maximum=_MAX_FILE_READ_LINE,
+                    )
+                if base_start is not None:
+                    out["end_line"] = min(_MAX_FILE_READ_LINE, base_start + bounded_limit - 1)
+        return out
+    if resolved_tool_name == "repo_status":
+        _normalize_str_alias(out, "root", ("cwd", "dir", "directory", "repo", "path"))
+        return out
+    if resolved_tool_name == "repo_diff":
+        _normalize_str_alias(out, "root", ("cwd", "dir", "directory", "repo"))
+        _normalize_str_alias(out, "path", ("file", "filepath", "file_path"))
         return out
     if resolved_tool_name == "text_search":
         _normalize_str_alias(
@@ -1540,12 +1608,20 @@ def is_non_distillable_raw_tool_or_fallback_reply(text: object) -> bool:
         return True
     open_tag = "<tool_call>"
     open_idx = stripped.find(open_tag)
-    if open_idx != -1:
-        after_open = open_idx + len(open_tag)
-        if stripped.find("</tool_call>", after_open) != -1:
+    if open_idx == -1:
+        return False
+    after_first = open_idx + len(open_tag)
+    if stripped.find("</tool_call>", after_first) != -1:
+        return True
+    scan_pos = open_idx
+    n = len(stripped)
+    while scan_pos != -1:
+        probe = scan_pos + len(open_tag)
+        while probe < n and stripped[probe].isspace():
+            probe += 1
+        if probe < n and stripped[probe] == "{":
             return True
-        if stripped[after_open:].lstrip().startswith("{"):
-            return True
+        scan_pos = stripped.find(open_tag, scan_pos + len(open_tag))
     return False
 
 

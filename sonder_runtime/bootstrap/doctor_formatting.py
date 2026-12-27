@@ -397,6 +397,17 @@ def format_reprompt_prediction_doctor_summary(
                 )
         if decode_parts:
             lines.append("  SI Decode: " + " ".join(decode_parts))
+    posture_raw = summary.get("si_tool_calling_posture")
+    if isinstance(posture_raw, Mapping):
+        posture_parts: list[str] = []
+        mode_val = posture_raw.get("mode")
+        if isinstance(mode_val, str) and mode_val:
+            posture_parts.append("mode=%s" % mode_val)
+        grammar_val = posture_raw.get("structured_grammar")
+        if type(grammar_val) is bool:
+            posture_parts.append("structured_grammar=%s" % grammar_val)
+        if posture_parts:
+            lines.append("  SI Tool Posture: " + " ".join(posture_parts))
     return "\n".join(_scrub_doctor_text(line) for line in lines)
 
 

@@ -23,6 +23,7 @@ from sonder_runtime.domain.chat_tools import (
     ORRERY_PURE_DISCOVERY_TOOLS,
     ChatToolRecord,
     chat_tools_payload,
+    parse_tool_arguments,
     preview_tool_arguments,
 )
 from sonder_runtime.domain import public_policy as _public_policy
@@ -1160,7 +1161,7 @@ def record_work_run_pending_refusal(
     run_id: str,
     decision: Any,
     tool_name: str,
-    arguments: Mapping[str, Any] | None,
+    arguments: Mapping[str, Any] | str | None,
     *,
     refusal_receipt_fn: Callable[..., dict[str, Any] | None],
     mode_label: str = "",
@@ -1172,7 +1173,8 @@ def record_work_run_pending_refusal(
     receipt = refusal_receipt_fn(decision, mode_label=mode_label, modes_allowing=modes_allowing)
     if receipt is None:
         return
-    preview = preview_tool_arguments(tool_name, arguments or {})
+    parsed_args = arguments if isinstance(arguments, Mapping) else parse_tool_arguments(arguments)
+    preview = preview_tool_arguments(tool_name, parsed_args)
     receipt.update({
         "detail": preview["detail"],
         "detail_truncated": preview["detail_truncated"],

@@ -4334,11 +4334,13 @@ class SonderInferenceGateway(OpenAICompatibleGateway):
                 results[cap] = probe.probe_single_capability(
                     cap, timeout_seconds=timeout_seconds, force=force,
                 )
-            return results
+            last_map = probe.last_capability_probes
+            return {**dict(last_map), **results} if last_map else results
         result: dict[str, Any] = probe.probe_capabilities(
             timeout_seconds=timeout_seconds, force=force,
         )
-        return result
+        last_map = probe.last_capability_probes
+        return {**dict(last_map), **result} if last_map else result
 
     def kv_prefix_revoke_stats(self) -> dict[str, int]:
         """Return content-free counters for emitted ``kv_prefix_revoke/1`` requests."""

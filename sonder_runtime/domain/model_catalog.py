@@ -10,6 +10,34 @@ selector was added later.
 """
 from __future__ import annotations
 
+from collections.abc import Mapping
+
+_KNOWN_TOOL_POSTURE_MODES = frozenset({
+    "backend_native",
+    "server_prompt_injected",
+    "native",
+    "prompt_injected",
+    "disabled",
+    "none",
+    "unsupported",
+})
+
+
+def normalize_tool_calling_posture(raw: object) -> dict[str, object] | None:
+    """Return bounded, sanitized ``mode``/``structured_grammar`` posture metadata."""
+    if not isinstance(raw, Mapping):
+        return None
+    out: dict[str, object] = {}
+    raw_mode = raw.get("mode")
+    if type(raw_mode) is str:
+        cleaned = raw_mode.strip().lower().replace(" ", "_")
+        if cleaned in _KNOWN_TOOL_POSTURE_MODES:
+            out["mode"] = cleaned
+    raw_grammar = raw.get("structured_grammar")
+    if type(raw_grammar) is bool:
+        out["structured_grammar"] = raw_grammar
+    return out or None
+
 
 def _raw_catalog_rows(payload) -> list[dict]:
     if not isinstance(payload, dict):

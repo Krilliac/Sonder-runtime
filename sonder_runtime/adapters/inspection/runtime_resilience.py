@@ -18,11 +18,16 @@ def runtime_resilience_check() -> dict[str, Any]:
         recommendations.append("Repeated identical tool calls were intercepted; call plan_fallback to switch strategies earlier.")
     if counters.get("model_call_failed", 0) > counters.get("model_call_recovered", 0):
         recommendations.append("Unrecovered model-call failures occurred; verify local inference endpoints (:11438 / :11437) with sonder-stack.ps1 -Action Status.")
-    if cb.get("open_circuits"):
-        recommendations.append(f"Active circuit breakers open: {', '.join(sorted(cb['open_circuits']))}.")
+    open_keys = [
+        key
+        for key in sorted(cb.get("open_circuits") or {})
+        if GLOBAL_CIRCUIT_BREAKER.is_open(key)
+    ]
+    if open_keys:
+        recommendations.append(f"Active circuit breakers open: {', '.join(open_keys)}.")
     return {
         "ok": True,
-        "healthy": not bool(cb.get("open_circuits")),
+        "healthy": not bool(open_keys),
         "telemetry": telem,
         "circuit_breaker": cb,
         "recommendations": recommendations,

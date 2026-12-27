@@ -29,6 +29,30 @@ OLLAMA = "ollama"
 SONDER_INFERENCE = "sonder_inference"
 _MAX_CONTEXT_LENGTH = 16_777_216
 _UNRESOLVED_LABELS = (None, "cloud-disabled")
+_KNOWN_TOOL_POSTURE_MODES = frozenset({
+    "backend_native",
+    "server_prompt_injected",
+    "native",
+    "prompt_injected",
+    "disabled",
+    "none",
+    "unsupported",
+})
+
+
+def _normalize_tool_calling_posture(raw: object) -> dict[str, object] | None:
+    if not isinstance(raw, Mapping):
+        return None
+    out: dict[str, object] = {}
+    raw_mode = raw.get("mode")
+    if type(raw_mode) is str:
+        cleaned = raw_mode.strip().lower().replace(" ", "_")
+        if cleaned in _KNOWN_TOOL_POSTURE_MODES:
+            out["mode"] = cleaned
+    raw_grammar = raw.get("structured_grammar")
+    if type(raw_grammar) is bool:
+        out["structured_grammar"] = raw_grammar
+    return out or None
 
 
 def _positive_context_length(sonder_ext: Mapping[str, Any]) -> int | None:
@@ -122,6 +146,11 @@ def _model_origin(
                 entry["fitted_ctx"] = fitted_ctx
             if _advertises_tool_calling(sonder_ext):
                 entry["tool_calling"] = True
+            posture_summary = _normalize_tool_calling_posture(
+                sonder_ext.get("tool_calling_posture")
+            )
+            if posture_summary is not None:
+                entry["tool_calling_posture"] = posture_summary
         return entry
     except Exception:  # noqa: BLE001 - display metadata never fails the listing
         return {"kind": "model", "provider": OLLAMA}

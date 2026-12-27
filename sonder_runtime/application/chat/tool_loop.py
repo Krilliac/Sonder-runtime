@@ -753,7 +753,12 @@ class ChatToolTurn:
                     return ctx
             return nullcontext()
 
-        is_safe_retryable = bool(builtin_traits(name).is_read_only) and name not in _EXECUTION_CAP_TOOLS
+        traits = builtin_traits(name)
+        is_safe_retryable = (
+            bool(traits.is_read_only)
+            and not traits.may_be_destructive
+            and name not in _EXECUTION_CAP_TOOLS
+        )
         exec_result = None
         last_exc: Exception | None = None
         cancelled_mid_exec = False

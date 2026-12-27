@@ -404,6 +404,7 @@ class TaskService:
                 max_fanout=max_fanout,
                 replan_count=replan_count,
                 last_replan_reason=last_replan_reason,
+                ledger=ledger,
             )
         return payload
 
@@ -417,17 +418,22 @@ class TaskService:
         max_fanout: int = 8,
         replan_count: int = 0,
         last_replan_reason: str | None = None,
+        ledger: TaskLedger | None = None,
     ) -> dict[str, object]:
         """Return an additive critical-path ranked view bound to ``(account, project, goal)``."""
-        ledger = self.task_ledger(
-            goal_id,
-            account_scope=account_scope,
-            replan_count=replan_count,
-            last_replan_reason=last_replan_reason,
+        resolved_ledger = (
+            ledger
+            if ledger is not None
+            else self.task_ledger(
+                goal_id,
+                account_scope=account_scope,
+                replan_count=replan_count,
+                last_replan_reason=last_replan_reason,
+            )
         )
         account = str(account_scope or "local").strip() or "local"
         proj = str(project or "default").strip() or "default"
-        return ledger.critical_path_projection(
+        return resolved_ledger.critical_path_projection(
             account=account,
             project=proj,
             revision=revision,

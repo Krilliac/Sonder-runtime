@@ -51,8 +51,11 @@ _ALIASES = {
     "make_directory": "directory_create", "run_program": "workspace_run",
     "run_script": "script_run",
     "search": "text_search", "grep": "text_search",
+    "ripgrep": "text_search", "rg": "text_search",
     "find_files": "file_find", "glob": "file_find", "find": "file_find",
     "math": "math_eval", "calc": "math_eval",
+    "read_lines": "file_read_range", "view_range": "file_read_range",
+    "git_status": "repo_status", "git_diff": "repo_diff",
 }
 
 # Independent bounded filesystem reads have no shared mutable invocation state.
