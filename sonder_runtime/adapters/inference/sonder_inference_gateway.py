@@ -1948,22 +1948,85 @@ class DynamicKvCapacityProjection:
 
 @dataclass(frozen=True, slots=True)
 class BatchPlannerPreemptionProjection:
-    """Closed typed projection of SI ``runtime.diagnostics.batch_planner`` (Seam 3)."""
+    """Closed typed projection of SI ``runtime.diagnostics.batch_planner`` (Seam 3/5)."""
 
     active_preemptions: int
     spill_count: int
     recompute_count: int
     last_recompute_us: float | None = None
+    last_spill_us: float | None = None
+    last_used_spill: bool | None = None
+    last_victim_action: str | None = None
 
     def to_dict(self) -> dict[str, object]:
         out: dict[str, object] = {
             "active_preemptions": self.active_preemptions,
             "spill_count": self.spill_count,
             "recompute_count": self.recompute_count,
+            "last_recompute_us": self.last_recompute_us,
+            "last_spill_us": self.last_spill_us,
+            "last_used_spill": self.last_used_spill,
+            "last_victim_action": self.last_victim_action,
         }
-        if self.last_recompute_us is not None:
-            out["last_recompute_us"] = self.last_recompute_us
         return out
+
+
+_MAX_MOE_ROUTING_EVENT_NODES = 240
+_MAX_MODEL_FOOTPRINTS = 64
+
+
+@dataclass(frozen=True, slots=True)
+class MoeRoutingTruncationProjection:
+    """Closed typed projection of SI ``moe_routing`` truncation metadata (Seam 4)."""
+
+    schema: str
+    truncated: bool
+    omitted_layers: int
+    omitted_experts: int
+    reported_layers: int | None = None
+
+    def to_dict(self) -> dict[str, object]:
+        out: dict[str, object] = {
+            "schema": self.schema,
+            "truncated": self.truncated,
+            "omitted_layers": self.omitted_layers,
+            "omitted_experts": self.omitted_experts,
+        }
+        if self.reported_layers is not None:
+            out["reported_layers"] = self.reported_layers
+        return out
+
+
+@dataclass(frozen=True, slots=True)
+class ModelFootprintProjection:
+    """Closed typed projection of SI ``models[].footprint`` RAM/VRAM byte counts (Seam 5)."""
+
+    model_id: str
+    ram_bytes: int | None
+    vram_bytes: int | None
+
+    def to_dict(self) -> dict[str, object]:
+        return {
+            "model_id": self.model_id,
+            "ram": self.ram_bytes,
+            "vram": self.vram_bytes,
+        }
+
+
+@dataclass(frozen=True, slots=True)
+class FusedQ8LmHeadProjection:
+    """Closed typed projection of SI ``fused_q8_lm_head`` diagnostics counters (Seam 5)."""
+
+    attempts: int
+    hits: int
+    fallbacks: int
+
+    def to_dict(self) -> dict[str, object]:
+        return {
+            "attempts": self.attempts,
+            "hits": self.hits,
+            "fallbacks": self.fallbacks,
+        }
 
 
 def _as_nonneg_int(val: object) -> int | None:
@@ -1973,10 +2036,54 @@ def _as_nonneg_int(val: object) -> int | None:
 
 
 def _as_nonneg_float(val: object) -> float | None:
-    if type(val) in (int, float) and not isinstance(val, bool):
-        fval = float(val)
-        if math.isfinite(fval) and fval >= 0.0:
-            return fval
+    if type(val) is int:
+        if val < 0 or val.bit_length() > 1024:
+            return None
+        try:
+            fval = float(val)
+        except OverflowError:
+            return None
+        return fval if math.isfinite(fval) and fval >= 0.0 else None
+    if type(val) is float:
+        return val if math.isfinite(val) and val >= 0.0 else None
+    return None
+
+
+def _select_backend_diagnostics(
+    document: Mapping[str, object] | None,
+) -> Mapping[str, object] | None:
+    """Prefer default ``backends[].runtime.diagnostics`` over top-level ``runtime.diagnostics`` (Seam 5)."""
+    if not isinstance(document, Mapping):
+        return None
+    backends = document.get("backends")
+    if isinstance(backends, list):
+        diags: list[Mapping[str, object]] = []
+        # Pass 1: an explicit default backend with diagnostics always wins.
+        for entry in backends:
+            if not isinstance(entry, Mapping):
+                continue
+            rt = entry.get("runtime")
+            if not isinstance(rt, Mapping):
+                continue
+            diag = rt.get("diagnostics")
+            if isinstance(diag, Mapping):
+                if entry.get("default") is True:
+                    return diag
+                diags.append(diag)
+        # Pass 2: fall back to first backend carrying planner/Q8 diagnostics, else first valid dict.
+        for diag in diags:
+            if "batch_planner" in diag or "fused_q8_lm_head" in diag:
+                return diag
+        if diags:
+            return diags[0]
+    runtime_obj = document.get("runtime")
+    if isinstance(runtime_obj, Mapping):
+        diag = runtime_obj.get("diagnostics")
+        if isinstance(diag, Mapping):
+            return diag
+    direct = document.get("diagnostics")
+    if isinstance(direct, Mapping):
+        return direct
     return None
 
 
@@ -2012,43 +2119,202 @@ def parse_dynamic_kv_capacity(
 def parse_batch_planner_preemption(
     document: Mapping[str, object] | None,
 ) -> BatchPlannerPreemptionProjection | None:
-    """Parse closed typed ``runtime.diagnostics.batch_planner`` physical preemption metrics."""
-    if not isinstance(document, Mapping):
-        return None
-    runtime_obj = document.get("runtime")
-    if not isinstance(runtime_obj, Mapping):
-        return None
-    diag = runtime_obj.get("diagnostics")
-    if not isinstance(diag, Mapping):
+    """Parse closed typed ``batch_planner`` preemption metrics (Seam 3 & Seam 5)."""
+    diag = _select_backend_diagnostics(document)
+    if diag is None:
         return None
     raw = diag.get("batch_planner")
     if not isinstance(raw, Mapping):
         return None
-    if not any(
-        k in raw
-        for k in (
-            "active_preemptions",
-            "active",
-            "spill_count",
-            "spills",
-            "recompute_count",
-            "recomputes",
-            "last_recompute_us",
-        )
-    ):
+    known_keys = (
+        "active_preemptions",
+        "active",
+        "preemption_spills",
+        "spill_count",
+        "spills",
+        "preemption_recomputes",
+        "recompute_count",
+        "recomputes",
+        "last_preemption_recompute_us",
+        "last_recompute_us",
+        "last_preemption_spill_us",
+        "last_spill_us",
+        "last_preemption_used_spill",
+        "last_used_spill",
+        "last_preemption_victim_action",
+        "last_victim_action",
+    )
+    if not any(k in raw for k in known_keys):
         return None
     active = _as_nonneg_int(raw.get("active_preemptions", raw.get("active", 0)))
-    spills = _as_nonneg_int(raw.get("spill_count", raw.get("spills", 0)))
-    recomputes = _as_nonneg_int(raw.get("recompute_count", raw.get("recomputes", 0)))
+    spills = _as_nonneg_int(
+        raw.get("preemption_spills", raw.get("spill_count", raw.get("spills", 0)))
+    )
+    recomputes = _as_nonneg_int(
+        raw.get("preemption_recomputes", raw.get("recompute_count", raw.get("recomputes", 0)))
+    )
     if active is None or spills is None or recomputes is None:
         return None
-    last_us = _as_nonneg_float(raw.get("last_recompute_us"))
+    last_recompute_raw = raw.get("last_preemption_recompute_us", raw.get("last_recompute_us"))
+    last_recompute_us = None if last_recompute_raw is None else _as_nonneg_float(last_recompute_raw)
+    last_spill_raw = raw.get("last_preemption_spill_us", raw.get("last_spill_us"))
+    last_spill_us = None if last_spill_raw is None else _as_nonneg_float(last_spill_raw)
+    last_used_spill_raw = raw.get("last_preemption_used_spill", raw.get("last_used_spill"))
+    last_used_spill = last_used_spill_raw if type(last_used_spill_raw) is bool else None
+    last_action_raw = raw.get("last_preemption_victim_action", raw.get("last_victim_action"))
+    last_victim_action = (
+        last_action_raw[:64] if isinstance(last_action_raw, str) and last_action_raw else None
+    )
     return BatchPlannerPreemptionProjection(
         active_preemptions=active,
         spill_count=spills,
         recompute_count=recomputes,
-        last_recompute_us=last_us,
+        last_recompute_us=last_recompute_us,
+        last_spill_us=last_spill_us,
+        last_used_spill=last_used_spill,
+        last_victim_action=last_victim_action,
     )
+
+
+def parse_moe_routing_truncation(
+    document: Mapping[str, object] | None,
+) -> MoeRoutingTruncationProjection | None:
+    """Parse closed typed ``moe_routing`` truncation metadata (Seam 4)."""
+    if not isinstance(document, Mapping):
+        return None
+    candidates: list[object] = [document.get("moe_routing")]
+    diag = _select_backend_diagnostics(document)
+    if diag is not None:
+        candidates.append(diag.get("moe_routing"))
+    backends = document.get("backends")
+    if isinstance(backends, list):
+        for entry in backends:
+            if isinstance(entry, Mapping):
+                candidates.append(entry.get("moe_routing"))
+    raw = next((item for item in candidates if isinstance(item, Mapping)), None)
+    if raw is None:
+        return None
+    schema_raw = raw.get("schema", raw.get("schema_version", ""))
+    schema = schema_raw[:128] if isinstance(schema_raw, str) else ""
+    truncated_raw = raw.get("truncated", False)
+    if type(truncated_raw) is not bool:
+        return None
+    omitted_layers = _as_nonneg_int(raw.get("omitted_layers", 0))
+    omitted_experts = _as_nonneg_int(raw.get("omitted_experts", 0))
+    if omitted_layers is None or omitted_experts is None:
+        return None
+    layers_val = raw.get("layers")
+    reported_layers: int | None = None
+    if isinstance(layers_val, list):
+        reported_layers = len(layers_val)
+    else:
+        reported_layers = _as_nonneg_int(raw.get("reported_layers"))
+    return MoeRoutingTruncationProjection(
+        schema=schema,
+        truncated=truncated_raw,
+        omitted_layers=omitted_layers,
+        omitted_experts=omitted_experts,
+        reported_layers=reported_layers,
+    )
+
+
+def _count_json_nodes(obj: object) -> int:
+    if isinstance(obj, Mapping):
+        return 1 + sum(_count_json_nodes(v) for v in obj.values())
+    if isinstance(obj, (list, tuple)):
+        return 1 + sum(_count_json_nodes(v) for v in obj)
+    return 1
+
+
+def project_moe_routing_event(
+    document_or_projection: Mapping[str, object] | MoeRoutingTruncationProjection | None,
+    *,
+    max_nodes: int = _MAX_MOE_ROUTING_EVENT_NODES,
+) -> dict[str, object] | None:
+    """Emit a bounded aggregate ``moe_routing`` event guaranteed <= ``max_nodes`` (Seam 4)."""
+    proj = (
+        document_or_projection
+        if isinstance(document_or_projection, MoeRoutingTruncationProjection)
+        else parse_moe_routing_truncation(document_or_projection)
+    )
+    if proj is None:
+        return None
+    cap = max(8, min(max_nodes, _MAX_MOE_ROUTING_EVENT_NODES))
+    payload: dict[str, object] = {
+        "schema": proj.schema,
+        "truncated": proj.truncated,
+        "omitted_layers": proj.omitted_layers,
+        "omitted_experts": proj.omitted_experts,
+    }
+    if proj.reported_layers is not None:
+        payload["reported_layers"] = proj.reported_layers
+    if _count_json_nodes(payload) > cap:
+        payload = {
+            "schema": proj.schema,
+            "truncated": proj.truncated,
+            "omitted_layers": proj.omitted_layers,
+            "omitted_experts": proj.omitted_experts,
+        }
+    return payload
+
+
+def parse_model_footprints(
+    document: Mapping[str, object] | None,
+) -> tuple[ModelFootprintProjection, ...]:
+    """Parse bounded ``models[].footprint.{ram,vram}`` nonnegative byte counts (Seam 5)."""
+    if not isinstance(document, Mapping):
+        return ()
+    models = document.get("models")
+    if not isinstance(models, list):
+        return ()
+    out: list[ModelFootprintProjection] = []
+    for item in models[:_MAX_MODEL_FOOTPRINTS]:
+        if not isinstance(item, Mapping):
+            continue
+        fp = item.get("footprint")
+        if not isinstance(fp, Mapping):
+            continue
+        raw_id = item.get("id", item.get("model", item.get("name", "")))
+        model_id = raw_id[:256] if isinstance(raw_id, str) else ""
+        ram = _as_nonneg_int(fp.get("ram")) if fp.get("ram") is not None else None
+        vram = _as_nonneg_int(fp.get("vram")) if fp.get("vram") is not None else None
+        out.append(ModelFootprintProjection(model_id=model_id, ram_bytes=ram, vram_bytes=vram))
+    return tuple(out)
+
+
+def parse_fused_q8_lm_head(
+    document: Mapping[str, object] | None,
+) -> FusedQ8LmHeadProjection | None:
+    """Parse optional ``fused_q8_lm_head`` diagnostics counters when present (Seam 5).
+
+    Accepts SI's native ``"calls"`` key and legacy/alias ``"attempts"``. If both
+    are present and non-null, they must agree as equal non-negative integers.
+    """
+    diag = _select_backend_diagnostics(document)
+    if diag is None:
+        return None
+    raw = diag.get("fused_q8_lm_head")
+    if not isinstance(raw, Mapping):
+        return None
+    has_calls = "calls" in raw and raw["calls"] is not None
+    has_attempts = "attempts" in raw and raw["attempts"] is not None
+    if has_calls and has_attempts:
+        calls_val = _as_nonneg_int(raw["calls"])
+        attempts_val = _as_nonneg_int(raw["attempts"])
+        if calls_val is None or attempts_val is None or calls_val != attempts_val:
+            return None
+        attempts: int | None = calls_val
+    elif has_calls:
+        attempts = _as_nonneg_int(raw["calls"])
+    elif has_attempts:
+        attempts = _as_nonneg_int(raw["attempts"])
+    else:
+        attempts = 0
+    hits = _as_nonneg_int(raw.get("hits", 0))
+    fallbacks = _as_nonneg_int(raw.get("fallbacks", 0))
+    if attempts is None or hits is None or fallbacks is None:
+        return None
+    return FusedQ8LmHeadProjection(attempts=attempts, hits=hits, fallbacks=fallbacks)
 
 
 _U64_MAX = (1 << 64) - 1
@@ -2264,6 +2530,18 @@ class HealthSnapshot:
     @property
     def kv_rotation(self) -> KvRotationProjection | None:
         return parse_kv_rotation(self.document)
+
+    @property
+    def moe_routing_truncation(self) -> MoeRoutingTruncationProjection | None:
+        return parse_moe_routing_truncation(self.document)
+
+    @property
+    def model_footprints(self) -> tuple[ModelFootprintProjection, ...]:
+        return parse_model_footprints(self.document)
+
+    @property
+    def fused_q8_lm_head(self) -> FusedQ8LmHeadProjection | None:
+        return parse_fused_q8_lm_head(self.document)
 
 
 @dataclass(frozen=True)
@@ -6552,8 +6830,13 @@ __all__ = [
     "logprobs_supported",
     "native_tools_supported",
     "normalize_base_url",
+    "parse_batch_planner_preemption",
+    "parse_fused_q8_lm_head",
+    "parse_model_footprints",
+    "parse_moe_routing_truncation",
     "parse_node_health_baselines",
     "parse_private_workers",
+    "project_moe_routing_event",
     "read_ready_file",
     "rerank_supported",
     "resolve_api_key",

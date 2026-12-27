@@ -1,9 +1,9 @@
 """Provider-neutral port for the repository-intelligence application boundary."""
 from __future__ import annotations
 
-from typing import Protocol, Sequence
+from typing import Iterable, Protocol, Sequence
 
-from ..repository_intelligence.index_map import IndexDelta, RankedRepositoryMap
+from ..repository_intelligence.index_map import FileEvidence, IndexDelta, RankedRepositoryMap, SymbolRecord
 from ..repository_intelligence.lsp_multiroot import (
     MultiRepositoryNavigationResult,
     NavigationProvider,
@@ -23,6 +23,14 @@ class RepositoryIntelligencePort(Protocol):
     def generation(self) -> int: ...
 
     def apply(self, delta: IndexDelta) -> int: ...
+
+    def replace_file(
+        self,
+        evidence: FileEvidence,
+        records: Iterable[SymbolRecord],
+        *,
+        expected_generation: int | None = None,
+    ) -> int: ...
 
     def ranked_map(self, query: str = "", *, token_budget: int = 2000) -> RankedRepositoryMap: ...
 

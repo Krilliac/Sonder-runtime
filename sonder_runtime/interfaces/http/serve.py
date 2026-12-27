@@ -3694,6 +3694,9 @@ def main(
             raise
         # After a drain completes (signal or /v1/admin/drain), stop accepting.
         lifecycle.coordinator.add_flush_hook(
+            lambda: _CLIENT_PROTOCOL_SLOT.close_current(reason="shutdown")
+        )
+        lifecycle.coordinator.add_flush_hook(
             lambda: owned_runtime_thread(
                 target=httpd.shutdown, daemon=True, name="sonder-httpd-shutdown"
             ).start()

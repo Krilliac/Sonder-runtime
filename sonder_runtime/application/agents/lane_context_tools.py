@@ -637,6 +637,111 @@ def prepare_archived_context(
     }
 
 
+def _json_safe_text(value: object, *, limit: int = 256) -> str:
+    return str(value)[:limit]
+
+
+def project_archived_context_json_safe(archived: Mapping[str, object]) -> dict[str, object]:
+    """Project an ``ArchivedContext`` result into strict-JSON-safe redacted dicts (Seam 10).
+
+    Emits content-free placeholders and reference metadata only; never includes
+    raw event payload bodies or non-JSON DTO objects.
+    """
+    from ...domain.security.redaction import redact_text
+
+    def _safe_int(val: object, default: int = 0) -> int:
+        return val if type(val) is int and val >= 0 else default
+
+    def _safe_str(val: object, limit: int = 256) -> str:
+        return _json_safe_text(redact_text(str(val)), limit=limit)
+
+    events_out: list[dict[str, object]] = []
+    raw_events = archived.get("retained_events", ())
+    if isinstance(raw_events, (list, tuple)):
+        for ev in raw_events[:256]:
+            if isinstance(ev, Mapping):
+                ev_id = ev.get("event_id", "")
+                ev_seq = ev.get("sequence", 0)
+                ev_type = ev.get("event_type", "")
+                ev_digest = ev.get("payload_sha256", "")
+            else:
+                ev_id = getattr(ev, "event_id", "")
+                ev_seq = getattr(ev, "sequence", 0)
+                ev_type = getattr(ev, "event_type", "")
+                ev_digest = getattr(ev, "payload_sha256", "")
+            entry: dict[str, object] = {
+                "event_id": _safe_str(ev_id, 128),
+                "sequence": _safe_int(ev_seq),
+                "event_type": _safe_str(ev_type, 128),
+            }
+            if isinstance(ev_digest, str) and ev_digest:
+                entry["payload_sha256"] = _safe_str(ev_digest, 64)
+            events_out.append(entry)
+
+    refs_out: list[dict[str, object]] = []
+    raw_refs = archived.get("references", ())
+    if isinstance(raw_refs, (list, tuple)):
+        for ref in raw_refs[:64]:
+            if isinstance(ref, Mapping):
+                ref_id = ref.get("archive_id", ref.get("reference_id", ref.get("id", "")))
+                start_s = ref.get("start_sequence", 0)
+                end_s = ref.get("end_sequence", 0)
+                sha = ref.get("sha256", ref.get("digest", ref.get("payload_sha256", "")))
+                byte_len = ref.get("byte_length", ref.get("bytes", 0))
+            else:
+                ref_id = getattr(ref, "archive_id", getattr(ref, "reference_id", getattr(ref, "id", "")))
+                start_s = getattr(ref, "start_sequence", 0)
+                end_s = getattr(ref, "end_sequence", 0)
+                sha = getattr(ref, "sha256", getattr(ref, "digest", getattr(ref, "payload_sha256", "")))
+                byte_len = getattr(ref, "byte_length", getattr(ref, "bytes", 0))
+            refs_out.append({
+                "archive_id": _safe_str(ref_id, 128),
+                "start_sequence": _safe_int(start_s),
+                "end_sequence": _safe_int(end_s),
+                "digest": _safe_str(sha, 64),
+                "bytes": _safe_int(byte_len),
+            })
+
+    placeholders_out: list[dict[str, object]] = []
+    raw_placeholders = archived.get("placeholders", ())
+    if isinstance(raw_placeholders, (list, tuple)):
+        for ph in raw_placeholders[:64]:
+            if isinstance(ph, Mapping):
+                ph_id = ph.get("archive_id", ph.get("reference_id", ph.get("id", "")))
+                start_s = ph.get("start_sequence", 0)
+                end_s = ph.get("end_sequence", 0)
+                ev_count = ph.get("event_count", 0)
+                kind = ph.get("kind", "archived_context_placeholder")
+            else:
+                ph_id = getattr(ph, "archive_id", getattr(ph, "reference_id", getattr(ph, "id", "")))
+                start_s = getattr(ph, "start_sequence", 0)
+                end_s = getattr(ph, "end_sequence", 0)
+                ev_count = getattr(ph, "event_count", 0)
+                kind = getattr(ph, "kind", "archived_context_placeholder")
+            placeholders_out.append({
+                "kind": _safe_str(kind, 64),
+                "archive_id": _safe_str(ph_id, 128),
+                "start_sequence": _safe_int(start_s),
+                "end_sequence": _safe_int(end_s),
+                "event_count": _safe_int(ev_count),
+            })
+
+    return {
+        "session_id": _safe_str(archived.get("session_id", ""), 128),
+        "start_sequence": _safe_int(archived.get("start_sequence", 1), 1),
+        "end_sequence": _safe_int(archived.get("end_sequence", 1), 1),
+        "budget_bytes": _safe_int(archived.get("budget_bytes", 0)),
+        "used_bytes": _safe_int(archived.get("used_bytes", 0)),
+        "overflow": bool(archived.get("overflow", False)),
+        "retained_count": len(events_out),
+        "reference_count": len(refs_out),
+        "placeholder_count": len(placeholders_out),
+        "retained_events": events_out,
+        "references": refs_out,
+        "placeholders": placeholders_out,
+    }
+
+
 def recall(
     compaction: SessionCompactionService,
     session_id: str,
@@ -810,6 +915,7 @@ __all__ = [
     "history_entry_bytes",
     "in_flight_boundary",
     "narrative_data",
+    "project_archived_context_json_safe",
     "recall",
     "replacement_content",
 ]

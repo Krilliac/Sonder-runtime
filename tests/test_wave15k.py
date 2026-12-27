@@ -8,11 +8,13 @@ all 4 Wave-7 Runtime orphans, and zero mmap audit check.
 """
 from __future__ import annotations
 
+import base64
 import hashlib
 import io
 import json
 import os
 import sqlite3
+import struct
 import sys
 from contextlib import contextmanager
 from datetime import datetime, timezone
@@ -329,16 +331,36 @@ def test_lane07_seam1_richgate_10f_and_12f_dispatch() -> None:
     st_bad, _ = _validate_richgate_receipt_json(r10_bad)
     assert st_bad == "invalid"
 
-    r12 = json.dumps({
-        "contextual_richgate_6f": None,
-        "contextual_richgate_12f_decl": {
-            "schema_version": "contextual_richgate_12f_decl_v1",
-            "weights": [0.1] * 12,
-            "feature_mean": [0.0] * 11,
-            "feature_std": [1.0] * 11,
-            "feature_names": list(_CANONICAL_RICHGATE_12F_DECL_FEATURES),
+    r12_inner = {
+        "schema_version": "contextual_richgate_12f_decl_v1",
+        "feature_names": list(_CANONICAL_RICHGATE_12F_DECL_FEATURES),
+        "l6_weights": [0.125] * 10,
+        "feature_mean": [0.0] * 9,
+        "feature_std": [1.0] * 9,
+        "residual_weights": [0.0] * 12,
+        "param_bytes": 160,
+        "payload_b64": base64.b64encode(
+            struct.pack("<40f", *([0.125] * 10), *([0.0] * 9), *([1.0] * 9), *([0.0] * 12))
+        ).decode("ascii"),
+        "payload_sha256": hashlib.sha256(
+            struct.pack("<40f", *([0.125] * 10), *([0.0] * 9), *([1.0] * 9), *([0.0] * 12))
+        ).hexdigest(),
+        "ring_config": {
+            "max_entries": 64,
+            "max_chain": 12,
+            "file_sep_id": 15,
+            "clear_ids": [1, 2, 14],
+            "keywords": ["def", "class", "fn"],
         },
-        "richgate_12f_decl_sha256": digest,
+    }
+    r12_digest = hashlib.sha256(
+        json.dumps(r12_inner, sort_keys=True, separators=(",", ":"), allow_nan=False).encode("utf-8")
+    ).hexdigest()
+    r12 = json.dumps({
+        "schema_version": "orrery_cplm_lex_activation_v1",
+        "contextual_richgate_6f": None,
+        "contextual_richgate_12f_decl": r12_inner,
+        "richgate_12f_decl_sha256": r12_digest,
     })
     st12, errs12 = _validate_richgate_receipt_json(r12)
     assert st12 == "valid" and errs12 == []

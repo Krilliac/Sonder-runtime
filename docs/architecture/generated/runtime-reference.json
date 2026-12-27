@@ -1,6 +1,6 @@
 {
   "capabilities": {
-    "catalog_digest": "39be5c02925541544750870c005b1f258c2043252a7be5148ca831a59bf0b393",
+    "catalog_digest": "92d7e4f977aed4aeea3c0e348dbfdba158eb697823231ab251cbf1ccf0af8662",
     "operational": {
       "compute": {
         "configured_peer_count": "integer",
@@ -84,7 +84,7 @@
     "schema": "sonder-runtime-capability-reference-v1",
     "sdk": {
       "authorization": "runtime-evaluated",
-      "catalog_digest": "39be5c02925541544750870c005b1f258c2043252a7be5148ca831a59bf0b393",
+      "catalog_digest": "92d7e4f977aed4aeea3c0e348dbfdba158eb697823231ab251cbf1ccf0af8662",
       "mcp_versions": [
         "2025-11-25",
         "2025-06-18",
@@ -7347,6 +7347,18 @@
           "execution_class": "unknown",
           "input_schema": {
             "properties": {
+              "changed_file": {
+                "anyOf": [
+                  {
+                    "type": "string"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ],
+                "default": null,
+                "title": "Changed File"
+              },
               "glob": {
                 "default": "*",
                 "title": "Glob",
@@ -18791,6 +18803,12 @@
           "type": "str"
         },
         {
+          "default": null,
+          "name": "changed_file",
+          "required": false,
+          "type": "str"
+        },
+        {
           "default": 200,
           "name": "max_files",
           "required": false,
@@ -24511,7 +24529,7 @@
     "schemas": 4,
     "tools": 278
   },
-  "digest": "30800331669d1ec44b347b6254173603875cfbd09d69898e8708b130442bdcff",
+  "digest": "fdb8a928e7f2b0a5dbae110a4259966c7f426ba008cd243d8c3401fa801eafcc",
   "events": [
     {
       "name": "session.started",
@@ -28195,9 +28213,9 @@
   ],
   "schema": "sonder-runtime-document-reference-v1",
   "schemas": {
-    "catalog_digest": "39be5c02925541544750870c005b1f258c2043252a7be5148ca831a59bf0b393",
+    "catalog_digest": "92d7e4f977aed4aeea3c0e348dbfdba158eb697823231ab251cbf1ccf0af8662",
     "client": {
-      "digest": "39be5c02925541544750870c005b1f258c2043252a7be5148ca831a59bf0b393",
+      "digest": "92d7e4f977aed4aeea3c0e348dbfdba158eb697823231ab251cbf1ccf0af8662",
       "events": [
         {
           "name": "approval.denied",
@@ -38292,6 +38310,18 @@
           "execution_class": "unknown",
           "input_schema": {
             "properties": {
+              "changed_file": {
+                "anyOf": [
+                  {
+                    "type": "string"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ],
+                "default": null,
+                "title": "Changed File"
+              },
               "glob": {
                 "default": "*",
                 "title": "Glob",
@@ -49205,6 +49235,18 @@
           "description": "Build a bounded, token-budgeted ranked repository symbol map with SHA-256 file evidence and relation hits. Read-only: indexes guarded repository files without executing code, starting subprocesses, or accessing the network.",
           "inputSchema": {
             "properties": {
+              "changed_file": {
+                "anyOf": [
+                  {
+                    "type": "string"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ],
+                "default": null,
+                "title": "Changed File"
+              },
               "glob": {
                 "default": "*",
                 "title": "Glob",
@@ -59382,6 +59424,18 @@
             "name": "repo_ranked_map",
             "parameters": {
               "properties": {
+                "changed_file": {
+                  "anyOf": [
+                    {
+                      "type": "string"
+                    },
+                    {
+                      "type": "null"
+                    }
+                  ],
+                  "default": null,
+                  "title": "Changed File"
+                },
                 "glob": {
                   "default": "*",
                   "title": "Glob",
@@ -69221,6 +69275,18 @@
       "name": "repo_ranked_map",
       "parameters": {
         "properties": {
+          "changed_file": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Changed File"
+          },
           "glob": {
             "default": "*",
             "title": "Glob",

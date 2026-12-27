@@ -513,13 +513,29 @@ _CANONICAL_RICHGATE_10F_FEATURES = (
 )
 _CANONICAL_RICHGATE_12F_DECL_FEATURES = (
     *_CANONICAL_RICHGATE_10F_FEATURES,
-    "decl_match_prob",
-    "decl_margin",
+    "decl_cue_hit",
+    "decl_top_prob",
 )
+_RICHGATE_12F_DECL_SCHEMA = "contextual_richgate_12f_decl_v1"
+_CPLM_LEX_ACTIVATION_SCHEMA = "orrery_cplm_lex_activation_v1"
+_RICHGATE_12F_DECL_PARAM_BYTES = 160
+_RICHGATE_12F_DECL_FLOAT_COUNT = 40  # 10 l6 + 9 mean + 9 std + 12 residual
+_RICHGATE_12F_DECL_B64_LEN = 216  # base64(160 bytes)
+_RICHGATE_12F_DECL_RING_KEYS = frozenset({
+    "max_entries",
+    "max_chain",
+    "file_sep_id",
+    "clear_ids",
+    "keywords",
+})
+_RICHGATE_12F_DECL_RING_MAX_ENTRIES = 64
+_RICHGATE_12F_DECL_RING_MAX_CHAIN = 12
+_RICHGATE_12F_DECL_RING_FILE_SEP_ID = 15
+_TREE2_LAZY_PREGATE_SCHEMA = "cplm_tree2_lazy_pregate_v1"
 _RICHGATE_VARIANTS: tuple[tuple[str, str, str, int, int], ...] = (
     ("contextual_richgate_6f", "contextual_richgate_6f_v1", "richgate_sha256", 6, 5),
     ("contextual_richgate_10f_noc3", "contextual_richgate_10f_noc3_v1", "richgate_10f_noc3_sha256", 10, 9),
-    ("contextual_richgate_12f_decl", "contextual_richgate_12f_decl_v1", "richgate_12f_decl_sha256", 12, 11),
+    ("contextual_richgate_12f_decl", _RICHGATE_12F_DECL_SCHEMA, "richgate_12f_decl_sha256", 12, 9),
 )
 _MAX_RICHGATE_JSON_BYTES = 16 * 1024
 
@@ -858,6 +874,202 @@ def _validate_tree2_draft_gate(gate_obj: object) -> list[str]:
     return errs
 
 
+_TREE2_LAZY_PREGATE_PARAM_BYTES = 1056  # 2 x 66 x 2 float32 == 264 floats
+_TREE2_LAZY_PREGATE_FLOAT_COUNT = 264
+_TREE2_LAZY_PREGATE_SLOTS = 66
+_TREE2_LAZY_PREGATE_MODES = ("greedy", "T0.8")
+_TREE2_LAZY_PREGATE_B64_LEN = 1408  # base64(1056 bytes)
+
+
+def _validate_tree2_lazy_pregate(pregate_obj: object) -> list[str]:
+    """Validate optional ``tree2_lazy_pregate`` (``cplm_tree2_lazy_pregate_v1``, 1,056 B ``<264f``)."""
+    if pregate_obj is None:
+        return []
+    if not isinstance(pregate_obj, Mapping):
+        return ["tree2_lazy_pregate must be a JSON object or null"]
+    errs: list[str] = []
+    has_sv = "schema_version" in pregate_obj and pregate_obj["schema_version"] is not None
+    has_sc = "schema" in pregate_obj and pregate_obj["schema"] is not None
+    if has_sv and has_sc and pregate_obj["schema_version"] != pregate_obj["schema"]:
+        errs.append("tree2_lazy_pregate 'schema_version' and 'schema' disagree")
+    schema_val = pregate_obj["schema_version"] if has_sv else pregate_obj.get("schema")
+    if schema_val != _TREE2_LAZY_PREGATE_SCHEMA:
+        errs.append(
+            f"unsupported tree2_lazy_pregate schema_version (expected {_TREE2_LAZY_PREGATE_SCHEMA})"
+        )
+    pb = pregate_obj.get("param_bytes")
+    if type(pb) is not int or pb != _TREE2_LAZY_PREGATE_PARAM_BYTES:
+        errs.append(
+            f"tree2_lazy_pregate param_bytes must be integer {_TREE2_LAZY_PREGATE_PARAM_BYTES}"
+        )
+    slots = pregate_obj.get("slots")
+    if type(slots) is not int or slots != _TREE2_LAZY_PREGATE_SLOTS:
+        errs.append(f"tree2_lazy_pregate slots must be integer {_TREE2_LAZY_PREGATE_SLOTS}")
+    modes = pregate_obj.get("modes")
+    if not isinstance(modes, list) or tuple(modes) != _TREE2_LAZY_PREGATE_MODES:
+        errs.append(f"tree2_lazy_pregate modes must be {list(_TREE2_LAZY_PREGATE_MODES)!r}")
+    if "tree2_lazy_pregate_sha256" in pregate_obj and pregate_obj["tree2_lazy_pregate_sha256"] is not None:
+        if not _is_lower_sha256_hex(pregate_obj["tree2_lazy_pregate_sha256"]):
+            errs.append("tree2_lazy_pregate.tree2_lazy_pregate_sha256 must be a lowercase 64-hex SHA-256 string")
+
+    raw_b64 = pregate_obj.get("payload_b64")
+    raw_psha = pregate_obj.get("payload_sha256")
+    psha_ok = _is_lower_sha256_hex(raw_psha)
+    if not psha_ok:
+        errs.append("tree2_lazy_pregate.payload_sha256 must be a lowercase 64-hex SHA-256 string")
+    if not isinstance(raw_b64, str) or len(raw_b64) != _TREE2_LAZY_PREGATE_B64_LEN:
+        errs.append(
+            f"tree2_lazy_pregate.payload_b64 must be a canonical {_TREE2_LAZY_PREGATE_B64_LEN}-char base64 string"
+        )
+    else:
+        try:
+            decoded = base64.b64decode(raw_b64.encode("ascii"), validate=True)
+        except (ValueError, UnicodeEncodeError):
+            errs.append("tree2_lazy_pregate.payload_b64 is not valid base64")
+        else:
+            if base64.b64encode(decoded).decode("ascii") != raw_b64:
+                errs.append("tree2_lazy_pregate.payload_b64 must be canonical base64")
+            if len(decoded) != _TREE2_LAZY_PREGATE_PARAM_BYTES:
+                errs.append(
+                    f"tree2_lazy_pregate.payload_b64 must decode to exactly {_TREE2_LAZY_PREGATE_PARAM_BYTES} bytes"
+                )
+            else:
+                if psha_ok and hashlib.sha256(decoded).hexdigest() != raw_psha:
+                    errs.append("tree2_lazy_pregate.payload_sha256 mismatches decoded payload_b64")
+                unpacked = struct.unpack(f"<{_TREE2_LAZY_PREGATE_FLOAT_COUNT}f", decoded)
+                if not all(math.isfinite(v) for v in unpacked):
+                    errs.append("tree2_lazy_pregate.payload_b64 contains non-finite float32 values")
+                else:
+                    for idx in range(0, _TREE2_LAZY_PREGATE_FLOAT_COUNT, 2):
+                        primary, joint = unpacked[idx], unpacked[idx + 1]
+                        if joint < 0.0 or primary > 1.0 or joint > primary:
+                            errs.append(
+                                "tree2_lazy_pregate violates monotone survival bounds 0 <= joint <= primary <= 1"
+                            )
+                            break
+    return errs
+
+
+def _validate_richgate_12f_decl_ring_config(ring_obj: object) -> list[str]:
+    """Validate exact 5-key ``ring_config`` for ``contextual_richgate_12f_decl_v1``."""
+    if not isinstance(ring_obj, Mapping):
+        return ["richgate_12f_decl ring_config must be a JSON object"]
+    errs: list[str] = []
+    keys = set(ring_obj.keys())
+    if keys != _RICHGATE_12F_DECL_RING_KEYS:
+        errs.append(
+            "richgate_12f_decl ring_config must contain exact keys: "
+            + ", ".join(sorted(_RICHGATE_12F_DECL_RING_KEYS))
+        )
+    max_entries = ring_obj.get("max_entries")
+    if type(max_entries) is not int or max_entries != _RICHGATE_12F_DECL_RING_MAX_ENTRIES:
+        errs.append(
+            f"richgate_12f_decl ring_config.max_entries must be integer {_RICHGATE_12F_DECL_RING_MAX_ENTRIES}"
+        )
+    max_chain = ring_obj.get("max_chain")
+    if type(max_chain) is not int or max_chain != _RICHGATE_12F_DECL_RING_MAX_CHAIN:
+        errs.append(
+            f"richgate_12f_decl ring_config.max_chain must be integer {_RICHGATE_12F_DECL_RING_MAX_CHAIN}"
+        )
+    file_sep_id = ring_obj.get("file_sep_id")
+    if type(file_sep_id) is not int or file_sep_id != _RICHGATE_12F_DECL_RING_FILE_SEP_ID:
+        errs.append(
+            f"richgate_12f_decl ring_config.file_sep_id must be integer {_RICHGATE_12F_DECL_RING_FILE_SEP_ID}"
+        )
+    clear_ids = ring_obj.get("clear_ids")
+    if (
+        not isinstance(clear_ids, list)
+        or not (1 <= len(clear_ids) <= _RICHGATE_12F_DECL_RING_MAX_ENTRIES)
+        or not all(type(item) is int and item >= 0 for item in clear_ids)
+    ):
+        errs.append("richgate_12f_decl ring_config.clear_ids must be a non-empty bounded list of non-negative ints")
+    keywords = ring_obj.get("keywords")
+    if (
+        not isinstance(keywords, list)
+        or not (1 <= len(keywords) <= _RICHGATE_12F_DECL_RING_MAX_ENTRIES)
+        or not all(isinstance(item, str) and bool(item.strip()) for item in keywords)
+    ):
+        errs.append("richgate_12f_decl ring_config.keywords must be a non-empty bounded list of non-empty strings")
+    return errs
+
+
+def _to_fp32_list(raw: object, expected_len: int, *, min_value: float | None = None) -> list[float] | None:
+    if not isinstance(raw, list) or len(raw) != expected_len:
+        return None
+    out: list[float] = []
+    for item in raw:
+        if not _is_valid_fp32_value(item, min_value=min_value):
+            return None
+        out.append(float(struct.unpack("<f", struct.pack("<f", float(item)))[0]))
+    return out
+
+
+def _validate_richgate_12f_decl(gate_obj: Mapping[object, object]) -> list[str]:
+    """Validate Orrery's exact ``contextual_richgate_12f_decl_v1`` 160-byte residual schema."""
+    errs: list[str] = []
+    if "weights" in gate_obj and gate_obj["weights"] is not None:
+        errs.append("richgate_12f_decl must use l6_weights[10] and residual_weights[12], not legacy weights")
+
+    pb = gate_obj.get("param_bytes")
+    if type(pb) is not int or pb != _RICHGATE_12F_DECL_PARAM_BYTES:
+        errs.append(f"richgate_12f_decl param_bytes must be integer {_RICHGATE_12F_DECL_PARAM_BYTES}")
+
+    fnames = gate_obj.get("feature_names")
+    if not isinstance(fnames, list) or tuple(fnames) != _CANONICAL_RICHGATE_12F_DECL_FEATURES:
+        errs.append("richgate_12f_decl feature_names must match canonical 12f_decl order ending in decl_cue_hit, decl_top_prob")
+
+    l6_f32 = _to_fp32_list(gate_obj.get("l6_weights"), 10)
+    if l6_f32 is None:
+        errs.append("richgate_12f_decl l6_weights must contain exactly 10 finite float32 values")
+
+    mean_f32 = _to_fp32_list(gate_obj.get("feature_mean"), 9)
+    if mean_f32 is None:
+        errs.append("richgate_12f_decl feature_mean must contain exactly 9 finite float32 values")
+
+    std_f32 = _to_fp32_list(gate_obj.get("feature_std"), 9, min_value=_FP32_MIN_STD)
+    if std_f32 is None:
+        errs.append("richgate_12f_decl feature_std must contain exactly 9 finite float32 values > 1e-12")
+
+    res_f32 = _to_fp32_list(gate_obj.get("residual_weights"), 12)
+    if res_f32 is None:
+        errs.append("richgate_12f_decl residual_weights must contain exactly 12 finite float32 values")
+
+    raw_b64 = gate_obj.get("payload_b64")
+    raw_psha = gate_obj.get("payload_sha256")
+    psha_ok = _is_lower_sha256_hex(raw_psha)
+    if not psha_ok:
+        errs.append("richgate_12f_decl payload_sha256 must be a lowercase 64-hex SHA-256 string")
+    if not isinstance(raw_b64, str) or len(raw_b64) != _RICHGATE_12F_DECL_B64_LEN:
+        errs.append(
+            f"richgate_12f_decl payload_b64 must be a canonical {_RICHGATE_12F_DECL_B64_LEN}-char base64 string"
+        )
+    else:
+        try:
+            decoded = base64.b64decode(raw_b64.encode("ascii"), validate=True)
+        except (ValueError, UnicodeEncodeError):
+            errs.append("richgate_12f_decl payload_b64 is not valid base64")
+        else:
+            if base64.b64encode(decoded).decode("ascii") != raw_b64:
+                errs.append("richgate_12f_decl payload_b64 must be canonical base64")
+            if len(decoded) != _RICHGATE_12F_DECL_PARAM_BYTES:
+                errs.append(
+                    f"richgate_12f_decl payload_b64 must decode to exactly {_RICHGATE_12F_DECL_PARAM_BYTES} bytes"
+                )
+            else:
+                if psha_ok and hashlib.sha256(decoded).hexdigest() != raw_psha:
+                    errs.append("richgate_12f_decl payload_sha256 mismatches decoded payload_b64")
+                unpacked = list(struct.unpack(f"<{_RICHGATE_12F_DECL_FLOAT_COUNT}f", decoded))
+                if not all(math.isfinite(v) for v in unpacked):
+                    errs.append("richgate_12f_decl payload_b64 contains non-finite float32 values")
+                elif l6_f32 is not None and mean_f32 is not None and std_f32 is not None and res_f32 is not None:
+                    expected = [*l6_f32, *mean_f32, *std_f32, *res_f32]
+                    if unpacked != expected:
+                        errs.append("richgate_12f_decl payload_b64 float32 values mismatch mirrored arrays")
+
+    errs.extend(_validate_richgate_12f_decl_ring_config(gate_obj.get("ring_config")))
+    return errs
+
+
 def _validate_richgate_receipt_json(raw_json: object) -> tuple[str, list[str]]:
     """Validate optional ``orrery_cplm_lex_receipt_json`` metadata entry.
 
@@ -970,6 +1182,39 @@ def _validate_richgate_receipt_json(raw_json: object) -> tuple[str, list[str]]:
     elif has_tree2_budget_digest:
         tree2_errs.append("orphan tree2_budget_sha256 present while tree2_budget_controller is inactive")
 
+    has_lazy_pregate_digest = (
+        "tree2_lazy_pregate_sha256" in parsed and parsed["tree2_lazy_pregate_sha256"] is not None
+    )
+    if has_lazy_pregate_digest and not _is_lower_sha256_hex(parsed["tree2_lazy_pregate_sha256"]):
+        tree2_errs.append("tree2_lazy_pregate_sha256 must be a lowercase 64-hex SHA-256 string")
+    has_lazy_pregate = "tree2_lazy_pregate" in parsed and parsed["tree2_lazy_pregate"] is not None
+    if has_lazy_pregate:
+        pregate_obj = parsed.get("tree2_lazy_pregate")
+        tree2_errs.extend(_validate_tree2_lazy_pregate(pregate_obj))
+        if not has_lazy_pregate_digest:
+            tree2_errs.append("tree2_lazy_pregate requires top-level tree2_lazy_pregate_sha256")
+        elif isinstance(pregate_obj, Mapping):
+            try:
+                expected_pregate_sha = _canonical_json_sha256(pregate_obj)
+            except (TypeError, ValueError):
+                tree2_errs.append("tree2_lazy_pregate cannot be canonically hashed")
+            else:
+                if parsed["tree2_lazy_pregate_sha256"] != expected_pregate_sha:
+                    tree2_errs.append(
+                        "tree2_lazy_pregate_sha256 mismatches canonical tree2_lazy_pregate digest"
+                    )
+            nested_pregate_sha = pregate_obj.get("tree2_lazy_pregate_sha256")
+            if (
+                isinstance(nested_pregate_sha, str)
+                and _is_lower_sha256_hex(nested_pregate_sha)
+                and nested_pregate_sha != parsed["tree2_lazy_pregate_sha256"]
+            ):
+                tree2_errs.append(
+                    "tree2_lazy_pregate_sha256 mismatches nested tree2_lazy_pregate.tree2_lazy_pregate_sha256"
+                )
+    elif has_lazy_pregate_digest:
+        tree2_errs.append("orphan tree2_lazy_pregate_sha256 present while tree2_lazy_pregate is inactive")
+
     # Seam 1: dispatch on the POPULATED variant object, ignoring null legacy keys.
     active_variants: list[tuple[str, str, str, int, int, object]] = []
     malformed_variant_keys: list[str] = []
@@ -1011,7 +1256,16 @@ def _validate_richgate_receipt_json(raw_json: object) -> tuple[str, list[str]]:
     expected_inner_schema: str | None = None
     if active_variants:
         _vk, expected_inner_schema, selected_digest_key, _nw, _nf, gate_obj = active_variants[0]
-    elif not active_variants and (has_tree2 or has_tree2_budget) and selected_digest_key is None:
+        if (
+            "schema_version" in parsed
+            and parsed["schema_version"] is not None
+            and schema_direct not in (_CPLM_LEX_ACTIVATION_SCHEMA, expected_inner_schema)
+        ):
+            return "invalid", [
+                f"conflicting outer schema_version {schema_direct!r} for wrapper key {_vk} "
+                f"(expected {expected_inner_schema} or {_CPLM_LEX_ACTIVATION_SCHEMA})"
+            ] + tree2_errs
+    elif not active_variants and (has_tree2 or has_tree2_budget or has_lazy_pregate) and selected_digest_key is None:
         if tree2_errs:
             return "invalid", tree2_errs
         return "valid", []
@@ -1020,14 +1274,14 @@ def _validate_richgate_receipt_json(raw_json: object) -> tuple[str, list[str]]:
     else:
         if tree2_errs:
             return "invalid", tree2_errs
-        if has_tree2 or has_tree2_budget:
+        if has_tree2 or has_tree2_budget or has_lazy_pregate:
             return "valid", []
         return "inactive", []
 
     if gate_obj is None:
         if tree2_errs:
             return "invalid", tree2_errs
-        if has_tree2 or has_tree2_budget:
+        if has_tree2 or has_tree2_budget or has_lazy_pregate:
             return "valid", []
         return "inactive", []
     if not isinstance(gate_obj, Mapping):
@@ -1054,12 +1308,31 @@ def _validate_richgate_receipt_json(raw_json: object) -> tuple[str, list[str]]:
         return "invalid", [
             f"richgate inner schema_version {schema!r} does not match wrapper key (expected {expected_inner_schema})"
         ]
+    if schema == _RICHGATE_12F_DECL_SCHEMA:
+        errs_12f = _validate_richgate_12f_decl(gate_obj)
+        if has_top_12f_digest and has_12f_active and active_variants:
+            top_12f_sha = parsed.get("richgate_12f_decl_sha256")
+            if not _is_lower_sha256_hex(top_12f_sha):
+                errs_12f.append("richgate_12f_decl_sha256 must be a lowercase 64-hex SHA-256 string")
+            else:
+                try:
+                    expected_12f_sha = _canonical_json_sha256(gate_obj)
+                except (TypeError, ValueError):
+                    errs_12f.append("contextual_richgate_12f_decl cannot be canonically hashed")
+                else:
+                    if top_12f_sha != expected_12f_sha:
+                        errs_12f.append(
+                            "richgate_12f_decl_sha256 mismatches canonical contextual_richgate_12f_decl digest"
+                        )
+        errs_12f.extend(tree2_errs)
+        if errs_12f:
+            return "invalid", errs_12f
+        return "valid", []
+
     if schema == "contextual_richgate_6f_v1":
         n_weights, n_feats = 6, 5
     elif schema == "contextual_richgate_10f_noc3_v1":
         n_weights, n_feats = 10, 9
-    elif schema == "contextual_richgate_12f_decl_v1":
-        n_weights, n_feats = 12, 11
     else:
         return "invalid", [
             "unsupported richgate schema_version (expected contextual_richgate_6f_v1, contextual_richgate_10f_noc3_v1, or contextual_richgate_12f_decl_v1)"
@@ -1100,10 +1373,6 @@ def _validate_richgate_receipt_json(raw_json: object) -> tuple[str, list[str]]:
             alias_10[2] = "log1p_lex_max_item"
             if fnames != canonical_10 and fnames != alias_10:
                 errs.append("richgate feature_names do not match canonical 10f_noc3 order")
-        else:
-            canonical_12 = list(_CANONICAL_RICHGATE_12F_DECL_FEATURES)
-            if fnames != canonical_12:
-                errs.append("richgate feature_names do not match canonical 12f_decl order")
 
     errs.extend(tree2_errs)
     if errs:

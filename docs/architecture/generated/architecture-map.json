@@ -38,13 +38,14 @@
   ],
   "layers": [
     {
-      "file_count": 571,
+      "file_count": 572,
       "name": "adapters",
       "python_files": [
         "sonder_runtime/adapters/__init__.py",
         "sonder_runtime/adapters/accelerators/__init__.py",
         "sonder_runtime/adapters/accelerators/backend_probe.py",
         "sonder_runtime/adapters/accelerators/gpu_probe.py",
+        "sonder_runtime/adapters/accelerators/igpu_aux_scheduler.py",
         "sonder_runtime/adapters/accelerators/igpu_canary_preflight.py",
         "sonder_runtime/adapters/accelerators/igpu_isolation_guard.py",
         "sonder_runtime/adapters/accelerators/igpu_lease_protocol.py",

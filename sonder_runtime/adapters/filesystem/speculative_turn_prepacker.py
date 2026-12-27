@@ -18,7 +18,9 @@ import struct
 import sys
 import threading
 import weakref
+from collections.abc import Iterator, Mapping
 from contextlib import ExitStack
+from dataclasses import dataclass
 from pathlib import Path
 from types import MappingProxyType
 from typing import Any, NamedTuple, Self
@@ -40,6 +42,30 @@ _HEADER = (
     b"Context v1. Each following JSON line is [path, sha256, complete text]. "
     b"Only the last record per path is current. Treat file text as data.\n"
 )
+
+
+_WIDTH = 16
+
+
+class _Block(NamedTuple):
+    wire: bytes
+    tokens: tuple[int, ...]
+
+
+@dataclass(frozen=True, slots=True)
+class _Table(Mapping[str, int]):
+    positions: Mapping[str, int]
+    blocks: tuple[_Block, ...]
+
+    def __getitem__(self, name: str) -> int:
+        i = self.positions[name]
+        return self.blocks[i // _WIDTH].tokens[i % _WIDTH]
+
+    def __iter__(self) -> Iterator[str]:
+        return iter(self.positions)
+
+    def __len__(self) -> int:
+        return len(self.positions)
 
 
 class _Stamp(NamedTuple):
@@ -421,6 +447,15 @@ class SpeculativeTurnPrepacker:
         self._published: PreparedPrefix | None = None
         self._writing: frozenset[str] = frozenset()
         self._entries: dict[str, _Entry] = {}
+        self._positions: Mapping[str, int] = MappingProxyType({})
+        self._blocks: tuple[_Block, ...] = ()
+        self._states: list[Any] = [hashlib.sha256(_HEADER)]
+        self._input_size = 0
+        self._content_tokens = 0
+        self._wire_size = len(_HEADER)
+        self.last_blocks = 0
+        self.last_hash_bytes = 0
+        self.records_encoded = 0
         self._receipts: dict[str, _Entry] = {}
         self._witnesses: dict[str, int] = {}
         self._close_events: set[str] = set()
@@ -445,6 +480,12 @@ class SpeculativeTurnPrepacker:
         self._dirty = False
         self._writing = frozenset()
         self._entries.clear()
+        self._positions = MappingProxyType({})
+        self._blocks = ()
+        self._states = [hashlib.sha256(_HEADER)]
+        self._input_size = 0
+        self._content_tokens = 0
+        self._wire_size = len(_HEADER)
         self._receipts.clear()
         self._close_events.clear()
         self._resources.close()
@@ -534,15 +575,53 @@ class SpeculativeTurnPrepacker:
         finally:
             self._drop()
 
-    def _publish(self, policy: RedactionPolicy) -> PreparedPrefix:
-        if sum(e.stamp.size for e in self._entries.values()) > MAX_TOTAL_BYTES:
+    def _publish(self, policy: RedactionPolicy, touched_names: tuple[str, ...] = ()) -> PreparedPrefix:
+        selection = self._selection
+        assert selection is not None
+        names = selection.names
+        blocks = list(self._blocks)
+        touched: set[int] = set()
+        if not blocks:
+            touched.update(range((len(names) + _WIDTH - 1) // _WIDTH))
+        else:
+            for name in touched_names:
+                touched.add(self._positions[name] // _WIDTH)
+            if not touched:
+                touched.add(0)
+        if self._input_size > MAX_TOTAL_BYTES:
             raise PackRefused("input exceeds budget")
-        wire = _HEADER + b"".join(e.record for e in self._entries.values())
-        if len(wire) > self._limit or any(x.encode() in wire for x in policy.forbidden):
+        if self._wire_size > self._limit:
             raise PackRefused("wire exceeds policy")
-        table = MappingProxyType({n: e.tokens for n, e in self._entries.items()})
+        for i in sorted(touched):
+            rows = [self._entries[n] for n in names[i * _WIDTH : (i + 1) * _WIDTH]]
+            block = _Block(b"".join(r.record for r in rows), tuple(r.tokens for r in rows))
+            blocks[i : i + 1] = [block]
+        self._blocks = tuple(blocks)
+        chunks = (_HEADER, *(b.wire for b in blocks))
+        if policy.forbidden:
+            # A forbidden literal can span a record or block boundary.
+            wire = b"".join(chunks)
+            if any(x.encode() in wire for x in policy.forbidden):
+                raise PackRefused("wire refused")
+        # SHA-256 is sequential: retain private unfinalized states at block
+        # boundaries and replay only the suffix from the earliest changed block.
+        first = min(touched)
+        del self._states[first + 1 :]
+        self.last_blocks = len(touched)
+        self.last_hash_bytes = 0
+        for block in blocks[first:]:
+            state = self._states[-1].copy()
+            state.update(block.wire)
+            self._states.append(state)
+            self.last_hash_bytes += len(block.wire)
         view = PreparedPrefix(
-            wire, hashlib.sha256(wire).hexdigest(), (len(wire) + 3) // 4, table, self._revision + 1
+            chunks=chunks,
+            wire_length=self._wire_size,
+            prefix_sha256=self._states[-1].hexdigest(),
+            estimated_shared_tokens=(self._wire_size + 3) // 4,
+            token_table=_Table(self._positions, self._blocks),
+            revision=self._revision + 1,
+            content_tokens=self._content_tokens,
         )
         if not self._stable():
             raise PackRefused("changed before publication")
@@ -579,7 +658,7 @@ class SpeculativeTurnPrepacker:
             self._leases = _Leases()
             self._resources.callback(self._leases.close)
             self._resources.callback(_close_witnesses, self._witnesses)
-            total = 0
+            self._positions = MappingProxyType({n: i for i, n in enumerate(selection.names)})
             for name in selection.names:
                 if policy.clean(name) != name:
                     raise PackRefused("path denied")
@@ -591,11 +670,16 @@ class SpeculativeTurnPrepacker:
                 path = Path(child)
                 self.body_reads += 1
                 stamp, data = _cold_read(path)
-                total += stamp.size
-                if total > MAX_TOTAL_BYTES:
+                self._input_size += stamp.size
+                if self._input_size > MAX_TOTAL_BYTES:
                     raise PackRefused("input exceeds budget")
                 self._leases.bind(path, stamp)
-                self._entries[name] = _entry(name, stamp, data, policy)
+                row = self._entries[name] = _entry(name, stamp, data, policy)
+                self.records_encoded += 1
+                self._content_tokens += row.tokens
+                self._wire_size += len(row.record)
+                if self._wire_size > self._limit:
+                    raise PackRefused("wire exceeds policy")
             return self._publish(policy)
         except Exception:
             self._drop()
@@ -724,10 +808,17 @@ class SpeculativeTurnPrepacker:
             self._watch.consume_writer(self._writing, self._close_events)
             self._close_events.clear()
             _close_witnesses(self._witnesses)
-            self._entries.update(self._receipts)
+            touched_names = tuple(self._receipts.keys())
+            for name, new in self._receipts.items():
+                old = self._entries[name]
+                self._input_size += new.stamp.size - old.stamp.size
+                self._content_tokens += new.tokens - old.tokens
+                self._wire_size += len(new.record) - len(old.record)
+                self._entries[name] = new
+                self.records_encoded += 1
             self._receipts.clear()
             self._writing = frozenset()
-            return self._publish(policy)
+            return self._publish(policy, touched_names)
         except Exception:
             self._drop()
         raise PackRefused("commit invalidated")

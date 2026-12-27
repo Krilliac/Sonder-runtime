@@ -147,6 +147,7 @@ class TaskService:
         self._revision_port = revision_port
         self._observatory_emit = observatory_emit
         self._rev_lock = threading.Lock()
+        self._goal_locks: dict[tuple[str, str], threading.Lock] = {}
         self._revisions: dict[tuple[str, str], int] = {}
 
     def _emit_revision(self, *, account_scope: str | None, goal_id: str) -> None:
@@ -154,21 +155,37 @@ class TaskService:
             return
         key = (account_scope or "", goal_id)
         with self._rev_lock:
-            rev = self._revisions.get(key, 0) + 1
-            self._revisions[key] = rev
-        try:
-            ledger = self.task_ledger(goal_id, account_scope=account_scope)
-        except (NotFound, InvalidInput):
-            return
-        if self._observatory_emit is not None:
-            self._observatory_emit(ledger.schedule_summary_v1())
-        if self._revision_port is not None:
-            self._revision_port.on_ledger_revision(
-                account_scope=account_scope,
-                goal_id=goal_id,
-                revision=rev,
-                ledger=ledger,
-            )
+            goal_locks = getattr(self, "_goal_locks", None)
+            if goal_locks is None:
+                goal_locks = {}
+                self._goal_locks = goal_locks
+            goal_lock = goal_locks.get(key)
+            if goal_lock is None:
+                goal_lock = threading.Lock()
+                goal_locks[key] = goal_lock
+        with goal_lock:
+            with self._rev_lock:
+                rev = self._revisions.get(key, 0) + 1
+                self._revisions[key] = rev
+            try:
+                ledger = self.task_ledger(goal_id, account_scope=account_scope)
+            except (NotFound, InvalidInput):
+                return
+            obs_error: Exception | None = None
+            if self._observatory_emit is not None:
+                try:
+                    self._observatory_emit(ledger.schedule_summary_v1())
+                except Exception as exc:
+                    obs_error = exc
+            if self._revision_port is not None:
+                self._revision_port.on_ledger_revision(
+                    account_scope=account_scope,
+                    goal_id=goal_id,
+                    revision=rev,
+                    ledger=ledger,
+                )
+            if obs_error is not None:
+                raise obs_error
 
     @staticmethod
     def _scope_kwargs(account_scope: str | None) -> dict:

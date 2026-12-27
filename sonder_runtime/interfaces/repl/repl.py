@@ -584,6 +584,18 @@ def _save_history(entries, path=None):
 _HISTORY_SINK = None
 
 
+def _retire_replaced_repl_session(previous_session_id):
+    """Best-effort checkpoint cleanup when the user explicitly runs ``/new`` (Rank #11)."""
+    if not previous_session_id:
+        return None
+    try:
+        from sonder_runtime.adapters.web import lifecycle as _sonder_lifecycle
+
+        return _sonder_lifecycle.retire_http_session_checkpoints(previous_session_id)
+    except Exception:  # noqa: BLE001 - best-effort terminal session checkpoint retirement must never fail /new
+        return None
+
+
 def _clear_terminal_scrollback(stream=None):
     """Erase the interactive terminal screen and its scrollback buffer.
 
@@ -5968,7 +5980,9 @@ def main(*, machine_output=False):
                         if n is not None:
                             _run_train(n)
                     elif cmd == "/new":
+                        _previous_session_id = session_id
                         server._clear_managed_repl_conversation()
+                        _retire_replaced_repl_session(_previous_session_id)
                         session_id = memory_store.new_id()
                         last_iid = None
                         last_response = None

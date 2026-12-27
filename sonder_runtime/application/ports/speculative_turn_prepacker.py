@@ -105,13 +105,23 @@ class RedactionPolicy:
 
 @dataclass(frozen=True, slots=True)
 class PreparedPrefix:
-    """Immutable staged wire bytes and metadata published by a prepacker."""
+    """Immutable block-segmented wire chunks and metadata published by a prepacker.
 
-    wire: bytes = field(repr=False)
+    Transports stream ``chunks`` directly without flattening; ``.wire`` joins
+    them on demand for legacy consumers.
+    """
+
+    chunks: tuple[bytes, ...] = field(repr=False)
+    wire_length: int
     prefix_sha256: str
     estimated_shared_tokens: int
     token_table: Mapping[str, int] = field(repr=False)
     revision: int
+    content_tokens: int = 0
+
+    @property
+    def wire(self) -> bytes:
+        return b"".join(self.chunks)
 
 
 class SpeculativeTurnPrepackerPort(Protocol):

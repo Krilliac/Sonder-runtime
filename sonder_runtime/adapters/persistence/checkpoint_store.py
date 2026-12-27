@@ -18,7 +18,7 @@ from typing import TYPE_CHECKING
 from sonder_runtime.domain.automation.checkpoint import Checkpoint
 
 if TYPE_CHECKING:
-    from collections.abc import Iterator
+    from collections.abc import Callable, Iterator
 
 logger = logging.getLogger(__name__)
 
@@ -198,8 +198,45 @@ def resume_point(session_id: str, store: CheckpointStore) -> int:
     return cp.step_index
 
 
+def retire_session_checkpoints(
+    store: CheckpointStore,
+    session_id: str,
+    *,
+    terminal_durable: bool = True,
+    audit_event: Callable[[str, dict[str, object]], object] | None = None,
+) -> dict[str, object]:
+    """Clear retained checkpoints after terminal session state is durable (Rank #11).
+
+    Returns bounded ``{deleted_checkpoints, status}`` lifecycle telemetry and
+    reports a retryable failure status without leaking exception text or state.
+    """
+    if not isinstance(session_id, str) or not session_id.strip():
+        return {"deleted_checkpoints": 0, "status": "invalid_session_id"}
+    if terminal_durable is not True:
+        return {"deleted_checkpoints": 0, "status": "deferred_non_terminal"}
+    try:
+        deleted = int(store.clear_session(session_id))
+    except Exception:  # noqa: BLE001 - retryable retirement reports bounded status
+        safe_sid = session_id.replace("\r", " ").replace("\n", " ")[:64]
+        logger.warning("session checkpoint retirement failed for session_id=%r", safe_sid)
+        if callable(audit_event):
+            try:
+                audit_event("SESSION_CHECKPOINT_CLEANUP_RETRYABLE", {"deleted_checkpoints": 0, "status": "retryable_error"})
+            except Exception:
+                logger.debug("checkpoint cleanup audit emit failed", exc_info=True)
+        return {"deleted_checkpoints": 0, "status": "retryable_error"}
+    status = "cleared" if deleted > 0 else "empty"
+    if callable(audit_event):
+        try:
+            audit_event("SESSION_CHECKPOINT_CLEARED", {"deleted_checkpoints": deleted, "status": status})
+        except Exception:
+            logger.debug("checkpoint cleared audit emit failed", exc_info=True)
+    return {"deleted_checkpoints": deleted, "status": status}
+
+
 __all__ = [
     "CheckpointStore",
     "can_resume",
     "resume_point",
+    "retire_session_checkpoints",
 ]

@@ -361,7 +361,7 @@ class NextPromptKvPrefixHook:
             return None
         if (
             not self._p4(decision, prefix, selection, policy, now)
-            or not prefix.wire
+            or not prefix.wire_length
             or not _hex(prefix.prefix_sha256)
             or not _integer(prefix.estimated_shared_tokens, 1)
             or not _integer(prefix.revision)
@@ -389,7 +389,7 @@ class NextPromptKvPrefixHook:
             self._principal_hash,
             self._scope_hash,
             prefix.prefix_sha256,
-            len(prefix.wire),
+            prefix.wire_length,
             prefix.estimated_shared_tokens,
             selection.epoch,
             policy.epoch,
@@ -406,7 +406,7 @@ class NextPromptKvPrefixHook:
             self._principal_hash,
             self._scope_hash,
             prefix.prefix_sha256,
-            len(prefix.wire),
+            prefix.wire_length,
             prefix.estimated_shared_tokens,
             slot,
             self._ttl,

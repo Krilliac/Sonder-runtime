@@ -13,6 +13,7 @@ import hashlib
 import json
 import os
 import re
+import secrets
 import stat
 import struct
 import sys
@@ -860,26 +861,76 @@ class WriteThroughTurnStager(IncrementalContextPacker):
         name: str,
         post_image: bytes,
     ) -> VerifiedMutation:
-        """Hold a serialized open-writer-fd transaction: begin -> write/fsync -> capture -> close -> commit."""
+        """Validate in memory first, write sibling temp file, then atomically replace leaf.
+
+        Never truncates or overwrites an existing inode in place so late outside
+        hardlinks added after ``refresh()`` still point to the untouched old inode.
+        """
         self._authorize(scope, policy)
-        if not isinstance(post_image, bytes) or len(post_image) > _MAX_FILE:
+        if not isinstance(post_image, bytes) or len(post_image) > _MAX_FILE or b"\x00" in post_image:
             raise PackRefused("invalid post-image")
         _validate_path(name, policy)
+        # Validate and redact the complete post-image BEFORE touching disk or
+        # opening any target file (S-STAGER-INVALID-POSTIMAGE).
+        try:
+            raw_text = post_image.decode("utf-8")
+        except UnicodeDecodeError as exc:
+            raise PackRefused("invalid post-image") from exc
+        cleaned_text = policy.clean(raw_text)
+        cleaned_encoded = cleaned_text.encode("utf-8")
+        if len(cleaned_encoded) > _MAX_FILE or (cleaned_text != raw_text and policy.clean(cleaned_text) != cleaned_text):
+            raise PackRefused("unstable or oversized redaction")
+        if name in self._stamps and self._size + (len(post_image) - self._stamps[name].size) > _MAX_TOTAL:
+            raise PackRefused("file budget exceeded")
+
         root_real = os.path.normcase(os.path.realpath(str(self._root)))
         root_pfx = root_real.rstrip(os.sep) + os.sep
-        real_p = os.path.normcase(os.path.realpath(os.path.join(str(self._root), name)))
+        target_joined = os.path.join(str(self._root), name)
+        real_p = os.path.normcase(os.path.realpath(target_joined))
         if not real_p.startswith(root_pfx):
             raise PackRefused("path escape")
+        expected_p = os.path.normcase(os.path.join(root_real, *name.split("/")))
+        if real_p != expected_p:
+            raise PackRefused("unsafe filesystem entry")
+        real_parent = os.path.normcase(os.path.realpath(os.path.dirname(real_p)))
+        if real_parent != root_real and not real_parent.startswith(root_pfx):
+            raise PackRefused("path escape")
+        parent_st = os.lstat(real_parent)
+        _guard(parent_st, True)
+        if os.path.lexists(real_p):
+            leaf_st = os.lstat(real_p)
+            if (
+                getattr(leaf_st, "st_file_attributes", 0)
+                & getattr(stat, "FILE_ATTRIBUTE_REPARSE_POINT", 0x400)
+                or stat.S_ISLNK(leaf_st.st_mode)
+                or not stat.S_ISREG(leaf_st.st_mode)
+            ):
+                raise PackRefused("unsafe filesystem entry")
+
         self.begin(scope, policy, tool, [name])
-        flags = (
+        tmp_name = f".sonder-stage-{secrets.token_hex(8)}.tmp"
+        tmp_real = os.path.normcase(os.path.realpath(os.path.join(real_parent, tmp_name)))
+        if not tmp_real.startswith(root_pfx) or os.path.dirname(tmp_real) != real_parent:
+            self.abort(scope, policy)
+            raise PackRefused("path escape")
+        create_flags = (
             os.O_WRONLY
-            | os.O_TRUNC
+            | os.O_CREAT
+            | os.O_EXCL
+            | getattr(os, "O_NOFOLLOW", 0)
+            | getattr(os, "O_BINARY", 0)
+        )
+        verify_flags = (
+            os.O_RDONLY
             | getattr(os, "O_NOFOLLOW", 0)
             | getattr(os, "O_BINARY", 0)
         )
         fd: int | None = None
+        verify_fd: int | None = None
+        tmp_created = False
         try:
-            fd = os.open(real_p, flags)
+            fd = os.open(tmp_real, create_flags, 0o600)
+            tmp_created = True
             view = memoryview(post_image)
             written = 0
             while written < len(view):
@@ -888,15 +939,38 @@ class WriteThroughTurnStager(IncrementalContextPacker):
                     raise PackRefused("short write")
                 written += n
             os.fsync(fd)
-            receipt = self.capture(scope, policy, name, fd, post_image)
+            tmp_stamp = _writer_stat(Path(tmp_real), fd, root=self._root)
             os.close(fd)
             fd = None
+            os.replace(tmp_real, real_p)
+            tmp_created = False
+            verify_fd = os.open(real_p, verify_flags)
+            new_stamp = _writer_stat(Path(real_p), verify_fd, root=self._root)
+            if (
+                new_stamp.file_id != tmp_stamp.file_id
+                or new_stamp.size != tmp_stamp.size
+                or new_stamp.mtime_ns != tmp_stamp.mtime_ns
+            ):
+                raise PackRefused("replaced inode mismatch")
+            receipt = self.capture(scope, policy, name, verify_fd, post_image)
+            os.close(verify_fd)
+            verify_fd = None
             self.commit(scope, policy)
             return receipt
         except BaseException:
             if fd is not None:
                 try:
                     os.close(fd)
+                except OSError:
+                    pass
+            if verify_fd is not None:
+                try:
+                    os.close(verify_fd)
+                except OSError:
+                    pass
+            if tmp_created:
+                try:
+                    os.unlink(tmp_real)
                 except OSError:
                     pass
             try:

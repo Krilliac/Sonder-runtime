@@ -398,17 +398,33 @@ def test_part_a3_and_seam1_tree2_strict_digests_and_dispatch() -> None:
     assert _validate_richgate_receipt_json(json.dumps(combined_10f)) == ("valid", [])
 
     # Accept combined 12f_decl + TREE2
+    raw_12f_f32 = struct.pack("<40f", *([0.125] * 10), *([0.0] * 9), *([1.0] * 9), *([0.0] * 12))
+    receipt_12f = {
+        "schema_version": "contextual_richgate_12f_decl_v1",
+        "feature_names": list(_CANONICAL_RICHGATE_12F_DECL_FEATURES),
+        "l6_weights": [0.125] * 10,
+        "feature_mean": [0.0] * 9,
+        "feature_std": [1.0] * 9,
+        "residual_weights": [0.0] * 12,
+        "param_bytes": 160,
+        "payload_b64": base64.b64encode(raw_12f_f32).decode("ascii"),
+        "payload_sha256": hashlib.sha256(raw_12f_f32).hexdigest(),
+        "ring_config": {
+            "max_entries": 64,
+            "max_chain": 12,
+            "file_sep_id": 15,
+            "clear_ids": [1, 2, 14],
+            "keywords": ["def", "class", "fn"],
+        },
+    }
+    receipt_12f_sha = hashlib.sha256(
+        json.dumps(receipt_12f, sort_keys=True, separators=(",", ":"), allow_nan=False).encode("utf-8")
+    ).hexdigest()
     combined_12f = {
         "schema_version": "orrery_cplm_lex_activation_v1",
         "contextual_richgate_6f": None,
-        "contextual_richgate_12f_decl": {
-            "schema_version": "contextual_richgate_12f_decl_v1",
-            "weights": [0.1] * 12,
-            "feature_mean": [0.0] * 11,
-            "feature_std": [1.0] * 11,
-            "feature_names": list(_CANONICAL_RICHGATE_12F_DECL_FEATURES),
-        },
-        "richgate_12f_decl_sha256": "b" * 64,
+        "contextual_richgate_12f_decl": receipt_12f,
+        "richgate_12f_decl_sha256": receipt_12f_sha,
         "tree2_draft_gate": gate,
         "tree2_draft_sha256": gate_sha,
     }

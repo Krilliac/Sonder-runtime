@@ -6,6 +6,7 @@ adapter to transport handlers.
 """
 from __future__ import annotations
 
+import math
 from datetime import datetime
 from typing import Callable
 
@@ -73,13 +74,32 @@ class MemoryLearningFacade:
         def _clean(val: object) -> str:
             return redact_text(str(val))[:1024]
 
+        def _finite_number(val: object) -> int | float | None:
+            if isinstance(val, bool) or val is None:
+                return None
+            if type(val) is int:
+                if val.bit_length() > 1024:
+                    return None
+                return val
+            if isinstance(val, float):
+                return val if math.isfinite(val) else None
+            try:
+                fval = float(str(val)) if isinstance(val, str) else float(val)  # type: ignore[arg-type]
+            except (TypeError, ValueError, OverflowError):
+                return None
+            return fval if math.isfinite(fval) else None
+
         def _clean_nested(val: object, depth: int = 0) -> object:
             if depth > 4:
                 return _clean(val)
             if isinstance(val, str):
                 return _clean(val)
-            if val is None or isinstance(val, (bool, int, float)):
+            if val is None or isinstance(val, bool):
                 return val
+            if type(val) is int:
+                return val if val.bit_length() <= 1024 else None
+            if isinstance(val, float):
+                return val if math.isfinite(val) else None
             if isinstance(val, (list, tuple)):
                 return [_clean_nested(item, depth + 1) for item in val[:64]]
             if isinstance(val, dict):
@@ -94,6 +114,9 @@ class MemoryLearningFacade:
             for key in ("items", "results", "provenance", "degradation_reasons"):
                 if key in raw and isinstance(raw[key], (list, tuple)):
                     out[key] = [_clean_nested(it, 1) for it in raw[key][:64]]
+            for num_key in ("score", "confidence", "freshness"):
+                if num_key in raw:
+                    out[num_key] = _finite_number(raw[num_key])
             if "degraded" in raw:
                 out["degraded"] = bool(raw["degraded"])
             return out
@@ -104,19 +127,19 @@ class MemoryLearningFacade:
         projected_items: list[dict[str, object]] = []
         for it in tuple(items_seq)[:64]:
             raw_comps = getattr(it, "score_components", {})
-            comps = (
-                {str(ck): float(cv) for ck, cv in raw_comps.items()}
+            comps: dict[str, int | float | None] = (
+                {str(ck): _finite_number(cv) for ck, cv in raw_comps.items()}
                 if isinstance(raw_comps, dict)
                 else {}
             )
             projected_items.append({
                 "interaction_id": _clean(getattr(it, "interaction_id", "")),
                 "text": _clean(getattr(it, "text", "")),
-                "score": float(getattr(it, "score", 0.0)),
+                "score": _finite_number(getattr(it, "score", 0.0)),
                 "score_components": comps,
                 "provenance": [_clean(p) for p in tuple(getattr(it, "provenance", ()))[:16]],
-                "freshness": getattr(it, "freshness", None),
-                "confidence": getattr(it, "confidence", None),
+                "freshness": _finite_number(getattr(it, "freshness", None)),
+                "confidence": _finite_number(getattr(it, "confidence", None)),
                 "evidence": [_clean(ev) for ev in tuple(getattr(it, "evidence", ()))[:16]],
                 "degradation_reasons": [
                     _clean(d) for d in tuple(getattr(it, "degradation_reasons", ()))[:16]
