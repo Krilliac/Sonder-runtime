@@ -1,6 +1,6 @@
 {
   "capabilities": {
-    "catalog_digest": "92cbce465948d43018abf9c90c358917999040828d3a1580104ef395a16b8275",
+    "catalog_digest": "6c7c6078d2171378726c1d628ce89509c2f3ef2243ad5a3b1f3453db905e8ec7",
     "operational": {
       "compute": {
         "configured_peer_count": "integer",
@@ -84,7 +84,7 @@
     "schema": "sonder-runtime-capability-reference-v1",
     "sdk": {
       "authorization": "runtime-evaluated",
-      "catalog_digest": "92cbce465948d43018abf9c90c358917999040828d3a1580104ef395a16b8275",
+      "catalog_digest": "6c7c6078d2171378726c1d628ce89509c2f3ef2243ad5a3b1f3453db905e8ec7",
       "mcp_versions": [
         "2025-11-25",
         "2025-06-18",
@@ -19291,7 +19291,7 @@
       "native": true,
       "params": [],
       "risk": "safe",
-      "summary": "",
+      "summary": "unified read-only RePrompt, Next-Prompt, KV-hint, W2 & SI capability status (also status/arm/pause/resume/cancel/dag/clear-dag)",
       "tool": ""
     },
     {
@@ -24758,7 +24758,7 @@
     "schemas": 4,
     "tools": 282
   },
-  "digest": "6896912070c56e72eebd1426bc8434ef07aa8553dcd66b854989adccaa7b8485",
+  "digest": "ef42c4b061299826be3b67c9afb6054a5eb3800049772a8d1ac9a2990a1c6592",
   "events": [
     {
       "name": "session.started",
@@ -28442,9 +28442,9 @@
   ],
   "schema": "sonder-runtime-document-reference-v1",
   "schemas": {
-    "catalog_digest": "92cbce465948d43018abf9c90c358917999040828d3a1580104ef395a16b8275",
+    "catalog_digest": "6c7c6078d2171378726c1d628ce89509c2f3ef2243ad5a3b1f3453db905e8ec7",
     "client": {
-      "digest": "92cbce465948d43018abf9c90c358917999040828d3a1580104ef395a16b8275",
+      "digest": "6c7c6078d2171378726c1d628ce89509c2f3ef2243ad5a3b1f3453db905e8ec7",
       "events": [
         {
           "name": "approval.denied",

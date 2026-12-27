@@ -1721,6 +1721,7 @@ def prediction_reprompt_status_summary(
     gateway=None,
     sidecar_meta=None,
     sidecar_path=None,
+    allowed_root=None,
     igpu_available=False,
     training_active=True,
     observatory_producer=None,
@@ -1738,9 +1739,48 @@ def prediction_reprompt_status_summary(
         gateway=gateway,
         sidecar_meta=sidecar_meta,
         sidecar_path=sidecar_path,
+        allowed_root=allowed_root,
         igpu_available=igpu_available,
         training_active=training_active,
         observatory_producer=observatory_producer,
+    )
+
+
+def reprompt_prediction_doctor_summary(
+    *,
+    reprompt_service=None,
+    authorized_scope=None,
+    next_prompt_service=None,
+    calibration_gate=None,
+    gateway=None,
+    owner=None,
+    sidecar_meta=None,
+    sidecar_path=None,
+    allowed_root=None,
+    igpu_available=False,
+    training_active=True,
+    kv_hint_inspect=None,
+    w2_tier_plan=None,
+) -> dict[str, object]:
+    """Build a unified read-only, content-free RePrompt/Prediction doctor summary."""
+    from sonder_runtime.bootstrap.doctor_checks import (
+        reprompt_prediction_doctor_summary as _build_doctor_summary,
+    )
+
+    return _build_doctor_summary(
+        reprompt_service=reprompt_service,
+        authorized_scope=authorized_scope,
+        next_prompt_service=next_prompt_service,
+        calibration_gate=calibration_gate,
+        gateway=gateway,
+        owner=owner,
+        sidecar_meta=sidecar_meta,
+        sidecar_path=sidecar_path,
+        allowed_root=allowed_root,
+        igpu_available=igpu_available,
+        training_active=training_active,
+        kv_hint_inspect=kv_hint_inspect,
+        w2_tier_plan=w2_tier_plan,
     )
 
 

@@ -920,8 +920,11 @@ def cmd_doctor(args) -> int:
         )
     show_prediction = bool(getattr(args, "prediction", False))
     pred_report: dict[str, object] | None = None
+    pred_doctor: dict[str, object] | None = None
     if show_prediction:
-        pred_report = sonder_doctor.prediction_reprompt_status_summary()
+        pred_doctor = sonder_doctor.reprompt_prediction_doctor_summary()
+        raw_pred_report = pred_doctor.get("prediction_reprompt_status")
+        pred_report = raw_pred_report if isinstance(raw_pred_report, dict) else None
     if args.json:
         from sonder_runtime.bootstrap.operator_surfaces import scrub_refresh_results
         if not (args.skip_inference or args.skip_ollama):
@@ -942,9 +945,12 @@ def cmd_doctor(args) -> int:
         if accel_report is not None:
             report = {**report, "acceleration": accel_report}
         if pred_report is not None:
+            from sonder_runtime.bootstrap.doctor_formatting import scrub_doctor_payload
+
             report = {
                 **report,
                 "prediction_reprompt": pred_report,
+                "reprompt_prediction_diagnostics": scrub_doctor_payload(pred_doctor),
                 "build_grant_coverage": sonder_doctor.build_grant_coverage_summary(None, "", "", None),
             }
         if show_fix_hints:
@@ -980,13 +986,13 @@ def cmd_doctor(args) -> int:
 
             print()
             print(format_acceleration_status(accel_report, as_json=False))
-        if pred_report is not None:
-            from sonder_runtime.application.observability.prediction_reprompt_status import (
-                format_prediction_reprompt_status,
+        if pred_doctor is not None:
+            from sonder_runtime.bootstrap.doctor_formatting import (
+                format_reprompt_prediction_doctor_summary,
             )
 
             print()
-            print(format_prediction_reprompt_status(pred_report, as_json=False))
+            print(format_reprompt_prediction_doctor_summary(pred_doctor, as_json=False))
         if show_fix_hints:
             print()
             print(render_fix_hints(report, redact=redact_fn))

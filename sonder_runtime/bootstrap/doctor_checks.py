@@ -9,9 +9,12 @@ from __future__ import annotations
 
 import logging
 from collections.abc import Callable, Iterable, Mapping, Sequence
+from pathlib import Path
 from typing import Any
 
 logger = logging.getLogger(__name__)
+
+REPROMPT_PREDICTION_DOCTOR_SCHEMA = "sonder.runtime.reprompt_prediction_doctor/1"
 
 
 def bounded_join(items: Sequence[str], *, limit: int = 8) -> str:
@@ -203,8 +206,147 @@ def summarize_inference_node_diagnostics(report: Mapping[str, Any]) -> dict[str,
     }
 
 
+def _int_or_zero(value: object) -> int:
+    return value if type(value) is int and value >= 0 else 0
+
+
+def reprompt_prediction_doctor_summary(
+    *,
+    reprompt_service: object | None = None,
+    authorized_scope: object | None = None,
+    next_prompt_service: object | None = None,
+    calibration_gate: object | None = None,
+    gateway: object | None = None,
+    owner: object | None = None,
+    sidecar_meta: Mapping[str, object] | None = None,
+    sidecar_path: Path | str | None = None,
+    allowed_root: Path | str | None = None,
+    igpu_available: bool = False,
+    training_active: bool = True,
+    kv_hint_inspect: Mapping[str, object] | None = None,
+    w2_tier_plan: Mapping[str, object] | None = None,
+) -> dict[str, object]:
+    """Build a unified read-only, content-free RePrompt/Prediction doctor summary.
+
+    Wraps the closed-key ``sonder.runtime.prediction_reprompt_status/1`` payload
+    under ``prediction_reprompt_status`` without adding extra keys to it, so
+    Observatory's closed-key parsers stay strictly compatible.
+    """
+    from sonder_runtime.application.lifecycle_hooks.reprompt_service import (
+        RePromptWakeupService,
+    )
+    from sonder_runtime.bootstrap.acceleration_status import (
+        get_gateway_capability_support,
+    )
+    from sonder_runtime.bootstrap.prediction_reprompt_status import (
+        collect_prediction_reprompt_status,
+    )
+
+    report = collect_prediction_reprompt_status(
+        reprompt_service=reprompt_service,
+        authorized_scope=authorized_scope,
+        next_prompt_service=next_prompt_service,
+        calibration_gate=calibration_gate,
+        gateway=gateway,
+        owner=owner,
+        sidecar_meta=sidecar_meta,
+        sidecar_path=sidecar_path,
+        allowed_root=allowed_root,
+        igpu_available=igpu_available,
+        training_active=training_active,
+        kv_hint_inspect=kv_hint_inspect,
+        w2_tier_plan=w2_tier_plan,
+    )
+    authorized_scope_ok = report.get("authorized_scope_ok") is True
+    rp_raw = report.get("reprompt_hooks")
+    rp_map: Mapping[str, object] = rp_raw if isinstance(rp_raw, Mapping) else {}
+    pred_raw = report.get("prediction")
+    pred_map: Mapping[str, object] = pred_raw if isinstance(pred_raw, Mapping) else {}
+
+    reprompt_enabled = False
+    journal_enabled: bool | None = None
+    outbox_sequence: int | None = None
+    if isinstance(reprompt_service, RePromptWakeupService):
+        reprompt_enabled = True
+        if authorized_scope_ok:
+            journal_enabled = bool(reprompt_service.journal_enabled)
+            outbox_sequence = int(reprompt_service.outbox_sequence)
+
+    raw_w2_plan = report.get("w2_tier_plan")
+    raw_w2_bundle = report.get("w2_bundle")
+    plan_map: Mapping[str, object] = raw_w2_plan if isinstance(raw_w2_plan, Mapping) else {}
+    bundle_map: Mapping[str, object] = raw_w2_bundle if isinstance(raw_w2_bundle, Mapping) else {}
+    bundle_groups = _int_or_zero(bundle_map.get("had32_groups"))
+    meets_floor = (
+        plan_map.get("meets_2048_floor") is True
+        if "meets_2048_floor" in plan_map
+        else (bundle_groups >= 2048)
+    )
+    w2_summary: dict[str, object] = {
+        "bundle_status": bundle_map.get("status", "unconfigured"),
+        "execution_tier": plan_map.get("execution_tier") or bundle_map.get("execution_tier"),
+        "had32_groups": plan_map.get("had32_groups", bundle_groups),
+        "meets_2048_floor": meets_floor,
+        "training_active": plan_map.get("training_active", training_active),
+        "reason": plan_map.get("reason"),
+    }
+
+    cap_raw = get_gateway_capability_support(gateway=gateway, owner=owner)
+    gateway_capabilities: dict[str, object] = {
+        "rerank": cap_raw.get("rerank"),
+        "fim": cap_raw.get("fim"),
+        "structured_output": cap_raw.get("structured_output"),
+        "logprobs": cap_raw.get("logprobs"),
+        "embeddings": cap_raw.get("embeddings"),
+        "cached": cap_raw.get("cached") is True,
+        "stale": cap_raw.get("stale") is True,
+    }
+
+    summary: dict[str, object] = {
+        "schema": REPROMPT_PREDICTION_DOCTOR_SCHEMA,
+        "authorized_scope_ok": authorized_scope_ok,
+        "reprompt": {
+            "enabled": reprompt_enabled if authorized_scope_ok else False,
+            "status": rp_map.get(
+                "status",
+                "unauthorized_scope" if not authorized_scope_ok else "unbound",
+            ),
+            "journal_enabled": journal_enabled,
+            "outbox_sequence": outbox_sequence,
+            "active_watches": _int_or_zero(rp_map.get("active_watches")) if authorized_scope_ok else 0,
+            "pending_wakeups": _int_or_zero(rp_map.get("pending_wakeups")) if authorized_scope_ok else 0,
+            "recipe_count": _int_or_zero(rp_map.get("recipe_count")) if authorized_scope_ok else 0,
+            "dispatched_hooks": _int_or_zero(rp_map.get("dispatched_hooks")) if authorized_scope_ok else 0,
+        },
+        "next_prompt": {
+            "status": pred_map.get(
+                "status",
+                "unauthorized_scope" if not authorized_scope_ok else "unbound",
+            ),
+            "hit_count": _int_or_zero(pred_map.get("top1_hits")) if authorized_scope_ok else 0,
+            "miss_count": _int_or_zero(pred_map.get("top1_misses")) if authorized_scope_ok else 0,
+            "stale_revoke_count": _int_or_zero(pred_map.get("stale_revokes")) if authorized_scope_ok else 0,
+            "p4_armed": (pred_map.get("p4_armed") is True) if authorized_scope_ok else False,
+        },
+        "w2": w2_summary,
+        "gateway_capabilities": gateway_capabilities,
+        "prediction_reprompt_status": report,
+    }
+    raw_kv_insp = report.get("kv_hint_inspect")
+    if authorized_scope_ok and isinstance(raw_kv_insp, Mapping):
+        summary["kv_hint_inspect"] = {
+            "found": raw_kv_insp.get("found") is True,
+            "dft_state_blob_bytes": _int_or_zero(raw_kv_insp.get("dft_state_blob_bytes")),
+            "mtp_pending_h_len": _int_or_zero(raw_kv_insp.get("mtp_pending_h_len")),
+            "pinned_entries": _int_or_zero(raw_kv_insp.get("pinned_entries")),
+        }
+    return summary
+
+
 __all__ = [
+    "REPROMPT_PREDICTION_DOCTOR_SCHEMA",
     "bounded_join",
+    "reprompt_prediction_doctor_summary",
     "summarize_inference_node_diagnostics",
     "summarize_memory_quality",
     "summarize_self_heal",

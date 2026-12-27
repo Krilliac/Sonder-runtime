@@ -45,12 +45,14 @@ def _collect_w2_bundle(
     *,
     sidecar_meta: Mapping[str, object] | None,
     sidecar_path: Path | str | None,
+    allowed_root: Path | str | None = None,
     igpu_available: bool,
     training_active: bool,
 ) -> dict[str, object] | None:
     if sidecar_meta is None and sidecar_path is None:
         return None
     from sonder_runtime.adapters.inference.cplm_sidecar import (
+        _pin_sidecar_parent_under_root,
         read_safetensors_header_only,
         verify_w2_repack_bundle_link,
     )
@@ -58,7 +60,24 @@ def _collect_w2_bundle(
     path_obj = Path(sidecar_path) if sidecar_path is not None else None
     meta: Mapping[str, object] | None = sidecar_meta
     if meta is None and path_obj is not None:
-        header, err = read_safetensors_header_only(path_obj)
+        read_target = path_obj
+        if allowed_root is not None:
+            pinned_parent, pinned_root, pin_errors = _pin_sidecar_parent_under_root(
+                path_obj,
+                allowed_root,
+            )
+            if pin_errors or pinned_parent is None or pinned_root is None:
+                return {
+                    "status": "invalid",
+                    "schema": None,
+                    "format": None,
+                    "blocks": 0,
+                    "had32_groups": 0,
+                    "wire_bytes": 0,
+                    "execution_tier": None,
+                }
+            read_target = pinned_parent / path_obj.name
+        header, err = read_safetensors_header_only(read_target)
         if header is None:
             return {
                 "status": "invalid" if err != "missing" else "unconfigured",
@@ -76,6 +95,7 @@ def _collect_w2_bundle(
     result = verify_w2_repack_bundle_link(
         meta_obj,
         sidecar_path=path_obj,
+        allowed_root=allowed_root,
         verify_sidecar_file=(path_obj is not None),
         igpu_available=igpu_available,
         training_active=training_active,
@@ -101,6 +121,7 @@ def collect_prediction_reprompt_status(
     owner: object | None = None,
     sidecar_meta: Mapping[str, object] | None = None,
     sidecar_path: Path | str | None = None,
+    allowed_root: Path | str | None = None,
     igpu_available: bool = False,
     training_active: bool = True,
     observatory_producer: object | None = None,
@@ -283,6 +304,7 @@ def collect_prediction_reprompt_status(
     w2_summary = _collect_w2_bundle(
         sidecar_meta=sidecar_meta,
         sidecar_path=sidecar_path,
+        allowed_root=allowed_root,
         igpu_available=igpu_available,
         training_active=training_active,
     )

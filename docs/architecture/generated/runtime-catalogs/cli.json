@@ -1786,7 +1786,7 @@
       "category": "diagnostics",
       "name": "/reprompt",
       "risk": "safe",
-      "summary": ""
+      "summary": "unified read-only RePrompt, Next-Prompt, KV-hint, W2 & SI capability status (also status/arm/pause/resume/cancel/dag/clear-dag)"
     },
     {
       "category": "diagnostics",

@@ -4250,14 +4250,25 @@ class SonderInferenceGateway(OpenAICompatibleGateway):
         model: str | None = None,
         allow_probe: bool = False,
     ) -> dict[str, object]:
-        """Return cached/non-probing ``rerank`` and ``fim`` capability flags."""
+        """Return cached/non-probing capability flags (rerank, fim, structured_output, logprobs, embeddings)."""
         try:
             settings = self.settings()
         except Exception:  # noqa: BLE001 - capability summary fails closed
-            return {"rerank": None, "fim": None, "cached": False, "stale": False}
+            return {
+                "rerank": None,
+                "fim": None,
+                "structured_output": None,
+                "logprobs": None,
+                "embeddings": None,
+                "cached": False,
+                "stale": False,
+            }
         if allow_probe:
             rerank_ok = self.supports_rerank(tier=tier, model=model, refresh=False)
             fim_ok = self.supports_fim(tier=tier, model=model, refresh=False)
+            structured_ok = self.supports_structured_output(tier=tier, model=model, refresh=False)
+            logprobs_ok = self.supports_logprobs(tier=tier, model=model, refresh=False)
+            embeddings_ok = self.supports_embeddings(tier=tier, model=model, refresh=False)
             after_snap = self.cached_health()
             after_fresh = self._peek_health(settings)
             if (
@@ -4265,15 +4276,26 @@ class SonderInferenceGateway(OpenAICompatibleGateway):
                 or after_snap.state != "ready"
                 or after_snap.base_url != settings.base_url
             ):
-                return {"rerank": None, "fim": None, "cached": False, "stale": True}
+                return {
+                    "rerank": None,
+                    "fim": None,
+                    "structured_output": None,
+                    "logprobs": None,
+                    "embeddings": None,
+                    "cached": False,
+                    "stale": True,
+                }
             return {
                 "rerank": rerank_ok,
                 "fim": fim_ok,
+                "structured_output": structured_ok,
+                "logprobs": logprobs_ok,
+                "embeddings": embeddings_ok,
                 "cached": True,
                 "stale": after_fresh is None,
             }
         # Non-probing path: strictly inspect cached snapshots without calling health()
-        # or supports_rerank()/supports_fim() (which may probe stale workers).
+        # or supports_*() (which may probe stale workers).
         fresh = self._peek_health(settings)
         cached = fresh if fresh is not None else self.cached_health()
         resolved_model = (
@@ -4288,13 +4310,25 @@ class SonderInferenceGateway(OpenAICompatibleGateway):
         )
         rerank_val = False
         fim_val = False
+        structured_val = False
+        logprobs_val = False
+        embeddings_val = False
         has_any_cached = has_valid_primary
         is_stale = cached is not None and fresh is None
         if has_valid_primary and cached is not None:
             if resolved_model is None or self._serves(cached, resolved_model):
                 rerank_val = rerank_supported(cached.document, model=resolved_model)
                 fim_val = fim_supported(cached.document, model=resolved_model)
-        if not settings.private_worker and settings.workers and (not rerank_val or not fim_val):
+                structured_val = structured_output_supported(cached.document, model=resolved_model)
+                logprobs_val = logprobs_supported(cached.document, model=resolved_model)
+                embeddings_val = embeddings_supported(cached.document, model=resolved_model)
+        if not settings.private_worker and settings.workers and (
+            not rerank_val
+            or not fim_val
+            or not structured_val
+            or not logprobs_val
+            or not embeddings_val
+        ):
             with self._lock:
                 existing_workers = [
                     (spec, self._workers[spec.url][1])
@@ -4321,13 +4355,30 @@ class SonderInferenceGateway(OpenAICompatibleGateway):
                         rerank_val = rerank_supported(worker_snap.document, model=resolved_model)
                     if not fim_val:
                         fim_val = fim_supported(worker_snap.document, model=resolved_model)
+                    if not structured_val:
+                        structured_val = structured_output_supported(worker_snap.document, model=resolved_model)
+                    if not logprobs_val:
+                        logprobs_val = logprobs_supported(worker_snap.document, model=resolved_model)
+                    if not embeddings_val:
+                        embeddings_val = embeddings_supported(worker_snap.document, model=resolved_model)
                 except Exception:  # noqa: BLE001 - skip unusable worker without probing
                     continue
         if not has_any_cached:
-            return {"rerank": None, "fim": None, "cached": False, "stale": cached is not None}
+            return {
+                "rerank": None,
+                "fim": None,
+                "structured_output": None,
+                "logprobs": None,
+                "embeddings": None,
+                "cached": False,
+                "stale": cached is not None,
+            }
         return {
             "rerank": rerank_val,
             "fim": fim_val,
+            "structured_output": structured_val,
+            "logprobs": logprobs_val,
+            "embeddings": embeddings_val,
             "cached": True,
             "stale": is_stale,
         }

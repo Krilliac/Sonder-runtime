@@ -1898,9 +1898,10 @@ HELP = """commands (slash forms are optional -- plain language works too, e.g.
 "show me your stats", "which model should handle X", "read file foo.py"):
   /help              show this help
   /about             show source provenance, endpoint, session and mode details
-  /status [pool|acceleration|prediction]  show mode/model/endpoint; pool, acceleration, or prediction detail
+  /status [pool|acceleration|prediction|reprompt]  show mode/model/endpoint; pool, acceleration, prediction, or reprompt detail
   /prewarm [json]    read-only P4 prewarm, CCD/iGPU, prepacker, SI & NPU status
   /prediction [json] read-only prediction, KV-prefix hook, RePrompt & W2 bundle status
+  /reprompt [json]   unified read-only RePrompt, Next-Prompt, KV-hint, W2 & SI capability status (also status/arm/pause/resume/cancel/dag/clear-dag)
   /logs [n]          show the last n records of this session's REPL log
   /trace [on|off]    toggle trace mode (bare = on); shows retrieval + prompt
   /strict [on|off]   toggle strict mode (bare = on); pins to the sonder alias
@@ -5279,8 +5280,24 @@ def main(*, machine_output=False):
                                 authorized_scope=("local", _current_hook_project(), "default"),
                                 next_prompt_service=_next_prompt_service(for_write=False),
                             )))
+                        elif status_arg == "reprompt":
+                            from sonder_runtime.bootstrap.doctor_checks import (
+                                reprompt_prediction_doctor_summary,
+                            )
+                            from sonder_runtime.bootstrap.doctor_formatting import (
+                                format_reprompt_prediction_doctor_summary,
+                            )
+
+                            _emit(format_reprompt_prediction_doctor_summary(
+                                reprompt_prediction_doctor_summary(
+                                    reprompt_service=reprompt_service,
+                                    authorized_scope=("local", _current_hook_project(), "default"),
+                                    next_prompt_service=_next_prompt_service(for_write=False),
+                                ),
+                                as_json=False,
+                            ))
                         elif status_arg:
-                            print("usage: /status [pool|acceleration|prediction]")
+                            print("usage: /status [pool|acceleration|prediction|reprompt]")
                         else:
                             print(_status_long(_status_state(
                                 active_tier, context=_composer_context(session_id, project),
@@ -5733,14 +5750,37 @@ def main(*, machine_output=False):
                         if parsed_rp.action == "usage":
                             _emit(parsed_rp.error)
                         elif parsed_rp.action == "status":
+                            from sonder_runtime.bootstrap.doctor_checks import (
+                                reprompt_prediction_doctor_summary,
+                            )
+                            from sonder_runtime.bootstrap.doctor_formatting import (
+                                format_reprompt_prediction_doctor_summary,
+                            )
+
                             rp_state = (
                                 reprompt_service.reprompt_status_details()
                                 if parsed_rp.details
                                 else reprompt_service.reprompt_status()
                             )
+                            rp_diag = reprompt_prediction_doctor_summary(
+                                reprompt_service=reprompt_service,
+                                authorized_scope=("local", _current_hook_project(), "default"),
+                                next_prompt_service=_next_prompt_service(for_write=False),
+                            )
                             _emit(_reprompt_watch_facade.render_reprompt_status(rp_state))
+                            _emit(format_reprompt_prediction_doctor_summary(rp_diag, as_json=False))
                         elif parsed_rp.action == "json":
-                            _emit(_reprompt_watch_facade.render_reprompt_status(reprompt_service.reprompt_status(), as_json=True))
+                            from sonder_runtime.bootstrap.doctor_checks import (
+                                reprompt_prediction_doctor_summary,
+                            )
+
+                            rp_payload = dict(reprompt_service.reprompt_status())
+                            rp_payload["diagnostics"] = reprompt_prediction_doctor_summary(
+                                reprompt_service=reprompt_service,
+                                authorized_scope=("local", _current_hook_project(), "default"),
+                                next_prompt_service=_next_prompt_service(for_write=False),
+                            )
+                            _emit(_reprompt_watch_facade.render_reprompt_status(rp_payload, as_json=True))
                         elif parsed_rp.action == "arm":
                             obj = parsed_rp.objective
                             if not obj and last_turn_ctx[0] is not None:

@@ -1502,12 +1502,187 @@ def _w2_invalid(errors: list[str]) -> dict[str, object]:
     }
 
 
+def _is_reparse_or_link(path_str: str, info: os.stat_result) -> bool:
+    is_junction = hasattr(os.path, "isjunction") and os.path.isjunction(path_str)
+    return (
+        os.path.islink(path_str)
+        or is_junction
+        or stat.S_ISLNK(info.st_mode)
+        or bool(getattr(info, "st_file_attributes", 0) & _REPARSE_ATTR)
+    )
+
+
+def _has_parent_traversal(raw_path: str) -> bool:
+    norm_seps = raw_path.replace("\\", "/")
+    return any(part == ".." for part in norm_seps.split("/"))
+
+
+def _pin_root_dir(
+    allowed_root: Path | str,
+) -> tuple[str | None, str | None, str | None, str | None, list[str]]:
+    """Verify ``allowed_root`` and all its ancestors are non-link directories.
+
+    Returns ``(root_real, root_pfx, root_nc, root_pfx_nc, errors)`` without
+    embedding raw host filesystem paths in returned error strings.
+    """
+    root_str = str(allowed_root)
+    if "\x00" in root_str:
+        return None, None, None, None, ["w2 allowed_root contains NUL byte"]
+    if _has_parent_traversal(root_str):
+        return None, None, None, None, ["w2 allowed_root traversal component refused"]
+
+    try:
+        root_abs = os.path.abspath(root_str)
+    except OSError as exc:
+        return None, None, None, None, [f"cannot resolve w2 allowed_root ({exc.__class__.__name__})"]
+
+    root_path_obj = Path(root_abs)
+    anchor = root_path_obj.anchor
+    if not anchor:
+        return None, None, None, None, ["w2 allowed_root must have an absolute anchor"]
+    comp_path = Path(anchor)
+    # Inspect anchor and every ancestor up to root_abs before calling realpath.
+    chain_parts = list(root_path_obj.parts[1:])
+    chain_targets = [str(comp_path)]
+    for part in chain_parts:
+        comp_path = comp_path / part
+        chain_targets.append(str(comp_path))
+    for idx, comp in enumerate(chain_targets):
+        try:
+            cinfo = os.lstat(comp)
+        except FileNotFoundError:
+            return None, None, None, None, ["w2 allowed_root directory missing"]
+        except OSError as exc:
+            return None, None, None, None, [f"cannot stat w2 allowed_root ({exc.__class__.__name__})"]
+        if _is_reparse_or_link(comp, cinfo):
+            return None, None, None, None, ["w2 allowed_root symlink or reparse point refused"]
+        if idx == len(chain_targets) - 1 and not stat.S_ISDIR(cinfo.st_mode):
+            return None, None, None, None, ["w2 allowed_root is not a directory"]
+
+    try:
+        root_real = os.path.realpath(root_abs)
+        root_real_linfo = os.lstat(root_real)
+    except OSError as exc:
+        return None, None, None, None, [f"cannot resolve w2 allowed_root realpath ({exc.__class__.__name__})"]
+    if _is_reparse_or_link(root_real, root_real_linfo):
+        return None, None, None, None, ["w2 allowed_root symlink or reparse point refused"]
+    if not stat.S_ISDIR(root_real_linfo.st_mode):
+        return None, None, None, None, ["w2 allowed_root is not a directory"]
+
+    root_pfx = root_real if root_real.endswith(("\\", "/")) else root_real + os.sep
+    root_nc = os.path.normcase(root_real)
+    root_pfx_nc = os.path.normcase(root_pfx)
+    if len(root_pfx) != len(root_pfx_nc):
+        return None, None, None, None, ["w2 allowed_root case-fold length mismatch"]
+    return root_real, root_pfx, root_nc, root_pfx_nc, []
+
+
+def _pin_sidecar_parent_under_root(
+    sidecar_path: Path,
+    allowed_root: Path | str,
+) -> tuple[Path | None, Path | None, list[str]]:
+    """Pin ``sidecar_path.parent`` inside a verified non-link ``allowed_root``.
+
+    Preserves exact on-disk NTFS casing, rejects symlink/junction/reparse
+    components along the chain, and enforces direct ``startswith`` checks
+    without embedding raw host filesystem paths in returned error strings.
+    """
+    sc_str = str(sidecar_path)
+    if "\x00" in sc_str:
+        return None, None, ["w2 sidecar_path contains NUL byte"]
+    if _has_parent_traversal(sc_str):
+        return None, None, ["w2 sidecar_path traversal component refused"]
+
+    root_real, root_pfx, root_nc, root_pfx_nc, root_errors = _pin_root_dir(allowed_root)
+    if (
+        root_errors
+        or root_real is None
+        or root_pfx is None
+        or root_nc is None
+        or root_pfx_nc is None
+    ):
+        return None, None, root_errors or ["w2 allowed_root invalid"]
+
+    try:
+        sc_abs = os.path.abspath(sc_str)
+    except OSError as exc:
+        return None, None, [f"cannot resolve w2 sidecar_path ({exc.__class__.__name__})"]
+    sc_nc = os.path.normcase(sc_abs)
+    if not sc_nc.startswith(root_pfx_nc):
+        return None, None, ["w2 sidecar_path escapes allowed_root"]
+
+    rel_str = sc_abs[len(root_pfx):]
+    rel_parts = [p for p in rel_str.replace("/", os.sep).replace("\\", os.sep).split(os.sep) if p]
+    if not rel_parts:
+        return None, None, ["w2 sidecar_path escapes allowed_root"]
+
+    cur = root_real
+    for part in rel_parts[:-1]:
+        if part in (".", "..") or "\x00" in part:
+            return None, None, ["w2 sidecar_path traversal component refused"]
+        cur = os.path.join(cur, part)
+        cur_nc = os.path.normcase(cur)
+        if not cur_nc.startswith(root_pfx_nc):
+            return None, None, ["w2 sidecar_path escapes allowed_root"]
+        if not cur.startswith(root_pfx):
+            return None, None, ["w2 sidecar_path escapes allowed_root"]
+        try:
+            cinfo = os.lstat(cur)
+        except FileNotFoundError:
+            return None, None, ["w2 sidecar parent directory missing"]
+        except OSError as exc:
+            return None, None, [f"cannot stat w2 sidecar parent ({exc.__class__.__name__})"]
+        if _is_reparse_or_link(cur, cinfo):
+            return None, None, ["w2 sidecar parent symlink or reparse point refused"]
+        if not stat.S_ISDIR(cinfo.st_mode):
+            return None, None, ["w2 sidecar parent is not a directory"]
+
+    leaf = rel_parts[-1]
+    if leaf in (".", "..") or "\x00" in leaf:
+        return None, None, ["w2 sidecar_path traversal component refused"]
+    sc_cand = os.path.join(cur, leaf)
+    sc_cand_nc = os.path.normcase(sc_cand)
+    if not sc_cand_nc.startswith(root_pfx_nc):
+        return None, None, ["w2 sidecar_path escapes allowed_root"]
+    if not sc_cand.startswith(root_pfx):
+        return None, None, ["w2 sidecar_path escapes allowed_root"]
+    try:
+        sc_linfo = os.lstat(sc_cand)
+    except FileNotFoundError:
+        sc_linfo = None
+    except OSError as exc:
+        return None, None, [f"cannot stat w2 sidecar_path ({exc.__class__.__name__})"]
+    if sc_linfo is not None and _is_reparse_or_link(sc_cand, sc_linfo):
+        return None, None, ["w2 sidecar_path symlink or reparse point refused"]
+
+    try:
+        parent_real = os.path.realpath(cur)
+        sc_real = os.path.realpath(sc_cand)
+    except OSError as exc:
+        return None, None, [f"cannot resolve w2 sidecar realpath ({exc.__class__.__name__})"]
+    parent_real_nc = os.path.normcase(parent_real)
+    if parent_real != root_real:
+        if not parent_real.startswith(root_pfx):
+            return None, None, ["w2 sidecar parent realpath escapes allowed_root"]
+    if parent_real_nc != root_nc:
+        if not parent_real_nc.startswith(root_pfx_nc):
+            return None, None, ["w2 sidecar parent realpath escapes allowed_root"]
+    sc_real_nc = os.path.normcase(sc_real)
+    if not sc_real_nc.startswith(root_pfx_nc):
+        return None, None, ["w2 sidecar_path realpath escapes allowed_root"]
+    if not sc_real.startswith(root_pfx):
+        return None, None, ["w2 sidecar_path realpath escapes allowed_root"]
+
+    return Path(parent_real), Path(root_real), []
+
+
 def _stream_hash_w2_companion(
     w2_path: Path,
     parent_dir: Path,
     *,
     expected_bytes: int,
     expected_sha256: str,
+    allowed_root: Path | None = None,
 ) -> list[str]:
     """Open co-located ``.w2.bin`` companion via ``build_open_intent`` and stream-hash (zero mmap)."""
     from sonder_runtime.application.security.race_resistant_paths import (
@@ -1516,13 +1691,29 @@ def _stream_hash_w2_companion(
     )
 
     try:
-        parent_abs = os.path.normcase(os.path.abspath(str(parent_dir)))
-        target_abs = os.path.normcase(os.path.abspath(str(w2_path)))
+        parent_abs = os.path.abspath(str(parent_dir))
+        target_abs = os.path.abspath(str(w2_path))
     except OSError as exc:
         return [f"cannot resolve w2 companion path ({exc.__class__.__name__})"]
-    parent_abs_pfx = parent_abs.rstrip(os.sep) + os.sep
+    parent_abs_nc = os.path.normcase(parent_abs)
+    target_abs_nc = os.path.normcase(target_abs)
+    parent_abs_pfx = parent_abs.rstrip("\\/") + os.sep
+    parent_abs_pfx_nc = parent_abs_nc.rstrip("\\/") + os.sep
+    if not target_abs_nc.startswith(parent_abs_pfx_nc):
+        return ["w2 companion resolves outside parent directory"]
     if not target_abs.startswith(parent_abs_pfx):
         return ["w2 companion resolves outside parent directory"]
+
+    root_pfx: str | None = None
+    root_pfx_nc: str | None = None
+    if allowed_root is not None:
+        _r_real, root_pfx, _r_nc, root_pfx_nc, root_errors = _pin_root_dir(allowed_root)
+        if root_errors or root_pfx is None or root_pfx_nc is None:
+            return root_errors or ["w2 allowed_root invalid"]
+        if not target_abs_nc.startswith(root_pfx_nc):
+            return ["w2 companion resolves outside allowed_root"]
+        if not target_abs.startswith(root_pfx):
+            return ["w2 companion resolves outside allowed_root"]
 
     try:
         linfo = os.lstat(target_abs)
@@ -1531,26 +1722,29 @@ def _stream_hash_w2_companion(
     except OSError as exc:
         return [f"cannot stat w2 companion ({exc.__class__.__name__})"]
 
-    is_junction = hasattr(os.path, "isjunction") and os.path.isjunction(target_abs)
-    is_link = (
-        os.path.islink(target_abs)
-        or is_junction
-        or stat.S_ISLNK(linfo.st_mode)
-        or bool(getattr(linfo, "st_file_attributes", 0) & _REPARSE_ATTR)
-    )
-    if is_link:
+    if _is_reparse_or_link(target_abs, linfo):
         return ["w2 companion symlink or reparse point refused"]
     if not stat.S_ISREG(linfo.st_mode):
         return ["w2 companion is not a regular file"]
 
     try:
-        parent_real = os.path.normcase(os.path.realpath(parent_abs))
-        target_real = os.path.normcase(os.path.realpath(target_abs))
+        parent_real = os.path.realpath(parent_abs)
+        target_real = os.path.realpath(target_abs)
     except OSError as exc:
         return [f"cannot resolve w2 companion realpath ({exc.__class__.__name__})"]
-    parent_pfx = parent_real.rstrip(os.sep) + os.sep
+    parent_real_nc = os.path.normcase(parent_real)
+    target_real_nc = os.path.normcase(target_real)
+    parent_pfx = parent_real.rstrip("\\/") + os.sep
+    parent_pfx_nc = parent_real_nc.rstrip("\\/") + os.sep
+    if not target_real_nc.startswith(parent_pfx_nc):
+        return ["w2 companion realpath escapes parent directory"]
     if not target_real.startswith(parent_pfx):
         return ["w2 companion realpath escapes parent directory"]
+    if root_pfx is not None and root_pfx_nc is not None:
+        if not target_real_nc.startswith(root_pfx_nc):
+            return ["w2 companion realpath escapes allowed_root"]
+        if not target_real.startswith(root_pfx):
+            return ["w2 companion realpath escapes allowed_root"]
 
     try:
         intent = build_open_intent(Path(target_real), [Path(parent_real)], operation="read")
@@ -1611,6 +1805,7 @@ def _verify_w2_fixture_receipt(
     wire_bytes: int,
     wire_sha256: str,
     sidecar_basename: str,
+    allowed_root: Path | None = None,
 ) -> list[str]:
     """Cross-verify optional co-located ``.w2.bin.receipt.json`` against ``orrery_w2_repack_fixture_v1``."""
     from sonder_runtime.application.security.race_resistant_paths import (
@@ -1619,13 +1814,29 @@ def _verify_w2_fixture_receipt(
     )
 
     try:
-        parent_abs = os.path.normcase(os.path.abspath(str(parent_dir)))
-        rec_abs = os.path.normcase(os.path.abspath(str(receipt_path)))
+        parent_abs = os.path.abspath(str(parent_dir))
+        rec_abs = os.path.abspath(str(receipt_path))
     except OSError as exc:
         return [f"cannot resolve w2 receipt path ({exc.__class__.__name__})"]
-    parent_abs_pfx = parent_abs.rstrip(os.sep) + os.sep
+    parent_abs_nc = os.path.normcase(parent_abs)
+    rec_abs_nc = os.path.normcase(rec_abs)
+    parent_abs_pfx = parent_abs.rstrip("\\/") + os.sep
+    parent_abs_pfx_nc = parent_abs_nc.rstrip("\\/") + os.sep
+    if not rec_abs_nc.startswith(parent_abs_pfx_nc):
+        return ["w2 receipt resolves outside parent directory"]
     if not rec_abs.startswith(parent_abs_pfx):
         return ["w2 receipt resolves outside parent directory"]
+
+    root_pfx: str | None = None
+    root_pfx_nc: str | None = None
+    if allowed_root is not None:
+        _r_real, root_pfx, _r_nc, root_pfx_nc, root_errors = _pin_root_dir(allowed_root)
+        if root_errors or root_pfx is None or root_pfx_nc is None:
+            return root_errors or ["w2 allowed_root invalid"]
+        if not rec_abs_nc.startswith(root_pfx_nc):
+            return ["w2 receipt resolves outside allowed_root"]
+        if not rec_abs.startswith(root_pfx):
+            return ["w2 receipt resolves outside allowed_root"]
 
     try:
         linfo = os.lstat(rec_abs)
@@ -1634,26 +1845,29 @@ def _verify_w2_fixture_receipt(
     except OSError as exc:
         return [f"cannot stat w2 receipt ({exc.__class__.__name__})"]
 
-    is_junction = hasattr(os.path, "isjunction") and os.path.isjunction(rec_abs)
-    is_link = (
-        os.path.islink(rec_abs)
-        or is_junction
-        or stat.S_ISLNK(linfo.st_mode)
-        or bool(getattr(linfo, "st_file_attributes", 0) & _REPARSE_ATTR)
-    )
-    if is_link:
+    if _is_reparse_or_link(rec_abs, linfo):
         return ["w2 receipt symlink or reparse point refused"]
     if not stat.S_ISREG(linfo.st_mode):
         return ["w2 receipt is not a regular file"]
 
     try:
-        parent_real = os.path.normcase(os.path.realpath(parent_abs))
-        rec_real = os.path.normcase(os.path.realpath(rec_abs))
+        parent_real = os.path.realpath(parent_abs)
+        rec_real = os.path.realpath(rec_abs)
     except OSError as exc:
         return [f"cannot resolve w2 receipt realpath ({exc.__class__.__name__})"]
-    root_prefix = parent_real.rstrip(os.sep) + os.sep
+    parent_real_nc = os.path.normcase(parent_real)
+    rec_real_nc = os.path.normcase(rec_real)
+    root_prefix = parent_real.rstrip("\\/") + os.sep
+    root_prefix_nc = parent_real_nc.rstrip("\\/") + os.sep
+    if not rec_real_nc.startswith(root_prefix_nc):
+        return ["w2 receipt realpath escapes parent directory"]
     if not rec_real.startswith(root_prefix):
         return ["w2 receipt realpath escapes parent directory"]
+    if root_pfx is not None and root_pfx_nc is not None:
+        if not rec_real_nc.startswith(root_pfx_nc):
+            return ["w2 receipt realpath escapes allowed_root"]
+        if not rec_real.startswith(root_pfx):
+            return ["w2 receipt realpath escapes allowed_root"]
 
     try:
         intent = build_open_intent(Path(rec_real), [Path(parent_real)], operation="read")
@@ -1761,6 +1975,7 @@ def verify_w2_repack_bundle_link(
     meta: Mapping[object, object],
     *,
     sidecar_path: Path | None = None,
+    allowed_root: Path | str | None = None,
     verify_sidecar_file: bool = True,
     igpu_available: bool = False,
     training_active: bool = True,
@@ -1865,24 +2080,52 @@ def verify_w2_repack_bundle_link(
     assert isinstance(sidecar_basename, str)
 
     if sidecar_path is not None and verify_sidecar_file:
-        parent_dir = sidecar_path.parent
-        w2_path = parent_dir / sidecar_basename
+        pinned_root: Path | None = None
+        if allowed_root is not None:
+            pinned_parent, pinned_root, pin_errors = _pin_sidecar_parent_under_root(
+                sidecar_path,
+                allowed_root,
+            )
+            if pin_errors or pinned_parent is None or pinned_root is None:
+                return _w2_invalid(pin_errors or ["w2 sidecar_path escapes allowed_root"])
+            root_real = os.path.realpath(str(pinned_root))
+            root_pfx = root_real if root_real.endswith(("\\", "/")) else root_real + os.sep
+            root_pfx_nc = os.path.normcase(root_pfx)
+            parent_dir = pinned_parent
+            w2_path = parent_dir / sidecar_basename
+            receipt_path = parent_dir / f"{sidecar_basename}.receipt.json"
+            w2_nc = os.path.normcase(str(w2_path))
+            rec_nc = os.path.normcase(str(receipt_path))
+            if not w2_nc.startswith(root_pfx_nc):
+                return _w2_invalid(["w2 companion resolves outside allowed_root"])
+            if not str(w2_path).startswith(root_pfx):
+                return _w2_invalid(["w2 companion resolves outside allowed_root"])
+            if not rec_nc.startswith(root_pfx_nc):
+                return _w2_invalid(["w2 receipt resolves outside allowed_root"])
+            if not str(receipt_path).startswith(root_pfx):
+                return _w2_invalid(["w2 receipt resolves outside allowed_root"])
+        else:
+            parent_dir = sidecar_path.parent
+            w2_path = parent_dir / sidecar_basename
+            receipt_path = parent_dir / f"{sidecar_basename}.receipt.json"
         file_errors = _stream_hash_w2_companion(
             w2_path,
             parent_dir,
             expected_bytes=wire_bytes,
             expected_sha256=wire_sha256,
+            allowed_root=pinned_root,
         )
         if file_errors:
             return _w2_invalid(file_errors)
         receipt_errors = _verify_w2_fixture_receipt(
-            parent_dir / f"{sidecar_basename}.receipt.json",
+            receipt_path,
             parent_dir,
             fmt=fmt,
             blocks=blocks,
             wire_bytes=wire_bytes,
             wire_sha256=wire_sha256,
             sidecar_basename=sidecar_basename,
+            allowed_root=pinned_root,
         )
         if receipt_errors:
             return _w2_invalid(receipt_errors)
@@ -1911,6 +2154,7 @@ def validate_cplm_header(
     header_len: int | None = None,
     file_size: int | None = None,
     sidecar_path: Path | None = None,
+    allowed_root: Path | str | None = None,
     verify_sidecar_file: bool = True,
 ) -> tuple[list[str], dict[str, object]]:
     """Validate required CPLM metadata keys, Dirichlet gate shape, and optional ``rans_v1``."""
@@ -2228,6 +2472,7 @@ def validate_cplm_header(
     w2_res = verify_w2_repack_bundle_link(
         meta_raw,
         sidecar_path=sidecar_path,
+        allowed_root=allowed_root,
         verify_sidecar_file=verify_sidecar_file,
     )
     summary["w2_bundle_status"] = w2_res["status"]

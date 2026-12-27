@@ -8,8 +8,8 @@ from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 
 REPROMPT_USAGE = (
-    "usage: /reprompt [status [--details] | arm [--max <1-64>] [<objective>] | "
-    "pause | resume | cancel | dag | set-dag <json> | clear-dag | --json]"
+    "usage: /reprompt [json | --json | status [--details] | arm [--max <1-64>] [<objective>] | "
+    "pause | resume | cancel | dag | set-dag <json> | clear-dag]"
 )
 WATCH_CI_REMEDIATION_HINT = (
     "hint: /watch ci --repo <owner/repo> --branch <branch> [--sha <hex>] [--timeout <sec>]"
@@ -98,7 +98,7 @@ def parse_reprompt_command(arg: str) -> RepromptCommand:
         if not isinstance(parsed_deps, dict):
             return RepromptCommand(action="usage", error=REPROMPT_USAGE)
         return RepromptCommand(action="set_dag", dependencies=parsed_deps)
-    if len(tokens) == 1 and head == "--json":
+    if len(tokens) == 1 and head in ("json", "--json"):
         return RepromptCommand(action="json")
     if head == "arm":
         idx = 1

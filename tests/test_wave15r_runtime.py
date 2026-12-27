@@ -615,6 +615,9 @@ def test_wave14_ast_orphans_wired_directly() -> None:
     assert gw.capability_support_summary(allow_probe=False) == {
         "rerank": None,
         "fim": None,
+        "structured_output": None,
+        "logprobs": None,
+        "embeddings": None,
         "cached": False,
         "stale": False,
     }
@@ -627,7 +630,15 @@ def test_wave14_ast_orphans_wired_directly() -> None:
         document={"status": "ready", "capabilities": ["rerank", "fim"]},
     )
     cap_sum = acceleration_status.get_gateway_capability_support(gateway=gw)
-    assert cap_sum == {"rerank": True, "fim": True, "cached": True, "stale": False}
+    assert cap_sum == {
+        "rerank": True,
+        "fim": True,
+        "structured_output": False,
+        "logprobs": False,
+        "embeddings": False,
+        "cached": True,
+        "stale": False,
+    }
     acc = acceleration_status.collect_acceleration_status(gateway=gw)
     si_acc = acc["sonder_inference"]
     assert isinstance(si_acc, dict)
@@ -663,6 +674,9 @@ def test_wave14_ast_orphans_wired_directly() -> None:
     assert gw.capability_support_summary(allow_probe=False) == {
         "rerank": None,
         "fim": None,
+        "structured_output": None,
+        "logprobs": None,
+        "embeddings": None,
         "cached": False,
         "stale": True,
     }
@@ -673,6 +687,9 @@ def test_wave14_ast_orphans_wired_directly() -> None:
     assert gw_off_probe.capability_support_summary(allow_probe=True) == {
         "rerank": None,
         "fim": None,
+        "structured_output": None,
+        "logprobs": None,
+        "embeddings": None,
         "cached": False,
         "stale": True,
     }
@@ -712,6 +729,9 @@ def test_wave14_ast_orphans_wired_directly() -> None:
     assert gw_multi.capability_support_summary(allow_probe=False) == {
         "rerank": False,
         "fim": False,
+        "structured_output": False,
+        "logprobs": False,
+        "embeddings": False,
         "cached": True,
         "stale": False,
     }
@@ -735,6 +755,9 @@ def test_wave14_ast_orphans_wired_directly() -> None:
     assert gw_multi.capability_support_summary(allow_probe=False) == {
         "rerank": True,
         "fim": True,
+        "structured_output": False,
+        "logprobs": False,
+        "embeddings": False,
         "cached": True,
         "stale": False,
     }
@@ -760,6 +783,9 @@ def test_wave14_ast_orphans_wired_directly() -> None:
     assert gw_bad_tok.capability_support_summary(allow_probe=False) == {
         "rerank": False,
         "fim": False,
+        "structured_output": False,
+        "logprobs": False,
+        "embeddings": False,
         "cached": True,
         "stale": False,
     }
@@ -769,6 +795,9 @@ def test_wave14_ast_orphans_wired_directly() -> None:
     assert gw_multi.capability_support_summary(model="custom-m", allow_probe=False) == {
         "rerank": False,
         "fim": False,
+        "structured_output": False,
+        "logprobs": False,
+        "embeddings": False,
         "cached": True,
         "stale": False,
     }

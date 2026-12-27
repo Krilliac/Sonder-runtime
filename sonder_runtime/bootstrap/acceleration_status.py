@@ -193,20 +193,29 @@ def get_gateway_capability_support(
     gateway: object | None = None,
     owner: object | None = None,
 ) -> dict[str, object]:
-    """Read non-probing cached ``rerank`` and ``fim`` capability flags from active SI gateway."""
+    """Read non-probing cached capability flags from active SI gateway."""
+    empty: dict[str, object] = {
+        "rerank": None,
+        "fim": None,
+        "structured_output": None,
+        "logprobs": None,
+        "embeddings": None,
+        "cached": False,
+        "stale": False,
+    }
     try:
         active_gw: Any = gateway
         if active_gw is None:
             active_gw = resolve_active_sonder_inference_gateway(owner)
         if active_gw is None:
-            return {"rerank": None, "fim": None, "cached": False, "stale": False}
+            return dict(empty)
         if hasattr(active_gw, "capability_support_summary"):
             raw = active_gw.capability_support_summary(allow_probe=False)
             if isinstance(raw, Mapping):
                 return dict(raw)
     except Exception:  # noqa: BLE001 - non-probing status must stay resilient
         pass
-    return {"rerank": None, "fim": None, "cached": False, "stale": False}
+    return dict(empty)
 
 
 def default_w2_scheduler_snapshot(
