@@ -326,11 +326,11 @@ class ManagedRuntimeOwner(DisposableRuntimeOwner, ChildMigrationActivation):
             return self._complete(command, result, "STOPPED_CLEAN", deadline)
 
     def _launch_prepared(self, command):
-        self.journal.phase(
-            command,
-            "STARTING",
-            {"config": self.journal.selected_config(), "manifest": MANIFEST_DIGEST},
-        )
+        expected = {"config": self.journal.selected_config(), "manifest": MANIFEST_DIGEST}
+        prior = self.journal.phase_evidence(command, "STARTING")
+        if prior is not None and canonical(prior) != canonical(expected):
+            raise OwnerRefused("managed phase identity conflict")
+        self.journal.phase(command, "STARTING", expected)
         super()._launch_prepared(command)
 
     def _before_launch(self, command):

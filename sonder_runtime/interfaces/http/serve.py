@@ -1255,6 +1255,11 @@ def _maybe_live_reload():
         _serve_logger.info(f"Live-reloaded modules: {', '.join(sorted(modules))}")
     if "server" in modules:
         configure_legacy_runtime(modules["server"])
+        from sonder_runtime.adapters.legacy_chat_bridge import (
+            reset_model_advertisement_cache,
+        )
+
+        reset_model_advertisement_cache()
     grounding = modules.get("grounding", grounding)
     training_tasks = modules.get("training_tasks", training_tasks)
     intents = modules.get("intents", intents)

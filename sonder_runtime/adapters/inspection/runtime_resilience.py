@@ -28,7 +28,7 @@ def runtime_resilience_check(probe_key: str | None = None) -> dict[str, Any]:
         "healthy": not bool(open_keys),
         "telemetry": telem,
         "circuit_breaker": cb,
-        "git_mutation_guard": guard_snapshot(),
+        "git_mutation_guard": guard_snapshot(redact_paths=True),
         "extension_containment": NativeExtensionMemoryLimiter().containment_capabilities(),
         "recommendations": recommendations,
     }

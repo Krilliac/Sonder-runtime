@@ -244,6 +244,13 @@ _legacy_runtime = None
 server = _LegacyRuntimeProxy()
 
 
+def _active_doctor_owner() -> object | None:
+    """Return the configured REPL runtime owner without raising when unbound."""
+    if isinstance(server, _LegacyRuntimeProxy):
+        return _legacy_runtime
+    return server
+
+
 def _try_active_task_ledger(srv, *, project=""):
     """Safely probe ``active_task_ledger`` across ``_LegacyRuntimeProxy``."""
     try:
@@ -5295,6 +5302,7 @@ def main(*, machine_output=False):
                                     reprompt_service=reprompt_service,
                                     authorized_scope=("local", _current_hook_project(), "default"),
                                     next_prompt_service=_next_prompt_service(for_write=False),
+                                    owner=_active_doctor_owner(),
                                 ),
                                 as_json=False,
                             ))
@@ -5768,6 +5776,7 @@ def main(*, machine_output=False):
                                 reprompt_service=reprompt_service,
                                 authorized_scope=("local", _current_hook_project(), "default"),
                                 next_prompt_service=_next_prompt_service(for_write=False),
+                                owner=_active_doctor_owner(),
                             )
                             _emit(_reprompt_watch_facade.render_reprompt_status(rp_state))
                             _emit(format_reprompt_prediction_doctor_summary(rp_diag, as_json=False))
@@ -5785,6 +5794,7 @@ def main(*, machine_output=False):
                                     reprompt_service=reprompt_service,
                                     authorized_scope=("local", _current_hook_project(), "default"),
                                     next_prompt_service=_next_prompt_service(for_write=False),
+                                    owner=_active_doctor_owner(),
                                 )
                             )
                             _emit(_reprompt_watch_facade.render_reprompt_status(rp_payload, as_json=True))

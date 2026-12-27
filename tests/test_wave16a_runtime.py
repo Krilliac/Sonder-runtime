@@ -357,10 +357,11 @@ def test_doctor_formatting_rejects_malformed_spec_gate() -> None:
 
 def test_guard_snapshot_wired_into_runtime_resilience_check() -> None:
     git_mutation_guard.reset_for_tests()
-    snap_before = git_mutation_guard.guard_snapshot()
+    snap_before = git_mutation_guard.guard_snapshot(redact_paths=True)
     report = runtime_resilience_check()
     assert report["git_mutation_guard"] == snap_before
     assert report["git_mutation_guard"]["guard"] == git_mutation_guard.GUARD_NAME
+    assert report["git_mutation_guard"]["active_count"] == 0
     assert report["git_mutation_guard"]["active"] == {}
 
 

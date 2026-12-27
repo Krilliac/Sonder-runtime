@@ -214,6 +214,12 @@ def retire_session_checkpoints(
         return {"deleted_checkpoints": 0, "status": "invalid_session_id"}
     if terminal_durable is not True:
         return {"deleted_checkpoints": 0, "status": "deferred_non_terminal"}
+    retained: list[Checkpoint] = []
+    if callable(audit_event):
+        try:
+            retained = store.list_checkpoints(session_id, limit=1)
+        except Exception:  # noqa: BLE001 - malformed row must not block retirement
+            retained = []
     try:
         deleted = int(store.clear_session(session_id))
     except Exception:  # noqa: BLE001 - retryable retirement reports bounded status
@@ -228,7 +234,10 @@ def retire_session_checkpoints(
     status = "cleared" if deleted > 0 else "empty"
     if callable(audit_event):
         try:
-            audit_event("SESSION_CHECKPOINT_CLEARED", {"deleted_checkpoints": deleted, "status": status})
+            detail: dict[str, object] = {"deleted_checkpoints": deleted, "status": status}
+            if retained:
+                detail["last_step_index"] = retained[0].step_index
+            audit_event("SESSION_CHECKPOINT_CLEARED", detail)
         except Exception:
             logger.debug("checkpoint cleared audit emit failed", exc_info=True)
     return {"deleted_checkpoints": deleted, "status": status}

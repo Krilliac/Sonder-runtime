@@ -922,7 +922,9 @@ def cmd_doctor(args) -> int:
     pred_report: dict[str, object] | None = None
     pred_doctor: dict[str, object] | None = None
     if show_prediction:
-        pred_doctor = sonder_doctor.reprompt_prediction_doctor_summary()
+        pred_doctor = sonder_doctor.reprompt_prediction_doctor_summary(
+            owner=sys.modules.get("runtime.server"),
+        )
         raw_pred_report = pred_doctor.get("prediction_reprompt_status")
         pred_report = raw_pred_report if isinstance(raw_pred_report, dict) else None
     cpu_playground_url = getattr(args, "cpu_playground_url", None)

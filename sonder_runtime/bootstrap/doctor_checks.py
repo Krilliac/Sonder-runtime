@@ -11,7 +11,10 @@ import json
 import logging
 from collections.abc import Callable, Iterable, Mapping, Sequence
 from pathlib import Path
-from typing import Any
+from typing import TYPE_CHECKING, Any
+
+if TYPE_CHECKING:
+    from sonder_runtime.adapters.fleet_admission import PressureGateway
 
 logger = logging.getLogger(__name__)
 
@@ -239,6 +242,68 @@ def _extract_tool_calling_posture(
         normalized = normalize_tool_calling_posture(raw)
         if normalized is not None:
             return _scrub_doctor_dict(normalized)
+    return None
+
+
+def _safe_gateway_attr(obj: object, name: str) -> object | None:
+    try:
+        return getattr(obj, name, None)
+    except Exception:  # noqa: BLE001 - non-probing lookup must stay resilient
+        return None
+
+
+def _resolve_active_pressure_gateway(
+    gateway: object | None,
+    owner: object | None,
+    *,
+    resolved_gateway: object | None = None,
+) -> PressureGateway | None:
+    """Resolve an active ``PressureGateway`` from ``gateway``, ``owner``, or loaded ``runtime.server``."""
+    from collections import deque
+    import sys
+
+    from sonder_runtime.adapters.fleet_admission import PressureGateway
+
+    max_nodes = 16
+    max_depth = 6
+    candidates: list[tuple[object, int]] = []
+    if gateway is not None:
+        candidates.append((gateway, 0))
+    if resolved_gateway is not None and resolved_gateway is not gateway:
+        candidates.append((resolved_gateway, 0))
+    target: object | None = owner
+    if callable(target):
+        try:
+            target = target()
+        except Exception:  # noqa: BLE001 - non-probing lookup must stay resilient
+            target = None
+    if target is None and gateway is None:
+        target = sys.modules.get("runtime.server")
+    if target is not None:
+        graph = _safe_gateway_attr(target, "_APP_GRAPH")
+        if graph is None:
+            graph = target
+        gw_root = _safe_gateway_attr(graph, "model_gateway")
+        if gw_root is None:
+            gw_root = graph
+        if gw_root is not None:
+            candidates.append((gw_root, 0))
+
+    seen: set[int] = set()
+    queue: deque[tuple[object, int]] = deque(candidates)
+    while queue and len(seen) < max_nodes:
+        cand, depth = queue.popleft()
+        if cand is None or id(cand) in seen:
+            continue
+        seen.add(id(cand))
+        if isinstance(cand, PressureGateway):
+            return cand
+        if depth >= max_depth:
+            continue
+        for attr in ("inner", "_inner", "_gateway", "gateway"):
+            nested = _safe_gateway_attr(cand, attr)
+            if nested is not None and id(nested) not in seen:
+                queue.append((nested, depth + 1))
     return None
 
 
@@ -471,10 +536,13 @@ def reprompt_prediction_doctor_summary(
     }
     if si_tool_calling_posture is not None:
         summary["si_tool_calling_posture"] = si_tool_calling_posture
-    from sonder_runtime.adapters.fleet_admission import PressureGateway
-
-    if isinstance(gateway, PressureGateway):
-        summary["fleet_pressure"] = gateway.pressure_counts()
+    pressure_gw = _resolve_active_pressure_gateway(
+        gateway,
+        owner,
+        resolved_gateway=active_gw,
+    )
+    if pressure_gw is not None:
+        summary["fleet_pressure"] = pressure_gw.pressure_counts()
     if kv_prefix_prewarm is not None:
         summary["kv_prefix_prewarm"] = kv_prefix_prewarm
     raw_kv_insp = report.get("kv_hint_inspect")

@@ -452,6 +452,15 @@ def format_reprompt_prediction_doctor_summary(
             posture_parts.append("structured_grammar=%s" % grammar_val)
         if posture_parts:
             lines.append("  SI Tool Posture: " + " ".join(posture_parts))
+    pressure_raw = summary.get("fleet_pressure")
+    if isinstance(pressure_raw, Mapping):
+        pressure_parts = [
+            "%s=%s" % (key, val)
+            for key, val in sorted(pressure_raw.items())
+            if isinstance(key, str) and type(val) is int and val >= 0
+        ]
+        if pressure_parts:
+            lines.append("  Fleet Pressure: " + " ".join(pressure_parts))
     return "\n".join(_scrub_doctor_text(line) for line in lines)
 
 
