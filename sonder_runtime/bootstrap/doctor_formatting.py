@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import json
+import math
 from collections.abc import Callable, Iterable, Mapping
 from typing import Any
 
@@ -352,6 +353,30 @@ def format_reprompt_prediction_doctor_summary(
         cplm_q8_bytes = si_decode_raw.get("cplm_q8_projection_bytes")
         if type(cplm_q8_bytes) is int and cplm_q8_bytes >= 0:
             decode_parts.append("cplm_q8_bytes=%s" % (cplm_q8_bytes,))
+        est_raw = si_decode_raw.get("batch_planner_estimator")
+        if isinstance(est_raw, Mapping):
+            est_total = est_raw.get("estimator_total_samples")
+            est_dec = est_raw.get("estimator_decode_samples")
+            est_mix = est_raw.get("estimator_mixed_samples")
+            est_last = est_raw.get("estimator_last_observed_ms")
+            est_last_f: float | None = None
+            if not isinstance(est_last, bool) and isinstance(est_last, (int, float)):
+                try:
+                    cand = float(est_last)
+                except OverflowError:
+                    cand = math.inf
+                if math.isfinite(cand) and cand >= 0.0:
+                    est_last_f = 0.0 if cand == 0.0 else cand
+            if (
+                type(est_total) is int and est_total >= 0
+                and type(est_dec) is int and est_dec >= 0
+                and type(est_mix) is int and est_mix >= 0
+                and est_last_f is not None
+            ):
+                decode_parts.append(
+                    "estimator=%s(dec=%s,mix=%s,last_ms=%.2f)"
+                    % (est_total, est_dec, est_mix, est_last_f)
+                )
         if decode_parts:
             lines.append("  SI Decode: " + " ".join(decode_parts))
     return "\n".join(_scrub_doctor_text(line) for line in lines)

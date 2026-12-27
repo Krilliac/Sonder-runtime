@@ -583,6 +583,7 @@ def test_deliverable_b_and_c_coalescer_cplm_and_wave17_orphans() -> None:
         "prefix_coalescer": None,
         "cplm_q8_projection_bytes": None,
         "batch_planner_preemption": None,
+        "batch_planner_estimator": None,
         "prefix_checkpoint_malformed": False,
         "moe_routing_truncation": None,
         "model_footprints": [],
@@ -746,9 +747,9 @@ def test_deliverable_b_and_c_coalescer_cplm_and_wave17_orphans() -> None:
     assert parse_prefix_coalescer({"diagnostics": {"prefix_coalescer": {"active_slots": 1.5}}}) is None
     assert parse_prefix_coalescer({"diagnostics": {"prefix_coalescer": {"active_slots": float("nan")}}}) is None
     assert parse_prefix_coalescer({"diagnostics": {"prefix_coalescer": {"active_slots": _JS_MAX_SAFE_INT + 1}}}) is None
-    partial = parse_prefix_coalescer({"diagnostics": {"prefix_coalescer": {"coalesced_groups": 2, "active_slots": 1}}})
-    assert partial is not None and partial.has_role_breakdown is False
-    assert partial.active_slots == 0
+    # Wave-15V: partial dicts missing any of the 6 core base keys fail closed to None.
+    assert parse_prefix_coalescer({"diagnostics": {"prefix_coalescer": {"active_slots": 1}}}) is None
+    assert parse_prefix_coalescer({"diagnostics": {"prefix_coalescer": {"coalesced_groups": 2, "active_slots": 1}}}) is None
 
     assert parse_cplm_q8_projection_bytes({"diagnostics": {"cplm": {}}}) is None
     assert parse_cplm_q8_projection_bytes({"diagnostics": {"cplm": {"q8_projection_bytes": -1}}}) is None

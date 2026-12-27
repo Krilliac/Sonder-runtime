@@ -361,6 +361,7 @@ def test_deliverable_b_si_decode_telemetry_and_closed_schemas() -> None:
         "prefix_coalescer": None,
         "cplm_q8_projection_bytes": None,
         "batch_planner_preemption": None,
+        "batch_planner_estimator": None,
         "prefix_checkpoint_malformed": False,
         "moe_routing_truncation": None,
         "model_footprints": [],

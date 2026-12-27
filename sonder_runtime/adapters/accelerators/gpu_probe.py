@@ -752,7 +752,7 @@ def _discover_windows_gpus(
     finally:
         registry.CloseKey(root)
 
-    if enrich_nvidia and any(dev.vendor == "nvidia" for dev in devices):
+    if enrich_nvidia and any(dev.vendor == "nvidia" and dev.is_discrete for dev in devices):
         smi_rows = _query_nvidia_smi_rows(runner=nvidia_runner)
         if smi_rows:
             smi_by_pci = {
@@ -762,11 +762,11 @@ def _discover_windows_gpus(
             }
             enriched: list[GpuDeviceDescriptor] = []
             for dev in devices:
-                if dev.vendor != "nvidia":
+                if dev.vendor != "nvidia" or not dev.is_discrete:
                     enriched.append(dev)
                     continue
                 row = smi_by_pci.get(dev.pci_id.lower())
-                if row is None and len(smi_rows) == 1 and sum(1 for d in devices if d.vendor == "nvidia") == 1:
+                if row is None and len(smi_rows) == 1 and sum(1 for d in devices if d.vendor == "nvidia" and d.is_discrete) == 1:
                     row = smi_rows[0]
                 if row is None:
                     enriched.append(dev)

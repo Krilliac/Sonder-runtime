@@ -2156,6 +2156,24 @@ class BatchPlannerPreemptionProjection:
         return out
 
 
+@dataclass(frozen=True, slots=True)
+class BatchPlannerEstimatorProjection:
+    """Closed typed projection of SI Wave-15U ``batch_planner`` cost-estimator telemetry."""
+
+    total_samples: int
+    decode_samples: int
+    mixed_samples: int
+    last_observed_ms: float
+
+    def to_dict(self) -> dict[str, object]:
+        return {
+            "estimator_total_samples": self.total_samples,
+            "estimator_decode_samples": self.decode_samples,
+            "estimator_mixed_samples": self.mixed_samples,
+            "estimator_last_observed_ms": self.last_observed_ms,
+        }
+
+
 _MAX_MOE_ROUTING_EVENT_NODES = 240
 _MAX_MODEL_FOOTPRINTS = 64
 
@@ -2431,6 +2449,44 @@ def parse_batch_planner_preemption(
         last_spill_us=last_spill_us,
         last_used_spill=last_used_spill,
         last_victim_action=last_victim_action,
+    )
+
+
+_BATCH_PLANNER_ESTIMATOR_KEYS: tuple[str, ...] = (
+    "estimator_total_samples",
+    "estimator_decode_samples",
+    "estimator_mixed_samples",
+    "estimator_last_observed_ms",
+)
+
+
+def parse_batch_planner_estimator(
+    document: Mapping[str, object] | None,
+) -> BatchPlannerEstimatorProjection | None:
+    """Parse closed typed SI Wave-15U ``batch_planner`` cost-estimator metrics."""
+    diag = _select_backend_diagnostics(document)
+    if diag is None:
+        return None
+    raw = diag.get("batch_planner")
+    if not isinstance(raw, Mapping):
+        return None
+    if not all(key in raw for key in _BATCH_PLANNER_ESTIMATOR_KEYS):
+        return None
+    total_samples = _as_nonneg_safe_int(raw["estimator_total_samples"])
+    decode_samples = _as_nonneg_safe_int(raw["estimator_decode_samples"])
+    mixed_samples = _as_nonneg_safe_int(raw["estimator_mixed_samples"])
+    if total_samples is None or decode_samples is None or mixed_samples is None:
+        return None
+    last_observed_ms = _as_nonneg_float(raw["estimator_last_observed_ms"])
+    if last_observed_ms is None:
+        return None
+    if last_observed_ms == 0.0:
+        last_observed_ms = 0.0
+    return BatchPlannerEstimatorProjection(
+        total_samples=total_samples,
+        decode_samples=decode_samples,
+        mixed_samples=mixed_samples,
+        last_observed_ms=last_observed_ms,
     )
 
 
@@ -2745,36 +2801,29 @@ def parse_prefix_coalescer(
     raw = _select_decode_diagnostics_field(document, "prefix_coalescer")
     if raw is None:
         return None
-    present_any = any(k in raw for k in _PREFIX_COALESCER_BASE_KEYS) or any(
-        k in raw for k in _PREFIX_COALESCER_ROLE_KEYS
-    )
-    if not present_any:
+    if not all(key in raw for key in _PREFIX_COALESCER_BASE_KEYS):
         return None
     base_vals: dict[str, int] = {}
     for key in _PREFIX_COALESCER_BASE_KEYS:
-        val_raw = raw.get(key)
-        if val_raw is None:
-            if key in raw:
-                return None
-            base_vals[key] = 0
-        else:
-            parsed = _as_nonneg_safe_int(val_raw)
-            if parsed is None:
-                return None
-            base_vals[key] = parsed
+        parsed = _as_nonneg_safe_int(raw[key])
+        if parsed is None:
+            return None
+        base_vals[key] = parsed
+    has_active = "active_slots" in raw
+    has_producer = "producer_slots" in raw
+    has_follower = "held_follower_slots" in raw
+    has_role = has_producer or has_follower
+    if has_role and not (has_active and has_producer and has_follower):
+        return None
     role_parsed: dict[str, int | None] = {}
     for key in _PREFIX_COALESCER_ROLE_KEYS:
-        val_raw = raw.get(key)
-        if val_raw is None:
-            if key in raw:
-                return None
+        if key not in raw:
             role_parsed[key] = None
         else:
-            parsed = _as_nonneg_safe_int(val_raw)
+            parsed = _as_nonneg_safe_int(raw[key])
             if parsed is None:
                 return None
             role_parsed[key] = parsed
-    has_role = all(role_parsed[key] is not None for key in _PREFIX_COALESCER_ROLE_KEYS)
     return PrefixCoalescerProjection(
         coalesced_groups=base_vals["coalesced_groups"],
         coalesced_followers=base_vals["coalesced_followers"],
@@ -2826,6 +2875,7 @@ def summarize_decode_telemetry(
     cplm_q8_bytes = parse_cplm_q8_projection_bytes(eff_doc)
 
     bp_proj = eff_snap.batch_planner_preemption if eff_snap is not None else None
+    est_proj = eff_snap.batch_planner_estimator if eff_snap is not None else None
     prefix_checkpoint_malformed = (
         bool(eff_snap.prefix_checkpoint_malformed) if eff_snap is not None else False
     )
@@ -2878,6 +2928,7 @@ def summarize_decode_telemetry(
         or coalescer is not None
         or cplm_q8_bytes is not None
         or bp_payload is not None
+        or est_proj is not None
         or prefix_checkpoint_malformed
         or moe_payload is not None
         or footprints_payload
@@ -2890,6 +2941,7 @@ def summarize_decode_telemetry(
         "prefix_coalescer": coalescer.to_dict() if coalescer is not None else None,
         "cplm_q8_projection_bytes": cplm_q8_bytes,
         "batch_planner_preemption": bp_payload,
+        "batch_planner_estimator": est_proj.to_dict() if est_proj is not None else None,
         "prefix_checkpoint_malformed": prefix_checkpoint_malformed,
         "moe_routing_truncation": moe_payload,
         "model_footprints": footprints_payload,
@@ -3397,6 +3449,10 @@ class HealthSnapshot:
     @property
     def batch_planner_preemption(self) -> BatchPlannerPreemptionProjection | None:
         return parse_batch_planner_preemption(self.document)
+
+    @property
+    def batch_planner_estimator(self) -> BatchPlannerEstimatorProjection | None:
+        return parse_batch_planner_estimator(self.document)
 
     @property
     def last_prefix_checkpoint_event(self) -> PrefixCheckpointEventProjection | None:
@@ -8235,6 +8291,8 @@ __all__ = [
     "logprobs_supported",
     "native_tools_supported",
     "normalize_base_url",
+    "BatchPlannerEstimatorProjection",
+    "parse_batch_planner_estimator",
     "parse_batch_planner_preemption",
     "parse_cplm_q8_projection_bytes",
     "parse_fused_q8_lm_head",

@@ -124,13 +124,111 @@ def _scrub_line(value: object, *, limit: int = 400) -> str:
     return " ".join(cleaned.split())[:limit]
 
 
+_GLUED_HIGH_SPECIFICITY_SECRET_RE = re.compile(
+    r"(?:sk-(?:proj|ant|live|test)-[A-Za-z0-9_-]{16,}"
+    r"|ghp_[A-Za-z0-9]{20,}"
+    r"|github_pat_[A-Za-z0-9_]{20,}"
+    r"|glpat-[A-Za-z0-9_-]{20,}"
+    r"|AKIA[0-9A-Z]{16}"
+    r"|AIza[0-9A-Za-z_-]{35})"
+)
+_CSI_PROTECTED_PREFIXES = (
+    "sk-", "ghp_", "glpat-", "github_pat_", "akia", "aiza",
+    "bearer ", "basic ", "http://", "https://",
+)
+
+
+def _redact_secrets_urls_paths(s: str) -> str:
+    out = redact_text(s, secret_values=())
+    out = _GLUED_HIGH_SPECIFICITY_SECRET_RE.sub("[REDACTED]", out)
+    out = _URL_RE.sub("[redacted-url]", out)
+    out = _WIN_PATH_RE.sub("[redacted-path]", out)
+    out = _POSIX_PATH_RE.sub("[redacted-path]", out)
+    return out
+
+
+def _strip_ansi_and_controls(raw: str, *, escape_sentinel: str = "") -> str:
+    """Strip arbitrary-length ANSI escapes and control/format chars in a single O(n) pass."""
+    n = len(raw)
+    out: list[str] = []
+    i = 0
+    while i < n:
+        ch = raw[i]
+        if ch == "\x1b":
+            if i + 1 < n and raw[i + 1] == "[":
+                j = i + 2
+                while j < n and 0x30 <= ord(raw[j]) <= 0x3F:
+                    j += 1
+                while j < n and 0x20 <= ord(raw[j]) <= 0x2F:
+                    j += 1
+                if j < n and 0x40 <= ord(raw[j]) <= 0x7E:
+                    if raw[j : j + 12].lower().startswith(_CSI_PROTECTED_PREFIXES):
+                        if escape_sentinel:
+                            out.append(escape_sentinel)
+                        i = j
+                    else:
+                        if escape_sentinel:
+                            out.append(escape_sentinel)
+                        i = j + 1
+                else:
+                    if escape_sentinel:
+                        out.append(escape_sentinel)
+                    i = j
+                continue
+            if i + 1 < n and raw[i + 1] == "]":
+                j = i + 2
+                while j < n and raw[j] != "\x07" and raw[j] != "\x1b":
+                    j += 1
+                if escape_sentinel:
+                    out.append(escape_sentinel)
+                if j < n and raw[j] == "\x07":
+                    i = j + 1
+                elif j + 1 < n and raw[j] == "\x1b" and raw[j + 1] == "\\":
+                    i = j + 2
+                else:
+                    i = j
+                continue
+            if i + 1 < n and 0x40 <= ord(raw[i + 1]) <= 0x5F:
+                if escape_sentinel:
+                    out.append(escape_sentinel)
+                i += 2
+                continue
+            if escape_sentinel:
+                out.append(escape_sentinel)
+            i += 1
+            continue
+        if ch == "\r":
+            out.append(" ")
+            i += 2 if (i + 1 < n and raw[i + 1] == "\n") else 1
+            continue
+        if ch in ("\n", "\t"):
+            out.append(" ")
+            i += 1
+            continue
+        cat = unicodedata.category(ch)
+        if cat in ("Zl", "Zp"):
+            out.append(" ")
+        elif ch == "\u034f" or cat == "Cf":
+            pass
+        elif cat == "Cc":
+            if escape_sentinel:
+                out.append(escape_sentinel)
+        else:
+            out.append(ch)
+        i += 1
+    return "".join(out)
+
+
 def scrub_doctor_text(text: str) -> str:
-    """Redact credentials, URLs, and raw Windows/POSIX paths from diagnostic text."""
-    cleaned = redact_text(text, secret_values=())
-    cleaned = _URL_RE.sub("[redacted-url]", cleaned)
-    cleaned = _WIN_PATH_RE.sub("[redacted-path]", cleaned)
-    cleaned = _POSIX_PATH_RE.sub("[redacted-path]", cleaned)
-    return cleaned
+    """Redact credentials, URLs, raw paths, and ANSI/control chars from diagnostic text."""
+    # Stage 1: Strip ANSI/Cc to NUL boundary sentinels (\W) and Cf to "" (before any [REDACTED] markers exist).
+    staged = _strip_ansi_and_controls(text, escape_sentinel="\x00")
+    # Stage 2: Redact secrets/URLs/paths with NUL acting as a non-word boundary.
+    redacted_spaced = _redact_secrets_urls_paths(staged)
+    # Stage 3: Collapse NUL sentinels to "" (reassembling tokens split internally by ANSI escapes).
+    collapsed = redacted_spaced.replace("\x00", "")
+    # Stage 4: Second redaction pass over reassembled text (zero CSI stripping ever runs on '[REDACTED]'!).
+    return _redact_secrets_urls_paths(collapsed)
 
 
 MAX_SCRUB_DEPTH = MAX_WALK_DEPTH

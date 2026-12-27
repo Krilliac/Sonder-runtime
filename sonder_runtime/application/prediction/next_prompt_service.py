@@ -242,9 +242,10 @@ class NextPromptService:
             active_hook.revoke_now(active_scope)
             kv_revoked = True
         with self._planner_lock:
-            dropped_pending = len(self._pending_top1_by_scope)
-            self._pending_top1_by_scope.clear()
-            self._stale_revokes += dropped_pending
+            dropped_pending = 0
+            for pending_scope in tuple(self._pending_top1_by_scope):
+                if self.invalidate_pending_prediction(pending_scope):
+                    dropped_pending += 1
             self._planner_context = ()
         ctw_reset = False
         active_ctw = workflow_predictor if workflow_predictor is not None else self._workflow_predictor
@@ -286,8 +287,7 @@ class NextPromptService:
             if state.in_flight_saves > 0:
                 continue
             del self._p5_states[candidate]
-            if self._pending_top1_by_scope.pop(candidate, None) is not None:
-                self._stale_revokes += 1
+            self.invalidate_pending_prediction(candidate)
 
     def _trim_p5_states_locked(self) -> None:
         """Post-unpin LRU trim so tracked scopes return to ``<= _max_p5_scopes`` (S-03)."""

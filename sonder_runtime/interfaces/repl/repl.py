@@ -1782,6 +1782,7 @@ def _status_state(tier=None, *, context=None, model_override=None,
     except Exception:
         model = "unknown"
     mode, elevated, reason, _blurb = _mode_fields(permission)
+    mode_short = PermissionModeFacade().short_label(permission)
     lanes, agents = ExecutionStatusFacade(
         lambda: server.execution_status_data(),
     ).counts(status)
@@ -1793,6 +1794,7 @@ def _status_state(tier=None, *, context=None, model_override=None,
         lanes=lanes if isinstance(lanes, int) else 0,
         project=str(project or "default"), elevated=elevated,
         elevated_reason=reason,
+        mode_short=mode_short,
     )
     # The status line omits zero counts; /status must not print an unknown
     # execution status as "0 running" (the old "[lanes ? | agents ?]").

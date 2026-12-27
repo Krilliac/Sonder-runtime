@@ -7,6 +7,7 @@ root-module dependency.
 """
 from __future__ import annotations
 
+import json
 import logging
 from collections.abc import Callable, Iterable, Mapping, Sequence
 from pathlib import Path
@@ -331,6 +332,28 @@ def reprompt_prediction_doctor_summary(
         rp_map = {"status": "unauthorized_scope"}
         pred_map = {"status": "unauthorized_scope"}
 
+    ci_triage_observations: dict[str, int] | None = None
+    if authorized_scope_ok and isinstance(reprompt_service, RePromptWakeupService):
+        try:
+            hist_data = json.loads(reprompt_service.ci_triage_history.dump())
+        except (ValueError, TypeError):
+            hist_data = None
+        if (
+            isinstance(hist_data, list)
+            and len(hist_data) == 3
+            and isinstance(hist_data[1], Mapping)
+            and isinstance(hist_data[2], list)
+        ):
+            resolved_count = sum(
+                int(cell[1])
+                for cell in hist_data[2]
+                if isinstance(cell, list) and len(cell) == 2 and type(cell[1]) is int and cell[1] >= 0
+            )
+            ci_triage_observations = {
+                "tracked_checks": len(hist_data[1]),
+                "resolved_incidents": resolved_count,
+            }
+
     raw_w2_plan = report.get("w2_tier_plan")
     raw_w2_bundle = report.get("w2_bundle")
     plan_map: Mapping[str, object] = raw_w2_plan if isinstance(raw_w2_plan, Mapping) else {}
@@ -399,6 +422,7 @@ def reprompt_prediction_doctor_summary(
         "w2": w2_summary,
         "gateway_capabilities": gateway_capabilities,
         "si_decode_telemetry": si_decode_telemetry,
+        "ci_triage_observations": ci_triage_observations,
         "prediction_reprompt_status": report,
     }
     if kv_prefix_prewarm is not None:
