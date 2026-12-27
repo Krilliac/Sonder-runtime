@@ -3,6 +3,7 @@ import array
 from collections import OrderedDict
 from contextlib import contextmanager
 import hashlib
+import inspect
 import json
 import math
 import os
@@ -40,6 +41,7 @@ _IDENTITY_NEG_CACHE_TTL_SECONDS = 30.0
 _IDENTITY_NEG_CACHE_MAX_ENTRIES = 64
 _identity_neg_cache_lock = threading.Lock()
 _identity_neg_cache: OrderedDict[tuple[str, str], float] = OrderedDict()
+_identity_neg_cache_transport: object = None
 
 
 def dedicated_origin() -> str | None:
@@ -260,10 +262,15 @@ def serving_model_revision(model=None, base=None, timeout=0.5, *, monotonic=None
             selected_base = ollama_endpoint.configured_origin(base or BASE)
         except ValueError:
             return ""
+        global _identity_neg_cache_transport
         clock = monotonic if monotonic is not None else time.monotonic
         cache_key = (selected_base.rstrip("/"), identity or raw_model)
         now = clock()
+        current_open_url = ollama_endpoint.open_url
         with _identity_neg_cache_lock:
+            if _identity_neg_cache_transport is not current_open_url:
+                _identity_neg_cache.clear()
+                _identity_neg_cache_transport = current_open_url
             expires_at = _identity_neg_cache.get(cache_key)
             if expires_at is not None:
                 if now < expires_at:
@@ -774,6 +781,34 @@ def _embed_at(text, timeout=30, base=None, model=None, force_cpu=False):
             return None
 
 
+_DEFAULT_EMBED = embed
+
+
+_KW_PARAM_KINDS = (
+    inspect.Parameter.POSITIONAL_OR_KEYWORD,
+    inspect.Parameter.KEYWORD_ONLY,
+)
+
+
+def _call_embed_compat(fn, text, *, timeout=30, base=None, model=None):
+    if fn is _DEFAULT_EMBED:
+        return fn(text, timeout=timeout, base=base, model=model)
+    try:
+        sig = inspect.signature(fn)
+    except (TypeError, ValueError):
+        return fn(text, timeout=timeout, base=base, model=model)
+    params = sig.parameters
+    has_var_kw = any(p.kind == inspect.Parameter.VAR_KEYWORD for p in params.values())
+    kwargs = {}
+    if has_var_kw or ("timeout" in params and params["timeout"].kind in _KW_PARAM_KINDS):
+        kwargs["timeout"] = timeout
+    if has_var_kw or ("base" in params and params["base"].kind in _KW_PARAM_KINDS):
+        kwargs["base"] = base
+    if has_var_kw or ("model" in params and params["model"].kind in _KW_PARAM_KINDS):
+        kwargs["model"] = model
+    return fn(text, **kwargs)
+
+
 def embed_result(text, timeout=30, base=None, model=None):
     """Typed embedding outcome: vector plus full provenance.
 
@@ -782,7 +817,7 @@ def embed_result(text, timeout=30, base=None, model=None):
     "npu_unavailable" when acceleration was preferred but the legacy embedder
     served the request — the fallback is explicit, never silent.
     """
-    vector = embed(text, timeout=timeout, base=base, model=model)
+    vector = _call_embed_compat(embed, text, timeout=timeout, base=base, model=model)
     if vector is None:
         return None
     return {

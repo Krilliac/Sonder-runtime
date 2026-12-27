@@ -485,11 +485,90 @@ def maybe_answer_chat_tools(
     return True, str(outcome.content)
 
 
+def wrap_chat_tools_generate(
+    fallback_gen: Callable[..., str],
+    *,
+    chat_request: Callable[..., tuple[dict[str, Any], Any]],
+    model: str,
+    cloud: bool,
+    temperature: float | None,
+    num_predict: int,
+    num_ctx: int | None,
+    keep_alive: Any,
+    local_options_fn: Callable[..., Mapping[str, Any]],
+    system: str,
+    top_k: int | None = None,
+) -> Callable[..., str]:
+    """Wrap ``fallback_gen`` so active ``ChatToolTurn`` runs inside ``orchestrator`` learning."""
+
+    def _gen(aug_prompt: str, hist: list[dict[str, Any]] | None = None) -> str:
+        handled, tool_reply = maybe_answer_chat_tools(
+            chat_request=chat_request,
+            model=model,
+            cloud=cloud,
+            temperature=temperature,
+            num_predict=num_predict,
+            num_ctx=num_ctx,
+            keep_alive=keep_alive,
+            local_options_fn=local_options_fn,
+            system=system,
+            prompt=aug_prompt,
+            history=hist,
+            top_k=top_k,
+        )
+        if handled:
+            _gen.__dict__["last_response_meta"] = None
+            for attr in ("last_tokens_in", "last_tokens_out", "last_token_source"):
+                _gen.__dict__[attr] = None
+            return str(tool_reply or "")
+        out = fallback_gen(aug_prompt, hist) if hist else fallback_gen(aug_prompt)
+        _gen.__dict__["last_response_meta"] = getattr(fallback_gen, "last_response_meta", None)
+        for attr in ("last_tokens_in", "last_tokens_out", "last_token_source"):
+            _gen.__dict__[attr] = getattr(fallback_gen, attr, None)
+        return out
+
+    return _gen
+
+
+def retrieve_recalls_compat(
+    recall_service: Any,
+    conn: Any,
+    prompt: str,
+    *,
+    qv: Any,
+    exclude_session: Any,
+    project: Any,
+    embedding_model: Any,
+    embedding_revision: Any,
+    summary_fn: Callable[[Any], Any],
+) -> tuple[list[Any], Any]:
+    """Retrieve recalls via ``retrieve_page`` or fallback ``retrieve`` on test doubles."""
+    retrieve_page_fn = getattr(recall_service, "retrieve_page", None)
+    if callable(retrieve_page_fn):
+        page = retrieve_page_fn(
+            conn,
+            prompt,
+            qv=qv,
+            exclude_session=exclude_session,
+            project=project,
+            embedding_model=embedding_model,
+            embedding_revision=embedding_revision,
+        )
+        return list(page.results), summary_fn(page)
+    retrieve_fn = getattr(recall_service, "retrieve", None)
+    if callable(retrieve_fn):
+        rows = retrieve_fn(conn, prompt, qv=qv, exclude_session=exclude_session, project=project)
+        return list(rows or ()), None
+    return [], None
+
+
 __all__ = [
     "ChatRunBackend",
     "ToolExecutionResult",
     "format_agent_gate_refusal",
     "maybe_answer_chat_tools",
     "resolve_agent_project_scope",
+    "retrieve_recalls_compat",
     "run_chat_tool_turn",
+    "wrap_chat_tools_generate",
 ]

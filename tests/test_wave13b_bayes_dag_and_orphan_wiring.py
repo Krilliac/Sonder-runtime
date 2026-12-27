@@ -410,7 +410,7 @@ def test_orphan_seam6_context_health_prefix_cache_telemetry() -> None:
 
 
 def test_orphan_seam6_server_reads_built_default_app_telemetry(monkeypatch: pytest.MonkeyPatch) -> None:
-    from runtime import server
+    import server
     from sonder_runtime.bootstrap import app as app_mod
 
     fake_tel = SimpleNamespace(

@@ -100,7 +100,7 @@ class SQLiteVerifierObservationRepository:
         xinfo = self._connection.execute(
             "PRAGMA table_xinfo(verifier_learning_observations)"
         ).fetchall()
-        col_hidden = {str(row[1]): int(row[5]) for row in xinfo}
+        col_hidden = {str(row[1]): (int(row[6]) if len(row) > 6 else 0) for row in xinfo}
         if (
             col_hidden.get("project_scope", 0) in (2, 3)
             and col_hidden.get("principal_id", 0) in (2, 3)

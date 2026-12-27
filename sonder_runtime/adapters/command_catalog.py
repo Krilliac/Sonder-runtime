@@ -594,7 +594,7 @@ _UNREGISTERED_BRANCH_WORK = {
     "/mcp": "mcp",
     "/convergence": "mcp",
     "/providers": "providers",
-    "/agents": "agent_lane",
+    "/agents": "agents_mailbox_mutate",
     "/memorycandidates": "memory_candidates_preview",
     "/promotions": "promotions_preview",
     "/next": "next_prompt_mutate",
@@ -1797,16 +1797,20 @@ def _native_risk(group, tool, hit, server, tools_by_name) -> str:
     # would recurse into this catalog) so ``/build`` is published as the
     # ``execution`` its ``build_job`` member is graded at the gate. A member
     # the table does not know is published as ``dangerous``, never blank.
+    declared_work = getattr(
+        importlib.import_module("permission_modes"), "NATIVE_MCP_WORK", {},
+    )
     native_typed = {
         member for name in group for member in _NATIVE_TYPED_BRANCH_WORK.get(name, ())
     }
     if native_typed:
-        declared_work = getattr(
-            importlib.import_module("permission_modes"), "NATIVE_MCP_WORK", {},
-        )
         graded.extend(
             declared_work.get(name, "dangerous") for name in sorted(native_typed & reached)
         )
+    graded.extend(
+        declared_work[name] for name in sorted(reached - disarmed - native_typed)
+        if name not in tools_by_name and name in declared_work
+    )
     # A stand-in for work that fronts no registered tool but that the gate
     # classes as starting a host process (``/crash`` -> ``crash_digest``,
     # ``/profile`` -> ``profile_capture_digest``) is published as the
@@ -2286,6 +2290,16 @@ _CORE_HELP = (
     ("/pass  /fail", "rate the last answer (teaches Sonder)", ""),
     ("/exit", "quit (or Ctrl-D)", ""),
 )
+
+
+def bare_noarg_is_safe_read(name: str) -> bool:
+    """True when bare ``name`` (no args) narrows to safe/ask read stand-ins."""
+    sentinel = "__unrecognised_union_member__"
+    narrowed = narrow_branch_tools(name, "", (sentinel,))
+    if not narrowed or sentinel in narrowed:
+        return False
+    pm = importlib.import_module("permission_modes")
+    return all(pm.risk_of(t) in ("safe", "ask") for t in narrowed)
 
 
 def _bare_risk(name: str) -> str:

@@ -1566,7 +1566,7 @@ def gpu_inventory_payload(*, discover_fn=None) -> dict[str, object]:
     import os
 
     igpu_activation: dict[str, object] = {"admitted": False, "reason": "inventory_only"}
-    if os.name == "posix" and os.path.isdir("/sys/class/drm") and os.path.isdir("/proc"):
+    if uma_count > 0 and os.name == "posix" and os.path.isdir("/sys/class/drm") and os.path.isdir("/proc"):
         try:
             from sonder_runtime.adapters.accelerators.igpu_isolation_guard import (
                 detect_kfd_shared_render_locks,

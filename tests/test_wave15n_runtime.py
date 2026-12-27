@@ -49,15 +49,28 @@ from typing import Any
 import pytest
 
 _MMAP_ATTEMPTS: list[int] = [0]
+_MMAP_AUDIT_ACTIVE = False
 
 
 def _audit_no_mmap(event: str, _args: tuple[object, ...]) -> None:
-    if event == "mmap.__new__":
+    if _MMAP_AUDIT_ACTIVE and event == "mmap.__new__":
         _MMAP_ATTEMPTS[0] += 1
         raise RuntimeError("mmap is forbidden in Wave-15N tests")
 
 
 sys.addaudithook(_audit_no_mmap)
+
+
+@pytest.fixture(autouse=True)
+def _enforce_wave15n_zero_mmap() -> Any:
+    global _MMAP_AUDIT_ACTIVE
+    before = _MMAP_ATTEMPTS[0]
+    _MMAP_AUDIT_ACTIVE = True
+    try:
+        yield
+    finally:
+        _MMAP_AUDIT_ACTIVE = False
+    assert _MMAP_ATTEMPTS[0] == before
 
 
 def _sha256_hex(data: bytes) -> str:
@@ -684,6 +697,26 @@ def test_b2_atomic_single_leaf_opt_in_disabled_by_default(tmp_path: Path) -> Non
         snap = packer.status_snapshot()
         assert snap["status"] == "cold" and snap["link_domain_closed"] is False
 
+
+@pytest.mark.skipif(
+    os.name != "nt",
+    reason="Win64 NTFS SpeculativeTurnPrepacker requires Windows",
+)
+def test_b2_atomic_single_leaf_warm_ntfs_lifecycle(tmp_path: Path) -> None:
+    from sonder_runtime.adapters.filesystem.speculative_turn_prepacker import SpeculativeTurnPrepacker
+    from sonder_runtime.application.ports.speculative_turn_prepacker import (
+        CommitUncertain,
+        PackScope,
+        RedactionPolicy,
+        Selection,
+    )
+
+    f = tmp_path / "a.py"
+    f.write_text("print(1)\n", encoding="utf-8")
+    scope = PackScope("acct", str(tmp_path), "s", "m1")
+    sel = Selection(("a.py",), epoch=1)
+    pol = RedactionPolicy(epoch=1, redact=lambda s: s)
+    with SpeculativeTurnPrepacker(tmp_path, scope, link_domain_closed=False) as packer:
         # Seam 7: live status listener emits across refresh -> pack -> abort
         live_events: list[str] = []
         packer.set_status_listener(lambda s: live_events.append(str(s["status"])))
@@ -698,8 +731,6 @@ def test_b2_atomic_single_leaf_opt_in_disabled_by_default(tmp_path: Path) -> Non
         assert updated.wire_length > 0
         assert f.read_text(encoding="utf-8") == "print(2)\n"
         # Post-replace refresh failure raises CommitUncertain and invalidates cache
-        from sonder_runtime.application.ports.speculative_turn_prepacker import CommitUncertain
-
         orig_refresh = packer.refresh
 
         def _boom_refresh(*_a: Any, **_k: Any) -> Any:

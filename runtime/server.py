@@ -3940,21 +3940,19 @@ def _answer(conn, prompt, model, effective_system, temperature, num_predict,
                  embedding) so record_outcome can ground and distill it.
     """
     from sonder_runtime.adapters import chat_run_backend as _chat_run_backend
-    handled, tool_reply = _chat_run_backend.maybe_answer_chat_tools(
-        chat_request=_chat_request, model=model, cloud=cloud, temperature=temperature,
-        num_predict=num_predict, num_ctx=num_ctx, keep_alive=_keep_alive_for(model),
-        local_options_fn=lambda t, np, nc: _platform_local_model_options(t, np, nc, native_context=context_policy.native, environ=os.environ),
-        system=effective_system, prompt=prompt, history=history, top_k=top_k,
-    )
-    if handled:
-        return tool_reply, None, None
     effective_system, playbook_selection = _chat_tool_manifest.manifest_last(effective_system, playbook_context.augment(  # the turn's own tools block stays last
         effective_system, prompt, cloud=cloud or _is_cloud_model_name(model) or _provider_bridge.hosted_rung_active() or not augment or _reference_lookup_lanes.lookup_turn(model),
     ))
-    gen = _chat_observers.timed_generate(model_call_observer, cloud, _reference_lookup_lanes.chat_generate(  # passages frame the user turn; the stored task stays raw
-        _make_generate, prompt, model, effective_system, temperature, num_predict, num_ctx,
-        cloud=cloud, allow_cloud_fallback=allow_cloud_fallback, text_only=True, top_k=top_k,
-    ))  # samples only the generate call, not embedding/retrieval/DB
+    gen = _chat_run_backend.wrap_chat_tools_generate(
+        _chat_observers.timed_generate(model_call_observer, cloud, _reference_lookup_lanes.chat_generate(  # passages frame the user turn; the stored task stays raw
+            _make_generate, prompt, model, effective_system, temperature, num_predict, num_ctx,
+            cloud=cloud, allow_cloud_fallback=allow_cloud_fallback, text_only=True, top_k=top_k,
+        )),  # samples only the generate call, not embedding/retrieval/DB
+        chat_request=_chat_observers.timed_callable(model_call_observer, cloud, _chat_request), model=model, cloud=cloud,
+        temperature=temperature, num_predict=num_predict, num_ctx=num_ctx, keep_alive=_keep_alive_for(model),
+        local_options_fn=lambda t, np, nc: _platform_local_model_options(t, np, nc, native_context=context_policy.native, environ=os.environ),
+        system=effective_system, top_k=top_k,
+    )
     qv, embed_fallback_reason = extract_embed_result(embeddings.embed_result(prompt))
     if not embeddings.valid_vector(qv):
         qv, embed_fallback_reason = None, ""
@@ -3971,13 +3969,10 @@ def _answer(conn, prompt, model, effective_system, temperature, num_predict,
     recall_diag = None
     if augment:
         if project is not None:
-            recall_page = _application().recall.retrieve_page(
-                conn, prompt, qv=qv, exclude_session=session_id,
-                project=project,
-                embedding_model=embedding_provenance.get("model"),
-                embedding_revision=embedding_provenance.get("revision"),
+            recalls, recall_diag = _chat_run_backend.retrieve_recalls_compat(
+                _application().recall, conn, prompt, qv=qv, exclude_session=session_id, project=project,
+                embedding_model=embedding_provenance.get("model"), embedding_revision=embedding_provenance.get("revision"), summary_fn=recall_summary_from_page,
             )
-            recalls, recall_diag = list(recall_page.results), recall_summary_from_page(recall_page)
         else:
             recalls = []
         facts = _preference_facts(conn, prompt, project=project)
@@ -4975,11 +4970,16 @@ def _bridge_provider_for_tier(tier_label, cloud=False):
 
 def _bridge_endpoint_is_loopback(provider):
     """Hostedness of an endpoint-configured rung follows the live graph's endpoint."""
-    return _legacy_chat_bridge.endpoint_is_loopback(provider, _APP_GRAPH)
+    live_graph = getattr(sys.modules.get("server"), "_APP_GRAPH", None) or _APP_GRAPH
+    return _legacy_chat_bridge.endpoint_is_loopback(provider, live_graph)
 
+
+def _bridge_native_tools_supported(provider):
+    live_graph = getattr(sys.modules.get("server"), "_APP_GRAPH", None) or _APP_GRAPH
+    return _legacy_chat_bridge.native_tools_supported(provider, live_graph)
 
 _provider_bridge.set_endpoint_locality_probe(_bridge_endpoint_is_loopback)
-_provider_bridge.set_native_tools_probe(lambda provider: _legacy_chat_bridge.native_tools_supported(provider, _APP_GRAPH))
+_provider_bridge.set_native_tools_probe(_bridge_native_tools_supported)
 
 
 def _bridge_operation_context(timeout, cancel_check):
@@ -7073,7 +7073,7 @@ def _answer_with_history_impl(
             reply_num_predict = _chat_reply_num_predict(explicit=_explicit_serve_selection(tier, ""))
             try:
                 from sonder_runtime.adapters import chat_run_backend as _chat_run_backend
-                _handled_tools, _tool_resp = _chat_run_backend.maybe_answer_chat_tools(
+                _handled_tools, _tool_resp = (False, None) if learn else _chat_run_backend.maybe_answer_chat_tools(
                     chat_request=_chat_observers.timed_callable(model_call_observer, cloud, _chat_request), model=model, cloud=cloud, temperature=temperature,
                     num_predict=reply_num_predict, num_ctx=req_ctx, keep_alive=_keep_alive_for(model),
                     local_options_fn=lambda t, np, nc: _platform_local_model_options(t, np, nc, native_context=context_policy.native, environ=os.environ),

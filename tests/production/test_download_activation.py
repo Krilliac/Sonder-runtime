@@ -161,6 +161,50 @@ def test_server_ignores_range_falls_back_to_full(tmp_path):
     assert result["resumed"] is False
 
 
+def test_oversized_legacy_partial_closes_handle_before_unlink(tmp_path):
+    dest = tmp_path / "oversized.tar.gz"
+    legacy_partial = tmp_path / "oversized.tar.gz.partial"
+    legacy_sidecar = tmp_path / "oversized.tar.gz.partial.validators.json"
+    legacy_partial.write_bytes(b"z" * 150_000)
+    legacy_sidecar.write_text('{"etag": "v1"}', encoding="utf-8")
+    opener = _opener([])
+    with pytest.raises(sonder_updates.UpdateError, match="exceeds signed length"):
+        resumable_download(
+            "http://m/oversized",
+            dest,
+            validators={"etag": "v1"},
+            expected_length=100_000,
+            expected_sha256="0" * 64,
+            opener=opener,
+        )
+    assert not legacy_partial.exists()
+    assert not legacy_sidecar.exists()
+
+
+def test_multichunk_legacy_partial_streams_and_resumes(tmp_path):
+    full = b"m" * 140_000
+    dest = tmp_path / "multi.tar.gz"
+    legacy_partial = tmp_path / "multi.tar.gz.partial"
+    legacy_sidecar = tmp_path / "multi.tar.gz.partial.validators.json"
+    legacy_partial.write_bytes(full[:135_000])
+    legacy_sidecar.write_text('{"etag": "v1"}', encoding="utf-8")
+    opener = _opener([
+        ("bytes=135000-", lambda: _FakeResponse(full[135_000:], status=206)),
+    ])
+    result = resumable_download(
+        "http://m/multi",
+        dest,
+        validators={"etag": "v1"},
+        expected_length=len(full),
+        expected_sha256=_hash(full),
+        opener=opener,
+    )
+    assert dest.read_bytes() == full
+    assert result["resumed"] is True
+    assert not legacy_partial.exists()
+    assert not legacy_sidecar.exists()
+
+
 def _hash(data: bytes) -> str:
     import hashlib
 

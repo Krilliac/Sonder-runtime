@@ -1290,3 +1290,28 @@ def test_credential_values_are_never_less_redacted_than_the_baseline_rule(module
         if key is not None and not kept_b[key:].lstrip().endswith(kept_n[key:].lstrip()):
             worse.append((text, b, n))
     assert not worse, _fail(f"{len(worse)} of {len(texts)} less redacted, e.g. {worse[:5]!r}")
+
+
+_R1_NON_STAGE2_ASCII_CRED_SHAPES = (
+    "api--key: supersecret123",
+    "api__key: supersecret123",
+    "secret--access--key: supersecret123",
+    "aws__secret_access_key: supersecret123",
+    "secret_access__key: supersecret123",
+    "`token`: supersecret123",
+    "`password`=supersecret123",
+    "token\\: supersecret123",
+    "password`: supersecret123",
+)
+
+
+@BOTH_COPIES
+@pytest.mark.parametrize("sample", _R1_NON_STAGE2_ASCII_CRED_SHAPES)
+def test_repeated_separator_and_backtick_or_backslash_cred_keys_do_not_leak(
+    module, redact, sample: str
+) -> None:
+    out = redact(sample)
+    assert "supersecret123" not in out, (sample, out)
+    assert REDACTED in out, (sample, out)
+    assert redact(out) == out, (sample, out)
+

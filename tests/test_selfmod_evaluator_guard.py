@@ -758,6 +758,7 @@ def test_windows_job_create_for_closes_handle_on_ctypes_argument_error():
     mod_ast = ast_mod.Module(body=kept_nodes, type_ignores=[])
     ns: dict[str, object] = {}
     exec(compile(mod_ast, "<_HELD_OUT_RUNNER_windows_job>", "exec"), ns)
+    ns["os"] = SimpleNamespace(name="nt")
     windows_job_cls = ns["_WindowsJob"]
 
     # Case 1: AssignProcessToJobObject raises ctypes.ArgumentError after CreateJobObjectW succeeds.

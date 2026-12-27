@@ -10,8 +10,11 @@ from __future__ import annotations
 import contextlib
 import os
 import sqlite3
+from collections.abc import Callable
 from pathlib import Path
+from typing import cast
 
+from sonder_runtime.adapters.persistence.owned_sqlite import connect as owned_sqlite_connect
 from sonder_runtime.domain.reprompt_wakeup import is_valid_task_id
 from sonder_runtime.platform import paths as runtime_paths
 
@@ -74,8 +77,9 @@ def _query_status_readonly(db_path: Path, query: str, task_id: str) -> str | Non
             return None
         resolved = db_path.resolve()
         uri = f"{resolved.as_uri()}?mode=ro"
+        connect_fn = cast("Callable[..., sqlite3.Connection]", owned_sqlite_connect)
         with contextlib.closing(
-            sqlite3.connect(uri, uri=True, timeout=_SQLITE_TIMEOUT_SECONDS)
+            connect_fn(uri, uri=True, timeout=_SQLITE_TIMEOUT_SECONDS)
         ) as conn:
             conn.execute("PRAGMA query_only = ON")
             row = conn.execute(query, (task_id,)).fetchone()

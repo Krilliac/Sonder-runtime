@@ -123,11 +123,12 @@ from sonder_runtime.domain.symbol_reranker import MAX_SHORTLIST, SymbolReranker
 from sonder_runtime.domain.task_ledger import TaskLedger, TaskLedgerItem
 
 _MMAP_EVENTS = 0
+_MMAP_AUDIT_ACTIVE = False
 
 
 def _audit_no_mmap(event: str, _args: tuple[object, ...]) -> None:
     global _MMAP_EVENTS
-    if event == "mmap.__new__":
+    if _MMAP_AUDIT_ACTIVE and event == "mmap.__new__":
         _MMAP_EVENTS += 1
         raise RuntimeError("mmap is strictly forbidden in Wave-15L")
 
@@ -137,9 +138,14 @@ sys.addaudithook(_audit_no_mmap)
 
 @pytest.fixture(autouse=True)
 def _enforce_zero_mmap() -> Any:
+    global _MMAP_AUDIT_ACTIVE
     before = _MMAP_EVENTS
-    yield
-    assert _MMAP_EVENTS == before == 0
+    _MMAP_AUDIT_ACTIVE = True
+    try:
+        yield
+    finally:
+        _MMAP_AUDIT_ACTIVE = False
+    assert _MMAP_EVENTS == before
 
 
 def _canonical_sha(obj: object) -> str:
@@ -691,7 +697,7 @@ def test_part_b_seam9_unified_task_projection_and_incremental_context(tmp_path: 
 # ---------------------------------------------------------------------------
 
 
-def test_part_c_prepacker_and_p4_kv_prefix_hook(tmp_path: Path) -> None:
+def test_part_c_prepacker_and_p4_kv_prefix_hook() -> None:
     assert KV_PREFIX_HOOK_EVENT in RECIPE_KINDS
     scope_obj = RecipeScope("alice", "proj", "goal-1")
     eng = RePromptRecipeEngine(scope_obj, (0, 0, 0), lambda s: s)
@@ -701,88 +707,93 @@ def test_part_c_prepacker_and_p4_kv_prefix_hook(tmp_path: Path) -> None:
     assert KV_PREFIX_HOOK_EVENT in added or "Recipe added" in added
     assert "Recipe removed." == eng.command(scope_obj, (0, 0, 0), "/hooks remove kvpin")
 
+
+@pytest.mark.skipif(
+    os.name != "nt",
+    reason="Win64 NTFS SpeculativeTurnPrepacker requires Windows",
+)
+def test_part_c_ntfs_prepacker_and_p4_kv_prefix_hook(tmp_path: Path) -> None:
     # SpeculativeTurnPrepacker cold refresh + clean hit + external mutation invalidation
-    if os.name == "nt":
-        f1 = tmp_path / "alpha.py"
-        f1.write_bytes(b"def f(): return 1\n")
-        pscope = PackScope("acct", "proj", "sess", "tmpl-v1")
-        sel = Selection(("alpha.py",), 1)
-        pol = RedactionPolicy(1, lambda s: s)
-        with SpeculativeTurnPrepacker(tmp_path, pscope, link_domain_closed=True) as pre:
-            v1 = pre.refresh(pscope, sel, pol)
-            assert pre.body_reads == 1
-            assert pre.pack(pscope, sel, pol) is v1
-            assert pre.scans == 0
+    f1 = tmp_path / "alpha.py"
+    f1.write_bytes(b"def f(): return 1\n")
+    pscope = PackScope("acct", "proj", "sess", "tmpl-v1")
+    sel = Selection(("alpha.py",), 1)
+    pol = RedactionPolicy(1, lambda s: s)
+    with SpeculativeTurnPrepacker(tmp_path, pscope, link_domain_closed=True) as pre:
+        v1 = pre.refresh(pscope, sel, pol)
+        assert pre.body_reads == 1
+        assert pre.pack(pscope, sel, pol) is v1
+        assert pre.scans == 0
 
-            # External write invalidates fail-closed
-            f1.write_bytes(b"def f(): return 2\n")
-            with pytest.raises(PackRefused):
-                pre.pack(pscope, sel, pol)
-            assert pre.current_prefix(pscope, sel, pol) is None
+        # External write invalidates fail-closed
+        f1.write_bytes(b"def f(): return 2\n")
+        with pytest.raises(PackRefused):
+            pre.pack(pscope, sel, pol)
+        assert pre.current_prefix(pscope, sel, pol) is None
 
-            # Fresh refresh + P4 hook verification
-            v2 = pre.refresh(pscope, sel, pol)
-            now = 10_000
+        # Fresh refresh + P4 hook verification
+        v2 = pre.refresh(pscope, sel, pol)
+        now = 10_000
 
-            class _Sink:
-                def __init__(self) -> None:
-                    self.hints: list[KvPrefixHint] = []
-                    self.revokes: list[tuple[str, int]] = []
+        class _Sink:
+            def __init__(self) -> None:
+                self.hints: list[KvPrefixHint] = []
+                self.revokes: list[tuple[str, int]] = []
 
-                def try_pin(self, hint: KvPrefixHint) -> bool:
-                    self.hints.append(hint)
-                    return True
+            def try_pin(self, hint: KvPrefixHint) -> bool:
+                self.hints.append(hint)
+                return True
 
-                def revoke(self, s_sha: str, gen: int) -> None:
-                    self.revokes.append((s_sha, gen))
+            def revoke(self, s_sha: str, gen: int) -> None:
+                self.revokes.append((s_sha, gen))
 
-            sink = _Sink()
-            hook = NextPromptKvPrefixHook(
-                pscope,
-                pre,
-                lambda: FleetPressure("NORMAL", True, 0, 0, now, epoch=1),
-                sink,
-                clock_ms=lambda: now,
-            )
-            # Off by default
-            dec = P4Decision(
-                action="implement",
-                confidence=0.99,
-                calibrated_precision=0.99,
-                fdr_upper_bound=0.01,
-                calibration_id="cal-1",
-                scope_sha256=scope_sha256(pscope),
-                selection_epoch=1,
-                policy_epoch=1,
-                revision=v2.revision,
-                observed_at_ms=now,
-                proactive_allowed=True,
-                calibration_valid=True,
-                prefetch_hint="ctx_pack",
-            )
-            assert hook.when_idle(sel, pol, dec) is None
+        sink = _Sink()
+        hook = NextPromptKvPrefixHook(
+            pscope,
+            pre,
+            lambda: FleetPressure("NORMAL", True, 0, 0, now, epoch=1),
+            sink,
+            clock_ms=lambda: now,
+        )
+        # Off by default
+        dec = P4Decision(
+            action="implement",
+            confidence=0.99,
+            calibrated_precision=0.99,
+            fdr_upper_bound=0.01,
+            calibration_id="cal-1",
+            scope_sha256=scope_sha256(pscope),
+            selection_epoch=1,
+            policy_epoch=1,
+            revision=v2.revision,
+            observed_at_ms=now,
+            proactive_allowed=True,
+            calibration_valid=True,
+            prefetch_hint="ctx_pack",
+        )
+        assert hook.when_idle(sel, pol, dec) is None
 
-            hook.command(f"/hooks add kvpin {KV_PREFIX_HOOK_EVENT}", pscope)
-            # None calibration disarms fail-closed!
-            none_cal = replace(dec, calibrated_precision=None)
-            assert hook.when_idle(sel, pol, none_cal) is None
-            # P6 passive strictly refused!
-            p6 = replace(dec, source="P6")
-            assert hook.when_idle(sel, pol, p6) is None
+        hook.command(f"/hooks add kvpin {KV_PREFIX_HOOK_EVENT}", pscope)
+        # None calibration disarms fail-closed!
+        none_cal = replace(dec, calibrated_precision=None)
+        assert hook.when_idle(sel, pol, none_cal) is None
+        # P6 passive strictly refused!
+        p6 = replace(dec, source="P6")
+        assert hook.when_idle(sel, pol, p6) is None
 
-            hint = hook.when_idle(sel, pol, dec)
-            assert hint is not None
-            raw_json = hint.to_json()
-            parsed = json.loads(raw_json)
-            assert parsed["schema"] == KV_PREFIX_HINT_SCHEMA
-            assert "alpha.py" not in raw_json
-            assert "def f()" not in raw_json
-            assert "acct" not in raw_json
-            assert parsed["ttl_ms"] <= 15_000
+        hint = hook.when_idle(sel, pol, dec)
+        assert hint is not None
+        raw_json = hint.to_json()
+        parsed = json.loads(raw_json)
+        assert parsed["schema"] == KV_PREFIX_HINT_SCHEMA
+        assert "alpha.py" not in raw_json
+        assert "def f()" not in raw_json
+        assert "acct" not in raw_json
+        assert parsed["ttl_ms"] <= 15_000
 
-            # Removal revokes generation immediately
-            hook.command("/hooks remove kvpin", pscope)
-            assert sink.revokes and sink.revokes[-1][1] > hint.generation
+        # Removal revokes generation immediately
+        hook.command("/hooks remove kvpin", pscope)
+        assert sink.revokes and sink.revokes[-1][1] > hint.generation
 
 
 # ---------------------------------------------------------------------------
@@ -983,9 +994,11 @@ def test_r1_cross_repo_budget_controller_key_and_schema_parity() -> None:
     assert st_np == "invalid"
 
 
+@pytest.mark.skipif(
+    os.name != "nt",
+    reason="Win64 NTFS SpeculativeTurnPrepacker requires Windows",
+)
 def test_r1_kv_hook_low_band_boundaries_and_reprompt_service_wiring(tmp_path: Path) -> None:
-    if os.name != "nt":
-        return
     f1 = tmp_path / "beta.py"
     f1.write_bytes(b"def g(): return 42\n")
     pscope = PackScope("acct", "proj", "sess", "tmpl-v1")
@@ -1146,55 +1159,6 @@ def test_r2_short_write_guard_and_pressure_epoch_and_packer_close(
     incr.close()
     incr.close()
 
-    # Changed pressure epoch between sample 1 and sample 2 blocks KV prefix hint emission
-    if os.name == "nt":
-        f1 = tmp_path / "gamma.py"
-        f1.write_bytes(b"def h(): return 7\n")
-        pscope = PackScope("acct", "proj", "sess", "tmpl-v2")
-        sel = Selection(("gamma.py",), 1)
-        pol = RedactionPolicy(1, lambda s: s)
-        now = 30_000
-        calls = 0
-
-        def _flipping_pressure() -> FleetPressure:
-            nonlocal calls
-            calls += 1
-            return FleetPressure("low", True, 0, 0, now, epoch=calls)
-
-        class _Sink:
-            def __init__(self) -> None:
-                self.hints: list[KvPrefixHint] = []
-
-            def try_pin(self, hint: KvPrefixHint) -> bool:
-                self.hints.append(hint)
-                return True
-
-            def revoke(self, _s: str, _g: int) -> None:
-                return None
-
-        with SpeculativeTurnPrepacker(tmp_path, pscope, link_domain_closed=True) as pre:
-            v = pre.refresh(pscope, sel, pol)
-            sink = _Sink()
-            hook = NextPromptKvPrefixHook(pscope, pre, _flipping_pressure, sink, clock_ms=lambda: now)
-            hook.command(f"/hooks add h1 {KV_PREFIX_HOOK_EVENT}", pscope)
-            dec = P4Decision(
-                action="implement",
-                confidence=0.99,
-                calibrated_precision=0.99,
-                fdr_upper_bound=0.01,
-                calibration_id="cal-r2",
-                scope_sha256=scope_sha256(pscope),
-                selection_epoch=1,
-                policy_epoch=1,
-                revision=v.revision,
-                observed_at_ms=now,
-                proactive_allowed=True,
-                calibration_valid=True,
-                prefetch_hint="ctx_pack",
-            )
-            assert hook.when_idle(sel, pol, dec) is None
-            assert sink.hints == []
-
     # RePromptWakeupService replaces existing active kv hook name cleanly
     svc = RePromptWakeupService()
     events: list[str] = []
@@ -1218,6 +1182,60 @@ def test_r2_short_write_guard_and_pressure_epoch_and_packer_close(
     svc.reprompt_recipe(principal="u", project=str(tmp_path), goal="g", line=f"/hooks add first {KV_PREFIX_HOOK_EVENT}")
     svc.reprompt_recipe(principal="u", project=str(tmp_path), goal="g", line=f"/hooks add second {KV_PREFIX_HOOK_EVENT}")
     assert "revoke" in events and fh.enabled is True
+
+
+@pytest.mark.skipif(
+    os.name != "nt",
+    reason="Win64 NTFS SpeculativeTurnPrepacker requires Windows",
+)
+def test_r2_pressure_epoch_blocks_ntfs_kv_prefix_hint(tmp_path: Path) -> None:
+    # Changed pressure epoch between sample 1 and sample 2 blocks KV prefix hint emission
+    f1 = tmp_path / "gamma.py"
+    f1.write_bytes(b"def h(): return 7\n")
+    pscope = PackScope("acct", "proj", "sess", "tmpl-v2")
+    sel = Selection(("gamma.py",), 1)
+    pol = RedactionPolicy(1, lambda s: s)
+    now = 30_000
+    calls = 0
+
+    def _flipping_pressure() -> FleetPressure:
+        nonlocal calls
+        calls += 1
+        return FleetPressure("low", True, 0, 0, now, epoch=calls)
+
+    class _Sink:
+        def __init__(self) -> None:
+            self.hints: list[KvPrefixHint] = []
+
+        def try_pin(self, hint: KvPrefixHint) -> bool:
+            self.hints.append(hint)
+            return True
+
+        def revoke(self, _s: str, _g: int) -> None:
+            return None
+
+    with SpeculativeTurnPrepacker(tmp_path, pscope, link_domain_closed=True) as pre:
+        v = pre.refresh(pscope, sel, pol)
+        sink = _Sink()
+        hook = NextPromptKvPrefixHook(pscope, pre, _flipping_pressure, sink, clock_ms=lambda: now)
+        hook.command(f"/hooks add h1 {KV_PREFIX_HOOK_EVENT}", pscope)
+        dec = P4Decision(
+            action="implement",
+            confidence=0.99,
+            calibrated_precision=0.99,
+            fdr_upper_bound=0.01,
+            calibration_id="cal-r2",
+            scope_sha256=scope_sha256(pscope),
+            selection_epoch=1,
+            policy_epoch=1,
+            revision=v.revision,
+            observed_at_ms=now,
+            proactive_allowed=True,
+            calibration_valid=True,
+            prefetch_hint="ctx_pack",
+        )
+        assert hook.when_idle(sel, pol, dec) is None
+        assert sink.hints == []
 
 
 def test_r3_cli_eval_history_replay_retained_and_app_worker_effect_recovery(

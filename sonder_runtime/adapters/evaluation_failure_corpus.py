@@ -73,7 +73,7 @@ def _open_nofollow_readonly(path: Path, *, base_real: str | None = None) -> int:
     base_nc = os.path.normcase(base_pfx)
     if not raw_path.startswith(base_pfx) or not os.path.normcase(raw_path).startswith(base_nc):
         raise DivergenceError("failure path escapes retained failure directory")
-    if sys.platform == "win32":
+    if sys.platform == "win32" and os.name == "nt":
         import ctypes
         import msvcrt
 

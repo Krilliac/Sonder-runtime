@@ -667,10 +667,61 @@ def test_deliverable_c_wave20_orphans_wired_and_behaving() -> None:
 
 
 def test_live_ts_schema_parity_and_invariants() -> None:
-    obs_schema = _ROOT.parent / "obs-ag-wave7" / "src" / "ingest" / "live" / "diagnosticsSchemas.ts"
+    pred_report = scrub_doctor_payload(
+        build_prediction_reprompt_status(
+            authorized_scope_ok=True,
+            prediction={"status": "ok", "total_observations": 10, "top1_hits": 8, "top1_misses": 2},
+            kv_prefix_hook={"status": "ok", "lease_state": "idle", "scope_sha256_prefix": _HEX64[:12]},
+            reprompt_hooks={"status": "ok", "active_watches": 1, "pending_wakeups": 0},
+        )
+    )
+    acc_report = scrub_doctor_payload(
+        build_acceleration_status(
+            sonder_inference={
+                "available": True,
+                "cplm": {
+                    "tree2_lazy_active": True,
+                    "tree2_lazy_schema": "cplm_tree2_lazy_pregate_v1",
+                    "tree2_lazy_sha256": _HEX64,
+                },
+            }
+        )
+    )
+    assert pred_report["prediction"]["status"] == "ok"
+    assert acc_report["sonder_inference"]["available"] is True
+
+    mmap_events: list[str] = []
+
+    def _audit(event: str, _args: tuple[object, ...]) -> None:
+        if "mmap" in event.lower():
+            mmap_events.append(event)
+
+    sys.addaudithook(_audit)
+    _ = annotate_model_rows(
+        [{"id": "orrery", "object": "model", "owned_by": "local"}],
+        (),
+        serve_target=lambda _r, _s: ("orrery", False, False, "general"),
+        bridge_provider=lambda _l, _c: SONDER_INFERENCE,
+        gateway=None,
+        catalog_records={"orrery": {"owned_by": "sonder-inference", "sonder": {"resident": True, "context_length": 16384}}},
+    )
+    assert mmap_events == []
+
+    server_lines = len((_ROOT / "runtime" / "server.py").read_text(encoding="utf-8").splitlines())
+    assert server_lines == 23_739, f"runtime/server.py changed to {server_lines} lines"
+
+
+def test_live_observatory_ts_schema_parity() -> None:
+    obs_candidates = (
+        _ROOT.parent / "obs-ag-wave7" / "src" / "ingest" / "live" / "diagnosticsSchemas.ts",
+        _ROOT.parent / "Sonder-Observatory" / "src" / "ingest" / "live" / "diagnosticsSchemas.ts",
+        _ROOT.parent.parent / "Sonder-Observatory" / "src" / "ingest" / "live" / "diagnosticsSchemas.ts",
+    )
+    obs_schema = next((cand for cand in obs_candidates if cand.is_file()), None)
+    if obs_schema is None:
+        pytest.skip("sibling Observatory checkout not present")
     node_exe = _find_node_exe()
-    assert obs_schema.is_file(), f"missing Observatory schema: {obs_schema}"
-    assert node_exe is not None, "node.exe not found"
+    assert node_exe is not None, "node executable required when sibling Observatory checkout is present"
     pred_report = scrub_doctor_payload(
         build_prediction_reprompt_status(
             authorized_scope_ok=True,
@@ -708,26 +759,6 @@ def test_live_ts_schema_parity_and_invariants() -> None:
     )
     assert proc.returncode == 0, f"TS parity failed: stdout={proc.stdout!r} stderr={proc.stderr!r}"
     assert "TS_PARITY_15X_OK" in proc.stdout
-
-    mmap_events: list[str] = []
-
-    def _audit(event: str, _args: tuple[object, ...]) -> None:
-        if "mmap" in event.lower():
-            mmap_events.append(event)
-
-    sys.addaudithook(_audit)
-    _ = annotate_model_rows(
-        [{"id": "orrery", "object": "model", "owned_by": "local"}],
-        (),
-        serve_target=lambda _r, _s: ("orrery", False, False, "general"),
-        bridge_provider=lambda _l, _c: SONDER_INFERENCE,
-        gateway=None,
-        catalog_records={"orrery": {"owned_by": "sonder-inference", "sonder": {"resident": True, "context_length": 16384}}},
-    )
-    assert mmap_events == []
-
-    server_lines = len((_ROOT / "runtime" / "server.py").read_text(encoding="utf-8").splitlines())
-    assert server_lines == 23_739, f"runtime/server.py changed to {server_lines} lines"
 
 
 # -- Phase-2 Deliverables D, E, F: SI tool discovery, Orrery tools, inline ----

@@ -5209,6 +5209,7 @@ class OllamaWorkerPool:
                 "  + %d worker(s) omitted by the configured status page limit"
                 % status["omitted_worker_count"]
             )
+            return tuple(lines)
         from sonder_runtime.adapters.inference.pool_model_catalog import (
             cached_model_capability_lines,
         )

@@ -181,3 +181,46 @@ def test_remember_fact_routes_through_unit_of_work(stub, monkeypatch):
     out = server.sonder_remember_fact("uses ninja", project="proj")
     assert out.startswith("Remembered fact")
     assert seen["db_path"] == server._DB_PATH
+
+
+def test_wrap_chat_tools_generate_clears_stale_token_attrs_on_tool_handled_turn(monkeypatch):
+    from sonder_runtime.adapters import chat_run_backend
+
+    def _fallback(prompt, _hist=None):
+        _fallback.last_response_meta = {"model": "local"}
+        _fallback.last_tokens_in = 11
+        _fallback.last_tokens_out = 22
+        _fallback.last_token_source = "usage"
+        return "fallback:" + prompt
+
+    handled_state = {"handled": False}
+    monkeypatch.setattr(
+        chat_run_backend,
+        "maybe_answer_chat_tools",
+        lambda **_kw: (handled_state["handled"], "tool-reply" if handled_state["handled"] else None),
+    )
+    gen = chat_run_backend.wrap_chat_tools_generate(
+        _fallback,
+        chat_request=lambda *_a, **_kw: ({}, None),
+        model="local",
+        cloud=False,
+        temperature=0.0,
+        num_predict=64,
+        num_ctx=None,
+        keep_alive="5m",
+        local_options_fn=lambda *_a: {},
+        system="sys",
+    )
+    assert gen("first") == "fallback:first"
+    assert gen.last_tokens_in == 11
+    assert gen.last_tokens_out == 22
+    assert gen.last_token_source == "usage"
+    assert gen.last_response_meta == {"model": "local"}
+
+    handled_state["handled"] = True
+    assert gen("second") == "tool-reply"
+    assert gen.last_tokens_in is None
+    assert gen.last_tokens_out is None
+    assert gen.last_token_source is None
+    assert gen.last_response_meta is None
+

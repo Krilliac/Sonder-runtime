@@ -379,3 +379,49 @@ def test_embed_strips_latest_from_an_unrelated_model_on_the_wire(monkeypatch):
     assert vector is not None
     assert sent[0]["model"] == "foo"
     assert e.provenance(vector)["model"] == "foo:latest"
+
+
+def test_call_embed_compat_does_not_pass_keywords_to_positional_only_params():
+    def _pos_only_embed(text, timeout=30, /, *, model=None):
+        return [float(len(text)), float(timeout), 1.0 if model else 0.0]
+
+    out = e._call_embed_compat(
+        _pos_only_embed,
+        "hello",
+        timeout=15,
+        base="http://127.0.0.1:11437",
+        model="nomic-embed-text",
+    )
+    assert out == [5.0, 30.0, 1.0]
+
+
+def test_identity_neg_cache_clears_when_open_url_transport_changes(monkeypatch):
+    calls = []
+    digest64 = "a" * 64
+
+    def _fail_open(req, timeout=5, **_kw):
+        calls.append(("fail", req.full_url))
+        raise OSError("offline")
+
+    def _ok_open(req, timeout=5, **_kw):
+        calls.append(("ok", req.full_url))
+        return FakeResponse(('{"digest":"sha256:' + digest64 + '"}').encode("utf-8"))
+
+    monkeypatch.setattr(e.ollama_endpoint, "open_url", _fail_open)
+    assert e.serving_model_revision(
+        model="nomic-embed-text", monotonic=lambda: 100.0
+    ) == ""
+    calls_after_fail = len(calls)
+    assert calls_after_fail >= 1
+    # Cached negative hit with same transport does not re-probe.
+    assert e.serving_model_revision(
+        model="nomic-embed-text", monotonic=lambda: 101.0
+    ) == ""
+    assert len(calls) == calls_after_fail
+    # Replacing open_url invalidates the negative cache immediately.
+    monkeypatch.setattr(e.ollama_endpoint, "open_url", _ok_open)
+    assert e.serving_model_revision(
+        model="nomic-embed-text", monotonic=lambda: 101.0
+    ) == e._REVISION_PREFIX + digest64
+
+

@@ -123,7 +123,7 @@
     {
       "category": "agents",
       "name": "/agents",
-      "risk": "execution",
+      "risk": "mutation",
       "summary": "Inspect live and recent agent activity."
     },
     {
@@ -1029,8 +1029,8 @@
     {
       "category": "diagnostics",
       "name": "/hooks",
-      "risk": "safe",
-      "summary": ""
+      "risk": "mutation",
+      "summary": "list, explain, add, or remove lifecycle reprompt hooks"
     },
     {
       "category": "runtime",
@@ -1240,7 +1240,7 @@
       "category": "runtime",
       "name": "/masterstatus",
       "risk": "safe",
-      "summary": ""
+      "summary": "show read-only live master/subagent status"
     },
     {
       "category": "updates",
@@ -1312,7 +1312,7 @@
       "category": "diagnostics",
       "name": "/memorycandidates",
       "risk": "safe",
-      "summary": ""
+      "summary": "preview pending grounded memory promotion candidates"
     },
     {
       "category": "execution",
@@ -1401,7 +1401,7 @@
     {
       "category": "diagnostics",
       "name": "/next",
-      "risk": "safe",
+      "risk": "mutation",
       "summary": "list, preview, or run predicted next prompts"
     },
     {
@@ -1642,7 +1642,7 @@
       "category": "diagnostics",
       "name": "/providers",
       "risk": "safe",
-      "summary": ""
+      "summary": "show model provider bindings, workers, and fallback health"
     },
     {
       "category": "memory",
@@ -1785,7 +1785,7 @@
     {
       "category": "diagnostics",
       "name": "/reprompt",
-      "risk": "safe",
+      "risk": "mutation",
       "summary": "unified read-only RePrompt, Next-Prompt, KV-hint, W2 & SI capability status (also status/arm/pause/resume/cancel/dag/clear-dag)"
     },
     {
@@ -2379,8 +2379,8 @@
     {
       "category": "diagnostics",
       "name": "/watch",
-      "risk": "safe",
-      "summary": ""
+      "risk": "mutation",
+      "summary": "inspect or arm bounded asynchronous task wakeup watches"
     },
     {
       "category": "web",

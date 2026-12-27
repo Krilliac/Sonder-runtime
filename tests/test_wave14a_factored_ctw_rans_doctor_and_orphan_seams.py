@@ -20,7 +20,7 @@ import pytest
 
 import sonder_runtime.adapters.embeddings as embeddings
 import sonder_runtime.adapters.learning_health as learning_health
-from runtime import server
+import server
 from sonder_runtime.adapters.inference import cplm_sidecar
 from sonder_runtime.adapters.inference.sonder_inference_gateway import (
     STATUS_KEYS,

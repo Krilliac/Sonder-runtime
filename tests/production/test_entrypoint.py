@@ -512,7 +512,7 @@ def test_doctor_config_check_uses_exact_cli_config(
     )
     assert config_check == {
         "name": "config", "status": "ok",
-        "detail": "ollama=http://127.0.0.1:11600",
+        "detail": "ollama=http://127.0.0.1:11600 inference=http://127.0.0.1:11437",
     }
 
 

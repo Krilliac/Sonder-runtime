@@ -232,7 +232,7 @@ def _require_state_secrets_not_low_readable() -> None:
             "remain readable at low integrity (for example %s); hint: check "
             "file ownership and ACLs so the supervisor can apply Medium NR|NW "
             "mandatory labels"
-            % (len(remaining), Path(remaining[0]).name)
+            % (len(remaining), str(remaining[0]).replace("\\", "/").rsplit("/", 1)[-1])
         )
 
 

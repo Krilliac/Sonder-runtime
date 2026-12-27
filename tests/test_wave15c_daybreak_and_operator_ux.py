@@ -508,10 +508,16 @@ def test_view4_gateway_diagnostics_cli_states(
 
     from sonder_runtime.platform.config import ServerConfig, SonderConfig
 
+    import socket
+
     monkeypatch.delenv("SONDER_RUNTIME_URL", raising=False)
     reset_process_gateway_coalescing_for_tests()
+    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as _probe_sock:
+        _probe_sock.bind(("127.0.0.1", 0))
+        _closed_port = int(_probe_sock.getsockname()[1])
+    _closed_cfg = SonderConfig(server=ServerConfig(host="127.0.0.1", port=_closed_port))
     try:
-        with patch.object(cli_main, "_load_config", return_value=SonderConfig()):
+        with patch.object(cli_main, "_load_config", return_value=_closed_cfg):
             assert cli_main.main(["gateway", "diagnostics", "--json"]) == 1
         unavail = json.loads(capsys.readouterr().out)
         assert unavail["state"] == "unavailable"
@@ -596,7 +602,7 @@ def test_view4_gateway_diagnostics_cli_states(
 
         # In-process gateway without completed batches -> not_observed (rc=0).
         gw = SonderInferenceGateway(SonderInferenceConfig(model="fixture-model"), env={})
-        with patch.object(cli_main, "_load_config", return_value=SonderConfig()):
+        with patch.object(cli_main, "_load_config", return_value=_closed_cfg):
             assert cli_main.main(["gateway", "diagnostics", "--json"]) == 0
         not_obs = json.loads(capsys.readouterr().out)
         assert not_obs["state"] == "not_observed"
@@ -606,7 +612,7 @@ def test_view4_gateway_diagnostics_cli_states(
             text="ok", model="fixture-model", tier="code"
         )
         gw.generate_batch((), ctx)
-        with patch.object(cli_main, "_load_config", return_value=SonderConfig()):
+        with patch.object(cli_main, "_load_config", return_value=_closed_cfg):
             assert cli_main.main(["gateway", "diagnostics", "--json"]) == 0
         ready = json.loads(capsys.readouterr().out)
         assert ready["state"] == "ready"

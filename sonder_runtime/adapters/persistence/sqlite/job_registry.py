@@ -1813,7 +1813,7 @@ def read_unsettled_jobs_readonly(
     if not clean_db.startswith(_strip_extended_prefix(root_prefix)):
         raise OSError("jobs database escapes allowed root")
     uri_flags = "?mode=ro" if has_sidecar else "?mode=ro&immutable=1"
-    conn = sqlite3.connect(Path(clean_db).as_uri() + uri_flags, uri=True)
+    conn = owned_sqlite_connect(Path(clean_db).as_uri() + uri_flags, uri=True)
     try:
         found = conn.execute(
             "SELECT 1 FROM sqlite_schema WHERE type='table' AND name='durable_job'"
@@ -1851,7 +1851,7 @@ def read_job_by_id_readonly(
     if not clean_db.startswith(_strip_extended_prefix(root_prefix)):
         raise OSError("jobs database escapes allowed root")
     uri_flags = "?mode=ro" if has_sidecar else "?mode=ro&immutable=1"
-    conn = sqlite3.connect(Path(clean_db).as_uri() + uri_flags, uri=True)
+    conn = owned_sqlite_connect(Path(clean_db).as_uri() + uri_flags, uri=True)
     try:
         found = conn.execute(
             "SELECT 1 FROM sqlite_schema WHERE type='table' AND name='durable_job'"
@@ -1886,7 +1886,7 @@ def mark_job_interrupted_cas(
     )
     if not clean_db.startswith(_strip_extended_prefix(root_prefix)):
         raise OSError("jobs database escapes allowed root")
-    conn = sqlite3.connect(Path(clean_db).as_uri() + "?mode=rw", uri=True)
+    conn = owned_sqlite_connect(Path(clean_db).as_uri() + "?mode=rw", uri=True)
     try:
         with conn:
             cursor = conn.execute(

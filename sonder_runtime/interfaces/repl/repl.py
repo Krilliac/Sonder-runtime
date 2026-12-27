@@ -2002,7 +2002,12 @@ HELP = """commands (slash forms are optional -- plain language works too, e.g.
   /prefer [text]     show/teach preferences; /prefer forget <id-or-key>
   /improve           show the next system improvement checklist
   /master [mode] ... run orchestration: ask, inline, delegate, or fleet
+  /masterstatus      show read-only live master/subagent status
   /agents            show live master/subagent activity
+  /providers         show model provider bindings, workers, and fallback health
+  /memorycandidates  preview pending grounded memory promotion candidates
+  /hooks [cmd]       list, explain, add, or remove lifecycle reprompt hooks
+  /watch [cmd]       inspect or arm bounded asynchronous task wakeup watches
   /lanes [help]      inspect and control durable agent conversations
   /recover [cursor] inspect managed work; /recover resume <id> <command-id> resumes verification
   /recovery          show the configured control-state recovery posture (read-only)

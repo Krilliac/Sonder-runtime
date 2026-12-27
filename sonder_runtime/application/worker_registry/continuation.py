@@ -14,7 +14,7 @@ import json
 import os
 import platform
 import threading
-from collections.abc import Mapping
+from collections.abc import Callable, Mapping
 from contextlib import AbstractContextManager
 
 from sonder_runtime.application.owner_process import recorded_owner_is_dead
@@ -227,9 +227,11 @@ class ContinuationWorkerRegistry(WorkerRegistry):
         owner_pid: int | None = None,
         owner_host: str = "",
         mutation_lock: AbstractContextManager[object] | None = None,
+        admission_gate: Callable[[], None] | None = None,
     ) -> None:
         self._repository = repository
         self._mutation_lock = threading.Lock() if mutation_lock is None else mutation_lock
+        self._admission_gate = admission_gate
         self._owner_nonce = owner_nonce.strip()
         self._owner_pid = os.getpid() if owner_pid is None else owner_pid
         self._owner_host = owner_host or platform.node()
@@ -339,6 +341,8 @@ class ContinuationWorkerRegistry(WorkerRegistry):
         # only within this process (see ISSUE-510 worker contract evidence).
         with _ADMISSION_LOCK:
             self._reject_ownership_conflict(launch)
+            if self._admission_gate is not None:
+                self._admission_gate()
             try:
                 with self._mutation_lock:
                     created = self._repository.create(DurableChildSession(request, lineage))

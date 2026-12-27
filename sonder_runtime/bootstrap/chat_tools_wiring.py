@@ -565,6 +565,9 @@ def build_http_chat_tool_turn(
     use_client_exec = bool(client_exec and client_broker is not None)
     if not authorized_tools and not use_client_exec:
         return None
+    from sonder_runtime.adapters import reference_lookup_lanes as _ref_lookup
+    if _ref_lookup.lookup_turn(model):
+        return None
     try:
         mode = str(permission_policy.current_mode() or "")
     except Exception:
@@ -1111,6 +1114,9 @@ def maybe_open_mcp_chat_tool_turn(
     """Open a ``ChatToolTurn`` for MCP ``sonder()`` when model supports native tools."""
     flag = str(os.environ.get("SONDER_CHAT_TOOLS", "1")).strip().lower()
     if flag in {"0", "false", "no", "off"} or cloud:
+        return None
+    from sonder_runtime.adapters import reference_lookup_lanes as _ref_lookup
+    if _ref_lookup.lookup_turn(model):
         return None
     try:
         mode = str(permission_policy.current_mode() or "")

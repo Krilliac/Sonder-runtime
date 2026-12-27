@@ -585,6 +585,11 @@ NON_TOOL_WORK = {"sleep": "safe"}
 NATIVE_MCP_WORK = {
     "compute_submit": "execution",
     "agent_lane": "execution",
+    "agents_mailbox_mutate": "mutation",
+    "hooks_mutate": "mutation",
+    "next_prompt_mutate": "mutation",
+    "reprompt_mutate": "mutation",
+    "watch_mutate": "mutation",
     "compute_cancel": "mutation",
     # Readers of an already placed job: its status, and one bounded,
     # digest-verified artifact returned inline (nothing written, nothing
@@ -1877,6 +1882,10 @@ def _host_traits_for(tool_name: str):
     module must remain importable without importing the packaged application.
     """
     try:
+        import command_catalog
+        cmd = command_catalog.by_name("/" + str(tool_name or "").strip().lstrip("/"))
+        if cmd is not None and cmd.native and not cmd.tool:
+            return None
         from sonder_runtime.domain.tools.builtin_traits import builtin_traits
         return builtin_traits(tool_name)
     except Exception:

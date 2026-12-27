@@ -1332,6 +1332,76 @@ def resumable_download(
     ):
         raise UpdateError("download staging path escapes updater staging directory")
 
+    legacy_partial = dest_real + ".partial"
+    legacy_sidecar = dest_real + ".partial.validators.json"
+    if not os.path.lexists(partial_real) and os.path.lexists(legacy_partial):
+        lp_fd, lp_st = _open_existing_single_link_read(
+            legacy_partial, "partial download", confined_dir=dest_parent
+        )
+        oversized_legacy = False
+        migrated_fd = -1
+        try:
+            if int(lp_st.st_size) > expected_length:
+                os.close(lp_fd)
+                lp_fd = -1
+                os.unlink(legacy_partial)
+                if os.path.lexists(legacy_sidecar):
+                    os.unlink(legacy_sidecar)
+                raise UpdateError("partial download exceeds signed length")
+            migrated_fd, _migrated_st = _open_exclusive_new_file(
+                partial_real, "partial download", confined_dir=staging_dir
+            )
+            copied_bytes = 0
+            with os.fdopen(lp_fd, "rb") as lpf:
+                lp_fd = -1
+                with os.fdopen(migrated_fd, "wb") as mf:
+                    migrated_fd = -1
+                    while True:
+                        chunk = lpf.read(65_536)
+                        if not chunk:
+                            break
+                        copied_bytes += len(chunk)
+                        if copied_bytes > expected_length:
+                            oversized_legacy = True
+                            break
+                        mf.write(chunk)
+                    if not oversized_legacy:
+                        mf.flush()
+        finally:
+            if lp_fd >= 0:
+                os.close(lp_fd)
+            if migrated_fd >= 0:
+                os.close(migrated_fd)
+        if oversized_legacy:
+            if os.path.lexists(partial_real):
+                os.unlink(partial_real)
+            if os.path.lexists(legacy_partial):
+                os.unlink(legacy_partial)
+            if os.path.lexists(legacy_sidecar):
+                os.unlink(legacy_sidecar)
+            raise UpdateError("partial download exceeds signed length")
+        os.unlink(legacy_partial)
+        if not os.path.lexists(sidecar_real) and os.path.lexists(legacy_sidecar):
+            ls_fd, _ls_st = _open_existing_single_link_read(
+                legacy_sidecar, "validator sidecar", confined_dir=dest_parent
+            )
+            legacy_val_obj = None
+            try:
+                with os.fdopen(ls_fd, "r", encoding="utf-8") as lsf:
+                    ls_fd = -1
+                    legacy_val_obj = json.loads(lsf.read(65_536))
+            except (OSError, ValueError):
+                legacy_val_obj = None
+            finally:
+                if ls_fd >= 0:
+                    os.close(ls_fd)
+            if isinstance(legacy_val_obj, dict):
+                _atomic_write_sidecar(
+                    sidecar_real, legacy_val_obj, parent_identity=staging_identity
+                )
+            if os.path.lexists(legacy_sidecar):
+                os.unlink(legacy_sidecar)
+
     prior_validators = {}
     if os.path.lexists(sidecar_real):
         vfd, _vst = _open_existing_single_link_read(

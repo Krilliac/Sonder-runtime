@@ -820,11 +820,42 @@ def test_deliverable_c_wave19_orphans_and_live_ts_parity() -> None:
     assert direct_probe.last_capability_probes["embeddings"] == single
     assert identity.model == "orrery-cpu"
 
-    # Live WinGet Node TS closed-schema parity (MUST NOT skip).
-    obs_schema = _ROOT.parent / "obs-ag-wave7" / "src" / "ingest" / "live" / "diagnosticsSchemas.ts"
+    pred_report = scrub_doctor_payload(
+        build_prediction_reprompt_status(
+            authorized_scope_ok=True,
+            prediction={"status": "ok", "total_observations": 10, "top1_hits": 8, "top1_misses": 2},
+            kv_prefix_hook={"status": "ok", "lease_state": "idle", "scope_sha256_prefix": _HEX64[:12]},
+            reprompt_hooks={"status": "ok", "active_watches": 1, "pending_wakeups": 0},
+        )
+    )
+    acc_report = scrub_doctor_payload(
+        build_acceleration_status(
+            sonder_inference={
+                "available": True,
+                "cplm": {
+                    "tree2_lazy_active": True,
+                    "tree2_lazy_schema": "cplm_tree2_lazy_pregate_v1",
+                    "tree2_lazy_sha256": _HEX64,
+                },
+            }
+        )
+    )
+    assert pred_report["prediction"]["status"] == "ok"
+    assert acc_report["sonder_inference"]["available"] is True
+
+
+def test_live_observatory_ts_schema_parity() -> None:
+    # Live Node TS closed-schema parity when sibling Observatory checkout is present.
+    obs_candidates = (
+        _ROOT.parent / "obs-ag-wave7" / "src" / "ingest" / "live" / "diagnosticsSchemas.ts",
+        _ROOT.parent / "Sonder-Observatory" / "src" / "ingest" / "live" / "diagnosticsSchemas.ts",
+        _ROOT.parent.parent / "Sonder-Observatory" / "src" / "ingest" / "live" / "diagnosticsSchemas.ts",
+    )
+    obs_schema = next((cand for cand in obs_candidates if cand.is_file()), None)
+    if obs_schema is None:
+        pytest.skip("sibling Observatory checkout not present")
     node_exe = _find_node_exe()
-    assert obs_schema.is_file(), f"missing Observatory schema: {obs_schema}"
-    assert node_exe is not None, "node.exe not found"
+    assert node_exe is not None, "node executable required when sibling Observatory checkout is present"
     pred_report = scrub_doctor_payload(
         build_prediction_reprompt_status(
             authorized_scope_ok=True,

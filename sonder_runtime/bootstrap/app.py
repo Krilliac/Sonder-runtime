@@ -1752,7 +1752,8 @@ def build_application(
                     owner_nonce=continuation_service.owner_nonce,
                     owner_pid=continuation_service.owner_pid,
                     owner_host=continuation_service.owner_host,
-                    mutation_lock=continuation_recovery,
+                    mutation_lock=continuation_service.mutation_lock,
+                    admission_gate=continuation_recovery.require_ready,
                 )
                 from ..adapters.conversational_subagents import (
                     conversational_runner_factory,
@@ -2403,10 +2404,14 @@ def build_application(
     # Wire Rank #11 route.outcome telemetry emitter onto any composed gateway facade / raw gateway.
     _route_outcome_emitter = getattr(live_telemetry.telemetry, "route_outcome", None)
     if callable(_route_outcome_emitter):
-        for _target in (gateway, getattr(gateway, "_gateway", None)):
-            _setter = getattr(_target, "set_route_telemetry_emitter", None)
+        _seen_gateways: set[int] = set()
+        _cur_gw: Any = gateway
+        while _cur_gw is not None and id(_cur_gw) not in _seen_gateways:
+            _seen_gateways.add(id(_cur_gw))
+            _setter = getattr(_cur_gw, "set_route_telemetry_emitter", None)
             if callable(_setter):
                 _setter(_route_outcome_emitter)
+            _cur_gw = getattr(_cur_gw, "_gateway", None)
     # The export bridge is a sibling of the durable sink inside the local
     # inspection decorator: LocalObservabilitySink itself still has no
     # exporter, and operations.db still receives every event first.

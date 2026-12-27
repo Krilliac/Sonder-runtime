@@ -18,6 +18,7 @@ from dataclasses import dataclass
 from pathlib import Path
 
 import sonder_runtime.adapters.persistence.migrations as sonder_migrations
+from sonder_runtime.adapters.persistence.owned_sqlite import connect as owned_sqlite_connect
 from sonder_runtime.platform.logging import REDACTION_FAILED, Redactor
 
 REDACTION_VERSION = 1
@@ -492,7 +493,7 @@ def read_backup_history_readonly(
     clean_prefix = _strip_extended_prefix(root_prefix)
     if not clean_db.startswith(clean_prefix):
         raise OSError("operations database escapes allowed root")
-    conn = sqlite3.connect(Path(clean_db).as_uri() + "?mode=ro&immutable=1", uri=True)
+    conn = owned_sqlite_connect(Path(clean_db).as_uri() + "?mode=ro&immutable=1", uri=True)
     try:
         found = conn.execute(
             "SELECT 1 FROM sqlite_schema WHERE type='table' AND name='backup_run'"

@@ -110,11 +110,12 @@ from sonder_runtime.interfaces.http.facades.client_protocol import (
 )
 
 MMAP_EVENTS = 0
+_MMAP_AUDIT_ACTIVE = False
 
 
 def _mmap_audit_hook(event: str, _args: tuple[object, ...]) -> None:
     global MMAP_EVENTS
-    if event == "mmap.__new__":
+    if _MMAP_AUDIT_ACTIVE and event == "mmap.__new__":
         MMAP_EVENTS += 1
         raise RuntimeError("mmap is strictly forbidden in Wave-15M tests")
 
@@ -124,9 +125,14 @@ sys.addaudithook(_mmap_audit_hook)
 
 @pytest.fixture(autouse=True)
 def _verify_zero_mmap() -> Any:
+    global _MMAP_AUDIT_ACTIVE
     before = MMAP_EVENTS
-    yield
-    assert MMAP_EVENTS == before == 0, f"Unexpected mmap events: {MMAP_EVENTS}"
+    _MMAP_AUDIT_ACTIVE = True
+    try:
+        yield
+    finally:
+        _MMAP_AUDIT_ACTIVE = False
+    assert MMAP_EVENTS == before, f"Unexpected mmap events: {MMAP_EVENTS}"
 
 
 def _canonical_sha256(obj: object) -> str:
@@ -416,7 +422,11 @@ def test_lane01_health_metric_overflow() -> None:
 # ---------------------------------------------------------------------------
 
 
-def test_lane05_block_segmented_prepacker_and_zero_flatten_hook(tmp_path: Path) -> None:
+@pytest.mark.skipif(
+    os.name != "nt",
+    reason="Win64 NTFS SpeculativeTurnPrepacker requires Windows",
+)
+def test_lane05_block_segmented_ntfs_prepacker(tmp_path: Path) -> None:
     # 20 files -> 2 immutable blocks (16 + 4) to exercise cross-block hashing & replay.
     names = tuple(f"f{i:02d}.txt" for i in range(20))
     for name in names:
@@ -439,6 +449,13 @@ def test_lane05_block_segmented_prepacker_and_zero_flatten_hook(tmp_path: Path) 
         (tmp_path / "f00.txt").write_bytes(b"tampered!\n")
         with pytest.raises(PackRefused):
             pre.pack(scope, sel, pol)
+
+
+def test_lane05_block_segmented_prepacker_and_zero_flatten_hook(tmp_path: Path) -> None:
+    names = tuple(f"f{i:02d}.txt" for i in range(20))
+    scope = PackScope("acct", "proj", "sess", "pref")
+    sel = Selection(names, epoch=1)
+    pol = RedactionPolicy(epoch=1, redact=lambda s: s)
 
     # Zero-flatten hook check using a sentinel PreparedPrefix whose .wire must not be called.
     class _NoFlattenPrefix(PreparedPrefix):

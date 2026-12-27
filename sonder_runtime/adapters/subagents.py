@@ -231,7 +231,8 @@ class LocalSubagentProvider(RunnerBoundSubagentProvider):
         self._live_runners: set[str] = set()
 
     def register_root(self, root_id: str, budget: SubagentBudget, *, owner_id: str = "") -> None:
-        self._require_recovered()
+        if self._local_service.record(root_id) is None:
+            self._require_recovered()
         self._local_service.register_root(root_id, budget, owner_id=owner_id)
 
     def _require_recovered(self) -> None:
@@ -247,6 +248,18 @@ class LocalSubagentProvider(RunnerBoundSubagentProvider):
 
     def spawn(self, request: SubagentRequest, context: OperationContext) -> SubagentHandle:
         """Apply request ceilings around the concrete local runner."""
+        if self._effect_binding_factory is not None and request.child_id is not None:
+            with self._dispatch_lock:
+                if request.child_id not in self._live_runners:
+                    existing = self._local_service.record(request.child_id)
+                    if existing is not None and self._resumable(existing, request):
+                        self._local_service.require_parent(request.parent_id)
+                        bounded_ctx = self._local_service.bounded_context(context, request.budget)
+                        resumed_runner = (
+                            self._runner_factory(request, bounded_ctx)
+                            if self._runner_factory else self._runner
+                        )
+                        return self._resume_locked(existing, context, resumed_runner)
         self._require_recovered()
         self._local_service.require_parent(request.parent_id)
         if request.child_id is None:
