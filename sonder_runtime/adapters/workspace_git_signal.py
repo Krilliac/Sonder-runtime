@@ -12,7 +12,6 @@ import math
 import os
 import shutil
 import subprocess
-import threading
 import time
 from collections.abc import Callable
 from pathlib import Path
@@ -22,6 +21,7 @@ from sonder_runtime.domain.p5_2_workspace_predictor import (
     MAX_GIT_STATUS_BYTES,
     WorkspaceSignal,
 )
+from sonder_runtime.platform.runtime_threads import Thread as owned_runtime_thread
 
 STATUS_TIMEOUT_SECONDS = 5.0
 _LOCALE_VARIABLES = ("LANG", "LANGUAGE")
@@ -83,7 +83,7 @@ def _read_bounded_stdout(
         except OSError:
             overflow = True
 
-    reader = threading.Thread(target=_drain, daemon=True)
+    reader = owned_runtime_thread(target=_drain, daemon=True)
     reader.start()
     deadline = time.monotonic() + timeout
     reader.join(timeout=max(0.0, deadline - time.monotonic()))

@@ -38,6 +38,7 @@ from typing import Any, TypeVar, cast
 _HookT = TypeVar("_HookT")
 
 from sonder_runtime.application.loop_steering import SteeringCommand
+from sonder_runtime.application.ports.runtime_threads import Thread as owned_runtime_thread
 from sonder_runtime.domain.ctw_next_prompt import state_id
 from sonder_runtime.domain.factored_ctw_planner import (
     FRONTIERS,
@@ -3607,7 +3608,7 @@ class RePromptWakeupService:
                         self.tick()
                     self._stop_event.wait(self._watcher_interval)
 
-            thread = threading.Thread(
+            thread = owned_runtime_thread(
                 target=_loop,
                 name="sonder-reprompt-watcher",
                 daemon=True,
