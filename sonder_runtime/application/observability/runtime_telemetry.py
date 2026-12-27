@@ -81,6 +81,19 @@ ALLOWED_PROVIDER_TIERS = frozenset({
     "verifier",
     "fallback",
 })
+PROVIDER_BINDING_TIERS = ALLOWED_PROVIDER_TIERS
+PROVIDER_BINDING_IDS = frozenset({
+    "sonder_inference",
+    "openai_compatible",
+    "openrouter",
+    "anthropic",
+    "ollama",
+    "local",
+    "local_q8",
+    "llamacpp",
+    "vllm",
+})
+_ALLOWED_FALLBACK_KEYS = PROVIDER_BINDING_TIERS | PROVIDER_BINDING_IDS
 _SAFE_PROVIDER_ID = re.compile(r"[a-z][a-z0-9_.-]{0,63}\Z")
 
 
@@ -789,11 +802,11 @@ class RuntimeTelemetry:
     def session_started(self, provider_bindings: Mapping[str, object]) -> None:
         raw_fallbacks = provider_bindings.get("fallbacks")
         clean_fallbacks: dict[str, list[str] | str] = {}
+        omitted_fallback_count = 0
         if isinstance(raw_fallbacks, Mapping):
             for key, value in raw_fallbacks.items():
-                if not isinstance(key, str) or (
-                    key not in ALLOWED_PROVIDER_TIERS and not _SAFE_PROVIDER_ID.fullmatch(key)
-                ):
+                if not isinstance(key, str) or key not in _ALLOWED_FALLBACK_KEYS:
+                    omitted_fallback_count += 1
                     continue
                 if isinstance(value, str):
                     pid = _sanitize_provider_id(value)
@@ -803,22 +816,25 @@ class RuntimeTelemetry:
                     pids = [p for item in value[:8] if (p := _sanitize_provider_id(item)) is not None]
                     if pids:
                         clean_fallbacks[key] = pids
+        bindings_payload: dict[str, object] = {
+            "default_generation_provider": _sanitize_provider_id(
+                provider_bindings.get("default_generation_provider")
+            ),
+            "tier_providers": _sanitize_tier_provider_map(
+                provider_bindings.get("tier_providers")
+            ),
+            "embedding_provider": _sanitize_provider_id(
+                provider_bindings.get("embedding_provider")
+            ),
+            "fallbacks": clean_fallbacks,
+        }
+        if omitted_fallback_count > 0:
+            bindings_payload["omitted_fallback_count"] = min(omitted_fallback_count, 256)
         self._emit("session.started", {
             "role": "runtime",
             "version": self._version,
             "text_capture": "none",
-            "provider_bindings": {
-                "default_generation_provider": _sanitize_provider_id(
-                    provider_bindings.get("default_generation_provider")
-                ),
-                "tier_providers": _sanitize_tier_provider_map(
-                    provider_bindings.get("tier_providers")
-                ),
-                "embedding_provider": _sanitize_provider_id(
-                    provider_bindings.get("embedding_provider")
-                ),
-                "fallbacks": clean_fallbacks,
-            },
+            "provider_bindings": bindings_payload,
         })
 
     def session_ended(self, *, emitted_events: int, dropped_events: int) -> None:

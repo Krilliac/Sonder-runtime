@@ -35,6 +35,11 @@ class RuntimeContextPlanningAdapter:
         prefix_version: str = "1",
         request_id: str | None = None,
         replay_metadata: Mapping[str, Any] | None = None,
+        incremental_scope: object | None = None,
+        incremental_paths: Sequence[str] = (),
+        incremental_policy: object | None = None,
+        incremental_reread: bool = False,
+        incremental_edits_pending: bool = False,
     ) -> ContextAssembly:
         """Assemble one bounded runtime request from typed context candidates."""
         context_window_tokens = requested_context(context_tokens)
@@ -47,6 +52,11 @@ class RuntimeContextPlanningAdapter:
             prefix_version=prefix_version,
             request_id=request_id,
             replay_metadata=replay_metadata,
+            incremental_scope=incremental_scope,
+            incremental_paths=incremental_paths,
+            incremental_policy=incremental_policy,
+            incremental_reread=incremental_reread,
+            incremental_edits_pending=incremental_edits_pending,
         )
 
 

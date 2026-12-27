@@ -982,6 +982,29 @@ class SQLiteEffectJournal:
             connection.execute("BEGIN")
             return chain.verify(connection)
 
+    def inspect_chain_integrity(self) -> dict[str, object]:
+        """Read-only bounded integrity projection using ``verify_chain`` (Wave-8 #11)."""
+        result = self.verify_chain()
+        first = result.first_break
+        return {
+            "valid": bool(result.ok),
+            "first_broken_seq": None if first is None else first.chain_seq,
+            "inspected_head": int(result.head_seq),
+            "diagnostic_code": "ok" if result.ok else (first.reason if first is not None else "chain_invalid"),
+        }
+
+    def recover_verified(
+        self, run_id: str, *, live_workers: Mapping[str, int], max_records: int = 100
+    ) -> tuple[RecoveryDecision, dict[str, object]]:
+        """Require a fresh ``verify_chain`` pass before claiming recovery integrity (Wave-8 #11)."""
+        integrity = self.inspect_chain_integrity()
+        if integrity["valid"] is not True:
+            raise EffectJournalError(
+                f"effect journal integrity check failed: {integrity['diagnostic_code']}"
+            )
+        decision = self.recover(run_id, live_workers=live_workers, max_records=max_records)
+        return decision, integrity
+
     def chain_head(self) -> tuple[int, str]:
         """Return ``(chain_seq, row_hash)`` of the newest chain record."""
         with self._connect() as connection:

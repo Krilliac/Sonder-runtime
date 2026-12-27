@@ -38,7 +38,7 @@
   ],
   "layers": [
     {
-      "file_count": 570,
+      "file_count": 571,
       "name": "adapters",
       "python_files": [
         "sonder_runtime/adapters/__init__.py",
@@ -195,6 +195,7 @@
         "sonder_runtime/adapters/filesystem/path_aliases.py",
         "sonder_runtime/adapters/filesystem/read_only_root_gate.py",
         "sonder_runtime/adapters/filesystem/sealed_python_main.py",
+        "sonder_runtime/adapters/filesystem/speculative_turn_prepacker.py",
         "sonder_runtime/adapters/filesystem/text_patch.py",
         "sonder_runtime/adapters/filesystem/typed.py",
         "sonder_runtime/adapters/filesystem/workbench.py",
@@ -614,7 +615,7 @@
       ]
     },
     {
-      "file_count": 478,
+      "file_count": 480,
       "name": "application",
       "python_files": [
         "sonder_runtime/application/__init__.py",
@@ -905,6 +906,7 @@
         "sonder_runtime/application/ports/sandbox.py",
         "sonder_runtime/application/ports/session_repository.py",
         "sonder_runtime/application/ports/specialized_lifecycle.py",
+        "sonder_runtime/application/ports/speculative_turn_prepacker.py",
         "sonder_runtime/application/ports/subagents.py",
         "sonder_runtime/application/ports/task_state.py",
         "sonder_runtime/application/ports/telemetry_feed.py",
@@ -923,6 +925,7 @@
         "sonder_runtime/application/ports/workflows.py",
         "sonder_runtime/application/ports/workspace_reality.py",
         "sonder_runtime/application/prediction/__init__.py",
+        "sonder_runtime/application/prediction/kv_prefix_prewarm_hook.py",
         "sonder_runtime/application/prediction/next_prompt_service.py",
         "sonder_runtime/application/preferences/__init__.py",
         "sonder_runtime/application/preferences/use_cases.py",

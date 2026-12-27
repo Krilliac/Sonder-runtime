@@ -2051,6 +2051,177 @@ def parse_batch_planner_preemption(
     )
 
 
+_U64_MAX = (1 << 64) - 1
+_JS_SAFE_INT_MAX = (1 << 53) - 1
+_PREFIX_CHECKPOINT_COUNTERS: tuple[str, ...] = (
+    "prefix_checkpoint.checkpoints_planned",
+    "prefix_checkpoint.checkpoints_captured",
+    "prefix_checkpoint.captured_bytes",
+    "prefix_checkpoint.slot_hits",
+    "prefix_checkpoint.host_hits",
+    "prefix_checkpoint.misses",
+    "prefix_checkpoint.restored_tokens",
+    "prefix_checkpoint.host_puts",
+    "prefix_checkpoint.host_evictions",
+    "prefix_checkpoint.host_rejected",
+    "prefix_checkpoint.host_bytes",
+    "prefix_checkpoint.host_entries",
+)
+_PREFIX_CHECKPOINT_KEY_SET = frozenset(_PREFIX_CHECKPOINT_COUNTERS)
+_CANONICAL_DECIMAL_RE = re.compile(r"^(?:0|[1-9][0-9]{0,19})\Z")
+_KV_ROTATION_VERDICTS = frozenset({"supported", "unsupported", "unknown"})
+_KV_ROTATION_REASONS = frozenset({
+    "supported",
+    "model_attn_rot_unknown",
+    "disabled_by_env:LLAMA_ATTN_ROT_DISABLE",
+    "model_attn_rot_disabled",
+    "missing_architecture",
+    "non_attention_kv_architecture",
+    "zero_head_count",
+    "head_metadata_inconclusive",
+    "heterogeneous_head_count",
+    "invalid_embedding_head_ratio",
+    "head_dim_not_multiple_of_64",
+    "swa_head_dim_not_multiple_of_64",
+    "metadata_unavailable",
+})
+
+
+def _parse_u64_safe(val: object) -> int | str | None:
+    """Accept uint64 int or canonical decimal string; emit str above 2**53-1."""
+    if isinstance(val, bool):
+        return None
+    if type(val) is int:
+        if 0 <= val <= _U64_MAX:
+            return str(val) if val > _JS_SAFE_INT_MAX else val
+        return None
+    if isinstance(val, str) and _CANONICAL_DECIMAL_RE.fullmatch(val):
+        parsed = int(val)
+        if 0 <= parsed <= _U64_MAX:
+            return str(parsed) if parsed > _JS_SAFE_INT_MAX else parsed
+    return None
+
+
+@dataclass(frozen=True)
+class PrefixCheckpointEventProjection:
+    """Versioned, schema-validated projection of SI ``last_prefix_checkpoint_event`` (Seam 4)."""
+
+    schema_version: str
+    tokens: int
+    elapsed_ms: float
+    fields: Mapping[str, int | str]
+
+    def to_dict(self) -> dict[str, object]:
+        return {
+            "schema_version": self.schema_version,
+            "tokens": self.tokens,
+            "elapsed_ms": self.elapsed_ms,
+            "fields": dict(self.fields),
+        }
+
+
+@dataclass(frozen=True)
+class KvRotationProjection:
+    """Closed projection of SI ``kv_rotation`` verdict and bounded reason (Seam 4)."""
+
+    supported: bool
+    verdict: str
+    reason: str
+
+    def to_dict(self) -> dict[str, object]:
+        return {
+            "supported": self.supported,
+            "verdict": self.verdict,
+            "reason": self.reason,
+        }
+
+
+def _extract_diagnostics_map(document: Mapping[str, object] | None) -> Mapping[str, object] | None:
+    if not isinstance(document, Mapping):
+        return None
+    direct = document.get("diagnostics")
+    if isinstance(direct, Mapping):
+        return direct
+    runtime_obj = document.get("runtime")
+    if isinstance(runtime_obj, Mapping):
+        nested = runtime_obj.get("diagnostics")
+        if isinstance(nested, Mapping):
+            return nested
+    return None
+
+
+def parse_last_prefix_checkpoint_event(
+    document: Mapping[str, object] | None,
+) -> tuple[PrefixCheckpointEventProjection | None, bool]:
+    """Parse ``last_prefix_checkpoint_event`` returning ``(projection, malformed_flag)``."""
+    diag = _extract_diagnostics_map(document)
+    if diag is None or "last_prefix_checkpoint_event" not in diag:
+        return None, False
+    raw = diag.get("last_prefix_checkpoint_event")
+    if raw is None:
+        return None, False
+    if not isinstance(raw, Mapping):
+        return None, True
+    tokens = _as_nonneg_int(raw.get("tokens"))
+    elapsed_ms = _as_nonneg_float(raw.get("elapsed_ms"))
+    raw_fields = raw.get("fields")
+    if tokens is None or elapsed_ms is None or not isinstance(raw_fields, Mapping):
+        return None, True
+    if set(raw_fields.keys()) != _PREFIX_CHECKPOINT_KEY_SET:
+        return None, True
+    clean_fields: dict[str, int | str] = {}
+    for key in _PREFIX_CHECKPOINT_COUNTERS:
+        safe_val = _parse_u64_safe(raw_fields.get(key))
+        if safe_val is None:
+            return None, True
+        clean_fields[key] = safe_val
+    return (
+        PrefixCheckpointEventProjection(
+            schema_version="sonder.si.prefix_checkpoint_event/1",
+            tokens=tokens,
+            elapsed_ms=elapsed_ms,
+            fields=clean_fields,
+        ),
+        False,
+    )
+
+
+def parse_kv_rotation(
+    document: Mapping[str, object] | None,
+) -> KvRotationProjection | None:
+    """Parse closed ``kv_rotation`` verdict and bounded reason from an SI health document."""
+    diag = _extract_diagnostics_map(document)
+    if diag is None:
+        return None
+    raw = diag.get("kv_rotation")
+    if not isinstance(raw, Mapping):
+        return None
+    verdict_raw = raw.get("verdict", raw.get("support"))
+    if isinstance(verdict_raw, str):
+        verdict = verdict_raw.strip().lower()
+    else:
+        return None
+    if verdict not in _KV_ROTATION_VERDICTS:
+        return None
+    supported_raw = raw.get("supported")
+    if supported_raw is not None:
+        if type(supported_raw) is not bool:
+            return None
+        supported = supported_raw
+        if supported != (verdict == "supported"):
+            return None
+    else:
+        supported = verdict == "supported"
+    reason_raw = raw.get("reason")
+    if not isinstance(reason_raw, str) or reason_raw not in _KV_ROTATION_REASONS:
+        return None
+    return KvRotationProjection(
+        supported=supported,
+        verdict=verdict,
+        reason=reason_raw,
+    )
+
+
 @dataclass(frozen=True)
 class HealthSnapshot:
     """One bounded health observation, cached for the configured TTL."""
@@ -2079,6 +2250,20 @@ class HealthSnapshot:
     @property
     def batch_planner_preemption(self) -> BatchPlannerPreemptionProjection | None:
         return parse_batch_planner_preemption(self.document)
+
+    @property
+    def last_prefix_checkpoint_event(self) -> PrefixCheckpointEventProjection | None:
+        proj, _malformed = parse_last_prefix_checkpoint_event(self.document)
+        return proj
+
+    @property
+    def prefix_checkpoint_malformed(self) -> bool:
+        _proj, malformed = parse_last_prefix_checkpoint_event(self.document)
+        return malformed
+
+    @property
+    def kv_rotation(self) -> KvRotationProjection | None:
+        return parse_kv_rotation(self.document)
 
 
 @dataclass(frozen=True)

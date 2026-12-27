@@ -668,6 +668,10 @@ class RePromptWakeupService:
         self._task_hooks: object | None = None
         self._decoded_task_hooks_pending: object | None = None
         self._recipe_engine: object | None = None
+        self._kv_prefix_hook: Any | None = None
+        self._kv_prefix_hook_name: str | None = None
+        self._kv_prefix_hook_scope: Any | None = None
+        self._kv_prefix_idle_input: tuple[Any, Any, Any] | None = None
         self._decoded_recipes_pending: tuple[str, str, str, str] | None = None
         if self._journal is not None:
             self._init_or_recover_journal_locked()
@@ -1347,6 +1351,19 @@ class RePromptWakeupService:
             self._recipe_engine = candidate
             return result
 
+    def bind_kv_prefix_hook(self, hook: Any, scope: Any) -> None:
+        """Bind a session-scoped ``NextPromptKvPrefixHook`` for ``/hooks`` management."""
+        with self._lock:
+            self._kv_prefix_hook = hook
+            self._kv_prefix_hook_scope = scope
+
+    def set_kv_prefix_idle_input(
+        self, selection: Any, policy: Any, decision: Any
+    ) -> None:
+        """Supply the latest authorized ``(selection, policy, decision)`` tuple for idle ticks."""
+        with self._lock:
+            self._kv_prefix_idle_input = (selection, policy, decision)
+
     def reprompt_recipe(
         self,
         *,
@@ -1360,6 +1377,7 @@ class RePromptWakeupService:
         Read-only ``list`` / ``explain`` and malformed commands perform ZERO
         journal writes or engine allocations (R1 BLOCKING 3).
         """
+        import re as _re
         import shlex
 
         from .reprompt_recipes import KINDS, RecipeScope
@@ -1375,32 +1393,117 @@ class RePromptWakeupService:
         project_digest = _opaque_project_key(project)
         scope = RecipeScope(principal, project_digest, goal)
         if len(parts) == 3 and parts[1] == "explain":
-            kind = parts[2]
-            if kind not in KINDS:
+            target = parts[2]
+            with self._lock:
+                kv_name = self._kv_prefix_hook_name
+                kv_hook = self._kv_prefix_hook
+            if kv_name is not None and target == kv_name:
+                status = "enabled" if (kv_hook is not None and getattr(kv_hook, "enabled", False)) else "disabled"
+                return (
+                    f"{kv_name} when_idle_prewarm_prefix ({status}): "
+                    "P4 calibrated confidence and precision >= 0.975 with FDR < 0.025. "
+                    "Fresh NORMAL/low idle admission and current staged prefix required. "
+                    "Pin existing checkpoint only (sonder.runtime.kv_prefix_hint/1). TTL <= 15000 ms."
+                )
+            if target not in KINDS:
                 raise ValueError("unknown recipe kind")
             explanations = {
                 "when_all_ready_wave_done": "Capture the next ready wave and notify when every captured task succeeds.",
                 "when_critical_blocker_cleared": "Notify when the selected critical blocker becomes dependency-ready or succeeds.",
                 "when_verifier_gate_fails_twice": "Suggest human review after two consecutive distinct failed verifier attempts. A success resets the count.",
                 "periodic_goal_checkpoint": "Notify once after the configured logical tick interval. Missed intervals coalesce.",
+                "when_idle_prewarm_prefix": "P4 calibrated confidence and precision >= 0.975 with FDR < 0.025. Fresh NORMAL/low idle admission and current staged prefix required. Pin existing checkpoint only (sonder.runtime.kv_prefix_hint/1). TTL <= 15000 ms.",
             }
-            return explanations[kind]
+            return explanations[target]
         if len(parts) == 2 and parts[1] == "list":
             with self._lock:
                 engine = self._recipe_engine
+                kv_name = self._kv_prefix_hook_name
+                kv_hook = self._kv_prefix_hook
                 if engine is None:
-                    return "No recipes registered."
-                epochs = (self._root_epoch, self._dag_epoch, self._cancel_epoch)
-                list_fn = getattr(engine, "list", None)
-                if not callable(list_fn):
-                    return "No recipes registered."
-                return str(list_fn(scope, epochs))
+                    base = "No recipes registered."
+                else:
+                    epochs = (self._root_epoch, self._dag_epoch, self._cancel_epoch)
+                    list_fn = getattr(engine, "list", None)
+                    base = str(list_fn(scope, epochs)) if callable(list_fn) else "No recipes registered."
+            if kv_name is not None and kv_hook is not None and getattr(kv_hook, "enabled", False):
+                kv_line = f"{kv_name} when_idle_prewarm_prefix enabled"
+                return kv_line if base == "No recipes registered." else f"{base}\n{kv_line}"
+            return base
         if len(parts) == 3 and parts[1] == "remove":
+            name = parts[2]
+            matched_kv = False
+            pending_revoke: tuple[Any, Any] | None = None
             with self._lock:
-                if self._recipe_engine is None:
+                if self._kv_prefix_hook_name is not None and name == self._kv_prefix_hook_name:
+                    matched_kv = True
+                    kv_hook = self._kv_prefix_hook
+                    kv_scope = self._kv_prefix_hook_scope
+                    self._kv_prefix_hook_name = None
+                    self._kv_prefix_idle_input = None
+                    if kv_hook is not None and kv_scope is not None:
+                        revoke_fn = getattr(kv_hook, "revoke_now", None)
+                        if callable(revoke_fn):
+                            pending_revoke = (revoke_fn, kv_scope)
+                elif self._kv_prefix_hook_name is not None and self._recipe_engine is None:
                     return "Recipe unavailable."
+                has_engine = self._recipe_engine is not None
+            # Always invoke revocation callback strictly OUTSIDE self._lock.
+            if pending_revoke is not None:
+                pending_revoke[0](pending_revoke[1])
+            if not has_engine:
+                return "Recipe removed." if matched_kv else "Recipe unavailable."
         elif not (4 <= len(parts) <= 7 and parts[1] == "add" and parts[3] in KINDS):
             raise ValueError("use hooks list, add, explain or remove")
+        if len(parts) >= 4 and parts[1] == "add" and parts[3] == "when_idle_prewarm_prefix":
+            if len(parts) != 4 or _re.fullmatch(r"[A-Za-z0-9_-]{1,32}", parts[2]) is None:
+                raise ValueError("invalid prewarm hook name or options")
+            old_revoke: tuple[Any, Any] | None = None
+            with self._lock:
+                prev_name = self._kv_prefix_hook_name
+                if prev_name is not None and prev_name != parts[2]:
+                    old_hook = self._kv_prefix_hook
+                    old_scope = self._kv_prefix_hook_scope
+                    if old_hook is not None and old_scope is not None:
+                        revoke_fn = getattr(old_hook, "revoke_now", None)
+                        if callable(revoke_fn):
+                            old_revoke = (revoke_fn, old_scope)
+                    self._kv_prefix_hook_name = None
+                    self._kv_prefix_idle_input = None
+                kv_hook = self._kv_prefix_hook
+                kv_scope = self._kv_prefix_hook_scope
+            if old_revoke is not None:
+                old_revoke[0](old_revoke[1])
+            try:
+                if kv_hook is not None and kv_scope is not None:
+                    kv_hook.command(f"/hooks add {parts[2]} when_idle_prewarm_prefix", kv_scope)
+                res = str(
+                    self._mutate_recipes(
+                        principal,
+                        project_digest,
+                        goal,
+                        lambda eng, sc, ep: eng.command(sc, ep, line),
+                    )
+                )
+            except BaseException:
+                if kv_hook is not None and kv_scope is not None:
+                    rollback_revoke = getattr(kv_hook, "revoke_now", None)
+                    if callable(rollback_revoke):
+                        rollback_revoke(kv_scope)
+                    if prev_name is not None:
+                        try:
+                            kv_hook.command(
+                                f"/hooks add {prev_name} when_idle_prewarm_prefix",
+                                kv_scope,
+                            )
+                        except Exception:
+                            prev_name = None
+                with self._lock:
+                    self._kv_prefix_hook_name = prev_name
+                raise
+            with self._lock:
+                self._kv_prefix_hook_name = parts[2]
+            return res
         return str(
             self._mutate_recipes(
                 principal,
@@ -3155,6 +3258,14 @@ class RePromptWakeupService:
             self._project_steering(facade, turn_id, msg)
         for msg in emitted:
             self._hooks.dispatch(msg.event, msg.as_dict())
+        with self._lock:
+            kv_hook = self._kv_prefix_hook
+            kv_input = self._kv_prefix_idle_input
+        if kv_hook is not None and kv_input is not None and getattr(kv_hook, "enabled", False):
+            try:
+                kv_hook.when_idle(kv_input[0], kv_input[1], kv_input[2])
+            except Exception as exc:  # noqa: BLE001
+                logger.debug("kv prefix idle hook skipped: %s", type(exc).__name__)
         return tuple(emitted)
 
     def enqueue_wakeup(self, msg: WakeupMessage) -> bool:

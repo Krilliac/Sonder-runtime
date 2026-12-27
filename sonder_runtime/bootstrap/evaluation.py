@@ -141,6 +141,18 @@ class HostEvaluationService(EvaluationApplicationService):
             "source": "catalog",
         }
 
+    def replay_retained_failure(
+        self,
+        failure_digest: str,
+        evaluator_factory,
+        *,
+        evaluator_version: str = "1",
+    ) -> dict[str, object]:
+        """Host entrypoint for authorized replay of retained minimized failures (Wave-8 #15)."""
+        return super().replay_retained_failure(
+            failure_digest, evaluator_factory, evaluator_version=evaluator_version
+        )
+
 
 def compose_evaluation_service(
     repository: SessionRepository,

@@ -14,12 +14,16 @@ from __future__ import annotations
 import hashlib
 import hmac
 import os
+import re
+import shutil
 import stat
 import sys
+import tempfile
 from collections.abc import Iterable, Sequence
+from contextlib import contextmanager
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Protocol
+from typing import Iterator, Protocol
 
 from sonder_runtime.domain.projects.exe_rules import (
     TOOLCHAIN_ALLOWLIST,
@@ -36,6 +40,9 @@ from sonder_runtime.domain.projects.play_plan import (
 _REPARSE_ATTR = getattr(stat, "FILE_ATTRIBUTE_REPARSE_POINT", 0x400)
 _MAX_CONTENT_FILE_BYTES = 16 * 1024 * 1024
 _MAX_CONTENT_TOTAL_BYTES = 64 * 1024 * 1024
+_MAX_CONTENT_FILES = 1024
+_MAX_CONTENT_DIRS = 256
+_MAX_CONTENT_DEPTH = 16
 _MAX_MANIFEST_BYTES = 256 * 1024
 
 
@@ -117,12 +124,24 @@ def _open_confined_regular_read(path_real: str, root_real: str, *, max_bytes: in
         raise
 
 
-def compute_project_content_sha256(project_root: Path) -> str:
+def compute_project_content_sha256(
+    project_root: Path,
+    *,
+    max_files: int = _MAX_CONTENT_FILES,
+    max_dirs: int = _MAX_CONTENT_DIRS,
+    max_depth: int = _MAX_CONTENT_DEPTH,
+) -> str:
     """Compute a deterministic SHA-256 digest over confined regular files in ``project_root``.
 
     Fails closed on any symlink, NTFS junction/reparse point, hard-linked file
-    (``st_nlink != 1``), or byte-cap violation.
+    (``st_nlink != 1``), entry-count/depth ceiling, or byte-cap violation.
     """
+    if (
+        type(max_files) is not int or max_files < 1
+        or type(max_dirs) is not int or max_dirs < 1
+        or type(max_depth) is not int or max_depth < 0
+    ):
+        raise ValueError("content inventory bounds must be valid integers")
     root_real = os.path.realpath(str(project_root))
     root_lstat = os.lstat(str(project_root))
     if _is_link_or_reparse_stat(root_lstat) or not stat.S_ISDIR(root_lstat.st_mode):
@@ -131,28 +150,43 @@ def compute_project_content_sha256(project_root: Path) -> str:
     root_pfx_nc = os.path.normcase(root_pfx)
 
     entries: list[tuple[str, str]] = []
-    for dirpath, dirnames, filenames in os.walk(root_real, followlinks=False):
-        dirnames.sort()
-        filenames.sort()
-        for dname in dirnames:
-            dpath = os.path.normpath(os.path.join(dirpath, dname))
-            if not dpath.startswith(root_pfx) or not os.path.normcase(dpath).startswith(root_pfx_nc):
-                raise PermissionError("directory escapes project root")
-            dst = os.lstat(dpath)
-            if _is_link_or_reparse_stat(dst) or not stat.S_ISDIR(dst.st_mode):
-                raise PermissionError("project contains symlink or junction directory")
-        for fname in filenames:
-            fpath = os.path.normpath(os.path.join(dirpath, fname))
-            if not fpath.startswith(root_pfx) or not os.path.normcase(fpath).startswith(root_pfx_nc):
-                raise PermissionError("file escapes project root")
-            fst = os.lstat(fpath)
-            if _is_link_or_reparse_stat(fst) or not stat.S_ISREG(fst.st_mode) or fst.st_nlink != 1:
-                raise PermissionError("project contains symlink, junction, or hard-linked file")
-            freal = os.path.realpath(fpath)
-            if not freal.startswith(root_pfx) or not os.path.normcase(freal).startswith(root_pfx_nc):
-                raise PermissionError("file resolves outside project root")
-            rel = os.path.relpath(freal, root_real).replace("\\", "/")
-            entries.append((rel, freal))
+    seen_dirs = 0
+    stack: list[tuple[str, int]] = [(root_real, 0)]
+    while stack:
+        dirpath, depth = stack.pop()
+        child_dirs: list[tuple[str, str]] = []
+        with os.scandir(dirpath) as it:
+            for item in it:
+                dpath = os.path.normpath(item.path)
+                if not dpath.startswith(root_pfx) or not os.path.normcase(dpath).startswith(root_pfx_nc):
+                    raise PermissionError("entry escapes project root")
+                st = os.lstat(dpath)
+                if _is_link_or_reparse_stat(st):
+                    raise PermissionError("project contains symlink or junction entry")
+                if stat.S_ISDIR(st.st_mode):
+                    seen_dirs += 1
+                    if seen_dirs > max_dirs:
+                        raise ValueError("project directory count exceeds ceiling")
+                    if depth + 1 > max_depth:
+                        raise ValueError("project directory depth exceeds ceiling")
+                    dreal = os.path.realpath(dpath)
+                    if not dreal.startswith(root_pfx) or not os.path.normcase(dreal).startswith(root_pfx_nc):
+                        raise PermissionError("directory resolves outside project root")
+                    child_dirs.append((item.name, dreal))
+                elif stat.S_ISREG(st.st_mode):
+                    if st.st_nlink != 1:
+                        raise PermissionError("project contains symlink, junction, or hard-linked file")
+                    if len(entries) >= max_files:
+                        raise ValueError("project file count exceeds ceiling")
+                    freal = os.path.realpath(dpath)
+                    if not freal.startswith(root_pfx) or not os.path.normcase(freal).startswith(root_pfx_nc):
+                        raise PermissionError("file resolves outside project root")
+                    rel = os.path.relpath(freal, root_real).replace("\\", "/")
+                    entries.append((rel, freal))
+                else:
+                    raise PermissionError("project contains unsupported special file")
+        for _, dreal in sorted(child_dirs, key=lambda pair: pair[0], reverse=True):
+            stack.append((dreal, depth + 1))
 
     digest = hashlib.sha256()
     total_bytes = 0
@@ -180,6 +214,135 @@ def compute_project_content_sha256(project_root: Path) -> str:
         if file_len != st.st_size:
             raise PermissionError("project file size changed during hashing")
     return digest.hexdigest()
+
+
+@contextmanager
+def _pinned_executable_handle(path: str) -> Iterator[tuple[int, str, tuple[int, int, int]]]:
+    """Open executable with share-mode excluding WRITE/DELETE (Windows) or O_NOFOLLOW (POSIX)."""
+    if os.name == "nt":
+        import ctypes
+        import msvcrt
+
+        win_dll = getattr(ctypes, "WinDLL", None)
+        if not callable(win_dll):
+            raise PermissionError("ctypes.WinDLL unavailable")
+        k32 = win_dll("kernel32", use_last_error=True)
+        k32.CreateFileW.argtypes = (
+            ctypes.c_wchar_p,
+            ctypes.c_uint32,
+            ctypes.c_uint32,
+            ctypes.c_void_p,
+            ctypes.c_uint32,
+            ctypes.c_uint32,
+            ctypes.c_void_p,
+        )
+        k32.CreateFileW.restype = ctypes.c_void_p
+        k32.GetFinalPathNameByHandleW.argtypes = (
+            ctypes.c_void_p,
+            ctypes.c_wchar_p,
+            ctypes.c_uint32,
+            ctypes.c_uint32,
+        )
+        k32.GetFinalPathNameByHandleW.restype = ctypes.c_uint32
+        k32.CloseHandle.argtypes = (ctypes.c_void_p,)
+        k32.CloseHandle.restype = ctypes.c_int
+        invalid = ctypes.c_void_p(-1).value
+        # GENERIC_READ (0x80000000), FILE_SHARE_READ (0x1 — blocks WRITE/DELETE),
+        # OPEN_EXISTING (3), FILE_FLAG_OPEN_REPARSE_POINT (0x200000) | FILE_ATTRIBUTE_NORMAL (0x80)
+        handle = k32.CreateFileW(path, 0x80000000, 0x00000001, None, 3, 0x00200080, None)
+        if not handle or handle == invalid:
+            raise PermissionError("cannot pin executable handle")
+        final_buf = ctypes.create_unicode_buffer(1024)
+        final_n = int(k32.GetFinalPathNameByHandleW(handle, final_buf, len(final_buf), 0))
+        if final_n <= 0 or final_n >= len(final_buf):
+            k32.CloseHandle(handle)
+            raise PermissionError("cannot resolve pinned executable final path")
+        final_path = final_buf.value
+        if final_path.startswith("\\\\?\\UNC\\"):
+            final_path = "\\\\" + final_path[8:]
+        elif final_path.startswith("\\\\?\\"):
+            final_path = final_path[4:]
+        if os.path.normcase(os.path.normpath(final_path)) != os.path.normcase(os.path.normpath(os.path.realpath(path))):
+            k32.CloseHandle(handle)
+            raise PermissionError("executable final path changed or traverses a reparse point")
+        try:
+            open_osf = getattr(msvcrt, "open_osfhandle", None)
+            if not callable(open_osf):
+                raise OSError("msvcrt.open_osfhandle unavailable")
+            fd = int(open_osf(int(handle), os.O_RDONLY | getattr(os, "O_BINARY", 0)))
+        except OSError:
+            k32.CloseHandle(handle)
+            raise PermissionError("cannot bind pinned executable handle") from None
+    else:
+        linfo = os.lstat(path)
+        if _is_link_or_reparse_stat(linfo) or not stat.S_ISREG(linfo.st_mode) or linfo.st_nlink != 1:
+            raise PermissionError("refusing unsafe executable")
+        flags = (
+            os.O_RDONLY
+            | getattr(os, "O_BINARY", 0)
+            | getattr(os, "O_NOFOLLOW", 0)
+            | getattr(os, "O_NONBLOCK", 0)
+        )
+        fd = os.open(path, flags)
+    try:
+        st = os.fstat(fd)
+        if _is_link_or_reparse_stat(st) or not stat.S_ISREG(st.st_mode) or st.st_nlink != 1:
+            raise PermissionError("executable must be a single-link regular file")
+        os.lseek(fd, 0, os.SEEK_SET)
+        digest = hashlib.sha256()
+        total = 0
+        while True:
+            chunk = os.read(fd, 65536)
+            if not chunk:
+                break
+            total += len(chunk)
+            digest.update(chunk)
+        yield fd, digest.hexdigest(), (int(st.st_dev), int(st.st_ino), int(total))
+    finally:
+        os.close(fd)
+
+
+_SAFE_SNAP_SUFFIX = re.compile(r"\.[A-Za-z0-9]{1,12}\Z")
+
+
+def _snapshot_from_fd(fd: int, suffix: str, expected_sha256: str) -> tuple[str, str]:
+    """Copy pinned executable bytes into an immutable private snapshot directory."""
+    if suffix != "" and _SAFE_SNAP_SUFFIX.fullmatch(suffix) is None:
+        raise PermissionError("refusing unsafe executable suffix")
+    snap_dir = tempfile.mkdtemp(prefix="sonder-play-snap-")
+    try:
+        snap_dir_real = os.path.realpath(snap_dir)
+        snap_pfx = snap_dir_real.rstrip(os.sep) + os.sep
+        snap_path = os.path.normpath(os.path.join(snap_dir_real, f"entry{suffix}"))
+        if not snap_path.startswith(snap_pfx) or not os.path.normcase(snap_path).startswith(os.path.normcase(snap_pfx)):
+            raise PermissionError("snapshot path escapes root")
+        os.lseek(fd, 0, os.SEEK_SET)
+        flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_BINARY", 0)
+        out_fd = os.open(snap_path, flags, 0o500)
+        digest = hashlib.sha256()
+        try:
+            while True:
+                chunk = os.read(fd, 65536)
+                if not chunk:
+                    break
+                digest.update(chunk)
+                view = memoryview(chunk)
+                written = 0
+                while written < len(chunk):
+                    n = os.write(out_fd, view[written:])
+                    if n <= 0:
+                        raise OSError("short write")
+                    written += n
+        finally:
+            os.close(out_fd)
+        if digest.hexdigest() != expected_sha256:
+            raise PermissionError("executable snapshot digest mismatch")
+        if os.name != "nt":
+            os.chmod(snap_path, 0o500)
+        return snap_dir_real, snap_path
+    except BaseException:
+        shutil.rmtree(snap_dir, ignore_errors=True)
+        raise
 
 
 class ProjectPlayService:
@@ -426,12 +589,65 @@ class ProjectPlayService:
                 "approval_mismatch",
                 reason="approval digest does not match launch plan",
             )
-        return self._host.launch(
-            plan,
-            resolved_executable=resolved_exe,
-            resolved_cwd=resolved_cwd,
-            approval_sha256=actual_approval,
-        )
+        snap_dir: str | None = None
+        try:
+            # Verify junction-free cwd containment and pin executable handle through launch.
+            cwd_real = os.path.realpath(resolved_cwd)
+            if (
+                not cwd_real.startswith(self._allowed_root_pfx)
+                or not os.path.normcase(cwd_real).startswith(self._allowed_root_pfx_nc)
+            ):
+                return PlayRunOutcome(False, "stale_content", reason="project cwd changed before launch")
+            cwd_st = os.lstat(cwd_real)
+            if _is_link_or_reparse_stat(cwd_st) or not stat.S_ISDIR(cwd_st.st_mode):
+                return PlayRunOutcome(False, "stale_content", reason="project cwd became unsafe before launch")
+            with _pinned_executable_handle(resolved_exe) as (exe_fd, exe_sha256, exe_ident):
+                exe_real = os.path.realpath(resolved_exe)
+                if os.path.normcase(exe_real) != os.path.normcase(os.path.normpath(resolved_exe)):
+                    return PlayRunOutcome(False, "stale_content", reason="executable path changed before launch")
+                in_project = (
+                    exe_real.startswith(self._allowed_root_pfx)
+                    and os.path.normcase(exe_real).startswith(self._allowed_root_pfx_nc)
+                )
+                launch_exe = resolved_exe
+                if in_project:
+                    suffix = os.path.splitext(exe_real)[1]
+                    snap_dir, launch_exe = _snapshot_from_fd(exe_fd, suffix, exe_sha256)
+                # Final re-verification right at the host launch entry boundary.
+                post_content_hash = compute_project_content_sha256(Path(cwd_real))
+                if not hmac.compare_digest(post_content_hash, expected_content_sha256):
+                    return PlayRunOutcome(
+                        False,
+                        "stale_content",
+                        reason="project content changed at launch boundary",
+                    )
+                post_st = os.lstat(resolved_exe)
+                if (
+                    _is_link_or_reparse_stat(post_st)
+                    or not stat.S_ISREG(post_st.st_mode)
+                    or post_st.st_nlink != 1
+                    or (int(post_st.st_dev), int(post_st.st_ino), int(post_st.st_size)) != exe_ident
+                ):
+                    return PlayRunOutcome(
+                        False,
+                        "stale_content",
+                        reason="executable identity changed at launch boundary",
+                    )
+                return self._host.launch(
+                    plan,
+                    resolved_executable=launch_exe,
+                    resolved_cwd=cwd_real,
+                    approval_sha256=actual_approval,
+                )
+        except (PermissionError, FileNotFoundError, OSError, ValueError) as exc:
+            return PlayRunOutcome(
+                False,
+                "stale_content",
+                reason=f"launch verification failed: {exc.__class__.__name__}",
+            )
+        finally:
+            if snap_dir is not None:
+                shutil.rmtree(snap_dir, ignore_errors=True)
 
 
 __all__ = [

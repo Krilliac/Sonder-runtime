@@ -45,7 +45,7 @@ STALE_LOCK_SECONDS = 60.0
 STALE_TEMPORARY_SECONDS = 300.0
 DEFAULT_LOCK_TIMEOUT_SECONDS = 5.0
 _LOCK_NAME = ".lock"
-_DIGEST = re.compile(r"^[0-9a-f]{64}$")
+_DIGEST = re.compile(r"[0-9a-f]{64}\Z")
 _TEMPORARY = re.compile(r"^[0-9a-f]{64}\.json\..+\.tmp$")
 
 
@@ -75,9 +75,14 @@ class JsonMinimizedFailureStore:
         self._lock_timeout = float(lock_timeout_seconds)
 
     def _path(self, failure_digest: str) -> Path:
-        if not isinstance(failure_digest, str) or not _DIGEST.match(failure_digest):
+        if not isinstance(failure_digest, str) or _DIGEST.fullmatch(failure_digest) is None:
             raise DivergenceError("failure digest must be a lowercase SHA-256 hex digest")
-        return self.directory / f"{failure_digest}.json"
+        base_real = os.path.realpath(str(self.directory))
+        base_pfx = base_real.rstrip(os.sep) + os.sep
+        cand = os.path.normpath(os.path.join(base_real, f"{failure_digest}.json"))
+        if not cand.startswith(base_pfx) or not os.path.normcase(cand).startswith(os.path.normcase(base_pfx)):
+            raise DivergenceError("failure path escapes retained failure directory")
+        return Path(cand)
 
     @staticmethod
     def _read_token(path: Path) -> str | None:

@@ -491,7 +491,20 @@ class IncrementalContextPacker:
         self._limit = min(max_bytes, 4 * max_tokens)
         self._max_deltas = max_deltas
         self._policy: RedactionPolicy | None = None
+        self._closed = False
         self._clear()
+
+    def close(self) -> None:
+        """Deterministically release the OS change-fence handle and cached buffers."""
+        if self._closed:
+            return
+        self._closed = True
+        self._clear()
+        if sys.platform == "win32":
+            fence = getattr(self, "_fence", None)
+            closer = getattr(fence, "close", None)
+            if callable(closer):
+                closer()
 
     def _check_root(self) -> tuple[int, int]:
         for ancestor in self._parents:

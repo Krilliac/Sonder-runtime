@@ -126,10 +126,57 @@ class EvaluationApplicationService:
         return self._failures.digests()
 
     def reproduce_retained_failure(
-        self, failure_digest: str, evaluator_factory: EvaluatorFactory,
+        self,
+        failure_digest: str,
+        evaluator_factory: EvaluatorFactory,
+        *,
+        _preloaded: MinimizedFailure | None = None,
     ) -> MeaningfulDivergence | None:
         """Replay a retained failure; ``None`` means the candidate no longer diverges."""
-        return reproduce(self._failures.load(failure_digest), evaluator_factory)
+        retained = _preloaded if _preloaded is not None else self._failures.load(failure_digest)
+        return reproduce(retained, evaluator_factory)
+
+    def replay_retained_failure(
+        self,
+        failure_digest: str,
+        evaluator_factory: EvaluatorFactory,
+        *,
+        evaluator_version: str = "1",
+    ) -> dict[str, object]:
+        """Authorized replay bound to retained source digest and evaluator version (Wave-8 #15).
+
+        Returns a redacted divergence descriptor or explicit ``resolved`` status
+        without mutating the retained minimized fixture.
+        """
+        if not isinstance(failure_digest, str) or not failure_digest.strip():
+            raise ValueError("failure_digest must be a non-empty string")
+        if not isinstance(evaluator_version, str) or not evaluator_version.strip():
+            raise ValueError("evaluator_version must be a non-empty string")
+        retained = self._failures.load(failure_digest)
+        divergence = self.reproduce_retained_failure(
+            failure_digest, evaluator_factory, _preloaded=retained
+        )
+        if divergence is None:
+            return {
+                "status": "resolved",
+                "failure_digest": retained.digest,
+                "source_digest": retained.source_digest,
+                "evaluator_version": evaluator_version.strip(),
+                "divergence": None,
+            }
+        return {
+            "status": "reproduced",
+            "failure_digest": retained.digest,
+            "source_digest": retained.source_digest,
+            "evaluator_version": evaluator_version.strip(),
+            "divergence": {
+                "index": divergence.index,
+                "field": divergence.field,
+                "expected_digest": divergence.expected_digest,
+                "actual_digest": divergence.actual_digest,
+                "changed_paths": list(divergence.changed_paths),
+            },
+        }
 
     def promotion_gate_decision(
         self,

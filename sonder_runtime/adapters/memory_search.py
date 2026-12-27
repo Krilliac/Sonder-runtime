@@ -220,6 +220,13 @@ def search_memory(
         item["response"] = safe_response
         interactions.append(item)
 
+    if query_cf:
+        lessons = rerank_authorized_rows(lessons, query, text_keys=("text",), top_k=limit)
+        facts = rerank_authorized_rows(facts, query, text_keys=("text",), top_k=limit)
+        preferences = rerank_authorized_rows(preferences, query, text_keys=("text", "key"), top_k=limit)
+        sessions = rerank_authorized_rows(sessions, query, text_keys=("title", "summary"), id_key="session_id", top_k=limit)
+        interactions = rerank_authorized_rows(interactions, query, text_keys=("task", "response"), top_k=limit)
+
     lines = ["memory search: %r" % safe_query]
     lines.append("lessons (%d):" % len(lessons))
     lines.extend(
@@ -276,7 +283,7 @@ def rerank_authorized_rows(
         }
         for idx, row in enumerate(rows)
     ]
-    reranker = SymbolReranker(prepared)
+    reranker = SymbolReranker(prepared, query=cleaned, max_candidates=MAX_SHORTLIST)
     pool = reranker.pool(cleaned, MAX_SHORTLIST)
     ranked_idx = reranker.rank_indices(cleaned, arm=3, candidate_indices=pool, top_k=limit)
     if not ranked_idx:

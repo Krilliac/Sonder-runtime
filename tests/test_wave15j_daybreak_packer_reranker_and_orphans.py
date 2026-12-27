@@ -313,16 +313,23 @@ def test_seam8_provider_bindings_closed_tiers_and_tree2_draft_gate() -> None:
     assert all(k in ALLOWED_PROVIDER_TIERS for k in tiers)
     assert bindings["fallbacks"] == {"code": ["ollama"], "sonder_inference": ["ollama"]}
 
-    # Valid tree2_draft_gate in orrery_cplm_lex_receipt_json
+    # Valid tree2_draft_gate in orrery_cplm_lex_receipt_json (strict Wave-15L digest + feature_names)
+    from sonder_runtime.adapters.inference.cplm_sidecar import _TREE2_FEATURE_NAMES
+
+    t2_gate: dict[str, object] = {
+        "schema_version": "cplm_tree2_draft_gate_2x16_v1",
+        "param_bytes": 128,
+        "expert_order": ["pointer", "lexical"],
+        "feature_names": list(_TREE2_FEATURE_NAMES),
+        "weights": [0.1] * 32,
+    }
+    t2_sha = hashlib.sha256(
+        json.dumps(t2_gate, sort_keys=True, separators=(",", ":"), allow_nan=False).encode("utf-8")
+    ).hexdigest()
     valid_receipt = json.dumps(
         {
-            "tree2_draft_gate": {
-                "schema_version": "cplm_tree2_draft_gate_2x16_v1",
-                "param_bytes": 128,
-                "expert_order": ["pointer", "lexical"],
-                "weights": [0.1] * 32,
-                "tree2_draft_sha256": "a" * 64,
-            }
+            "tree2_draft_gate": t2_gate,
+            "tree2_draft_sha256": t2_sha,
         }
     )
     status, errs = _validate_richgate_receipt_json(valid_receipt)
@@ -800,17 +807,25 @@ def test_r2_seam8_tree2_orphan_sha_and_exact_32_weights() -> None:
     raw_bytes = struct.pack("<32f", *(row0 + row1))
     b64 = base64.b64encode(raw_bytes).decode("ascii")
     psha = hashlib.sha256(raw_bytes).hexdigest()
+    from sonder_runtime.adapters.inference.cplm_sidecar import _TREE2_FEATURE_NAMES
+
+    canon_gate: dict[str, object] = {
+        "schema_version": "cplm_tree2_draft_gate_2x16_v1",
+        "param_bytes": 128,
+        "expert_order": ["pointer", "lexical"],
+        "feature_names": list(_TREE2_FEATURE_NAMES),
+        "weights_f32": [row0, row1],
+        "payload_b64": b64,
+        "payload_sha256": psha,
+    }
+    canon_top_sha = hashlib.sha256(
+        json.dumps(canon_gate, sort_keys=True, separators=(",", ":"), allow_nan=False).encode("utf-8")
+    ).hexdigest()
     canon_status, canon_errs = _validate_richgate_receipt_json(
         json.dumps(
             {
-                "tree2_draft_gate": {
-                    "schema_version": "cplm_tree2_draft_gate_2x16_v1",
-                    "param_bytes": 128,
-                    "expert_order": ["pointer", "lexical"],
-                    "weights_f32": [row0, row1],
-                    "payload_b64": b64,
-                    "payload_sha256": psha,
-                }
+                "tree2_draft_gate": canon_gate,
+                "tree2_draft_sha256": canon_top_sha,
             }
         )
     )
@@ -847,34 +862,37 @@ def test_r2_seam8_tree2_orphan_sha_and_exact_32_weights() -> None:
     )
     assert no_eo_status == "invalid" and any("expert_order" in e for e in no_eo_errs)
 
-    # 2x16 nested weights under "weights" and payload_b64-only forms accepted
+    # 2x16 nested weights under "weights" accepted when feature_names + canonical outer digest present
+    nested_gate: dict[str, object] = {
+        "schema_version": "cplm_tree2_draft_gate_2x16_v1",
+        "param_bytes": 128,
+        "expert_order": ["pointer", "lexical"],
+        "feature_names": list(_TREE2_FEATURE_NAMES),
+        "weights": [row0, row1],
+    }
+    nested_top_sha = hashlib.sha256(
+        json.dumps(nested_gate, sort_keys=True, separators=(",", ":"), allow_nan=False).encode("utf-8")
+    ).hexdigest()
     nested_w_status, nested_w_errs = _validate_richgate_receipt_json(
-        json.dumps(
-            {
-                "tree2_draft_gate": {
-                    "schema_version": "cplm_tree2_draft_gate_2x16_v1",
-                    "param_bytes": 128,
-                    "expert_order": ["pointer", "lexical"],
-                    "weights": [row0, row1],
-                }
-            }
-        )
+        json.dumps({"tree2_draft_gate": nested_gate, "tree2_draft_sha256": nested_top_sha})
     )
     assert nested_w_status == "valid" and nested_w_errs == []
+    # Wave-15L strict contract: payload_b64-only without weights mirror is rejected
+    b64_only_gate: dict[str, object] = {
+        "schema_version": "cplm_tree2_draft_gate_2x16_v1",
+        "param_bytes": 128,
+        "expert_order": ["pointer", "lexical"],
+        "feature_names": list(_TREE2_FEATURE_NAMES),
+        "payload_b64": b64,
+        "payload_sha256": psha,
+    }
+    b64_only_sha = hashlib.sha256(
+        json.dumps(b64_only_gate, sort_keys=True, separators=(",", ":"), allow_nan=False).encode("utf-8")
+    ).hexdigest()
     b64_only_status, b64_only_errs = _validate_richgate_receipt_json(
-        json.dumps(
-            {
-                "tree2_draft_gate": {
-                    "schema_version": "cplm_tree2_draft_gate_2x16_v1",
-                    "param_bytes": 128,
-                    "expert_order": ["pointer", "lexical"],
-                    "payload_b64": b64,
-                    "payload_sha256": psha,
-                }
-            }
-        )
+        json.dumps({"tree2_draft_gate": b64_only_gate, "tree2_draft_sha256": b64_only_sha})
     )
-    assert b64_only_status == "valid" and b64_only_errs == []
+    assert b64_only_status == "invalid" and any("mirror" in e for e in b64_only_errs)
 
     # Symmetric orphan digest rejection when the OTHER richgate variant is active
     sym_6f_status, sym_6f_errs = _validate_richgate_receipt_json(
@@ -909,18 +927,18 @@ def test_r2_seam8_tree2_orphan_sha_and_exact_32_weights() -> None:
     # Canonical 16 feature_names accepted; 1-element swap rejected
     from sonder_runtime.adapters.inference.cplm_sidecar import _TREE2_FEATURE_NAMES
 
+    good_fn_gate: dict[str, object] = {
+        "schema_version": "cplm_tree2_draft_gate_2x16_v1",
+        "param_bytes": 128,
+        "expert_order": ["pointer", "lexical"],
+        "feature_names": list(_TREE2_FEATURE_NAMES),
+        "weights_f32": [row0, row1],
+    }
+    good_fn_sha = hashlib.sha256(
+        json.dumps(good_fn_gate, sort_keys=True, separators=(",", ":"), allow_nan=False).encode("utf-8")
+    ).hexdigest()
     good_fn_status, good_fn_errs = _validate_richgate_receipt_json(
-        json.dumps(
-            {
-                "tree2_draft_gate": {
-                    "schema_version": "cplm_tree2_draft_gate_2x16_v1",
-                    "param_bytes": 128,
-                    "expert_order": ["pointer", "lexical"],
-                    "feature_names": list(_TREE2_FEATURE_NAMES),
-                    "weights_f32": [row0, row1],
-                }
-            }
-        )
+        json.dumps({"tree2_draft_gate": good_fn_gate, "tree2_draft_sha256": good_fn_sha})
     )
     assert good_fn_status == "valid" and good_fn_errs == []
 

@@ -497,9 +497,10 @@ def test_stage_remote_archive_resumes_with_http_206_and_restarts_on_mismatch(
             expected_sha256=digest,
             opener=drop_opener,
         )
-    assert (downloads / "sonder-1.2.3.tar.gz.partial").stat().st_size == 200
+    staged_dir = downloads / ".sonder-update-staging"
+    assert (staged_dir / "sonder-1.2.3.tar.gz.partial").stat().st_size == 200
     assert json.loads(
-        (downloads / "sonder-1.2.3.tar.gz.partial.validators.json").read_text(encoding="utf-8")
+        (staged_dir / "sonder-1.2.3.tar.gz.partial.validators.json").read_text(encoding="utf-8")
     ) == {"etag": '"v1"'}
 
     # 2. Resume with matching validator sends Range and finishes via HTTP 206.
@@ -525,8 +526,8 @@ def test_stage_remote_archive_resumes_with_http_206_and_restarts_on_mismatch(
 
     # 3. Validator mismatch discards stale partial and restarts cleanly without Range.
     dest2 = downloads / "sonder-1.2.4.tar.gz"
-    (downloads / "sonder-1.2.4.tar.gz.partial").write_bytes(b"stale-bytes")
-    (downloads / "sonder-1.2.4.tar.gz.partial.validators.json").write_text(
+    (staged_dir / "sonder-1.2.4.tar.gz.partial").write_bytes(b"stale-bytes")
+    (staged_dir / "sonder-1.2.4.tar.gz.partial.validators.json").write_text(
         json.dumps({"etag": '"old"'}), encoding="utf-8",
     )
     mismatch_headers: list[dict] = []
@@ -652,9 +653,10 @@ def test_r2_symlink_stale_sidecar_redact_url_redos_and_win_dedupe(tmp_path: Path
     # (b) Stale .partial.validators.json is unlinked when partial is discarded.
     payload = b"fresh-payload-bytes"
     stale_dir = tmp_path / "stale"
-    stale_dir.mkdir()
-    stale_partial = stale_dir / "pkg.tar.gz.partial"
-    stale_sidecar = stale_dir / "pkg.tar.gz.partial.validators.json"
+    stale_stage = stale_dir / ".sonder-update-staging"
+    stale_stage.mkdir(parents=True)
+    stale_partial = stale_stage / "pkg.tar.gz.partial"
+    stale_sidecar = stale_stage / "pkg.tar.gz.partial.validators.json"
     stale_partial.write_bytes(b"stale")
     stale_sidecar.write_text(json.dumps({"etag": '"old"'}), encoding="utf-8")
     with pytest.raises(ConnectionResetError):

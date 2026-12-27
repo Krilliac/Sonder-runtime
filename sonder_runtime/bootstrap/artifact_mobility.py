@@ -217,7 +217,18 @@ class ArtifactMobilityBinding:
         repository.load_operation_for_fencing(operation_id)
         # Local recovery only; an explicit resume remains the sole dispatcher.
         repository.recover_expired_leases(now=time.time())
+        self.maintain_receipts(limit=8)
         return self._dispatch_service(resuming=True).resume(operation_id).public_status()
+
+    def maintain_receipts(self, *, limit: int = 8) -> dict[str, int]:
+        """Run bounded expired terminal-receipt pruning while preserving tombstones."""
+        config = self._config()
+        repository = self._repository_for_dispatch()
+        return repository.prune_expired_terminal_receipts(
+            config.artifact_mobility_source.source_owner_id,
+            now=time.time(),
+            limit=limit,
+        )
 
     def status(self, operation_id):
         config = self._config()

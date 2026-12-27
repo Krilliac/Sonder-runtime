@@ -103,6 +103,7 @@ class Application:
     # Bounded verifier reconciliation of unresolved worker effects.  Runs once
     # during composition; operators may re-run it.  Never executes an effect.
     worker_effect_reconciliation: Callable[..., Any] | None = None
+    worker_effect_recovery: Callable[..., Any] | None = None
     config: SonderConfig | None = None
     vision: VisionService | None = None
     code_infill: CodeInfillService | None = None

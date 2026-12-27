@@ -32,6 +32,7 @@ import io
 import json
 import os
 import re
+import stat
 import sys
 from pathlib import Path
 
@@ -2649,6 +2650,84 @@ def cmd_eval_history(args) -> int:
                 suite_digest=args.suite_digest,
                 tolerance=args.tolerance,
             )
+        elif args.eval_history_command == "replay-retained":
+            from sonder_runtime.bootstrap.app import default_app
+
+            injected_factory = getattr(args, "_evaluator_factory", None)
+            if callable(injected_factory):
+                evaluator_factory = injected_factory
+            else:
+                cand_arg = getattr(args, "candidate_outputs", None)
+                if not isinstance(cand_arg, str) or not cand_arg.strip():
+                    raise eval_history.HistoryError(
+                        "replay-retained requires --candidate-outputs <json_path> (never executes a model)"
+                    )
+                allowed_root_arg = getattr(args, "allowed_root", None)
+                if isinstance(allowed_root_arg, str) and allowed_root_arg.strip():
+                    root_real = os.path.realpath(allowed_root_arg.strip())
+                else:
+                    root_real = os.path.realpath(os.getcwd())
+                root_pfx = root_real.rstrip(os.sep) + os.sep
+                cand_real = os.path.normpath(os.path.realpath(os.path.join(root_real, cand_arg.strip())))
+                if not cand_real.startswith(root_pfx) or not os.path.normcase(cand_real).startswith(
+                    os.path.normcase(root_pfx)
+                ):
+                    raise eval_history.HistoryError("candidate_outputs path escapes allowed_root")
+                st = os.lstat(cand_real)
+                if not stat.S_ISREG(st.st_mode) or st.st_size > 1024 * 1024:
+                    raise eval_history.HistoryError(
+                        "candidate_outputs must be a regular JSON file <= 1 MiB"
+                    )
+                fd = os.open(
+                    cand_real,
+                    os.O_RDONLY | getattr(os, "O_BINARY", 0) | getattr(os, "O_NOFOLLOW", 0),
+                )
+                try:
+                    fst = os.fstat(fd)
+                    if (fst.st_dev, fst.st_ino) != (st.st_dev, st.st_ino) or fst.st_size > 1024 * 1024:
+                        raise eval_history.HistoryError("candidate_outputs changed during open")
+                    chunks: list[bytes] = []
+                    rem = int(fst.st_size) + 1
+                    while rem > 0:
+                        blk = os.read(fd, min(65536, rem))
+                        if not blk:
+                            break
+                        chunks.append(blk)
+                        rem -= len(blk)
+                    raw_cand = b"".join(chunks)
+                finally:
+                    os.close(fd)
+                if len(raw_cand) > 1024 * 1024:
+                    raise eval_history.HistoryError("candidate_outputs exceeds 1 MiB limit")
+                parsed_outputs = json.loads(raw_cand.decode("utf-8"))
+                if not isinstance(parsed_outputs, list):
+                    raise eval_history.HistoryError("candidate_outputs JSON must be a list of step outputs")
+                frozen_outputs = tuple(parsed_outputs)
+
+                def _make_static_evaluator():
+                    it = iter(frozen_outputs)
+
+                    def _step(_inp):
+                        try:
+                            return next(it)
+                        except StopIteration as stop_exc:
+                            raise eval_history.HistoryError(
+                                "candidate_outputs has fewer entries than retained trajectory steps"
+                            ) from stop_exc
+
+                    return _step
+
+                evaluator_factory = _make_static_evaluator
+
+            eval_svc_getter = default_app().evaluation_service
+            eval_svc = eval_svc_getter() if callable(eval_svc_getter) else None
+            if eval_svc is None:
+                raise eval_history.HistoryError("evaluation service unavailable")
+            payload = eval_svc.replay_retained_failure(
+                args.digest,
+                evaluator_factory,
+                evaluator_version=args.evaluator_version,
+            )
         else:
             payload = eval_history.record_result(
                 args.history,
@@ -2662,7 +2741,7 @@ def cmd_eval_history(args) -> int:
                 recorded_at=args.recorded_at,
                 source=args.source,
             )
-    except (eval_history.HistoryError, OSError, TimeoutError) as exc:
+    except (eval_history.HistoryError, ValueError, KeyError, OSError, TimeoutError) as exc:
         print("evaluation history error: %s" % exc, file=sys.stderr)
         return 2
     _emit(payload, as_json=args.json)
@@ -3313,6 +3392,21 @@ def build_parser() -> argparse.ArgumentParser:
     hp.add_argument("--tolerance", type=float, default=0.0)
     hp.add_argument("--json", action="store_true")
     hp.set_defaults(func=cmd_eval_history)
+    rp = history_sub.add_parser("replay-retained", help="replay a retained minimized failure by digest")
+    rp.add_argument("--digest", required=True, help="retained minimized failure SHA-256 digest")
+    rp.add_argument(
+        "--candidate-outputs",
+        default=None,
+        help="path to JSON list of precomputed candidate step outputs (<= 1 MiB; never runs a model)",
+    )
+    rp.add_argument(
+        "--allowed-root",
+        default=None,
+        help="directory confining --candidate-outputs (defaults to current working directory)",
+    )
+    rp.add_argument("--evaluator-version", default="1", help="evaluator version identifier")
+    rp.add_argument("--json", action="store_true")
+    rp.set_defaults(func=cmd_eval_history)
     hp = history_sub.add_parser(
         "record", help="append one precomputed aggregate result (never runs a model)"
     )

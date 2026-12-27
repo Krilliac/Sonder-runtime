@@ -22,6 +22,7 @@ RecipeKind = Literal[
     "when_critical_blocker_cleared",
     "when_verifier_gate_fails_twice",
     "periodic_goal_checkpoint",
+    "when_idle_prewarm_prefix",
 ]
 HookKind = Literal[
     "on_task_unblocked",
@@ -34,6 +35,7 @@ KINDS: tuple[RecipeKind, ...] = (
     "when_critical_blocker_cleared",
     "when_verifier_gate_fails_twice",
     "periodic_goal_checkpoint",
+    "when_idle_prewarm_prefix",
 )
 DONE = frozenset(("done", "completed", "succeeded"))
 RUNNABLE = frozenset(("pending", "ready", "queued"))
@@ -405,8 +407,8 @@ class RePromptRecipeEngine:
             and len(tasks) != 1
         ):
             raise ValueError("recipe requires one task")
-        if kind == "periodic_goal_checkpoint" and tasks:
-            raise ValueError("checkpoint uses goal scope")
+        if kind in ("periodic_goal_checkpoint", "when_idle_prewarm_prefix") and tasks:
+            raise ValueError("recipe uses session or goal scope")
         interval = _integer(spec.interval_ticks, 1)
         if kind != "periodic_goal_checkpoint" and interval != 10:
             raise ValueError("interval is only supported for checkpoints")
@@ -757,6 +759,7 @@ class RePromptRecipeEngine:
             "when_critical_blocker_cleared": "Notify when the selected critical blocker becomes dependency-ready or succeeds.",
             "when_verifier_gate_fails_twice": "Suggest human review after two consecutive distinct failed verifier attempts. A success resets the count.",
             "periodic_goal_checkpoint": "Notify once after the configured logical tick interval. Missed intervals coalesce.",
+            "when_idle_prewarm_prefix": "P4 calibrated confidence and precision >= 0.975 with FDR < 0.025. Fresh NORMAL idle admission and current staged prefix required. Pin existing checkpoint only (sonder.runtime.kv_prefix_hint/1). TTL <= 15000 ms.",
         }
         return explanations[selected]
 
@@ -794,8 +797,8 @@ class RePromptRecipeEngine:
                 options[name] = value
             if "interval" in options and kind != "periodic_goal_checkpoint":
                 raise ValueError("interval is only supported for checkpoints")
-            if "tasks" in options and kind == "periodic_goal_checkpoint":
-                raise ValueError("checkpoint uses goal scope")
+            if "tasks" in options and kind in ("periodic_goal_checkpoint", "when_idle_prewarm_prefix"):
+                raise ValueError("recipe uses session or goal scope")
             try:
                 interval = int(options.get("interval", "10"))
             except ValueError:
@@ -927,8 +930,8 @@ class RePromptRecipeEngine:
                 and len(state.tasks) != 1
             ):
                 raise ValueError("invalid scoped recipe")
-            if state.kind == "periodic_goal_checkpoint" and state.tasks:
-                raise ValueError("invalid checkpoint scope")
+            if state.kind in ("periodic_goal_checkpoint", "when_idle_prewarm_prefix") and state.tasks:
+                raise ValueError("invalid checkpoint or prewarm scope")
             if state.tasks and not set(state.wave + state.blockers) <= set(state.tasks):
                 raise ValueError("invalid recipe targets")
             engine._states[state.key] = state

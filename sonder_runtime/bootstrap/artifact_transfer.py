@@ -170,9 +170,14 @@ class ArtifactTransferBinding:
             self._service_settings = settings
             return self._service
 
+    def maintain_expired(self, *, limit: int = 8) -> dict[str, object]:
+        """Run bounded expired-staging cleanup on the composed transfer service."""
+        return self.service().maintain_expired(limit=limit)
+
     def start(self):
         if self._config_provider().artifact_transfer.enabled:
-            self.service()  # Anchor/ACL/root-overlap validation precedes the listener.
+            svc = self.service()  # Anchor/ACL/root-overlap validation precedes the listener.
+            svc.maintain_expired(limit=8)
 
     def close(self):
         with self._lock:

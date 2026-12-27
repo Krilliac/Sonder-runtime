@@ -853,7 +853,7 @@ def rerank_symbols(
         }
         for row in rows
     ]
-    reranker = SymbolReranker(prepared)
+    reranker = SymbolReranker(prepared, query=cleaned, max_candidates=MAX_SHORTLIST)
     pool = reranker.pool(cleaned, MAX_SHORTLIST)
     ranked_idx = reranker.rank_indices(
         cleaned, arm=3, candidate_indices=pool, top_k=effective_top_k

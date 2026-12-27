@@ -4087,6 +4087,43 @@ def main(*, machine_output=False):
         redactor=_reprompt_redactor,
         auto_start_watcher=True,
     )
+    _kv_prepacker_holder: list[object] = [None]
+    try:
+        from sonder_runtime.adapters.filesystem.speculative_turn_prepacker import (
+            SpeculativeTurnPrepacker,
+        )
+        from sonder_runtime.application.ports.speculative_turn_prepacker import (
+            PackScope as _PrepackScope,
+        )
+        from sonder_runtime.application.prediction.kv_prefix_prewarm_hook import (
+            FleetPressure as _FleetPressure,
+            NextPromptKvPrefixHook,
+        )
+
+        from pathlib import Path as _ReplPath
+
+        _repl_root = _ReplPath(os.getcwd()).resolve()
+        if _repl_root.is_dir():
+            _kv_scope = _PrepackScope("local", str(_repl_root), "repl", "repl-v1")
+            _kv_prepacker = SpeculativeTurnPrepacker(_repl_root, _kv_scope, link_domain_closed=False)
+            _kv_prepacker_holder[0] = _kv_prepacker
+
+            class _NoopKvSink:
+                def try_pin(self, _hint: object) -> bool:
+                    return False
+
+                def revoke(self, _scope_sha256: str, _generation: int) -> None:
+                    return None
+
+            _kv_hook = NextPromptKvPrefixHook(
+                _kv_scope,
+                _kv_prepacker,
+                lambda: _FleetPressure("UNKNOWN", False, 0, 0, 0, epoch=0),
+                _NoopKvSink(),
+            )
+            reprompt_service.bind_kv_prefix_hook(_kv_hook, _kv_scope)
+    except (OSError, ValueError):
+        pass
     pending_idle_wakeup = [None]
     active_wakeup_meta = [None]
 
@@ -6182,6 +6219,11 @@ def main(*, machine_output=False):
             continue
 
     reprompt_service.close()
+    if _kv_prepacker_holder[0] is not None:
+        try:
+            _kv_prepacker_holder[0].close()
+        except OSError:
+            pass
     if ndjson_writer is not None:
         ndjson_writer.close()
         sys.stdout = previous_stdout

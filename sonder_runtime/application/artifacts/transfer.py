@@ -440,5 +440,33 @@ class ArtifactTransferService:
         finally:
             _READ_SLOTS.release()
 
+    def maintain_expired(
+        self,
+        *,
+        limit: int = 8,
+        now: float | None = None,
+        interval_seconds: float = 60.0,
+    ) -> dict[str, object]:
+        """Bounded idle maintenance invoking ``store.reap_expired(limit=...)`` (Wave-8 #3).
+
+        Returns only redacted counts and the next scheduled maintenance timestamp;
+        never exposes artifact names, digests, or contents.
+        """
+        if type(limit) is not int or not 1 <= limit <= 64:
+            raise TransferError("INVALID_BOUND")
+        if (
+            isinstance(interval_seconds, bool)
+            or not isinstance(interval_seconds, (int, float))
+            or not math.isfinite(interval_seconds)
+            or interval_seconds <= 0
+        ):
+            raise TransferError("INVALID_BOUND")
+        ts = time.time() if now is None else float(now)
+        removed = int(self.store.reap_expired(limit=limit))
+        return {
+            "removed_count": removed,
+            "next_maintenance_at": ts + float(interval_seconds),
+        }
+
     def close(self):
         self._workers.shutdown(wait=True)

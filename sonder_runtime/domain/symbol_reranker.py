@@ -20,6 +20,8 @@ Q8_BLOCKS = DIM // 32
 Q8_BLOCK_BYTES = 34
 Q8_STRIDE = Q8_BLOCKS * Q8_BLOCK_BYTES
 MAX_SHORTLIST = 256
+MAX_QUERY_CHARS = 512
+MAX_QUERY_TOKENS = 64
 ARMS = (
     "R0_lexical_substring",
     "R1_bm25f_ident_split",
@@ -48,15 +50,28 @@ class QuantizedVector:
     inv_norm: float
 
 
-def tokens(text: str) -> list[str]:
+def tokens(text: str, *, max_tokens: int | None = None) -> list[str]:
     """Split text into case-folded structural identifier subwords and whole words."""
     terms: list[str] = []
     for word in IDENTIFIER.findall(text):
         pieces = [part.casefold() for part in CASE_BOUNDARY.split(word)]
-        terms.extend(piece for piece in pieces if piece not in STOP)
+        for piece in pieces:
+            if piece not in STOP:
+                terms.append(piece)
+                if max_tokens is not None and len(terms) >= max_tokens:
+                    return terms
         if len(pieces) > 1:
             terms.append(word.casefold())
+            if max_tokens is not None and len(terms) >= max_tokens:
+                return terms
     return terms
+
+
+def _bounded_query_tokens(query: str) -> list[str]:
+    capped = query.strip()[:MAX_QUERY_CHARS]
+    if not capped:
+        return []
+    return list(dict.fromkeys(tokens(capped, max_tokens=MAX_QUERY_TOKENS)))
 
 
 def encode(weighted_fields: Sequence[tuple[Sequence[str], float]]) -> list[float]:
@@ -126,7 +141,13 @@ def _row_text(row: Mapping[str, object], key: str) -> str:
 class SymbolReranker:
     """Corpus-scoped pure-CPU symbol reranker supporting arms R0..R3."""
 
-    def __init__(self, symbols: Sequence[Mapping[str, object]]) -> None:
+    def __init__(
+        self,
+        symbols: Sequence[Mapping[str, object]],
+        *,
+        query: str | None = None,
+        max_candidates: int = MAX_SHORTLIST,
+    ) -> None:
         self.ids: list[str] = [str(row.get("id", "")) for row in symbols]
         raw_fields = [
             (
@@ -153,6 +174,15 @@ class SymbolReranker:
         self.pool_terms: list[frozenset[str]] = [
             frozenset(term for field in doc for term in field) for doc in documents
         ]
+        # Bound vector/BM25F preprocessing to <= pool (256) candidates while preserving
+        # corpus-wide document-frequency and average-length statistics.
+        bound = max(1, min(int(max_candidates), MAX_SHORTLIST))
+        if len(documents) <= bound:
+            encode_indices: set[int] = set(range(len(documents)))
+        elif query is not None and query.strip():
+            encode_indices = set(self.pool(query, bound))
+        else:
+            encode_indices = set(range(bound))
         df: Counter[str] = Counter()
         for terms_set in self.pool_terms:
             df.update(terms_set)
@@ -160,9 +190,11 @@ class SymbolReranker:
             term: math.log1p((len(documents) - doc_freq + 0.5) / (doc_freq + 0.5))
             for term, doc_freq in df.items()
         }
-        self.bm: list[dict[str, float]] = []
-        self.vectors: list[QuantizedVector] = []
-        for fields in documents:
+        empty_vec = QuantizedVector(b"\x00" * Q8_STRIDE, 0.0)
+        self.bm: list[dict[str, float]] = [{} for _ in documents]
+        self.vectors: list[QuantizedVector] = [empty_vec for _ in documents]
+        for idx in sorted(encode_indices):
+            fields = documents[idx]
             normalized: dict[str, float] = {}
             for field_terms, weight, b, average in zip(
                 fields, FIELD_WEIGHTS, FIELD_B, average_len, strict=True
@@ -170,15 +202,15 @@ class SymbolReranker:
                 scalar = weight / (1.0 - b + b * len(field_terms) / average)
                 for term, term_count in Counter(field_terms).items():
                     normalized[term] = normalized.get(term, 0.0) + scalar * term_count
-            self.bm.append(
-                {term: idf[term] * 2.2 * tf / (1.2 + tf) for term, tf in normalized.items()}
-            )
-            self.vectors.append(quantize(encode(list(zip(fields, FIELD_WEIGHTS, strict=True)))))
+            self.bm[idx] = {
+                term: idf[term] * 2.2 * tf / (1.2 + tf) for term, tf in normalized.items()
+            }
+            self.vectors[idx] = quantize(encode(list(zip(fields, FIELD_WEIGHTS, strict=True))))
 
     def pool(self, query: str, size: int = MAX_SHORTLIST) -> list[int]:
         """Shortlist up to ``size`` candidates by unique structural term overlap."""
         bound = max(1, min(int(size), MAX_SHORTLIST))
-        unique = set(tokens(query))
+        unique = set(_bounded_query_tokens(query))
         return sorted(
             range(len(self.ids)),
             key=lambda i: (-len(unique & self.pool_terms[i]), self.ids[i]),
@@ -201,7 +233,7 @@ class SymbolReranker:
         top_k: int = 10,
     ) -> list[int]:
         """Return ranked row indices (length ``<= top_k``) for ``query``."""
-        cleaned = query.strip()
+        cleaned = query.strip()[:MAX_QUERY_CHARS]
         if not cleaned or not self.ids:
             return []
         limit = max(1, min(int(top_k), MAX_SHORTLIST))
@@ -220,7 +252,7 @@ class SymbolReranker:
             ]
             return [idx for _, _, idx in self._ranked_indices(ids, scores)[:limit]]
 
-        query_terms = list(dict.fromkeys(tokens(cleaned)))
+        query_terms = _bounded_query_tokens(cleaned)
         lexical_scores = (
             [sum(self.bm[i].get(term, 0.0) for term in query_terms) for i in ids]
             if arm in (1, 3)

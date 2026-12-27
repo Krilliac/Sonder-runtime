@@ -631,6 +631,159 @@ def _extract_tree2_flat_weights(gate_obj: Mapping[object, object]) -> tuple[list
     return flat_from_nested if flat_from_nested is not None else flat_from_list, errs
 
 
+def _is_lower_sha256_hex(digest: object) -> bool:
+    return (
+        isinstance(digest, str)
+        and len(digest) == 64
+        and digest.isascii()
+        and _HEX_LOWER.issuperset(digest)
+    )
+
+
+def _canonical_json_sha256(obj: object) -> str:
+    canonical = json.dumps(obj, sort_keys=True, separators=(",", ":"), allow_nan=False).encode("utf-8")
+    return hashlib.sha256(canonical).hexdigest()
+
+
+_TREE2_BUDGET_CONTROLLER_SCHEMA = "cplm_tree2_budget_controller_v1"
+_TREE2_BUDGET_CONTROLLER_PARAM_BYTES = 96
+_TREE2_BUDGET_CONTROLLER_WEIGHTS_LEN = 24  # 24 float32 weights == 96 bytes
+_TREE2_BUDGET_B64_LEN = 128  # base64(96 bytes)
+_TREE2_DRAFT_GATE_B64_LEN = 172  # base64(128 bytes)
+_TREE2_BUDGET_PRICE_KEYS = ("B1", "B2", "B3", "B4")
+_TREE2_ALLOWED_TARGET_SCHEMAS = frozenset({
+    "contextual_richgate_6f_v1",
+    "contextual_richgate_10f_noc3_v1",
+    "contextual_richgate_12f_decl_v1",
+})
+
+
+def _validate_budget_price_profile(ctrl_obj: Mapping[object, object]) -> str | None:
+    has_pp = "price_profile" in ctrl_obj
+    has_pr = "prices" in ctrl_obj
+    if not has_pp and not has_pr:
+        return "tree2_budget_controller requires positive B1..B4 price_profile or prices"
+    if has_pp and has_pr:
+        return "tree2_budget_controller must specify only one of price_profile or prices"
+    raw_prices = ctrl_obj["price_profile"] if has_pp else ctrl_obj["prices"]
+    if isinstance(raw_prices, list):
+        if len(raw_prices) != 4:
+            return "tree2_budget_controller price profile array must have length 4"
+        for item in raw_prices:
+            if isinstance(item, bool) or not isinstance(item, (int, float)):
+                return "tree2_budget_controller price profile values must be strictly positive finite numbers"
+            fval = float(item)
+            if not math.isfinite(fval) or fval <= 0.0:
+                return "tree2_budget_controller price profile values must be strictly positive finite numbers"
+        return None
+    if isinstance(raw_prices, Mapping):
+        for key in _TREE2_BUDGET_PRICE_KEYS:
+            val = raw_prices.get(key)
+            if isinstance(val, bool) or not isinstance(val, (int, float)):
+                return f"tree2_budget_controller price profile missing positive '{key}'"
+            fval = float(val)
+            if not math.isfinite(fval) or fval <= 0.0:
+                return f"tree2_budget_controller price profile missing positive '{key}'"
+        return None
+    return "tree2_budget_controller price_profile must be an object or 4-element array"
+
+
+def _validate_tree2_budget_controller(ctrl_obj: object) -> list[str]:
+    """Validate optional ``cplm_tree2_budget_controller`` / ``tree2_budget_controller`` (96 B ``<24f``)."""
+    if ctrl_obj is None:
+        return []
+    if not isinstance(ctrl_obj, Mapping):
+        return ["tree2_budget_controller must be a JSON object or null"]
+    errs: list[str] = []
+    has_sv = "schema_version" in ctrl_obj and ctrl_obj["schema_version"] is not None
+    has_sc = "schema" in ctrl_obj and ctrl_obj["schema"] is not None
+    if has_sv and has_sc and ctrl_obj["schema_version"] != ctrl_obj["schema"]:
+        errs.append("tree2_budget_controller 'schema_version' and 'schema' disagree")
+    schema_val = ctrl_obj["schema_version"] if has_sv else ctrl_obj.get("schema")
+    if schema_val != _TREE2_BUDGET_CONTROLLER_SCHEMA:
+        errs.append(
+            f"unsupported tree2_budget_controller schema_version (expected {_TREE2_BUDGET_CONTROLLER_SCHEMA})"
+        )
+    pb = ctrl_obj.get("param_bytes")
+    if type(pb) is not int or pb != _TREE2_BUDGET_CONTROLLER_PARAM_BYTES:
+        errs.append(
+            f"tree2_budget_controller param_bytes must be integer {_TREE2_BUDGET_CONTROLLER_PARAM_BYTES}"
+        )
+    flat_weights: list[float] | None = None
+    has_wf32 = "weights_f32" in ctrl_obj and ctrl_obj["weights_f32"] is not None
+    has_w = "weights" in ctrl_obj and ctrl_obj["weights"] is not None
+    raw_w: object = ctrl_obj["weights_f32"] if has_wf32 else (ctrl_obj["weights"] if has_w else None)
+    if raw_w is not None:
+        if (
+            isinstance(raw_w, list)
+            and len(raw_w) == 2
+            and all(
+                isinstance(row, list) and len(row) == 12 and all(_is_valid_fp32_value(v) for v in row)
+                for row in raw_w
+            )
+        ):
+            flat_weights = [
+                struct.unpack("<f", struct.pack("<f", float(v)))[0]
+                for row in raw_w
+                for v in row
+            ]
+        elif (
+            not isinstance(raw_w, list)
+            or len(raw_w) != _TREE2_BUDGET_CONTROLLER_WEIGHTS_LEN
+            or not all(_is_valid_fp32_value(v) for v in raw_w)
+        ):
+            errs.append(
+                f"tree2_budget_controller weights_f32 must contain exactly {_TREE2_BUDGET_CONTROLLER_WEIGHTS_LEN} finite float32 values (or 2x12 rows)"
+            )
+        else:
+            flat_weights = [struct.unpack("<f", struct.pack("<f", float(v)))[0] for v in raw_w]
+    has_b64 = "payload_b64" in ctrl_obj and ctrl_obj["payload_b64"] is not None
+    has_psha = "payload_sha256" in ctrl_obj and ctrl_obj["payload_sha256"] is not None
+    if has_psha and not _is_lower_sha256_hex(ctrl_obj["payload_sha256"]):
+        errs.append("tree2_budget_controller.payload_sha256 must be a lowercase 64-hex SHA-256 string")
+    if has_psha and not has_b64:
+        errs.append("tree2_budget_controller.payload_sha256 requires payload_b64")
+    if has_b64 and not has_psha:
+        errs.append("tree2_budget_controller.payload_b64 requires lowercase payload_sha256")
+    if has_b64 and flat_weights is None:
+        errs.append("tree2_budget_controller.payload_b64 requires weights_f32 mirror")
+    if has_b64:
+        raw_b64 = ctrl_obj["payload_b64"]
+        if not isinstance(raw_b64, str) or len(raw_b64) != _TREE2_BUDGET_B64_LEN:
+            errs.append(
+                f"tree2_budget_controller.payload_b64 must be a canonical {_TREE2_BUDGET_B64_LEN}-char base64 string"
+            )
+        else:
+            try:
+                decoded = base64.b64decode(raw_b64.encode("ascii"), validate=True)
+            except (ValueError, UnicodeEncodeError):
+                errs.append("tree2_budget_controller.payload_b64 is not valid base64")
+            else:
+                if base64.b64encode(decoded).decode("ascii") != raw_b64:
+                    errs.append("tree2_budget_controller.payload_b64 must be canonical base64")
+                if len(decoded) != _TREE2_BUDGET_CONTROLLER_PARAM_BYTES:
+                    errs.append(
+                        f"tree2_budget_controller.payload_b64 must decode to exactly {_TREE2_BUDGET_CONTROLLER_PARAM_BYTES} bytes"
+                    )
+                else:
+                    if has_psha and _is_lower_sha256_hex(ctrl_obj["payload_sha256"]):
+                        if hashlib.sha256(decoded).hexdigest() != ctrl_obj["payload_sha256"]:
+                            errs.append("tree2_budget_controller.payload_sha256 mismatches decoded payload_b64")
+                    unpacked = list(struct.unpack("<24f", decoded))
+                    if not all(math.isfinite(v) for v in unpacked):
+                        errs.append("tree2_budget_controller.payload_b64 contains non-finite float32 values")
+                    elif flat_weights is not None and unpacked != flat_weights:
+                        errs.append("tree2_budget_controller.payload_b64 float32 values mismatch weights_f32")
+    if flat_weights is None and not has_b64:
+        errs.append("tree2_budget_controller requires payload_b64 + payload_sha256 + weights_f32 mirror")
+    price_err = _validate_budget_price_profile(ctrl_obj)
+    if price_err is not None:
+        errs.append(price_err)
+    if "dynamic_greedy" in ctrl_obj and type(ctrl_obj["dynamic_greedy"]) is not bool:
+        errs.append("tree2_budget_controller 'dynamic_greedy' must be boolean")
+    return errs
+
+
 def _validate_tree2_draft_gate(gate_obj: object) -> list[str]:
     """Validate optional ``tree2_draft_gate`` receipt object."""
     if gate_obj is None:
@@ -647,40 +800,51 @@ def _validate_tree2_draft_gate(gate_obj: object) -> list[str]:
         errs.append(f"tree2_draft_gate param_bytes must be integer {_TREE2_DRAFT_GATE_PARAM_BYTES}")
     if gate_obj.get("expert_order") != _TREE2_EXPERT_ORDER:
         errs.append('tree2_draft_gate expert_order must be ["pointer", "lexical"]')
-    if "feature_names" in gate_obj and gate_obj["feature_names"] is not None:
-        fnames = gate_obj["feature_names"]
-        if not isinstance(fnames, list) or tuple(fnames) != _TREE2_FEATURE_NAMES:
-            errs.append("tree2_draft_gate feature_names do not match canonical 16-feature order")
+    fnames = gate_obj.get("feature_names")
+    if not isinstance(fnames, list) or tuple(fnames) != _TREE2_FEATURE_NAMES:
+        errs.append("tree2_draft_gate feature_names must match canonical 16-feature order")
+    if "target_schema" in gate_obj and gate_obj["target_schema"] is not None:
+        target_schema = gate_obj["target_schema"]
+        if not isinstance(target_schema, str) or target_schema not in _TREE2_ALLOWED_TARGET_SCHEMAS:
+            errs.append("tree2_draft_gate target_schema is unknown or invalid")
     flat_weights, weight_errs = _extract_tree2_flat_weights(gate_obj)
     errs.extend(weight_errs)
     if "tree2_draft_sha256" in gate_obj and gate_obj["tree2_draft_sha256"] is not None:
-        if not _is_valid_sha256_hex(gate_obj["tree2_draft_sha256"]):
-            errs.append("tree2_draft_gate.tree2_draft_sha256 must be a 64-hex SHA-256 string")
+        if not _is_lower_sha256_hex(gate_obj["tree2_draft_sha256"]):
+            errs.append("tree2_draft_gate.tree2_draft_sha256 must be a lowercase 64-hex SHA-256 string")
 
     has_b64 = "payload_b64" in gate_obj and gate_obj["payload_b64"] is not None
     has_psha = "payload_sha256" in gate_obj and gate_obj["payload_sha256"] is not None
-    if has_psha and not _is_valid_sha256_hex(gate_obj["payload_sha256"]):
-        errs.append("tree2_draft_gate.payload_sha256 must be a 64-hex SHA-256 string")
+    if has_psha and not _is_lower_sha256_hex(gate_obj["payload_sha256"]):
+        errs.append("tree2_draft_gate.payload_sha256 must be a lowercase 64-hex SHA-256 string")
     if has_psha and not has_b64:
         errs.append("tree2_draft_gate.payload_sha256 requires payload_b64")
+    if has_b64 and not has_psha:
+        errs.append("tree2_draft_gate.payload_b64 requires lowercase payload_sha256")
+    if has_b64 and flat_weights is None and not weight_errs:
+        errs.append("tree2_draft_gate.payload_b64 requires weights_f32 or weights mirror")
     payload_weights: list[float] | None = None
     if has_b64:
         raw_b64 = gate_obj["payload_b64"]
-        if not isinstance(raw_b64, str):
-            errs.append("tree2_draft_gate.payload_b64 must be a base64 string")
+        if not isinstance(raw_b64, str) or len(raw_b64) != _TREE2_DRAFT_GATE_B64_LEN:
+            errs.append(
+                f"tree2_draft_gate.payload_b64 must be a canonical {_TREE2_DRAFT_GATE_B64_LEN}-char base64 string"
+            )
         else:
             try:
                 decoded = base64.b64decode(raw_b64.encode("ascii"), validate=True)
             except (ValueError, UnicodeEncodeError):
                 errs.append("tree2_draft_gate.payload_b64 is not valid base64")
             else:
+                if base64.b64encode(decoded).decode("ascii") != raw_b64:
+                    errs.append("tree2_draft_gate.payload_b64 must be canonical base64")
                 if len(decoded) != _TREE2_DRAFT_GATE_PARAM_BYTES:
                     errs.append(
                         f"tree2_draft_gate.payload_b64 must decode to exactly {_TREE2_DRAFT_GATE_PARAM_BYTES} bytes"
                     )
                 else:
-                    if has_psha and _is_valid_sha256_hex(gate_obj["payload_sha256"]):
-                        if hashlib.sha256(decoded).hexdigest() != str(gate_obj["payload_sha256"]).lower():
+                    if has_psha and _is_lower_sha256_hex(gate_obj["payload_sha256"]):
+                        if hashlib.sha256(decoded).hexdigest() != gate_obj["payload_sha256"]:
                             errs.append("tree2_draft_gate.payload_sha256 mismatches decoded payload_b64")
                     unpacked = list(struct.unpack("<32f", decoded))
                     if not all(math.isfinite(v) for v in unpacked):
@@ -690,7 +854,7 @@ def _validate_tree2_draft_gate(gate_obj: object) -> list[str]:
                         if flat_weights is not None and unpacked != flat_weights:
                             errs.append("tree2_draft_gate.payload_b64 float32 values mismatch weights")
     if flat_weights is None and payload_weights is None and not weight_errs:
-        errs.append("tree2_draft_gate requires weights_f32 (2x16), weights (32 or 2x16), or payload_b64+payload_sha256")
+        errs.append("tree2_draft_gate requires weights_f32 (2x16) or weights (32 or 2x16) mirror")
     return errs
 
 
@@ -747,24 +911,64 @@ def _validate_richgate_receipt_json(raw_json: object) -> tuple[str, list[str]]:
         return "invalid", ["richgate_12f_decl_sha256 must be a 64-hex SHA-256 string"]
 
     has_tree2_digest = "tree2_draft_sha256" in parsed and parsed["tree2_draft_sha256"] is not None
-    if has_tree2_digest and not _is_valid_sha256_hex(parsed["tree2_draft_sha256"]):
-        return "invalid", ["tree2_draft_sha256 must be a 64-hex SHA-256 string"]
+    if has_tree2_digest and not _is_lower_sha256_hex(parsed["tree2_draft_sha256"]):
+        return "invalid", ["tree2_draft_sha256 must be a lowercase 64-hex SHA-256 string"]
+
+    has_tree2_budget_digest = "tree2_budget_sha256" in parsed and parsed["tree2_budget_sha256"] is not None
+    if has_tree2_budget_digest and not _is_lower_sha256_hex(parsed["tree2_budget_sha256"]):
+        return "invalid", ["tree2_budget_sha256 must be a lowercase 64-hex SHA-256 string"]
 
     has_tree2 = "tree2_draft_gate" in parsed and parsed["tree2_draft_gate"] is not None
     tree2_errs: list[str] = []
     if has_tree2:
-        tree2_errs = _validate_tree2_draft_gate(parsed.get("tree2_draft_gate"))
         tree2_obj = parsed.get("tree2_draft_gate")
-        if has_tree2_digest and isinstance(tree2_obj, Mapping):
+        tree2_errs = _validate_tree2_draft_gate(tree2_obj)
+        if not has_tree2_digest:
+            tree2_errs.append("tree2_draft_gate requires top-level tree2_draft_sha256")
+        elif isinstance(tree2_obj, Mapping):
+            try:
+                expected_top_sha = _canonical_json_sha256(tree2_obj)
+            except (TypeError, ValueError):
+                tree2_errs.append("tree2_draft_gate cannot be canonically hashed")
+            else:
+                if parsed["tree2_draft_sha256"] != expected_top_sha:
+                    tree2_errs.append("tree2_draft_sha256 mismatches canonical tree2_draft_gate digest")
             nested_sha = tree2_obj.get("tree2_draft_sha256")
             if (
                 isinstance(nested_sha, str)
-                and _is_valid_sha256_hex(nested_sha)
-                and nested_sha.lower() != str(parsed["tree2_draft_sha256"]).lower()
+                and _is_lower_sha256_hex(nested_sha)
+                and nested_sha != parsed["tree2_draft_sha256"]
             ):
                 tree2_errs.append("tree2_draft_sha256 mismatches nested tree2_draft_gate.tree2_draft_sha256")
     elif has_tree2_digest:
         tree2_errs = ["orphan tree2_draft_sha256 present while tree2_draft_gate is inactive"]
+
+    has_cplm_budget = "cplm_tree2_budget_controller" in parsed and parsed["cplm_tree2_budget_controller"] is not None
+    has_short_budget = "tree2_budget_controller" in parsed and parsed["tree2_budget_controller"] is not None
+    has_tree2_budget = has_cplm_budget or has_short_budget
+    if has_cplm_budget and has_short_budget:
+        tree2_errs.append(
+            "multiple tree2 budget controller keys populated simultaneously: cplm_tree2_budget_controller, tree2_budget_controller"
+        )
+    elif has_tree2_budget:
+        budget_obj = (
+            parsed.get("cplm_tree2_budget_controller")
+            if has_cplm_budget
+            else parsed.get("tree2_budget_controller")
+        )
+        tree2_errs.extend(_validate_tree2_budget_controller(budget_obj))
+        if not has_tree2_budget_digest:
+            tree2_errs.append("tree2_budget_controller requires top-level tree2_budget_sha256")
+        elif isinstance(budget_obj, Mapping):
+            try:
+                expected_budget_sha = _canonical_json_sha256(budget_obj)
+            except (TypeError, ValueError):
+                tree2_errs.append("tree2_budget_controller cannot be canonically hashed")
+            else:
+                if parsed["tree2_budget_sha256"] != expected_budget_sha:
+                    tree2_errs.append("tree2_budget_sha256 mismatches canonical tree2_budget_controller digest")
+    elif has_tree2_budget_digest:
+        tree2_errs.append("orphan tree2_budget_sha256 present while tree2_budget_controller is inactive")
 
     # Seam 1: dispatch on the POPULATED variant object, ignoring null legacy keys.
     active_variants: list[tuple[str, str, str, int, int, object]] = []
@@ -807,19 +1011,23 @@ def _validate_richgate_receipt_json(raw_json: object) -> tuple[str, list[str]]:
     expected_inner_schema: str | None = None
     if active_variants:
         _vk, expected_inner_schema, selected_digest_key, _nw, _nf, gate_obj = active_variants[0]
+    elif not active_variants and (has_tree2 or has_tree2_budget) and selected_digest_key is None:
+        if tree2_errs:
+            return "invalid", tree2_errs
+        return "valid", []
     elif "schema_version" in parsed:
         gate_obj = parsed
     else:
         if tree2_errs:
             return "invalid", tree2_errs
-        if has_tree2:
+        if has_tree2 or has_tree2_budget:
             return "valid", []
         return "inactive", []
 
     if gate_obj is None:
         if tree2_errs:
             return "invalid", tree2_errs
-        if has_tree2:
+        if has_tree2 or has_tree2_budget:
             return "valid", []
         return "inactive", []
     if not isinstance(gate_obj, Mapping):

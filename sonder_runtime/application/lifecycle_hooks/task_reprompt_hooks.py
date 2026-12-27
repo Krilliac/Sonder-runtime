@@ -155,7 +155,7 @@ class ActionableNextView:
     active_ids: tuple[str, ...]
     ready_ids: tuple[str, ...]
     blocked_summary: tuple[tuple[str, tuple[str, ...]], ...]
-    blocked_count: int
+    blocked_count: int | None
     dispatch_wave: tuple[str, ...]
     p6_commands: tuple[tuple[str, int], ...]
     watch_ids: tuple[str, ...]
@@ -211,6 +211,9 @@ class TaskRePromptHookBridge:
         self.discarded_stale = 0
         self.critical_depth: int | None = None
         self.critical_ready: tuple[tuple[str, int, int], ...] = ()
+        self.blocked_count: int | None = None
+        self.blocked_summary: tuple[tuple[str, tuple[str, ...]], ...] = ()
+        self.actionable_ready: tuple[str, ...] = ()
 
     @property
     def epochs(self) -> tuple[int, int, int]:
@@ -253,6 +256,9 @@ class TaskRePromptHookBridge:
         self.previous_ready = ()
         self.critical_depth = None
         self.critical_ready = ()
+        self.blocked_count = None
+        self.blocked_summary = ()
+        self.actionable_ready = ()
 
     def sync_root_epoch(self, root_epoch: int) -> None:
         """Advance ``root_epoch`` in lockstep with outer service, clearing root-bound state (S-05)."""
@@ -269,6 +275,9 @@ class TaskRePromptHookBridge:
         self.previous_ready = ()
         self.critical_depth = None
         self.critical_ready = ()
+        self.blocked_count = None
+        self.blocked_summary = ()
+        self.actionable_ready = ()
 
     def sync_recovery_epochs(self, root_epoch: int, dag_epoch: int, cancel_epoch: int) -> None:
         """Advance epochs on journal recovery, preserving only still-live entries."""
@@ -420,6 +429,12 @@ class TaskRePromptHookBridge:
         self.previous = states
         self.previous_ready = ready
         self.revision = revision
+        blocked = ledger.blocked_dependencies()
+        self.blocked_count = len(blocked)
+        self.blocked_summary = tuple(
+            (_opaque(tid)[:8], tuple(_opaque(d)[:8] for d in deps[:3]))
+            for tid, deps in sorted(blocked.items())[:3]
+        )
         try:
             from sonder_runtime.domain.task_critical_path import (
                 TaskCriticalPathAnalyzer,
@@ -434,6 +449,7 @@ class TaskRePromptHookBridge:
             )
             self.critical_depth = proj.critical_depth
             ranked_ids = proj.ready_items(max_fanout=8)
+            self.actionable_ready = tuple(_opaque(tid)[:8] for tid in ranked_ids)
             self.critical_ready = tuple(
                 (
                     _opaque(tid)[:8],
@@ -445,6 +461,7 @@ class TaskRePromptHookBridge:
         except Exception:
             self.critical_depth = None
             self.critical_ready = ()
+            self.actionable_ready = tuple(k[:8] for k in ready[:8])
         for pending in (*self.outbox, *self.inbox.values()):
             if self._current(pending) and not self._relevant(pending):
                 self.superseded.add(pending.delivery_id)
@@ -548,10 +565,25 @@ class TaskRePromptHookBridge:
             self.discarded_stale,
             sorted(self.superseded),
         ]
-        if self.critical_depth is not None:
+        has_actionable = (
+            self.blocked_count is not None
+            or bool(self.blocked_summary)
+            or bool(self.actionable_ready)
+        )
+        if self.critical_depth is not None or has_actionable:
+            payload.append(
+                [
+                    self.critical_depth,
+                    [[tid, slack, unblocks] for tid, slack, unblocks in self.critical_ready[:8]],
+                ]
+                if self.critical_depth is not None
+                else None
+            )
+        if has_actionable:
             payload.append([
-                self.critical_depth,
-                [[tid, slack, unblocks] for tid, slack, unblocks in self.critical_ready[:8]],
+                self.blocked_count,
+                [[tid, list(deps[:3])] for tid, deps in self.blocked_summary[:3]],
+                list(self.actionable_ready[:8]),
             ])
         return payload
 
@@ -563,7 +595,7 @@ class TaskRePromptHookBridge:
 
     @classmethod
     def from_payload(cls, value: object) -> TaskRePromptHookBridge:
-        if not isinstance(value, list) or len(value) not in (15, 16) or value[0] != SCHEMA_VERSION:
+        if not isinstance(value, list) or len(value) not in (15, 16, 17) or value[0] != SCHEMA_VERSION:
             raise ValueError("unsupported task_hooks checkpoint")
         data = cast(list[object], value)
         obj = cls.__new__(cls)
@@ -666,7 +698,10 @@ class TaskRePromptHookBridge:
             raise ValueError("invalid retired identifier")
         obj.critical_depth = None
         obj.critical_ready = ()
-        if len(data) == 16:
+        obj.blocked_count = None
+        obj.blocked_summary = ()
+        obj.actionable_ready = ()
+        if len(data) >= 16 and data[15] is not None:
             cp_raw = data[15]
             if (
                 not isinstance(cp_raw, list)
@@ -694,6 +729,50 @@ class TaskRePromptHookBridge:
                 parsed_ready.append((entry[0], entry[1], entry[2]))
             obj.critical_depth = cp_raw[0]
             obj.critical_ready = tuple(parsed_ready)
+            obj.actionable_ready = tuple(tid[:8] for tid, _, _ in parsed_ready)
+        if len(data) == 17:
+            act_raw = data[16]
+            if not isinstance(act_raw, list) or len(act_raw) != 3:
+                raise ValueError("invalid actionable next summary")
+            bc_raw, bsum_raw, aready_raw = act_raw
+            if bc_raw is not None and (type(bc_raw) is not int or not 0 <= bc_raw <= MAX_TASKS):
+                raise ValueError("invalid blocked_count")
+            if not isinstance(bsum_raw, list) or len(bsum_raw) > 3:
+                raise ValueError("invalid blocked_summary")
+            parsed_bsum: list[tuple[str, tuple[str, ...]]] = []
+            for bentry in bsum_raw:
+                if (
+                    not isinstance(bentry, list)
+                    or len(bentry) != 2
+                    or not isinstance(bentry[0], str)
+                    or not 1 <= len(bentry[0]) <= 16
+                    or any(ch not in "0123456789abcdef" for ch in bentry[0])
+                    or not isinstance(bentry[1], list)
+                    or len(bentry[1]) > 3
+                    or any(
+                        not isinstance(d, str)
+                        or not 1 <= len(d) <= 16
+                        or any(ch not in "0123456789abcdef" for ch in d)
+                        for d in bentry[1]
+                    )
+                ):
+                    raise ValueError("invalid blocked_summary entry")
+                parsed_bsum.append((bentry[0], tuple(str(d) for d in bentry[1])))
+            if (
+                not isinstance(aready_raw, list)
+                or len(aready_raw) > 8
+                or any(
+                    not isinstance(tid, str)
+                    or not 1 <= len(tid) <= 16
+                    or any(ch not in "0123456789abcdef" for ch in tid)
+                    for tid in aready_raw
+                )
+            ):
+                raise ValueError("invalid actionable_ready summary")
+            obj.blocked_count = bc_raw
+            obj.blocked_summary = tuple(parsed_bsum)
+            if aready_raw:
+                obj.actionable_ready = tuple(str(tid)[:8] for tid in aready_raw)
         return obj
 
     @classmethod
@@ -723,6 +802,7 @@ class TaskRePromptHookBridge:
         """Strictly read-only immutable view; never mutates epochs, outbox, or inbox."""
         critical_depth: int | None = None
         critical_ready: tuple[tuple[str, int, int], ...] = ()
+        blocked_count: int | None
         if ledger is not None:
             ready = ledger.ready_items(max_fanout=max_fanout)
             blocked = ledger.blocked_dependencies()
@@ -762,9 +842,14 @@ class TaskRePromptHookBridge:
                 critical_ready = ()
         else:
             active_ids = ()
-            ready_ids = tuple(k[:8] for k in self.previous_ready[:max_fanout])
-            blocked_summary = ()
-            blocked_count = 0
+            ordered_ready = (
+                self.actionable_ready
+                or tuple(tid for tid, _, _ in self.critical_ready)
+                or self.previous_ready
+            )
+            ready_ids = tuple(k[:8] for k in ordered_ready[:max_fanout])
+            blocked_summary = self.blocked_summary[:3]
+            blocked_count = self.blocked_count
             critical_depth = self.critical_depth
             critical_ready = self.critical_ready[:max_fanout]
         safe_cmds: list[tuple[str, int]] = []
@@ -828,7 +913,8 @@ def format_actionable_next_panel(
         "Sonder actionable next",
         "Active " + (", ".join(view.active_ids) or "none"),
         "Ready " + (", ".join(view.ready_ids) or "none"),
-        f"Blocked {view.blocked_count}" + (f" | {blocked_part}" if blocked_part else ""),
+        f"Blocked {'unknown' if view.blocked_count is None else view.blocked_count}"
+        + (f" | {blocked_part}" if blocked_part else ""),
         "Dispatch wave " + (",".join(view.dispatch_wave) or "none"),
         "P6 " + cmds_part,
         f"Watches {view.watch_count}" + (f" | {', '.join(view.watch_ids)}" if view.watch_ids else ""),

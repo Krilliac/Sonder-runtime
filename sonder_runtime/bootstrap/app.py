@@ -773,6 +773,48 @@ def build_application(
     # Provider-neutral context planning is part of the live application graph;
     # hardware measurements remain an explicit adapter input at call time.
     context_planning = ContextPlanningFacade()
+    if config is not None and config.state.workspace_roots:
+        try:
+            from sonder_runtime.adapters.filesystem.incremental_context_packer import (
+                IncrementalContextPacker,
+                PackScope,
+                default_redaction_policy,
+            )
+            from sonder_runtime.adapters.filesystem.speculative_turn_prepacker import (
+                SpeculativeTurnPrepacker,
+            )
+            from sonder_runtime.application.ports.speculative_turn_prepacker import (
+                PackScope as PrepackScope,
+            )
+
+            _ws_root = Path(config.state.workspace_roots[0]).resolve()
+            if _ws_root.is_dir():
+                _bootstrap_scope = PackScope(
+                    account="local",
+                    project=str(_ws_root),
+                    session="bootstrap",
+                    prefix_identity="bootstrap-v1",
+                )
+                context_planning.bind_incremental_packer(
+                    _bootstrap_scope,
+                    IncrementalContextPacker(_ws_root, _bootstrap_scope),
+                )
+                context_planning.set_default_incremental_scope(
+                    _bootstrap_scope,
+                    policy=default_redaction_policy(epoch=1),
+                )
+                _prepack_scope = PrepackScope(
+                    account="local",
+                    project=str(_ws_root),
+                    session="bootstrap",
+                    prefix_identity="bootstrap-v1",
+                )
+                context_planning.bind_prepacker(
+                    _prepack_scope,
+                    SpeculativeTurnPrepacker(_ws_root, _prepack_scope, link_domain_closed=False),
+                )
+        except (OSError, ValueError):
+            logger.debug("optional incremental context packer binding skipped", exc_info=True)
     session_repository: SQLiteSessionRepository | None = None
     canonical_session_capture: SessionCaptureService | None = session_capture_service
     compaction_service: SessionCompactionService | None = None
@@ -951,6 +993,17 @@ def build_application(
         if family not in worker_families:
             raise ValueError(f"unknown worker family: {family!r}")
         journal = get_worker_effect_journal()
+        integrity = journal.inspect_chain_integrity()
+        if integrity["valid"] is not True:
+            logger.error(
+                "worker effect journal integrity check failed: code=%s seq=%s head=%s",
+                integrity["diagnostic_code"],
+                integrity["first_broken_seq"],
+                integrity["inspected_head"],
+            )
+            raise RuntimeError(
+                f"worker effect journal integrity check failed: {integrity['diagnostic_code']}"
+            )
         worker_id = worker_id_for(family)
         claim_node_shared_run(run_id, worker_id)
         return AuthenticatedWorkerBinding(
@@ -959,6 +1012,12 @@ def build_application(
         )
 
     worker_effect_reconciliation_report = None
+
+    def recover_worker_effects(run_id: str, *, live_workers: dict[str, int], max_records: int = 100):
+        """Verified worker recovery requiring a fresh hash-chain check before claiming integrity."""
+        return get_worker_effect_journal().recover_verified(
+            run_id, live_workers=live_workers, max_records=max_records
+        )
 
     def reconcile_worker_effects(**limits):
         """Bounded verifier reconciliation of unresolved worker effects.
@@ -983,6 +1042,17 @@ def build_application(
             worker_effect_reconciliation_report = StartupReconciliationReport()
             return worker_effect_reconciliation_report
         journal = get_worker_effect_journal()
+        integrity = journal.inspect_chain_integrity()
+        if integrity["valid"] is not True:
+            logger.error(
+                "worker effect journal integrity check failed: code=%s seq=%s head=%s",
+                integrity["diagnostic_code"],
+                integrity["first_broken_seq"],
+                integrity["inspected_head"],
+            )
+            raise RuntimeError(
+                f"worker effect journal integrity check failed: {integrity['diagnostic_code']}"
+            )
         from ..adapters.persistence.worker_effect_hosts import host_lease
 
         lease = host_lease(state_path("worker-effects.db", "SONDER_WORKER_EFFECTS_DB"))
@@ -1673,6 +1743,7 @@ def build_application(
             return delegation
 
     def close_delegation(timeout=None):
+        context_planning.close_incremental_resources()
         nonlocal delegation_closed
         timeout = 5 if timeout is None else max(0, timeout)
         started = monotonic()
@@ -2291,6 +2362,7 @@ def build_application(
         process_job_provider=get_process_job_provider,
         job_recovery=recover_jobs,
         worker_effect_reconciliation=reconcile_worker_effects,
+        worker_effect_recovery=recover_worker_effects,
         workflow_engine=get_workflow_engine,
         agent_registry=get_agent_registry,
         config=config,
