@@ -20,6 +20,7 @@ from sonder_runtime.bootstrap import generic_agent_dispatch as _generic_agent_di
 from sonder_runtime.domain.agents.delegation import DELEGATION_TOOLS
 from sonder_runtime.domain.chat_tools import (
     CORE_CHAT_TOOL_DEFINITIONS,
+    ORRERY_PURE_DISCOVERY_TOOLS,
     ChatToolRecord,
     chat_tools_payload,
     preview_tool_arguments,
@@ -389,7 +390,22 @@ def _model_supports_tools(server: Any, model: str) -> bool:
         return False
     try:
         records = records_fn()
-        return any(bool(has_cap_fn(c, "tools", records)) for c in candidates)
+        if any(bool(has_cap_fn(c, "tools", records)) for c in candidates):
+            return True
+        configured_backend = str(os.environ.get("SONDER_MODEL_BACKEND", "") or "").strip().lower()
+        if configured_backend in {"sonder-inference", "sonder_inference"} and isinstance(records, Mapping):
+            for rec_name, rec_val in records.items():
+                if _model_lookup_key(rec_name) not in keys or not isinstance(rec_val, Mapping):
+                    continue
+                sonder_ext = rec_val.get("sonder")
+                if not isinstance(sonder_ext, Mapping):
+                    continue
+                if sonder_ext.get("tool_calling") is True:
+                    return True
+                features = sonder_ext.get("features")
+                if isinstance(features, Mapping) and features.get("tool_calling") is True:
+                    return True
+        return False
     except Exception:
         return False
 
@@ -492,7 +508,7 @@ def _plan_allows_tool(permission_policy: Any, name: str) -> bool:
     try:
         decision = permission_policy.decide(name, interactive=False, record=False)
         if (
-            name == "tool_search"
+            name in ORRERY_PURE_DISCOVERY_TOOLS
             and getattr(decision, "risk", "") == "unclassified"
             and getattr(decision, "source", "") in {"unclassified", "mode"}
         ):

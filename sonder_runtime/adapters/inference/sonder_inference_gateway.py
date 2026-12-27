@@ -188,7 +188,13 @@ from .si_infill import (
     parse_infill_response,
     suffix_unsupported,
 )
-from .si_response_meta import WarningDeduper, complete_counts_from_total, parse_si_meta
+from .si_response_meta import (
+    WarningDeduper,
+    complete_counts_from_total,
+    has_empty_content_at_length_signal,
+    parse_si_meta,
+    resolve_empty_content_at_length_text,
+)
 from .sse_stream import StreamErrorEvent, post_streaming, stall_limits
 from .telemetry import from_openai_compatible
 
@@ -5991,6 +5997,60 @@ class SonderInferenceGateway(OpenAICompatibleGateway):
             raise InvalidInput("no OllamaWorkerPool is attached to SonderInferenceGateway")
         return pool.register_worker(origin, allow_remote=allow_remote, refresh=refresh)
 
+    def tool_capable_models(self) -> tuple[str, ...]:
+        """Return model ids known to support native tool calling without blocking I/O."""
+        flag = _native_tools_flag(self._env)
+        if flag == "off":
+            return ()
+        with self._lock:
+            snap = self._health_cache
+        candidates: set[str] = set()
+        tier_models: set[str] = set()
+        try:
+            for tier_model in self.served_tier_models().get(PROVIDER_ID, {}).values():
+                if isinstance(tier_model, str) and tier_model.strip():
+                    cleaned = tier_model.strip()
+                    candidates.add(cleaned)
+                    tier_models.add(cleaned)
+        except Exception:  # noqa: BLE001 - discovery metadata never fails
+            pass
+        env_map = self._env if self._env is not None else os.environ
+        env_model = str(env_map.get("SONDER_INFERENCE_MODEL", "") or "").strip()
+        if env_model:
+            candidates.add(env_model)
+        try:
+            cfg_model = str(self.settings().model or "").strip()
+            if cfg_model:
+                candidates.add(cfg_model)
+        except Exception:  # noqa: BLE001 - discovery metadata never fails
+            pass
+        if snap is not None and isinstance(snap.document, Mapping):
+            raw_default = snap.document.get("default_model")
+            if isinstance(raw_default, str) and raw_default.strip():
+                candidates.add(raw_default.strip())
+            raw_models = snap.document.get("models")
+            if isinstance(raw_models, list):
+                for item in raw_models:
+                    if isinstance(item, Mapping):
+                        for key in ("id", "name"):
+                            val = item.get(key)
+                            if isinstance(val, str) and val.strip():
+                                candidates.add(val.strip())
+                                break
+        if snap is None or snap.document is None:
+            if flag != "on":
+                return ()
+            if tier_models:
+                candidates.add("sonder")
+            return tuple(sorted(candidates))
+        supported: set[str] = set()
+        for model_name in candidates:
+            if native_tools_supported(snap.document, model=model_name, env=self._env):
+                supported.add(model_name)
+        if supported & tier_models:
+            supported.add("sonder")
+        return tuple(sorted(supported))
+
     def unified_worker_status(
         self,
         *,
@@ -6062,6 +6122,16 @@ class SonderInferenceGateway(OpenAICompatibleGateway):
                 raw_models = gw_row.get("models")
                 if isinstance(raw_models, list):
                     available_models.update(str(m) for m in raw_models if m)
+                raw_supports = gw_row.get("supports_tools")
+                if isinstance(raw_supports, Mapping):
+                    for m_name, is_supported in raw_supports.items():
+                        if is_supported and isinstance(m_name, str) and m_name.strip():
+                            tool_capable_models.add(m_name.strip())
+                if gw_row.get("tool_calling") is True and isinstance(raw_models, list):
+                    tool_capable_models.update(
+                        str(m).strip() for m in raw_models if isinstance(m, str) and m.strip()
+                    )
+        tool_capable_models.update(self.tool_capable_models())
 
         return {
             "worker_count": len(unified_workers),
@@ -7280,7 +7350,8 @@ class SonderInferenceGateway(OpenAICompatibleGateway):
         )
         repaired = False
         if (empty_length and think is None
-                and thinking_supported(snap.document, self._env)
+                and (thinking_supported(snap.document, self._env)
+                     or has_empty_content_at_length_signal(si_meta, message))
                 and (live is None or not live.generated and not live.cancelled)):
             # The model used its entire cap on private reasoning. No answer
             # reached the caller, so one non-thinking retry can recover it.
@@ -7313,6 +7384,7 @@ class SonderInferenceGateway(OpenAICompatibleGateway):
                 )
                 response_logprobs = _extract_response_logprobs(data)
                 repaired = True
+        used_empty_length_fallback = False
         if tool_calls:
             choices = data.get("choices")
             choice = choices[0] if isinstance(choices, list) and choices else None
@@ -7325,7 +7397,25 @@ class SonderInferenceGateway(OpenAICompatibleGateway):
             else:
                 raise DependencyUnavailable("sonder-inference returned invalid message content")
         else:
-            text = require_model_text(self._extract_text(data))
+            choices = data.get("choices")
+            choice = choices[0] if isinstance(choices, list) and choices else None
+            message = choice.get("message") if isinstance(choice, dict) else None
+            finish_now = choice.get("finish_reason") if isinstance(choice, dict) else None
+            raw_content = message.get("content") if isinstance(message, dict) else None
+            if raw_content is None or isinstance(raw_content, str):
+                candidate_text, used_empty_length_fallback = resolve_empty_content_at_length_text(
+                    raw_content if isinstance(raw_content, str) else "",
+                    finish_reason=finish_now,
+                    si_meta=si_meta,
+                    message=message,
+                    env=self._env,
+                )
+            else:
+                candidate_text = ""
+            if used_empty_length_fallback:
+                text = require_model_text(candidate_text)
+            else:
+                text = require_model_text(self._extract_text(data))
         usage = data.get("usage")
         if usage is None:
             usage = {}
@@ -7373,6 +7463,7 @@ class SonderInferenceGateway(OpenAICompatibleGateway):
             ("tool_call_count", len(tool_calls) if tool_calls else None),
             ("logprobs_tokens", len(lp_content) if isinstance(lp_content, list) else None),
             ("empty_length_recovered", True if repaired else None),
+            ("empty_length_fallback_note", True if used_empty_length_fallback else None),
         ) if value is not None}
         # The public activity projection retains summary, while the owning
         # span also gets structured measurements. Never attach response text.

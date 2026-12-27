@@ -1733,7 +1733,7 @@ def parse_response_document(document: object) -> ResponsesResult:
     else:
         raise DependencyUnavailable("sonder-inference /v1/responses 'output_text' must be a string")
 
-    return ResponsesResult(
+    result = ResponsesResult(
         id=resp_id,
         object="response",
         created_at=created_at,
@@ -1748,6 +1748,11 @@ def parse_response_document(document: object) -> ResponsesResult:
         logprobs=tuple(collected_logprobs),
         sonder=sonder,
     )
+    if result.status == "completed" and result.has_function_calls:
+        for call in result.function_calls:
+            if call.status == "completed":
+                call.parsed_arguments()
+    return result
 
 
 def _parse_sse_frame(event_name: str, data_text: str) -> ResponsesStreamEvent:

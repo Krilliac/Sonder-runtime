@@ -127,9 +127,57 @@ class WarningDeduper:
             return False
 
 
+EMPTY_CONTENT_AT_LENGTH_NOTE = (
+    "[Sonder note: generation reached max_tokens during reasoning before final content "
+    "was emitted; increase max_tokens or set think=false.]"
+)
+
+
+def has_empty_content_at_length_signal(
+    si_meta: SiResponseMeta | None,
+    message: object,
+) -> bool:
+    """Return True when SI flagged ``empty_content_at_length`` or emitted reasoning text."""
+    if si_meta is not None and "empty_content_at_length" in si_meta.warnings:
+        return True
+    if isinstance(message, Mapping):
+        reasoning = message.get("reasoning_content")
+        if isinstance(reasoning, str) and bool(reasoning.strip()):
+            return True
+    return False
+
+
+def resolve_empty_content_at_length_text(
+    extracted: str,
+    *,
+    finish_reason: object,
+    si_meta: SiResponseMeta | None,
+    message: object,
+    env: Mapping[str, str] | None = None,
+) -> tuple[str, bool]:
+    """Return ``(text, used_fallback)`` for reasoning-only ``finish_reason='length'`` replies."""
+    if extracted.strip():
+        return extracted, False
+    if finish_reason == "length" and has_empty_content_at_length_signal(si_meta, message):
+        eff_env = env if env is not None else {}
+        strict = str(eff_env.get("SONDER_STRICT_EMPTY_LENGTH", "")).strip().lower()
+        if strict in ("1", "true", "yes"):
+            return extracted, False
+        mode = str(eff_env.get("SONDER_EMPTY_LENGTH_FALLBACK", "")).strip().lower()
+        if mode == "reasoning" and isinstance(message, Mapping):
+            reasoning = message.get("reasoning_content")
+            if isinstance(reasoning, str) and reasoning.strip():
+                return f"{EMPTY_CONTENT_AT_LENGTH_NOTE}\n\n{reasoning.strip()}", True
+        return EMPTY_CONTENT_AT_LENGTH_NOTE, True
+    return extracted, False
+
+
 __all__ = [
+    "EMPTY_CONTENT_AT_LENGTH_NOTE",
     "SiResponseMeta",
     "WarningDeduper",
     "complete_counts_from_total",
+    "has_empty_content_at_length_signal",
     "parse_si_meta",
+    "resolve_empty_content_at_length_text",
 ]

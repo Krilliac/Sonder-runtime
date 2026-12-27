@@ -43,7 +43,7 @@ READ_ONLY_TOOLS = frozenset({
     "build_fix_result", "crash_triage", "profile_digest", "debug_run_result",
     "process_list", "process_memory_risk_inspect", "approximate_location_lookup",
     "compute_status", "compute_artifact_fetch", "tool_search", "reference_search",
-    "load_skill",
+    "load_skill", "generate_thinking", "final", "docs", "clock_now",
 })
 
 _ALIASES = {
@@ -62,6 +62,7 @@ _PARALLEL_READS = frozenset({
     "code_graph", "diff_semantic", "citation_audit",
     "fact_cross_check", "consistency_check", "plan_fallback", "runtime_resilience_check",
     "prompt_shield", "error_diagnose", "code_audit", "data_transform", "output_digest",
+    "generate_thinking", "final", "docs", "clock_now",
 })
 _LOCAL_READS = _PARALLEL_READS | frozenset({
     "symbol_verify",

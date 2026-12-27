@@ -14,7 +14,13 @@ from sonder_runtime.application.agents.delegation_runtime import can_delegate
 from sonder_runtime.application.chat.tool_loop import _accepts_kwarg
 from sonder_runtime.domain.agents.delegation import DELEGATION_TOOLS
 from sonder_runtime.domain.agents.tool_help import match_catalog_tools, tool_help_text
-from sonder_runtime.domain.chat_tools import catalog_entry_to_ollama_tool, tool_backend_label
+from sonder_runtime.domain.chat_tools import (
+    catalog_entry_to_ollama_tool,
+    run_clock_now_tool,
+    run_final_tool,
+    run_generate_thinking_tool,
+    tool_backend_label,
+)
 from sonder_runtime.domain.cloud_access import LEGACY_ERROR_PREFIX, has_legacy_error_prefix
 
 
@@ -123,7 +129,7 @@ class ChatRunBackend:
     def resolve_catalog_tool(self, tool_name: str) -> dict[str, Any] | None:
         """Return a sanitized OpenAI/Ollama schema if ``tool_name`` is permitted in the catalog."""
         name = str(tool_name or "").strip().lstrip("/")
-        if not name or name in {"tool_search", "tool_help"}:
+        if not name or name in {"tool_search", "tool_help", "docs"}:
             return None
         catalog = _filtered_catalog(
             self._catalog_provider(), self._blocked_tools, self._permission_policy,
@@ -168,6 +174,44 @@ class ChatRunBackend:
         started = time.monotonic()
         backend = self.backend_for(tool_name)
         name = str(tool_name or "").strip().lstrip("/")
+        if name == "generate_thinking":
+            return ToolExecutionResult(
+                ok=True,
+                output=run_generate_thinking_tool(args),
+                backend=backend,
+                duration_ms=int((time.monotonic() - started) * 1000),
+            )
+        if name == "final":
+            final_ok, final_output = run_final_tool(args)
+            return ToolExecutionResult(
+                ok=final_ok,
+                output=final_output,
+                backend=backend,
+                duration_ms=int((time.monotonic() - started) * 1000),
+                reason="" if final_ok else final_output[:200],
+            )
+        if name == "clock_now":
+            return ToolExecutionResult(
+                ok=True,
+                output=run_clock_now_tool(args),
+                backend=backend,
+                duration_ms=int((time.monotonic() - started) * 1000),
+            )
+        if name == "docs":
+            query = str(args.get("query") or args.get("q") or "").strip()
+            raw_limit = args.get("limit")
+            try:
+                limit = int(raw_limit) if raw_limit is not None and type(raw_limit) is not bool else 6
+            except (TypeError, ValueError, OverflowError):
+                limit = 6
+            limit = max(1, min(limit, 12))
+            ok, text, _matched = self.search_catalog_tools(query=query, limit=limit)
+            return ToolExecutionResult(
+                ok=ok,
+                output=text,
+                backend=backend,
+                duration_ms=int((time.monotonic() - started) * 1000),
+            )
         if name in {"tool_search", "tool_help"}:
             query = str(args.get("query") or args.get("q") or "").strip()
             target_name = str(args.get("name") or "").strip()

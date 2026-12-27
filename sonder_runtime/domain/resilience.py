@@ -300,6 +300,18 @@ _COMMON_TOOL_ALIASES: dict[str, str] = {
     "figure_out_tool": "learn_tool",
     "search_memory": "memory_search",
     "search_tools": "tool_search",
+    "read": "file_read",
+    "edit": "file_edit",
+    "tests": "test_run",
+    "run": "run_code",
+    "shell": "run_code",
+    "doc_search": "docs",
+    "search_docs": "docs",
+    "get_time": "clock_now",
+    "time_now": "clock_now",
+    "datetime_now": "clock_now",
+    "current_time": "clock_now",
+    "think_step": "generate_thinking",
 }
 
 

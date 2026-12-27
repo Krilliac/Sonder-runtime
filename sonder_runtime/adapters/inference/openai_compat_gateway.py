@@ -869,7 +869,7 @@ class ToolCallDeltaAssembler:
         forced_name: str | None = None,
     ) -> tuple[OpenAIToolCall, ...]:
         """Validate and materialize all assembled streaming tool calls."""
-        if not self._slots:
+        if self.call_count == 0:
             return ()
         return parse_openai_tool_calls(
             self.to_openai_list(), allowed_names=allowed_names, forced_name=forced_name,
@@ -911,7 +911,9 @@ class _ToolCallStreamProxy:
                 "endpoint streamed tool calls when tool calls were not allowed",
                 reason="unrequested_tool_calls",
             )
-        normalized = self._assembler.add_delta(delta)
+        normalized = self._assembler.feed_chunk(
+            {"choices": [{"delta": {"tool_calls": [delta]}}]}
+        )[0]
         if self._live is None:
             return True
         emit_fn = getattr(self._live, "emit_tool_call_delta", None)
@@ -966,7 +968,7 @@ def _stream_transport(url: str, payload: dict, headers: dict, timeout) -> dict:
     capture = _STREAM_TOOL_CAPTURE.get()
     if capture is not None:
         capture["delta_count"] = assembler.delta_count
-    if isinstance(document, dict) and assembler.delta_count > 0:
+    if isinstance(document, dict) and assembler.call_count > 0:
         choices = document.get("choices")
         if isinstance(choices, list) and choices and isinstance(choices[0], dict):
             message = choices[0].get("message")
