@@ -234,6 +234,22 @@ class TaskLedger:
             "schedule_digest": hashlib.sha256(digest_input).hexdigest(),
         }
 
+    def critical_path_projection(
+        self,
+        *,
+        account: str,
+        project: str,
+        revision: int = 0,
+        max_fanout: int = 8,
+    ) -> dict[str, object]:
+        """Return an additive critical-path ranked projection without altering legacy schema."""
+        from .task_critical_path import TaskCriticalPathAnalyzer, TaskScope
+
+        scope = TaskScope(account=account, project=project, goal=self.goal_id)
+        analyzer = TaskCriticalPathAnalyzer(scope)
+        projection = analyzer.analyze(scope, self, revision=revision)
+        return projection.to_dict(max_fanout=max_fanout)
+
 
 def build_task_ledger(
     goal_id: str,

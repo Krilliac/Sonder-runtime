@@ -244,6 +244,20 @@ _legacy_runtime = None
 server = _LegacyRuntimeProxy()
 
 
+def _try_active_task_ledger(srv, *, project=""):
+    """Safely probe ``active_task_ledger`` across ``_LegacyRuntimeProxy``."""
+    try:
+        ledger_getter = getattr(srv, "active_task_ledger", None)
+    except (AttributeError, DependencyUnavailable):
+        return None
+    if not callable(ledger_getter):
+        return None
+    try:
+        return ledger_getter(project=project)
+    except Exception:
+        return None
+
+
 def configure_legacy_runtime(runtime):
     """Inject the runtime used by all REPL commands.
 
@@ -2237,7 +2251,7 @@ _TODO_ID_USAGE = {
 }
 _TODO_KNOWN_ACTIONS = frozenset(_TODO_ID_USAGE) | {
     "list", "ls", "add", "create", "new", "plan", "progress", "status",
-    "depend", "dep", "blockedby",
+    "depend", "dep", "blockedby", "next", "--next",
 }
 _MCP_ACTIONS = frozenset({"status", "show", "audit", "list", "refresh", "external", "help", "?"})
 
@@ -5264,7 +5278,8 @@ def main(*, machine_output=False):
                         if text.lower() in ("--next", "next"):
                             from sonder_runtime.domain.security.redaction import redact_text
 
-                            snap = reprompt_service.actionable_next_snapshot()
+                            active_ledger = _try_active_task_ledger(server, project=project)
+                            snap = reprompt_service.actionable_next_snapshot(ledger=active_ledger)
                             panel = str(snap.get("panel") or "Sonder actionable next\nStatus unavailable")
                             _emit(redact_text(panel))
                         elif not text or text.lower() in ("list", "ls"):
@@ -5443,11 +5458,31 @@ def main(*, machine_output=False):
                                     _emit(f"no prediction at index {parsed_next.index} ({len(preds)} available)")
                                 else:
                                     dag_ready = tuple(reprompt_service.dag_status().get("ready") or ())
+                                    cp_proj = None
+                                    active_ledger = _try_active_task_ledger(server, project=project)
+                                    if active_ledger is not None:
+                                        try:
+                                            from sonder_runtime.domain.task_critical_path import (
+                                                TaskCriticalPathAnalyzer,
+                                                TaskScope,
+                                            )
+
+                                            cp_scope = TaskScope(
+                                                account="local",
+                                                project=str(project or "default"),
+                                                goal=str(getattr(active_ledger, "goal_id", "") or "default"),
+                                            )
+                                            cp_proj = TaskCriticalPathAnalyzer(cp_scope).analyze(
+                                                cp_scope, active_ledger, revision=0
+                                            )
+                                        except Exception:
+                                            cp_proj = None
                                     slot_targets = next_svc.rank_target_slots(
                                         ctx_next,
                                         limit=5,
                                         ready_nodes=dag_ready,
                                         workspace=ws_sig,
+                                        critical_path_projection=cp_proj,
                                     )
                                     _emit(
                                         _next_prompt_facade.render_prediction_preview(

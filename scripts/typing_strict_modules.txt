@@ -4,6 +4,7 @@ sonder_runtime/__init__.py
 sonder_runtime/adapters/__init__.py
 sonder_runtime/adapters/accelerators/__init__.py
 sonder_runtime/adapters/accelerators/gpu_probe.py
+sonder_runtime/adapters/accelerators/igpu_canary_preflight.py
 sonder_runtime/adapters/accelerators/igpu_isolation_guard.py
 sonder_runtime/adapters/accelerators/inventory.py
 sonder_runtime/adapters/accelerators/npu/__init__.py
@@ -65,6 +66,7 @@ sonder_runtime/adapters/fanout_execution.py
 sonder_runtime/adapters/fanout_synthesis.py
 sonder_runtime/adapters/filesystem/__init__.py
 sonder_runtime/adapters/filesystem/atomic_json.py
+sonder_runtime/adapters/filesystem/incremental_context_packer.py
 sonder_runtime/adapters/filesystem/links.py
 sonder_runtime/adapters/filesystem/operator_only_paths.py
 sonder_runtime/adapters/filesystem/path_aliases.py
@@ -512,6 +514,8 @@ sonder_runtime/application/prediction/next_prompt_service.py
 sonder_runtime/application/preferences/__init__.py
 sonder_runtime/application/preflight/__init__.py
 sonder_runtime/application/preflight/use_cases.py
+sonder_runtime/application/projects/__init__.py
+sonder_runtime/application/projects/play_service.py
 sonder_runtime/application/promotion/__init__.py
 sonder_runtime/application/protocol/__init__.py
 sonder_runtime/application/protocol/client_schema.py
@@ -879,6 +883,8 @@ sonder_runtime/domain/session_ref.py
 sonder_runtime/domain/skills/__init__.py
 sonder_runtime/domain/speculation_policy.py
 sonder_runtime/domain/strategy/__init__.py
+sonder_runtime/domain/symbol_reranker.py
+sonder_runtime/domain/task_critical_path.py
 sonder_runtime/domain/testing/__init__.py
 sonder_runtime/domain/tier_names.py
 sonder_runtime/domain/token_bucket.py

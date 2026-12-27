@@ -161,9 +161,11 @@ class ActionableNextView:
     watch_ids: tuple[str, ...]
     watch_count: int
     epochs: tuple[int, int, int]
+    critical_depth: int | None = None
+    critical_ready: tuple[tuple[str, int, int], ...] = ()
 
     def to_redacted_dict(self) -> dict[str, object]:
-        return {
+        payload: dict[str, object] = {
             "active": list(self.active_ids),
             "ready": list(self.ready_ids),
             "blocked_count": self.blocked_count,
@@ -180,6 +182,13 @@ class ActionableNextView:
                 "cancel_epoch": self.epochs[2],
             },
         }
+        if self.critical_depth is not None:
+            payload["critical_depth"] = self.critical_depth
+            payload["critical_ready"] = [
+                {"task": tid, "total_slack": slack, "unblocks_count": unblocks}
+                for tid, slack, unblocks in self.critical_ready
+            ]
+        return payload
 
 
 class TaskRePromptHookBridge:
@@ -200,6 +209,8 @@ class TaskRePromptHookBridge:
         self.inbox: dict[int, WakeupDelivery] = {}
         self.superseded: set[int] = set()
         self.discarded_stale = 0
+        self.critical_depth: int | None = None
+        self.critical_ready: tuple[tuple[str, int, int], ...] = ()
 
     @property
     def epochs(self) -> tuple[int, int, int]:
@@ -240,6 +251,8 @@ class TaskRePromptHookBridge:
         self.revision = -1
         self.previous.clear()
         self.previous_ready = ()
+        self.critical_depth = None
+        self.critical_ready = ()
 
     def sync_recovery_epochs(self, root_epoch: int, dag_epoch: int, cancel_epoch: int) -> None:
         """Advance epochs on journal recovery, preserving only still-live entries."""
@@ -391,6 +404,31 @@ class TaskRePromptHookBridge:
         self.previous = states
         self.previous_ready = ready
         self.revision = revision
+        try:
+            from sonder_runtime.domain.task_critical_path import (
+                TaskCriticalPathAnalyzer,
+                TaskLedgerProtocol,
+                TaskScope,
+            )
+
+            goal_id = str(getattr(ledger, "goal_id", "") or self.project_key)
+            scope = TaskScope(account="local", project=self.project_key, goal=goal_id)
+            proj = TaskCriticalPathAnalyzer(scope).analyze(
+                scope, cast(TaskLedgerProtocol, ledger), revision=revision
+            )
+            self.critical_depth = proj.critical_depth
+            ranked_ids = proj.ready_items(max_fanout=8)
+            self.critical_ready = tuple(
+                (
+                    _opaque(tid)[:8],
+                    proj.metrics(tid).total_slack,
+                    proj.metrics(tid).unblocks_count,
+                )
+                for tid in ranked_ids
+            )
+        except Exception:
+            self.critical_depth = None
+            self.critical_ready = ()
         for pending in (*self.outbox, *self.inbox.values()):
             if self._current(pending) and not self._relevant(pending):
                 self.superseded.add(pending.delivery_id)
@@ -474,7 +512,7 @@ class TaskRePromptHookBridge:
                 item.command,
             ]
 
-        return [
+        payload: list[object] = [
             SCHEMA_VERSION,
             self.project_key,
             self.root_epoch,
@@ -494,6 +532,12 @@ class TaskRePromptHookBridge:
             self.discarded_stale,
             sorted(self.superseded),
         ]
+        if self.critical_depth is not None:
+            payload.append([
+                self.critical_depth,
+                [[tid, slack, unblocks] for tid, slack, unblocks in self.critical_ready[:8]],
+            ])
+        return payload
 
     def dump(self) -> str:
         raw = json.dumps(self.to_payload(), separators=(",", ":"), sort_keys=True, allow_nan=False)
@@ -503,7 +547,7 @@ class TaskRePromptHookBridge:
 
     @classmethod
     def from_payload(cls, value: object) -> TaskRePromptHookBridge:
-        if not isinstance(value, list) or len(value) != 15 or value[0] != SCHEMA_VERSION:
+        if not isinstance(value, list) or len(value) not in (15, 16) or value[0] != SCHEMA_VERSION:
             raise ValueError("unsupported task_hooks checkpoint")
         data = cast(list[object], value)
         obj = cls.__new__(cls)
@@ -604,6 +648,36 @@ class TaskRePromptHookBridge:
         live = set(obj.inbox) | {item.delivery_id for item in obj.outbox}
         if not obj.superseded <= live or retired != sorted(obj.superseded):
             raise ValueError("invalid retired identifier")
+        obj.critical_depth = None
+        obj.critical_ready = ()
+        if len(data) == 16:
+            cp_raw = data[15]
+            if (
+                not isinstance(cp_raw, list)
+                or len(cp_raw) != 2
+                or type(cp_raw[0]) is not int
+                or not 0 <= cp_raw[0] <= MAX_TASKS
+                or not isinstance(cp_raw[1], list)
+                or len(cp_raw[1]) > 8
+            ):
+                raise ValueError("invalid critical path summary")
+            parsed_ready: list[tuple[str, int, int]] = []
+            for entry in cp_raw[1]:
+                if (
+                    not isinstance(entry, list)
+                    or len(entry) != 3
+                    or not isinstance(entry[0], str)
+                    or not 1 <= len(entry[0]) <= 16
+                    or any(ch not in "0123456789abcdef" for ch in entry[0])
+                    or type(entry[1]) is not int
+                    or not 0 <= entry[1] <= MAX_TASKS
+                    or type(entry[2]) is not int
+                    or not 0 <= entry[2] <= MAX_TASKS
+                ):
+                    raise ValueError("invalid critical path entry")
+                parsed_ready.append((entry[0], entry[1], entry[2]))
+            obj.critical_depth = cp_raw[0]
+            obj.critical_ready = tuple(parsed_ready)
         return obj
 
     @classmethod
@@ -631,6 +705,8 @@ class TaskRePromptHookBridge:
         max_fanout: int = 8,
     ) -> ActionableNextView:
         """Strictly read-only immutable view; never mutates epochs, outbox, or inbox."""
+        critical_depth: int | None = None
+        critical_ready: tuple[tuple[str, int, int], ...] = ()
         if ledger is not None:
             ready = ledger.ready_items(max_fanout=max_fanout)
             blocked = ledger.blocked_dependencies()
@@ -642,11 +718,39 @@ class TaskRePromptHookBridge:
                 for tid, deps in sorted(blocked.items())[:3]
             )
             blocked_count = len(blocked)
+            try:
+                from sonder_runtime.domain.task_critical_path import (
+                    TaskCriticalPathAnalyzer,
+                    TaskLedgerProtocol,
+                    TaskScope,
+                )
+
+                goal_id = str(getattr(ledger, "goal_id", "") or self.project_key)
+                scope = TaskScope(account="local", project=self.project_key, goal=goal_id)
+                proj = TaskCriticalPathAnalyzer(scope).analyze(
+                    scope, cast(TaskLedgerProtocol, ledger), revision=0
+                )
+                critical_depth = proj.critical_depth
+                ranked_ids = proj.ready_items(max_fanout=max_fanout)
+                ready_ids = tuple(_opaque(tid)[:8] for tid in ranked_ids)
+                critical_ready = tuple(
+                    (
+                        _opaque(tid)[:8],
+                        proj.metrics(tid).total_slack,
+                        proj.metrics(tid).unblocks_count,
+                    )
+                    for tid in ranked_ids
+                )
+            except Exception:
+                critical_depth = None
+                critical_ready = ()
         else:
             active_ids = ()
             ready_ids = tuple(k[:8] for k in self.previous_ready[:max_fanout])
             blocked_summary = ()
             blocked_count = 0
+            critical_depth = self.critical_depth
+            critical_ready = self.critical_ready[:max_fanout]
         safe_cmds: list[tuple[str, int]] = []
         for action, slot in p6_commands[:3]:
             if action in COMMANDS and type(slot) is int and 0 <= slot <= 2047:
@@ -662,6 +766,8 @@ class TaskRePromptHookBridge:
             watch_ids=watch_ids,
             watch_count=len(self.watches),
             epochs=self.epochs,
+            critical_depth=critical_depth,
+            critical_ready=critical_ready,
         )
 
 
@@ -710,8 +816,15 @@ def format_actionable_next_panel(
         "Dispatch wave " + (",".join(view.dispatch_wave) or "none"),
         "P6 " + cmds_part,
         f"Watches {view.watch_count}" + (f" | {', '.join(view.watch_ids)}" if view.watch_ids else ""),
-        "Commands /tasks --next | /next | /reprompt | /watch",
     ]
+    if view.critical_depth is not None:
+        cp_part = ", ".join(
+            f"{tid}(s={slack},u={unblocks})" for tid, slack, unblocks in view.critical_ready[:4]
+        )
+        rows.append(
+            f"Critical depth={view.critical_depth}" + (f" | {cp_part}" if cp_part else "")
+        )
+    rows.append("Commands /tasks --next | /next | /reprompt | /watch")
     return "\n".join(rows)
 
 

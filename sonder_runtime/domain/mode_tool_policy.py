@@ -86,6 +86,53 @@ def _names(values: Iterable[str], label: str) -> frozenset[str]:
     return result
 
 
+def project_capabilities_for_mode(
+    mode: AgentMode | str,
+    tool_classifications: Mapping[str, str],
+    *,
+    allowed_tools: Iterable[str] | None = None,
+) -> dict[str, object]:
+    """Project typed tool-registry classifications & principal permissions by mode.
+
+    Every tool must be classified strictly as ``"read_only"`` or ``"mutating"``.
+    Unclassified or unknown tools fail closed (``ValueError``). Dispatch-time
+    authorization remains mandatory and independent of this view.
+    """
+    if not isinstance(tool_classifications, Mapping):
+        raise ValueError("tool_classifications must be a mapping")
+    read_only: set[str] = set()
+    mutating: set[str] = set()
+    for name, classification in tool_classifications.items():
+        if not isinstance(name, str) or not name.strip():
+            raise ValueError("tool classification contains invalid tool name")
+        if classification == "read_only":
+            read_only.add(name)
+        elif classification == "mutating":
+            mutating.add(name)
+        else:
+            raise ValueError(f"unclassified or invalid tool category for '{name}'")
+    if allowed_tools is None:
+        selected_tools = frozenset(tool_classifications)
+    else:
+        selected_tools = _names(allowed_tools, "allowed_tools")
+        unknown = selected_tools - frozenset(tool_classifications)
+        if unknown:
+            raise ValueError(f"unclassified tool(s) in allowed_tools: {sorted(unknown)[0]}")
+    policy = project_mode_tool_policy(
+        mode,
+        selected_tools,
+        read_only_tools=read_only,
+        mutating_tools=mutating,
+    )
+    payload = policy.to_dict()
+    payload["available_tools"] = list(policy.available_tools())
+    return payload
+
+
 __all__ = [
-    "AgentMode", "ModeToolPolicy", "ToolDisposition", "project_mode_tool_policy",
+    "AgentMode",
+    "ModeToolPolicy",
+    "ToolDisposition",
+    "project_capabilities_for_mode",
+    "project_mode_tool_policy",
 ]

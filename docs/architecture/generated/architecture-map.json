@@ -38,13 +38,14 @@
   ],
   "layers": [
     {
-      "file_count": 566,
+      "file_count": 568,
       "name": "adapters",
       "python_files": [
         "sonder_runtime/adapters/__init__.py",
         "sonder_runtime/adapters/accelerators/__init__.py",
         "sonder_runtime/adapters/accelerators/backend_probe.py",
         "sonder_runtime/adapters/accelerators/gpu_probe.py",
+        "sonder_runtime/adapters/accelerators/igpu_canary_preflight.py",
         "sonder_runtime/adapters/accelerators/igpu_isolation_guard.py",
         "sonder_runtime/adapters/accelerators/inventory.py",
         "sonder_runtime/adapters/accelerators/npu/__init__.py",
@@ -185,6 +186,7 @@
         "sonder_runtime/adapters/filesystem/child_migration_bundle.py",
         "sonder_runtime/adapters/filesystem/durable_locks.py",
         "sonder_runtime/adapters/filesystem/file_ops.py",
+        "sonder_runtime/adapters/filesystem/incremental_context_packer.py",
         "sonder_runtime/adapters/filesystem/intent_executor.py",
         "sonder_runtime/adapters/filesystem/json_patch.py",
         "sonder_runtime/adapters/filesystem/links.py",
@@ -610,7 +612,7 @@
       ]
     },
     {
-      "file_count": 475,
+      "file_count": 477,
       "name": "application",
       "python_files": [
         "sonder_runtime/application/__init__.py",
@@ -924,6 +926,8 @@
         "sonder_runtime/application/prefix_cache_report.py",
         "sonder_runtime/application/preflight/__init__.py",
         "sonder_runtime/application/preflight/use_cases.py",
+        "sonder_runtime/application/projects/__init__.py",
+        "sonder_runtime/application/projects/play_service.py",
         "sonder_runtime/application/promotion/__init__.py",
         "sonder_runtime/application/promotion/gates.py",
         "sonder_runtime/application/protocol/__init__.py",
@@ -1204,7 +1208,7 @@
       ]
     },
     {
-      "file_count": 363,
+      "file_count": 365,
       "name": "domain",
       "python_files": [
         "sonder_runtime/domain/__init__.py",
@@ -1538,7 +1542,9 @@
         "sonder_runtime/domain/speculation_policy.py",
         "sonder_runtime/domain/strategy/__init__.py",
         "sonder_runtime/domain/strategy/models.py",
+        "sonder_runtime/domain/symbol_reranker.py",
         "sonder_runtime/domain/takeover_readiness.py",
+        "sonder_runtime/domain/task_critical_path.py",
         "sonder_runtime/domain/task_ledger.py",
         "sonder_runtime/domain/testing/__init__.py",
         "sonder_runtime/domain/testing/report.py",

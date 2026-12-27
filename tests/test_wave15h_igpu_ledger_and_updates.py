@@ -617,7 +617,8 @@ def test_update_manager_stages_remote_archive_and_enforces_security(
     msg = str(exc_info.value)
     assert "top-secret-pw" not in msg
     assert "token=xyz" not in msg
-    assert "***@mirror.example/secret.tar.gz" in msg
+    assert "secret.tar.gz" not in msg
+    assert "https://mirror.example/<redacted-path>" in msg
 
 
 def test_r2_symlink_stale_sidecar_redact_url_redos_and_win_dedupe(tmp_path: Path) -> None:
@@ -672,7 +673,7 @@ def test_r2_symlink_stale_sidecar_redact_url_redos_and_win_dedupe(tmp_path: Path
     assert updates_service._redact_url("https://user:pw@mirror.example:notaport/a") == "<invalid-url>"
     assert (
         updates_service._redact_url("https://user:pw@[2001:db8::1]:8443/pkg.tar.gz?t=1")
-        == "https://***@[2001:db8::1]:8443/pkg.tar.gz"
+        == "https://[2001:db8::1]:8443/<redacted-path>"
     )
 
     # (d) Linear-time PCI parsing on adversarial repeated ven_ input (< 50 ms).

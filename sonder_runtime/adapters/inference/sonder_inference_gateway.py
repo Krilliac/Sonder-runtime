@@ -5072,7 +5072,20 @@ class SonderInferenceGateway(OpenAICompatibleGateway):
         telemetry = from_openai_compatible({**data, "timings": timings}, with_usage=True)
         prompt_count = usage.get("prompt_tokens")
         if prompt_count is None:
-            prompt_count = timings.get("prompt_n")
+            raw_total = timings.get("prompt_total_n")
+            raw_prompt_n = timings.get("prompt_n")
+            raw_cache_n = timings.get("cache_n")
+            if type(raw_total) is int and raw_total >= 0:
+                prompt_count = raw_total
+            elif (
+                type(raw_prompt_n) is int
+                and raw_prompt_n >= 0
+                and type(raw_cache_n) is int
+                and raw_cache_n >= 0
+            ):
+                prompt_count = raw_prompt_n + raw_cache_n
+            else:
+                prompt_count = raw_prompt_n
         output_count = usage.get("completion_tokens")
         if output_count is None:
             output_count = timings.get("predicted_n")

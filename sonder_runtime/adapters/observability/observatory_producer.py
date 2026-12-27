@@ -28,6 +28,7 @@ import socket
 import sys
 import threading
 import time
+from collections.abc import Mapping
 from datetime import datetime, timezone
 from typing import TYPE_CHECKING, cast
 
@@ -41,7 +42,7 @@ from ...application.ports.telemetry_feed import (
 from ...application.ports.telemetry_sink import TelemetryEvent
 
 if TYPE_CHECKING:
-    from collections.abc import Callable, Mapping
+    from collections.abc import Callable
 
 EVENT_SCHEMA = "sonder.observatory.event/1"
 DISCOVERY_SCHEMA = "sonder.telemetry.producer/1"
@@ -58,6 +59,97 @@ TRACE_PATH = "/v1/observability/trace"
 SAMPLING_LEVEL = "metrics"
 TEXT_CAPTURE = "none"
 VOCABULARIES = {"sonder.runtime.events": 1}
+
+MAX_SAFE_MONO_NS = (1 << 53) - 1  # 9_007_199_254_740_991 (IEEE-754 safe int)
+MAX_ATTR_DEPTH = 7  # top-level attributes dict + 7 levels <= Observatory max depth 8
+MAX_ATTR_ARRAY_LEN = 128
+MAX_ATTR_KEYS = 64
+MAX_ATTR_NODES = 240  # headroom below Observatory's MAX_ATTRIBUTE_NODES = 256
+MAX_ATTR_STRING_LEN = 1024
+
+
+def clamp_attributes(attributes: Mapping[str, object]) -> dict[str, object]:
+    """Clamp event attributes to Observatory structural bounds without rejecting frames.
+
+    Counts every emitted container/scalar node *including* ``_truncated``
+    markers so the returned mapping never exceeds ``MAX_ATTR_NODES`` (<= 240,
+    safely below Observatory's 256 total-node ceiling).
+    """
+    truncated = False
+    # Reserve 1 node for the root attributes dict and 1 for an optional top-level _truncated bool.
+    budget = MAX_ATTR_NODES - 2
+    nodes = 0
+
+    def _visit(value: object, depth: int) -> object:
+        nonlocal truncated, nodes
+        if nodes >= budget:
+            truncated = True
+            return None
+        if value is None or isinstance(value, (bool, int, float)):
+            nodes += 1
+            return value
+        if isinstance(value, str):
+            nodes += 1
+            if len(value) > MAX_ATTR_STRING_LEN:
+                truncated = True
+                return value[: MAX_ATTR_STRING_LEN - 3] + "..."
+            return value
+        if isinstance(value, Mapping):
+            if depth >= MAX_ATTR_DEPTH:
+                truncated = True
+                # Only attach nested marker if budget allows both dict and bool node.
+                if nodes + 2 <= budget:
+                    nodes += 2
+                    return {"_truncated": True}
+                nodes += 1
+                return {}
+            nodes += 1
+            out: dict[str, object] = {}
+            for key, item in value.items():
+                if len(out) >= MAX_ATTR_KEYS or nodes >= budget:
+                    truncated = True
+                    break
+                sk = str(key)
+                if len(sk) > MAX_ATTR_STRING_LEN:
+                    truncated = True
+                    sk = sk[: MAX_ATTR_STRING_LEN - 3] + "..."
+                out[sk] = _visit(item, depth + 1)
+            return out
+        if isinstance(value, (list, tuple)):
+            if depth >= MAX_ATTR_DEPTH:
+                truncated = True
+                nodes += 1
+                return []
+            nodes += 1
+            if len(value) > MAX_ATTR_ARRAY_LEN:
+                truncated = True
+                slice_items = value[:MAX_ATTR_ARRAY_LEN]
+            else:
+                slice_items = value
+            arr: list[object] = []
+            for item in slice_items:
+                if nodes >= budget:
+                    truncated = True
+                    break
+                arr.append(_visit(item, depth + 1))
+            return arr
+        # Preserve non-JSON objects so json.dumps rejects and drops the event.
+        nodes += 1
+        return value
+
+    clamped: dict[str, object] = {}
+    for key, item in attributes.items():
+        if len(clamped) >= MAX_ATTR_KEYS - 1 or nodes >= budget:
+            truncated = True
+            break
+        sk = str(key)
+        if len(sk) > MAX_ATTR_STRING_LEN:
+            truncated = True
+            sk = sk[: MAX_ATTR_STRING_LEN - 3] + "..."
+        clamped[sk] = _visit(item, 1)
+    if truncated:
+        clamped["_truncated"] = True
+    return clamped
 
 
 def clamp_buffer(value: object) -> int:
@@ -195,6 +287,8 @@ class ObservatoryProducer:
         self._subscriber_dropped = 0
         self._subscribers: set[_Subscription] = set()
         self._reporting_drop = threading.local()
+        self._mono_origin: int | None = None
+        self._last_mono_ns: int = 0
 
     # -- identity ------------------------------------------------------------
 
@@ -233,7 +327,7 @@ class ObservatoryProducer:
             "task_id": event.task_id,
             "producer": self._producer_block,
             "sampling": {"level": SAMPLING_LEVEL, "sampled": True},
-            "attributes": dict(event.fields),
+            "attributes": clamp_attributes(event.fields),
         }
         text = json.dumps(body, separators=(",", ":"), allow_nan=False,
                           ensure_ascii=False)
@@ -257,15 +351,23 @@ class ObservatoryProducer:
         rest = body[1:]
         with self._cond:
             try:
-                mono_ns = int(self._monotonic_ns())
+                raw_mono = int(self._monotonic_ns())
             except Exception:
                 mono_ns = None
             else:
+                if self._mono_origin is None and (raw_mono < 0 or raw_mono > MAX_SAFE_MONO_NS // 2):
+                    self._mono_origin = raw_mono
+                if self._mono_origin is not None:
+                    rebased = raw_mono - self._mono_origin
+                    mono_ns = max(self._last_mono_ns, min(MAX_SAFE_MONO_NS, max(0, rebased)))
+                else:
+                    mono_ns = max(self._last_mono_ns, min(MAX_SAFE_MONO_NS, raw_mono))
+                self._last_mono_ns = mono_ns
                 sequence = self._next_sequence
                 self._next_sequence += 1
                 event_id = "%s-%d" % (self._instance_id, sequence)
                 line = '{"event_id":"%s","sequence":%d,"mono_ns":%d,%s' % (
-                    event_id, sequence, cast(int, mono_ns), rest,
+                    event_id, sequence, mono_ns, rest,
                 )
                 self._ring.append(FeedEvent(event_id, sequence, line))
                 if self._subscribers:

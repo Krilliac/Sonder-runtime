@@ -66,6 +66,46 @@ FANOUT_PHASES = frozenset({"started", "result", "completed", "failed"})
 ENSEMBLE_PHASES = frozenset({"started", "completed", "failed"})
 THINKING_DELEGATION_OUTCOMES = frozenset({"ok", "timeout", "unreachable", "skipped"})
 
+ALLOWED_PROVIDER_TIERS = frozenset({
+    "fast",
+    "general",
+    "code",
+    "reasoning",
+    "vision",
+    "security",
+    "creative",
+    "draft",
+    "default",
+    "local",
+    "planner",
+    "verifier",
+    "fallback",
+})
+_SAFE_PROVIDER_ID = re.compile(r"[a-z][a-z0-9_.-]{0,63}\Z")
+
+
+def _sanitize_provider_id(value: object) -> str | None:
+    if not isinstance(value, str):
+        return None
+    cleaned = value.strip()
+    if not _SAFE_PROVIDER_ID.fullmatch(cleaned):
+        return None
+    return cleaned
+
+
+def _sanitize_tier_provider_map(raw: object) -> dict[str, str]:
+    if not isinstance(raw, Mapping):
+        return {}
+    out: dict[str, str] = {}
+    for key, value in raw.items():
+        if not isinstance(key, str) or key not in ALLOWED_PROVIDER_TIERS:
+            continue
+        provider_id = _sanitize_provider_id(value)
+        if provider_id is not None:
+            out[key] = provider_id
+    return out
+
+
 _CORRELATION_ID = re.compile(r"[A-Za-z0-9._:-]{1,128}")
 _LABEL = re.compile(r"[A-Za-z0-9._:/@+-]{1,96}")
 _SIGNAL_LABEL = re.compile(r"[a-z0-9_:-]{1,64}")
@@ -747,15 +787,37 @@ class RuntimeTelemetry:
     # -- session ---------------------------------------------------------------
 
     def session_started(self, provider_bindings: Mapping[str, object]) -> None:
+        raw_fallbacks = provider_bindings.get("fallbacks")
+        clean_fallbacks: dict[str, list[str] | str] = {}
+        if isinstance(raw_fallbacks, Mapping):
+            for key, value in raw_fallbacks.items():
+                if not isinstance(key, str) or (
+                    key not in ALLOWED_PROVIDER_TIERS and not _SAFE_PROVIDER_ID.fullmatch(key)
+                ):
+                    continue
+                if isinstance(value, str):
+                    pid = _sanitize_provider_id(value)
+                    if pid is not None:
+                        clean_fallbacks[key] = pid
+                elif isinstance(value, (list, tuple)):
+                    pids = [p for item in value[:8] if (p := _sanitize_provider_id(item)) is not None]
+                    if pids:
+                        clean_fallbacks[key] = pids
         self._emit("session.started", {
             "role": "runtime",
             "version": self._version,
             "text_capture": "none",
             "provider_bindings": {
-                "default_generation_provider": provider_bindings.get("default_generation_provider"),
-                "tier_providers": dict(provider_bindings.get("tier_providers") or {}),
-                "embedding_provider": provider_bindings.get("embedding_provider"),
-                "fallbacks": dict(provider_bindings.get("fallbacks") or {}),
+                "default_generation_provider": _sanitize_provider_id(
+                    provider_bindings.get("default_generation_provider")
+                ),
+                "tier_providers": _sanitize_tier_provider_map(
+                    provider_bindings.get("tier_providers")
+                ),
+                "embedding_provider": _sanitize_provider_id(
+                    provider_bindings.get("embedding_provider")
+                ),
+                "fallbacks": clean_fallbacks,
             },
         })
 

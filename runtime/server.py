@@ -10680,29 +10680,27 @@ def file_find(
 
 @mcp.tool()
 def repository_symbol_index(
-    path: str = ".",
-    glob: str = "*",
-    language: str = "",
-    max_files: int = 200,
-    max_total_bytes: int = 2_000_000,
-    max_file_bytes: int = 256_000,
-    max_symbols: int = 2_000,
-    token: str = "",
-    approval: str = "",
-    extra_roots: str = "",
+    path: str = ".", glob: str = "*", language: str = "",
+    max_files: int = 200, max_total_bytes: int = 2_000_000,
+    max_file_bytes: int = 256_000, max_symbols: int = 2_000,
+    token: str = "", approval: str = "", extra_roots: str = "",
+    query: str = "", top_k: int | None = None,
 ) -> str:
     """Build a bounded read-only declaration index inside one guarded repository.
 
     Uses Python AST and conservative stdlib-only extraction for JavaScript,
     TypeScript, C, C++, C#, Rust, and Go. It never executes repository content,
-    follows symlinks, shells out, or accesses the network.
+    follows symlinks, shells out, or accesses the network. Optional ``query``
+    reranks authorized rows with pure-CPU R3 hybrid RRF (<= 256 candidates).
     """
     _maybe_live_reload()
     started = time.time()
-    args = {
-        "path": path, "glob": glob, "language": language,
-        "max_files": max_files, "max_total_bytes": max_total_bytes,
-        "max_file_bytes": max_file_bytes, "max_symbols": max_symbols,
+    args: dict[str, object] = {
+        "path": path, "glob": glob, "language": language, "max_files": max_files,
+        "max_total_bytes": max_total_bytes, "max_file_bytes": max_file_bytes,
+        "max_symbols": max_symbols,
+        **({"rerank": True} if query and query.strip() else {}),
+        **({"top_k": top_k} if top_k is not None else {}),
     }
     try:
         trusted_roots = extra_roots if _file_bypass_allowed(token, approval) else ""
@@ -10711,22 +10709,18 @@ def repository_symbol_index(
             max_total_bytes=max_total_bytes, max_file_bytes=max_file_bytes,
             max_symbols=max_symbols, extra_roots=trusted_roots,
         )
+        if query and query.strip():
+            data = symbol_index.rerank_symbols(data, query, top_k=top_k)
     except Exception as exc:
-        _record_direct_tool(
-            "repository_symbol_index", args, ok=False, started=started,
-            summary=str(exc),
-        )
+        _record_direct_tool("repository_symbol_index", args, ok=False, started=started, summary=str(exc))
         return "ERROR: %s" % exc
-    summary = "%d file(s), %d symbol(s)%s" % (
+    summary = "%d file(s), %d symbol(s)%s%s" % (
         data["files"], len(data["symbols"]),
         ", truncated" if data["truncated"] else "",
+        ", reranked=R3" if data.get("rerank") else "",
     )
-    _record_direct_tool(
-        "repository_symbol_index", args, ok=True, started=started, summary=summary,
-    )
-    activity_tracker.record_event(
-        "repository_symbol_index", summary=summary, path=data["root"],
-    )
+    _record_direct_tool("repository_symbol_index", args, ok=True, started=started, summary=summary)
+    activity_tracker.record_event("repository_symbol_index", summary=summary, path=data["root"])
     return symbol_index.format_index(data)
 
 

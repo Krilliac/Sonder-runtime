@@ -346,6 +346,33 @@ class TaskService:
             "schedule_summary": ledger.schedule_summary_v1(max_fanout=max_fanout),
         }
 
+    def task_ledger_critical_path(
+        self,
+        goal_id: str,
+        *,
+        account_scope: str | None = None,
+        project: str = "default",
+        revision: int = 0,
+        max_fanout: int = 8,
+        replan_count: int = 0,
+        last_replan_reason: str | None = None,
+    ) -> dict[str, object]:
+        """Return an additive critical-path ranked view bound to ``(account, project, goal)``."""
+        ledger = self.task_ledger(
+            goal_id,
+            account_scope=account_scope,
+            replan_count=replan_count,
+            last_replan_reason=last_replan_reason,
+        )
+        account = str(account_scope or "local").strip() or "local"
+        proj = str(project or "default").strip() or "default"
+        return ledger.critical_path_projection(
+            account=account,
+            project=proj,
+            revision=revision,
+            max_fanout=max_fanout,
+        )
+
     def plan_tasks(
         self,
         title: str,

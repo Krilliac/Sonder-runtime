@@ -12,7 +12,48 @@ from ..application.ports.model_gateway import Embedding, ModelGateway, ModelRequ
 from ..domain.backpressure import BackpressureChain
 from ..domain.common.errors import CapacityExceeded, DependencyUnavailable
 from ..domain.fleet_pressure import BAND_LOW, BANDS, PressureTracker
+from ..domain.scheduler_partition import (
+    PartitionDescriptor,
+    PartitionRouter,
+    PartitionRoutingError,
+)
 from .execution import effect_fence
+
+
+def compare_shadow_partition_route(
+    descriptors: Sequence[PartitionDescriptor],
+    session_key: str,
+    *,
+    current_owner: str | None = None,
+    protocol_version: int = 1,
+) -> dict[str, object]:
+    """Read-only shadow routing comparison using ``PartitionRouter``.
+
+    Fails closed when no active partition is eligible and never mutates live
+    admission ownership.
+    """
+    try:
+        router = PartitionRouter(descriptors, protocol_version=protocol_version)
+        selected = router.route(session_key)
+    except PartitionRoutingError as exc:
+        return {
+            "eligible": False,
+            "shadow_partition_id": None,
+            "shadow_owner_id": None,
+            "matches_current_owner": False if current_owner is not None else None,
+            "active_count": 0,
+            "reason": str(exc),
+        }
+    return {
+        "eligible": True,
+        "shadow_partition_id": selected.partition_id,
+        "shadow_owner_id": selected.owner_id,
+        "matches_current_owner": (
+            selected.owner_id == current_owner if current_owner is not None else None
+        ),
+        "active_count": len(router.active_partitions),
+        "reason": "ok",
+    }
 
 
 def _snapshot() -> Mapping[str, object]:

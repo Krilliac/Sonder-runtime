@@ -564,7 +564,7 @@ def _default_opener(u, h):
 
 
 def _redact_url(url: str) -> str:
-    """Drop URL credentials, query strings, and fragments before error reporting."""
+    """Drop URL credentials, path segments, query strings, and fragments before error reporting."""
     import urllib.parse
 
     try:
@@ -573,14 +573,187 @@ def _redact_url(url: str) -> str:
         port = parsed.port
         scheme = parsed.scheme
         path = parsed.path
-        has_userinfo = parsed.username is not None or parsed.password is not None
     except ValueError:
+        return "<invalid-url>"
+    if not scheme or not host:
         return "<invalid-url>"
     host_display = f"[{host}]" if ":" in host else host
     netloc = f"{host_display}:{port}" if port is not None else host_display
-    if has_userinfo:
-        netloc = f"***@{netloc}"
-    return urllib.parse.urlunsplit((scheme, netloc, path, "", ""))
+    if path and path != "/":
+        redacted_path = "/<redacted-path>"
+    elif path == "/":
+        redacted_path = "/"
+    else:
+        redacted_path = ""
+    return f"{scheme}://{netloc}{redacted_path}"
+
+
+def _is_reparse_or_link(path: str) -> bool:
+    """Return True if ``path`` is a symlink, junction, or Windows reparse point."""
+    try:
+        st = os.lstat(path)
+    except FileNotFoundError:
+        return False
+    except OSError:
+        return True
+    try:
+        if is_link_or_junction(path):
+            return True
+    except FileNotFoundError:
+        return False
+    except OSError:
+        return True
+    return bool(
+        stat.S_ISLNK(st.st_mode)
+        or (getattr(st, "st_file_attributes", 0) & getattr(stat, "FILE_ATTRIBUTE_REPARSE_POINT", 0x400))
+    )
+
+
+def _open_staging_flags(base_flags: int) -> int:
+    return (
+        base_flags
+        | getattr(os, "O_BINARY", 0)
+        | getattr(os, "O_NOFOLLOW", 0)
+    )
+
+
+def _verify_single_link_regular(st: os.stat_result, label: str) -> None:
+    if not stat.S_ISREG(st.st_mode) or st.st_nlink != 1:
+        raise UpdateError(f"refusing hard-linked or irregular {label}")
+
+
+def _safe_unlink_if_same(path: str, expected_st: os.stat_result) -> None:
+    try:
+        current = os.lstat(path)
+    except OSError:
+        return
+    if (current.st_dev, current.st_ino) == (expected_st.st_dev, expected_st.st_ino):
+        try:
+            os.unlink(path)
+        except OSError:
+            pass
+
+
+def _sha256_fd(fd: int) -> str:
+    """Stream-hash an already-opened, identity-verified descriptor without reopening by path."""
+    os.lseek(fd, 0, os.SEEK_SET)
+    digest = hashlib.sha256()
+    while True:
+        chunk = os.read(fd, 1 << 20)
+        if not chunk:
+            break
+        digest.update(chunk)
+    return digest.hexdigest()
+
+
+def _open_existing_single_link_read(path: str, label: str) -> tuple[int, os.stat_result]:
+    if _is_reparse_or_link(path):
+        raise UpdateError(f"refusing symlink {label}")
+    flags = _open_staging_flags(os.O_RDONLY | getattr(os, "O_NONBLOCK", 0))
+    try:
+        fd = os.open(path, flags)
+    except OSError as exc:
+        raise UpdateError(f"cannot safely open {label}: {exc.__class__.__name__}") from None
+    try:
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode) or st.st_nlink != 1:
+            os.close(fd)
+            _safe_unlink_if_same(path, st)
+            raise UpdateError(f"refusing hard-linked or irregular {label}")
+        return fd, st
+    except UpdateError:
+        raise
+    except OSError as exc:
+        os.close(fd)
+        raise UpdateError(f"cannot stat {label}: {exc.__class__.__name__}") from None
+
+
+def _open_existing_single_link_append(path: str, label: str) -> tuple[int, os.stat_result]:
+    if _is_reparse_or_link(path):
+        raise UpdateError(f"refusing symlink {label}")
+    flags = _open_staging_flags(os.O_WRONLY | os.O_APPEND)
+    try:
+        fd = os.open(path, flags)
+    except OSError as exc:
+        raise UpdateError(f"cannot safely open {label} for resume: {exc.__class__.__name__}") from None
+    try:
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode) or st.st_nlink != 1:
+            os.close(fd)
+            _safe_unlink_if_same(path, st)
+            raise UpdateError(f"refusing hard-linked or irregular {label}")
+        return fd, st
+    except UpdateError:
+        raise
+    except OSError as exc:
+        os.close(fd)
+        raise UpdateError(f"cannot stat {label}: {exc.__class__.__name__}") from None
+
+
+def _open_exclusive_new_file(path: str, label: str) -> tuple[int, os.stat_result]:
+    if os.path.lexists(path):
+        if _is_reparse_or_link(path):
+            raise UpdateError(f"refusing symlink {label}")
+        st_existing = os.lstat(path)
+        if not stat.S_ISREG(st_existing.st_mode) or st_existing.st_nlink != 1:
+            try:
+                os.unlink(path)
+            except OSError:
+                pass
+            raise UpdateError(f"refusing hard-linked or irregular {label}")
+        os.unlink(path)
+    flags = _open_staging_flags(os.O_CREAT | os.O_EXCL | os.O_WRONLY)
+    try:
+        fd = os.open(path, flags, 0o600)
+    except OSError as exc:
+        raise UpdateError(f"cannot exclusively create {label}: {exc.__class__.__name__}") from None
+    try:
+        st = os.fstat(fd)
+        _verify_single_link_regular(st, label)
+        return fd, st
+    except BaseException:
+        os.close(fd)
+        try:
+            os.unlink(path)
+        except OSError:
+            pass
+        raise
+
+
+def _atomic_write_sidecar(
+    sidecar_path: str,
+    payload: dict[str, str],
+    *,
+    parent_identity: tuple[int, int] | None = None,
+) -> None:
+    if os.path.lexists(sidecar_path):
+        if _is_reparse_or_link(sidecar_path):
+            raise UpdateError("refusing symlink validator sidecar")
+        st_existing = os.lstat(sidecar_path)
+        if not stat.S_ISREG(st_existing.st_mode) or st_existing.st_nlink != 1:
+            _safe_unlink_if_same(sidecar_path, st_existing)
+            raise UpdateError("refusing hard-linked or irregular validator sidecar")
+    sidecar_parent = os.path.dirname(sidecar_path)
+    tmp_path = f"{sidecar_path}.{os.getpid()}.{uuid.uuid4().hex}.tmp"
+    fd, _ = _open_exclusive_new_file(tmp_path, "validator sidecar temp file")
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as vf:
+            vf.write(json.dumps(payload))
+            vf.flush()
+        if parent_identity is not None:
+            if _is_reparse_or_link(sidecar_parent):
+                raise UpdateError("validator sidecar parent directory became a symlink")
+            pst = os.lstat(sidecar_parent)
+            if (pst.st_dev, pst.st_ino) != parent_identity:
+                raise UpdateError("validator sidecar parent directory changed")
+        os.replace(tmp_path, sidecar_path)
+    except BaseException:
+        try:
+            if os.path.lexists(tmp_path):
+                os.unlink(tmp_path)
+        except OSError:
+            pass
+        raise
 
 
 def _extract_response_validators(response) -> dict[str, str]:
@@ -639,55 +812,70 @@ def resumable_download(
     deadline = time.monotonic() + max_seconds
 
     dest_norm = os.path.normpath(os.path.abspath(os.fspath(destination)))
-    root_pfx: str | None = None
     if destination_root is not None:
         root_real = os.path.realpath(os.fspath(destination_root))
-        root_pfx = root_real.rstrip(os.sep) + os.sep
-        if not dest_norm.startswith(root_pfx):
-            raise UpdateError("download destination escapes allowed directory")
-    if os.path.islink(dest_norm):
-        raise UpdateError(f"refusing symlink download destination: {os.path.basename(dest_norm)}")
-    if root_pfx is not None:
-        dest_real = os.path.realpath(dest_norm)
-        if not dest_real.startswith(root_pfx):
-            raise UpdateError("download destination escapes allowed directory")
     else:
-        dest_real = dest_norm
+        root_real = os.path.realpath(os.path.dirname(dest_norm))
+    root_pfx = root_real.rstrip(os.sep) + os.sep
+    if not dest_norm.startswith(root_pfx) or not os.path.normcase(dest_norm).startswith(os.path.normcase(root_pfx)):
+        raise UpdateError("download destination escapes allowed directory")
+    if _is_reparse_or_link(dest_norm):
+        raise UpdateError(f"refusing symlink download destination: {os.path.basename(dest_norm)}")
+    dest_real = os.path.realpath(dest_norm)
+    if not dest_real.startswith(root_pfx) or not os.path.normcase(dest_real).startswith(os.path.normcase(root_pfx)):
+        raise UpdateError("download destination escapes allowed directory")
 
     dest_parent = os.path.dirname(dest_real)
-    if root_pfx is not None and dest_parent != root_real and not dest_parent.startswith(root_pfx):
+    if dest_parent != root_real and (
+        not dest_parent.startswith(root_pfx)
+        or not os.path.normcase(dest_parent).startswith(os.path.normcase(root_pfx))
+    ):
         raise UpdateError("download parent directory escapes allowed directory")
     os.makedirs(dest_parent, exist_ok=True)
+    if _is_reparse_or_link(dest_parent):
+        raise UpdateError("refusing symlink download parent directory")
+    parent_st_initial = os.lstat(dest_parent)
+    parent_identity = (parent_st_initial.st_dev, parent_st_initial.st_ino)
 
+    root_pfx_nc = os.path.normcase(root_pfx)
     partial_norm = dest_real + ".partial"
     sidecar_norm = dest_real + ".partial.validators.json"
-    if root_pfx is not None and (
-        not partial_norm.startswith(root_pfx) or not sidecar_norm.startswith(root_pfx)
+    if (
+        not partial_norm.startswith(root_pfx)
+        or not sidecar_norm.startswith(root_pfx)
+        or not os.path.normcase(partial_norm).startswith(root_pfx_nc)
+        or not os.path.normcase(sidecar_norm).startswith(root_pfx_nc)
     ):
         raise UpdateError("download staging path escapes allowed directory")
-    if os.path.islink(partial_norm) or os.path.islink(sidecar_norm):
+    if _is_reparse_or_link(partial_norm) or _is_reparse_or_link(sidecar_norm):
         raise UpdateError("refusing symlink partial or validator sidecar")
-    if root_pfx is not None:
-        partial_real = os.path.realpath(partial_norm)
-        sidecar_real = os.path.realpath(sidecar_norm)
-        if not partial_real.startswith(root_pfx) or not sidecar_real.startswith(root_pfx):
-            raise UpdateError("download staging path escapes allowed directory")
-    else:
-        partial_real = partial_norm
-        sidecar_real = sidecar_norm
+    partial_real = os.path.realpath(partial_norm)
+    sidecar_real = os.path.realpath(sidecar_norm)
+    if (
+        not partial_real.startswith(root_pfx)
+        or not sidecar_real.startswith(root_pfx)
+        or not os.path.normcase(partial_real).startswith(root_pfx_nc)
+        or not os.path.normcase(sidecar_real).startswith(root_pfx_nc)
+    ):
+        raise UpdateError("download staging path escapes allowed directory")
 
     prior_validators = {}
-    if os.path.exists(sidecar_real):
+    if os.path.lexists(sidecar_real):
+        vfd, _vst = _open_existing_single_link_read(sidecar_real, "validator sidecar")
         try:
-            with open(sidecar_real, "r", encoding="utf-8") as vf:
+            with os.fdopen(vfd, "r", encoding="utf-8") as vf:
                 prior_validators = json.loads(vf.read())
         except (OSError, ValueError):
             prior_validators = {}
 
-    have = os.stat(partial_real).st_size if os.path.exists(partial_real) else 0
+    have = 0
+    if os.path.lexists(partial_real):
+        pfd, pst = _open_existing_single_link_read(partial_real, "partial download")
+        os.close(pfd)
+        have = int(pst.st_size)
     if have > expected_length:
         os.unlink(partial_real)
-        if os.path.exists(sidecar_real):
+        if os.path.lexists(sidecar_real):
             os.unlink(sidecar_real)
         raise UpdateError("partial download exceeds signed length")
     resume = False
@@ -699,7 +887,7 @@ def resumable_download(
     if not resume and have:
         # Upstream changed (or no validators): discard stale partial and sidecar.
         os.unlink(partial_real)
-        if os.path.exists(sidecar_real):
+        if os.path.lexists(sidecar_real):
             os.unlink(sidecar_real)
         have = 0
 
@@ -718,22 +906,32 @@ def resumable_download(
         raise UpdateError(
             f"download failed for {safe_url}: {exc.__class__.__name__}"
         ) from None
+    partial_identity: tuple[int, int] | None = None
     with response_ctx as response:
         status = getattr(response, "status", 200)
         if resume and have and status == 206:
             resumed = True
-            mode = "ab"
+            sink_fd, sink_st = _open_existing_single_link_append(partial_real, "partial download")
+            if sink_st.st_size != have:
+                os.close(sink_fd)
+                raise UpdateError("partial download size changed before resume")
         else:
-            # 200 (server ignored Range or fresh start): overwrite.
-            mode = "wb"
+            # 200 (server ignored Range or fresh start): create exclusively.
             have = 0
+            sink_fd, sink_st = _open_exclusive_new_file(partial_real, "partial download")
+        partial_identity = (sink_st.st_dev, sink_st.st_ino)
         persisted_validators = dict(validators) if validators else _extract_response_validators(response)
         if persisted_validators:
-            with open(sidecar_real, "w", encoding="utf-8") as vf:
-                vf.write(json.dumps(persisted_validators))
+            try:
+                _atomic_write_sidecar(sidecar_real, persisted_validators, parent_identity=parent_identity)
+            except BaseException:
+                os.close(sink_fd)
+                if not resumed and os.path.lexists(partial_real):
+                    _safe_unlink_if_same(partial_real, sink_st)
+                raise
         written = have
         try:
-            with open(partial_real, mode) as sink:
+            with os.fdopen(sink_fd, "ab" if resumed else "wb") as sink:
                 while True:
                     if time.monotonic() >= deadline:
                         raise UpdateError("download exceeded total deadline")
@@ -746,32 +944,59 @@ def resumable_download(
                         raise UpdateError("download exceeds signed length")
                     sink.write(chunk)
                     written += len(chunk)
+                sink.flush()
         except UpdateError:
-            if os.path.exists(partial_real):
+            if os.path.lexists(partial_real):
                 os.unlink(partial_real)
-            if os.path.exists(sidecar_real):
+            if os.path.lexists(sidecar_real):
                 os.unlink(sidecar_real)
             raise
 
-    total = os.stat(partial_real).st_size
+    verify_fd, verify_st = _open_existing_single_link_read(partial_real, "partial download")
+    actual_sha256: str | None = None
+    try:
+        total = int(verify_st.st_size)
+        if partial_identity is not None and (verify_st.st_dev, verify_st.st_ino) != partial_identity:
+            raise UpdateError("staged partial identity changed before verification")
+        if expected_length is not None and total != expected_length:
+            actual_sha256 = None
+        elif expected_sha256 is not None:
+            actual_sha256 = _sha256_fd(verify_fd)
+    finally:
+        os.close(verify_fd)
     if expected_length is not None and total != expected_length:
-        if os.path.exists(partial_real):
-            os.unlink(partial_real)
-        if os.path.exists(sidecar_real):
+        if os.path.lexists(partial_real):
+            _safe_unlink_if_same(partial_real, verify_st)
+        if os.path.lexists(sidecar_real):
             os.unlink(sidecar_real)
         raise UpdateError(
             "downloaded length %d != expected %d" % (total, expected_length)
         )
-    if expected_sha256 is not None:
-        actual = _sha256_file(Path(partial_real))
-        if actual != expected_sha256:
-            if os.path.exists(partial_real):
-                os.unlink(partial_real)
-            if os.path.exists(sidecar_real):
-                os.unlink(sidecar_real)
-            raise TrustError("downloaded hash mismatch for %s" % os.path.basename(dest_real))
-    os.replace(partial_real, dest_real)
-    if os.path.exists(sidecar_real):
+    if expected_sha256 is not None and actual_sha256 != expected_sha256:
+        if os.path.lexists(partial_real):
+            _safe_unlink_if_same(partial_real, verify_st)
+        if os.path.lexists(sidecar_real):
+            os.unlink(sidecar_real)
+        raise TrustError("downloaded hash mismatch for %s" % os.path.basename(dest_real))
+    if _is_reparse_or_link(dest_parent):
+        raise UpdateError("download parent directory became a symlink before publish")
+    parent_st_publish = os.lstat(dest_parent)
+    if (parent_st_publish.st_dev, parent_st_publish.st_ino) != parent_identity:
+        raise UpdateError("download parent directory changed before publish")
+    if _is_reparse_or_link(dest_real):
+        raise UpdateError("refusing symlink download destination before publish")
+    dest_publish = os.path.realpath(dest_real)
+    if (
+        not dest_publish.startswith(root_pfx)
+        or not os.path.normcase(dest_publish).startswith(root_pfx_nc)
+    ):
+        raise UpdateError("download destination escapes allowed directory before publish")
+    final_st = os.lstat(partial_real)
+    _verify_single_link_regular(final_st, "staged archive")
+    if partial_identity is not None and (final_st.st_dev, final_st.st_ino) != partial_identity:
+        raise UpdateError("staged archive identity changed before publish")
+    os.replace(partial_real, dest_publish)
+    if os.path.lexists(sidecar_real):
         os.unlink(sidecar_real)
     return {
         "path": dest_real,
@@ -819,13 +1044,14 @@ def stage_remote_archive(
     root_real = os.path.realpath(os.fspath(destination_dir))
     os.makedirs(root_real, exist_ok=True)
     root_pfx = root_real.rstrip(os.sep) + os.sep
+    root_pfx_nc = os.path.normcase(root_pfx)
     cand_norm = os.path.normpath(os.path.join(root_real, name))
-    if not cand_norm.startswith(root_pfx):
+    if not cand_norm.startswith(root_pfx) or not os.path.normcase(cand_norm).startswith(root_pfx_nc):
         raise UpdateError("staged archive path escapes destination directory")
-    if os.path.islink(cand_norm):
+    if _is_reparse_or_link(cand_norm):
         raise UpdateError(f"refusing symlink staged archive target: {name}")
     dest_real = os.path.realpath(cand_norm)
-    if not dest_real.startswith(root_pfx):
+    if not dest_real.startswith(root_pfx) or not os.path.normcase(dest_real).startswith(root_pfx_nc):
         raise UpdateError("staged archive path escapes destination directory")
     return resumable_download(
         url,

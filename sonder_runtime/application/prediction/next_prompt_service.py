@@ -449,6 +449,32 @@ class NextPromptService:
         finally:
             predictor.refresh()
 
+    def rank_ready_nodes_by_critical_path(
+        self,
+        ready_nodes: Sequence[str],
+        projection: object | None,
+        *,
+        max_fanout: int = 8,
+    ) -> tuple[str, ...]:
+        """Passively tie-break ready frontier IDs by critical-path rank (0 prewarms)."""
+        if not ready_nodes:
+            return ()
+        limit = max(1, int(max_fanout))
+        if projection is None:
+            return tuple(ready_nodes[:limit])
+        ranked_fn = getattr(projection, "ready_items", None)
+        if not callable(ranked_fn):
+            return tuple(ready_nodes[:limit])
+        candidate_set = frozenset(ready_nodes)
+        try:
+            ranked_all = tuple(str(item) for item in ranked_fn(max_fanout=256))
+        except Exception:
+            return tuple(ready_nodes[:limit])
+        ordered: list[str] = [item for item in ranked_all if item in candidate_set]
+        seen = frozenset(ordered)
+        ordered.extend(item for item in ready_nodes if item not in seen)
+        return tuple(ordered[:limit])
+
     def rank_target_slots(
         self,
         ctx: TurnContext,
@@ -461,8 +487,16 @@ class NextPromptService:
         retry_used: bool = False,
         history: Sequence[Signal] = (),
         workspace: WorkspaceSignal = EMPTY,
+        critical_path_projection: object | None = None,
     ) -> tuple[dict[str, object], ...]:
         """Return passive P5 ranked target-slot candidates strictly for ``ctx``'s scope."""
+        ordered_ready = (
+            self.rank_ready_nodes_by_critical_path(
+                ready_nodes, critical_path_projection, max_fanout=len(ready_nodes)
+            )
+            if critical_path_projection is not None and ready_nodes
+            else ready_nodes
+        )
         scope_id = ctx.resolved_scope_id()
         safe_ctx = TurnContext(
             last_prompt=ctx.last_prompt if self._passes_redactor(ctx.last_prompt) else "",
@@ -474,7 +508,7 @@ class NextPromptService:
         sig = self._build_signal(
             safe_ctx,
             frontier_kind=frontier_kind,
-            ready_nodes=ready_nodes,
+            ready_nodes=ordered_ready,
             ci_action=ci_action,
             retry_used=retry_used,
         )

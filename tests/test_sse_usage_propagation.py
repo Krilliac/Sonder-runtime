@@ -435,10 +435,11 @@ def test_sse_timings_fallback_without_synthesizing_doc_usage_when_absent():
     )
     # Preserve telemetry.py's invariant: do not synthesize document["usage"] if upstream omitted it.
     assert "usage" not in doc
+    # Seam 6: uncached prompt_n (95) + explicit cache_n (40) => total prompt_tokens 135.
     assert live.upstream_usage == {
-        "prompt_tokens": 95,
+        "prompt_tokens": 135,
         "completion_tokens": 21,
-        "total_tokens": 116,
+        "total_tokens": 156,
         "prompt_tokens_details": {"cached_tokens": 40},
     }
 
@@ -461,14 +462,14 @@ def test_sse_zeroed_usage_repaired_from_timings_and_nested_sonder_timings():
     doc = sse_stream.consume_event_stream(
         stream, live, limit=1 << 20, error_fields=_error_document_fields,
     )
-    assert doc["usage"]["prompt_tokens"] == 310
+    # Seam 6: explicit usage.prompt_tokens (including 0) stays authoritative.
+    assert doc["usage"]["prompt_tokens"] == 0
     assert doc["usage"]["completion_tokens"] == 55
-    assert doc["usage"]["total_tokens"] == 365
+    assert doc["usage"]["total_tokens"] == 55
     assert live.upstream_usage == {
-        "prompt_tokens": 310,
+        "prompt_tokens": 0,
         "completion_tokens": 55,
-        "total_tokens": 365,
-        "prompt_tokens_details": {"cached_tokens": 200},
+        "total_tokens": 55,
     }
 
 

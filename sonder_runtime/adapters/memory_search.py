@@ -245,9 +245,49 @@ def search_memory(
     return "\n".join(lines)
 
 
+def rerank_authorized_rows(
+    rows: list[dict[str, Any]],
+    query: str,
+    *,
+    text_keys: tuple[str, ...] = ("text",),
+    id_key: str = "id",
+    top_k: int | None = None,
+) -> list[dict[str, Any]]:
+    """Opt-in pure-CPU R3 rerank over already-authorized, already-redacted rows.
+
+    Does not touch SQL scoping or redaction. Preserves row order if ``query``
+    is blank or produces no positive matches.
+    """
+    cleaned = query.strip() if isinstance(query, str) else ""
+    if top_k is not None and (isinstance(top_k, bool) or not isinstance(top_k, int) or not 1 <= top_k <= 256):
+        raise ValueError("top_k must be an integer within 1..256")
+    if not cleaned or not rows:
+        return list(rows)
+    from ..domain.symbol_reranker import MAX_SHORTLIST, SymbolReranker
+
+    limit = min(len(rows), MAX_SHORTLIST if top_k is None else top_k)
+    prepared = [
+        {
+            "id": str(row.get(id_key, idx)),
+            "name": str(row.get(text_keys[0], "")) if text_keys else "",
+            "signature": " ".join(str(row.get(k, "")) for k in text_keys[1:]),
+            "path": str(row.get("project", row.get("scope", ""))),
+            "context": "",
+        }
+        for idx, row in enumerate(rows)
+    ]
+    reranker = SymbolReranker(prepared)
+    pool = reranker.pool(cleaned, MAX_SHORTLIST)
+    ranked_idx = reranker.rank_indices(cleaned, arm=3, candidate_indices=pool, top_k=limit)
+    if not ranked_idx:
+        return list(rows[:limit])
+    return [rows[idx] for idx in ranked_idx]
+
+
 __all__ = [
     "bound_project_matcher",
     "bound_project_scope",
     "current_bound_project",
+    "rerank_authorized_rows",
     "search_memory",
 ]

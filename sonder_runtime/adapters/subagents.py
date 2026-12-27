@@ -43,6 +43,7 @@ from ..application.subagents.checkpoint_provenance import (
     CheckpointResumeDecision,
     ChildResumeRefused,
     ProvenanceJournal,
+    resume_receipts,
     resumed_from,
     validate_checkpoint_resume,
     validate_uncheckpointed_resume,
@@ -440,12 +441,16 @@ class LocalSubagentProvider(RunnerBoundSubagentProvider):
                         # A resumed runner consumes receipts settled before
                         # the crash; re-admitting one of them is refused.
                         scope.enter_context(resumed_from(resume))
+                        scoped = resume_receipts()
                         scope.enter_context(settled_receipts({
                             key: receipt.receipt_key
-                            for key, receipt in {
-                                **resume.receipts, **resume.later_receipts,
-                            }.items()
+                            for key, receipt in scoped.items()
                         }))
+                        _LOG.debug(
+                            "subagent resume scoped receipts: checkpoint_receipt_count=%d later_receipt_count=%d",
+                            len(resume.receipts),
+                            len(resume.later_receipts),
+                        )
                     output = runner(state, bounded_save, control)
                     if calls.halted is not None:
                         # The runner handled a refused gateway admission and

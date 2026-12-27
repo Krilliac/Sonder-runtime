@@ -9,7 +9,7 @@ from __future__ import annotations
 
 from dataclasses import asdict, dataclass, replace
 from types import MappingProxyType
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Protocol
 
 from sonder_runtime.domain.context.hardware_sizing import (
     ContextSizing,
@@ -120,6 +120,21 @@ class ContextAssemblyService:
         return result
 
 
+class IncrementalPackerPort(Protocol):
+    """Port for opt-in scoped incremental context delta packing."""
+
+    def prepare_edits(self, scope: object, policy: object) -> int: ...
+
+    def pack(
+        self,
+        scope: object,
+        paths: Sequence[str],
+        policy: object,
+        *,
+        reread: bool = False,
+    ) -> object: ...
+
+
 class ContextPlanningFacade:
     """Provider-neutral production boundary for one context decision.
 
@@ -142,6 +157,36 @@ class ContextPlanningFacade:
         self._prefix_cache = prefix_cache or PrefixManifestCache()
         self._last_good = LastGoodSnapshot()
         self._recovery = recovery
+        self._incremental_packers: dict[object, IncrementalPackerPort] = {}
+
+    def bind_incremental_packer(self, scope: object, packer: IncrementalPackerPort) -> None:
+        """Opt-in registration of one scoped incremental context packer."""
+        self._incremental_packers[scope] = packer
+
+    def evict_incremental_packer(self, scope: object) -> bool:
+        """Drop a scoped incremental packer on logout, admission loss, or session end."""
+        return self._incremental_packers.pop(scope, None) is not None
+
+    def prepare_incremental_edits(self, scope: object, policy: object) -> int:
+        """Post-write hook for confirmed local edits; returns 0 when no packer is bound."""
+        packer = self._incremental_packers.get(scope)
+        if packer is None:
+            return 0
+        return int(packer.prepare_edits(scope, policy))
+
+    def pack_incremental(
+        self,
+        scope: object,
+        paths: Sequence[str],
+        policy: object,
+        *,
+        reread: bool = False,
+    ) -> object | None:
+        """Run the opt-in scoped incremental packer, or return None when unbound."""
+        packer = self._incremental_packers.get(scope)
+        if packer is None:
+            return None
+        return packer.pack(scope, paths, policy, reread=reread)
 
     def assemble(
         self,
@@ -292,5 +337,5 @@ ContextAssemblyFacade = ContextPlanningFacade
 
 __all__ = [
     "ContextAssembly", "ContextAssemblyService", "ContextPlanningFacade",
-    "ContextAssemblyFacade",
+    "ContextAssemblyFacade", "IncrementalPackerPort",
 ]
