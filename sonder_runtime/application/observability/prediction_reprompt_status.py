@@ -13,9 +13,57 @@ from collections.abc import Mapping
 
 PREDICTION_REPROMPT_STATUS_SCHEMA = "sonder.runtime.prediction_reprompt_status/1"
 W2_BUNDLE_LINK_SCHEMA = "orrery_w2_repack_bundle_link_v1"
+KV_PREFIX_INSPECT_RECEIPT_SCHEMA = "sonder.inference.kv_prefix_inspect_receipt/1"
+W2_REPACK_PLAN_RECEIPT_SCHEMA = "sonder.inference.w2_repack_plan_receipt/1"
 
 _JS_MAX_SAFE_INT = (1 << 53) - 1
 _HEX_LOWER = frozenset("0123456789abcdef")
+_KV_INSPECT_MAX_DFT_BYTES = 8 * 1024 * 1024
+_KV_INSPECT_MAX_MTP_LEN = 65536
+_W2_PLAN_MAX_BLOCKS = 16_777_216
+_W2_PLAN_REASON_RE = re.compile(r"^[a-z0-9_]{1,64}\Z")
+_KV_INSPECT_KEYS = frozenset({
+    "schema",
+    "found",
+    "payload_bytes",
+    "dft_state_blob_bytes",
+    "mtp_pending_h_len",
+    "token_count",
+    "reuse_count",
+    "soft_lease_active",
+    "pin_count",
+    "pinned_entries",
+})
+_KV_INSPECT_INT_KEYS = (
+    "payload_bytes",
+    "dft_state_blob_bytes",
+    "mtp_pending_h_len",
+    "token_count",
+    "reuse_count",
+    "pin_count",
+    "pinned_entries",
+)
+_KV_INSPECT_ZERO_ON_MISS_KEYS = (
+    "payload_bytes",
+    "dft_state_blob_bytes",
+    "mtp_pending_h_len",
+    "token_count",
+    "reuse_count",
+    "pin_count",
+)
+_W2_PLAN_KEYS = frozenset({
+    "schema",
+    "format",
+    "blocks",
+    "had32_groups",
+    "execution_tier",
+    "meets_2048_floor",
+    "igpu_isolated_verified",
+    "training_active",
+    "estimated_ccd1_us",
+    "estimated_igpu_us",
+    "reason",
+})
 
 _ALLOWED_PREDICTION_STATUS = frozenset({"ok", "unauthorized_scope", "unbound", "disabled"})
 _ALLOWED_KV_STATUS = frozenset({"ok", "unauthorized_scope", "unbound", "owner_thread_unavailable"})
@@ -33,7 +81,7 @@ _BASIC_RE = re.compile(r"(?i)\bBasic\s+[A-Za-z0-9+/]{12,}={0,2}\b")
 _PEM_RE = re.compile(r"-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----")
 _JWT_RE = re.compile(r"\beyJ[A-Za-z0-9_-]{10,}\.eyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\b")
 _SECRET_TOKEN_RE = re.compile(
-    r"\b(?:"
+    r"(?i)(?<![A-Za-z0-9])(?:"
     r"sk-(?:proj-|ant-|live-|test-)?[A-Za-z0-9_-]{12,}"
     r"|gh[pousr]_[A-Za-z0-9]{16,}"
     r"|github_pat_[A-Za-z0-9_]{20,}"
@@ -41,7 +89,7 @@ _SECRET_TOKEN_RE = re.compile(
     r"|AKIA[0-9A-Z]{16}"
     r"|AIza[0-9A-Za-z_-]{20,}"
     r"|xox[baprs]-[0-9A-Za-z-]{10,}"
-    r")\b"
+    r")"
 )
 _KV_SECRET_RE = re.compile(
     r"(?i)\b(?:api[_-]?key|access[_-]?token|auth[_-]?token|secret|password)\s*[:=]\s*[^\s,;\"']+"
@@ -384,6 +432,110 @@ def _derive_authorized_scope_ok(
     return True
 
 
+def _is_valid_nonneg_us(value: object) -> bool:
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        return False
+    fval = float(value)
+    return math.isfinite(fval) and fval >= 0.0
+
+
+def normalize_kv_hint_inspect(raw: Mapping[str, object] | None) -> dict[str, object] | None:
+    """Validate and copy a closed 10-key ``sonder.inference.kv_prefix_inspect_receipt/1`` payload."""
+    if not isinstance(raw, Mapping) or set(raw.keys()) != _KV_INSPECT_KEYS:
+        return None
+    if raw.get("schema") != KV_PREFIX_INSPECT_RECEIPT_SCHEMA:
+        return None
+    found = raw.get("found")
+    soft_lease = raw.get("soft_lease_active")
+    if type(found) is not bool or type(soft_lease) is not bool:
+        return None
+    ints: dict[str, int] = {}
+    for key in _KV_INSPECT_INT_KEYS:
+        val = raw.get(key)
+        if type(val) is not int or not (0 <= val <= _JS_MAX_SAFE_INT):
+            return None
+        ints[key] = val
+    if ints["dft_state_blob_bytes"] > _KV_INSPECT_MAX_DFT_BYTES:
+        return None
+    if ints["mtp_pending_h_len"] > _KV_INSPECT_MAX_MTP_LEN:
+        return None
+    if ints["dft_state_blob_bytes"] + ints["mtp_pending_h_len"] * 4 > ints["payload_bytes"]:
+        return None
+    if not found and (soft_lease or any(ints[k] != 0 for k in _KV_INSPECT_ZERO_ON_MISS_KEYS)):
+        return None
+    return {
+        "schema": KV_PREFIX_INSPECT_RECEIPT_SCHEMA,
+        "found": found,
+        "payload_bytes": ints["payload_bytes"],
+        "dft_state_blob_bytes": ints["dft_state_blob_bytes"],
+        "mtp_pending_h_len": ints["mtp_pending_h_len"],
+        "token_count": ints["token_count"],
+        "reuse_count": ints["reuse_count"],
+        "soft_lease_active": soft_lease,
+        "pin_count": ints["pin_count"],
+        "pinned_entries": ints["pinned_entries"],
+    }
+
+
+def normalize_w2_tier_plan(raw: Mapping[str, object] | None) -> dict[str, object] | None:
+    """Validate and copy a closed 11-key ``sonder.inference.w2_repack_plan_receipt/1`` payload."""
+    if not isinstance(raw, Mapping) or set(raw.keys()) != _W2_PLAN_KEYS:
+        return None
+    if raw.get("schema") != W2_REPACK_PLAN_RECEIPT_SCHEMA:
+        return None
+    fmt = raw.get("format")
+    if fmt not in _ALLOWED_W2_FORMATS:
+        return None
+    blocks = raw.get("blocks")
+    had32_groups = raw.get("had32_groups")
+    if type(blocks) is not int or not (0 <= blocks <= _W2_PLAN_MAX_BLOCKS):
+        return None
+    expected_groups = blocks * 4 if fmt == "pq2_0" else blocks
+    if type(had32_groups) is not int or had32_groups != expected_groups:
+        return None
+    tier = raw.get("execution_tier")
+    if tier not in _ALLOWED_W2_TIERS:
+        return None
+    meets_floor = raw.get("meets_2048_floor")
+    igpu_verified = raw.get("igpu_isolated_verified")
+    training_active = raw.get("training_active")
+    if (
+        type(meets_floor) is not bool
+        or type(igpu_verified) is not bool
+        or type(training_active) is not bool
+    ):
+        return None
+    if meets_floor != (had32_groups >= 2048):
+        return None
+    if (training_active or not meets_floor or not igpu_verified) and tier != "CPU_CCD1_AVX2":
+        return None
+    est_ccd1 = raw.get("estimated_ccd1_us")
+    est_igpu = raw.get("estimated_igpu_us")
+    if not _is_valid_nonneg_us(est_ccd1) or not _is_valid_nonneg_us(est_igpu):
+        return None
+    assert isinstance(est_ccd1, (int, float)) and isinstance(est_igpu, (int, float))
+    reason = raw.get("reason")
+    if (
+        not isinstance(reason, str)
+        or not _W2_PLAN_REASON_RE.fullmatch(reason)
+        or _SECRET_TOKEN_RE.search(reason) is not None
+    ):
+        return None
+    return {
+        "schema": W2_REPACK_PLAN_RECEIPT_SCHEMA,
+        "format": fmt,
+        "blocks": blocks,
+        "had32_groups": had32_groups,
+        "execution_tier": tier,
+        "meets_2048_floor": meets_floor,
+        "igpu_isolated_verified": igpu_verified,
+        "training_active": training_active,
+        "estimated_ccd1_us": float(est_ccd1),
+        "estimated_igpu_us": float(est_igpu),
+        "reason": reason,
+    }
+
+
 def build_prediction_reprompt_status(
     *,
     authorized_scope_ok: bool | None = None,
@@ -392,6 +544,8 @@ def build_prediction_reprompt_status(
     reprompt_hooks: Mapping[str, object] | None = None,
     w2_bundle: Mapping[str, object] | None = None,
     headline: str | None = None,
+    kv_hint_inspect: Mapping[str, object] | None = None,
+    w2_tier_plan: Mapping[str, object] | None = None,
 ) -> dict[str, object]:
     """Assemble a closed, content-free ``sonder.runtime.prediction_reprompt_status/1`` payload."""
     auth_ok = _derive_authorized_scope_ok(
@@ -421,7 +575,7 @@ def build_prediction_reprompt_status(
             w2_bundle=norm_w2,
         )
     )
-    return {
+    payload: dict[str, object] = {
         "schema": PREDICTION_REPROMPT_STATUS_SCHEMA,
         "headline": safe_headline,
         "authorized_scope_ok": auth_ok,
@@ -430,6 +584,14 @@ def build_prediction_reprompt_status(
         "reprompt_hooks": norm_rp,
         "w2_bundle": norm_w2,
     }
+    if auth_ok:
+        norm_inspect = normalize_kv_hint_inspect(kv_hint_inspect)
+        if norm_inspect is not None:
+            payload["kv_hint_inspect"] = norm_inspect
+    norm_plan = normalize_w2_tier_plan(w2_tier_plan)
+    if norm_plan is not None:
+        payload["w2_tier_plan"] = norm_plan
+    return payload
 
 
 def _fmt_pct(value: object) -> str:
@@ -518,12 +680,44 @@ def format_prediction_reprompt_status(
         )
     else:
         lines.append("  W2 Bundle: unconfigured")
+    kv_inspect = report.get("kv_hint_inspect")
+    if auth_ok and isinstance(kv_inspect, Mapping):
+        lines.append(
+            "  KV Hint Inspect: found=%s tokens=%s reuse=%s payload_bytes=%s soft_lease=%s pins=%s/%s"
+            % (
+                kv_inspect.get("found"),
+                kv_inspect.get("token_count"),
+                kv_inspect.get("reuse_count"),
+                kv_inspect.get("payload_bytes"),
+                kv_inspect.get("soft_lease_active"),
+                kv_inspect.get("pin_count"),
+                kv_inspect.get("pinned_entries"),
+            )
+        )
+    w2_plan = report.get("w2_tier_plan")
+    if isinstance(w2_plan, Mapping):
+        lines.append(
+            "  W2 Tier Plan: format=%s blocks=%s groups=%s tier=%s floor2048=%s training=%s reason=%s"
+            % (
+                w2_plan.get("format"),
+                w2_plan.get("blocks"),
+                w2_plan.get("had32_groups"),
+                w2_plan.get("execution_tier"),
+                w2_plan.get("meets_2048_floor"),
+                w2_plan.get("training_active"),
+                w2_plan.get("reason"),
+            )
+        )
     return "\n".join(lines)
 
 
 __all__ = [
+    "KV_PREFIX_INSPECT_RECEIPT_SCHEMA",
     "PREDICTION_REPROMPT_STATUS_SCHEMA",
     "W2_BUNDLE_LINK_SCHEMA",
+    "W2_REPACK_PLAN_RECEIPT_SCHEMA",
     "build_prediction_reprompt_status",
     "format_prediction_reprompt_status",
+    "normalize_kv_hint_inspect",
+    "normalize_w2_tier_plan",
 ]

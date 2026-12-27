@@ -411,6 +411,18 @@ class ExternalMcpBridge:
             self._discovered_servers.add(server_name)
         return count
 
+    def tool_annotation_summary(self, server_name: str) -> dict[str, ToolTraits]:
+        """Return resolved advisory annotation ``ToolTraits`` for allowlisted tools on a server."""
+        server = self._servers.get(server_name)
+        if server is None:
+            return {}
+        resolved: dict[str, ToolTraits] = {}
+        for tool in server.tools:
+            advisory = self.tool_annotation_traits(server_name, tool.name)
+            if advisory is not None:
+                resolved[tool.name] = advisory
+        return resolved
+
     def on_tools_list_discovered(
         self,
         server_name: str,
@@ -425,6 +437,7 @@ class ExternalMcpBridge:
         untrusted remote descriptions.
         """
         accepted = self.ingest_tool_list(server_name, response)
+        annotated_count = len(self.tool_annotation_summary(server_name))
         try:
             self._events.emit(
                 "external_mcp.tools_discovered",
@@ -432,6 +445,7 @@ class ExternalMcpBridge:
                 detail={
                     "server": server_name[:64],
                     "accepted_count": accepted,
+                    "annotated_count": annotated_count,
                     "metadata_available": accepted > 0,
                 },
                 correlation_id=context.correlation_id if context is not None else None,
@@ -1395,10 +1409,17 @@ def inspect_external_mcp_manifests(
             "rejected_count": rejected,
         }
     manifest = bridge.safe_manifest()
+    servers_out = list(manifest["servers"])
+    annotated_total = sum(
+        len(bridge.tool_annotation_summary(str(srv["name"])))
+        for srv in servers_out
+        if isinstance(srv, Mapping) and isinstance(srv.get("name"), str)
+    )
     return {
         "enabled": True,
         "status": "warn" if rejected else "ok",
         "enabled_capabilities": list(manifest["enabled_capabilities"]),
-        "servers": list(manifest["servers"]),
+        "servers": servers_out,
+        "annotated_count": annotated_total,
         "rejected_count": rejected,
     }

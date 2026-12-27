@@ -305,7 +305,11 @@ def _normalize_lazy_tree2(raw: object) -> dict[str, int] | None:
     }
 
 
-def _normalize_sonder_inference(raw: Mapping[str, object] | None) -> dict[str, object]:
+def _normalize_sonder_inference(
+    raw: Mapping[str, object] | None,
+    *,
+    prewarm_authorized: bool = True,
+) -> dict[str, object]:
     if not isinstance(raw, Mapping):
         return {
             "available": False,
@@ -313,6 +317,10 @@ def _normalize_sonder_inference(raw: Mapping[str, object] | None) -> dict[str, o
             "cplm": None,
             "speculative_distribution": None,
         }
+    from .prediction_reprompt_status import (
+        normalize_kv_hint_inspect,
+        normalize_w2_tier_plan,
+    )
     w2_out: dict[str, object] | None = None
     w2_raw = raw.get("w2_repack")
     if isinstance(w2_raw, Mapping):
@@ -376,15 +384,34 @@ def _normalize_sonder_inference(raw: Mapping[str, object] | None) -> dict[str, o
             "mean_tv_distance": _opt_nonneg_float(spec_raw.get("mean_tv_distance")),
             "finite": spec_raw.get("finite") is True,
         }
+    kv_inspect_out: dict[str, object] | None = None
+    if prewarm_authorized:
+        raw_inspect = raw.get("kv_hint_inspect")
+        if isinstance(raw_inspect, Mapping):
+            kv_inspect_out = normalize_kv_hint_inspect(raw_inspect)
+    w2_plan_out: dict[str, object] | None = None
+    raw_plan = raw.get("w2_tier_plan")
+    if isinstance(raw_plan, Mapping):
+        w2_plan_out = normalize_w2_tier_plan(raw_plan)
     available = bool(
-        raw.get("available") is True or w2_out is not None or cplm_out is not None or spec_out is not None
+        raw.get("available") is True
+        or w2_out is not None
+        or cplm_out is not None
+        or spec_out is not None
+        or kv_inspect_out is not None
+        or w2_plan_out is not None
     )
-    return {
+    out: dict[str, object] = {
         "available": available,
         "w2_repack": w2_out,
         "cplm": cplm_out,
         "speculative_distribution": spec_out,
     }
+    if kv_inspect_out is not None:
+        out["kv_hint_inspect"] = kv_inspect_out
+    if w2_plan_out is not None:
+        out["w2_tier_plan"] = w2_plan_out
+    return out
 
 
 def _build_headline(
@@ -429,7 +456,10 @@ def build_acceleration_status(
     norm_prewarm = _normalize_prewarm(prewarm)
     norm_scheduler = _normalize_scheduler(scheduler)
     norm_prepacker = _normalize_prepacker(prepacker)
-    norm_si = _normalize_sonder_inference(sonder_inference)
+    norm_si = _normalize_sonder_inference(
+        sonder_inference,
+        prewarm_authorized=(norm_prewarm["authorized"] is True),
+    )
     npu_clean = _scrub_line(npu_diagnostics_line, limit=240) if npu_diagnostics_line else "off (policy; not probed)"
     pool_clean = [_scrub_line(line, limit=200) for line in pool_capability_lines[:16] if str(line).strip()]
     return {
@@ -577,6 +607,34 @@ def format_acceleration_status(
         )
     else:
         lines.append("  SI spec_dist: unavailable")
+    kv_inspect = si_map.get("kv_hint_inspect")
+    if pw.get("authorized") is not False and isinstance(kv_inspect, Mapping):
+        lines.append(
+            "  SI kv_hint_inspect: found=%s tokens=%s reuse=%s payload_bytes=%s soft_lease=%s pins=%s/%s"
+            % (
+                kv_inspect.get("found"),
+                kv_inspect.get("token_count"),
+                kv_inspect.get("reuse_count"),
+                kv_inspect.get("payload_bytes"),
+                kv_inspect.get("soft_lease_active"),
+                kv_inspect.get("pin_count"),
+                kv_inspect.get("pinned_entries"),
+            )
+        )
+    w2_plan = si_map.get("w2_tier_plan")
+    if isinstance(w2_plan, Mapping):
+        lines.append(
+            "  SI w2_tier_plan: format=%s blocks=%s groups=%s tier=%s floor2048=%s training=%s reason=%s"
+            % (
+                w2_plan.get("format"),
+                w2_plan.get("blocks"),
+                w2_plan.get("had32_groups"),
+                w2_plan.get("execution_tier"),
+                w2_plan.get("meets_2048_floor"),
+                w2_plan.get("training_active"),
+                w2_plan.get("reason"),
+            )
+        )
     lines.append("  NPU: %s" % _scrub_line(report.get("npu_diagnostics") or "off (policy; not probed)"))
     pool_lines = report.get("pool_capabilities")
     if isinstance(pool_lines, list):

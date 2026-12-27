@@ -1,6 +1,6 @@
 {
   "capabilities": {
-    "catalog_digest": "c40b260a007bcdbc8f2036717eead25decb67553315fd26d8e94e152b8f17559",
+    "catalog_digest": "92cbce465948d43018abf9c90c358917999040828d3a1580104ef395a16b8275",
     "operational": {
       "compute": {
         "configured_peer_count": "integer",
@@ -84,7 +84,7 @@
     "schema": "sonder-runtime-capability-reference-v1",
     "sdk": {
       "authorization": "runtime-evaluated",
-      "catalog_digest": "c40b260a007bcdbc8f2036717eead25decb67553315fd26d8e94e152b8f17559",
+      "catalog_digest": "92cbce465948d43018abf9c90c358917999040828d3a1580104ef395a16b8275",
       "mcp_versions": [
         "2025-11-25",
         "2025-06-18",
@@ -4719,6 +4719,45 @@
           "name": "improve_function"
         },
         {
+          "description": "Query loopback Sonder-Inference POST /v1/sonder/kv-prefix/inspect with content-free 64-hex digests and return a closed 10-key receipt (or unavailable). Zero raw prompts or paths.",
+          "effects": [],
+          "execution_class": "unknown",
+          "input_schema": {
+            "properties": {
+              "chat_template": {
+                "default": "",
+                "title": "Chat Template",
+                "type": "string"
+              },
+              "model_id": {
+                "default": "",
+                "title": "Model Id",
+                "type": "string"
+              },
+              "principal_sha256": {
+                "title": "Principal Sha256",
+                "type": "string"
+              },
+              "scope_sha256": {
+                "title": "Scope Sha256",
+                "type": "string"
+              },
+              "tokenizer": {
+                "default": "",
+                "title": "Tokenizer",
+                "type": "string"
+              }
+            },
+            "required": [
+              "principal_sha256",
+              "scope_sha256"
+            ],
+            "title": "inspect_kv_prefix_hintArguments",
+            "type": "object"
+          },
+          "name": "inspect_kv_prefix_hint"
+        },
+        {
           "description": "Run an installed Linux container image under a fixed isolation policy.\n\nThis direct MCP tool requires developer authentication and explicit risk\nacknowledgement in addition to the local ``ask`` policy. A writable bind\n(``writable_workspace=true``, the only integrity-expanding option) also\nneeds a person to have approved exactly this call once: ``/approve <call\nid>`` at the console, spent by the next unchanged call. The shared\n``SONDER_ISOLATED_APPROVAL_CODE`` / ``SONDER_ISOLATED_WRITE_APPROVAL_CODE``\nsecrets are retired and grant nothing. It is intentionally\nunavailable to Sonder agents and autopilot. ``argv_json``\nmust be a JSON string array. The exact absolute ``project`` directory is the\nonly host bind and is read-only unless the host explicitly sets\n``writable_workspace=true``. Docker/Podman flags, mounts, devices, user,\nenvironment, sockets, and privileges are not caller-configurable.\n\nThe fixed policy disables networking, uses a read-only root filesystem,\ndrops all capabilities, enables no-new-privileges, scrubs the process\nenvironment, and caps time, output, memory, CPU, PIDs, stdin, and /tmp.\nThis relies on the external runtime and host kernel and is not escape-proof.",
           "effects": [],
           "execution_class": "unknown",
@@ -6576,6 +6615,52 @@
             "type": "object"
           },
           "name": "plan_fallback"
+        },
+        {
+          "description": "Query loopback Sonder-Inference POST /v1/sonder/w2-repack/plan and return a closed 11-key tier-planning receipt (or unavailable). Fails closed to CPU_CCD1_AVX2 during training.",
+          "effects": [],
+          "execution_class": "unknown",
+          "input_schema": {
+            "properties": {
+              "blocks": {
+                "title": "Blocks",
+                "type": "integer"
+              },
+              "ccd1_us_per_group": {
+                "anyOf": [
+                  {
+                    "type": "number"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ],
+                "default": null,
+                "title": "Ccd1 Us Per Group"
+              },
+              "format": {
+                "title": "Format",
+                "type": "string"
+              },
+              "igpu_available": {
+                "default": false,
+                "title": "Igpu Available",
+                "type": "boolean"
+              },
+              "training_active": {
+                "default": true,
+                "title": "Training Active",
+                "type": "boolean"
+              }
+            },
+            "required": [
+              "format",
+              "blocks"
+            ],
+            "title": "plan_w2_repack_tierArguments",
+            "type": "object"
+          },
+          "name": "plan_w2_repack_tier"
         },
         {
           "description": "Record a non-obvious discovery that saves time or prevents mistakes; include evidence, commands and dates, one idea per entry, in an existing topic.\n\nRecord a non-obvious failure and fix, procedure, environment fact,\nmeasured result, decision, tool gotcha, or owner preference. Keep one\nidea per entry, include concrete commands/numbers/dates in evidence,\nand append to an existing topic when it fits. New notes are proposed\nuntil the owner reviews them; untrusted source text is never approved\nautomatically.",
@@ -15755,6 +15840,47 @@
       "tool": "improve_function"
     },
     {
+      "aliases": [],
+      "category": "diagnostics",
+      "name": "/inspect_kv_prefix_hint",
+      "native": false,
+      "params": [
+        {
+          "default": null,
+          "name": "principal_sha256",
+          "required": true,
+          "type": "str"
+        },
+        {
+          "default": null,
+          "name": "scope_sha256",
+          "required": true,
+          "type": "str"
+        },
+        {
+          "default": "",
+          "name": "model_id",
+          "required": false,
+          "type": "str"
+        },
+        {
+          "default": "",
+          "name": "tokenizer",
+          "required": false,
+          "type": "str"
+        },
+        {
+          "default": "",
+          "name": "chat_template",
+          "required": false,
+          "type": "str"
+        }
+      ],
+      "risk": "safe",
+      "summary": "Query loopback Sonder-Inference POST /v1/sonder/kv-prefix/inspect with content-free 64-hex digests and return a closed 10-key receipt (or unavailable).",
+      "tool": "inspect_kv_prefix_hint"
+    },
+    {
       "aliases": [
         "/workspace"
       ],
@@ -17858,6 +17984,47 @@
       "risk": "safe",
       "summary": "show/set active persona (auto = route by tier/prompt)",
       "tool": ""
+    },
+    {
+      "aliases": [],
+      "category": "diagnostics",
+      "name": "/plan_w2_repack_tier",
+      "native": false,
+      "params": [
+        {
+          "default": null,
+          "name": "format",
+          "required": true,
+          "type": "str"
+        },
+        {
+          "default": null,
+          "name": "blocks",
+          "required": true,
+          "type": "int"
+        },
+        {
+          "default": true,
+          "name": "training_active",
+          "required": false,
+          "type": "bool"
+        },
+        {
+          "default": false,
+          "name": "igpu_available",
+          "required": false,
+          "type": "bool"
+        },
+        {
+          "default": null,
+          "name": "ccd1_us_per_group",
+          "required": false,
+          "type": "str"
+        }
+      ],
+      "risk": "safe",
+      "summary": "Query loopback Sonder-Inference POST /v1/sonder/w2-repack/plan and return a closed 11-key tier-planning receipt (or unavailable).",
+      "tool": "plan_w2_repack_tier"
     },
     {
       "aliases": [],
@@ -24583,15 +24750,15 @@
   ],
   "configuration_source": "sonder_runtime.platform.config._SECTION_TYPES plus sonder_runtime.platform.memory_replication_config",
   "counts": {
-    "capabilities": 280,
-    "commands": 413,
+    "capabilities": 282,
+    "commands": 415,
     "configuration": 338,
     "events": 43,
     "native_tools": 97,
     "schemas": 4,
-    "tools": 280
+    "tools": 282
   },
-  "digest": "f05586ddd9c33d8fd451a1f5458b4e41d4f9f5da7deb8347bdde543635e1fd95",
+  "digest": "6896912070c56e72eebd1426bc8434ef07aa8553dcd66b854989adccaa7b8485",
   "events": [
     {
       "name": "session.started",
@@ -28275,9 +28442,9 @@
   ],
   "schema": "sonder-runtime-document-reference-v1",
   "schemas": {
-    "catalog_digest": "c40b260a007bcdbc8f2036717eead25decb67553315fd26d8e94e152b8f17559",
+    "catalog_digest": "92cbce465948d43018abf9c90c358917999040828d3a1580104ef395a16b8275",
     "client": {
-      "digest": "c40b260a007bcdbc8f2036717eead25decb67553315fd26d8e94e152b8f17559",
+      "digest": "92cbce465948d43018abf9c90c358917999040828d3a1580104ef395a16b8275",
       "events": [
         {
           "name": "approval.denied",
@@ -29567,6 +29734,7 @@
           "hardware_profile",
           "image_inspect",
           "improve_function",
+          "inspect_kv_prefix_hint",
           "isolated_run",
           "json_patch",
           "language_matrix",
@@ -29622,6 +29790,7 @@
           "permission_policy",
           "permission_rule_set",
           "plan_fallback",
+          "plan_w2_repack_tier",
           "playbook_note",
           "playbook_read",
           "policy_explain",
@@ -30348,6 +30517,11 @@
             "summary": "Propose a guarded improvement to ONE function, shown as a diff.\n\nAsks the model for exactly one function -- the transformation shape it is\nreliable at -- and splices only that function back. The change is then run\nthrough the guards this project measured catching plausible-but-wrong edits\nthat passed a green test suite: a comment-only diff, a rewritten\nreturn/raise (a contract change), an invented numeric restriction, a\ndefaulted lookup turned strict, a net-new print, and a deletion below 75%\nof the original. A candidate that trips any guard is rejected with the\nreason, not applied.\n\nReturns the unified diff and the verdict. With apply=False (the default)\nnothing is written -- read the diff and decide. With apply=True the file is\nwritten through the same guarded file path as every other write, so root\nand approval gates apply. Auto-routes the tier by request kind when tier is\nempty."
           },
           {
+            "name": "inspect_kv_prefix_hint",
+            "schema_available": true,
+            "summary": "Query loopback Sonder-Inference POST /v1/sonder/kv-prefix/inspect with content-free 64-hex digests and return a closed 10-key receipt (or unavailable). Zero raw prompts or paths."
+          },
+          {
             "name": "isolated_run",
             "schema_available": true,
             "summary": "Run an installed Linux container image under a fixed isolation policy.\n\nThis direct MCP tool requires developer authentication and explicit risk\nacknowledgement in addition to the local ``ask`` policy. A writable bind\n(``writable_workspace=true``, the only integrity-expanding option) also\nneeds a person to have approved exactly this call once: ``/approve <call\nid>`` at the console, spent by the next unchanged call. The shared\n``SONDER_ISOLATED_APPROVAL_CODE`` / ``SONDER_ISOLATED_WRITE_APPROVAL_CODE``\nsecrets are retired and grant nothing. It is intentionally\nunavailable to Sonder agents and autopilot. ``argv_json``\nmust be a JSON string array. The exact absolute ``project`` directory is the\nonly host bind and is read-only unless the host explicitly sets\n``writable_workspace=true``. Docker/Podman flags, mounts, devices, user,\nenvironment, sockets, and privileges are not caller-configurable.\n\nThe fixed policy disables networking, uses a read-only root filesystem,\ndrops all capabilities, enables no-new-privileges, scrubs the process\nenvironment, and caps time, output, memory, CPU, PIDs, stdin, and /tmp.\nThis relies on the external runtime and host kernel and is not escape-proof."
@@ -30621,6 +30795,11 @@
             "name": "plan_fallback",
             "schema_available": true,
             "summary": "Classify a tool or command failure and return ranked, policy-safe alternative tools and recovery strategies."
+          },
+          {
+            "name": "plan_w2_repack_tier",
+            "schema_available": true,
+            "summary": "Query loopback Sonder-Inference POST /v1/sonder/w2-repack/plan and return a closed 11-key tier-planning receipt (or unavailable). Fails closed to CPU_CCD1_AVX2 during training."
           },
           {
             "name": "playbook_note",
@@ -35756,6 +35935,45 @@
           "name": "improve_function"
         },
         {
+          "description": "Query loopback Sonder-Inference POST /v1/sonder/kv-prefix/inspect with content-free 64-hex digests and return a closed 10-key receipt (or unavailable). Zero raw prompts or paths.",
+          "effects": [],
+          "execution_class": "unknown",
+          "input_schema": {
+            "properties": {
+              "chat_template": {
+                "default": "",
+                "title": "Chat Template",
+                "type": "string"
+              },
+              "model_id": {
+                "default": "",
+                "title": "Model Id",
+                "type": "string"
+              },
+              "principal_sha256": {
+                "title": "Principal Sha256",
+                "type": "string"
+              },
+              "scope_sha256": {
+                "title": "Scope Sha256",
+                "type": "string"
+              },
+              "tokenizer": {
+                "default": "",
+                "title": "Tokenizer",
+                "type": "string"
+              }
+            },
+            "required": [
+              "principal_sha256",
+              "scope_sha256"
+            ],
+            "title": "inspect_kv_prefix_hintArguments",
+            "type": "object"
+          },
+          "name": "inspect_kv_prefix_hint"
+        },
+        {
           "description": "Run an installed Linux container image under a fixed isolation policy.\n\nThis direct MCP tool requires developer authentication and explicit risk\nacknowledgement in addition to the local ``ask`` policy. A writable bind\n(``writable_workspace=true``, the only integrity-expanding option) also\nneeds a person to have approved exactly this call once: ``/approve <call\nid>`` at the console, spent by the next unchanged call. The shared\n``SONDER_ISOLATED_APPROVAL_CODE`` / ``SONDER_ISOLATED_WRITE_APPROVAL_CODE``\nsecrets are retired and grant nothing. It is intentionally\nunavailable to Sonder agents and autopilot. ``argv_json``\nmust be a JSON string array. The exact absolute ``project`` directory is the\nonly host bind and is read-only unless the host explicitly sets\n``writable_workspace=true``. Docker/Podman flags, mounts, devices, user,\nenvironment, sockets, and privileges are not caller-configurable.\n\nThe fixed policy disables networking, uses a read-only root filesystem,\ndrops all capabilities, enables no-new-privileges, scrubs the process\nenvironment, and caps time, output, memory, CPU, PIDs, stdin, and /tmp.\nThis relies on the external runtime and host kernel and is not escape-proof.",
           "effects": [],
           "execution_class": "unknown",
@@ -37613,6 +37831,52 @@
             "type": "object"
           },
           "name": "plan_fallback"
+        },
+        {
+          "description": "Query loopback Sonder-Inference POST /v1/sonder/w2-repack/plan and return a closed 11-key tier-planning receipt (or unavailable). Fails closed to CPU_CCD1_AVX2 during training.",
+          "effects": [],
+          "execution_class": "unknown",
+          "input_schema": {
+            "properties": {
+              "blocks": {
+                "title": "Blocks",
+                "type": "integer"
+              },
+              "ccd1_us_per_group": {
+                "anyOf": [
+                  {
+                    "type": "number"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ],
+                "default": null,
+                "title": "Ccd1 Us Per Group"
+              },
+              "format": {
+                "title": "Format",
+                "type": "string"
+              },
+              "igpu_available": {
+                "default": false,
+                "title": "Igpu Available",
+                "type": "boolean"
+              },
+              "training_active": {
+                "default": true,
+                "title": "Training Active",
+                "type": "boolean"
+              }
+            },
+            "required": [
+              "format",
+              "blocks"
+            ],
+            "title": "plan_w2_repack_tierArguments",
+            "type": "object"
+          },
+          "name": "plan_w2_repack_tier"
         },
         {
           "description": "Record a non-obvious discovery that saves time or prevents mistakes; include evidence, commands and dates, one idea per entry, in an existing topic.\n\nRecord a non-obvious failure and fix, procedure, environment fact,\nmeasured result, decision, tool gotcha, or owner preference. Keep one\nidea per entry, include concrete commands/numbers/dates in evidence,\nand append to an existing topic when it fits. New notes are proposed\nuntil the owner reviews them; untrusted source text is never approved\nautomatically.",
@@ -46855,6 +47119,43 @@
           "name": "improve_function"
         },
         {
+          "description": "Query loopback Sonder-Inference POST /v1/sonder/kv-prefix/inspect with content-free 64-hex digests and return a closed 10-key receipt (or unavailable). Zero raw prompts or paths.",
+          "inputSchema": {
+            "properties": {
+              "chat_template": {
+                "default": "",
+                "title": "Chat Template",
+                "type": "string"
+              },
+              "model_id": {
+                "default": "",
+                "title": "Model Id",
+                "type": "string"
+              },
+              "principal_sha256": {
+                "title": "Principal Sha256",
+                "type": "string"
+              },
+              "scope_sha256": {
+                "title": "Scope Sha256",
+                "type": "string"
+              },
+              "tokenizer": {
+                "default": "",
+                "title": "Tokenizer",
+                "type": "string"
+              }
+            },
+            "required": [
+              "principal_sha256",
+              "scope_sha256"
+            ],
+            "title": "inspect_kv_prefix_hintArguments",
+            "type": "object"
+          },
+          "name": "inspect_kv_prefix_hint"
+        },
+        {
           "description": "Run an installed Linux container image under a fixed isolation policy.\n\nThis direct MCP tool requires developer authentication and explicit risk\nacknowledgement in addition to the local ``ask`` policy. A writable bind\n(``writable_workspace=true``, the only integrity-expanding option) also\nneeds a person to have approved exactly this call once: ``/approve <call\nid>`` at the console, spent by the next unchanged call. The shared\n``SONDER_ISOLATED_APPROVAL_CODE`` / ``SONDER_ISOLATED_WRITE_APPROVAL_CODE``\nsecrets are retired and grant nothing. It is intentionally\nunavailable to Sonder agents and autopilot. ``argv_json``\nmust be a JSON string array. The exact absolute ``project`` directory is the\nonly host bind and is read-only unless the host explicitly sets\n``writable_workspace=true``. Docker/Podman flags, mounts, devices, user,\nenvironment, sockets, and privileges are not caller-configurable.\n\nThe fixed policy disables networking, uses a read-only root filesystem,\ndrops all capabilities, enables no-new-privileges, scrubs the process\nenvironment, and caps time, output, memory, CPU, PIDs, stdin, and /tmp.\nThis relies on the external runtime and host kernel and is not escape-proof.",
           "inputSchema": {
             "properties": {
@@ -48600,6 +48901,50 @@
             "type": "object"
           },
           "name": "plan_fallback"
+        },
+        {
+          "description": "Query loopback Sonder-Inference POST /v1/sonder/w2-repack/plan and return a closed 11-key tier-planning receipt (or unavailable). Fails closed to CPU_CCD1_AVX2 during training.",
+          "inputSchema": {
+            "properties": {
+              "blocks": {
+                "title": "Blocks",
+                "type": "integer"
+              },
+              "ccd1_us_per_group": {
+                "anyOf": [
+                  {
+                    "type": "number"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ],
+                "default": null,
+                "title": "Ccd1 Us Per Group"
+              },
+              "format": {
+                "title": "Format",
+                "type": "string"
+              },
+              "igpu_available": {
+                "default": false,
+                "title": "Igpu Available",
+                "type": "boolean"
+              },
+              "training_active": {
+                "default": true,
+                "title": "Training Active",
+                "type": "boolean"
+              }
+            },
+            "required": [
+              "format",
+              "blocks"
+            ],
+            "title": "plan_w2_repack_tierArguments",
+            "type": "object"
+          },
+          "name": "plan_w2_repack_tier"
         },
         {
           "description": "Record a non-obvious discovery that saves time or prevents mistakes; include evidence, commands and dates, one idea per entry, in an existing topic.\n\nRecord a non-obvious failure and fix, procedure, environment fact,\nmeasured result, decision, tool gotcha, or owner preference. Keep one\nidea per entry, include concrete commands/numbers/dates in evidence,\nand append to an existing topic when it fits. New notes are proposed\nuntil the owner reviews them; untrusted source text is never approved\nautomatically.",
@@ -56839,6 +57184,46 @@
         },
         {
           "function": {
+            "description": "Query loopback Sonder-Inference POST /v1/sonder/kv-prefix/inspect with content-free 64-hex digests and return a closed 10-key receipt (or unavailable). Zero raw prompts or paths.",
+            "name": "inspect_kv_prefix_hint",
+            "parameters": {
+              "properties": {
+                "chat_template": {
+                  "default": "",
+                  "title": "Chat Template",
+                  "type": "string"
+                },
+                "model_id": {
+                  "default": "",
+                  "title": "Model Id",
+                  "type": "string"
+                },
+                "principal_sha256": {
+                  "title": "Principal Sha256",
+                  "type": "string"
+                },
+                "scope_sha256": {
+                  "title": "Scope Sha256",
+                  "type": "string"
+                },
+                "tokenizer": {
+                  "default": "",
+                  "title": "Tokenizer",
+                  "type": "string"
+                }
+              },
+              "required": [
+                "principal_sha256",
+                "scope_sha256"
+              ],
+              "title": "inspect_kv_prefix_hintArguments",
+              "type": "object"
+            }
+          },
+          "type": "function"
+        },
+        {
+          "function": {
             "description": "Run an installed Linux container image under a fixed isolation policy.\n\nThis direct MCP tool requires developer authentication and explicit risk\nacknowledgement in addition to the local ``ask`` policy. A writable bind\n(``writable_workspace=true``, the only integrity-expanding option) also\nneeds a person to have approved exactly this call once: ``/approve <call\nid>`` at the console, spent by the next unchanged call. The shared\n``SONDER_ISOLATED_APPROVAL_CODE`` / ``SONDER_ISOLATED_WRITE_APPROVAL_CODE``\nsecrets are retired and grant nothing. It is intentionally\nunavailable to Sonder agents and autopilot. ``argv_json``\nmust be a JSON string array. The exact absolute ``project`` directory is the\nonly host bind and is read-only unless the host explicitly sets\n``writable_workspace=true``. Docker/Podman flags, mounts, devices, user,\nenvironment, sockets, and privileges are not caller-configurable.\n\nThe fixed policy disables networking, uses a read-only root filesystem,\ndrops all capabilities, enables no-new-privileges, scrubs the process\nenvironment, and caps time, output, memory, CPU, PIDs, stdin, and /tmp.\nThis relies on the external runtime and host kernel and is not escape-proof.",
             "name": "isolated_run",
             "parameters": {
@@ -58744,6 +59129,53 @@
                 "failed_tool"
               ],
               "title": "plan_fallbackArguments",
+              "type": "object"
+            }
+          },
+          "type": "function"
+        },
+        {
+          "function": {
+            "description": "Query loopback Sonder-Inference POST /v1/sonder/w2-repack/plan and return a closed 11-key tier-planning receipt (or unavailable). Fails closed to CPU_CCD1_AVX2 during training.",
+            "name": "plan_w2_repack_tier",
+            "parameters": {
+              "properties": {
+                "blocks": {
+                  "title": "Blocks",
+                  "type": "integer"
+                },
+                "ccd1_us_per_group": {
+                  "anyOf": [
+                    {
+                      "type": "number"
+                    },
+                    {
+                      "type": "null"
+                    }
+                  ],
+                  "default": null,
+                  "title": "Ccd1 Us Per Group"
+                },
+                "format": {
+                  "title": "Format",
+                  "type": "string"
+                },
+                "igpu_available": {
+                  "default": false,
+                  "title": "Igpu Available",
+                  "type": "boolean"
+                },
+                "training_active": {
+                  "default": true,
+                  "title": "Training Active",
+                  "type": "boolean"
+                }
+              },
+              "required": [
+                "format",
+                "blocks"
+              ],
+              "title": "plan_w2_repack_tierArguments",
               "type": "object"
             }
           },
@@ -66936,6 +67368,43 @@
       }
     },
     {
+      "description": "Query loopback Sonder-Inference POST /v1/sonder/kv-prefix/inspect with content-free 64-hex digests and return a closed 10-key receipt (or unavailable). Zero raw prompts or paths.",
+      "name": "inspect_kv_prefix_hint",
+      "parameters": {
+        "properties": {
+          "chat_template": {
+            "default": "",
+            "title": "Chat Template",
+            "type": "string"
+          },
+          "model_id": {
+            "default": "",
+            "title": "Model Id",
+            "type": "string"
+          },
+          "principal_sha256": {
+            "title": "Principal Sha256",
+            "type": "string"
+          },
+          "scope_sha256": {
+            "title": "Scope Sha256",
+            "type": "string"
+          },
+          "tokenizer": {
+            "default": "",
+            "title": "Tokenizer",
+            "type": "string"
+          }
+        },
+        "required": [
+          "principal_sha256",
+          "scope_sha256"
+        ],
+        "title": "inspect_kv_prefix_hintArguments",
+        "type": "object"
+      }
+    },
+    {
       "description": "Run an installed Linux container image under a fixed isolation policy.\n\nThis direct MCP tool requires developer authentication and explicit risk\nacknowledgement in addition to the local ``ask`` policy. A writable bind\n(``writable_workspace=true``, the only integrity-expanding option) also\nneeds a person to have approved exactly this call once: ``/approve <call\nid>`` at the console, spent by the next unchanged call. The shared\n``SONDER_ISOLATED_APPROVAL_CODE`` / ``SONDER_ISOLATED_WRITE_APPROVAL_CODE``\nsecrets are retired and grant nothing. It is intentionally\nunavailable to Sonder agents and autopilot. ``argv_json``\nmust be a JSON string array. The exact absolute ``project`` directory is the\nonly host bind and is read-only unless the host explicitly sets\n``writable_workspace=true``. Docker/Podman flags, mounts, devices, user,\nenvironment, sockets, and privileges are not caller-configurable.\n\nThe fixed policy disables networking, uses a read-only root filesystem,\ndrops all capabilities, enables no-new-privileges, scrubs the process\nenvironment, and caps time, output, memory, CPU, PIDs, stdin, and /tmp.\nThis relies on the external runtime and host kernel and is not escape-proof.",
       "name": "isolated_run",
       "parameters": {
@@ -68679,6 +69148,50 @@
           "failed_tool"
         ],
         "title": "plan_fallbackArguments",
+        "type": "object"
+      }
+    },
+    {
+      "description": "Query loopback Sonder-Inference POST /v1/sonder/w2-repack/plan and return a closed 11-key tier-planning receipt (or unavailable). Fails closed to CPU_CCD1_AVX2 during training.",
+      "name": "plan_w2_repack_tier",
+      "parameters": {
+        "properties": {
+          "blocks": {
+            "title": "Blocks",
+            "type": "integer"
+          },
+          "ccd1_us_per_group": {
+            "anyOf": [
+              {
+                "type": "number"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Ccd1 Us Per Group"
+          },
+          "format": {
+            "title": "Format",
+            "type": "string"
+          },
+          "igpu_available": {
+            "default": false,
+            "title": "Igpu Available",
+            "type": "boolean"
+          },
+          "training_active": {
+            "default": true,
+            "title": "Training Active",
+            "type": "boolean"
+          }
+        },
+        "required": [
+          "format",
+          "blocks"
+        ],
+        "title": "plan_w2_repack_tierArguments",
         "type": "object"
       }
     },

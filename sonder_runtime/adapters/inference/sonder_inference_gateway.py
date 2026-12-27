@@ -202,6 +202,74 @@ PLAN_PATH = "/v1/sonder/plan"
 SCORE_PATH = "/v1/score"
 DETOKENIZE_PATH = "/v1/detokenize"
 KV_PREFIX_REVOKE_PATH = "/v1/sonder/kv-prefix/revoke"
+KV_PREFIX_INSPECT_PATH = "/v1/sonder/kv-prefix/inspect"
+W2_REPACK_PLAN_PATH = "/v1/sonder/w2-repack/plan"
+KV_PREFIX_INSPECT_SCHEMA = "sonder.runtime.kv_prefix_inspect/1"
+KV_PREFIX_INSPECT_RECEIPT_SCHEMA = "sonder.inference.kv_prefix_inspect_receipt/1"
+W2_REPACK_PLAN_REQUEST_SCHEMA = "sonder.runtime.w2_repack_plan_request/1"
+W2_REPACK_PLAN_RECEIPT_SCHEMA = "sonder.inference.w2_repack_plan_receipt/1"
+_LOOPBACK_RECEIPT_BODY_LIMIT = 4096
+_KV_INSPECT_MAX_DFT_BYTES = 8 * 1024 * 1024
+_KV_INSPECT_MAX_MTP_LEN = 65536
+_W2_PLAN_MAX_BLOCKS = 16_777_216
+_JS_MAX_SAFE_INT = (1 << 53) - 1
+_HEX64_LOWER_RE = re.compile(r"^[0-9a-f]{64}\Z")
+_W2_PLAN_REASON_RE = re.compile(r"^[a-z0-9_]{1,64}\Z")
+_W2_REASON_SECRET_RE = re.compile(
+    r"(?i)(?<![A-Za-z0-9])(?:"
+    r"sk-(?:proj-|ant-|live-|test-)?[A-Za-z0-9_-]{12,}"
+    r"|gh[pousr]_[A-Za-z0-9]{16,}"
+    r"|github_pat_[A-Za-z0-9_]{20,}"
+    r"|glpat-[A-Za-z0-9_-]{16,}"
+    r"|AKIA[0-9A-Z]{16}"
+    r"|AIza[0-9A-Za-z_-]{20,}"
+    r"|xox[baprs]-[0-9A-Za-z-]{10,}"
+    r")"
+)
+_KV_INSPECT_ZERO_ON_MISS_KEYS = (
+    "payload_bytes",
+    "dft_state_blob_bytes",
+    "mtp_pending_h_len",
+    "token_count",
+    "reuse_count",
+    "pin_count",
+)
+_KV_INSPECT_RECEIPT_KEYS = frozenset({
+    "ok",
+    "schema",
+    "found",
+    "payload_bytes",
+    "dft_state_blob_bytes",
+    "mtp_pending_h_len",
+    "token_count",
+    "reuse_count",
+    "soft_lease_active",
+    "pin_count",
+    "pinned_entries",
+})
+_W2_PLAN_RECEIPT_KEYS = frozenset({
+    "ok",
+    "schema",
+    "format",
+    "blocks",
+    "had32_groups",
+    "execution_tier",
+    "meets_2048_floor",
+    "igpu_isolated_verified",
+    "training_active",
+    "estimated_ccd1_us",
+    "estimated_igpu_us",
+    "reason",
+})
+_KV_INSPECT_INT_KEYS = (
+    "payload_bytes",
+    "dft_state_blob_bytes",
+    "mtp_pending_h_len",
+    "token_count",
+    "reuse_count",
+    "pin_count",
+    "pinned_entries",
+)
 PLAN_TIMEOUT_SECONDS = 5.0
 DETOKENIZE_TIMEOUT_SECONDS = 2.0
 KV_PREFIX_REVOKE_TIMEOUT_SECONDS = 0.5
@@ -575,6 +643,120 @@ def _capability_names(value: object) -> set[str]:
     if isinstance(value, (list, tuple, set, frozenset)):
         return {item.strip().lower() for item in value if isinstance(item, str)}
     return set()
+
+
+def _reject_nonfinite_constant(token: str) -> None:
+    raise ValueError(f"non-finite JSON constant not allowed: {token!r}")
+
+
+def _is_printable_ascii_bounded(value: object, *, max_len: int = 128) -> bool:
+    return (
+        isinstance(value, str)
+        and len(value) <= max_len
+        and all(0x20 <= ord(ch) <= 0x7E for ch in value)
+    )
+
+
+def _is_valid_nonneg_us(value: object) -> bool:
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        return False
+    fval = float(value)
+    return math.isfinite(fval) and fval >= 0.0
+
+
+def _validate_kv_prefix_inspect_receipt(doc: object) -> dict[str, object] | None:
+    if not isinstance(doc, dict) or set(doc.keys()) != _KV_INSPECT_RECEIPT_KEYS:
+        return None
+    if doc.get("ok") is not True or doc.get("schema") != KV_PREFIX_INSPECT_RECEIPT_SCHEMA:
+        return None
+    found = doc.get("found")
+    soft_lease = doc.get("soft_lease_active")
+    if type(found) is not bool or type(soft_lease) is not bool:
+        return None
+    ints: dict[str, int] = {}
+    for key in _KV_INSPECT_INT_KEYS:
+        val = doc.get(key)
+        if type(val) is not int or not (0 <= val <= _JS_MAX_SAFE_INT):
+            return None
+        ints[key] = val
+    if ints["dft_state_blob_bytes"] > _KV_INSPECT_MAX_DFT_BYTES:
+        return None
+    if ints["mtp_pending_h_len"] > _KV_INSPECT_MAX_MTP_LEN:
+        return None
+    if ints["dft_state_blob_bytes"] + ints["mtp_pending_h_len"] * 4 > ints["payload_bytes"]:
+        return None
+    if not found and (soft_lease or any(ints[k] != 0 for k in _KV_INSPECT_ZERO_ON_MISS_KEYS)):
+        return None
+    return {
+        "schema": KV_PREFIX_INSPECT_RECEIPT_SCHEMA,
+        "found": found,
+        "payload_bytes": ints["payload_bytes"],
+        "dft_state_blob_bytes": ints["dft_state_blob_bytes"],
+        "mtp_pending_h_len": ints["mtp_pending_h_len"],
+        "token_count": ints["token_count"],
+        "reuse_count": ints["reuse_count"],
+        "soft_lease_active": soft_lease,
+        "pin_count": ints["pin_count"],
+        "pinned_entries": ints["pinned_entries"],
+    }
+
+
+def _validate_w2_repack_plan_receipt(doc: object) -> dict[str, object] | None:
+    if not isinstance(doc, dict) or set(doc.keys()) != _W2_PLAN_RECEIPT_KEYS:
+        return None
+    if doc.get("ok") is not True or doc.get("schema") != W2_REPACK_PLAN_RECEIPT_SCHEMA:
+        return None
+    fmt = doc.get("format")
+    if fmt not in ("pq2_0", "q4_0"):
+        return None
+    blocks = doc.get("blocks")
+    had32_groups = doc.get("had32_groups")
+    if type(blocks) is not int or not (0 <= blocks <= _W2_PLAN_MAX_BLOCKS):
+        return None
+    expected_groups = blocks * 4 if fmt == "pq2_0" else blocks
+    if type(had32_groups) is not int or had32_groups != expected_groups:
+        return None
+    tier = doc.get("execution_tier")
+    if tier not in ("CPU_CCD1_AVX2", "IGPU_RDNA2_AUX"):
+        return None
+    meets_floor = doc.get("meets_2048_floor")
+    igpu_verified = doc.get("igpu_isolated_verified")
+    training_active = doc.get("training_active")
+    if (
+        type(meets_floor) is not bool
+        or type(igpu_verified) is not bool
+        or type(training_active) is not bool
+    ):
+        return None
+    if meets_floor != (had32_groups >= 2048):
+        return None
+    if (training_active or not meets_floor or not igpu_verified) and tier != "CPU_CCD1_AVX2":
+        return None
+    est_ccd1 = doc.get("estimated_ccd1_us")
+    est_igpu = doc.get("estimated_igpu_us")
+    if not _is_valid_nonneg_us(est_ccd1) or not _is_valid_nonneg_us(est_igpu):
+        return None
+    assert isinstance(est_ccd1, (int, float)) and isinstance(est_igpu, (int, float))
+    reason = doc.get("reason")
+    if (
+        not isinstance(reason, str)
+        or not _W2_PLAN_REASON_RE.fullmatch(reason)
+        or _W2_REASON_SECRET_RE.search(reason) is not None
+    ):
+        return None
+    return {
+        "schema": W2_REPACK_PLAN_RECEIPT_SCHEMA,
+        "format": fmt,
+        "blocks": blocks,
+        "had32_groups": had32_groups,
+        "execution_tier": tier,
+        "meets_2048_floor": meets_floor,
+        "igpu_isolated_verified": igpu_verified,
+        "training_active": training_active,
+        "estimated_ccd1_us": float(est_ccd1),
+        "estimated_igpu_us": float(est_igpu),
+        "reason": reason,
+    }
 
 
 def _document_advertises_markers(
@@ -2976,6 +3158,8 @@ class SonderInferenceGateway(OpenAICompatibleGateway):
         self._kv_prefix_revocations_failed = 0
         self._kv_prefix_last_revoke_generation = 0
         self._kv_prefix_last_attempted_generation = 0
+        self._last_kv_prefix_inspect_receipt: dict[str, object] | None = None
+        self._last_w2_repack_plan_receipt: dict[str, object] | None = None
         self._workers: dict[str, tuple[tuple, SonderInferenceGateway]] = {}
         self._inflight: dict[str, int] = {}
         # Calls in flight on this endpoint when it serves alone (no placement).
@@ -3555,6 +3739,194 @@ class SonderInferenceGateway(OpenAICompatibleGateway):
                 self._kv_prefix_last_attempted_generation = minimum_generation
         return False
 
+    def last_kv_prefix_inspect_receipt(self) -> dict[str, object] | None:
+        """Return a copy of the last verified ``kv_prefix_inspect_receipt/1`` without probing."""
+        with self._lock:
+            return dict(self._last_kv_prefix_inspect_receipt) if self._last_kv_prefix_inspect_receipt is not None else None
+
+    def last_w2_repack_plan_receipt(self) -> dict[str, object] | None:
+        """Return a copy of the last verified ``w2_repack_plan_receipt/1`` without probing."""
+        with self._lock:
+            return dict(self._last_w2_repack_plan_receipt) if self._last_w2_repack_plan_receipt is not None else None
+
+    def _post_loopback_json_receipt(
+        self,
+        path: str,
+        payload: Mapping[str, object],
+        timeout: float,
+    ) -> dict[str, object] | None:
+        try:
+            settings = self.settings()
+        except Exception:  # noqa: BLE001 - fail closed without raising
+            return None
+        if not settings.loopback:
+            return None
+        try:
+            parts = urlsplit(settings.base_url)
+            _ = parts.port
+        except ValueError:
+            return None
+        hostname = (parts.hostname or "").lower()
+        if (
+            parts.scheme not in ("http", "https")
+            or hostname not in ACCEPTED_LOOPBACK_HOSTS
+            or parts.username is not None
+            or parts.password is not None
+            or parts.query
+            or parts.fragment
+        ):
+            return None
+        host_lit = f"[{hostname}]" if ":" in hostname else hostname
+        safe_netloc = f"{host_lit}:{parts.port}" if parts.port is not None else host_lit
+        origin = f"{parts.scheme}://{safe_netloc}"
+        try:
+            raw_timeout = float(timeout)
+        except (TypeError, ValueError, OverflowError):
+            return None
+        if not math.isfinite(raw_timeout):
+            return None
+        bounded_timeout = max(0.05, min(2.0, raw_timeout))
+        url = urlunsplit((parts.scheme, safe_netloc, path, "", ""))
+        headers: dict[str, str] = {"Content-Type": "application/json"}
+        if settings.api_key:
+            headers["Authorization"] = f"Bearer {settings.api_key}"
+        else:
+            headers.update(si_auth_headers(origin, self._env))
+        try:
+            body = json.dumps(
+                dict(payload),
+                sort_keys=True,
+                separators=(",", ":"),
+                allow_nan=False,
+            ).encode("ascii")
+        except (TypeError, ValueError, UnicodeEncodeError):
+            return None
+        sender = self._raw_post_transport
+        try:
+            with trust_scope(settings.ca_bundle):
+                if callable(sender):
+                    status, resp_body, error_headers = sender(url, body, headers, bounded_timeout)
+                else:
+                    status, resp_body, error_headers = _exchange(
+                        "POST",
+                        url,
+                        headers,
+                        body,
+                        bounded_timeout,
+                        _LOOPBACK_RECEIPT_BODY_LIMIT,
+                    )
+        except Exception:  # noqa: BLE001 - fail closed on refused/timed-out loopback
+            return None
+        if error_headers is not None or type(status) is not int or not (200 <= status < 300):
+            return None
+        if not isinstance(resp_body, (bytes, bytearray)) or len(resp_body) > _LOOPBACK_RECEIPT_BODY_LIMIT:
+            return None
+        dup_found = False
+
+        def _unique_pairs(pairs: list[tuple[str, object]]) -> dict[str, object]:
+            nonlocal dup_found
+            out = dict(pairs)
+            if len(out) != len(pairs):
+                dup_found = True
+            return out
+
+        try:
+            doc = json.loads(
+                bytes(resp_body).decode("utf-8"),
+                object_pairs_hook=_unique_pairs,
+                parse_constant=_reject_nonfinite_constant,
+            )
+        except (UnicodeDecodeError, ValueError, RecursionError):
+            return None
+        if dup_found or not isinstance(doc, dict):
+            return None
+        return doc
+
+    def inspect_kv_prefix_hint(
+        self,
+        *,
+        principal_sha256: str,
+        scope_sha256: str,
+        model_id: str = "",
+        tokenizer: str = "",
+        chat_template: str = "",
+        timeout: float = KV_PREFIX_REVOKE_TIMEOUT_SECONDS,
+    ) -> dict[str, object] | None:
+        """POST canonical ``sonder.runtime.kv_prefix_inspect/1`` to loopback SI and cache receipt."""
+        if (
+            not isinstance(principal_sha256, str)
+            or not _HEX64_LOWER_RE.fullmatch(principal_sha256)
+            or not isinstance(scope_sha256, str)
+            or not _HEX64_LOWER_RE.fullmatch(scope_sha256)
+        ):
+            return None
+        if (
+            not _is_printable_ascii_bounded(model_id, max_len=128)
+            or not _is_printable_ascii_bounded(tokenizer, max_len=128)
+            or not _is_printable_ascii_bounded(chat_template, max_len=128)
+        ):
+            return None
+        payload: dict[str, object] = {
+            "schema": KV_PREFIX_INSPECT_SCHEMA,
+            "principal_sha256": principal_sha256,
+            "scope_sha256": scope_sha256,
+        }
+        if model_id:
+            payload["model_id"] = model_id
+        if tokenizer:
+            payload["tokenizer"] = tokenizer
+        if chat_template:
+            payload["chat_template"] = chat_template
+        doc = self._post_loopback_json_receipt(KV_PREFIX_INSPECT_PATH, payload, timeout)
+        normalized = _validate_kv_prefix_inspect_receipt(doc)
+        if normalized is None:
+            return None
+        with self._lock:
+            self._last_kv_prefix_inspect_receipt = dict(normalized)
+        return dict(normalized)
+
+    def plan_w2_repack_tier(
+        self,
+        *,
+        format: str,
+        blocks: int,
+        training_active: bool = True,
+        igpu_available: bool = False,
+        ccd1_us_per_group: float | None = None,
+        timeout: float = KV_PREFIX_REVOKE_TIMEOUT_SECONDS,
+    ) -> dict[str, object] | None:
+        """POST canonical ``sonder.runtime.w2_repack_plan_request/1`` to loopback SI and cache receipt."""
+        if format not in ("pq2_0", "q4_0"):
+            return None
+        if type(blocks) is not int or not (0 <= blocks <= _W2_PLAN_MAX_BLOCKS):
+            return None
+        if type(training_active) is not bool or type(igpu_available) is not bool:
+            return None
+        if ccd1_us_per_group is not None:
+            if isinstance(ccd1_us_per_group, bool) or not isinstance(ccd1_us_per_group, (int, float)):
+                return None
+            rate = float(ccd1_us_per_group)
+            if not math.isfinite(rate) or rate <= 0.0 or rate > 1000.0:
+                return None
+        else:
+            rate = None
+        payload: dict[str, object] = {
+            "schema": W2_REPACK_PLAN_REQUEST_SCHEMA,
+            "format": format,
+            "blocks": blocks,
+            "training_active": training_active,
+            "igpu_available": igpu_available,
+        }
+        if rate is not None:
+            payload["ccd1_us_per_group"] = rate
+        doc = self._post_loopback_json_receipt(W2_REPACK_PLAN_PATH, payload, timeout)
+        normalized = _validate_w2_repack_plan_receipt(doc)
+        if normalized is None:
+            return None
+        with self._lock:
+            self._last_w2_repack_plan_receipt = dict(normalized)
+        return dict(normalized)
+
     def health(
         self, *, settings: SonderInferenceConfig | None = None,
         timeout: float | None = None, refresh: bool = False,
@@ -3870,6 +4242,95 @@ class SonderInferenceGateway(OpenAICompatibleGateway):
         return self._supports_capability(
             fim_supported, tier=tier, model=model, refresh=refresh,
         )
+
+    def capability_support_summary(
+        self,
+        *,
+        tier: str | None = None,
+        model: str | None = None,
+        allow_probe: bool = False,
+    ) -> dict[str, object]:
+        """Return cached/non-probing ``rerank`` and ``fim`` capability flags."""
+        try:
+            settings = self.settings()
+        except Exception:  # noqa: BLE001 - capability summary fails closed
+            return {"rerank": None, "fim": None, "cached": False, "stale": False}
+        if allow_probe:
+            rerank_ok = self.supports_rerank(tier=tier, model=model, refresh=False)
+            fim_ok = self.supports_fim(tier=tier, model=model, refresh=False)
+            after_snap = self.cached_health()
+            after_fresh = self._peek_health(settings)
+            if (
+                after_snap is None
+                or after_snap.state != "ready"
+                or after_snap.base_url != settings.base_url
+            ):
+                return {"rerank": None, "fim": None, "cached": False, "stale": True}
+            return {
+                "rerank": rerank_ok,
+                "fim": fim_ok,
+                "cached": True,
+                "stale": after_fresh is None,
+            }
+        # Non-probing path: strictly inspect cached snapshots without calling health()
+        # or supports_rerank()/supports_fim() (which may probe stale workers).
+        fresh = self._peek_health(settings)
+        cached = fresh if fresh is not None else self.cached_health()
+        resolved_model = (
+            model
+            if model is not None
+            else (settings.tier_models.get(tier, settings.model) if tier else None)
+        )
+        has_valid_primary = (
+            cached is not None
+            and cached.state == "ready"
+            and cached.base_url == settings.base_url
+        )
+        rerank_val = False
+        fim_val = False
+        has_any_cached = has_valid_primary
+        is_stale = cached is not None and fresh is None
+        if has_valid_primary and cached is not None:
+            if resolved_model is None or self._serves(cached, resolved_model):
+                rerank_val = rerank_supported(cached.document, model=resolved_model)
+                fim_val = fim_supported(cached.document, model=resolved_model)
+        if not settings.private_worker and settings.workers and (not rerank_val or not fim_val):
+            with self._lock:
+                existing_workers = [
+                    (spec, self._workers[spec.url][1])
+                    for spec in settings.workers
+                    if spec.url in self._workers
+                ]
+            for spec, worker_gw in existing_workers:
+                try:
+                    worker_settings = self._worker_settings(settings, spec)
+                    worker_snap = worker_gw._peek_health(worker_settings)
+                    if worker_snap is None or worker_snap.document is None:
+                        continue
+                    if worker_snap.state != "ready" and not worker_snap.busy:
+                        continue
+                    if resolved_model is not None:
+                        if resolved_model == DEFAULT_MODEL:
+                            continue
+                        if self._worker_snapshot(
+                            worker_gw, worker_settings, worker_snap, resolved_model,
+                        ) is None:
+                            continue
+                    has_any_cached = True
+                    if not rerank_val:
+                        rerank_val = rerank_supported(worker_snap.document, model=resolved_model)
+                    if not fim_val:
+                        fim_val = fim_supported(worker_snap.document, model=resolved_model)
+                except Exception:  # noqa: BLE001 - skip unusable worker without probing
+                    continue
+        if not has_any_cached:
+            return {"rerank": None, "fim": None, "cached": False, "stale": cached is not None}
+        return {
+            "rerank": rerank_val,
+            "fim": fim_val,
+            "cached": True,
+            "stale": is_stale,
+        }
 
     def prefix_locality_status(self) -> dict[str, object]:
         """Bounded cache-locality counters and last routing decision (content-free)."""
@@ -7227,8 +7688,10 @@ __all__ = [
     "DEFAULT_BASE_URL",
     "DEFAULT_RERANK_BATCH_SIZE",
     "DETOKENIZE_PATH",
+    "KV_PREFIX_INSPECT_PATH",
     "KV_PREFIX_REVOKE_PATH",
     "KV_PREFIX_REVOKE_TIMEOUT_SECONDS",
+    "W2_REPACK_PLAN_PATH",
     "DETOKENIZE_TIMEOUT_SECONDS",
     "EMBEDDING_MARKERS",
     "FIM_MARKERS",

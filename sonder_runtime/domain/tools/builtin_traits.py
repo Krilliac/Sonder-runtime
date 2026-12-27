@@ -13,7 +13,7 @@ from .traits import ToolTraits, TriState, traits_from_effects
 # Existing host-owned read contracts in server.REPOSITORY_READ_ONLY_TOOLS,
 # command_catalog._READ_ONLY, typed_tools and permission_modes native grades.
 READ_ONLY_TOOLS = frozenset({
-    "tool_help", "file_check", "claim_check", "cloud_models_status", "acceleration_status", "prediction_reprompt_status", "next_prompt",
+    "tool_help", "file_check", "claim_check", "cloud_models_status", "acceleration_status", "prediction_reprompt_status", "inspect_kv_prefix_hint", "plan_w2_repack_tier", "next_prompt",
     "file_policy", "workspace_inventory", "workspace_compare", "directory_tree",
     "file_find", "dependency_inventory", "repo_ranked_map", "repository_symbol_index",
     "log_inspect",
@@ -67,7 +67,7 @@ _LOCAL_READS = _PARALLEL_READS | frozenset({
     "symbol_verify",
     "workspace_inventory", "environment_status", "toolchain_status", "tool_inventory",
     "hardware_profile", "file_policy", "repo_status", "repo_diff", "artifact_risk_inspect",
-    "process_list", "process_memory_risk_inspect", "cloud_models_status", "acceleration_status", "prediction_reprompt_status", "next_prompt",
+    "process_list", "process_memory_risk_inspect", "cloud_models_status", "acceleration_status", "prediction_reprompt_status", "inspect_kv_prefix_hint", "plan_w2_repack_tier", "next_prompt",
     "load_skill",
 })
 _NETWORK = frozenset({"web_search", "web_fetch", "weather_lookup", "approximate_location_lookup"})

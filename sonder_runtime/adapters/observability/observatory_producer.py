@@ -562,6 +562,10 @@ class ObservatoryProducer:
             ACCELERATION_STATUS_SCHEMA,
             build_acceleration_status,
         )
+        from ...application.observability.prediction_reprompt_status import (
+            normalize_kv_hint_inspect,
+            normalize_w2_tier_plan,
+        )
 
         if not isinstance(report, Mapping) or report.get("schema") != ACCELERATION_STATUS_SCHEMA:
             return False
@@ -584,11 +588,36 @@ class ObservatoryProducer:
         auth_ok = report.get("authorized_scope_ok")
         if type(auth_ok) is not bool:
             return False
+        if prewarm.get("status") == "unauthorized_scope" and (prewarm.get("authorized") is True or auth_ok):
+            return False
         if auth_ok != (prewarm.get("authorized") is not False):
             return False
         scheduler = report.get("scheduler")
         prepacker = report.get("prepacker")
         si = report.get("sonder_inference")
+        if si is not None:
+            if not isinstance(si, Mapping):
+                return False
+            si_allowed = {
+                "available",
+                "w2_repack",
+                "cplm",
+                "speculative_distribution",
+                "kv_hint_inspect",
+                "w2_tier_plan",
+            }
+            if not set(si.keys()).issubset(si_allowed):
+                return False
+            if "kv_hint_inspect" in si and si.get("kv_hint_inspect") is not None:
+                if not auth_ok:
+                    return False
+                raw_si_insp = si.get("kv_hint_inspect")
+                if not isinstance(raw_si_insp, Mapping) or normalize_kv_hint_inspect(raw_si_insp) is None:
+                    return False
+            if "w2_tier_plan" in si and si.get("w2_tier_plan") is not None:
+                raw_si_plan = si.get("w2_tier_plan")
+                if not isinstance(raw_si_plan, Mapping) or normalize_w2_tier_plan(raw_si_plan) is None:
+                    return False
         pool_raw = report.get("pool_capabilities")
         npu_raw = report.get("npu_diagnostics")
         pool_seq = tuple(str(x) for x in pool_raw[:16]) if isinstance(pool_raw, list) else ()
@@ -624,6 +653,8 @@ class ObservatoryProducer:
         from ...application.observability.prediction_reprompt_status import (
             PREDICTION_REPROMPT_STATUS_SCHEMA,
             build_prediction_reprompt_status,
+            normalize_kv_hint_inspect,
+            normalize_w2_tier_plan,
         )
 
         if not isinstance(report, Mapping) or report.get("schema") != PREDICTION_REPROMPT_STATUS_SCHEMA:
@@ -637,11 +668,31 @@ class ObservatoryProducer:
             "reprompt_hooks",
             "w2_bundle",
         }
-        if set(report.keys()) != expected_top:
+        allowed_top = expected_top | {"kv_hint_inspect", "w2_tier_plan"}
+        report_keys = set(report.keys())
+        if not expected_top.issubset(report_keys) or not report_keys.issubset(allowed_top):
             return False
         auth_ok = report.get("authorized_scope_ok")
         if type(auth_ok) is not bool:
             return False
+        norm_kv_inspect: dict[str, object] | None = None
+        if "kv_hint_inspect" in report and report.get("kv_hint_inspect") is not None:
+            if not auth_ok:
+                return False
+            raw_insp = report.get("kv_hint_inspect")
+            if not isinstance(raw_insp, Mapping):
+                return False
+            norm_kv_inspect = normalize_kv_hint_inspect(raw_insp)
+            if norm_kv_inspect is None:
+                return False
+        norm_w2_plan: dict[str, object] | None = None
+        if "w2_tier_plan" in report and report.get("w2_tier_plan") is not None:
+            raw_plan = report.get("w2_tier_plan")
+            if not isinstance(raw_plan, Mapping):
+                return False
+            norm_w2_plan = normalize_w2_tier_plan(raw_plan)
+            if norm_w2_plan is None:
+                return False
         pred = report.get("prediction")
         kv = report.get("kv_prefix_hook")
         rp = report.get("reprompt_hooks")
@@ -705,6 +756,8 @@ class ObservatoryProducer:
             reprompt_hooks=rp,
             w2_bundle=w2,
             headline=str(report.get("headline") or ""),
+            kv_hint_inspect=norm_kv_inspect,
+            w2_tier_plan=norm_w2_plan,
         )
         event = TelemetryEvent(
             event_code="runtime.prediction_reprompt.status",

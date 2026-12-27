@@ -184,6 +184,8 @@ _CATEGORY_BY_TOOL = {
     "cloud_models_status": "system",
     "acceleration_status": "system",
     "prediction_reprompt_status": "system",
+    "inspect_kv_prefix_hint": "system",
+    "plan_w2_repack_tier": "system",
     "next_prompt": "system",
     "reprompt_watch": "system",
     "code_infill": "dev",
@@ -474,6 +476,8 @@ _READ_ONLY = frozenset({
     "cloud_models_status",
     "acceleration_status",
     "prediction_reprompt_status",
+    "inspect_kv_prefix_hint",
+    "plan_w2_repack_tier",
     # Predicts redacted next follow-up prompts from recent context without
     # mutating stored transitions (bootstrap/next_prompt_agent_tools.py).
     "next_prompt",

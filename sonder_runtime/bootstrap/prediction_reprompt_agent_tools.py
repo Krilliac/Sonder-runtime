@@ -106,5 +106,89 @@ def register(
             )
         return output
 
+    @mcp.tool()
+    def inspect_kv_prefix_hint(
+        principal_sha256: str,
+        scope_sha256: str,
+        model_id: str = "",
+        tokenizer: str = "",
+        chat_template: str = "",
+    ) -> str:
+        """Query loopback Sonder-Inference POST /v1/sonder/kv-prefix/inspect with content-free 64-hex digests and return a closed 10-key receipt (or unavailable). Zero raw prompts or paths."""
+        started = time.time()
+        eff_gateway: Any = gateway if gateway is not None else _safe_configured_gateway(runtime)
+        receipt: dict[str, object] | None = None
+        if eff_gateway is not None and hasattr(eff_gateway, "inspect_kv_prefix_hint"):
+            try:
+                raw = eff_gateway.inspect_kv_prefix_hint(
+                    principal_sha256=principal_sha256,
+                    scope_sha256=scope_sha256,
+                    model_id=model_id,
+                    tokenizer=tokenizer,
+                    chat_template=chat_template,
+                )
+                if isinstance(raw, Mapping):
+                    receipt = dict(raw)
+            except Exception:  # noqa: BLE001 - fail closed offline
+                receipt = None
+        body: dict[str, object] = (
+            {"ok": True, "receipt": receipt}
+            if receipt is not None
+            else {"ok": False, "receipt": None}
+        )
+        output = json.dumps(body, sort_keys=True, ensure_ascii=True, allow_nan=False)
+        if record is not None:
+            record(
+                "inspect_kv_prefix_hint",
+                {},
+                ok=receipt is not None,
+                started=started,
+                summary="kv_prefix_inspect ok" if receipt is not None else "kv_prefix_inspect unavailable",
+                output=output,
+            )
+        return output
+
+    @mcp.tool()
+    def plan_w2_repack_tier(
+        format: str,
+        blocks: int,
+        training_active: bool = True,
+        igpu_available: bool = False,
+        ccd1_us_per_group: float | None = None,
+    ) -> str:
+        """Query loopback Sonder-Inference POST /v1/sonder/w2-repack/plan and return a closed 11-key tier-planning receipt (or unavailable). Fails closed to CPU_CCD1_AVX2 during training."""
+        started = time.time()
+        eff_gateway: Any = gateway if gateway is not None else _safe_configured_gateway(runtime)
+        receipt: dict[str, object] | None = None
+        if eff_gateway is not None and hasattr(eff_gateway, "plan_w2_repack_tier"):
+            try:
+                raw = eff_gateway.plan_w2_repack_tier(
+                    format=format,
+                    blocks=blocks,
+                    training_active=training_active,
+                    igpu_available=igpu_available,
+                    ccd1_us_per_group=ccd1_us_per_group,
+                )
+                if isinstance(raw, Mapping):
+                    receipt = dict(raw)
+            except Exception:  # noqa: BLE001 - fail closed offline
+                receipt = None
+        body: dict[str, object] = (
+            {"ok": True, "receipt": receipt}
+            if receipt is not None
+            else {"ok": False, "receipt": None}
+        )
+        output = json.dumps(body, sort_keys=True, ensure_ascii=True, allow_nan=False)
+        if record is not None:
+            record(
+                "plan_w2_repack_tier",
+                {},
+                ok=receipt is not None,
+                started=started,
+                summary="w2_repack_plan ok" if receipt is not None else "w2_repack_plan unavailable",
+                output=output,
+            )
+        return output
+
 
 __all__ = ["register", "run_prediction_reprompt_status"]

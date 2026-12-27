@@ -107,6 +107,13 @@ def collect_prediction_reprompt_status(
     session_id: str | None = None,
     run_id: str | None = None,
     correlation_id: str | None = None,
+    kv_hint_inspect: Mapping[str, object] | None = None,
+    w2_tier_plan: Mapping[str, object] | None = None,
+    probe_si_live: bool = False,
+    principal_sha256: str | None = None,
+    scope_sha256: str | None = None,
+    w2_format: str = "pq2_0",
+    w2_blocks: int = 2048,
 ) -> dict[str, object]:
     """Collect a complete read-only, content-free prediction/RePrompt status report."""
     authorized_scope_ok = True
@@ -140,7 +147,17 @@ def collect_prediction_reprompt_status(
                     if res_rp.get("authorized") is False or res_rp.get("status") == "unauthorized_scope":
                         authorized_scope_ok = False
 
+    active_gw: Any = gateway
+    if active_gw is None:
+        active_gw = resolve_active_sonder_inference_gateway(owner)
+    if active_gw is None:
+        try:
+            active_gw = get_kv_prefix_gateway()
+        except Exception:  # noqa: BLE001 - non-probing status must stay resilient
+            active_gw = None
+
     pred_raw: dict[str, object] | None = None
+    eff_kv_inspect: Mapping[str, object] | None = kv_hint_inspect if authorized_scope_ok else None
     if authorized_scope_ok:
         if next_prompt_service is not None:
             sum_fn = getattr(next_prompt_service, "prediction_status_summary", None)
@@ -181,14 +198,6 @@ def collect_prediction_reprompt_status(
         http_200 = emitted
         failed = 0
         last_gen = int(revoke_stats.get("last_revoke_generation", 0))
-        active_gw: Any = gateway
-        if active_gw is None:
-            active_gw = resolve_active_sonder_inference_gateway(owner)
-        if active_gw is None:
-            try:
-                active_gw = get_kv_prefix_gateway()
-            except Exception:  # noqa: BLE001 - non-probing status must stay resilient
-                active_gw = None
         if active_gw is not None and hasattr(active_gw, "kv_prefix_revoke_detailed_stats"):
             try:
                 detailed = active_gw.kv_prefix_revoke_detailed_stats()
@@ -230,6 +239,47 @@ def collect_prediction_reprompt_status(
         if kv_raw.get("scope_sha256_prefix") is None and "scope_sha256_prefix" in cal_fields:
             kv_raw["scope_sha256_prefix"] = cal_fields["scope_sha256_prefix"]
 
+        if eff_kv_inspect is None and active_gw is not None:
+            if probe_si_live and isinstance(principal_sha256, str) and isinstance(scope_sha256, str):
+                try:
+                    eff_kv_inspect = active_gw.inspect_kv_prefix_hint(
+                        principal_sha256=principal_sha256,
+                        scope_sha256=scope_sha256,
+                    )
+                except Exception:  # noqa: BLE001 - offline fallback
+                    eff_kv_inspect = None
+            else:
+                last_inspect_fn = getattr(active_gw, "last_kv_prefix_inspect_receipt", None)
+                if callable(last_inspect_fn):
+                    try:
+                        res_insp = last_inspect_fn()
+                        if isinstance(res_insp, Mapping):
+                            eff_kv_inspect = res_insp
+                    except Exception:  # noqa: BLE001 - non-probing status must stay resilient
+                        eff_kv_inspect = None
+
+    eff_w2_plan: Mapping[str, object] | None = w2_tier_plan
+    if eff_w2_plan is None and active_gw is not None:
+        if probe_si_live:
+            try:
+                eff_w2_plan = active_gw.plan_w2_repack_tier(
+                    format=w2_format,
+                    blocks=w2_blocks,
+                    training_active=training_active,
+                    igpu_available=igpu_available,
+                )
+            except Exception:  # noqa: BLE001 - offline fallback
+                eff_w2_plan = None
+        else:
+            last_plan_fn = getattr(active_gw, "last_w2_repack_plan_receipt", None)
+            if callable(last_plan_fn):
+                try:
+                    res_plan = last_plan_fn()
+                    if isinstance(res_plan, Mapping):
+                        eff_w2_plan = res_plan
+                except Exception:  # noqa: BLE001 - non-probing status must stay resilient
+                    eff_w2_plan = None
+
     w2_summary = _collect_w2_bundle(
         sidecar_meta=sidecar_meta,
         sidecar_path=sidecar_path,
@@ -243,6 +293,8 @@ def collect_prediction_reprompt_status(
         kv_prefix_hook=kv_raw,
         reprompt_hooks=rp_raw,
         w2_bundle=w2_summary,
+        kv_hint_inspect=eff_kv_inspect if authorized_scope_ok else None,
+        w2_tier_plan=eff_w2_plan,
     )
 
     if observatory_producer is not None and hasattr(observatory_producer, "emit_prediction_reprompt_status"):

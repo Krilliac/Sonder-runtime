@@ -1063,6 +1063,12 @@
       "summary": "Propose a guarded improvement to ONE function, shown as a diff."
     },
     {
+      "category": "diagnostics",
+      "name": "/inspect_kv_prefix_hint",
+      "risk": "safe",
+      "summary": "Query loopback Sonder-Inference POST /v1/sonder/kv-prefix/inspect with content-free 64-hex digests and return a closed 10-key receipt (or unavailable)."
+    },
+    {
       "category": "filesystem",
       "name": "/inventory",
       "risk": "ask",
@@ -1505,6 +1511,12 @@
       "name": "/persona",
       "risk": "safe",
       "summary": "show/set active persona (auto = route by tier/prompt)"
+    },
+    {
+      "category": "diagnostics",
+      "name": "/plan_w2_repack_tier",
+      "risk": "safe",
+      "summary": "Query loopback Sonder-Inference POST /v1/sonder/w2-repack/plan and return a closed 11-key tier-planning receipt (or unavailable)."
     },
     {
       "category": "memory",

@@ -188,24 +188,53 @@ def build_npu_diagnostics_line(state: Mapping[str, object] | None = None) -> str
         return "off (policy; not probed)"
 
 
+def get_gateway_capability_support(
+    *,
+    gateway: object | None = None,
+    owner: object | None = None,
+) -> dict[str, object]:
+    """Read non-probing cached ``rerank`` and ``fim`` capability flags from active SI gateway."""
+    try:
+        active_gw: Any = gateway
+        if active_gw is None:
+            active_gw = resolve_active_sonder_inference_gateway(owner)
+        if active_gw is None:
+            return {"rerank": None, "fim": None, "cached": False, "stale": False}
+        if hasattr(active_gw, "capability_support_summary"):
+            raw = active_gw.capability_support_summary(allow_probe=False)
+            if isinstance(raw, Mapping):
+                return dict(raw)
+    except Exception:  # noqa: BLE001 - non-probing status must stay resilient
+        pass
+    return {"rerank": None, "fim": None, "cached": False, "stale": False}
+
+
 def default_w2_scheduler_snapshot(
     scheduler: object | None = None,
     *,
     training_active: bool | None = None,
+    cpu_measurement: Mapping[str, object] | None = None,
 ) -> dict[str, object]:
     """Read-only W2 2,048-group crossover and CCD0/CCD1 routing posture (zero device APIs)."""
     from sonder_runtime.adapters.accelerators.igpu_aux_scheduler import (
         DEFAULT_W2_CPU_PROFILE,
         LAUNCH_AMORTIZATION_FLOOR_BYTES,
         W2_INPUT_BYTES_PER_GROUP,
+        W2CpuProfile,
         W2Format,
     )
 
+    profile = DEFAULT_W2_CPU_PROFILE
+    if isinstance(cpu_measurement, Mapping):
+        try:
+            profile = W2CpuProfile.from_measurement(cpu_measurement)
+        except (TypeError, ValueError):
+            profile = DEFAULT_W2_CPU_PROFILE
     floor_groups = LAUNCH_AMORTIZATION_FLOOR_BYTES // W2_INPUT_BYTES_PER_GROUP
-    pq2_us = DEFAULT_W2_CPU_PROFILE.estimate_us(W2Format.PQ2_0, 2048)
-    q4_us = DEFAULT_W2_CPU_PROFILE.estimate_us(W2Format.Q4_0, 2048)
-    pq2_cross = DEFAULT_W2_CPU_PROFILE.crossover_blocks(W2Format.PQ2_0, 0.08, 40.0)
-    q4_cross = DEFAULT_W2_CPU_PROFILE.crossover_blocks(W2Format.Q4_0, 0.12, 40.0)
+    pq2_us = profile.estimate_us(W2Format.PQ2_0, 2048)
+    q4_us = profile.estimate_us(W2Format.Q4_0, 2048)
+    pq2_cross = profile.crossover_blocks(W2Format.PQ2_0, 0.08, 40.0)
+    q4_cross = profile.crossover_blocks(W2Format.Q4_0, 0.12, 40.0)
     summary_fn = getattr(scheduler, "status_summary", None) if scheduler is not None else None
     sched_info = summary_fn() if callable(summary_fn) else {}
     sched_map = sched_info if isinstance(sched_info, Mapping) else {}
@@ -279,6 +308,15 @@ def collect_acceleration_status(
     session_id: str | None = None,
     run_id: str | None = None,
     correlation_id: str | None = None,
+    cpu_measurement: Mapping[str, object] | None = None,
+    kv_hint_inspect: Mapping[str, object] | None = None,
+    w2_tier_plan: Mapping[str, object] | None = None,
+    probe_si_live: bool = False,
+    principal_sha256: str | None = None,
+    scope_sha256: str | None = None,
+    w2_format: str = "pq2_0",
+    w2_blocks: int = 2048,
+    igpu_available: bool = False,
 ) -> dict[str, object]:
     """Collect a complete read-only, content-free acceleration status report."""
     prewarm_raw: Mapping[str, object] | None = None
@@ -292,13 +330,25 @@ def collect_acceleration_status(
         else:
             status_fn = getattr(reprompt_service, "kv_prefix_status_summary", None)
             if callable(status_fn):
-                res = status_fn(authorized_scope=authorized_scope)
-                if isinstance(res, Mapping):
-                    prewarm_raw = res
+                try:
+                    res = status_fn(authorized_scope=authorized_scope)
+                except (PermissionError, ValueError):
+                    prewarm_raw = {
+                        "status": "unauthorized_scope",
+                        "authorized": False,
+                        "lease_state": "masked",
+                    }
+                else:
+                    if isinstance(res, Mapping):
+                        prewarm_raw = res
 
     prepacker_raw: Mapping[str, object] | None = None
     prewarm_authorized = not (
-        isinstance(prewarm_raw, Mapping) and prewarm_raw.get("authorized") is False
+        isinstance(prewarm_raw, Mapping)
+        and (
+            prewarm_raw.get("authorized") is False
+            or prewarm_raw.get("status") == "unauthorized_scope"
+        )
     )
     if prepacker is not None and prewarm_authorized:
         snap_fn = getattr(prepacker, "status_snapshot", None)
@@ -307,30 +357,105 @@ def collect_acceleration_status(
             if isinstance(res, Mapping):
                 prepacker_raw = res
 
+    active_gw: Any = gateway
+    if active_gw is None:
+        active_gw = resolve_active_sonder_inference_gateway()
+
     snap = health_snapshot
-    if snap is None and gateway is not None:
-        cached_fn = getattr(gateway, "cached_health", None)
+    if snap is None and active_gw is not None:
+        cached_fn = getattr(active_gw, "cached_health", None)
         if callable(cached_fn):
             snap = cached_fn()
+
+    eff_kv_inspect: Mapping[str, object] | None = kv_hint_inspect if prewarm_authorized else None
+    if prewarm_authorized and eff_kv_inspect is None and active_gw is not None:
+        if probe_si_live and isinstance(principal_sha256, str) and isinstance(scope_sha256, str):
+            try:
+                eff_kv_inspect = active_gw.inspect_kv_prefix_hint(
+                    principal_sha256=principal_sha256,
+                    scope_sha256=scope_sha256,
+                )
+            except Exception:  # noqa: BLE001 - offline fallback
+                eff_kv_inspect = None
+        else:
+            last_inspect_fn = getattr(active_gw, "last_kv_prefix_inspect_receipt", None)
+            if callable(last_inspect_fn):
+                try:
+                    res_insp = last_inspect_fn()
+                    if isinstance(res_insp, Mapping):
+                        eff_kv_inspect = res_insp
+                except Exception:  # noqa: BLE001 - non-probing status must stay resilient
+                    eff_kv_inspect = None
+
+    eff_w2_plan: Mapping[str, object] | None = w2_tier_plan
+    if eff_w2_plan is None and active_gw is not None:
+        if probe_si_live:
+            try:
+                eff_w2_plan = active_gw.plan_w2_repack_tier(
+                    format=w2_format,
+                    blocks=w2_blocks,
+                    training_active=training_active is not False,
+                    igpu_available=igpu_available,
+                )
+            except Exception:  # noqa: BLE001 - offline fallback
+                eff_w2_plan = None
+        else:
+            last_plan_fn = getattr(active_gw, "last_w2_repack_plan_receipt", None)
+            if callable(last_plan_fn):
+                try:
+                    res_plan = last_plan_fn()
+                    if isinstance(res_plan, Mapping):
+                        eff_w2_plan = res_plan
+                except Exception:  # noqa: BLE001 - non-probing status must stay resilient
+                    eff_w2_plan = None
+
+    si_proj = _extract_si_projection(snap)
+    cap_support = get_gateway_capability_support(gateway=active_gw) if active_gw is not None else None
+    has_cached_cap = isinstance(cap_support, Mapping) and cap_support.get("cached") is True
+    if si_proj is None and (eff_kv_inspect is not None or eff_w2_plan is not None):
+        si_proj = {
+            "available": True,
+            "w2_repack": None,
+            "cplm": None,
+            "speculative_distribution": None,
+        }
+    if si_proj is not None:
+        if prewarm_authorized and eff_kv_inspect is not None:
+            si_proj["kv_hint_inspect"] = dict(eff_kv_inspect)
+        if eff_w2_plan is not None:
+            si_proj["w2_tier_plan"] = dict(eff_w2_plan)
 
     npu_line = build_npu_diagnostics_line(npu_state)
 
     pool_lines: list[str] = []
+    if has_cached_cap and cap_support is not None:
+        pool_lines.append(
+            "si_capabilities: rerank=%s fim=%s stale=%s"
+            % (
+                cap_support.get("rerank"),
+                cap_support.get("fim"),
+                cap_support.get("stale") is True,
+            )
+        )
     if pool is not None:
         try:
             from sonder_runtime.adapters.inference.pool_model_catalog import (
                 cached_model_capability_lines,
             )
 
-            pool_lines = list(cached_model_capability_lines(pool))
+            pool_lines.extend(cached_model_capability_lines(pool))
         except Exception:  # noqa: BLE001 - diagnostics must stay resilient
-            pool_lines = []
+            pass
 
     report = build_acceleration_status(
         prewarm=prewarm_raw,
-        scheduler=default_w2_scheduler_snapshot(scheduler, training_active=training_active),
+        scheduler=default_w2_scheduler_snapshot(
+            scheduler,
+            training_active=training_active,
+            cpu_measurement=cpu_measurement,
+        ),
         prepacker=prepacker_raw,
-        sonder_inference=_extract_si_projection(snap),
+        sonder_inference=si_proj,
         npu_diagnostics_line=npu_line,
         pool_capability_lines=pool_lines,
     )
@@ -353,6 +478,7 @@ __all__ = [
     "cached_npu_status_snapshot",
     "collect_acceleration_status",
     "default_w2_scheduler_snapshot",
+    "get_gateway_capability_support",
     "get_kv_prefix_gateway",
     "get_kv_prefix_revoke_stats",
     "resolve_active_sonder_inference_gateway",

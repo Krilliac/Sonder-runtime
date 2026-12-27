@@ -1448,11 +1448,13 @@ def _tree2_receipt_statuses(raw_json: object, rg_errors: list[str]) -> tuple[str
 
 
 W2_REPACK_BUNDLE_LINK_SCHEMA = "orrery_w2_repack_bundle_link_v1"
+W2_FIXTURE_RECEIPT_SCHEMA = "orrery_w2_repack_fixture_v1"
 W2_REPACK_META_KEY = "orrery_w2_repack_receipt"
 W2_REPACK_SHA_META_KEY = "orrery_w2_repack_sha256"
 W2_PQ2_BYTES = 34
 W2_Q4_BYTES = 18
 _W2_MAX_SIDECAR_BYTES = 64 * 1024 * 1024
+_W2_MAX_RECEIPT_BYTES = 65_536
 _W2_READ_CHUNK_BYTES = 1024 * 1024
 _W2_REQUIRED_KEYS = frozenset({
     "schema",
@@ -1462,6 +1464,18 @@ _W2_REQUIRED_KEYS = frozenset({
     "wire_bytes",
     "wire_sha256",
     "sidecar_basename",
+})
+_W2_FIXTURE_RECEIPT_KEYS = frozenset({
+    "schema",
+    "mode",
+    "blocks",
+    "elements",
+    "bytes_per_block",
+    "packed_bytes",
+    "input_f32_sha256",
+    "packed_sha256",
+    "output_bin_name",
+    "receipt_sha256",
 })
 
 
@@ -1588,6 +1602,161 @@ def _stream_hash_w2_companion(
     return []
 
 
+def _verify_w2_fixture_receipt(
+    receipt_path: Path,
+    parent_dir: Path,
+    *,
+    fmt: str,
+    blocks: int,
+    wire_bytes: int,
+    wire_sha256: str,
+    sidecar_basename: str,
+) -> list[str]:
+    """Cross-verify optional co-located ``.w2.bin.receipt.json`` against ``orrery_w2_repack_fixture_v1``."""
+    from sonder_runtime.application.security.race_resistant_paths import (
+        RaceResistanceError,
+        build_open_intent,
+    )
+
+    try:
+        parent_abs = os.path.normcase(os.path.abspath(str(parent_dir)))
+        rec_abs = os.path.normcase(os.path.abspath(str(receipt_path)))
+    except OSError as exc:
+        return [f"cannot resolve w2 receipt path ({exc.__class__.__name__})"]
+    parent_abs_pfx = parent_abs.rstrip(os.sep) + os.sep
+    if not rec_abs.startswith(parent_abs_pfx):
+        return ["w2 receipt resolves outside parent directory"]
+
+    try:
+        linfo = os.lstat(rec_abs)
+    except FileNotFoundError:
+        return []
+    except OSError as exc:
+        return [f"cannot stat w2 receipt ({exc.__class__.__name__})"]
+
+    is_junction = hasattr(os.path, "isjunction") and os.path.isjunction(rec_abs)
+    is_link = (
+        os.path.islink(rec_abs)
+        or is_junction
+        or stat.S_ISLNK(linfo.st_mode)
+        or bool(getattr(linfo, "st_file_attributes", 0) & _REPARSE_ATTR)
+    )
+    if is_link:
+        return ["w2 receipt symlink or reparse point refused"]
+    if not stat.S_ISREG(linfo.st_mode):
+        return ["w2 receipt is not a regular file"]
+
+    try:
+        parent_real = os.path.normcase(os.path.realpath(parent_abs))
+        rec_real = os.path.normcase(os.path.realpath(rec_abs))
+    except OSError as exc:
+        return [f"cannot resolve w2 receipt realpath ({exc.__class__.__name__})"]
+    root_prefix = parent_real.rstrip(os.sep) + os.sep
+    if not rec_real.startswith(root_prefix):
+        return ["w2 receipt realpath escapes parent directory"]
+
+    try:
+        intent = build_open_intent(Path(rec_real), [Path(parent_real)], operation="read")
+    except (RaceResistanceError, OSError, ValueError) as exc:
+        return [f"w2 receipt open intent rejected ({exc.__class__.__name__})"]
+
+    flags = (
+        intent.flags
+        | getattr(os, "O_NOFOLLOW", 0)
+        | getattr(os, "O_BINARY", 0)
+        | getattr(os, "O_NONBLOCK", 0)
+    )
+    try:
+        fd = os.open(rec_real, flags)
+    except FileNotFoundError:
+        return []
+    except OSError as exc:
+        return [f"cannot open w2 receipt ({exc.__class__.__name__})"]
+
+    raw_chunks: list[bytes] = []
+    total = 0
+    try:
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode):
+            return ["w2 receipt is not a regular file"]
+        if getattr(st, "st_nlink", 1) != 1:
+            return ["w2 receipt hardlink refused (st_nlink != 1)"]
+        if (st.st_dev, st.st_ino) != (linfo.st_dev, linfo.st_ino):
+            return ["w2 receipt changed between stat and open (TOCTOU refused)"]
+        if int(st.st_size) > _W2_MAX_RECEIPT_BYTES:
+            return ["w2 receipt exceeds 65536 byte cap"]
+        while True:
+            chunk = os.read(fd, 8192)
+            if not chunk:
+                break
+            total += len(chunk)
+            if total > _W2_MAX_RECEIPT_BYTES:
+                return ["w2 receipt exceeds 65536 byte cap"]
+            raw_chunks.append(chunk)
+        st_after = os.fstat(fd)
+        if int(st_after.st_size) != total:
+            return ["w2 receipt size changed during read (TOCTOU refused)"]
+    except OSError as exc:
+        return [f"cannot read w2 receipt ({exc.__class__.__name__})"]
+    finally:
+        os.close(fd)
+
+    dup_found = False
+
+    def _unique_pairs(pairs: list[tuple[str, object]]) -> dict[str, object]:
+        nonlocal dup_found
+        out = dict(pairs)
+        if len(out) != len(pairs):
+            dup_found = True
+        return out
+
+    try:
+        doc = json.loads(
+            b"".join(raw_chunks).decode("utf-8"),
+            object_pairs_hook=_unique_pairs,
+            parse_constant=_reject_nonfinite_constant,
+        )
+    except (UnicodeDecodeError, ValueError, RecursionError):
+        return ["w2 receipt is not valid strict JSON"]
+    if dup_found:
+        return ["w2 receipt must not contain duplicate JSON keys"]
+    if not isinstance(doc, dict) or set(doc.keys()) != _W2_FIXTURE_RECEIPT_KEYS:
+        return ["w2 receipt keys do not match closed orrery_w2_repack_fixture_v1 contract"]
+
+    expected_mode = "pq2" if fmt == "pq2_0" else "q4"
+    expected_bpb = W2_PQ2_BYTES if fmt == "pq2_0" else W2_Q4_BYTES
+    expected_elements = blocks * (128 if fmt == "pq2_0" else 32)
+    if doc.get("schema") != W2_FIXTURE_RECEIPT_SCHEMA:
+        return [f"w2 receipt schema must be {W2_FIXTURE_RECEIPT_SCHEMA}"]
+    if doc.get("mode") != expected_mode:
+        return [f"w2 receipt mode mismatch (expected {expected_mode})"]
+    if type(doc.get("blocks")) is not int or doc.get("blocks") != blocks:
+        return ["w2 receipt blocks mismatch"]
+    if type(doc.get("bytes_per_block")) is not int or doc.get("bytes_per_block") != expected_bpb:
+        return ["w2 receipt bytes_per_block mismatch"]
+    if type(doc.get("elements")) is not int or doc.get("elements") != expected_elements:
+        return ["w2 receipt elements mismatch"]
+    if type(doc.get("packed_bytes")) is not int or doc.get("packed_bytes") != wire_bytes:
+        return ["w2 receipt packed_bytes mismatch"]
+    if not _is_lower_sha256_hex(doc.get("input_f32_sha256")):
+        return ["w2 receipt input_f32_sha256 must be lowercase 64-hex SHA-256"]
+    if doc.get("packed_sha256") != wire_sha256:
+        return ["w2 receipt packed_sha256 mismatch"]
+    if doc.get("output_bin_name") != sidecar_basename:
+        return ["w2 receipt output_bin_name mismatch"]
+    rec_sha = doc.get("receipt_sha256")
+    if not _is_lower_sha256_hex(rec_sha):
+        return ["w2 receipt receipt_sha256 must be lowercase 64-hex SHA-256"]
+    body = {k: v for k, v in doc.items() if k != "receipt_sha256"}
+    try:
+        canonical_body = json.dumps(body, sort_keys=True, separators=(",", ":"), allow_nan=False).encode("utf-8")
+    except (TypeError, ValueError):
+        return ["w2 receipt body cannot be serialized canonically"]
+    if hashlib.sha256(canonical_body).hexdigest() != rec_sha:
+        return ["w2 receipt canonical receipt_sha256 mismatch"]
+    return []
+
+
 def verify_w2_repack_bundle_link(
     meta: Mapping[object, object],
     *,
@@ -1706,6 +1875,17 @@ def verify_w2_repack_bundle_link(
         )
         if file_errors:
             return _w2_invalid(file_errors)
+        receipt_errors = _verify_w2_fixture_receipt(
+            parent_dir / f"{sidecar_basename}.receipt.json",
+            parent_dir,
+            fmt=fmt,
+            blocks=blocks,
+            wire_bytes=wire_bytes,
+            wire_sha256=wire_sha256,
+            sidecar_basename=sidecar_basename,
+        )
+        if receipt_errors:
+            return _w2_invalid(receipt_errors)
 
     execution_tier = (
         "IGPU_RDNA2_AUX"
