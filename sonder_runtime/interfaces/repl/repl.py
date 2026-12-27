@@ -5773,12 +5773,17 @@ def main(*, machine_output=False):
                             from sonder_runtime.bootstrap.doctor_checks import (
                                 reprompt_prediction_doctor_summary,
                             )
+                            from sonder_runtime.bootstrap.doctor_formatting import (
+                                scrub_doctor_payload,
+                            )
 
                             rp_payload = dict(reprompt_service.reprompt_status())
-                            rp_payload["diagnostics"] = reprompt_prediction_doctor_summary(
-                                reprompt_service=reprompt_service,
-                                authorized_scope=("local", _current_hook_project(), "default"),
-                                next_prompt_service=_next_prompt_service(for_write=False),
+                            rp_payload["diagnostics"] = scrub_doctor_payload(
+                                reprompt_prediction_doctor_summary(
+                                    reprompt_service=reprompt_service,
+                                    authorized_scope=("local", _current_hook_project(), "default"),
+                                    next_prompt_service=_next_prompt_service(for_write=False),
+                                )
                             )
                             _emit(_reprompt_watch_facade.render_reprompt_status(rp_payload, as_json=True))
                         elif parsed_rp.action == "arm":
@@ -5795,6 +5800,10 @@ def main(*, machine_output=False):
                         elif parsed_rp.action == "resume":
                             _emit(_reprompt_watch_facade.render_reprompt_status(reprompt_service.resume()))
                         elif parsed_rp.action == "cancel":
+                            try:
+                                _next_prompt_service(for_write=True).reset_session()
+                            except Exception:  # noqa: BLE001 - session reset must not block cancel
+                                pass
                             _emit(_reprompt_watch_facade.render_reprompt_status(reprompt_service.cancel()))
                         elif parsed_rp.action == "clear_dag":
                             reprompt_service.clear_dag()

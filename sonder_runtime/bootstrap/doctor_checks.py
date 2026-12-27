@@ -225,6 +225,7 @@ def reprompt_prediction_doctor_summary(
     training_active: bool = True,
     kv_hint_inspect: Mapping[str, object] | None = None,
     w2_tier_plan: Mapping[str, object] | None = None,
+    health_payload: Mapping[str, object] | None = None,
 ) -> dict[str, object]:
     """Build a unified read-only, content-free RePrompt/Prediction doctor summary.
 
@@ -232,11 +233,19 @@ def reprompt_prediction_doctor_summary(
     under ``prediction_reprompt_status`` without adding extra keys to it, so
     Observatory's closed-key parsers stay strictly compatible.
     """
+    from sonder_runtime.adapters.inference.sonder_inference_gateway import (
+        SonderInferenceGateway,
+        summarize_decode_telemetry,
+    )
     from sonder_runtime.application.lifecycle_hooks.reprompt_service import (
         RePromptWakeupService,
     )
+    from sonder_runtime.application.observability.prediction_reprompt_status import (
+        build_prediction_reprompt_status,
+    )
     from sonder_runtime.bootstrap.acceleration_status import (
         get_gateway_capability_support,
+        resolve_active_sonder_inference_gateway,
     )
     from sonder_runtime.bootstrap.prediction_reprompt_status import (
         collect_prediction_reprompt_status,
@@ -266,11 +275,61 @@ def reprompt_prediction_doctor_summary(
     reprompt_enabled = False
     journal_enabled: bool | None = None
     outbox_sequence: int | None = None
+    kv_prefix_prewarm: dict[str, object] | None = None
     if isinstance(reprompt_service, RePromptWakeupService):
         reprompt_enabled = True
-        if authorized_scope_ok:
+        if authorized_scope_ok and authorized_scope is not None:
             journal_enabled = bool(reprompt_service.journal_enabled)
             outbox_sequence = int(reprompt_service.outbox_sequence)
+            try:
+                raw_kv_prewarm = reprompt_service.kv_prefix_status_summary(
+                    authorized_scope=authorized_scope,
+                )
+            except (PermissionError, ValueError):
+                authorized_scope_ok = False
+                journal_enabled = None
+                outbox_sequence = None
+                kv_prefix_prewarm = {
+                    "status": "unauthorized_scope",
+                    "authorized": False,
+                    "enabled": False,
+                    "lease_state": "masked",
+                    "has_gate": False,
+                    "calibration": None,
+                }
+            else:
+                if (
+                    raw_kv_prewarm.get("authorized") is False
+                    or raw_kv_prewarm.get("status") == "unauthorized_scope"
+                ):
+                    authorized_scope_ok = False
+                    journal_enabled = None
+                    outbox_sequence = None
+                    kv_prefix_prewarm = {
+                        "status": "unauthorized_scope",
+                        "authorized": False,
+                        "enabled": False,
+                        "lease_state": "masked",
+                        "has_gate": False,
+                        "calibration": None,
+                    }
+                else:
+                    kv_prefix_prewarm = dict(raw_kv_prewarm)
+        else:
+            kv_prefix_prewarm = {
+                "status": "unauthorized_scope",
+                "authorized": False,
+                "enabled": False,
+                "lease_state": "masked",
+                "has_gate": False,
+                "calibration": None,
+            }
+
+    if not authorized_scope_ok:
+        if report.get("authorized_scope_ok") is not False:
+            report = build_prediction_reprompt_status(authorized_scope_ok=False)
+        rp_map = {"status": "unauthorized_scope"}
+        pred_map = {"status": "unauthorized_scope"}
 
     raw_w2_plan = report.get("w2_tier_plan")
     raw_w2_bundle = report.get("w2_bundle")
@@ -301,15 +360,23 @@ def reprompt_prediction_doctor_summary(
         "cached": cap_raw.get("cached") is True,
         "stale": cap_raw.get("stale") is True,
     }
+    active_gw = gateway if gateway is not None else resolve_active_sonder_inference_gateway(owner)
+    if isinstance(active_gw, SonderInferenceGateway):
+        si_decode_telemetry: dict[str, object] = active_gw.decode_telemetry_summary(health_payload)
+    elif health_payload is not None:
+        si_decode_telemetry = summarize_decode_telemetry(health_payload, source="supplied")
+    else:
+        si_decode_telemetry = summarize_decode_telemetry(None, source="unavailable")
 
     summary: dict[str, object] = {
         "schema": REPROMPT_PREDICTION_DOCTOR_SCHEMA,
         "authorized_scope_ok": authorized_scope_ok,
         "reprompt": {
             "enabled": reprompt_enabled if authorized_scope_ok else False,
-            "status": rp_map.get(
-                "status",
-                "unauthorized_scope" if not authorized_scope_ok else "unbound",
+            "status": (
+                "unauthorized_scope"
+                if not authorized_scope_ok
+                else rp_map.get("status", "unbound")
             ),
             "journal_enabled": journal_enabled,
             "outbox_sequence": outbox_sequence,
@@ -319,9 +386,10 @@ def reprompt_prediction_doctor_summary(
             "dispatched_hooks": _int_or_zero(rp_map.get("dispatched_hooks")) if authorized_scope_ok else 0,
         },
         "next_prompt": {
-            "status": pred_map.get(
-                "status",
-                "unauthorized_scope" if not authorized_scope_ok else "unbound",
+            "status": (
+                "unauthorized_scope"
+                if not authorized_scope_ok
+                else pred_map.get("status", "unbound")
             ),
             "hit_count": _int_or_zero(pred_map.get("top1_hits")) if authorized_scope_ok else 0,
             "miss_count": _int_or_zero(pred_map.get("top1_misses")) if authorized_scope_ok else 0,
@@ -330,8 +398,11 @@ def reprompt_prediction_doctor_summary(
         },
         "w2": w2_summary,
         "gateway_capabilities": gateway_capabilities,
+        "si_decode_telemetry": si_decode_telemetry,
         "prediction_reprompt_status": report,
     }
+    if kv_prefix_prewarm is not None:
+        summary["kv_prefix_prewarm"] = kv_prefix_prewarm
     raw_kv_insp = report.get("kv_hint_inspect")
     if authorized_scope_ok and isinstance(raw_kv_insp, Mapping):
         summary["kv_hint_inspect"] = {

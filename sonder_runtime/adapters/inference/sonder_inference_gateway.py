@@ -2199,17 +2199,55 @@ class ModelFootprintProjection:
 
 @dataclass(frozen=True, slots=True)
 class FusedQ8LmHeadProjection:
-    """Closed typed projection of SI ``fused_q8_lm_head`` diagnostics counters (Seam 5)."""
+    """Closed typed projection of SI ``fused_q8_lm_head`` diagnostics counters (Seam 5 / Wave-15S)."""
 
     attempts: int
     hits: int
     fallbacks: int
+    topk_gumbel_calls: int = 0
+    topk_gumbel_hits: int = 0
+    topk_gumbel_fallbacks: int = 0
+    wave15i_calls: int = 0
+    wave15i_hits: int = 0
+    wave15i_fallbacks: int = 0
+    has_per_path_breakdown: bool = False
+    enabled: bool | None = None
 
     def to_dict(self) -> dict[str, object]:
-        return {
+        out: dict[str, object] = {
             "attempts": self.attempts,
             "hits": self.hits,
             "fallbacks": self.fallbacks,
+            "topk_gumbel_calls": self.topk_gumbel_calls,
+            "topk_gumbel_hits": self.topk_gumbel_hits,
+            "topk_gumbel_fallbacks": self.topk_gumbel_fallbacks,
+            "wave15i_calls": self.wave15i_calls,
+            "wave15i_hits": self.wave15i_hits,
+            "wave15i_fallbacks": self.wave15i_fallbacks,
+            "has_per_path_breakdown": self.has_per_path_breakdown,
+        }
+        if self.enabled is not None:
+            out["enabled"] = self.enabled
+        return out
+
+
+@dataclass(frozen=True, slots=True)
+class TreeDraftVerifyProjection:
+    """Closed typed projection of SI ``tree_draft_verify`` diagnostics counters (Wave-15S)."""
+
+    calls: int
+    invalid_fallbacks: int
+    accepted_draws: int
+    resampled_draws: int
+    total_attempts: int
+
+    def to_dict(self) -> dict[str, object]:
+        return {
+            "calls": self.calls,
+            "invalid_fallbacks": self.invalid_fallbacks,
+            "accepted_draws": self.accepted_draws,
+            "resampled_draws": self.resampled_draws,
+            "total_attempts": self.total_attempts,
         }
 
 
@@ -2469,19 +2507,73 @@ def parse_model_footprints(
     return tuple(out)
 
 
+_FUSED_Q8_PER_PATH_KEYS: tuple[str, ...] = (
+    "topk_gumbel_calls",
+    "topk_gumbel_hits",
+    "topk_gumbel_fallbacks",
+    "wave15i_calls",
+    "wave15i_hits",
+    "wave15i_fallbacks",
+)
+
+
+def _select_decode_diagnostics_field(
+    document: Mapping[str, object] | None,
+    field_name: str,
+) -> Mapping[str, object] | None:
+    """Select a diagnostics sub-object across backend, effective-execution, runtime, and direct maps."""
+    if not isinstance(document, Mapping):
+        return None
+    candidates: list[Mapping[str, object]] = []
+    backends = document.get("backends")
+    if isinstance(backends, list):
+        default_diags: list[Mapping[str, object]] = []
+        other_diags: list[Mapping[str, object]] = []
+        for entry in backends:
+            if not isinstance(entry, Mapping):
+                continue
+            rt = entry.get("runtime")
+            if not isinstance(rt, Mapping):
+                continue
+            diag = rt.get("diagnostics")
+            if isinstance(diag, Mapping):
+                if entry.get("default") is True:
+                    default_diags.append(diag)
+                else:
+                    other_diags.append(diag)
+        candidates.extend(default_diags)
+    eff_diag = document.get("effective_execution_diagnostics")
+    if isinstance(eff_diag, Mapping):
+        candidates.append(eff_diag)
+    runtime_obj = document.get("runtime")
+    if isinstance(runtime_obj, Mapping):
+        rt_diag = runtime_obj.get("diagnostics")
+        if isinstance(rt_diag, Mapping):
+            candidates.append(rt_diag)
+    direct = document.get("diagnostics")
+    if isinstance(direct, Mapping):
+        candidates.append(direct)
+    if isinstance(backends, list):
+        candidates.extend(other_diags)
+    for diag in candidates:
+        if field_name in diag:
+            raw = diag.get(field_name)
+            return raw if isinstance(raw, Mapping) else None
+    return None
+
+
 def parse_fused_q8_lm_head(
     document: Mapping[str, object] | None,
 ) -> FusedQ8LmHeadProjection | None:
-    """Parse optional ``fused_q8_lm_head`` diagnostics counters when present (Seam 5).
+    """Parse optional ``fused_q8_lm_head`` diagnostics counters when present (Seam 5 / Wave-15S).
 
     Accepts SI's native ``"calls"`` key and legacy/alias ``"attempts"``. If both
     are present and non-null, they must agree as equal non-negative integers.
+    Backwards-compatible with 3-key payloads while also extracting optional
+    ``topk_gumbel_*``, ``wave15i_*``, and ``enabled`` fields when present.
     """
-    diag = _select_backend_diagnostics(document)
-    if diag is None:
-        return None
-    raw = diag.get("fused_q8_lm_head")
-    if not isinstance(raw, Mapping):
+    raw = _select_decode_diagnostics_field(document, "fused_q8_lm_head")
+    if raw is None:
         return None
     has_calls = "calls" in raw and raw["calls"] is not None
     has_attempts = "attempts" in raw and raw["attempts"] is not None
@@ -2501,7 +2593,115 @@ def parse_fused_q8_lm_head(
     fallbacks = _as_nonneg_int(raw.get("fallbacks", 0))
     if attempts is None or hits is None or fallbacks is None:
         return None
-    return FusedQ8LmHeadProjection(attempts=attempts, hits=hits, fallbacks=fallbacks)
+    per_path_values: dict[str, int | None] = {}
+    for key in _FUSED_Q8_PER_PATH_KEYS:
+        val_raw = raw.get(key)
+        if val_raw is None:
+            per_path_values[key] = None
+        else:
+            parsed = _as_nonneg_int(val_raw)
+            if parsed is None:
+                return None
+            per_path_values[key] = parsed
+    has_per_path = all(per_path_values[key] is not None for key in _FUSED_Q8_PER_PATH_KEYS)
+    per_path: dict[str, int] = {
+        key: (per_path_values[key] if has_per_path and per_path_values[key] is not None else 0)
+        for key in _FUSED_Q8_PER_PATH_KEYS
+    }
+    enabled_raw = raw.get("enabled")
+    enabled: bool | None
+    if enabled_raw is None:
+        enabled = None
+    elif type(enabled_raw) is bool:
+        enabled = enabled_raw
+    else:
+        return None
+    return FusedQ8LmHeadProjection(
+        attempts=attempts,
+        hits=hits,
+        fallbacks=fallbacks,
+        topk_gumbel_calls=per_path["topk_gumbel_calls"],
+        topk_gumbel_hits=per_path["topk_gumbel_hits"],
+        topk_gumbel_fallbacks=per_path["topk_gumbel_fallbacks"],
+        wave15i_calls=per_path["wave15i_calls"],
+        wave15i_hits=per_path["wave15i_hits"],
+        wave15i_fallbacks=per_path["wave15i_fallbacks"],
+        has_per_path_breakdown=has_per_path,
+        enabled=enabled,
+    )
+
+
+def parse_tree_draft_verify(
+    document: Mapping[str, object] | None,
+) -> TreeDraftVerifyProjection | None:
+    """Parse optional SI ``tree_draft_verify`` diagnostics counters (Wave-15S).
+
+    Requires all 5 keys to be explicitly present as non-negative ``int`` values.
+    """
+    raw = _select_decode_diagnostics_field(document, "tree_draft_verify")
+    if raw is None:
+        return None
+    required_keys = (
+        "calls",
+        "invalid_fallbacks",
+        "accepted_draws",
+        "resampled_draws",
+        "total_attempts",
+    )
+    if not all(key in raw for key in required_keys):
+        return None
+    calls = _as_nonneg_int(raw["calls"])
+    invalid_fallbacks = _as_nonneg_int(raw["invalid_fallbacks"])
+    accepted_draws = _as_nonneg_int(raw["accepted_draws"])
+    resampled_draws = _as_nonneg_int(raw["resampled_draws"])
+    total_attempts = _as_nonneg_int(raw["total_attempts"])
+    if (
+        calls is None
+        or invalid_fallbacks is None
+        or accepted_draws is None
+        or resampled_draws is None
+        or total_attempts is None
+    ):
+        return None
+    return TreeDraftVerifyProjection(
+        calls=calls,
+        invalid_fallbacks=invalid_fallbacks,
+        accepted_draws=accepted_draws,
+        resampled_draws=resampled_draws,
+        total_attempts=total_attempts,
+    )
+
+
+def summarize_decode_telemetry(
+    document: Mapping[str, object] | None,
+    *,
+    source: str = "unavailable",
+) -> dict[str, Any]:
+    """Normalize SI ``fused_q8_lm_head`` & ``tree_draft_verify`` counters without probing."""
+    q8 = parse_fused_q8_lm_head(document)
+    tree = parse_tree_draft_verify(document)
+    q8_payload: dict[str, Any] | None = None
+    if q8 is not None:
+        q8_payload = {
+            "calls": q8.attempts,
+            "hits": q8.hits,
+            "fallbacks": q8.fallbacks,
+            "topk_gumbel_calls": q8.topk_gumbel_calls,
+            "topk_gumbel_hits": q8.topk_gumbel_hits,
+            "topk_gumbel_fallbacks": q8.topk_gumbel_fallbacks,
+            "wave15i_calls": q8.wave15i_calls,
+            "wave15i_hits": q8.wave15i_hits,
+            "wave15i_fallbacks": q8.wave15i_fallbacks,
+            "has_per_path_breakdown": q8.has_per_path_breakdown,
+        }
+        if q8.enabled is not None:
+            q8_payload["enabled"] = q8.enabled
+    return {
+        "available": bool(q8_payload is not None or tree is not None),
+        "source": source,
+        "fused_q8_lm_head": q8_payload,
+        "tree_draft_verify": tree.to_dict() if tree is not None else None,
+    }
 
 
 _U64_MAX = (1 << 64) - 1
@@ -3035,6 +3235,10 @@ class HealthSnapshot:
     @property
     def fused_q8_lm_head(self) -> FusedQ8LmHeadProjection | None:
         return parse_fused_q8_lm_head(self.document)
+
+    @property
+    def tree_draft_verify(self) -> TreeDraftVerifyProjection | None:
+        return parse_tree_draft_verify(self.document)
 
     @property
     def w2_repack(self) -> W2RepackProjection | None:
@@ -3621,6 +3825,51 @@ class SonderInferenceGateway(OpenAICompatibleGateway):
         """Return the last cached health observation without network probing."""
         with self._lock:
             return self._health_cache
+
+    def decode_telemetry_summary(
+        self,
+        health_payload: Mapping[str, Any] | None = None,
+    ) -> dict[str, Any]:
+        """Extract normalized SI decode & tree-draft counters without network probing."""
+        if health_payload is not None:
+            return summarize_decode_telemetry(health_payload, source="supplied")
+        snap = self.cached_health()
+        if snap is not None and isinstance(snap.document, Mapping):
+            return summarize_decode_telemetry(snap.document, source="cached")
+        return summarize_decode_telemetry(None, source="unavailable")
+
+    def probe_active_capabilities(
+        self,
+        *,
+        model: str | None = None,
+        identity_reader: Callable[[], BackendIdentity] | None = None,
+        cloud_allowed: bool = False,
+        timeout_seconds: float = 10.0,
+        force: bool = False,
+    ) -> dict[str, Any]:
+        """Explicitly opt-in to active protocol capability probing.
+
+        Never invoked automatically by ``supports_*`` or read-only doctor/status paths.
+        """
+        import importlib
+
+        probe_mod: Any = importlib.import_module(
+            "sonder_runtime.adapters.inference.sonder_inference_probe"
+        )
+        reader: Callable[[], BackendIdentity] = (
+            identity_reader
+            if identity_reader is not None
+            else probe_mod.SonderInferenceIdentityReader(self, model=model)
+        )
+        probe = probe_mod.SonderInferenceProtocolProbe(
+            self,
+            identity_reader=reader,
+            cloud_allowed=cloud_allowed,
+        )
+        result: dict[str, Any] = probe.probe_capabilities(
+            timeout_seconds=timeout_seconds, force=force,
+        )
+        return result
 
     def kv_prefix_revoke_stats(self) -> dict[str, int]:
         """Return content-free counters for emitted ``kv_prefix_revoke/1`` requests."""
@@ -7800,11 +8049,14 @@ __all__ = [
     "parse_moe_routing_truncation",
     "parse_node_health_baselines",
     "parse_private_workers",
+    "parse_tree_draft_verify",
     "project_moe_routing_event",
     "read_ready_file",
     "rerank_supported",
     "resolve_api_key",
     "si_auth_headers",
     "structured_output_supported",
+    "summarize_decode_telemetry",
+    "TreeDraftVerifyProjection",
     "trust_scope",
 ]

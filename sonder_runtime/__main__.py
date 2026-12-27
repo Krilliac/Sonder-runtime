@@ -949,7 +949,7 @@ def cmd_doctor(args) -> int:
 
             report = {
                 **report,
-                "prediction_reprompt": pred_report,
+                "prediction_reprompt": scrub_doctor_payload(pred_report),
                 "reprompt_prediction_diagnostics": scrub_doctor_payload(pred_doctor),
                 "build_grant_coverage": sonder_doctor.build_grant_coverage_summary(None, "", "", None),
             }

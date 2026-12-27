@@ -2,10 +2,13 @@
 from __future__ import annotations
 
 import json
-import re
 from collections.abc import Callable, Iterable, Mapping
 from typing import Any
 
+from sonder_runtime.application.observability.prediction_reprompt_status import (
+    scrub_doctor_payload,
+    scrub_doctor_text as _scrub_doctor_text,
+)
 from sonder_runtime.domain.doctor_status import (
     STATUS_FAIL,
     STATUS_OK,
@@ -13,10 +16,6 @@ from sonder_runtime.domain.doctor_status import (
     STATUS_WARN,
 )
 from sonder_runtime.domain.security.redaction import redact_text
-
-_DOCTOR_URL_RE = re.compile(r"(?i)\b(?:https?|ftp|file|ssh|ws|wss)://[^\s\"'<>]*")
-_DOCTOR_WIN_PATH_RE = re.compile(r"(?i)[A-Za-z]:[\\/][^\s\"'<>]*")
-_DOCTOR_POSIX_PATH_RE = re.compile(r"(?:^|(?<=[^A-Za-z0-9_]))/(?:[A-Za-z0-9._-]+/){2,}[A-Za-z0-9._-]+")
 
 
 _SEVERITY = {STATUS_OK: 0, STATUS_SKIPPED: 0, STATUS_WARN: 1, STATUS_FAIL: 2}
@@ -195,27 +194,6 @@ def render_fix_hints(
     return "\n".join(lines)
 
 
-def _scrub_doctor_text(text: str) -> str:
-    cleaned = redact_text(text, secret_values=())
-    cleaned = _DOCTOR_URL_RE.sub("[redacted-url]", cleaned)
-    cleaned = _DOCTOR_WIN_PATH_RE.sub("[redacted-path]", cleaned)
-    cleaned = _DOCTOR_POSIX_PATH_RE.sub("[redacted-path]", cleaned)
-    return cleaned
-
-
-def scrub_doctor_payload(value: Any) -> Any:
-    """Recursively scrub all string leaves in a JSON-like doctor payload."""
-    if isinstance(value, str):
-        return _scrub_doctor_text(value)
-    if isinstance(value, Mapping):
-        return {str(k): scrub_doctor_payload(v) for k, v in value.items()}
-    if isinstance(value, list):
-        return [scrub_doctor_payload(item) for item in value]
-    if isinstance(value, tuple):
-        return [scrub_doctor_payload(item) for item in value]
-    return value
-
-
 def format_reprompt_prediction_doctor_summary(
     summary: Mapping[str, Any],
     *,
@@ -280,6 +258,24 @@ def format_reprompt_prediction_doctor_summary(
                     kv_raw.get("pinned_entries"),
                 )
             )
+        kv_prewarm_raw = summary.get("kv_prefix_prewarm")
+        if isinstance(kv_prewarm_raw, Mapping):
+            if kv_prewarm_raw.get("status") == "unauthorized_scope" or kv_prewarm_raw.get("authorized") is False:
+                lines.append("  KV Prewarm: status=unauthorized_scope (masked)")
+            else:
+                lines.append(
+                    "  KV Prewarm: status=%s enabled=%s lease=%s has_gate=%s"
+                    % (
+                        kv_prewarm_raw.get("status"),
+                        kv_prewarm_raw.get("enabled"),
+                        kv_prewarm_raw.get("lease_state"),
+                        kv_prewarm_raw.get("has_gate"),
+                    )
+                )
+    if not auth_ok:
+        kv_prewarm_raw = summary.get("kv_prefix_prewarm")
+        if isinstance(kv_prewarm_raw, Mapping):
+            lines.append("  KV Prewarm: status=unauthorized_scope (masked)")
     lines.append(
         "  W2: bundle=%s tier=%s had32_groups=%s meets_2048_floor=%s training_active=%s reason=%s"
         % (
@@ -304,6 +300,40 @@ def format_reprompt_prediction_doctor_summary(
             caps_map.get("stale"),
         )
     )
+    si_decode_raw = summary.get("si_decode_telemetry")
+    if isinstance(si_decode_raw, Mapping) and si_decode_raw.get("available") is True:
+        decode_parts: list[str] = []
+        q8_raw = si_decode_raw.get("fused_q8_lm_head")
+        if isinstance(q8_raw, Mapping):
+            q8_part = "q8=%s/%s/%s" % (
+                q8_raw.get("calls", 0),
+                q8_raw.get("hits", 0),
+                q8_raw.get("fallbacks", 0),
+            )
+            if q8_raw.get("has_per_path_breakdown") is True:
+                q8_part += " topk=%s/%s/%s wave15i=%s/%s/%s" % (
+                    q8_raw.get("topk_gumbel_calls", 0),
+                    q8_raw.get("topk_gumbel_hits", 0),
+                    q8_raw.get("topk_gumbel_fallbacks", 0),
+                    q8_raw.get("wave15i_calls", 0),
+                    q8_raw.get("wave15i_hits", 0),
+                    q8_raw.get("wave15i_fallbacks", 0),
+                )
+            decode_parts.append(q8_part)
+        tree_raw = si_decode_raw.get("tree_draft_verify")
+        if isinstance(tree_raw, Mapping):
+            decode_parts.append(
+                "tree=%s/%s/%s/%s/%s"
+                % (
+                    tree_raw.get("calls", 0),
+                    tree_raw.get("invalid_fallbacks", 0),
+                    tree_raw.get("accepted_draws", 0),
+                    tree_raw.get("resampled_draws", 0),
+                    tree_raw.get("total_attempts", 0),
+                )
+            )
+        if decode_parts:
+            lines.append("  SI Decode: " + " ".join(decode_parts))
     return "\n".join(_scrub_doctor_text(line) for line in lines)
 
 

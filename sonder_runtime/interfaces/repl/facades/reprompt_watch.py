@@ -7,6 +7,11 @@ import shlex
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 
+from sonder_runtime.application.observability.prediction_reprompt_status import (
+    scrub_doctor_payload,
+    scrub_doctor_text,
+)
+
 REPROMPT_USAGE = (
     "usage: /reprompt [json | --json | status [--details] | arm [--max <1-64>] [<objective>] | "
     "pause | resume | cancel | dag | set-dag <json> | clear-dag]"
@@ -212,28 +217,29 @@ def parse_watch_command(arg: str) -> WatchCommand:
 
 def render_reprompt_status(status: Mapping[str, object], *, as_json: bool = False) -> str:
     if as_json:
-        return json.dumps(dict(status), indent=2, sort_keys=True, ensure_ascii=True)
+        safe_payload = scrub_doctor_payload(dict(status))
+        return json.dumps(safe_payload, indent=2, sort_keys=True, ensure_ascii=True, allow_nan=False)
     state = "paused" if status.get("paused") else ("armed" if status.get("armed") else "disarmed")
     line = (
-        f"reprompt: {state} (mode={status.get('mode')}, "
+        f"reprompt: {state} (mode={scrub_doctor_text(str(status.get('mode')))}, "
         f"count={status.get('reprompt_count')}/{status.get('max_reprompts')}, "
         f"elapsed={status.get('elapsed_seconds')}s/{status.get('max_wall_seconds')}s)"
     )
     parts = [line]
-    objective = str(status.get("objective") or "").strip()
+    objective = scrub_doctor_text(str(status.get("objective") or "").strip())
     if objective:
         parts.append(f"  objective: {objective}")
-    halt = str(status.get("halt_reason") or "").strip()
+    halt = scrub_doctor_text(str(status.get("halt_reason") or "").strip())
     if halt:
         parts.append(f"  halt_reason: {halt}")
     planner = status.get("planner")
     if isinstance(planner, Mapping):
-        backend = str(planner.get("planner_backend") or "p4_conformal_ctw")
-        action = str(planner.get("action") or "none")
-        frontier = str(planner.get("frontier") or "none")
-        regime = str(planner.get("regime") or "green")
+        backend = scrub_doctor_text(str(planner.get("planner_backend") or "p4_conformal_ctw"))
+        action = scrub_doctor_text(str(planner.get("action") or "none"))
+        frontier = scrub_doctor_text(str(planner.get("frontier") or "none"))
+        regime = scrub_doctor_text(str(planner.get("regime") or "green"))
         hint = planner.get("prefetch_hint")
-        hint_label = hint if isinstance(hint, str) and hint else "none"
+        hint_label = scrub_doctor_text(hint) if isinstance(hint, str) and hint else "none"
         parts.append(
             f"  planner: {backend} action={action} frontier={frontier} "
             f"regime={regime} prefetch={hint_label}"
@@ -246,12 +252,12 @@ def render_reprompt_status(status: Mapping[str, object], *, as_json: bool = Fals
         due_str = f"{next_due}s" if isinstance(next_due, (int, float)) and not isinstance(next_due, bool) else "none"
         ready_nodes = details.get("dag_ready")
         ready_label = (
-            ",".join(str(x) for x in ready_nodes[:6])
+            ",".join(scrub_doctor_text(str(x)) for x in ready_nodes[:6])
             if isinstance(ready_nodes, Sequence) and not isinstance(ready_nodes, (str, bytes)) and ready_nodes
             else "none"
         )
         parts.append(
-            f"  details: reason={details.get('wait_reason', 'idle')} "
+            f"  details: reason={scrub_doctor_text(str(details.get('wait_reason', 'idle')))} "
             f"watches={details.get('active_watches', 0)} "
             f"(auto={details.get('auto_watches', 0)}) "
             f"wakeups={details.get('pending_wakeups', 0)} "
@@ -300,7 +306,8 @@ def parse_github_repo_from_remote(remote_url: str) -> str:
 
 def render_watch_status(watches: Sequence[Mapping[str, object]], *, as_json: bool = False) -> str:
     if as_json:
-        return json.dumps({"watches": [dict(w) for w in watches]}, indent=2, sort_keys=True, ensure_ascii=True)
+        safe_payload = scrub_doctor_payload({"watches": [dict(w) for w in watches]})
+        return json.dumps(safe_payload, indent=2, sort_keys=True, ensure_ascii=True, allow_nan=False)
     if not watches:
         return "watches: none active"
     lines = [f"watches ({len(watches)} active):"]

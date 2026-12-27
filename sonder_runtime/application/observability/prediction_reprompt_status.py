@@ -10,6 +10,9 @@ import math
 import re
 import unicodedata
 from collections.abc import Mapping
+from typing import Any
+
+from sonder_runtime.domain.security.redaction import redact_text
 
 PREDICTION_REPROMPT_STATUS_SCHEMA = "sonder.runtime.prediction_reprompt_status/1"
 W2_BUNDLE_LINK_SCHEMA = "orrery_w2_repack_bundle_link_v1"
@@ -114,6 +117,28 @@ def _scrub_line(value: object, *, limit: int = 400) -> str:
     cleaned = _SECRET_TOKEN_RE.sub("[redacted-token]", cleaned)
     cleaned = _KV_SECRET_RE.sub("[redacted-secret]", cleaned)
     return " ".join(cleaned.split())[:limit]
+
+
+def scrub_doctor_text(text: str) -> str:
+    """Redact credentials, URLs, and raw Windows/POSIX paths from diagnostic text."""
+    cleaned = redact_text(text, secret_values=())
+    cleaned = _URL_RE.sub("[redacted-url]", cleaned)
+    cleaned = _WIN_PATH_RE.sub("[redacted-path]", cleaned)
+    cleaned = _POSIX_PATH_RE.sub("[redacted-path]", cleaned)
+    return cleaned
+
+
+def scrub_doctor_payload(value: Any) -> Any:
+    """Recursively scrub all string leaves in a JSON-like diagnostic payload."""
+    if isinstance(value, str):
+        return scrub_doctor_text(value)
+    if isinstance(value, Mapping):
+        return {str(k): scrub_doctor_payload(v) for k, v in value.items()}
+    if isinstance(value, list):
+        return [scrub_doctor_payload(item) for item in value]
+    if isinstance(value, tuple):
+        return [scrub_doctor_payload(item) for item in value]
+    return value
 
 
 def _safe_nonneg_int(
@@ -720,4 +745,6 @@ __all__ = [
     "format_prediction_reprompt_status",
     "normalize_kv_hint_inspect",
     "normalize_w2_tier_plan",
+    "scrub_doctor_payload",
+    "scrub_doctor_text",
 ]

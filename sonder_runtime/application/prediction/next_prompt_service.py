@@ -14,7 +14,11 @@ from typing import Any, ContextManager, Protocol, TypeVar, cast, overload
 
 _T = TypeVar("_T")
 
-from sonder_runtime.domain.ctw_next_prompt import state_id
+from sonder_runtime.application.ports.speculative_turn_prepacker import PackScope
+from sonder_runtime.application.prediction.kv_prefix_prewarm_hook import (
+    NextPromptKvPrefixHook,
+)
+from sonder_runtime.domain.ctw_next_prompt import WorkflowPredictor, state_id
 from sonder_runtime.domain.factored_ctw_planner import (
     ACTIONS as P4_ACTIONS,
     EXTENDED_ACTIONS,
@@ -105,9 +109,15 @@ class NextPromptService:
         max_p5_scopes: int = 32,
         allow_cross_project_prompts: bool = False,
         enable_p6: bool = False,
+        kv_hook: NextPromptKvPrefixHook | None = None,
+        kv_scope: PackScope | None = None,
+        workflow_predictor: WorkflowPredictor | None = None,
     ) -> None:
         self._store = store
         self._redactor = redactor
+        self._kv_prefix_hook: NextPromptKvPrefixHook | None = kv_hook
+        self._kv_prefix_scope: PackScope | None = kv_scope
+        self._workflow_predictor: WorkflowPredictor | None = workflow_predictor
         self._half_life_days = normalize_half_life_days(half_life_days)
         self._project_boost = normalize_project_boost(project_boost)
         self._ctw_project_boost: float | None = (
@@ -207,6 +217,47 @@ class NextPromptService:
                 self._stale_revokes += 1
                 return True
         return False
+
+    def reset_session(
+        self,
+        scope: PackScope | None = None,
+        *,
+        kv_hook: NextPromptKvPrefixHook | None = None,
+        workflow_predictor: WorkflowPredictor | None = None,
+    ) -> dict[str, object]:
+        """Reset transient prediction session state, clear CTW history, and revoke KV prewarm.
+
+        When a KV prefix hook and scope are active, revoke/authorize FIRST before
+        mutating pending predictions, planner context, CTW history, or persisted
+        store state so a foreign-scope ``PermissionError`` leaves all state intact.
+        """
+        kv_revoked = False
+        active_hook = kv_hook if kv_hook is not None else self._kv_prefix_hook
+        active_scope = scope if scope is not None else self._kv_prefix_scope
+        if active_hook is not None and active_scope is not None:
+            active_hook.revoke_now(active_scope)
+            kv_revoked = True
+        with self._planner_lock:
+            dropped_pending = len(self._pending_top1_by_scope)
+            self._pending_top1_by_scope.clear()
+            self._stale_revokes += dropped_pending
+            self._planner_context = ()
+        ctw_reset = False
+        active_ctw = workflow_predictor if workflow_predictor is not None else self._workflow_predictor
+        if isinstance(active_ctw, WorkflowPredictor):
+            active_ctw.reset_session()
+            ctw_reset = True
+        if self._store is not None:
+            model = self._store.load()
+            if isinstance(model.ctw, WorkflowPredictor):
+                model.ctw.reset_session()
+                self._store.save(model)
+                ctw_reset = True
+        return {
+            "dropped_pending": dropped_pending,
+            "ctw_reset": ctw_reset,
+            "kv_revoked": kv_revoked,
+        }
 
     def _record_pending_top1(self, scope_id: str, kind: str, label: str) -> None:
         if not label:
