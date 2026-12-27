@@ -64,6 +64,76 @@ class MemoryLearningFacade:
                 raise RuntimeError("explained recall is not configured")
             return method(scope.connection, task, **options)
 
+    def recall_explained_redacted(self, task: str, **options) -> dict[str, object]:
+        """Return JSON-serializable, redacted explained recall projection (R1 BLOCKING 1)."""
+        from ...domain.security.redaction import redact_text
+
+        raw = self.recall_explained(task, **options)
+
+        def _clean(val: object) -> str:
+            return redact_text(str(val))[:1024]
+
+        def _clean_nested(val: object, depth: int = 0) -> object:
+            if depth > 4:
+                return _clean(val)
+            if isinstance(val, str):
+                return _clean(val)
+            if val is None or isinstance(val, (bool, int, float)):
+                return val
+            if isinstance(val, (list, tuple)):
+                return [_clean_nested(item, depth + 1) for item in val[:64]]
+            if isinstance(val, dict):
+                return {
+                    _clean(k): _clean_nested(v, depth + 1)
+                    for k, v in list(val.items())[:64]
+                }
+            return _clean(val)
+
+        if isinstance(raw, dict):
+            out: dict[str, object] = {}
+            for key in ("items", "results", "provenance", "degradation_reasons"):
+                if key in raw and isinstance(raw[key], (list, tuple)):
+                    out[key] = [_clean_nested(it, 1) for it in raw[key][:64]]
+            if "degraded" in raw:
+                out["degraded"] = bool(raw["degraded"])
+            return out
+        items_seq = getattr(raw, "items", ())
+        results_seq = getattr(raw, "results", ())
+        degradation = getattr(raw, "degradation_reasons", ())
+        next_cursor = getattr(raw, "next_cursor", None)
+        projected_items: list[dict[str, object]] = []
+        for it in tuple(items_seq)[:64]:
+            raw_comps = getattr(it, "score_components", {})
+            comps = (
+                {str(ck): float(cv) for ck, cv in raw_comps.items()}
+                if isinstance(raw_comps, dict)
+                else {}
+            )
+            projected_items.append({
+                "interaction_id": _clean(getattr(it, "interaction_id", "")),
+                "text": _clean(getattr(it, "text", "")),
+                "score": float(getattr(it, "score", 0.0)),
+                "score_components": comps,
+                "provenance": [_clean(p) for p in tuple(getattr(it, "provenance", ()))[:16]],
+                "freshness": getattr(it, "freshness", None),
+                "confidence": getattr(it, "confidence", None),
+                "evidence": [_clean(ev) for ev in tuple(getattr(it, "evidence", ()))[:16]],
+                "degradation_reasons": [
+                    _clean(d) for d in tuple(getattr(it, "degradation_reasons", ()))[:16]
+                ],
+            })
+        return {
+            "results": [_clean(r) for r in tuple(results_seq)[:64]],
+            "incomplete": bool(getattr(raw, "incomplete", False)),
+            "next_cursor": _clean(next_cursor) if next_cursor is not None else None,
+            "termination": _clean(getattr(raw, "termination", "")),
+            "candidates_examined": int(getattr(raw, "candidates_examined", 0)),
+            "candidates_scored": int(getattr(raw, "candidates_scored", 0)),
+            "items": projected_items,
+            "degradation_reasons": [_clean(d) for d in tuple(degradation)[:16]],
+            "degraded": bool(degradation),
+        }
+
     def record(self, interaction_id: str, signal: str, *, source: str = "caller") -> float:
         """Record an outcome and its outbox event in one unit of work."""
         with self._unit_of_work() as scope:

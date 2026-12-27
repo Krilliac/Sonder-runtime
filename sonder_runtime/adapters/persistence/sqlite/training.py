@@ -120,6 +120,9 @@ def init_training_db(db_path: Path) -> sqlite3.Connection:
 
 
 _MAX_JSON_PAYLOAD_BYTES = 256 * 1024
+_MAX_REVISION_BYTES = 1024
+_MAX_CHECKPOINT_BYTES = 4096
+_MAX_CHECKPOINTS = 256
 
 
 def _strict_loads_object(raw_json: str) -> dict[str, object] | None:
@@ -234,6 +237,17 @@ class SQLiteTrainingStore:
         )
 
     def save_run(self, run: TrainingRun) -> None:
+        if len(str(run.base_revision).encode("utf-8")) > _MAX_REVISION_BYTES:
+            raise ValueError("training base_revision exceeds 1 KiB bound")
+        if run.model_identity is not None and len(
+            str(run.model_identity.base_revision).encode("utf-8")
+        ) > _MAX_REVISION_BYTES:
+            raise ValueError("training model_identity.base_revision exceeds 1 KiB bound")
+        if len(run.checkpoints) > _MAX_CHECKPOINTS:
+            raise ValueError("training checkpoints count exceeds bound")
+        for cp in run.checkpoints:
+            if len(str(cp).encode("utf-8")) > _MAX_CHECKPOINT_BYTES:
+                raise ValueError("training checkpoint entry exceeds 4 KiB bound")
         now = _utc_now_iso()
         dataset_digest = run.dataset.digest if run.dataset is not None else ""
         payload = {
@@ -268,6 +282,9 @@ class SQLiteTrainingStore:
             "evaluation_score": run.evaluation_score,
         }
         serialized = json.dumps(payload, sort_keys=True, separators=(",", ":"), allow_nan=False)
+        serialized_bytes = serialized.encode("utf-8")
+        if len(serialized_bytes) > _MAX_JSON_PAYLOAD_BYTES:
+            raise ValueError("training metadata JSON exceeds 256 KiB bound")
         with self._conn:
             self._conn.execute(
                 """INSERT INTO training_runs (

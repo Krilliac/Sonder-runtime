@@ -1926,6 +1926,131 @@ def _response_timings(timings: dict, usage: dict) -> dict[str, int | float | str
     return result or None
 
 
+@dataclass(frozen=True, slots=True)
+class DynamicKvCapacityProjection:
+    """Closed typed projection of SI ``residency.dynamic_kv_capacity`` (Seam 3)."""
+
+    used_blocks: int
+    total_blocks: int
+    deficit_blocks: int
+    block_size_tokens: int | None = None
+
+    def to_dict(self) -> dict[str, object]:
+        out: dict[str, object] = {
+            "used_blocks": self.used_blocks,
+            "total_blocks": self.total_blocks,
+            "deficit_blocks": self.deficit_blocks,
+        }
+        if self.block_size_tokens is not None:
+            out["block_size_tokens"] = self.block_size_tokens
+        return out
+
+
+@dataclass(frozen=True, slots=True)
+class BatchPlannerPreemptionProjection:
+    """Closed typed projection of SI ``runtime.diagnostics.batch_planner`` (Seam 3)."""
+
+    active_preemptions: int
+    spill_count: int
+    recompute_count: int
+    last_recompute_us: float | None = None
+
+    def to_dict(self) -> dict[str, object]:
+        out: dict[str, object] = {
+            "active_preemptions": self.active_preemptions,
+            "spill_count": self.spill_count,
+            "recompute_count": self.recompute_count,
+        }
+        if self.last_recompute_us is not None:
+            out["last_recompute_us"] = self.last_recompute_us
+        return out
+
+
+def _as_nonneg_int(val: object) -> int | None:
+    if type(val) is int and val >= 0:
+        return val
+    return None
+
+
+def _as_nonneg_float(val: object) -> float | None:
+    if type(val) in (int, float) and not isinstance(val, bool):
+        fval = float(val)
+        if math.isfinite(fval) and fval >= 0.0:
+            return fval
+    return None
+
+
+def parse_dynamic_kv_capacity(
+    document: Mapping[str, object] | None,
+) -> DynamicKvCapacityProjection | None:
+    """Parse closed typed ``residency.dynamic_kv_capacity`` from an SI health document."""
+    if not isinstance(document, Mapping):
+        return None
+    residency = document.get("residency")
+    if not isinstance(residency, Mapping):
+        return None
+    raw = residency.get("dynamic_kv_capacity")
+    if not isinstance(raw, Mapping):
+        return None
+    used = _as_nonneg_int(raw.get("used_blocks", raw.get("used")))
+    total = _as_nonneg_int(raw.get("total_blocks", raw.get("total")))
+    if used is None or total is None:
+        return None
+    deficit_raw = raw.get("deficit_blocks", raw.get("deficit"))
+    deficit = _as_nonneg_int(deficit_raw)
+    if deficit is None:
+        deficit = max(0, used - total)
+    block_size = _as_nonneg_int(raw.get("block_size_tokens"))
+    return DynamicKvCapacityProjection(
+        used_blocks=used,
+        total_blocks=total,
+        deficit_blocks=deficit,
+        block_size_tokens=block_size,
+    )
+
+
+def parse_batch_planner_preemption(
+    document: Mapping[str, object] | None,
+) -> BatchPlannerPreemptionProjection | None:
+    """Parse closed typed ``runtime.diagnostics.batch_planner`` physical preemption metrics."""
+    if not isinstance(document, Mapping):
+        return None
+    runtime_obj = document.get("runtime")
+    if not isinstance(runtime_obj, Mapping):
+        return None
+    diag = runtime_obj.get("diagnostics")
+    if not isinstance(diag, Mapping):
+        return None
+    raw = diag.get("batch_planner")
+    if not isinstance(raw, Mapping):
+        return None
+    if not any(
+        k in raw
+        for k in (
+            "active_preemptions",
+            "active",
+            "spill_count",
+            "spills",
+            "recompute_count",
+            "recomputes",
+            "last_recompute_us",
+        )
+    ):
+        return None
+    active = _as_nonneg_int(raw.get("active_preemptions", raw.get("active", 0)))
+    spills = _as_nonneg_int(raw.get("spill_count", raw.get("spills", 0)))
+    recomputes = _as_nonneg_int(raw.get("recompute_count", raw.get("recomputes", 0)))
+    if active is None or spills is None or recomputes is None:
+        return None
+    last_us = _as_nonneg_float(raw.get("last_recompute_us"))
+    return BatchPlannerPreemptionProjection(
+        active_preemptions=active,
+        spill_count=spills,
+        recompute_count=recomputes,
+        last_recompute_us=last_us,
+    )
+
+
 @dataclass(frozen=True)
 class HealthSnapshot:
     """One bounded health observation, cached for the configured TTL."""
@@ -1946,6 +2071,14 @@ class HealthSnapshot:
     @property
     def api_version(self) -> object:
         return None if self.document is None else self.document.get("api_version")
+
+    @property
+    def dynamic_kv_capacity(self) -> DynamicKvCapacityProjection | None:
+        return parse_dynamic_kv_capacity(self.document)
+
+    @property
+    def batch_planner_preemption(self) -> BatchPlannerPreemptionProjection | None:
+        return parse_batch_planner_preemption(self.document)
 
 
 @dataclass(frozen=True)

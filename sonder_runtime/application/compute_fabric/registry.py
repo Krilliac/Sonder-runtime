@@ -196,6 +196,47 @@ class ComputeNodeRegistry:
                 observed_count=observed_count,
             )
 
+    def explain_capability_placement(
+        self,
+        *,
+        required_capabilities=(),
+        any_capabilities=(),
+        any_capability_groups=(),
+        now: datetime,
+        local=None,
+        max_ids: int = 32,
+    ) -> dict[str, object]:
+        """Read-only capability placement explanation with freshness/trust summary (Wave-7 #7)."""
+        current = _utc(now, "now")
+        if type(max_ids) is not int or not 1 <= max_ids <= 256:
+            raise ValueError("max_ids must be within 1..256")
+        view = self.capability_candidates(
+            required_capabilities=required_capabilities,
+            any_capabilities=any_capabilities,
+            any_capability_groups=any_capability_groups,
+            now=current,
+            local=local,
+        )
+        raw_snapshots = getattr(view, "snapshots", ())
+        candidate_ids = [
+            str(getattr(getattr(snap, "node", None), "node_id", ""))
+            for snap in raw_snapshots[:max_ids]
+        ]
+        fresh_ids = [
+            nid for nid in candidate_ids if nid and not self.is_stale(nid, now=current)
+        ]
+        scope = getattr(view, "scope", None)
+        return {
+            "revision": self.observation_revision,
+            "configured_count": int(getattr(scope, "configured_count", 0)),
+            "observed_count": int(getattr(scope, "observed_count", 0)),
+            "candidate_count": len(raw_snapshots),
+            "fresh_count": len(fresh_ids),
+            "candidate_ids": candidate_ids,
+            "fresh_candidate_ids": fresh_ids,
+            "truncated": len(raw_snapshots) > max_ids,
+        }
+
     def configured_candidates(self, request, *, local=None):
         with self._lock:
             return tuple(self._nodes[identity] for identity in sorted(

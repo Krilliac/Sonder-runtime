@@ -33,7 +33,9 @@ from collections import OrderedDict, deque
 from collections.abc import Callable, Mapping, Sequence, Set as AbstractSet
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any, cast
+from typing import Any, TypeVar, cast
+
+_HookT = TypeVar("_HookT")
 
 from sonder_runtime.application.loop_steering import SteeringCommand
 from sonder_runtime.domain.ctw_next_prompt import state_id
@@ -229,7 +231,15 @@ class _WatchState:
 
 
 def _default_redactor(text: str) -> str:
-    return text
+    from sonder_runtime.domain.security.redaction import redact_text
+
+    return redact_text(text)
+
+
+def _opaque_project_key(project: str) -> str:
+    """Hash project / workspace-root identifiers before persisting in journals."""
+    raw = str(project or "default")
+    return hashlib.sha256(raw.encode("utf-8")).hexdigest()[:24]
 
 
 def _require_finite_float(name: str, value: object, *, low: float, high: float) -> float:
@@ -427,6 +437,145 @@ def _probe_confined_file(
             pass
 
 
+class _JournaledTaskHookProxy:
+    """Service-lock-serialized copy-on-write proxy for ``TaskRePromptHookBridge`` (S-04).
+
+    Never exposes the raw mutable bridge; every mutation clones the bridge,
+    mutates the clone, commits the journal envelope, and publishes only after
+    durable commit succeeds.
+    """
+
+    __slots__ = ("_service",)
+
+    def __init__(self, service: RePromptWakeupService) -> None:
+        self._service = service
+
+    @property
+    def project_key(self) -> str:
+        return cast(str, self._service._read_task_hooks(lambda b: b.project_key))
+
+    @property
+    def root_epoch(self) -> int:
+        return cast(int, self._service._read_task_hooks(lambda b: b.root_epoch))
+
+    @property
+    def dag_epoch(self) -> int:
+        return cast(int, self._service._read_task_hooks(lambda b: b.dag_epoch))
+
+    @property
+    def cancel_epoch(self) -> int:
+        return cast(int, self._service._read_task_hooks(lambda b: b.cancel_epoch))
+
+    @property
+    def epochs(self) -> tuple[int, int, int]:
+        return cast("tuple[int, int, int]", self._service._read_task_hooks(lambda b: b.epochs))
+
+    @property
+    def revision(self) -> int:
+        return cast(int, self._service._read_task_hooks(lambda b: b.revision))
+
+    @property
+    def sequence(self) -> int:
+        return cast(int, self._service._read_task_hooks(lambda b: b.sequence))
+
+    @property
+    def generation(self) -> int:
+        return cast(int, self._service._read_task_hooks(lambda b: b.generation))
+
+    @property
+    def watches(self) -> Mapping[str, object]:
+        from types import MappingProxyType
+
+        return cast("Mapping[str, object]", self._service._read_task_hooks(lambda b: MappingProxyType(dict(b.watches))))
+
+    @property
+    def previous(self) -> Mapping[str, str]:
+        from types import MappingProxyType
+
+        return cast("Mapping[str, str]", self._service._read_task_hooks(lambda b: MappingProxyType(dict(b.previous))))
+
+    @property
+    def previous_ready(self) -> tuple[str, ...]:
+        return cast("tuple[str, ...]", self._service._read_task_hooks(lambda b: tuple(b.previous_ready)))
+
+    @property
+    def outbox(self) -> tuple[object, ...]:
+        return cast("tuple[object, ...]", self._service._read_task_hooks(lambda b: tuple(b.outbox)))
+
+    @property
+    def inbox(self) -> Mapping[int, object]:
+        from types import MappingProxyType
+
+        return cast("Mapping[int, object]", self._service._read_task_hooks(lambda b: MappingProxyType(dict(b.inbox))))
+
+    @property
+    def critical_depth(self) -> int | None:
+        return cast("int | None", self._service._read_task_hooks(lambda b: b.critical_depth))
+
+    @property
+    def critical_ready(self) -> tuple[tuple[str, int, int], ...]:
+        return cast(
+            "tuple[tuple[str, int, int], ...]",
+            self._service._read_task_hooks(lambda b: tuple(b.critical_ready)),
+        )
+
+    def register(self, watch_id: str, kind: str, *, task_id: str | None = None) -> object:
+        return self._service.register_task_hook(watch_id, kind, task_id=task_id)
+
+    def cancel_watch(self, watch_id: str) -> bool:
+        return self._service.cancel_task_hook(watch_id)
+
+    def cancel(self) -> None:
+        self._service._mutate_task_hooks(lambda b: b.cancel())
+
+    def bump_dag(self) -> None:
+        self._service._mutate_task_hooks(lambda b: b.bump_dag())
+
+    def observe(
+        self,
+        project_id: str,
+        revision: int,
+        ledger: LedgerLike,
+        *,
+        source_epochs: tuple[int, int, int],
+    ) -> int:
+        return self._service.observe_task_hooks(
+            project_id, revision, ledger, source_epochs=source_epochs
+        )
+
+    def deliver_one(self) -> object | None:
+        return self._service.deliver_task_hook()
+
+    def acknowledge(self, delivery_id: int, epochs: tuple[int, int, int]) -> bool:
+        return self._service.acknowledge_task_hook(delivery_id, epochs)
+
+    def actionable_deliveries(self) -> tuple[object, ...]:
+        return cast("tuple[object, ...]", self._service._read_task_hooks(lambda b: b.actionable_deliveries()))
+
+    def wakeup(self, delivery_id: int, created_at: float) -> WakeupMessage | None:
+        return cast("WakeupMessage | None", self._service._read_task_hooks(lambda b: b.wakeup(delivery_id, created_at)))
+
+    def snapshot_view(
+        self,
+        ledger: LedgerLike | None,
+        *,
+        p6_commands: Sequence[tuple[str, int]] = (),
+        max_fanout: int = 8,
+    ) -> object:
+        return cast(
+            object,
+            self._service._read_task_hooks(
+                lambda b: b.snapshot_view(ledger, p6_commands=p6_commands, max_fanout=max_fanout)
+            ),
+        )
+
+    def to_payload(self) -> list[object]:
+        return cast("list[object]", self._service._read_task_hooks(lambda b: b.to_payload()))
+
+    def dump(self) -> str:
+        return cast(str, self._service._read_task_hooks(lambda b: b.dump()))
+
+
 class RePromptWakeupService:
     """Coordinates autonomous RePrompt continuation and async-wait wakeups."""
 
@@ -518,6 +667,8 @@ class RePromptWakeupService:
         self._auto_claims: tuple[str, ...] = ()
         self._task_hooks: object | None = None
         self._decoded_task_hooks_pending: object | None = None
+        self._recipe_engine: object | None = None
+        self._decoded_recipes_pending: tuple[str, str, str, str] | None = None
         if self._journal is not None:
             self._init_or_recover_journal_locked()
         self._register_hooks()
@@ -556,6 +707,8 @@ class RePromptWakeupService:
         anchor_digest: str | None = None,
         task_hooks_override: object | None = None,
         use_task_hooks_override: bool = False,
+        recipes_override: object | None = None,
+        use_recipes_override: bool = False,
     ) -> dict[str, object]:
         eff_re = self._root_epoch if root_epoch is None else root_epoch
         eff_de = self._dag_epoch if dag_epoch is None else dag_epoch
@@ -646,6 +799,18 @@ class RePromptWakeupService:
             to_payload = getattr(eff_hooks, "to_payload", None)
             if callable(to_payload):
                 payload_out["task_hooks"] = to_payload()
+        eff_recipes = recipes_override if use_recipes_override else self._recipe_engine
+        if eff_recipes is not None:
+            scope = getattr(eff_recipes, "scope", None)
+            dump_fn = getattr(eff_recipes, "dump", None)
+            if scope is not None and callable(dump_fn):
+                eff_ep = (eff_re, eff_de, eff_ce)
+                payload_out["reprompt_recipes"] = {
+                    "principal": scope.principal,
+                    "project": scope.project,
+                    "goal": scope.goal,
+                    "blob": dump_fn(scope, eff_ep),
+                }
         return payload_out
 
     def _commit_journal_locked(self, payload: dict[str, object]) -> None:
@@ -680,18 +845,37 @@ class RePromptWakeupService:
         tuple[str, ...],
     ]:
         base_keys = {"scope", "root", "epochs", "armed", "dag", "watches", "outbox", "sequence", "auto_claims"}
-        self._decoded_task_hooks_pending = None
-        decoded_hooks: object | None = None
+        allowed_keys = set(base_keys)
         if "task_hooks" in payload:
-            data = _check_fields(payload, base_keys | {"task_hooks"})
+            allowed_keys.add("task_hooks")
+        if "reprompt_recipes" in payload:
+            allowed_keys.add("reprompt_recipes")
+        data = _check_fields(payload, allowed_keys)
+        self._decoded_task_hooks_pending = None
+        self._decoded_recipes_pending = None
+        decoded_hooks: object | None = None
+        if "task_hooks" in data:
             from .task_reprompt_hooks import TaskRePromptHookBridge
 
             try:
                 decoded_hooks = TaskRePromptHookBridge.from_payload(data["task_hooks"])
             except ValueError as exc:
                 raise JournalError(f"invalid task_hooks section: {exc}") from exc
-        else:
-            data = _check_fields(payload, base_keys)
+        decoded_recipes_raw: tuple[str, str, str, str] | None = None
+        if "reprompt_recipes" in data:
+            rec_obj = _check_fields(data["reprompt_recipes"], {"principal", "project", "goal", "blob"})
+            rec_principal = rec_obj["principal"]
+            rec_project = rec_obj["project"]
+            rec_goal = rec_obj["goal"]
+            rec_blob = rec_obj["blob"]
+            if (
+                type(rec_principal) is not str
+                or type(rec_project) is not str
+                or type(rec_goal) is not str
+                or type(rec_blob) is not str
+            ):
+                raise JournalError("invalid reprompt_recipes section types")
+            decoded_recipes_raw = (rec_principal, rec_project, rec_goal, rec_blob)
         expected_anchor = _root_anchor_digest(self._workspace_anchor)
         if data["scope"] != self._journal_scope or data["root"] != expected_anchor:
             raise JournalError("journal scope or workspace anchor mismatch")
@@ -699,6 +883,23 @@ class RePromptWakeupService:
         root_ep = _check_int(ep_row["root_epoch"])
         dag_ep = _check_int(ep_row["dag_epoch"])
         cancel_ep = _check_int(ep_row["cancel_epoch"])
+        outer_epochs = (root_ep, dag_ep, cancel_ep)
+        if decoded_hooks is not None:
+            hook_epochs = getattr(decoded_hooks, "epochs", None)
+            if hook_epochs != outer_epochs:
+                raise JournalError("task_hooks epochs disagree with journal envelope epochs")
+        if decoded_recipes_raw is not None:
+            from .reprompt_recipes import RePromptRecipeEngine, RecipeScope
+
+            try:
+                RePromptRecipeEngine.load(
+                    RecipeScope(decoded_recipes_raw[0], decoded_recipes_raw[1], decoded_recipes_raw[2]),
+                    outer_epochs,
+                    self._redactor,
+                    decoded_recipes_raw[3],
+                )
+            except (PermissionError, ValueError) as exc:
+                raise JournalError(f"invalid reprompt_recipes section: {exc}") from exc
         if type(data["armed"]) is not bool:
             raise JournalError("invalid armed flag")
         armed = bool(data["armed"])
@@ -887,6 +1088,7 @@ class RePromptWakeupService:
             raise JournalError("disarmed journal cannot retain reprompt.armed outbox entries")
         # Assign only after scope, root, epochs, watches, and outbox ALL validate cleanly.
         self._decoded_task_hooks_pending = decoded_hooks
+        self._decoded_recipes_pending = decoded_recipes_raw
         return (
             root_ep,
             dag_ep,
@@ -936,6 +1138,18 @@ class RePromptWakeupService:
             sync_ep = getattr(recovered_hooks, "sync_recovery_epochs", None)
             if callable(sync_ep):
                 sync_ep(new_root_ep, new_dag_ep, new_cancel_ep)
+        recovered_recipes: object | None = None
+        if self._decoded_recipes_pending is not None:
+            from .reprompt_recipes import RePromptRecipeEngine, RecipeScope
+
+            rp_principal, rp_project, rp_goal, rp_blob = self._decoded_recipes_pending
+            recovered_recipes = RePromptRecipeEngine.load(
+                RecipeScope(rp_principal, rp_project, rp_goal),
+                (root_ep, dag_ep, cancel_ep),
+                self._redactor,
+                rp_blob,
+                recovery_epochs=(new_root_ep, new_dag_ep, new_cancel_ep),
+            )
         restamped_meta: dict[str, tuple[int, int, int, str, bool, bool]] = {
             mid: (new_root_ep, new_dag_ep, new_cancel_ep, meta[3], meta[4], meta[5])
             for mid, meta in mailbox_meta.items()
@@ -958,10 +1172,14 @@ class RePromptWakeupService:
             auto_watch_ids=auto_ids,
             task_hooks_override=recovered_hooks,
             use_task_hooks_override=True,
+            recipes_override=recovered_recipes,
+            use_recipes_override=True,
         )
         self._commit_journal_locked(payload)
         self._task_hooks = recovered_hooks
         self._decoded_task_hooks_pending = None
+        self._recipe_engine = recovered_recipes
+        self._decoded_recipes_pending = None
         self._root_epoch = new_root_ep
         self._dag_epoch = new_dag_ep
         self._cancel_epoch = new_cancel_ep
@@ -993,8 +1211,66 @@ class RePromptWakeupService:
         with self._lock:
             return self._outbox_seq
 
-    def attach_task_hooks(self, project_id: str) -> object:
-        """Attach or return the single owner-locked ``TaskRePromptHookBridge``."""
+    def _read_task_hooks(self, fn: Callable[[Any], _HookT]) -> _HookT:
+        with self._lock:
+            if self._task_hooks is None:
+                raise RuntimeError("task hooks are not attached")
+            return fn(self._task_hooks)
+
+    def _mutate_task_hooks(self, fn: Callable[[Any], _HookT]) -> _HookT:
+        with self._lock:
+            if self._task_hooks is None:
+                raise RuntimeError("task hooks are not attached")
+            self._assert_journal_live_locked()
+            clone_fn = getattr(self._task_hooks, "clone", None)
+            candidate = clone_fn() if callable(clone_fn) else self._task_hooks
+            result = fn(candidate)
+            if self._journal is not None:
+                payload = self._build_journal_payload_locked(
+                    task_hooks_override=candidate,
+                    use_task_hooks_override=True,
+                )
+                self._commit_journal_locked(payload)
+            self._task_hooks = candidate
+            return result
+
+    def register_task_hook(
+        self, watch_id: str, kind: str, *, task_id: str | None = None
+    ) -> object:
+        return cast(
+            object,
+            self._mutate_task_hooks(
+                lambda b: b.register(watch_id, kind, task_id=task_id)
+            ),
+        )
+
+    def cancel_task_hook(self, watch_id: str) -> bool:
+        return bool(self._mutate_task_hooks(lambda b: b.cancel_watch(watch_id)))
+
+    def observe_task_hooks(
+        self,
+        project_id: str,
+        revision: int,
+        ledger: LedgerLike,
+        *,
+        source_epochs: tuple[int, int, int],
+    ) -> int:
+        return int(
+            self._mutate_task_hooks(
+                lambda b: b.observe(project_id, revision, ledger, source_epochs=source_epochs)
+            )
+        )
+
+    def deliver_task_hook(self) -> object | None:
+        return cast("object | None", self._mutate_task_hooks(lambda b: b.deliver_one()))
+
+    def acknowledge_task_hook(
+        self, delivery_id: int, epochs: tuple[int, int, int]
+    ) -> bool:
+        return bool(self._mutate_task_hooks(lambda b: b.acknowledge(delivery_id, epochs)))
+
+    def attach_task_hooks(self, project_id: str) -> _JournaledTaskHookProxy:
+        """Attach task hooks and return a journal-committing copy-on-write proxy (S-04)."""
         from .task_reprompt_hooks import TaskRePromptHookBridge
 
         with self._lock:
@@ -1010,7 +1286,196 @@ class RePromptWakeupService:
                     )
                     self._commit_journal_locked(payload)
                 self._task_hooks = bridge
-            return self._task_hooks
+            return _JournaledTaskHookProxy(self)
+
+    def _clone_and_sync_recipes_locked(self, epochs: tuple[int, int, int]) -> object | None:
+        engine = self._recipe_engine
+        if engine is None:
+            return None
+        clone_fn = getattr(engine, "clone", None)
+        candidate = clone_fn() if callable(clone_fn) else engine
+        sync_fn = getattr(candidate, "sync_recovery_epochs", None)
+        if callable(sync_fn):
+            sync_fn(epochs)
+        return candidate
+
+    def _ensure_recipe_engine_locked(
+        self, principal: str, project: str, goal: str
+    ) -> object:
+        from .reprompt_recipes import RePromptRecipeEngine, RecipeScope
+
+        epochs = (self._root_epoch, self._dag_epoch, self._cancel_epoch)
+        scope = RecipeScope(principal, project, goal)
+        if self._recipe_engine is None:
+            engine = RePromptRecipeEngine(scope, epochs, self._redactor)
+            if self._journal is not None:
+                payload = self._build_journal_payload_locked(
+                    recipes_override=engine,
+                    use_recipes_override=True,
+                )
+                self._commit_journal_locked(payload)
+            self._recipe_engine = engine
+        else:
+            existing_scope = getattr(self._recipe_engine, "scope", None)
+            if existing_scope != scope:
+                raise PermissionError("recipe scope mismatch")
+        return self._recipe_engine
+
+    def _mutate_recipes(
+        self,
+        principal: str,
+        project: str,
+        goal: str,
+        fn: Callable[[Any, Any, tuple[int, int, int]], Any],
+    ) -> Any:
+        from .reprompt_recipes import RecipeScope
+
+        scope = RecipeScope(principal, project, goal)
+        with self._lock:
+            self._assert_journal_live_locked()
+            engine = self._ensure_recipe_engine_locked(principal, project, goal)
+            epochs = (self._root_epoch, self._dag_epoch, self._cancel_epoch)
+            clone_fn = getattr(engine, "clone", None)
+            candidate = clone_fn() if callable(clone_fn) else engine
+            result = fn(candidate, scope, epochs)
+            if self._journal is not None:
+                payload = self._build_journal_payload_locked(
+                    recipes_override=candidate,
+                    use_recipes_override=True,
+                )
+                self._commit_journal_locked(payload)
+            self._recipe_engine = candidate
+            return result
+
+    def reprompt_recipe(
+        self,
+        *,
+        principal: str,
+        project: str,
+        goal: str,
+        line: str,
+    ) -> str:
+        """Execute one bounded ``/hooks`` / ``reprompt_recipe`` command.
+
+        Read-only ``list`` / ``explain`` and malformed commands perform ZERO
+        journal writes or engine allocations (R1 BLOCKING 3).
+        """
+        import shlex
+
+        from .reprompt_recipes import KINDS, RecipeScope
+
+        if not isinstance(line, str) or len(line) > 4096 or len(line.encode("utf-8")) > 4096:
+            raise ValueError("command byte bound")
+        try:
+            parts = shlex.split(line)
+        except ValueError:
+            raise ValueError("invalid hooks syntax") from None
+        if not parts or parts[0] not in ("/hooks", "reprompt_recipe"):
+            raise ValueError("expected hooks command")
+        project_digest = _opaque_project_key(project)
+        scope = RecipeScope(principal, project_digest, goal)
+        if len(parts) == 3 and parts[1] == "explain":
+            kind = parts[2]
+            if kind not in KINDS:
+                raise ValueError("unknown recipe kind")
+            explanations = {
+                "when_all_ready_wave_done": "Capture the next ready wave and notify when every captured task succeeds.",
+                "when_critical_blocker_cleared": "Notify when the selected critical blocker becomes dependency-ready or succeeds.",
+                "when_verifier_gate_fails_twice": "Suggest human review after two consecutive distinct failed verifier attempts. A success resets the count.",
+                "periodic_goal_checkpoint": "Notify once after the configured logical tick interval. Missed intervals coalesce.",
+            }
+            return explanations[kind]
+        if len(parts) == 2 and parts[1] == "list":
+            with self._lock:
+                engine = self._recipe_engine
+                if engine is None:
+                    return "No recipes registered."
+                epochs = (self._root_epoch, self._dag_epoch, self._cancel_epoch)
+                list_fn = getattr(engine, "list", None)
+                if not callable(list_fn):
+                    return "No recipes registered."
+                return str(list_fn(scope, epochs))
+        if len(parts) == 3 and parts[1] == "remove":
+            with self._lock:
+                if self._recipe_engine is None:
+                    return "Recipe unavailable."
+        elif not (4 <= len(parts) <= 7 and parts[1] == "add" and parts[3] in KINDS):
+            raise ValueError("use hooks list, add, explain or remove")
+        return str(
+            self._mutate_recipes(
+                principal,
+                project_digest,
+                goal,
+                lambda eng, sc, ep: eng.command(sc, ep, line),
+            )
+        )
+
+    def observe_recipes(
+        self,
+        *,
+        principal: str,
+        project: str,
+        goal: str,
+        snapshot: object,
+        tick: int,
+    ) -> tuple[object, ...]:
+        """Observe one committed task snapshot in the journaled recipe engine."""
+        return tuple(
+            self._mutate_recipes(
+                principal,
+                _opaque_project_key(project),
+                goal,
+                lambda eng, scope, epochs: eng.observe(scope, epochs, snapshot, tick=tick),
+            )
+        )
+
+    def recipe_verifier_result(
+        self,
+        *,
+        principal: str,
+        project: str,
+        goal: str,
+        recipe_id: str,
+        task_id: str,
+        attempt: int,
+        passed: bool,
+        summary: str = "",
+    ) -> tuple[object, ...]:
+        """Record one verifier attempt result in the journaled recipe engine."""
+        return tuple(
+            self._mutate_recipes(
+                principal,
+                _opaque_project_key(project),
+                goal,
+                lambda eng, scope, epochs: eng.verifier_result(
+                    scope,
+                    epochs,
+                    recipe_id,
+                    task_id=task_id,
+                    attempt=attempt,
+                    passed=passed,
+                    summary=summary,
+                ),
+            )
+        )
+
+    def recipe_checkpoint_tick(
+        self,
+        *,
+        principal: str,
+        project: str,
+        goal: str,
+        tick: int,
+    ) -> tuple[object, ...]:
+        """Advance logical tick for periodic goal checkpoints transactionally."""
+        return tuple(
+            self._mutate_recipes(
+                principal,
+                _opaque_project_key(project),
+                goal,
+                lambda eng, scope, epochs: eng.checkpoint_tick(scope, epochs, tick=tick),
+            )
+        )
 
     def actionable_next_snapshot(
         self,
@@ -1167,6 +1632,23 @@ class RePromptWakeupService:
                 wid for wid, state in self._watches.items() if state.spec.kind == "file"
             ]
             stale_set = set(stale_ids)
+            next_hooks: object | None = None
+            if self._task_hooks is not None:
+                clone_fn = getattr(self._task_hooks, "clone", None)
+                next_hooks = clone_fn() if callable(clone_fn) else self._task_hooks
+                sync_root = getattr(next_hooks, "sync_root_epoch", None)
+                if callable(sync_root):
+                    sync_root(new_root_ep)
+            next_recipes: object | None = None
+            if self._recipe_engine is not None:
+                r_clone = getattr(self._recipe_engine, "clone", None)
+                next_recipes = r_clone() if callable(r_clone) else self._recipe_engine
+                r_sync_root = getattr(next_recipes, "sync_root_epoch", None)
+                if callable(r_sync_root):
+                    new_proj_digest = _opaque_project_key(str(new_root) if new_root else "default")
+                    r_sync_root(new_root_ep, new_project=new_proj_digest)
+                else:
+                    next_recipes = self._clone_and_sync_recipes_locked((new_root_ep, self._dag_epoch, self._cancel_epoch))
             if self._journal is not None:
                 kept_watches = {wid: ws for wid, ws in self._watches.items() if wid not in stale_set}
                 kept_mono = {wid: tm for wid, tm in self._watch_mono.items() if wid not in stale_set}
@@ -1184,11 +1666,17 @@ class RePromptWakeupService:
                     mailbox_meta={},
                     mailbox_seq={},
                     anchor_digest=_root_anchor_digest(new_anchor),
+                    task_hooks_override=next_hooks,
+                    use_task_hooks_override=True,
+                    recipes_override=next_recipes,
+                    use_recipes_override=True,
                 )
                 self._commit_journal_locked(payload)
                 self._workspace_root = new_root
                 self._workspace_anchor = new_anchor
                 self._root_epoch = new_root_ep
+                self._task_hooks = next_hooks
+                self._recipe_engine = next_recipes
                 self._dag = dag_copy
                 self._watches = kept_watches
                 self._watch_mono = kept_mono
@@ -1202,6 +1690,8 @@ class RePromptWakeupService:
             self._workspace_root = new_root
             self._workspace_anchor = new_anchor
             self._root_epoch = new_root_ep
+            self._task_hooks = next_hooks
+            self._recipe_engine = next_recipes
             for wid in stale_ids:
                 self._watches.pop(wid, None)
                 self._watch_mono.pop(wid, None)
@@ -1412,6 +1902,9 @@ class RePromptWakeupService:
                     for wid in tuple(self._watches):
                         dag_copy.release(wid)
                 next_hooks = self._clone_and_mutate_hooks_locked("cancel")
+                next_recipes = self._clone_and_sync_recipes_locked(
+                    (self._root_epoch, self._dag_epoch, new_cancel_ep)
+                )
                 payload = self._build_journal_payload_locked(
                     cancel_epoch=new_cancel_ep,
                     armed=False,
@@ -1424,9 +1917,12 @@ class RePromptWakeupService:
                     mailbox_seq={},
                     task_hooks_override=next_hooks,
                     use_task_hooks_override=True,
+                    recipes_override=next_recipes,
+                    use_recipes_override=True,
                 )
                 self._commit_journal_locked(payload)
                 self._task_hooks = next_hooks
+                self._recipe_engine = next_recipes
                 self._tracker.cancel()
                 self._cancel_epoch = new_cancel_ep
                 self._dag = dag_copy
@@ -1450,6 +1946,10 @@ class RePromptWakeupService:
                 cancel_fn = getattr(self._task_hooks, "cancel", None)
                 if callable(cancel_fn):
                     cancel_fn()
+            if self._recipe_engine is not None:
+                self._recipe_engine = self._clone_and_sync_recipes_locked(
+                    (self._root_epoch, self._dag_epoch, new_cancel_ep)
+                )
             removed_auto_ids = set(self._auto_watch_ids)
             for wid in tuple(self._auto_watch_ids):
                 self._watches.pop(wid, None)
@@ -1598,6 +2098,9 @@ class RePromptWakeupService:
                 kept_watches = {wid: ws for wid, ws in self._watches.items() if wid not in old_dag_ids}
                 kept_mono = {wid: tm for wid, tm in self._watch_mono.items() if wid not in old_dag_ids}
                 next_hooks = self._clone_and_mutate_hooks_locked("bump_dag")
+                next_recipes = self._clone_and_sync_recipes_locked(
+                    (self._root_epoch, new_dag_ep, self._cancel_epoch)
+                )
                 payload = self._build_journal_payload_locked(
                     dag_epoch=new_dag_ep,
                     dag=dag,
@@ -1609,9 +2112,12 @@ class RePromptWakeupService:
                     mailbox_seq={},
                     task_hooks_override=next_hooks,
                     use_task_hooks_override=True,
+                    recipes_override=next_recipes,
+                    use_recipes_override=True,
                 )
                 self._commit_journal_locked(payload)
                 self._task_hooks = next_hooks
+                self._recipe_engine = next_recipes
                 self._dag_epoch = new_dag_ep
                 self._watches = kept_watches
                 self._watch_mono = kept_mono
@@ -1633,6 +2139,10 @@ class RePromptWakeupService:
                 bump_fn = getattr(self._task_hooks, "bump_dag", None)
                 if callable(bump_fn):
                     bump_fn()
+            if self._recipe_engine is not None:
+                self._recipe_engine = self._clone_and_sync_recipes_locked(
+                    (self._root_epoch, new_dag_ep, self._cancel_epoch)
+                )
             for wid in old_dag_ids:
                 self._watches.pop(wid, None)
                 self._watch_mono.pop(wid, None)
@@ -1659,6 +2169,9 @@ class RePromptWakeupService:
                 kept_watches = {wid: ws for wid, ws in self._watches.items() if wid not in old_dag_ids}
                 kept_mono = {wid: tm for wid, tm in self._watch_mono.items() if wid not in old_dag_ids}
                 next_hooks = self._clone_and_mutate_hooks_locked("bump_dag")
+                next_recipes = self._clone_and_sync_recipes_locked(
+                    (self._root_epoch, new_dag_ep, self._cancel_epoch)
+                )
                 payload = self._build_journal_payload_locked(
                     dag_epoch=new_dag_ep,
                     dag=None,
@@ -1670,9 +2183,12 @@ class RePromptWakeupService:
                     mailbox_seq={},
                     task_hooks_override=next_hooks,
                     use_task_hooks_override=True,
+                    recipes_override=next_recipes,
+                    use_recipes_override=True,
                 )
                 self._commit_journal_locked(payload)
                 self._task_hooks = next_hooks
+                self._recipe_engine = next_recipes
                 self._dag_epoch = new_dag_ep
                 self._watches = kept_watches
                 self._watch_mono = kept_mono
@@ -1694,6 +2210,10 @@ class RePromptWakeupService:
                 bump_fn = getattr(self._task_hooks, "bump_dag", None)
                 if callable(bump_fn):
                     bump_fn()
+            if self._recipe_engine is not None:
+                self._recipe_engine = self._clone_and_sync_recipes_locked(
+                    (self._root_epoch, new_dag_ep, self._cancel_epoch)
+                )
             for wid in old_dag_ids:
                 self._watches.pop(wid, None)
                 self._watch_mono.pop(wid, None)

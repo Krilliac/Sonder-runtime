@@ -207,29 +207,84 @@ class NextPromptService:
                 continue
             del self._p5_states[candidate]
 
-    def _load_p5_snapshot_bytes(self, scope_id: str) -> bytes | None:
+    def _trim_p5_states_locked(self) -> None:
+        """Post-unpin LRU trim so tracked scopes return to ``<= _max_p5_scopes`` (S-03)."""
+        if len(self._p5_states) <= self._max_p5_scopes:
+            return
+        for candidate in list(self._p5_states):
+            if len(self._p5_states) <= self._max_p5_scopes:
+                break
+            if self._p5_states[candidate].in_flight_saves > 0:
+                continue
+            del self._p5_states[candidate]
+
+    def _load_p5_snapshot_checked(self, scope_id: str) -> tuple[str, bytes | None, str]:
         if self._store is None or not scope_id:
-            return None
+            return ("missing", None, "")
+        checked = getattr(self._store, "load_p5_snapshot_checked", None)
+        if callable(checked):
+            try:
+                outcome = checked(scope_id)
+            except Exception:  # noqa: BLE001 - fail closed on persistence read errors
+                return ("invalid", None, "snapshot_read_error")
+            status = getattr(outcome, "status", None)
+            data = getattr(outcome, "data", None)
+            reason = str(getattr(outcome, "reason", "") or "")
+            if status == "missing":
+                return ("missing", None, "")
+            if status == "valid" and isinstance(data, bytes) and data:
+                return ("valid", data, "")
+            return ("invalid", None, reason or "invalid_snapshot")
         loader = getattr(self._store, "load_p5_snapshot", None)
         if not callable(loader):
-            return None
+            return ("missing", None, "")
         try:
             raw = loader(scope_id)
         except Exception:  # noqa: BLE001 - fail closed on persistence read errors
-            return None
-        return raw if isinstance(raw, bytes) and raw else None
+            return ("invalid", None, "snapshot_read_error")
+        if raw is None:
+            return ("missing", None, "")
+        if isinstance(raw, bytes) and raw:
+            return ("valid", raw, "")
+        return ("invalid", None, "invalid_snapshot")
 
-    def _load_p6_snapshot_bytes(self, scope_id: str) -> bytes | None:
+    def _load_p6_snapshot_checked(self, scope_id: str) -> tuple[str, bytes | None, str]:
         if self._store is None or not scope_id:
-            return None
+            return ("missing", None, "")
+        checked = getattr(self._store, "load_p6_snapshot_checked", None)
+        if callable(checked):
+            try:
+                outcome = checked(scope_id)
+            except Exception:  # noqa: BLE001 - fail closed on persistence read errors
+                return ("invalid", None, "snapshot_read_error")
+            status = getattr(outcome, "status", None)
+            data = getattr(outcome, "data", None)
+            reason = str(getattr(outcome, "reason", "") or "")
+            if status == "missing":
+                return ("missing", None, "")
+            if status == "valid" and isinstance(data, bytes) and data:
+                return ("valid", data, "")
+            return ("invalid", None, reason or "invalid_snapshot")
         loader = getattr(self._store, "load_p6_snapshot", None)
         if not callable(loader):
-            return None
+            return ("missing", None, "")
         try:
             raw = loader(scope_id)
         except Exception:  # noqa: BLE001 - fail closed on persistence read errors
-            return None
-        return raw if isinstance(raw, bytes) and raw else None
+            return ("invalid", None, "snapshot_read_error")
+        if raw is None:
+            return ("missing", None, "")
+        if isinstance(raw, bytes) and raw:
+            return ("valid", raw, "")
+        return ("invalid", None, "invalid_snapshot")
+
+    def _load_p5_snapshot_bytes(self, scope_id: str) -> bytes | None:
+        status, data, _reason = self._load_p5_snapshot_checked(scope_id)
+        return data if status == "valid" else None
+
+    def _load_p6_snapshot_bytes(self, scope_id: str) -> bytes | None:
+        status, data, _reason = self._load_p6_snapshot_checked(scope_id)
+        return data if status == "valid" else None
 
     def _save_p6_snapshot_bytes(self, scope_id: str, raw: bytes) -> bool:
         if self._store is None or not scope_id or not raw:
@@ -266,13 +321,15 @@ class NextPromptService:
                         current_state.saved_rev = rev
             return saved
 
-    def _ensure_p5_restored_locked(self, scope_id: str) -> None:
+    def _ensure_p5_restored_locked(self, scope_id: str) -> bool:
         if not scope_id or scope_id in self._p5_states:
-            return
-        raw = self._load_p5_snapshot_bytes(scope_id)
-        if raw is None:
-            return
-        self.restore_p5_snapshot(scope_id, raw)
+            return True
+        status, raw, _reason = self._load_p5_snapshot_checked(scope_id)
+        if status == "invalid":
+            return False
+        if status == "missing" or raw is None:
+            return True
+        return self.restore_p5_snapshot(scope_id, raw)
 
     def _get_p5_locked(self, scope_id: str) -> P5TargetPredictor:
         state = self._p5_states.get(scope_id)
@@ -294,8 +351,11 @@ class NextPromptService:
         """Load scoped ``P6S1`` predictor or migrate verified same-scope ``P5S3`` without mutating it."""
         if inventory.scope != scope_id:
             raise ValueError("inventory scope mismatch")
-        raw_p6 = self._load_p6_snapshot_bytes(scope_id)
-        if raw_p6 is not None:
+        status_p6, raw_p6, reason_p6 = self._load_p6_snapshot_checked(scope_id)
+        if status_p6 == "invalid":
+            # S-07: invalid/oversized/unsafe existing P6 MUST fail closed, never fall back to P5.
+            raise ValueError(f"invalid P6 snapshot: {reason_p6}")
+        if status_p6 == "valid" and raw_p6 is not None:
             # Corrupt P6S1 MUST fail closed instead of silently falling back to older P5S3.
             if raw_p6[:4] != P6_MAGIC:
                 raise ValueError("corrupt P6 snapshot header")
@@ -560,13 +620,17 @@ class NextPromptService:
         with self._scope_lock_cm(scope_id) if has_cross_lock else nullcontext():
             with self._planner_lock:
                 if has_cross_lock:
-                    # Reload latest durable snapshot under the cross-instance lock (RT-15I-02),
-                    # preserving existing in-memory context.
-                    latest_raw = self._load_p5_snapshot_bytes(scope_id)
-                    if latest_raw is not None:
-                        self.restore_p5_snapshot(scope_id, latest_raw, preserve_context=True)
+                    # Reload latest durable snapshot under the cross-instance lock (RT-15I-02, S-02),
+                    # aborting BEFORE mutating state or overwriting a corrupt persisted file.
+                    p5_status, latest_raw, _p5_reason = self._load_p5_snapshot_checked(scope_id)
+                    if p5_status == "invalid":
+                        return False
+                    if p5_status == "valid" and latest_raw is not None:
+                        if not self.restore_p5_snapshot(scope_id, latest_raw, preserve_context=True):
+                            return False
                 else:
-                    self._ensure_p5_restored_locked(scope_id)
+                    if not self._ensure_p5_restored_locked(scope_id):
+                        return False
                 predictor = self._get_p5_locked(scope_id)
                 state = self._p5_states[scope_id]
                 context = self._compose_context(sig, (), state.context)
@@ -588,6 +652,7 @@ class NextPromptService:
                     with self._planner_lock:
                         if pinned_state is not None and pinned_state.in_flight_saves > 0:
                             pinned_state.in_flight_saves -= 1
+                        self._trim_p5_states_locked()
                 if require_persistence and not saved:
                     return False
                 return True
@@ -598,6 +663,7 @@ class NextPromptService:
                 with self._planner_lock:
                     if pinned_state is not None and pinned_state.in_flight_saves > 0:
                         pinned_state.in_flight_saves -= 1
+                    self._trim_p5_states_locked()
             if require_persistence and not saved:
                 return False
         elif require_persistence:

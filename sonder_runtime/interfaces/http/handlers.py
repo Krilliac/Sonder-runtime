@@ -114,7 +114,44 @@ class RecallHandler:
         task = body.get("task", "")
         k = body.get("k", 2)
         project = body.get("project")
-        logger.debug(f"RecallHandler.handle: task={task!r}, k={k}, project={project!r}")
+        explain = body.get("explain") is True
+        task_len = len(task) if isinstance(task, str) else 0
+        logger.debug(
+            f"RecallHandler.handle: task_len={task_len}, k={k}, has_project={bool(project)}, explain={explain}"
+        )
+
+        if explain:
+            if not isinstance(project, str) or not project.strip():
+                return Response(400, {"error": "INVALID_INPUT", "message": "explain requires a project scope"})
+            if isinstance(k, bool) or not isinstance(k, int) or not 1 <= k <= 64:
+                return Response(400, {"error": "INVALID_INPUT", "message": "k must be an integer in 1..64"})
+            if not isinstance(task, str):
+                return Response(400, {"error": "INVALID_INPUT", "message": "task must be a string"})
+            explain_opts: dict[str, object] = {"k": k, "project": project.strip()}
+            principal = getattr(ctx, "principal", None) or getattr(ctx, "owner_id", None)
+            if isinstance(principal, str) and principal.strip():
+                explain_opts["owner_id"] = principal.strip()
+            try:
+                projected = self._recall.recall_explained_redacted(task, **explain_opts)
+            except TypeError:
+                explain_opts.pop("owner_id", None)
+                try:
+                    projected = self._recall.recall_explained_redacted(task, **explain_opts)
+                except RuntimeError:
+                    return Response(
+                        501,
+                        {"error": "UNAVAILABLE", "message": "explained recall is unavailable", "available": False},
+                    )
+                except SonderError as e:
+                    return error_response(e)
+            except RuntimeError:
+                return Response(
+                    501,
+                    {"error": "UNAVAILABLE", "message": "explained recall is unavailable", "available": False},
+                )
+            except SonderError as e:
+                return error_response(e)
+            return Response(200, {"explained": projected, "available": True})
 
         try:
             results = self._recall.recall(task, k=k, project=project)

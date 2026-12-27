@@ -7,6 +7,7 @@ import hashlib
 import json
 import sqlite3
 import threading
+import time
 from contextlib import nullcontext
 from datetime import datetime, timezone
 from pathlib import Path
@@ -252,13 +253,24 @@ def test_rt15i_03_unified_scope_state_pins_in_flight_save() -> None:
     )
     t.start()
     assert started.wait(timeout=5.0)
+    # Start B concurrently so it enters _p5_states while A's save is still pinned.
+    tb = threading.Thread(
+        target=lambda: svc.observe_target(ctx_b, "implement", "src/b.py", frontier_kind="implement")
+    )
+    tb.start()
+    deadline = time.monotonic() + 2.0
+    while scope_b not in svc._p5_states and time.monotonic() < deadline:
+        time.sleep(0.005)
     # While A's save is in flight, observing B MUST NOT evict A from unified state.
-    assert svc.observe_target(ctx_b, "implement", "src/b.py", frontier_kind="implement")
     assert scope_a in svc._p5_states
+    assert scope_b in svc._p5_states
     release.set()
     t.join(timeout=5.0)
-    assert svc._p5_states[scope_a].in_flight_saves == 0
-    assert svc._p5_states[scope_a].saved_rev == svc._p5_states[scope_a].current_rev
+    tb.join(timeout=5.0)
+    # S-03: post-unpin LRU trim restores len(_p5_states) <= max_p5_scopes (1) with A saved.
+    assert len(svc._p5_states) == 1
+    assert scope_a in store.data
+    assert scope_b in store.data
 
 
 # ---------------------------------------------------------------------------
@@ -453,7 +465,7 @@ def test_task_reprompt_hooks_epoch_dag_cancel_and_journal_recovery(tmp_path: Pat
     journal = RePromptJournal(tmp_path / "reprompt.json")
     svc = RePromptWakeupService(journal=journal, journal_scope="proj-hooks", auto_start_watcher=False)
     bridge = svc.attach_task_hooks("proj-hooks")
-    assert isinstance(bridge, TaskRePromptHookBridge)
+    assert not isinstance(bridge, TaskRePromptHookBridge)  # S-04: journaled CoW proxy, not raw bridge
     bridge.register("w-fail", "on_task_failed")
     bridge.register("w-unblock", "on_task_unblocked")
     bridge.register("w-batch", "on_batch_ready")
@@ -751,7 +763,7 @@ def test_r2_reprompt_cancel_set_dag_clear_dag_no_watch_resurrection(tmp_path: Pa
         auto_start_watcher=False,
     )
     bridge = svc.attach_task_hooks("r2-scope")
-    assert isinstance(bridge, TaskRePromptHookBridge)
+    assert not isinstance(bridge, TaskRePromptHookBridge)  # S-04: journaled CoW proxy, not raw bridge
     bridge.register("secret-watch-name", "on_task_failed")
     assert len(bridge.watches) == 1
 

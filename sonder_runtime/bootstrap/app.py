@@ -490,6 +490,9 @@ def _compose_live_telemetry(
     projection.setdefault("fallbacks", dict(getattr(provider_bindings, "fallbacks", {}) or {}))
     telemetry.session_started(projection)
     install_provider_attempt_observer(telemetry)
+    from ..application.tasks.use_cases import set_default_task_schedule_emitter
+
+    set_default_task_schedule_emitter(producer.emit_task_schedule_summary)
     closed = False
 
     def close() -> None:
@@ -497,6 +500,7 @@ def _compose_live_telemetry(
         if closed:
             return
         closed = True
+        set_default_task_schedule_emitter(None)
         clear_provider_attempt_observer(telemetry)
         stats = producer.stats()
         telemetry.session_ended(

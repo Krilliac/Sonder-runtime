@@ -10,7 +10,9 @@ import time
 import uuid
 from collections.abc import Iterator
 from contextlib import contextmanager
+from dataclasses import dataclass
 from pathlib import Path
+from typing import Literal
 
 _THREAD_SCOPE_LOCKS_GUARD = threading.Lock()
 _THREAD_SCOPE_LOCKS: dict[str, threading.Lock] = {}
@@ -126,6 +128,18 @@ def _is_safe_regular_target(target: Path) -> bool:
         if candidate == target and stat.S_ISREG(info.st_mode) and info.st_nlink > 1:
             return False
     return True
+
+
+SnapshotLoadStatus = Literal["missing", "valid", "invalid"]
+
+
+@dataclass(frozen=True, slots=True)
+class ScopedSnapshotLoad:
+    """Explicit three-state snapshot load result (S-02, S-07)."""
+
+    status: SnapshotLoadStatus
+    data: bytes | None = None
+    reason: str = ""
 
 
 class JsonNextPromptStore:
@@ -486,54 +500,60 @@ class JsonNextPromptStore:
             return False
         return stat.S_ISDIR(info.st_mode)
 
-    def _load_scoped_snapshot(
+    def _load_scoped_snapshot_checked(
         self,
         scope_id: str,
         *,
         dirname: str,
         suffix: str,
         max_bytes: int,
-    ) -> bytes | None:
-        """Load one bounded per-scope binary snapshot, failing closed to ``None``."""
+    ) -> ScopedSnapshotLoad:
+        """Load one bounded per-scope binary snapshot, distinguishing missing vs invalid."""
         dirs = self._scoped_snapshot_dirs(scope_id, dirname)
         if dirs is None:
-            return None
+            return ScopedSnapshotLoad("invalid", None, "invalid_scope_id")
         home_abs, snap_abs = dirs
         try:
             home_abs_pfx = home_abs.rstrip(os.sep) + os.sep
             if not snap_abs.startswith(home_abs_pfx):
-                raise ValueError("snapshot dir escapes home")
+                return ScopedSnapshotLoad("invalid", None, "snapshot_dir_escape")
+            if not os.path.lexists(snap_abs):
+                return ScopedSnapshotLoad("missing")
             if not self._lstat_is_safe_dir(snap_abs):
-                return None
+                return ScopedSnapshotLoad("invalid", None, "unsafe_snapshot_dir")
             home_real = os.path.normcase(os.path.realpath(home_abs))
             home_pfx = home_real.rstrip(os.sep) + os.sep
             root_real = os.path.normcase(os.path.realpath(snap_abs))
             if not root_real.startswith(home_pfx):
-                raise ValueError("snapshot dir escapes home root")
+                return ScopedSnapshotLoad("invalid", None, "snapshot_dir_escape")
             root_pfx = root_real.rstrip(os.sep) + os.sep
             target_abs = os.path.normcase(os.path.abspath(os.path.join(root_real, f"{scope_id}{suffix}")))
             if not target_abs.startswith(root_pfx):
-                raise ValueError("snapshot path escapes snapshot root")
+                return ScopedSnapshotLoad("invalid", None, "snapshot_path_escape")
+            if not os.path.lexists(target_abs):
+                return ScopedSnapshotLoad("missing")
             if not self._lstat_is_safe_file(target_abs):
-                return None
+                return ScopedSnapshotLoad("invalid", None, "unsafe_snapshot_file")
             real_p = os.path.normcase(os.path.realpath(target_abs))
             if not real_p.startswith(root_pfx):
-                raise ValueError("snapshot path escapes snapshot root")
+                return ScopedSnapshotLoad("invalid", None, "snapshot_path_escape")
             flags = (
                 os.O_RDONLY
                 | getattr(os, "O_NOFOLLOW", 0)
                 | getattr(os, "O_BINARY", 0)
             )
-            fd = os.open(real_p, flags)
+            try:
+                fd = os.open(real_p, flags)
+            except FileNotFoundError:
+                return ScopedSnapshotLoad("missing")
             try:
                 st = os.fstat(fd)
-                if (
-                    not stat.S_ISREG(st.st_mode)
-                    or st.st_nlink > 1
-                    or st.st_size <= 0
-                    or st.st_size > max_bytes
-                ):
-                    return None
+                if not stat.S_ISREG(st.st_mode) or st.st_nlink > 1:
+                    return ScopedSnapshotLoad("invalid", None, "unsafe_snapshot_descriptor")
+                if st.st_size <= 0:
+                    return ScopedSnapshotLoad("invalid", None, "empty_snapshot")
+                if st.st_size > max_bytes:
+                    return ScopedSnapshotLoad("invalid", None, "oversized_snapshot")
                 chunks: list[bytes] = []
                 remaining = max_bytes + 1
                 while remaining > 0:
@@ -543,13 +563,50 @@ class JsonNextPromptStore:
                     chunks.append(chunk)
                     remaining -= len(chunk)
                 raw = b"".join(chunks)
-                if not raw or len(raw) > max_bytes:
-                    return None
-                return raw
+                if not raw:
+                    return ScopedSnapshotLoad("invalid", None, "empty_snapshot")
+                if len(raw) > max_bytes:
+                    return ScopedSnapshotLoad("invalid", None, "oversized_snapshot")
+                return ScopedSnapshotLoad("valid", raw)
             finally:
                 os.close(fd)
         except (OSError, ValueError):
-            return None
+            return ScopedSnapshotLoad("invalid", None, "snapshot_read_error")
+
+    def _load_scoped_snapshot(
+        self,
+        scope_id: str,
+        *,
+        dirname: str,
+        suffix: str,
+        max_bytes: int,
+    ) -> bytes | None:
+        """Load one bounded per-scope binary snapshot, failing closed to ``None``."""
+        outcome = self._load_scoped_snapshot_checked(
+            scope_id,
+            dirname=dirname,
+            suffix=suffix,
+            max_bytes=max_bytes,
+        )
+        return outcome.data if outcome.status == "valid" else None
+
+    def load_p5_snapshot_checked(self, scope_id: str) -> ScopedSnapshotLoad:
+        """Load one bounded per-scope P5 binary snapshot with explicit status."""
+        return self._load_scoped_snapshot_checked(
+            scope_id,
+            dirname=P5_SNAPSHOT_DIRNAME,
+            suffix=".p5s",
+            max_bytes=MAX_P5_SNAPSHOT_BYTES,
+        )
+
+    def load_p6_snapshot_checked(self, scope_id: str) -> ScopedSnapshotLoad:
+        """Load one bounded per-scope P6S1 binary snapshot with explicit status."""
+        return self._load_scoped_snapshot_checked(
+            scope_id,
+            dirname=P6_SNAPSHOT_DIRNAME,
+            suffix=".p6s",
+            max_bytes=MAX_P6_SNAPSHOT_BYTES,
+        )
 
     def load_p5_snapshot(self, scope_id: str) -> bytes | None:
         """Load one bounded per-scope P5 binary snapshot, failing closed to ``None``."""
@@ -697,4 +754,6 @@ __all__ = [
     "P5_SNAPSHOT_DIRNAME",
     "P6_SNAPSHOT_DIRNAME",
     "JsonNextPromptStore",
+    "ScopedSnapshotLoad",
+    "SnapshotLoadStatus",
 ]

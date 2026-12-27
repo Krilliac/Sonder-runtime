@@ -742,7 +742,12 @@ def consume_event_stream(
         if name == "data":
             data_lines.append(value[1:] if value.startswith(" ") else value)
     if data_lines and not aggregate.done:
-        aggregate.event("\n".join(data_lines), error_fields)
+        trailing = "\n".join(data_lines)
+        if trailing.strip() == "[DONE]":
+            # Seam 8: an unterminated [DONE] lacking a trailing blank-line SSE
+            # frame boundary must NOT declare stream completion.
+            raise DependencyUnavailable("%s stream ended with unterminated [DONE]" % label)
+        aggregate.event(trailing, error_fields)
     if not aggregate.done:
         raise DependencyUnavailable("%s stream ended before [DONE]" % label)
     document = aggregate.document()

@@ -1021,6 +1021,12 @@
       "summary": "Show console commands."
     },
     {
+      "category": "diagnostics",
+      "name": "/hooks",
+      "risk": "safe",
+      "summary": ""
+    },
+    {
       "category": "runtime",
       "name": "/image",
       "risk": "ask",

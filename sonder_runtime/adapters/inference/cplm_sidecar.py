@@ -511,6 +511,16 @@ _CANONICAL_RICHGATE_10F_FEATURES = (
     "bigram_skip_agreement",
     "base_top1_prob",
 )
+_CANONICAL_RICHGATE_12F_DECL_FEATURES = (
+    *_CANONICAL_RICHGATE_10F_FEATURES,
+    "decl_match_prob",
+    "decl_margin",
+)
+_RICHGATE_VARIANTS: tuple[tuple[str, str, str, int, int], ...] = (
+    ("contextual_richgate_6f", "contextual_richgate_6f_v1", "richgate_sha256", 6, 5),
+    ("contextual_richgate_10f_noc3", "contextual_richgate_10f_noc3_v1", "richgate_10f_noc3_sha256", 10, 9),
+    ("contextual_richgate_12f_decl", "contextual_richgate_12f_decl_v1", "richgate_12f_decl_sha256", 12, 11),
+)
 _MAX_RICHGATE_JSON_BYTES = 16 * 1024
 
 
@@ -732,6 +742,10 @@ def _validate_richgate_receipt_json(raw_json: object) -> tuple[str, list[str]]:
     if has_top_10f_digest and not _is_valid_sha256_hex(parsed["richgate_10f_noc3_sha256"]):
         return "invalid", ["richgate_10f_noc3_sha256 must be a 64-hex SHA-256 string"]
 
+    has_top_12f_digest = "richgate_12f_decl_sha256" in parsed and parsed["richgate_12f_decl_sha256"] is not None
+    if has_top_12f_digest and not _is_valid_sha256_hex(parsed["richgate_12f_decl_sha256"]):
+        return "invalid", ["richgate_12f_decl_sha256 must be a 64-hex SHA-256 string"]
+
     has_tree2_digest = "tree2_draft_sha256" in parsed and parsed["tree2_draft_sha256"] is not None
     if has_tree2_digest and not _is_valid_sha256_hex(parsed["tree2_draft_sha256"]):
         return "invalid", ["tree2_draft_sha256 must be a 64-hex SHA-256 string"]
@@ -752,30 +766,50 @@ def _validate_richgate_receipt_json(raw_json: object) -> tuple[str, list[str]]:
     elif has_tree2_digest:
         tree2_errs = ["orphan tree2_draft_sha256 present while tree2_draft_gate is inactive"]
 
-    has_6f_active = isinstance(parsed.get("contextual_richgate_6f"), Mapping)
-    has_10f_active = isinstance(parsed.get("contextual_richgate_10f_noc3"), Mapping)
+    # Seam 1: dispatch on the POPULATED variant object, ignoring null legacy keys.
+    active_variants: list[tuple[str, str, str, int, int, object]] = []
+    malformed_variant_keys: list[str] = []
+    for var_key, var_schema, var_digest_key, var_nw, var_nf in _RICHGATE_VARIANTS:
+        if var_key in parsed and parsed[var_key] is not None:
+            if isinstance(parsed[var_key], Mapping):
+                active_variants.append((var_key, var_schema, var_digest_key, var_nw, var_nf, parsed[var_key]))
+            else:
+                malformed_variant_keys.append(var_key)
+    if malformed_variant_keys:
+        return "invalid", [
+            f"richgate gate entry {malformed_variant_keys[0]} must be a JSON object or null"
+        ] + tree2_errs
+    if len(active_variants) > 1:
+        names = ", ".join(v[0] for v in active_variants)
+        return "invalid", [f"multiple richgate variants populated simultaneously: {names}"] + tree2_errs
+
     schema_direct = parsed.get("schema_version")
-    if not has_6f_active and schema_direct == "contextual_richgate_6f_v1":
-        has_6f_active = True
-    if not has_10f_active and schema_direct == "contextual_richgate_10f_noc3_v1":
-        has_10f_active = True
+    selected_digest_key: str | None = None
+    has_6f_active = any(v[0] == "contextual_richgate_6f" for v in active_variants)
+    has_10f_active = any(v[0] == "contextual_richgate_10f_noc3" for v in active_variants)
+    has_12f_active = any(v[0] == "contextual_richgate_12f_decl" for v in active_variants)
+    if not active_variants and isinstance(schema_direct, str):
+        for var_key, var_schema, var_digest_key, _nw, _nf in _RICHGATE_VARIANTS:
+            if schema_direct == var_schema:
+                has_6f_active = var_key == "contextual_richgate_6f"
+                has_10f_active = var_key == "contextual_richgate_10f_noc3"
+                has_12f_active = var_key == "contextual_richgate_12f_decl"
+                selected_digest_key = var_digest_key
+                break
     if has_top_digest and not has_6f_active:
         return "invalid", ["orphan richgate_sha256 present while contextual_richgate_6f is inactive"] + tree2_errs
     if has_top_10f_digest and not has_10f_active:
         return "invalid", ["orphan richgate_10f_noc3_sha256 present while contextual_richgate_10f_noc3 is inactive"] + tree2_errs
+    if has_top_12f_digest and not has_12f_active:
+        return "invalid", ["orphan richgate_12f_decl_sha256 present while contextual_richgate_12f_decl is inactive"] + tree2_errs
 
     gate_obj: object
-    if "contextual_richgate_6f" in parsed:
-        gate_obj = parsed["contextual_richgate_6f"]
-    elif "contextual_richgate_10f_noc3" in parsed:
-        gate_obj = parsed["contextual_richgate_10f_noc3"]
+    expected_inner_schema: str | None = None
+    if active_variants:
+        _vk, expected_inner_schema, selected_digest_key, _nw, _nf, gate_obj = active_variants[0]
     elif "schema_version" in parsed:
         gate_obj = parsed
     else:
-        if has_top_digest:
-            return "invalid", ["orphan richgate_sha256 present while richgate is inactive"] + tree2_errs
-        if has_top_10f_digest:
-            return "invalid", ["orphan richgate_10f_noc3_sha256 present while richgate is inactive"] + tree2_errs
         if tree2_errs:
             return "invalid", tree2_errs
         if has_tree2:
@@ -783,10 +817,6 @@ def _validate_richgate_receipt_json(raw_json: object) -> tuple[str, list[str]]:
         return "inactive", []
 
     if gate_obj is None:
-        if has_top_digest:
-            return "invalid", ["orphan richgate_sha256 present while richgate is null/inactive"] + tree2_errs
-        if has_top_10f_digest:
-            return "invalid", ["orphan richgate_10f_noc3_sha256 present while richgate is null/inactive"] + tree2_errs
         if tree2_errs:
             return "invalid", tree2_errs
         if has_tree2:
@@ -795,18 +825,36 @@ def _validate_richgate_receipt_json(raw_json: object) -> tuple[str, list[str]]:
     if not isinstance(gate_obj, Mapping):
         return "invalid", ["richgate gate entry must be a JSON object or null"]
 
-    if "richgate_sha256" in gate_obj and gate_obj["richgate_sha256"] is not None:
-        if not _is_valid_sha256_hex(gate_obj["richgate_sha256"]):
-            return "invalid", ["nested richgate_sha256 must be a 64-hex SHA-256 string"]
+    for dkey in ("richgate_sha256", "richgate_10f_noc3_sha256", "richgate_12f_decl_sha256"):
+        if dkey in gate_obj and gate_obj[dkey] is not None:
+            if not _is_valid_sha256_hex(gate_obj[dkey]):
+                return "invalid", [f"nested {dkey} must be a 64-hex SHA-256 string"]
+    if selected_digest_key is not None:
+        top_sha = parsed.get(selected_digest_key)
+        nested_sha = gate_obj.get(selected_digest_key)
+        if (
+            isinstance(top_sha, str)
+            and isinstance(nested_sha, str)
+            and _is_valid_sha256_hex(top_sha)
+            and _is_valid_sha256_hex(nested_sha)
+            and top_sha.lower() != nested_sha.lower()
+        ):
+            return "invalid", [f"{selected_digest_key} mismatches nested {selected_digest_key}"]
 
     schema = gate_obj.get("schema_version")
+    if expected_inner_schema is not None and schema != expected_inner_schema:
+        return "invalid", [
+            f"richgate inner schema_version {schema!r} does not match wrapper key (expected {expected_inner_schema})"
+        ]
     if schema == "contextual_richgate_6f_v1":
         n_weights, n_feats = 6, 5
     elif schema == "contextual_richgate_10f_noc3_v1":
         n_weights, n_feats = 10, 9
+    elif schema == "contextual_richgate_12f_decl_v1":
+        n_weights, n_feats = 12, 11
     else:
         return "invalid", [
-            "unsupported richgate schema_version (expected contextual_richgate_6f_v1 or contextual_richgate_10f_noc3_v1)"
+            "unsupported richgate schema_version (expected contextual_richgate_6f_v1, contextual_richgate_10f_noc3_v1, or contextual_richgate_12f_decl_v1)"
         ]
 
     errs: list[str] = []
@@ -838,12 +886,16 @@ def _validate_richgate_receipt_json(raw_json: object) -> tuple[str, list[str]]:
         if schema == "contextual_richgate_6f_v1":
             if fnames != list(_CANONICAL_RICHGATE_6F_FEATURES):
                 errs.append("richgate feature_names do not match canonical 6f order")
-        else:
+        elif schema == "contextual_richgate_10f_noc3_v1":
             canonical_10 = list(_CANONICAL_RICHGATE_10F_FEATURES)
             alias_10 = list(_CANONICAL_RICHGATE_10F_FEATURES)
             alias_10[2] = "log1p_lex_max_item"
             if fnames != canonical_10 and fnames != alias_10:
                 errs.append("richgate feature_names do not match canonical 10f_noc3 order")
+        else:
+            canonical_12 = list(_CANONICAL_RICHGATE_12F_DECL_FEATURES)
+            if fnames != canonical_12:
+                errs.append("richgate feature_names do not match canonical 12f_decl order")
 
     errs.extend(tree2_errs)
     if errs:

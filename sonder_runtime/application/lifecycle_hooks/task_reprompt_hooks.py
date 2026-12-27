@@ -254,6 +254,22 @@ class TaskRePromptHookBridge:
         self.critical_depth = None
         self.critical_ready = ()
 
+    def sync_root_epoch(self, root_epoch: int) -> None:
+        """Advance ``root_epoch`` in lockstep with outer service, clearing root-bound state (S-05)."""
+        _natural(root_epoch)
+        if root_epoch < self.root_epoch:
+            raise ValueError("root epoch rollback refused")
+        self.root_epoch = root_epoch
+        self.watches.clear()
+        self.outbox.clear()
+        self.inbox.clear()
+        self.superseded.clear()
+        self.revision = -1
+        self.previous.clear()
+        self.previous_ready = ()
+        self.critical_depth = None
+        self.critical_ready = ()
+
     def sync_recovery_epochs(self, root_epoch: int, dag_epoch: int, cancel_epoch: int) -> None:
         """Advance epochs on journal recovery, preserving only still-live entries."""
         _natural(root_epoch)

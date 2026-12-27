@@ -592,6 +592,7 @@ _UNREGISTERED_BRANCH_WORK = {
     "/next": "next_prompt_mutate",
     "/reprompt": "reprompt_mutate",
     "/watch": "watch_mutate",
+    "/hooks": "hooks_mutate",
     "/goal": "goal",
     "/goals": "goal",
     # The persistent autonomy command is native (its lifecycle calls are not
@@ -1325,6 +1326,8 @@ def narrow_branch_tools(cmd, argument, tools):
         return ("reprompt_status",)
     if command == "/watch" and action in ("", "status", "json", "help", "?"):
         return ("watch_status",)
+    if command == "/hooks" and action in ("", "list", "explain", "help", "?"):
+        return ("hooks_read",)
     if command in ("/goal", "/goals") and action in _GOAL_READ_ACTIONS:
         return ("goal_status",)
     if command in ("/training", "/weighttraining") and action in _TRAINING_READ_ACTIONS:

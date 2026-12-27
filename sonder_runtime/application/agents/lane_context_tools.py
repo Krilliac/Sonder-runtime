@@ -595,6 +595,48 @@ def _bounded(
     return kept, omitted
 
 
+def prepare_archived_context(
+    compaction: SessionCompactionService,
+    session_id: str,
+    *,
+    start_sequence: int = 1,
+    end_sequence: int,
+    budget_bytes: int,
+) -> dict[str, object]:
+    """Opt-in bounded session context archival bound to an explicit sequence end (Wave-7 #3)."""
+    if not isinstance(session_id, str) or not session_id.strip():
+        raise ContextToolError("session_id is required")
+    if isinstance(start_sequence, bool) or not isinstance(start_sequence, int) or start_sequence < 1:
+        raise ContextToolError("start_sequence must be a positive integer")
+    if isinstance(end_sequence, bool) or not isinstance(end_sequence, int) or end_sequence < start_sequence:
+        raise ContextToolError("end_sequence must be an integer >= start_sequence")
+    if isinstance(budget_bytes, bool) or not isinstance(budget_bytes, int) or budget_bytes < 1:
+        raise ContextToolError("budget_bytes must be a positive integer")
+    archived = compaction.archive_context(
+        session_id,
+        start_sequence=start_sequence,
+        end_sequence=end_sequence,
+        budget_bytes=budget_bytes,
+    )
+    retained_events = tuple(getattr(archived, "retained_events", ()))
+    refs = tuple(getattr(archived, "references", ()))
+    placeholders = tuple(getattr(archived, "placeholders", ()))
+    return {
+        "session_id": session_id,
+        "start_sequence": start_sequence,
+        "end_sequence": end_sequence,
+        "budget_bytes": budget_bytes,
+        "used_bytes": int(getattr(archived, "used_bytes", 0)),
+        "overflow": bool(getattr(archived, "overflow", False)),
+        "retained_count": len(retained_events),
+        "reference_count": len(refs),
+        "placeholder_count": len(placeholders),
+        "retained_events": retained_events,
+        "references": refs,
+        "placeholders": placeholders,
+    }
+
+
 def recall(
     compaction: SessionCompactionService,
     session_id: str,

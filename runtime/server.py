@@ -8276,7 +8276,7 @@ def _task_service(conn):
             conn, default_account_scope=active_task_account_scope(),
         ),
         task_state_adapter.LegacyChecklistEventSink(activity_tracker.set_checklist),
-        revision_port=current_task_revision_port(),
+        revision_port=current_task_revision_port(), observatory_emit=task_use_cases.get_default_task_schedule_emitter(),
     )
 
 
@@ -11317,6 +11317,7 @@ def file_write(
             "create_directory", created_directory, summary="parent created by file_write",
         )
     _record_file_activity("write", data, preview=content, preview_kind="content")
+    from sonder_runtime.adapters.filesystem.write_through_stager import notify_write_through_hook as _wth; _wth(globals().get("_WRITE_THROUGH_STAGER_HOOK"), "file_write", data, invalidated=(mode == "append"))
     return _format_file_result("file write", data)
 
 
@@ -11529,6 +11530,7 @@ def text_patch(
                 preview=patch,
                 preview_kind="diff",
             )
+        from sonder_runtime.adapters.filesystem.write_through_stager import notify_write_through_hook as _wth; _wth(globals().get("_WRITE_THROUGH_STAGER_HOOK"), "text_patch", data, invalidated=False)
     return output
 
 
@@ -11558,6 +11560,7 @@ def file_edit(
     _record_file_activity(
         "edit", data, preview=diff_preview, preview_kind="diff",
     )
+    from sonder_runtime.adapters.filesystem.write_through_stager import notify_write_through_hook as _wth; _wth(globals().get("_WRITE_THROUGH_STAGER_HOOK"), "file_edit", data, invalidated=False)
     return _format_file_result("file edit", data)
 
 
@@ -12754,6 +12757,7 @@ def apply_patch(
         return "ERROR: %s" % exc
     output = _format_run_result("apply patch%s" % (" (check)" if check_only else ""), data)
     _record_direct_tool("apply_patch", args, ok=data.get("ok", False), started=started, summary="exit %s" % data.get("returncode"), output=output)
+    if not check_only and data.get("ok", False): from sonder_runtime.adapters.filesystem.write_through_stager import notify_write_through_hook as _wth; _wth(globals().get("_WRITE_THROUGH_STAGER_HOOK"), "apply_patch", data, invalidated=True)
     return output
 
 

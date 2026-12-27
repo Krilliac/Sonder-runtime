@@ -68,6 +68,54 @@ MAX_ATTR_NODES = 240  # headroom below Observatory's MAX_ATTRIBUTE_NODES = 256
 MAX_ATTR_STRING_LEN = 1024
 
 
+_TASK_SCHEDULE_SUMMARY_SCHEMA = "sonder.task-schedule-summary.v1"
+_TASK_SCHEDULE_SUMMARY_FIELDS = frozenset({
+    "schema",
+    "ready_count",
+    "blocked_count",
+    "batch_count",
+    "max_fanout",
+    "schedule_digest",
+})
+_HEX_LOWER = frozenset("0123456789abcdef")
+
+
+def project_task_schedule_summary_v1(
+    summary: Mapping[str, object],
+) -> dict[str, object] | None:
+    """Validate and project closed 6-field ``sonder.task-schedule-summary.v1`` (Seam 5)."""
+    if not isinstance(summary, Mapping):
+        return None
+    if set(summary.keys()) != _TASK_SCHEDULE_SUMMARY_FIELDS:
+        return None
+    if summary.get("schema") != _TASK_SCHEDULE_SUMMARY_SCHEMA:
+        return None
+    ready = summary.get("ready_count")
+    blocked = summary.get("blocked_count")
+    batches = summary.get("batch_count")
+    max_fanout = summary.get("max_fanout")
+    digest = summary.get("schedule_digest")
+    for val in (ready, blocked, batches, max_fanout):
+        if type(val) is not int or val < 0 or val > 10_000:
+            return None
+    if max_fanout == 0:
+        return None
+    if (
+        type(digest) is not str
+        or len(digest) != 64
+        or not _HEX_LOWER.issuperset(digest)
+    ):
+        return None
+    return {
+        "schema": _TASK_SCHEDULE_SUMMARY_SCHEMA,
+        "ready_count": ready,
+        "blocked_count": blocked,
+        "batch_count": batches,
+        "max_fanout": max_fanout,
+        "schedule_digest": digest,
+    }
+
+
 def clamp_attributes(attributes: Mapping[str, object]) -> dict[str, object]:
     """Clamp event attributes to Observatory structural bounds without rejecting frames.
 
@@ -478,6 +526,29 @@ class ObservatoryProducer:
             "stats": dict(self.stats()),
         }
 
+    def emit_task_schedule_summary(
+        self,
+        summary: Mapping[str, object],
+        *,
+        session_id: str | None = None,
+        run_id: str | None = None,
+        correlation_id: str | None = None,
+    ) -> bool:
+        """Emit closed count-only 6-field ``attributes['task_schedule_summary']`` (Seam 5)."""
+        projected = project_task_schedule_summary_v1(summary)
+        if projected is None:
+            return False
+        event = TelemetryEvent(
+            event_code="task.schedule.summary",
+            occurred_at=self._clock(),
+            session_id=session_id,
+            run_id=run_id,
+            correlation_id=correlation_id,
+            fields={"task_schedule_summary": projected},
+        )
+        self.emit(event)
+        return True
+
     def close_subscribers(self) -> None:
         """Close every open subscription (drain/shutdown); new ones still work.
 
@@ -509,5 +580,6 @@ __all__ = [
     "PRODUCER_NAME",
     "clamp_buffer",
     "parse_event_id",
+    "project_task_schedule_summary_v1",
     "rfc3339_millis",
 ]

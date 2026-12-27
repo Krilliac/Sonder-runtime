@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import json
 import threading
+from collections.abc import Callable, Mapping
 from dataclasses import dataclass
 from typing import Protocol
 
@@ -113,6 +114,25 @@ class LedgerRevisionPort(Protocol):
     ) -> None: ...
 
 
+_DEFAULT_OBS_EMITTER_LOCK = threading.Lock()
+_DEFAULT_OBS_EMITTER: Callable[[Mapping[str, object]], object] | None = None
+
+
+def set_default_task_schedule_emitter(
+    emitter: Callable[[Mapping[str, object]], object] | None,
+) -> None:
+    """Register or clear the optional process-wide task schedule summary emitter."""
+    global _DEFAULT_OBS_EMITTER
+    with _DEFAULT_OBS_EMITTER_LOCK:
+        _DEFAULT_OBS_EMITTER = emitter
+
+
+def get_default_task_schedule_emitter() -> Callable[[Mapping[str, object]], object] | None:
+    """Return the registered task schedule summary emitter, if any."""
+    with _DEFAULT_OBS_EMITTER_LOCK:
+        return _DEFAULT_OBS_EMITTER
+
+
 class TaskService:
     def __init__(
         self,
@@ -120,15 +140,17 @@ class TaskService:
         checklist_events: ChecklistEventPort,
         *,
         revision_port: LedgerRevisionPort | None = None,
+        observatory_emit: Callable[[Mapping[str, object]], object] | None = None,
     ) -> None:
         self._repository = repository
         self._checklist_events = checklist_events
         self._revision_port = revision_port
+        self._observatory_emit = observatory_emit
         self._rev_lock = threading.Lock()
         self._revisions: dict[tuple[str, str], int] = {}
 
     def _emit_revision(self, *, account_scope: str | None, goal_id: str) -> None:
-        if self._revision_port is None or not goal_id:
+        if (self._revision_port is None and self._observatory_emit is None) or not goal_id:
             return
         key = (account_scope or "", goal_id)
         with self._rev_lock:
@@ -138,12 +160,15 @@ class TaskService:
             ledger = self.task_ledger(goal_id, account_scope=account_scope)
         except (NotFound, InvalidInput):
             return
-        self._revision_port.on_ledger_revision(
-            account_scope=account_scope,
-            goal_id=goal_id,
-            revision=rev,
-            ledger=ledger,
-        )
+        if self._observatory_emit is not None:
+            self._observatory_emit(ledger.schedule_summary_v1())
+        if self._revision_port is not None:
+            self._revision_port.on_ledger_revision(
+                account_scope=account_scope,
+                goal_id=goal_id,
+                revision=rev,
+                ledger=ledger,
+            )
 
     @staticmethod
     def _scope_kwargs(account_scope: str | None) -> dict:
@@ -329,6 +354,7 @@ class TaskService:
         self, goal_id: str, *, max_fanout: int = 8,
         account_scope: str | None = None,
         replan_count: int = 0, last_replan_reason: str | None = None,
+        observatory_emit: Callable[[Mapping[str, object]], object] | None = None,
     ) -> dict[str, object]:
         """Return a digest-bound ledger payload with dependency schedule details."""
         ledger = self.task_ledger(
@@ -336,6 +362,10 @@ class TaskService:
             replan_count=replan_count, last_replan_reason=last_replan_reason,
         )
         schedule = ledger.schedule_projection(max_fanout=max_fanout)
+        summary = ledger.schedule_summary_v1(max_fanout=max_fanout)
+        emitter = observatory_emit if observatory_emit is not None else self._observatory_emit
+        if emitter is not None:
+            emitter(summary)
         return {
             "ledger": ledger.to_dict(),
             "digest": ledger.digest(),
@@ -343,7 +373,7 @@ class TaskService:
             "blocked_dependencies": schedule["blocked_dependencies"],
             "dependency_batches": schedule["dependency_batches"],
             "max_fanout": schedule["max_fanout"],
-            "schedule_summary": ledger.schedule_summary_v1(max_fanout=max_fanout),
+            "schedule_summary": summary,
         }
 
     def task_ledger_critical_path(

@@ -4076,12 +4076,15 @@ def main(*, machine_output=False):
                 marker = ""
         return ProgressSnapshot(progress_marker=marker)
 
+    from sonder_runtime.domain.security.redaction import redact_text as _reprompt_redactor
+
     lifecycle_hooks = LifecycleHookRegistry()
     reprompt_service = RePromptWakeupService(
         hooks=lifecycle_hooks,
         ci_runner=default_ci_runner,
         task_status_lookup=default_task_status_lookup,
         progress_provider=_reprompt_progress_snapshot,
+        redactor=_reprompt_redactor,
         auto_start_watcher=True,
     )
     pending_idle_wakeup = [None]
@@ -5601,6 +5604,23 @@ def main(*, machine_output=False):
                                 _emit(f"watch armed: [{spec.watch_id}] {spec.kind}")
                             except ValueError as exc:
                                 _emit(f"watch refused: {exc}")
+                    elif cmd == "/hooks":
+                        hooks_arg = arg.strip()
+                        if not hooks_arg or hooks_arg in ("help", "?"):
+                            _emit("usage: /hooks list | explain <kind> | add <id> <kind> [tasks=...] [interval=N] [summary=...] | remove <id>")
+                        else:
+                            try:
+                                hooks_line = f"/hooks {hooks_arg}"
+                                _emit(
+                                    reprompt_service.reprompt_recipe(
+                                        principal="local",
+                                        project=str(workspace_root or "default"),
+                                        goal="default",
+                                        line=hooks_line,
+                                    )
+                                )
+                            except (PermissionError, ValueError, RuntimeError) as exc:
+                                _emit(f"hooks refused: {exc}")
                     elif cmd == "/tools":
                         _emit(_tools_command(arg))
                     elif cmd == "/test":

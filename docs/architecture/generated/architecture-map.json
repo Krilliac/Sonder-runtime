@@ -38,7 +38,7 @@
   ],
   "layers": [
     {
-      "file_count": 568,
+      "file_count": 570,
       "name": "adapters",
       "python_files": [
         "sonder_runtime/adapters/__init__.py",
@@ -47,6 +47,7 @@
         "sonder_runtime/adapters/accelerators/gpu_probe.py",
         "sonder_runtime/adapters/accelerators/igpu_canary_preflight.py",
         "sonder_runtime/adapters/accelerators/igpu_isolation_guard.py",
+        "sonder_runtime/adapters/accelerators/igpu_lease_protocol.py",
         "sonder_runtime/adapters/accelerators/inventory.py",
         "sonder_runtime/adapters/accelerators/npu/__init__.py",
         "sonder_runtime/adapters/accelerators/npu/contract.py",
@@ -199,6 +200,7 @@
         "sonder_runtime/adapters/filesystem/workbench.py",
         "sonder_runtime/adapters/filesystem/workflow_store.py",
         "sonder_runtime/adapters/filesystem/workspace_manifest.py",
+        "sonder_runtime/adapters/filesystem/write_through_stager.py",
         "sonder_runtime/adapters/fleet_admission.py",
         "sonder_runtime/adapters/fleet_aggregation.py",
         "sonder_runtime/adapters/fleet_creations.py",
@@ -612,7 +614,7 @@
       ]
     },
     {
-      "file_count": 477,
+      "file_count": 478,
       "name": "application",
       "python_files": [
         "sonder_runtime/application/__init__.py",
@@ -785,6 +787,7 @@
         "sonder_runtime/application/lifecycle_hooks/registry.py",
         "sonder_runtime/application/lifecycle_hooks/reprompt_file_guard.py",
         "sonder_runtime/application/lifecycle_hooks/reprompt_journal.py",
+        "sonder_runtime/application/lifecycle_hooks/reprompt_recipes.py",
         "sonder_runtime/application/lifecycle_hooks/reprompt_service.py",
         "sonder_runtime/application/lifecycle_hooks/task_reprompt_hooks.py",
         "sonder_runtime/application/live_context.py",
