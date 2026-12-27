@@ -25,6 +25,12 @@ from sonder_runtime.application.ports.speculative_turn_prepacker import (
     Selection,
     SpeculativeTurnPrepackerPort,
 )
+from sonder_runtime.application.prediction.p4_conformal_gate import (
+    CalibrationBinding,
+    CalibrationSnapshot,
+    P4ConformalCalibrationGate,
+    P4Signal,
+)
 
 KV_PREFIX_HINT_SCHEMA = "sonder.runtime.kv_prefix_hint/1"
 KV_PREFIX_HOOK_EVENT = "when_idle_prewarm_prefix"
@@ -171,6 +177,7 @@ class NextPromptKvPrefixHook:
         max_decision_age_ms: int = 1_000,
         slot_count: int = 8,
         generation: int = 1,
+        gate: P4ConformalCalibrationGate | None = None,
     ) -> None:
         if (
             not _integer(ttl_ms, 1)
@@ -207,6 +214,14 @@ class NextPromptKvPrefixHook:
         self._next = 0
         self._last_clock = 0
         self._epochs: tuple[int, int] | None = None
+        self._gate: P4ConformalCalibrationGate | None = None
+        self._candidate: tuple[int, int, str, int, P4Signal] | None = None
+        self._candidate_time = 0
+        if gate is not None:
+            if gate.binding.scope_sha256 != self._scope_hash:
+                raise PermissionError("calibration scope mismatch")
+            self._gate = gate
+            gate.set_disarm_callback(self._calibration_disarmed)
 
     @property
     def enabled(self) -> bool:
@@ -226,7 +241,62 @@ class NextPromptKvPrefixHook:
         """Explicitly disarm and revoke generation (logout, foreground takeover, policy rotation)."""
         self._check_owner(scope)
         self._enabled = False
+        self._candidate = None
+        if self._gate is not None:
+            before = self._generation
+            self._gate.invalidate()
+            if before == self._generation:
+                self._revoke(force=True)
+            return
         self._revoke(force=True)
+
+    def _calibration_disarmed(self, generation: int, reason: str) -> None:
+        """Gate disarm callback runs synchronously on the shared owner thread."""
+        del generation, reason
+        self._check_owner()
+        self._revoke(force=True)
+
+    def observe_foreground(
+        self,
+        *,
+        turn: int,
+        prefix_sha256: str,
+        prefix_bytes: int,
+        now_ms: int | None = None,
+    ) -> CalibrationSnapshot | None:
+        """Independently settle the actual next-turn prefix hash before foreground consumption."""
+        self._check_owner()
+        self._candidate = None
+        sample: CalibrationSnapshot | None = None
+        if self._gate is not None:
+            sample = self._gate.observe_foreground(
+                turn=turn,
+                prefix_sha256=prefix_sha256,
+                prefix_bytes=prefix_bytes,
+                now_ms=self._clock() if now_ms is None else now_ms,
+            )
+        # Foreground admission always ends the speculative lease even on a hit.
+        if self._active is not None or not self._revoked:
+            self._revoke()
+        return sample
+
+    def invalidate(self, reason: str = "host_invalidation") -> None:
+        """Revoke after host policy, scope, formatting or model changes."""
+        self._check_owner()
+        if self._gate is not None:
+            self._gate.invalidate(reason)
+        self._candidate = None
+        self._revoke()
+
+    def rotate_calibration_binding(self, new_binding: CalibrationBinding) -> None:
+        """Rotate the opt-in gate binding, clearing pending evidence and revoking."""
+        self._check_owner()
+        if new_binding.scope_sha256 != self._scope_hash:
+            raise PermissionError("calibration scope mismatch")
+        self._candidate = None
+        if self._gate is not None:
+            self._gate.rotate_binding(new_binding)
+        self._revoke()
 
     def _revoke(self, *, force: bool = False) -> None:
         if self._revoked and not force:
@@ -289,6 +359,14 @@ class NextPromptKvPrefixHook:
     ) -> bool:
         if not isinstance(decision, P4Decision):
             return False
+        if self._gate is not None:
+            calibration = self._gate.snapshot(now)
+            if (
+                not calibration.armed
+                or decision.calibration_id != calibration.calibration_id
+                or decision.calibrated_precision != calibration.lower_bound
+            ):
+                return False
         if (
             decision.source != "P4"
             or decision.proactive_allowed is not True
@@ -326,7 +404,12 @@ class NextPromptKvPrefixHook:
         )
 
     def when_idle(
-        self, selection: Selection, policy: RedactionPolicy, decision: object
+        self,
+        selection: Selection,
+        policy: RedactionPolicy,
+        decision: object,
+        *,
+        turn: int | None = None,
     ) -> KvPrefixHint | None:
         """Perform no file reads and no model execution, including all declines."""
         self._check_owner()
@@ -334,9 +417,101 @@ class NextPromptKvPrefixHook:
             return None
         self._evaluating = True
         try:
+            if self._gate is not None and isinstance(decision, P4Signal):
+                if turn is None:
+                    self._revoke_if_active()
+                    return None
+                return self._calibrated_evaluate(selection, policy, decision, turn)
+            if self._gate is not None and not isinstance(decision, P4Signal):
+                self._revoke_if_active()
+                return None
             return self._evaluate(selection, policy, decision)
         finally:
             self._evaluating = False
+
+    def _revoke_if_active(self) -> None:
+        """Actively revoke any pinned live hint so it cannot linger until TTL (S-KV-STALE-HINT)."""
+        if self._active is not None:
+            self._revoke(force=True)
+
+    def _calibrated_evaluate(
+        self,
+        selection: Selection,
+        policy: RedactionPolicy,
+        signal: P4Signal,
+        turn: int,
+    ) -> KvPrefixHint | None:
+        assert self._gate is not None
+        now = self._clock()
+        binding = self._gate.binding
+        if (
+            binding.scope_sha256 != self._scope_hash
+            or binding.selection_epoch != selection.epoch
+            or binding.policy_epoch != policy.epoch
+        ):
+            self.invalidate("authorization_changed")
+            return None
+        prefix = self._prepacker.current_prefix(self._scope, selection, policy)
+        if prefix is None:
+            self.invalidate("prefix_invalidated")
+            return None
+        self._gate.snapshot(now)
+        if type(signal) is not P4Signal or not signal.eligible or not _integer(turn):
+            self.invalidate("invalid_signal")
+            return None
+        candidate = (
+            turn,
+            prefix.revision,
+            prefix.prefix_sha256,
+            prefix.wire_length,
+            signal,
+        )
+        if candidate != self._candidate:
+            if not self._gate.record_prediction(
+                turn=turn,
+                revision=prefix.revision,
+                prefix_sha256=prefix.prefix_sha256,
+                prefix_bytes=prefix.wire_length,
+                signal=signal,
+                now_ms=now,
+                mode="shadow",
+            ):
+                self._candidate = None
+                self._revoke()
+                return None
+            self._candidate = candidate
+            self._candidate_time = now
+        snapshot = self._gate.snapshot(now)
+        if (
+            not snapshot.armed
+            or snapshot.pending_turn != turn
+            or now - self._candidate_time > self._decision_age
+        ):
+            self._revoke()
+            return None
+        decision = P4Decision(
+            action=signal.action,
+            confidence=signal.confidence,
+            calibrated_precision=snapshot.lower_bound,
+            fdr_upper_bound=1.0 - snapshot.lower_bound,
+            calibration_id=snapshot.calibration_id,
+            scope_sha256=self._scope_hash,
+            selection_epoch=selection.epoch,
+            policy_epoch=policy.epoch,
+            revision=prefix.revision,
+            observed_at_ms=self._candidate_time,
+            proactive_allowed=signal.proactive_allowed,
+            calibration_valid=snapshot.armed,
+            prefetch_hint=signal.native_hint,
+        )
+        hint = self._evaluate(selection, policy, decision)
+        if hint is not None and not self._gate.promote_pending_live(
+            turn=turn,
+            revision=prefix.revision,
+        ):
+            self._revoke()
+            return None
+        return hint
 
     def _evaluate(
         self, selection: Selection, policy: RedactionPolicy, decision: object
@@ -349,6 +524,7 @@ class NextPromptKvPrefixHook:
             return None
         self._last_clock = now
         if not self._enabled or self._generation != initial:
+            self._revoke_if_active()
             return None
         epochs = (selection.epoch, policy.epoch)
         if self._epochs is not None and epochs != self._epochs:
@@ -366,11 +542,13 @@ class NextPromptKvPrefixHook:
             or not _integer(prefix.estimated_shared_tokens, 1)
             or not _integer(prefix.revision)
         ):
+            self._revoke_if_active()
             return None
         assert isinstance(decision, P4Decision) and decision.calibration_id is not None
         try:
             sample = self._pressure()
         except Exception:
+            self._revoke_if_active()
             return None
         sampled_now = self._clock()
         if (
@@ -379,8 +557,10 @@ class NextPromptKvPrefixHook:
             or not _integer(sampled_now)
             or sampled_now < now
             or not self._idle(sample, sampled_now)
-            or sampled_now < self._next
         ):
+            self._revoke_if_active()
+            return None
+        if sampled_now < self._next:
             return None
         slot = int(_digest([self._scope_hash, prefix.prefix_sha256])[:8], 16) % self._slots
         cal_hash = _digest([decision.calibration_id])
@@ -420,6 +600,7 @@ class NextPromptKvPrefixHook:
         try:
             latest_sample = self._pressure()
         except Exception:
+            self._revoke_if_active()
             return None
         dispatch_now = self._clock()
         if (
@@ -431,6 +612,7 @@ class NextPromptKvPrefixHook:
             or latest_sample.epoch != sample.epoch
             or not self._p4(decision, prefix, selection, policy, dispatch_now)
         ):
+            self._revoke_if_active()
             return None
         latest = self._prepacker.current_prefix(self._scope, selection, policy)
         if latest is not prefix:
@@ -447,6 +629,7 @@ class NextPromptKvPrefixHook:
         finally:
             self._sending = False
         if accepted is not True:
+            self._revoke_if_active()
             return None
         self._active = hint
         self._last_clock = dispatch_now

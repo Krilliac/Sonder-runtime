@@ -2035,18 +2035,21 @@ def _as_nonneg_int(val: object) -> int | None:
     return None
 
 
+def _as_finite_float(val: object) -> float | None:
+    if isinstance(val, bool) or not isinstance(val, (int, float)):
+        return None
+    if isinstance(val, int) and val.bit_length() > 1024:
+        return None
+    try:
+        fval = float(val)
+    except (OverflowError, ValueError, TypeError):
+        return None
+    return fval if math.isfinite(fval) else None
+
+
 def _as_nonneg_float(val: object) -> float | None:
-    if type(val) is int:
-        if val < 0 or val.bit_length() > 1024:
-            return None
-        try:
-            fval = float(val)
-        except OverflowError:
-            return None
-        return fval if math.isfinite(fval) and fval >= 0.0 else None
-    if type(val) is float:
-        return val if math.isfinite(val) and val >= 0.0 else None
-    return None
+    fval = _as_finite_float(val)
+    return fval if fval is not None and fval >= 0.0 else None
 
 
 def _select_backend_diagnostics(
@@ -2402,6 +2405,30 @@ class KvRotationProjection:
         }
 
 
+@dataclass(frozen=True)
+class SpeculativeDistributionProjection:
+    """Closed projection of SI ``speculative_distribution`` verifier metrics (Seam 6)."""
+
+    verifier_mode: str
+    sample_count: int
+    window_capacity: int
+    mean_expected_acceptance: float
+    mean_tv_distance: float
+    observed_accept_rate: float
+    finite: bool
+
+    def to_dict(self) -> dict[str, object]:
+        return {
+            "verifier_mode": self.verifier_mode,
+            "sample_count": self.sample_count,
+            "window_capacity": self.window_capacity,
+            "mean_expected_acceptance": self.mean_expected_acceptance,
+            "mean_tv_distance": self.mean_tv_distance,
+            "observed_accept_rate": self.observed_accept_rate,
+            "finite": self.finite,
+        }
+
+
 def _extract_diagnostics_map(document: Mapping[str, object] | None) -> Mapping[str, object] | None:
     if not isinstance(document, Mapping):
         return None
@@ -2413,7 +2440,55 @@ def _extract_diagnostics_map(document: Mapping[str, object] | None) -> Mapping[s
         nested = runtime_obj.get("diagnostics")
         if isinstance(nested, Mapping):
             return nested
-    return None
+    # Fall back to the selected backend's diagnostics map (full SI /health shape).
+    return _select_backend_diagnostics(document)
+
+
+def parse_speculative_distribution(
+    document: Mapping[str, object] | None,
+) -> SpeculativeDistributionProjection | None:
+    """Parse SI ``speculative_distribution`` from ``backends[].runtime.diagnostics`` or top-level.
+
+    Returns ``None`` when absent or malformed; preserves measured ``0.0`` values.
+    """
+    diag = _select_backend_diagnostics(document)
+    if diag is None or "speculative_distribution" not in diag:
+        return None
+    raw = diag.get("speculative_distribution")
+    if not isinstance(raw, Mapping):
+        return None
+    mode_raw = raw.get("verifier_mode")
+    if not isinstance(mode_raw, str) or not mode_raw or len(mode_raw) > 64:
+        return None
+    sample_count = _as_nonneg_int(raw.get("sample_count"))
+    window_capacity = _as_nonneg_int(raw.get("window_capacity"))
+    mean_exp = _as_nonneg_float(raw.get("mean_expected_acceptance"))
+    mean_tv = _as_nonneg_float(raw.get("mean_tv_distance"))
+    obs_acc = _as_nonneg_float(raw.get("observed_accept_rate"))
+    if (
+        sample_count is None
+        or window_capacity is None
+        or mean_exp is None
+        or mean_tv is None
+        or obs_acc is None
+    ):
+        return None
+    finite_raw = raw.get("finite")
+    if finite_raw is None:
+        finite = True
+    elif type(finite_raw) is bool:
+        finite = finite_raw
+    else:
+        return None
+    return SpeculativeDistributionProjection(
+        verifier_mode=mode_raw,
+        sample_count=sample_count,
+        window_capacity=window_capacity,
+        mean_expected_acceptance=mean_exp,
+        mean_tv_distance=mean_tv,
+        observed_accept_rate=obs_acc,
+        finite=finite,
+    )
 
 
 def parse_last_prefix_checkpoint_event(
@@ -2530,6 +2605,10 @@ class HealthSnapshot:
     @property
     def kv_rotation(self) -> KvRotationProjection | None:
         return parse_kv_rotation(self.document)
+
+    @property
+    def speculative_distribution(self) -> SpeculativeDistributionProjection | None:
+        return parse_speculative_distribution(self.document)
 
     @property
     def moe_routing_truncation(self) -> MoeRoutingTruncationProjection | None:

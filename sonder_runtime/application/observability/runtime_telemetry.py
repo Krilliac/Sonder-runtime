@@ -65,6 +65,9 @@ ENSEMBLE_MODES = frozenset({"prose", "code"})
 FANOUT_PHASES = frozenset({"started", "result", "completed", "failed"})
 ENSEMBLE_PHASES = frozenset({"started", "completed", "failed"})
 THINKING_DELEGATION_OUTCOMES = frozenset({"ok", "timeout", "unreachable", "skipped"})
+PREPACKER_STATUS_SCHEMA = "sonder.runtime.prepacker_status/1"
+PREPACKER_STATUS_VALUES = frozenset({"cold", "warm", "reused", "invalidated", "disabled", "error"})
+_LOWER_SHA256_RE = re.compile(r"[0-9a-f]{64}\Z")
 
 ALLOWED_PROVIDER_TIERS = frozenset({
     "fast",
@@ -1385,6 +1388,105 @@ class RuntimeTelemetry:
         )
         return True
 
+    def prepacker_status(
+        self,
+        *,
+        status: str,
+        file_count: int = 0,
+        wire_bytes: int = 0,
+        block_count: int = 0,
+        dirty_blocks: int = 0,
+        cold_reads: int = 0,
+        hot_reads: int = 0,
+        prefix_sha256: str | None = None,
+        link_domain_closed: bool = False,
+        session_id: str | None = None,
+    ) -> dict[str, object]:
+        """Publish closed content-free ``runtime.prepacker.status`` diagnostic (Seam 7).
+
+        NEVER accepts or emits file paths or file bodies.
+        """
+        clean_status = status if isinstance(status, str) and status in PREPACKER_STATUS_VALUES else "error"
+        clean_digest = (
+            prefix_sha256
+            if isinstance(prefix_sha256, str) and _LOWER_SHA256_RE.fullmatch(prefix_sha256) is not None
+            else None
+        )
+        payload: dict[str, object] = {
+            "schema": PREPACKER_STATUS_SCHEMA,
+            "status": clean_status,
+            "file_count": _non_negative_int(file_count) or 0,
+            "wire_bytes": _non_negative_int(wire_bytes) or 0,
+            "block_count": _non_negative_int(block_count) or 0,
+            "dirty_blocks": _non_negative_int(dirty_blocks) or 0,
+            "cold_reads": _non_negative_int(cold_reads) or 0,
+            "hot_reads": _non_negative_int(hot_reads) or 0,
+            "prefix_sha256": clean_digest,
+            "link_domain_closed": bool(link_domain_closed),
+        }
+        self._emit(
+            "runtime.prepacker.status",
+            {"prepacker_status": payload},
+            session_id=sanitize_correlation_id(session_id),
+            level="WARNING" if clean_status == "error" else "INFO",
+        )
+        return payload
+
+    def fleet_snapshot(
+        self,
+        *,
+        transition: str,
+        running_agents: int = 0,
+        queued_agents: int = 0,
+        pressure_band: str = "UNKNOWN",
+        has_agent: bool = False,
+        session_id: str | None = None,
+    ) -> dict[str, object]:
+        """Publish bounded content-free ``fleet.snapshot`` transition telemetry (Wave-10 #15)."""
+        payload: dict[str, object] = {
+            "transition": str(transition or "")[:64],
+            "running_agents": _non_negative_int(running_agents) or 0,
+            "queued_agents": _non_negative_int(queued_agents) or 0,
+            "pressure_band": str(pressure_band or "UNKNOWN")[:32],
+            "has_agent": bool(has_agent),
+        }
+        self._emit(
+            "fleet.snapshot",
+            payload,
+            session_id=sanitize_correlation_id(session_id),
+            level="INFO",
+        )
+        return payload
+
+    def route_outcome(
+        self,
+        outcome: Mapping[str, object],
+        *,
+        session_id: str | None = None,
+    ) -> dict[str, object]:
+        """Publish bounded content-free ``route.outcome`` telemetry (Wave-10 #11)."""
+        raw_tokens = outcome.get("total_tokens", 0)
+        raw_wall = outcome.get("total_wall_seconds", 0.0)
+        vp = outcome.get("verifier_passed")
+        helped = outcome.get("helped")
+        payload: dict[str, object] = {
+            "model": bounded_label(outcome.get("model")),
+            "prior_model": bounded_label(outcome.get("prior_model")) if outcome.get("prior_model") is not None else None,
+            "trigger": str(outcome.get("trigger") or "")[:64],
+            "verifier_passed": vp if type(vp) is bool else None,
+            "helped": helped if type(helped) is bool else None,
+            "total_tokens": _non_negative_int(raw_tokens) or 0,
+            "total_wall_seconds": _bounded_float(raw_wall, maximum=_MAX_DURATION_MS / 1000.0) or 0.0,
+            "within_budget": bool(outcome.get("within_budget", True)),
+        }
+        self._emit(
+            "route.outcome",
+            payload,
+            session_id=sanitize_correlation_id(session_id),
+            level="INFO",
+        )
+        return payload
+
 
 def current_turn() -> TelemetryTurn | None:
     """The telemetry turn bound on this thread, if any."""
@@ -1398,6 +1500,8 @@ __all__ = [
     "EXECUTION_MODES",
     "FANOUT_PHASES",
     "OUTCOMES",
+    "PREPACKER_STATUS_SCHEMA",
+    "PREPACKER_STATUS_VALUES",
     "PROVIDER_IDS",
     "RUNTIME_EVENT_VOCABULARY",
     "RUNTIME_EVENT_VOCABULARY_MAJOR",

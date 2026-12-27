@@ -616,7 +616,7 @@
       ]
     },
     {
-      "file_count": 480,
+      "file_count": 481,
       "name": "application",
       "python_files": [
         "sonder_runtime/application/__init__.py",
@@ -928,6 +928,7 @@
         "sonder_runtime/application/prediction/__init__.py",
         "sonder_runtime/application/prediction/kv_prefix_prewarm_hook.py",
         "sonder_runtime/application/prediction/next_prompt_service.py",
+        "sonder_runtime/application/prediction/p4_conformal_gate.py",
         "sonder_runtime/application/preferences/__init__.py",
         "sonder_runtime/application/preferences/use_cases.py",
         "sonder_runtime/application/prefix_cache_report.py",

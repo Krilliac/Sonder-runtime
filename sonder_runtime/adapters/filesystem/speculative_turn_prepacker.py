@@ -26,6 +26,7 @@ from types import MappingProxyType
 from typing import Any, NamedTuple, Self
 
 from sonder_runtime.application.ports.speculative_turn_prepacker import (
+    CommitUncertain,
     MAX_ESTIMATED_TOKENS,
     MAX_FILE_BYTES,
     MAX_SELECTED_FILES,
@@ -462,8 +463,55 @@ class SpeculativeTurnPrepacker:
         self._revision = 0
         self._closed = self._dirty = False
         self.body_reads = self.scans = self.last_scanned = 0
+        self._status_listener: Any | None = None
+        self._cold_reads = 0
+        self._hot_reads = 0
+        self._last_status = "cold"
         self.notifications = self.overflows = self.lease_breaks = 0
         self.last_metadata_differences = 0
+
+    def set_status_listener(self, listener: Any | None) -> None:
+        """Attach or clear a content-free live status callback (Seam 7)."""
+        self._status_listener = listener
+
+    def _emit_status(self, *, override_status: str | None = None) -> None:
+        listener = self._status_listener
+        if listener is None:
+            return
+        snap = self.status_snapshot()
+        if override_status is not None:
+            snap["status"] = override_status
+        try:
+            listener(snap)
+        except Exception:  # noqa: BLE001
+            pass
+
+    @property
+    def cold_reads(self) -> int:
+        return self._cold_reads
+
+    @property
+    def hot_reads(self) -> int:
+        return self._hot_reads
+
+    @property
+    def link_domain_closed(self) -> bool:
+        return self._confined
+
+    def status_snapshot(self) -> dict[str, object]:
+        """Return closed content-free prepacker status (zero paths, zero bodies)."""
+        published = self._published
+        return {
+            "status": self._last_status,
+            "file_count": len(self._entries),
+            "wire_bytes": published.wire_length if published is not None else 0,
+            "block_count": len(self._blocks),
+            "dirty_blocks": 1 if self._dirty else 0,
+            "cold_reads": self._cold_reads,
+            "hot_reads": self._hot_reads,
+            "prefix_sha256": published.prefix_sha256 if published is not None else None,
+            "link_domain_closed": self._confined,
+        }
 
     def __enter__(self) -> Self:
         return self
@@ -491,6 +539,8 @@ class SpeculativeTurnPrepacker:
         self._resources.close()
         self._watch = None
         self._leases = None
+        self._last_status = "invalidated"
+        self._emit_status()
 
     def close(self) -> None:
         if not self._closed:
@@ -627,6 +677,8 @@ class SpeculativeTurnPrepacker:
             raise PackRefused("changed before publication")
         self._revision = view.revision
         self._published = view
+        self._last_status = "warm"
+        self._emit_status()
         return view
 
     def refresh(
@@ -669,6 +721,7 @@ class SpeculativeTurnPrepacker:
                     raise PackRefused("path escapes root")
                 path = Path(child)
                 self.body_reads += 1
+                self._cold_reads += 1
                 stamp, data = _cold_read(path)
                 self._input_size += stamp.size
                 if self._input_size > MAX_TOTAL_BYTES:
@@ -683,6 +736,8 @@ class SpeculativeTurnPrepacker:
             return self._publish(policy)
         except Exception:
             self._drop()
+            self._last_status = "error"
+            self._emit_status()
         raise PackRefused("cold admission refused")
 
     def current_prefix(
@@ -699,6 +754,9 @@ class SpeculativeTurnPrepacker:
             or not self._stable()
         ):
             return None
+        self._hot_reads += 1
+        self._last_status = "reused"
+        self._emit_status()
         return self._published
 
     def pack(
@@ -736,6 +794,9 @@ class SpeculativeTurnPrepacker:
             except (OSError, PackRefused):
                 self._dirty = True
         if self._stable():
+            self._hot_reads += 1
+            self._last_status = "reused"
+            self._emit_status()
             return self._published
         if self._dirty and selection is self._selection and policy is self._policy:
             try:
@@ -826,6 +887,132 @@ class SpeculativeTurnPrepacker:
     def abort(self, scope: PackScope) -> None:
         self._authorize(scope)
         self._drop()
+
+    def atomic_single_leaf(
+        self,
+        scope: PackScope,
+        selection: Selection,
+        policy: RedactionPolicy,
+        tool: str,
+        name: str,
+        post_image: bytes,
+        *,
+        enabled: bool = False,
+        durable: bool = True,
+    ) -> PreparedPrefix:
+        """Opt-in pure-stdlib single-leaf sibling-replace staging (disabled by default).
+
+        Validates ALL session, authorization, warm-admission, and post-image
+        preconditions BEFORE creating any temp file or touching the target.
+        If post-replace cache refresh fails after ``os.replace`` succeeded,
+        invalidates cached state and raises ``CommitUncertain``.
+        """
+        self._authorize(scope)
+        if enabled is not True:
+            raise PackRefused("atomic single-leaf stager is opt-in and disabled by default")
+        if (
+            tool not in _TOOLS
+            or type(name) is not str
+            or not name
+            or "\0" in name
+            or ":" in name
+            or name not in selection.names
+            or "/" in name
+            or "\\" in name
+            or name in (".", "..")
+        ):
+            raise PackRefused("invalid atomic single-leaf target")
+        if type(post_image) is not bytes or len(post_image) > MAX_FILE_BYTES or b"\0" in post_image:
+            raise PackRefused("invalid post-image")
+        try:
+            raw_text = post_image.decode("utf-8")
+        except UnicodeDecodeError as exc:
+            raise PackRefused("post-image is not valid UTF-8") from exc
+        clean_text = policy.clean(raw_text)
+        encoded = clean_text.encode("utf-8")
+        if (
+            b"\0" in encoded
+            or len(encoded) > MAX_FILE_BYTES
+            or (raw_text != clean_text and policy.clean(clean_text) != clean_text)
+        ):
+            raise PackRefused("invalid redaction")
+        # Require an already-warm, admitted snapshot BEFORE creating any temp
+        # file or calling os.replace so a refused/cold call leaves disk untouched.
+        if (
+            self._selection is not selection
+            or self._policy is not policy
+            or self._published is None
+            or self._writing
+            or not self._stable()
+        ):
+            raise PackRefused("cold admission refused before atomic single-leaf staging")
+        self._root_check()
+        root_real = os.path.realpath(str(self._root))
+        root_pfx = root_real.rstrip("\\/") + os.sep
+        root_real_nc = os.path.normcase(root_real)
+        root_pfx_nc = os.path.normcase(root_pfx)
+        target = os.path.normpath(os.path.join(root_real, name))
+        if (
+            not target.startswith(root_pfx)
+            or not os.path.normcase(target).startswith(root_pfx_nc)
+            or os.path.normcase(os.path.dirname(target)) != root_real_nc
+        ):
+            raise PackRefused("path escapes root")
+        try:
+            lst = os.lstat(target)
+        except OSError as exc:
+            raise PackRefused("target unavailable") from exc
+        if (
+            not stat.S_ISREG(lst.st_mode)
+            or lst.st_nlink != 1
+            or (int(getattr(lst, "st_file_attributes", 0)) & 0x400) != 0
+        ):
+            raise PackRefused("target must be a regular single-link file")
+        import tempfile
+
+        fd, tmp_name = tempfile.mkstemp(prefix=".sonder-stage.", suffix=".tmp", dir=root_real)
+        replaced = False
+        try:
+            try:
+                view = memoryview(post_image)
+                written = 0
+                while written < len(view):
+                    n = os.write(fd, view[written:])
+                    if n <= 0:
+                        raise OSError("short write during staging")
+                    written += n
+                if durable:
+                    os.fsync(fd)
+            finally:
+                os.close(fd)
+            self._root_check()
+            if (
+                not target.startswith(root_pfx)
+                or not os.path.normcase(target).startswith(root_pfx_nc)
+                or os.path.normcase(os.path.dirname(target)) != root_real_nc
+            ):
+                raise PackRefused("path escapes root")
+            # Release our own read oplock/lease on *name* so Windows NTFS
+            # permits atomic sibling replacement over the target file.
+            if self._leases is not None:
+                self._leases.retire(name)
+            os.replace(tmp_name, target)
+            replaced = True
+        except BaseException:
+            if not replaced:
+                try:
+                    os.unlink(tmp_name)
+                except OSError:
+                    pass
+            self._drop()
+            raise
+        try:
+            return self.refresh(scope, selection, policy)
+        except Exception as exc:
+            self._drop()
+            raise CommitUncertain(
+                "atomic leaf replacement committed, but prepacker cache refresh failed; host reconciliation required"
+            ) from exc
 
 
 __all__ = [

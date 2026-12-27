@@ -4054,6 +4054,9 @@ def main(*, machine_output=False):
     # workspace separate so a conversational work request never falls back to
     # Sonder's own checkout merely because the namespace is the default label.
     workspace_root = ""
+
+    def _current_hook_project() -> str:
+        return str(workspace_root or "default")
     pending_workspace_work = ""
     queued_workspace_work = ""
     queued_next_prompt = ""
@@ -4120,20 +4123,77 @@ def main(*, machine_output=False):
             _kv_prepacker = SpeculativeTurnPrepacker(_repl_root, _kv_scope, link_domain_closed=False)
             _kv_prepacker_holder[0] = _kv_prepacker
 
-            class _NoopKvSink:
-                def try_pin(self, _hint: object) -> bool:
-                    return False
+            class _GatewayKvPrefixSink:
+                """Opt-in kv_prefix_hint/1 sink bound to owned scope, model, and generation.
 
-                def revoke(self, _scope_sha256: str, _generation: int) -> None:
-                    return None
+                Remains an inert no-op unless ``SONDER_KV_PREFIX_PREWARM_OPT_IN=1``
+                and the host provides a sender callable on ``server``
+                (``send_kv_prefix_hint`` / ``revoke_kv_prefix_hint``).
+                """
 
+                def __init__(self, *, enabled: bool, scope_id: str, model_id: str, owner: object) -> None:
+                    self._enabled = bool(enabled)
+                    self._scope_id = scope_id
+                    self._model_id = model_id
+                    self._owner = owner
+
+                def try_pin(self, hint: object) -> bool:
+                    if not self._enabled or self._owner is None:
+                        return False
+                    if getattr(hint, "scope_sha256", None) != self._scope_id:
+                        return False
+                    sender = getattr(self._owner, "send_kv_prefix_hint", None)
+                    if not callable(sender):
+                        return False
+                    try:
+                        return bool(
+                            sender(
+                                hint,
+                                model_id=self._model_id,
+                                scope_sha256=self._scope_id,
+                                generation=getattr(hint, "generation", None),
+                            )
+                        )
+                    except Exception:  # noqa: BLE001
+                        return False
+
+                def revoke(self, scope_id: str, generation: int) -> None:
+                    if not self._enabled or self._owner is None or scope_id != self._scope_id:
+                        return
+                    revoker = getattr(self._owner, "revoke_kv_prefix_hint", None)
+                    if callable(revoker):
+                        try:
+                            revoker(
+                                scope_sha256=scope_id,
+                                generation=generation,
+                                model_id=self._model_id,
+                            )
+                        except Exception:  # noqa: BLE001
+                            return
+
+            from sonder_runtime.application.prediction.kv_prefix_prewarm_hook import (
+                scope_sha256 as _kv_scope_sha256,
+            )
+
+            _kv_opt_in = os.environ.get("SONDER_KV_PREFIX_PREWARM_OPT_IN", "").strip() == "1"
+            _kv_model_id = str(getattr(server, "active_model_id", "") or os.environ.get("SONDER_MODEL", ""))
+            _kv_sink = _GatewayKvPrefixSink(
+                enabled=_kv_opt_in,
+                scope_id=_kv_scope_sha256(_kv_scope),
+                model_id=_kv_model_id,
+                owner=server if _kv_opt_in else None,
+            )
             _kv_hook = NextPromptKvPrefixHook(
                 _kv_scope,
                 _kv_prepacker,
                 lambda: _FleetPressure("UNKNOWN", False, 0, 0, 0, epoch=0),
-                _NoopKvSink(),
+                _kv_sink,
             )
-            reprompt_service.bind_kv_prefix_hook(_kv_hook, _kv_scope)
+            reprompt_service.bind_kv_prefix_hook(
+                _kv_hook,
+                _kv_scope,
+                authorized_scope=("local", _current_hook_project(), "default"),
+            )
     except (OSError, ValueError):
         pass
     pending_idle_wakeup = [None]
@@ -4389,6 +4449,7 @@ def main(*, machine_output=False):
             server._clear_managed_repl_conversation()
             workspace_root = ""
             reprompt_service.set_workspace_root(None)
+            reprompt_service.update_kv_prefix_authorized_scope(("local", _current_hook_project(), "default"))
             default_workspace_declined = True
             print("workspace cleared; the next work request will ask for a directory")
             return
@@ -4399,6 +4460,7 @@ def main(*, machine_output=False):
         server._clear_managed_repl_conversation()
         workspace_root = path
         reprompt_service.set_workspace_root(workspace_root)
+        reprompt_service.update_kv_prefix_authorized_scope(("local", _current_hook_project(), "default"))
         print("workspace: %s" % workspace_root)
         _queue_pending_workspace_work()
 
@@ -4419,6 +4481,7 @@ def main(*, machine_output=False):
         server._clear_managed_repl_conversation()
         workspace_root = path
         reprompt_service.set_workspace_root(workspace_root)
+        reprompt_service.update_kv_prefix_authorized_scope(("local", _current_hook_project(), "default"))
         print("workspace: %s" % workspace_root)
         _queue_pending_workspace_work()
 
@@ -4475,6 +4538,7 @@ def main(*, machine_output=False):
         server._clear_managed_repl_conversation()
         workspace_root = str(created)
         reprompt_service.set_workspace_root(workspace_root)
+        reprompt_service.update_kv_prefix_authorized_scope(("local", _current_hook_project(), "default"))
         # A task held by an earlier question is superseded by this request.
         pending_workspace_work = ""
         print(_DEFAULT_WORKSPACE_LINE % workspace_root)
@@ -6139,6 +6203,8 @@ def main(*, machine_output=False):
                             # Path already named the folder - consume it instead of asking.
                             server._clear_managed_repl_conversation()
                             workspace_root = embedded_path
+                            reprompt_service.set_workspace_root(workspace_root)
+                            reprompt_service.update_kv_prefix_authorized_scope(("local", _current_hook_project(), "default"))
                             print("workspace: %s" % workspace_root)
                             task = remainder or line
                             if remainder:

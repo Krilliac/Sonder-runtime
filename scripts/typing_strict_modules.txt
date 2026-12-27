@@ -518,6 +518,7 @@ sonder_runtime/application/ports/workspace_reality.py
 sonder_runtime/application/prediction/__init__.py
 sonder_runtime/application/prediction/kv_prefix_prewarm_hook.py
 sonder_runtime/application/prediction/next_prompt_service.py
+sonder_runtime/application/prediction/p4_conformal_gate.py
 sonder_runtime/application/preferences/__init__.py
 sonder_runtime/application/preflight/__init__.py
 sonder_runtime/application/preflight/use_cases.py

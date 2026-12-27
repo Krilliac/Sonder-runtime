@@ -28,6 +28,10 @@ class PackRefused(ValueError):
     """Fail closed. An invalidated snapshot needs explicit cold refresh."""
 
 
+class CommitUncertain(RuntimeError):
+    """Leaf replacement committed on disk, but cache refresh failed; reconcile host state."""
+
+
 @dataclass(frozen=True, slots=True)
 class PackScope:
     """Bounded principal/project/session/prefix identity tuple."""
@@ -163,7 +167,28 @@ class SpeculativeTurnPrepackerPort(Protocol):
     def abort(self, scope: PackScope) -> None: ...
 
 
+class AtomicSingleLeafStagerPort(Protocol):
+    """Opt-in sibling-replace single-leaf staging port (disabled by default in production).
+
+    Implementations MUST validate authorization, UTF-8, NUL-freedom, byte bounds,
+    and stable redaction BEFORE creating any sibling file, and replace only a
+    single flat leaf inside the owned root without altering target metadata assumptions.
+    """
+
+    def atomic_single_leaf(
+        self,
+        scope: PackScope,
+        selection: Selection,
+        policy: RedactionPolicy,
+        tool: str,
+        name: str,
+        post_image: bytes,
+    ) -> PreparedPrefix: ...
+
+
 __all__ = [
+    "AtomicSingleLeafStagerPort",
+    "CommitUncertain",
     "MAX_ESTIMATED_TOKENS",
     "MAX_FILE_BYTES",
     "MAX_SELECTED_FILES",

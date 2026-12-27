@@ -671,7 +671,8 @@ class RePromptWakeupService:
         self._kv_prefix_hook: Any | None = None
         self._kv_prefix_hook_name: str | None = None
         self._kv_prefix_hook_scope: Any | None = None
-        self._kv_prefix_idle_input: tuple[Any, Any, Any] | None = None
+        self._kv_prefix_hook_recipe_scope_key: str | None = None
+        self._kv_prefix_idle_input: tuple[Any, Any, Any] | tuple[Any, Any, Any, int] | None = None
         self._decoded_recipes_pending: tuple[str, str, str, str] | None = None
         if self._journal is not None:
             self._init_or_recover_journal_locked()
@@ -1351,18 +1352,64 @@ class RePromptWakeupService:
             self._recipe_engine = candidate
             return result
 
-    def bind_kv_prefix_hook(self, hook: Any, scope: Any) -> None:
-        """Bind a session-scoped ``NextPromptKvPrefixHook`` for ``/hooks`` management."""
+    def _normalize_authorized_scope(self, authorized_scope: Any) -> str:
+        from .reprompt_recipes import RecipeScope
+
+        if isinstance(authorized_scope, RecipeScope):
+            return authorized_scope.key()
+        if (
+            isinstance(authorized_scope, tuple)
+            and len(authorized_scope) == 3
+            and all(isinstance(v, str) for v in authorized_scope)
+        ):
+            p_val, proj_val, g_val = authorized_scope
+            return RecipeScope(p_val, _opaque_project_key(proj_val), g_val).key()
+        raise ValueError("authorized_scope must be a RecipeScope or (principal, project, goal)")
+
+    def bind_kv_prefix_hook(
+        self,
+        hook: Any,
+        scope: Any,
+        *,
+        authorized_scope: Any | None = None,
+    ) -> None:
+        """Bind a session-scoped ``NextPromptKvPrefixHook`` for ``/hooks`` management.
+
+        When ``authorized_scope`` is supplied (a ``RecipeScope`` or a
+        ``(principal, project, goal)`` 3-tuple), only callers matching that
+        hashed scope may inspect, remove, or replace the bound hook.
+        """
+        recipe_scope_key = (
+            self._normalize_authorized_scope(authorized_scope)
+            if authorized_scope is not None
+            else None
+        )
         with self._lock:
             self._kv_prefix_hook = hook
             self._kv_prefix_hook_scope = scope
+            self._kv_prefix_hook_recipe_scope_key = recipe_scope_key
+
+    def update_kv_prefix_authorized_scope(self, authorized_scope: Any) -> None:
+        """Synchronize the authorized KV-hook recipe scope when the REPL changes workspace."""
+        recipe_scope_key = self._normalize_authorized_scope(authorized_scope)
+        with self._lock:
+            self._kv_prefix_hook_recipe_scope_key = recipe_scope_key
 
     def set_kv_prefix_idle_input(
-        self, selection: Any, policy: Any, decision: Any
+        self,
+        selection: Any,
+        policy: Any,
+        decision: Any,
+        *,
+        turn: int | None = None,
     ) -> None:
-        """Supply the latest authorized ``(selection, policy, decision)`` tuple for idle ticks."""
+        """Supply the latest authorized ``(selection, policy, decision[, turn])`` for idle ticks."""
         with self._lock:
-            self._kv_prefix_idle_input = (selection, policy, decision)
+            self._kv_prefix_idle_input = (
+                (selection, policy, decision)
+                if turn is None
+                else (selection, policy, decision, turn)
+            )
 
     def reprompt_recipe(
         self,
@@ -1392,12 +1439,15 @@ class RePromptWakeupService:
             raise ValueError("expected hooks command")
         project_digest = _opaque_project_key(project)
         scope = RecipeScope(principal, project_digest, goal)
+        scope_key = scope.key()
         if len(parts) == 3 and parts[1] == "explain":
             target = parts[2]
             with self._lock:
                 kv_name = self._kv_prefix_hook_name
                 kv_hook = self._kv_prefix_hook
-            if kv_name is not None and target == kv_name:
+                kv_owner_key = self._kv_prefix_hook_recipe_scope_key
+                kv_scope_ok = kv_owner_key is None or kv_owner_key == scope_key
+            if kv_name is not None and target == kv_name and kv_scope_ok:
                 status = "enabled" if (kv_hook is not None and getattr(kv_hook, "enabled", False)) else "disabled"
                 return (
                     f"{kv_name} when_idle_prewarm_prefix ({status}): "
@@ -1420,22 +1470,46 @@ class RePromptWakeupService:
                 engine = self._recipe_engine
                 kv_name = self._kv_prefix_hook_name
                 kv_hook = self._kv_prefix_hook
+                kv_owner_key = self._kv_prefix_hook_recipe_scope_key
+                kv_scope_ok = kv_owner_key is None or kv_owner_key == scope_key
                 if engine is None:
                     base = "No recipes registered."
                 else:
                     epochs = (self._root_epoch, self._dag_epoch, self._cancel_epoch)
                     list_fn = getattr(engine, "list", None)
                     base = str(list_fn(scope, epochs)) if callable(list_fn) else "No recipes registered."
-            if kv_name is not None and kv_hook is not None and getattr(kv_hook, "enabled", False):
+            if kv_name is not None and kv_hook is not None and kv_scope_ok and getattr(kv_hook, "enabled", False):
                 kv_line = f"{kv_name} when_idle_prewarm_prefix enabled"
                 return kv_line if base == "No recipes registered." else f"{base}\n{kv_line}"
             return base
         if len(parts) == 3 and parts[1] == "remove":
             name = parts[2]
+            with self._lock:
+                is_kv_target = self._kv_prefix_hook_name is not None and name == self._kv_prefix_hook_name
+                kv_owner_key = self._kv_prefix_hook_recipe_scope_key
+                kv_scope_ok = kv_owner_key is None or kv_owner_key == scope_key
+                has_engine = self._recipe_engine is not None
+                if is_kv_target and not kv_scope_ok:
+                    raise PermissionError("recipe scope mismatch")
+            # Execute the authorized recipe engine mutation FIRST so a
+            # PermissionError cannot clear hook state or invoke revoke_now.
+            engine_result: str | None = None
+            if has_engine:
+                engine_result = str(
+                    self._mutate_recipes(
+                        principal,
+                        project_digest,
+                        goal,
+                        lambda eng, sc, ep: eng.command(sc, ep, line),
+                    )
+                )
             matched_kv = False
             pending_revoke: tuple[Any, Any] | None = None
             with self._lock:
                 if self._kv_prefix_hook_name is not None and name == self._kv_prefix_hook_name:
+                    kv_owner_key = self._kv_prefix_hook_recipe_scope_key
+                    if kv_owner_key is not None and kv_owner_key != scope_key:
+                        raise PermissionError("recipe scope mismatch")
                     matched_kv = True
                     kv_hook = self._kv_prefix_hook
                     kv_scope = self._kv_prefix_hook_scope
@@ -1445,47 +1519,81 @@ class RePromptWakeupService:
                         revoke_fn = getattr(kv_hook, "revoke_now", None)
                         if callable(revoke_fn):
                             pending_revoke = (revoke_fn, kv_scope)
-                elif self._kv_prefix_hook_name is not None and self._recipe_engine is None:
-                    return "Recipe unavailable."
-                has_engine = self._recipe_engine is not None
             # Always invoke revocation callback strictly OUTSIDE self._lock.
             if pending_revoke is not None:
                 pending_revoke[0](pending_revoke[1])
-            if not has_engine:
-                return "Recipe removed." if matched_kv else "Recipe unavailable."
+            if engine_result is not None:
+                return engine_result
+            return "Recipe removed." if matched_kv else "Recipe unavailable."
         elif not (4 <= len(parts) <= 7 and parts[1] == "add" and parts[3] in KINDS):
             raise ValueError("use hooks list, add, explain or remove")
         if len(parts) >= 4 and parts[1] == "add" and parts[3] == "when_idle_prewarm_prefix":
             if len(parts) != 4 or _re.fullmatch(r"[A-Za-z0-9_-]{1,32}", parts[2]) is None:
                 raise ValueError("invalid prewarm hook name or options")
+            with self._lock:
+                kv_owner_key = self._kv_prefix_hook_recipe_scope_key
+                if kv_owner_key is not None and kv_owner_key != scope_key:
+                    raise PermissionError("recipe scope mismatch")
+            # Perform authorized recipe engine mutation FIRST so a foreign
+            # scope raises PermissionError before any hook state changes or
+            # revoke_now calls occur.
+            res = str(
+                self._mutate_recipes(
+                    principal,
+                    project_digest,
+                    goal,
+                    lambda eng, sc, ep: eng.command(sc, ep, line),
+                )
+            )
             old_revoke: tuple[Any, Any] | None = None
             with self._lock:
-                prev_name = self._kv_prefix_hook_name
-                if prev_name is not None and prev_name != parts[2]:
-                    old_hook = self._kv_prefix_hook
-                    old_scope = self._kv_prefix_hook_scope
-                    if old_hook is not None and old_scope is not None:
-                        revoke_fn = getattr(old_hook, "revoke_now", None)
-                        if callable(revoke_fn):
-                            old_revoke = (revoke_fn, old_scope)
-                    self._kv_prefix_hook_name = None
-                    self._kv_prefix_idle_input = None
-                kv_hook = self._kv_prefix_hook
-                kv_scope = self._kv_prefix_hook_scope
+                kv_owner_key = self._kv_prefix_hook_recipe_scope_key
+                if kv_owner_key is not None and kv_owner_key != scope_key:
+                    # Roll back the newly added recipe before raising PermissionError.
+                    mismatch = True
+                else:
+                    mismatch = False
+                    prev_name = self._kv_prefix_hook_name
+                    prev_scope_key = self._kv_prefix_hook_recipe_scope_key
+                    prev_idle_input = self._kv_prefix_idle_input
+                    kv_hook = self._kv_prefix_hook
+                    kv_scope = self._kv_prefix_hook_scope
+                    if prev_name is not None and prev_name != parts[2]:
+                        if kv_hook is not None and kv_scope is not None:
+                            revoke_fn = getattr(kv_hook, "revoke_now", None)
+                            if callable(revoke_fn):
+                                old_revoke = (revoke_fn, kv_scope)
+                        self._kv_prefix_hook_name = None
+                        self._kv_prefix_idle_input = None
+            if mismatch:
+                try:
+                    self._mutate_recipes(
+                        principal,
+                        project_digest,
+                        goal,
+                        lambda eng, sc, ep: eng.command(sc, ep, f"/hooks remove {parts[2]}"),
+                    )
+                except Exception:  # noqa: BLE001
+                    pass
+                raise PermissionError("recipe scope mismatch")
             if old_revoke is not None:
                 old_revoke[0](old_revoke[1])
             try:
                 if kv_hook is not None and kv_scope is not None:
                     kv_hook.command(f"/hooks add {parts[2]} when_idle_prewarm_prefix", kv_scope)
-                res = str(
-                    self._mutate_recipes(
-                        principal,
-                        project_digest,
-                        goal,
-                        lambda eng, sc, ep: eng.command(sc, ep, line),
-                    )
-                )
             except BaseException:
+                # Roll back the newly committed recipe ONLY when it was newly added;
+                # on a failed re-add of the same name, keep the prior recipe intact.
+                if prev_name != parts[2]:
+                    try:
+                        self._mutate_recipes(
+                            principal,
+                            project_digest,
+                            goal,
+                            lambda eng, sc, ep: eng.command(sc, ep, f"/hooks remove {parts[2]}"),
+                        )
+                    except Exception:  # noqa: BLE001
+                        pass
                 if kv_hook is not None and kv_scope is not None:
                     rollback_revoke = getattr(kv_hook, "revoke_now", None)
                     if callable(rollback_revoke):
@@ -1500,9 +1608,12 @@ class RePromptWakeupService:
                             prev_name = None
                 with self._lock:
                     self._kv_prefix_hook_name = prev_name
+                    self._kv_prefix_hook_recipe_scope_key = prev_scope_key
+                    self._kv_prefix_idle_input = prev_idle_input
                 raise
             with self._lock:
                 self._kv_prefix_hook_name = parts[2]
+                self._kv_prefix_hook_recipe_scope_key = scope_key
             return res
         return str(
             self._mutate_recipes(
@@ -3263,7 +3374,10 @@ class RePromptWakeupService:
             kv_input = self._kv_prefix_idle_input
         if kv_hook is not None and kv_input is not None and getattr(kv_hook, "enabled", False):
             try:
-                kv_hook.when_idle(kv_input[0], kv_input[1], kv_input[2])
+                if len(kv_input) == 4:
+                    kv_hook.when_idle(kv_input[0], kv_input[1], kv_input[2], turn=kv_input[3])
+                else:
+                    kv_hook.when_idle(kv_input[0], kv_input[1], kv_input[2])
             except Exception as exc:  # noqa: BLE001
                 logger.debug("kv prefix idle hook skipped: %s", type(exc).__name__)
         return tuple(emitted)

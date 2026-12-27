@@ -12,7 +12,7 @@ import atexit
 import importlib
 import logging
 import os
-from collections.abc import Callable, Iterator, Sequence
+from collections.abc import Callable, Iterator, Mapping, Sequence
 from contextlib import ExitStack, contextmanager
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta, timezone
@@ -20,7 +20,7 @@ from functools import wraps
 from pathlib import Path
 from threading import RLock
 from time import monotonic, time_ns
-from typing import NoReturn
+from typing import Any, NoReturn
 
 logger = logging.getLogger(__name__)
 
@@ -522,6 +522,60 @@ def _compose_live_telemetry(
     )
 
 
+def save_linked_projects_registry(
+    state_home: str | os.PathLike[str],
+    roots: Sequence[str | os.PathLike[str]],
+) -> Path:
+    """Atomically write validated absolute project roots to ``<state_home>/linked_projects.json``."""
+    import json as _json
+    import stat as _stat
+    import tempfile as _tempfile
+
+    home_real = os.path.realpath(os.fspath(state_home))
+    home_pfx = home_real.rstrip("\\/") + os.sep
+    home_pfx_nc = os.path.normcase(home_pfx)
+    os.makedirs(home_real, exist_ok=True)
+    validated: list[str] = []
+    for raw in roots:
+        val = os.fspath(raw)
+        if not isinstance(val, str) or not val.strip() or not os.path.isabs(val):
+            raise ValueError("linked project root must be a non-empty absolute path")
+        validated.append(val)
+    encoded = (_json.dumps(validated, indent=2, ensure_ascii=True) + "\n").encode("utf-8")
+    if len(encoded) > 1_048_576:
+        raise ValueError("linked_projects.json exceeds 1 MiB limit")
+    dest_str = os.path.normpath(os.path.join(home_real, "linked_projects.json"))
+    if not dest_str.startswith(home_pfx) or not os.path.normcase(dest_str).startswith(home_pfx_nc):
+        raise ValueError("linked_projects.json escapes state home")
+    try:
+        existing_st = os.lstat(dest_str)
+    except FileNotFoundError:
+        existing_st = None
+    if existing_st is not None and (
+        _stat.S_ISLNK(existing_st.st_mode)
+        or not _stat.S_ISREG(existing_st.st_mode)
+        or existing_st.st_nlink != 1
+        or (int(getattr(existing_st, "st_file_attributes", 0)) & 0x400) != 0
+    ):
+        raise ValueError("linked_projects.json destination must be a regular non-symlink single-link file")
+    fd, tmp_name = _tempfile.mkstemp(prefix=".linked-projects.", suffix=".tmp", dir=home_real)
+    try:
+        with os.fdopen(fd, "wb") as handle:
+            handle.write(encoded)
+            handle.flush()
+            os.fsync(handle.fileno())
+        if not dest_str.startswith(home_pfx) or not os.path.normcase(dest_str).startswith(home_pfx_nc):
+            raise ValueError("linked_projects.json escapes state home")
+        os.replace(tmp_name, dest_str)
+    except BaseException:
+        try:
+            os.unlink(tmp_name)
+        except OSError:
+            pass
+        raise
+    return Path(dest_str)
+
+
 def build_application(
     profile: str = "workstation-local",
     *,
@@ -539,6 +593,8 @@ def build_application(
     control_plane_snapshot_service: ControlPlaneSnapshotService | None = None,
     child_repository_factory=None,
     responses_client: object | None = None,
+    protected_roots_provider: Any | None = None,
+    project_registry: Any | None = None,
     _artifact_mobility_source_binding: ArtifactMobilitySourceBinding | None = None,
 ) -> Application:
     """Assemble one application graph for the selected profile.
@@ -2173,7 +2229,184 @@ def build_application(
     live_telemetry = _compose_live_telemetry(
         config, runtime_redactor, provider_bindings,
     )
+    # Host-owned linked-project protected roots provider (Wave-10 #3).
+    # Uses explicit provider, composed project_registry, or the real local
+    # <state_home>/linked_projects.json store (returns () when absent/empty,
+    # raises if an existing store file is malformed/unreadable per file_ops.py).
+    from ..adapters.filesystem.file_ops import (
+        register_protected_roots_provider,
+        unregister_protected_roots_provider,
+    )
+
+    _host_protected_roots_cb: Any | None = None
+    if protected_roots_provider is not None:
+        _host_protected_roots_cb = protected_roots_provider
+    elif project_registry is not None:
+        _linked_fn = getattr(project_registry, "linked_roots", None)
+        if not callable(_linked_fn):
+            _linked_fn = getattr(project_registry, "list_linked_roots", None)
+        if callable(_linked_fn):
+            def _registry_roots_provider(_fn: Any = _linked_fn) -> tuple[str, ...]:
+                return tuple(str(r) for r in _fn())
+
+            _host_protected_roots_cb = _registry_roots_provider
+    else:
+        import json as _json
+        import stat as _stat
+
+        from ..adapters.evaluation_failure_corpus import _open_nofollow_readonly
+
+        _state_home = Path(
+            effective_config.state.home or runtime_paths.default_home()
+        )
+        _home_real = os.path.realpath(str(_state_home))
+        _home_pfx = _home_real.rstrip("\\/") + os.sep
+        _home_pfx_nc = os.path.normcase(_home_pfx)
+        _MAX_LINKED_PROJECTS_BYTES = 1_048_576
+
+        def _default_linked_projects_provider(
+            _base: str = _home_real,
+            _pfx: str = _home_pfx,
+            _pfx_nc: str = _home_pfx_nc,
+        ) -> tuple[str, ...]:
+            store_cand = os.path.normpath(os.path.join(_base, "linked_projects.json"))
+            if not store_cand.startswith(_pfx) or not os.path.normcase(store_cand).startswith(_pfx_nc):
+                raise ValueError("linked_projects.json escapes state home")
+            try:
+                st = os.lstat(store_cand)
+            except FileNotFoundError:
+                return ()
+            if (
+                _stat.S_ISLNK(st.st_mode)
+                or not _stat.S_ISREG(st.st_mode)
+                or st.st_nlink != 1
+                or (int(getattr(st, "st_file_attributes", 0)) & 0x400) != 0
+            ):
+                raise ValueError("linked_projects.json must be a regular non-symlink single-link file")
+            if st.st_size > _MAX_LINKED_PROJECTS_BYTES:
+                raise ValueError("linked_projects.json exceeds 1 MiB limit")
+            fd = _open_nofollow_readonly(Path(store_cand), base_real=_base)
+            try:
+                fst = os.fstat(fd)
+                if (
+                    not _stat.S_ISREG(fst.st_mode)
+                    or fst.st_nlink != 1
+                    or (int(getattr(fst, "st_file_attributes", 0)) & 0x400) != 0
+                    or (fst.st_dev, fst.st_ino, fst.st_size) != (st.st_dev, st.st_ino, st.st_size)
+                ):
+                    raise ValueError("linked_projects.json identity changed while opening")
+                chunks: list[bytes] = []
+                total = 0
+                while total <= _MAX_LINKED_PROJECTS_BYTES:
+                    chunk = os.read(fd, min(65536, _MAX_LINKED_PROJECTS_BYTES + 1 - total))
+                    if not chunk:
+                        break
+                    chunks.append(chunk)
+                    total += len(chunk)
+                if total != fst.st_size or total > _MAX_LINKED_PROJECTS_BYTES:
+                    raise ValueError("linked_projects.json size changed or exceeds 1 MiB limit")
+                raw_bytes = b"".join(chunks)
+            finally:
+                os.close(fd)
+            raw_obj = _json.loads(raw_bytes.decode("utf-8"))
+            if not isinstance(raw_obj, list):
+                raise ValueError("linked_projects.json must contain a JSON list of absolute paths")
+            roots: list[str] = []
+            for item in raw_obj:
+                if not isinstance(item, str) or not item.strip() or not os.path.isabs(item):
+                    raise ValueError("linked_projects.json entries must be non-empty absolute paths")
+                roots.append(item)
+            return tuple(roots)
+
+        _host_protected_roots_cb = _default_linked_projects_provider
+    if _host_protected_roots_cb is not None:
+        register_protected_roots_provider(_host_protected_roots_cb)
+
+    # Bounded instance-scoped live fleet snapshot subscriber (Wave-10 #15).
+    def _on_fleet_snapshot(snap: object, agent_id: object, event: object) -> None:
+        if not isinstance(snap, Mapping):
+            return
+        pressure_obj = snap.get("pressure")
+        raw_band: object = None
+        if isinstance(pressure_obj, Mapping):
+            raw_band = pressure_obj.get("band")
+        elif pressure_obj is not None:
+            raw_band = getattr(pressure_obj, "band", None)
+        if hasattr(raw_band, "value"):
+            raw_band = getattr(raw_band, "value", None)
+        pressure_band = str(raw_band)[:32] if isinstance(raw_band, str) and raw_band.strip() else "UNKNOWN"
+        fleet_emit = getattr(live_telemetry.telemetry, "fleet_snapshot", None)
+        if callable(fleet_emit):
+            fleet_emit(
+                transition=str(event or "")[:64],
+                running_agents=int(snap.get("running_agents") or 0),
+                queued_agents=int(snap.get("queued_agents") or 0),
+                pressure_band=pressure_band,
+                has_agent=bool(agent_id),
+            )
+
+    _master_orchestrator: Any | None
+    try:
+        _master_orchestrator = importlib.import_module("runtime.master_orchestrator")
+        _master_orchestrator.subscribe_fleet_snapshots(_on_fleet_snapshot)
+        _fleet_subscribed = True
+    except Exception:  # noqa: BLE001
+        _master_orchestrator = None
+        _fleet_subscribed = False
+
+    _orig_telemetry_close = live_telemetry.close
+    _host_hooks_torn_down = False
+
+    def _close_with_host_hooks() -> None:
+        nonlocal _host_hooks_torn_down
+        if not _host_hooks_torn_down:
+            _host_hooks_torn_down = True
+            if _host_protected_roots_cb is not None:
+                try:
+                    unregister_protected_roots_provider(_host_protected_roots_cb)
+                except Exception:  # noqa: BLE001
+                    pass
+            if _fleet_subscribed and _master_orchestrator is not None:
+                try:
+                    _master_orchestrator.unsubscribe_fleet_snapshots(_on_fleet_snapshot)
+                except Exception:  # noqa: BLE001
+                    pass
+        _orig_telemetry_close()
+
+    # Seam 7: publish closed content-free runtime.prepacker.status events
+    # from the live bound prepackers on ContextPlanningFacade (self._prepackers).
+    _emit_prepacker = getattr(live_telemetry.telemetry, "prepacker_status", None)
+    if callable(_emit_prepacker):
+        def _publish_prepacker_snapshot(snap: dict[str, object]) -> None:
+            raw_digest = snap.get("prefix_sha256")
+            _emit_prepacker(
+                status=str(snap.get("status") or "cold"),
+                file_count=int(snap.get("file_count") or 0) if isinstance(snap.get("file_count"), int) else 0,
+                wire_bytes=int(snap.get("wire_bytes") or 0) if isinstance(snap.get("wire_bytes"), int) else 0,
+                block_count=int(snap.get("block_count") or 0) if isinstance(snap.get("block_count"), int) else 0,
+                dirty_blocks=int(snap.get("dirty_blocks") or 0) if isinstance(snap.get("dirty_blocks"), int) else 0,
+                cold_reads=int(snap.get("cold_reads") or 0) if isinstance(snap.get("cold_reads"), int) else 0,
+                hot_reads=int(snap.get("hot_reads") or 0) if isinstance(snap.get("hot_reads"), int) else 0,
+                prefix_sha256=raw_digest if isinstance(raw_digest, str) else None,
+                link_domain_closed=bool(snap.get("link_domain_closed", False)),
+            )
+
+        context_planning.set_prepacker_status_listener(_publish_prepacker_snapshot)
+        _initial_snaps = context_planning.prepacker_status_snapshots()
+        if not _initial_snaps:
+            _emit_prepacker(status="disabled", link_domain_closed=False)
+        else:
+            for _snap in _initial_snaps:
+                _publish_prepacker_snapshot(_snap)
+
     operations_events_page = _operations_events_reader(runtime_redactor)
+    # Wire Rank #11 route.outcome telemetry emitter onto any composed gateway facade / raw gateway.
+    _route_outcome_emitter = getattr(live_telemetry.telemetry, "route_outcome", None)
+    if callable(_route_outcome_emitter):
+        for _target in (gateway, getattr(gateway, "_gateway", None)):
+            _setter = getattr(_target, "set_route_telemetry_emitter", None)
+            if callable(_setter):
+                _setter(_route_outcome_emitter)
     # The export bridge is a sibling of the durable sink inside the local
     # inspection decorator: LocalObservabilitySink itself still has no
     # exporter, and operations.db still receives every event first.
@@ -2405,7 +2638,7 @@ def build_application(
         debug_tools=debug_tools,
         telemetry=live_telemetry.telemetry,
         telemetry_feed=live_telemetry.producer,
-        close_telemetry=live_telemetry.close,
+        close_telemetry=_close_with_host_hooks,
         responses_client=get_responses_client,
     )
     typed_tools_ref["app"] = application

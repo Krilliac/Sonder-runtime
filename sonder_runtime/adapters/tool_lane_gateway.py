@@ -88,6 +88,12 @@ class ToolLaneGateway:
         resolve = getattr(self._gateway, "resolve_route", None)
         return resolve(request, context) if callable(resolve) else None
 
+    def set_route_telemetry_emitter(self, emitter: Any) -> None:
+        """Forward content-free ``route.outcome`` telemetry wiring to the wrapped gateway."""
+        setter = getattr(self._gateway, "set_route_telemetry_emitter", None)
+        if callable(setter):
+            setter(emitter)
+
     def embed(self, texts: Sequence[str], context: OperationContext) -> Sequence[Embedding]:
         return self._gateway.embed(texts, context)
 

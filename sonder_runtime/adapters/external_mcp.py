@@ -290,6 +290,7 @@ class ExternalMcpBridge:
         self._enabled_capabilities = enabled_capabilities
         self._discovered_traits: dict[tuple[str, str], ToolTraits] = {}
         self._discovered_advisory: dict[tuple[str, str], ToolTraits] = {}
+        self._discovered_servers: set[str] = set()
         self._traits_lock = threading.Lock()
         self._invoke_gate = _AsyncCallGate()
         logger.debug(
@@ -387,7 +388,68 @@ class ExternalMcpBridge:
         with self._traits_lock:
             self._discovered_advisory.update(staged_advisory)
             self._discovered_traits.update(staged_traits)
+            self._discovered_servers.add(server_name)
         return count
+
+    def on_tools_list_discovered(
+        self,
+        server_name: str,
+        response: Any,
+        *,
+        context: OperationContext | None = None,
+    ) -> int:
+        """Complete ``tools/list`` discovery via ``ingest_tool_list`` with content-free telemetry.
+
+        Rejects malformed discovery atomically (never updates traits on error)
+        and emits only bounded counts via the ``EventSink`` protocol — NEVER raw
+        untrusted remote descriptions.
+        """
+        accepted = self.ingest_tool_list(server_name, response)
+        try:
+            self._events.emit(
+                "external_mcp.tools_discovered",
+                summary=f"external MCP tools discovered ({accepted})",
+                detail={
+                    "server": server_name[:64],
+                    "accepted_count": accepted,
+                    "metadata_available": accepted > 0,
+                },
+                correlation_id=context.correlation_id if context is not None else None,
+            )
+        except Exception:  # noqa: BLE001
+            pass
+        return accepted
+
+    async def discover_server_tools(
+        self,
+        server_name: str,
+        *,
+        context: OperationContext,
+    ) -> int:
+        """Run configured external-MCP ``tools/list`` discovery through ``ingest_tool_list``."""
+        server = self._servers.get(server_name)
+        if server is None:
+            raise ExternalMcpError("SERVER_NOT_ALLOWED", "external MCP server is not allowed")
+        list_fn = getattr(self._transport, "list_tools", None)
+        if not callable(list_fn):
+            raise ExternalMcpError(
+                "DISCOVERY_UNAVAILABLE", "external MCP transport does not expose tools/list"
+            )
+        response = await list_fn(server.name, context=context)
+        return self.on_tools_list_discovered(server.name, response, context=context)
+
+    async def refresh_discovery(
+        self,
+        server_name: str | None = None,
+        *,
+        context: OperationContext,
+    ) -> dict[str, int]:
+        """Refresh ``tools/list`` discovery for one or all configured servers via ``ingest_tool_list``."""
+        targets = (server_name,) if server_name is not None else tuple(sorted(self._servers))
+        counts: dict[str, int] = {}
+        for name in targets:
+            counts[name] = await self.discover_server_tools(name, context=context)
+        return counts
 
     async def call(
         self,
@@ -487,6 +549,13 @@ class ExternalMcpBridge:
                     raise ExternalMcpError(
                         "CREDENTIAL_UNAVAILABLE", "external MCP credential is unavailable"
                     )
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                raise ExternalMcpError("TIMEOUT", "external MCP call timed out")
+            with self._traits_lock:
+                needs_discovery = server.name not in self._discovered_servers
+            if needs_discovery and callable(getattr(self._transport, "list_tools", None)):
+                await self.discover_server_tools(server.name, context=context)
             remaining = deadline - time.monotonic()
             if remaining <= 0:
                 raise ExternalMcpError("TIMEOUT", "external MCP call timed out")
@@ -1207,6 +1276,7 @@ def load_opt_in_external_mcp_bridge(
     events: EventSink | None = None,
     secret_resolver: SecretResolver | None = None,
     transport: ExternalMcpTransport | None = None,
+    discovery_responses: Mapping[str, Any] | None = None,
 ) -> tuple[ExternalMcpBridge | None, int]:
     """Construct an ``ExternalMcpBridge`` only when explicitly opted in.
 
@@ -1245,6 +1315,32 @@ def load_opt_in_external_mcp_bridge(
         )
     except ValueError:
         return None, rejected + len(policies)
+    if discovery_responses is not None:
+        for server_name, payload in discovery_responses.items():
+            if not isinstance(server_name, str):
+                rejected += 1
+                continue
+            try:
+                bridge.on_tools_list_discovered(server_name, payload)
+            except ExternalMcpError:
+                rejected += 1
+    # Also ingest any per-server cached tools/list payloads carried in raw_servers.
+    for entry in raw_servers[:64]:
+        if not isinstance(entry, Mapping):
+            continue
+        srv_name = entry.get("name")
+        if not isinstance(srv_name, str) or srv_name not in bridge._servers:
+            continue
+        cached = entry.get("tools_list")
+        if cached is None:
+            cached = entry.get("discovered_tools")
+        if cached is None:
+            continue
+        payload_obj: Any = cached if isinstance(cached, Mapping) else {"tools": cached}
+        try:
+            bridge.on_tools_list_discovered(srv_name, payload_obj)
+        except ExternalMcpError:
+            rejected += 1
     return bridge, rejected
 
 
@@ -1253,6 +1349,7 @@ def inspect_external_mcp_manifests(
     *,
     opt_in: bool = False,
     enabled_capabilities: frozenset[str] = frozenset({"read"}),
+    discovery_responses: Mapping[str, Any] | None = None,
 ) -> dict[str, Any]:
     """Return scrubbed ``safe_manifest()`` metadata for opt-in external MCP discovery."""
     if opt_in is not True:
@@ -1267,6 +1364,7 @@ def inspect_external_mcp_manifests(
         raw_servers,
         enabled=True,
         enabled_capabilities=enabled_capabilities,
+        discovery_responses=discovery_responses,
     )
     if bridge is None:
         return {

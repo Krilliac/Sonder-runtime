@@ -540,17 +540,38 @@ _RICHGATE_VARIANTS: tuple[tuple[str, str, str, int, int], ...] = (
 _MAX_RICHGATE_JSON_BYTES = 16 * 1024
 
 
-def _is_valid_fp32_value(val: object, *, min_value: float | None = None) -> bool:
+def _as_finite_float(val: object, *, max_abs: float | None = None) -> float | None:
+    """Convert ``int | float`` (never ``bool``) to a finite Python float safely."""
     if isinstance(val, bool) or not isinstance(val, (int, float)):
-        return False
-    fval = float(val)
-    if not math.isfinite(fval) or abs(fval) > _FP32_MAX:
-        return False
+        return None
+    if isinstance(val, int) and val.bit_length() > 1024:
+        return None
     try:
-        f32 = struct.unpack("<f", struct.pack("<f", fval))[0]
+        fval = float(val)
+    except (OverflowError, ValueError, TypeError):
+        return None
+    if not math.isfinite(fval):
+        return None
+    if max_abs is not None and abs(fval) > max_abs:
+        return None
+    return fval
+
+
+def _pack_f32(val: object) -> float | None:
+    """Validate and round-trip one finite IEEE-754 float32 value without overflowing."""
+    fval = _as_finite_float(val, max_abs=_FP32_MAX)
+    if fval is None:
+        return None
+    try:
+        f32: float = struct.unpack("<f", struct.pack("<f", fval))[0]
     except (OverflowError, struct.error):
-        return False
-    if not math.isfinite(f32):
+        return None
+    return f32 if math.isfinite(f32) else None
+
+
+def _is_valid_fp32_value(val: object, *, min_value: float | None = None) -> bool:
+    f32 = _pack_f32(val)
+    if f32 is None:
         return False
     if min_value is not None and f32 <= min_value:
         return False
@@ -607,11 +628,11 @@ def _extract_tree2_flat_weights(gate_obj: Mapping[object, object]) -> tuple[list
         ):
             errs.append("tree2_draft_gate weights_f32 must be 2x16 finite float32 rows")
         else:
-            flat_from_nested = [
-                struct.unpack("<f", struct.pack("<f", float(v)))[0]
-                for row in raw_nested
-                for v in row
-            ]
+            packed_nested = [_pack_f32(v) for row in raw_nested for v in row]
+            if any(p is None for p in packed_nested):
+                errs.append("tree2_draft_gate weights_f32 must be 2x16 finite float32 rows")
+            else:
+                flat_from_nested = [p for p in packed_nested if p is not None]
     flat_from_list: list[float] | None = None
     if "weights" in gate_obj and gate_obj["weights"] is not None:
         raw_flat = gate_obj["weights"]
@@ -623,11 +644,13 @@ def _extract_tree2_flat_weights(gate_obj: Mapping[object, object]) -> tuple[list
                 for row in raw_flat
             )
         ):
-            flat_from_list = [
-                struct.unpack("<f", struct.pack("<f", float(v)))[0]
-                for row in raw_flat
-                for v in row
-            ]
+            packed_list_2d = [_pack_f32(v) for row in raw_flat for v in row]
+            if any(p is None for p in packed_list_2d):
+                errs.append(
+                    f"tree2_draft_gate weights must contain exactly {_TREE2_DRAFT_GATE_WEIGHTS_LEN} finite float32 values (or 2x16 rows)"
+                )
+            else:
+                flat_from_list = [p for p in packed_list_2d if p is not None]
         elif (
             not isinstance(raw_flat, list)
             or len(raw_flat) != _TREE2_DRAFT_GATE_WEIGHTS_LEN
@@ -637,10 +660,13 @@ def _extract_tree2_flat_weights(gate_obj: Mapping[object, object]) -> tuple[list
                 f"tree2_draft_gate weights must contain exactly {_TREE2_DRAFT_GATE_WEIGHTS_LEN} finite float32 values (or 2x16 rows)"
             )
         else:
-            flat_from_list = [
-                struct.unpack("<f", struct.pack("<f", float(v)))[0]
-                for v in raw_flat
-            ]
+            packed_list = [_pack_f32(v) for v in raw_flat]
+            if any(p is None for p in packed_list):
+                errs.append(
+                    f"tree2_draft_gate weights must contain exactly {_TREE2_DRAFT_GATE_WEIGHTS_LEN} finite float32 values (or 2x16 rows)"
+                )
+            else:
+                flat_from_list = [p for p in packed_list if p is not None]
     if flat_from_nested is not None and flat_from_list is not None:
         if flat_from_nested != flat_from_list:
             errs.append("tree2_draft_gate weights and weights_f32 do not match")
@@ -686,19 +712,14 @@ def _validate_budget_price_profile(ctrl_obj: Mapping[object, object]) -> str | N
         if len(raw_prices) != 4:
             return "tree2_budget_controller price profile array must have length 4"
         for item in raw_prices:
-            if isinstance(item, bool) or not isinstance(item, (int, float)):
-                return "tree2_budget_controller price profile values must be strictly positive finite numbers"
-            fval = float(item)
-            if not math.isfinite(fval) or fval <= 0.0:
+            fval = _as_finite_float(item)
+            if fval is None or fval <= 0.0:
                 return "tree2_budget_controller price profile values must be strictly positive finite numbers"
         return None
     if isinstance(raw_prices, Mapping):
         for key in _TREE2_BUDGET_PRICE_KEYS:
-            val = raw_prices.get(key)
-            if isinstance(val, bool) or not isinstance(val, (int, float)):
-                return f"tree2_budget_controller price profile missing positive '{key}'"
-            fval = float(val)
-            if not math.isfinite(fval) or fval <= 0.0:
+            fval = _as_finite_float(raw_prices.get(key))
+            if fval is None or fval <= 0.0:
                 return f"tree2_budget_controller price profile missing positive '{key}'"
         return None
     return "tree2_budget_controller price_profile must be an object or 4-element array"
@@ -738,11 +759,13 @@ def _validate_tree2_budget_controller(ctrl_obj: object) -> list[str]:
                 for row in raw_w
             )
         ):
-            flat_weights = [
-                struct.unpack("<f", struct.pack("<f", float(v)))[0]
-                for row in raw_w
-                for v in row
-            ]
+            packed_2d = [_pack_f32(v) for row in raw_w for v in row]
+            if any(p is None for p in packed_2d):
+                errs.append(
+                    f"tree2_budget_controller weights_f32 must contain exactly {_TREE2_BUDGET_CONTROLLER_WEIGHTS_LEN} finite float32 values (or 2x12 rows)"
+                )
+            else:
+                flat_weights = [p for p in packed_2d if p is not None]
         elif (
             not isinstance(raw_w, list)
             or len(raw_w) != _TREE2_BUDGET_CONTROLLER_WEIGHTS_LEN
@@ -752,7 +775,13 @@ def _validate_tree2_budget_controller(ctrl_obj: object) -> list[str]:
                 f"tree2_budget_controller weights_f32 must contain exactly {_TREE2_BUDGET_CONTROLLER_WEIGHTS_LEN} finite float32 values (or 2x12 rows)"
             )
         else:
-            flat_weights = [struct.unpack("<f", struct.pack("<f", float(v)))[0] for v in raw_w]
+            packed_1d = [_pack_f32(v) for v in raw_w]
+            if any(p is None for p in packed_1d):
+                errs.append(
+                    f"tree2_budget_controller weights_f32 must contain exactly {_TREE2_BUDGET_CONTROLLER_WEIGHTS_LEN} finite float32 values (or 2x12 rows)"
+                )
+            else:
+                flat_weights = [p for p in packed_1d if p is not None]
     has_b64 = "payload_b64" in ctrl_obj and ctrl_obj["payload_b64"] is not None
     has_psha = "payload_sha256" in ctrl_obj and ctrl_obj["payload_sha256"] is not None
     if has_psha and not _is_lower_sha256_hex(ctrl_obj["payload_sha256"]):
@@ -998,9 +1027,10 @@ def _to_fp32_list(raw: object, expected_len: int, *, min_value: float | None = N
         return None
     out: list[float] = []
     for item in raw:
-        if not _is_valid_fp32_value(item, min_value=min_value):
+        f32 = _pack_f32(item)
+        if f32 is None or (min_value is not None and f32 <= min_value):
             return None
-        out.append(float(struct.unpack("<f", struct.pack("<f", float(item)))[0]))
+        out.append(f32)
     return out
 
 
@@ -1676,16 +1706,9 @@ def _inspect_companion_config(sidecar_path: Path) -> dict[str, object] | None:
     incomplete_warm = False
     warm_progress_val: float | None = None
     if warm_mode in ("A1", "A2"):
-        if (
-            isinstance(warm_progress_raw, bool)
-            or not isinstance(warm_progress_raw, (int, float))
-            or not math.isfinite(float(warm_progress_raw))
-        ):
+        warm_progress_val = _as_finite_float(warm_progress_raw)
+        if warm_progress_val is None or warm_progress_val != 1.0:
             incomplete_warm = True
-        else:
-            warm_progress_val = float(warm_progress_raw)
-            if warm_progress_val != 1.0:
-                incomplete_warm = True
 
     dpp = parsed.get("domain_posterior_proj")
     c3_active = bool(

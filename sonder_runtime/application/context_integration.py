@@ -160,6 +160,7 @@ class ContextPlanningFacade:
         self._recovery = recovery
         self._incremental_packers: dict[object, IncrementalPackerPort] = {}
         self._prepackers: dict[object, object] = {}
+        self._prepacker_status_listener: Callable[[dict[str, object]], None] | None = None
         self._default_incremental_scope: object | None = None
         self._default_incremental_policy: object | None = None
         self._default_incremental_paths: tuple[str, ...] = ()
@@ -180,9 +181,81 @@ class ContextPlanningFacade:
         """Opt-in registration of one scoped incremental context packer."""
         self._incremental_packers[scope] = packer
 
+    def set_prepacker_status_listener(
+        self, listener: Callable[[dict[str, object]], None] | None
+    ) -> None:
+        """Install an optional content-free prepacker status callback (Seam 7)."""
+        self._prepacker_status_listener = listener
+
+    def prepacker_status_snapshots(self) -> list[dict[str, object]]:
+        """Return closed content-free status snapshots for all bound prepackers."""
+        snapshots: list[dict[str, object]] = []
+        for prepacker in tuple(self._prepackers.values()):
+            snap_fn = getattr(prepacker, "status_snapshot", None)
+            if callable(snap_fn):
+                snap = snap_fn()
+                if isinstance(snap, dict):
+                    snapshots.append(dict(snap))
+            else:
+                snapshots.append(
+                    {
+                        "status": "cold",
+                        "file_count": 0,
+                        "wire_bytes": 0,
+                        "block_count": 0,
+                        "dirty_blocks": 0,
+                        "cold_reads": int(getattr(prepacker, "cold_reads", 0) or 0),
+                        "hot_reads": int(getattr(prepacker, "hot_reads", 0) or 0),
+                        "prefix_sha256": None,
+                        "link_domain_closed": bool(getattr(prepacker, "link_domain_closed", False)),
+                    }
+                )
+        return snapshots
+
+    def _notify_prepacker_status(self, prepacker: object, *, override_status: str | None = None) -> None:
+        listener = self._prepacker_status_listener
+        if listener is None:
+            return
+        snap_fn = getattr(prepacker, "status_snapshot", None)
+        snap: dict[str, object]
+        if callable(snap_fn):
+            raw = snap_fn()
+            snap = dict(raw) if isinstance(raw, dict) else {"status": "error"}
+        else:
+            snap = {
+                "status": "cold",
+                "file_count": 0,
+                "wire_bytes": 0,
+                "block_count": 0,
+                "dirty_blocks": 0,
+                "cold_reads": int(getattr(prepacker, "cold_reads", 0) or 0),
+                "hot_reads": int(getattr(prepacker, "hot_reads", 0) or 0),
+                "prefix_sha256": None,
+                "link_domain_closed": bool(getattr(prepacker, "link_domain_closed", False)),
+            }
+        if override_status is not None:
+            snap["status"] = override_status
+        try:
+            listener(snap)
+        except Exception:  # noqa: BLE001
+            pass
+
+    def _forward_prepacker_status(self, snap: dict[str, object]) -> None:
+        listener = self._prepacker_status_listener
+        if listener is None:
+            return
+        try:
+            listener(dict(snap))
+        except Exception:  # noqa: BLE001
+            pass
+
     def bind_prepacker(self, scope: object, prepacker: object) -> None:
         """Opt-in registration of one scoped speculative turn prepacker."""
         self._prepackers[scope] = prepacker
+        attach_fn = getattr(prepacker, "set_status_listener", None)
+        if callable(attach_fn):
+            attach_fn(self._forward_prepacker_status)
+        self._notify_prepacker_status(prepacker)
 
     def close_incremental_resources(self) -> None:
         """Deterministically close and release all bound packers and prepackers."""
@@ -190,6 +263,14 @@ class ContextPlanningFacade:
         prepackers = list(self._prepackers.values())
         self._incremental_packers.clear()
         self._prepackers.clear()
+        for prepacker in prepackers:
+            attach_fn = getattr(prepacker, "set_status_listener", None)
+            if callable(attach_fn):
+                try:
+                    attach_fn(None)
+                except Exception:  # noqa: BLE001
+                    pass
+            self._notify_prepacker_status(prepacker, override_status="invalidated")
         self._default_incremental_scope = None
         self._default_incremental_policy = None
         self._default_incremental_paths = ()

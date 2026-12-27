@@ -209,7 +209,12 @@ def inspect_external_mcp_from_config(cfg: Any) -> str:
     mcp_cfg = getattr(cfg, "external_mcp", None) if cfg is not None else None
     raw_servers = getattr(mcp_cfg, "servers", None) if mcp_cfg is not None else None
     opt_in = bool(getattr(mcp_cfg, "enabled", False)) if mcp_cfg is not None else False
-    report = inspect_external_mcp_manifests(raw_servers, opt_in=opt_in)
+    discovery = getattr(mcp_cfg, "discovery_responses", None) if mcp_cfg is not None else None
+    report = inspect_external_mcp_manifests(
+        raw_servers,
+        opt_in=opt_in,
+        discovery_responses=discovery if isinstance(discovery, Mapping) else None,
+    )
     return json.dumps(report, ensure_ascii=True, allow_nan=False, indent=2, sort_keys=True)
 
 

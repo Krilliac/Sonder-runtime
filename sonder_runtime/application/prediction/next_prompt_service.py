@@ -60,6 +60,7 @@ from sonder_runtime.domain.p6_predictor import (
     TaskHint as P6TaskHint,
 )
 from sonder_runtime.domain.security.redaction import REDACTED
+from sonder_runtime.application.prediction.p4_conformal_gate import P4Signal
 
 
 @dataclass
@@ -742,6 +743,56 @@ class NextPromptService:
         summary["target_slot_candidates"] = list(p5_candidates)
         summary["display_notice"] = notice
         return summary
+
+    def capture_p4_signal(
+        self,
+        ctx: TurnContext,
+        *,
+        frontier_kind: str | None = None,
+        ready_nodes: Sequence[str] = (),
+        ci_action: str | None = None,
+        retry_used: bool = False,
+        history: Sequence[Signal] = (),
+    ) -> tuple[P4Signal, dict[str, object]]:
+        """Capture unrounded native P4 signal under ``_planner_lock`` without copying summary confidence.
+
+        Requires top-ranked and selected action agreement for ``proactive_allowed``;
+        leaves empirical precision strictly in the owner's ``P4ConformalCalibrationGate``.
+        """
+        scope_id = ctx.resolved_scope_id()
+        safe_ctx = TurnContext(
+            last_prompt=ctx.last_prompt if self._passes_redactor(ctx.last_prompt) else "",
+            last_tool=ctx.last_tool,
+            outcome=ctx.normalized_outcome(),
+            workspace_hint="",
+            scope_id=scope_id,
+        )
+        sig = self._build_signal(
+            safe_ctx,
+            frontier_kind=frontier_kind,
+            ready_nodes=ready_nodes,
+            ci_action=ci_action,
+            retry_used=retry_used,
+        )
+        with self._planner_lock:
+            context = self._compose_context(sig, history, self._planner_context)
+            plan = self._factored_planner.predict(context)
+            cold = self._factored_planner.is_cold
+        catalogue = EXTENDED_ACTIONS if len(plan.probabilities) == len(EXTENDED_ACTIONS) else P4_ACTIONS
+        top_idx = plan.top[0] if plan.top else 0
+        raw_prob = float(plan.probabilities[top_idx]) if 0 <= top_idx < len(plan.probabilities) else 0.0
+        top_action = catalogue[top_idx] if 0 <= top_idx < len(catalogue) else ""
+        agrees = bool(top_action and top_action == plan.action)
+        p4_signal = P4Signal(
+            action=plan.action,
+            confidence=raw_prob,
+            native_hint=plan.prefetch,
+            cold=cold,
+            proactive_allowed=bool(agrees and not cold and plan.prefetch is not None),
+            source="P4",
+        )
+        summary = forecast_summary(plan, signal=sig, cold=cold)
+        return p4_signal, summary
 
     def _now(self) -> float | None:
         return self._clock() if self._clock is not None else None
