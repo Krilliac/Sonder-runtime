@@ -239,6 +239,20 @@ CORE_CHAT_TOOL_DEFINITIONS: tuple[ChatToolDefinition, ...] = (
         backend=TOOL_BACKEND_WORKSPACE,
     ),
     ChatToolDefinition(
+        name="file_find",
+        description="Find files by name or glob pattern under a project directory.",
+        parameters={
+            "type": "object",
+            "properties": {
+                "query": {"type": "string", "default": "*"},
+                "root": {"type": "string", "default": "."},
+                "max_results": {"type": "integer", "minimum": 1, "maximum": 500, "default": 50},
+                "include_ignored": {"type": "boolean", "default": False},
+            },
+        },
+        backend=TOOL_BACKEND_WORKSPACE,
+    ),
+    ChatToolDefinition(
         name="file_write",
         description="Create, overwrite, or append a file in an authorized directory (gated).",
         parameters={
@@ -1257,6 +1271,55 @@ def _quote_ps_token(token: str) -> str:
     return "'" + escaped + "'"
 
 
+def _bounded_positive_int(raw: object, *, maximum: int = 500) -> int | None:
+    if type(raw) is bool:
+        return None
+    if isinstance(raw, int):
+        return max(1, min(maximum, raw)) if raw > 0 else None
+    if isinstance(raw, float):
+        if not math.isfinite(raw) or raw <= 0:
+            return None
+        try:
+            return max(1, min(maximum, int(raw)))
+        except (OverflowError, ValueError):
+            return None
+    return None
+
+
+def _is_non_empty_str(value: object) -> bool:
+    return isinstance(value, str) and bool(value.strip())
+
+
+def _normalize_str_alias(
+    out: dict[str, Any],
+    target: str,
+    aliases: tuple[str, ...],
+    *,
+    preserve_bool_keys: frozenset[str] = frozenset(),
+) -> None:
+    need_target = not _is_non_empty_str(out.get(target))
+    for key in aliases:
+        if key not in out:
+            continue
+        val = out[key]
+        if key in preserve_bool_keys and isinstance(val, bool):
+            continue
+        if need_target and isinstance(val, str) and val.strip():
+            out[target] = val
+            need_target = False
+        out.pop(key, None)
+
+
+def _normalize_limit_alias(out: dict[str, Any], target: str = "max_results", *, maximum: int = 500) -> None:
+    if "limit" not in out:
+        return
+    raw_limit = out.pop("limit")
+    if target not in out:
+        bounded = _bounded_positive_int(raw_limit, maximum=maximum)
+        if bounded is not None:
+            out[target] = bounded
+
+
 def normalize_orrery_tool_arguments(
     raw_tool_name: str,
     resolved_tool_name: str,
@@ -1272,6 +1335,23 @@ def normalize_orrery_tool_arguments(
         and raw_tool_name.strip().lower() == "write_file"
     ):
         out["mode"] = "overwrite"
+        return out
+    if resolved_tool_name == "text_search":
+        _normalize_str_alias(
+            out, "query", ("pattern", "q", "regex", "needle"),
+            preserve_bool_keys=frozenset({"regex"}),
+        )
+        _normalize_str_alias(out, "root", ("path", "dir", "directory"))
+        _normalize_str_alias(out, "glob", ("include", "file_glob"))
+        _normalize_limit_alias(out, "max_results", maximum=500)
+        return out
+    if resolved_tool_name == "file_find":
+        _normalize_str_alias(out, "query", ("pattern", "glob", "name", "q"))
+        _normalize_str_alias(out, "root", ("path", "dir", "directory"))
+        _normalize_limit_alias(out, "max_results", maximum=500)
+        return out
+    if resolved_tool_name == "math_eval":
+        _normalize_str_alias(out, "expression", ("expr", "query", "formula"))
         return out
     if resolved_tool_name != "run_code" or "code" in out:
         return out
@@ -1321,17 +1401,19 @@ def normalize_orrery_tool_arguments(
 
 def _parse_json_object(raw: str) -> dict[str, Any] | None:
     stripped = raw.strip()
-    if not stripped:
+    if not stripped or not stripped.startswith("{"):
         return None
     try:
         loaded: object = _strict_json_loads(stripped)
-        if isinstance(loaded, dict):
-            return dict(loaded)
     except (ValueError, RecursionError):
-        pass
-    repaired, was_repaired = repair_tool_arguments(stripped)
-    if was_repaired or repaired:
-        return dict(repaired)
+        if not stripped.endswith("}"):
+            return None
+        repaired, was_repaired = repair_tool_arguments(stripped)
+        if was_repaired and repaired:
+            return dict(repaired)
+        return None
+    if isinstance(loaded, dict):
+        return dict(loaded)
     return None
 
 
@@ -1370,6 +1452,32 @@ def _parse_inline_tool_call_body(body: str) -> dict[str, Any] | None:
     }
 
 
+def _try_parse_raw_json_tool_call(
+    text: str,
+    body_start: int,
+    close_idx: int,
+    close_tag: str,
+) -> tuple[dict[str, Any] | None, int]:
+    """Handle valid JSON tool calls whose string values embed ``</tool_call>``."""
+    probe = body_start
+    while probe < close_idx and text[probe].isspace():
+        probe += 1
+    if probe >= close_idx or text[probe] != "{":
+        return None, close_idx
+    if text.find(close_tag, close_idx + len(close_tag)) == -1:
+        return None, close_idx
+    try:
+        loaded, obj_end = json.JSONDecoder().raw_decode(text, probe)
+    except (ValueError, RecursionError):
+        return None, close_idx
+    if not isinstance(loaded, dict) or obj_end <= close_idx:
+        return None, close_idx
+    real_end = text.find(close_tag, obj_end)
+    if real_end == -1 or text[obj_end:real_end].strip():
+        return None, close_idx
+    return _parse_inline_tool_call_body(text[body_start:real_end]), real_end
+
+
 def extract_inline_hermes_tool_calls(
     text: str,
     *,
@@ -1384,6 +1492,7 @@ def extract_inline_hermes_tool_calls(
     extracted: list[dict[str, Any]] = []
     kept_parts: list[str] = []
     pos = 0
+    raw_fallback_budget = cap
     while pos < len(text) and len(extracted) < cap:
         start = text.find(open_tag, pos)
         if start == -1:
@@ -1393,6 +1502,11 @@ def extract_inline_hermes_tool_calls(
         if end == -1:
             break
         parsed_call = _parse_inline_tool_call_body(text[body_start:end])
+        if parsed_call is None and raw_fallback_budget > 0:
+            raw_fallback_budget -= 1
+            parsed_call, end = _try_parse_raw_json_tool_call(
+                text, body_start, end, close_tag,
+            )
         if parsed_call is None:
             kept_parts.append(text[pos : end + len(close_tag)])
             pos = end + len(close_tag)
@@ -1422,10 +1536,17 @@ def is_non_distillable_raw_tool_or_fallback_reply(text: object) -> bool:
     stripped = text.strip()
     if not stripped:
         return False
-    return (
-        (stripped.startswith("<tool_call>") and stripped.endswith("</tool_call>"))
-        or stripped.startswith("[Sonder note:")
-    )
+    if stripped.startswith("[Sonder note:") or "\n[Sonder note:" in stripped:
+        return True
+    open_tag = "<tool_call>"
+    open_idx = stripped.find(open_tag)
+    if open_idx != -1:
+        after_open = open_idx + len(open_tag)
+        if stripped.find("</tool_call>", after_open) != -1:
+            return True
+        if stripped[after_open:].lstrip().startswith("{"):
+            return True
+    return False
 
 
 __all__ = [

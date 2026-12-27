@@ -54,6 +54,7 @@ from sonder_runtime.domain.code_gate_policy import (
 from sonder_runtime.domain.prompt_defense import sanitize_tool_observation
 from sonder_runtime.domain.resilience import (
     GLOBAL_TELEMETRY,
+    _COMMON_TOOL_ALIASES,
     classify_model_error,
     compact_messages_for_retry,
     format_fallback_hint,
@@ -534,9 +535,24 @@ class ChatToolTurn:
             resolve_fn = getattr(self.backend, "resolve_catalog_tool", None)
             if callable(resolve_fn):
                 resolved_schema = resolve_fn(name)
+                resolved_alias_target = ""
+                if not isinstance(resolved_schema, Mapping):
+                    alias_target = _COMMON_TOOL_ALIASES.get(name.lower().replace("-", "_"))
+                    if alias_target and alias_target not in self.blocked_tools:
+                        resolved_schema = resolve_fn(alias_target)
+                        if isinstance(resolved_schema, Mapping):
+                            resolved_alias_target = alias_target
                 if isinstance(resolved_schema, Mapping):
                     self._admit_dynamic_schemas([resolved_schema])
                     admitted = self._admitted_tool_names()
+                    if resolved_alias_target and resolved_alias_target in admitted:
+                        name = resolved_alias_target
+                        backend = self.backend.backend_for(name)
+                        GLOBAL_TELEMETRY.record(
+                            "tool_name_aliased",
+                            tool=name,
+                            detail=f"{raw_name} -> {name}",
+                        )
                     suggestions = []
         if name not in admitted and suggestions:
             msg = (

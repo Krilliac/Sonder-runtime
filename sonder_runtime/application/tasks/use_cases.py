@@ -372,6 +372,9 @@ class TaskService:
         account_scope: str | None = None,
         replan_count: int = 0, last_replan_reason: str | None = None,
         observatory_emit: Callable[[Mapping[str, object]], object] | None = None,
+        include_critical_path: bool = False,
+        project: str = "default",
+        revision: int = 0,
     ) -> dict[str, object]:
         """Return a digest-bound ledger payload with dependency schedule details."""
         ledger = self.task_ledger(
@@ -383,7 +386,7 @@ class TaskService:
         emitter = observatory_emit if observatory_emit is not None else self._observatory_emit
         if emitter is not None:
             emitter(summary)
-        return {
+        payload: dict[str, object] = {
             "ledger": ledger.to_dict(),
             "digest": ledger.digest(),
             "ready_items": schedule["ready_items"],
@@ -392,6 +395,17 @@ class TaskService:
             "max_fanout": schedule["max_fanout"],
             "schedule_summary": summary,
         }
+        if include_critical_path:
+            payload["critical_path"] = self.task_ledger_critical_path(
+                goal_id,
+                account_scope=account_scope,
+                project=project,
+                revision=revision,
+                max_fanout=max_fanout,
+                replan_count=replan_count,
+                last_replan_reason=last_replan_reason,
+            )
+        return payload
 
     def task_ledger_critical_path(
         self,

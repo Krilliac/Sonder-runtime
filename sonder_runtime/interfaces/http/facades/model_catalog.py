@@ -50,6 +50,26 @@ def _positive_context_length(sonder_ext: Mapping[str, Any]) -> int | None:
     return None
 
 
+def _bounded_ctx_int(value: object) -> int | None:
+    if type(value) is int and 0 < value <= _MAX_CONTEXT_LENGTH:
+        return value
+    return None
+
+
+def _advertises_tool_calling(sonder_ext: Mapping[str, Any]) -> bool:
+    if (
+        sonder_ext.get("tool_calling") is True
+        or sonder_ext.get("prompt_injected_tools_ready") is True
+        or sonder_ext.get("server_prompt_injected_tools") is True
+    ):
+        return True
+    posture = sonder_ext.get("tool_calling_posture")
+    return isinstance(posture, Mapping) and (
+        posture.get("native_tools") is True
+        or posture.get("server_prompt_injected_tools") is True
+    )
+
+
 def _model_origin(
     identifier: str,
     catalog_records: Mapping[str, Mapping[str, Any]] | None,
@@ -94,6 +114,14 @@ def _model_origin(
             ctx_val = _positive_context_length(sonder_ext)
             if ctx_val is not None:
                 entry["context_length"] = ctx_val
+            configured_ctx = _bounded_ctx_int(sonder_ext.get("configured_ctx"))
+            if configured_ctx is not None:
+                entry["configured_ctx"] = configured_ctx
+            fitted_ctx = _bounded_ctx_int(sonder_ext.get("fitted_ctx"))
+            if fitted_ctx is not None:
+                entry["fitted_ctx"] = fitted_ctx
+            if _advertises_tool_calling(sonder_ext):
+                entry["tool_calling"] = True
         return entry
     except Exception:  # noqa: BLE001 - display metadata never fails the listing
         return {"kind": "model", "provider": OLLAMA}

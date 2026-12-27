@@ -400,7 +400,17 @@ def _model_supports_tools(server: Any, model: str) -> bool:
                 sonder_ext = rec_val.get("sonder")
                 if not isinstance(sonder_ext, Mapping):
                     continue
-                if sonder_ext.get("tool_calling") is True:
+                if (
+                    sonder_ext.get("tool_calling") is True
+                    or sonder_ext.get("prompt_injected_tools_ready") is True
+                    or sonder_ext.get("server_prompt_injected_tools") is True
+                ):
+                    return True
+                posture = sonder_ext.get("tool_calling_posture")
+                if isinstance(posture, Mapping) and (
+                    posture.get("native_tools") is True
+                    or posture.get("server_prompt_injected_tools") is True
+                ):
                     return True
                 features = sonder_ext.get("features")
                 if isinstance(features, Mapping) and features.get("tool_calling") is True:
@@ -813,6 +823,8 @@ def capabilities_payload(
     elif authorized:
         role = "admin" if admin_authorized else "user"
     effective_role = _feature_role(role, account) or ("admin" if auth_mode == "local-open" else "user")
+    from sonder_runtime.adapters.security.permission_policy import permission_policy as _perm_policy
+
     payload: dict[str, Any] = {
         "object": "capabilities",
         "auth_mode": auth_mode,
@@ -825,6 +837,7 @@ def capabilities_payload(
         "client_delegatable_tools": sorted(CLIENT_DELEGATABLE_TOOLS),
         "client_owns_tool_policy": True,
         "host_bypass_allowed": bool(effective_role == "admin"),
+        "unattended_refused_risks": sorted(_perm_policy.unattended_refused_risks()),
         "allowed_features": _public_policy.allowed_features_for_role(
             effective_role,
             public_hosting=bool(public_hosting),

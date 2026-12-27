@@ -354,6 +354,9 @@ def dispatch_scoped_task_tool(
             account_scope=account_scope,
             replan_count=values.pop("replan_count", 0),
             last_replan_reason=values.pop("last_replan_reason", "") or None,
+            include_critical_path=bool(values.pop("include_critical_path", False)),
+            project=str(values.pop("project", "") or "default"),
+            revision=int(values.pop("revision", 0) or 0),
         )
         return json.dumps(snapshot, indent=2, sort_keys=True)
     if tool_name == "task_depend":
