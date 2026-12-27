@@ -1712,6 +1712,54 @@ def acceleration_status_summary(
     )
 
 
+def prediction_reprompt_status_summary(
+    *,
+    reprompt_service=None,
+    authorized_scope=None,
+    next_prompt_service=None,
+    calibration_gate=None,
+    gateway=None,
+    sidecar_meta=None,
+    sidecar_path=None,
+    igpu_available=False,
+    training_active=True,
+    observatory_producer=None,
+) -> dict[str, object]:
+    """Build a strictly non-probing, content-free prediction/RePrompt status report."""
+    from sonder_runtime.bootstrap.prediction_reprompt_status import (
+        collect_prediction_reprompt_status,
+    )
+
+    return collect_prediction_reprompt_status(
+        reprompt_service=reprompt_service,
+        authorized_scope=authorized_scope,
+        next_prompt_service=next_prompt_service,
+        calibration_gate=calibration_gate,
+        gateway=gateway,
+        sidecar_meta=sidecar_meta,
+        sidecar_path=sidecar_path,
+        igpu_available=igpu_available,
+        training_active=training_active,
+        observatory_producer=observatory_producer,
+    )
+
+
+def build_grant_coverage_summary(
+    grants,
+    token: str,
+    principal_id: str,
+    build_plan,
+) -> dict[str, object]:
+    """Read-only preflight check reporting whether ``build_plan`` is covered by ``grants``."""
+    from sonder_runtime.bootstrap.build_tools import check_child_build_plan_coverage
+
+    covered = check_child_build_plan_coverage(grants, token, principal_id, build_plan)
+    return {
+        "covered": covered,
+        "has_grant_registry": grants is not None,
+    }
+
+
 def default_checks() -> list[tuple[str, CheckCallable]]:
     """The ordered, read-only checks used when no registry is injected.
 

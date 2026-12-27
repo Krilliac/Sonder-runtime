@@ -1447,12 +1447,291 @@ def _tree2_receipt_statuses(raw_json: object, rg_errors: list[str]) -> tuple[str
     return budget_status, pregate_status
 
 
+W2_REPACK_BUNDLE_LINK_SCHEMA = "orrery_w2_repack_bundle_link_v1"
+W2_REPACK_META_KEY = "orrery_w2_repack_receipt"
+W2_REPACK_SHA_META_KEY = "orrery_w2_repack_sha256"
+W2_PQ2_BYTES = 34
+W2_Q4_BYTES = 18
+_W2_MAX_SIDECAR_BYTES = 64 * 1024 * 1024
+_W2_READ_CHUNK_BYTES = 1024 * 1024
+_W2_REQUIRED_KEYS = frozenset({
+    "schema",
+    "format",
+    "blocks",
+    "had32_groups",
+    "wire_bytes",
+    "wire_sha256",
+    "sidecar_basename",
+})
+
+
+def _is_safe_w2_basename(value: object) -> bool:
+    if not isinstance(value, str) or not value or value in (".", ".."):
+        return False
+    if "\x00" in value or "/" in value or "\\" in value or ":" in value:
+        return False
+    if len(value) > 255:
+        return False
+    return Path(value).name == value
+
+
+def _w2_invalid(errors: list[str]) -> dict[str, object]:
+    return {
+        "status": "invalid",
+        "schema": None,
+        "format": None,
+        "blocks": 0,
+        "had32_groups": 0,
+        "wire_bytes": 0,
+        "execution_tier": None,
+        "errors": list(errors),
+    }
+
+
+def _stream_hash_w2_companion(
+    w2_path: Path,
+    parent_dir: Path,
+    *,
+    expected_bytes: int,
+    expected_sha256: str,
+) -> list[str]:
+    """Open co-located ``.w2.bin`` companion via ``build_open_intent`` and stream-hash (zero mmap)."""
+    from sonder_runtime.application.security.race_resistant_paths import (
+        RaceResistanceError,
+        build_open_intent,
+    )
+
+    try:
+        parent_abs = os.path.normcase(os.path.abspath(str(parent_dir)))
+        target_abs = os.path.normcase(os.path.abspath(str(w2_path)))
+    except OSError as exc:
+        return [f"cannot resolve w2 companion path ({exc.__class__.__name__})"]
+    parent_abs_pfx = parent_abs.rstrip(os.sep) + os.sep
+    if not target_abs.startswith(parent_abs_pfx):
+        return ["w2 companion resolves outside parent directory"]
+
+    try:
+        linfo = os.lstat(target_abs)
+    except FileNotFoundError:
+        return ["w2 companion file missing"]
+    except OSError as exc:
+        return [f"cannot stat w2 companion ({exc.__class__.__name__})"]
+
+    is_junction = hasattr(os.path, "isjunction") and os.path.isjunction(target_abs)
+    is_link = (
+        os.path.islink(target_abs)
+        or is_junction
+        or stat.S_ISLNK(linfo.st_mode)
+        or bool(getattr(linfo, "st_file_attributes", 0) & _REPARSE_ATTR)
+    )
+    if is_link:
+        return ["w2 companion symlink or reparse point refused"]
+    if not stat.S_ISREG(linfo.st_mode):
+        return ["w2 companion is not a regular file"]
+
+    try:
+        parent_real = os.path.normcase(os.path.realpath(parent_abs))
+        target_real = os.path.normcase(os.path.realpath(target_abs))
+    except OSError as exc:
+        return [f"cannot resolve w2 companion realpath ({exc.__class__.__name__})"]
+    parent_pfx = parent_real.rstrip(os.sep) + os.sep
+    if not target_real.startswith(parent_pfx):
+        return ["w2 companion realpath escapes parent directory"]
+
+    try:
+        intent = build_open_intent(Path(target_real), [Path(parent_real)], operation="read")
+    except (RaceResistanceError, OSError, ValueError) as exc:
+        return [f"w2 companion open intent rejected ({exc.__class__.__name__})"]
+
+    flags = intent.flags | getattr(os, "O_BINARY", 0) | getattr(os, "O_NONBLOCK", 0)
+    try:
+        fd = os.open(target_real, flags)
+    except FileNotFoundError:
+        return ["w2 companion file missing"]
+    except OSError as exc:
+        return [f"cannot open w2 companion ({exc.__class__.__name__})"]
+
+    try:
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode):
+            return ["w2 companion is not a regular file"]
+        if (st.st_dev, st.st_ino, st.st_size) != (linfo.st_dev, linfo.st_ino, linfo.st_size):
+            return ["w2 companion changed between stat and open (TOCTOU refused)"]
+        if getattr(st, "st_nlink", 1) > 1:
+            return ["w2 companion hardlink refused (st_nlink > 1)"]
+        file_size = int(st.st_size)
+        if file_size > _W2_MAX_SIDECAR_BYTES:
+            return ["w2 companion exceeds 64 MiB cap"]
+        hasher = hashlib.sha256()
+        total = 0
+        while True:
+            chunk = os.read(fd, _W2_READ_CHUNK_BYTES)
+            if not chunk:
+                break
+            total += len(chunk)
+            if total > _W2_MAX_SIDECAR_BYTES:
+                return ["w2 companion exceeds 64 MiB cap"]
+            hasher.update(chunk)
+        st_after = os.fstat(fd)
+        if int(st_after.st_size) != total:
+            return ["w2 companion size changed during read (TOCTOU refused)"]
+    except OSError as exc:
+        return [f"cannot read w2 companion ({exc.__class__.__name__})"]
+    finally:
+        os.close(fd)
+
+    if total != expected_bytes:
+        return [f"w2 companion wire_bytes mismatch (expected {expected_bytes}, got {total})"]
+    digest = hasher.hexdigest()
+    if digest != expected_sha256:
+        return ["w2 companion wire_sha256 mismatch"]
+    return []
+
+
+def verify_w2_repack_bundle_link(
+    meta: Mapping[object, object],
+    *,
+    sidecar_path: Path | None = None,
+    verify_sidecar_file: bool = True,
+    igpu_available: bool = False,
+    training_active: bool = True,
+) -> dict[str, object]:
+    """Validate optional ``orrery_w2_repack_bundle_link_v1`` metadata and co-located ``.w2.bin``."""
+    has_receipt = W2_REPACK_META_KEY in meta
+    has_sha = W2_REPACK_SHA_META_KEY in meta
+    if not has_receipt and not has_sha:
+        return {
+            "status": "unlinked",
+            "schema": None,
+            "format": None,
+            "blocks": 0,
+            "had32_groups": 0,
+            "wire_bytes": 0,
+            "execution_tier": None,
+            "errors": [],
+        }
+    if has_receipt != has_sha:
+        return _w2_invalid([
+            f"orphan {W2_REPACK_META_KEY}/{W2_REPACK_SHA_META_KEY} metadata (both keys required)"
+        ])
+    raw_receipt = meta.get(W2_REPACK_META_KEY)
+    raw_sha = meta.get(W2_REPACK_SHA_META_KEY)
+    if not _is_lower_sha256_hex(raw_sha):
+        return _w2_invalid([f"{W2_REPACK_SHA_META_KEY} must be a lowercase 64-hex SHA-256 string"])
+    if not isinstance(raw_receipt, str) or not raw_receipt:
+        return _w2_invalid([f"{W2_REPACK_META_KEY} must be a non-empty canonical JSON string"])
+
+    dup_found = False
+
+    def _unique_pairs(pairs: list[tuple[str, object]]) -> dict[str, object]:
+        nonlocal dup_found
+        out = dict(pairs)
+        if len(out) != len(pairs):
+            dup_found = True
+        return out
+
+    try:
+        doc = json.loads(
+            raw_receipt,
+            object_pairs_hook=_unique_pairs,
+            parse_constant=_reject_nonfinite_constant,
+        )
+    except (ValueError, RecursionError):
+        return _w2_invalid([f"{W2_REPACK_META_KEY} is not valid strict JSON"])
+    if dup_found:
+        return _w2_invalid([f"{W2_REPACK_META_KEY} must not contain duplicate JSON keys"])
+    if not isinstance(doc, dict):
+        return _w2_invalid([f"{W2_REPACK_META_KEY} must be a JSON object"])
+
+    try:
+        canonical = json.dumps(doc, sort_keys=True, separators=(",", ":"), allow_nan=False)
+    except (TypeError, ValueError):
+        return _w2_invalid([f"{W2_REPACK_META_KEY} cannot be serialized canonically"])
+    if raw_receipt != canonical:
+        return _w2_invalid([f"{W2_REPACK_META_KEY} must be compact sorted-key canonical JSON"])
+    if hashlib.sha256(raw_receipt.encode("utf-8")).hexdigest() != raw_sha:
+        return _w2_invalid([f"{W2_REPACK_SHA_META_KEY} mismatches UTF-8 SHA-256 of {W2_REPACK_META_KEY}"])
+
+    if set(doc.keys()) != _W2_REQUIRED_KEYS:
+        return _w2_invalid([f"{W2_REPACK_META_KEY} keys do not match closed v1 contract"])
+    if doc.get("schema") != W2_REPACK_BUNDLE_LINK_SCHEMA:
+        return _w2_invalid([f"{W2_REPACK_META_KEY}.schema must be {W2_REPACK_BUNDLE_LINK_SCHEMA}"])
+
+    fmt = doc.get("format")
+    if fmt not in ("pq2_0", "q4_0"):
+        return _w2_invalid([f"{W2_REPACK_META_KEY}.format must be 'pq2_0' or 'q4_0'"])
+
+    blocks = doc.get("blocks")
+    had32_groups = doc.get("had32_groups")
+    wire_bytes = doc.get("wire_bytes")
+    if (
+        type(blocks) is not int
+        or blocks < 0
+        or type(had32_groups) is not int
+        or had32_groups < 0
+        or type(wire_bytes) is not int
+        or wire_bytes < 0
+    ):
+        return _w2_invalid([f"{W2_REPACK_META_KEY} counts must be non-negative integers"])
+
+    expected_groups = blocks * 4 if fmt == "pq2_0" else blocks
+    expected_wire = blocks * W2_PQ2_BYTES if fmt == "pq2_0" else blocks * W2_Q4_BYTES
+    if had32_groups != expected_groups:
+        return _w2_invalid([
+            f"{W2_REPACK_META_KEY}.had32_groups mismatch (expected {expected_groups}, got {had32_groups})"
+        ])
+    if wire_bytes != expected_wire:
+        return _w2_invalid([
+            f"{W2_REPACK_META_KEY}.wire_bytes mismatch (expected {expected_wire}, got {wire_bytes})"
+        ])
+
+    wire_sha256 = doc.get("wire_sha256")
+    if not _is_lower_sha256_hex(wire_sha256):
+        return _w2_invalid([f"{W2_REPACK_META_KEY}.wire_sha256 must be a lowercase 64-hex SHA-256 string"])
+    assert isinstance(wire_sha256, str)
+
+    sidecar_basename = doc.get("sidecar_basename")
+    if not _is_safe_w2_basename(sidecar_basename):
+        return _w2_invalid([f"{W2_REPACK_META_KEY}.sidecar_basename must be a plain safe filename"])
+    assert isinstance(sidecar_basename, str)
+
+    if sidecar_path is not None and verify_sidecar_file:
+        parent_dir = sidecar_path.parent
+        w2_path = parent_dir / sidecar_basename
+        file_errors = _stream_hash_w2_companion(
+            w2_path,
+            parent_dir,
+            expected_bytes=wire_bytes,
+            expected_sha256=wire_sha256,
+        )
+        if file_errors:
+            return _w2_invalid(file_errors)
+
+    execution_tier = (
+        "IGPU_RDNA2_AUX"
+        if (had32_groups >= 2048 and igpu_available and not training_active)
+        else "CPU_CCD1_AVX2"
+    )
+    return {
+        "status": "verified",
+        "schema": W2_REPACK_BUNDLE_LINK_SCHEMA,
+        "format": fmt,
+        "blocks": blocks,
+        "had32_groups": had32_groups,
+        "wire_bytes": wire_bytes,
+        "execution_tier": execution_tier,
+        "errors": [],
+    }
+
+
 def validate_cplm_header(
     header: Mapping[str, object],
     *,
     rans_prefix: bytes | None = None,
     header_len: int | None = None,
     file_size: int | None = None,
+    sidecar_path: Path | None = None,
+    verify_sidecar_file: bool = True,
 ) -> tuple[list[str], dict[str, object]]:
     """Validate required CPLM metadata keys, Dirichlet gate shape, and optional ``rans_v1``."""
     errors: list[str] = []
@@ -1766,6 +2045,22 @@ def validate_cplm_header(
         summary["richgate_status"] = "inactive"
         summary["tree2_budget_status"] = "inactive"
         summary["tree2_lazy_pregate_status"] = "inactive"
+    w2_res = verify_w2_repack_bundle_link(
+        meta_raw,
+        sidecar_path=sidecar_path,
+        verify_sidecar_file=verify_sidecar_file,
+    )
+    summary["w2_bundle_status"] = w2_res["status"]
+    if w2_res["status"] == "verified":
+        summary["w2_bundle_format"] = w2_res["format"]
+        summary["w2_bundle_blocks"] = w2_res["blocks"]
+        summary["w2_bundle_had32_groups"] = w2_res["had32_groups"]
+        summary["w2_bundle_wire_bytes"] = w2_res["wire_bytes"]
+        summary["w2_bundle_execution_tier"] = w2_res["execution_tier"]
+    elif w2_res["status"] == "invalid":
+        w2_errs = w2_res.get("errors")
+        if isinstance(w2_errs, list):
+            errors.extend(str(e) for e in w2_errs)
     return errors, summary
 
 
@@ -1896,6 +2191,7 @@ def check_cplm_sidecar(
         rans_prefix=rans_prefix,
         header_len=header_len,
         file_size=file_size,
+        sidecar_path=target,
     )
     if errors:
         return {
@@ -1971,7 +2267,13 @@ __all__ = [
     "REQUIRED_METADATA_KEYS",
     "SIDECAR_SUFFIX",
     "VALID_LEX_FORMATS",
+    "W2_PQ2_BYTES",
+    "W2_Q4_BYTES",
+    "W2_REPACK_BUNDLE_LINK_SCHEMA",
+    "W2_REPACK_META_KEY",
+    "W2_REPACK_SHA_META_KEY",
     "check_cplm_sidecar",
     "read_safetensors_header_only",
     "validate_cplm_header",
+    "verify_w2_repack_bundle_link",
 ]

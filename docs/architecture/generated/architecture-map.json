@@ -616,7 +616,7 @@
       ]
     },
     {
-      "file_count": 482,
+      "file_count": 483,
       "name": "application",
       "python_files": [
         "sonder_runtime/application/__init__.py",
@@ -827,6 +827,7 @@
         "sonder_runtime/application/observability/__init__.py",
         "sonder_runtime/application/observability/acceleration_status.py",
         "sonder_runtime/application/observability/ecosystem_status.py",
+        "sonder_runtime/application/observability/prediction_reprompt_status.py",
         "sonder_runtime/application/observability/runtime_telemetry.py",
         "sonder_runtime/application/observability/trace_context.py",
         "sonder_runtime/application/observability/trace_projection.py",
@@ -1104,7 +1105,7 @@
       ]
     },
     {
-      "file_count": 109,
+      "file_count": 111,
       "name": "bootstrap",
       "python_files": [
         "sonder_runtime/bootstrap/__init__.py",
@@ -1196,6 +1197,8 @@
         "sonder_runtime/bootstrap/playbook_context.py",
         "sonder_runtime/bootstrap/playbooks.py",
         "sonder_runtime/bootstrap/pool_wiring.py",
+        "sonder_runtime/bootstrap/prediction_reprompt_agent_tools.py",
+        "sonder_runtime/bootstrap/prediction_reprompt_status.py",
         "sonder_runtime/bootstrap/prepared_workbench.py",
         "sonder_runtime/bootstrap/provider_bindings.py",
         "sonder_runtime/bootstrap/reference_agent_tools.py",

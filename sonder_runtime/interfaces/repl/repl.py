@@ -1898,8 +1898,9 @@ HELP = """commands (slash forms are optional -- plain language works too, e.g.
 "show me your stats", "which model should handle X", "read file foo.py"):
   /help              show this help
   /about             show source provenance, endpoint, session and mode details
-  /status [pool|acceleration]  show mode/model/endpoint; pool or acceleration detail
+  /status [pool|acceleration|prediction]  show mode/model/endpoint; pool, acceleration, or prediction detail
   /prewarm [json]    read-only P4 prewarm, CCD/iGPU, prepacker, SI & NPU status
+  /prediction [json] read-only prediction, KV-prefix hook, RePrompt & W2 bundle status
   /logs [n]          show the last n records of this session's REPL log
   /trace [on|off]    toggle trace mode (bare = on); shows retrieval + prompt
   /strict [on|off]   toggle strict mode (bare = on); pins to the sonder alias
@@ -5265,8 +5266,21 @@ def main(*, machine_output=False):
                                 prepacker=_kv_prepacker_holder[0],
                                 pool=_ollama_pool.configured_pool(),
                             )))
+                        elif status_arg == "prediction":
+                            from sonder_runtime.application.observability.prediction_reprompt_status import (
+                                format_prediction_reprompt_status,
+                            )
+                            from sonder_runtime.bootstrap.prediction_reprompt_status import (
+                                collect_prediction_reprompt_status,
+                            )
+
+                            _emit(format_prediction_reprompt_status(collect_prediction_reprompt_status(
+                                reprompt_service=reprompt_service,
+                                authorized_scope=("local", _current_hook_project(), "default"),
+                                next_prompt_service=_next_prompt_service(for_write=False),
+                            )))
                         elif status_arg:
-                            print("usage: /status [pool|acceleration]")
+                            print("usage: /status [pool|acceleration|prediction]")
                         else:
                             print(_status_long(_status_state(
                                 active_tier, context=_composer_context(session_id, project),
@@ -5294,6 +5308,26 @@ def main(*, machine_output=False):
                                     pool=_ollama_pool.configured_pool(),
                                 ),
                                 as_json=pw_arg in ("json", "--json"),
+                            ))
+                    elif cmd == "/prediction":
+                        pr_arg = arg.strip().lower()
+                        if pr_arg not in ("", "json", "--json"):
+                            _emit("usage: /prediction [json]")
+                        else:
+                            from sonder_runtime.application.observability.prediction_reprompt_status import (
+                                format_prediction_reprompt_status,
+                            )
+                            from sonder_runtime.bootstrap.prediction_reprompt_status import (
+                                collect_prediction_reprompt_status,
+                            )
+
+                            _emit(format_prediction_reprompt_status(
+                                collect_prediction_reprompt_status(
+                                    reprompt_service=reprompt_service,
+                                    authorized_scope=("local", _current_hook_project(), "default"),
+                                    next_prompt_service=_next_prompt_service(for_write=False),
+                                ),
+                                as_json=pr_arg in ("json", "--json"),
                             ))
                     elif cmd == "/why":
                         # A diagnostic read over the resolver's own trace: which stage
@@ -5789,7 +5823,28 @@ def main(*, machine_output=False):
                     elif cmd == "/hooks":
                         hooks_arg = arg.strip()
                         if not hooks_arg or hooks_arg in ("help", "?"):
-                            _emit("usage: /hooks list | explain <kind> | add <id> <kind> [tasks=...] [interval=N] [summary=...] | remove <id>")
+                            _emit("usage: /hooks list | status | explain <kind> | add <id> <kind> [tasks=...] [interval=N] [summary=...] | remove <id>")
+                        elif hooks_arg.lower() == "status":
+                            rp_sum = reprompt_service.reprompt_hooks_status_summary(
+                                authorized_scope=("local", _current_hook_project(), "default"),
+                            )
+                            if rp_sum.get("authorized") is False:
+                                _emit("hooks status: unauthorized_scope (masked)")
+                            else:
+                                _emit(
+                                    "hooks status=%s watches=%s pending=%s delivered=%s "
+                                    "expired=%s dag_nodes=%s recipes=%s dispatched=%s"
+                                    % (
+                                        rp_sum.get("status"),
+                                        rp_sum.get("active_watches"),
+                                        rp_sum.get("pending_wakeups"),
+                                        rp_sum.get("delivered_wakeups"),
+                                        rp_sum.get("expired_watches"),
+                                        rp_sum.get("task_dag_nodes"),
+                                        rp_sum.get("recipe_count"),
+                                        rp_sum.get("dispatched_hooks"),
+                                    )
+                                )
                         else:
                             try:
                                 hooks_line = f"/hooks {hooks_arg}"

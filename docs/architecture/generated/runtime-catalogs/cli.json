@@ -1537,6 +1537,18 @@
       "summary": "Post a peer-to-peer coordination message (with optional @handle mentions) to the run board."
     },
     {
+      "category": "diagnostics",
+      "name": "/prediction",
+      "risk": "safe",
+      "summary": "read-only prediction, KV-prefix hook, RePrompt & W2 bundle status"
+    },
+    {
+      "category": "runtime",
+      "name": "/prediction_reprompt_status",
+      "risk": "safe",
+      "summary": "Return read-only, non-probing, content-free prediction, KV-prefix hook, RePrompt hook, and W2 bundle status (sonder.runtime.prediction_reprompt_status/1)."
+    },
+    {
       "category": "persona",
       "name": "/prefer",
       "risk": "mutation",

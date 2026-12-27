@@ -612,6 +612,112 @@ class ObservatoryProducer:
         self.emit(event)
         return True
 
+    def emit_prediction_reprompt_status(
+        self,
+        report: Mapping[str, object],
+        *,
+        session_id: str | None = None,
+        run_id: str | None = None,
+        correlation_id: str | None = None,
+    ) -> bool:
+        """Emit scrubbed, content-free ``sonder.runtime.prediction_reprompt_status/1`` event."""
+        from ...application.observability.prediction_reprompt_status import (
+            PREDICTION_REPROMPT_STATUS_SCHEMA,
+            build_prediction_reprompt_status,
+        )
+
+        if not isinstance(report, Mapping) or report.get("schema") != PREDICTION_REPROMPT_STATUS_SCHEMA:
+            return False
+        expected_top = {
+            "schema",
+            "headline",
+            "authorized_scope_ok",
+            "prediction",
+            "kv_prefix_hook",
+            "reprompt_hooks",
+            "w2_bundle",
+        }
+        if set(report.keys()) != expected_top:
+            return False
+        auth_ok = report.get("authorized_scope_ok")
+        if type(auth_ok) is not bool:
+            return False
+        pred = report.get("prediction")
+        kv = report.get("kv_prefix_hook")
+        rp = report.get("reprompt_hooks")
+        w2 = report.get("w2_bundle")
+        expected_pred = {
+            "status",
+            "authorized",
+            "p6_passive_enabled",
+            "total_observations",
+            "top1_hits",
+            "top1_misses",
+            "stale_revokes",
+            "hit_rate",
+            "p4_armed",
+            "p4_wilson_lcb",
+        }
+        expected_kv = {
+            "status",
+            "lease_state",
+            "active_generation",
+            "revocations_emitted",
+            "revocations_http_200",
+            "revocations_failed",
+            "last_revoke_generation",
+            "fdr_upper_bound",
+            "scope_sha256_prefix",
+        }
+        expected_rp = {
+            "status",
+            "active_watches",
+            "pending_wakeups",
+            "delivered_wakeups",
+            "expired_watches",
+            "task_dag_nodes",
+            "recipe_count",
+            "dispatched_hooks",
+        }
+        expected_w2 = {
+            "status",
+            "schema",
+            "format",
+            "blocks",
+            "had32_groups",
+            "wire_bytes",
+            "execution_tier",
+        }
+        if not isinstance(pred, Mapping) or set(pred.keys()) != expected_pred:
+            return False
+        if not isinstance(kv, Mapping) or set(kv.keys()) != expected_kv:
+            return False
+        if not isinstance(rp, Mapping) or set(rp.keys()) != expected_rp:
+            return False
+        if w2 is not None and (not isinstance(w2, Mapping) or set(w2.keys()) != expected_w2):
+            return False
+        if type(pred.get("authorized")) is not bool or pred.get("authorized") is not auth_ok:
+            return False
+        normalized = build_prediction_reprompt_status(
+            authorized_scope_ok=auth_ok,
+            prediction=pred,
+            kv_prefix_hook=kv,
+            reprompt_hooks=rp,
+            w2_bundle=w2,
+            headline=str(report.get("headline") or ""),
+        )
+        event = TelemetryEvent(
+            event_code="runtime.prediction_reprompt.status",
+            occurred_at=self._clock(),
+            session_id=session_id,
+            run_id=run_id,
+            correlation_id=correlation_id,
+            fields={"prediction_reprompt_status": normalized},
+            redaction_applied=True,
+        )
+        self.emit(event)
+        return True
+
     def close_subscribers(self) -> None:
         """Close every open subscription (drain/shutdown); new ones still work.
 

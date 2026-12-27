@@ -1,6 +1,6 @@
 {
   "capabilities": {
-    "catalog_digest": "df7ae25b183aba3328f7c359214d5e9b1bbbe165180efe550cb9aefa053125ea",
+    "catalog_digest": "c40b260a007bcdbc8f2036717eead25decb67553315fd26d8e94e152b8f17559",
     "operational": {
       "compute": {
         "configured_peer_count": "integer",
@@ -84,7 +84,7 @@
     "schema": "sonder-runtime-capability-reference-v1",
     "sdk": {
       "authorization": "runtime-evaluated",
-      "catalog_digest": "df7ae25b183aba3328f7c359214d5e9b1bbbe165180efe550cb9aefa053125ea",
+      "catalog_digest": "c40b260a007bcdbc8f2036717eead25decb67553315fd26d8e94e152b8f17559",
       "mcp_versions": [
         "2025-11-25",
         "2025-06-18",
@@ -6692,6 +6692,17 @@
             "type": "object"
           },
           "name": "post_to_board"
+        },
+        {
+          "description": "Return read-only, non-probing, content-free prediction, KV-prefix hook, RePrompt hook, and W2 bundle status (sonder.runtime.prediction_reprompt_status/1). Zero GPU/network probes, zero raw paths or prompts.",
+          "effects": [],
+          "execution_class": "unknown",
+          "input_schema": {
+            "properties": {},
+            "title": "prediction_reprompt_statusArguments",
+            "type": "object"
+          },
+          "name": "prediction_reprompt_status"
         },
         {
           "description": "List learned user preferences that shape future responses.",
@@ -17963,6 +17974,26 @@
       "tool": "post_to_board"
     },
     {
+      "aliases": [],
+      "category": "diagnostics",
+      "name": "/prediction",
+      "native": true,
+      "params": [],
+      "risk": "safe",
+      "summary": "read-only prediction, KV-prefix hook, RePrompt & W2 bundle status",
+      "tool": ""
+    },
+    {
+      "aliases": [],
+      "category": "runtime",
+      "name": "/prediction_reprompt_status",
+      "native": false,
+      "params": [],
+      "risk": "safe",
+      "summary": "Return read-only, non-probing, content-free prediction, KV-prefix hook, RePrompt hook, and W2 bundle status (sonder.runtime.prediction_reprompt_status/1).",
+      "tool": "prediction_reprompt_status"
+    },
+    {
       "aliases": [
         "/preference",
         "/preferences"
@@ -24552,15 +24583,15 @@
   ],
   "configuration_source": "sonder_runtime.platform.config._SECTION_TYPES plus sonder_runtime.platform.memory_replication_config",
   "counts": {
-    "capabilities": 279,
-    "commands": 411,
+    "capabilities": 280,
+    "commands": 413,
     "configuration": 338,
     "events": 43,
     "native_tools": 97,
     "schemas": 4,
-    "tools": 279
+    "tools": 280
   },
-  "digest": "16ef23a294ee0d1ed9cf8f535f8fe4c5a390ea76a3f5d3b112b1f33daa373ced",
+  "digest": "f05586ddd9c33d8fd451a1f5458b4e41d4f9f5da7deb8347bdde543635e1fd95",
   "events": [
     {
       "name": "session.started",
@@ -28244,9 +28275,9 @@
   ],
   "schema": "sonder-runtime-document-reference-v1",
   "schemas": {
-    "catalog_digest": "df7ae25b183aba3328f7c359214d5e9b1bbbe165180efe550cb9aefa053125ea",
+    "catalog_digest": "c40b260a007bcdbc8f2036717eead25decb67553315fd26d8e94e152b8f17559",
     "client": {
-      "digest": "df7ae25b183aba3328f7c359214d5e9b1bbbe165180efe550cb9aefa053125ea",
+      "digest": "c40b260a007bcdbc8f2036717eead25decb67553315fd26d8e94e152b8f17559",
       "events": [
         {
           "name": "approval.denied",
@@ -29595,6 +29626,7 @@
           "playbook_read",
           "policy_explain",
           "post_to_board",
+          "prediction_reprompt_status",
           "preferences_status",
           "process_list",
           "process_memory_risk_inspect",
@@ -30609,6 +30641,11 @@
             "name": "post_to_board",
             "schema_available": true,
             "summary": "Post a peer-to-peer coordination message (with optional @handle mentions) to the run board."
+          },
+          {
+            "name": "prediction_reprompt_status",
+            "schema_available": true,
+            "summary": "Return read-only, non-probing, content-free prediction, KV-prefix hook, RePrompt hook, and W2 bundle status (sonder.runtime.prediction_reprompt_status/1). Zero GPU/network probes, zero raw paths or prompts."
           },
           {
             "name": "preferences_status",
@@ -37692,6 +37729,17 @@
             "type": "object"
           },
           "name": "post_to_board"
+        },
+        {
+          "description": "Return read-only, non-probing, content-free prediction, KV-prefix hook, RePrompt hook, and W2 bundle status (sonder.runtime.prediction_reprompt_status/1). Zero GPU/network probes, zero raw paths or prompts.",
+          "effects": [],
+          "execution_class": "unknown",
+          "input_schema": {
+            "properties": {},
+            "title": "prediction_reprompt_statusArguments",
+            "type": "object"
+          },
+          "name": "prediction_reprompt_status"
         },
         {
           "description": "List learned user preferences that shape future responses.",
@@ -48662,6 +48710,15 @@
           "name": "post_to_board"
         },
         {
+          "description": "Return read-only, non-probing, content-free prediction, KV-prefix hook, RePrompt hook, and W2 bundle status (sonder.runtime.prediction_reprompt_status/1). Zero GPU/network probes, zero raw paths or prompts.",
+          "inputSchema": {
+            "properties": {},
+            "title": "prediction_reprompt_statusArguments",
+            "type": "object"
+          },
+          "name": "prediction_reprompt_status"
+        },
+        {
           "description": "List learned user preferences that shape future responses.",
           "inputSchema": {
             "properties": {
@@ -58814,6 +58871,18 @@
         },
         {
           "function": {
+            "description": "Return read-only, non-probing, content-free prediction, KV-prefix hook, RePrompt hook, and W2 bundle status (sonder.runtime.prediction_reprompt_status/1). Zero GPU/network probes, zero raw paths or prompts.",
+            "name": "prediction_reprompt_status",
+            "parameters": {
+              "properties": {},
+              "title": "prediction_reprompt_statusArguments",
+              "type": "object"
+            }
+          },
+          "type": "function"
+        },
+        {
+          "function": {
             "description": "List learned user preferences that shape future responses.",
             "name": "preferences_status",
             "parameters": {
@@ -68718,6 +68787,15 @@
           "text"
         ],
         "title": "post_to_boardArguments",
+        "type": "object"
+      }
+    },
+    {
+      "description": "Return read-only, non-probing, content-free prediction, KV-prefix hook, RePrompt hook, and W2 bundle status (sonder.runtime.prediction_reprompt_status/1). Zero GPU/network probes, zero raw paths or prompts.",
+      "name": "prediction_reprompt_status",
+      "parameters": {
+        "properties": {},
+        "title": "prediction_reprompt_statusArguments",
         "type": "object"
       }
     },

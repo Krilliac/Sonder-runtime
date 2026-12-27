@@ -643,6 +643,9 @@ class RePromptWakeupService:
         self._cancel_epoch = 0
         self._outbox_seq = 0
         self._steer_seq = 0
+        self._delivered_wakeups_count = 0
+        self._expired_watches_count = 0
+        self._dispatched_hooks_count = 0
         self._bound_facade: Any | None = None
         self._bound_turn_id: str | None = None
 
@@ -1466,6 +1469,63 @@ class RePromptWakeupService:
             "has_gate": False,
             "calibration": None,
         }
+
+    def reprompt_hooks_status_summary(self, *, authorized_scope: Any) -> dict[str, object]:
+        """Return strictly read-only, non-mutating, ``RecipeScope``-authorized hook counters."""
+        try:
+            caller_key = self._normalize_authorized_scope(authorized_scope)
+        except ValueError:
+            return {
+                "status": "unauthorized_scope",
+                "authorized": False,
+                "active_watches": 0,
+                "pending_wakeups": 0,
+                "delivered_wakeups": 0,
+                "expired_watches": 0,
+                "task_dag_nodes": 0,
+                "recipe_count": 0,
+                "dispatched_hooks": 0,
+            }
+        with self._lock:
+            kv_owner_key = self._kv_prefix_hook_recipe_scope_key
+            recipe_engine = self._recipe_engine
+            recipe_scope = getattr(recipe_engine, "scope", None) if recipe_engine is not None else None
+            recipe_owner_key: str | None = None
+            if recipe_scope is not None:
+                key_fn = getattr(recipe_scope, "key", None)
+                if callable(key_fn):
+                    raw_key = key_fn()
+                    if isinstance(raw_key, str):
+                        recipe_owner_key = raw_key
+            if (kv_owner_key is not None and kv_owner_key != caller_key) or (
+                recipe_owner_key is not None and recipe_owner_key != caller_key
+            ):
+                return {
+                    "status": "unauthorized_scope",
+                    "authorized": False,
+                    "active_watches": 0,
+                    "pending_wakeups": 0,
+                    "delivered_wakeups": 0,
+                    "expired_watches": 0,
+                    "task_dag_nodes": 0,
+                    "recipe_count": 0,
+                    "dispatched_hooks": 0,
+                }
+            dag = self._dag
+            dag_nodes = len(dag.nodes) if dag is not None else 0
+            raw_recipe_count = getattr(recipe_engine, "recipe_count", 0) if recipe_engine is not None else 0
+            recipe_count = raw_recipe_count if type(raw_recipe_count) is int and raw_recipe_count >= 0 else 0
+            return {
+                "status": "ok",
+                "authorized": True,
+                "active_watches": len(self._watches),
+                "pending_wakeups": len(self._mailbox),
+                "delivered_wakeups": self._delivered_wakeups_count,
+                "expired_watches": self._expired_watches_count,
+                "task_dag_nodes": dag_nodes,
+                "recipe_count": recipe_count,
+                "dispatched_hooks": self._dispatched_hooks_count,
+            }
 
     def set_kv_prefix_idle_input(
         self,
@@ -3002,6 +3062,8 @@ class RePromptWakeupService:
         self._watches = prospective_watches
         self._watch_mono = prospective_mono
         self._auto_watch_ids.discard(watch_id)
+        if msg.event == "wait.expired":
+            self._expired_watches_count += 1
         return True
 
     def _project_steering(self, facade: Any, turn_id: str, msg: WakeupMessage) -> None:
@@ -3441,6 +3503,8 @@ class RePromptWakeupService:
             self._project_steering(facade, turn_id, msg)
         for msg in emitted:
             self._hooks.dispatch(msg.event, msg.as_dict())
+            with self._lock:
+                self._dispatched_hooks_count += 1
         with self._lock:
             kv_hook = self._kv_prefix_hook
             kv_input = self._kv_prefix_idle_input
@@ -3515,6 +3579,7 @@ class RePromptWakeupService:
             self._mailbox_seq.pop(wakeup_id, None)
             if self._inflight_wakeup_id == wakeup_id:
                 self._inflight_wakeup_id = None
+            self._delivered_wakeups_count += 1
             return True
 
     def release_wakeup(self, wakeup_id: str) -> None:

@@ -183,6 +183,7 @@ _CATEGORY_BY_TOOL = {
     "claim_check": "dev",
     "cloud_models_status": "system",
     "acceleration_status": "system",
+    "prediction_reprompt_status": "system",
     "next_prompt": "system",
     "reprompt_watch": "system",
     "code_infill": "dev",
@@ -472,6 +473,7 @@ _READ_ONLY = frozenset({
     # network, no writes (bootstrap/cloud_models_agent_tools.py).
     "cloud_models_status",
     "acceleration_status",
+    "prediction_reprompt_status",
     # Predicts redacted next follow-up prompts from recent context without
     # mutating stored transitions (bootstrap/next_prompt_agent_tools.py).
     "next_prompt",
@@ -596,6 +598,7 @@ _UNREGISTERED_BRANCH_WORK = {
     "/watch": "watch_mutate",
     "/hooks": "hooks_mutate",
     "/prewarm": "prewarm_status",
+    "/prediction": "prediction_status",
     "/goal": "goal",
     "/goals": "goal",
     # The persistent autonomy command is native (its lifecycle calls are not
@@ -1227,7 +1230,7 @@ READ_STAND_INS = frozenset({
     "selfmod_status", "goal_status", "training_status",
     "memory_candidates_preview", "promotions_preview",
     "next_prompt_status", "reprompt_status", "watch_status",
-    "hooks_read", "prewarm_status",
+    "hooks_read", "prewarm_status", "prediction_status",
 })
 
 _STATUS_FORMS = ("", "status", "list", "show")
@@ -1330,10 +1333,12 @@ def narrow_branch_tools(cmd, argument, tools):
         return ("reprompt_status",)
     if command == "/watch" and action in ("", "status", "json", "help", "?"):
         return ("watch_status",)
-    if command == "/hooks" and action in ("", "list", "explain", "help", "?"):
+    if command == "/hooks" and action in ("", "list", "explain", "status", "help", "?"):
         return ("hooks_read",)
     if command == "/prewarm":
         return ("prewarm_status",)
+    if command == "/prediction":
+        return ("prediction_status",)
     if command in ("/goal", "/goals") and action in _GOAL_READ_ACTIONS:
         return ("goal_status",)
     if command in ("/training", "/weighttraining") and action in _TRAINING_READ_ACTIONS:

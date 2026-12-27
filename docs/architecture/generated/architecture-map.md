@@ -9,8 +9,8 @@ Authority: `docs/architecture/SONDER-MASTER-IMPLEMENTATION-SPEC.md`
 | Layer | Python files |
 |---|---:|
 | `adapters` | 572 |
-| `application` | 482 |
-| `bootstrap` | 109 |
+| `application` | 483 |
+| `bootstrap` | 111 |
 | `domain` | 365 |
 | `interfaces` | 104 |
 | `platform` | 63 |

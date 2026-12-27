@@ -2972,7 +2972,10 @@ class SonderInferenceGateway(OpenAICompatibleGateway):
         self._transport_seams = (transport, get_transport)
         self._raw_post_transport = raw_post_transport
         self._kv_prefix_revocations_emitted = 0
+        self._kv_prefix_revocations_http_200 = 0
+        self._kv_prefix_revocations_failed = 0
         self._kv_prefix_last_revoke_generation = 0
+        self._kv_prefix_last_attempted_generation = 0
         self._workers: dict[str, tuple[tuple, SonderInferenceGateway]] = {}
         self._inflight: dict[str, int] = {}
         # Calls in flight on this endpoint when it serves alone (no placement).
@@ -3443,6 +3446,17 @@ class SonderInferenceGateway(OpenAICompatibleGateway):
                 "last_revoke_generation": self._kv_prefix_last_revoke_generation,
             }
 
+    def kv_prefix_revoke_detailed_stats(self) -> dict[str, int]:
+        """Return content-free success/failure counters for ``kv_prefix_revoke/1`` attempts."""
+        with self._lock:
+            total = self._kv_prefix_revocations_http_200 + self._kv_prefix_revocations_failed
+            return {
+                "revocations_emitted": total,
+                "revocations_http_200": self._kv_prefix_revocations_http_200,
+                "revocations_failed": self._kv_prefix_revocations_failed,
+                "last_revoke_generation": self._kv_prefix_last_attempted_generation if total > 0 else 0,
+            }
+
     def revoke_kv_prefix_hint(
         self,
         *,
@@ -3521,13 +3535,24 @@ class SonderInferenceGateway(OpenAICompatibleGateway):
                         "POST", url, headers, body, bounded_timeout, RESPONSE_BODY_LIMIT,
                     )
         except Exception:  # noqa: BLE001 - never block foreground shutdown on refused loopback
+            with self._lock:
+                self._kv_prefix_revocations_failed += 1
+                if minimum_generation > self._kv_prefix_last_attempted_generation:
+                    self._kv_prefix_last_attempted_generation = minimum_generation
             return False
         if error_headers is None and type(status) is int and 200 <= status < 300:
             with self._lock:
                 self._kv_prefix_revocations_emitted += 1
+                self._kv_prefix_revocations_http_200 += 1
                 if minimum_generation > self._kv_prefix_last_revoke_generation:
                     self._kv_prefix_last_revoke_generation = minimum_generation
+                if minimum_generation > self._kv_prefix_last_attempted_generation:
+                    self._kv_prefix_last_attempted_generation = minimum_generation
             return True
+        with self._lock:
+            self._kv_prefix_revocations_failed += 1
+            if minimum_generation > self._kv_prefix_last_attempted_generation:
+                self._kv_prefix_last_attempted_generation = minimum_generation
         return False
 
     def health(

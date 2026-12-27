@@ -90,6 +90,35 @@ def revoke_kv_prefix_hint(
         return False
 
 
+def get_kv_prefix_revoke_stats(
+    *,
+    gateway: object | None = None,
+    owner: object | None = None,
+) -> dict[str, int]:
+    """Read content-free KV prefix revoke stats from active ``SonderInferenceGateway``."""
+    try:
+        active_gw: Any = gateway
+        if active_gw is None:
+            active_gw = resolve_active_sonder_inference_gateway(owner)
+        if active_gw is None:
+            active_gw = get_kv_prefix_gateway()
+        if hasattr(active_gw, "kv_prefix_revoke_stats"):
+            raw = active_gw.kv_prefix_revoke_stats()
+            if isinstance(raw, Mapping):
+                emitted = raw.get("kv_prefix_revocations_emitted")
+                last_gen = raw.get("last_revoke_generation")
+                return {
+                    "kv_prefix_revocations_emitted": emitted if type(emitted) is int and emitted >= 0 else 0,
+                    "last_revoke_generation": last_gen if type(last_gen) is int and last_gen >= 0 else 0,
+                }
+    except Exception:  # noqa: BLE001 - non-probing status must stay resilient
+        pass
+    return {
+        "kv_prefix_revocations_emitted": 0,
+        "last_revoke_generation": 0,
+    }
+
+
 def cached_npu_status_snapshot() -> dict[str, object]:
     """Build a strictly non-probing cached NPU state dict without hardware detection."""
     try:
@@ -246,6 +275,10 @@ def collect_acceleration_status(
     pool: object | None = None,
     npu_state: Mapping[str, object] | None = None,
     training_active: bool | None = None,
+    observatory_producer: object | None = None,
+    session_id: str | None = None,
+    run_id: str | None = None,
+    correlation_id: str | None = None,
 ) -> dict[str, object]:
     """Collect a complete read-only, content-free acceleration status report."""
     prewarm_raw: Mapping[str, object] | None = None
@@ -293,7 +326,7 @@ def collect_acceleration_status(
         except Exception:  # noqa: BLE001 - diagnostics must stay resilient
             pool_lines = []
 
-    return build_acceleration_status(
+    report = build_acceleration_status(
         prewarm=prewarm_raw,
         scheduler=default_w2_scheduler_snapshot(scheduler, training_active=training_active),
         prepacker=prepacker_raw,
@@ -301,6 +334,18 @@ def collect_acceleration_status(
         npu_diagnostics_line=npu_line,
         pool_capability_lines=pool_lines,
     )
+    if observatory_producer is not None and hasattr(observatory_producer, "emit_acceleration_status"):
+        try:
+            producer_any: Any = observatory_producer
+            producer_any.emit_acceleration_status(
+                report,
+                session_id=session_id,
+                run_id=run_id,
+                correlation_id=correlation_id,
+            )
+        except Exception:  # noqa: BLE001 - observability must never break read-only status
+            pass
+    return report
 
 
 __all__ = [
@@ -309,6 +354,7 @@ __all__ = [
     "collect_acceleration_status",
     "default_w2_scheduler_snapshot",
     "get_kv_prefix_gateway",
+    "get_kv_prefix_revoke_stats",
     "resolve_active_sonder_inference_gateway",
     "revoke_kv_prefix_hint",
 ]

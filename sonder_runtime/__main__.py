@@ -918,6 +918,10 @@ def cmd_doctor(args) -> int:
         accel_report = sonder_doctor.acceleration_status_summary(
             pool=_ollama_pool.configured_pool(),
         )
+    show_prediction = bool(getattr(args, "prediction", False))
+    pred_report: dict[str, object] | None = None
+    if show_prediction:
+        pred_report = sonder_doctor.prediction_reprompt_status_summary()
     if args.json:
         from sonder_runtime.bootstrap.operator_surfaces import scrub_refresh_results
         if not (args.skip_inference or args.skip_ollama):
@@ -937,6 +941,12 @@ def cmd_doctor(args) -> int:
             }
         if accel_report is not None:
             report = {**report, "acceleration": accel_report}
+        if pred_report is not None:
+            report = {
+                **report,
+                "prediction_reprompt": pred_report,
+                "build_grant_coverage": sonder_doctor.build_grant_coverage_summary(None, "", "", None),
+            }
         if show_fix_hints:
             report = {
                 **report,
@@ -970,6 +980,13 @@ def cmd_doctor(args) -> int:
 
             print()
             print(format_acceleration_status(accel_report, as_json=False))
+        if pred_report is not None:
+            from sonder_runtime.application.observability.prediction_reprompt_status import (
+                format_prediction_reprompt_status,
+            )
+
+            print()
+            print(format_prediction_reprompt_status(pred_report, as_json=False))
         if show_fix_hints:
             print()
             print(render_fix_hints(report, redact=redact_fn))
@@ -1101,6 +1118,20 @@ def cmd_status(args) -> int:
             payload["acceleration"] = accel_report
         else:
             print(format_acceleration_status(accel_report, as_json=False))
+            return 0
+    if getattr(args, "prediction", False):
+        from sonder_runtime.application.observability.prediction_reprompt_status import (
+            format_prediction_reprompt_status,
+        )
+        from sonder_runtime.bootstrap.prediction_reprompt_status import (
+            collect_prediction_reprompt_status,
+        )
+
+        pred_report = collect_prediction_reprompt_status()
+        if args.json:
+            payload["prediction_reprompt"] = pred_report
+        else:
+            print(format_prediction_reprompt_status(pred_report, as_json=False))
             return 0
     _emit(payload, as_json=args.json)
     return 0
@@ -3171,6 +3202,10 @@ def build_parser() -> argparse.ArgumentParser:
         help="include read-only, content-free prewarm/CCD/iGPU/prepacker/SI/NPU acceleration status",
     )
     p.add_argument(
+        "--prediction", action="store_true",
+        help="include read-only, content-free prediction/KV-hook/RePrompt/W2 bundle status",
+    )
+    p.add_argument(
         "--alert", action="store_true",
         help="notify on failed checks and watched scheduled jobs that missed "
              "their window ([health_alerts]); writes the rate-limit state file",
@@ -3197,6 +3232,11 @@ def build_parser() -> argparse.ArgumentParser:
         "--acceleration",
         action="store_true",
         help="include read-only, content-free prewarm/CCD/iGPU/prepacker/SI/NPU acceleration status",
+    )
+    p.add_argument(
+        "--prediction",
+        action="store_true",
+        help="include read-only, content-free prediction/KV-hook/RePrompt/W2 bundle status",
     )
     p.set_defaults(func=cmd_status)
 

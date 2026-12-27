@@ -58,6 +58,7 @@ def run_acceleration_status(
     pool: object | None = None,
     npu_state: Mapping[str, object] | None = None,
     training_active: bool | None = None,
+    observatory_producer: object | None = None,
 ) -> dict[str, object]:
     """Collect a closed, content-free ``sonder.runtime.acceleration_status/1`` report."""
     return collect_acceleration_status(
@@ -70,6 +71,7 @@ def run_acceleration_status(
         pool=pool,
         npu_state=npu_state,
         training_active=training_active,
+        observatory_producer=observatory_producer,
     )
 
 
@@ -84,6 +86,7 @@ def register(
     scheduler: object | None = None,
     gateway: object | None = None,
     pool: object | None = None,
+    observatory_producer: object | None = None,
 ) -> None:
     """Register read-only ``acceleration_status`` without probing devices or network."""
 
@@ -100,6 +103,7 @@ def register(
             scheduler=scheduler,
             gateway=eff_gateway,
             pool=eff_pool,
+            observatory_producer=observatory_producer,
         )
         output = json.dumps(payload, sort_keys=True, ensure_ascii=True, allow_nan=False)
         if record is not None:

@@ -447,6 +447,7 @@ sonder_runtime/application/model_gateway/__init__.py
 sonder_runtime/application/model_gateway/health_and_roles.py
 sonder_runtime/application/observability/__init__.py
 sonder_runtime/application/observability/acceleration_status.py
+sonder_runtime/application/observability/prediction_reprompt_status.py
 sonder_runtime/application/operations/__init__.py
 sonder_runtime/application/operations/admission_gate.py
 sonder_runtime/application/operations/durable_repair.py
@@ -664,6 +665,8 @@ sonder_runtime/bootstrap/managed_http.py
 sonder_runtime/bootstrap/mcp_lane_notifications.py
 sonder_runtime/bootstrap/model_gateways.py
 sonder_runtime/bootstrap/next_prompt_agent_tools.py
+sonder_runtime/bootstrap/prediction_reprompt_agent_tools.py
+sonder_runtime/bootstrap/prediction_reprompt_status.py
 sonder_runtime/bootstrap/operator_surfaces.py
 sonder_runtime/bootstrap/operator_ux.py
 sonder_runtime/bootstrap/pool_wiring.py

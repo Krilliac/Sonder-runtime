@@ -42,6 +42,7 @@ from sonder_runtime.domain.next_prompt import (
     MarkovTransitionModel,
     PromptPrediction,
     TurnContext,
+    classify_intent,
     has_credential_assignment,
     merge_and_dedupe,
     normalize_half_life_days,
@@ -128,6 +129,10 @@ class NextPromptService:
         self._p5_states: OrderedDict[str, _ScopeState] = OrderedDict()
         self._p5_save_lock = threading.Lock()
         self._planner_lock = threading.RLock()
+        self._top1_hits = 0
+        self._top1_misses = 0
+        self._stale_revokes = 0
+        self._pending_top1_by_scope: dict[str, tuple[str, str]] = {}
 
     @property
     def _p5_by_scope(self) -> dict[str, P5TargetPredictor]:
@@ -194,6 +199,25 @@ class NextPromptService:
             return cast(ContextManager[object], locker(scope_id))
         return nullcontext()
 
+    def invalidate_pending_prediction(self, scope_id: str) -> bool:
+        """Drop an unobserved pending top-1 prediction for ``scope_id`` and record stale revoke."""
+        with self._planner_lock:
+            if scope_id in self._pending_top1_by_scope:
+                self._pending_top1_by_scope.pop(scope_id, None)
+                self._stale_revokes += 1
+                return True
+        return False
+
+    def _record_pending_top1(self, scope_id: str, kind: str, label: str) -> None:
+        if not label:
+            return
+        with self._planner_lock:
+            if scope_id not in self._pending_top1_by_scope and len(self._pending_top1_by_scope) >= self._max_p5_scopes:
+                oldest = next(iter(self._pending_top1_by_scope))
+                self._pending_top1_by_scope.pop(oldest, None)
+                self._stale_revokes += 1
+            self._pending_top1_by_scope[scope_id] = (kind, label)
+
     def _evict_if_needed_locked(self, *, protect: str = "") -> None:
         """Evict the oldest idle scope; never evict one with an in-flight save."""
         if len(self._p5_states) < self._max_p5_scopes:
@@ -207,6 +231,8 @@ class NextPromptService:
             if state.in_flight_saves > 0:
                 continue
             del self._p5_states[candidate]
+            if self._pending_top1_by_scope.pop(candidate, None) is not None:
+                self._stale_revokes += 1
 
     def _trim_p5_states_locked(self) -> None:
         """Post-unpin LRU trim so tracked scopes return to ``<= _max_p5_scopes`` (S-03)."""
@@ -698,6 +724,8 @@ class NextPromptService:
                 existing.predictor = predictor
                 if not preserve_context:
                     existing.context = ()
+                    if self._pending_top1_by_scope.pop(eff_scope, None) is not None:
+                        self._stale_revokes += 1
                 self._p5_states.move_to_end(eff_scope)
             else:
                 self._evict_if_needed_locked(protect=eff_scope)
@@ -791,6 +819,7 @@ class NextPromptService:
             proactive_allowed=bool(agrees and not cold and plan.prefetch is not None),
             source="P4",
         )
+        self._record_pending_top1(scope_id, "action", str(plan.action or ""))
         summary = forecast_summary(plan, signal=sig, cold=cold)
         return p4_signal, summary
 
@@ -804,6 +833,53 @@ class NextPromptService:
             return True
         scrubbed = self._redactor(text)
         return scrubbed == text and REDACTED not in scrubbed
+
+    def prediction_status_summary(
+        self,
+        *,
+        calibration_gate: object | None = None,
+    ) -> dict[str, object]:
+        """Return strictly read-only, non-mutating, content-free prediction stats."""
+        with self._planner_lock:
+            hits = self._top1_hits
+            misses = self._top1_misses
+            stale = self._stale_revokes
+            p6_enabled = self._enable_p6
+        scored = hits + misses
+        total = scored
+        hit_rate: float | None = round(hits / scored, 6) if scored > 0 else None
+        p4_armed = False
+        p4_lcb: float | None = None
+        fdr_ub: float | None = None
+        scope_prefix: str | None = None
+        if calibration_gate is not None:
+            peek_fn = getattr(calibration_gate, "peek_status", None)
+            if callable(peek_fn):
+                raw_cal = peek_fn()
+                if isinstance(raw_cal, dict):
+                    p4_armed = raw_cal.get("armed") is True
+                    raw_lcb = raw_cal.get("lower_bound")
+                    if isinstance(raw_lcb, (int, float)) and not isinstance(raw_lcb, bool):
+                        p4_lcb = float(raw_lcb)
+                    raw_fdr = raw_cal.get("fdr_upper_bound")
+                    if isinstance(raw_fdr, (int, float)) and not isinstance(raw_fdr, bool):
+                        fdr_ub = float(raw_fdr)
+                    raw_pfx = raw_cal.get("scope_sha256_prefix")
+                    if isinstance(raw_pfx, str):
+                        scope_prefix = raw_pfx
+        return {
+            "status": "ok" if self._store is not None else "disabled",
+            "p6_passive_enabled": p6_enabled,
+            "total_observations": total,
+            "top1_hits": hits,
+            "top1_misses": misses,
+            "stale_revokes": stale,
+            "hit_rate": hit_rate,
+            "p4_armed": p4_armed,
+            "p4_wilson_lcb": p4_lcb,
+            "fdr_upper_bound": fdr_ub,
+            "scope_sha256_prefix": scope_prefix,
+        }
 
     def predict(
         self,
@@ -867,6 +943,8 @@ class NextPromptService:
         ][:cap]
         if filtered:
             top = filtered[0]
+            if top.intent:
+                self._record_pending_top1(scope_id, "intent", top.intent)
             preview = predict_chain_next(
                 top,
                 model,
@@ -966,6 +1044,24 @@ class NextPromptService:
             scope_id=scope_id,
         )
         if recorded:
+            with self._planner_lock:
+                pending = self._pending_top1_by_scope.pop(scope_id, None)
+                if pending is not None:
+                    kind, expected_label = pending
+                    if kind == "action":
+                        if isinstance(observed_action, str) and observed_action in EXTENDED_ACTIONS:
+                            if observed_action == expected_label:
+                                self._top1_hits += 1
+                            else:
+                                self._top1_misses += 1
+                        else:
+                            self._stale_revokes += 1
+                    else:
+                        actual_intent = classify_intent(safe_prompt)
+                        if actual_intent == expected_label:
+                            self._top1_hits += 1
+                        else:
+                            self._top1_misses += 1
             self._store.save(model)
             if isinstance(observed_action, str) and observed_action in EXTENDED_ACTIONS:
                 frontier = (
