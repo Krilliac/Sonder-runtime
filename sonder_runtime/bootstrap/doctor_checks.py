@@ -16,6 +16,8 @@ from typing import Any
 logger = logging.getLogger(__name__)
 
 REPROMPT_PREDICTION_DOCTOR_SCHEMA = "sonder.runtime.reprompt_prediction_doctor/1"
+CPU_PLAYGROUND_READINESS_SCHEMA = "sonder.runtime.cpu_playground_readiness/1"
+_MAX_CPU_PLAYGROUND_HEALTH_BYTES = 262_144
 
 
 def bounded_join(items: Sequence[str], *, limit: int = 8) -> str:
@@ -438,9 +440,243 @@ def reprompt_prediction_doctor_summary(
     return summary
 
 
+def _scrub_doctor_dict(payload: dict[str, object]) -> dict[str, object]:
+    from sonder_runtime.application.observability.prediction_reprompt_status import (
+        scrub_doctor_payload,
+    )
+
+    scrubbed: object = scrub_doctor_payload(payload)
+    if isinstance(scrubbed, Mapping):
+        return {str(k): v for k, v in scrubbed.items()}
+    return {}
+
+
+def _extract_gpu_spilled(document: Mapping[str, object]) -> bool:
+    """Return ``True`` if any SI ``gpu_memory.spilled`` flag is strictly ``True``."""
+    top_gpu = document.get("gpu_memory")
+    if isinstance(top_gpu, Mapping) and top_gpu.get("spilled") is True:
+        return True
+    runtime_obj = document.get("runtime")
+    if isinstance(runtime_obj, Mapping):
+        rt_gpu = runtime_obj.get("gpu_memory")
+        if isinstance(rt_gpu, Mapping) and rt_gpu.get("spilled") is True:
+            return True
+    backends = document.get("backends")
+    if isinstance(backends, list):
+        for entry in backends:
+            if not isinstance(entry, Mapping):
+                continue
+            rt = entry.get("runtime")
+            if not isinstance(rt, Mapping):
+                continue
+            gpu_mem = rt.get("gpu_memory")
+            if isinstance(gpu_mem, Mapping) and gpu_mem.get("spilled") is True:
+                return True
+    return False
+
+
+def _empty_cpu_playground_report(
+    *,
+    status: str,
+    verdict: str,
+    source: str,
+) -> dict[str, object]:
+    return _scrub_doctor_dict(
+        {
+            "schema": CPU_PLAYGROUND_READINESS_SCHEMA,
+            "status": status,
+            "coexistence_verdict": verdict,
+            "ready": False,
+            "cpu_only_policy": False,
+            "gpu_spilled": False,
+            "zero_gpu_safe": False,
+            "resident_models": 0,
+            "fused_q4_cpu_moe_swiglu": None,
+            "cplm_max_pointer_key_bytes": None,
+            "cplm_resident_payload_bytes": None,
+            "source": source,
+        }
+    )
+
+
+def probe_cpu_playground_readiness(
+    *,
+    base_url: str | None = None,
+    health_payload: Mapping[str, object] | None = None,
+    timeout_seconds: float = 2.0,
+) -> dict[str, object]:
+    """Strictly opt-in zero-GPU readiness probe for a local CPU playground.
+
+    Never defaults to any port and never performs network I/O unless an explicit
+    loopback-only ``http://`` ``base_url`` is supplied (with ``health_payload``
+    omitted). Ambient HTTP proxies and redirects are disabled.
+    """
+    from sonder_runtime.adapters.inference.sonder_inference_gateway import (
+        fetch_loopback_json_health,
+        parse_cplm_max_pointer_key_bytes,
+        parse_cplm_resident_payload_bytes,
+        parse_fused_q4_cpu_moe_swiglu,
+    )
+
+    doc: Mapping[str, object]
+    source: str
+    if health_payload is not None:
+        if not isinstance(health_payload, Mapping):
+            return _empty_cpu_playground_report(
+                status="malformed_health",
+                verdict="malformed_health",
+                source="supplied",
+            )
+        doc = health_payload
+        source = "supplied"
+    elif base_url is not None:
+        if not isinstance(base_url, str) or not base_url.strip():
+            return _empty_cpu_playground_report(
+                status="unconfigured",
+                verdict="unconfigured",
+                source="none",
+            )
+        fetch_status, fetched = fetch_loopback_json_health(
+            base_url,
+            timeout_seconds=timeout_seconds,
+            max_bytes=_MAX_CPU_PLAYGROUND_HEALTH_BYTES,
+        )
+        if fetch_status != "ok" or fetched is None:
+            return _empty_cpu_playground_report(
+                status=fetch_status,
+                verdict=fetch_status,
+                source="none" if fetch_status == "refused_non_loopback" else "loopback_http",
+            )
+        doc = fetched
+        source = "loopback_http"
+    else:
+        return _empty_cpu_playground_report(
+            status="unconfigured",
+            verdict="unconfigured",
+            source="none",
+        )
+
+    ready = doc.get("status") == "ready"
+    cpu_only_policy = doc.get("device_policy") == "cpu-only"
+    gpu_spilled = _extract_gpu_spilled(doc)
+    zero_gpu_safe = bool(cpu_only_policy and not gpu_spilled)
+    q4_moe_proj = parse_fused_q4_cpu_moe_swiglu(doc)
+    cplm_ptr_bytes = parse_cplm_max_pointer_key_bytes(doc)
+    cplm_res_bytes = parse_cplm_resident_payload_bytes(doc)
+    models_raw = doc.get("models")
+    resident_models = (
+        sum(
+            1
+            for item in models_raw
+            if isinstance(item, Mapping) and item.get("resident") is True
+        )
+        if isinstance(models_raw, list)
+        else 0
+    )
+    if gpu_spilled:
+        coexistence_verdict = "gpu_spill_detected"
+    elif not cpu_only_policy:
+        coexistence_verdict = "not_cpu_only"
+    elif ready and zero_gpu_safe and resident_models >= 1:
+        coexistence_verdict = "ready_zero_gpu"
+    else:
+        coexistence_verdict = "starting_or_no_resident_model"
+
+    status = "ok" if coexistence_verdict == "ready_zero_gpu" else "degraded"
+    return _scrub_doctor_dict(
+        {
+            "schema": CPU_PLAYGROUND_READINESS_SCHEMA,
+            "status": status,
+            "coexistence_verdict": coexistence_verdict,
+            "ready": ready,
+            "cpu_only_policy": cpu_only_policy,
+            "gpu_spilled": gpu_spilled,
+            "zero_gpu_safe": zero_gpu_safe,
+            "resident_models": resident_models,
+            "fused_q4_cpu_moe_swiglu": q4_moe_proj.to_dict() if q4_moe_proj is not None else None,
+            "cplm_max_pointer_key_bytes": cplm_ptr_bytes,
+            "cplm_resident_payload_bytes": cplm_res_bytes,
+            "source": source,
+        }
+    )
+
+
+def probe_si_capabilities_doctor_summary(
+    *,
+    gateway: object | None = None,
+    owner: object | None = None,
+    model: str | None = None,
+    capabilities: Sequence[str] | None = None,
+    timeout_seconds: float = 10.0,
+    force: bool = False,
+) -> dict[str, object]:
+    """Explicitly opt-in active Sonder Inference capability probe summary for doctor.
+
+    Never invoked automatically unless the caller passes ``--probe-si-capabilities``.
+    """
+    from sonder_runtime.adapters.inference.sonder_inference_gateway import (
+        SonderInferenceGateway,
+    )
+    from sonder_runtime.adapters.inference.sonder_inference_probe import (
+        CapabilityProbeResult,
+    )
+    from sonder_runtime.bootstrap.acceleration_status import (
+        resolve_active_sonder_inference_gateway,
+    )
+
+    active_gw = (
+        gateway
+        if gateway is not None
+        else resolve_active_sonder_inference_gateway(owner)
+    )
+    if not isinstance(active_gw, SonderInferenceGateway):
+        return _scrub_doctor_dict(
+            {
+                "status": "unavailable",
+                "results": {},
+                "reason": "gateway_unavailable",
+            }
+        )
+    try:
+        raw_results = active_gw.probe_active_capabilities(
+            model=model,
+            timeout_seconds=timeout_seconds,
+            force=force,
+            capabilities=capabilities,
+        )
+    except (OSError, ValueError, TypeError, RuntimeError) as exc:
+        return _scrub_doctor_dict(
+            {
+                "status": "error",
+                "results": {},
+                "reason": type(exc).__name__,
+            }
+        )
+    serialized: dict[str, object] = {}
+    for name, item in raw_results.items():
+        if isinstance(item, CapabilityProbeResult):
+            serialized[str(name)] = {
+                "capability": item.capability,
+                "advertised": item.advertised,
+                "supported": item.supported,
+                "reason_code": item.reason_code,
+                "dimensions": item.dimensions,
+            }
+    return _scrub_doctor_dict(
+        {
+            "status": "ok",
+            "results": serialized,
+            "reason": "",
+        }
+    )
+
+
 __all__ = [
+    "CPU_PLAYGROUND_READINESS_SCHEMA",
     "REPROMPT_PREDICTION_DOCTOR_SCHEMA",
     "bounded_join",
+    "probe_cpu_playground_readiness",
+    "probe_si_capabilities_doctor_summary",
     "reprompt_prediction_doctor_summary",
     "summarize_inference_node_diagnostics",
     "summarize_memory_quality",

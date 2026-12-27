@@ -925,6 +925,17 @@ def cmd_doctor(args) -> int:
         pred_doctor = sonder_doctor.reprompt_prediction_doctor_summary()
         raw_pred_report = pred_doctor.get("prediction_reprompt_status")
         pred_report = raw_pred_report if isinstance(raw_pred_report, dict) else None
+    cpu_playground_url = getattr(args, "cpu_playground_url", None)
+    cpu_playground_report: dict[str, object] | None = None
+    if cpu_playground_url is not None:
+        from sonder_runtime.bootstrap.doctor_checks import probe_cpu_playground_readiness
+
+        cpu_playground_report = probe_cpu_playground_readiness(base_url=cpu_playground_url)
+    si_cap_probe_report: dict[str, object] | None = None
+    if bool(getattr(args, "probe_si_capabilities", False)):
+        from sonder_runtime.bootstrap.doctor_checks import probe_si_capabilities_doctor_summary
+
+        si_cap_probe_report = probe_si_capabilities_doctor_summary()
     if args.json:
         from sonder_runtime.bootstrap.operator_surfaces import scrub_refresh_results
         if not (args.skip_inference or args.skip_ollama):
@@ -953,6 +964,14 @@ def cmd_doctor(args) -> int:
                 "reprompt_prediction_diagnostics": scrub_doctor_payload(pred_doctor),
                 "build_grant_coverage": sonder_doctor.build_grant_coverage_summary(None, "", "", None),
             }
+        if cpu_playground_report is not None:
+            from sonder_runtime.bootstrap.doctor_formatting import scrub_doctor_payload
+
+            report = {**report, "cpu_playground": scrub_doctor_payload(cpu_playground_report)}
+        if si_cap_probe_report is not None:
+            from sonder_runtime.bootstrap.doctor_formatting import scrub_doctor_payload
+
+            report = {**report, "si_capability_probes": scrub_doctor_payload(si_cap_probe_report)}
         if show_fix_hints:
             report = {
                 **report,
@@ -993,6 +1012,31 @@ def cmd_doctor(args) -> int:
 
             print()
             print(format_reprompt_prediction_doctor_summary(pred_doctor, as_json=False))
+        if cpu_playground_report is not None:
+            from sonder_runtime.bootstrap.doctor_formatting import (
+                format_cpu_playground_readiness,
+            )
+
+            print()
+            print(format_cpu_playground_readiness(cpu_playground_report, as_json=False))
+        if si_cap_probe_report is not None:
+            from sonder_runtime.application.observability.prediction_reprompt_status import (
+                scrub_doctor_text,
+            )
+
+            print()
+            print(
+                scrub_doctor_text(
+                    "SI Capability Probes: status=%s reason=%s count=%s"
+                    % (
+                        si_cap_probe_report.get("status", "unknown"),
+                        si_cap_probe_report.get("reason", ""),
+                        len(si_cap_probe_report.get("results", {}))
+                        if isinstance(si_cap_probe_report.get("results"), dict)
+                        else 0,
+                    )
+                )
+            )
         if show_fix_hints:
             print()
             print(render_fix_hints(report, redact=redact_fn))
@@ -3210,6 +3254,14 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument(
         "--prediction", action="store_true",
         help="include read-only, content-free prediction/KV-hook/RePrompt/W2 bundle status",
+    )
+    p.add_argument(
+        "--cpu-playground-url", metavar="URL", default=None,
+        help="opt in to probing an explicit loopback-only http:// URL for zero-GPU CPU playground readiness",
+    )
+    p.add_argument(
+        "--probe-si-capabilities", action="store_true",
+        help="opt in to active Sonder Inference capability probing (never runs by default)",
     )
     p.add_argument(
         "--alert", action="store_true",

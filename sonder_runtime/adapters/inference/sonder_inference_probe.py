@@ -850,6 +850,31 @@ class SonderInferenceProtocolProbe:
         self._check_identity()
         return result
 
+    def probe_single_capability(
+        self,
+        capability: str,
+        *,
+        timeout_seconds: float = 30.0,
+        force: bool = False,
+    ) -> CapabilityProbeResult:
+        """Probe one named capability with identity verification."""
+        if capability == "embeddings":
+            result = self.probe_embeddings(timeout_seconds=timeout_seconds, force=force)
+        elif capability == "structured_output":
+            result = self.probe_structured_output(timeout_seconds=timeout_seconds, force=force)
+        elif capability == "logprobs":
+            result = self.probe_logprobs(timeout_seconds=timeout_seconds, force=force)
+        elif capability == "tool_calling":
+            self._begin_session(timeout_seconds)
+            result = self._run_tool_calling_probe(timeout_seconds=timeout_seconds, force=force)
+            self._check_identity()
+        else:
+            raise ValueError(f"unsupported capability probe: {capability!r}")
+        if self._identity_changed:
+            raise ValueError("backend identity changed during protocol probe")
+        self._last_capability_probes[capability] = result
+        return result
+
     def probe_capabilities(
         self, *, timeout_seconds: float = 30.0, force: bool = False,
     ) -> dict[str, CapabilityProbeResult]:

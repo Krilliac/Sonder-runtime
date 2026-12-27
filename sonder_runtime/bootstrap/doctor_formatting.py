@@ -353,6 +353,24 @@ def format_reprompt_prediction_doctor_summary(
         cplm_q8_bytes = si_decode_raw.get("cplm_q8_projection_bytes")
         if type(cplm_q8_bytes) is int and cplm_q8_bytes >= 0:
             decode_parts.append("cplm_q8_bytes=%s" % (cplm_q8_bytes,))
+        cplm_ptr_bytes = si_decode_raw.get("cplm_max_pointer_key_bytes")
+        if type(cplm_ptr_bytes) is int and 0 <= cplm_ptr_bytes <= ((1 << 53) - 1):
+            decode_parts.append("cplm_ptr_bytes=%s" % (cplm_ptr_bytes,))
+        cplm_res_bytes = si_decode_raw.get("cplm_resident_payload_bytes")
+        if type(cplm_res_bytes) is int and 0 <= cplm_res_bytes <= ((1 << 53) - 1):
+            decode_parts.append("cplm_lex_bytes=%s" % (cplm_res_bytes,))
+        q4_moe_raw = si_decode_raw.get("fused_q4_cpu_moe_swiglu")
+        if isinstance(q4_moe_raw, Mapping):
+            q4_state = "on" if q4_moe_raw.get("effective") is True else "off"
+            q4_exec = q4_moe_raw.get("executed")
+            q4_res = q4_moe_raw.get("resident_bytes")
+            if (
+                type(q4_exec) is int and 0 <= q4_exec <= ((1 << 53) - 1)
+                and type(q4_res) is int and 0 <= q4_res <= ((1 << 53) - 1)
+            ):
+                decode_parts.append(
+                    "q4_moe=%s(exec=%s,res_bytes=%s)" % (q4_state, q4_exec, q4_res)
+                )
         est_raw = si_decode_raw.get("batch_planner_estimator")
         if isinstance(est_raw, Mapping):
             est_total = est_raw.get("estimator_total_samples")
@@ -382,12 +400,60 @@ def format_reprompt_prediction_doctor_summary(
     return "\n".join(_scrub_doctor_text(line) for line in lines)
 
 
+def format_cpu_playground_readiness(
+    report: Mapping[str, object],
+    *,
+    as_json: bool = False,
+) -> str:
+    """Render a scrubbed, content-free CPU playground zero-GPU readiness report."""
+    if as_json:
+        safe_payload = scrub_doctor_payload(dict(report))
+        return json.dumps(safe_payload, sort_keys=True, ensure_ascii=True, allow_nan=False)
+    lines = [
+        "CPU playground readiness: verdict=%s status=%s source=%s"
+        % (
+            report.get("coexistence_verdict", "unknown"),
+            report.get("status", "unknown"),
+            report.get("source", "none"),
+        ),
+        "  ready=%s cpu_only_policy=%s gpu_spilled=%s zero_gpu_safe=%s resident_models=%s"
+        % (
+            report.get("ready"),
+            report.get("cpu_only_policy"),
+            report.get("gpu_spilled"),
+            report.get("zero_gpu_safe"),
+            report.get("resident_models"),
+        ),
+    ]
+    extras: list[str] = []
+    cplm_ptr = report.get("cplm_max_pointer_key_bytes")
+    if type(cplm_ptr) is int and 0 <= cplm_ptr <= ((1 << 53) - 1):
+        extras.append("cplm_ptr_bytes=%s" % (cplm_ptr,))
+    cplm_res = report.get("cplm_resident_payload_bytes")
+    if type(cplm_res) is int and 0 <= cplm_res <= ((1 << 53) - 1):
+        extras.append("cplm_lex_bytes=%s" % (cplm_res,))
+    q4_raw = report.get("fused_q4_cpu_moe_swiglu")
+    if isinstance(q4_raw, Mapping):
+        q4_state = "on" if q4_raw.get("effective") is True else "off"
+        q4_exec = q4_raw.get("executed")
+        q4_res = q4_raw.get("resident_bytes")
+        if (
+            type(q4_exec) is int and 0 <= q4_exec <= ((1 << 53) - 1)
+            and type(q4_res) is int and 0 <= q4_res <= ((1 << 53) - 1)
+        ):
+            extras.append("q4_moe=%s(exec=%s,res_bytes=%s)" % (q4_state, q4_exec, q4_res))
+    if extras:
+        lines.append("  " + " ".join(extras))
+    return "\n".join(_scrub_doctor_text(line) for line in lines)
+
+
 __all__ = [
     "STATUS_FAIL",
     "STATUS_OK",
     "STATUS_SKIPPED",
     "STATUS_WARN",
     "collect_fix_hints",
+    "format_cpu_playground_readiness",
     "format_reprompt_prediction_doctor_summary",
     "redact_report",
     "render_fix_hints",

@@ -2300,6 +2300,30 @@ class PrefixCoalescerProjection:
         }
 
 
+@dataclass(frozen=True, slots=True)
+class FusedQ4CpuMoeProjection:
+    """Closed typed projection of SI ``fused_q4_cpu_moe_swiglu`` diagnostics (Wave-15W)."""
+
+    requested: bool
+    effective: bool
+    executed: int
+    resident_bytes: int
+    down_had32: bool | None = None
+    down_encoding: str | None = None
+    fallback_reason: str = ""
+
+    def to_dict(self) -> dict[str, object]:
+        return {
+            "requested": self.requested,
+            "effective": self.effective,
+            "executed": self.executed,
+            "resident_bytes": self.resident_bytes,
+            "down_had32": self.down_had32,
+            "down_encoding": self.down_encoding,
+            "fallback_reason": self.fallback_reason,
+        }
+
+
 def _as_nonneg_int(val: object) -> int | None:
     if type(val) is int and val >= 0:
         return val
@@ -2848,6 +2872,162 @@ def parse_cplm_q8_projection_bytes(
     return _as_nonneg_safe_int(raw.get("q8_projection_bytes"))
 
 
+def parse_cplm_max_pointer_key_bytes(
+    document: Mapping[str, object] | None,
+) -> int | None:
+    """Parse validated non-negative safe int ``cplm.max_pointer_key_bytes`` when present."""
+    raw = _select_decode_diagnostics_field(document, "cplm")
+    if raw is None or "max_pointer_key_bytes" not in raw:
+        return None
+    return _as_nonneg_safe_int(raw.get("max_pointer_key_bytes"))
+
+
+def parse_cplm_resident_payload_bytes(
+    document: Mapping[str, object] | None,
+) -> int | None:
+    """Parse validated non-negative safe int ``cplm.resident_payload_bytes`` when present."""
+    raw = _select_decode_diagnostics_field(document, "cplm")
+    if raw is None or "resident_payload_bytes" not in raw:
+        return None
+    return _as_nonneg_safe_int(raw.get("resident_payload_bytes"))
+
+
+def parse_fused_q4_cpu_moe_swiglu(
+    document: Mapping[str, object] | None,
+) -> FusedQ4CpuMoeProjection | None:
+    """Parse optional SI ``fused_q4_cpu_moe_swiglu`` diagnostics safely (Wave-15W)."""
+    raw = _select_decode_diagnostics_field(document, "fused_q4_cpu_moe_swiglu")
+    if raw is None:
+        return None
+    requested_raw = raw.get("requested")
+    effective_raw = raw.get("effective")
+    if not isinstance(requested_raw, bool) or not isinstance(effective_raw, bool):
+        return None
+    executed = _as_nonneg_safe_int(raw.get("executed"))
+    if executed is None:
+        return None
+    if "resident_bytes" in raw:
+        resident_bytes = _as_nonneg_safe_int(raw.get("resident_bytes"))
+        if resident_bytes is None:
+            return None
+    else:
+        resident_bytes = 0
+    down_had32: bool | None = None
+    if "down_had32" in raw:
+        down_had32_raw = raw.get("down_had32")
+        if down_had32_raw is None:
+            down_had32 = None
+        elif isinstance(down_had32_raw, bool):
+            down_had32 = down_had32_raw
+        else:
+            return None
+    down_enc_raw = raw.get("down_encoding")
+    down_encoding = scrub_doctor_text(down_enc_raw)[:32] if isinstance(down_enc_raw, str) else None
+    reason_raw = raw.get("fallback_reason")
+    fallback_reason = scrub_doctor_text(reason_raw)[:128] if isinstance(reason_raw, str) else ""
+    return FusedQ4CpuMoeProjection(
+        requested=requested_raw,
+        effective=effective_raw,
+        executed=executed,
+        resident_bytes=resident_bytes,
+        down_had32=down_had32,
+        down_encoding=down_encoding,
+        fallback_reason=fallback_reason,
+    )
+
+
+class _NoRedirectHealthHandler(urllib.request.HTTPRedirectHandler):
+    def redirect_request(
+        self,
+        req: urllib.request.Request,
+        fp: Any,
+        code: int,
+        msg: str,
+        headers: Any,
+        newurl: str,
+    ) -> urllib.request.Request | None:
+        return None
+
+
+def fetch_loopback_json_health(
+    base_url: str,
+    *,
+    timeout_seconds: float = 2.0,
+    max_bytes: int = 262_144,
+) -> tuple[str, Mapping[str, object] | None]:
+    """Fetch ``GET <origin>/v1/sonder/health`` strictly from literal loopback HTTP.
+
+    Disables ambient HTTP proxies and redirects. Returns
+    ``(status, document_or_none)`` where ``status`` is one of ``"ok"``,
+    ``"refused_non_loopback"``, ``"unreachable"``, or ``"malformed_health"``.
+    """
+    stripped = base_url.strip()
+    if not stripped:
+        return "refused_non_loopback", None
+    try:
+        parts = urlsplit(stripped)
+        port = parts.port
+    except ValueError:
+        return "refused_non_loopback", None
+    if (
+        parts.scheme != "http"
+        or parts.username is not None
+        or parts.password is not None
+        or parts.query
+        or parts.fragment
+        or parts.path not in ("", "/")
+        or parts.hostname is None
+        or port is None
+    ):
+        return "refused_non_loopback", None
+    raw_host = parts.hostname.lower()
+    if raw_host == "127.0.0.1":
+        safe_host = "127.0.0.1"
+    elif raw_host == "::1":
+        safe_host = "[::1]"
+    elif raw_host == "localhost":
+        safe_host = "localhost"
+    else:
+        return "refused_non_loopback", None
+    safe_port = int(port)
+    if not 1 <= safe_port <= 65535:
+        return "refused_non_loopback", None
+    raw_timeout = 2.0
+    if not isinstance(timeout_seconds, bool) and isinstance(timeout_seconds, (int, float)):
+        cand_timeout = float(timeout_seconds)
+        if math.isfinite(cand_timeout):
+            raw_timeout = cand_timeout
+    bounded_timeout = max(0.1, min(raw_timeout, 10.0))
+    opener = urllib.request.build_opener(
+        urllib.request.ProxyHandler({}),
+        _NoRedirectHealthHandler(),
+    )
+    req = urllib.request.Request(
+        f"http://{safe_host}:{safe_port}/v1/sonder/health",
+        headers={"Accept": "application/json"},
+        method="GET",
+    )
+    try:
+        with opener.open(req, timeout=bounded_timeout) as resp:
+            raw_bytes = resp.read(max_bytes + 1)
+    except (OSError, urllib.error.URLError, http.client.HTTPException, TimeoutError):
+        return "unreachable", None
+    if len(raw_bytes) > max_bytes:
+        return "malformed_health", None
+    try:
+        parsed = json.loads(
+            raw_bytes.decode("utf-8"),
+            parse_constant=lambda _c: (_ for _ in ()).throw(
+                ValueError("non-standard JSON constant")
+            ),
+        )
+    except (UnicodeDecodeError, ValueError, RecursionError):
+        return "malformed_health", None
+    if not isinstance(parsed, Mapping):
+        return "malformed_health", None
+    return "ok", parsed
+
+
 def summarize_decode_telemetry(
     document: Mapping[str, object] | None,
     *,
@@ -2873,9 +3053,12 @@ def summarize_decode_telemetry(
     tree = parse_tree_draft_verify(eff_doc)
     coalescer = parse_prefix_coalescer(eff_doc)
     cplm_q8_bytes = parse_cplm_q8_projection_bytes(eff_doc)
+    cplm_ptr_bytes = parse_cplm_max_pointer_key_bytes(eff_doc)
+    cplm_res_bytes = parse_cplm_resident_payload_bytes(eff_doc)
 
     bp_proj = eff_snap.batch_planner_preemption if eff_snap is not None else None
     est_proj = eff_snap.batch_planner_estimator if eff_snap is not None else None
+    q4_moe_proj = eff_snap.fused_q4_cpu_moe_swiglu if eff_snap is not None else None
     prefix_checkpoint_malformed = (
         bool(eff_snap.prefix_checkpoint_malformed) if eff_snap is not None else False
     )
@@ -2927,6 +3110,9 @@ def summarize_decode_telemetry(
         or tree is not None
         or coalescer is not None
         or cplm_q8_bytes is not None
+        or cplm_ptr_bytes is not None
+        or cplm_res_bytes is not None
+        or q4_moe_proj is not None
         or bp_payload is not None
         or est_proj is not None
         or prefix_checkpoint_malformed
@@ -2940,6 +3126,9 @@ def summarize_decode_telemetry(
         "tree_draft_verify": tree.to_dict() if tree is not None else None,
         "prefix_coalescer": coalescer.to_dict() if coalescer is not None else None,
         "cplm_q8_projection_bytes": cplm_q8_bytes,
+        "cplm_max_pointer_key_bytes": cplm_ptr_bytes,
+        "cplm_resident_payload_bytes": cplm_res_bytes,
+        "fused_q4_cpu_moe_swiglu": q4_moe_proj.to_dict() if q4_moe_proj is not None else None,
         "batch_planner_preemption": bp_payload,
         "batch_planner_estimator": est_proj.to_dict() if est_proj is not None else None,
         "prefix_checkpoint_malformed": prefix_checkpoint_malformed,
@@ -3483,6 +3672,10 @@ class HealthSnapshot:
     @property
     def fused_q8_lm_head(self) -> FusedQ8LmHeadProjection | None:
         return parse_fused_q8_lm_head(self.document)
+
+    @property
+    def fused_q4_cpu_moe_swiglu(self) -> FusedQ4CpuMoeProjection | None:
+        return parse_fused_q4_cpu_moe_swiglu(self.document)
 
     @property
     def tree_draft_verify(self) -> TreeDraftVerifyProjection | None:
@@ -4094,12 +4287,27 @@ class SonderInferenceGateway(OpenAICompatibleGateway):
         cloud_allowed: bool = False,
         timeout_seconds: float = 10.0,
         force: bool = False,
+        capabilities: Sequence[str] | None = None,
     ) -> dict[str, Any]:
         """Explicitly opt-in to active protocol capability probing.
 
+        When ``capabilities`` is provided, probes each named capability via
+        :meth:`SonderInferenceProtocolProbe.probe_single_capability`. Otherwise
+        runs the full 4-probe single-session :meth:`probe_capabilities` pass.
         Never invoked automatically by ``supports_*`` or read-only doctor/status paths.
         """
         import importlib
+
+        requested_caps: list[str] | None = None
+        if capabilities is not None:
+            if isinstance(capabilities, (str, bytes)):
+                raise ValueError(f"unsupported capability probe: {capabilities!r}")
+            allowed_caps = ("embeddings", "structured_output", "logprobs", "tool_calling")
+            requested_caps = []
+            for cap in capabilities:
+                if not isinstance(cap, str) or cap not in allowed_caps:
+                    raise ValueError(f"unsupported capability probe: {cap!r}")
+                requested_caps.append(cap)
 
         probe_mod: Any = importlib.import_module(
             "sonder_runtime.adapters.inference.sonder_inference_probe"
@@ -4114,6 +4322,13 @@ class SonderInferenceGateway(OpenAICompatibleGateway):
             identity_reader=reader,
             cloud_allowed=cloud_allowed,
         )
+        if requested_caps is not None:
+            results: dict[str, Any] = {}
+            for cap in requested_caps:
+                results[cap] = probe.probe_single_capability(
+                    cap, timeout_seconds=timeout_seconds, force=force,
+                )
+            return results
         result: dict[str, Any] = probe.probe_capabilities(
             timeout_seconds=timeout_seconds, force=force,
         )
@@ -8284,6 +8499,7 @@ __all__ = [
     "direct_get_transport",
     "direct_post_transport",
     "embeddings_supported",
+    "fetch_loopback_json_health",
     "fim_supported",
     "get_process_gateway_coalescing",
     "is_loopback_url",
@@ -8292,9 +8508,13 @@ __all__ = [
     "native_tools_supported",
     "normalize_base_url",
     "BatchPlannerEstimatorProjection",
+    "FusedQ4CpuMoeProjection",
     "parse_batch_planner_estimator",
     "parse_batch_planner_preemption",
+    "parse_cplm_max_pointer_key_bytes",
     "parse_cplm_q8_projection_bytes",
+    "parse_cplm_resident_payload_bytes",
+    "parse_fused_q4_cpu_moe_swiglu",
     "parse_fused_q8_lm_head",
     "parse_model_footprints",
     "parse_moe_routing_truncation",
