@@ -1390,10 +1390,27 @@ class RePromptWakeupService:
             self._kv_prefix_hook_recipe_scope_key = recipe_scope_key
 
     def update_kv_prefix_authorized_scope(self, authorized_scope: Any) -> None:
-        """Synchronize the authorized KV-hook recipe scope when the REPL changes workspace."""
+        """Synchronize the authorized KV-hook recipe scope when the REPL changes workspace.
+
+        Revokes any active KV prefix hint outside ``self._lock`` when the
+        normalized ``RecipeScope`` changes so a pin from the prior scope cannot
+        linger until TTL.
+        """
         recipe_scope_key = self._normalize_authorized_scope(authorized_scope)
+        pending_revoke: tuple[Callable[[Any], Any], Any] | None = None
         with self._lock:
+            prev_key = self._kv_prefix_hook_recipe_scope_key
             self._kv_prefix_hook_recipe_scope_key = recipe_scope_key
+            if prev_key is not None and prev_key != recipe_scope_key:
+                self._kv_prefix_idle_input = None
+                kv_hook = self._kv_prefix_hook
+                kv_scope = self._kv_prefix_hook_scope
+                if kv_hook is not None and kv_scope is not None:
+                    revoke_fn = getattr(kv_hook, "revoke_now", None)
+                    if callable(revoke_fn):
+                        pending_revoke = (revoke_fn, kv_scope)
+        if pending_revoke is not None:
+            pending_revoke[0](pending_revoke[1])
 
     def kv_prefix_status_summary(self, *, authorized_scope: Any) -> dict[str, object]:
         """Return strictly read-only, ``RecipeScope``-authorized KV prewarm status.

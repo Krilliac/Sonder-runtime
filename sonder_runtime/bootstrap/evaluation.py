@@ -153,6 +153,26 @@ class HostEvaluationService(EvaluationApplicationService):
             failure_digest, evaluator_factory, evaluator_version=evaluator_version
         )
 
+    def retain_minimized_failure(
+        self,
+        expected,
+        evaluator_factory,
+        policy=None,
+        *,
+        baseline_factory=None,
+        max_evaluations: int = 256,
+        proposal_id: str | None = None,
+    ):
+        """Host entrypoint to minimize and retain a diverging evaluation trajectory (Wave-12 Orphan #4)."""
+        return self.minimize_and_retain_failure(
+            expected,
+            evaluator_factory,
+            policy,
+            baseline_factory=baseline_factory,
+            max_evaluations=max_evaluations,
+            proposal_id=proposal_id,
+        )
+
 
 def compose_evaluation_service(
     repository: SessionRepository,

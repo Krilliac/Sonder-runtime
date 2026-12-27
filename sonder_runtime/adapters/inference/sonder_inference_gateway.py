@@ -201,8 +201,10 @@ PLAN_SCHEMA = "sonder.inference.plan/1"
 PLAN_PATH = "/v1/sonder/plan"
 SCORE_PATH = "/v1/score"
 DETOKENIZE_PATH = "/v1/detokenize"
+KV_PREFIX_REVOKE_PATH = "/v1/sonder/kv-prefix/revoke"
 PLAN_TIMEOUT_SECONDS = 5.0
 DETOKENIZE_TIMEOUT_SECONDS = 2.0
+KV_PREFIX_REVOKE_TIMEOUT_SECONDS = 0.5
 MAX_SCORE_PAIRS = 256
 _INT32_MIN = -(2**31)
 _INT32_MAX = 2**31 - 1
@@ -2530,6 +2532,56 @@ def parse_w2_repack_diagnostics(
     )
 
 
+_LAZY_TREE2_REQUIRED_KEYS = frozenset({
+    "calls",
+    "ordinary_b1",
+    "root_b2",
+    "preview_evals",
+    "fallback_uncalibrated",
+})
+_LAZY_TREE2_ALLOWED_KEYS = _LAZY_TREE2_REQUIRED_KEYS | frozenset({"greedy_fixed_b3_plus"})
+_TREE2_LAZY_SCHEMA = "cplm_tree2_lazy_pregate_v1"
+_HEX64_LOWER = frozenset("0123456789abcdef")
+
+
+def _parse_lazy_tree2_counters(raw_obj: object) -> dict[str, int] | None:
+    if not isinstance(raw_obj, Mapping):
+        return None
+    keys = set(raw_obj.keys())
+    if not keys.issubset(_LAZY_TREE2_ALLOWED_KEYS) or not _LAZY_TREE2_REQUIRED_KEYS.issubset(keys):
+        return None
+    out: dict[str, int] = {}
+    for key in _LAZY_TREE2_REQUIRED_KEYS:
+        val = _parse_w2_int(raw_obj.get(key))
+        if val is None:
+            return None
+        out[key] = val
+    if "greedy_fixed_b3_plus" in raw_obj:
+        val_b3 = _parse_w2_int(raw_obj.get("greedy_fixed_b3_plus"))
+        if val_b3 is None:
+            return None
+        out["greedy_fixed_b3_plus"] = val_b3
+    else:
+        out["greedy_fixed_b3_plus"] = 0
+    total = (
+        out["ordinary_b1"]
+        + out["root_b2"]
+        + out["preview_evals"]
+        + out["greedy_fixed_b3_plus"]
+        + out["fallback_uncalibrated"]
+    )
+    if total > _I63_MAX or out["calls"] != total:
+        return None
+    return {
+        "calls": out["calls"],
+        "ordinary_b1": out["ordinary_b1"],
+        "root_b2": out["root_b2"],
+        "preview_evals": out["preview_evals"],
+        "greedy_fixed_b3_plus": out["greedy_fixed_b3_plus"],
+        "fallback_uncalibrated": out["fallback_uncalibrated"],
+    }
+
+
 def parse_cplm_diagnostics(
     document: Mapping[str, object] | None,
 ) -> dict[str, object] | None:
@@ -2553,11 +2605,35 @@ def parse_cplm_diagnostics(
         val = raw.get(key)
         return val if type(val) is bool else None
 
+    lazy_schema_raw = raw.get("tree2_lazy_schema")
+    lazy_schema = (
+        lazy_schema_raw
+        if isinstance(lazy_schema_raw, str)
+        and 1 <= len(lazy_schema_raw) <= 96
+        and lazy_schema_raw.isascii()
+        and lazy_schema_raw == _TREE2_LAZY_SCHEMA
+        else None
+    )
+    lazy_sha_raw = raw.get("tree2_lazy_sha256")
+    lazy_sha = (
+        lazy_sha_raw
+        if isinstance(lazy_sha_raw, str)
+        and len(lazy_sha_raw) == 64
+        and _HEX64_LOWER.issuperset(lazy_sha_raw)
+        else None
+    )
+    lazy_src = raw.get("lazy_tree2") if "lazy_tree2" in raw else diag.get("lazy_tree2")
+    lazy_counters = _parse_lazy_tree2_counters(lazy_src) if lazy_src is not None else None
+
     return {
         "tree2_budget_active": _opt_bool("tree2_budget_active"),
         "tree2_budget_schema": _opt_str("tree2_budget_schema"),
         "tree2_draft_active": _opt_bool("tree2_draft_active"),
         "richgate_schema": _opt_str("richgate_schema"),
+        "tree2_lazy_active": _opt_bool("tree2_lazy_active"),
+        "tree2_lazy_schema": lazy_schema,
+        "tree2_lazy_sha256": lazy_sha,
+        "lazy_tree2": lazy_counters,
     }
 
 
@@ -2838,6 +2914,7 @@ class SonderInferenceGateway(OpenAICompatibleGateway):
     def __init__(
         self, config: SonderInferenceConfig | None = None, *,
         transport=None, get_transport=None,
+        raw_post_transport=None,
         request_admission: HostModelRequestAdmission | None = None,
         env: Mapping[str, str] | None = None,
         monotonic: Callable[[], float] = time.monotonic,
@@ -2893,6 +2970,9 @@ class SonderInferenceGateway(OpenAICompatibleGateway):
         # approved worker, rebuilt when its resolved settings change, plus the
         # in-flight count per endpoint and a rotation cursor for ties.
         self._transport_seams = (transport, get_transport)
+        self._raw_post_transport = raw_post_transport
+        self._kv_prefix_revocations_emitted = 0
+        self._kv_prefix_last_revoke_generation = 0
         self._workers: dict[str, tuple[tuple, SonderInferenceGateway]] = {}
         self._inflight: dict[str, int] = {}
         # Calls in flight on this endpoint when it serves alone (no placement).
@@ -3354,6 +3434,101 @@ class SonderInferenceGateway(OpenAICompatibleGateway):
         """Return the last cached health observation without network probing."""
         with self._lock:
             return self._health_cache
+
+    def kv_prefix_revoke_stats(self) -> dict[str, int]:
+        """Return content-free counters for emitted ``kv_prefix_revoke/1`` requests."""
+        with self._lock:
+            return {
+                "kv_prefix_revocations_emitted": self._kv_prefix_revocations_emitted,
+                "last_revoke_generation": self._kv_prefix_last_revoke_generation,
+            }
+
+    def revoke_kv_prefix_hint(
+        self,
+        *,
+        principal_sha256: str,
+        scope_sha256: str,
+        minimum_generation: int,
+        model_id: str = "",
+        timeout: float = KV_PREFIX_REVOKE_TIMEOUT_SECONDS,
+    ) -> bool:
+        """POST exact canonical ``sonder.runtime.kv_prefix_revoke/1`` JSON to loopback SI.
+
+        Fails closed (returns ``False``) on malformed digests/generations,
+        non-loopback endpoints, HTTP errors, timeouts, or refused connections so
+        shutdown is never blocked and zero raw prompt/path data is emitted.
+        """
+        from sonder_runtime.application.prediction.kv_prefix_prewarm_hook import (
+            build_canonical_kv_prefix_revoke_json,
+        )
+
+        try:
+            raw_json = build_canonical_kv_prefix_revoke_json(
+                principal_sha256=principal_sha256,
+                scope_sha256=scope_sha256,
+                minimum_generation=minimum_generation,
+            )
+            settings = self.settings()
+        except Exception:  # noqa: BLE001 - fail closed without raising
+            return False
+        if not settings.loopback:
+            return False
+        try:
+            parts = urlsplit(settings.base_url)
+            _ = parts.port
+        except ValueError:
+            return False
+        hostname = (parts.hostname or "").lower()
+        if (
+            parts.scheme not in ("http", "https")
+            or hostname not in ACCEPTED_LOOPBACK_HOSTS
+            or parts.username is not None
+            or parts.password is not None
+            or parts.query
+            or parts.fragment
+        ):
+            return False
+        host_lit = f"[{hostname}]" if ":" in hostname else hostname
+        safe_netloc = f"{host_lit}:{parts.port}" if parts.port is not None else host_lit
+        origin = f"{parts.scheme}://{safe_netloc}"
+        if model_id and (
+            not isinstance(model_id, str)
+            or len(model_id) > 128
+            or any(ord(ch) < 0x20 or ord(ch) > 0x7E for ch in model_id)
+        ):
+            return False
+        try:
+            raw_timeout = float(timeout)
+        except (TypeError, ValueError, OverflowError):
+            return False
+        if not math.isfinite(raw_timeout):
+            return False
+        bounded_timeout = max(0.05, min(2.0, raw_timeout))
+        url = urlunsplit((parts.scheme, safe_netloc, KV_PREFIX_REVOKE_PATH, "", ""))
+        headers: dict[str, str] = {"Content-Type": "application/json"}
+        if settings.api_key:
+            headers["Authorization"] = f"Bearer {settings.api_key}"
+        else:
+            headers.update(si_auth_headers(origin, self._env))
+        body = raw_json.encode("ascii")
+        sender = self._raw_post_transport
+        try:
+            with trust_scope(settings.ca_bundle):
+                if callable(sender):
+                    status, _resp_body, error_headers = sender(url, body, headers, bounded_timeout)
+                else:
+                    status, _resp_body, error_headers = _exchange(
+                        "POST", url, headers, body, bounded_timeout, RESPONSE_BODY_LIMIT,
+                    )
+        except Exception:  # noqa: BLE001 - never block foreground shutdown on refused loopback
+            return False
+        if error_headers is None and type(status) is int and 200 <= status < 300:
+            with self._lock:
+                self._kv_prefix_revocations_emitted += 1
+                if minimum_generation > self._kv_prefix_last_revoke_generation:
+                    self._kv_prefix_last_revoke_generation = minimum_generation
+            return True
+        return False
 
     def health(
         self, *, settings: SonderInferenceConfig | None = None,
@@ -7027,6 +7202,8 @@ __all__ = [
     "DEFAULT_BASE_URL",
     "DEFAULT_RERANK_BATCH_SIZE",
     "DETOKENIZE_PATH",
+    "KV_PREFIX_REVOKE_PATH",
+    "KV_PREFIX_REVOKE_TIMEOUT_SECONDS",
     "DETOKENIZE_TIMEOUT_SECONDS",
     "EMBEDDING_MARKERS",
     "FIM_MARKERS",

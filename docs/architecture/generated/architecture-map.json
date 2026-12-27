@@ -1104,10 +1104,11 @@
       ]
     },
     {
-      "file_count": 108,
+      "file_count": 109,
       "name": "bootstrap",
       "python_files": [
         "sonder_runtime/bootstrap/__init__.py",
+        "sonder_runtime/bootstrap/acceleration_agent_tools.py",
         "sonder_runtime/bootstrap/acceleration_status.py",
         "sonder_runtime/bootstrap/agent_help_tools.py",
         "sonder_runtime/bootstrap/agent_mode_wiring.py",

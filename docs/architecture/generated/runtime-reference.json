@@ -1,6 +1,6 @@
 {
   "capabilities": {
-    "catalog_digest": "503da0e5d4e679a48d2de28a70f3608df82e80c04c2d66eb54e7bcbf3f1893ed",
+    "catalog_digest": "df7ae25b183aba3328f7c359214d5e9b1bbbe165180efe550cb9aefa053125ea",
     "operational": {
       "compute": {
         "configured_peer_count": "integer",
@@ -84,7 +84,7 @@
     "schema": "sonder-runtime-capability-reference-v1",
     "sdk": {
       "authorization": "runtime-evaluated",
-      "catalog_digest": "503da0e5d4e679a48d2de28a70f3608df82e80c04c2d66eb54e7bcbf3f1893ed",
+      "catalog_digest": "df7ae25b183aba3328f7c359214d5e9b1bbbe165180efe550cb9aefa053125ea",
       "mcp_versions": [
         "2025-11-25",
         "2025-06-18",
@@ -98,6 +98,17 @@
         "1.0"
       ],
       "tools": [
+        {
+          "description": "Return read-only, non-probing, content-free runtime acceleration status (sonder.runtime.acceleration_status/1): P4 prewarm posture, CCD/iGPU W2 crossover, prepacker counts, cached Sonder-Inference w2_repack/CPLM/lazy_tree2/spec_dist metrics, and cached NPU status. Zero GPU/network probes, zero raw paths or prompts.",
+          "effects": [],
+          "execution_class": "unknown",
+          "input_schema": {
+            "properties": {},
+            "title": "acceleration_statusArguments",
+            "type": "object"
+          },
+          "name": "acceleration_status"
+        },
         {
           "description": "Preview a scoped filesystem access request without changing any authority.\n\nThe result is deliberately non-authorizing.  Only an operator can add a\nroot through the existing guarded configuration and, for mutations, the\nexisting developer/approval path remains required.",
           "effects": [],
@@ -10301,6 +10312,16 @@
       "risk": "safe",
       "summary": "show source provenance, endpoint, session and mode details",
       "tool": ""
+    },
+    {
+      "aliases": [],
+      "category": "runtime",
+      "name": "/acceleration_status",
+      "native": false,
+      "params": [],
+      "risk": "safe",
+      "summary": "Return read-only, non-probing, content-free runtime acceleration status (sonder.runtime.acceleration_status/1): P4 prewarm posture, CCD/iGPU W2 crossover, prepacker counts, cached Sonder-Inference w2_repack/CPLM/lazy_tree2/spec_dist metrics, and cached NPU status.",
+      "tool": "acceleration_status"
     },
     {
       "aliases": [
@@ -24531,15 +24552,15 @@
   ],
   "configuration_source": "sonder_runtime.platform.config._SECTION_TYPES plus sonder_runtime.platform.memory_replication_config",
   "counts": {
-    "capabilities": 278,
-    "commands": 410,
+    "capabilities": 279,
+    "commands": 411,
     "configuration": 338,
     "events": 43,
     "native_tools": 97,
     "schemas": 4,
-    "tools": 278
+    "tools": 279
   },
-  "digest": "4a88d7ab99175f9269c7945113610032310752a73c78759bf28098658e3a6782",
+  "digest": "16ef23a294ee0d1ed9cf8f535f8fe4c5a390ea76a3f5d3b112b1f33daa373ced",
   "events": [
     {
       "name": "session.started",
@@ -28223,9 +28244,9 @@
   ],
   "schema": "sonder-runtime-document-reference-v1",
   "schemas": {
-    "catalog_digest": "503da0e5d4e679a48d2de28a70f3608df82e80c04c2d66eb54e7bcbf3f1893ed",
+    "catalog_digest": "df7ae25b183aba3328f7c359214d5e9b1bbbe165180efe550cb9aefa053125ea",
     "client": {
-      "digest": "503da0e5d4e679a48d2de28a70f3608df82e80c04c2d66eb54e7bcbf3f1893ed",
+      "digest": "df7ae25b183aba3328f7c359214d5e9b1bbbe165180efe550cb9aefa053125ea",
       "events": [
         {
           "name": "approval.denied",
@@ -29392,6 +29413,7 @@
         "schema": "sonder-tool-schema-selection-v1",
         "summary_first": true,
         "visible_names": [
+          "acceleration_status",
           "access_request_preview",
           "activity_status",
           "admin_accounts",
@@ -29678,6 +29700,11 @@
         "schema": "sonder-tool-summary-v1",
         "summary_first": true,
         "tools": [
+          {
+            "name": "acceleration_status",
+            "schema_available": true,
+            "summary": "Return read-only, non-probing, content-free runtime acceleration status (sonder.runtime.acceleration_status/1): P4 prewarm posture, CCD/iGPU W2 crossover, prepacker counts, cached Sonder-Inference w2_repack/CPLM/lazy_tree2/spec_dist metrics, and cached NPU status. Zero GPU/network probes, zero raw paths or prompts."
+          },
           {
             "name": "access_request_preview",
             "schema_available": true,
@@ -31071,6 +31098,17 @@
         ]
       },
       "tools": [
+        {
+          "description": "Return read-only, non-probing, content-free runtime acceleration status (sonder.runtime.acceleration_status/1): P4 prewarm posture, CCD/iGPU W2 crossover, prepacker counts, cached Sonder-Inference w2_repack/CPLM/lazy_tree2/spec_dist metrics, and cached NPU status. Zero GPU/network probes, zero raw paths or prompts.",
+          "effects": [],
+          "execution_class": "unknown",
+          "input_schema": {
+            "properties": {},
+            "title": "acceleration_statusArguments",
+            "type": "object"
+          },
+          "name": "acceleration_status"
+        },
         {
           "description": "Preview a scoped filesystem access request without changing any authority.\n\nThe result is deliberately non-authorizing.  Only an operator can add a\nroot through the existing guarded configuration and, for mutations, the\nexisting developer/approval path remains required.",
           "effects": [],
@@ -42415,6 +42453,15 @@
     "mcp": {
       "tools": [
         {
+          "description": "Return read-only, non-probing, content-free runtime acceleration status (sonder.runtime.acceleration_status/1): P4 prewarm posture, CCD/iGPU W2 crossover, prepacker counts, cached Sonder-Inference w2_repack/CPLM/lazy_tree2/spec_dist metrics, and cached NPU status. Zero GPU/network probes, zero raw paths or prompts.",
+          "inputSchema": {
+            "properties": {},
+            "title": "acceleration_statusArguments",
+            "type": "object"
+          },
+          "name": "acceleration_status"
+        },
+        {
           "description": "Preview a scoped filesystem access request without changing any authority.\n\nThe result is deliberately non-authorizing.  Only an operator can add a\nroot through the existing guarded configuration and, for mutations, the\nexisting developer/approval path remains required.",
           "inputSchema": {
             "properties": {
@@ -52010,6 +52057,18 @@
     },
     "openai": {
       "tools": [
+        {
+          "function": {
+            "description": "Return read-only, non-probing, content-free runtime acceleration status (sonder.runtime.acceleration_status/1): P4 prewarm posture, CCD/iGPU W2 crossover, prepacker counts, cached Sonder-Inference w2_repack/CPLM/lazy_tree2/spec_dist metrics, and cached NPU status. Zero GPU/network probes, zero raw paths or prompts.",
+            "name": "acceleration_status",
+            "parameters": {
+              "properties": {},
+              "title": "acceleration_statusArguments",
+              "type": "object"
+            }
+          },
+          "type": "function"
+        },
         {
           "function": {
             "description": "Preview a scoped filesystem access request without changing any authority.\n\nThe result is deliberately non-authorizing.  Only an operator can add a\nroot through the existing guarded configuration and, for mutations, the\nexisting developer/approval path remains required.",
@@ -62442,7 +62501,7 @@
   },
   "sources": {
     "runtime/command_catalog.py": "55f0c863b38e1801b0bc5c60b0c997f4c2d6df7251e56798667394652e68e914",
-    "runtime/server.py": "a4a5d0d5afa798c3130ee9137f0599dac2dff10ed6760609885a41409390d409",
+    "runtime/server.py": "2e84cb3554e5e27410b0bc085a0a9ef1ef8bfca9680ad1ea61222d9747685da4",
     "sonder_runtime/application/tools/generated_catalogs.py": "1989c564e4154059c629ef13a5d3a8538536c55a3ab7e170782633b8e463c686",
     "sonder_runtime/bootstrap/native_mcp.py": "000eefd3d60ac413c210b69bfac94541cfa05c02346d3f096b4fcc3d59ab0646",
     "sonder_runtime/domain/common/events.py": "00cef1ef3a8f1add797633486103af8de9864f53a451447133a792422d52a208",
@@ -62453,6 +62512,15 @@
   },
   "tool_source": "server.mcp._tool_manager.list_tools",
   "tools": [
+    {
+      "description": "Return read-only, non-probing, content-free runtime acceleration status (sonder.runtime.acceleration_status/1): P4 prewarm posture, CCD/iGPU W2 crossover, prepacker counts, cached Sonder-Inference w2_repack/CPLM/lazy_tree2/spec_dist metrics, and cached NPU status. Zero GPU/network probes, zero raw paths or prompts.",
+      "name": "acceleration_status",
+      "parameters": {
+        "properties": {},
+        "title": "acceleration_statusArguments",
+        "type": "object"
+      }
+    },
     {
       "description": "Preview a scoped filesystem access request without changing any authority.\n\nThe result is deliberately non-authorizing.  Only an operator can add a\nroot through the existing guarded configuration and, for mutations, the\nexisting developer/approval path remains required.",
       "name": "access_request_preview",

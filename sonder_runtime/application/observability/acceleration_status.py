@@ -221,11 +221,23 @@ def _normalize_prepacker(raw: Mapping[str, object] | None) -> dict[str, object]:
     status_raw = str(raw.get("status") or "disabled").strip()
     status = status_raw if status_raw in _ALLOWED_PREPACKER_STATUS else "disabled"
     block_count = _nonneg_int(raw.get("block_count"))
-    dirty_blocks = _nonneg_int(raw.get("dirty_blocks"))
+    if block_count > 16:
+        return {
+            "status": "disabled",
+            "dirty_blocks": 0,
+            "block_count": 0,
+            "clean_reuse_ratio": 0.0,
+            "cold_reads": 0,
+            "hot_reads": 0,
+            "link_domain_closed": False,
+        }
+    dirty_raw = _nonneg_int(raw.get("dirty_blocks"))
     if block_count > 0:
-        clean_blocks = max(0, block_count - min(dirty_blocks, block_count))
+        dirty_blocks = min(dirty_raw, block_count)
+        clean_blocks = max(0, block_count - dirty_blocks)
         ratio = clean_blocks / block_count
     else:
+        dirty_blocks = 0
         ratio = 0.0
     return {
         "status": status,
@@ -235,6 +247,61 @@ def _normalize_prepacker(raw: Mapping[str, object] | None) -> dict[str, object]:
         "cold_reads": _nonneg_int(raw.get("cold_reads")),
         "hot_reads": _nonneg_int(raw.get("hot_reads")),
         "link_domain_closed": raw.get("link_domain_closed") is True,
+    }
+
+
+_TREE2_LAZY_SCHEMA = "cplm_tree2_lazy_pregate_v1"
+_LAZY_TREE2_REQUIRED_KEYS = frozenset({
+    "calls",
+    "ordinary_b1",
+    "root_b2",
+    "preview_evals",
+    "fallback_uncalibrated",
+})
+_LAZY_TREE2_ALLOWED_KEYS = _LAZY_TREE2_REQUIRED_KEYS | frozenset({"greedy_fixed_b3_plus"})
+
+
+def _opt_exact_hex64(value: object) -> str | None:
+    if isinstance(value, str) and len(value) == 64 and value.isascii() and _HEX_LOWER.issuperset(value):
+        return value
+    return None
+
+
+def _normalize_lazy_tree2(raw: object) -> dict[str, int] | None:
+    if not isinstance(raw, Mapping):
+        return None
+    keys = set(raw.keys())
+    if not keys.issubset(_LAZY_TREE2_ALLOWED_KEYS) or not _LAZY_TREE2_REQUIRED_KEYS.issubset(keys):
+        return None
+    out: dict[str, int] = {}
+    for key in _LAZY_TREE2_REQUIRED_KEYS:
+        val = raw.get(key)
+        if type(val) is not int or not (0 <= val < (1 << 63)):
+            return None
+        out[key] = val
+    if "greedy_fixed_b3_plus" in raw:
+        val_b3 = raw.get("greedy_fixed_b3_plus")
+        if type(val_b3) is not int or not (0 <= val_b3 < (1 << 63)):
+            return None
+        out["greedy_fixed_b3_plus"] = val_b3
+    else:
+        out["greedy_fixed_b3_plus"] = 0
+    total = (
+        out["ordinary_b1"]
+        + out["root_b2"]
+        + out["preview_evals"]
+        + out["greedy_fixed_b3_plus"]
+        + out["fallback_uncalibrated"]
+    )
+    if total >= (1 << 63) or out["calls"] != total:
+        return None
+    return {
+        "calls": out["calls"],
+        "ordinary_b1": out["ordinary_b1"],
+        "root_b2": out["root_b2"],
+        "preview_evals": out["preview_evals"],
+        "greedy_fixed_b3_plus": out["greedy_fixed_b3_plus"],
+        "fallback_uncalibrated": out["fallback_uncalibrated"],
     }
 
 
@@ -262,6 +329,15 @@ def _normalize_sonder_inference(raw: Mapping[str, object] | None) -> dict[str, o
     if isinstance(cplm_raw, Mapping):
         tb_schema = cplm_raw.get("tree2_budget_schema")
         rg_schema = cplm_raw.get("richgate_schema")
+        tl_schema = cplm_raw.get("tree2_lazy_schema")
+        lazy_schema_clean = (
+            tl_schema
+            if isinstance(tl_schema, str)
+            and 1 <= len(tl_schema) <= 96
+            and tl_schema.isascii()
+            and tl_schema == _TREE2_LAZY_SCHEMA
+            else None
+        )
         cplm_out = {
             "tree2_budget_active": (
                 cplm_raw.get("tree2_budget_active")
@@ -279,6 +355,14 @@ def _normalize_sonder_inference(raw: Mapping[str, object] | None) -> dict[str, o
             "richgate_schema": (
                 _safe_reason(rg_schema, default="unknown") if isinstance(rg_schema, str) else None
             ),
+            "tree2_lazy_active": (
+                cplm_raw.get("tree2_lazy_active")
+                if type(cplm_raw.get("tree2_lazy_active")) is bool
+                else None
+            ),
+            "tree2_lazy_schema": lazy_schema_clean,
+            "tree2_lazy_sha256": _opt_exact_hex64(cplm_raw.get("tree2_lazy_sha256")),
+            "lazy_tree2": _normalize_lazy_tree2(cplm_raw.get("lazy_tree2")),
         }
     spec_out: dict[str, object] | None = None
     spec_raw = raw.get("speculative_distribution")
@@ -450,14 +534,32 @@ def format_acceleration_status(
     cplm = si_map.get("cplm")
     if isinstance(cplm, Mapping):
         lines.append(
-            "  SI cplm: tree2_budget_active=%s schema=%s tree2_draft_active=%s richgate_schema=%s"
+            "  SI cplm: tree2_budget_active=%s schema=%s tree2_draft_active=%s richgate_schema=%s "
+            "tree2_lazy_active=%s tree2_lazy_schema=%s tree2_lazy_sha256=%s"
             % (
                 cplm.get("tree2_budget_active"),
                 cplm.get("tree2_budget_schema"),
                 cplm.get("tree2_draft_active"),
                 cplm.get("richgate_schema"),
+                cplm.get("tree2_lazy_active"),
+                cplm.get("tree2_lazy_schema"),
+                cplm.get("tree2_lazy_sha256"),
             )
         )
+        lt = cplm.get("lazy_tree2")
+        if isinstance(lt, Mapping):
+            lines.append(
+                "  SI lazy_tree2: calls=%s ordinary_b1=%s root_b2=%s preview_evals=%s "
+                "greedy_fixed_b3_plus=%s fallback_uncalibrated=%s"
+                % (
+                    lt.get("calls"),
+                    lt.get("ordinary_b1"),
+                    lt.get("root_b2"),
+                    lt.get("preview_evals"),
+                    lt.get("greedy_fixed_b3_plus"),
+                    lt.get("fallback_uncalibrated"),
+                )
+            )
     else:
         lines.append("  SI cplm: unavailable")
     spec = si_map.get("speculative_distribution")

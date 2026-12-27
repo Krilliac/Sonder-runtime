@@ -1667,6 +1667,23 @@ def npu_diagnostics_summary(*, state=None) -> str:
     return build_npu_diagnostics_line(state)
 
 
+def protected_roots_summary() -> dict[str, object]:
+    """Return a content-free protected project-root count summary (Wave-12 Orphan #3)."""
+    from sonder_runtime.adapters.filesystem.file_ops import protected_roots_status
+
+    return protected_roots_status()
+
+
+def _check_protected_roots() -> dict[str, object]:
+    summary = protected_roots_summary()
+    return {
+        "status": STATUS_OK,
+        "detail": f"{summary['protected_root_count']} protected project root(s) configured",
+        "protected_root_count": summary["protected_root_count"],
+        "configured": summary["configured"],
+    }
+
+
 def acceleration_status_summary(
     *,
     reprompt_service=None,
@@ -1733,6 +1750,12 @@ def main(argv: Sequence[str] | None = None) -> int:
     parser.add_argument("--json", action="store_true", help="Emit structured JSON report")
     args = parser.parse_args(argv)
     report = run_doctor()
+    try:
+        roots_sum = protected_roots_summary()
+    except Exception:  # noqa: BLE001 - optional diagnostics never break doctor
+        roots_sum = None
+    if roots_sum is not None:
+        report = {**report, "protected_roots": roots_sum}
     try:
         gpu_inv = gpu_inventory_payload()
     except Exception:  # noqa: BLE001 - optional diagnostics never break doctor

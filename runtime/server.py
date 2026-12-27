@@ -20973,6 +20973,9 @@ def _runtime_policy_refresh_status() -> str:
     return _format_runtime_policy_status(runtime_policy_data(), live=True)
 
 
+from sonder_runtime.bootstrap.acceleration_status import revoke_kv_prefix_hint  # noqa: E402,F401
+
+
 def npu_fallback_status_data() -> dict:
     """Enum-only NPU fallback state suitable for summary-mode status APIs."""
     try:

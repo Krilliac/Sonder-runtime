@@ -13,11 +13,81 @@ Zero GPU/CUDA/ROCm/Vulkan queries, zero network probes, zero ``mmap``.
 from __future__ import annotations
 
 from collections.abc import Mapping
+import sys
+import threading
 from typing import Any
 
 from sonder_runtime.application.observability.acceleration_status import (
     build_acceleration_status,
 )
+
+_KV_PREFIX_GATEWAY: Any | None = None
+_KV_PREFIX_GATEWAY_LOCK = threading.Lock()
+
+
+def resolve_active_sonder_inference_gateway(runtime_obj: object | None = None) -> object | None:
+    """Resolve the active composed ``SonderInferenceGateway`` from ``runtime.server`` or a runtime object."""
+    try:
+        from sonder_runtime.adapters.inference.code_infill_gateway import (
+            find_sonder_inference_gateway,
+        )
+
+        target: object | None = runtime_obj
+        if callable(target):
+            target = target()
+        if target is None:
+            target = sys.modules.get("runtime.server")
+        if target is None:
+            return None
+        graph = getattr(target, "_APP_GRAPH", None)
+        if graph is None:
+            graph = target
+        gw_root = getattr(graph, "model_gateway", graph)
+        found = find_sonder_inference_gateway(gw_root)
+        return found if found is not None else None
+    except Exception:  # noqa: BLE001 - non-probing lookup must stay resilient
+        return None
+
+
+def get_kv_prefix_gateway() -> Any:
+    """Return a lazily initialized ``SonderInferenceGateway`` for KV hint revocation."""
+    global _KV_PREFIX_GATEWAY
+    from sonder_runtime.adapters.inference.sonder_inference_gateway import (
+        SonderInferenceGateway,
+    )
+
+    with _KV_PREFIX_GATEWAY_LOCK:
+        if _KV_PREFIX_GATEWAY is None:
+            _KV_PREFIX_GATEWAY = SonderInferenceGateway()
+        return _KV_PREFIX_GATEWAY
+
+
+def revoke_kv_prefix_hint(
+    *,
+    principal_sha256: str,
+    scope_sha256: str,
+    minimum_generation: int,
+    model_id: str = "",
+    gateway: object | None = None,
+    owner: object | None = None,
+) -> bool:
+    """Forward canonical ``sonder.runtime.kv_prefix_revoke/1`` JSON to active loopback SI gateway."""
+    try:
+        active_gw: Any = gateway
+        if active_gw is None:
+            active_gw = resolve_active_sonder_inference_gateway(owner)
+        if active_gw is None:
+            active_gw = get_kv_prefix_gateway()
+        return bool(
+            active_gw.revoke_kv_prefix_hint(
+                principal_sha256=principal_sha256,
+                scope_sha256=scope_sha256,
+                minimum_generation=minimum_generation,
+                model_id=model_id,
+            )
+        )
+    except Exception:  # noqa: BLE001 - fail closed without blocking shutdown
+        return False
 
 
 def cached_npu_status_snapshot() -> dict[str, object]:
@@ -179,12 +249,19 @@ def collect_acceleration_status(
 ) -> dict[str, object]:
     """Collect a complete read-only, content-free acceleration status report."""
     prewarm_raw: Mapping[str, object] | None = None
-    if reprompt_service is not None and authorized_scope is not None:
-        status_fn = getattr(reprompt_service, "kv_prefix_status_summary", None)
-        if callable(status_fn):
-            res = status_fn(authorized_scope=authorized_scope)
-            if isinstance(res, Mapping):
-                prewarm_raw = res
+    if reprompt_service is not None:
+        if authorized_scope is None:
+            prewarm_raw = {
+                "status": "unauthorized_scope",
+                "authorized": False,
+                "lease_state": "masked",
+            }
+        else:
+            status_fn = getattr(reprompt_service, "kv_prefix_status_summary", None)
+            if callable(status_fn):
+                res = status_fn(authorized_scope=authorized_scope)
+                if isinstance(res, Mapping):
+                    prewarm_raw = res
 
     prepacker_raw: Mapping[str, object] | None = None
     prewarm_authorized = not (
@@ -231,4 +308,7 @@ __all__ = [
     "cached_npu_status_snapshot",
     "collect_acceleration_status",
     "default_w2_scheduler_snapshot",
+    "get_kv_prefix_gateway",
+    "resolve_active_sonder_inference_gateway",
+    "revoke_kv_prefix_hint",
 ]

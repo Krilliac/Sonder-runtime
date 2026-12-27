@@ -33,6 +33,8 @@ from sonder_runtime.application.prediction.p4_conformal_gate import (
 )
 
 KV_PREFIX_HINT_SCHEMA = "sonder.runtime.kv_prefix_hint/1"
+KV_PREFIX_REVOKE_SCHEMA = "sonder.runtime.kv_prefix_revoke/1"
+KV_PREFIX_REVOKE_MAX_BYTES = 512
 KV_PREFIX_HOOK_EVENT = "when_idle_prewarm_prefix"
 _HINTS = {"implement": "ctx_pack", "test": "test_impact", "review": "ctx_pack"}
 _P4_MIN_CONFIDENCE = 0.975
@@ -50,6 +52,46 @@ def _digest(value: object) -> str:
 def scope_sha256(scope: PackScope) -> str:
     """Collision-separated identity, never a permission grant by itself."""
     return _digest(["scope/1", scope.account, scope.project, scope.session, scope.prefix_identity])
+
+
+def principal_sha256_for(account: str) -> str:
+    """Collision-separated principal digest matching ``NextPromptKvPrefixHook``."""
+    return _digest(["principal/1", account])
+
+
+def build_canonical_kv_prefix_revoke_json(
+    *,
+    principal_sha256: str,
+    scope_sha256: str,
+    minimum_generation: int,
+) -> str:
+    """Serialize exact sorted-key canonical ``sonder.runtime.kv_prefix_revoke/1`` JSON.
+
+    Matches Sonder-Inference's allocation-free ``kv_hint::ParseCanonicalRevoke``
+    byte-for-byte: compact ASCII JSON, zero whitespace, ``<= 512`` bytes,
+    lowercase 64-hex digests, and exact ``int`` generation in ``[1, 2**63 - 1]``.
+    """
+    if type(principal_sha256) is not str or not _hex(principal_sha256):
+        raise ValueError("principal_sha256 must be a 64-character lowercase hex digest")
+    if type(scope_sha256) is not str or not _hex(scope_sha256):
+        raise ValueError("scope_sha256 must be a 64-character lowercase hex digest")
+    if not _integer(minimum_generation, 1):
+        raise ValueError("minimum_generation must be an int in [1, 2**63 - 1]")
+    raw = json.dumps(
+        {
+            "minimum_generation": minimum_generation,
+            "principal_sha256": principal_sha256,
+            "schema": KV_PREFIX_REVOKE_SCHEMA,
+            "scope_sha256": scope_sha256,
+        },
+        sort_keys=True,
+        separators=(",", ":"),
+        ensure_ascii=True,
+        allow_nan=False,
+    )
+    if len(raw.encode("ascii")) > KV_PREFIX_REVOKE_MAX_BYTES:
+        raise ValueError("canonical kv prefix revoke JSON exceeds 512 bytes")
+    return raw
 
 
 def _hex(value: str) -> bool:
@@ -231,6 +273,14 @@ class NextPromptKvPrefixHook:
     def generation(self) -> int:
         return self._generation
 
+    @property
+    def principal_sha256(self) -> str:
+        return self._principal_hash
+
+    @property
+    def scope_sha256(self) -> str:
+        return self._scope_hash
+
     def status_summary(self) -> dict[str, object]:
         """Return read-only, non-probing, content-free hook and calibration state."""
         self._check_owner()
@@ -334,7 +384,15 @@ class NextPromptKvPrefixHook:
         sending, self._sending = self._sending, True
         self._revoked = False
         try:
-            self._sink.revoke(self._scope_hash, self._generation)
+            revoke_hint = getattr(self._sink, "revoke_hint", None)
+            if callable(revoke_hint):
+                revoke_hint(
+                    principal_sha256=self._principal_hash,
+                    scope_sha256=self._scope_hash,
+                    minimum_generation=max(1, self._generation),
+                )
+            else:
+                self._sink.revoke(self._scope_hash, self._generation)
             self._revoked = True
         except Exception:
             self._enabled = False
@@ -667,11 +725,15 @@ class NextPromptKvPrefixHook:
 __all__ = [
     "KV_PREFIX_HINT_SCHEMA",
     "KV_PREFIX_HOOK_EVENT",
+    "KV_PREFIX_REVOKE_MAX_BYTES",
+    "KV_PREFIX_REVOKE_SCHEMA",
     "FleetPressure",
     "FleetPressureSource",
     "KvPrefixHint",
     "KvPrefixSink",
     "NextPromptKvPrefixHook",
     "P4Decision",
+    "build_canonical_kv_prefix_revoke_json",
+    "principal_sha256_for",
     "scope_sha256",
 ]

@@ -54,9 +54,12 @@ def serve_request(handler: Any, method: str, path: str, context: Any, *, runner:
     principal = principal_of(context)
     try:
         if method == "GET" and not parts:
-            payload = {"runs": runner.recent(principal)}
+            payload: dict[str, Any] = {"runs": runner.recent(principal)}
             if status_projection is not None:
                 payload["runs"] = [status_projection(row) for row in payload["runs"]]
+            cap_fn = getattr(runner, "capacity_snapshot", None)
+            if callable(cap_fn):
+                payload["capacity"] = cap_fn()
             handler._send_json_payload(payload,
                                        headers={"Cache-Control": "no-store"})
             return True

@@ -13,6 +13,12 @@
       "summary": "show source provenance, endpoint, session and mode details"
     },
     {
+      "category": "runtime",
+      "name": "/acceleration_status",
+      "risk": "safe",
+      "summary": "Return read-only, non-probing, content-free runtime acceleration status (sonder.runtime.acceleration_status/1): P4 prewarm posture, CCD/iGPU W2 crossover, prepacker counts, cached Sonder-Inference w2_repack/CPLM/lazy_tree2/spec_dist metrics, and cached NPU status."
+    },
+    {
       "category": "memory",
       "name": "/accept",
       "risk": "ask",

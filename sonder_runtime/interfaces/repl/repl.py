@@ -4125,18 +4125,27 @@ def main(*, machine_output=False):
             _kv_prepacker_holder[0] = _kv_prepacker
 
             class _GatewayKvPrefixSink:
-                """Opt-in kv_prefix_hint/1 sink bound to owned scope, model, and generation.
+                """Opt-in kv_prefix_hint/1 sink bound to owned scope, principal, model, and generation.
 
                 Remains an inert no-op unless ``SONDER_KV_PREFIX_PREWARM_OPT_IN=1``
                 and the host provides a sender callable on ``server``
                 (``send_kv_prefix_hint`` / ``revoke_kv_prefix_hint``).
                 """
 
-                def __init__(self, *, enabled: bool, scope_id: str, model_id: str, owner: object) -> None:
+                def __init__(
+                    self,
+                    *,
+                    enabled: bool,
+                    scope_id: str,
+                    model_id: str,
+                    owner: object,
+                    principal_sha256: str = "",
+                ) -> None:
                     self._enabled = bool(enabled)
                     self._scope_id = scope_id
                     self._model_id = model_id
                     self._owner = owner
+                    self._principal_sha256 = principal_sha256
 
                 def try_pin(self, hint: object) -> bool:
                     if not self._enabled or self._owner is None:
@@ -4158,21 +4167,41 @@ def main(*, machine_output=False):
                     except Exception:  # noqa: BLE001
                         return False
 
-                def revoke(self, scope_id: str, generation: int) -> None:
-                    if not self._enabled or self._owner is None or scope_id != self._scope_id:
-                        return
+                def revoke_hint(
+                    self,
+                    *,
+                    principal_sha256: str,
+                    scope_sha256: str,
+                    minimum_generation: int,
+                ) -> bool:
+                    if not self._enabled or self._owner is None or scope_sha256 != self._scope_id:
+                        return False
                     revoker = getattr(self._owner, "revoke_kv_prefix_hint", None)
-                    if callable(revoker):
-                        try:
+                    if not callable(revoker):
+                        return False
+                    try:
+                        eff_principal = principal_sha256 or self._principal_sha256
+                        eff_gen = max(1, int(minimum_generation))
+                        return bool(
                             revoker(
-                                scope_sha256=scope_id,
-                                generation=generation,
+                                principal_sha256=eff_principal,
+                                scope_sha256=scope_sha256,
+                                minimum_generation=eff_gen,
                                 model_id=self._model_id,
                             )
-                        except Exception:  # noqa: BLE001
-                            return
+                        )
+                    except Exception:  # noqa: BLE001
+                        return False
+
+                def revoke(self, scope_id: str, generation: int, *, principal_sha256: str = "") -> None:
+                    self.revoke_hint(
+                        principal_sha256=principal_sha256 or self._principal_sha256,
+                        scope_sha256=scope_id,
+                        minimum_generation=max(1, generation),
+                    )
 
             from sonder_runtime.application.prediction.kv_prefix_prewarm_hook import (
+                principal_sha256_for as _kv_principal_sha256,
                 scope_sha256 as _kv_scope_sha256,
             )
 
@@ -4183,6 +4212,7 @@ def main(*, machine_output=False):
                 scope_id=_kv_scope_sha256(_kv_scope),
                 model_id=_kv_model_id,
                 owner=server if _kv_opt_in else None,
+                principal_sha256=_kv_principal_sha256(_kv_scope.account),
             )
             _kv_hook = NextPromptKvPrefixHook(
                 _kv_scope,

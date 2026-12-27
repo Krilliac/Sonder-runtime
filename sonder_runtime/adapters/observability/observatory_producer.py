@@ -549,6 +549,69 @@ class ObservatoryProducer:
         self.emit(event)
         return True
 
+    def emit_acceleration_status(
+        self,
+        report: Mapping[str, object],
+        *,
+        session_id: str | None = None,
+        run_id: str | None = None,
+        correlation_id: str | None = None,
+    ) -> bool:
+        """Emit scrubbed, content-free ``sonder.runtime.acceleration_status/1`` event."""
+        from ...application.observability.acceleration_status import (
+            ACCELERATION_STATUS_SCHEMA,
+            build_acceleration_status,
+        )
+
+        if not isinstance(report, Mapping) or report.get("schema") != ACCELERATION_STATUS_SCHEMA:
+            return False
+        expected_keys = {
+            "schema",
+            "headline",
+            "authorized_scope_ok",
+            "prewarm",
+            "scheduler",
+            "prepacker",
+            "sonder_inference",
+            "npu_diagnostics",
+            "pool_capabilities",
+        }
+        if set(report.keys()) != expected_keys:
+            return False
+        prewarm = report.get("prewarm")
+        if not isinstance(prewarm, Mapping):
+            return False
+        auth_ok = report.get("authorized_scope_ok")
+        if type(auth_ok) is not bool:
+            return False
+        if auth_ok != (prewarm.get("authorized") is not False):
+            return False
+        scheduler = report.get("scheduler")
+        prepacker = report.get("prepacker")
+        si = report.get("sonder_inference")
+        pool_raw = report.get("pool_capabilities")
+        npu_raw = report.get("npu_diagnostics")
+        pool_seq = tuple(str(x) for x in pool_raw[:16]) if isinstance(pool_raw, list) else ()
+        normalized = build_acceleration_status(
+            prewarm=prewarm,
+            scheduler=scheduler if isinstance(scheduler, Mapping) else None,
+            prepacker=prepacker if isinstance(prepacker, Mapping) else None,
+            sonder_inference=si if isinstance(si, Mapping) else None,
+            npu_diagnostics_line=str(npu_raw or ""),
+            pool_capability_lines=pool_seq,
+        )
+        event = TelemetryEvent(
+            event_code="runtime.acceleration.status",
+            occurred_at=self._clock(),
+            session_id=session_id,
+            run_id=run_id,
+            correlation_id=correlation_id,
+            fields={"acceleration_status": normalized},
+            redaction_applied=True,
+        )
+        self.emit(event)
+        return True
+
     def close_subscribers(self) -> None:
         """Close every open subscription (drain/shutdown); new ones still work.
 
