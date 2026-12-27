@@ -471,6 +471,10 @@ def reprompt_prediction_doctor_summary(
     }
     if si_tool_calling_posture is not None:
         summary["si_tool_calling_posture"] = si_tool_calling_posture
+    from sonder_runtime.adapters.fleet_admission import PressureGateway
+
+    if isinstance(gateway, PressureGateway):
+        summary["fleet_pressure"] = gateway.pressure_counts()
     if kv_prefix_prewarm is not None:
         summary["kv_prefix_prewarm"] = kv_prefix_prewarm
     raw_kv_insp = report.get("kv_hint_inspect")

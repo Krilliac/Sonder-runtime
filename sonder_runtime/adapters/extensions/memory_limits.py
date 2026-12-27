@@ -548,6 +548,15 @@ class NativeExtensionMemoryLimiter:
             return False, str(exc)
         return self._probe_systemd_manager(systemctl, user_scope=user_scope)
 
+    def containment_capabilities(self) -> dict[str, object]:
+        """Return a read-only readiness snapshot for native process containment."""
+        supported, detail = self.process_job_support()
+        return {
+            "platform": self._platform_name,
+            "job_scope_supported": bool(supported),
+            "detail": detail,
+        }
+
     def prepare_process_job(
         self,
         job_id: str,

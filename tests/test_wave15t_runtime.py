@@ -363,6 +363,7 @@ def test_deliverable_b_si_decode_telemetry_and_closed_schemas() -> None:
         "cplm_max_pointer_key_bytes": None,
         "cplm_resident_payload_bytes": None,
         "fused_q4_cpu_moe_swiglu": None,
+        "concurrent_spec_cost_gate": None,
         "batch_planner_preemption": None,
         "batch_planner_estimator": None,
         "prefix_checkpoint_malformed": False,

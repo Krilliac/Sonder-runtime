@@ -107,10 +107,30 @@ def classify_tool_failure(tool_name: str, error_text: str) -> str:
 
 # --- 2. Safe multi-stage tool-argument repair --------------------------------
 
-_FENCE_STRIP_RE = re.compile(r"^\s*```(?:json|python|js)?\s*\r?\n(.*?)\r?\n```\s*$", re.DOTALL | re.IGNORECASE)
+_CODE_FENCE_TAGS = frozenset({"", "json", "python", "js"})
 _TRAILING_COMMA_RE = re.compile(r",\s*([}\]])")
 MAX_TOOL_ARGUMENT_CHARS = 65_536
 MAX_TOOL_ARGUMENT_DEPTH = 32
+
+
+def _strip_markdown_code_fence(text: str) -> str | None:
+    """Strip one outer markdown code fence in strict O(n) time without regex."""
+    s = text.strip()
+    if len(s) < 7 or not s.startswith("```") or not s.endswith("```"):
+        return None
+    first_nl = s.find("\n")
+    if first_nl == -1:
+        return None
+    header = s[3:first_nl].rstrip("\r").strip().lower()
+    if header not in _CODE_FENCE_TAGS:
+        return None
+    close_start = len(s) - 3
+    if close_start <= first_nl + 1 or s[close_start - 1] != "\n":
+        return None
+    inner = s[first_nl + 1 : close_start - 1]
+    if inner.endswith("\r"):
+        inner = inner[:-1]
+    return inner
 
 
 def _reject_non_finite_constant(token: str) -> Any:
@@ -200,9 +220,9 @@ def repair_tool_arguments(
         pass
 
     candidate = text
-    fence_match = _FENCE_STRIP_RE.match(candidate)
-    if fence_match:
-        candidate = fence_match.group(1).strip()
+    fence_inner = _strip_markdown_code_fence(candidate)
+    if fence_inner is not None:
+        candidate = fence_inner.strip()
 
     # Extract outermost {...} if model wrapped JSON in prose
     first_brace = candidate.find("{")
@@ -619,7 +639,10 @@ class CircuitBreaker:
     def snapshot(self) -> dict[str, Any]:
         now = time.monotonic()
         with self._lock:
-            open_keys = {k: round(v - now, 1) for k, v in self._opened_until.items() if v > now}
+            expired = [k for k, v in self._opened_until.items() if v <= now]
+            for k in expired:
+                self._opened_until.pop(k, None)
+            open_keys = {k: round(v - now, 1) for k, v in self._opened_until.items()}
             return {"open_circuits": open_keys, "tracked_failures": dict(self._failures)}
 
 

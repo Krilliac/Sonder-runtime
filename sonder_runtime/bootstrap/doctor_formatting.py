@@ -395,6 +395,50 @@ def format_reprompt_prediction_doctor_summary(
                     "estimator=%s(dec=%s,mix=%s,last_ms=%.2f)"
                     % (est_total, est_dec, est_mix, est_last_f)
                 )
+        spec_gate_raw = si_decode_raw.get("concurrent_spec_cost_gate")
+        if isinstance(spec_gate_raw, Mapping):
+            plain_ms_raw = spec_gate_raw.get("plain_ms_per_tok_ema")
+            spec_ms_raw = spec_gate_raw.get("spec_ms_per_tok_ema")
+            plain_n = spec_gate_raw.get("plain_samples")
+            spec_n = spec_gate_raw.get("spec_samples")
+            trips = spec_gate_raw.get("regression_trips")
+            cooldown = spec_gate_raw.get("cooldown_remaining")
+            regressed = spec_gate_raw.get("regressed")
+            plain_ms: float | None = None
+            spec_ms: float | None = None
+            for idx, val in enumerate((plain_ms_raw, spec_ms_raw)):
+                if not isinstance(val, bool) and isinstance(val, (int, float)):
+                    try:
+                        cand = float(val)
+                    except OverflowError:
+                        cand = math.inf
+                    if math.isfinite(cand) and cand >= 0.0:
+                        norm = 0.0 if cand == 0.0 else cand
+                        if idx == 0:
+                            plain_ms = norm
+                        else:
+                            spec_ms = norm
+            if (
+                plain_ms is not None
+                and spec_ms is not None
+                and type(plain_n) is int and 0 <= plain_n <= 4_294_967_295
+                and type(spec_n) is int and 0 <= spec_n <= 4_294_967_295
+                and type(trips) is int and 0 <= trips <= 4_294_967_295
+                and type(cooldown) is int and 0 <= cooldown <= 4_294_967_295
+                and type(regressed) is bool
+            ):
+                decode_parts.append(
+                    "spec_gate=%s(plain=%.2fms/%s,spec=%.2fms/%s,trips=%s,cd=%s)"
+                    % (
+                        "regressed" if regressed else "ok",
+                        plain_ms,
+                        plain_n,
+                        spec_ms,
+                        spec_n,
+                        trips,
+                        cooldown,
+                    )
+                )
         if decode_parts:
             lines.append("  SI Decode: " + " ".join(decode_parts))
     posture_raw = summary.get("si_tool_calling_posture")

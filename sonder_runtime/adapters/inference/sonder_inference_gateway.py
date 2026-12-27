@@ -2330,6 +2330,48 @@ class FusedQ4CpuMoeProjection:
         }
 
 
+_U32_MAX = 4_294_967_295
+_CONCURRENT_SPEC_COST_GATE_FLOAT_KEYS: tuple[str, ...] = (
+    "plain_ms_per_tok_ema",
+    "spec_ms_per_tok_ema",
+)
+_CONCURRENT_SPEC_COST_GATE_U32_KEYS: tuple[str, ...] = (
+    "plain_samples",
+    "spec_samples",
+    "regression_trips",
+    "cooldown_remaining",
+)
+_CONCURRENT_SPEC_COST_GATE_KEYS: tuple[str, ...] = (
+    *_CONCURRENT_SPEC_COST_GATE_FLOAT_KEYS,
+    *_CONCURRENT_SPEC_COST_GATE_U32_KEYS,
+    "regressed",
+)
+
+
+@dataclass(frozen=True, slots=True)
+class ConcurrentSpecCostGateProjection:
+    """Closed typed projection of SI ``concurrent_spec_cost_gate`` diagnostics (Wave-16A)."""
+
+    plain_ms_per_tok_ema: float
+    spec_ms_per_tok_ema: float
+    plain_samples: int
+    spec_samples: int
+    regression_trips: int
+    cooldown_remaining: int
+    regressed: bool
+
+    def to_dict(self) -> dict[str, object]:
+        return {
+            "plain_ms_per_tok_ema": self.plain_ms_per_tok_ema,
+            "spec_ms_per_tok_ema": self.spec_ms_per_tok_ema,
+            "plain_samples": self.plain_samples,
+            "spec_samples": self.spec_samples,
+            "regression_trips": self.regression_trips,
+            "cooldown_remaining": self.cooldown_remaining,
+            "regressed": self.regressed,
+        }
+
+
 def _as_nonneg_int(val: object) -> int | None:
     if type(val) is int and val >= 0:
         return val
@@ -2942,6 +2984,52 @@ def parse_fused_q4_cpu_moe_swiglu(
     )
 
 
+def _as_u32_int(val: object) -> int | None:
+    if type(val) is int and 0 <= val <= _U32_MAX:
+        return val
+    return None
+
+
+def parse_concurrent_spec_cost_gate(
+    document: Mapping[str, object] | None,
+) -> ConcurrentSpecCostGateProjection | None:
+    """Parse closed typed SI ``concurrent_spec_cost_gate`` diagnostics (Wave-16A)."""
+    raw = _select_decode_diagnostics_field(document, "concurrent_spec_cost_gate")
+    if raw is None or not all(key in raw for key in _CONCURRENT_SPEC_COST_GATE_KEYS):
+        return None
+    plain_ema = _as_nonneg_float(raw["plain_ms_per_tok_ema"])
+    spec_ema = _as_nonneg_float(raw["spec_ms_per_tok_ema"])
+    if plain_ema is None or spec_ema is None:
+        return None
+    if plain_ema == 0.0:
+        plain_ema = 0.0
+    if spec_ema == 0.0:
+        spec_ema = 0.0
+    plain_samples = _as_u32_int(raw["plain_samples"])
+    spec_samples = _as_u32_int(raw["spec_samples"])
+    regression_trips = _as_u32_int(raw["regression_trips"])
+    cooldown_remaining = _as_u32_int(raw["cooldown_remaining"])
+    if (
+        plain_samples is None
+        or spec_samples is None
+        or regression_trips is None
+        or cooldown_remaining is None
+    ):
+        return None
+    regressed_raw = raw["regressed"]
+    if type(regressed_raw) is not bool:
+        return None
+    return ConcurrentSpecCostGateProjection(
+        plain_ms_per_tok_ema=plain_ema,
+        spec_ms_per_tok_ema=spec_ema,
+        plain_samples=plain_samples,
+        spec_samples=spec_samples,
+        regression_trips=regression_trips,
+        cooldown_remaining=cooldown_remaining,
+        regressed=regressed_raw,
+    )
+
+
 class _NoRedirectHealthHandler(urllib.request.HTTPRedirectHandler):
     def redirect_request(
         self,
@@ -3065,6 +3153,7 @@ def summarize_decode_telemetry(
     bp_proj = eff_snap.batch_planner_preemption if eff_snap is not None else None
     est_proj = eff_snap.batch_planner_estimator if eff_snap is not None else None
     q4_moe_proj = eff_snap.fused_q4_cpu_moe_swiglu if eff_snap is not None else None
+    spec_gate_proj = eff_snap.concurrent_spec_cost_gate if eff_snap is not None else None
     prefix_checkpoint_malformed = (
         bool(eff_snap.prefix_checkpoint_malformed) if eff_snap is not None else False
     )
@@ -3119,6 +3208,7 @@ def summarize_decode_telemetry(
         or cplm_ptr_bytes is not None
         or cplm_res_bytes is not None
         or q4_moe_proj is not None
+        or spec_gate_proj is not None
         or bp_payload is not None
         or est_proj is not None
         or prefix_checkpoint_malformed
@@ -3135,6 +3225,7 @@ def summarize_decode_telemetry(
         "cplm_max_pointer_key_bytes": cplm_ptr_bytes,
         "cplm_resident_payload_bytes": cplm_res_bytes,
         "fused_q4_cpu_moe_swiglu": q4_moe_proj.to_dict() if q4_moe_proj is not None else None,
+        "concurrent_spec_cost_gate": spec_gate_proj.to_dict() if spec_gate_proj is not None else None,
         "batch_planner_preemption": bp_payload,
         "batch_planner_estimator": est_proj.to_dict() if est_proj is not None else None,
         "prefix_checkpoint_malformed": prefix_checkpoint_malformed,
@@ -3682,6 +3773,10 @@ class HealthSnapshot:
     @property
     def fused_q4_cpu_moe_swiglu(self) -> FusedQ4CpuMoeProjection | None:
         return parse_fused_q4_cpu_moe_swiglu(self.document)
+
+    @property
+    def concurrent_spec_cost_gate(self) -> ConcurrentSpecCostGateProjection | None:
+        return parse_concurrent_spec_cost_gate(self.document)
 
     @property
     def tree_draft_verify(self) -> TreeDraftVerifyProjection | None:
@@ -8601,9 +8696,11 @@ __all__ = [
     "native_tools_supported",
     "normalize_base_url",
     "BatchPlannerEstimatorProjection",
+    "ConcurrentSpecCostGateProjection",
     "FusedQ4CpuMoeProjection",
     "parse_batch_planner_estimator",
     "parse_batch_planner_preemption",
+    "parse_concurrent_spec_cost_gate",
     "parse_cplm_max_pointer_key_bytes",
     "parse_cplm_q8_projection_bytes",
     "parse_cplm_resident_payload_bytes",

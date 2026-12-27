@@ -565,11 +565,13 @@ def test_tool_calling_posture_projection_catalog_and_doctor() -> None:
     assert by_id["orrery-posture-full"]["tool_calling_posture"] == {
         "mode": "server_prompt_injected",
         "structured_grammar": True,
+        "server_prompt_injected_tools": True,
     }
     assert by_id["orrery-posture-legacy"] == {
         "kind": "model",
         "provider": SONDER_INFERENCE,
         "tool_calling": True,
+        "tool_calling_posture": {"server_prompt_injected_tools": True},
     }
     assert "tool_calling_posture" not in by_id["orrery-posture-bad"]
     assert by_id["orrery-posture-bad"] == {"kind": "model", "provider": SONDER_INFERENCE}

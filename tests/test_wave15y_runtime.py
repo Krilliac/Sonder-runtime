@@ -493,11 +493,13 @@ def test_si_prompt_injected_tools_posture_and_model_catalog_fields(
         "configured_ctx": 32768,
         "fitted_ctx": 16384,
         "tool_calling": True,
+        "prompt_injected_tools_ready": True,
     }
     assert by_id["orrery-posture"] == {
         "kind": "model",
         "provider": SONDER_INFERENCE,
         "tool_calling": True,
+        "tool_calling_posture": {"server_prompt_injected_tools": True},
     }
     assert by_id["orrery-bad-ctx"] == {"kind": "model", "provider": SONDER_INFERENCE}
     assert by_id["ollama-plain"] == {"kind": "model", "provider": "ollama"}
