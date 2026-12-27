@@ -593,6 +593,7 @@ _UNREGISTERED_BRANCH_WORK = {
     "/reprompt": "reprompt_mutate",
     "/watch": "watch_mutate",
     "/hooks": "hooks_mutate",
+    "/prewarm": "prewarm_status",
     "/goal": "goal",
     "/goals": "goal",
     # The persistent autonomy command is native (its lifecycle calls are not
@@ -1224,6 +1225,7 @@ READ_STAND_INS = frozenset({
     "selfmod_status", "goal_status", "training_status",
     "memory_candidates_preview", "promotions_preview",
     "next_prompt_status", "reprompt_status", "watch_status",
+    "hooks_read", "prewarm_status",
 })
 
 _STATUS_FORMS = ("", "status", "list", "show")
@@ -1328,6 +1330,8 @@ def narrow_branch_tools(cmd, argument, tools):
         return ("watch_status",)
     if command == "/hooks" and action in ("", "list", "explain", "help", "?"):
         return ("hooks_read",)
+    if command == "/prewarm":
+        return ("prewarm_status",)
     if command in ("/goal", "/goals") and action in _GOAL_READ_ACTIONS:
         return ("goal_status",)
     if command in ("/training", "/weighttraining") and action in _TRAINING_READ_ACTIONS:

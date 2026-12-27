@@ -616,7 +616,7 @@
       ]
     },
     {
-      "file_count": 481,
+      "file_count": 482,
       "name": "application",
       "python_files": [
         "sonder_runtime/application/__init__.py",
@@ -825,6 +825,7 @@
         "sonder_runtime/application/model_gateway/facade.py",
         "sonder_runtime/application/model_gateway/health_and_roles.py",
         "sonder_runtime/application/observability/__init__.py",
+        "sonder_runtime/application/observability/acceleration_status.py",
         "sonder_runtime/application/observability/ecosystem_status.py",
         "sonder_runtime/application/observability/runtime_telemetry.py",
         "sonder_runtime/application/observability/trace_context.py",
@@ -1103,10 +1104,11 @@
       ]
     },
     {
-      "file_count": 107,
+      "file_count": 108,
       "name": "bootstrap",
       "python_files": [
         "sonder_runtime/bootstrap/__init__.py",
+        "sonder_runtime/bootstrap/acceleration_status.py",
         "sonder_runtime/bootstrap/agent_help_tools.py",
         "sonder_runtime/bootstrap/agent_mode_wiring.py",
         "sonder_runtime/bootstrap/agent_workflow_agent_tools.py",

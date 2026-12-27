@@ -1395,6 +1395,61 @@ class RePromptWakeupService:
         with self._lock:
             self._kv_prefix_hook_recipe_scope_key = recipe_scope_key
 
+    def kv_prefix_status_summary(self, *, authorized_scope: Any) -> dict[str, object]:
+        """Return strictly read-only, ``RecipeScope``-authorized KV prewarm status.
+
+        Foreign scopes receive ``status="unauthorized_scope"`` with zero leaked
+        counts, digests, or calibration metrics (``S-KV-CROSS-SCOPE``).
+        """
+        caller_key = self._normalize_authorized_scope(authorized_scope)
+        with self._lock:
+            kv_hook = self._kv_prefix_hook
+            kv_owner_key = self._kv_prefix_hook_recipe_scope_key
+        if kv_hook is None:
+            return {
+                "status": "unbound",
+                "authorized": True,
+                "enabled": False,
+                "lease_state": "idle",
+                "has_gate": False,
+                "calibration": None,
+            }
+        if kv_owner_key is None or kv_owner_key != caller_key:
+            return {
+                "status": "unauthorized_scope",
+                "authorized": False,
+                "enabled": False,
+                "lease_state": "masked",
+                "has_gate": False,
+                "calibration": None,
+            }
+        summary_fn = getattr(kv_hook, "status_summary", None)
+        if callable(summary_fn):
+            try:
+                raw_summary = summary_fn()
+            except PermissionError:
+                return {
+                    "status": "owner_thread_unavailable",
+                    "authorized": True,
+                    "enabled": False,
+                    "lease_state": "idle",
+                    "has_gate": False,
+                    "calibration": None,
+                }
+            if isinstance(raw_summary, Mapping):
+                out = dict(raw_summary)
+                out["status"] = "ok"
+                out["authorized"] = True
+                return out
+        return {
+            "status": "ok",
+            "authorized": True,
+            "enabled": bool(getattr(kv_hook, "enabled", False)),
+            "lease_state": "idle",
+            "has_gate": False,
+            "calibration": None,
+        }
+
     def set_kv_prefix_idle_input(
         self,
         selection: Any,

@@ -223,6 +223,7 @@ def test_read_stand_ins_are_declared_once_and_each_is_produced_by_a_rule():
         ("/selfmod", "status"), ("/goal", "show"), ("/training", "status"),
         ("/memorycandidates", ""), ("/promotions", ""),
         ("/next", "list"), ("/reprompt", "status"), ("/watch", "status"),
+        ("/hooks", "list"), ("/prewarm", ""),
     ):
         produced |= set(command_catalog.narrow_branch_tools(cmd, argument, ("x",)))
     for name, grade in pm.READ_BRANCH_WORK.items():

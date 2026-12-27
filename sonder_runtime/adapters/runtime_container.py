@@ -48,6 +48,7 @@ class Runtime:
     execution: ExecutionApplicationFacade | None = None
     tools: ToolApplicationFacade | None = None
     protocol: ProtocolApplicationFacade | None = None
+    external_mcp: object | None = None
 
     @property
     def model_gateway_facade(self) -> ModelGatewayFacade:
@@ -64,6 +65,10 @@ def build_runtime(
     route_bindings: Mapping[LogicalRole, RoleBinding] | None = None,
     route_health: Mapping[str, ProviderHealth] | None = None,
     production_route_policy: bool = False,
+    external_mcp_config: Mapping[str, object] | None = None,
+    external_mcp_transport: object | None = None,
+    external_mcp_secret_resolver: Callable[[str], str | None] | None = None,
+    external_mcp_capabilities: frozenset[str] = frozenset({"read"}),
 ) -> Runtime:
     """Assemble the graph; host opt-in gates every public model gateway call."""
     production_evidence = None
@@ -168,6 +173,18 @@ def build_runtime(
             agent_registry.register_workbench_modes()
         return agent_registry
 
+    external_mcp_bridge: object | None = None
+    if external_mcp_config is not None:
+        from .external_mcp import ExternalMcpBridge
+
+        external_mcp_bridge = ExternalMcpBridge.from_mapping(
+            external_mcp_config,
+            transport=external_mcp_transport,  # type: ignore[arg-type]
+            events=LoggingEventSink(),
+            secret_resolver=external_mcp_secret_resolver,
+            enabled_capabilities=external_mcp_capabilities,
+        )
+
     return Runtime(
         config=config,
         capabilities=capabilities,
@@ -181,4 +198,5 @@ def build_runtime(
         execution=execution,
         tools=tools,
         protocol=protocol,
+        external_mcp=external_mcp_bridge,
     )

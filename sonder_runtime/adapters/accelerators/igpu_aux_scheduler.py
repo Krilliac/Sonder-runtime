@@ -448,6 +448,22 @@ class IgpuAuxWorkloadScheduler:
         self._breaker_open = False
         self._healthy_ticks = 0
 
+    def status_summary(self) -> dict[str, object]:
+        """Return read-only, zero-device-API scheduler readiness state."""
+        with self._lock:
+            breaker_open = self._breaker_open
+            last_tick_id = self._last_tick_id
+            healthy_ticks = self._healthy_ticks
+        profile = self._w2_cpu_profile
+        return {
+            "breaker_open": breaker_open,
+            "last_tick_id": last_tick_id,
+            "healthy_ticks": healthy_ticks,
+            "has_w2_profile": profile is not None,
+            "routing_target": Placement.CPU_CCD1_BACKGROUND.value,
+            "foreground_tree2_target": Placement.CPU_CCD0_VCACHE.value,
+        }
+
     def plan(
         self,
         work: WorkRequest,

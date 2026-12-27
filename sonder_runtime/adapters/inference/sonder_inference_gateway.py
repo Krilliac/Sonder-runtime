@@ -2073,9 +2073,9 @@ def _select_backend_diagnostics(
                 if entry.get("default") is True:
                     return diag
                 diags.append(diag)
-        # Pass 2: fall back to first backend carrying planner/Q8 diagnostics, else first valid dict.
+        # Pass 2: fall back to first backend carrying planner/Q8/w2 diagnostics, else first valid dict.
         for diag in diags:
-            if "batch_planner" in diag or "fused_q8_lm_head" in diag:
+            if "batch_planner" in diag or "fused_q8_lm_head" in diag or "w2_repack" in diag:
                 return diag
         if diags:
             return diags[0]
@@ -2406,6 +2406,162 @@ class KvRotationProjection:
 
 
 @dataclass(frozen=True)
+class W2RepackProjection:
+    """Closed projection of SI ``w2_repack`` CCD1/W2 repack counters."""
+
+    calls: int
+    pq2_groups: int
+    q4_groups: int
+    groups: int
+    ccd1_pinned: bool
+    last_elapsed_us: int
+
+    def to_dict(self) -> dict[str, object]:
+        return {
+            "calls": self.calls,
+            "pq2_groups": self.pq2_groups,
+            "q4_groups": self.q4_groups,
+            "groups": self.groups,
+            "ccd1_pinned": self.ccd1_pinned,
+            "last_elapsed_us": self.last_elapsed_us,
+        }
+
+
+_I63_MAX = (1 << 63) - 1
+_W2_REPACK_KEYS = frozenset({
+    "calls",
+    "pq2_groups",
+    "q4_groups",
+    "groups",
+    "ccd1_pinned",
+    "last_elapsed_us",
+    "elapsed_us",
+})
+
+
+def _parse_w2_int(val: object) -> int | None:
+    if type(val) is int and 0 <= val <= _I63_MAX:
+        return val
+    return None
+
+
+def parse_w2_repack_diagnostics(
+    document: Mapping[str, object] | None,
+) -> W2RepackProjection | None:
+    """Parse SI ``w2_repack`` from ``backends[].runtime.diagnostics`` or top-level.
+
+    Distinguishes ``calls == 0`` from absent/malformed (``None``). Rejects
+    unknown keys, non-bool ``ccd1_pinned``, booleans/negatives/oversized
+    integers (>= 2**63), and inconsistent ``groups`` vs ``pq2_groups + q4_groups``.
+    """
+    diag = _select_backend_diagnostics(document)
+    if diag is None:
+        diag = _extract_diagnostics_map(document)
+    if diag is None or "w2_repack" not in diag:
+        return None
+    raw = diag.get("w2_repack")
+    if not isinstance(raw, Mapping):
+        return None
+    if not set(raw.keys()).issubset(_W2_REPACK_KEYS):
+        return None
+    calls = _parse_w2_int(raw.get("calls"))
+    if calls is None:
+        return None
+    has_pq2 = "pq2_groups" in raw and raw["pq2_groups"] is not None
+    has_q4 = "q4_groups" in raw and raw["q4_groups"] is not None
+    has_groups = "groups" in raw and raw["groups"] is not None
+    if has_pq2 != has_q4:
+        return None
+    if has_pq2 and has_q4:
+        pq2_groups = _parse_w2_int(raw.get("pq2_groups"))
+        q4_groups = _parse_w2_int(raw.get("q4_groups"))
+        if pq2_groups is None or q4_groups is None:
+            return None
+        total_sum = pq2_groups + q4_groups
+        if total_sum > _I63_MAX:
+            return None
+        if has_groups:
+            groups_val = _parse_w2_int(raw.get("groups"))
+            if groups_val is None or groups_val != total_sum:
+                return None
+            groups = groups_val
+        else:
+            groups = total_sum
+    elif has_groups:
+        groups_val = _parse_w2_int(raw.get("groups"))
+        if groups_val is None:
+            return None
+        pq2_groups = 0
+        q4_groups = 0
+        groups = groups_val
+    else:
+        return None
+    ccd1_raw = raw.get("ccd1_pinned")
+    if type(ccd1_raw) is not bool:
+        return None
+    ccd1_pinned = ccd1_raw
+    has_last = "last_elapsed_us" in raw and raw["last_elapsed_us"] is not None
+    has_alias = "elapsed_us" in raw and raw["elapsed_us"] is not None
+    if has_last and has_alias:
+        last_val = _parse_w2_int(raw.get("last_elapsed_us"))
+        alias_val = _parse_w2_int(raw.get("elapsed_us"))
+        if last_val is None or alias_val is None or last_val != alias_val:
+            return None
+        last_elapsed_us = last_val
+    elif has_last:
+        last_val = _parse_w2_int(raw.get("last_elapsed_us"))
+        if last_val is None:
+            return None
+        last_elapsed_us = last_val
+    elif has_alias:
+        alias_val = _parse_w2_int(raw.get("elapsed_us"))
+        if alias_val is None:
+            return None
+        last_elapsed_us = alias_val
+    else:
+        last_elapsed_us = 0
+    return W2RepackProjection(
+        calls=calls,
+        pq2_groups=pq2_groups,
+        q4_groups=q4_groups,
+        groups=groups,
+        ccd1_pinned=ccd1_pinned,
+        last_elapsed_us=last_elapsed_us,
+    )
+
+
+def parse_cplm_diagnostics(
+    document: Mapping[str, object] | None,
+) -> dict[str, object] | None:
+    """Parse closed non-generating SI ``cplm`` status fields when present."""
+    diag = _select_backend_diagnostics(document)
+    if diag is None:
+        diag = _extract_diagnostics_map(document)
+    if diag is None or "cplm" not in diag:
+        return None
+    raw = diag.get("cplm")
+    if not isinstance(raw, Mapping):
+        return None
+
+    def _opt_str(key: str) -> str | None:
+        val = raw.get(key)
+        if isinstance(val, str) and 1 <= len(val) <= 96 and val.isascii():
+            return val
+        return None
+
+    def _opt_bool(key: str) -> bool | None:
+        val = raw.get(key)
+        return val if type(val) is bool else None
+
+    return {
+        "tree2_budget_active": _opt_bool("tree2_budget_active"),
+        "tree2_budget_schema": _opt_str("tree2_budget_schema"),
+        "tree2_draft_active": _opt_bool("tree2_draft_active"),
+        "richgate_schema": _opt_str("richgate_schema"),
+    }
+
+
+@dataclass(frozen=True)
 class SpeculativeDistributionProjection:
     """Closed projection of SI ``speculative_distribution`` verifier metrics (Seam 6)."""
 
@@ -2621,6 +2777,14 @@ class HealthSnapshot:
     @property
     def fused_q8_lm_head(self) -> FusedQ8LmHeadProjection | None:
         return parse_fused_q8_lm_head(self.document)
+
+    @property
+    def w2_repack(self) -> W2RepackProjection | None:
+        return parse_w2_repack_diagnostics(self.document)
+
+    @property
+    def cplm_diagnostics(self) -> dict[str, object] | None:
+        return parse_cplm_diagnostics(self.document)
 
 
 @dataclass(frozen=True)
@@ -3185,6 +3349,11 @@ class SonderInferenceGateway(OpenAICompatibleGateway):
                 or requested_at - cached.checked_monotonic < settings.health_ttl_seconds):
             return cached
         return None
+
+    def cached_health(self) -> HealthSnapshot | None:
+        """Return the last cached health observation without network probing."""
+        with self._lock:
+            return self._health_cache
 
     def health(
         self, *, settings: SonderInferenceConfig | None = None,

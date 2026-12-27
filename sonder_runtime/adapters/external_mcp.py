@@ -302,6 +302,26 @@ class ExternalMcpBridge:
             f"capabilities={sorted(self._enabled_capabilities)}"
         )
 
+    @classmethod
+    def from_mapping(
+        cls,
+        raw: Mapping[str, Any],
+        *,
+        transport: ExternalMcpTransport | None = None,
+        events: EventSink | None = None,
+        secret_resolver: SecretResolver | None = None,
+        enabled_capabilities: frozenset[str] = frozenset({"read"}),
+    ) -> ExternalMcpBridge:
+        """Construct a bridge from a host config mapping via ``policies_from_mapping``."""
+        policies = policies_from_mapping(raw)
+        return cls(
+            policies,
+            transport=transport if transport is not None else _NoopDiscoveryTransport(),
+            events=events if events is not None else _NullEventSink(),
+            secret_resolver=secret_resolver if secret_resolver is not None else (lambda _name: None),
+            enabled_capabilities=enabled_capabilities,
+        )
+
     def safe_manifest(self) -> dict[str, Any]:
         """Return configured authority without endpoint or credential material."""
         return {

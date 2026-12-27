@@ -231,6 +231,34 @@ class NextPromptKvPrefixHook:
     def generation(self) -> int:
         return self._generation
 
+    def status_summary(self) -> dict[str, object]:
+        """Return read-only, non-probing, content-free hook and calibration state."""
+        self._check_owner()
+        active = self._active
+        revoked = self._revoked
+        if active is not None:
+            lease_state = "pinned"
+        elif revoked:
+            lease_state = "revoked"
+        else:
+            lease_state = "idle"
+        gate = self._gate
+        calibration: dict[str, object] | None = None
+        if gate is not None:
+            peek = getattr(gate, "peek_status", None)
+            if callable(peek):
+                raw_cal = peek()
+                if isinstance(raw_cal, dict):
+                    calibration = dict(raw_cal)
+        return {
+            "enabled": self._enabled,
+            "lease_state": lease_state,
+            "generation": self._generation,
+            "scope_sha256_prefix": self._scope_hash[:12],
+            "has_gate": gate is not None,
+            "calibration": calibration,
+        }
+
     def _check_owner(self, scope: PackScope | None = None) -> None:
         if threading.get_ident() != self._owner or (scope is not None and scope != self._scope):
             raise PermissionError("hook owner mismatch")

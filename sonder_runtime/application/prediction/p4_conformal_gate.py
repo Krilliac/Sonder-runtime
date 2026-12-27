@@ -207,6 +207,7 @@ class P4ConformalCalibrationGate:
         self._binding = binding
         self._fingerprint = binding.fingerprint
         self._owner = threading.get_ident()
+        self._lock = threading.RLock()
         self._window = window_size
         self._minimum = min_support
         self._threshold = float(threshold)
@@ -265,31 +266,35 @@ class P4ConformalCalibrationGate:
         self._callback = callback
 
     def _trip(self, reason: str) -> None:
-        self._armed = False
-        self._fresh = 0
-        self._generation += 1
-        self._serial += 1
-        self._reason = reason
+        with self._lock:
+            self._armed = False
+            self._fresh = 0
+            self._generation += 1
+            self._serial += 1
+            self._reason = reason
+            generation = self._generation
         if self._callback is not None:
             self._calling = True
             try:
-                self._callback(self._generation, reason)
+                self._callback(generation, reason)
             except Exception:
-                self._callback_failed = True
-                self._reason = "revocation_failed"
+                with self._lock:
+                    self._callback_failed = True
+                    self._reason = "revocation_failed"
                 raise CalibrationRefused("calibration revocation failed") from None
             finally:
                 self._calling = False
 
     def _score(self, matched: bool, now_ms: int) -> None:
-        self._rows.append((now_ms, matched))
-        self._successes += int(matched)
-        self._serial += 1
-        if len(self._rows) > self._window:
-            self._successes -= int(self._rows.popleft()[1])
-        if matched:
-            self._fresh = min(self._fresh + 1, len(self._rows))
-        else:
+        with self._lock:
+            self._rows.append((now_ms, matched))
+            self._successes += int(matched)
+            self._serial += 1
+            if len(self._rows) > self._window:
+                self._successes -= int(self._rows.popleft()[1])
+            if matched:
+                self._fresh = min(self._fresh + 1, len(self._rows))
+        if not matched:
             self._trip("prefix_miss")
 
     def _recompute(self) -> None:
@@ -350,6 +355,38 @@ class P4ConformalCalibrationGate:
     def snapshot(self, now_ms: int) -> CalibrationSnapshot:
         self._advance(now_ms)
         return self._snapshot()
+
+    def peek_status(self) -> dict[str, object]:
+        """Return read-only, non-mutating, content-free calibration state."""
+        with self._lock:
+            n = len(self._rows)
+            successes = self._successes
+            fresh = self._fresh
+            armed = self._armed
+            reason = self._reason
+            minimum = self._minimum
+            window = self._window
+            threshold = self._threshold
+            generation = self._generation
+            pending_turn = self._pending.turn if self._pending is not None else None
+            scope_prefix = self._binding.scope_sha256[:12]
+        lower = wilson_lower_bound(successes, n)
+        return {
+            "armed": armed,
+            "reason": reason,
+            "support": n,
+            "successes": successes,
+            "fresh_support": fresh,
+            "min_support": minimum,
+            "window_size": window,
+            "threshold": threshold,
+            "lower_bound": lower,
+            "fdr_upper_bound": 1.0 - lower,
+            "empirical_precision": (successes / n) if n else 0.0,
+            "generation": generation,
+            "pending_turn": pending_turn,
+            "scope_sha256_prefix": scope_prefix,
+        }
 
     def invalidate(self, reason: str = "host_invalidation") -> None:
         """Drop pending evidence and require fresh support; existing misses stay recorded."""

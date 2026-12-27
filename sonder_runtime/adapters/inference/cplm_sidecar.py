@@ -1209,6 +1209,15 @@ def _validate_richgate_receipt_json(raw_json: object) -> tuple[str, list[str]]:
             else:
                 if parsed["tree2_budget_sha256"] != expected_budget_sha:
                     tree2_errs.append("tree2_budget_sha256 mismatches canonical tree2_budget_controller digest")
+            nested_budget_sha = budget_obj.get("tree2_budget_sha256")
+            if (
+                isinstance(nested_budget_sha, str)
+                and _is_lower_sha256_hex(nested_budget_sha)
+                and nested_budget_sha != parsed["tree2_budget_sha256"]
+            ):
+                tree2_errs.append(
+                    "tree2_budget_sha256 mismatches nested tree2_budget_controller.tree2_budget_sha256"
+                )
     elif has_tree2_budget_digest:
         tree2_errs.append("orphan tree2_budget_sha256 present while tree2_budget_controller is inactive")
 
@@ -1410,6 +1419,34 @@ def _validate_richgate_receipt_json(raw_json: object) -> tuple[str, list[str]]:
     return "valid", []
 
 
+def _tree2_receipt_statuses(raw_json: object, rg_errors: list[str]) -> tuple[str, str]:
+    """Derive closed ``(tree2_budget_status, tree2_lazy_pregate_status)`` enums."""
+    if not isinstance(raw_json, str) or not raw_json.strip():
+        return "inactive", "inactive"
+    if len(raw_json.encode("utf-8")) > _MAX_RICHGATE_JSON_BYTES:
+        return "inactive", "inactive"
+    try:
+        parsed = json.loads(raw_json)
+    except (ValueError, RecursionError):
+        return "inactive", "inactive"
+    if not isinstance(parsed, Mapping):
+        return "inactive", "inactive"
+    has_budget = (
+        ("cplm_tree2_budget_controller" in parsed and parsed["cplm_tree2_budget_controller"] is not None)
+        or ("tree2_budget_controller" in parsed and parsed["tree2_budget_controller"] is not None)
+        or ("tree2_budget_sha256" in parsed and parsed["tree2_budget_sha256"] is not None)
+    )
+    has_pregate = (
+        ("tree2_lazy_pregate" in parsed and parsed["tree2_lazy_pregate"] is not None)
+        or ("tree2_lazy_pregate_sha256" in parsed and parsed["tree2_lazy_pregate_sha256"] is not None)
+    )
+    budget_bad = any("tree2_budget" in err for err in rg_errors)
+    pregate_bad = any("tree2_lazy_pregate" in err for err in rg_errors)
+    budget_status = "inactive" if not has_budget else ("invalid" if budget_bad else "active")
+    pregate_status = "inactive" if not has_pregate else ("invalid" if pregate_bad else "active")
+    return budget_status, pregate_status
+
+
 def validate_cplm_header(
     header: Mapping[str, object],
     *,
@@ -1491,6 +1528,48 @@ def validate_cplm_header(
 
     score_enc_raw = meta_raw.get("orrery_cplm_lex_score_encoding")
     score_enc = score_enc_raw.strip() if isinstance(score_enc_raw, str) else ""
+    companion_kind_raw = meta_raw.get("cplm_companion_kind")
+    companion_kind = "unspecified"
+    if companion_kind_raw is not None:
+        if isinstance(companion_kind_raw, str):
+            ck = companion_kind_raw.strip()
+            if ck in ("deployable", "archive_only"):
+                companion_kind = ck
+            else:
+                errors.append(
+                    "invalid cplm_companion_kind (expected 'deployable' or 'archive_only')"
+                )
+        else:
+            errors.append(
+                "invalid cplm_companion_kind (expected 'deployable' or 'archive_only')"
+            )
+
+    vocab_size: int | None = None
+    has_vocab_plain = "vocab_size" in meta_raw
+    has_vocab_prefixed = "orrery_cplm_vocab_size" in meta_raw
+    if has_vocab_plain or has_vocab_prefixed:
+        v_plain = _parse_positive_int_meta(meta_raw.get("vocab_size")) if has_vocab_plain else None
+        v_pref = _parse_positive_int_meta(meta_raw.get("orrery_cplm_vocab_size")) if has_vocab_prefixed else None
+        if has_vocab_plain and v_plain is None:
+            errors.append("invalid vocab_size (expected positive integer)")
+        if has_vocab_prefixed and v_pref is None:
+            errors.append("invalid orrery_cplm_vocab_size (expected positive integer)")
+        if v_plain is not None and v_pref is not None and v_plain != v_pref:
+            errors.append("conflicting vocab_size and orrery_cplm_vocab_size metadata")
+        elif v_plain is not None:
+            vocab_size = v_plain
+        elif v_pref is not None:
+            vocab_size = v_pref
+
+    if companion_kind == "deployable":
+        if vocab_size is None:
+            errors.append("deployable CPLM companion requires positive vocab_size")
+        if score_enc == "mkn_u16_v1" and not use_mkn:
+            errors.append(
+                "deployable CPLM companion requires orrery_cplm_use_mkn_backoff='1' "
+                "when orrery_cplm_lex_score_encoding='mkn_u16_v1'"
+            )
+
     if use_novel_lex is True and (use_mkn or score_enc == "mkn_u16_v1"):
         for tname, tentry in header.items():
             if not isinstance(tname, str) or not isinstance(tentry, Mapping):
@@ -1539,7 +1618,41 @@ def validate_cplm_header(
                 errors.append(
                     f"{_GATE_TENSOR_NAME} shape mismatch: expected {expected_shape} "
                     f"(dirichlet={use_dirichlet}, mkn={use_mkn}, skip={use_skip_bigram}, "
-                    f"rich={use_rich_lex_gate}), got {_format_shape(shape)}"
+                    f"rich={use_rich_lex_gate}, morph={use_subword_morph}, "
+                    f"companion_kind={companion_kind}), got {_format_shape(shape)}"
+                )
+        if companion_kind == "deployable" and use_subword_morph:
+            morph_gate_name = "cplm_head.morph_gate_proj.weight"
+            morph_gate_entry = header.get(morph_gate_name)
+            if not isinstance(morph_gate_entry, Mapping):
+                errors.append(
+                    f"missing {morph_gate_name} tensor header for deployable companion "
+                    f"with use_subword_morphology=1"
+                )
+            else:
+                morph_shape = _parse_shape(morph_gate_entry.get("shape"))
+                if morph_shape != (1, 14):
+                    errors.append(
+                        f"{morph_gate_name} shape mismatch: expected (1, 14) "
+                        f"for deployable companion with use_subword_morphology=1, "
+                        f"got {_format_shape(morph_shape)}"
+                    )
+
+    if gate_flags_valid and use_novel_lex is not True and companion_kind == "deployable" and use_subword_morph:
+        morph_gate_name = "cplm_head.morph_gate_proj.weight"
+        morph_gate_entry = header.get(morph_gate_name)
+        if not isinstance(morph_gate_entry, Mapping):
+            errors.append(
+                f"missing {morph_gate_name} tensor header for deployable companion "
+                f"with use_subword_morphology=1"
+            )
+        else:
+            morph_shape = _parse_shape(morph_gate_entry.get("shape"))
+            if morph_shape != (1, 14):
+                errors.append(
+                    f"{morph_gate_name} shape mismatch: expected (1, 14) "
+                    f"for deployable companion with use_subword_morphology=1, "
+                    f"got {_format_shape(morph_shape)}"
                 )
 
     # Validate dtype, shape, data_offsets, exact byte span, file extent, and
@@ -1620,6 +1733,8 @@ def validate_cplm_header(
     summary: dict[str, object] = {
         "dim": dim,
         "lex_format": lex_format,
+        "companion_kind": companion_kind,
+        "vocab_size": vocab_size,
         "use_induction": use_induction,
         "use_uncertainty_gate": use_uncertainty,
         "use_novel_lexical_mem": use_novel_lex,
@@ -1640,11 +1755,17 @@ def validate_cplm_header(
         errors.extend(rans_errors)
         summary.update(rans_summary)
     if "orrery_cplm_lex_receipt_json" in meta_raw:
-        rg_status, rg_errors = _validate_richgate_receipt_json(meta_raw.get("orrery_cplm_lex_receipt_json"))
+        raw_receipt = meta_raw.get("orrery_cplm_lex_receipt_json")
+        rg_status, rg_errors = _validate_richgate_receipt_json(raw_receipt)
+        budget_status, pregate_status = _tree2_receipt_statuses(raw_receipt, rg_errors)
         summary["richgate_status"] = rg_status
+        summary["tree2_budget_status"] = budget_status
+        summary["tree2_lazy_pregate_status"] = pregate_status
         errors.extend(rg_errors)
     else:
         summary["richgate_status"] = "inactive"
+        summary["tree2_budget_status"] = "inactive"
+        summary["tree2_lazy_pregate_status"] = "inactive"
     return errors, summary
 
 
@@ -1796,6 +1917,12 @@ def check_cplm_sidecar(
         f"dirichlet={summary['use_dirichlet_backoff']} "
         f"richgate_status={summary.get('richgate_status', 'inactive')}"
     )
+    if summary.get("companion_kind") not in (None, "unspecified"):
+        detail += (
+            f" companion_kind={summary['companion_kind']}"
+            f" tree2_budget={summary.get('tree2_budget_status', 'inactive')}"
+            f" tree2_lazy_pregate={summary.get('tree2_lazy_pregate_status', 'inactive')}"
+        )
     if summary.get("lex_format") == "rans_v1":
         detail += (
             f" rans_raw_bytes={summary.get('rans_raw_bytes')}"

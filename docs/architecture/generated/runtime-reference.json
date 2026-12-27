@@ -1,6 +1,6 @@
 {
   "capabilities": {
-    "catalog_digest": "92d7e4f977aed4aeea3c0e348dbfdba158eb697823231ab251cbf1ccf0af8662",
+    "catalog_digest": "503da0e5d4e679a48d2de28a70f3608df82e80c04c2d66eb54e7bcbf3f1893ed",
     "operational": {
       "compute": {
         "configured_peer_count": "integer",
@@ -84,7 +84,7 @@
     "schema": "sonder-runtime-capability-reference-v1",
     "sdk": {
       "authorization": "runtime-evaluated",
-      "catalog_digest": "92d7e4f977aed4aeea3c0e348dbfdba158eb697823231ab251cbf1ccf0af8662",
+      "catalog_digest": "503da0e5d4e679a48d2de28a70f3608df82e80c04c2d66eb54e7bcbf3f1893ed",
       "mcp_versions": [
         "2025-11-25",
         "2025-06-18",
@@ -17978,6 +17978,16 @@
       "tool": "preferences_status"
     },
     {
+      "aliases": [],
+      "category": "diagnostics",
+      "name": "/prewarm",
+      "native": true,
+      "params": [],
+      "risk": "safe",
+      "summary": "read-only P4 prewarm, CCD/iGPU, prepacker, SI & NPU status",
+      "tool": ""
+    },
+    {
       "aliases": [
         "/privacyreview"
       ],
@@ -24522,14 +24532,14 @@
   "configuration_source": "sonder_runtime.platform.config._SECTION_TYPES plus sonder_runtime.platform.memory_replication_config",
   "counts": {
     "capabilities": 278,
-    "commands": 409,
+    "commands": 410,
     "configuration": 338,
     "events": 43,
     "native_tools": 97,
     "schemas": 4,
     "tools": 278
   },
-  "digest": "fdb8a928e7f2b0a5dbae110a4259966c7f426ba008cd243d8c3401fa801eafcc",
+  "digest": "4a88d7ab99175f9269c7945113610032310752a73c78759bf28098658e3a6782",
   "events": [
     {
       "name": "session.started",
@@ -28213,9 +28223,9 @@
   ],
   "schema": "sonder-runtime-document-reference-v1",
   "schemas": {
-    "catalog_digest": "92d7e4f977aed4aeea3c0e348dbfdba158eb697823231ab251cbf1ccf0af8662",
+    "catalog_digest": "503da0e5d4e679a48d2de28a70f3608df82e80c04c2d66eb54e7bcbf3f1893ed",
     "client": {
-      "digest": "92d7e4f977aed4aeea3c0e348dbfdba158eb697823231ab251cbf1ccf0af8662",
+      "digest": "503da0e5d4e679a48d2de28a70f3608df82e80c04c2d66eb54e7bcbf3f1893ed",
       "events": [
         {
           "name": "approval.denied",

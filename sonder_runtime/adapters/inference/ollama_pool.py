@@ -3883,6 +3883,11 @@ class OllamaWorkerPool:
                 raise ValueError("admission timeout must be a finite value >= 0")
             admission_timeout = min(admission_timeout, _MAX_ADMISSION_TIMEOUT_SECONDS)
         admission_deadline = time.monotonic() + admission_timeout
+        if model and not prewarm_gate.is_prewarm() and admission_timeout > 0:
+            remaining_budget = max(0.0, admission_deadline - time.monotonic())
+            bounded_wait_s = min(remaining_budget * 0.5, 5.0)
+            if bounded_wait_s > 0:
+                prewarm_gate.await_prewarm(model, bounded_wait_s)
         if model:
             self._refresh_for_model(
                 model, admission_timeout=admission_timeout, deadline=admission_deadline,
@@ -5204,6 +5209,11 @@ class OllamaWorkerPool:
                 "  + %d worker(s) omitted by the configured status page limit"
                 % status["omitted_worker_count"]
             )
+        from sonder_runtime.adapters.inference.pool_model_catalog import (
+            cached_model_capability_lines,
+        )
+
+        lines.extend(cached_model_capability_lines(self))
         return tuple(lines)
 
 

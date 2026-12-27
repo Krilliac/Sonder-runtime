@@ -825,6 +825,7 @@ READ_BRANCH_WORK = {
     "reprompt_status": "safe",            # /reprompt [status|json|help|?]
     "watch_status": "safe",               # /watch [status|json|help|?]
     "hooks_read": "safe",                 # /hooks [list|explain|help|?]
+    "prewarm_status": "safe",             # /prewarm [json]
 }
 
 # Work an HTTP route performs without fronting a registered tool, graded

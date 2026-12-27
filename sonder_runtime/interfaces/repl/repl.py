@@ -1898,7 +1898,8 @@ HELP = """commands (slash forms are optional -- plain language works too, e.g.
 "show me your stats", "which model should handle X", "read file foo.py"):
   /help              show this help
   /about             show source provenance, endpoint, session and mode details
-  /status [pool]     show mode, model, context, endpoint; pool shows worker detail
+  /status [pool|acceleration]  show mode/model/endpoint; pool or acceleration detail
+  /prewarm [json]    read-only P4 prewarm, CCD/iGPU, prepacker, SI & NPU status
   /logs [n]          show the last n records of this session's REPL log
   /trace [on|off]    toggle trace mode (bare = on); shows retrieval + prompt
   /strict [on|off]   toggle strict mode (bare = on); pins to the sonder alias
@@ -5216,16 +5217,54 @@ def main(*, machine_output=False):
                     elif cmd == "/logs":
                         _emit(_logs_command(arg))
                     elif cmd == "/status":
-                        if arg.strip().lower() == "pool":
+                        status_arg = arg.strip().lower()
+                        if status_arg == "pool":
                             _emit(server.status())
-                        elif arg.strip():
-                            print("usage: /status [pool]")
+                        elif status_arg == "acceleration":
+                            from sonder_runtime.adapters.inference import ollama_pool as _ollama_pool
+                            from sonder_runtime.application.observability.acceleration_status import (
+                                format_acceleration_status,
+                            )
+                            from sonder_runtime.bootstrap.acceleration_status import (
+                                collect_acceleration_status,
+                            )
+
+                            _emit(format_acceleration_status(collect_acceleration_status(
+                                reprompt_service=reprompt_service,
+                                authorized_scope=("local", _current_hook_project(), "default"),
+                                prepacker=_kv_prepacker_holder[0],
+                                pool=_ollama_pool.configured_pool(),
+                            )))
+                        elif status_arg:
+                            print("usage: /status [pool|acceleration]")
                         else:
                             print(_status_long(_status_state(
                                 active_tier, context=_composer_context(session_id, project),
                                 model_override=active_model,
                                 permission=_permission_mode_snapshot(), project=project,
                             ), _cols()))
+                    elif cmd == "/prewarm":
+                        pw_arg = arg.strip().lower()
+                        if pw_arg not in ("", "json", "--json"):
+                            _emit("usage: /prewarm [json]")
+                        else:
+                            from sonder_runtime.adapters.inference import ollama_pool as _ollama_pool
+                            from sonder_runtime.application.observability.acceleration_status import (
+                                format_acceleration_status,
+                            )
+                            from sonder_runtime.bootstrap.acceleration_status import (
+                                collect_acceleration_status,
+                            )
+
+                            _emit(format_acceleration_status(
+                                collect_acceleration_status(
+                                    reprompt_service=reprompt_service,
+                                    authorized_scope=("local", _current_hook_project(), "default"),
+                                    prepacker=_kv_prepacker_holder[0],
+                                    pool=_ollama_pool.configured_pool(),
+                                ),
+                                as_json=pw_arg in ("json", "--json"),
+                            ))
                     elif cmd == "/why":
                         # A diagnostic read over the resolver's own trace: which stage
                         # claimed (or refused) a plain-language turn, and on what

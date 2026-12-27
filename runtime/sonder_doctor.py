@@ -1660,6 +1660,41 @@ def ollama_pool_operator_summary(
     }
 
 
+def npu_diagnostics_summary(*, state=None) -> str:
+    """Return a bounded, non-probing NPU diagnostics line (Wave-11 Orphan #1)."""
+    from sonder_runtime.bootstrap.acceleration_status import build_npu_diagnostics_line
+
+    return build_npu_diagnostics_line(state)
+
+
+def acceleration_status_summary(
+    *,
+    reprompt_service=None,
+    authorized_scope=None,
+    prepacker=None,
+    scheduler=None,
+    health_snapshot=None,
+    gateway=None,
+    pool=None,
+    npu_state=None,
+    training_active=None,
+) -> dict[str, object]:
+    """Build a strictly non-probing, content-free acceleration status report."""
+    from sonder_runtime.bootstrap.acceleration_status import collect_acceleration_status
+
+    return collect_acceleration_status(
+        reprompt_service=reprompt_service,
+        authorized_scope=authorized_scope,
+        prepacker=prepacker,
+        scheduler=scheduler,
+        health_snapshot=health_snapshot,
+        gateway=gateway,
+        pool=pool,
+        npu_state=npu_state,
+        training_active=training_active,
+    )
+
+
 def default_checks() -> list[tuple[str, CheckCallable]]:
     """The ordered, read-only checks used when no registry is injected.
 

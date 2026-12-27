@@ -910,6 +910,14 @@ def cmd_doctor(args) -> int:
         if not args.skip_ollama
         else None
     )
+    show_acceleration = bool(getattr(args, "acceleration", False))
+    accel_report: dict[str, object] | None = None
+    if show_acceleration:
+        from sonder_runtime.adapters.inference import ollama_pool as _ollama_pool
+
+        accel_report = sonder_doctor.acceleration_status_summary(
+            pool=_ollama_pool.configured_pool(),
+        )
     if args.json:
         from sonder_runtime.bootstrap.operator_surfaces import scrub_refresh_results
         if not (args.skip_inference or args.skip_ollama):
@@ -927,6 +935,8 @@ def cmd_doctor(args) -> int:
                     "refresh_error": doctor_redactor(str(pool_summary.get("refresh_error") or "")),
                 },
             }
+        if accel_report is not None:
+            report = {**report, "acceleration": accel_report}
         if show_fix_hints:
             report = {
                 **report,
@@ -953,6 +963,13 @@ def cmd_doctor(args) -> int:
                 print(doctor_redactor(line))
             if pool_summary.get("refresh_error"):
                 print("Ollama pool inventory refresh error: %s" % doctor_redactor(str(pool_summary["refresh_error"])))
+        if accel_report is not None:
+            from sonder_runtime.application.observability.acceleration_status import (
+                format_acceleration_status,
+            )
+
+            print()
+            print(format_acceleration_status(accel_report, as_json=False))
         if show_fix_hints:
             print()
             print(render_fix_hints(report, redact=redact_fn))
@@ -1072,6 +1089,19 @@ def cmd_status(args) -> int:
                 "view": empty_view.to_redacted_dict(),
                 "panel": scrub(format_actionable_next_panel(empty_view)),
             }
+    if getattr(args, "acceleration", False):
+        from sonder_runtime.adapters.inference import ollama_pool as _ollama_pool
+        from sonder_runtime.application.observability.acceleration_status import (
+            format_acceleration_status,
+        )
+        from sonder_runtime.bootstrap.acceleration_status import collect_acceleration_status
+
+        accel_report = collect_acceleration_status(pool=_ollama_pool.configured_pool())
+        if args.json:
+            payload["acceleration"] = accel_report
+        else:
+            print(format_acceleration_status(accel_report, as_json=False))
+            return 0
     _emit(payload, as_json=args.json)
     return 0
 
@@ -3137,6 +3167,10 @@ def build_parser() -> argparse.ArgumentParser:
              "hints grouped by severity (adds fix_hints under --json); never mutates state",
     )
     p.add_argument(
+        "--acceleration", action="store_true",
+        help="include read-only, content-free prewarm/CCD/iGPU/prepacker/SI/NPU acceleration status",
+    )
+    p.add_argument(
         "--alert", action="store_true",
         help="notify on failed checks and watched scheduled jobs that missed "
              "their window ([health_alerts]); writes the rate-limit state file",
@@ -3158,6 +3192,11 @@ def build_parser() -> argparse.ArgumentParser:
         "--next",
         action="store_true",
         help="include read-only redacted actionable-next summary (never mutates epochs or mailbox)",
+    )
+    p.add_argument(
+        "--acceleration",
+        action="store_true",
+        help="include read-only, content-free prewarm/CCD/iGPU/prepacker/SI/NPU acceleration status",
     )
     p.set_defaults(func=cmd_status)
 

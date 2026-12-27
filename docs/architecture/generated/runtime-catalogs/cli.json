@@ -1543,6 +1543,12 @@
       "summary": "List learned user preferences that shape future responses."
     },
     {
+      "category": "diagnostics",
+      "name": "/prewarm",
+      "risk": "safe",
+      "summary": "read-only P4 prewarm, CCD/iGPU, prepacker, SI & NPU status"
+    },
+    {
       "category": "memory",
       "name": "/privacy",
       "risk": "safe",
