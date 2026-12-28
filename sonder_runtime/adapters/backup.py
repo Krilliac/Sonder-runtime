@@ -345,7 +345,7 @@ def create_backup(
             total_bytes += size
             files.append(
                 {
-                    "path": str(path.relative_to(staging)),
+                    "path": path.relative_to(staging).as_posix(),
                     "size": size,
                     "sha256": _sha256_file(path),
                     "classification": "private",
