@@ -1,14 +1,24 @@
 """In-process diagnostic report for model-call retries, tool-use recoveries, and circuit breakers."""
 from __future__ import annotations
 
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
+from sonder_runtime.adapters.backup import recent_backup_runs
 from sonder_runtime.adapters.extensions.memory_limits import NativeExtensionMemoryLimiter
 from sonder_runtime.adapters.git_mutation_guard import guard_snapshot
 from sonder_runtime.domain.resilience import GLOBAL_CIRCUIT_BREAKER, GLOBAL_TELEMETRY
 
+if TYPE_CHECKING:
+    from sonder_runtime.adapters.persistence.operations_store import OperationsStore
 
-def runtime_resilience_check(probe_key: str | None = None) -> dict[str, Any]:
+
+def runtime_resilience_check(
+    probe_key: str | None = None,
+    *,
+    include_backup_runs: bool = False,
+    backup_runs_limit: int = 5,
+    operations: OperationsStore | None = None,
+) -> dict[str, Any]:
     """Return bounded telemetry of model retries, context compactions, arg repairs, loop breaks, and open circuits."""
     telem = GLOBAL_TELEMETRY.snapshot()
     cb = GLOBAL_CIRCUIT_BREAKER.snapshot()
@@ -37,6 +47,12 @@ def runtime_resilience_check(probe_key: str | None = None) -> dict[str, Any]:
             "key": probe_key,
             "open": GLOBAL_CIRCUIT_BREAKER.is_open(probe_key),
         }
+    if include_backup_runs:
+        result["backup_runs"] = recent_backup_runs(
+            limit=backup_runs_limit,
+            operations=operations,
+            redact_paths=True,
+        )
     return result
 
 

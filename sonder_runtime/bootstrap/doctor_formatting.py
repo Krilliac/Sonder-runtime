@@ -7,6 +7,7 @@ from collections.abc import Callable, Iterable, Mapping
 from typing import Any
 
 from sonder_runtime.application.observability.prediction_reprompt_status import (
+    SPEC_SUSPEND_REASONS,
     scrub_doctor_payload,
     scrub_doctor_text as _scrub_doctor_text,
 )
@@ -27,6 +28,46 @@ _MARKS = {
     STATUS_FAIL: "FAIL",
     STATUS_SKIPPED: "skip",
 }
+
+
+_DOCTOR_SAFE_INT_MAX = (1 << 53) - 1
+_DOCTOR_ESTIMATOR_MS_CEILING = 1e305
+
+
+def _clean_doctor_estimator_ms(val: object) -> float | None:
+    if isinstance(val, bool) or not isinstance(val, (int, float)):
+        return None
+    if isinstance(val, int) and val.bit_length() > 1024:
+        return None
+    try:
+        cand = float(val)
+    except OverflowError:
+        return None
+    if not math.isfinite(cand) or cand < 0.0 or cand >= _DOCTOR_ESTIMATOR_MS_CEILING:
+        return None
+    return 0.0 if cand == 0.0 else cand
+
+
+def _read_doctor_safe_int_alias(
+    mapping: Mapping[str, Any],
+    primary: str,
+    alias: str,
+) -> tuple[bool, int]:
+    if primary in mapping and mapping[primary] is not None:
+        raw_val = mapping[primary]
+        if type(raw_val) is not int or not (0 <= raw_val <= _DOCTOR_SAFE_INT_MAX):
+            return False, 0
+        if alias in mapping and mapping[alias] is not None:
+            alias_val = mapping[alias]
+            if type(alias_val) is not int or alias_val != raw_val:
+                return False, 0
+        return True, raw_val
+    if alias in mapping and mapping[alias] is not None:
+        alias_val = mapping[alias]
+        if type(alias_val) is not int or not (0 <= alias_val <= _DOCTOR_SAFE_INT_MAX):
+            return False, 0
+        return True, alias_val
+    return True, 0
 
 
 def _stringify_optional(value: Any, *, strip: bool = False) -> str:
@@ -376,25 +417,75 @@ def format_reprompt_prediction_doctor_summary(
             est_total = est_raw.get("estimator_total_samples")
             est_dec = est_raw.get("estimator_decode_samples")
             est_mix = est_raw.get("estimator_mixed_samples")
-            est_last = est_raw.get("estimator_last_observed_ms")
-            est_last_f: float | None = None
-            if not isinstance(est_last, bool) and isinstance(est_last, (int, float)):
-                try:
-                    cand = float(est_last)
-                except OverflowError:
-                    cand = math.inf
-                if math.isfinite(cand) and cand >= 0.0:
-                    est_last_f = 0.0 if cand == 0.0 else cand
+            est_last_f = _clean_doctor_estimator_ms(
+                est_raw.get("estimator_last_observed_ms")
+            )
             if (
-                type(est_total) is int and est_total >= 0
-                and type(est_dec) is int and est_dec >= 0
-                and type(est_mix) is int and est_mix >= 0
+                type(est_total) is int and 0 <= est_total <= _DOCTOR_SAFE_INT_MAX
+                and type(est_dec) is int and 0 <= est_dec <= _DOCTOR_SAFE_INT_MAX
+                and type(est_mix) is int and 0 <= est_mix <= _DOCTOR_SAFE_INT_MAX
                 and est_last_f is not None
             ):
-                decode_parts.append(
-                    "estimator=%s(dec=%s,mix=%s,last_ms=%.2f)"
-                    % (est_total, est_dec, est_mix, est_last_f)
+                est_fields = [
+                    "dec=%s" % est_dec,
+                    "mix=%s" % est_mix,
+                    "last_ms=%.2f" % est_last_f,
+                ]
+                cost_fields_ok = True
+                for raw_key, short_key in (
+                    ("estimator_base_ms", "base_ms"),
+                    ("estimator_ms_per_decode_token", "dec_tok_ms"),
+                    ("estimator_ms_per_kv_ktoken", "kv_ktok_ms"),
+                ):
+                    if raw_key in est_raw and est_raw[raw_key] is not None:
+                        coeff = _clean_doctor_estimator_ms(est_raw[raw_key])
+                        if coeff is None:
+                            cost_fields_ok = False
+                            break
+                        est_fields.append("%s=%.2f" % (short_key, coeff))
+                if cost_fields_ok:
+                    decode_parts.append(
+                        "estimator=%s(%s)" % (est_total, ",".join(est_fields))
+                    )
+            if "spec_batch_suspends" in est_raw and est_raw["spec_batch_suspends"] is not None:
+                suspends = est_raw["spec_batch_suspends"]
+                ok_react, reactivations = _read_doctor_safe_int_alias(
+                    est_raw, "spec_reactivations", "spec_reactivation_count"
                 )
+                ok_perm, perm_disabled = _read_doctor_safe_int_alias(
+                    est_raw,
+                    "spec_permanently_disabled_slots",
+                    "spec_permanently_disabled",
+                )
+                ok_low, max_low_steps = _read_doctor_safe_int_alias(
+                    est_raw,
+                    "spec_max_low_concurrency_steps",
+                    "spec_low_concurrency_steps",
+                )
+                raw_reason = est_raw.get("spec_last_suspend_reason")
+                reason_ok = raw_reason is None or (
+                    type(raw_reason) is str and raw_reason in SPEC_SUSPEND_REASONS
+                )
+                if (
+                    type(suspends) is int
+                    and 0 <= suspends <= _DOCTOR_SAFE_INT_MAX
+                    and ok_react
+                    and ok_perm
+                    and ok_low
+                    and reason_ok
+                ):
+                    reason_str = raw_reason if type(raw_reason) is str else "none"
+                    decode_parts.append(
+                        "spec_transitions=suspends=%s,reactivations=%s,"
+                        "perm_disabled=%s,max_low_steps=%s,reason=%s"
+                        % (
+                            suspends,
+                            reactivations,
+                            perm_disabled,
+                            max_low_steps,
+                            reason_str,
+                        )
+                    )
         spec_gate_raw = si_decode_raw.get("concurrent_spec_cost_gate")
         if isinstance(spec_gate_raw, Mapping):
             plain_ms_raw = spec_gate_raw.get("plain_ms_per_tok_ema")
