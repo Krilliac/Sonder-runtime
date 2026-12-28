@@ -470,6 +470,8 @@ class PrefixCoalescingPlan:
             )
         restored: list[Any] = [_UNSET] * len(self.scheduled_indices)
         for pos, original_index in enumerate(self.scheduled_indices):
+            if type(original_index) is not int or not 0 <= original_index < len(self.scheduled_indices):
+                raise ValueError("scheduled_indices must be a permutation of 0..N-1")
             restored[original_index] = scheduled_results[pos]
         if any(item is _UNSET for item in restored):
             raise ValueError("scheduled_indices must be a permutation of 0..N-1")
