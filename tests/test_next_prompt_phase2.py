@@ -690,26 +690,32 @@ def test_has_credential_assignment_is_linear_time_on_redos_inputs() -> None:
 
     from sonder_runtime.domain.next_prompt import has_credential_assignment
 
-    t0 = time.perf_counter()
-    assert has_credential_assignment("a_" * 50_000 + "!") is False
-    dt_ident_ms = (time.perf_counter() - t0) * 1000.0
-    assert dt_ident_ms < 50.0, f"expected < 50ms, got {dt_ident_ms:.2f}ms"
+    def best_ms(payload: str, expected: bool, trials: int = 5) -> float:
+        assert has_credential_assignment(payload) is expected  # warm-up
+        best = float("inf")
+        for _ in range(trials):
+            t0 = time.perf_counter()
+            assert has_credential_assignment(payload) is expected
+            best = min(best, (time.perf_counter() - t0) * 1000.0)
+        return best
 
-    t1 = time.perf_counter()
-    assert has_credential_assignment("://" * 20_000 + "x") is False
-    dt_scheme_ms = (time.perf_counter() - t1) * 1000.0
-    assert dt_scheme_ms < 50.0, f"expected < 50ms, got {dt_scheme_ms:.2f}ms"
+    # Best-of-5 eliminates single-sample VM scheduling pauses (~30-60ms on shared CI)
+    # while still catching quadratic/exponential ReDoS blowups (>1,000ms) and verifying
+    # 4x input growth scales linearly (< 12x time).
+    dt_ident_small = max(0.25, best_ms("a_" * 12_500 + "!", False))
+    dt_ident_ms = best_ms("a_" * 50_000 + "!", False)
+    assert dt_ident_ms < 200.0, f"expected < 200ms, got {dt_ident_ms:.2f}ms"
+    assert dt_ident_ms < dt_ident_small * 12.0, (dt_ident_small, dt_ident_ms)
 
-    t2 = time.perf_counter()
-    assert has_credential_assignment(":" * 50_000) is False
-    dt_colons_ms = (time.perf_counter() - t2) * 1000.0
-    assert dt_colons_ms < 100.0, f"expected < 100ms, got {dt_colons_ms:.2f}ms"
+    dt_scheme_small = max(0.25, best_ms("://" * 5_000 + "x", False))
+    dt_scheme_ms = best_ms("://" * 20_000 + "x", False)
+    assert dt_scheme_ms < 200.0, f"expected < 200ms, got {dt_scheme_ms:.2f}ms"
+    assert dt_scheme_ms < dt_scheme_small * 12.0, (dt_scheme_small, dt_scheme_ms)
+
+    dt_colons_ms = best_ms(":" * 50_000, False)
+    assert dt_colons_ms < 250.0, f"expected < 250ms, got {dt_colons_ms:.2f}ms"
 
     # Also verify adversarial scheme + trailing '@' and trailing 'u:p@' stay linear.
-    t3 = time.perf_counter()
-    assert has_credential_assignment("://" * 20_000 + "@") is True
-    assert (time.perf_counter() - t3) * 1000.0 < 50.0
-    t4 = time.perf_counter()
-    assert has_credential_assignment("://" * 20_000 + "u:p@") is True
-    assert (time.perf_counter() - t4) * 1000.0 < 50.0
+    assert best_ms("://" * 20_000 + "@", True) < 200.0
+    assert best_ms("://" * 20_000 + "u:p@", True) < 200.0
     assert has_credential_assignment("://://u:p@") is True
